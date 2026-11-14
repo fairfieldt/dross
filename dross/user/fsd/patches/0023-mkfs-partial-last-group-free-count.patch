@@ -1,0 +1,21 @@
+--- a/src/ext4_mkfs.c
++++ b/src/ext4_mkfs.c
+@@ -365,8 +365,17 @@
+ 		bg_free_blk -= 2;
+ 		blk_off += aux_info->bg_desc_blocks;
+ 
+-		if (i == (aux_info->groups - 1))
++		if (i == (aux_info->groups - 1)) {
+ 			bg_free_blk -= aux_info->first_data_block;
++			/* Dross: a partial last group has only the blocks the
++			 * disk has (e2fsck: "Free blocks count wrong"). */
++			uint64_t last_blocks = aux_info->len_blocks -
++				aux_info->first_data_block -
++				(uint64_t)i * info->blocks_per_group;
++			if (last_blocks < info->blocks_per_group)
++				bg_free_blk -= info->blocks_per_group -
++					       (uint32_t)last_blocks;
++		}
+ 
+ 		if (has_superblock(info, i)) {
+ 			bg_start_block++;

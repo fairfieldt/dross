@@ -59,7 +59,7 @@ There are 1024 engine socket slots, including listener backlog reservations and
 closing sockets; backlog is 1–128, and each TCP ring holds 32 KiB, so an open TCP
 socket takes 64 KiB when it is created. The daemon keeps at most 1024 socket
 channels, four network factories, one resolver factory and 32 queued Ethernet
-frames. Up to eight query channels retain pending or terminal DNS jobs; their
+frames. Up to 64 query channels retain pending or terminal DNS jobs; their
 UDP/TCP transport sockets share the same engine slots. Reply
 storage and fresh endpoint registrations are prepared before destructive
 reads or accepts. Capacity exhaustion reports native NoResources and Unix
@@ -89,7 +89,7 @@ WouldBlock, half-close/EOF, reply-after-FIN, rights attenuation and rejection of
 an observer sink without WAIT authority. It additionally exercises IPv4/IPv6
 UDP boundaries, zero packets, truncation, metadata, rights and MTU limits;
 IPv6 TCP; DNS A/AAAA, unordered and followup CNAME TTLs, foreign source/name/ID,
-TCP fallback with split framing, negative answers, cancellation and deadlines, plus the eight retained-job
+TCP fallback with split framing, negative answers, cancellation and deadlines, plus the retained-job
 admission limit and reclamation after capability closure. The Unix suite also starts a second
 instance with native factories and a fake OETH link only, without a legacy
 service, PCI or system handle, then checks link-close cleanup.

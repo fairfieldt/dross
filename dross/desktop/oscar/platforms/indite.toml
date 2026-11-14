@@ -1,0 +1,36 @@
+# Mac Pro 6,1 (indite): what this platform adds to the one desktop graph (desktop/tools/desktop_graph.py). Only devices
+# and their services; the desktop itself is the graph's. deck/build-desktop.py fills {NAME}.
+arch = "x86_64"
+# deck/build-desktop.py's --host-key is Dropbear's own.
+ssh-hostkey = "dropbear:/etc/dropbear/hostkey"
+
+# Two D700s: gpud on the first (02:00.0) for compute, on the second (06:00.0) for the display and the desktop.
+[gpu]
+channels = ["channel scanout"]
+driver = ["native gpud serve 0000:02:00.0 {gpu0_clients} {gpu_grants}",
+          "native gpud serve 0000:06:00.0 @scanout=display {serve} {gpu1_clients} {gpu_grants}"]
+channel = "channel gpu-{client}"
+serve = "@gpu-{client}=client"
+client = "@gpu-{client}=gpu"
+vulkan-driver = "vulkan-radv"
+session = "@scanout=scanout %gpu-bus=6"
+launcher = "%gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6"
+
+[base]
+channels = ["channel seat", "channel ethernet", "channel disk"]
+drivers = ["start ethd serve 0000:0c:00.0 @ethernet=ethernet",
+           "native usbd @seat=seat @disk=block %width=$display-width %height=$display-height"]
+session = "%offset=0"
+services = ["check busybox 0 cat /etc/dross-build.json"]
+netd = "%ip={ip} %prefix={prefix} %gateway={gateway}"
+# The volume keeps the source tree and QuakeSpasm's data at its root; Tailscale's state was in var/lib/tailscale.
+fsd = "%source-root=/src %assets-root=/quake %link=/.tailscale:/var/lib/tailscale"
+# gpud brings the second GPU's display up before the session takes it.
+late = ["sleep 3000"]
+launcher = "%LD_LIBRARY_PATH=/usr/lib:/lib %LD_PRELOAD=/usr/lib/libgpud_drm.so %VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json %source-path=/disk/src %quake=/disk/quake %webb3={webb3}"
+
+# trashcan on the second GPU's compute, answering on the network ({trashcan}: its line).
+[features.trashcan]
+channels = ["channel gpu0-trash", "channel gpu1-trash"]
+late = ["{trashcan}"]
+launcher = "%server={ip}:8000"

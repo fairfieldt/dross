@@ -49,7 +49,8 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             base: inventory::BASE,
             size: inventory::VIEW_BYTES,
         })),
-        rights::READ | rights::WRITE | rights::TRANSFER,
+        // DUPLICATE: init gives each start of apple-pinctrl its own copy (DRIVER-RESTART.md).
+        rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER,
     );
     let (producer, consumer) = ChannelEnd::pair();
     producer

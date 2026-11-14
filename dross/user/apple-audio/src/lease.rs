@@ -34,6 +34,9 @@ const RECOVERIES: u64 = 20;
 const TONE_PERIODS: u64 = 24;
 /// Log every period at first, then one summary line per this many periods.
 const LOG_EVERY: u64 = 50;
+/// A serving owner (the desktop) logs its routine lines about once a minute, so
+/// the shared kernel log keeps other programs' lines; changes and failures always.
+const QUIET_EVERY: u64 = 700;
 /// RX fill: distinguishes "DMA never wrote" from "the line carried zeros".
 const FILL: i16 = 0x7f7f;
 /// Clean and invalidate the CPU cache over a DMA range (EL0 DC CIVAC, UCI set).
@@ -516,6 +519,11 @@ impl Owner {
                 Err(()) => ready = false,
             }
         }
+        // The headphone codec comes up later, once the lease is protected: the
+        // window's 246 ms has no room for it before the first renewal.
+        let mut jack = false;
+        let mut tip = None;
+        let mut plug_raw = None;
         for &(bus, address) in &AMPS {
             if !ready {
                 break;
@@ -599,6 +607,8 @@ impl Owner {
         // The smallest lateness of a capture's detection behind its nominal end, per log window.
         let mut min_late = u64::MAX;
         let mut unmuted = false;
+        // Muted because the model limits the speakers (logged once per hold).
+        let mut held = false;
         let watch_until = |d: u64| d + 60_000_000;
         let mut stopping = false;
         // A failure of timing rather than of the speakers (a late decision, a refused
@@ -706,12 +716,16 @@ impl Owner {
                 let republished = client.publish_one(&mut fifo, sys::clock());
                 k += 1;
                 let attenuation = decision.as_ref().map(|d| d.0.attenuation_mb);
+                let limits = attenuation.as_ref().ok().copied();
                 let sensed = stats.as_ref().is_some_and(live);
                 let faulted = latch_values.iter().any(|l| l.faulted());
                 let quiet = attenuation.as_ref().is_ok_and(|a| admits(dvc, a));
-                let may_unmute = attenuation.as_ref().is_ok_and(|a| admits(UNMUTE_DVC, a));
-                let verbose = k <= 4 || k % LOG_EVERY == 0 || (!serving && k == TONE_PERIODS + 1) || (serving && k % 12 == 0);
-                if serving && k % 12 == 0 {
+                // Sound only while the model limits nothing: it starts limiting at 120 °C
+                // estimated coil or magnet temperature, 20 °C below t_limit (PROTECTION.md).
+                let may_unmute = attenuation.as_ref().is_ok_and(|a| a.iter().all(|&limit| limit >= 0));
+                let routine = if serving { k % QUIET_EVERY == 0 } else { k % LOG_EVERY == 0 || k == TONE_PERIODS + 1 };
+                let verbose = k <= 4 || routine;
+                if serving && routine {
                     dross_rt::println!(
                         "audio-service: period {k} streams={} writes={} volume={:?}",
                         service.mixer.streams(),
@@ -720,9 +734,11 @@ impl Owner {
                     );
                 }
                 if k % LOG_EVERY == 0 {
-                    dross_rt::println!(
-                        "audio-lease: period {k} sample clock ahead of nominal by up to {max_early} ns; behind by at least {min_late} ns"
-                    );
+                    if routine {
+                        dross_rt::println!(
+                            "audio-lease: period {k} sample clock ahead of nominal by up to {max_early} ns; behind by at least {min_late} ns"
+                        );
+                    }
                     // Rate-match the sample clock to the system clock: each stamp is
                     // nominal, so a lag that only grew (slow clock) would reach the
                     // model's decision budget (then 20 ms) after about two hours, and a lead
@@ -789,9 +805,67 @@ impl Owner {
                         continue;
                     }
                 }
-                if !unmuted && !may_unmute {
-                    say("model does not yet admit the test volume; staying muted");
+                // The headphone codec shares I2C3 with two amplifiers: after this period's
+                // renewal, its reset released, ID and tip sense. If it doesn't answer, the
+                // controller restarts for the amplifiers before the next period.
+                if k == 12 && self.jack_view.is_some() {
+                    jack = self.jack_probe(1);
+                    if !jack {
+                        let fresh = self.pin_snapshot().ok().and_then(|p| p.validate(Bus::I2c3).ok());
+                        if fresh.and_then(|p| self.controllers[1].initialize(p).ok()).is_none() {
+                            say("I2C3 could not restart after the headphone codec");
+                        }
+                    }
+                }
+                // Plug state about once a second, after this period's renewal.
+                if jack && k % 12 == 0 && k > 12 {
+                    match self.controllers[1].read_byte16(crate::jack::ADDRESS, crate::jack::TSRS_PLUG_STATUS) {
+                        Ok(v) => {
+                            // The raw status on every change, until real plugging pins its encoding.
+                            if plug_raw != Some(v) {
+                                dross_rt::println!("audio-lease: headphone plug status {v:#04x} (tip {:?})", crate::jack::tip(v));
+                                plug_raw = Some(v);
+                            }
+                            let now_tip = crate::jack::tip(v);
+                            if now_tip.is_some() && now_tip != tip {
+                                dross_rt::println!(
+                                    "audio-lease: headphones {}",
+                                    if now_tip == Some(true) { "plugged in" } else { "unplugged" }
+                                );
+                                tip = now_tip;
+                            }
+                        }
+                        Err(e) => {
+                            dross_rt::println!("audio-lease: headphone plug read failed {e:?}; no more plug reads");
+                            jack = false;
+                            let fresh = self.pin_snapshot().ok().and_then(|p| p.validate(Bus::I2c3).ok());
+                            if fresh.and_then(|p| self.controllers[1].initialize(p).ok()).is_none() {
+                                say("I2C3 could not restart after the headphone read");
+                            }
+                        }
+                    }
+                }
+                if unmuted && !may_unmute {
+                    // The model asks for attenuation: mute until it clears. Renewal goes on.
+                    for &(bus, address) in &AMPS {
+                        let mut delay = |ms: u64| sleep(ms);
+                        let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) =
+                            (&mut self.controllers[bus], &mut delay);
+                        if codec::set_volume(&mut a, address, codec::DVC_MUTE).is_err() {
+                            renewing = false;
+                        }
+                    }
+                    dvc = codec::DVC_MUTE;
+                    unmuted = false;
+                    held = true;
+                    dross_rt::println!("audio-lease: period {k} model limits {limits:?} mB; muted until they clear");
+                } else if !unmuted && !may_unmute {
+                    if !held {
+                        say("the model limits the speakers; staying muted until it doesn't");
+                        held = true;
+                    }
                 } else if !unmuted {
+                    held = false;
                     // Test boots: a low-level tone in every TX period. Service
                     // boots: the mixer fills each span from here on.
                     if serving {

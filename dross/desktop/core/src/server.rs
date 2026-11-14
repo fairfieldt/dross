@@ -595,6 +595,10 @@ impl Server {
         self.windows.iter().filter(|w| self.launcher_owns(w.owner) && !w.popup)
             .map(|w| Self::delivery(w, 0, Message::CloseRequested)).collect()
     }
+    /// The launcher is starting apps again (a new run, after a stop closed its apps): their windows stay open.
+    pub fn resume_apps(&mut self) {
+        self.closing_apps = false;
+    }
     fn launcher_owns(&self, client: Client) -> bool {
         self.text_seat.apps.iter().any(|(owner, _)| *owner == client)
     }
@@ -640,6 +644,10 @@ impl Server {
     }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.screen.width(), self.screen.height())
+    }
+    /// Everything is drawn again in the next frame: for a compositor that lost what it had drawn.
+    pub fn damage_everything(&mut self) {
+        self.add_damage(self.screen.bounds());
     }
     pub fn is_dirty(&self) -> bool {
         self.first_frame || !self.damage.is_empty()

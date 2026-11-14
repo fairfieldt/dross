@@ -1,22 +1,24 @@
 # Native GL and Surfman on M2
 
 This AArch64 dross carrier keeps Servo's shared `Api`, `Context`, structured
-creation/drain errors and thread ownership interface. Hardware construction
-takes the existing `dross_native_honeykrisp::Device` proof and selects the real
-Honeykrisp driver value 2. The launcher initializes that one process connection
-before adapter/context creation. This crate does not open another owner
-session, find ambient hardware or fall back to software.
+creation/drain errors and thread ownership interface. Hardware contexts render
+through Zink on the GPU of the program's Vulkan driver module
+(`../driver-module/DESIGN.md`): the program calls `dross_native_vulkan::initialize`
+with its bootstrap, `device()` then returns the token `Context::hardware` takes,
+and Zink's Vulkan entry points are `dross_native_vkGetInstanceProcAddr` and
+`dross_native_vkGetDeviceProcAddr`. This crate does not open another GPU
+connection, find ambient hardware or fall back to software.
 
 `Context::software` remains an explicit softpipe choice. Other target platforms
-fail the build with an unsupported message; the separate Servo AMD carrier has
-not been imported into this worktree. `imports.json` records the exact common
-source blobs at both Servo `19a49473` and the earlier qualified `2c7d6ac3`.
+fail the build with an unsupported message. `imports.json` records the exact
+common source blobs at both Servo `19a49473` and the earlier qualified `2c7d6ac3`.
 
-The existing native Honeykrisp provider supplies all Mesa, GL frontend, libdrm
-and C++ archives. Its canonical C runtime is shared with this crate. This
-build performs no Mesa configuration, C frontend compilation, SDK preparation
-or second runtime import. Set the same `DROSS_HONEYKRISP_ROOT`,
-`DROSS_HONEYKRISP_RECORD` and `DROSS_AGX_MESA_ROOT` used for native wgpu.
+The coherent Zink build (`../mesa/zink/build.py`) supplies the GL frontend, GL,
+Gallium, Zink, util and C++ archives; `build.rs` links them with
+`../native-honeykrisp/plan.py --gl-only`, leaving out its Honeykrisp, which the
+driver module carries. Mesa's private file names get `compat.c` (no device
+files; anonymous `mmap` only) and `../native-gpu/files.c`. Set the same
+`DROSS_HONEYKRISP_ROOT` and `DROSS_HONEYKRISP_RECORD` used for the module.
 
 `Context::drain` requires the actual submission/queue path to prove completion.
 An error keeps the native context and its resources owned. A failed destructor

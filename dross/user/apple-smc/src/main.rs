@@ -409,6 +409,24 @@ impl restart::Source for Smc {
         result
     }
 }
+/// Stops for a restart: the SMC keeps running, and the next run takes it over from this handoff.
+fn hand_over(service: &dross_rt::service::Service, smc: &Smc, sram: u64, sram_base: u64) -> i32 {
+    let Some(words) = smc.rt.resumable() else {
+        println!("SMC: stopping without a handoff (owner-allocated buffers)");
+        return 0;
+    };
+    let mut w = dross_rt::service::Writer { bytes: Vec::new(), handles: Vec::new() };
+    w.u64(smc.shared - sram + sram_base).u64(smc.id as u64).u64(words.len() as u64);
+    for word in words {
+        w.u64(word);
+    }
+    match service.stopped(&w.bytes, &w.handles) {
+        Ok(()) => println!("SMC: stopping for a restart; the SMC keeps running"),
+        Err(error) => println!("SMC: stopping; handoff refused {error:?}"),
+    }
+    0
+}
+
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("SMC bootstrap");
     let mailbox = mapping(&b, "mailbox");
@@ -430,16 +448,36 @@ fn main(boot: Handle) -> i32 {
     if b.handle("spmi").is_some() {
         smc.spmi = mapping(&b, "spmi");
     }
-    smc.rt.send(0, (6 << 52) | 0x220);
-    let until = sys::after_ms(5000);
-    while smc.rt.ap != 0x20 || smc.rt.iop != 0x20 {
-        smc.rt.work();
-        assert!(sys::clock() < until, "SMC RTKit wake timeout");
-        sleep(1);
-    }
-    smc.rt.send(0, (5 << 52) | (0x20 << 32) | 2);
-    smc.rt.send(0x20, 0x17);
-    let address = smc.receive();
+    // Under an init `service` line (DRIVER-RESTART.md) a restart takes over the SMC the previous
+    // run woke: iBoot's firmware keeps running and its endpoint is never started twice.
+    let mut service = dross_rt::service::Service::from(&b);
+    let resumed = service.handoff().and_then(|handoff| {
+        let mut r = dross_rt::service::Reader::new(&handoff);
+        let (address, id, n) = (r.u64()?, r.u64()?, r.u64()?);
+        let words = (0..n).map(|_| r.u64()).collect::<Option<Vec<u64>>>()?;
+        let rt = Rtkit::resume(mailbox, region, &words)?;
+        r.done().then_some((rt, address, u8::try_from(id).ok()?))
+    });
+    let address = if let Some((rt, address, id)) = resumed {
+        smc.rt = rt;
+        smc.id = id;
+        println!("SMC: run {} continues with the running SMC", service.start());
+        address
+    } else {
+        if service.start() > 1 {
+            println!("SMC: run {} has no handoff; waking the SMC again", service.start());
+        }
+        smc.rt.send(0, (6 << 52) | 0x220);
+        let until = sys::after_ms(5000);
+        while smc.rt.ap != 0x20 || smc.rt.iop != 0x20 {
+            smc.rt.work();
+            assert!(sys::clock() < until, "SMC RTKit wake timeout");
+            sleep(1);
+        }
+        smc.rt.send(0, (5 << 52) | (0x20 << 32) | 2);
+        smc.rt.send(0x20, 0x17);
+        smc.receive()
+    };
     assert!(
         address >= region.0
             && address
@@ -448,6 +486,17 @@ fn main(boot: Handle) -> i32 {
         "SMC shared memory outside firmware SRAM"
     );
     smc.shared = sram + address - region.0;
+    if cfg!(feature = "restart-now") {
+        // Takes over the running SMC (the handoff above) and restarts at once, without the session's
+        // unmount: the way back for a machine whose session end is stuck (aarch64/apple/remote-restart.py).
+        println!("SMC: remote restart build; restarting the machine now");
+        let request = powerd::restart::Request { epoch: 1, deadline: sys::after_ms(1500) };
+        let status = restart::Engine::new().run_kind(&mut smc, request, restart::Kind::Restart);
+        println!("SMC: remote restart {status:?}");
+        loop {
+            sleep(1000);
+        }
+    }
     println!("SMC GPIO service ready, shared SRAM {address:#x}");
     // Read-only discovery and telemetry stay within this owner.
     let count = smc
@@ -524,7 +573,8 @@ fn main(boot: Handle) -> i32 {
     let mut power_at = 0;
     let mut power_samples: (u32, f32, f32, f32) = (0, 0.0, f32::MAX, 0.0);
     println!("SMC: {count} keys available for read-only temperature discovery");
-    if let Some(ready) = b.handle("ready") {
+    // Init waits for `ready` once, at boot; a restart does not announce again.
+    if let Some(ready) = b.handle("ready").filter(|_| service.start() <= 1) {
         sys::channel_write(ready, b"ready", &[]).unwrap();
     }
     let mut gpio = Some(b.handle("gpio").expect("scoped MTP reset channel"));
@@ -545,6 +595,10 @@ fn main(boot: Handle) -> i32 {
                 }
                 None => println!("SMC: notification {:#010x}", message >> 32),
             }
+        }
+        // Between turns no SMC command is in flight, and events already read went to powerd above.
+        if service.stop_requested() {
+            return hand_over(&service, &smc, sram, region.0);
         }
         if let Some(restart)=&mut restart {
             restart.step(&mut smc);

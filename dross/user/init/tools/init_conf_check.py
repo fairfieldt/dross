@@ -11,6 +11,10 @@ It also checks how the kernel's platform grants are used. A grant issued without
 such as hardware/apple-audio-playback) can only be moved to its owner with `@!NAME=...`, once: a plain `@NAME=...`
 asks init to duplicate it, which fails at boot. The set comes from the kernel source (move_only_grants).
 
+Some channels init makes itself, with one end for init.conf (INIT_CHANNELS): `@unix-power=` and `@unix-grants=`
+(unixd holds the other end) and `@initctl-power=` (init's control thread holds it, for a root shell's `initctl reset`;
+only powerd takes it, as `system/initctl`, beside its `smc-system`). Each may be taken once and not declared again.
+
 Usage: init_conf_check.py PATH...  (an init.conf, a DROSSRV1 bundle, or a directory searched for both)
 Lines that `include` read from the root at run time are not visible here and are not checked.
 """
@@ -25,6 +29,8 @@ IMPLICIT_HANDLES = 3
 # A `%name=$value` takes a platform value at boot; assume this many bytes for the message-size estimate.
 PLATFORM_VALUE_BYTES = 128
 LAUNCH = ('start', 'native', 'check', 'native-check', 'service')
+# Channels init makes itself when a line names them (main.rs), each with one end for init.conf.
+INIT_CHANNELS = ('unix-power', 'unix-grants', 'initctl-power')
 
 
 def limits():
@@ -141,8 +147,15 @@ def check(text, name='init.conf', move_only=None):
         if w[0] not in LAUNCH and w[0] != 'broker':
             continue
         for source, _ in _pairs(w, '@'):
-            if source.startswith('!'):
+            if source.startswith('!') and w[0] == 'service':
+                errors.append(f'{name}:{n}: service {w[1]}: @{source} moves init\'s only copy to one run, so a restart '
+                              f'would start without it (init refuses the line)')
+            elif source.startswith('!'):
                 moved.setdefault(source[1:], []).append(n)
+            elif source.lstrip('+') in move_only and source.lstrip('+') not in ends and w[0] == 'service':
+                errors.append(f'{name}:{n}: service {w[1]}: {source.lstrip("+")} has no DUPLICATE right '
+                              f'({move_only[source.lstrip("+")]}), so init could give it to one run only and a restart '
+                              f'would start without it: grant it with DUPLICATE in the kernel, or use a native line')
             elif source.lstrip('+') in move_only and source.lstrip('+') not in ends:
                 errors.append(f'{name}:{n}: {source.lstrip("+")} has no DUPLICATE right ({move_only[source.lstrip("+")]}): '
                               f'move it to its one owner with @!{source.lstrip("+")}=...')
@@ -185,13 +198,49 @@ def check(text, name='init.conf', move_only=None):
                     errors.append(f'{name}:{n}: broker {key} names {len(rules)} services; a view holds {lim["MAX_VIEW_NAMES"]}')
                 if encoded > lim['MAX_VALUE_BYTES']:
                     errors.append(f'{name}:{n}: broker {key} encodes to {encoded} bytes; a seed value holds {lim["MAX_VALUE_BYTES"]}')
+    for n, w in lines:
+        unix = dict(_pairs(w[1:], '%')).get('unix')
+        if unix is not None and (w[0] != 'service' or unix != '1'):
+            errors.append(f'{name}:{n}: %unix={unix}: init reads %unix=1 on a service line only')
+    errors += init_channels(lines, ends, name)
     errors += shipped_order(lines, ends, name)
+    seen = {}
+    for n, w in lines:
+        if w[0] == 'service' and len(w) > 1:
+            service = dict(_pairs(w[2:], '%')).get('service') or w[1].rsplit('/', 1)[-1]
+            if service in seen:
+                errors.append(f'{name}:{n}: service {service} is already line {seen[service]}\'s name: name each with %service=NAME')
+            seen.setdefault(service, n)
+    return errors
+
+
+def init_channels(lines, ends, name):
+    """The channels init makes itself: one end each for init.conf, never declared by a `channel` line. powerd takes
+    `initctl-power` as `system/initctl`, and needs its `smc-system` route to use it."""
+    errors = []
+    for channel in INIT_CHANNELS:
+        if channel in ends:
+            errors.append(f'{name}: channel {channel}: init makes this channel itself; remove the `channel` line')
+            continue
+        taken = [(n, w, given) for n, w in lines if w[0] in LAUNCH or w[0] == 'broker'
+                 for source, given in _pairs(w[1:], '@') if source == channel]
+        if len(taken) > 1:
+            errors.append(f'{name}: {channel} has one end but lines {", ".join(str(n) for n, _, _ in taken)} take it')
+        for n, w, given in taken:
+            if channel != 'initctl-power':
+                continue
+            program = w[1].rsplit('/', 1)[-1] if w[0] != 'broker' else 'broker'
+            if program != 'powerd' or given != 'system/initctl':
+                errors.append(f'{name}:{n}: @initctl-power={given} on {program}: it is powerd\'s `system/initctl`')
+            elif 'smc-system' not in {v for _, v in _pairs(w[2:], '@')}:
+                errors.append(f'{name}:{n}: powerd has `system/initctl` but no `smc-system` route to the platform owner')
     return errors
 
 
 def shipped_order(lines, ends, name):
     """A `service` line whose `%shipped` build is on a disk must come after that disk is ready, so a build shipped
-    there runs from the first start (service.rs). /tmp (the default, /tmp/services) is never on a disk."""
+    there runs from the first start (service.rs). /tmp (the default, /tmp/services) is never on a disk. A Unix
+    service's (`%unix=1`) path arguments, such as logd's directory, are held to the same rule."""
     errors = []
     mounts = {w[1]: w[2].rstrip('/') or '/' for _, w in lines if w[0] == 'mount' and len(w) == 3}
     roots = [n for n, w in lines if w[0] == 'root' and len(w) >= 3]
@@ -208,29 +257,34 @@ def shipped_order(lines, ends, name):
     for n, w in lines:
         if w[0] != 'service':
             continue
-        path = dict(_pairs(w[2:], '%')).get('shipped')
-        if not path or path == '/tmp' or path.startswith('/tmp/'):
-            continue
-        under = [m for m, at in mounts.items() if at == '/' or path == at or path.startswith(at + '/')]
-        # A path on no mount is on the root, or behind a link onto a mounted disk, which this can't tell apart:
-        # then every disk must be ready first.
-        needed = [max(under, key=lambda m: len(mounts[m]))] if under else list(mounts)
-        for mount in needed:
-            server, signal = ready(mount)
-            where = f'the disk mounted at {mounts[mount]} (`mount {mount}`)'
-            if server is None:
-                errors.append(f'{name}:{n}: service {w[1]}: %shipped={path} may be on {where}, which no line serves')
-            elif signal is None:
-                errors.append(f'{name}:{n}: service {w[1]}: %shipped={path} may be on {where}, but nothing waits for '
-                              f'its server (line {server}) to be ready')
-            elif n < signal:
-                errors.append(f'{name}:{n}: service {w[1]}: %shipped={path} may be on {where}, ready at line '
-                              f'{signal}: move the service line after it, or init starts the built-in and swaps')
-        if not under:
-            for root in roots:
-                if n < root:
-                    errors.append(f'{name}:{n}: service {w[1]}: %shipped={path} is on the root, which moves to disk at '
-                                  f'line {root}: move the service line after it')
+        values = dict(_pairs(w[2:], '%'))
+        paths = [(f'%shipped={values["shipped"]}', values['shipped'], ', or init starts the built-in and swaps')] \
+            if values.get('shipped') else []
+        if values.get('unix') == '1':
+            paths += [(f'argument {a}', a, '') for a in w[2:] if a.startswith('/')]
+        for label, path, why in paths:
+            if path == '/tmp' or path.startswith('/tmp/'):
+                continue
+            under = [m for m, at in mounts.items() if at == '/' or path == at or path.startswith(at + '/')]
+            # A path on no mount is on the root, or behind a link onto a mounted disk, which this can't tell apart:
+            # then every disk must be ready first.
+            needed = [max(under, key=lambda m: len(mounts[m]))] if under else list(mounts)
+            for mount in needed:
+                server, signal = ready(mount)
+                where = f'the disk mounted at {mounts[mount]} (`mount {mount}`)'
+                if server is None:
+                    errors.append(f'{name}:{n}: service {w[1]}: {label} may be on {where}, which no line serves')
+                elif signal is None:
+                    errors.append(f'{name}:{n}: service {w[1]}: {label} may be on {where}, but nothing waits for '
+                                  f'its server (line {server}) to be ready')
+                elif n < signal:
+                    errors.append(f'{name}:{n}: service {w[1]}: {label} may be on {where}, ready at line '
+                                  f'{signal}: move the service line after it{why}')
+            if not under:
+                for root in roots:
+                    if n < root:
+                        errors.append(f'{name}:{n}: service {w[1]}: {label} is on the root, which moves to disk at '
+                                      f'line {root}: move the service line after it')
     return errors
 
 

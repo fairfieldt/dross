@@ -3,9 +3,9 @@ from pathlib import PurePosixPath
 import io
 import tarfile
 
-DISK = '/data/tools'
-STATE = '/data/.six-tools'
-SOURCE = '/data/src'
+DISK = '/disk/tools'
+STATE = '/disk/.six-tools'
+SOURCE = '/disk/src'
 COMMANDS = {name: 'usr/local/bin/' + name for name in
             ['cargo', 'rustc', 'rustdoc', 'rust-analyzer']}
 COMMANDS.update({name: 'usr/bin/' + name for name in

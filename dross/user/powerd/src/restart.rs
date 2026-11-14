@@ -38,6 +38,10 @@ pub enum Route {
     /// init → powerd at the end of a session, after the disks finished.
     SystemRestart,
     SystemOff,
+    /// init → powerd for a root shell's `initctl reset`: the action named, whatever the session chose, and not
+    /// after a session end (DRIVER-RESTART.md, "Init control").
+    ForcedRestart,
+    ForcedOff,
 }
 impl Route {
     const fn request(self) -> [u8; 4] {
@@ -48,6 +52,8 @@ impl Route {
             Self::SmcOff => *b"SOQ1",
             Self::SystemRestart => *b"PSRQ",
             Self::SystemOff => *b"PSOQ",
+            Self::ForcedRestart => *b"PFRQ",
+            Self::ForcedOff => *b"PFOQ",
         }
     }
     const fn reply(self) -> [u8; 4] {
@@ -58,6 +64,8 @@ impl Route {
             Self::SmcOff => *b"SOP1",
             Self::SystemRestart => *b"PSRP",
             Self::SystemOff => *b"PSOP",
+            Self::ForcedRestart => *b"PFRP",
+            Self::ForcedOff => *b"PFOP",
         }
     }
 }

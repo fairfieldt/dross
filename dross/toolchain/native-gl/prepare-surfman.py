@@ -46,7 +46,7 @@ def main():
     patch = REPO/'dross/desktop/browser/engine/patches/surfman/10-dross-backend.patch'
     identity = {'archive_sha256':sha(archive), 'adapter_sha256':sha(adapter),
                 'patch_sha256':sha(patch), 'prepare_sha256':sha(Path(__file__)),
-                'native_gl_path':str(HERE), 'honeykrisp_path':str(HERE.parent/'native-honeykrisp')}
+                'native_gl_path':str(HERE)}
     directory = root/'source'/name
     stamp, ledger = root/'inputs.json', root/'content.json'
     valid = (stamp.is_file() and json.loads(stamp.read_text()) == identity
@@ -64,8 +64,7 @@ def main():
         shutil.copyfile(adapter, directory/'src/dross.rs')
         manifest = directory/'Cargo.toml'
         text = manifest.read_text()
-        for old, new in [('../../../../../toolchain/native-gl', HERE),
-                         ('../../../../../toolchain/native-honeykrisp', HERE.parent/'native-honeykrisp')]:
+        for old, new in [('../../../../../toolchain/native-gl', HERE)]:
             needle = 'path = '+json.dumps(old)
             if text.count(needle) != 1:
                 raise ValueError('unexpected native Surfman dependency path')

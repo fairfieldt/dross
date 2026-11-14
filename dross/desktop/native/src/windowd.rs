@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sync::Mutex, sys};
 use oscar_desktop::{
     canvas::{Canvas, Rect},
-    protocol::{Fault, Input, Key, KeyState, MAX_CLIPBOARD, MAX_PACKET, Message, Packet},
+    protocol::{Fault, Input, Key, KeyState, MAX_CLIPBOARD, MAX_PACKET, MAX_SURFACES, Message, Packet},
     server::{Client, Delivery, MAX_WINDOWS, Server, home_apps},
     status::{Battery, Cutout, Report, StatusSource, Wifi},
 };
@@ -24,13 +24,18 @@ struct Surface {
     window: u32,
     /// Which `Configure` it was made for; the first is 0.
     generation: u32,
+    /// Which of the window's surfaces this is: 0 for the one `CreatedShared` or `Configure` brought, then those
+    /// `AddSurface` added.
+    index: u32,
+    width: u32,
+    height: u32,
     memory: Handle,
     at: u64,
     size: u64,
 }
 impl Surface {
     /// Makes a surface, and returns it with the capability for its client.
-    fn new(window: u32, generation: u32, width: u32, height: u32) -> Result<(Self, Handle), Error> {
+    fn new(window: u32, generation: u32, index: u32, width: u32, height: u32) -> Result<(Self, Handle), Error> {
         // Contiguous memory is aligned to whole 16 KiB granules, so an Apple GPU
         // can import a surface whose size is a granule multiple instead of
         // reading pixels back. The size stays page-rounded: existing clients
@@ -47,6 +52,9 @@ impl Surface {
         let surface = Self {
             window,
             generation,
+            index,
+            width,
+            height,
             memory,
             at,
             size,
@@ -267,17 +275,24 @@ fn queue_with(
             && pending_room_with(c, send, delivery_kind(&delivery.packet.message))
         {
             let shape = match delivery.packet.message {
-                Message::CreatedShared { width, height } => Some((0, width, height)),
+                Message::CreatedShared { width, height } => Some((0, 0, width, height)),
                 Message::Configure {
                     generation,
                     width,
                     height,
-                } => Some((generation, width, height)),
+                } => Some((generation, 0, width, height)),
+                // Like the window's newest first surface.
+                Message::SurfaceAdded { index } => c
+                    .surfaces
+                    .iter()
+                    .filter(|s| s.window == delivery.packet.window && s.index == 0)
+                    .max_by_key(|s| s.generation)
+                    .map(|s| (s.generation, index, s.width, s.height)),
                 _ => None,
             };
             let memory = match shape {
-                Some((generation, width, height)) => {
-                    match Surface::new(delivery.packet.window, generation, width, height) {
+                Some((generation, index, width, height)) => {
+                    match Surface::new(delivery.packet.window, generation, index, width, height) {
                         Ok((surface, client)) => {
                             c.surfaces.push(surface);
                             Some(client)
@@ -430,6 +445,10 @@ pub const LAUNCHER_ACTIVATE: &[u8] = b"ACTV";
 pub const LAUNCHER_APPS: &[u8] = b"APPS";
 /// What it hears, with a command from that list, when the program is tapped on Home.
 pub const LAUNCHER_OPEN: &[u8] = b"OPEN";
+/// What it hears once, as this server starts: then how many surfaces a shared window may have (u32), which it passes
+/// on to the programs it starts as `window-surfaces`, so they ask for more (`AddSurface`) only of a server that has
+/// them. A server before this sends nothing, and a launcher before this leaves it unread.
+pub const LAUNCHER_SURFACES: &[u8] = b"SURF";
 
 /// The wall clock from the boot's epoch, and a radio and battery that are fixed or come from a status service.
 struct BootStatus {
@@ -1107,6 +1126,9 @@ fn run_common(
     if let Some(channel) = launcher {
         sys::channel_bind(channel, notify, 1 << LAUNCHER_BIT).expect("bind launcher");
         server.set_launcher();
+        let mut surfaces = LAUNCHER_SURFACES.to_vec();
+        surfaces.extend_from_slice(&MAX_SURFACES.to_le_bytes());
+        let _ = sys::channel_write(channel, &surfaces, &[]);
     }
     // `timezone`, an IANA name, until the desktop's own setting says another.
     if !server.set_time_zone(b.value("timezone").unwrap_or(oscar_desktop::timezone::DEFAULT)) {
@@ -1194,6 +1216,9 @@ fn run_common(
                         server.set_home_apps(home_apps(core::str::from_utf8(&bytes[4..n]).unwrap_or("")));
                     }
                     Ok((n, 0)) if n > 4 && bytes[..4] == *LAUNCHER_ACTIVATE => {
+                        // Every start begins here, and a stopping launcher starts nothing: a launcher that asks is
+                        // running again (a shipped build after a restart), so its apps are no longer being closed.
+                        server.resume_apps();
                         let name = core::str::from_utf8(&bytes[4..n]).unwrap_or("");
                         let result = server.activate_app(name);
                         let found = result.is_some();
@@ -1389,6 +1414,45 @@ fn run_common(
                                         Err(e) => failed(p.serial, p.window, e),
                                     }
                                 }
+                                Message::AddSurface => {
+                                    // The next index of the window's newest generation, up to MAX_SURFACES; the
+                                    // surface itself is made as the answer is queued (queue_with), before the next
+                                    // message is read.
+                                    let newest = surfaces.iter().filter(|s| s.window == p.window).map(|s| s.generation).max();
+                                    let count = newest.map_or(0, |g| surfaces.iter().filter(|s| s.window == p.window && s.generation == g).count() as u32);
+                                    match newest {
+                                        Some(_) if count < MAX_SURFACES => vec![Delivery {
+                                            client: id,
+                                            packet: Packet::new(p.serial, p.window, Message::SurfaceAdded { index: count }),
+                                        }],
+                                        Some(_) => failed(p.serial, p.window, Fault::Geometry),
+                                        None => failed(p.serial, p.window, Fault::Ownership),
+                                    }
+                                }
+                                Message::PresentSurface { index, damage } => {
+                                    // As PresentShared, from that surface of the oldest generation; then, as the copy
+                                    // is done, the surface is the client's again.
+                                    let oldest = surfaces.iter().filter(|s| s.window == p.window).map(|s| s.generation).min();
+                                    let result = surfaces
+                                        .iter()
+                                        .find(|s| s.window == p.window && Some(s.generation) == oldest && s.index == index)
+                                        .ok_or(Fault::Ownership)
+                                        .and_then(|surface| {
+                                            server.present_damage(id, p.window, p.serial, &damage, |at, pixels| {
+                                                surface.read(at, pixels)
+                                            })
+                                        });
+                                    match result {
+                                        Ok(d) => vec![
+                                            Delivery {
+                                                client: id,
+                                                packet: Packet::new(p.serial, p.window, Message::SurfaceReleased { index }),
+                                            },
+                                            d,
+                                        ],
+                                        Err(e) => failed(p.serial, p.window, e),
+                                    }
+                                }
                                 Message::PresentConfigured { generation } => {
                                     let result = surfaces
                                         .iter()
@@ -1426,7 +1490,7 @@ fn run_common(
                                         let Message::PopupPlaced { width, height, .. } = out[placed].packet.message else {
                                             unreachable!()
                                         };
-                                        match Surface::new(popup, 0, width, height) {
+                                        match Surface::new(popup, 0, 0, width, height) {
                                             Ok((surface, memory)) => {
                                                 connections[i].surfaces.push(surface);
                                                 let packet = out.remove(placed).packet;
@@ -1759,6 +1823,9 @@ mod seat_tests {
         let surface = core::mem::ManuallyDrop::new(Surface {
             window: 1,
             generation: 0,
+            index: 0,
+            width: 8,
+            height: 1,
             memory: Handle(0),
             at: client.as_ptr() as u64,
             size: 32,

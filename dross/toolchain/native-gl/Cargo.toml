@@ -9,7 +9,7 @@ links = "dross_native_gl"
 
 [dependencies]
 dross-c-runtime = { path = "../c-runtime" }
-dross-native-honeykrisp = { path = "../native-honeykrisp" }
+dross-native-vulkan = { path = "../native-vulkan" }
 
 [profile.dev]
 panic = "abort"

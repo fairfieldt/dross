@@ -231,7 +231,9 @@ impl Owner {
             return Err(Error::InvalidArgs);
         }
         let power =
-            apple_pmgr::client::Client::new(boot.handle("power").ok_or(Error::AccessDenied)?)?;
+            // From the clock: pmgr answers only IDs above the last it saw, and a restarted
+        // run shares the init-held endpoint with the runs before it.
+        apple_pmgr::client::Client::resumed(boot.handle("power").ok_or(Error::AccessDenied)?)?;
         let pinctrl_memory = hardware.handle("pinctrl-ap").ok_or(Error::AccessDenied)?;
         let pin_info = info(pinctrl_memory)?;
         if hardware.value_u64("pinctrl-ap-base") != Some(pins::BASE)

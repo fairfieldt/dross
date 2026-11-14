@@ -11,13 +11,15 @@ APPLE_SERVICES = ('apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog')
 WIFI_SERVICES = ('apple-pmgr', 'apple-pinctrl', 'apple-pcie-link', 'apple-audio-cutoff-low-check', 'wifi-control-check')
 # The camera's ISP driver and its service check.
 CAMERA_SERVICES = ('apple-isp', 'camera-check')
+# The internal SSD's boot partition (DROSSBOOT): its storage owner and the boot-slot updater.
+BOOT_UPDATE_SERVICES = ('apple-ans', 'boot-update')
 # The always-on processor's owner (internal microphones), when a desktop includes it.
 AOP_SERVICES = ('apple-aop', 'mic-service-check')
 
 
 def relocate(modules, configuration, names=APPLE_SERVICES):
     names = tuple(names)
-    if (len(names) != len(set(names)) or any(name not in APPLE_SERVICES + WIFI_SERVICES + AOP_SERVICES + CAMERA_SERVICES for name in names)
+    if (len(names) != len(set(names)) or any(name not in APPLE_SERVICES + WIFI_SERVICES + AOP_SERVICES + CAMERA_SERVICES + BOOT_UPDATE_SERVICES for name in names)
             or not {'init', 'unixd', 'rootfs.tar'} <= modules.keys()):
         raise ValueError('invalid root-module selection or missing bootstrap')
     if any(name not in modules for name in names):
@@ -110,5 +112,5 @@ def has_service(entries, name):
         member = next((m for m in root.getmembers() if m.name.removeprefix('./') == PREFIX + name), None)
         if member is None or not member.isfile() or member.size == 0:
             return False
-    return any(words[:2] in (['native', '/' + PREFIX + name], ['native-check', '/' + PREFIX + name])
+    return any(words[:2] in (['native', '/' + PREFIX + name], ['native-check', '/' + PREFIX + name], ['service', '/' + PREFIX + name])
                for words in (line.split() for line in entries['init.conf'].decode(errors='replace').splitlines()))

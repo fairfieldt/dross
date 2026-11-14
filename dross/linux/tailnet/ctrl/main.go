@@ -46,6 +46,8 @@ func main() {
 			STUNPort: 3478, DERPPort: 8443, InsecureForTests: true, STUNTestIP: ip}},
 	}}}
 	control := &testcontrol.Server{DERPMap: derpMap, RequireAuthKey: strings.TrimSpace(string(authKey)), MagicDNSDomain: "sandbox.ts.net",
+		// MagicDNS, as a tailnet has it by default: a TUN client's tailscaled points the system resolver at 100.100.100.100.
+		DNSConfig:        &tailcfg.DNSConfig{Proxied: true, Domains: []string{"sandbox.ts.net"}},
 		AllNodesSameUser: true, AllOnline: true, Logf: logf}
 	go func() {
 		seen := 0

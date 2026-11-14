@@ -586,6 +586,12 @@ pub fn system_prepare_exit(system: Handle) -> Result<()> {
     syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 1, 0, 0, 0]).map(|_| ())
 }
 
+/// Restarts the machine; `reason` (`dross_abi::restart`) says what the firmware does next. Returns only if the
+/// kernel refused, as for a reason this machine can't carry.
+pub fn system_reset(system: Handle, reason: u64) -> Result<()> {
+    syscall(n::SYSTEM_RESET, [system.0 as u64, reason, 0, 0, 0, 0]).map(|_| ())
+}
+
 pub fn system_exit(system: Handle, code: u64) -> ! {
     let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, code, 0, 0, 0, 0]);
     exit(code as i64)
@@ -614,6 +620,13 @@ pub fn unix_mount(system: Handle, service: Handle, path: &str) -> Result<()> {
 /// The memory of a file in the Unix tree, to start as a program. Needs the system resource; Unix kernels only.
 pub fn unix_image(system: Handle, path: &str) -> Result<Handle> {
     syscall(n::UNIX_IMAGE, [system.0 as u64, path.as_ptr() as u64, path.len() as u64, 0, 0, 0]).map(|h| Handle(h as u32))
+}
+/// `unix_image` and the file's exact length (the memory is whole pages). None: the Unix server did not say.
+pub fn unix_image_len(system: Handle, path: &str) -> Result<(Handle, Option<u64>)> {
+    let mut length = 0u64;
+    let handle = syscall(n::UNIX_IMAGE, [system.0 as u64, path.as_ptr() as u64, path.len() as u64,
+        &mut length as *mut u64 as u64, 0, 0]).map(|h| Handle(h as u32))?;
+    Ok((handle, (length != u64::MAX).then_some(length)))
 }
 
 /// Memory with no frames yet: a fault on it asks on `pager` (`u64 id, u64 cluster`), for `mem_supply` to answer.

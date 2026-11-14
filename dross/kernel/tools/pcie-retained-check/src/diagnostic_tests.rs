@@ -15,31 +15,42 @@ impl old::Backend for Cpu{
  fn barrier(&mut self){new::Backend::barrier(self)}
  fn contiguous(m:&Arc<Memory>,o:u64,l:u64)->Option<u64>{<Self as new::Backend>::contiguous(m,o,l)}
 }
-// The successor intentionally adds one guarded ERROR_MASK read per reached
-// Snapshot. Normalize only that exact 15-anchor/read/15-anchor sequence and
-// its 62 clock calls; immutable365 is still executed without source changes.
-fn without_zero_mask_reads(mut t:(Vec<new::Register>,Vec<(new::Register,u32)>,Vec<u32>,u64))->(Vec<new::Register>,Vec<(new::Register,u32)>,Vec<u32>,u64){
- let anchors=[new::Register::Power(0x198),new::Register::Power(0x1a8),new::Register::Power(0x348),new::Register::Power(0x400),new::Register::Port(0x800),new::Register::Port(0x804),new::Register::Port(0x814),new::Register::Port(0x208),new::Register::Config(0,0),new::Register::Config(0,4),new::Register::Config(0x100,0),new::Register::Config(0x100,4),new::Register::Config(0x101,0),new::Register::Config(0x101,4),new::Register::Config(0,0x18)];
- assert_eq!(t.2[0x104/4],0,"the old/new matrix covers unchanged zero-mask states only");
- while let Some(i)=t.0.iter().position(|r|*r==new::Register::Dart(0x104)){
-  assert!(i>=15&&i+16<=t.0.len());assert_eq!(&t.0[i-15..i],&anchors);assert_eq!(&t.0[i+1..i+16],&anchors);
-  t.0.drain(i-15..i+16);t.3=t.3.checked_sub(62).unwrap();
+// The guard registers: `live` (power words and port state) and the function identities `fixed` adds.
+const LIVE:[new::Register;8]=[new::Register::Power(0x198),new::Register::Power(0x1a8),new::Register::Power(0x348),new::Register::Power(0x400),new::Register::Port(0x800),new::Register::Port(0x804),new::Register::Port(0x814),new::Register::Port(0x208)];
+const IDS:[new::Register;7]=[new::Register::Config(0,0),new::Register::Config(0,4),new::Register::Config(0x100,0),new::Register::Config(0x100,4),new::Register::Config(0x101,0),new::Register::Config(0x101,4),new::Register::Config(0,0x18)];
+// Since the reads of a snapshot or of discovery share one full check at each end (core.rs `Access::block`), the
+// guard reads differ from the reviewed baseline's. What must not change: every other read, in order, every store,
+// and that each read is preceded by at least the live check. The successor's own additions are the one initial
+// 256-ID discovery pass and one ERROR_MASK (DART 0x104) read per snapshot; both are checked, then removed.
+fn guarded(t:&[new::Register]){
+ for(i,r)in t.iter().enumerate(){
+  if LIVE.contains(r)||IDS.contains(r){continue}
+  assert!(i>=8&&t[i-8..i]==LIVE||i>=15&&t[i-15..i-7]==LIVE&&t[i-7..i]==IDS,"read {i} {r:?} without a live check before it");
  }
- t
 }
-// Exact normalization for the one new initial 256-ID discovery pass. The
-// register trace is checked word-for-word before it is removed, not masked.
-fn without_discovery(mut t:(Vec<new::Register>,Vec<(new::Register,u32)>,Vec<u32>,u64))->(Vec<new::Register>,Vec<(new::Register,u32)>,Vec<u32>,u64){
- let anchors=[new::Register::Power(0x198),new::Register::Power(0x1a8),new::Register::Power(0x348),new::Register::Power(0x400),new::Register::Port(0x800),new::Register::Port(0x804),new::Register::Port(0x814),new::Register::Port(0x208),new::Register::Config(0,0),new::Register::Config(0,4),new::Register::Config(0x100,0),new::Register::Config(0x100,4),new::Register::Config(0x101,0),new::Register::Config(0x101,4),new::Register::Config(0,0x18)];
- for (i,rid) in (0x100..=0x1ff).enumerate(){let at=i*31;assert_eq!(&t.0[at..at+15],&anchors);assert_eq!(t.0[at+15],new::Register::Config(rid,0));assert_eq!(&t.0[at+16..at+31],&anchors);}
- t.0.drain(..256*31);t.3=t.3.checked_sub(256*62).unwrap();t
+fn payload(t:&[new::Register])->Vec<new::Register>{t.iter().copied().filter(|r|!LIVE.contains(r)&&!IDS.contains(r)).collect()}
+fn successor_payload(t:&[new::Register])->Vec<new::Register>{
+ guarded(t);
+ let mut p=payload(t);
+ // Discovery reads ID words 0x100..=0x1ff in order; 0x100 and 0x101 are guard registers, already removed.
+ let discovery:Vec<_>=(0x102..=0x1ffu16).map(|rid|new::Register::Config(rid,0)).collect();
+ assert_eq!(&p[..discovery.len()],&discovery[..],"discovery first, every ID in order");
+ p.drain(..discovery.len());
+ p.retain(|r|*r!=new::Register::Dart(0x104));
+ p
 }
 #[test]fn actual365_matrix_changes_only_self_generated_status_admission(){
  for case in 0..15{let(cpu,d,a)=diagnostic_setup(case);let mut candidate=new::Engine::new(cpu,new::J413);let result=candidate.claim(&new::Lease::new(7,1));let trace=diagnostic_observed(&d);let used=a.stats()[0];
   let(cpu,d,a)=diagnostic_setup(case);let mut baseline=old::Engine::new(cpu,old::J413);let control=baseline.claim(&old::Lease::new(7,1));
   if matches!(case,1|2){assert_eq!(control,Err(Error::Busy));assert_eq!(result,Ok(()));assert!(candidate.diagnostic().first.is_none());assert_eq!(trace.1.len(),7);assert_eq!(diagnostic_observed(&d).1.len(),0);}
   else{assert_eq!(result,control,"admission case{case}");assert_eq!(trace.1,diagnostic_observed(&d).1,"control stores case{case}");assert_eq!(used,a.stats()[0],"account custody case{case}");
-   if !matches!(case,13|14){assert_eq!(without_discovery(without_zero_mask_reads(trace)),diagnostic_observed(&d),"exact prior trace after only checked additions case{case}");}
+   if !matches!(case,13|14){let prior=diagnostic_observed(&d);
+    assert_eq!(successor_payload(&trace.0),payload(&prior.0),"same device reads in the same order, case{case}");
+    assert_eq!(trace.2,prior.2,"same device state case{case}");
+    // Discovery's own cost is the successor's one addition: two full checks and 256 live-checked reads.
+    let discovery=(30+256*9)*2;
+    assert!(trace.3<=prior.3+discovery,"no more clock calls than the baseline and discovery, case{case}: {} > {}+{discovery}",trace.3,prior.3);
+   }
   }
  }
 }
@@ -63,13 +74,15 @@ fn without_discovery(mut t:(Vec<new::Register>,Vec<(new::Register,u32)>,Vec<u32>
 #[test]fn initial_presweep_cost_is_bounded_and_uses_original_deadline(){
  use std::time::Instant;
  let(cpu,d,_)=diagnostic_setup(0);let mut previous=old::Engine::new(cpu,old::J413);let start=Instant::now();previous.claim(&old::Lease::new(7,1)).unwrap();let old_ns=start.elapsed().as_nanos();let before=diagnostic_observed(&d);
- let(cpu,d,_)=diagnostic_setup(0);let mut e=new::Engine::new(cpu,new::J413);let start=Instant::now();e.claim(&new::Lease::new(7,1)).unwrap();let new_ns=start.elapsed().as_nanos();let after=without_zero_mask_reads(diagnostic_observed(&d));
- assert_eq!(after.0.len()-before.0.len(),256*31);assert_eq!(after.3-before.3,256*62);assert_eq!(after.1,before.1);
- println!("PRESWEEP_CPU_COST old_ns={old_ns} new_ns={new_ns} added_mmio_model_reads={} added_clock_calls={}",after.0.len()-before.0.len(),after.3-before.3);
- // Choose a deterministic clock cost where old work fits but old+discovery
- // exceeds the same2s. Renewing Access after discovery would incorrectly pass.
- let step=new::LIMIT_NS/(before.3+256*31);let(cpu,d,_)=diagnostic_setup(0);crate::tests::set_clock_step(&d,step);let mut previous=old::Engine::new(cpu,old::J413);previous.claim(&old::Lease::new(7,1)).unwrap();
- let(cpu,d,_)=diagnostic_setup(0);crate::tests::set_clock_step(&d,step);let mut e=new::Engine::new(cpu,new::J413);assert_eq!(e.claim(&new::Lease::new(7,1)),Err(Error::TimedOut));assert_eq!(e.diagnostic().first.unwrap().rule,Rule::Clock);
+ let(cpu,d,_)=diagnostic_setup(0);let mut e=new::Engine::new(cpu,new::J413);let start=Instant::now();e.claim(&new::Lease::new(7,1)).unwrap();let new_ns=start.elapsed().as_nanos();let after=diagnostic_observed(&d);
+ // Discovery included, the claim now reads fewer registers and calls the clock less than the baseline did.
+ assert!(after.0.len()<before.0.len()&&after.3<before.3);assert_eq!(after.1,before.1);
+ println!("PRESWEEP_CPU_COST old_ns={old_ns} new_ns={new_ns} reads old={} new={} clock calls old={} new={}",before.0.len(),after.0.len(),before.3,after.3);
+ // One deadline covers discovery and both snapshots. Discovery makes about a seventh of the clock calls; a clock
+ // that lasts all but half of them refuses, where a deadline renewed after discovery would admit.
+ let discovery=(30+256*9)*2;
+ let step=new::LIMIT_NS/(after.3-discovery/2);let(cpu,d,_)=diagnostic_setup(0);crate::tests::set_clock_step(&d,step);let mut e=new::Engine::new(cpu,new::J413);assert_eq!(e.claim(&new::Lease::new(7,1)),Err(Error::TimedOut));assert_eq!(e.diagnostic().first.unwrap().rule,Rule::Clock);
+ let step=new::LIMIT_NS/(after.3+16);let(cpu,d,_)=diagnostic_setup(0);crate::tests::set_clock_step(&d,step);let mut e=new::Engine::new(cpu,new::J413);assert_eq!(e.claim(&new::Lease::new(7,1)),Ok(()));
 }
 #[test]fn status_already_present_in_both_manifests_passes_without_synthetic_difference(){let(cpu,_,_)=diagnostic_setup(3);let mut e=new::Engine::new(cpu,new::J413);e.claim(&new::Lease::new(7,1)).unwrap();assert!(e.diagnostic().first.is_none());}
 #[test]fn post_publication_refusal_counts_initial_and_containment_stores_separately(){let(cpu,_,_)=diagnostic_setup(11);let mut e=new::Engine::new(cpu,new::J413);assert_eq!(e.claim(&new::Lease::new(7,1)),Err(Error::Busy));let t=e.diagnostic();let r=t.first.unwrap();assert_eq!((r.stage,r.snapshot),(Stage::Owned,2));assert_eq!(r.register,Some(new::Register::Dart(0x103c)));assert_eq!((r.expected,r.observed),(1,2));assert_eq!((r.stores,t.attempts),(7,9));}

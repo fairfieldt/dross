@@ -44,7 +44,9 @@ requests. fsd logs the superblock's state and feature flags before every mount.
 
 `oscar_format` makes a new journaled ext4 filesystem with lwext4's own mkfs, which
 writes every metadata block itself, so stale data in a new partition is never read as
-metadata. It refuses a device that already holds ext4, APFS or HFS+.
+metadata. Block groups other than the first and last are left uninitialized (`uninit_bg`):
+their bitmaps are built and their inode table zeroed when each is first used, so formatting
+takes seconds even on hundreds of GiB. It refuses a device that already holds ext4, APFS or HFS+.
 There is no fallback that writes an unsupported volume.
 
 The lwext4 block cache has 8192 entries, at most 32 MiB of block data, in memory of

@@ -10,7 +10,7 @@ use oscar_rag::{
     rows::{self, Ctx},
 };
 use oscar_ui::Theme;
-use oscar_ui::widgets::{ListRow, RowKind};
+use oscar_ui::widgets::{ListRow, Mark, RowKind};
 use serde_json::{Value, json};
 
 /// What time it is, for the ages.
@@ -288,7 +288,9 @@ fn an_unread_post_is_bold_and_has_a_dot() {
     let list = listing(vec![post("t3_z1")], group("rust"));
     let built = bench.rows(&list);
     assert!(built[0].title_bold, "unread is bold");
-    assert_eq!(built[0].mark, Some(Mark::Dot(bench.theme.accent)));
+    // The dot is the row's own ink: bold and a quiet dot say unread between them, and a
+    // coloured one would be a second statement the line doesn't make (1.5).
+    assert_eq!(built[0].mark, Some(Mark::Dot(bench.theme.ink)));
     // Two lines of title, and the age where a row's trailing text goes.
     assert_eq!(built[0].title_lines, 2);
     assert_eq!(plain(&built[0].trailing), "3 h");
@@ -523,7 +525,10 @@ fn a_vote_shows_in_the_points_and_nothing_else_does() {
     );
     // Upvoted: the accent (1.8).
     list.posts[0].likes = Some(true);
-    assert_eq!(bench.color_of(&list, 0, 0, "482 points"), Some(bench.theme.accent));
+    assert_eq!(
+        bench.color_of(&list, 0, 0, "482 points"),
+        Some(bench.theme.accent)
+    );
     // Downvoted: red, which is the program's own (2.9).
     list.posts[0].likes = Some(false);
     assert_eq!(bench.color_of(&list, 0, 0, "482 points"), Some(rows::RED));
@@ -538,4 +543,38 @@ fn a_vote_shows_in_the_points_and_nothing_else_does() {
         bench.color_of(&list, 0, 0, "482 points"),
         Some(bench.theme.detail_ink)
     );
+    // The number itself has nothing to do with it: a post down to a negative score that
+    // nobody has voted is said the same plain way (1.5), and the same negative number
+    // that the server says was upvoted is said in the accent (1.8).
+    list.posts[0].score = -3;
+    assert_eq!(
+        bench.color_of(&list, 0, 0, "-3 points"),
+        Some(bench.theme.detail_ink)
+    );
+    list.posts[0].likes = Some(true);
+    assert_eq!(
+        bench.color_of(&list, 0, 0, "-3 points"),
+        Some(bench.theme.accent)
+    );
+}
+
+#[test]
+fn the_dot_on_an_unread_post_is_the_same_ink_as_its_title() {
+    let mut bench = Bench::new();
+    let list = listing(vec![post("t3_z1"), post("t3_z2")], group("rust"));
+    let second = list.posts[1].clone();
+    bench.read.mark_read(&second, 0);
+    let rows = bench.rows(&list);
+    // Unread: the dot is the row's own ink and nothing else's — not the accent, which
+    // says a vote or a "new", and not the quiet grey of the detail line (1.5). On a
+    // chosen row the list itself draws that ink as the colour a chosen row's text has.
+    assert_eq!(rows[0].mark, Some(Mark::Dot(bench.theme.ink)));
+    assert_ne!(rows[0].mark, Some(Mark::Dot(bench.theme.accent)));
+    assert_ne!(
+        rows[0].mark,
+        Some(Mark::Dot(bench.theme.detail_ink)),
+        "not the detail line's grey either"
+    );
+    // Read: the room of a dot, in no colour at all.
+    assert_eq!(rows[1].mark, Some(Mark::NoDot));
 }

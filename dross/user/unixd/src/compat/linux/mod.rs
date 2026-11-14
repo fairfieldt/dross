@@ -39,6 +39,7 @@ pub fn audit_socket_cycles() {
 }
 
 pub type Errno = i64;
+pub const EPERM: Errno = 1;
 pub const ENOENT: Errno = 2;
 pub const EINTR: Errno = 4;
 pub const EBADF: Errno = 9;
@@ -47,6 +48,7 @@ pub const ENOMEM: Errno = 12;
 pub const EACCES: Errno = 13;
 pub const EFAULT: Errno = 14;
 pub const EIO: Errno = 5;
+pub const ENXIO: Errno = 6;
 pub const EEXIST: Errno = 17;
 pub const ENOTDIR: Errno = 20;
 pub const EISDIR: Errno = 21;
@@ -690,7 +692,8 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             }
         }
         273 => Ok(0),
-        // reboot: restart resets the machine; the Ctrl-Alt-Del settings are accepted.
+        // reboot: restart resets the machine; the Ctrl-Alt-Del settings are accepted. RESTART2's argument names
+        // the reboot mode, as Linux's reboot-mode drivers take it: `bootloader` stops in the bootloader.
         169 => {
             if unix::state(p).credentials.lock().uid[1] != 0 {
                 return Err(1);
@@ -700,7 +703,14 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             }
             match a[2] as u32 {
                 0x0123_4567 => {
-                    crate::qemu::reset(&alloc::format!("reboot by {}", p.name), true, 300)
+                    crate::qemu::reset(&alloc::format!("reboot by {}", p.name), dross_rt::abi::restart::NORMAL)
+                }
+                0xa1b2_c3d4 => {
+                    let restart = match read_cstr(p, a[3], 64)?.as_str() {
+                        "bootloader" => dross_rt::abi::restart::BOOTLOADER,
+                        _ => return Err(EINVAL),
+                    };
+                    crate::qemu::reset(&alloc::format!("reboot bootloader by {}", p.name), restart)
                 }
                 // LINUX_REBOOT_CMD_POWER_OFF
                 0x4321_fedc => crate::qemu::power_off(&alloc::format!("poweroff by {}", p.name)),

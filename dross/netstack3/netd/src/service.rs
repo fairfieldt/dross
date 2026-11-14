@@ -21,6 +21,9 @@ pub enum Phase {
     /// UDP, which has no port until it is bound or sends.
     DatagramNew,
     Datagram,
+    /// ICMP echo, which has no identifier until it is bound or sends.
+    EchoNew,
+    Echo,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -327,6 +330,8 @@ pub struct Daemon {
     pub resolver: Option<oscar_resolver::Resolver>,
     pub resolver_factory: Option<Factory>,
     pub queries: Vec<crate::query::Query>,
+    /// Links added at run time and their configuration channels (LINKS.md).
+    pub links: crate::links::Links,
     pub next_observer: u64,
     pub processing: bool,
     // Last field: endpoint registrations drop before this owned queue.
@@ -543,8 +548,8 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         ),
         _ => return Err(Error::InvalidArgs),
     };
-    // Every connection subscribes, and factories, providers and queries besides.
-    let queue = EventQueue::create(MAX_CONNECTIONS + 128)?;
+    // Every connection subscribes, and factories, providers and queries (two each, up to MAX_JOBS) besides.
+    let queue = EventQueue::create(MAX_CONNECTIONS + 256)?;
     if matches!(&nic, Transport::Ethernet(_)) {
         startup(&mut engine, &mut nic, manager.as_mut(), &queue)?;
     }
@@ -671,6 +676,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         resolver,
         resolver_factory,
         queries,
+        links: Default::default(),
         next_observer: 1,
         processing: false,
         queue,
@@ -751,6 +757,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             if let Some(second) = &mut second {
                 more |= second.service(&mut daemon.engine);
             }
+            more |= crate::links::service(&mut daemon);
             if let Some(resolver) = &mut daemon.resolver {
                 dns.update(
                     resolver,
@@ -861,6 +868,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             if let Some(second) = &mut second {
                 more |= second.service(&mut daemon.engine);
             }
+            more |= crate::links::service(&mut daemon);
             daemon.look_at_changes(&mut sockets);
             // What changed, and what was just made; those that die here are dealt with on their next turn.
             core::mem::swap(&mut batch, &mut daemon.connections.active);
@@ -941,6 +949,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 second.stop(&mut daemon.engine, &alloc::format!("waiting on its driver: {e:?}"));
             }
         }
+        crate::links::wait(&mut daemon, queue, &delivered, &mut rearm)?;
         let mut failed_endpoint = false;
         for p in &mut daemon.providers {
             if crate::wait::Registration::update(

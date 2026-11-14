@@ -15,6 +15,7 @@ mod cache;
 mod lwext4;
 mod native;
 use alloc::ffi::CString;
+use alloc::string::String;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use lwext4::Stat;
 
@@ -461,6 +462,100 @@ fn path(bytes: &[u8]) -> Result<CString, i64> {
     CString::new(bytes).map_err(|_| -22)
 }
 /// The mode at a path, for what is there rather than what it links to.
+/// `%link=NEW:OLD,...`: a disk laid out before every platform had one layout (desktop/APPS.md) gets a link at each
+/// shared name, at the disk's root, to the folder it has. Nothing moves, so an older image that reads the old folders
+/// still finds them. Every link is checked first: NEW a single name at the root, OLD a folder (not a link). NEW already
+/// a link, or already a folder, needs nothing; so does OLD absent. Anything else and nothing changes, and the log says
+/// so; each link made is logged too.
+fn link_layout(links: &str, readonly: bool) {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFDIR: u32 = 0o040000;
+    const S_IFLNK: u32 = 0o120000;
+    const ENOENT: i64 = -2;
+    let mut due = Vec::new();
+    let mut kept = Vec::new();
+    let mut problems = 0;
+    for pair in links.split(',').filter(|pair| !pair.is_empty()) {
+        let Some((Ok(new), Ok(old), name, target)) = pair
+            .split_once(':')
+            .map(|(name, target)| (path(name.as_bytes()), path(target.as_bytes()), name, target))
+        else {
+            println!("layout: {pair} is not NEW:OLD with absolute paths");
+            problems += 1;
+            continue;
+        };
+        if name.len() < 2 || name[1..].contains('/') {
+            println!("layout: {name} is not a name at the disk's root");
+            problems += 1;
+            continue;
+        }
+        if let Some((folder, _)) = target.rsplit_once('/').filter(|(folder, _)| !folder.is_empty()) {
+            kept.push(folder);
+        }
+        match (stat_mode(&new), stat_mode(&old)) {
+            (Ok(mode), _) if mode & S_IFMT == S_IFLNK || mode & S_IFMT == S_IFDIR => {}
+            (Ok(mode), _) => {
+                println!("layout: {name} is there and is neither a folder nor a link (mode {mode:o})");
+                problems += 1;
+            }
+            (Err(ENOENT), Err(ENOENT)) => {}
+            (Err(ENOENT), Ok(mode)) if mode & S_IFMT == S_IFDIR => due.push((name, target, new)),
+            (Err(ENOENT), Ok(mode)) => {
+                println!("layout: {target} is not a folder (mode {mode:o})");
+                problems += 1;
+            }
+            (Err(ENOENT), Err(e)) | (Err(e), _) => {
+                println!("layout: {name} or {target}: error {e}");
+                problems += 1;
+            }
+        }
+    }
+    kept.sort_unstable();
+    kept.dedup();
+    let kept = kept.join(", ");
+    if problems > 0 {
+        println!("layout: {problems} unexpected; nothing changed, files left in place under {kept}");
+        return;
+    }
+    if !due.is_empty() && readonly {
+        println!("layout: {} links to make, but the disk is read-only; files left in place under {kept}", due.len());
+        return;
+    }
+    for (name, target, new) in due {
+        // Relative, so the link also leads there from the Linux side, where the disk is at /disk.
+        let Ok(relative) = CString::new(&target[1..]) else { return };
+        let _ = unsafe { lwext4::oscar_end_run() };
+        match check(unsafe { lwext4::oscar_symlink(new.as_ptr(), relative.as_ptr()) }) {
+            Ok(()) => println!("layout: {name} now leads to {target}"),
+            Err(e) => {
+                println!("layout: linking {name} to {target} failed (error {e}); files left in place under {kept}");
+                return;
+            }
+        }
+    }
+}
+
+/// A root given by a link at the disk's root (`%link`) is served from the folder the link leads to; any other root as
+/// given. The folder must be a folder, not another link.
+fn resolved_root(root: &str) -> String {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFLNK: u32 = 0o120000;
+    let Ok(name) = path(root.as_bytes()) else { return String::from(root) };
+    if !stat_mode(&name).is_ok_and(|mode| mode & S_IFMT == S_IFLNK) {
+        return String::from(root);
+    }
+    let mut buffer = [0u8; 512];
+    let mut done = 0usize;
+    if check(unsafe { lwext4::oscar_readlink(name.as_ptr(), buffer.as_mut_ptr().cast(), buffer.len(), &mut done) }).is_err() {
+        return String::from(root);
+    }
+    let Ok(target) = core::str::from_utf8(&buffer[..done.min(buffer.len())]) else { return String::from(root) };
+    let folder = root.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let full = if target.starts_with('/') { String::from(target) } else { alloc::format!("{folder}/{target}") };
+    println!("layout: {root} is served from {full}");
+    full
+}
+
 fn stat_mode(p: &CString) -> Result<u32, i64> {
     Ok(stat(p)?.mode)
 }
@@ -1409,10 +1504,37 @@ fn close_client(client: Client, mapped: &mut [Mapped]) -> i64 {
     let _ = sys::close(client.ch);
     result
 }
+/// The block device through the broker: `disk-view` is a view whose rules name `%block-service`. The provider gives
+/// every connection a fresh channel, so an fsd started again finds the disk again. It may still be registering when
+/// this starts, so the connection is tried for a few seconds.
+fn connect_block(b: &Bootstrap) -> Option<Handle> {
+    use dross_rt::deadline::{Deadline, Duration};
+    use dross_rt::owned::OwnedHandle;
+    use dross_rt::protocol::{directory, schema};
+    let (view, name) = (b.handle("disk-view")?, b.value("block-service")?);
+    // SAFETY: the bootstrap handed this process the handle; nothing else owns it.
+    let mut directory = directory::Client::new(unsafe { OwnedHandle::from_raw(view) });
+    let give_up = sys::after_ms(10_000);
+    loop {
+        match directory.connect(name, schema::PROTOCOL_BLOCK, directory::ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(3))) {
+            Ok(connection) => {
+                println!("disk: connected to {name}");
+                // The view stays open: this process may want to connect again.
+                core::mem::forget(directory);
+                return Some(connection.endpoint.into_raw());
+            }
+            Err(e) if sys::clock() >= give_up => {
+                println!("disk: {name}: {e:?}");
+                return None;
+            }
+            Err(_) => dross_rt::thread::sleep(Duration::from_millis(200)),
+        }
+    }
+}
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
     // At least one way in: the kernel's mount, `service`, or `files` or the broker's `services` for native programs.
-    let (Some(block), service, files) = (b.handle("block"), b.handle("service"), b.handle("files")) else {
+    let (Some(block), service, files) = (b.handle("block").or_else(|| connect_block(&b)), b.handle("service"), b.handle("files")) else {
         return 1;
     };
     if service.is_none() && files.is_none() && b.handle("services").is_none() {
@@ -1511,7 +1633,13 @@ fn main(boot: Handle) -> i32 {
     if sys::channel_bind(block, ready, 1).is_err() {
         return 1;
     }
-    let mut native = match native::start(files, b.handle("services"), b.value("files-root").unwrap_or("/"), b.value("programs-root"), b.value("source-root"), b.value("assets-root"), b.value("assets-only") == Some("1"), !readonly, b.value("wifi-root"), ready) {
+    if let Some(links) = b.value("link") {
+        link_layout(links, readonly);
+    }
+    let root = |name: &str| b.value(name).map(resolved_root);
+    let (files_root, programs_root, source_root, assets_root, wifi_root) =
+        (root("files-root"), root("programs-root"), root("source-root"), root("assets-root"), root("wifi-root"));
+    let mut native = match native::start(files, b.handle("services"), files_root.as_deref().unwrap_or("/"), programs_root.as_deref(), source_root.as_deref(), assets_root.as_deref(), b.value("assets-only") == Some("1"), !readonly, wifi_root.as_deref(), ready) {
         Ok(native) => native,
         Err(e) => {
             println!("{e}");

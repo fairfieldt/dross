@@ -320,6 +320,12 @@ static int write_bgroup_block(struct ext4_blockdev *bd,
 			blk_off += info->bg_desc_reserve_blocks;
 		}
 
+		/* Dross: only groups with a superblock backup hold a copy of
+		 * the descriptors (sparse_super); elsewhere these blocks are
+		 * free space, and a copy there was junk nobody reads. */
+		if (!has_superblock(info, j))
+			continue;
+
 		uint64_t dsc_blk = bg_start_block + blk;
 
 		r = ext4_block_get_noread(bd, &b, dsc_blk);
@@ -365,8 +371,17 @@ static int write_bgroups(struct ext4_blockdev *bd, struct fs_aux_info *aux_info,
 		bg_free_blk -= 2;
 		blk_off += aux_info->bg_desc_blocks;
 
-		if (i == (aux_info->groups - 1))
+		if (i == (aux_info->groups - 1)) {
 			bg_free_blk -= aux_info->first_data_block;
+			/* Dross: a partial last group has only the blocks the
+			 * disk has (e2fsck: "Free blocks count wrong"). */
+			uint64_t last_blocks = aux_info->len_blocks -
+				aux_info->first_data_block -
+				(uint64_t)i * info->blocks_per_group;
+			if (last_blocks < info->blocks_per_group)
+				bg_free_blk -= info->blocks_per_group -
+					       (uint32_t)last_blocks;
+		}
 
 		if (has_superblock(info, i)) {
 			bg_start_block++;
@@ -391,6 +406,12 @@ static int write_bgroups(struct ext4_blockdev *bd, struct fs_aux_info *aux_info,
 		ext4_bg_set_free_inodes_count(bg_desc,
 				aux_info->sb, to_le32(aux_info->sb->inodes_per_group));
 
+		/* Dross: with uninit_bg, every inode of a new group is unused;
+		 * the table is zeroed when the group is first used. */
+		if (info->feat_ro_compat & EXT4_FRO_COM_GDT_CSUM)
+			ext4_bg_set_itable_unused(bg_desc, aux_info->sb,
+				to_le32(aux_info->sb->inodes_per_group));
+
 		ext4_bg_set_used_dirs_count(bg_desc, aux_info->sb, 0);
 
 		ext4_bg_set_flag(bg_desc,
@@ -399,22 +420,29 @@ static int write_bgroups(struct ext4_blockdev *bd, struct fs_aux_info *aux_info,
 
 		sb_free_blk += bg_free_blk;
 
-		r = ext4_block_get_noread(bd, &b, bg_start_block + blk_off + 1);
-		if (r != EOK)
-			return r;
-		memset(b.data, 0, block_size);
-		ext4_bcache_set_dirty(b.buf);
-		r = ext4_block_set(bd, &b);
-		if (r != EOK)
-			return r;
-		r = ext4_block_get_noread(bd, &b, bg_start_block + blk_off + 2);
-		if (r != EOK)
-			return r;
-		memset(b.data, 0, block_size);
-		ext4_bcache_set_dirty(b.buf);
-		r = ext4_block_set(bd, &b);
-		if (r != EOK)
-			return r;
+		/* Dross: a group left uninitialized (init_bgs) gets its
+		 * bitmaps built when it is first used; only the others need
+		 * them zeroed here. */
+		bool lazy = (info->feat_ro_compat & EXT4_FRO_COM_GDT_CSUM) &&
+			    i != 0 && i != aux_info->groups - 1;
+		if (!lazy) {
+			r = ext4_block_get_noread(bd, &b, bg_start_block + blk_off + 1);
+			if (r != EOK)
+				return r;
+			memset(b.data, 0, block_size);
+			ext4_bcache_set_dirty(b.buf);
+			r = ext4_block_set(bd, &b);
+			if (r != EOK)
+				return r;
+			r = ext4_block_get_noread(bd, &b, bg_start_block + blk_off + 2);
+			if (r != EOK)
+				return r;
+			memset(b.data, 0, block_size);
+			ext4_bcache_set_dirty(b.buf);
+			r = ext4_block_set(bd, &b);
+			if (r != EOK)
+				return r;
+		}
 
 		if (++k != dsc_per_block)
 			continue;
@@ -513,16 +541,31 @@ static int mkfs_init(struct ext4_blockdev *bd, struct ext4_mkfs_info *info)
 	return r;
 }
 
+/* Dross: with uninit_bg (GDT_CSUM), only the first and last groups are
+ * initialized here (the root and lost+found go in the first; e2fsck wants the
+ * last one's block bitmap written). The others keep BLOCK_UNINIT and
+ * INODE_UNINIT, without ITABLE_ZEROED, and get only their descriptor checksum:
+ * get_block_group_ref builds their bitmaps and zeroes their inode table the
+ * first time they are used, so mkfs writes megabytes, not gigabytes. */
 static int init_bgs(struct ext4_fs *fs)
 {
 	int r = EOK;
 	struct ext4_block_group_ref ref;
 	uint32_t i;
 	uint32_t bg_count = ext4_block_group_cnt(&fs->sb);
+	bool lazy = ext4_sb_feature_ro_com(&fs->sb, EXT4_FRO_COM_GDT_CSUM);
 	for (i = 0; i < bg_count; ++i) {
-		r = ext4_fs_get_block_group_ref(fs, i, &ref);
-		if (r != EOK)
-			break;
+		if (lazy && i != 0 && i != bg_count - 1) {
+			r = ext4_fs_read_block_group_ref(fs, i, &ref);
+			if (r != EOK)
+				break;
+			ref.dirty = true;
+		} else {
+			r = ext4_fs_get_block_group_ref(fs, i, &ref);
+			if (r != EOK)
+				break;
+			ref.dirty = true;
+		}
 
 		r = ext4_fs_put_block_group_ref(&ref);
 		if (r != EOK)
@@ -761,7 +804,7 @@ int ext4_mkfs(struct ext4_fs *fs, struct ext4_blockdev *bd,
 	info->feat_ro_compat &= ~EXT4_FRO_COM_METADATA_CSUM;
 	/* A stored checksum seed means nothing without metadata checksums. */
 	info->feat_incompat &= ~EXT4_FINCOM_CSUM_SEED;
-	info->feat_ro_compat &= ~EXT4_FRO_COM_GDT_CSUM;
+	/* Dross keeps GDT_CSUM (uninit_bg): see init_bgs. */
 	info->feat_ro_compat &= ~EXT4_FRO_COM_DIR_NLINK;
 	info->feat_ro_compat &= ~EXT4_FRO_COM_EXTRA_ISIZE;
 	info->feat_ro_compat &= ~EXT4_FRO_COM_HUGE_FILE;

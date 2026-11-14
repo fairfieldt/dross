@@ -13,15 +13,7 @@ use crate::{
     api::{self, Write},
     request::{self, Answer, Failure, Request},
 };
-use alloc::{
-    boxed::Box,
-    collections::VecDeque,
-    format,
-    string::String,
-    sync::Arc,
-    vec,
-    vec::Vec,
-};
+use alloc::{boxed::Box, collections::VecDeque, format, string::String, sync::Arc, vec, vec::Vec};
 use core::time::Duration;
 use oscar_http::{Connector, Error};
 
@@ -45,7 +37,11 @@ pub struct Job {
 
 impl Job {
     pub fn new(generation: u64, request: Request) -> Self {
-        Self { id: 0, generation, request }
+        Self {
+            id: 0,
+            generation,
+            request,
+        }
     }
 }
 
@@ -116,13 +112,18 @@ impl Queue {
     /// the user asked again, and the older answer is already wrong.
     pub fn push(&mut self, job: Job) {
         let asked = lane(&job.request);
-        self.waiting.retain(|old| !replaces(&old.request, &job.request));
+        self.waiting
+            .retain(|old| !replaces(&old.request, &job.request));
         // A picture goes behind what's waiting, and behind anything that comes after it
         // too: it is the one thing that may wait.
         if asked == Lane::Picture {
             return self.waiting.push_back(job);
         }
-        match self.waiting.iter().position(|old| lane(&old.request) == Lane::Picture) {
+        match self
+            .waiting
+            .iter()
+            .position(|old| lane(&old.request) == Lane::Picture)
+        {
             Some(first) => self.waiting.insert(first, job),
             None => self.waiting.push_back(job),
         }
@@ -157,21 +158,26 @@ pub fn interpret(request: &Request, status: u16, bytes: &[u8]) -> Answer {
     let unreadable = Answer::Failed(Failure::Unreadable);
     match request {
         Health => {
-            if api::health(&value) { Answer::Health } else { unreadable }
+            if api::health(&value) {
+                Answer::Health
+            } else {
+                unreadable
+            }
         }
         Me => api::me(&value).map_or(unreadable, |me| Answer::Me(Box::new(me))),
-        Accounts | SelectAccount { .. } => api::accounts(&value).map_or(unreadable, |accounts| {
-            Answer::Accounts(Box::new(accounts))
-        }),
+        Accounts | SelectAccount { .. } => api::accounts(&value)
+            .map_or(unreadable, |accounts| Answer::Accounts(Box::new(accounts))),
         Subs => api::subs(&value).map_or(unreadable, Answer::Subs),
         Listing { .. } | User { .. } | Search { .. } => {
             api::listing(&value).map_or(unreadable, |listing| Answer::Listing(Box::new(listing)))
         }
-        Comments { .. } => api::thread(&value).map_or(unreadable, |thread| {
-            Answer::Thread(Box::new(thread))
-        }),
+        Comments { .. } => {
+            api::thread(&value).map_or(unreadable, |thread| Answer::Thread(Box::new(thread)))
+        }
         More { .. } => api::things(&value).map_or(unreadable, Answer::More),
-        About { .. } => api::about(&value).map_or(unreadable, |about| Answer::About(Box::new(about))),
+        About { .. } => {
+            api::about(&value).map_or(unreadable, |about| Answer::About(Box::new(about)))
+        }
         Vote { .. } | Comment { .. } | Submit { .. } | Subscribe { .. } => {
             api::write(&value).map_or(unreadable, |write| Answer::Wrote(Box::new(write)))
         }
@@ -279,7 +285,11 @@ impl<C: Connector> Client<C> {
         Self {
             connector,
             address,
-            timeouts: oscar_http::Timeouts { connect: CONNECT, read: ANSWER, write: ANSWER },
+            timeouts: oscar_http::Timeouts {
+                connect: CONNECT,
+                read: ANSWER,
+                write: ANSWER,
+            },
             clock: platform::clock,
             log: None,
         }
@@ -296,7 +306,10 @@ impl<C: Connector> Client<C> {
     /// network thread and nowhere else. It never retries (2.4).
     pub fn ask(&mut self, job: &Job) -> Answer {
         let began = (self.clock)();
-        let answer = self.once(&job.request);
+        // What came back on the wire, for the log line (2.4). A request that never got
+        // an answer has none to say.
+        let mut read = 0;
+        let answer = self.once(&job.request, &mut read);
         let millis = ((self.clock)().saturating_sub(began)) / 1_000_000;
         if let Some(log) = self.log {
             match &answer {
@@ -304,7 +317,7 @@ impl<C: Connector> Client<C> {
                 answer => {
                     let (status, bytes) = match (request_status(answer), answer) {
                         (Some(status), Answer::Picture(bytes)) => (status, bytes.len()),
-                        (Some(status), _) => (status, 0),
+                        (Some(status), _) => (status, read),
                         (None, _) => (0, 0),
                     };
                     log(&said(&job.request, status, bytes, millis));
@@ -314,7 +327,7 @@ impl<C: Connector> Client<C> {
         answer
     }
 
-    fn once(&mut self, request: &Request) -> Answer {
+    fn once(&mut self, request: &Request, read: &mut usize) -> Answer {
         // A request whose names aren't names was never going to be understood (2.2).
         let Some(exchange) = request.exchange() else {
             return Answer::Failed(Failure::Unreadable);
@@ -351,9 +364,16 @@ impl<C: Connector> Client<C> {
             Err(why) => return Answer::Failed(late(&why)),
         };
         let status = response.status();
-        let limit = if lane(request) == Lane::Picture { MAX_PICTURE } else { MAX_JSON };
+        let limit = if lane(request) == Lane::Picture {
+            MAX_PICTURE
+        } else {
+            MAX_JSON
+        };
         match response.read_to_end(limit) {
-            Ok(bytes) => interpret(request, status, &bytes),
+            Ok(bytes) => {
+                *read = bytes.len();
+                interpret(request, status, &bytes)
+            }
             Err(why) => Answer::Failed(late(&why)),
         }
     }
@@ -384,7 +404,10 @@ enum Inbox {
 }
 
 impl Net {
-    pub fn start<C>(client: Client<C>, tell: impl Fn(request::Reply) + Send + Sync + 'static) -> Self
+    pub fn start<C>(
+        client: Client<C>,
+        tell: impl Fn(request::Reply) + Send + Sync + 'static,
+    ) -> Self
     where
         C: Connector + Clone + Send + 'static,
         C::Stream: Send,
@@ -449,7 +472,11 @@ fn run<C>(
             continue;
         };
         let answer = client.ask(&job);
-        (tell)(request::Reply { id: job.id, generation: job.generation, answer });
+        (tell)(request::Reply {
+            id: job.id,
+            generation: job.generation,
+            answer,
+        });
     }
 }
 
@@ -483,7 +510,10 @@ mod platform {
             Ok((Self(rings), Ringer(ringer)))
         }
         pub fn wait(&mut self, _: u64, _: &mut Vec<u64>) -> Result<(), String> {
-            self.0.recv().map(|_| ()).map_err(|_| String::from("no one left to ask"))
+            self.0
+                .recv()
+                .map(|_| ())
+                .map_err(|_| String::from("no one left to ask"))
         }
     }
 
@@ -534,8 +564,17 @@ mod platform {
         pub fn new() -> Result<(Self, Ringer), String> {
             let events = Events::new(CAPACITY).map_err(|e| format!("{e:?}"))?;
             let poster = events.poster().map_err(|e| format!("{e:?}"))?;
-            let bell = Arc::new(Bell { poster, rung: AtomicBool::new(false) });
-            Ok((Self { events, bell: bell.clone() }, Ringer(bell)))
+            let bell = Arc::new(Bell {
+                poster,
+                rung: AtomicBool::new(false),
+            });
+            Ok((
+                Self {
+                    events,
+                    bell: bell.clone(),
+                },
+                Ringer(bell),
+            ))
         }
         pub fn wait(&mut self, until: u64, ready: &mut Vec<u64>) -> Result<(), String> {
             match self.events.wait(Deadline::at_monotonic_ns(until)) {
@@ -556,9 +595,15 @@ mod platform {
     }
 
     pub fn spawn(f: impl FnOnce() + Send + 'static) {
-        spawn_with(Options { stack_bytes: STACK, ..Options::default() }, f)
-            .expect("a thread")
-            .detach();
+        spawn_with(
+            Options {
+                stack_bytes: STACK,
+                ..Options::default()
+            },
+            f,
+        )
+        .expect("a thread")
+        .detach();
     }
 
     /// The machine's clock, for the log's milliseconds.

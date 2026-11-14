@@ -114,15 +114,17 @@ fn take(seed: &mut owned::Message, meta: &Bootstrap, name: &str) -> Result<Owned
     seed.take_handle(at).ok_or(Error::BadHandle)
 }
 fn seed_values(meta: &Bootstrap) -> bool {
-    // init::launch_native appends these ordinary bootstrap values even when
-    // the fixed driver command has no arguments. Neither grants authority.
+    // Values carry no authority, so a word this program does not know (a new
+    // `%word` on init's line) is reported and ignored; it must not stop Wi-Fi
+    // (run 242: `%cpu=7` did). Words it uses must be well formed.
     meta.values.iter().all(|(name, value)| match name.as_str() {
         "program" => value == "apple-pcie-link",
-        "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
-        // Init's `service` line (DRIVER-RESTART.md).
-        "service-start" => meta.value_u64("service-start").is_some(),
+        "boot-epoch" | "service-start" | "cpu" => meta.value_u64(name).is_some(),
         "mode" => value == "wifi" || link::cold_deny::mode(Some(value.as_str()), 0, 1).is_some(),
-        _ => false,
+        _ => {
+            println!("apple-pcie-link: ignoring unknown value {name}");
+            true
+        }
     })
 }
 fn seed_mode(meta: &Bootstrap) -> Option<link::cold_deny::Mode> {
@@ -1218,13 +1220,17 @@ mod tests {
         for values in [
             "program another-driver\n",
             "boot-epoch not-a-number\n",
-            "pin 166\n",
-            "profile forged\n",
-            "arg force\n",
-            "cpu 0\n",
+            "service-start x\n",
+            "cpu seven\n",
+            "mode force\n",
         ] {
             let input = format!("{handles}{values}");
             assert!(!seed_values(&metadata(input.as_bytes(), 4).unwrap()));
+        }
+        // Words it does not use carry no authority and do not stop the start.
+        for values in ["pin 166\n", "profile forged\n", "arg force\n", "cpu 7\n"] {
+            let input = format!("{handles}program apple-pcie-link\n{values}");
+            assert!(seed_values(&metadata(input.as_bytes(), 4).unwrap()));
         }
         assert!(
             metadata(

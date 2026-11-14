@@ -1,0 +1,4 @@
+# The tests share the kernel's process-wide DART group registry, and a PCIe reservation is permanent: run them on
+# one thread, in name order, as qualify.py does (--test-threads=1). Applies to `cargo test` run in this directory.
+[env]
+RUST_TEST_THREADS = "1"

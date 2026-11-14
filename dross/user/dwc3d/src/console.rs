@@ -24,23 +24,31 @@ pub struct Totals {
     pub received: u64,
 }
 
-/// The one thing the host can ask for over the console: this line, alone. Anything else it sends is counted
-/// and dropped.
+/// The one thing the host can ask for over the console, a restart: one of these lines, alone. Anything else it
+/// sends is counted and dropped.
 pub const RESTART: &[u8] = b"dross: restart";
+/// A restart that stops in the bootloader (the phone's fastboot screen).
+pub const RESTART_BOOTLOADER: &[u8] = b"dross: restart bootloader";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restart {
+    Normal,
+    Bootloader,
+}
 
 pub struct Console {
     pending: Vec<u8>,
     received: Vec<u8>,
     /// The line the host is sending, up to the request's length and one more.
     line: Vec<u8>,
-    /// The host asked for a restart since this was last cleared.
-    pub restart: bool,
+    /// The restart the host asked for, the latest if more than one.
+    pub restart: Option<Restart>,
     pub totals: Totals,
 }
 
 impl Console {
     pub fn new() -> Console {
-        Console { pending: Vec::new(), received: Vec::new(), line: Vec::new(), restart: false, totals: Totals::default() }
+        Console { pending: Vec::new(), received: Vec::new(), line: Vec::new(), restart: None, totals: Totals::default() }
     }
 
     /// Moves what the source has and the ring has room for. True if anything moved either way.
@@ -78,11 +86,15 @@ impl Console {
         for &byte in &self.received {
             match byte {
                 b'\n' | b'\r' => {
-                    self.restart |= self.line == RESTART;
+                    if self.line == RESTART {
+                        self.restart = Some(Restart::Normal);
+                    } else if self.line == RESTART_BOOTLOADER {
+                        self.restart = Some(Restart::Bootloader);
+                    }
                     self.line.clear();
                 }
-                // A longer line can't be the request: keep one byte too many, so it never matches.
-                _ if self.line.len() <= RESTART.len() => self.line.push(byte),
+                // A longer line can't be a request: keep one byte too many, so it never matches.
+                _ if self.line.len() <= RESTART_BOOTLOADER.len() => self.line.push(byte),
                 _ => {}
             }
         }

@@ -292,7 +292,9 @@ default_library = 'static'
         run(out, 'drm-build', ['ninja', '-j', args.jobs, '-C', drm], env=env)
         run(out, 'drm-install', [meson, 'install', '-C', drm, '--destdir', root / 'stage'], env=env)
         cxx = root / 'cxx'
-        run(out, 'cxx-build', [sys.executable, HERE / 'build-cxx.py', '--arch', 'aarch64', '--out-dir', cxx], env=env)
+        # Honeykrisp goes into a driver module, so its C++ runtime is position-independent.
+        run(out, 'cxx-build', [sys.executable, HERE / 'build-cxx.py', '--arch', 'aarch64', '--pic', '--out-dir', cxx],
+            env=env)
         options = [*BASE_OPTIONS, 'vulkan-drivers=asahi', 'tools=[]', 'llvm=disabled',
                    'mesa-clc=system', 'precomp-compiler=system']
         build_identity = {**compiler_identity, 'source': record['sources'][0],

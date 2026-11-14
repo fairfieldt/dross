@@ -1,0 +1,13 @@
+[package]
+name = "boot-bundle"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "The boot bundle's outer form: a DROSSRV1 module bundle as it is, or deflated (rv64/pack.py --deflate)"
+
+[dependencies]
+miniz_oxide = { version = "0.8.9", default-features = false }
+
+[dev-dependencies]
+# The compressor, for test bundles only; the kernel takes the decoder alone.
+miniz_oxide = { version = "0.8.9" }

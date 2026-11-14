@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use netstack3_base::{FragmentedPayload, Payload};
 use netstack3_tcp::{
     AcceptQueueChange, Buffer, BufferLimits, BufferSizes, IntoBuffers, ListenerNotifier,
@@ -13,27 +13,101 @@ use netstack3_tcp::{
 };
 
 pub const TCP_BYTES: usize = 16 * 1024;
-pub const MAX_TCP_BYTES: usize = 128 * 1024;
+/// The most one direction of one connection may hold: the window it can offer. Storage grows to it only while that
+/// much is waiting, as for a fast long path, and goes back to `START_BYTES` once empty. On a 180 ms path through a
+/// 200 Mb/s link with a 1000-frame queue (engine/src/bin/window-test.rs), 1 MiB ran at 46 Mb/s with no loss; 2 MiB
+/// overshot in slow start (485 frames lost) for the same speed, and 4 MiB stalled on retransmission timeouts, as
+/// netstack3 has no HyStart or pacing to stop short of the queue.
+pub const MAX_TCP_BYTES: usize = 1 << 20;
+/// Storage a ring starts with and shrinks back to.
+pub const START_BYTES: usize = 16 * 1024;
+/// All rings' storage together, beyond their starting size. Past it a ring offers only the space it already has, so a
+/// connection whose reader stops can't take the service's memory.
+pub const BUDGET_BYTES: usize = 96 << 20;
+/// Storage beyond `START_BYTES` held by all rings now.
+static GROWN: AtomicUsize = AtomicUsize::new(0);
+
+pub fn grown_bytes() -> usize {
+    GROWN.load(Ordering::Relaxed)
+}
 
 #[derive(Debug)]
 pub struct Ring {
     storage: Vec<u8>,
     head: usize,
     length: usize,
+    /// Bytes from `head` that hold data, readable or not: a receive ring writes ahead of `length` out of order.
+    filled: usize,
+    /// The most it may hold.
+    capacity: usize,
+    /// The most `filled` reached since it last emptied: what it needed.
+    peak: usize,
     wraps: usize,
 }
 impl Ring {
     fn new(requested: usize) -> Self {
-        let capacity = requested.min(MAX_TCP_BYTES);
-        assert!(capacity > 0);
+        let capacity = requested.clamp(1, MAX_TCP_BYTES);
         Self {
-            storage: vec![0; capacity],
+            storage: vec![0; capacity.min(START_BYTES)],
             head: 0,
             length: 0,
+            filled: 0,
+            capacity,
+            peak: 0,
             wraps: 0,
         }
     }
+    /// What it may hold now: its storage, and as much more as the budget allows.
+    fn offered(&self) -> usize {
+        let base = self.storage.len().max(START_BYTES.min(self.capacity));
+        let spare = BUDGET_BYTES.saturating_sub(GROWN.load(Ordering::Relaxed));
+        self.capacity.min(self.storage.len() + spare).max(base)
+    }
+    /// Room for `needed` bytes from `head`, if the budget and memory allow: the data keeps its place relative to `head`.
+    fn grow(&mut self, needed: usize) {
+        let old = self.storage.len();
+        if needed <= old {
+            return;
+        }
+        let size = needed.next_power_of_two().min(self.offered());
+        if size <= old {
+            return;
+        }
+        let extra = size - old;
+        if GROWN.fetch_add(extra, Ordering::Relaxed) + extra > BUDGET_BYTES {
+            GROWN.fetch_sub(extra, Ordering::Relaxed);
+            return;
+        }
+        let mut next = Vec::new();
+        if next.try_reserve_exact(size).is_err() {
+            GROWN.fetch_sub(extra, Ordering::Relaxed);
+            return;
+        }
+        next.extend_from_slice(&self.storage[self.head..]);
+        next.extend_from_slice(&self.storage[..self.head]);
+        next.resize(size, 0);
+        self.storage = next;
+        self.head = 0;
+    }
+    /// Once empty, down to what it used since it last emptied, when that was a quarter of its storage or less: a
+    /// steady stream keeps its storage, and an idle connection gives it back.
+    fn shrink(&mut self) {
+        if self.filled != 0 {
+            return;
+        }
+        let start = START_BYTES.min(self.capacity);
+        let used = core::mem::take(&mut self.peak);
+        let size = used.next_power_of_two().max(start);
+        if used * 4 > self.storage.len() || size >= self.storage.len() {
+            return;
+        }
+        GROWN.fetch_sub(self.storage.len() - size, Ordering::Relaxed);
+        self.storage = vec![0; size];
+        self.head = 0;
+    }
     fn write<P: Payload>(&mut self, offset: usize, payload: &P) -> usize {
+        let wanted = self.length + offset + payload.len();
+        self.grow(wanted.min(self.offered()));
         let free = self.storage.len() - self.length;
         if offset >= free {
             return 0;
@@ -49,6 +123,8 @@ impl Ring {
             self.wraps += 1;
             payload.partial_copy(first, &mut self.storage[..count - first]);
         }
+        self.filled = self.filled.max(self.length + offset + count);
+        self.peak = self.peak.max(self.filled);
         count
     }
     pub fn wraps(&self) -> usize {
@@ -75,19 +151,27 @@ impl Ring {
         assert!(count <= self.length);
         self.head = (self.head + count) % self.storage.len();
         self.length -= count;
+        self.filled -= count;
+        self.shrink();
+    }
+}
+impl Drop for Ring {
+    fn drop(&mut self) {
+        let start = START_BYTES.min(self.capacity);
+        GROWN.fetch_sub(self.storage.len().saturating_sub(start), Ordering::Relaxed);
     }
 }
 impl Buffer for Ring {
     fn limits(&self) -> BufferLimits {
         BufferLimits {
-            capacity: self.storage.len(),
+            capacity: self.offered(),
             len: self.length,
         }
     }
     fn target_capacity(&self) -> usize {
-        self.storage.len()
+        self.capacity
     }
-    fn request_capacity(&mut self, _size: usize) { /* Fixed capacity, permitted by Buffer contract. */
+    fn request_capacity(&mut self, _size: usize) { /* Sized by the service, permitted by Buffer contract. */
     }
 }
 impl SendBuffer for Ring {
@@ -127,7 +211,7 @@ impl ReceiveBuffer for Rx {
     }
     fn make_readable(&mut self, count: usize, _outstanding: bool) {
         let mut ring = self.0.lock();
-        assert!(count <= ring.storage.len() - ring.length);
+        assert!(count <= ring.filled - ring.length);
         ring.length += count;
     }
 }

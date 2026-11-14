@@ -9,7 +9,7 @@ dross-boot is FAT32, dross-data is Linux-typed (64 GiB, unformatted), and the st
 OUT gets:
   stage1.bin          chainloading gated m1n1 + 'dross.installed=1' + rollback chainload spec for dross-boot
   stage1-ram.bin      the same m1n1 chainloading dross/boot-ram.bin, for a RAM test through the proxy (no gate)
-  dross/boot.bin      the desktop as an installed object (gate marker + payload)
+  dross/boot.bin      the desktop as an object stage 1 chainloads (chained marker: stage 1 alone gates)
   dross/boot-ram.bin  the same desktop for that RAM test, with a 60 s session
   stage-stage1.sh     run once in macOS with sudo: checks the disk and stub, backs up the Asahi stage 1, puts
                       stage1.bin next to step2.sh (inactive until recoveryOS runs step 2)
@@ -35,6 +35,7 @@ from m1n1_installed import MARKER, VERSION
 from m1n1_chainload import VERSION as ROLLBACK
 from m1n1_fastread import VERSION as FASTREAD
 from m1n1_chainload import ADT_VERSION
+from m1n1_trial import VERSION as TRIAL
 
 BOOT_UUID = '8BA673CE-7483-40A4-B417-94081283AA78'
 DATA_UUID = '25F00017-230B-4A7B-8726-AF814DDFAA01'
@@ -120,6 +121,11 @@ def main():
     p.add_argument('--desktop', type=Path, required=True, help='a desktop: kernel.Image, desktop.bundle, manifest.json')
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--reuse-dross', type=Path, help='an earlier package whose dross/ files are already on DROSSBOOT')
+    p.add_argument('--boot-update', type=Path,
+                   help='a prepare_update.py package whose boot.bin update-boot.sh installs on DROSSBOOT first (keeping '
+                        'the current one as previous.bin); SHA256SUMS records it as dross/boot.bin so stage-stage1.sh '
+                        'checks it. boot-ram.bin comes from --reuse-dross. Copy only top-level files to hallow: there '
+                        'dross/ is a link to DROSSBOOT')
     a = p.parse_args()
     out = a.out.resolve()
     if out.exists():
@@ -127,27 +133,34 @@ def main():
     chain = json.loads((a.chain_tools / 'host-tools.json').read_text())
     if (not chain.get('chainloading') or chain.get('dross_installed_boot') != VERSION
             or chain.get('dross_chainload_rollback') != ROLLBACK or chain.get('dross_chainload_fastread') != FASTREAD
-            or chain.get('dross_chainload_adt') != ADT_VERSION):
+            or chain.get('dross_chainload_adt') != ADT_VERSION or chain.get('dross_chainload_trial') != TRIAL):
         p.error('--chain-tools must be a chainloading build with the current USB gate, rollback, fast reads and ADT move')
     m1n1 = a.chain_tools / 'vendor/m1n1/build/m1n1.bin'
     if sha(m1n1) != chain['m1n1_sha256']:
         p.error('chainloading m1n1 differs from its build receipt')
     (out / 'dross').mkdir(parents=True)
     code = m1n1.read_bytes()
-    spec = f'chainload={BOOT_UUID.lower()};dross/boot.bin;dross/rollback;dross/previous.bin\n'
+    spec = f'chainload={BOOT_UUID.lower()};dross/boot.bin;dross/rollback;dross/previous.bin;dross/trial\n'
     (out / 'stage1.bin').write_bytes(code + MARKER.encode() + spec.encode() + bytes(64))
     ram = f'chainload={BOOT_UUID.lower()};dross/boot-ram.bin\n'
     (out / 'stage1-ram.bin').write_bytes(code + ram.encode() + bytes(64))
+    if a.boot_update and not a.reuse_dross:
+        p.error('--boot-update needs --reuse-dross for boot-ram.bin')
     if a.reuse_dross:
         sums = dict(reversed(line.split('  ', 1)) for line in (a.reuse_dross / 'SHA256SUMS').read_text().splitlines())
         for name in ('boot.bin', 'boot-ram.bin'):
             shutil.copyfile(a.reuse_dross / 'dross' / name, out / 'dross' / name)
             if sha(out / 'dross' / name) != sums['dross/' + name]:
                 p.error(f'{a.reuse_dross}/dross/{name} differs from its SHA256SUMS')
+    if a.boot_update:
+        sums = dict(reversed(line.split('  ', 1)) for line in (a.boot_update / 'SHA256SUMS').read_text().splitlines())
+        shutil.copyfile(a.boot_update / 'boot.bin', out / 'dross/boot.bin')
+        if sha(out / 'dross/boot.bin') != sums['boot.bin']:
+            p.error(f'{a.boot_update}/boot.bin differs from its SHA256SUMS')
     else:
         work = ROOT / 'target' / (out.name + '-work')
         shutil.rmtree(work, ignore_errors=True)
-        for name, extra in (('boot.bin', ['--installed']), ('boot-ram.bin', ['--session-seconds', '60'])):
+        for name, extra in (('boot.bin', ['--chained']), ('boot-ram.bin', ['--session-seconds', '60'])):
             subprocess.run([sys.executable, HERE / 'standalone.py', '--tools', a.tools, '--desktop', a.desktop,
                             '--out', work / name, *extra], check=True)
             shutil.copyfile(work / name / 'boot.bin', out / 'dross' / name)

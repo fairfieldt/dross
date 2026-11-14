@@ -87,12 +87,15 @@ fn main(boot: Handle) -> i32 {
             dross_rt::thread::sleep(Duration::from_secs(1));
         },
     };
-    // End-of-session restart/power-off: init's private request, the platform owner's private route.
-    let mut system = match (b.handle("system"), b.handle("smc-system")) {
-        (None, None) => None,
-        (Some(control), Some(smc)) => {
-            sys::channel_bind(control, wake, 1).expect("system wake");
-            Some(powerd::system::Service::new(control, smc).expect("private system routes"))
+    // End-of-session restart/power-off: init's private request, the platform owner's private route. `system/initctl`
+    // is init's control thread, for a root shell's `initctl reset` (powerd::system).
+    let mut system = match (b.handle("system"), b.handle("system/initctl"), b.handle("smc-system")) {
+        (None, None, None) => None,
+        (control, forced, Some(smc)) if control.is_some() || forced.is_some() => {
+            for channel in control.iter().chain(forced.iter()) {
+                sys::channel_bind(*channel, wake, 1).expect("system wake");
+            }
+            Some(powerd::system::Service::new(control, forced, smc).expect("private system routes"))
         }
         _ => {
             println!("powerd: incomplete system power route; restart and power-off unavailable");
@@ -103,6 +106,13 @@ fn main(boot: Handle) -> i32 {
     // through init's `require` on the `session` channel, once.
     let events = b.handle("events");
     let mut session = b.handle("session");
+    // The watchdog, told when the session ends, so a session end that hangs still resets the machine.
+    let watchdog = b.handle("watchdog");
+    let ending = move || {
+        if let Some(channel) = watchdog {
+            let _ = sys::channel_write(channel, b"ending", &[]);
+        }
+    };
     // The desktop's Restart and Shut Down: `rest` or `poff`, then the session ends.
     // The launcher's menu is `power-menu`; other requesters (unixd's reboot and poweroff) are `power-menu/NAME`.
     let menus: alloc::vec::Vec<Handle> = b.handles.iter()
@@ -114,7 +124,7 @@ fn main(boot: Handle) -> i32 {
     );
     let mut suspend = powerd::suspend::Coordinator::new();
     // `%lid-suspend=0`: closing the lid changes nothing (an image whose suspend hasn't been qualified on hardware).
-    let lid_suspend = b.value("lid-suspend") != Some("0");
+    let lid_suspend = cfg!(feature = "lid-test") || b.value("lid-suspend") != Some("0");
     // A press that resumes is followed by its release, which must not end the session.
     let mut swallow_release = false;
     for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()) {
@@ -233,6 +243,7 @@ fn main(boot: Handle) -> i32 {
                         if let Some(system) = &mut system {
                             system.choose(powerd::system::Action::PowerOff);
                         }
+                        ending();
                         let _ = sys::channel_write(end, b"done", &[]);
                     }
                 }
@@ -250,6 +261,7 @@ fn main(boot: Handle) -> i32 {
                 if let Some(end) = session.take() {
                     println!("powerd: {action:?} requested");
                     system.choose(action);
+                    ending();
                     let _ = sys::channel_write(end, b"done", &[]);
                 }
                 // The session is ending (now or already): the requester need not end the run itself.

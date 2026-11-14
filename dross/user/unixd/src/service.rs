@@ -130,6 +130,9 @@ impl Pool {
         };
         match result {
             Ok(finish) => finish,
+            // init looks for each service's shipped build every few seconds; no file is the usual answer, and
+            // logging it pushed everything else out of the kernel log.
+            Err(Error::NotFound) if request.number == wire::IMAGE => None,
             Err(error) => {
                 dross_rt::sys::log(&alloc::format!(
                     "unixd: request {} failed {:?}",
@@ -231,6 +234,8 @@ impl Pool {
             return Err(Error::InvalidArgs);
         }
         let reply = envelope.handles.remove(0);
+        // An image's file length, sent after the status.
+        let mut length = None;
         let result = (|| -> Result<Option<Handle>, Error> {
             let request = envelope.request;
             let proof = envelope.handles.pop().ok_or(Error::AccessDenied)?;
@@ -273,7 +278,8 @@ impl Pool {
                     if !envelope.handles.is_empty() {
                         return Err(Error::InvalidArgs);
                     }
-                    let memory = linux::unix::vfs::program(path).map_err(|_| Error::NotFound)?;
+                    let (memory, bytes) = linux::unix::vfs::program(path).map_err(|_| Error::NotFound)?;
+                    length = Some(bytes);
                     Ok(Some(memory.cap().take(
                         rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
                     )?))
@@ -313,7 +319,9 @@ impl Pool {
         match result {
             Ok(Some(handle)) => {
                 let owned = Owned::new(handle);
-                sys::channel_write(reply.handle(), &0i64.to_le_bytes(), &[owned.handle()])?;
+                let mut answer = alloc::vec::Vec::from(0i64.to_le_bytes());
+                if let Some(bytes) = length { answer.extend_from_slice(&bytes.to_le_bytes()); }
+                sys::channel_write(reply.handle(), &answer, &[owned.handle()])?;
                 let _ = owned.take();
                 Ok(())
             }

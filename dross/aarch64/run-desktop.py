@@ -18,6 +18,7 @@ from boot_time import with_boot_time
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('directory', type=Path)
 parser.add_argument('--headless', action='store_true')
+parser.add_argument('--ssh', type=int, metavar='PORT', help="forward this host port, on 127.0.0.1 only, to the guest's SSH (ship.py --port)")
 args = parser.parse_args()
 directory = args.directory.resolve()
 if platform.machine().lower() not in ('arm64', 'aarch64'):
@@ -49,7 +50,8 @@ command = [qemu, '-name', 'Dross — AArch64', '-machine', 'virt,gic-version=3',
            '-device', 'virtio-blk-device,drive=disk',
            *(display_arguments(display) if display else ['-device', 'virtio-gpu-device']),
            '-device', 'virtio-keyboard-device', '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device',
-           '-nic', 'none', '-netdev', 'user,id=net', '-device', 'virtio-net-device,netdev=net',
+           '-nic', 'none', '-netdev', 'user,id=net' + (f',hostfwd=tcp:127.0.0.1:{args.ssh}-:22' if args.ssh else ''),
+           '-device', 'virtio-net-device,netdev=net',
            '-audiodev', 'none,id=audio',
            '-serial', f'file:{run_directory}/serial.log',
            '-qmp', f'unix:{socket_directory}/qmp.sock,server=on,wait=off',

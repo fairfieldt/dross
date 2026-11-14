@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Named PMIC control operations: key interrupts and the vibration motor. Nothing here is a
+//! Named PMIC control operations: key interrupts, the vibration motor and the restart reason. Nothing here is a
 //! general register write. Each profile has a fixed list of writable registers; the transport refuses every other
 //! address (and `0xd0` always), and every write that can be read back is read back and compared.
 //!
@@ -12,6 +12,8 @@ use crate::{Arbiter, Error, Regs, MAX_PERIPHS};
 pub enum Profile {
     Irq,
     Vibra,
+    /// The restart reason the bootloader reads (`reboot_mode`).
+    Reboot,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,6 +45,7 @@ pub fn write_allowed(profile: Profile, slave: u8, address: u16) -> bool {
         Profile::Vibra => {
             slave == 3 && page == 0xc0 && matches!(low, 0x46 | 0x4e | 0x54 | 0x55 | 0x5e | 0x60..=0x67 | 0x70)
         }
+        Profile::Reboot => slave == 0 && address == PON_SOFT_RB_SPARE,
     }
 }
 
@@ -246,6 +249,31 @@ pub fn vibra_stop<R: Regs>(arb: &mut Arbiter<R>) -> Result<VibraReport, CtlError
     a?;
     b?;
     Ok(report)
+}
+
+// ---------------------------------------------------------------------------------------------- restart reason
+
+/// PM8998 PON `SOFT_RB_SPARE`: PON at `0x800` (the stock and mainline trees' `pon@800`), register `0x8f`
+/// (Linux `drivers/power/reset/qcom-pon.c` `PON_SOFT_RB_SPARE`).
+pub const PON_SOFT_RB_SPARE: u16 = 0x088f;
+/// PM8998 is a second-generation PON: the reason is in bits 7:1 (`qcom-pon.c` matches `qcom,pm8998-pon` to
+/// `GEN2_REASON_SHIFT` 1; R11 `qpnp-power-on.c` writes `reason << 1` for gen2). Bit 0 is not ours.
+const REASON_SHIFT: u8 = 1;
+const REASON_MASK: u8 = 0xfe;
+/// The bootloader's fastboot reason: mainline `sdm845-oneplus-common.dtsi` `mode-bootloader = <2>`, and ABL's
+/// reboot-reason jump table (results/oneplus-6t/firmware/abl-findings.md, section 7: 1 recovery, 2 fastboot).
+pub const REASON_BOOTLOADER: u8 = 2;
+
+/// Sets the reason the bootloader reads after the next restart (`qcom_pon_reboot_mode_write`): reads the
+/// register, replaces bits 7:1 and reads it back. Returns the register's value before and after.
+pub fn reboot_reason<R: Regs>(arb: &mut Arbiter<R>, reason: u8) -> Result<(u8, u8), CtlError> {
+    if reason > REASON_MASK >> REASON_SHIFT {
+        return Err(CtlError::Invalid);
+    }
+    let mut g = Guard::new(arb, Profile::Reboot);
+    let before = g.read1(0, PON_SOFT_RB_SPARE)?;
+    g.update(0, PON_SOFT_RB_SPARE, REASON_MASK, reason << REASON_SHIFT)?;
+    Ok((before, g.read1(0, PON_SOFT_RB_SPARE)?))
 }
 
 // ------------------------------------------------------------------------------------------ interrupt servicing

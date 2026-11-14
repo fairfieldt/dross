@@ -6,7 +6,8 @@ using its System resource. Netd receives the other end as `@service`; it receive
 no System or PCI capability. A new registration replaces only a closed service.
 
 To create a socket, unixd sends eight bytes and transfers one new channel
-endpoint: `ONET\x01\0\0\0` for TCP, `ONET\x02\0\0\0` for UDP. That endpoint
+endpoint: `ONET\x01\0\0\0` for TCP, `ONET\x02\0\0\0` for UDP, `ONET\x03\0\0\0` for
+an IPv4 ICMP echo socket. That endpoint
 identifies the socket. Requests have no client-selected socket ID and cannot name
 another endpoint's socket.
 
@@ -32,9 +33,32 @@ little endian, port in network order, four IPv4 bytes, eight reserved bytes.
 | 12, UDP send to | Address, then the datagram | Count sent; binds to an available port first if unbound |
 | 13, UDP receive from | u32 maximum bytes, u32 peek boolean | Count, sender's address, bytes; the rest of a longer datagram is lost |
 | 14, interface | Empty | 0, then 20 bytes: MAC (6), link up (1), prefix (1), MTU (u32), IPv4 address (4), gateway (4, zero if none) |
+| 17, ICMP echo receive from | u32 maximum bytes, u32 peek boolean | Count, sender's address, the local address the reply was sent to, bytes; the rest of a longer reply is lost |
 
 A UDP socket uses bind, local address and socket error as above. Connect is kept
 in unixd, which sends to that peer and drops what others send.
+
+An ICMP echo socket has an identifier where a UDP socket has a port. Bind (1)
+takes an address whose port is the identifier, 0 for a free one; it binds once,
+and a second bind is EINVAL. Send to (12) takes an address, whose port is ignored,
+then an echo request: its ICMP header (type 8, code 0) and data. Anything else is
+EINVAL. The first send binds an unbound socket to any address and a free
+identifier. The service sends the request with the socket's identifier and a new
+checksum, keeping the sequence number and data. ICMP echo receive from (17)
+returns an echo reply with that identifier: its ICMP header and data, the
+sender's address with port 0, and the local address with the identifier as its
+port. Local address (9) is all zero until the socket is bound. A socket holds at
+most 16 replies, 32 KiB in all, and drops the rest. Echo sockets count against the
+same limit as other sockets. Only IPv4 is implemented; there is no ICMPv6 echo
+socket for ping6 yet.
+
+Unixd uses this for Linux ping sockets, `socket(AF_INET, SOCK_DGRAM,
+IPPROTO_ICMP)`, which any user may open, as if `net.ipv4.ping_group_range`
+included every group. Root's `socket(AF_INET, SOCK_RAW, IPPROTO_ICMP)`, as
+BusyBox ping uses, is the same socket: unixd keeps a bind's address until the
+first send, then binds with the identifier that request carries, and puts a
+20-byte IPv4 header (TTL 64, valid checksum) before each reply it reads. Other
+users get EPERM. Raw sockets carry only echo requests and replies.
 
 Nothing asks for a socket's readiness. The service keeps it on the client's end of
 the channel with `CHANNEL_SIGNAL_PEER`, as `event::SOCKET_READABLE`, `SOCKET_WRITABLE`,

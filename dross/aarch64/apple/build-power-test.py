@@ -49,7 +49,7 @@ def configuration(action, button=False, load=False):
 
 
 # Kept from the hallow desktop for a headless graph: power, USB networking, SSH and the log.
-HEADLESS = ('channel ', 'netservice ', 'broker ', 'native apple-watchdog ', 'service apple-watchdog ', 'native apple-usbd ', 'native apple-smc ',
+HEADLESS = ('channel ', 'netservice ', 'broker ', 'native apple-watchdog ', 'service apple-watchdog ', 'native apple-usbd ', 'native apple-smc ', 'service apple-smc ',
             'require smcready ', 'native powerd ', 'service powerd ', 'require powerready ', 'native unix-netd ', 'require netready ',
             'check /usr/sbin/dropbearconvert ', 'start /usr/sbin/dropbear ', 'check /usr/bin/kmsg ',
             'require sessiondone ', 'reboot ', 'service apple-dcpd ')
@@ -59,7 +59,7 @@ HEADLESS = ('channel ', 'netservice ', 'broker ', 'native apple-watchdog ', 'ser
 DISK = ('mount root ', 'native fsd ', 'require fsready ')
 NETLOG = '''#!/bin/sh
 # Kernel log snapshots on the USB data disk every 3 s, for boots whose network fails.
-d=/disk/dross-m2/home/.netlog
+d=/disk/home/.netlog
 mkdir -p $d
 while :; do
   /usr/bin/kmsg $d/boot.tmp && mv $d/boot.tmp $d/boot.log
@@ -69,14 +69,15 @@ done
 '''
 
 
-def headless(desktop, out, replace=(), load=0, log=False, smc_events=True):
-    """The hallow desktop build without its disk or session, for log captures over SSH (capture-network.py)."""
+def headless(desktop, out, replace=(), load=0, log=False, smc_events=True, whole=False, conf=None):
+    """The hallow desktop build without its disk or session, for log captures over SSH (capture-network.py). With
+    `whole`, every line stays and only modules are swapped; `conf` replaces the graph outright."""
     keep = HEADLESS + (DISK if log else ())
-    lines = [line for line in (desktop / 'init.conf').read_text().splitlines()
-             if line.replace('/usr/lib/dross/modules/', '').startswith(keep)]
+    lines = [line for line in (conf or desktop / 'init.conf').read_text().splitlines()
+             if whole or conf or line.replace('/usr/lib/dross/modules/', '').startswith(keep)]
     if log:
         fsd = [l for l in lines if l.startswith('native fsd ')]
-        assert len(fsd) == 1 and '%writable=1' in fsd[0] and '%files-root=/dross-m2/home' in fsd[0], 'needs a writable hallow desktop'
+        assert len(fsd) == 1 and '%writable=1' in fsd[0] and '%files-root=/home' in fsd[0], 'needs a writable hallow desktop'
         at = next(i for i, l in enumerate(lines) if l.startswith('check /usr/bin/kmsg '))
         lines.insert(at + 1, 'start /bin/busybox sh /etc/netlog.sh')
     if not smc_events:
@@ -148,7 +149,11 @@ def main():
                         help='with --headless, swap one module (in the bundle or the root archive) for an A/B comparison')
     parser.add_argument('--log', action='store_true',
                         help='with --headless, keep the writable USB data disk and write kernel log snapshots to '
-                             '/dross-m2/home/.netlog/boot.log every 3 s; the session still ends with a clean unmount')
+                             '/home/.netlog/boot.log every 3 s; the session still ends with a clean unmount')
+    parser.add_argument('--whole', action='store_true',
+                        help='with --headless, keep the whole desktop graph: only --replace swaps modules')
+    parser.add_argument('--conf', type=Path,
+                        help='with --headless, use this init.conf instead of the desktop\'s, as it stands')
     parser.add_argument('--drop-smc-events', action='store_true',
                         help='with --headless, leave out the SMC event route, so SMC notifications stay off')
     parser.add_argument('--action', choices=['reboot', 'poweroff', 'kernel'],
@@ -163,7 +168,7 @@ def main():
         parser.error('--out must be a new directory under target/')
     if args.headless:
         headless(args.headless.resolve(), out, [item.split('=', 1) for item in args.replace], args.soak,
-                 args.log, not args.drop_smc_events)
+                 args.log, not args.drop_smc_events, args.whole, args.conf)
         print((out / 'init.conf').read_text())
         return
     if not args.action:

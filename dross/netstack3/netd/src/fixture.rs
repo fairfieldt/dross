@@ -415,8 +415,8 @@ pub(super) fn dns_tests(
     drop(event);
     // Terminal jobs occupy their admission slot until their capability closes.
     let mut held = Vec::new();
-    held.try_reserve_exact(8).map_err(|_| Error::NoMemory)?;
-    for _ in 0..8 {
+    held.try_reserve_exact(oscar_resolver::MAX_JOBS).map_err(|_| Error::NoMemory)?;
+    for _ in 0..oscar_resolver::MAX_JOBS {
         let mut job = resolver.lookup(
             "held.oscar.test",
             QueryType::A,
@@ -441,7 +441,7 @@ pub(super) fn dns_tests(
             ),
             Err(ResolveError::Client(NetworkError::NoResources))
         ),
-        "eight retained jobs bound admission",
+        "retained jobs bound admission",
     )?;
     drop(held.pop());
     // Closing a cap and a new request can be observed in either order. LIMIT

@@ -3,7 +3,8 @@ import hashlib
 import struct
 
 
-def inspect(data, *, native=True):
+def inspect(data, *, native=True, loadable=False):
+    """loadable: a driver module (toolchain/driver-module) that programs map but nothing runs, so it has no entry."""
     if (len(data) < 64 or data[:7] != b'\x7fELF\x02\x01\x01'
             or struct.unpack_from('<H', data, 18)[0] != 183
             or struct.unpack_from('<H', data, 16)[0] not in ((2,) if native else (2, 3))
@@ -27,6 +28,9 @@ def inspect(data, *, native=True):
             raise ValueError('invalid native ELF load')
         loads.append({'address': va, 'bytes': size, 'memory_bytes': memory, 'flags': flags,
                       'sha256': hashlib.sha256(data[offset:offset + size]).hexdigest()})
-    if not loads or not any(load['flags'] & 1 and load['address'] <= entry < load['address'] + load['memory_bytes'] for load in loads):
+    if loadable:
+        if native or entry or not any(load['flags'] & 1 for load in loads):
+            raise ValueError('driver module must be a hosted object with code and no entry')
+    elif not loads or not any(load['flags'] & 1 and load['address'] <= entry < load['address'] + load['memory_bytes'] for load in loads):
         raise ValueError('native entry outside executable load')
-    return {'class': 'native-static' if native else 'hosted', 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data), 'entry': entry, 'loads': loads}
+    return {'class': 'driver-module' if loadable else 'native-static' if native else 'hosted', 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data), 'entry': entry, 'loads': loads}

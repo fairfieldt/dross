@@ -8,7 +8,8 @@ from pathlib import Path
 import argparse, os, platform, shutil, subprocess, sys, time
 
 r = Path(__file__).resolve().parents[2]
-CASES = ['ip-link-test', 'engine-test', 'dual-stack-test', 'native-net-test', 'two-link-test']
+CASES = ['ip-link-test', 'engine-test', 'dual-stack-test', 'native-net-test', 'two-link-test', 'window-test', 'resolver-test',
+         'icmp-echo-test', 'tun-test']
 p = argparse.ArgumentParser()
 p.add_argument('name', choices=CASES)
 p.add_argument('smp', nargs='?', default='1', choices=['1', '4'])
@@ -69,7 +70,8 @@ with (out / 'stderr.log').open('w') as err:
             log = (out / 'qemu.log').read_text(errors='replace') if (out / 'qemu.log').exists() else ''
             if ('native-net-test: OIPL ALL PASSED' in log or f'{name}: ALL PASSED' in log
                     or (name == 'dual-stack-test' and 'dual-stack-test: PASS UDP' in log)
-                    or (name == 'engine-test' and 'engine-test: PASS' in log)):
+                    or (name == 'engine-test' and 'engine-test: PASS' in log)
+                    or (name == 'resolver-test' and 'resolver-test: PASS' in log)):
                 print(log[-3500:])
                 sys.exit(0)
             if ': FAILED' in log or 'panicked at' in log or p.poll() is not None:

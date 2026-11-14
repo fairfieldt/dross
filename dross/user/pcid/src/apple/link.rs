@@ -98,13 +98,13 @@ pub const WINDOWS: [Window; 6] = [
 ];
 pub fn resource(info: &[u64; 6], window: Window) -> bool {
     info[0] == 8
-        && info[1] == if window.writable { 0x13 } else { 0x31 }
+        && info[1] == if window.writable { 0x33 } else { 0x31 }
         && info[2] == PAGE_BYTES
         && info[3] == 2
         && info[5] == window.base
 }
 pub fn memory(info: &[u64; 6], window: Window) -> bool {
-    info[0] == 1 && info[1] == if window.writable { 0x1b } else { 0x39 } && info[2] == PAGE_BYTES
+    info[0] == 1 && info[1] == if window.writable { 0x3b } else { 0x39 } && info[2] == PAGE_BYTES
 }
 pub const MAX_RUN_NS: u64 = 2_000_000_000;
 pub const ACK_NS: u64 = 50_000_000;
