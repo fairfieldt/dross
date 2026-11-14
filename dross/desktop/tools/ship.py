@@ -106,8 +106,9 @@ def image_apps(arch):
     return listed, {n: programs[n] for n in carried}, grants, environment
 
 use_architecture('x86_64')
+# Every image's fonts (desktop_graph.fonts_pack).
 FONTS = [*sorted((desktop / 'fonts').glob('*.ttf')), *sorted((desktop / 'fonts').glob('*.otf')),
-         desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf']
+         desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf', desktop / 'fonts/cjk/NotoSansCJKsc-Regular.otf']
 DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': desktop / 'webb3/ca/roots.pem',
         'lichess-ca.pem': desktop / 'lichess/ca/roots.pem',
         'lichess-pieces-attribution.md': desktop / 'lichess/assets/cburnett/ATTRIBUTION.md',

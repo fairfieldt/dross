@@ -50,10 +50,13 @@ GRAPH_FEATURES = {'gpu', 'gpu-session', 'vulkan-driver', 'touch'}
 GPU_KEYS = {'driver', 'driver-slot', 'channels', 'client', 'channel', 'serve', 'vulkan-driver', 'session', 'launcher'}
 
 
-# The launcher's packs: the image's catalog programs and its fonts, each as one boot module, so the launcher's bootstrap
-# message carries two handles however many apps there are (oscar-launcher splits them, desktop/launcher unpack).
-PROGRAMS_PACK, FONTS_PACK = 'launcher-programs.pack', 'launcher-fonts.pack'
-PACK_WORDS = f'@module/{PROGRAMS_PACK}=programs-pack @module/{FONTS_PACK}=fonts-pack'
+# Packs (desktop/core pack): the image's catalog programs as one boot module, and its fonts as one file in its root, so
+# a bootstrap message carries one handle for each however many there are. The fonts pack is the only copy of the fonts
+# an image carries; the launcher and the tray are given it.
+PROGRAMS_PACK = 'launcher-programs.pack'
+PACK_WORDS = f'@module/{PROGRAMS_PACK}=programs-pack'
+FONTS_PACK = 'usr/share/fonts/fonts.pack'
+FONTS_GRANT = f'@/{FONTS_PACK}=fonts-pack'
 
 
 def pack(files):
@@ -103,9 +106,9 @@ def packed_program(data):
 
 
 def launcher_packs(name, modules, inputs=(), catalog=None):
-    """An image's modules with the launcher's packs: every catalog program it lists for `name` (and its helpers) moved
-    from its own module into launcher-programs.pack, and the fonts into launcher-fonts.pack. `modules` maps a module
-    name to its bytes or a path; a pack already there is folded in first, so a builder adding programs repacks."""
+    """An image's modules with the launcher's programs pack: every catalog program it lists for `name` (and its helpers)
+    moved from its own module into launcher-programs.pack. `modules` maps a module name to its bytes or a path; a pack
+    already there is folded in first, so a builder adding programs repacks."""
     def content(value):
         return value if isinstance(value, (bytes, bytearray)) else Path(value).read_bytes()
     modules = dict(modules)
@@ -117,15 +120,13 @@ def launcher_packs(name, modules, inputs=(), catalog=None):
             programs[program] = content(modules.pop(program))
     # The pack goes through the boot loader with the rest of the bundle, so it holds only what each program loads.
     modules[PROGRAMS_PACK] = pack({name: packed_program(data) for name, data in sorted(programs.items())})
-    modules[FONTS_PACK] = pack({path.name: path.read_bytes() for path in fonts()[0]})
     return modules
 
 
-def fonts():
-    """The fonts every image carries, and the launcher's and tray's grants for them (file/NAME from /usr/share/fonts)."""
-    directory = app_catalog.DESKTOP / 'fonts'
-    found = sorted(directory.glob('*.ttf')) + sorted(directory.glob('*.otf')) + sorted((directory / 'cjk').glob('*.otf'))
-    return found, ' '.join(f'@/usr/share/fonts/{p.name}=file/{p.name}' for p in found)
+def fonts_pack():
+    """Every font an image carries (ship.FONTS) as one pack, for FONTS_PACK in its root."""
+    import ship
+    return pack({path.name: path.read_bytes() for path in ship.FONTS})
 
 
 # What the browser is given besides its program: read-only assets the launcher hands it, checked against their lengths
@@ -283,9 +284,9 @@ def record(name, inputs=(), features=(), data=None):
                         'files': '/disk' + files, 'programs': '/disk' + programs}, indent=2) + '\n').encode()
 
 
-def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, start='terminal', tailscale=True,
+def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), values=None, start='terminal', tailscale=True,
               launcher_extra='', catalog=None, grant_prefix='@module/', read_only=False, packs=False):
-    """The platform's init.conf. `fonts` are the launcher's and tray's font grants; `values` fill {NAME} in the
+    """The platform's init.conf. `fonts` are the launcher's and tray's font grants (the root's fonts pack); `values` fill {NAME} in the
     platform's lines (an address, say); `launcher_extra` is what the image adds for build inputs (the browser's
     checked assets)."""
     data = platform_data(name)
@@ -300,7 +301,7 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     when = build_time()
     image_time = f'%image-time={when}' if when else ''
     unlisted = {e.program for e in shipped.entries if not e.listed}
-    # The programs and fonts come in the launcher's packs (launcher_packs), unless a builder gives them one by one.
+    # The programs come in the launcher's pack (launcher_packs), unless a builder gives them one by one.
     apps = joined('@module/apps.conf=apps', PACK_WORDS if packs else
                   ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
     rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network').replace(' ', ',')
@@ -348,7 +349,7 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
         overriding(joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,
                # A shell's `open NAME`, and a Linux program that opens /dev/microphone, ask the session here; init
                # gives unixd the other end.
-               '@launch=windowd @services=services @unix-grants=shell-grants', apps, '' if packs else fonts,
+               '@launch=windowd @services=services @unix-grants=shell-grants', apps, fonts,
                shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
                f'%start={start}', '%proxy=127.0.0.1:1055' if tailscale else '', f'%source-path=/disk{files}',
                '%epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake', words(selected, 'launcher', values),

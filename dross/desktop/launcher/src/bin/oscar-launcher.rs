@@ -1646,7 +1646,7 @@ fn browser_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// The image's fonts, given as one pack (`fonts-pack`) so the bootstrap message carries one handle for all of them:
+/// The image's fonts, given as one pack in its root (`fonts-pack`) so the bootstrap message carries one handle for all of them:
 /// each becomes a memory of its own, `file/NAME`, as if given one by one. Every app is given every font.
 fn unpack_fonts(b: &mut Bootstrap) {
     let Some(pack) = ProgramPack::open(b, "fonts-pack") else { return };
@@ -1673,7 +1673,7 @@ impl ProgramPack {
         let at = sys::vm_map(pack, 0, size, 0, dross_abi::vm::READ).ok()?;
         // SAFETY: mapped just now for `size` bytes, read-only, and kept mapped for the launcher's life.
         let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) };
-        let Some(files) = oscar_launcher::unpack(bytes) else {
+        let Some(files) = oscar_desktop::pack::unpack(bytes) else {
             println!("launcher: {role} is not a pack");
             let _ = sys::vm_unmap(at, size);
             return None;

@@ -673,7 +673,7 @@ def desktop_conf(args):
         features |= {'trashcan'} if trashcan else set()
     launcher = ' '.join(word for word in [f'%webb3-at={args.webb3_at}' if getattr(args, 'webb3_at', None) else '',
                                           f'%proxy={args.proxy}' if getattr(args, 'proxy', None) else ''] if word)
-    conf = desktop_graph.init_conf(args.profile, source_sha=args.source_sha, fonts=package_apps.font_grants(),
+    conf = desktop_graph.init_conf(args.profile, source_sha=args.source_sha,
                                    features=features, values=values, launcher_extra=launcher,
                                    grant_prefix='@/usr/share/dross/apps/', packs=True)
     return conf.splitlines()
@@ -795,7 +795,7 @@ def stage(args, mesa, target):
                   'watchdog.seconds': b'120\n'})
     files.update(boot_modules(args))
     if is_desktop(args):
-        # The launcher's programs and fonts as two packs (desktop_graph.launcher_packs), in place of a module each.
+        # The launcher's programs as one pack (desktop_graph.launcher_packs), in place of a module each.
         files = desktop_graph.launcher_packs(args.profile, files)
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     check_init_conf(files['init.conf'])
@@ -917,7 +917,7 @@ def stage_mac(args, mesa, target):
         files['entropy.seed'] = os.urandom(32)
     files.update(boot_modules(args))
     if is_desktop(args):
-        # The launcher's programs and fonts as two packs (desktop_graph.launcher_packs), in place of a module each.
+        # The launcher's programs as one pack (desktop_graph.launcher_packs), in place of a module each.
         files = desktop_graph.launcher_packs(args.profile, files)
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     check_init_conf(files['init.conf'])
@@ -999,7 +999,7 @@ def runtime_root(args, mesa):
             # The source a check image reports, which the hardware runner requires (stability/deck_run.py).
             data('etc/dross-build.json', (json.dumps({'source_sha': args.source_sha, 'profile': args.profile, 'check': True}) + '\n').encode())
         if not args.check or args.full_check:
-            package_apps.add_root_assets(tar)
+            package_apps.add_root_assets(tar, packed_fonts=is_desktop(args))
             record = json.loads((OUT / 'apps-manifest.json').read_text())
             if args.pi is not None:
                 record['pi_runtime'] = args.pi.record
