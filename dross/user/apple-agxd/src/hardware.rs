@@ -227,6 +227,20 @@ impl<'a> Hardware<'a> {
         })
     }
     /// The owner's counters and the engine's slots for the next run (RESTART.md). Only when idle.
+    /// What keeps the owner and its epoch from going to the next run now, for the log; None when they can.
+    pub(crate) fn not_ready_to_hand_over(&self) -> Option<&'static str> {
+        if self.failed.is_some() {
+            Some("the owner failed")
+        } else if !self.submissions.is_empty() {
+            Some("a submission is open")
+        } else if !self.changes.is_empty() {
+            Some("a mutation is open")
+        } else if !self.closes.is_empty() {
+            Some("a close is open")
+        } else {
+            self.engine.not_ready_to_hand_over()
+        }
+    }
     pub(crate) fn hand_over(&self, out: &mut dross_rt::service::Writer) -> Result<(), Error> {
         if self.failed.is_some() || !self.submissions.is_empty() || !self.changes.is_empty() || !self.closes.is_empty() {
             return Err(Error::Busy);
