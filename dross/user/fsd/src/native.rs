@@ -160,17 +160,19 @@ impl Directory {
         }
         Ok(())
     }
-    /// True if `path` is the private Wi-Fi root or inside it, seen from a
-    /// directory that is not itself within that root.
+    /// True if `path` is a private root or inside one, seen from a directory
+    /// that is not itself within that root.
     fn hidden(&self, path: &str) -> bool {
-        let private = PRIVATE_ROOT.load(core::sync::atomic::Ordering::Acquire);
-        if private.is_null() {
+        let roots = PRIVATE_ROOTS.load(core::sync::atomic::Ordering::Acquire);
+        if roots.is_null() {
             return false;
         }
-        // SAFETY: set once from a leaked String and never freed.
-        let private: &str = unsafe { &*private };
-        let inside = |p: &str| p == private || p.strip_prefix(private).is_some_and(|rest| rest.starts_with('/'));
-        !inside(&self.root) && inside(path)
+        // SAFETY: set once from a leaked Vec and never freed.
+        let roots: &Vec<String> = unsafe { &*roots };
+        roots.iter().any(|private| {
+            let inside = |p: &str| p == private || p.strip_prefix(private.as_str()).is_some_and(|rest| rest.starts_with('/'));
+            !inside(&self.root) && inside(path)
+        })
     }
     /// The absolute path for `relative`, every part of which so far is no symbolic link. Empty names this directory.
     /// `Ok((path, None))` means the last part doesn't exist, which is for the caller to judge.
@@ -244,8 +246,8 @@ impl Directory {
 /// Goes up, before the reply, after anything a native program may have changed. unixd keeps what it has read and looked up
 /// for as long as nothing has changed, and knows of what Linux programs do itself; this is how it learns of the rest,
 /// without asking. A page of memory, op 20 on the filesystem channel.
-/// The private Wi-Fi root, if any: hidden from every other Files service.
-static PRIVATE_ROOT: core::sync::atomic::AtomicPtr<String> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// The private roots (Wi-Fi's, Bluetooth's), if any: each hidden from every other Files service.
+static PRIVATE_ROOTS: core::sync::atomic::AtomicPtr<Vec<String>> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 pub static NATIVE_CHANGES: core::sync::atomic::AtomicPtr<core::sync::atomic::AtomicU64> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
@@ -751,7 +753,7 @@ impl Objects {
         source: Option<&str>,
         assets: Option<&str>,
         assets_only: bool,
-        wifi: Option<&str>,
+        private: &[(&'static str, &str)],
         private_only: bool,
     ) -> Result<(), String> {
         // SAFETY: the bootstrap's handle, which this program uses only here.
@@ -759,10 +761,11 @@ impl Objects {
         let root = self.root.clone();
         let programs = programs.map(|programs| ("programs", programs.trim_end_matches('/'), false));
         let assets = assets.map(|assets| ("assets", assets.trim_end_matches('/'), false));
-        // Private Wi-Fi network store, outside the Files root; only the Wi-Fi
-        // owner's broker rules name it. A writable disk gets it created (0700);
-        // on a read-only disk an absent directory means no service.
-        if let Some(path) = wifi.filter(|_| writable) {
+        // Private stores (Wi-Fi's saved networks, Bluetooth's paired devices),
+        // outside the Files root; only their owner's broker rules name them. A
+        // writable disk gets each created (0700); on a read-only disk an absent
+        // directory means no service.
+        for &(_, path) in private.iter().filter(|_| writable) {
             if CString::new(path).is_ok_and(|name| stat_mode(&name).is_err()) {
                 let mut create = 3u32.to_le_bytes().to_vec();
                 create.extend_from_slice(&(S_IFDIR | 0o700).to_le_bytes());
@@ -771,13 +774,15 @@ impl Objects {
                 let _ = mount_op(&create, false, &mut []);
             }
         }
-        if let Some(path) = wifi {
-            let leaked: &'static mut String = alloc::boxed::Box::leak(alloc::boxed::Box::new(String::from(path.trim_end_matches('/'))));
-            PRIVATE_ROOT.store(leaked, core::sync::atomic::Ordering::Release);
+        if !private.is_empty() {
+            let roots: Vec<String> = private.iter().map(|(_, path)| String::from(path.trim_end_matches('/'))).collect();
+            PRIVATE_ROOTS.store(alloc::boxed::Box::leak(alloc::boxed::Box::new(roots)), core::sync::atomic::Ordering::Release);
         }
-        let wifi = wifi
-            .filter(|path| CString::new(*path).is_ok_and(|name| stat_mode(&name).is_ok_and(|mode| mode & S_IFMT == S_IFDIR)))
-            .map(|path| ("wifi", path.trim_end_matches('/'), writable));
+        let private: Vec<(&str, &str, bool)> = private
+            .iter()
+            .filter(|(_, path)| CString::new(*path).is_ok_and(|name| stat_mode(&name).is_ok_and(|mode| mode & S_IFMT == S_IFDIR)))
+            .map(|&(service, path)| (service, path.trim_end_matches('/'), writable))
+            .collect();
         let source = source.map(|source| {
             let is_directory = CString::new(source)
                 .is_ok_and(|name| stat_mode(&name).is_ok_and(|mode| mode & S_IFMT == S_IFDIR));
@@ -799,7 +804,7 @@ impl Objects {
         .filter(|_| !assets_only && !private_only)
         .chain(programs.filter(|_| !assets_only && !private_only))
         .chain(source.filter(|_| !assets_only && !private_only))
-        .chain(wifi.filter(|_| !assets_only))
+        .chain(private.into_iter().filter(|_| !assets_only))
         .chain(assets.filter(|_| !private_only))
         {
             let (ours, theirs) = Channel::pair().map_err(|e| format!("services: {e:?}"))?;
@@ -1166,7 +1171,7 @@ pub fn start(
     assets: Option<&str>,
     assets_only: bool,
     writable: bool,
-    wifi: Option<&str>,
+    private: &[(&'static str, &str)],
     private_only: bool,
     notify: Handle,
 ) -> Result<Option<Objects>, String> {
@@ -1199,7 +1204,7 @@ pub fn start(
         if assets_only && assets.is_none() {
             return Err(String::from("assets-only requires assets-root"));
         }
-        objects.register(admin, writable, programs, source, assets, assets_only, wifi, private_only)?;
+        objects.register(admin, writable, programs, source, assets, assets_only, private, private_only)?;
     }
     Ok(Some(objects))
 }
