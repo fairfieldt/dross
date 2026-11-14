@@ -19,6 +19,8 @@ impl owner::Boundary for Boundary{
  fn closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.owner_lost()}}
  fn faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.event(source,now)}}
  fn qualified(&self)->Result<(),Error>{FAULT.get().ok_or(Error::NotFound)?.qualify()?;crate::irq::arm_pcie_fault(&IRQ_SCOPE)}
+ fn released(&self)->bool{FAULT.get().is_some_and(|f|f.reopen())&&crate::irq::renew_pcie(&IRQ_SCOPE).is_ok()}
+ fn release_report(&self,result:Result<(),Error>){release_line(result)}
  fn cold_passive_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.passive_word(index)}
  fn cold_topology_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.topology_word(index)}
  fn cold_evidence(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.cached_fault_word(index)}
@@ -136,6 +138,16 @@ impl Backend for Native {
         let Register::Dart(o @ (0x80|0xc00|0xc20|0x1000|0x1400))=r else{return Err(Error::AccessDenied)};
         self.fault.commit(o,value)
     }
+    fn released_store(&mut self,r:Register,value:u32)->Result<(),Error>{
+        let address=match r{
+            Register::Config(0,4)=>self.views.root+4,
+            Register::Port(o @ (0x124|0x128|0x168))=>self.views.port+o as u64,
+            Register::Port(o) if (0x828..0x928).contains(&o)&&o%4==0=>self.views.port+o as u64,
+            Register::Dart(o @ (0x80|0x1000|0x1400))=>self.views.dart+o as u64,
+            _=>return Err(Error::AccessDenied),
+        };
+        self.fault.released_store(||{io::device_fence();io::write32(address,value);io::device_fence();Ok(())})
+    }
     fn metadata(&mut self,bytes:u64)->Result<account::Charge,Error>{account::current().reserve(bytes)}
     fn cold_prepare(&mut self,c:&policy::ColdContext,not_before:u64)->Result<u64,Error>{super::cold_native::prepare(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
     fn cold_store(&mut self,c:&policy::ColdContext,r:Register,v:u32,not_before:u64)->Result<u64,Error>{super::cold_native::commit(COLD.get().ok_or(Error::NotSupported)?,c,r,v,not_before)}
@@ -157,6 +169,11 @@ impl Backend for Native {
     fn contiguous(m:&Arc<Memory>,offset:u64,length:u64)->Option<u64>{m.owned_contiguous_dma_range(offset,length)}
 }
 
+/// One line per owner whose View closed (owner.rs `release`).
+fn release_line(result:Result<(),Error>){match result{
+    Ok(())=>crate::println!("pcie-dma: owner gone; bus mastering off at the root port, tables freed, group released for the next owner"),
+    Err(error)=>crate::println!("pcie-dma: owner gone; kept sealed until reset ({error:?})"),
+}}
 /// Native callers invoke this after owner::Group's Engine guard is gone. IRQ
 /// fault/death paths never call it. One bounded line; no register reread/dump.
 fn report(operation:&str,error:Error,t:super::trace::Trace){

@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::{make,memory,io_counts,disable_power};
+use crate::tests::{make,memory,io_counts,disable_power,owner_ran,released_to_baseline,fail_store_after};
 use crate::policy::{Phase,GRANULE};
 use ::core::sync::atomic::Ordering;
 fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex<crate::tests::Device>>){
@@ -12,7 +12,7 @@ fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex
 }
 #[test]fn process_already_dying_never_publishes_or_touches_device(){
  let(g,p,d)=setup();p.dying.store(true,Ordering::Release);
- assert!(matches!(View::create(g,&p,SCOPE),Err(Error::AccessDenied)));assert!(g.owner.get().is_none());assert_eq!(io_counts(&d),(0,0));
+ assert!(matches!(View::create(g,&p,SCOPE),Err(Error::AccessDenied)));assert!(g.owner().is_none());assert_eq!(io_counts(&d),(0,0));
 }
 #[test]fn exact_owner_cannot_be_replaced_or_poisoned_by_foreign_close(){
  let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();let q=Process::new(p.account.clone());
@@ -27,9 +27,9 @@ fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex
   g.process_dying(&p); // Same-thread reentrant callback sees held Gate.
   assert_eq!(io_counts(&d),before);Ok(())
  });
- // Death detaches the owner; the View's last handle closing seals.
+ // Death detaches the owner; the View's last handle closing seals, proves the stop and releases.
  assert_eq!(result,Ok(()));assert_eq!(v.authorize(&p),Err(Error::AccessDenied));
- drop(v);assert_eq!(g.engine.lock().phase(),Phase::Sealed);assert!(weak.upgrade().is_some());
+ drop(v);assert_eq!(g.engine.lock().phase(),Phase::Fresh);assert!(weak.upgrade().is_none());assert!(released_to_baseline(&d));
 }
 #[test]fn handed_over_view_passes_to_its_next_holder_without_closing(){
  let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();
@@ -39,14 +39,19 @@ fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex
  let dying=Process::new(p.account.clone());dying.dying.store(true,Ordering::Release);v.adopt(&dying);assert_eq!(v.authorize(&dying),Err(Error::AccessDenied));
  v.adopt(&q);assert_eq!(v.authorize(&q),Ok(()));v.map(&q,memory(&q.account,0x800800000,GRANULE),0,GRANULE,2*GRANULE,3).unwrap();
  let r=Process::new(p.account.clone());v.adopt(&r);assert_eq!(v.authorize(&r),Err(Error::AccessDenied));
- assert!(matches!(View::create(g,&r,SCOPE),Err(Error::Busy)));drop(v);assert_eq!(g.engine.lock().phase(),Phase::Sealed);
+ assert!(matches!(View::create(g,&r,SCOPE),Err(Error::Busy)));drop(v);assert_eq!(g.engine.lock().phase(),Phase::Fresh);assert!(released_to_baseline(&d));
 }
-#[test]fn exact_handle_close_and_process_death_preserve_custody_without_restart(){
- for via_death in [false,true]{let(g,p,_)=setup();let v=View::create(g,&p,SCOPE).unwrap();let m=memory(&p.account,0x800800000,GRANULE);let weak=Arc::downgrade(&m);
-  v.map(&p,m,0,GRANULE,GRANULE,3).unwrap();let credits=p.account.stats()[0];
+// Was exact_handle_close_and_process_death_preserve_custody_without_restart: a View's last close now proves the
+// stop and releases (owner.rs `release`), so the next process claims a fresh generation.
+#[test]fn exact_handle_close_and_process_death_release_to_the_next_generation(){
+ for via_death in [false,true]{let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();let m=memory(&p.account,0x800800000,GRANULE);let weak=Arc::downgrade(&m);
+  v.map(&p,m,0,GRANULE,GRANULE,3).unwrap();owner_ran(&d);
   if via_death{p.dying.store(true,Ordering::Release);g.process_dying(&p)}else{v.close_for(&p)}
-  drop(v);assert_eq!(p.account.stats()[0],credits);assert!(weak.upgrade().is_some());assert_eq!(g.engine.lock().phase(),Phase::Sealed);
-  let q=Process::new(p.account.clone());assert!(matches!(View::create(g,&q,SCOPE),Err(Error::Busy)));
+  drop(v);assert!(weak.upgrade().is_none());assert_eq!(g.engine.lock().phase(),Phase::Fresh);assert!(released_to_baseline(&d));
+  assert_eq!(p.account.stats()[0],0,"tables, metadata and mapped memory all freed");
+  let q=Process::new(p.account.clone());let next=View::create(g,&q,SCOPE).unwrap();assert_eq!(next.lease.epoch,2);
+  next.map(&q,memory(&q.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();
+  assert!(matches!(View::create(g,&Process::new(p.account.clone()),SCOPE),Err(Error::Busy)));
  }
 }
 #[test]fn off_clock_fault_latches_without_dart_store_and_never_reopens(){
@@ -57,7 +62,7 @@ fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex
  let(g,p,d)=setup();let threads=p.threads.lock();
  let q=p.clone();let worker=std::thread::spawn(move||View::create(g,&q,SCOPE).map(|_|()));
  p.dying.store(true,Ordering::Release);drop(threads);
- assert_eq!(worker.join().unwrap(),Err(Error::AccessDenied));assert_eq!(io_counts(&d),(0,0));assert!(g.owner.get().is_none());
+ assert_eq!(worker.join().unwrap(),Err(Error::AccessDenied));assert_eq!(io_counts(&d),(0,0));assert!(g.owner().is_none());
 }
 #[test]fn diagnostic_reporter_runs_after_engine_unlock_without_device_rereads(){let(g,p,d)=setup();let _v=View::create(g,&p,SCOPE).unwrap();let before=io_counts(&d);g.report(|trace|{assert!(g.engine.try_lock().is_some());assert!(trace.first.is_none());});assert_eq!(io_counts(&d),before);}
 
@@ -72,4 +77,31 @@ fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex
  });
  // A deliberately blocking-report control must fail promptly, not hang Cargo.
  rx.recv_timeout(std::time::Duration::from_millis(500)).expect("diagnostic waited for its own Engine Gate");worker.join().unwrap();
+}
+
+#[test]fn release_never_follows_a_fault_or_a_failed_proof(){
+ // A fault event keeps everything until reset.
+ let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();let m=memory(&p.account,0x800800000,GRANULE);let weak=Arc::downgrade(&m);
+ v.map(&p,m,0,GRANULE,GRANULE,3).unwrap();g.fault();drop(v);
+ assert_eq!(g.engine.lock().phase(),Phase::Sealed);assert!(weak.upgrade().is_some());let _=d;
+ assert!(matches!(View::create(g,&Process::new(p.account.clone()),SCOPE),Err(Error::AccessDenied|Error::Busy)));
+ // Power or clocks off when the View closes: no proof, so the seal stays.
+ let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();let m=memory(&p.account,0x800800000,GRANULE);let weak=Arc::downgrade(&m);
+ v.map(&p,m,0,GRANULE,GRANULE,3).unwrap();disable_power(&d);drop(v);
+ assert_eq!(g.engine.lock().phase(),Phase::Sealed);assert!(weak.upgrade().is_some());
+ assert!(matches!(View::create(g,&Process::new(p.account.clone()),SCOPE),Err(Error::Busy)));
+ // A failed store anywhere in the release keeps the seal and the tables.
+ for n in 0..9{let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();let m=memory(&p.account,0x800800000,GRANULE);let weak=Arc::downgrade(&m);
+  v.map(&p,m,0,GRANULE,GRANULE,3).unwrap();owner_ran(&d);v.close_for(&p);
+  // close_for sealed (two DART stores); the release's stores follow.
+  fail_store_after(&d,n);drop(v);
+  assert_eq!(g.engine.lock().phase(),Phase::Sealed,"store {n}");assert!(weak.upgrade().is_some(),"store {n}");
+  assert!(matches!(View::create(g,&Process::new(p.account.clone()),SCOPE),Err(Error::Busy)),"store {n}");
+ }
+}
+#[test]fn a_handed_over_view_is_not_released_while_its_handle_lives(){
+ let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();
+ p.dying.store(true,Ordering::Release);g.process_dying(&p);let before=io_counts(&d);
+ assert!(matches!(View::create(g,&Process::new(p.account.clone()),SCOPE),Err(Error::Busy)));
+ assert_eq!(io_counts(&d),before);assert_eq!(g.engine.lock().phase(),Phase::Active);drop(v);assert_eq!(g.engine.lock().phase(),Phase::Fresh);
 }

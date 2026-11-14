@@ -76,6 +76,9 @@ pub trait Backend {
     fn cold_topology(&mut self,_context:&ColdContext,_not_before:u64)->Result<(super::cold_boundary::TopologyEvidence,u64),Error>{Err(Error::NotSupported)}
     fn cold_passive1(&mut self,_context:&ColdContext,_not_before:u64)->Result<(super::cold_boundary::PassiveEvidence,u64),Error>{Err(Error::NotSupported)}
     fn cold_blocked(&self)->bool{self.externally_blocked()}
+    /// A proven release's stores (`Engine::release`): root-port COMMAND, the port's MSI and RID2SID registers and
+    /// the owned SID's DART controls, after the owner is gone and its stream is blocked.
+    fn released_store(&mut self,_register:Register,_value:u32)->Result<(),Error>{Err(Error::NotSupported)}
     fn metadata(&mut self, bytes: u64) -> Result<Self::Charge, Error>;
     fn table(&mut self, index: usize, ceiling: u64) -> Result<Self::Table, Error>;
     fn table_index(table: &Self::Table) -> usize;
@@ -290,11 +293,13 @@ impl<B: Backend> Drop for State<B> {
         }
     }
 }
-pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, state: Option<State<B>>, trace:Trace, cold: Option<(u64,u64)>, cold_after:Option<Snapshot>, cold_topology:Option<super::cold_boundary::TopologyEvidence>, cold_passive1:Option<super::cold_boundary::PassiveEvidence> }
+/// `generation`: the lease epoch the next claim must carry; a proven release moves it on.
+pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, generation: u64, state: Option<State<B>>, trace:Trace, cold: Option<(u64,u64)>, cold_after:Option<Snapshot>, cold_topology:Option<super::cold_boundary::TopologyEvidence>, cold_passive1:Option<super::cold_boundary::PassiveEvidence> }
 impl<B: Backend> Engine<B> {
-    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, state: None, trace:Trace::new(), cold:None, cold_after:None, cold_topology:None, cold_passive1:None } }
+    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, generation: 1, state: None, trace:Trace::new(), cold:None, cold_after:None, cold_topology:None, cold_passive1:None } }
     pub fn diagnostic(&self)->Trace{self.trace}
     pub fn phase(&self) -> Phase { self.phase }
+    pub fn generation(&self) -> u64 { self.generation }
     pub fn counts(&self) -> (usize, usize, u64) { self.state.as_ref().map_or((0, 0, 0), |s| (s.tables.len(), s.mappings.len(), s.bytes)) }
     fn authorize(&self, lease: &Lease) -> Result<(), Error> {
         if !lease.live() || self.owner != lease.owner || self.epoch != lease.epoch { Err(Error::AccessDenied) } else { Ok(()) }
@@ -302,7 +307,7 @@ impl<B: Backend> Engine<B> {
     pub fn claim(&mut self, lease: &Lease) -> Result<(), Error> {
         self.trace.begin(Stage::Claim);
         if self.phase!=Phase::Fresh{self.trace.fail(Rule::Phase,None,Phase::Fresh as u64,u64::MAX,self.phase as u64,true);return Err(Error::Busy)}
-        if lease.owner == 0 || lease.epoch != 1 || !lease.live() { return Err(Error::AccessDenied); }
+        if lease.owner == 0 || lease.epoch != self.generation || !lease.live() { return Err(Error::AccessDenied); }
         self.owner = lease.owner; self.epoch = lease.epoch; self.phase = Phase::Preparing;
         let result = self.claim_inner(lease);
         if result.is_err() || !lease.live() {
@@ -415,12 +420,110 @@ impl<B: Backend> Engine<B> {
         if !self.state.as_ref().is_some_and(|s| s.published) || self.backend.externally_blocked() { return; }
         // No translation flush, endpoint/host command, IRQ ACK or reclamation.
         // If power/clock is uncertain, keep all custody without speculative I/O.
+        // Blocking is safe whatever the endpoint did, so these stores check only power and clocks, as the fault
+        // boundary's block does (fault.rs): the owner may have left bus mastering on, which the full check refuses.
+        let trace = &mut self.trace;
         let _ = (|| {
-            let mut a = Access::new(&mut self.backend, lease, true,&mut self.trace)?;
-            a.write_dart(0xc20, 1)?;
-            a.write_dart(0x1000, 0)?;
+            let mut r = Released::new(&mut self.backend)?;
+            trace.attempted();
+            r.block_store(0xc20, 1)?;
+            trace.attempted();
+            r.block_store(0x1000, 0)?;
             Ok::<(), Error>(())
         })();
+    }
+    /// Proven release (DRIVER-RESTART.md section 3), for a sealed map-capable owner whose View is gone. It reads
+    /// only the PCIe power, clock and port registers the kernel trusts, never the endpoint (it may be unpowered):
+    /// 1. the owned stream reads blocked (the seal's DART stores took effect);
+    /// 2. bus mastering stops at the root port: COMMAND back to its claim-time 2 (memory space only), read back.
+    ///    A bridge without BME forwards no request from bus 1 upstream, so no DMA or MSI reaches the DART;
+    /// 3. the SID is flushed, then its TTBR and TCR return to the boot values, flushed again;
+    /// 4. the port's MSI and RID2SID registers return to the claim's baseline, read back;
+    /// 5. only then are the tables, maps and metadata freed and the phase made Fresh for the next generation.
+    /// Any failure keeps the seal and everything it retains, as before.
+    pub fn release(&mut self, lease: &Lease) -> Result<(), Error> {
+        if self.owner != lease.owner || self.epoch != lease.epoch || self.phase != Phase::Sealed || self.cold.is_some() || lease.live() {
+            return Err(Error::AccessDenied);
+        }
+        let state = self.state.as_ref().filter(|s| s.published).ok_or(Error::NotFound)?;
+        let routes = state.baseline.as_ref().ok_or(Error::NotFound)?.routes;
+        let mut r = Released::new(&mut self.backend)?;
+        if r.read(Register::Dart(0x1000))? != 0 || r.read(Register::Dart(0xc00))? & 1 != 0 { return Err(Error::Busy); }
+        r.store(Register::Config(0, 4), 2)?;
+        if r.read(Register::Config(0, 4))? & 0xffff != 2 { return Err(Error::Busy); }
+        r.flush()?;
+        r.store(Register::Dart(0x1400), 0)?;
+        r.store(Register::Dart(0x1000), 1)?;
+        r.flush()?;
+        if r.read(Register::Dart(0x1400))? != 0 || r.read(Register::Dart(0x1000))? != 1 || r.read(Register::Dart(0xc00))? & 1 != 0 { return Err(Error::Busy); }
+        for offset in [0x124, 0x128, 0x168] {
+            if r.read(Register::Port(offset))? != 0 { r.store(Register::Port(offset), 0)?; }
+            if r.read(Register::Port(offset))? != 0 { return Err(Error::Busy); }
+        }
+        for (i, &route) in routes.iter().enumerate() {
+            let at = Register::Port(0x828 + i as u16 * 4);
+            if r.read(at)? != route { r.store(at, route)?; }
+            if r.read(at)? != route { return Err(Error::Busy); }
+        }
+        // Nothing can reach these tables now: free them, the maps' memory and the metadata charge.
+        let mut state = self.state.take().unwrap();
+        state.published = false;
+        drop(state);
+        self.phase = Phase::Fresh; self.owner = 0; self.epoch = 0;
+        self.generation = self.generation.checked_add(1).ok_or(Error::NoResources)?;
+        Ok(())
+    }
+}
+
+/// The release's register access: before and after every read or store, PCIe power on, clocks running, port
+/// out of reset; nothing about the link or the endpoint. One fixed 2 s budget.
+struct Released<'a, B> { io: &'a mut B, last: u64, until: u64 }
+impl<'a, B: Backend> Released<'a, B> {
+    fn new(io: &'a mut B) -> Result<Self, Error> {
+        let now = io.now();
+        Ok(Self { io, last: now, until: now.checked_add(LIMIT_NS).ok_or(Error::TimedOut)? })
+    }
+    fn guard(&mut self) -> Result<[u32; 7], Error> {
+        let now = self.io.now();
+        if now < self.last || now >= self.until { return Err(Error::TimedOut); }
+        self.last = now;
+        let mut words = [0; 7];
+        for (i, offset) in POWER.into_iter().enumerate() {
+            words[i] = self.io.read(Register::Power(offset))?;
+            if words[i] & 255 != 255 || words[i] & ((1 << 31) | (1 << 28) | (1 << 11) | (1 << 10)) != 0 { return Err(Error::Busy); }
+        }
+        for (i, offset) in [0x800, 0x804, 0x814].into_iter().enumerate() {
+            words[4 + i] = self.io.read(Register::Port(offset))?;
+            if words[4 + i] == u32::MAX || words[4 + i] & 1 == 0 { return Err(Error::Busy); }
+        }
+        Ok(words)
+    }
+    fn read(&mut self, r: Register) -> Result<u32, Error> {
+        let before = self.guard()?;
+        let value = self.io.read(r)?;
+        if self.guard()? != before { return Err(Error::Busy); }
+        Ok(value)
+    }
+    fn store(&mut self, r: Register, value: u32) -> Result<(), Error> {
+        let before = self.guard()?;
+        self.io.barrier();
+        self.io.released_store(r, value)?;
+        if self.guard()? != before { return Err(Error::Busy); }
+        Ok(())
+    }
+    /// The seal's stream block, through the ordinary DART store.
+    fn block_store(&mut self, offset: u16, value: u32) -> Result<(), Error> {
+        let before = self.guard()?;
+        self.io.barrier();
+        self.io.store(Register::Dart(offset), value)?;
+        if self.guard()? != before { return Err(Error::Busy); }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        self.store(Register::Dart(0x80), 0x100)?;
+        while self.read(Register::Dart(0x80))? & (1 << 31) != 0 {}
+        self.io.barrier();
+        Ok(())
     }
 }
 
