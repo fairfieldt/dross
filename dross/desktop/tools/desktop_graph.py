@@ -227,7 +227,7 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     image_time = f'%image-time={when}' if when else ''
     unlisted = {e.program for e in shipped.entries if not e.listed}
     apps = joined('@module/apps.conf=apps', ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
-    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network').replace(' ', ',')
+    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network,net/resolve:resolver').replace(' ', ',')
     tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network').replace(' ', ',')
     writable = ' %writable=1' if data.get('writable', True) else ''
     key_kind, key_path = data.get('ssh-hostkey', 'openssh:/etc/test-hostkey').split(':', 1)
