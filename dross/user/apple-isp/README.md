@@ -28,8 +28,8 @@ backend of the [camera service](../camera/PROTOCOL.md). References: Asahi Linux'
    it wants; it is given the IPC buffer (at the top of its heap), that memory and the platform ID; it returns
    the table of its seven message channels.
 5. Commands go on the `IO` channel as packed structures in the IPC buffer. The firmware asks for more memory
-   on `SHAREDMALLOC`, logs on `TERMINAL` and returns buffers on `BUF_T2H`; this program handles those when the
-   mailbox interrupt fires (enabled once the firmware is up, as in Linux).
+   on `SHAREDMALLOC`, logs on `TERMINAL` and returns buffers on `BUF_T2H`; this program polls those every
+   millisecond while a session is on.
 6. Load the sensor's calibration file, select firmware configuration 0 (the whole 1920x1920 sensor), crop and
    scale to the mode asked for, hand over sixteen metadata buffers and four frame buffers, start the channel.
 7. Frames come back as NV12. The newest finished frame waits for the client; older ones go straight back.
@@ -76,6 +76,9 @@ Logs describe frames by statistics (size, mean and range of luma, mean chroma, t
 - Manual exposure and white-balance values: the firmware's commands for them are not known. The service offers
   the known ones (auto-exposure on and off, scene white balance, the low-light frame-rate floor and the lights'
   mains frequency); zoom and face detection are not offered.
+- Interrupts: the firmware's mailbox interrupt is granted but unused; the program polls. With the interrupt
+  enabled and waited on (branch `m2/camera-irq`), streams stopped after about 31 frames on hallow
+  (results/apple-m2/m2-camera/run-280-93e95f472).
 - Reading the firmware's per-frame metadata (exposure time, gain).
 - `isp_sys` through `apple-pmgr` rather than the kernel.
 - Suspend and resume.
