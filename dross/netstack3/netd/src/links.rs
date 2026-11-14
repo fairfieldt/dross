@@ -55,16 +55,6 @@ pub struct Links {
     tuns: Vec<Tun>,
     configs: Vec<Config>,
 }
-impl Links {
-    /// DIAGNOSTIC: each link's queued packets for its driver, drops, and up state.
-    pub fn diag(&self) -> String {
-        let mut out = String::new();
-        for t in &self.tuns {
-            out.push_str(&alloc::format!(" {} tx {} dropped {} up {}", t.name, t.tx.len(), t.dropped, t.up()));
-        }
-        out
-    }
-}
 
 fn errno(e: NetError) -> i64 {
     match e {
