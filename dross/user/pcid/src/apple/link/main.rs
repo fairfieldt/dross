@@ -193,13 +193,18 @@ mod target {
         let mut waited = 0u64;
         loop {
             match hardware.dma_group_state() {
-                None | Some(s::GROUP_FREE) => {
+                Some(Err(error)) => {
+                    // Not silently: on #283 a syscall-number clash made every query fail and the wait never ran.
+                    println!("apple-pcie-link: restart without handoff: DMA group state unavailable ({error:?}); not waiting for the release");
+                    return;
+                }
+                None | Some(Ok(s::GROUP_FREE)) => {
                     if waited > 0 {
                         println!("apple-pcie-link: restart without handoff: DMA group released after {waited} ms");
                     }
                     return;
                 }
-                Some(state) => {
+                Some(Ok(state)) => {
                     if waited == 5_000 {
                         println!("apple-pcie-link: restart without handoff: DMA group not released (state {state}); the link stays untouched");
                     }

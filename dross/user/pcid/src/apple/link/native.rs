@@ -868,10 +868,11 @@ impl<P: PinCtrl> Native<P> {
         io::device_fence();
         Some(before)
     }
-    /// Where the kernel's DMA group stands (abi pcie_dependent GROUP_STATE), or None on a kernel without the query.
-    pub fn dma_group_state(&self) -> Option<u64> {
+    /// Where the kernel's DMA group stands (abi pcie_dependent GROUP_STATE); None without a SocDma grant, the
+    /// kernel's error if the query fails (an older kernel, or a wrong syscall number: #283's 156 clash).
+    pub fn dma_group_state(&self) -> Option<Result<u64, Error>> {
         let authority = self.dma.as_ref()?.authority()?.as_handle().as_raw();
-        sys::raw(number::PCIE_DEPENDENT, [authority.0 as u64, dross_abi::pcie_dependent::GROUP_STATE, 0, 0, 0, 0]).ok()
+        Some(sys::raw(number::PCIE_DEPENDENT, [authority.0 as u64, dross_abi::pcie_dependent::GROUP_STATE, 0, 0, 0, 0]))
     }
     pub fn cold_mode(&self) -> bool { self.mode.cold() }
     pub fn cold_topology_mode(&self)->bool { self.mode.topology() }
