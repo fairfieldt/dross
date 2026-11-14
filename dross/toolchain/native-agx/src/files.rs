@@ -485,35 +485,39 @@ impl<T: Transport> Files<T> {
     pub fn set_reconnect(&mut self, reconnect: Reconnect<T>) {
         self.reconnect = Some(reconnect);
     }
-    pub fn open(&mut self, source: i32) -> Result<i32> {
-        let mut file = self.descriptors.get(source)?;
-        // Why a device open on a lost connection gets no fresh one: the GPU then only looks absent
-        // (results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1402: windowd's reopen after an owner restart).
+    /// The anchor stands for the device. Once its owner is gone, whatever asks about it first gets it a fresh
+    /// connection through the factory: an open, or the driver's device enumeration, which checks the anchor's
+    /// validity, stat and ioctls before it opens anything (results/apple-m2/m2-gpu/agxd-isolation/
+    /// slot-20261114-1449: windowd's renderer found no device after an owner restart, and never reached an open).
+    /// Other files of the old connection stay lost. Without a factory, nothing changes.
+    pub fn revive(&mut self, fd: i32) -> Result<()> {
+        if self.anchor != Some(fd) {
+            return Ok(());
+        }
+        let file = self.descriptors.get(fd)?;
+        if file.available().is_ok() || file.connection.live().is_ok() {
+            return Ok(());
+        }
+        let Some(reconnect) = self.reconnect.as_mut() else {
+            return Ok(());
+        };
+        // The owner is gone, and every object of the old connection with it: files opened on it fail as a
+        // lost device. The anchor, as for a new device, gets a fresh connection.
+        let fresh = Arc::new(File::new(Arc::new(reconnect()?), true));
         #[cfg(target_os = "dross")]
-        if file.available().is_err() && (self.reconnect.is_none() || self.anchor != Some(source)) {
-            dross_rt::sys::log(&format!(
-                "native-agx: open of fd {source} on a lost connection: anchor {:?}, reconnect {}",
-                self.anchor,
-                self.reconnect.is_some()
-            ));
-        }
-        if let (Err(error), Some(reconnect)) = (file.available(), self.reconnect.as_mut()) {
-            if self.anchor != Some(source) || file.connection.live().is_ok() {
-                return Err(error);
-            }
-            // The owner is gone, and every object of the old connection with it: files opened on it fail as a
-            // lost device. A new open, as for a new device, gets a fresh connection, which the anchor keeps.
-            let fresh = Arc::new(File::new(Arc::new(reconnect()?), true));
-            #[cfg(target_os = "dross")]
-            dross_rt::sys::log("native-agx: reconnected to a restarted GPU owner");
-            self.descriptors.replace(source, fresh.clone())?;
-            file = fresh;
-        }
+        dross_rt::sys::log("native-agx: reconnected to a restarted GPU owner");
+        self.descriptors.replace(fd, fresh)?;
+        Ok(())
+    }
+    pub fn open(&mut self, source: i32) -> Result<i32> {
+        self.revive(source)?;
+        let file = self.descriptors.get(source)?;
         file.available()?;
         self.descriptors
             .insert(Arc::new(File::new(file.connection.clone(), false)), 0)
     }
     pub fn duplicate(&mut self, fd: i32, minimum: i32) -> Result<i32> {
+        self.revive(fd)?;
         self.descriptors.get(fd)?.available()?;
         self.descriptors.duplicate(fd, minimum)
     }

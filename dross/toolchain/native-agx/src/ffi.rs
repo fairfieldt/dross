@@ -31,7 +31,10 @@ static MAPPINGS: LazyLock<Mutex<BTreeMap<u64, Mapping>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 fn client(fd: i32) -> Result<Operation<NativeTransport>> {
-    FILES.lock().unwrap().acquire(fd)
+    let mut files = FILES.lock().unwrap();
+    // The driver's device enumeration asks about the anchor before it opens one (Files::revive).
+    files.revive(fd)?;
+    files.acquire(fd)
 }
 fn status(result: Result<()>) -> i32 {
     result.map_or_else(|e| -e.0, |_| 0)
