@@ -93,10 +93,52 @@ fn stop_if_asked() {
     sys::exit(0);
 }
 
+/// The Wi-Fi owner's crash release: the kernel signals this notification before it takes the link down
+/// (dross_abi::pcie_dependent). Zero until registered.
+static DEPENDENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static CFG_GRANT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Registers this run with the PCIe group as the link's dependent function; a new run replaces a dead one.
+fn register_dependent(cfg: Handle) {
+    let registered = sys::notify_create().and_then(|notification| {
+        sys::raw(number::PCIE_DEPENDENT, [cfg.0 as u64, dross_abi::pcie_dependent::REGISTER, notification.0 as u64, 1, 0, 0])
+            .map(|_| notification)
+    });
+    match registered {
+        Ok(notification) => {
+            DEPENDENT.store(notification.0, core::sync::atomic::Ordering::Relaxed);
+            CFG_GRANT.store(cfg.0, core::sync::atomic::Ordering::Relaxed);
+            println!("apple-bluetoothd: registered for the link's crash release");
+        }
+        Err(error) => println!("apple-bluetoothd: crash release registration failed {error:?}"),
+    }
+}
+
+/// If the Wi-Fi owner has died and the kernel is about to take the link down: no more BAR access, bus
+/// mastering off, then the ack, which takes the link down before it returns. True if that happened; the
+/// caller then touches nothing until the owner's next GO.
+fn link_going_down() -> bool {
+    let notification = DEPENDENT.load(core::sync::atomic::Ordering::Relaxed);
+    if notification == 0 || !sys::notify_wait(Handle(notification), 0).is_ok_and(|bits| bits & 1 != 0) {
+        return false;
+    }
+    let config = CONFIG.load(core::sync::atomic::Ordering::Relaxed);
+    if config != 0 {
+        // SAFETY: COMMAND in the owned ECAM page, which still answers until the ack.
+        unsafe { store16(config + 4, 2 | 1 << 10) };
+    }
+    let cfg = CFG_GRANT.load(core::sync::atomic::Ordering::Relaxed);
+    let acked = sys::raw(number::PCIE_DEPENDENT, [cfg as u64, dross_abi::pcie_dependent::QUIESCED, 0, 0, 0, 0]);
+    println!("apple-bluetoothd: Wi-Fi owner gone; quiesced for the link release ({acked:?})");
+    true
+}
+
 /// The next message from the owner, answering a stop request while it waits.
 fn receive_or_stop(owner: Handle) -> Result<(u32, u32), Error> {
     loop {
         stop_if_asked();
+        // Waiting already means no BAR access; the ack only lets the release finish.
+        link_going_down();
         match receive(owner, sys::clock() + 500_000_000) {
             Err(Error::TimedOut | Error::ShouldWait) => {}
             other => return other,
@@ -361,6 +403,9 @@ fn session(
     let mut wanted = true;
     loop {
         stop_if_asked();
+        if link_going_down() {
+            return None;
+        }
         // The owner asks us to stop before the chip loses power.
         if let Some(generation) = quiesce_request(owner) {
             return Some(generation);
@@ -449,6 +494,9 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
         return Err(Error::InvalidArgs);
     };
     // The function's ECAM page and BAR room, and the loader's data.
+    if let Some(cfg) = b.handle("cfg") {
+        register_dependent(cfg);
+    }
     let mut windows = Vec::new();
     for (name, base, size) in WINDOWS {
         // SAFETY: the bootstrap's handle, used only here; the mapping is kept for the process's life.
