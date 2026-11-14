@@ -199,6 +199,9 @@ struct Xhci {
     storage_kept: Option<(DmaBuffer, Option<storage::Identity>)>,
     /// How many times a disk has come up, so a client can tell it came back (block protocol GENERATION).
     storage_generation: u64,
+    /// This run's part of GENERATION (dross_rt::service::Service::generation): a restarted driver's numbers never repeat
+    /// one an earlier run gave, so its client mounts again even when the disk count starts over.
+    run_generation: u64,
     ethernet: Option<Handle>,
     network: Option<ethernet::Network>,
     /// Keep exact hub/port ancestry, which a route-string nibble can lose for
@@ -491,6 +494,7 @@ impl Xhci {
             storage: None,
             storage_kept: None,
             storage_generation: 0,
+            run_generation: 0,
             ethernet: None,
             network: None,
             devices: (0..=max_slots).map(|_| None).collect(),
@@ -1459,8 +1463,9 @@ pub const CABLE_EVENT: u64 = 1 << 59;
 /// # Safety
 /// As `run_mmio`; `cable` touches only what belongs to this controller.
 pub unsafe fn run_mmio_cable(b: Bootstrap, mmio: Mmio, space: DmaSpace, irq: IrqEvent, cable: &mut dyn Cable,
-    disk: DiskStart) -> i32 {
+    disk: DiskStart, run_generation: u64) -> i32 {
     let mut x = Xhci::init_host(None, mmio, || (space, irq), || {});
+    x.run_generation = run_generation;
     let mut shared = false;
     if let DiskStart::Refused = disk {
         println!("disk: a client may still map an earlier run's window, which this run does not have: not serving the disk");

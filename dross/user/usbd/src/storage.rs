@@ -513,7 +513,7 @@ impl Xhci {
             }
             (1, 4) => {
                 let mut reply = alloc::vec::Vec::from(0i64.to_le_bytes());
-                reply.extend_from_slice(&self.storage_generation.to_le_bytes());
+                reply.extend_from_slice(&(self.run_generation | (self.storage_generation & 0xffff_ffff)).to_le_bytes());
                 sys::channel_write(ch, &reply, &[])
             }
             (1, 3) => {

@@ -104,6 +104,11 @@ impl Port {
         let bytes = handoff::port(self.cable, domain.map(|(_, next)| next), disk.as_ref().map(|(_, d)| d), &self.description.0);
         let handles: Vec<Handle> = domain.map(|(domain, _)| domain).into_iter().chain(disk.map(|(window, _)| window))
             .chain(self.description.1.iter().copied()).collect();
+        // Temporary, for the disk test's refusal case: a run that ends with no handoff, as a crash does.
+        if option_env!("DROSS_APPLE_USB_DROP_HANDOFF").is_some() {
+            println!("apple-usbd: port {}: stopped with no handoff (test build)", self.index);
+            return;
+        }
         match self.service.stopped(&bytes, &handles) {
             Ok(()) => println!("apple-usbd: port {}: stopped for a restart", self.index),
             Err(e) => println!("apple-usbd: port {}: handoff refused: {e:?}", self.index),
@@ -258,7 +263,8 @@ fn main(boot: Handle) -> i32 {
                 None if disk_unknown => usbd::driver::DiskStart::Refused,
                 None => usbd::driver::DiskStart::Fresh,
             };
-            unsafe { usbd::driver::run_mmio_cable(b, mmio, space, irq, port, kept) }
+            let run = port.service.generation(0);
+            unsafe { usbd::driver::run_mmio_cable(b, mmio, space, irq, port, kept, run) }
         }
         None => unsafe { usbd::driver::run_mmio(b, mmio, space, irq) },
     }
