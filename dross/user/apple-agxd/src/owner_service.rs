@@ -83,7 +83,9 @@ fn run(
     // The kernel masks the level interrupt when it fires until it is acked;
     // ack only after a pass has drained the inbox, so a message that arrives
     // meanwhile fires it again.
+    // Measurement only (m2/agxd-measure): AGXD_POLL at build time makes a polling build of the same source.
     let irq = mailbox
+        .filter(|_| option_env!("AGXD_POLL").is_none())
         .and_then(|(resource, source)| sys::irq_bind(resource, source, event, MAILBOX_BIT, 0).ok());
     println!(
         "agx service: completion wakeups {}",
