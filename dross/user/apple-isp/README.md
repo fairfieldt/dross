@@ -57,12 +57,13 @@ the file's SHA-256. The file is never in git. Without it the firmware still runs
 ## Building and trying
 
 ```sh
-# The camera service, the Camera program in the launcher, and a check of the service:
+# Every hallow image has the camera service and the Camera program; this adds a check of the service:
 cargo xtask image hallow --out DIR --quake-data DIR_WITH_PAK0 -- \
-  --address 192.168.0.206/24 --gateway 192.168.0.1 --camera --camera-check '%frames=60'
-# The driver alone: two sessions of eight frames, statistics in the log.
-cargo xtask image hallow ... -- ... --camera-test '%frames=8 %sessions=2 %firmware-log=1'
+  --address 192.168.0.206/24 --gateway 192.168.0.1 --camera-check '%frames=60'
 ```
+
+`camera-check` waits until it is restarted, so on the running machine each `initctl restart camera-check` runs one
+check: a session of 60 frames, then a second start. Statistics go to the kernel log.
 
 `cargo test -p apple-isp` checks the wire formats against the Linux structure sizes. The service, its rules
 and the Camera program run against a fake camera in a VM: `user/camera/test-service.py` and
