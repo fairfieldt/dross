@@ -298,7 +298,7 @@ mod driver {
             },
             _ => None,
         };
-        let mut lazy = Lazy { camera: None, open: &mut open };
+        let mut lazy = Lazy { camera: None, open: &mut open, controls: apple_isp::Controls::default() };
         loop {
             if service.stop_requested() {
                 // init is replacing this program (DRIVER-RESTART.md): leave the camera off and exit, with no handoff.
@@ -338,6 +338,17 @@ mod driver {
     struct Lazy<'a> {
         camera: Option<Camera>,
         open: &'a mut dyn FnMut() -> Result<Camera, String>,
+        /// Kept here until the hardware is first opened.
+        controls: apple_isp::Controls,
+    }
+
+    fn to_service(c: apple_isp::Controls) -> oscar_camera::Controls {
+        oscar_camera::Controls { auto_exposure: c.auto_exposure, scene_white_balance: c.scene_white_balance, low_light: c.low_light,
+            flicker_hz: c.flicker_hz }
+    }
+    fn from_service(c: oscar_camera::Controls) -> apple_isp::Controls {
+        apple_isp::Controls { auto_exposure: c.auto_exposure, scene_white_balance: c.scene_white_balance, low_light: c.low_light,
+            flicker_hz: c.flicker_hz }
     }
     impl Backend for Lazy<'_> {
         fn modes(&self) -> Vec<Mode> {
@@ -346,7 +357,10 @@ mod driver {
         fn start(&mut self, mode: usize) -> oscar_camera::Result<Vec<Handle>> {
             if self.camera.is_none() {
                 match (self.open)() {
-                    Ok(camera) => self.camera = Some(camera),
+                    Ok(mut camera) => {
+                        camera.0.controls = self.controls;
+                        self.camera = Some(camera);
+                    }
                     Err(line) => {
                         println!("isp: the camera could not be opened: {line}");
                         return Err(oscar_camera::Error::Unavailable);
@@ -363,6 +377,25 @@ mod driver {
         }
         fn stop(&mut self) {
             if let Some(camera) = &mut self.camera { camera.stop(); }
+        }
+        fn controls(&self) -> oscar_camera::Controls {
+            to_service(self.controls)
+        }
+        fn set_controls(&mut self, controls: oscar_camera::Controls) -> oscar_camera::Result<oscar_camera::Controls> {
+            let wanted = from_service(controls);
+            if let Some(camera) = &mut self.camera {
+                if let Err(line) = camera.0.set_controls(wanted) {
+                    // A session keeps what it had; the next one starts with the change.
+                    println!("isp: controls: {line}");
+                    camera.0.controls = wanted;
+                    self.controls = wanted;
+                    return Err(oscar_camera::Error::Unavailable);
+                }
+            }
+            self.controls = wanted;
+            println!("isp: controls: auto-exposure {}, scene white balance {}, low light {}, flicker {} Hz", wanted.auto_exposure,
+                wanted.scene_white_balance, wanted.low_light, wanted.flicker_hz);
+            Ok(controls)
         }
     }
 

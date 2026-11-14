@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! OCAM/OSCP v1. Only a START reply carries handles: one read-only Memory per frame buffer.
-use crate::{Error, FrameInfo, MAX_BUFFERS, MAX_MODES, MAX_WAIT_MS, Mode, Result, Status};
+use crate::{Controls, Error, FrameInfo, MAX_BUFFERS, MAX_MODES, MAX_WAIT_MS, Mode, Result, Status};
 use alloc::{vec, vec::Vec};
 use dross_rt::protocol::{frame::{Frame, Header}, schema as s};
 
@@ -13,6 +13,8 @@ pub enum Request {
     /// The next frame, waiting up to this many milliseconds. The previous frame's buffer is given back.
     Frame(u32),
     Stop,
+    Controls,
+    SetControls(Controls),
 }
 impl Request {
     pub fn ordinal(&self) -> u32 {
@@ -22,6 +24,8 @@ impl Request {
             Self::Start(_) => s::CAMERA_START,
             Self::Frame(_) => s::CAMERA_FRAME,
             Self::Stop => s::CAMERA_STOP,
+            Self::Controls => s::CAMERA_CONTROLS,
+            Self::SetControls(_) => s::CAMERA_SET_CONTROLS,
         }
     }
 }
@@ -33,6 +37,8 @@ pub enum Reply {
     Started(Mode, u32),
     Frame(FrameInfo),
     Stopped,
+    /// The camera's controls, as they now are (for SET_CONTROLS, after the change).
+    Controls(Controls),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestPacket {
@@ -89,6 +95,17 @@ fn put_mode(body: &mut Vec<u8>, mode: &Mode) {
         body.extend_from_slice(&word.to_le_bytes());
     }
 }
+fn put_controls(body: &mut Vec<u8>, c: &Controls) {
+    for word in [c.auto_exposure as u32, c.scene_white_balance as u32, c.low_light as u32, c.flicker_hz] {
+        body.extend_from_slice(&word.to_le_bytes());
+    }
+}
+fn get_controls(b: &[u8]) -> Result<Controls> {
+    if b.len() != 16 || (0..3).any(|i| u32le(b, i * 4) > 1) { return Err(Error::Malformed); }
+    let controls = Controls { auto_exposure: u32le(b, 0) == 1, scene_white_balance: u32le(b, 4) == 1, low_light: u32le(b, 8) == 1,
+        flicker_hz: u32le(b, 12) };
+    if controls.valid() { Ok(controls) } else { Err(Error::Malformed) }
+}
 fn get_mode(b: &[u8], at: usize) -> Result<Mode> {
     let mode = Mode { width: u32le(b, at), height: u32le(b, at + 4), stride: u32le(b, at + 8), format: u32le(b, at + 12),
         frame_bytes: u32le(b, at + 16), millihertz: u32le(b, at + 20) };
@@ -98,7 +115,9 @@ fn get_mode(b: &[u8], at: usize) -> Result<Mode> {
 pub fn encode_request(value: &RequestPacket) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     match value.request {
-        Request::Describe | Request::Status | Request::Stop => (),
+        Request::Describe | Request::Status | Request::Stop | Request::Controls => (),
+        Request::SetControls(controls) if controls.valid() => put_controls(&mut body, &controls),
+        Request::SetControls(_) => return Err(Error::Malformed),
         Request::Start(mode) => body.extend_from_slice(&mode.to_le_bytes()),
         Request::Frame(wait) => body.extend_from_slice(&wait.min(MAX_WAIT_MS).to_le_bytes()),
     }
@@ -114,7 +133,9 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<RequestPacket> {
         s::CAMERA_START if b.len() == 4 && (u32le(b, 0) as usize) < MAX_MODES => Request::Start(u32le(b, 0)),
         s::CAMERA_FRAME if b.len() == 4 && u32le(b, 0) <= MAX_WAIT_MS => Request::Frame(u32le(b, 0)),
         s::CAMERA_STOP if b.is_empty() => Request::Stop,
-        0..=4 => return Err(Error::Malformed),
+        s::CAMERA_CONTROLS if b.is_empty() => Request::Controls,
+        s::CAMERA_SET_CONTROLS => Request::SetControls(get_controls(b)?),
+        0..=6 => return Err(Error::Malformed),
         _ => return Err(Error::Unsupported),
     };
     Ok(RequestPacket { request_id: f.header.request_id, request })
@@ -147,6 +168,7 @@ pub fn encode_reply(value: &ReplyPacket) -> Result<(Vec<u8>, usize)> {
                     body.extend_from_slice(&info.timestamp.to_le_bytes());
                 }
                 (s::CAMERA_STOP, Reply::Stopped) => (),
+                (s::CAMERA_CONTROLS | s::CAMERA_SET_CONTROLS, Reply::Controls(controls)) if controls.valid() => put_controls(&mut body, controls),
                 _ => return Err(Error::Malformed),
             }
         }
@@ -174,6 +196,7 @@ pub fn decode_reply(bytes: &[u8], handles: usize) -> Result<ReplyPacket> {
             s::CAMERA_FRAME if b.len() == 20 && (u32le(b, 0) as usize) < MAX_BUFFERS =>
                 Reply::Frame(FrameInfo { buffer: u32le(b, 0), sequence: u64le(b, 4), timestamp: u64le(b, 12) }),
             s::CAMERA_STOP if b.is_empty() => Reply::Stopped,
+            s::CAMERA_CONTROLS | s::CAMERA_SET_CONTROLS => Reply::Controls(get_controls(b)?),
             _ => return Err(Error::Malformed),
         })
     };
@@ -185,7 +208,9 @@ mod tests {
     use super::*;
     #[test]
     fn requests_round_trip_and_reject_bad_bodies() {
-        for (id, request) in [Request::Describe, Request::Status, Request::Start(2), Request::Frame(500), Request::Stop].into_iter().enumerate() {
+        let dim = Controls { low_light: false, flicker_hz: 50, ..Controls::default() };
+        for (id, request) in [Request::Describe, Request::Status, Request::Start(2), Request::Frame(500), Request::Stop, Request::Controls,
+            Request::SetControls(dim)].into_iter().enumerate() {
             let packet = RequestPacket { request_id: id as u64 + 1, request };
             let bytes = encode_request(&packet).unwrap();
             assert_eq!(decode_request(&bytes, 0), Ok(packet));
@@ -196,6 +221,10 @@ mod tests {
         let mut start = encode_request(&RequestPacket { request_id: 1, request: Request::Start(0) }).unwrap();
         start[32] = MAX_MODES as u8;
         assert_eq!(decode_request(&start, 0), Err(Error::Malformed));
+        assert!(encode_request(&RequestPacket { request_id: 1, request: Request::SetControls(Controls { flicker_hz: 55, ..dim }) }).is_err());
+        let mut set = encode_request(&RequestPacket { request_id: 1, request: Request::SetControls(dim) }).unwrap();
+        set[32] = 2;
+        assert_eq!(decode_request(&set, 0), Err(Error::Malformed));
         let unknown = packet(s::KIND_REQUEST, 9, 1, &[], 0).unwrap();
         assert_eq!(decode_request(&unknown, 0), Err(Error::Unsupported));
         let mut other = encode_request(&RequestPacket { request_id: 1, request: Request::Status }).unwrap();
@@ -211,6 +240,9 @@ mod tests {
             (s::CAMERA_START, Ok(Reply::Started(mode, 4)), 4),
             (s::CAMERA_FRAME, Ok(Reply::Frame(FrameInfo { buffer: 3, sequence: 9, timestamp: 123_456_789 })), 0),
             (s::CAMERA_STOP, Ok(Reply::Stopped), 0),
+            (s::CAMERA_CONTROLS, Ok(Reply::Controls(Controls::default())), 0),
+            (s::CAMERA_SET_CONTROLS, Ok(Reply::Controls(Controls { auto_exposure: false, ..Controls::default() })), 0),
+            (s::CAMERA_SET_CONTROLS, Err(Error::Unsupported), 0),
             (s::CAMERA_START, Err(Error::Busy), 0),
             (s::CAMERA_FRAME, Err(Error::TimedOut), 0),
             (s::CAMERA_START, Err(Error::Denied), 0),

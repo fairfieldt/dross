@@ -2,7 +2,7 @@
 //! The session state machine against a simulated ISP firmware: the three GPIO handshakes, the channel
 //! table, command acknowledgement, memory requests, buffer exchange at 30 frames a second, suspend.
 use apple_isp::{
-    ACK, BUFFER_RENDER, Buffer, CHANNEL_DESCRIPTION_BYTES, IMX558, MAGIC_READY, MAGIC_REQUEST, MESSAGE_BYTES, POOL_META,
+    ACK, BUFFER_RENDER, Buffer, CHANNEL_DESCRIPTION_BYTES, Controls, IMX558, MAGIC_READY, MAGIC_REQUEST, MESSAGE_BYTES, POOL_META,
     decode_buffers, encode_buffers,
     engine::{Block, CONTROL, Engine, Hw, Memory, Owner, POWER_SETS, RUN, STATUS},
     get32, get64,
@@ -383,6 +383,31 @@ fn two_sessions_stream_and_leave_the_camera_off() {
     assert!(allocations > 0);
     assert_eq!((engine.hw.frame_maps, engine.sessions, engine.hw.opens), (2, 2, 2));
     assert!(!engine.hw.log.iter().any(|l| l.contains("session 2") && l.contains("module")));
+}
+
+#[test]
+fn controls_apply_at_start_and_change_a_running_session() {
+    let mut engine = Engine::new(Sim::new(), HEAP_TOP, 14, None);
+    engine.session_start(&IMX558[0]).unwrap();
+    let opcodes = |engine: &Engine<Sim>| engine.hw.commands.clone();
+    // Defaults: low light (15 frames a second floor), 60 Hz, scene white balance on; auto-exposure is already on.
+    let started = opcodes(&engine);
+    assert!(started.contains(&0x020a) && started.contains(&0x8212) && started.contains(&0x0b18));
+    assert!(!started.contains(&0x0200) && !started.contains(&0x0201));
+    let before = started.len();
+    engine.set_controls(Controls { auto_exposure: false, low_light: false, ..Controls::default() }).unwrap();
+    // Only what changed: the frame-rate floor and auto-exposure off.
+    assert_eq!(opcodes(&engine)[before..], [0x020a, 0x0201]);
+    assert!(engine.set_controls(Controls { flicker_hz: 55, ..Controls::default() }).is_err());
+    engine.session_stop().unwrap();
+    off(&mut engine);
+    // Kept for the next session, and sent without one.
+    let stopped = opcodes(&engine).len();
+    engine.set_controls(Controls { flicker_hz: 50, ..engine.controls }).unwrap();
+    assert_eq!(opcodes(&engine).len(), stopped);
+    engine.session_start(&IMX558[0]).unwrap();
+    assert!(opcodes(&engine)[stopped..].contains(&0x0201));
+    engine.session_stop().unwrap();
 }
 
 #[test]
