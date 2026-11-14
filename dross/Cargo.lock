@@ -460,6 +460,7 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "oscar-ip-link",
  "spin",
 ]
 
@@ -648,6 +649,10 @@ dependencies = [
 
 [[package]]
 name = "oscar-ethernet"
+version = "0.1.0"
+
+[[package]]
+name = "oscar-ip-link"
 version = "0.1.0"
 
 [[package]]

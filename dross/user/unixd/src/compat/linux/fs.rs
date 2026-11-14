@@ -148,6 +148,7 @@ pub enum Kind {
     Pty(Arc<super::unix::pty::End>),
     Net(Arc<super::unix::net::Socket>),
     Netlink(Arc<super::unix::netlink::Netlink>),
+    Tun(Arc<super::unix::tun::Tun>),
     Channel(Arc<super::unix::channel::Stream>),
     Epoll(Arc<super::unix::epoll::Epoll>),
     Null,
@@ -427,6 +428,7 @@ impl File {
             Kind::Pty(end) => end.poll(me, events),
             Kind::Net(socket) => socket.poll(me, events),
             Kind::Netlink(netlink) => netlink.poll(me, events),
+            Kind::Tun(tun) => tun.poll(me, events),
             Kind::Channel(stream) => stream.poll(me, events),
             Kind::Epoll(epoll) => epoll.poll(me) & events,
             Kind::Stream(e) => e.poll(me, events),
@@ -455,6 +457,7 @@ impl File {
             Kind::Pty(end) => end.unpoll(me),
             Kind::Net(socket) => socket.unpoll(me),
             Kind::Netlink(netlink) => netlink.unpoll(me),
+            Kind::Tun(tun) => tun.unpoll(me),
             Kind::Channel(stream) => stream.unpoll(me),
             Kind::Epoll(epoll) => epoll.unpoll(me),
             Kind::Stream(e) => e.unpoll(me),
@@ -474,6 +477,7 @@ impl File {
                 message.truncate(buf_len);
                 message
             }),
+            Kind::Tun(tun) => tun.read(buf_len, self.nonblocking()),
             Kind::Epoll(_) => Err(EINVAL),
             Kind::Channel(stream) => stream.read(buf_len, self.nonblocking()),
             Kind::Node(node) => {
@@ -608,6 +612,7 @@ impl File {
             Kind::Pty(end) => end.write(data, self.nonblocking()),
             Kind::Net(socket) => socket.write(data, self.nonblocking()),
             Kind::Netlink(netlink) => netlink.write(data),
+            Kind::Tun(tun) => tun.write(data, self.nonblocking()),
             Kind::Epoll(_) => Err(EINVAL),
             Kind::Channel(stream) => stream.write(data, self.nonblocking()),
             Kind::Node(node) => {
@@ -1523,6 +1528,14 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             if let Kind::Pty(end) = &f.kind {
                 if !matches!(a[1], 0x5421 | 0x5451 | 0x5450) {
                     return end.ioctl(p, a[1] as u32 as u64, a[2]);
+                }
+            }
+            if !matches!(a[1], 0x5421 | 0x5451 | 0x5450) {
+                if let Kind::Tun(tun) = &f.kind {
+                    return tun.ioctl(p, a[1] as u32 as u64, a[2]);
+                }
+                if super::unix::links::takes_interface_ioctls(&f) && super::unix::links::interface_request(a[1] as u32 as u64) {
+                    return super::unix::links::interface_ioctl(p, a[1] as u32 as u64, a[2]);
                 }
             }
             match a[1] {

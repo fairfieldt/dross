@@ -13,6 +13,7 @@ mod legacy;
 mod native;
 mod observer;
 mod query;
+mod links;
 mod second;
 mod seed;
 mod service;

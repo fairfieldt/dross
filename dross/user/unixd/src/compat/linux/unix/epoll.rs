@@ -205,6 +205,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 | Kind::Listener(_)
                 | Kind::Net(_)
                 | Kind::Netlink(_)
+                | Kind::Tun(_)
                 | Kind::Pty(_)
                 | Kind::Channel(_)
                 | Kind::EventFd(..)

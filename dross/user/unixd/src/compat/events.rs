@@ -83,14 +83,22 @@ impl Signals {
     }
     pub fn refresh(&self) {
         if self.native.is_some() {
-            self.set(u64::MAX, self.native_bits());
+            // Asked under the lock. Asked outside it, an answer could be recorded after a newer one (the monitor's,
+            // say, after a reader's that had just emptied the channel), leaving the bits saying readable over an
+            // empty channel; a message then arriving changed nothing, so no waiter was woken, and an edge-triggered
+            // epoll (Go's) waited for good with data there: tailscaled's TUN reads stalled so
+            // (results/net-tun-unixd/diag/stall-3).
+            self.apply(u64::MAX, || self.native_bits());
         }
     }
     pub fn set(&self, mask: u64, bits: u64) {
+        self.apply(mask, || bits);
+    }
+    fn apply(&self, mask: u64, bits: impl FnOnce() -> u64) {
         let waiters = {
             let mut state = self.inner.lock();
             let before = state.bits;
-            state.bits = (before & !mask) | (bits & mask);
+            state.bits = (before & !mask) | (bits() & mask);
             if state.bits == before {
                 return;
             }
