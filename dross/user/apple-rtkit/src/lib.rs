@@ -469,17 +469,6 @@ impl Rtkit {
         }
         Some(rt)
     }
-    /// Forget a boot that has ended (the owner stopped the coprocessor), ready for the next one.
-    /// Buffers stay: a firmware that asks again for the same ones gets the same ones.
-    pub fn restarted(&mut self) {
-        self.ap = 0;
-        self.iop = 0;
-        self.started = 0;
-        self.endpoints = [0; 8];
-        self.syslog_layout = None;
-        self.messages.clear();
-    }
-    /// Whether firmware messages are queued and not yet handled: a handoff waits until they are.
     pub fn has_queued(&self) -> bool {
         !self.messages.is_empty()
     }
