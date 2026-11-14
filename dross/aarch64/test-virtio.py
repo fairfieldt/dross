@@ -840,7 +840,8 @@ def tray(work, accel):
 def recorder(work, accel):
     """The Recorder app against the fake microphone (audiod's mic-fake): Enter presses Record, the microphone state
     goes in use, Enter presses Stop, and `Recording 1.wav` on the disk is a mono 48 kHz WAV of the fake's 1 kHz tone
-    as long as the recording ran. A second take becomes `Recording 2.wav`. Needs `cargo build --release --target
+    as long as the recording ran. During the first take the fake is restarted (`initctl restart mic-fake`): the
+    recording carries on through it with a short silence. A second take becomes `Recording 2.wav`. Needs `cargo build --release --target
     aarch64-unknown-none -p audiod --features native --bin mic-fake` and, in desktop/, the same for oscar-recorder
     (--features app), oscar-launcher and oscar-desktop-native (--features native)."""
     import struct
@@ -850,12 +851,15 @@ def recorder(work, accel):
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     home = work / 'disk-root'
     (home / 'home').mkdir(parents=True)
+    # Once the first take has begun, restart the microphone service under it.
+    (home / 'restart.sh').write_text('while ! ls /disk/home/.Recording* > /dev/null 2>&1; do sleep 1; done\nsleep 1\n'
+                                     '/usr/bin/initctl restart mic-fake\necho restart: $?\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     apps = work / 'apps.conf'
     # Recorder has the microphone reach; Notepad, beside it, has files only and gets no microphone handle.
     apps.write_text('recorder oscar-recorder native 320x132 files,microphone Recorder\n')
-    conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\n'
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\nmount root /disk\n'
             'broker @micadmin=admin/microphone @fsadmin=admin/files @services=view/desktop '
             '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
@@ -863,7 +867,8 @@ def recorder(work, accel):
             # The launcher connects a program's services when it starts it: the files must be there by then.
             + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home\n'
             'require fsready 60000 7265616479\n'
-            'native mic-fake @micadmin=services\n'
+            'service mic-fake @micadmin=services\n'
+            'start /bin/busybox sh /disk/restart.sh\n'
             f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
             f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps '
             f'@module/oscar-recorder=module/oscar-recorder {fonts} %start=recorder\n'
@@ -871,7 +876,7 @@ def recorder(work, accel):
     modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'), ('apps.conf', apps),
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-recorder']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
-    guest = Guest(work, conf, accel=accel, rootfs=False, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
+    guest = Guest(work, conf, accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
                   arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
                              '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
     seconds = [3.0, 1.5]
@@ -883,6 +888,9 @@ def recorder(work, accel):
             # Record is the window's default button: Enter presses it, and Stop after it.
             monitor_command(socket_path, 'sendkey ret')
             guest.wait_for(b'mic-fake: capturing', 20)
+            if take == 1:
+                guest.wait_for(b'mic-fake: carried over, 1 capturing', 30)
+                guest.wait_for(b'restart: 0', 10)
             time.sleep(length)
             monitor_command(socket_path, 'sendkey ret')
             guest.wait_for(b'mic-fake: stopped after', 20)
@@ -914,13 +922,21 @@ def recorder(work, accel):
             raise RuntimeError(f'Recording {take}.wav: format {kind}/{channels}/{rate}/{bits}, {size} of {len(data) - 44} bytes')
         samples = struct.unpack(f'<{size // 2}h', data[44:])
         played = len(samples) / 48000
-        if not length - .7 <= played <= length + 1.5:
+        # The longest silence: the restart in take 1, nothing to speak of in take 2.
+        gap = run = 0
+        for sample in samples:
+            run = run + 1 if sample == 0 else 0
+            gap = max(gap, run)
+        if take == 1 and not 96 <= gap <= 96000 or take == 2 and gap > 48:
+            raise RuntimeError(f'Recording {take}.wav: its longest silence is {gap} samples')
+        if not length - .7 <= played <= length + (4.5 if take == 1 else 1.5):
             raise RuntimeError(f'Recording {take}.wav holds {played:.2f} s for a {length} s recording')
         # The fake's wave: peak 3277, 1 kHz, so 2000 zero crossings a second.
         crossings = sum(1 for a, b in zip(samples, samples[1:]) if (a < 0) != (b < 0))
-        if not 3200 <= max(samples) <= 3277 or abs(crossings / played - 2000) > 40:
+        if not 3200 <= max(samples) <= 3277 or abs(crossings / (played - gap / 48000) - 2000) > 40:
             raise RuntimeError(f'Recording {take}.wav: peak {max(samples)}, {crossings / played:.0f} crossings a second')
-        print(f'ok Recording {take}.wav: {played:.2f} s of the 1 kHz tone, mono 16-bit 48 kHz', flush=True)
+        print(f'ok Recording {take}.wav: {played:.2f} s of the 1 kHz tone, mono 16-bit 48 kHz'
+              + (f', carried through the restart with {gap / 48:.0f} ms of silence' if take == 1 else ''), flush=True)
 
 
 def shell_mic(work, accel):
