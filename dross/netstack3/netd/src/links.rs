@@ -55,6 +55,27 @@ pub struct Links {
     tuns: Vec<Tun>,
     configs: Vec<Config>,
 }
+/// DIAGNOSTIC: packets from the driver, packets written to it, and writes that found its channel full, since the last report.
+pub static DIAG_TUN: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+impl Links {
+    /// DIAGNOSTIC: each link's queued packets for its driver, drops, and up state.
+    pub fn diag(&self) -> String {
+        let [rx, tx, full] = DIAG_TUN.each_ref().map(|c| c.swap(0, core::sync::atomic::Ordering::Relaxed));
+        let mut out = alloc::format!(" tun-from-driver {rx} tun-to-driver {tx} tun-full {full}");
+        for t in &self.tuns {
+            out.push_str(&alloc::format!(
+                " {} tx {} dropped {} up {} admin {} info {:?}",
+                t.name,
+                t.tx.len(),
+                t.dropped,
+                t.up(),
+                t.admin,
+                t.state.info.map(|i| (i.up, i.generation))
+            ));
+        }
+        out
+    }
+}
 
 fn errno(e: NetError) -> i64 {
     match e {
@@ -201,6 +222,7 @@ impl Tun {
                             }
                             Message::Packet { family, bytes, .. } => {
                                 let family = if family == 4 { Family::Ipv4 } else { Family::Ipv6 };
+                                DIAG_TUN[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                                 if engine.tun_receive(self.slot, family, bytes).is_err() {
                                     self.dropped += 1;
                                 }
@@ -245,8 +267,12 @@ impl Tun {
             match sys::channel_write(self.channel.as_handle().as_raw(), packet, &[]) {
                 Ok(()) => {
                     self.tx.pop_front();
+                    DIAG_TUN[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 }
-                Err(Error::ShouldWait) => break,
+                Err(Error::ShouldWait) => {
+                    DIAG_TUN[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
                 Err(e) => return Err(e),
             }
         }

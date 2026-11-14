@@ -17,6 +17,40 @@ pub fn register(channel: Arc<ChannelEnd>) -> Result<(), dross_abi::Error> {
     *service = Some(channel);
     Ok(())
 }
+/// DIAGNOSTIC ONLY (scratch commit): live UDP sockets, and when they were last reported.
+static DIAG_SOCKETS: Mutex<Vec<alloc::sync::Weak<Socket>>> = Mutex::new(Vec::new());
+static DIAG_LAST: AtomicU64 = AtomicU64::new(0);
+/// Every 5 s, from whatever request comes then: each UDP socket's requests and try-agains since, the readiness bits
+/// unixd last saw on its channel, how many wait on them, whether the monitor watches them; and the TUN files.
+fn diag_report() {
+    let now = time::now_ns();
+    let last = DIAG_LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 5_000_000_000
+        || DIAG_LAST.compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let sockets: Vec<Arc<Socket>> = {
+        let mut all = DIAG_SOCKETS.lock();
+        all.retain(|w| w.strong_count() != 0);
+        all.iter().filter_map(alloc::sync::Weak::upgrade).collect()
+    };
+    let mut line = alloc::format!("unixd: DIAG {} ms", (now - last) / 1_000_000);
+    for (i, s) in sockets.iter().enumerate() {
+        let [requests, again_read, again_write] = s.diag.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        if requests == 0 && again_read == 0 && again_write == 0 {
+            continue;
+        }
+        let (bits, actual, waiters, watched) = s.endpoint.signals().diag();
+        line.push_str(&alloc::format!(
+            " | udp{i} req {requests} again r {again_read} w {again_write} bits {bits:#x} actual {actual:#x} waiters {waiters} watched {watched} busy {} dead {}",
+            s.busy.with(|b| *b),
+            s.dead.load(Ordering::Relaxed)
+        ));
+    }
+    line.push_str(&super::tun::diag());
+    crate::println!("{line}");
+}
 /// A new channel to netd's ONET service: `ONET`, `kind` and three zero bytes, then `payload`, with the other end. This end.
 pub(super) fn open(kind: u8, payload: &[u8]) -> Result<Arc<ChannelEnd>, Errno> {
     let service = SERVICE.lock().clone().ok_or(EAFNOSUPPORT)?;
@@ -142,6 +176,8 @@ pub struct Socket {
     /// SO_MARK, which root may set. Only policy routing reads a mark, and netd has none, so it changes nothing, as on a
     /// Linux machine without fwmark rules; tailscaled marks its own sockets this way when it runs with a TUN device.
     mark: core::sync::atomic::AtomicU32,
+    /// DIAGNOSTIC: requests, and try-agains of reads and of writes, since the last report.
+    diag: [AtomicU64; 3],
     kind: Kind,
     /// Anything but TCP: whole messages, each sent to and received from an address.
     datagram: bool,
@@ -168,6 +204,7 @@ impl Socket {
             options: core::sync::atomic::AtomicU32::new(0),
             buffers: [AtomicU64::new(0), AtomicU64::new(0)],
             mark: core::sync::atomic::AtomicU32::new(0),
+            diag: Default::default(),
             kind,
             datagram: kind != Kind::Tcp,
             peer: Mutex::new(None),
@@ -188,6 +225,9 @@ impl Socket {
             &[],
         )?;
         let socket = Arc::new(Self::with_endpoint(endpoint, kind));
+        if kind == Kind::Udp {
+            DIAG_SOCKETS.lock().push(Arc::downgrade(&socket));
+        }
         socket.rpc(0, &[])?;
         Ok(socket)
     }
@@ -198,6 +238,8 @@ impl Socket {
         self.dead.load(Ordering::Acquire)
     }
     pub(super) fn rpc(&self, op: u32, bytes: &[u8]) -> Result<Message, Errno> {
+        self.diag[0].fetch_add(1, Ordering::Relaxed);
+        diag_report();
         if self.dead.load(Ordering::Acquire) {
             return Err(5);
         }
@@ -250,7 +292,11 @@ impl Socket {
             _ => SOCKET_WRITABLE | SOCKET_ERROR | SOCKET_HANGUP,
         };
         loop {
-            match self.rpc(op, bytes) {
+            let result = self.rpc(op, bytes);
+            if result.as_ref().is_err_and(|&e| e == EAGAIN) {
+                self.diag[if matches!(op, 4 | 5 | 13 | 17) { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+            }
+            match result {
                 Err(EAGAIN) if !nonblocking => {
                     if deadline.is_some_and(|deadline| time::now_ns() >= deadline) {
                         return Err(EAGAIN);
