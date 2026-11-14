@@ -203,56 +203,66 @@ fn write_file(root: &mut Directory, path: &str, text: &str) -> Result<(), FileEr
     file.sync(soon())
 }
 
-/// Confirms or puts back a trial, by what stage 1 loaded.
-fn settle(boot: &Bootstrap, root: &mut Directory, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<()> {
+/// Confirms or puts back a trial, by what stage 1 loaded. Needs only the boot partition, so a start whose data disk is
+/// missing or unreadable still settles; returns the line for RESULT, if anything happened.
+fn settle(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<Option<String>> {
     let status = boot_slots::status(fs);
     if !status.trial {
-        return Ok(());
+        return Ok(None);
     }
     match boot.value("slot") {
         Some("trial") => {
-            // Booted OK: init's word on @booted once the data disk is ready, the desktop session has started and SSH
-            // listens. Without the channel (older graphs), TRIAL_OK_SECONDS of this start stands in for it.
+            // Booted OK: init's word on @booted once the desktop session has started and SSH listens. Without the
+            // channel (older graphs), TRIAL_OK_SECONDS of this start stands in for it.
             if let Some(booted) = boot.handle("booted") {
                 println!("boot-update: a trial start; confirming when init reports booted OK");
                 let mut word = [0u8; 16];
-                match sys::channel_read(booted, &mut word, &mut [], sys::after_ms(BOOTED_WAIT_SECONDS * 1000)) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        println!("boot-update: no booted OK from init ({error:?}); leaving the trial for the watchdog");
-                        let _ = write_file(root, RESULT, "trial not confirmed: init never reported booted OK; the next \
-                            start goes back to the previous image\n");
-                        return Ok(());
-                    }
+                if let Err(error) = sys::channel_read(booted, &mut word, &mut [], sys::after_ms(BOOTED_WAIT_SECONDS * 1000)) {
+                    println!("boot-update: no booted OK from init ({error:?}); leaving the trial for the watchdog");
+                    return Ok(Some(String::from("trial not confirmed: init never reported booted OK; the next start \
+                        goes back to the previous image\n")));
                 }
             } else {
                 println!("boot-update: a trial start; confirming after {TRIAL_OK_SECONDS} s");
                 dross_rt::thread::sleep(Duration::from_secs(TRIAL_OK_SECONDS));
             }
             boot_slots::confirm(fs)?;
-            let _ = write_file(root, RESULT, "confirmed: the trial image booted OK and is now the current one\n");
             // apple-watchdog stops stage 1's recovery timer on this.
             if let Some(watchdog) = boot.handle("watchdog") {
                 let _ = sys::channel_write(watchdog, b"ok", &[]);
             }
             println!("boot-update: trial confirmed");
+            Ok(Some(String::from("confirmed: the trial image booted OK and is now the current one\n")))
         }
         Some("previous") => {
             let after = boot_slots::revert(fs)?;
-            let _ = write_file(root, RESULT, &format!("trial failed: stage 1 went back to the previous image, which is \
-                current again; the failed image is dross/failed.bin. {after:?}\n"));
             println!("boot-update: the trial failed; previous image restored as current");
+            Ok(Some(format!("trial failed: stage 1 went back to the previous image, which is current again; the failed \
+                image is dross/failed.bin. {after:?}\n")))
         }
-        other => println!("boot-update: trial marker set, slot {other:?}: leaving it"),
+        other => {
+            println!("boot-update: trial marker set, slot {other:?}: leaving it");
+            Ok(None)
+        }
     }
-    let _ = root.sync(soon());
-    Ok(())
 }
 
-/// Installs a staged image if one is pending; otherwise settles a trial or only reports. The outcome goes to RESULT.
+/// Settles a trial, then installs a staged image if one is pending; otherwise only reports. Outcomes go to RESULT.
+/// The user's files are needed only for the staged image and RESULT: without them (no data disk, or one fsd won't
+/// mount) the trial still settles and this reports the slots.
 fn apply(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<Status> {
-    let mut root = files(boot)?;
-    settle(boot, &mut root, fs)?;
+    let settled = settle(boot, fs)?;
+    let mut root = match files(boot) {
+        Ok(root) => root,
+        Err(error) => {
+            println!("boot-update: no user files ({error}); nothing can be pending");
+            return Ok(boot_slots::status(fs));
+        }
+    };
+    if let Some(text) = settled {
+        let _ = write_file(&mut root, RESULT, &text);
+        let _ = root.sync(soon());
+    }
     let pending = match root.open(PENDING, READ, soon()) {
         Ok(mut file) => String::from_utf8(file.read_to_end(256, soon()).map_err(|e| format!("{PENDING}: {e:?}"))?)
             .map_err(|_| String::from("pending is not text"))?,
