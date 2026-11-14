@@ -32,10 +32,12 @@ READY = 'wait fsready 60000'
 LAUNCHER_STOP_MS = 25000
 # Words a platform or feature group may add to the graph's lines, and its own lines by where they go.
 WORDS = ('broker', 'rules', 'tray-rules', 'fsd', 'netd', 'session', 'launcher', 'tray')
-# drivers: before the disk and network; services: once the disk has been waited for, before the network is;
+# drivers: before the disk and network; disks: right after the data disk's fsd, before SSH, for another disk's server
+# (one that serves a Unix mount must run before anything can touch that mount: a lookup there would wait on it, and
+# init's own file lookups with it); services: once the disk has been waited for, before the network is;
 # late: after the network wait, before the session; after-session; end: how the session ends. SSH starts before the
 # disk is waited for, and neither the disk nor the network stops the boot.
-LINES = ('channels', 'drivers', 'services', 'late', 'after-session', 'end')
+LINES = ('channels', 'drivers', 'disks', 'services', 'late', 'after-session', 'end')
 # `requires` enables other groups with this one; `add.PROGRAM` appends words to the line that starts PROGRAM.
 # `tailscale-state`: where tailscaled keeps the node's keys, if not the data disk (TAILSCALE_STATE).
 KEYS = set(WORDS) | set(LINES) | {'requires', 'add', 'tailscale-state'}
@@ -313,6 +315,7 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
                               # A read-only disk gets no links made (fsd still serves a root an existing link leads to).
                               ' '.join(w for w in words(selected, 'fsd', values).split()
                                        if not (read_only and w.startswith('%link=')))) + writable),
+            *lines(selected, 'disks', values),
             joined('native unix-netd @ethernet=ethernet @netservice=service @netadmin=services @netready=ready',
                    words(selected, 'netd', values)),
             # SSH first, on every image: a root shell needs no data disk, so a disk that fails is one command to look

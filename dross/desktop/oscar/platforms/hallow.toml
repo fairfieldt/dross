@@ -176,11 +176,13 @@ broker = "@sysadmin=admin/system"
 drivers = [
     "service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @sysdisk=block %partition=25F00017-230B-4A7B-8726-AF814DDFAA01 %writable=1",
 ]
-# After the user's fsd and SSH, before the services that read it (the Wi-Fi owner's saved networks).
-services = [
+# Right after the data disk's fsd, before SSH: /system is served before anything can touch it (a lookup into an
+# unserved mount held up init's own file lookups for 150 s in #264). Only the bounded wait comes later, before the
+# services that read it (the Wi-Fi owner's saved networks).
+disks = [
     "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready @sysadmin=services %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %private-only=1 %wifi-root=/wifi %epoch=$boot-epoch",
-    "wait sysready 60000",
 ]
+services = ["wait sysready 60000"]
 
 # OS updates: apple-ans also serves the FAT boot partition (DROSSBOOT) to boot-update, which holds the boot image
 # slots. ship.py --boot stages an image in /system/.dross-boot/update; boot-update installs it, keeping the current one
