@@ -79,7 +79,7 @@ pub fn hold_factory(channel: u32) -> Result<()> {
     FILES.lock().unwrap().set_reconnect(Box::new(move || {
         // Logged: the device then only looks absent (slot-20261114-1319: windowd's reconnect after an owner restart).
         let channel = dross_rt::protocol::gpu::connect(factory).map_err(|error| {
-            dross_rt::println!("native-agx: reconnect through the GPU factory: {error:?}");
+            dross_rt::sys::log(&format!("native-agx: reconnect through the GPU factory: {error:?}"));
             Error::NO_DEVICE
         })?;
         // SAFETY: CONNECT's reply moved this new channel to us alone.
