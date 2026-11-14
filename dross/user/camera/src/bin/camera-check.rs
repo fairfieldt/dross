@@ -48,9 +48,9 @@ fn save(broker: &mut directory::Client, name: &str, pixels: &[u8]) -> Result<(),
 fn run(b: &Bootstrap) -> Result<(), &'static str> {
     let view = b.handle("view").ok_or("no view")?;
     // SAFETY: the bootstrap's handles, used only here.
-    let mut broker = directory::Client::new(unsafe { OwnedHandle::from_raw(view) });
+    let mut broker = directory::Client::resumed(unsafe { OwnedHandle::from_raw(view) });
     if let Some(denied) = b.handle("denied") {
-        let mut other = directory::Client::new(unsafe { OwnedHandle::from_raw(denied) });
+        let mut other = directory::Client::resumed(unsafe { OwnedHandle::from_raw(denied) });
         let mut status = connect(&mut other, STATUS_SERVICE, 150).ok_or("status connect without authority")?;
         if connect(&mut other, SERVICE, 1).is_some() { return Err("a view without camera authority reached the camera"); }
         if status.start(0, deadline()).err() != Some(Error::Denied) { return Err("a status connection could start the camera"); }
