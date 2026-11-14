@@ -123,7 +123,7 @@ impl LegacyDomain {
                 }
                 Master::Isp { control, power, .. } => {
                     // isp_sys feeds the coprocessor and its DARTs. m1n1 leaves it off, and so does the last
-                    // owner's release.
+                    // owner's release when it turned the inner domains off.
                     let power = mem::map_mmio(power, 4);
                     let word = io::read32(power);
                     if !pmgr_state(power, 0xf) { return Err(Error::TimedOut); }
@@ -378,13 +378,12 @@ impl LegacyDomain {
                 }
                 true
             }
-            // The ISP's coprocessor cannot run without its inner power domains (isp_set0..12). Its owner raises
-            // them for the first session and leaves them on: domains 1 and 2 do not come back once turned off
-            // (results/apple-m2/m2-camera/run-277-power*). Released when all thirteen read off, or all read on
-            // and the coprocessor's run bit is clear; its registers are read only then, as with a domain off a
-            // read never returns. The kernel never writes these domains. An owner that died with the
-            // coprocessor running leaves the group reserved. isp_sys stays as it is: the kernel raises it again
-            // (a no-op) when the next owner takes the group.
+            // The ISP's coprocessor cannot run without its inner power domains (isp_set0..12), which its owner
+            // turns off when a session ends and then gives the group back. Released when all thirteen read off,
+            // or all read on and the coprocessor's run bit is clear; its registers are read only then, as with a
+            // domain off a read never returns. The kernel never writes these domains. An owner that died with
+            // the coprocessor running leaves the group reserved. With the domains off the release also turns
+            // isp_sys off (see Drop).
             Master::Isp { control, sets, .. } => {
                 let sets = mem::map_mmio(sets, 0x68);
                 let actual = |index: u64| io::read32(sets + index * 8) >> 4 & 15;
@@ -424,6 +423,21 @@ impl Drop for LegacyDomain {
         if !self.adopted && !self.group.failed.load(Ordering::Acquire) && self.master_stopped() {
             // Dropping the state frees the tables and unpins every mapping.
             *self.state.get_mut() = State { tables: Vec::new(), mappings: Vec::new(), devices: Vec::new() };
+            // With isp_sys left on, the ISP's inner domains 1 and 2 did not come back after a session and the
+            // firmware did not restart (results/apple-m2/m2-camera/run-277*). With all thirteen off, power-cycle
+            // it as Linux does between sessions. The next take raises it and programs the DARTs afresh.
+            if let Master::Isp { power, sets, .. } = self.group.master {
+                let sets = mem::map_mmio(sets, 0x68);
+                if (0..13u64).all(|index| io::read32(sets + index * 8) >> 4 & 15 == 0) {
+                    // The fault handler reads the DARTs' registers, which do not answer without isp_sys. The
+                    // next take enables the line again.
+                    crate::irq::mask_reserved_dart_irq(self.group.irq);
+                    let power = mem::map_mmio(power, 4);
+                    let word = io::read32(power);
+                    let off = pmgr_state(power, 0);
+                    crate::println!("dart: isp_sys power {word:#x} -> {:#x}{}", io::read32(power), if off { "" } else { ": did not turn off" });
+                }
+            }
             self.group.busy.store(false, Ordering::Release);
             crate::println!("dart: group of stream {sid} at {base:#x} released: its master has stopped");
             return;

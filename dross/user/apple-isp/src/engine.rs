@@ -63,8 +63,15 @@ pub trait Hw {
     fn clock(&mut self) -> u64;
     fn sleep(&mut self, ms: u64);
     fn log(&mut self, line: &str);
-    /// New zeroed memory mapped for the firmware, kept for the program's life. Addresses rise from the top
-    /// of the firmware's heap: the first allocation is exactly there.
+    /// Takes the ISP's DMA group for a session: the kernel raises isp_sys, programs the DARTs and maps the
+    /// firmware. Addresses of `allocate` start again at the top of the firmware's heap.
+    fn open(&mut self) -> Result<(), String>;
+    /// Frees every allocation and gives the DMA group back. With the inner domains off the kernel then turns
+    /// isp_sys off, as Linux does between sessions: with it left on the next session could not start. Only
+    /// with the coprocessor stopped. False if anything stayed mapped.
+    fn close(&mut self) -> bool;
+    /// New zeroed memory mapped for the firmware until `close`. Addresses rise from the top of the
+    /// firmware's heap: the first allocation is exactly there.
     fn allocate(&mut self, bytes: usize) -> Result<Memory, String>;
     /// Fresh zeroed memory for one session's frames, each of `bytes`, mapped for the firmware.
     fn map_frames(&mut self, bytes: usize, count: usize) -> Result<Vec<Memory>, String>;
@@ -117,6 +124,8 @@ pub struct Engine<H: Hw> {
     /// The ISP's inner power domains are up: only then do the coprocessor's registers answer. Touching
     /// them before never returns on hardware.
     powered: bool,
+    /// The DMA group is taken (`Hw::open`).
+    open: bool,
     booted: bool,
     identified: bool,
     /// Frames finished in this session.
@@ -129,7 +138,7 @@ impl<H: Hw> Engine<H> {
     pub fn new(hw: H, heap_top: u64, platform: u32, calibration: Option<Vec<u8>>) -> Self {
         Self { hw, heap_top, platform, surfaces: Vec::new(), ipc: None, channels: Vec::new(), command_iova: 0, command_at: 0,
             firmware_log: false, log_lines: 0, meta: Vec::new(), frames: Vec::new(), failed: None, calibration, calibration_iova: 0,
-            streaming: None, powered: false, booted: false, identified: false, sequence: 0, sessions: 0 }
+            streaming: None, powered: false, open: false, booted: false, identified: false, sequence: 0, sessions: 0 }
     }
 
     /// The coprocessor is running. Known only while the ISP is powered; otherwise it cannot be.
@@ -161,7 +170,7 @@ impl<H: Hw> Engine<H> {
         }
     }
 
-    /// Zeroed memory mapped for the firmware: a buffer of that size left from an earlier session, or new.
+    /// Zeroed memory mapped for the firmware: a buffer of that size freed earlier in the session, or new.
     fn allocate(&mut self, bytes: usize) -> Result<Memory, String> {
         let size = bytes.next_multiple_of(16384);
         if let Some(surface) = self.surfaces.iter_mut().find(|s| s.free && s.memory.len == size) {
@@ -348,6 +357,10 @@ impl<H: Hw> Engine<H> {
         self.send(channel, [self.command_iova, bytes, BUFFER_COMMAND], "buffer submission").map(|_| ())
     }
 
+    fn power_off(&mut self) -> bool {
+        (0..POWER_SETS).rev().fold(true, |ok, index| self.power(index, false) && ok)
+    }
+
     fn power_on(&mut self) -> Result<(), String> {
         for index in 0..POWER_SETS {
             if !self.power(index, true) {
@@ -521,6 +534,8 @@ impl<H: Hw> Engine<H> {
         let started = self.hw.clock();
         self.sessions += 1;
         self.sequence = 0;
+        self.hw.open()?;
+        self.open = true;
         self.power_on()?;
         self.powered = true;
         if self.running() { return Err(String::from("coprocessor already running; refusing to take it over")); }
@@ -569,8 +584,8 @@ impl<H: Hw> Engine<H> {
         if let Some(frame) = self.frames.get_mut(index).filter(|f| f.owner == Owner::Client) { frame.owner = Owner::Idle; }
     }
 
-    /// Stops the sensor, suspends the firmware, stops the coprocessor and unmaps the session's frame memory.
-    /// The ISP's power domains stay on. Safe to call in any state.
+    /// Stops the sensor, suspends the firmware, stops the coprocessor, turns the ISP's power domains off,
+    /// unmaps the session's frame memory and gives the DMA group back. Safe to call in any state.
     pub fn session_stop(&mut self) -> Result<(), String> {
         let mut result = Ok(());
         if self.streaming.take().is_some() {
@@ -587,8 +602,8 @@ impl<H: Hw> Engine<H> {
             self.hw.write(Block::Control, CONTROL, 0);
         }
         let running = self.running();
-        // The power domains stay on between sessions: domains 1 and 2 do not come back once turned off
-        // (results/apple-m2/m2-camera/run-277-power*). With them on the kernel can see the coprocessor stopped.
+        let off = self.power_off();
+        self.powered = false;
         self.booted = false;
         self.channels.clear();
         self.failed = None;
@@ -596,12 +611,20 @@ impl<H: Hw> Engine<H> {
         // A coprocessor that may still run keeps everything it was given: nothing else may reuse those pages.
         let unmapped = !running && self.hw.unmap_frames();
         self.frames.clear();
-        if !running {
-            for surface in &mut self.surfaces { surface.free = true; }
-        }
+        // Everything the firmware was given goes with the DMA group, so the kernel can turn isp_sys off.
+        let closed = !self.open || !running && off && unmapped && {
+            self.surfaces.clear();
+            self.ipc = None;
+            self.meta.clear();
+            self.calibration_iova = 0;
+            self.open = false;
+            self.hw.close()
+        };
         match result {
             Ok(()) if running => Err(String::from("coprocessor still running")),
+            Ok(()) if !off => Err(String::from("an ISP power domain stayed on")),
             Ok(()) if !unmapped => Err(String::from("frame memory stayed mapped for the device")),
+            Ok(()) if !closed => Err(String::from("firmware memory stayed mapped for the device")),
             other => other,
         }
     }
