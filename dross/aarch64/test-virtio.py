@@ -1322,6 +1322,63 @@ echo relay-test: copied after the restart
         print(f'ok provider-restart {mode}: read back, e2fsck clean', flush=True)
 
 
+def failed_mount(work, accel):
+    """A machine reset with one disk whose provider refuses everything (apple-ans after a restart, as #272 tested on
+    hallow) and one healthy disk: the healthy disk must still finish (clean, no journal to replay), and the failed one
+    must not hold the reset up. block-relay %mode=refuse serves the second disk; after `initctl restart block-relay`
+    every request on it is ESTALE until the reset."""
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    healthy, failing = work / 'healthy-root', work / 'failing-root'
+    (healthy / 'test').mkdir(parents=True)
+    failing.mkdir()
+    (healthy / 'test/failed.sh').write_text('''echo first > /disk/test/first
+echo first > /second/first
+sync
+/usr/bin/initctl restart block-relay && echo failed-test: provider restarted
+sleep 1
+echo after > /second/after 2>/dev/null; sync
+echo after > /disk/test/after
+sync
+echo failed-test: rebooting
+''')
+    images = []
+    for name, tree in (('healthy', healthy), ('failing', failing)):
+        image = work / f'{name}.img'
+        subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(tree)], check=True,
+                       stdout=subprocess.DEVNULL)
+        images.append(image)
+    conf = ('channel disk\nchannel disk2\nchannel relayed\nchannel fsready\nchannel fsready2\n'
+            'mount root /disk\nmount second /second\n'
+            + VIRTIOD.format(extra='@disk=disk @disk2=disk2')
+            + 'native fsd @disk=block @root=service @fsready=ready %writable=1\n'
+            'service block-relay @disk2=upstream @relayed=client %mode=refuse\n'
+            'native fsd @relayed=block @second=service @fsready=ready2 %writable=1\n'
+            'require fsready 60000 7265616479\nrequire fsready2 60000 7265616479\n'
+            'check /bin/busybox 0 sh /disk/test/failed.sh\nreboot\n')
+    conf = conf.replace('@fsready=ready2', '@fsready2=ready')
+    # QEMU's virt machine puts the device added last at the lowest transport, which virtiod finds first and gives
+    # @disk: so the healthy image goes second on the command line.
+    guest = Guest(work, conf, disk=images[1], disk2=images[0], accel=accel, modules=[('block-relay', NATIVE / 'block-relay')])
+    try:
+        guest.wait_for(b'failed-test: rebooting', 120)
+        rebooting = time.monotonic()
+        guest.finish(120)
+        took = time.monotonic() - rebooting
+    finally:
+        guest.close()
+    shutil.copy(guest.log, work / 'failed-mount.log')
+    for needed in (b'failed-test: provider restarted', b'refuses a new window (-116): staying failed'):
+        if needed not in guest.output:
+            raise RuntimeError(f'failed-mount: no {needed.decode()!r}; see {work}/failed-mount.log')
+    lines = [line for line in guest.output.decode(errors='replace').splitlines() if 'vfs:' in line]
+    print(f'failed-mount: reset {took:.1f} s after the script; ' + '; '.join(lines), flush=True)
+    clean(images[0], 'failed-mount: the healthy disk')
+    debugfs = subprocess.run([str(sbin / 'debugfs'), '-R', 'cat /test/after', str(images[0])], capture_output=True, text=True).stdout
+    if 'after' not in debugfs:
+        raise RuntimeError('failed-mount: what the healthy disk took after the other failed is not on it')
+    print('ok failed-mount: the healthy disk finished clean beside a refused one', flush=True)
+
+
 def layout(work, accel):
     """Hallow's USB disk getting the layout every data disk shares (desktop/APPS.md), on a copy of its folders, with
     hallow's own fsd words (desktop/oscar/platforms/hallow.toml): links at the shared names, nothing moved. The Linux side
@@ -1503,7 +1560,7 @@ def main():
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'desktop': desktop,
-             'unclean': unclean, 'provider-restart': provider_restart,
+             'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
              'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 

@@ -20,7 +20,7 @@ class Guest:
     """A QEMU running a bundle, with its serial log kept and searched."""
 
     def __init__(self, work, conf, disk=None, arguments=(), memory='2G', cpus=4, accel=None, modules=(), monitor='none',
-                 rootfs=True):
+                 rootfs=True, disk2=None):
         self.work = work
         (work / 'init.conf').write_text(conf)
         bundle = work / 'modules'
@@ -36,6 +36,9 @@ class Guest:
                    '-monitor', monitor, '-no-reboot', '-nic', 'none', *arguments]
         if disk:
             command += ['-drive', f'if=none,id=disk,format=raw,file={disk}', '-device', 'virtio-blk-device,drive=disk']
+        if disk2:
+            # virtiod's @disk2: the second block device.
+            command += ['-drive', f'if=none,id=disk2,format=raw,file={disk2}', '-device', 'virtio-blk-device,drive=disk2']
         self.log = work / 'qemu.log'
         self.output = bytearray()
         self.child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
