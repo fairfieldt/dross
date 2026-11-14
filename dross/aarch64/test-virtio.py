@@ -114,6 +114,49 @@ def formatted(work, accel):
     print('ok format: e2fsck, label and UUID on the host', flush=True)
 
 
+def relabelled(work, accel):
+    """A data disk found by its label, and one given up and made again. %label=DROSSDATA takes the disk fsd formatted
+    and refuses another name; %replace with the wrong UUID writes nothing; with the right one, a new filesystem replaces
+    the old (empty, its own UUID, DROSSDATA, e2fsck clean); the same line on the next boot formats nothing."""
+    image = work / 'blank.img'
+    image.write_bytes(os.urandom(256 << 20))
+    old, new = '5427c868-97ce-40d8-8ada-0cab94b35737', '1fe568c6-a67c-41f2-b572-c20e9a12f582'
+    start = 'channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    fsd = 'native fsd @disk=block @root=service'
+    boots = [
+        ('format', f' %writable=1 %format=1 %uuid={old}', ['mkdir /disk/old', 'cp /etc/os-release /disk/old/file'],
+         b"format: new ext4 filesystem 'DROSSDATA'"),
+        ('label', ' %label=DROSSDATA', ['cmp /etc/os-release /disk/old/file'], b'taken by %label'),
+        ('label-other', ' %label=OTHER', [], b'not %label=OTHER'),
+        ('replace-wrong', f' %writable=1 %format=1 %uuid={new} %replace=00000000-0000-0000-0000-000000000001', [],
+         b'not the filesystem %replace names; not formatting'),
+        ('replace', f' %writable=1 %format=1 %uuid={new} %replace={old}', ['test ! -e /disk/old'],
+         b'replacing the one %replace named'),
+        ('replace-again', f' %writable=1 %format=1 %uuid={new} %replace={old}', ['test ! -e /disk/old'],
+         b'nothing to format'),
+    ]
+    for phase, options, commands, expected in boots:
+        before = hashlib.sha256(image.read_bytes()).hexdigest()
+        checks = ''.join(f'check /bin/busybox 0 {command}\n' for command in commands)
+        guest = Guest(work, start + fsd + options + '\n' + checks + 'reboot\n', disk=image, accel=accel)
+        try:
+            guest.finish(120)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{phase}.log')
+        if expected not in guest.output:
+            raise RuntimeError(f'{phase}: no {expected.decode()!r}; see {work / (phase + ".log")}')
+        if phase in ('label-other', 'replace-wrong') and hashlib.sha256(image.read_bytes()).hexdigest() != before:
+            raise RuntimeError(f'{phase}: the disk changed')
+        print(f'ok relabel {phase}', flush=True)
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    result = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(image)], capture_output=True, text=True)
+    header = subprocess.run([str(sbin / 'dumpe2fs'), '-h', str(image)], capture_output=True, text=True).stdout
+    if result.returncode != 0 or f'Filesystem UUID:          {new}' not in header or 'Filesystem volume name:   DROSSDATA' not in header:
+        raise RuntimeError('relabel: e2fsck, label or UUID\n' + result.stdout + header)
+    print('ok relabel: the new filesystem is clean, DROSSDATA, with its own UUID', flush=True)
+
+
 def network(work, accel):
     image = disk(work)
     address = '127.0.0.1'
@@ -1367,7 +1410,7 @@ def main():
                 work = args.keep / name
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
-            {'block': block, 'format': formatted, 'network': network, 'desktop': desktop,
+            {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart,
              'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
