@@ -69,6 +69,7 @@ impl<B:Backend> Group<B>{
         let result=(||{
             if self.cold.load(Ordering::Acquire)||self.faulted.load(Ordering::Acquire){return Err(Error::AccessDenied)}
             let index=self.current.load(Ordering::Acquire);
+            // The last generation's group stays sealed until a reboot (the report says so once, at that close).
             if index+1>=OWNERS{return Err(Error::NoResources)}
             if !self.owner().is_some_and(|o|o.lease.owner==lease.owner&&o.lease.epoch==lease.epoch){return Err(Error::AccessDenied)}
             {let mut engine=self.engine.try_lock().ok_or(Error::Busy)?;engine.release(lease)?;}

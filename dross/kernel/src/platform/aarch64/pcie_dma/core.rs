@@ -438,8 +438,12 @@ impl<B: Backend> Engine<B> {
     /// 2. bus mastering stops at the root port: COMMAND back to its claim-time 2 (memory space only), read back.
     ///    A bridge without BME forwards no request from bus 1 upstream, so no DMA or MSI reaches the DART;
     /// 3. the SID is flushed, then its TTBR and TCR return to the boot values, flushed again;
-    /// 4. the port's MSI and RID2SID registers return to the claim's baseline, read back;
-    /// 5. only then are the tables, maps and metadata freed and the phase made Fresh for the next generation.
+    /// 4. the endpoint is reset: the link goes down (LTSSM stopped, the port's link-down event seen), and a link
+    ///    that goes down resets every function on it (PCIe DL_Down), so a chip that kept its old ring addresses
+    ///    cannot resume DMA when the next owner turns bus mastering back on, whatever that owner does. If the LTSSM
+    ///    already reads stopped, the link went down when it stopped, and only the dead owner could have restarted it;
+    /// 5. the port's MSI and RID2SID registers return to the claim's baseline, read back;
+    /// 6. only then are the tables, maps and metadata freed and the phase made Fresh for the next generation.
     /// Any failure keeps the seal and everything it retains, as before.
     pub fn release(&mut self, lease: &Lease) -> Result<(), Error> {
         if self.owner != lease.owner || self.epoch != lease.epoch || self.phase != Phase::Sealed || self.cold.is_some() || lease.live() {
@@ -447,6 +451,8 @@ impl<B: Backend> Engine<B> {
         }
         let state = self.state.as_ref().filter(|s| s.published).ok_or(Error::NotFound)?;
         let routes = state.baseline.as_ref().ok_or(Error::NotFound)?.routes;
+        // Fails before anything is torn down if no generation is left.
+        let next = self.generation.checked_add(1).ok_or(Error::NoResources)?;
         let mut r = Released::new(&mut self.backend)?;
         if r.read(Register::Dart(0x1000))? != 0 || r.read(Register::Dart(0xc00))? & 1 != 0 { return Err(Error::Busy); }
         r.store(Register::Config(0, 4), 2)?;
@@ -456,6 +462,12 @@ impl<B: Backend> Engine<B> {
         r.store(Register::Dart(0x1000), 1)?;
         r.flush()?;
         if r.read(Register::Dart(0x1400))? != 0 || r.read(Register::Dart(0x1000))? != 1 || r.read(Register::Dart(0xc00))? & 1 != 0 { return Err(Error::Busy); }
+        if r.read(Register::Port(LTSSM))? & 1 != 0 {
+            r.store(Register::Port(PORT_EVENTS), LINK_DOWN)?;
+            r.store(Register::Port(LTSSM), 0)?;
+            if !r.wait(Register::Port(PORT_EVENTS), LINK_DOWN, LINK_DOWN_NS)? { return Err(Error::TimedOut); }
+            r.store(Register::Port(PORT_EVENTS), LINK_DOWN)?;
+        }
         for offset in [0x124, 0x128, 0x168] {
             if r.read(Register::Port(offset))? != 0 { r.store(Register::Port(offset), 0)?; }
             if r.read(Register::Port(offset))? != 0 { return Err(Error::Busy); }
@@ -469,12 +481,17 @@ impl<B: Backend> Engine<B> {
         let mut state = self.state.take().unwrap();
         state.published = false;
         drop(state);
-        self.phase = Phase::Fresh; self.owner = 0; self.epoch = 0;
-        self.generation = self.generation.checked_add(1).ok_or(Error::NoResources)?;
+        self.phase = Phase::Fresh; self.owner = 0; self.epoch = 0; self.generation = next;
         Ok(())
     }
 }
 
+/// Port LTSSM control (bit 0 runs link training), PORT_INTSTAT and its write-one-to-clear link-down event.
+const LTSSM: u16 = 0x80;
+const PORT_EVENTS: u16 = 0x100;
+const LINK_DOWN: u32 = 1 << 14;
+/// How long the release waits for the link to go down once training stops.
+const LINK_DOWN_NS: u64 = 50_000_000;
 /// The release's register access: before and after every read or store, PCIe power on, clocks running, port
 /// out of reset; nothing about the link or the endpoint. One fixed 2 s budget.
 struct Released<'a, B> { io: &'a mut B, last: u64, until: u64 }
@@ -518,6 +535,14 @@ impl<'a, B: Backend> Released<'a, B> {
         self.io.store(Register::Dart(offset), value)?;
         if self.guard()? != before { return Err(Error::Busy); }
         Ok(())
+    }
+    /// Whether `bits` read set in `r` within `ns`.
+    fn wait(&mut self, r: Register, bits: u32, ns: u64) -> Result<bool, Error> {
+        let until = self.io.now().saturating_add(ns);
+        loop {
+            if self.read(r)? & bits == bits { return Ok(true); }
+            if self.io.now() >= until { return Ok(false); }
+        }
     }
     fn flush(&mut self) -> Result<(), Error> {
         self.store(Register::Dart(0x80), 0x100)?;

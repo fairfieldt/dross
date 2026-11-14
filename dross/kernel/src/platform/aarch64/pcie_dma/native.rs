@@ -142,6 +142,8 @@ impl Backend for Native {
         let address=match r{
             Register::Config(0,4)=>self.views.root+4,
             Register::Port(o @ (0x124|0x128|0x168))=>self.views.port+o as u64,
+            Register::Port(0x80) if value==0=>self.views.port+0x80,
+            Register::Port(0x100) if value==1<<14=>self.views.port+0x100,
             Register::Port(o) if (0x828..0x928).contains(&o)&&o%4==0=>self.views.port+o as u64,
             Register::Dart(o @ (0x80|0x1000|0x1400))=>self.views.dart+o as u64,
             _=>return Err(Error::AccessDenied),
@@ -172,6 +174,7 @@ impl Backend for Native {
 /// One line per owner whose View closed (owner.rs `release`).
 fn release_line(result:Result<(),Error>){match result{
     Ok(())=>crate::println!("pcie-dma: owner gone; bus mastering off at the root port, tables freed, group released for the next owner"),
+    Err(Error::NoResources)=>crate::println!("pcie-dma: owner gone; kept sealed: no owner generations left this boot, a reboot frees the group"),
     Err(error)=>crate::println!("pcie-dma: owner gone; kept sealed until reset ({error:?})"),
 }}
 /// Native callers invoke this after owner::Group's Engine guard is gone. IRQ
