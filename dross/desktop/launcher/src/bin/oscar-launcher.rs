@@ -421,6 +421,8 @@ struct Desktop<'a> {
     service: dross_rt::service::Service,
     /// Shipped files retired because this image is newer than what they were built from, logged once each.
     retired: Vec<String>,
+    /// What the last shipped program read from disk was: its record and size, for the `started` line.
+    shipped_source: Option<String>,
 }
 impl Desktop<'_> {
     /// A fresh playback stream from the audio service's factory, or none: the
@@ -614,6 +616,7 @@ impl Desktop<'_> {
     /// The shipped version of a program, as memory, if there is one. Anything wrong with it leaves the built-in one.
     fn shipped(&mut self, program: &str) -> Option<Handle> {
         let own = self.has_module(program);
+        self.shipped_source = None;
         let bytes = self.current_shipped(&format!("bin/{VERSION}/{program}"), own)?;
         let size = (bytes.len() as u64).next_multiple_of(4096);
         let memory = sys::mem_create(size, 0).ok()?;
@@ -666,17 +669,27 @@ impl Desktop<'_> {
     /// record, or an older one, is retired, and the log says so once.
     fn current_shipped(&mut self, path: &str, own: bool) -> Option<Vec<u8>> {
         let bytes = self.read_shipped(path)?;
-        let Some(image) = self.b.value("image-time").and_then(|time| time.parse::<u64>().ok()).filter(|_| own) else {
-            return Some(bytes);
-        };
         let record = self.read_shipped(&format!("{path}.source")).and_then(|bytes| String::from_utf8(bytes).ok()).and_then(|text| {
             let (sha, time) = text.trim().split_once(' ')?;
             Some((String::from(sha), time.parse::<u64>().ok()?))
         });
+        // What the log says it ran: the record ship.py wrote beside it, and the size of the bytes that ran, as the two
+        // could disagree.
+        let source = match &record {
+            Some((sha, time)) => format!("{sha}, shipped at {time}, {} bytes", bytes.len()),
+            None => format!("no record, {} bytes", bytes.len()),
+        };
+        let Some(image) = self.b.value("image-time").and_then(|time| time.parse::<u64>().ok()).filter(|_| own) else {
+            self.shipped_source = Some(source);
+            return Some(bytes);
+        };
         let why = match record {
             None => String::from("no record of what it was built from"),
             Some((sha, time)) if time < image => format!("from {sha}, shipped before this image was built"),
-            Some(_) => return Some(bytes),
+            Some(_) => {
+                self.shipped_source = Some(source);
+                return Some(bytes);
+            }
         };
         if !self.retired.iter().any(|retired| retired == path) {
             println!("launcher: the shipped {path} ({why}) is retired; using the image's");
@@ -991,6 +1004,7 @@ impl Desktop<'_> {
         }
         let program = entry.program.as_str();
         let shipped = self.shipped(program);
+        let source = self.shipped_source.take();
         let image = shipped
             .or_else(|| self.module(program))
             .ok_or(Error::InvalidArgs)?;
@@ -999,10 +1013,10 @@ impl Desktop<'_> {
             let _ = sys::close(memory);
         }
         if started.is_ok() {
-            println!(
-                "launcher: started {program}{}",
-                if shipped.is_some() { " from disk" } else { "" }
-            );
+            match source.filter(|_| shipped.is_some()) {
+                Some(source) => println!("launcher: started {program} from disk ({source})"),
+                None => println!("launcher: started {program}"),
+            }
         }
         started
     }
@@ -1789,6 +1803,7 @@ fn main(bootstrap: Handle) -> i32 {
         hidden: String::new(),
         service: dross_rt::service::Service::from(&b),
         retired: Vec::new(),
+        shipped_source: None,
     };
     desktop.refresh();
     desktop.publish();

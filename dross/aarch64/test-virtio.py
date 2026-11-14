@@ -1127,6 +1127,13 @@ def shell_open(work, accel):
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     home = work / 'disk-root'
     (home / 'home').mkdir(parents=True)
+    # Notepad shipped to the disk, with the record ship.py writes: the launcher starts it rather than the image's, and
+    # says which build it ran.
+    version = re.search(r'pub const VERSION: u16 = (\d+);', (ROOT / 'desktop/core/src/protocol.rs').read_text())[1]
+    shipped = home / 'oscar/bin' / version / 'oscar-notepad'
+    shipped.parent.mkdir(parents=True)
+    shutil.copy(DESKTOP / 'oscar-notepad', shipped)
+    shipped.with_name('oscar-notepad.source').write_text('0123abcd 1700000000\n')
     for script in ['open', 'close']:
         shutil.copy(ROOT / f'desktop/oscar/{script}.sh', home / script)
         (home / script).chmod(0o755)
@@ -1139,10 +1146,10 @@ def shell_open(work, accel):
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel disk\nchannel fsadmin\nchannel fsready\n'
             'mount root /disk\n'
-            'broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files\n'
+            'broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files,programs:files\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
-            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home\n'
+            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home %programs-root=/oscar\n'
             'require fsready 60000 7265616479\n'
             f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
             f'native oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants @module/oscar-notepad=module/oscar-notepad {fonts}\n'
@@ -1155,7 +1162,8 @@ def shell_open(work, accel):
                   arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
                              '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
     try:
-        for line in [b'shellopen: asking', b'launcher: open notepad from a shell', b'launcher: started oscar-notepad',
+        for line in [b'shellopen: asking', b'launcher: open notepad from a shell',
+                     f'launcher: started oscar-notepad from disk (0123abcd, shipped at 1700000000, {shipped.stat().st_size} bytes)'.encode(),
                      b'shellopen: notepad exit=0', b'launcher: open nosuchapp from a shell', b'no such app',
                      b"open: nosuchapp is not in the launcher's list", b'shellopen: nosuchapp exit=1',
                      b'launcher: close oscar-notepad from a shell', b'launcher: closed oscar-notepad',
