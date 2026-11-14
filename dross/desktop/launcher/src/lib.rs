@@ -153,6 +153,7 @@ impl Permission {
         use oscar_ui::widgets::{Button, Column, Label, Row};
         let message = match reach {
             Reach::Microphone => m::permission_microphone(command),
+            Reach::Bluetooth => m::permission_bluetooth(command),
             _ => return None,
         };
         let root = ui.root();

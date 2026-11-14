@@ -72,7 +72,7 @@ fn reach_service(reach: &Reach) -> Option<(&'static str, &'static str, u32)> {
     }
 }
 /// What a program started from a shell may ask the user for.
-const SHELL_REACHES: &[Reach] = &[Reach::Microphone];
+const SHELL_REACHES: &[Reach] = &[Reach::Microphone, Reach::Bluetooth];
 
 /// What it takes to start one program.
 struct Entry {
