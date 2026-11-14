@@ -1616,10 +1616,6 @@ impl Engine {
         );
         Ok(())
     }
-    /// DIAGNOSTIC: each link's queued output, and frames dropped so far.
-    pub fn frame_counts(&self) -> ([usize; oscar_netstack3_native::LINKS], u64) {
-        (self.bindings.frame_counts(), self.bindings.frames_dropped())
-    }
     /// Bounded metadata diagnostics; no client identifiers or packet payloads.
     pub fn resources(&mut self) -> Resources {
         let mut resources = Resources::default();
