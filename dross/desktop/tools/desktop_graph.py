@@ -76,7 +76,7 @@ def platform_data(name):
     if not path.is_file():
         raise ValueError(f'{name}: no desktop/oscar/platforms/{name}.toml')
     data = tomllib.loads(path.read_text())
-    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey', 'disk', 'network-optional'}
+    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey', 'disk', 'network-optional', 'disk-optional'}
     unknown |= {f'gpu.{key}' for key in set(data.get('gpu', {})) - GPU_KEYS}
     for group in [data.get('base', {}), *data.get('features', {}).values()]:
         unknown |= set(group) - KEYS
@@ -247,18 +247,22 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
                               words(selected, 'fsd', values)) + writable),
             joined('native unix-netd @ethernet=ethernet @netservice=service @netadmin=services @netready=ready',
                    words(selected, 'netd', values)),
-            READY,
+            # A machine that must stay reachable through a disk fault (a phone) goes on without it.
+            'wait fsready 60000' if data.get('disk-optional') else READY,
             # The folder ship.py writes programs and the app list to; the launcher's shipped build is read from it.
             f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}',
             # The kernel log kept on the data disk across resets; init restarts it (a Unix program as a service).
             *([f'service /usr/bin/logd %unix=1 /disk{LOG_ROOT}'] if writable else []),
             *lines(selected, 'services', values),
-            # A machine with no cable (a phone) goes on without a network.
-            'wait netready 5000' if data.get('network-optional') else 'require netready 30000 7265616479',
+            # A machine with no cable most of the time (a phone) doesn't wait for a network at all.
+            *([] if data.get('network-optional') else ['require netready 30000 7265616479']),
             # SSH on port 22 on every address, for tools/ship.py and a shell, with the root's host key: an OpenSSH one
             # (`ssh-hostkey = "openssh:PATH"`, the default) converted for Dropbear, or Dropbear's own.
             *([f'check /usr/sbin/dropbearconvert 0 openssh dropbear {key_path} /tmp/hostkey'] if key_kind == 'openssh' else []),
-            f'start /usr/sbin/dropbear -F -s -p 22 -r {"/tmp/hostkey" if key_kind == "openssh" else key_path}']
+            # Where the network may come later (a cable plugged in), a loop starts Dropbear whenever it can listen.
+            (f'start /bin/busybox sh /etc/sshd-loop.sh {"/tmp/hostkey" if key_kind == "openssh" else key_path}'
+             if data.get('network-optional') else
+             f'start /usr/sbin/dropbear -F -s -p 22 -r {"/tmp/hostkey" if key_kind == "openssh" else key_path}')]
     if tailscale:
         conf += ['check /bin/busybox 0 mkdir -p /disk/.tailscale', 'check /bin/busybox 0 chmod 700 /disk/.tailscale',
                  'start /bin/busybox sh /etc/tailscale.sh']

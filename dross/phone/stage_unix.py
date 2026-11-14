@@ -24,6 +24,11 @@ SSHD = '''mkdir -p /etc/dropbear
 echo "unix: sshd on port 22"
 exec /usr/sbin/dropbear -F -r /etc/dropbear/hostkey -p 22
 '''
+SSHD_LOOP = '''while :; do
+  /usr/sbin/dropbear -F -s -p 22 -r "$1" 2>/dev/null
+  sleep 10
+done
+'''
 # The directories a new disk lacks: programs (`/oscar`, through the link in the root) and people's files.
 DISK = '''mkdir -p /disk/oscar/bin /disk/home && echo "unix: disk ready at /disk"
 '''
@@ -92,6 +97,8 @@ def stage(unix, out):
             info.mode = 0o777
             archive.addfile(info)
         data('etc/phone-disk.sh', DISK.encode())
+        # SSH whenever the cable's network is there: Dropbear exits when it can't listen, so try again every 10 s.
+        data('etc/sshd-loop.sh', SSHD_LOOP.encode())
         # The one desktop graph's root: what this machine is, for tools/ship.py; the shell's `open`; logd, which keeps
         # the kernel log on the disk.
         data('etc/dross-platform', desktop_graph.record('phone'))
