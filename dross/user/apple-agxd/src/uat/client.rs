@@ -2140,6 +2140,14 @@ impl Uat {
         let realm = binding.realm;
         self.prepare_client_unmap(realm, first, bytes)
     }
+    /// The context slot of the client VM an unmap is in, or None for the owner's own mappings.
+    pub(crate) fn unmap_scope(&self, id: UnmapId) -> Result<Option<u8>, Error> {
+        let index = self.retirement_index(id)?;
+        match self.clients.retirements[index].as_ref().ok_or(Error::NotFound)?.realm {
+            Realm::Vm(vm) => Ok(Some(vm.slot())),
+            Realm::Kernel | Realm::Timestamp => Ok(None),
+        }
+    }
     fn retirement_index(&self, id: UnmapId) -> Result<usize, Error> {
         self.clients
             .retirements
