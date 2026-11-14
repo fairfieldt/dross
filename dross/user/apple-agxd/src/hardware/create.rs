@@ -210,7 +210,7 @@ pub(super) fn commit(
                 }
                 Err(error) => {
                     vm.uncertain = true;
-                    h.failed = Some(error);
+                    h.fail(error);
                     Decision::Unknown(errno(error))
                 }
             }
@@ -275,7 +275,7 @@ pub(super) fn commit(
                 }
                 Err(error) => {
                     timestamp.uncertain = true;
-                    h.failed = Some(error);
+                    h.fail(error);
                     Decision::Unknown(errno(error))
                 }
             }

@@ -691,6 +691,36 @@ impl Clients {
         }
         Ok(())
     }
+    /// Whether the owner may touch the binding at `row` through its CPU view. A pending unmap excludes only the
+    /// bindings it cuts: the kernel realm's one unmap at a time is often another realm's queue teardown, while every
+    /// running job reads its own queue's stamps and pointers. Refusing those failed every realm on hallow
+    /// (results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-0531: a stop retiring Quake's queue while windowd's job
+    /// finished). A quarantined realm, or a VM no longer published, still refuses everything.
+    fn binding_available(&self, realm: Realm, row: usize) -> Result<(), Error> {
+        let pending = match realm {
+            Realm::Vm(id) => {
+                let vm = self.vm(id)?;
+                if !matches!(vm.phase, VmPhase::Prepared | VmPhase::Published) {
+                    return Err(Error::Busy);
+                }
+                vm.unmap
+            }
+            Realm::Timestamp if self.timestamp_quarantined => return Err(Error::Busy),
+            Realm::Timestamp => self.timestamp_unmap,
+            Realm::Kernel if self.kernel_quarantined => return Err(Error::Busy),
+            Realm::Kernel => self.kernel_unmap,
+        };
+        let Some(id) = pending else {
+            return Ok(());
+        };
+        let cut = self
+            .retirements
+            .iter()
+            .flatten()
+            .find(|retirement| retirement.id == id)
+            .is_none_or(|retirement| retirement.cuts.iter().any(|cut| cut.binding == row));
+        if cut { Err(Error::Busy) } else { Ok(()) }
+    }
     fn idle(&self, realm: Realm) -> Result<(), Error> {
         match realm {
             Realm::Vm(id) if !self.vm(id)?.uses.is_empty() => Err(Error::ShouldWait),
@@ -1841,12 +1871,13 @@ impl Uat {
         {
             return Err(Error::AccessDenied);
         }
-        let binding = self
+        let row = self
             .clients
             .bindings
             .iter()
-            .find(|mapping| mapping.id == buffer.mapping)
+            .position(|mapping| mapping.id == buffer.mapping)
             .ok_or(Error::NotFound)?;
+        let binding = &self.clients.bindings[row];
         let mapped: u64 = binding.runs.iter().map(|run| run.bytes).sum();
         if binding.backing != buffer.backing
             || binding.uncertain
@@ -1858,7 +1889,7 @@ impl Uat {
         {
             return Err(Error::AccessDenied);
         }
-        self.clients.realm_available(binding.realm)?;
+        self.clients.binding_available(binding.realm, row)?;
         buffer.cpu.checked_add(offset).ok_or(Error::OutOfRange)
     }
     pub(crate) fn write_owner(

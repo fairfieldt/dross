@@ -272,7 +272,7 @@ pub(super) fn retire(
     let job = state.job.take().ok_or(Error::Busy)?;
     if let Err(error) = job.retire(proof) {
         state.error = Some(error);
-        h.failed = Some(error);
+        h.fail(error);
         return Err(error);
     }
     state.retired = true;

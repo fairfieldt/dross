@@ -384,7 +384,7 @@ pub(super) fn finish(h: &mut Hardware<'_>, realm: RealmId, m: &mut Mutation) -> 
         Ok(false) => MutationProgress::Pending,
         Err(error) => {
             change.error = Some(error);
-            h.failed = Some(error);
+            h.fail(error);
             MutationProgress::Unknown(errno(error))
         }
     }
@@ -529,7 +529,7 @@ pub(super) fn verify(h: &mut Hardware<'_>, realm: RealmId) -> Result<(), Error> 
         Ok(true) => Ok(()),
         Ok(false) => Err(Error::Busy),
         Err(error) => {
-            h.failed = Some(error);
+            h.fail(error);
             Err(error)
         }
     }
