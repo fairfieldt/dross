@@ -112,8 +112,13 @@ class BootUpdate(unittest.TestCase):
         for word in ('@sysroot=service', '@sysfiles=files', '%writable=1', '%format=1',
                      '%uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244', '%private-only=1'):
             self.assertIn(word, system)
-        # The user's fsd comes first: tools that look for `native fsd` find the data disk's.
+        # The user's fsd comes first (tools that look for `native fsd` find the data disk's), and the system fsd right
+        # after it, before SSH starts: nothing can reach /system before its server runs.
         self.assertIn('@disk=block', fsds[0])
+        at = lambda prefix: next(i for i, l in enumerate(lines) if l.startswith(prefix))
+        self.assertEqual(at('native fsd @+sysdisk='), at('native fsd @disk=') + 1)
+        self.assertLess(at('native fsd @+sysdisk='), at('start /bin/busybox sh /etc/sshd-loop.sh'))
+        self.assertLess(at('native fsd @+sysdisk='), at('wait sysready '))
         self.assertIn('mount sysroot /system', lines)
         index = lambda prefix: next(i for i, l in enumerate(lines) if l.startswith(prefix))
         self.assertLess(index('service apple-ans '), index('native fsd @+sysdisk='))
