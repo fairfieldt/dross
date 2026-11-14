@@ -2,7 +2,8 @@
 """Checks virtiod's devices end to end on QEMU virt, under HVF: an ext4 disk through fsd, across a reboot; fsd making a
 new filesystem on a disk that held other bytes; Ethernet through
 Netstack3, by SSH from this host into the guest; and the desktop's terminal on the GPU, typed into from the keyboard and
-pointed at with the tablet. Needs aarch64/build.sh virtio and unix/build.py --arch aarch64."""
+pointed at with the tablet; and a disk killed mid-write mounting again, read-only and writable (unclean). Needs
+aarch64/build.sh virtio and unix/build.py --arch aarch64."""
 import argparse
 import hashlib
 import json
@@ -966,6 +967,67 @@ def shell_open(work, accel):
         shutil.copy(guest.log, work / 'serial.log')
 
 
+def unclean(work, accel):
+    """An unclean stop must never strand the data disk. A session that appends and syncs as logd does, with a file held
+    open after it was deleted (an orphan), is killed mid-write. The next boot mounts the disk read-only, leaving it
+    byte-identical; the one after mounts it writable, which replays and cleans up; then the host's e2fsck finds it
+    clean."""
+    root = tree(work)
+    marker = hashlib.sha256((root / 'test/marker').read_bytes()).hexdigest()
+    (root / 'test/churn.sh').write_text('''exec 3>/disk/test/held
+rm /disk/test/held
+echo churn: writing
+while :; do
+  date >> /disk/test/log; echo held >&3; sync
+  sleep 0.2
+done
+''')
+    (root / 'test/read.sh').write_text(f'''set -e
+test "$(sha256sum /disk/test/marker | cut -d' ' -f1)" = "{marker}"
+test -s /disk/test/log
+test ! -e /disk/test/held
+echo unclean: read
+''')
+    (root / 'test/write.sh').write_text('''set -e
+echo after >> /disk/test/log
+mkdir -p /disk/test/after
+sync
+echo unclean: written
+''')
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(root)], check=True,
+                   stdout=subprocess.DEVNULL)
+    start = 'channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    guest = Guest(work, start + 'native fsd @disk=block @root=service %writable=1\nstart /bin/busybox sh /disk/test/churn.sh\n',
+                  disk=image, accel=accel)
+    try:
+        guest.wait_for(b'churn: writing', 120)
+        time.sleep(3)
+    finally:
+        guest.close()
+    shutil.copy(guest.log, work / 'killed.log')
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    header = subprocess.run([str(sbin / 'dumpe2fs'), '-h', str(image)], capture_output=True, text=True).stdout
+    unclean_state = [line for line in header.splitlines() if line.startswith(('Filesystem state', 'Filesystem features'))]
+    print('killed mid-write: ' + '; '.join(unclean_state), flush=True)
+    before = hashlib.sha256(image.read_bytes()).hexdigest()
+    for phase, options, script in [('read-only', '', 'read'), ('writable', ' %writable=1', 'write')]:
+        guest = Guest(work, start + 'native fsd @disk=block @root=service' + options + '\n'
+                      + f'check /bin/busybox 0 sh /disk/test/{script}.sh\nreboot\n', disk=image, accel=accel)
+        try:
+            guest.finish(120)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{phase}.log')
+        if phase == 'read-only' and hashlib.sha256(image.read_bytes()).hexdigest() != before:
+            raise RuntimeError('the read-only boot changed the disk')
+        print(f'ok unclean: {phase} boot after the kill', flush=True)
+    result = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(image)], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError('e2fsck after recovery: ' + result.stdout + result.stderr)
+    print('ok unclean: e2fsck clean after the writable boot', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--accel')
@@ -980,7 +1042,7 @@ def main():
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'network': network, 'desktop': desktop,
-             'two-links': two_links, 'wifi-only': wifi_only, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open}[name](work, args.accel)
+             'unclean': unclean, 'two-links': two_links, 'wifi-only': wifi_only, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 
