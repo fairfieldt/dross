@@ -122,13 +122,12 @@ impl LegacyDomain {
                     if io::read32(mem::map_mmio(control, 4)) & (1 << 4) == 0 { return Err(Error::NotSupported); }
                 }
                 Master::Isp { control, power, .. } => {
-                    // isp_sys feeds the coprocessor and its DARTs. The kernel never writes a PMGR word (apple-pmgr
-                    // owns them): the driver raises isp_sys before it asks for the domain, and it must read active.
-                    let word = io::read32(mem::map_mmio(power, 4));
-                    if word >> 4 & 15 != 15 {
-                        crate::println!("dart: isp_sys reads {word:#x}, not active: the ISP driver raises it first");
-                        return Err(Error::Busy);
-                    }
+                    // isp_sys feeds the coprocessor and its DARTs. m1n1 leaves it off, and so does the last
+                    // owner's release.
+                    let power = mem::map_mmio(power, 4);
+                    let word = io::read32(power);
+                    if !pmgr_state(power, 0xf) { return Err(Error::TimedOut); }
+                    crate::println!("dart: isp_sys power {word:#x} -> {:#x}", io::read32(power));
                     // The coprocessor's own registers are not read here: they answer only once the driver has
                     // raised the ISP's inner power domains, and a read before that never returns
                     // (results/apple-m2/m2-camera/run-3). The driver checks that it is stopped then.
@@ -323,6 +322,19 @@ impl LegacyDomain {
         Ok(())
     }
 }
+/// One PMGR power-state word: request `target` (15 active, 0 off) as Linux's apple_pmgr_ps_set does (target in
+/// bits 3:0, actual in 7:4, flags written zero), and wait up to 100 ms for the actual state to follow.
+fn pmgr_state(word: u64, target: u32) -> bool {
+    let value = io::read32(word);
+    if value >> 4 & 15 == target && value & 15 == target { return true; }
+    io::write32(word, value & !(0xf | 3 << 8 | 1 << 28) | target);
+    let until = crate::platform::ticks().saturating_add(crate::time::tick_hz() / 10);
+    while io::read32(word) >> 4 & 15 != target {
+        if crate::platform::ticks() >= until { return false; }
+        core::hint::spin_loop();
+    }
+    true
+}
 
 impl LegacyDomain {
     /// The owner has gone, cleanly or not, and the streams are disabled. True if registers only the kernel
@@ -351,12 +363,13 @@ impl LegacyDomain {
                 }
                 true
             }
-            // The ISP's coprocessor cannot run without its inner power domains: each reading off is the proof.
-            // The kernel only reads them; the driver's stop turns them off through apple-pmgr. Any still on
-            // keeps the group reserved, so the next start fails loudly instead of faulting.
-            Master::Isp { sets, .. } => {
+            // The ISP's coprocessor cannot run without its inner power domains: the kernel turns them off,
+            // highest first, and each reading off is the proof. Then isp_sys, so the next owner starts from
+            // the state m1n1 left.
+            Master::Isp { power, sets, .. } => {
                 let sets = mem::map_mmio(sets, 0x68);
-                (0..13u64).all(|index| io::read32(sets + index * 8) >> 4 & 15 == 0)
+                (0..13u64).rev().fold(true, |off, index| pmgr_state(sets + index * 8, 0) && off)
+                    && pmgr_state(mem::map_mmio(power, 4), 0)
             }
             // Its firmware keeps running on these tables: never released.
             Master::AdoptedAsc { .. } => false,
