@@ -9,6 +9,7 @@ mod ethernet;
 mod ip_link;
 mod transport;
 mod ethernet_diag;
+mod health;
 mod legacy;
 mod native;
 mod observer;
