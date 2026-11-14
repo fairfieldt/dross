@@ -262,11 +262,10 @@ when = { audio = "--audio", microphone = "--mic", gpu = "--agx", vulkan = "--agx
 # The OnePlus 6 and 6T touch shell (phone/shell_image.py) and its QEMU twin (aarch64/phone.py): not a cargo xtask
 # image. It carries native programs only, until the phone has a root to ship programs to.
 [platforms.phone]
-ship-exception = "The phone image has no disk for a programs folder yet."
 arch = "aarch64"
 builder = "phone/shell_image.py"
 image = "phone"
-provides = ["location"]
+provides = ["location", "files", "touch"]
 
 
 # Quake: one engine, oscar-quake (vkQuake), on each platform's Vulkan. Until a platform has one, it runs QuakeSpasm.

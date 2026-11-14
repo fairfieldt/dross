@@ -76,7 +76,7 @@ def platform_data(name):
     if not path.is_file():
         raise ValueError(f'{name}: no desktop/oscar/platforms/{name}.toml')
     data = tomllib.loads(path.read_text())
-    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey'}
+    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey', 'disk', 'network-optional'}
     unknown |= {f'gpu.{key}' for key in set(data.get('gpu', {})) - GPU_KEYS}
     for group in [data.get('base', {}), *data.get('features', {}).values()]:
         unknown |= set(group) - KEYS
@@ -90,6 +90,7 @@ def touch_group(data):
     touch = data.get('touch', {})
     return {'channels': ['channel keyboard'],
             'session': joined('@keyboard=client/keyboard %mobile=1', touch.get('session', '')),
+            'launcher': joined('%touch=1', touch.get('launcher', '')),
             'after-session': [joined('native oscar-keyboard @keyboard=window', touch.get('keyboard', ''))]}
 
 
@@ -211,7 +212,7 @@ def record(name, inputs=(), features=(), data=None):
 
 
 def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, start='terminal', tailscale=True,
-              launcher_extra='', catalog=None, grant_prefix='@module/'):
+              launcher_extra='', catalog=None, grant_prefix='@module/', without=()):
     """The platform's init.conf. `fonts` are the launcher's and tray's font grants; `values` fill {NAME} in the
     platform's lines (an address, say); `launcher_extra` is what the image adds for build inputs (the browser's
     checked assets)."""
@@ -223,22 +224,25 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     shipped = app_catalog.platform(catalog or name, inputs)
     files, programs = FILES_ROOT, PROGRAMS_ROOT
     version = app_catalog.protocol_version()
+    tray = 'oscar-tray' in shipped.programs
     # A shipped launcher, tray, program or app list older than this image's source gives way to the image's own.
     when = source_time(source_sha)
     image_time = f'%image-time={when}' if when else ''
-    unlisted = {e.program for e in shipped.entries if not e.listed}
+    # `without`: programs left out of the image, so the launcher finds them only where they are shipped (a check).
+    unlisted = {e.program for e in shipped.entries if not e.listed} | set(without)
     apps = joined('@module/apps.conf=apps', ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
     rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network').replace(' ', ',')
     tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network').replace(' ', ',')
     writable = ' %writable=1' if data.get('writable', True) else ''
     key_kind, key_path = data.get('ssh-hostkey', 'openssh:/etc/test-hostkey').split(':', 1)
     conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel fsready', 'channel netready',
-            'channel netadmin', 'channel tray', 'channel trayview', *lines(selected, 'channels', values),
+            'channel netadmin', *(['channel tray', 'channel trayview'] if tray else []), *lines(selected, 'channels', values),
             'mount root /disk', 'netservice netservice',
             joined('broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop', f'%rules/desktop={rules}',
-                   f'@trayview=view/tray %rules/tray={tray_rules}', words(selected, 'broker', values)),
+                   f'@trayview=view/tray %rules/tray={tray_rules}' if tray else '', words(selected, 'broker', values)),
             *lines(selected, 'drivers', values),
-            overriding(joined('native fsd @disk=block @root=service @fsadmin=services @fsready=ready',
+            # The disk's blocks: a block device's channel (`disk`), or a service a platform's storage owner registers.
+            overriding(joined('native fsd', data.get('disk', '@disk=block'), '@root=service @fsadmin=services @fsready=ready',
                               f'%files-root={files} %source-root={files} %programs-root={programs} %epoch=$boot-epoch',
                               words(selected, 'fsd', values)) + writable),
             joined('native unix-netd @ethernet=ethernet @netservice=service @netadmin=services @netready=ready',
@@ -249,7 +253,8 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
             # The kernel log kept on the data disk across resets; init restarts it (a Unix program as a service).
             *([f'service /usr/bin/logd %unix=1 /disk{LOG_ROOT}'] if writable else []),
             *lines(selected, 'services', values),
-            'require netready 30000 7265616479',
+            # A machine with no cable (a phone) goes on without a network.
+            'wait netready 5000' if data.get('network-optional') else 'require netready 30000 7265616479',
             # SSH on port 22 on every address, for tools/ship.py and a shell, with the root's host key: an OpenSSH one
             # (`ssh-hostkey = "openssh:PATH"`, the default) converted for Dropbear, or Dropbear's own.
             *([f'check /usr/sbin/dropbearconvert 0 openssh dropbear {key_path} /tmp/hostkey'] if key_kind == 'openssh' else []),
@@ -260,18 +265,19 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     conf += lines(selected, 'late', values)
     conf += [
         joined('native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher',
-               '@tray=tray %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format',
+               '@tray=tray' if tray else '', '%app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format',
                words(selected, 'session', values)),
         # A build shipped to /oscar/bin/VERSION/oscar-launcher replaces this one on the running machine.
         overriding(joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,
                # A shell's `open NAME`, and a Linux program that opens /dev/microphone, ask the session here; init
                # gives unixd the other end.
                '@launch=windowd @services=services @unix-grants=shell-grants', apps, fonts, shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
-               f'%start={start}', '%proxy=127.0.0.1:1055' if tailscale else '', f'%source-path=/disk{files}',
+               f'%start={start}' if start else '', '%proxy=127.0.0.1:1055' if tailscale else '', f'%source-path=/disk{files}',
                '%epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake', words(selected, 'launcher', values),
                launcher_extra)),
-        joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray', image_time, '@tray=tray @trayview=services', fonts,
-               words(selected, 'tray', values)),
+        # The tray, where the catalog ships it (a phone's status bar is its own).
+        *([joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray', image_time, '@tray=tray @trayview=services', fonts,
+                  words(selected, 'tray', values))] if tray else []),
         *lines(selected, 'after-session', values),
         f'check /bin/busybox 0 echo DROSS_SOURCE_SHA={source_sha}', 'check /bin/busybox 0 uname -m',
         *lines(selected, 'end', values)]
