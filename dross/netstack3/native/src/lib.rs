@@ -289,10 +289,6 @@ impl Bindings {
     pub fn external_frame_count(&self) -> usize {
         self.state.frames[..2].iter().map(|q| q.lock().len()).sum()
     }
-    /// DIAGNOSTIC: each link's queued output.
-    pub fn frame_counts(&self) -> [usize; LINKS] {
-        core::array::from_fn(|i| self.state.frames[i].lock().len())
-    }
     pub fn timer_count(&self) -> usize {
         self.state.timers.lock().entries.len()
     }

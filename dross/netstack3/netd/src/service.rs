@@ -104,12 +104,6 @@ impl Connections {
     pub fn len(&self) -> usize {
         self.live
     }
-    /// DIAGNOSTIC: every live connection.
-    pub fn each(&self, mut f: impl FnMut(&Connection)) {
-        for c in self.slots.iter().flatten() {
-            f(c);
-        }
-    }
     pub fn is_empty(&self) -> bool {
         self.live == 0
     }
@@ -772,7 +766,6 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             || sys::clock() >= deadline;
         changed = false;
         let mut more = false;
-        crate::diag::report(&daemon);
         if full {
             more |= nic.service(&mut daemon.engine, manager.as_mut())?;
             if let (Some(manager), Transport::Ethernet(ethernet)) = (manager.as_mut(), &mut nic) {
@@ -842,8 +835,6 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                         match c.role {
                             Role::Legacy(_) => {
                                 crate::legacy::handle(&mut daemon, &mut c, m);
-                                // DIAGNOSTIC: requests, and try-agains of sends (12) and receives (13).
-                                crate::diag::count(op, c.reply.as_ref());
                                 if !crate::legacy::left_unchanged(op, c.reply.as_ref()) {
                                     changed = true;
                                     // Before the answer, so that what it says and what's published agree.

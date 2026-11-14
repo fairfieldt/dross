@@ -68,17 +68,6 @@ struct Attached {
 }
 /// The attached TUN files, by name, for what rtnetlink sets on their links.
 static ATTACHED: Mutex<Vec<Weak<Attached>>> = Mutex::new(Vec::new());
-/// DIAGNOSTIC ONLY (scratch): joined reads and their segments (roughly), GSO writes and their segments, reads.
-static DIAG: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-pub fn diag() -> alloc::string::String {
-    let d: [u64; 5] = core::array::from_fn(|i| DIAG[i].swap(0, Ordering::Relaxed));
-    let mut out = alloc::format!(" | tun reads {} joined {} with ~{} segs, gso writes {} into {} segs", d[4], d[0], d[1], d[2], d[3]);
-    for a in ATTACHED.lock().iter().filter_map(Weak::upgrade) {
-        let [read, written, full, bad] = a.counts.each_ref().map(|c| c.load(Ordering::Relaxed));
-        out.push_str(&alloc::format!(" | tun total read {read} written {written} full {full} bad {bad}"));
-    }
-    out
-}
 
 /// What rtnetlink or an ioctl set on a link, for the TUN file that made it.
 pub fn changed(name: &[u8; 16], up: bool, _mtu: u32) {
@@ -304,16 +293,7 @@ impl Tun {
         if !vnet {
             packet.extend_from_slice(&first);
         } else if family == 4 && attached.offloads.load(Ordering::Acquire) & tso == tso {
-            let mut taken = 1;
-            let held = join(first, len - before, &mut packet, || {
-                taken += 1;
-                self.next(&attached, true).ok()
-            });
-            if packet[1] != 0 {
-                DIAG[0].fetch_add(1, Ordering::Relaxed);
-                DIAG[1].fetch_add(taken - u64::from(held.is_some()) - 1 + 0, Ordering::Relaxed);
-            }
-            DIAG[4].fetch_add(1, Ordering::Relaxed);
+            let held = join(first, len - before, &mut packet, || self.next(&attached, true).ok());
             *attached.held.lock() = held;
         } else {
             packet.extend_from_slice(&[0; VNET_HDR]);
@@ -361,9 +341,7 @@ impl Tun {
             gso @ (VIRTIO_NET_HDR_GSO_TCPV4 | VIRTIO_NET_HDR_GSO_TCPV6) => {
                 // Once the first segment is in, the rest follow it, waiting for room if they must.
                 let mut first = true;
-                DIAG[2].fetch_add(1, Ordering::Relaxed);
                 segment(packet, gso == VIRTIO_NET_HDR_GSO_TCPV6, size, |one| {
-                    DIAG[3].fetch_add(1, Ordering::Relaxed);
                     let result = self.send(&attached, one, nonblocking && first);
                     first = false;
                     result

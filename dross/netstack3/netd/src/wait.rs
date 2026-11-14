@@ -18,10 +18,6 @@ impl Drop for Registration {
     }
 }
 impl Registration {
-    /// DIAGNOSTIC
-    pub fn signals(&self) -> u64 {
-        self.signals
-    }
     pub fn id(&self) -> u64 {
         self.id
     }
