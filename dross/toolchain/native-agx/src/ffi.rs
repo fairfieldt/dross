@@ -77,7 +77,11 @@ pub unsafe extern "C" fn dross_agx_initialize(channel: u32) -> i32 {
 pub fn hold_factory(channel: u32) -> Result<()> {
     let factory = dross_rt::sys::Handle(channel);
     FILES.lock().unwrap().set_reconnect(Box::new(move || {
-        let channel = dross_rt::protocol::gpu::connect(factory).map_err(|_| Error::NO_DEVICE)?;
+        // Logged: the device then only looks absent (slot-20261114-1319: windowd's reconnect after an owner restart).
+        let channel = dross_rt::protocol::gpu::connect(factory).map_err(|error| {
+            dross_rt::println!("native-agx: reconnect through the GPU factory: {error:?}");
+            Error::NO_DEVICE
+        })?;
         // SAFETY: CONNECT's reply moved this new channel to us alone.
         let channel = unsafe { channel_from_raw(channel.0)? };
         Connection::admit(NativeTransport::new(channel))

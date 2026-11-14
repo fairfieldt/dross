@@ -448,7 +448,17 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
     fn start_open(&mut self, realm: RealmId, now: u64) {
         let (status, child, endpoint) = match self.child() {
             Ok((child, endpoint)) => (0, Some(child), Some(endpoint)),
-            Err(errno) => (errno, None, None),
+            Err(errno) => {
+                // A refused CONNECT is otherwise silent: the client only sees an error status. On 592f73b3b an
+                // adopted owner answered one and then, it seems, refused the next ones (slot-20261114-1319).
+                #[cfg(not(test))]
+                dross_rt::println!(
+                    "agx broker: CONNECT on realm {} refused: errno {errno}; {} peers",
+                    realm.raw(),
+                    self.peers.len()
+                );
+                (errno, None, None)
+            }
         };
         match self.io.prepare_open(status, endpoint) {
             Ok(message) => {
