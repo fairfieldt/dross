@@ -53,7 +53,7 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=
         ('wifi', wifi), ('wifi-shared', wifi and not separate), ('wifi-separate', separate), ('wifi-check', bool(wifi_check)),
         ('soak', soak), ('soak-shared', soak and not separate), ('audio', audio), ('mic', mic), ('mic-check', mic_check is not None),
         ('dcp', dcp is not None), ('dcp-scanout', windowd_gpu and dcp is not None), ('gpu', agx), ('vulkan-driver', vulkan_driver),
-        ('vkcheck', vkcheck), ('gpu-session', windowd_gpu), ('vkcheck-driver', vkcheck and vulkan_driver), ('quake-demo', bool(quake_demo)), ('browser', browser),
+        ('vkcheck', vkcheck), ('gpu-session', windowd_gpu), ('vkcheck-driver', vkcheck and vulkan_driver), ('quake-demo', bool(quake_demo)),
         ('browser-url', bool(browser_url)), ('browser-start', bool(browser_url) and 'browser' in start.split(',')),
         ('screenshot', bool(screenshot_port)), ('no-lid-suspend', not lid_suspend), ('observe', bool(observe)),
         ('mic-restart', mic_restart and mic_check is not None), ('camera', camera), ('camera-test', not camera and camera_test is not None),
@@ -69,7 +69,7 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=
               'soak_minutes': f' %minutes={soak_minutes}' if soak else '',
               'soak_separate': ' @soaknet=native/network @soakresolver=native/resolver' if soak and separate else '',
               # It first measures the microphones itself, then a client does through the service.
-              'mic_mode': (f' %mode=check %ms={mic_check} %verbose=1' + (' %restart-check=1' if mic_restart else ''))
+              'mic_mode': f' %mode=check %ms={mic_check} %verbose=1'
                           if mic_check is not None else '', 'mic_ms': mic_check,
               'dcp': dcp or '', 'quake_demo': quake_demo, 'browser_url': browser_url, 'screenshot_port': screenshot_port,
               'observe_ms': observe * 1000, 'root_prefix': PREFIX, 'camera_settings': camera_settings or '',
@@ -89,9 +89,10 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
                   mic=False, mic_check=None, mic_restart=False, quake=False, quake_demo=None, vulkan_driver=False, wifi_netd='shared', soak_minutes=30,
                   lid_suspend=True, tailscale=False, camera=False, camera_test=None, camera_check=None, camera_settings='',
-                  boot_update=False, source_sha=None, read_only=False, format_replace=None):
+                  boot_update=False, source_sha=None, read_only=False, format_replace=None, chosen_out=None):
     """Hallow's init.conf: the one desktop graph (desktop/tools/desktop_graph.py) with this machine's devices. `base` is
-    the AArch64 build's init.conf, read only for its browser grants and source; the graph is not edited from it."""
+    the AArch64 build's init.conf, read only for its browser grants and source; the graph is not edited from it. The
+    features it chose are added to `chosen_out`, if given."""
     if (windowd_gpu or vkcheck or quake) and not agx:
         raise ValueError('--windowd-gpu, --vkcheck and --quake need the AGX owner')
     if writable_root not in (None, desktop_graph.FILES_ROOT):
@@ -105,8 +106,10 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                                          quake_demo, vulkan_driver, wifi_netd, soak_minutes, lid_suspend, mic_restart, camera,
                                          camera_test, camera_check, camera_settings, boot_update, tailscale, writable_root,
                                          format_replace)
+    if chosen_out is not None:
+        chosen_out.update(chosen)
     sha = source_sha or next((line.split('=', 1)[1] for line in base.splitlines() if 'DROSS_SOURCE_SHA=' in line), '0' * 40)
-    return desktop_graph.init_conf('hallow', source_sha=sha, fonts=desktop_graph.fonts()[1], features=chosen, packs=True,
+    return desktop_graph.init_conf('hallow', source_sha=sha, features=chosen, packs=True,
                                    inputs=({'agx'} if agx else set()) | ({'browser'} if browser else set()),
                                    values=values, start=start, tailscale=tailscale, launcher_extra=extra,
                                    read_only=read_only)
@@ -208,8 +211,6 @@ def main():
         parser.error('--camera-test replaces --camera; --camera-check needs --camera.')
     if args.gateway not in args.address.network:
         parser.error('Gateway must be on the selected wired subnet.')
-    if args.tailscale and args.writable_files_root is None:
-        parser.error('--tailscale keeps the node\'s identity on the writable files root: add --writable-files-root.')
     if args.writable_files_root is not None:
         parts = args.writable_files_root.split('/')[1:]
         if (not args.writable_files_root.startswith('/') or not parts
@@ -296,6 +297,25 @@ def main():
                        cwd=ROOT, check=True)
         services.append('boot-update')
     mic = args.mic or args.mic_check is not None
+    # The graph's options, and the features it chooses from them: a system disk keeps Tailscale's state, else the
+    # writable data disk must.
+    options = dict(address=args.address, gateway=args.gateway, dns=args.dns or args.gateway, start=args.start,
+                   writable_root=args.writable_files_root, filesystem_uuid=args.filesystem_uuid, agx=args.agx,
+                   browser_url=args.browser_url, wifi=args.wifi, wifi_check=args.wifi_check, dcp=args.dcp,
+                   windowd_gpu=bool(args.windowd_gpu), screenshot_port=args.screenshot_port, audio=bool(args.audio),
+                   vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check,
+                   mic_restart=args.mic_restart_check, quake=bool(args.quake), quake_demo=args.quake_demo,
+                   vulkan_driver=bool(args.vulkan_driver), wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
+                   lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale, camera=args.camera,
+                   camera_test=args.camera_test, camera_check=args.camera_check, camera_settings=args.camera_settings,
+                   boot_update=args.boot_update, read_only=args.read_only_disk,
+                   format_replace=str(args.format_data_disk) if args.format_data_disk else None)
+    chosen = set()
+    base_conf = (inputs / 'init.conf').read_text()
+    configuration(base_conf, chosen_out=chosen, **options)
+    tailscale_state = desktop_graph.tailscale_state('hallow', chosen)
+    if args.tailscale and tailscale_state == desktop_graph.TAILSCALE_STATE and (args.writable_files_root is None or args.read_only_disk):
+        parser.error('--tailscale keeps the node\'s identity on the data disk here: add --writable-files-root, or a system disk (--wifi or --boot-update).')
     if mic:
         subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                         '--config', 'profile.release.debug=0', '-p', 'apple-aop', '--features', 'native', '--bins'],
@@ -367,11 +387,15 @@ def main():
     root = io.BytesIO()
     with tarfile.open(modules['rootfs.tar']) as old, tarfile.open(fileobj=root, mode='w', format=tarfile.USTAR_FORMAT) as new:
         for member in old:
-            if member.name.removeprefix('./') != 'etc/dross-platform':
+            if member.name.removeprefix('./') not in ('etc/dross-platform', 'var/lib/tailscale'):
                 new.addfile(member, old.extractfile(member) if member.isfile() else None)
         entry = tarfile.TarInfo('etc/dross-platform')
         entry.mode, entry.size = 0o644, len(identity)
         new.addfile(entry, io.BytesIO(identity))
+        # Where tailscaled keeps the node's keys on this image (desktop_graph.tailscale_state).
+        entry = tarfile.TarInfo('var/lib/tailscale')
+        entry.type, entry.linkname, entry.mode = tarfile.SYMTYPE, tailscale_state, 0o777
+        new.addfile(entry)
     modules['rootfs.tar'].write_bytes(root.getvalue())
     with tarfile.open(modules['rootfs.tar'], 'a', format=tarfile.USTAR_FORMAT) as archive:
         for name, path in tools.items():
@@ -392,23 +416,14 @@ def main():
             entry.mode, entry.size = 0o444, len(camera_calibration)
             archive.addfile(entry, io.BytesIO(camera_calibration))
     conf = out / 'init.conf'
-    conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
-                                  args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
-                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
-                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check, mic_restart=args.mic_restart_check,
-                                  quake=bool(args.quake), quake_demo=args.quake_demo, vulkan_driver=bool(args.vulkan_driver),
-                                  wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
-                                  lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale,
-                                  camera=args.camera, camera_test=args.camera_test, camera_check=args.camera_check,
-                                  camera_settings=args.camera_settings, boot_update=args.boot_update, source_sha=manifest['source_sha'],
-                                  read_only=args.read_only_disk,
-                                  format_replace=str(args.format_data_disk) if args.format_data_disk else None))
+    conf.write_text(configuration(base_conf, source_sha=manifest['source_sha'], **options))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
-    # The launcher's programs (this image's own among them) and fonts as two packs, in place of a module each.
+    # The launcher's programs (this image's own among them) as one pack, in place of a module each. The fonts are one
+    # pack in the root (aarch64/build-desktop.py).
     packed = desktop_graph.launcher_packs('hallow', modules, inputs_given)
-    for name in [desktop_graph.PROGRAMS_PACK, desktop_graph.FONTS_PACK]:
-        (out / name).write_bytes(packed[name])
-        packed[name] = out / name
+    name = desktop_graph.PROGRAMS_PACK
+    (out / name).write_bytes(packed[name])
+    packed[name] = out / name
     modules = packed
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})

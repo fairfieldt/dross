@@ -62,9 +62,7 @@ class Mic(unittest.TestCase):
         text = configure(mic=True, mic_check=1500)
         self.assertIn('service apple-aop @hardware/apple-aop=hardware @micadmin=services %mode=check %ms=1500 %verbose=1\n', text)
         self.assertIn('native mic-service-check @miccheck=view @micdenied=denied %ms=1500\n', text)
-        self.assertNotIn('restart-check', text)
         restart = configure(mic=True, mic_check=1500, mic_restart=True)
-        self.assertIn(' %verbose=1 %restart-check=1\n', restart)
         # The same build shipped to where init looks, then a second client after the restart.
         shipped = restart.index('cp /usr/lib/dross/modules/apple-aop /tmp/services/apple-aop')
         self.assertLess(restart.index('native mic-service-check @miccheck=view'), shipped)

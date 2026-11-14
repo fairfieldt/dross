@@ -183,7 +183,10 @@ impl Engine {
             ));
             routes.push(route6(Subnet::new(addr, 128).unwrap(), lo.clone(), None, 0));
         }
-        if let Some(g) = config.gateway {
+        // IPv6 is the first link's alone. While that link is avoided its routers are too, so programs fall back to IPv4
+        // by the other link at once rather than leave by the one that is doing badly.
+        let routers = self.avoid != Some(0);
+        if let Some(g) = config.gateway.filter(|_| routers) {
             routes.push(route6(
                 Subnet::new(Ipv6Addr::from_bytes([0; 16]), 0).unwrap(),
                 ethernet.clone(),
@@ -192,7 +195,9 @@ impl Engine {
             ));
         }
         for &(subnet, gateway) in &self.discovered_routes {
-            routes.push(route6(subnet, ethernet.clone(), gateway, 200));
+            if routers || subnet.prefix() != 0 {
+                routes.push(route6(subnet, ethernet.clone(), gateway, 200));
+            }
         }
         self.tun_routes6(&mut routes, &lo);
         drop(ethernet);

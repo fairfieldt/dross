@@ -322,6 +322,12 @@ fn main(_boot: Handle) -> i32 {
     lab.resolver.remove(id, &mut lab.engine).unwrap();
     lab.resolver.set_domains(4, server, &[]).unwrap();
     assert_eq!(lab.resolver.server_for("a.test"), Some(at(9)), "no suffixes clears the link's");
+    lab.resolver.set_domains(6, at(11), &["."]).unwrap();
+    for (name, want) in [("example.com", at(11)), ("x.deep.a.test", at(10)), ("rd.tdf.sh", at(11))] {
+        assert_eq!(lab.resolver.server_for(name), Some(want), "{name}: the root matches what nothing longer does");
+    }
+    assert_eq!(lab.resolver.set_domains(6, at(11), &[""]), Err(Error::Invalid));
+    lab.resolver.set_domains(6, server, &[]).unwrap();
     lab.resolver.set_domains(5, server, &[]).unwrap();
     lab.resolver.set_server(server).unwrap();
     let mut ids = Vec::new();

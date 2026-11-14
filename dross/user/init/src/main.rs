@@ -204,7 +204,7 @@ fn main(boot: Handle) -> i32 {
 
     // `broker @CHANNEL=admin/LABEL ... @CHANNEL=view/LABEL ... %rules/LABEL=NAME:KIND,...`: the service broker. A provider
     // holds an admin end and registers its services; a client holds a view and connects, a fresh channel each time, to
-    // the names its rules list. KIND is network, files, power, bluetooth, wifi, location or block.
+    // the names its rules list. KIND is network, files, power, bluetooth, wifi, location, block or resolver.
     for w in all.iter().filter(|w| w[0] == "broker") {
         ok &= start_broker(&mut b, &mut channels, &w[1..]);
     }
@@ -1004,6 +1004,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "microphone")) => Some((service, schema::PROTOCOL_MICROPHONE)),
                 Some((service, "location")) => Some((service, schema::PROTOCOL_LOCATION_CONTROL)),
                 Some((service, "block")) => Some((service, schema::PROTOCOL_BLOCK)),
+                Some((service, "resolver")) => Some((service, schema::PROTOCOL_RESOLVER)),
                 _ => None,
             };
             let Some((service, protocol)) = protocol else {

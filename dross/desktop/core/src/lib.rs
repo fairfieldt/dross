@@ -9,6 +9,7 @@ pub mod hid;
 pub mod input;
 pub mod keyboard;
 pub mod layouts;
+pub mod pack;
 pub mod popup;
 pub mod protocol;
 pub mod server;

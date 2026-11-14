@@ -51,6 +51,7 @@ mod ipv6;
 mod second;
 mod tun;
 pub use tun::{LinkAddress, LinkInfo};
+pub use second::TcpSample;
 mod udp;
 pub use icmp::ECHO_HEADER;
 #[derive(Clone)]
@@ -87,6 +88,75 @@ impl IpEndpoint {
         match self {
             Self::V4(_) => Family::Ipv4,
             Self::V6(_) => Family::Ipv6,
+        }
+    }
+}
+/// A TCP connection's state and estimates, in the units Linux's `struct tcp_info` uses so adapters can copy them.
+/// Values the state machine doesn't have yet (no RTT sample, no MSS before the handshake) are 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpInfo {
+    /// Linux's TCP_* numbering: 1 ESTABLISHED, 2 SYN_SENT, 3 SYN_RECV, 4 FIN_WAIT1, 5 FIN_WAIT2, 6 TIME_WAIT,
+    /// 7 CLOSE, 8 CLOSE_WAIT, 9 LAST_ACK, 10 LISTEN, 11 CLOSING.
+    pub state: u8,
+    /// Linux's TCP_CA_*: 0 open, 1 disorder, 2 CWR, 3 recovery, 4 loss.
+    pub ca_state: u8,
+    pub rto_us: u32,
+    /// Smoothed round-trip time and its variation.
+    pub rtt_us: u32,
+    pub rttvar_us: u32,
+    pub snd_mss: u32,
+    pub rcv_mss: u32,
+    /// Congestion window and slow start threshold in segments of `snd_mss`; `ssthresh` is 0x7fffffff (Linux's
+    /// TCP_INFINITE_SSTHRESH) until the first loss sets it.
+    pub snd_cwnd: u32,
+    pub snd_ssthresh: u32,
+    /// Segments retransmitted, sent and received over the connection's life.
+    pub retransmits: u64,
+    pub segs_out: u64,
+    pub segs_in: u64,
+}
+impl<I> From<netstack3_tcp::TcpSocketInfo<I>> for TcpInfo {
+    fn from(info: netstack3_tcp::TcpSocketInfo<I>) -> Self {
+        use netstack3_tcp::CongestionControlState as Ca;
+        let us = |d: Option<core::time::Duration>| d.map_or(0, |d| d.as_micros().min(u32::MAX.into()) as u32);
+        let snd_mss = info.snd_mss.unwrap_or(0);
+        // Netstack3 keeps cwnd and ssthresh in bytes (CongestionWindow rounds cwnd down to a multiple of the MSS;
+        // its tests expect 14600 + 1460 for MSS 1460); Linux reports segments.
+        let segments = |bytes: u32| if snd_mss == 0 { 0 } else { bytes / snd_mss };
+        Self {
+            state: match info.state {
+                TcpSocketState::Established => 1,
+                TcpSocketState::SynSent => 2,
+                TcpSocketState::SynRecv => 3,
+                TcpSocketState::FinWait1 => 4,
+                TcpSocketState::FinWait2 => 5,
+                TcpSocketState::TimeWait => 6,
+                TcpSocketState::Close => 7,
+                TcpSocketState::CloseWait => 8,
+                TcpSocketState::LastAck => 9,
+                TcpSocketState::Listen => 10,
+                TcpSocketState::Closing => 11,
+            },
+            ca_state: match info.ca_state {
+                Ca::Open => 0,
+                Ca::Disorder => 1,
+                Ca::CongestionWindowReduced => 2,
+                Ca::Recovery => 3,
+                Ca::Loss => 4,
+            },
+            rto_us: us(info.rto),
+            // A round trip netd measures within one pass of its loop (loopback) reads 0; Linux reports a sampled
+            // one as at least 1, and 0 means none yet, which is what programs take it to mean.
+            rtt_us: info.rtt.map_or(0, |rtt| (rtt.as_micros().min(u32::MAX as u128) as u32).max(1)),
+            rttvar_us: us(info.rtt_var),
+            snd_mss,
+            rcv_mss: info.rcv_mss.unwrap_or(0),
+            snd_cwnd: segments(info.snd_cwnd),
+            // Netstack3's u32::MAX is "not set yet".
+            snd_ssthresh: if info.snd_ssthresh == u32::MAX { 0x7fff_ffff } else { segments(info.snd_ssthresh) },
+            retransmits: info.retransmits,
+            segs_out: info.segs_out,
+            segs_in: info.segs_in,
         }
     }
 }
@@ -274,6 +344,9 @@ pub struct Engine {
     external: Option<External>,
     /// A second Ethernet link, IPv4 only.
     second: Option<second::Second>,
+    /// A link new connections should leave by only when the other can't take them: netd's health probe found it
+    /// much worse (`avoid_link`).
+    avoid: Option<usize>,
     /// Raw-IP links added at run time (a TUN device).
     tuns: [Option<tun::Tun>; oscar_netstack3_native::TUN_LINKS],
     loopback: Option<LoopbackDeviceId<Bindings>>,
@@ -458,6 +531,7 @@ impl Engine {
             bindings,
             external: Some(external),
             second: None,
+            avoid: None,
             tuns: Default::default(),
             loopback: Some(loopback),
             sockets,
@@ -591,7 +665,8 @@ impl Engine {
                 continue;
             }
             if l.up || !any_up {
-                routes.extend(self.link_routes(link, default == Some(link), 100 * (link as u32 + 1)));
+                let avoided = if self.avoid == Some(link) { 1000 } else { 0 };
+                routes.extend(self.link_routes(link, default == Some(link), 100 * (link as u32 + 1) + avoided));
             }
             routes.push(route(Subnet::new(Ipv4Addr::new(l.config.address), 32).unwrap(), loopback.clone(), None, 0));
         }
@@ -757,6 +832,11 @@ impl Engine {
             })
         );
         Ok(())
+    }
+    /// What the TCP state machine knows about a connection, for diagnosing it; works in every state.
+    pub fn tcp_info(&mut self, id: SocketId) -> Result<TcpInfo, Error> {
+        let core = self.sockets[self.index(id)?].core.clone();
+        Ok(TcpInfo::from(tcp!(self, &core, get_tcp_info())))
     }
     pub fn bind(&mut self, id: SocketId, address: Endpoint) -> Result<(), Error> {
         self.bind_ip(id, IpEndpoint::V4(address))

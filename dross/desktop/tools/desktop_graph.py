@@ -32,12 +32,16 @@ READY = 'wait fsready 60000'
 LAUNCHER_STOP_MS = 25000
 # Words a platform or feature group may add to the graph's lines, and its own lines by where they go.
 WORDS = ('broker', 'rules', 'tray-rules', 'fsd', 'netd', 'session', 'launcher', 'tray')
-# drivers: before the disk and network; services: once the disk has been waited for, before the network is;
+# drivers: before the disk and network; disks: right after the data disk's fsd, before SSH, for another disk's server
+# (one that serves a Unix mount must run before anything can touch that mount: a lookup there would wait on it, and
+# init's own file lookups with it); services: once the disk has been waited for, before the network is;
 # late: after the network wait, before the session; after-session; end: how the session ends. SSH starts before the
 # disk is waited for, and neither the disk nor the network stops the boot.
-LINES = ('channels', 'drivers', 'services', 'late', 'after-session', 'end')
+LINES = ('channels', 'drivers', 'disks', 'services', 'late', 'after-session', 'end')
 # `requires` enables other groups with this one; `add.PROGRAM` appends words to the line that starts PROGRAM.
-KEYS = set(WORDS) | set(LINES) | {'requires', 'add'}
+# `tailscale-state`: where tailscaled keeps the node's keys, if not the data disk (TAILSCALE_STATE).
+KEYS = set(WORDS) | set(LINES) | {'requires', 'add', 'tailscale-state'}
+TAILSCALE_STATE = '/disk/.tailscale'
 # The graph's own features, which a platform describes rather than spells out:
 #   gpu: the platform's GPU driver, and a connection to it for the launcher;
 #   gpu-session: the session composes on the GPU (oscar-windowd-gpu), with a connection of its own;
@@ -50,10 +54,13 @@ GRAPH_FEATURES = {'gpu', 'gpu-session', 'vulkan-driver', 'touch'}
 GPU_KEYS = {'driver', 'driver-slot', 'channels', 'client', 'channel', 'serve', 'vulkan-driver', 'session', 'launcher'}
 
 
-# The launcher's packs: the image's catalog programs and its fonts, each as one boot module, so the launcher's bootstrap
-# message carries two handles however many apps there are (oscar-launcher splits them, desktop/launcher unpack).
-PROGRAMS_PACK, FONTS_PACK = 'launcher-programs.pack', 'launcher-fonts.pack'
-PACK_WORDS = f'@module/{PROGRAMS_PACK}=programs-pack @module/{FONTS_PACK}=fonts-pack'
+# Packs (desktop/core pack): the image's catalog programs as one boot module, and its fonts as one file in its root, so
+# a bootstrap message carries one handle for each however many there are. The fonts pack is the only copy of the fonts
+# an image carries; the launcher and the tray are given it.
+PROGRAMS_PACK = 'launcher-programs.pack'
+PACK_WORDS = f'@module/{PROGRAMS_PACK}=programs-pack'
+FONTS_PACK = 'usr/share/fonts/fonts.pack'
+FONTS_GRANT = f'@/{FONTS_PACK}=fonts-pack'
 
 
 def pack(files):
@@ -84,10 +91,28 @@ def unpack(blob):
     return files
 
 
+def packed_program(data):
+    """A program as a launcher pack carries it: an executable stripped of symbols and debug sections, and a static
+    AArch64 or RISC-V one also cut to the bytes it loads (rv64/module.py compact), as its own module would be. Anything
+    else goes as it is."""
+    import sys
+    sys.path.insert(0, str(app_catalog.DROSS / 'rv64'))
+    import ship
+    from module import compact
+    data = bytes(data)
+    if len(data) < 64 or data[:4] != b'\x7fELF':
+        return data
+    data = ship.stripped(data)
+    try:
+        return compact(data)
+    except ValueError:
+        return data
+
+
 def launcher_packs(name, modules, inputs=(), catalog=None):
-    """An image's modules with the launcher's packs: every catalog program it lists for `name` (and its helpers) moved
-    from its own module into launcher-programs.pack, and the fonts into launcher-fonts.pack. `modules` maps a module
-    name to its bytes or a path; a pack already there is folded in first, so a builder adding programs repacks."""
+    """An image's modules with the launcher's programs pack: every catalog program it lists for `name` (and its helpers)
+    moved from its own module into launcher-programs.pack. `modules` maps a module name to its bytes or a path; a pack
+    already there is folded in first, so a builder adding programs repacks."""
     def content(value):
         return value if isinstance(value, (bytes, bytearray)) else Path(value).read_bytes()
     modules = dict(modules)
@@ -97,16 +122,15 @@ def launcher_packs(name, modules, inputs=(), catalog=None):
     for program in sorted(shipped.programs - unlisted):
         if program in modules:
             programs[program] = content(modules.pop(program))
-    modules[PROGRAMS_PACK] = pack(dict(sorted(programs.items())))
-    modules[FONTS_PACK] = pack({path.name: path.read_bytes() for path in fonts()[0]})
+    # The pack goes through the boot loader with the rest of the bundle, so it holds only what each program loads.
+    modules[PROGRAMS_PACK] = pack({name: packed_program(data) for name, data in sorted(programs.items())})
     return modules
 
 
-def fonts():
-    """The fonts every image carries, and the launcher's and tray's grants for them (file/NAME from /usr/share/fonts)."""
-    directory = app_catalog.DESKTOP / 'fonts'
-    found = sorted(directory.glob('*.ttf')) + sorted(directory.glob('*.otf')) + sorted((directory / 'cjk').glob('*.otf'))
-    return found, ' '.join(f'@/usr/share/fonts/{p.name}=file/{p.name}' for p in found)
+def fonts_pack():
+    """Every font an image carries (ship.FONTS) as one pack, for FONTS_PACK in its root."""
+    import ship
+    return pack({path.name: path.read_bytes() for path in ship.FONTS})
 
 
 # What the browser is given besides its program: read-only assets the launcher hands it, checked against their lengths
@@ -192,6 +216,13 @@ def groups(data, features, values=None):
             + [group for name, group in available.items() if name in enabled])
 
 
+def tailscale_state(name, features=()):
+    """Where /var/lib/tailscale leads on the platform with these features: a system disk's folder if one of its groups
+    names one (`tailscale-state`), so the tailnet needs no data disk, else the data disk's .tailscale."""
+    return next((group['tailscale-state'] for group in reversed(groups(platform_data(name), features))
+                 if 'tailscale-state' in group), TAILSCALE_STATE)
+
+
 def program(line):
     """The program a line starts, by name: `native /usr/lib/dross/modules/apple-smc ...` is apple-smc."""
     words = line.split()
@@ -264,9 +295,9 @@ def record(name, inputs=(), features=(), data=None):
                         'files': '/disk' + files, 'programs': '/disk' + programs}, indent=2) + '\n').encode()
 
 
-def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, start='terminal', tailscale=True,
+def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), values=None, start='terminal', tailscale=True,
               launcher_extra='', catalog=None, grant_prefix='@module/', read_only=False, packs=False):
-    """The platform's init.conf. `fonts` are the launcher's and tray's font grants; `values` fill {NAME} in the
+    """The platform's init.conf. `fonts` are the launcher's and tray's font grants (the root's fonts pack); `values` fill {NAME} in the
     platform's lines (an address, say); `launcher_extra` is what the image adds for build inputs (the browser's
     checked assets)."""
     data = platform_data(name)
@@ -281,15 +312,17 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     when = build_time()
     image_time = f'%image-time={when}' if when else ''
     unlisted = {e.program for e in shipped.entries if not e.listed}
-    # The programs and fonts come in the launcher's packs (launcher_packs), unless a builder gives them one by one.
+    # The programs come in the launcher's pack (launcher_packs), unless a builder gives them one by one.
     apps = joined('@module/apps.conf=apps', PACK_WORDS if packs else
                   ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
-    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network').replace(' ', ',')
+    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network,net/resolve:resolver').replace(' ', ',')
     tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network').replace(' ', ',')
     # `read_only`: the image mounts the data disk read-only and writes nothing to it: no logd, no folders made, no
     # Tailscale state, and fsd makes no links (desktop/APPS.md). For a disk that must not change until it's understood.
     writable = ' %writable=1' if data.get('writable', True) and not read_only else ''
-    tailscale = tailscale and bool(writable)
+    # Tailscale's state is on the data disk, which must then be writable, or on a system disk of the platform's own.
+    state = next((group['tailscale-state'] for group in reversed(selected) if 'tailscale-state' in group), TAILSCALE_STATE)
+    tailscale = tailscale and (bool(writable) or state != TAILSCALE_STATE)
     key_kind, key_path = data.get('ssh-hostkey', 'openssh:/etc/test-hostkey').split(':', 1)
     conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel fsready', 'channel netready',
             'channel netadmin', 'channel tray', 'channel trayview', *lines(selected, 'channels', values),
@@ -302,6 +335,7 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
                               # A read-only disk gets no links made (fsd still serves a root an existing link leads to).
                               ' '.join(w for w in words(selected, 'fsd', values).split()
                                        if not (read_only and w.startswith('%link=')))) + writable),
+            *lines(selected, 'disks', values),
             joined('native unix-netd @ethernet=ethernet @netservice=service @netadmin=services @netready=ready',
                    words(selected, 'netd', values)),
             # SSH first, on every image: a root shell needs no data disk, so a disk that fails is one command to look
@@ -318,8 +352,11 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
             # What follows may want the network; without one it goes on, and says so.
             'wait netready 30000']
     if tailscale:
-        conf += ['check /bin/busybox 0 mkdir -p /disk/.tailscale', 'check /bin/busybox 0 chmod 700 /disk/.tailscale',
-                 'start /bin/busybox sh /etc/tailscale.sh']
+        # After the services, a system disk's `wait sysready` among them. tailscale.sh makes a system disk's folder
+        # itself, waiting for the disk; the data disk's is made here.
+        if state == TAILSCALE_STATE:
+            conf += [f'check /bin/busybox 0 mkdir -p {state}', f'check /bin/busybox 0 chmod 700 {state}']
+        conf += ['start /bin/busybox sh /etc/tailscale.sh']
     conf += lines(selected, 'late', values)
     conf += [
         joined('native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher',
@@ -329,9 +366,10 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
         overriding(joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,
                # A shell's `open NAME`, and a Linux program that opens /dev/microphone, ask the session here; init
                # gives unixd the other end.
-               '@launch=windowd @services=services @unix-grants=shell-grants', apps, '' if packs else fonts,
+               '@launch=windowd @services=services @unix-grants=shell-grants', apps, fonts,
                shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
-               f'%start={start}', '%proxy=127.0.0.1:1055' if tailscale else '', f'%source-path=/disk{files}',
+               # No proxy: apps name hosts, tailnet ones among them, through netd's resolver, and reach them over tailscale0.
+               f'%start={start}', f'%source-path=/disk{files}',
                '%epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake', words(selected, 'launcher', values),
                launcher_extra)),
         joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray', image_time, '@tray=tray @trayview=services', fonts,

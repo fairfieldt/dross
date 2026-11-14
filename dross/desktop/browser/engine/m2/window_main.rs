@@ -75,8 +75,6 @@ fn main() {
     let mut fixture = false;
     let mut hold = None;
     let mut preferences = None;
-    preferences::proxy(&mut preferences, boot.value("proxy"))
-        .unwrap_or_else(|error| panic!("browser preference: {error}"));
     for argument in std::env::args().skip(1) {
         if argument == "--window-fixture" {
             fixture = true;

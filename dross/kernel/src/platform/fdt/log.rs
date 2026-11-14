@@ -34,8 +34,10 @@ pub fn print(a: fmt::Arguments) {
 }
 /// Queued program lines, which `f` writes in pieces through the writer it is given, all under one hold of the
 /// console.
+/// Says false, writing nothing, while another CPU holds the console, rather than waiting out its writing (see the x86
+/// console's).
 pub fn console(f: &mut dyn FnMut(crate::log_ring::Piece) -> bool) -> bool {
-    let mut screen = SCREEN.lock();
+    let Some(mut screen) = SCREEN.try_lock() else { return false };
     f(&mut |_, text, _, end| piece(screen.as_mut(), text, end))
 }
 /// A piece of a line already in the ring, to the serial port and screen only. (The serial log carries no time stamp

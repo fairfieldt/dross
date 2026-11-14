@@ -61,15 +61,15 @@ class Rag(unittest.TestCase):
         text = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735', **options)
         return next(line for line in text.splitlines() if line.startswith('service oscar-launcher ')).split()
 
-    def test_with_tailscale_rag_connects_by_a_name_the_proxy_resolves(self):
+    def test_with_tailscale_rag_connects_by_a_name_netd_resolves(self):
         words = self.launcher(tailscale=True)
-        self.assertIn('%proxy=127.0.0.1:1055', words)
+        self.assertFalse(any(word.startswith('%proxy=') for word in words))
         self.assertIn('%rag=rd.tdf.sh', words)
         self.assertIn('%rag-at=rd.camel-vibes.ts.net:443', words)
 
     def test_without_tailscale_there_is_no_proxy_or_tailnet_address(self):
         words = self.launcher()
-        self.assertNotIn('%proxy=127.0.0.1:1055', words)
+        self.assertFalse(any(word.startswith('%proxy=') for word in words))
         self.assertFalse(any(word.startswith('%rag-at=') for word in words))
 
 
@@ -96,6 +96,22 @@ class DataDisk(unittest.TestCase):
             self.assertIn(word, words)
         self.assertNotIn('%label=DROSSDATA', words)
 
+class TailscaleState(unittest.TestCase):
+    def test_with_a_system_disk_the_state_is_there_and_needs_no_data_disk(self):
+        self.assertEqual(desktop.desktop_graph.tailscale_state('hallow', {'boot-update'}), '/system/tailscale')
+        lines = configure(boot_update=True, tailscale=True, read_only=True).splitlines()
+        start = lines.index('start /bin/busybox sh /etc/tailscale.sh')
+        self.assertLess(lines.index('wait sysready 60000'), start)
+        self.assertFalse(any('/disk/.tailscale' in line for line in lines))
+
+    def test_without_one_the_data_disk_keeps_it(self):
+        self.assertEqual(desktop.desktop_graph.tailscale_state('hallow'), '/disk/.tailscale')
+        self.assertEqual(desktop.desktop_graph.tailscale_state('aarch64'), '/disk/.tailscale')
+        lines = configure(writable_root='/home', tailscale=True).splitlines()
+        self.assertLess(lines.index('check /bin/busybox 0 chmod 700 /disk/.tailscale'),
+                        lines.index('start /bin/busybox sh /etc/tailscale.sh'))
+        self.assertNotIn('start /bin/busybox sh /etc/tailscale.sh', configure(tailscale=True, read_only=True).splitlines())
+
 class BootUpdate(unittest.TestCase):
     def test_boot_update_serves_only_its_two_internal_partitions_and_passes_init_checks(self):
         text = configure(boot_update=True)
@@ -112,8 +128,13 @@ class BootUpdate(unittest.TestCase):
         for word in ('@sysroot=service', '@sysfiles=files', '%writable=1', '%format=1',
                      '%uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244', '%private-only=1'):
             self.assertIn(word, system)
-        # The user's fsd comes first: tools that look for `native fsd` find the data disk's.
+        # The user's fsd comes first (tools that look for `native fsd` find the data disk's), and the system fsd right
+        # after it, before SSH starts: nothing can reach /system before its server runs.
         self.assertIn('@disk=block', fsds[0])
+        at = lambda prefix: next(i for i, l in enumerate(lines) if l.startswith(prefix))
+        self.assertEqual(at('native fsd @+sysdisk='), at('native fsd @disk=') + 1)
+        self.assertLess(at('native fsd @+sysdisk='), at('start /bin/busybox sh /etc/sshd-loop.sh'))
+        self.assertLess(at('native fsd @+sysdisk='), at('wait sysready '))
         self.assertIn('mount sysroot /system', lines)
         index = lambda prefix: next(i for i, l in enumerate(lines) if l.startswith(prefix))
         self.assertLess(index('service apple-ans '), index('native fsd @+sysdisk='))

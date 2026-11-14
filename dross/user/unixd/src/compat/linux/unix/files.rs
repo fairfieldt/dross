@@ -75,15 +75,17 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
         }
         // A name ending in a slash names a directory, which this doesn't make.
         Err(ENOENT) if flags & 0x40 != 0 && path.ends_with('/') => return Err(EISDIR),
-        Err(ENOENT) if flags & 0x40 != 0 => {
-            let node = vfs::create(
-                p,
-                &path,
-                vfs::REG | (mode & 0o777 & !state(p).mask.load(Ordering::Relaxed)),
-                Vec::new(),
-            )?;
-            (vfs::normalize(&path), node)
-        }
+        Err(ENOENT) if flags & 0x40 != 0 => match vfs::create(
+            p,
+            &path,
+            vfs::REG | (mode & 0o777 & !state(p).mask.load(Ordering::Relaxed)),
+            Vec::new(),
+        ) {
+            Ok(node) => (vfs::normalize(&path), node),
+            // Made by another program while a file server was asked, as the namespace is free then: open that one.
+            Err(EEXIST) if flags & 0x80 == 0 => vfs::lookup_as(p, &path, flags & 0x20000 == 0)?,
+            Err(e) => return Err(e),
+        },
         Err(e) => return Err(e),
     };
     let directory = node.attr.lock().mode & 0o170000 == vfs::DIR;

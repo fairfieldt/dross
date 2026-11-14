@@ -126,14 +126,16 @@ channels = ["channel miccheck", "channel micdenied"]
 broker = "@miccheck=view/miccheck %rules/miccheck=microphone:microphone,microphone/state:microphone @micdenied=view/micdenied %rules/micdenied=files:files,net/connect:network"
 services = ["native mic-service-check @miccheck=view @micdenied=denied %ms={mic_ms}"]
 
-# Then a restart as ship.py --restart does it: the same build shipped, init stops the running owner and starts the
-# shipped one, and a second client measures again.
+# Then a restart as ship.py --restart does it: the same build shipped and `initctl restart`, so init stops the
+# running owner and starts the shipped one, and a second client measures again.
 [features.mic-restart]
 requires = ["mic-check"]
 channels = ["channel miccheck2"]
 broker = "@miccheck2=view/miccheck2 %rules/miccheck2=microphone:microphone,microphone/state:microphone"
-services = ["check /bin/busybox 0 sleep 16", "check /bin/busybox 0 mkdir -p /tmp/services",
-            "check /bin/busybox 0 cp /{root_prefix}apple-aop /tmp/services/apple-aop", "check /bin/busybox 0 sleep 8",
+# After SSH is up, so the log can be read whatever the restart does.
+late = ["check /bin/busybox 0 sleep 16", "check /bin/busybox 0 mkdir -p /tmp/services",
+            "check /bin/busybox 0 cp /{root_prefix}apple-aop /tmp/services/apple-aop",
+            "check /usr/bin/initctl 0 restart apple-aop", "check /bin/busybox 0 sleep 8",
             "native mic-service-check @miccheck2=view %ms={mic_ms}"]
 
 # The internal display service.
@@ -169,16 +171,20 @@ late = ["native apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple-
 # admin/system; %private-only=1 registers nothing else). The wait is bounded and not required: a first start formats
 # 64 GiB, and the desktop goes on without it.
 [features.system-disk]
+# tailscaled's node keys too (/var/lib/tailscale leads here), so the tailnet needs no data disk.
+tailscale-state = "/system/tailscale"
 channels = ["channel sysdisk", "channel sysfiles", "channel sysready", "channel sysadmin", "mount sysroot /system"]
 broker = "@sysadmin=admin/system"
 drivers = [
     "service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @sysdisk=block %partition=25F00017-230B-4A7B-8726-AF814DDFAA01 %writable=1",
 ]
-# After the user's fsd and SSH, before the services that read it (the Wi-Fi owner's saved networks).
-services = [
+# Right after the data disk's fsd, before SSH: /system is served before anything can touch it (a lookup into an
+# unserved mount held up init's own file lookups for 150 s in #264). Only the bounded wait comes later, before the
+# services that read it (the Wi-Fi owner's saved networks).
+disks = [
     "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready @sysadmin=services %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %private-only=1 %wifi-root=/wifi %epoch=$boot-epoch",
-    "wait sysready 60000",
 ]
+services = ["wait sysready 60000"]
 
 # OS updates: apple-ans also serves the FAT boot partition (DROSSBOOT) to boot-update, which holds the boot image
 # slots. ship.py --boot stages an image in /system/.dross-boot/update; boot-update installs it, keeping the current one
@@ -214,11 +220,6 @@ add = { oscar-vkcheck = "@module/vulkan-honeykrisp=vulkan-driver" }
 [features.quake-demo]
 launcher = "%demo={quake_demo}"
 
-[features.browser]
-channels = ["channel resolver"]
-netd = "@resolver=native/resolver"
-launcher = "@resolver=grant/oscar-browser-window/resolver"
-
 [features.browser-url]
 launcher = "%browser-url={browser_url}"
 
@@ -240,7 +241,7 @@ add = { powerd = "%lid-suspend=0" }
 [features.observe]
 end = ["sleep {observe_ms}"]
 
-# With --tailscale, Rag reaches its server by the server's MagicDNS name through tailscaled's SOCKS proxy (rd.tdf.sh
+# With --tailscale, Rag reaches its server by the server's MagicDNS name, which netd's resolver asks MagicDNS for (rd.tdf.sh
 # is known only to the tailnet's split DNS); TLS still verifies rd.tdf.sh.
 [features.tailscale]
 launcher = "%rag-at=rd.camel-vibes.ts.net:443"

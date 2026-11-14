@@ -9,6 +9,7 @@ native = ["dross-rt/runtime"]
 
 [dependencies]
 oscar-text = { path = "../text" }
+oscar-desktop = { path = "../core" }
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi" }
 
