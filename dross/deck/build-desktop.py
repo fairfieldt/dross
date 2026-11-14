@@ -675,7 +675,7 @@ def desktop_conf(args):
                                           f'%proxy={args.proxy}' if getattr(args, 'proxy', None) else ''] if word)
     conf = desktop_graph.init_conf(args.profile, source_sha=args.source_sha, fonts=package_apps.font_grants(),
                                    features=features, values=values, launcher_extra=launcher,
-                                   grant_prefix='@/usr/share/dross/apps/')
+                                   grant_prefix='@/usr/share/dross/apps/', packs=True)
     return conf.splitlines()
 
 
@@ -794,6 +794,9 @@ def stage(args, mesa, target):
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
                   'watchdog.seconds': b'120\n'})
     files.update(boot_modules(args))
+    if is_desktop(args):
+        # The launcher's programs and fonts as two packs (desktop_graph.launcher_packs), in place of a module each.
+        files = desktop_graph.launcher_packs(args.profile, files)
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     check_init_conf(files['init.conf'])
     shutil.copy2(ROOT / 'target/deck-mesa/manifest.json', OUT / 'mesa-manifest.json')
@@ -913,6 +916,9 @@ def stage_mac(args, mesa, target):
     if args.check:
         files['entropy.seed'] = os.urandom(32)
     files.update(boot_modules(args))
+    if is_desktop(args):
+        # The launcher's programs and fonts as two packs (desktop_graph.launcher_packs), in place of a module each.
+        files = desktop_graph.launcher_packs(args.profile, files)
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     check_init_conf(files['init.conf'])
     shutil.copy2(ROOT / 'target/deck-mesa/manifest.json', OUT / 'mesa-manifest.json')

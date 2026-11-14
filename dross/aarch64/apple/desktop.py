@@ -94,7 +94,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                                          quake_demo, vulkan_driver, wifi_netd, soak_minutes, lid_suspend, mic_restart, camera,
                                          camera_test, camera_check, camera_settings, boot_update, tailscale, writable_root)
     sha = source_sha or next((line.split('=', 1)[1] for line in base.splitlines() if 'DROSS_SOURCE_SHA=' in line), '0' * 40)
-    return desktop_graph.init_conf('hallow', source_sha=sha, fonts=desktop_graph.fonts()[1], features=chosen,
+    return desktop_graph.init_conf('hallow', source_sha=sha, fonts=desktop_graph.fonts()[1], features=chosen, packs=True,
                                    inputs=({'agx'} if agx else set()) | ({'browser'} if browser else set()),
                                    values=values, start=start, tailscale=tailscale, launcher_extra=extra)
 
@@ -370,6 +370,12 @@ def main():
                                   camera=args.camera, camera_test=args.camera_test, camera_check=args.camera_check,
                                   camera_settings=args.camera_settings, boot_update=args.boot_update, source_sha=manifest['source_sha']))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
+    # The launcher's programs (this image's own among them) and fonts as two packs, in place of a module each.
+    packed = desktop_graph.launcher_packs('hallow', modules, inputs_given)
+    for name in [desktop_graph.PROGRAMS_PACK, desktop_graph.FONTS_PACK]:
+        (out / name).write_bytes(packed[name])
+        packed[name] = out / name
+    modules = packed
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
     relocated, text = relocate({name: path.read_bytes() for name, path in modules.items()}, conf.read_text(),

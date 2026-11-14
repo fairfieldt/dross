@@ -1568,10 +1568,45 @@ fn browser_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+/// The image's programs and fonts, given as two packs (`programs-pack`, `fonts-pack`) so the bootstrap message carries
+/// two handles however many apps there are: each file becomes a memory of its own, `module/NAME` or `file/NAME`, as if
+/// given one by one.
+fn unpack_into(b: &mut Bootstrap) {
+    for (role, prefix) in [("programs-pack", "module/"), ("fonts-pack", "file/")] {
+        let Some(pack) = b.handle(role) else { continue };
+        let Ok(size) = sys::mem_size(pack) else { continue };
+        let Ok(at) = sys::vm_map(pack, 0, size, 0, dross_abi::vm::READ) else { continue };
+        // SAFETY: mapped just now for `size` bytes, read-only, and unmapped below after the copies.
+        let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) };
+        let Some(files) = oscar_launcher::unpack(bytes) else {
+            println!("launcher: {role} is not a pack");
+            let _ = sys::vm_unmap(at, size);
+            continue;
+        };
+        let mut count = 0;
+        for (name, data) in files {
+            let length = (data.len() as u64).next_multiple_of(4096).max(4096);
+            let Ok(memory) = sys::mem_create(length, 0) else { continue };
+            if let Ok(to) = sys::vm_map(memory, 0, length, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) {
+                // SAFETY: the mapping just made holds `length` bytes, at least `data.len()`, and nothing else has it.
+                unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), to as *mut u8, data.len()) };
+                let _ = sys::vm_unmap(to, length);
+                b.handles.push((format!("{prefix}{name}"), memory));
+                count += 1;
+            } else {
+                let _ = sys::close(memory);
+            }
+        }
+        let _ = sys::vm_unmap(at, size);
+        println!("launcher: {count} files from {role}");
+    }
+}
+
 dross_rt::main!(main);
 fn main(bootstrap: Handle) -> i32 {
-    let b = Bootstrap::read(bootstrap).expect("bootstrap");
+    let mut b = Bootstrap::read(bootstrap).expect("bootstrap");
     let _ = sys::close(bootstrap);
+    unpack_into(&mut b);
     let windowd = b.handle("windowd").expect("window server channel");
     let notify = sys::notify_create().expect("notification");
     sys::channel_bind(windowd, notify, 1 << WINDOW_SERVER_BIT).expect("bind window server");

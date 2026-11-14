@@ -46,6 +46,58 @@ GRAPH_FEATURES = {'gpu', 'gpu-session', 'vulkan-driver', 'touch'}
 GPU_KEYS = {'driver', 'driver-slot', 'channels', 'client', 'channel', 'serve', 'vulkan-driver', 'session', 'launcher'}
 
 
+# The launcher's packs: the image's catalog programs and its fonts, each as one boot module, so the launcher's bootstrap
+# message carries two handles however many apps there are (oscar-launcher splits them, desktop/launcher unpack).
+PROGRAMS_PACK, FONTS_PACK = 'launcher-programs.pack', 'launcher-fonts.pack'
+PACK_WORDS = f'@module/{PROGRAMS_PACK}=programs-pack @module/{FONTS_PACK}=fonts-pack'
+
+
+def pack(files):
+    """{name: bytes} as one pack: DROSSPK1, a u32 count, then each name's u32 length, the name, and its u64 offset and
+    size; the files follow, in order."""
+    table = sum(20 + len(name.encode()) for name in files)
+    header, data, offset = bytearray(b'DROSSPK1' + len(files).to_bytes(4, 'little')), bytearray(), 12 + table
+    for name, content in files.items():
+        encoded = name.encode()
+        header += len(encoded).to_bytes(4, 'little') + encoded + offset.to_bytes(8, 'little') + len(content).to_bytes(8, 'little')
+        offset += len(content)
+        data += content
+    return bytes(header + data)
+
+
+def unpack(blob):
+    """A pack's {name: bytes}."""
+    if blob[:8] != b'DROSSPK1':
+        raise ValueError('not a launcher pack')
+    count, at, files = int.from_bytes(blob[8:12], 'little'), 12, {}
+    for _ in range(count):
+        length = int.from_bytes(blob[at:at + 4], 'little')
+        name = blob[at + 4:at + 4 + length].decode()
+        offset = int.from_bytes(blob[at + 4 + length:at + 12 + length], 'little')
+        size = int.from_bytes(blob[at + 12 + length:at + 20 + length], 'little')
+        files[name] = blob[offset:offset + size]
+        at += 20 + length
+    return files
+
+
+def launcher_packs(name, modules, inputs=(), catalog=None):
+    """An image's modules with the launcher's packs: every catalog program it lists for `name` (and its helpers) moved
+    from its own module into launcher-programs.pack, and the fonts into launcher-fonts.pack. `modules` maps a module
+    name to its bytes or a path; a pack already there is folded in first, so a builder adding programs repacks."""
+    def content(value):
+        return value if isinstance(value, (bytes, bytearray)) else Path(value).read_bytes()
+    modules = dict(modules)
+    programs = unpack(content(modules.pop(PROGRAMS_PACK))) if PROGRAMS_PACK in modules else {}
+    shipped = app_catalog.platform(catalog or name, inputs)
+    unlisted = {e.program for e in shipped.entries if not e.listed}
+    for program in sorted(shipped.programs - unlisted):
+        if program in modules:
+            programs[program] = content(modules.pop(program))
+    modules[PROGRAMS_PACK] = pack(dict(sorted(programs.items())))
+    modules[FONTS_PACK] = pack({path.name: path.read_bytes() for path in fonts()[0]})
+    return modules
+
+
 def fonts():
     """The fonts every image carries, and the launcher's and tray's grants for them (file/NAME from /usr/share/fonts)."""
     directory = app_catalog.DESKTOP / 'fonts'
@@ -211,7 +263,7 @@ def record(name, inputs=(), features=(), data=None):
 
 
 def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, start='terminal', tailscale=True,
-              launcher_extra='', catalog=None, grant_prefix='@module/'):
+              launcher_extra='', catalog=None, grant_prefix='@module/', packs=False):
     """The platform's init.conf. `fonts` are the launcher's and tray's font grants; `values` fill {NAME} in the
     platform's lines (an address, say); `launcher_extra` is what the image adds for build inputs (the browser's
     checked assets)."""
@@ -227,7 +279,9 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     when = source_time(source_sha)
     image_time = f'%image-time={when}' if when else ''
     unlisted = {e.program for e in shipped.entries if not e.listed}
-    apps = joined('@module/apps.conf=apps', ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
+    # The programs and fonts come in the launcher's packs (launcher_packs), unless a builder gives them one by one.
+    apps = joined('@module/apps.conf=apps', PACK_WORDS if packs else
+                  ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
     rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network').replace(' ', ',')
     tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network').replace(' ', ',')
     writable = ' %writable=1' if data.get('writable', True) else ''
@@ -266,7 +320,8 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
         overriding(joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,
                # A shell's `open NAME`, and a Linux program that opens /dev/microphone, ask the session here; init
                # gives unixd the other end.
-               '@launch=windowd @services=services @unix-grants=shell-grants', apps, fonts, shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
+               '@launch=windowd @services=services @unix-grants=shell-grants', apps, '' if packs else fonts,
+               shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
                f'%start={start}', '%proxy=127.0.0.1:1055' if tailscale else '', f'%source-path=/disk{files}',
                '%epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake', words(selected, 'launcher', values),
                launcher_extra)),

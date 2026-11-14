@@ -77,7 +77,7 @@ class WifiBuilderTests(unittest.TestCase):
     def test_full_launcher_names_the_prepared_quake_directory(self):
         line = launcher(desktop)
         self.assertIn('@launch=windowd', line)
-        self.assertIn('@module/oscar-quake=module/oscar-quake', line)
+        self.assertIn('@module/launcher-programs.pack=programs-pack', line)
         self.assertIn('%VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json ', line)
         self.assertNotIn('pak', line)
         self.assertIn('%quake=/disk/quake ', line)
