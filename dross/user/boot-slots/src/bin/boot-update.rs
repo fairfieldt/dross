@@ -25,8 +25,8 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use alloc::{format, string::String};
-use boot_slots::{BlockDevice, Outcome, Status};
+use alloc::{format, string::String, vec::Vec};
+use boot_slots::{BlockDevice, Outcome, Status, update::{self, Staging, Start}};
 use dross_abi::vm;
 use dross_rt::{
     Handle,
@@ -34,7 +34,7 @@ use dross_rt::{
     deadline::{Deadline, Duration},
     owned::OwnedHandle,
     println,
-    protocol::{directory, filesystem::{Directory, FileError, open_flags::{CREATE, READ, TRUNCATE, WRITE}}, schema},
+    protocol::{directory, filesystem::{Directory, File, FileError, open_flags::{CREATE, READ, TRUNCATE, WRITE}}, schema},
     sys,
 };
 dross_rt::main!(main);
@@ -159,134 +159,112 @@ fn files(boot: &Bootstrap) -> Outcome<Directory> {
     Err(format!("files service: {last:?}"))
 }
 
+/// The staging files through fsd, keeping the file being copied open.
+struct Folder {
+    root: Directory,
+    open: Option<(String, File)>,
+}
+
+impl Folder {
+    fn file(&mut self, path: &str) -> Outcome<&mut File> {
+        if self.open.as_ref().is_none_or(|(name, _)| name != path) {
+            let file = self.root.open(path, READ, soon()).map_err(|e| format!("{path}: {e:?}"))?;
+            self.open = Some((String::from(path), file));
+        }
+        Ok(&mut self.open.as_mut().unwrap().1)
+    }
+}
+
+impl Staging for Folder {
+    fn read_small(&mut self, path: &str, limit: usize) -> Outcome<Option<Vec<u8>>> {
+        match self.root.open(path, READ, soon()) {
+            Ok(mut file) => file.read_to_end(limit, soon()).map(Some).map_err(|e| format!("{path}: {e:?}")),
+            Err(FileError::NotFound) => Ok(None),
+            Err(error) => Err(format!("{path}: {error:?}")),
+        }
+    }
+    fn size(&mut self, path: &str) -> Outcome<u64> {
+        self.file(path)?.info(soon()).map(|info| info.size).map_err(|e| format!("{path}: {e:?}"))
+    }
+    fn read_at(&mut self, path: &str, at: u64, buf: &mut [u8]) -> Outcome<usize> {
+        let piece = self.file(path)?.read(at, buf.len(), soon()).map_err(|e| format!("{path} at {at}: {e:?}"))?;
+        buf[..piece.len()].copy_from_slice(&piece);
+        Ok(piece.len())
+    }
+    fn write(&mut self, path: &str, text: &str) -> Outcome<()> {
+        let mut file = self.root.open(path, WRITE | CREATE | TRUNCATE, soon()).map_err(|e| format!("{path}: {e:?}"))?;
+        file.write_all(0, text.as_bytes(), soon()).map_err(|e| format!("{path}: {e:?}"))?;
+        file.sync(soon()).map_err(|e| format!("{path}: {e:?}"))
+    }
+    fn remove(&mut self, path: &str) {
+        if self.open.as_ref().is_some_and(|(name, _)| name == path) {
+            self.open = None;
+        }
+        let _ = self.root.remove(path, soon());
+    }
+    fn sync(&mut self) {
+        let _ = self.root.sync(soon());
+    }
+}
+
+/// This start: what stage 1 loaded, init's booted-OK word, and apple-watchdog's channel.
+struct ThisStart<'a> {
+    boot: &'a Bootstrap,
+}
+
+impl Start for ThisStart<'_> {
+    fn slot(&self) -> Option<&str> {
+        self.boot.value("slot")
+    }
+    fn booted(&mut self) -> bool {
+        // Init's word on @booted once the desktop session has started and SSH listens. Without the channel (older
+        // graphs), TRIAL_OK_SECONDS of this start stands in for it.
+        match self.boot.handle("booted") {
+            Some(booted) => {
+                let mut word = [0u8; 16];
+                sys::channel_read(booted, &mut word, &mut [], sys::after_ms(BOOTED_WAIT_SECONDS * 1000)).is_ok()
+            }
+            None => {
+                dross_rt::thread::sleep(Duration::from_secs(TRIAL_OK_SECONDS));
+                true
+            }
+        }
+    }
+    fn confirmed(&mut self) {
+        if let Some(watchdog) = self.boot.handle("watchdog") {
+            let _ = sys::channel_write(watchdog, b"ok", &[]);
+        }
+    }
+    fn log(&mut self, line: &str) {
+        println!("{line}");
+    }
+}
+
 fn install(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<Status> {
     let path = boot.value("image").ok_or("install needs %image")?;
     let sha256 = boot.value("sha256").and_then(sha256_of).ok_or("install needs %sha256 (64 hex digits)")?;
-    let mut root = files(boot)?;
-    install_from(&mut root, path, sha256, boot.value("trial") == Some("1"), fs)
-}
-
-fn install_from(root: &mut Directory, path: &str, sha256: [u8; 32], trial: bool,
-                fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<Status> {
-    let mut file = root.open(path, READ, soon()).map_err(|e| format!("{path}: {e:?}"))?;
-    let size = file.info(soon()).map_err(|e| format!("{path}: {e:?}"))?.size;
-    let mut at = 0u64;
-    let mut source = |buf: &mut [u8]| -> Outcome<usize> {
-        let mut filled = 0;
-        while filled < buf.len() {
-            let piece = file.read(at, buf.len() - filled, soon()).map_err(|e| format!("{path} at {at}: {e:?}"))?;
-            if piece.is_empty() {
-                break;
-            }
-            buf[filled..filled + piece.len()].copy_from_slice(&piece);
-            filled += piece.len();
-            at += piece.len() as u64;
-        }
-        Ok(filled)
-    };
+    let mut folder = Folder { root: files(boot)?, open: None };
     let started = sys::clock();
-    let status = boot_slots::install(fs, size, sha256, &mut source, trial)?;
-    let ms = (sys::clock() - started) / 1_000_000;
-    println!("boot-update: installed {size} bytes from {path} in {ms} ms");
+    let status = update::install_from(fs, &mut folder, path, sha256, boot.value("trial") == Some("1"))?;
+    println!("boot-update: installed from {path} in {} ms", (sys::clock() - started) / 1_000_000);
     Ok(status)
 }
 
-const PENDING: &str = ".dross-boot/update/pending";
 const TRIAL_OK_SECONDS: u64 = 30;
 /// Inside apple-watchdog's 180 s trial window, so a confirmation is never late for it.
 const BOOTED_WAIT_SECONDS: u64 = 150;
-const STAGED: &str = ".dross-boot/update/boot.bin";
-const RESULT: &str = ".dross-boot/update/result";
 
-fn write_file(root: &mut Directory, path: &str, text: &str) -> Result<(), FileError> {
-    let mut file = root.open(path, WRITE | CREATE | TRUNCATE, soon())?;
-    file.write_all(0, text.as_bytes(), soon())?;
-    file.sync(soon())
-}
-
-/// Confirms or puts back a trial, by what stage 1 loaded. Needs only the boot partition, so a start whose data disk is
-/// missing or unreadable still settles; returns the line for RESULT, if anything happened.
-fn settle(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<Option<String>> {
-    let status = boot_slots::status(fs);
-    if !status.trial {
-        return Ok(None);
-    }
-    match boot.value("slot") {
-        Some("trial") => {
-            // Booted OK: init's word on @booted once the desktop session has started and SSH listens. Without the
-            // channel (older graphs), TRIAL_OK_SECONDS of this start stands in for it.
-            if let Some(booted) = boot.handle("booted") {
-                println!("boot-update: a trial start; confirming when init reports booted OK");
-                let mut word = [0u8; 16];
-                if let Err(error) = sys::channel_read(booted, &mut word, &mut [], sys::after_ms(BOOTED_WAIT_SECONDS * 1000)) {
-                    println!("boot-update: no booted OK from init ({error:?}); leaving the trial for the watchdog");
-                    return Ok(Some(String::from("trial not confirmed: init never reported booted OK; the next start \
-                        goes back to the previous image\n")));
-                }
-            } else {
-                println!("boot-update: a trial start; confirming after {TRIAL_OK_SECONDS} s");
-                dross_rt::thread::sleep(Duration::from_secs(TRIAL_OK_SECONDS));
-            }
-            boot_slots::confirm(fs)?;
-            // apple-watchdog stops stage 1's recovery timer on this.
-            if let Some(watchdog) = boot.handle("watchdog") {
-                let _ = sys::channel_write(watchdog, b"ok", &[]);
-            }
-            println!("boot-update: trial confirmed");
-            Ok(Some(String::from("confirmed: the trial image booted OK and is now the current one\n")))
-        }
-        Some("previous") => {
-            let after = boot_slots::revert(fs)?;
-            println!("boot-update: the trial failed; previous image restored as current");
-            Ok(Some(format!("trial failed: stage 1 went back to the previous image, which is current again; the failed \
-                image is dross/failed.bin. {after:?}\n")))
-        }
-        other => {
-            println!("boot-update: trial marker set, slot {other:?}: leaving it");
-            Ok(None)
-        }
-    }
-}
-
-/// Settles a trial, then installs a staged image if one is pending; otherwise only reports. Outcomes go to RESULT.
-/// The staging files are needed only for the staged image and RESULT: without them (no staging disk, or one fsd won't
-/// mount) the trial still settles and this reports the slots.
+/// Settles a trial, then installs a staged image if one is pending (boot_slots::update).
 fn apply(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<Status> {
-    let settled = settle(boot, fs)?;
-    let mut root = match files(boot) {
-        Ok(root) => root,
-        Err(error) => {
-            println!("boot-update: no staging files ({error}); nothing can be pending");
-            return Ok(boot_slots::status(fs));
-        }
+    let mut start = ThisStart { boot };
+    // Settle before waiting on the staging files: they may never come.
+    let settled = update::settle(fs, &mut start)?;
+    let mut folder = files(boot).map(|root| Folder { root, open: None });
+    let staging: Outcome<&mut dyn Staging> = match &mut folder {
+        Ok(folder) => Ok(folder),
+        Err(error) => Err(error.clone()),
     };
-    if let Some(text) = settled {
-        let _ = write_file(&mut root, RESULT, &text);
-        let _ = root.sync(soon());
-    }
-    let pending = match root.open(PENDING, READ, soon()) {
-        Ok(mut file) => String::from_utf8(file.read_to_end(256, soon()).map_err(|e| format!("{PENDING}: {e:?}"))?)
-            .map_err(|_| String::from("pending is not text"))?,
-        Err(FileError::NotFound) => {
-            println!("boot-update: nothing pending");
-            return Ok(boot_slots::status(fs));
-        }
-        Err(error) => return Err(format!("{PENDING}: {error:?}")),
-    };
-    let mut words = pending.split_whitespace();
-    let sha256 = words.next().and_then(sha256_of).ok_or("pending: no SHA-256")?;
-    let trial = words.next() == Some("trial");
-    // Take the request first, so a failure isn't retried at every start.
-    let _ = root.remove(PENDING, soon());
-    let outcome = install_from(&mut root, STAGED, sha256, trial, fs);
-    let text = match &outcome {
-        Ok(status) => format!("installed {pending}: {status:?}\n"),
-        Err(error) => format!("failed {pending}: {error}\n"),
-    };
-    let _ = write_file(&mut root, RESULT, &text);
-    let _ = root.remove(STAGED, soon());
-    let _ = root.sync(soon());
-    outcome
+    update::apply_settled(fs, &mut start, settled, staging)
 }
 
 fn run(boot: &Bootstrap) -> Outcome<Status> {

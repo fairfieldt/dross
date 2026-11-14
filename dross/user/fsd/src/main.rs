@@ -1593,7 +1593,24 @@ fn main(boot: Handle) -> i32 {
         if disk.start.checked_add(1024).is_none_or(|at| disk.read_disk(at, &mut superblock).is_err()) {
             return 1;
         }
-        if superblock[56..58] != [0x53, 0xef] {
+        if superblock[56..58] == [0x53, 0xef] {
+            println!("format: the device already holds ext4; not formatting");
+        } else {
+            // What the device holds before anything is written, for the log: oscar_format refuses these same
+            // signatures, so a write only ever follows a line saying there were none.
+            let mut head = [0u8; 4096];
+            if disk.read_disk(disk.start, &mut head).is_err() {
+                return 1;
+            }
+            let found = if &head[32..36] == b"NXSB" || &head[32..36] == b"APSB" {
+                "an APFS signature"
+            } else if head[1024] == b'H' && (head[1025] == b'+' || head[1025] == b'X') {
+                "an HFS+ signature"
+            } else {
+                "no ext4, APFS or HFS+ signature"
+            };
+            println!("format: device of {} blocks of {} bytes; its first 4 KiB hold {found} ({} of 4096 bytes nonzero)",
+                disk.len / disk.block_size as u64, disk.block_size, head.iter().filter(|&&byte| byte != 0).count());
             let Some(uuid) = b.value("uuid").and_then(parse_uuid) else {
                 println!("format: needs %uuid");
                 return 1;
