@@ -58,11 +58,14 @@ impl Surface {
             at,
             size,
         };
+        // DUPLICATE too: a GPU app imports the surface by sending the GPU owner a duplicate of it
+        // (native-agx's BoImport), which the kernel refuses for a handle without it.
         let client = sys::dup(
             memory,
             dross_abi::rights::READ
                 | dross_abi::rights::WRITE
                 | dross_abi::rights::MAP
+                | dross_abi::rights::DUPLICATE
                 | dross_abi::rights::TRANSFER,
         )?;
         Ok((surface, client))
