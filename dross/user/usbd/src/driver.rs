@@ -46,6 +46,9 @@ const CMD_RESET: u32 = 1 << 1;
 const CMD_INTE: u32 = 1 << 2;
 const STS_HALTED: u32 = 1;
 const STS_EVENT_INTERRUPT: u32 = 1 << 3;
+static REARM_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static REARMS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static REARM_SWITCHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 const STS_NOT_READY: u32 = 1 << 11;
 
 const PORT_CONNECTED: u32 = 1;
@@ -297,6 +300,22 @@ impl Xhci {
     /// on hallow every timeout found an event posted while IMAN showed no interrupt pending
     /// (results/apple-m2/m2-usb3/run-3-252).
     fn rearm(&self) {
+        // Diagnostic build (not for landing): the new rearm only for the first 60 s of the run, counted and logged, then
+        // the old one, so a boot where it breaks the link still comes back reachable with the log.
+        let now = sys::clock();
+        let start = REARM_START.load(core::sync::atomic::Ordering::Relaxed);
+        if start == 0 { REARM_START.store(now, core::sync::atomic::Ordering::Relaxed); }
+        let trial = start == 0 || now - start < 60_000_000_000;
+        let count = REARMS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if count % 2000 == 0 || (trial && count < 40) {
+            println!("rearm {count} ({}): USBSTS {:#x} IMAN {:#x} ERDP {:#x} ev_idx {} usbcmd {:#x}", if trial { "new" } else { "old" },
+                self.opr(USBSTS), self.m.read32(self.rt + 0x20), self.m.read32(self.rt + 0x20 + 0x18), self.ev_idx, self.opr(USBCMD));
+        }
+        if !trial {
+            if !REARM_SWITCHED.swap(true, core::sync::atomic::Ordering::Relaxed) { println!("rearm: 60 s trial over; the old rearm from here"); }
+            self.m.write32(self.rt + 0x20, 0b11);
+            return;
+        }
         self.opw(USBSTS, STS_EVENT_INTERRUPT);
         let erdp = self.events.iova + (self.ev_idx * 16) as u64 | 1 << 3;
         self.m.write32(self.rt + 0x20 + 0x18, erdp as u32);
