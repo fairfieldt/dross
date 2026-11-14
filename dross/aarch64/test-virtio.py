@@ -1112,6 +1112,81 @@ echo unclean: written
         raise RuntimeError('e2fsck after recovery: ' + result.stdout + result.stderr)
     print('ok unclean: e2fsck clean after the writable boot', flush=True)
 
+def provider_restart(work, accel):
+    """fsd across a restart of its block provider, mid-write (DRIVER-RESTART.md, "Clients reconnect"). block-relay sits
+    between virtiod and fsd as an init service and is restarted while a writer appends and syncs, with every write held
+    20 ms so the restart lands among them. `handover`: the next run keeps the window and serves at once under a new
+    generation. `fresh`: it makes a new window and refuses everything but INFO until fsd asks again, which fsd must do,
+    remounting; writing from the old window would put the new run's memory on the disk. Either way a file copied after
+    the restart reads back exactly at the next boot, and the host's e2fsck finds the disk clean."""
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    for mode in ('handover', 'fresh'):
+        run = work / mode
+        root = run / 'disk-root'
+        (root / 'test').mkdir(parents=True)
+        payload = os.urandom(3 << 20)
+        (root / 'test/payload').write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        (root / 'test/writer.sh').write_text('''echo relay-test: writing
+while :; do
+  date >> /disk/test/log 2>/dev/null; sync 2>/dev/null
+  sleep 0.05
+done
+''')
+        (root / 'test/restart.sh').write_text(f'''sleep 4
+/usr/bin/initctl restart block-relay && echo relay-test: restarted
+i=0
+until touch /disk/test/probe 2>/dev/null; do
+  i=$((i + 1)); [ $i -gt 300 ] && {{ echo relay-test: the disk never came back; exit 1; }}
+  sleep 0.1
+done
+cp /disk/test/payload /disk/test/copy && sync
+test "$(sha256sum /disk/test/copy | cut -d' ' -f1)" = "{digest}" && echo relay-test: copied after the restart
+''')
+        (root / 'test/read.sh').write_text(f'''test "$(sha256sum /disk/test/copy | cut -d' ' -f1)" = "{digest}" && echo relay-test: read back
+''')
+        image = run / 'disk.img'
+        subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(root)], check=True,
+                       stdout=subprocess.DEVNULL)
+        start = 'channel disk\nchannel relayed\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+        relay = f'service block-relay @disk=upstream @relayed=client %mode={mode} %delay-ms=20\n'
+        modules = [('block-relay', NATIVE / 'block-relay')]
+        guest = Guest(run, start + relay + 'native fsd @relayed=block @root=service %writable=1\n'
+                      'start /bin/busybox sh /disk/test/writer.sh\ncheck /bin/busybox 0 sh /disk/test/restart.sh\nreboot\n',
+                      disk=image, accel=accel, modules=modules)
+        try:
+            guest.finish(180)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, run / 'restart.log')
+        output = guest.output
+        for needed in (b'relay-test: restarted', b'block-relay: run 2', b'relay-test: copied after the restart'):
+            if needed not in output:
+                raise RuntimeError(f'{mode}: no {needed.decode()!r}; see {run}/restart.log')
+        if mode == 'fresh':
+            if b'window asked for again, mounted again' not in output:
+                raise RuntimeError(f'fresh: fsd did not map the new window; see {run}/restart.log')
+            if b'a new window' not in output.split(b'block-relay: run 2', 1)[1][:200]:
+                raise RuntimeError(f'fresh: run 2 did not make a new window; see {run}/restart.log')
+        else:
+            if b"the last run's window" not in output.split(b'block-relay: run 2', 1)[1][:200]:
+                raise RuntimeError(f'handover: run 2 did not take the window over; see {run}/restart.log')
+        print(f'ok provider-restart {mode}: written across the restart', flush=True)
+        guest = Guest(run, start + 'native fsd @disk=block @root=service\ncheck /bin/busybox 0 sh /disk/test/read.sh\nreboot\n',
+                      disk=image, accel=accel)
+        try:
+            guest.finish(120)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, run / 'read.log')
+        if b'relay-test: read back' not in guest.output:
+            raise RuntimeError(f'{mode}: the copy did not read back; see {run}/read.log')
+        result = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(image)], capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(f'{mode}: e2fsck: ' + result.stdout + result.stderr)
+        print(f'ok provider-restart {mode}: read back, e2fsck clean', flush=True)
+
+
 def layout(work, accel):
     """Hallow's USB disk getting the layout every data disk shares (desktop/APPS.md), on a copy of its folders, with
     hallow's own fsd words (desktop/oscar/platforms/hallow.toml): links at the shared names, nothing moved. The Linux side
@@ -1293,7 +1368,7 @@ def main():
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'network': network, 'desktop': desktop,
-             'unclean': unclean,
+             'unclean': unclean, 'provider-restart': provider_restart,
              'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 

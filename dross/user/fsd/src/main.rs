@@ -40,6 +40,8 @@ struct Disk {
     start: u64,
     len: u64,
     failed: bool,
+    /// The provider answered ESTALE: the window and disk this holds belong to a run of it that has gone.
+    stale: bool,
     cache: cache::Cache,
     /// A flush is outstanding: the next command waits for it, and meanwhile fsd serves what needs no disk.
     flushing: bool,
@@ -85,10 +87,12 @@ fn dump_superblocks(disk: &mut Disk) {
 }
 
 impl Disk {
-    fn open(ch: Handle) -> Result<Disk, i64> {
+    /// INFO: the block size and count, and the provider's window, mapped, if it sent one: a provider sends its window
+    /// only to a client that doesn't hold it yet, so none means the one already held is still its window. The USB
+    /// driver may still be looking for the disk (no device: -19), so this asks again for 10 s.
+    fn info(ch: Handle) -> Result<(u64, u64, Option<&'static mut [u8]>), i64> {
         let mut reply = [0u8; 20];
         let mut hs = [Handle(0); 1];
-        // The USB driver may still be looking for the disk (no device: -19): ask again for 10 s.
         let mut tries = 0;
         let (n, nh, status) = loop {
             sys::channel_write(ch, &[0], &[]).map_err(|_| -5)?;
@@ -101,15 +105,22 @@ impl Disk {
             }
             let _ = sys::notify_wait(sys::notify_create().map_err(|_| -5)?, sys::after_ms(200));
         };
-        if status < 0 || n < 20 || nh != 1 {
+        if status < 0 || n < 20 || nh > 1 {
             return Err(if status < 0 { status } else { -5 });
         }
         let block_size = u32::from_le_bytes(reply[8..12].try_into().unwrap()) as u64;
         let blocks = u64::from_le_bytes(reply[12..20].try_into().unwrap());
+        if nh == 0 {
+            return Ok((block_size, blocks, None));
+        }
         let size = sys::mem_size(hs[0]).map_err(|_| -5)?;
         let at = sys::vm_map(hs[0], 0, size, 0, vm::READ | vm::WRITE).map_err(|_| -12)?;
-        // SAFETY: a mapping of the device's window that stays for the life of the program.
-        let window = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, size as usize) };
+        // SAFETY: a mapping of the device's window, unmapped only by `refresh`, which drops every use of it first.
+        Ok((block_size, blocks, Some(unsafe { core::slice::from_raw_parts_mut(at as *mut u8, size as usize) })))
+    }
+    fn open(ch: Handle) -> Result<Disk, i64> {
+        let (block_size, blocks, window) = Self::info(ch)?;
+        let window = window.ok_or(-5)?;
         Ok(Disk {
             ch,
             window,
@@ -119,6 +130,7 @@ impl Disk {
             start: 0,
             len: block_size.checked_mul(blocks).ok_or(-22)?,
             failed: false,
+            stale: false,
             cache: cache::Cache::new(),
             flushing: false,
             flushes: 0,
@@ -127,7 +139,28 @@ impl Disk {
             commanded: 0,
         })
     }
-
+    /// A new run of the provider (its generation changed, or it answered ESTALE): ask it for its window again and use
+    /// only what it says, dropping everything read before (DRIVER-RESTART.md, "Clients reconnect"). A provider that
+    /// handed its window over to the new run sends none, and the window held stays; one that couldn't sends a new
+    /// one, which replaces it, so nothing is ever written from the old run's. The disk must be the same size.
+    fn refresh(&mut self) -> Result<(), i64> {
+        let _ = self.settle();
+        let (block_size, blocks, window) = Self::info(self.ch)?;
+        if (block_size, blocks) != (self.block_size, self.blocks) {
+            if let Some(window) = window {
+                let _ = sys::vm_unmap(window.as_ptr() as u64, window.len() as u64);
+            }
+            return Err(-19);
+        }
+        if let Some(window) = window {
+            let old = core::mem::replace(&mut self.window, window);
+            let _ = sys::vm_unmap(old.as_ptr() as u64, old.len() as u64);
+        }
+        self.cached = None;
+        self.cache = cache::Cache::new();
+        self.stale = false;
+        Ok(())
+    }
     /// Bytes from the disk (not the partition) at `at`.
     fn read_disk(&mut self, mut at: u64, mut dst: &mut [u8]) -> Result<(), i64> {
         let per_window = self.window.len() as u64 / self.block_size;
@@ -155,6 +188,7 @@ impl Disk {
                         .map_err(|_| -5)?;
                     let status = i64::from_le_bytes(reply);
                     if status < 0 {
+                        self.stale |= status == ESTALE;
                         return Err(status);
                     }
                     self.cached = Some((lba, count));
@@ -212,6 +246,8 @@ impl Disk {
 }
 
 static DISK: AtomicPtr<Disk> = AtomicPtr::new(core::ptr::null_mut());
+/// A provider's answer to a request made with the window or disk of a run of it that has gone.
+const ESTALE: i64 = -116;
 impl Disk {
     /// How many times this disk has come up, for a server that can lose it and get it back.
     fn generation(&mut self) -> Option<u64> {
@@ -258,6 +294,7 @@ impl Disk {
     fn flush_done(&mut self, framed: bool, reply: [u8; 8]) -> Result<(), i64> {
         self.flush_ended = sys::clock();
         let status = if framed { i64::from_le_bytes(reply) } else { -5 };
+        self.stale |= status == ESTALE;
         if status < 0 {
             unsafe { lwext4::oscar_flush_failed(-status as i32) };
             return Err(-status);
@@ -281,6 +318,7 @@ impl Disk {
             return Err(5);
         }
         let e = i64::from_le_bytes(reply);
+        self.stale |= e == ESTALE;
         if e < 0 { Err(-e) } else { Ok(()) }
     }
     fn blocks(
@@ -1662,6 +1700,7 @@ fn main(boot: Handle) -> i32 {
     // Read-only remains the default. Writable mounts must be requested explicitly.
     let readonly = b.value("writable") != Some("1");
     let mut generation = disk.generation();
+    let mut refresh_refused = false;
     let disk = Box::into_raw(Box::new(disk));
     DISK.store(disk, Ordering::Relaxed);
     if let Err(e) =
@@ -2060,19 +2099,35 @@ fn main(boot: Handle) -> i32 {
                 (false, true) => checkpoint_at,
                 (true, true) => commit_at.min(checkpoint_at),
             };
-            // After an error, watch for the disk having left and come back: the error then needs no reboot.
-            let failing = generation.is_some() && unsafe { lwext4::oscar_error() } != 0;
+            // After an error, watch for the disk having left and come back, or for a new run of its provider (a new
+            // generation, or ESTALE): fsd then maps the provider's window again and mounts afresh, with no reboot.
+            // SAFETY: as in fsd_blocks, this thread is the disk's one user.
+            let failing = unsafe { lwext4::oscar_error() } != 0 && (generation.is_some() || unsafe { (*disk).stale });
             if failing {
-                // SAFETY: as in fsd_blocks, this thread is the disk's one user.
+                // SAFETY: as above.
                 let disk = unsafe { &mut *disk };
                 let _ = disk.settle();
-                if let Some(now) = disk.generation().filter(|&now| Some(now) != generation) {
-                    generation = Some(now);
-                    disk.failed = false;
-                    disk.cached = None;
-                    match check(unsafe { lwext4::oscar_remount(block_size as u32, blocks, readonly as i32) }) {
-                        Ok(()) => println!("the disk came back: mounted again"),
-                        Err(e) => println!("the disk came back: mount failed: {e}"),
+                let now = disk.generation();
+                if disk.stale || (now.is_some() && now != generation) {
+                    match disk.refresh() {
+                        Ok(()) => {
+                            generation = disk.generation();
+                            disk.failed = false;
+                            refresh_refused = false;
+                            match check(unsafe { lwext4::oscar_remount(block_size as u32, blocks, readonly as i32) }) {
+                                Ok(()) => println!("the disk came back (generation {generation:?}): window asked for again, mounted again"),
+                                Err(e) => println!("the disk came back (generation {generation:?}): mount failed: {e}"),
+                            }
+                        }
+                        Err(e) => {
+                            if !refresh_refused {
+                                println!("the disk's provider changed and refuses a new window ({e}): staying failed");
+                                refresh_refused = true;
+                            }
+                            // Ask again only when the provider says something new.
+                            disk.stale = false;
+                            generation = now.or(generation);
+                        }
                     }
                 }
             }
