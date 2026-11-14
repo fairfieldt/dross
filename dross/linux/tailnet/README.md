@@ -18,23 +18,25 @@ A native program fetches by name through netd's resolver, which unixd points at 
 
 ## TUN results
 
-Branch net/tun-unixd (with net/tun-netd), KVM on `voyage`, guests as below; logs in `results/net-tun-unixd/`. All 17 checks
-passed in 5 of 7 runs. Medians and ranges of those 5 (runs 5 to 7 and the two passing repeats), and one proxy run of the
-same tree:
+Branch net/tun-unixd (with net/tun-netd), KVM on `voyage`, guests as below; logs in `results/net-tun-unixd/`. With both
+fixes below, all 17 checks passed in 12 consecutive runs (`final-1` to `final-12`). Medians and ranges of those 12; the
+earlier column is the 5 passing runs before the fixes, the proxy column one proxy run before them:
 
-| | TUN (5) | proxy (1) |
-|---|---|---|
-| ping RTT, avg, ms (min about 3.2) | 6.6 (3.8-19.0) | |
-| iperf3 send, Mbit/s | 55.6 (54.1-58.2) | |
-| iperf3 receive, Mbit/s | 72.2 (65.7-76.0) | |
-| TCP send, Mbit/s | 49.4 (44.1-52.8) | 54.2 |
-| TCP receive, Mbit/s | 70.2 (67.2-74.8) | 39.3 |
-| echo of 64 bytes, p50, ms | 4.1 (4.0-5.4) | 5.7 |
-| SSH upload, Mbit/s | 28.3 (11.4-29.0) | 5.8 |
-| SSH download, Mbit/s | 43.8 (32.9-53.4) | 54.8 |
-| curl of 1 MiB over HTTPS, ms | 232 (216-382) | |
+| | TUN, fixed (12) | TUN, before (5) | proxy (1) |
+|---|---|---|---|
+| ping RTT, avg, ms (min about 3.2) | 4.0 (3.6-47.1) | 6.6 (3.8-19.0) | |
+| iperf3 send, Mbit/s | 57.8 (53.5-59.1) | 55.6 (54.1-58.2) | |
+| iperf3 receive, Mbit/s | 72.3 (68.7-78.5) | 72.2 (65.7-76.0) | |
+| TCP send, Mbit/s | 50.7 (44.4-54.9) | 49.4 (44.1-52.8) | 54.2 |
+| TCP receive, Mbit/s | 60.7 (51.8-72.9) | 70.2 (67.2-74.8) | 39.3 |
+| SSH upload, Mbit/s | 7.7 (6.7-33.8) | 28.3 (11.4-29.0) | 5.8 |
+| SSH download, Mbit/s | 45.1 (12.4-55.2) | 43.8 (32.9-53.4) | 54.8 |
+| curl of 1 MiB over HTTPS, ms | 223 (203-557) | 232 (216-382) | |
 
-In the other 2 (run 4 and the third repeat) the path stopped about 10 s into a bulk transfer and stayed down until
+SSH upload (into Dross) fell to about 7 Mbit/s in 8 of the 12, and did so already with the unixd fix alone
+(`readiness-lock-fix/`); why isn't known.
+
+Before the fixes, 2 of 7 runs (run 4 and the third repeat) stopped about 10 s into a bulk transfer and stayed down until
 tailscaled restarted. Instrumented runs (`results/net-tun-unixd/diag/`) found two causes, both fixed since:
 
 - unixd recorded a channel's readiness bits from a kernel query made outside its lock, so an older answer could land
