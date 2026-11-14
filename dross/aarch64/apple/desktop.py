@@ -59,9 +59,11 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=
         ('mic-restart', mic_restart and mic_check is not None), ('camera', camera), ('camera-test', not camera and camera_test is not None),
         ('camera-check', camera_check is not None), ('boot-update', boot_update), ('tailscale', tailscale)] if on}
     values = {'ip': address.ip, 'prefix': address.network.prefixlen, 'dns': dns,
-              # --format-data-disk: this one boot makes a new filesystem (fsd's %format, over the one named by %replace).
-              'uuid': (f' %uuid={filesystem_uuid}' if filesystem_uuid else '')
-                      + (f' %format=1 %replace={format_replace}' if format_replace else ''),
+              # The data disk by its label, or, for --format-data-disk, partition 2: this one boot makes a new filesystem
+              # there (fsd's %format, over the one named by %replace), and fsd's %label would refuse the old one, which
+              # has no DROSSDATA label. The same image's next boot finds its own filesystem there and formats nothing.
+              'data_disk': (f'%partition=2 %format=1 %replace={format_replace}' if format_replace else '%label=DROSSDATA')
+                           + (f' %uuid={filesystem_uuid}' if filesystem_uuid else ''),
               # The soak's HTTPS leaves by Wi-Fi: wired keeps its subnet (SSH, logs) but no default route.
               'via': '' if soak else f' %gateway={gateway}', 'wifi_check': wifi_check,
               'soak_minutes': f' %minutes={soak_minutes}' if soak else '',
@@ -118,8 +120,8 @@ def main():
     parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--dns', type=ipaddress.IPv4Address)
     parser.add_argument('--start', type=startup, default='terminal', help='application names, separated by commas')
-    parser.add_argument('--filesystem-uuid', type=uuid.UUID, help='required ext4 identity on USB partition 2')
-    parser.add_argument('--writable-files-root', help='existing app directory within the external filesystem; requires --filesystem-uuid')
+    parser.add_argument('--filesystem-uuid', type=uuid.UUID, help='pin the data disk to this ext4 UUID as well as its DROSSDATA label')
+    parser.add_argument('--writable-files-root', help='existing app directory within the data disk\'s filesystem')
     parser.add_argument('--browser-url', help='page Browser opens instead of a blank one, e.g. when started with --start')
     parser.add_argument('--agx', action='store_true', help='start the AGX owner; the launcher gets its GPU factory (Browser needs it)')
     parser.add_argument('--dcp', nargs='?', const='', metavar='SETTINGS',
@@ -210,11 +212,11 @@ def main():
         parser.error('--tailscale keeps the node\'s identity on the writable files root: add --writable-files-root.')
     if args.writable_files_root is not None:
         parts = args.writable_files_root.split('/')[1:]
-        if (not args.filesystem_uuid or not args.writable_files_root.startswith('/') or not parts
+        if (not args.writable_files_root.startswith('/') or not parts
                 or any(not re.fullmatch(r'[A-Za-z0-9._-]+', part) or part in {'.', '..'} for part in parts)):
-            parser.error('Writable storage needs --filesystem-uuid and an absolute directory below the filesystem root.')
-    if args.format_data_disk and (args.writable_files_root is None or args.read_only_disk):
-        parser.error('--format-data-disk writes the disk: it needs --writable-files-root and no --read-only-disk.')
+            parser.error('Writable storage needs an absolute directory below the filesystem root.')
+    if args.format_data_disk and (args.writable_files_root is None or args.read_only_disk or not args.filesystem_uuid):
+        parser.error('--format-data-disk writes the disk: it needs --writable-files-root, the new --filesystem-uuid and no --read-only-disk.')
     if hashlib.sha256(args.firmware.read_bytes()).hexdigest() != FIRMWARE_SHA256:
         parser.error('Firmware differs from the validated J413 13.5 cohort.')
     manifest = json.loads((inputs / 'manifest.json').read_text())
@@ -423,7 +425,8 @@ def main():
     provenance = {
         'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
         'dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True)),
-        'application_source': manifest['source_sha'], 'board': 'apple,j413', 'usb_partition': 2,
+        'application_source': manifest['source_sha'], 'board': 'apple,j413',
+        'usb_label': None if args.format_data_disk else 'DROSSDATA', 'usb_partition': 2 if args.format_data_disk else None,
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
         'usb_format_replacing': str(args.format_data_disk) if args.format_data_disk else None,

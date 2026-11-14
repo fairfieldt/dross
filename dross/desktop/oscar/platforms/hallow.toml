@@ -49,9 +49,10 @@ drivers = [
 rules = "power:power"
 tray-rules = "power:power"
 broker = "@poweradmin=admin/power"
-# The USB disk keeps the user's files, the programs folder and the Wi-Fi store under /dross-m2, where the images it
-# can still boot (the installed one, previous.bin) read them: fsd links the shared names to them. Nothing moves.
-fsd = "%partition=2{uuid} %link=/home:/dross-m2/home,/oscar:/dross-m2/oscar"
+# The data disk is the USB disk's partition labelled DROSSDATA, whatever its UUID, with the standard layout at its root
+# (desktop/APPS.md): a new or reformatted disk needs no new image. A test image may also pin its UUID; the one boot
+# that formats the disk (desktop.py --format-data-disk) names partition 2, as its old filesystem has no such label.
+fsd = "{data_disk}"
 netd = "%ip={ip} %prefix={prefix}{via} %dns-server={dns}"
 late = ["check /usr/bin/kmsg 0 /tmp/boot.log"]
 session = "%offset=$display-offset %scale=2"
