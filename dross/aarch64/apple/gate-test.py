@@ -42,14 +42,23 @@ def dispatch(tools, payload, out):
     return json.loads(receipt.read_text())['monotonic']
 
 
-def ssh(command, timeout=15):
-    argv = ['/usr/bin/ssh', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
-            '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
-            'root@' + ADDRESS, command]
-    try:
-        return subprocess.run(argv, capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None
+# Wired, Wi-Fi, Tailscale: a desktop missing one link still answers on another.
+ADDRESSES = (ADDRESS, '192.168.0.27', '100.127.3.7')
+
+
+def ssh(command, timeout=15, addresses=ADDRESSES):
+    result = None
+    for address in addresses:
+        argv = ['/usr/bin/ssh', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3',
+                '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
+                'root@' + address, command]
+        try:
+            result = subprocess.run(argv, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            result = None
+        if result is not None and result.returncode == 0:
+            return result
+    return result
 
 
 def watch_ports(record, armed, until):
@@ -128,7 +137,8 @@ def chained(args, out, proxyclient):
     record = {'case': 'chained', 'boot_bin_sha256': hashlib.sha256(args.chained_boot.read_bytes()).hexdigest()}
     armed = dispatch(args.tools, args.chained_boot, out)
     for _ in range(30):
-        result = ssh('cat /proc/uptime; uname -a; /usr/bin/kmsg /tmp/gate-k.log; grep -a -m2 -i "watchdog:" /tmp/gate-k.log')
+        result = ssh('cat /proc/uptime; uname -a; ip -4 addr 2>/dev/null | grep inet; /usr/bin/kmsg /tmp/gate-k.log; '
+                     'grep -a -m2 -i "watchdog:" /tmp/gate-k.log; grep -a -i -m20 "panic\\|failed\\|refus\\|netd" /tmp/gate-k.log')
         if result is not None and result.returncode == 0:
             record['ssh_seconds'] = round(time.monotonic() - armed, 2)
             record['ssh'] = result.stdout.decode(errors='replace')
