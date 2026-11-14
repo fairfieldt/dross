@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::{make,memory,io_counts,disable_power,owner_ran,released_to_baseline,fail_store_after,link_stuck,link_trained};
+use crate::tests::{make,memory,io_counts,disable_power,owner_ran,released_to_baseline,fail_store_after,link_stuck,link_trained,port_reset_ignored};
 use crate::policy::{Phase,GRANULE};
 use ::core::sync::atomic::Ordering;
 fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex<crate::tests::Device>>){
@@ -91,7 +91,7 @@ fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex
  assert_eq!(g.engine.lock().phase(),Phase::Sealed);assert!(weak.upgrade().is_some());
  assert!(matches!(View::create(g,&Process::new(p.account.clone()),SCOPE),Err(Error::Busy)));
  // A failed store anywhere in the release keeps the seal and the tables.
- for n in 0..12{let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();let m=memory(&p.account,0x800800000,GRANULE);let weak=Arc::downgrade(&m);
+ for n in 0..14{let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();let m=memory(&p.account,0x800800000,GRANULE);let weak=Arc::downgrade(&m);
   v.map(&p,m,0,GRANULE,GRANULE,3).unwrap();owner_ran(&d);v.close_for(&p);
   // close_for sealed (two DART stores); the release's stores follow.
   fail_store_after(&d,n);drop(v);
@@ -105,18 +105,20 @@ fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex
  assert!(matches!(View::create(g,&Process::new(p.account.clone()),SCOPE),Err(Error::Busy)));
  assert_eq!(io_counts(&d),before);assert_eq!(g.engine.lock().phase(),Phase::Active);drop(v);assert_eq!(g.engine.lock().phase(),Phase::Fresh);
 }
-#[test]fn release_resets_the_endpoint_by_taking_the_link_down_or_keeps_the_seal(){
- // A trained link is stopped and its link-down event seen: the endpoint was reset.
+#[test]fn release_resets_the_endpoint_by_a_secondary_bus_reset_or_the_port_reset_or_keeps_the_seal(){
+ // (a) The secondary bus reset raises the link-down event: released, the root port untouched by a port reset.
  let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();
  owner_ran(&d);drop(v);assert_eq!(g.engine.lock().phase(),Phase::Fresh);assert!(released_to_baseline(&d));
- // No link-down event within the bound: no proof the endpoint reset, so nothing is freed.
+ let log=g.engine.lock().reset_log();assert_eq!(log.count,3,"before, secondary bus reset, after");
+ // (b) No event: the root port held in reset proves it, and its cleared bus numbers and windows are restored.
+ let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();
+ owner_ran(&d);link_stuck(&d);drop(v);assert_eq!(g.engine.lock().phase(),Phase::Fresh);assert!(released_to_baseline(&d));
+ assert_eq!(g.engine.lock().reset_log().steps[2].0,crate::policy::ResetStep::PortInReset);
+ // Neither proven: nothing is freed and the group stays sealed.
  let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();let m=memory(&p.account,0x800800000,GRANULE);let weak=Arc::downgrade(&m);
- v.map(&p,m,0,GRANULE,GRANULE,3).unwrap();owner_ran(&d);link_stuck(&d);drop(v);
+ v.map(&p,m,0,GRANULE,GRANULE,3).unwrap();owner_ran(&d);link_stuck(&d);port_reset_ignored(&d);drop(v);
  assert_eq!(g.engine.lock().phase(),Phase::Sealed);assert!(weak.upgrade().is_some());
  assert!(matches!(View::create(g,&Process::new(p.account.clone()),SCOPE),Err(Error::Busy)));
- // Training already stopped by the dead owner: the link went down then; no LTSSM store is needed.
- let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();
- link_stuck(&d);drop(v);assert_eq!(g.engine.lock().phase(),Phase::Fresh);
 }
 
 /// A boundary with a registered dependent (Bluetooth in its own process).
