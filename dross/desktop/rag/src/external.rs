@@ -7,42 +7,76 @@
 
 use crate::m;
 use alloc::string::String;
-use oscar_ui::{Answer, AnyId, Backend, Dialog, Event, Id, OpenDialog, Ui, widgets::TextArea};
+use oscar_ui::{
+    Answer, AnyId, Backend, Container, Dialog, Event, Id, OpenDialog, Ui, widgets::TextArea,
+};
+
+/// The address, said into whatever is holding it: the body of a dialog on a desktop window,
+/// a page of the window on a phone (1.13). It is read-only and all of it is selected, so
+/// that one key copies it or one click moves into it (1.7) — and it says the address and
+/// never the words the link was written with, so a link can't lie about where it leads.
+pub struct Form {
+    address: String,
+    field: Id<TextArea>,
+}
+
+impl Form {
+    /// The field for an address, inside `at`. Empty until `shown_with` says it.
+    pub fn build<B: Backend, C: Container>(ui: &mut Ui<B>, at: Id<C>) -> Self {
+        let field = ui.add(at, TextArea::field().read_only().max_bytes(LONGEST));
+        Self {
+            address: String::new(),
+            field,
+        }
+    }
+
+    /// The field the address is in. What's in it is what Copy copies, which is why a
+    /// program can check what it shows (1.7).
+    pub fn field(&self) -> Id<TextArea> {
+        self.field
+    }
+
+    /// Says the address, all of it selected (1.7).
+    pub fn shown_with<B: Backend>(&mut self, ui: &mut Ui<B>, address: &str) {
+        self.address = String::from(address);
+        ui.update(self.field, |field, cx| {
+            field.set_text(cx, address);
+            field.select_all(cx);
+        });
+    }
+
+    /// Copy (1.7): the address goes to the clipboard and stays where it is, because the
+    /// address is what was asked for and should still be there to look at afterwards.
+    pub fn copied<B: Backend>(&self, ui: &mut Ui<B>) {
+        let said = self.address.clone();
+        ui.update(self.field, |_, cx| cx.set_clipboard(&said));
+    }
+}
+
+/// How long an address can be said at all. What a person can copy from one screen is well
+/// inside this; it is a limit on the field, not a promise about what qoi would return.
+const LONGEST: usize = 4096;
 
 /// The dialog, while it's open.
 pub struct Link {
     dialog: OpenDialog,
-    /// What it shows, and what Copy copies. Kept here because the field is read-only, so
-    /// what's in it is this and nothing else.
-    address: String,
-    field: Id<TextArea>,
+    form: Form,
     copy: AnyId,
 }
 
 /// Opens it over this window, showing `address`. `None` if the window server has no room for
 /// it, which leaves the link un-followed and nothing else changed.
-/// The Link dialog (1.7). `thumb` is how tall its buttons are asked to be, as the other
-/// dialogs' are (1.13).
-pub fn show<B: Backend>(ui: &mut Ui<B>, address: &str, thumb: u32) -> Option<Link> {
+/// The Link dialog (1.7), as a dialog over this window. On a phone the address is a page of
+/// the window (1.13), so this is what a desktop window opens.
+pub fn show<B: Backend>(ui: &mut Ui<B>, address: &str) -> Option<Link> {
     let mut form = Dialog::new(ui, m::link())
         .other(m::copy())
         .dismiss(m::close());
-    if thumb > 0 {
-        form = form.button_least(thumb);
-    }
     let body = form.body();
-    let field = form.window().add(
-        body,
-        TextArea::field().read_only().max_bytes(address.len() + 1),
-    );
-    form.window().focus(field);
+    let mut asked = Form::build(form.window(), body);
+    form.window().focus(asked.field);
     let opened = form.open(ui).ok()?;
-    let said = String::from(address);
-    ui.update(field, |field, cx| {
-        field.set_text(cx, address);
-        // The whole of it, so that one key copies it or one click moves into it (1.7).
-        field.select_all(cx);
-    });
+    asked.shown_with(ui, address);
     // The one button it was given beside its two answers.
     let copy = AnyId::from(
         *opened
@@ -52,8 +86,7 @@ pub fn show<B: Backend>(ui: &mut Ui<B>, address: &str, thumb: u32) -> Option<Lin
     );
     Some(Link {
         dialog: opened,
-        address: said,
-        field,
+        form: asked,
         copy,
     })
 }
@@ -67,7 +100,7 @@ impl Link {
     /// The field the address is in, while the dialog is open. What's in it is what Copy
     /// copies, which is why a program can check what it shows (1.7).
     pub fn field(&self) -> Id<TextArea> {
-        self.field
+        self.form.field
     }
 
     /// The Copy button, for a window that wants to say it was used.
@@ -81,8 +114,7 @@ impl Link {
             // Copy. The dialog stays: the address is what was asked for, and it should still
             // be there to look at afterwards.
             Some(Answer::Other(_)) => {
-                let said = self.address.clone();
-                ui.update(self.field, |_, cx| cx.set_clipboard(&said));
+                self.form.copied(ui);
                 true
             }
             // Close, Escape, or the close box.

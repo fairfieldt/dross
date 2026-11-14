@@ -141,13 +141,10 @@ pub enum Done {
 
 /// Opens it over this window. `None` when the window server has no room for it, which
 /// leaves the window where it was.
-/// Go to Group (1.9). `thumb` is how tall its buttons are asked to be — a phone's are
-/// targets a thumb lands in, and a desktop's are however tall they come out (1.13).
-pub fn open<B: Backend>(ui: &mut Ui<B>, thumb: u32) -> Option<GoTo> {
+/// Go to Group (1.9), as a dialog over this window. On a phone the same asking is a page
+/// of the window (1.13), so this is what a desktop window opens.
+pub fn open<B: Backend>(ui: &mut Ui<B>) -> Option<GoTo> {
     let mut form = Dialog::new(ui, m::go_to_title()).confirm(m::go_to_go());
-    if thumb > 0 {
-        form = form.button_least(thumb);
-    }
     let body = form.body();
     let form2 = Form::build(form.window(), body);
     form.window().focus(form2.field);

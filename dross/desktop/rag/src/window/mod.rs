@@ -326,6 +326,8 @@ struct Small {
     go_to: GoToPage,
     /// Server, the same (1.13).
     server: ServerPage,
+    /// The address of a picture Rag can't show, the same (1.13).
+    link: LinkPage,
 }
 
 /// A page that asks for something and then goes away: the field, and the button that says
@@ -341,6 +343,13 @@ struct GoToPage {
 struct ServerPage {
     form: server::Form,
     connect: Id<Button>,
+}
+
+/// The address of a picture (1.7), as a page (1.13). It says the address and nothing else;
+/// Copy is what takes it away, and Back is what leaves the page.
+struct LinkPage {
+    form: external::Form,
+    copy: Id<Button>,
 }
 
 /// One target of the thumb bar, and what it asks for (1.13).
@@ -680,6 +689,14 @@ impl App {
         let connect = ui.add(server_page, Button::new(m::server_connect()));
         ui.set_min_size(connect, 0, page::TARGET);
         ui.set_visible(server_page, false);
+        // The address of a picture (1.7), as a page (1.13): the whole of it, read-only, and
+        // Copy. There is no browser to send it to, which is why saying it is what there is.
+        let link_page = ui.add(pages, Column::new().gap(8).padding(page::PAD));
+        ui.set_flex(link_page, 1);
+        let link_form = external::Form::build(ui, link_page);
+        let copy = ui.add(link_page, Button::new(m::copy()));
+        ui.set_min_size(copy, 0, page::TARGET);
+        ui.set_visible(link_page, false);
         // The status line exists so that the window's own code has the one place it says
         // it is to talk about; on this window what a person reads is the line under the
         // top bar, and `status_line` says it to both.
@@ -710,11 +727,16 @@ impl App {
                 (page::Page::Thread, read_page.into()),
                 (page::Page::GoTo, go_page.into()),
                 (page::Page::Server, server_page.into()),
+                (page::Page::Link, link_page.into()),
             ],
             go_to: GoToPage { form, go },
             server: ServerPage {
                 form: asked,
                 connect,
+            },
+            link: LinkPage {
+                form: link_form,
+                copy,
             },
         };
         (
@@ -862,6 +884,7 @@ impl App {
             // did (1.13).
             page::Page::GoTo => ui.intl().format(&m::go_to_title()),
             page::Page::Server => ui.intl().format(&m::server_title()),
+            page::Page::Link => ui.intl().format(&m::link()),
             _ => self.group_name(ui.intl()),
         };
         let open = self.open_state();
@@ -1051,16 +1074,18 @@ impl App {
         self.small.as_ref().map(|small| small.server.form.field())
     }
 
+    /// The field of the page that says an address Rag can't show, while that page is the
+    /// one showing (1.13). What's in it is what Copy copies.
+    pub fn link_field(&self) -> Option<Id<TextArea>> {
+        if self.stack.top() != page::Page::Link {
+            return None;
+        }
+        self.small.as_ref().map(|small| small.link.form.field())
+    }
+
     /// The Server dialog, while it's open (1.11).
     pub fn server(&self) -> Option<&server::Server> {
         self.server.as_ref()
-    }
-
-    /// How tall a dialog's buttons are asked to be. On a small window every target a thumb
-    /// answers with is a thumb's size; on the desktop a dialog's buttons are as tall as they
-    /// have always been (1.13).
-    fn thumb(&self) -> u32 {
-        u32::from(self.small.is_some()) * page::TARGET
     }
 
     /// The dialogs open over this window, by id, for a program or a test that needs to see    /// what one of them looks like from outside — which is how a small window checks that a
@@ -1444,6 +1469,15 @@ impl App {
                     return;
                 }
             }
+        }
+        // The address of a picture, as a page (1.13). Copy takes it to the clipboard and the
+        // page stays, because the address is what was asked for; Back is what leaves it.
+        if let Some(page) = self.small.as_ref().map(|small| &small.link)
+            && self.stack.top() == page::Page::Link
+            && matches!(&event, Event::Activated(at) if *at == page.copy)
+        {
+            page.form.copied(ui);
+            return;
         }
         // Server, as a page of this window (1.13): the same asking as the dialog. Connect
         // or Enter takes the address; the page stays until something answers there, and
@@ -2497,8 +2531,7 @@ impl App {
         if self.go_to.is_some() {
             return;
         }
-        let thumb = self.thumb();
-        self.go_to = go_to::open(ui, thumb);
+        self.go_to = go_to::open(ui);
     }
 
     /// Server (1.11).
@@ -2521,8 +2554,7 @@ impl App {
         if self.server.is_some() {
             return;
         }
-        let thumb = self.thumb();
-        self.server = server::open(ui, self.address.as_deref(), thumb);
+        self.server = server::open(ui, self.address.as_deref());
     }
 
     /// What the last run left (2.6): where to ask, how the panes were set, what was
@@ -2800,7 +2832,17 @@ impl App {
             // Anywhere else Rag can't show: the whole address, so it can be copied. There is
             // no browser to send it to (1.7, 1.12).
             Link::Outside(address) => {
-                self.link = external::show(ui, &address, self.thumb());
+                // On a phone the address is a page of this window (1.13), said the same way
+                // as the dialog says it: all of it, and all of it selected.
+                if self.small.is_some() {
+                    self.walk_to(ui, page::Page::Link);
+                    let small = self.small.as_mut().expect("the window is small");
+                    small.link.form.shown_with(ui, &address);
+                    let field = small.link.form.field();
+                    ui.focus(field);
+                    return;
+                }
+                self.link = external::show(ui, &address);
             }
         }
     }

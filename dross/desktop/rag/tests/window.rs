@@ -3292,65 +3292,48 @@ fn types(ui: &mut Ui<Headless>, app: &mut App, words: &str) {
     settle(ui, app);
 }
 
-/// What of an open dialog reaches past `room`. A dialog's controls are in the dialog's own
-/// tree, which is why the toolkit will say them out (2.9).
-fn past_the_edge(ui: &mut Ui<Headless>, at: u32, room: u32) -> Vec<(Role, i32, u32)> {
-    ui.describe_dialog(at)
-        .into_iter()
-        .filter(|info| info.shown && info.rect.x.max(0) as u32 + info.rect.w > room)
-        .map(|info| (info.role, info.rect.x, info.rect.w))
-        .collect()
-}
-
+/// The address of a picture, on a phone, is a page of the window (1.13) — and it keeps the
+/// rule 1.7 has: the whole address, and never the words the link was written with.
 #[test]
-fn a_dialog_on_a_phone_is_a_window_the_phone_has_room_for() {
-    // 6T portrait: the app's window is 348x680 of a 360x780 screen. What the small layout
-    // opens is a window the screen has, with nothing of it past the edge — the same rule
-    // 1.13 holds the page to, for the things that aren't a page. Go to Group and Server are
-    // pages of the window now, and are tested as pages; the address of a picture is still a
-    // dialog, which is what this drives.
+fn the_address_of_a_picture_on_a_phone_is_a_page_of_the_window() {
     let (mut ui, mut app) = posts_at(PHONE, PHONE_TALL);
-    ui.backend_mut().screen = Some((PHONE, 780));
     carrying(
         preview("https://preview.redd.it/not-a-picture.jpg", 640, 480),
         false,
     );
     use_row(&mut ui, &mut app, "Posts", "How to borrow without copying");
     answering(&mut ui, &mut app, from_server);
-    // The picture is asked for once the thread is open, and what answers it is the fallback
-    // that carries the address (1.7).
     answering(&mut ui, &mut app, from_server);
     click_words(&mut ui, &mut app, "Link");
-    let open = app.dialogs();
-    let one = *open
-        .first()
-        .expect("the address of a picture opens a dialog");
-    let past = past_the_edge(&mut ui, one, PHONE);
+    // The phone has one window, and nothing opened beside it. With this the small layout
+    // opens no dialog at all — which is what 1.13 asks for.
     assert!(
-        past.is_empty(),
-        "the address opened something past the phone's edge: {past:?}"
+        app.dialogs().is_empty(),
+        "a phone window opens nothing beside it"
     );
-    // What a thumb answers with is a thumb's size, as every other target on a phone is.
-    let targets = ui
-        .describe_dialog(one)
-        .into_iter()
-        .filter(|info| info.shown && info.role == Role::Button)
-        .map(|info| info.rect.h)
-        .collect::<Vec<_>>();
+    assert!(app.link().is_none(), "the address is not a dialog here");
+    let field = app.link_field().expect("the page says the address");
     assert!(
-        !targets.is_empty(),
-        "the address has the button it closes with"
+        ui.describe().iter().any(|at| at.shown && at.name == "Link"),
+        "the top bar says which page this is"
     );
-    assert!(
-        targets
-            .iter()
-            .all(|tall| *tall >= oscar_rag::window::page::TARGET),
-        "the address opened buttons a thumb can't be trusted to hit: {targets:?}"
-    );
-    // And it is the window's to leave: Escape is how a phone user gets out.
-    ui.dialog_window()
-        .expect("it is open over the window")
-        .input(Input::press(Key::Escape, Mods::default()));
+    let shown = ui.get(field).map(|field| field.text()).unwrap_or_default();
+    assert_eq!(shown, "https://preview.redd.it/not-a-picture.jpg");
+    // Copy takes it to the clipboard and the page stays to be read (1.7).
+    let copy = button(&mut ui, "Copy").expect("the page has its Copy");
+    app.handle(&mut ui, Event::Activated(copy.id));
     settle(&mut ui, &mut app);
-    assert!(app.dialogs().is_empty(), "the address left a dialog open");
+    assert_eq!(
+        ui.clipboard(),
+        "https://preview.redd.it/not-a-picture.jpg",
+        "Copy put something else on the clipboard"
+    );
+    assert!(
+        app.link_field().is_some(),
+        "Copy is not Close: the address is still there"
+    );
+    // Back is what leaves the page (1.13).
+    press_button(&mut ui, &mut app, "Back");
+    settle(&mut ui, &mut app);
+    assert!(app.link_field().is_none(), "Back left the page");
 }

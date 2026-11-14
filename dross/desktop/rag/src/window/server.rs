@@ -111,13 +111,10 @@ pub enum Done {
 
 /// Opens it over this window, with the address it has now — which may be nothing, and
 /// then the field is empty and that's what it should say (1.11).
-/// The Server dialog (1.11). `thumb` is how tall its buttons are asked to be, as Go to
-/// Group's are (1.13).
-pub fn open<B: Backend>(ui: &mut Ui<B>, at: Option<&str>, thumb: u32) -> Option<Server> {
+/// The Server dialog (1.11), as a dialog over this window. On a phone the same asking is a
+/// page of the window (1.13), so this is what a desktop window opens.
+pub fn open<B: Backend>(ui: &mut Ui<B>, at: Option<&str>) -> Option<Server> {
     let mut form = Dialog::new(ui, m::server_title()).confirm(m::server_connect());
-    if thumb > 0 {
-        form = form.button_least(thumb);
-    }
     let body = form.body();
     let asked = Form::build(form.window(), body);
     form.window().focus(asked.field);
