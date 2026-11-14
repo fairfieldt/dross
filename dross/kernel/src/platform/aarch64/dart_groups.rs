@@ -9,7 +9,8 @@ use spin::Mutex;
 use dross_abi::Error;
 #[derive(Clone, Copy)]
 pub(super) enum Master {
-    Usb { controller: u64, power: u64 },
+    /// `reset`: the Type-C PHY's PIPEHANDLER_AON_GEN, whose bit 0 releases the controller's reset, where it has one.
+    Usb { controller: u64, power: u64, reset: Option<u64> },
     Asc { control: u64 },
     Admac { power: u64 },
     /// A coprocessor iBoot left running on its own tables. The domain keeps
@@ -76,8 +77,8 @@ pub(crate) fn reserve_pcie() -> bool {
     PCIE_EXCLUSIVE.store(true,Ordering::Release);
     true
 }
-pub fn register(controller: u64, power: u64, streams: [(u64, u32); 2], irq: u32) -> Result<u64, Error> {
-    register_group(Master::Usb { controller, power }, streams.to_vec(), irq)
+pub fn register(controller: u64, power: u64, reset: Option<u64>, streams: [(u64, u32); 2], irq: u32) -> Result<u64, Error> {
+    register_group(Master::Usb { controller, power, reset }, streams.to_vec(), irq)
 }
 pub fn register_asc(control: u64, stream: (u64, u32), irq: u32) -> Result<u64, Error> {
     register_group(Master::Asc { control }, alloc::vec![stream], irq)

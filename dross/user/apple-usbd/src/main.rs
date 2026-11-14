@@ -75,9 +75,7 @@ impl Port {
     /// From controller in reset and PHY off to a halted xHCI host.
     fn up(&mut self) {
         let cable = self.cable;
-        // Temporary, for comparing USB 2 and USB 3 on the same boot by shipping a second build; removed with the
-        // wired-network measurement.
-        let superspeed = cable.host && cable.superspeed && option_env!("DROSS_APPLE_USB2_ONLY").is_none();
+        let superspeed = cable.host && cable.superspeed;
         self.phy.configure(if superspeed { Mode::Usb3 } else { Mode::Usb2 }, cable.flipped);
         self.phy.usb2_host();
         self.phy.controller_reset_deassert();
@@ -97,15 +95,18 @@ impl Port {
 impl Port {
     /// Ends this run for a restart: PHY off and controller in reset, as the next run starts from.
     /// `disk`: the disk window the client maps, with its record, passed on so the next run uses the same memory.
+    #[cfg_attr(any(feature = "fixture-crash", feature = "fixture-drop-handoff"), allow(unreachable_code, unused_variables))]
     fn hand_over(&mut self, domain: Option<(Handle, u64)>, disk: Option<(Handle, handoff::Disk)>) {
+        #[cfg(feature = "fixture-crash")]
+        panic!("apple-usbd: port {}: crashing at a stop (test fixture)", self.index);
         self.dwc.set(GUSB2PHYCFG, GUSB2PHYCFG_SUSPHY);
         self.dwc.set(GUSB3PIPECTL, GUSB3PIPECTL_SUSPHY);
         self.phy.shutdown();
         let w = typed::write_port(&typed::Port { cable: self.cable, domain, disk, description: self.description.clone() });
         let (bytes, handles) = (w.bytes, w.handles);
-        // Temporary, for the disk test's refusal case: a run that ends with no handoff, as a crash does.
-        if option_env!("DROSS_APPLE_USB_DROP_HANDOFF").is_some() {
-            println!("apple-usbd: port {}: stopped with no handoff (test build)", self.index);
+        #[cfg(feature = "fixture-drop-handoff")]
+        {
+            println!("apple-usbd: port {}: stopped with no handoff (test fixture)", self.index);
             return;
         }
         match self.service.stopped(&bytes, &handles) {
@@ -202,7 +203,11 @@ fn main(boot: Handle) -> i32 {
         // The watcher reports at once when it starts, and only on a change after that. Without it the port runs at USB 2.
         match handed_cable {
             Some(cable) => port.cable = port.latest(0).unwrap_or(cable),
-            None => if let Some(cable) = port.latest(sys::after_ms(2000)) { port.cable = cable; },
+            None => {
+                // A later start with no handoff: the watcher already told the run before, so ask again.
+                if !first { if let Some(reports) = port.reports { let _ = sys::channel_write(reports, b"?", &[]); } }
+                if let Some(cable) = port.latest(sys::after_ms(2000)) { port.cable = cable; }
+            }
         }
         // A port with no clients for a disk or network leaves the loader's state alone until we host something.
         while b.value("idle") == Some("wait") && !port.cable.host {
@@ -255,10 +260,10 @@ fn main(boot: Handle) -> i32 {
                         shared: d.shared, identity: d.identity }),
                     Err(e) => {
                         println!("apple-usbd: the disk window from the run before could not be mapped: {e:?}");
-                        usbd::driver::DiskStart::Refused
+                        usbd::driver::DiskStart::Replaced
                     }
                 },
-                None if disk_unknown => usbd::driver::DiskStart::Refused,
+                None if disk_unknown => usbd::driver::DiskStart::Replaced,
                 None => usbd::driver::DiskStart::Fresh,
             };
             let run = port.service.generation(0);

@@ -514,7 +514,16 @@ fn usb_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
                 let register = pmgr.children().find(|n| n.property("phandle").and_then(|p| p.as_usize()) == Some(power as usize))?;
                 Some(pmgr.reg()?.next()?.starting_address as u64 + register.reg()?.next()?.starting_address as u64)
             }).expect("USB PMGR register");
-        let Ok(group) = crate::iommu::register(base, power, streams, fault_irq.unwrap()) else { continue; };
+        // The Type-C PHY holds the controller in reset between owners (PIPEHANDLER_AON_GEN, register 0x1c, bit 0).
+        let reset = node.property("phys").and_then(|p| p.value.get(..4)).map(|c| u32::from_be_bytes(c.try_into().unwrap()))
+            .and_then(|p| fdt.find_phandle(p))
+            .filter(|phy| phy.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8103-atcphy")))
+            .and_then(|phy| {
+                let names = phy.property("reg-names")?.value;
+                let index = names.split(|&b| b == 0).position(|n| n == b"pipehandler")?;
+                Some(phy.reg()?.nth(index)?.starting_address as u64 + 0x1c)
+            });
+        let Ok(group) = crate::iommu::register(base, power, reset, streams, fault_irq.unwrap()) else { continue; };
         WINDOWS.lock().push((base, 0x10000));
         text.push_str(&format!("@resource/apple-usb-{index}-mmio\n@resource/apple-usb-{index}-irq\n@resource/apple-usb-{index}-dma\napple-usb-{index}-base {base}\napple-usb-{index}-irq {source}\napple-usb-{index}-dma {group}\napple-usb-{index}-granule 16384\n"));
         handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size: 0x10000 }))));

@@ -231,6 +231,9 @@ struct Xhci {
     idle_reports: u8,
     /// Native platforms can enable disks independently of networking.
     storage_enabled: bool,
+    /// The client may still map an earlier run's window: READ, WRITE and FLUSH get ESTALE until its INFO takes the
+    /// new one (fsd README, "Clients reconnect").
+    pub(crate) storage_stale: bool,
 }
 
 struct Ep0Host<'a> { x: &'a mut Xhci, slot: u8, end: u64 }
@@ -494,6 +497,7 @@ impl Xhci {
             input_only: false,
             idle_reports: 0,
             storage_enabled: true,
+            storage_stale: false,
             resume_scratch: None,
         };
 
@@ -1429,9 +1433,10 @@ pub enum DiskStart {
     /// The run before handed its window on.
     Kept(KeptDisk),
     /// A client may still map a window this run cannot have (a crash, an older build's handoff, a window that would not
-    /// map again). The disk is left alone: requests get -19. Serving it through a new window would write the new
-    /// window's bytes where the client's writes belong.
-    Refused,
+    /// map again). The disk is served through a new window, but READ, WRITE and FLUSH get ESTALE until the client's
+    /// INFO has taken it: serving the old window's requests from the new one would write its bytes where the client's
+    /// writes belong.
+    Replaced,
 }
 
 /// A handed-over disk, as the next run takes it: the window mapped again, with the rest of `DiskHandover`.
@@ -1451,9 +1456,9 @@ pub unsafe fn run_mmio_cable(b: Bootstrap, mmio: Mmio, space: DmaSpace, irq: Irq
     let mut x = Xhci::init_host(None, mmio, || (space, irq), || {});
     x.run_generation = run_generation;
     let mut shared = false;
-    if let DiskStart::Refused = disk {
-        println!("disk: a client may still map an earlier run's window, which this run does not have: not serving the disk");
-        x.storage_enabled = false;
+    if let DiskStart::Replaced = disk {
+        println!("disk: a client may still map an earlier run's window, which this run does not have: ESTALE until it asks for the new one");
+        x.storage_stale = true;
     }
     if let DiskStart::Kept(disk) = disk {
         let identity = disk.identity.as_deref().and_then(storage::Identity::decode);
