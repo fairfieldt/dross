@@ -69,7 +69,9 @@ def main():
     args = parser.parse_args()
     if args.ship:
         result = ssh(args.ticket, '/bin/busybox mkdir -p /tmp/services && /bin/busybox cat > /tmp/services/apple-usbd.new && '
-                     '/bin/busybox mv /tmp/services/apple-usbd.new /tmp/services/apple-usbd && /bin/busybox ls -l /tmp/services',
+                     '/bin/busybox mv /tmp/services/apple-usbd.new /tmp/services/apple-usbd && /bin/busybox ls -l /tmp/services && '
+                     # init restarts a service only when asked (initctl); over the wired link this session ends with it.
+                     '{ [ -x /usr/bin/initctl ] && /usr/bin/initctl restart apple-usbd; true; }',
                      60, WIFI if args.wifi else GUEST, args.ship.read_bytes())
         print(result.stdout.decode(errors='replace'), result.stderr.decode(errors='replace')[-500:], end='')
         raise SystemExit(result.returncode)
