@@ -17,6 +17,13 @@ pub(super) fn wifi_up() {
     WIFI_UP.store(true, core::sync::atomic::Ordering::Release);
 }
 
+/// The region lent to Bluetooth, for the handoff to the next run (0 before `bluetooth_start`).
+static REGION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub(super) fn region() -> Option<Handle> {
+    let raw = REGION.load(core::sync::atomic::Ordering::Acquire);
+    (raw != 0).then_some(Handle(raw))
+}
+
 fn send(channel: Handle, operation: u32, argument: u32) -> bool {
     sys::channel_write(channel, &owner::message(operation, argument), &[]).is_ok()
 }
@@ -66,7 +73,9 @@ impl<P: PinCtrl> Native<P> {
 
     /// Opens the root port for the function and starts the thread that speaks
     /// for Bluetooth in power cycles. Wi-Fi's firmware is up when this runs.
-    pub(super) fn bluetooth_start(&mut self, region: Memory) {
+    /// `adopted`: the region came in the previous run's handoff, so the Bluetooth
+    /// process already holds it and waits only for GO.
+    pub(super) fn bluetooth_start(&mut self, region: Memory, adopted: bool) {
         let Some(channel) = self.bluetooth.take() else { return };
         let (port, root) = (self.pages[0].view.address(), self.pages[2].view.address());
         if let Err(error) = root_setup(port, root) {
@@ -86,7 +95,8 @@ impl<P: PinCtrl> Native<P> {
         );
         let channel = channel.into_raw();
         let region = region.into_raw();
-        if dross_rt::thread::spawn(dross_rt::thread::ANY_CPU, move || bridge(channel, region)).is_err() {
+        REGION.store(region.0, core::sync::atomic::Ordering::Release);
+        if dross_rt::thread::spawn(dross_rt::thread::ANY_CPU, move || bridge(channel, region, adopted)).is_err() {
             println!("apple-pcie-link: Bluetooth bridge thread not started");
         }
     }
@@ -94,11 +104,12 @@ impl<P: PinCtrl> Native<P> {
 
 /// Speaks for the Bluetooth process in `ChipPower`: forwards its wishes, tells
 /// it to stop before power goes and to start again when power is back.
-fn bridge(channel: Handle, region: Handle) {
+fn bridge(channel: Handle, region: Handle, adopted: bool) {
     let chip = &super::wifi::CHIP;
     let mut generation = chip.generation();
-    // Bluetooth may go once it holds the region and the chip is powered for this generation.
-    let mut returning = false;
+    // Bluetooth may go once it holds the region and the chip is powered for this generation. After a
+    // handoff it already holds it, quiesced for the previous run's power-off.
+    let mut returning = adopted;
     loop {
         let mut bytes = [0u8; 16];
         let mut handles = [Handle(0); 2];

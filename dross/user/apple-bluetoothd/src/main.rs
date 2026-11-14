@@ -172,15 +172,43 @@ fn lend_region(owner: Handle) -> Result<usize, Error> {
 /// Set when the link went down under us after the Wi-Fi owner died.
 static LINK_LOST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// The next message from the owner, answering a stop request while it waits.
-fn receive_or_stop(owner: Handle) -> Result<(u32, u32), Error> {
+/// Waits for the owner's request to stop for a power cycle; None if the Wi-Fi owner died meanwhile.
+fn await_quiesce(owner: Handle) -> Result<Option<u32>, Error> {
     loop {
         stop_if_asked();
         // Waiting already means no BAR access; the ack only lets the release finish.
-        link_going_down();
+        if link_going_down() || LINK_LOST.load(core::sync::atomic::Ordering::Acquire) {
+            return Ok(None);
+        }
         match receive(owner, sys::clock() + 500_000_000) {
-            Err(Error::TimedOut | Error::ShouldWait) => {}
-            other => return other,
+            Ok((owner::QUIESCE, generation)) => return Ok(Some(generation)),
+            Ok(_) | Err(Error::TimedOut | Error::ShouldWait) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Waits for the owner's GO. If the Wi-Fi owner dies meanwhile (also while quiesced for a power cycle),
+/// the link release is acked and the region borrowed again from the next owner run. Every GO comes from
+/// an owner run that may not know Bluetooth yet (a new run after a handoff or a crash), so WANTED goes
+/// back each time: without it the owner would cut power without waiting for us.
+fn await_go(owner: Handle, va: &mut usize) -> Result<u32, Error> {
+    loop {
+        if LINK_LOST.swap(false, core::sync::atomic::Ordering::AcqRel) {
+            println!("apple-bluetoothd: waiting for the next Wi-Fi owner");
+            *va = lend_region(owner)?;
+        }
+        stop_if_asked();
+        if link_going_down() {
+            continue;
+        }
+        match receive(owner, sys::clock() + 500_000_000) {
+            Ok((owner::GO, generation)) => {
+                send(owner, owner::WANTED, 1);
+                return Ok(generation);
+            }
+            Ok(_) | Err(Error::TimedOut | Error::ShouldWait) => {}
+            Err(error) => return Err(error),
         }
     }
 }
@@ -553,18 +581,17 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
     // mastering; it lends it to us (and to any later instance of this process).
     let mut va = lend_region(owner)?;
     // Then the owner brings Wi-Fi up and opens the root port before telling us to go.
-    loop {
-        if let (owner::GO, _) = receive_or_stop(owner)? {
-            break;
-        }
-    }
-    send(owner, owner::WANTED, 1);
+    await_go(owner, &mut va)?;
     // The control service is registered once the controller is up (see `session`): a client that
     // connects to a provider that does not yet answer waits out its own deadline.
     let mut services = b.handle("services").map(|h| (h, start > 1));
     let mut server: Option<Server> = None;
     let mut controller: Option<Controller<HostBackend<RingLink>>> = None;
     loop {
+        if LINK_LOST.load(core::sync::atomic::Ordering::Acquire) {
+            let g = await_go(owner, &mut va)?;
+            println!("apple-bluetoothd: restarting with the new owner ({g})");
+        }
         let stopping = match configure(bus.config) {
             Ok(()) => session(bus, va, &loader, &mut controller, &mut server, &mut services, owner),
             Err(error) => {
@@ -574,24 +601,15 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
         };
         // The Wi-Fi owner died and its link is down: the next owner run powers the chip and maps a fresh
         // region; it lends that and says go once the chip is up, so Bluetooth comes back in the same boot.
-        if LINK_LOST.swap(false, core::sync::atomic::Ordering::AcqRel) {
-            println!("apple-bluetoothd: waiting for the next Wi-Fi owner");
-            va = lend_region(owner)?;
-            loop {
-                if let (owner::GO, g) = receive_or_stop(owner)? {
-                    println!("apple-bluetoothd: restarting with the new owner ({g})");
-                    break;
-                }
-            }
+        if LINK_LOST.load(core::sync::atomic::Ordering::Acquire) {
             continue;
         }
         // Either the owner asked us to stop, or the session failed and we wait for its next cycle.
         let generation = match stopping {
             Some(generation) => generation,
-            None => loop {
-                if let (owner::QUIESCE, g) = receive_or_stop(owner)? {
-                    break g;
-                }
+            None => match await_quiesce(owner)? {
+                Some(generation) => generation,
+                None => continue,
             },
         };
         // No more DMA and no more BAR access from here: only then may the rail be cut.
@@ -599,12 +617,8 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
         unsafe { store16(bus.config + 4, 2 | 1 << 10) };
         send(owner, owner::QUIESCED, generation);
         println!("apple-bluetoothd: quiesced for power cycle {generation}");
-        loop {
-            if let (owner::GO, g) = receive_or_stop(owner)? {
-                println!("apple-bluetoothd: restarting after power cycle {g}");
-                break;
-            }
-        }
+        let g = await_go(owner, &mut va)?;
+        println!("apple-bluetoothd: restarting after power cycle {g}");
     }
 }
 
