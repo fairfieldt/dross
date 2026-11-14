@@ -75,11 +75,17 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=
     return chosen, values
 
 
+def carries(modules, program):
+    """Whether the image has PROGRAM, as its own module or inside the launcher's programs pack (the AArch64 build packs them)."""
+    pack = modules.get(desktop_graph.PROGRAMS_PACK)
+    return program in modules or (pack is not None and program in desktop_graph.unpack(Path(pack).read_bytes()))
+
+
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
                   mic=False, mic_check=None, mic_restart=False, quake=False, quake_demo=None, vulkan_driver=False, wifi_netd='shared', soak_minutes=30,
                   lid_suspend=True, tailscale=False, camera=False, camera_test=None, camera_check=None, camera_settings='',
-                  boot_update=False, source_sha=None):
+                  boot_update=False, source_sha=None, read_only=False):
     """Hallow's init.conf: the one desktop graph (desktop/tools/desktop_graph.py) with this machine's devices. `base` is
     the AArch64 build's init.conf, read only for its browser grants and source; the graph is not edited from it."""
     if (windowd_gpu or vkcheck or quake) and not agx:
@@ -87,16 +93,18 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     if writable_root not in (None, desktop_graph.FILES_ROOT):
         raise ValueError(f'the user\'s files are at {desktop_graph.FILES_ROOT} on every data disk')
     launcher = next((line for line in base.splitlines() if line.split()[1:2] == ['oscar-launcher']), '')
-    browser = '@module/oscar-browser-window=module/oscar-browser-window' in launcher
+    # The browser's grants name it whether it comes as its own module or in the launcher's programs pack.
+    browser = 'oscar-browser-window' in launcher
     extra = ' '.join(word for word in launcher.split() if word.startswith(('@module/tls-roots.pem=', '@module/NotoSans-', '%asset-', '%font-')))
     chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, agx, browser, browser_url, wifi,
                                          wifi_check, dcp, windowd_gpu, screenshot_port, audio, vkcheck, observe, mic, mic_check,
                                          quake_demo, vulkan_driver, wifi_netd, soak_minutes, lid_suspend, mic_restart, camera,
                                          camera_test, camera_check, camera_settings, boot_update, tailscale, writable_root)
     sha = source_sha or next((line.split('=', 1)[1] for line in base.splitlines() if 'DROSS_SOURCE_SHA=' in line), '0' * 40)
-    return desktop_graph.init_conf('hallow', source_sha=sha, fonts=desktop_graph.fonts()[1], features=chosen,
+    return desktop_graph.init_conf('hallow', source_sha=sha, fonts=desktop_graph.fonts()[1], features=chosen, packs=True,
                                    inputs=({'agx'} if agx else set()) | ({'browser'} if browser else set()),
-                                   values=values, start=start, tailscale=tailscale, launcher_extra=extra)
+                                   values=values, start=start, tailscale=tailscale, launcher_extra=extra,
+                                   read_only=read_only)
 
 
 def main():
@@ -157,6 +165,9 @@ def main():
     parser.add_argument('--mic-check', nargs='?', const=2000, type=int, metavar='MS',
                         help='with the microphone service: measure the internal microphones for MS ms (default 2000, at most '
                              '5000), directly and through the service; logs levels and a spectrum, keeps no audio')
+    parser.add_argument('--read-only-disk', action='store_true',
+                        help='mount the USB data disk read-only and write nothing to it (no logd, no links, no Tailscale '
+                             'state, no shipped programs): for a disk that must not change until it is understood')
     parser.add_argument('--tailscale', action='store_true',
                         help='run tailscaled (state in the writable files root\'s .tailscale; enroll once with tailscale up) '
                              'and give apps its SOCKS proxy, for tailnet-only servers; requires --writable-files-root')
@@ -286,7 +297,7 @@ def main():
         modules.pop('oscar-quakegl', None)
         # The catalog's list for an image with the AGX owner: Quake is the native one (desktop/oscar/catalog.toml).
         listing = out / 'apps.conf'
-        listing.write_bytes(app_catalog.apps_conf('hallow', {'agx'} | ({'browser'} if 'oscar-browser-window' in modules else set())))
+        listing.write_bytes(app_catalog.apps_conf('hallow', {'agx'} | ({'browser'} if carries(modules, 'oscar-browser-window') else set())))
         modules['apps.conf'] = listing
     for option, name in [(args.windowd_gpu, 'oscar-windowd-gpu'), (args.vkcheck, 'oscar-vkcheck'), (args.quake, 'oscar-quake')]:
         if not option:
@@ -335,7 +346,7 @@ def main():
         subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/mic-level.c'), '-o', str(meter), '-lm'],
                        env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     # What this machine is, for ship.py: hallow, with the inputs its image has (the AGX owner gives native Quake).
-    inputs_given = ({'agx'} if args.agx else set()) | ({'browser'} if 'oscar-browser-window' in modules else set())
+    inputs_given = ({'agx'} if args.agx else set()) | ({'browser'} if carries(modules, 'oscar-browser-window') else set())
     identity = desktop_graph.record('hallow', inputs_given)
     root = io.BytesIO()
     with tarfile.open(modules['rootfs.tar']) as old, tarfile.open(fileobj=root, mode='w', format=tarfile.USTAR_FORMAT) as new:
@@ -373,8 +384,15 @@ def main():
                                   wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
                                   lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale,
                                   camera=args.camera, camera_test=args.camera_test, camera_check=args.camera_check,
-                                  camera_settings=args.camera_settings, boot_update=args.boot_update, source_sha=manifest['source_sha']))
+                                  camera_settings=args.camera_settings, boot_update=args.boot_update, source_sha=manifest['source_sha'],
+                                  read_only=args.read_only_disk))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
+    # The launcher's programs (this image's own among them) and fonts as two packs, in place of a module each.
+    packed = desktop_graph.launcher_packs('hallow', modules, inputs_given)
+    for name in [desktop_graph.PROGRAMS_PACK, desktop_graph.FONTS_PACK]:
+        (out / name).write_bytes(packed[name])
+        packed[name] = out / name
+    modules = packed
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
     relocated, text = relocate({name: path.read_bytes() for name, path in modules.items()}, conf.read_text(),

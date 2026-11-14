@@ -52,6 +52,38 @@ struct Disk {
     commanded: u64,
 }
 
+/// What a refused mount needs to be explained, read only: the primary superblock and the first backups (4 KiB
+/// blocks: at blocks 32768, 98304, 163840 and 229376), their key fields and their bytes, and the first group
+/// descriptor block. Nothing is written.
+fn dump_superblocks(disk: &mut Disk) {
+    let le16 = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let le32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let hex = |b: &[u8]| b.iter().map(|x| alloc::format!("{x:02x}")).collect::<alloc::string::String>();
+    println!("dump: partition starts at byte {}, {} bytes long, device blocks of {}", disk.start, disk.len, disk.block_size);
+    for (name, offset) in [("primary", 1024u64), ("backup 32768", 32768 * 4096), ("backup 98304", 98304 * 4096),
+                           ("backup 163840", 163840 * 4096), ("backup 229376", 229376 * 4096)] {
+        let mut sb = [0u8; 1024];
+        match disk.start.checked_add(offset).map(|at| disk.read_disk(at, &mut sb)) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => { println!("dump: {name} at +{offset}: read error {e}"); continue; }
+            None => { println!("dump: {name} at +{offset}: past the device"); continue; }
+        }
+        println!("dump: {name} at +{offset}: magic {:#06x} uuid {} state {:#x} errors {:#x} log_block {} blocks {} \
+            free {} inodes {} mounts {} block_group {} compat {:#x} incompat {:#x} ro_compat {:#x} last_orphan {} \
+            journal_inode {} zero_bytes {}", le16(&sb, 56), hex(&sb[104..120]), le16(&sb, 58), le16(&sb, 60),
+            le32(&sb, 24), le32(&sb, 4), le32(&sb, 12), le32(&sb, 0), le16(&sb, 52), le16(&sb, 90), le32(&sb, 92),
+            le32(&sb, 96), le32(&sb, 100), le32(&sb, 232), le32(&sb, 224), sb.iter().filter(|&&x| x == 0).count());
+        for (row, chunk) in sb.chunks(64).enumerate() {
+            println!("dump: {name} {:04x}: {}", row * 64, hex(chunk));
+        }
+    }
+    let mut gd = [0u8; 256];
+    match disk.start.checked_add(4096).map(|at| disk.read_disk(at, &mut gd)) {
+        Some(Ok(())) => for (row, chunk) in gd.chunks(64).enumerate() { println!("dump: group descriptors {:04x}: {}", row * 64, hex(chunk)); },
+        _ => println!("dump: group descriptors: read error"),
+    }
+}
+
 impl Disk {
     fn open(ch: Handle) -> Result<Disk, i64> {
         let mut reply = [0u8; 20];
@@ -1596,6 +1628,7 @@ fn main(boot: Handle) -> i32 {
             || superblock[104..120] != uuid
         {
             println!("filesystem UUID mismatch");
+            dump_superblocks(&mut disk);
             return 1;
         }
     }

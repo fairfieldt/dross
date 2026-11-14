@@ -42,14 +42,23 @@ def dispatch(tools, payload, out):
     return json.loads(receipt.read_text())['monotonic']
 
 
-def ssh(command, timeout=15):
-    argv = ['/usr/bin/ssh', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
-            '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
-            'root@' + ADDRESS, command]
-    try:
-        return subprocess.run(argv, capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None
+# Wired, Wi-Fi, Tailscale: a desktop missing one link still answers on another.
+ADDRESSES = (ADDRESS, '192.168.0.27', '100.127.3.7')
+
+
+def ssh(command, timeout=15, addresses=ADDRESSES):
+    result = None
+    for address in addresses:
+        argv = ['/usr/bin/ssh', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3',
+                '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
+                'root@' + address, command]
+        try:
+            result = subprocess.run(argv, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            result = None
+        if result is not None and result.returncode == 0:
+            return result
+    return result
 
 
 def watch_ports(record, armed, until):
@@ -115,6 +124,10 @@ def claimed(args, out, proxyclient):
     record['stayed'] = proxy_up()
     record['v4_build'] = running_build(args.chain_tools) if record['stayed'] else False
     record['ssh_refused'] = (ssh('true', timeout=8) or subprocess.CompletedProcess([], 1)).returncode != 0
+    # The claimed v6 proxy stays up until the 60 s guard resets the machine: wait for it to go before claiming the
+    # installed one, or the next dispatch meets an armed timer.
+    while time.monotonic() < armed + 120 and proxy_up():
+        time.sleep(0.2)
     recover(record, proxyclient, armed)
     record['passed'] = record['claimed'] and record['stayed'] and record['v4_build'] and record['ssh_refused']
     return record
@@ -124,7 +137,8 @@ def chained(args, out, proxyclient):
     record = {'case': 'chained', 'boot_bin_sha256': hashlib.sha256(args.chained_boot.read_bytes()).hexdigest()}
     armed = dispatch(args.tools, args.chained_boot, out)
     for _ in range(30):
-        result = ssh('cat /proc/uptime; uname -a; /usr/bin/kmsg /tmp/gate-k.log; grep -a -m2 -i "watchdog:" /tmp/gate-k.log')
+        result = ssh('cat /proc/uptime; uname -a; ip -4 addr 2>/dev/null | grep inet; /usr/bin/kmsg /tmp/gate-k.log; '
+                     'grep -a -m2 -i "watchdog:" /tmp/gate-k.log; grep -a -i -m20 "panic\\|failed\\|refus\\|netd" /tmp/gate-k.log')
         if result is not None and result.returncode == 0:
             record['ssh_seconds'] = round(time.monotonic() - armed, 2)
             record['ssh'] = result.stdout.decode(errors='replace')
@@ -145,6 +159,7 @@ def main():
     p.add_argument('--payload', type=Path, required=True)
     p.add_argument('--chained-boot', type=Path, help='a chained boot.bin to RAM-boot as a third case')
     p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--cases', default='unclaimed,claimed,chained', help='which cases, in order')
     args = p.parse_args()
     if args.out.exists() or 'results' not in args.out.parts:
         p.error('--out must be a new directory under results/')
@@ -153,7 +168,8 @@ def main():
     args.out.mkdir(parents=True)
     ensure_proxy(proxyclient)
     summary = []
-    cases = [('unclaimed', unclaimed), ('claimed', claimed)] + ([('chained', chained)] if args.chained_boot else [])
+    known = {'unclaimed': unclaimed, 'claimed': claimed, 'chained': chained}
+    cases = [(name, known[name]) for name in args.cases.split(',') if name != 'chained' or args.chained_boot]
     for name, case in cases:
         out = args.out / name
         out.mkdir()
