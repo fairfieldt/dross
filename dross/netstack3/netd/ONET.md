@@ -11,8 +11,10 @@ an IPv4 ICMP echo socket. That endpoint
 identifies the socket. Requests have no client-selected socket ID and cannot name
 another endpoint's socket.
 
-One request at a time is outstanding on a socket channel, including across fork
-and dup. A request starts with a little-endian u32 opcode. A reply starts with a
+netd answers the requests on a socket channel one at a time, in the order they came,
+and never holds one back, so a client may write the next before the reply to the
+last arrives and take the replies in turn; unixd has up to three outstanding on a
+socket, across fork and dup. A request starts with a little-endian u32 opcode. A reply starts with a
 little-endian i64: nonnegative result or negative Linux errno. Payloads follow
 immediately. Addresses use the 16-byte Linux `sockaddr_in` layout: family 2 in
 little endian, port in network order, four IPv4 bytes, eight reserved bytes.

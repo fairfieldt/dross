@@ -1,11 +1,13 @@
 //! Capability RPC to the userspace IP service. No network driver or TCP stack in ring 0.
 use super::*;
 use crate::{
-    ipc::{ChannelEnd, Message},
+    ipc::{ChannelEnd, Message, ReadError},
     object::{Entry, Object},
 };
 use core::sync::atomic::{AtomicBool, AtomicU64};
 static SERVICE: Mutex<Option<Arc<ChannelEnd>>> = Mutex::new(None);
+/// The most requests on one socket waiting for replies: a send and a receive, and one more.
+const MOST_OUTSTANDING: u64 = 3;
 pub fn register(channel: Arc<ChannelEnd>) -> Result<(), dross_abi::Error> {
     let mut service = SERVICE.lock();
     if service
@@ -173,7 +175,11 @@ fn ipv4_header(source: &[u8], destination: &[u8], length: usize) -> [u8; IPV4_HE
 }
 pub struct Socket {
     endpoint: Arc<ChannelEnd>,
+    /// Held while a request is written.
     busy: WaitCell<bool>,
+    /// Requests written and replies read. netd answers in order, so a request's reply is the one after those of the
+    /// requests before it: a receive needn't wait for a send's reply to go in, only to come back.
+    turn: WaitCell<(u64, u64)>,
     dead: AtomicBool,
     /// `SO_RCVTIMEO` and `SO_SNDTIMEO` in nanoseconds. Zero means wait forever.
     read_timeout: AtomicU64,
@@ -210,6 +216,7 @@ impl Socket {
         Self {
             endpoint,
             busy: WaitCell::new(false),
+            turn: WaitCell::new((0, 0)),
             dead: AtomicBool::new(false),
             read_timeout: AtomicU64::new(0),
             write_timeout: AtomicU64::new(0),
@@ -257,23 +264,41 @@ impl Socket {
             return Err(5);
         }
         let deadline = time::tsc_at_ns(time::now_ns() + 2_000_000_000);
-        self.busy
-            .wait_uninterruptible(deadline, |busy| {
-                if !*busy {
-                    *busy = true;
-                    Some(())
-                } else {
-                    None
-                }
-            })
-            .map_err(|_| EINTR)?;
-        let _guard = Guard(&self.busy);
         let mut request = op.to_le_bytes().to_vec();
         request.extend_from_slice(bytes);
-        self.endpoint
-            .write(Message::new(request, Vec::new()))
-            .map_err(|_| EPIPE)?;
-        let reply = match self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, deadline) {
+        // Requests go in one at a time, and at most `MOST_OUTSTANDING` wait for replies.
+        let ticket = {
+            self.busy
+                .wait_uninterruptible(deadline, |busy| (!*busy).then(|| *busy = true))
+                .map_err(|_| EINTR)?;
+            let _guard = Guard(&self.busy);
+            let ticket = self
+                .turn
+                .wait_uninterruptible(deadline, |(written, read)| {
+                    (*written - *read < MOST_OUTSTANDING).then(|| {
+                        *written += 1;
+                        *written - 1
+                    })
+                })
+                .map_err(|_| EINTR)?;
+            if self.endpoint.write(Message::new(request, Vec::new())).is_err() {
+                // No reply will come for it, so none for those after it can be told from it.
+                self.dead.store(true, Ordering::Release);
+                self.turn.update(|(_, read)| *read += 1);
+                return Err(EPIPE);
+            }
+            ticket
+        };
+        // This one's reply comes once those before it have theirs.
+        let turn = self.turn.wait_uninterruptible(deadline, |(_, read)| {
+            (*read == ticket || self.dead.load(Ordering::Acquire)).then_some(())
+        });
+        let reply = match turn.ok().filter(|_| !self.dead.load(Ordering::Acquire)) {
+            Some(()) => self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, deadline),
+            None => Err(ReadError::PeerClosed),
+        };
+        self.turn.update(|(_, read)| *read += 1);
+        let reply = match reply {
             Ok(reply) => reply,
             Err(_) => {
                 self.dead.store(true, Ordering::Release);
