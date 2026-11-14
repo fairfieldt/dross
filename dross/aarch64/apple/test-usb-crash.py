@@ -61,11 +61,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--ticket', type=int, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--cases', nargs='+', choices=CASES, default=list(CASES),
+                        help='drop-handoff needs a kernel that counts a controller held in reset as stopped')
     parser.add_argument('--limit', type=int, default=90, help='seconds the wired link may take to come back')
     args = parser.parse_args()
     if args.out.exists() or 'results' not in args.out.resolve().parts:
         parser.error('--out must be a new directory under results/')
-    builds = {None: build(None), **{case: build(case) for case in CASES}}
+    builds = {None: build(None), **{case: build(case) for case in args.cases}}
     args.out.mkdir(parents=True)
     stream = subprocess.Popen([sys.executable, HERE / 'kmsg-follow.py', '--host', throughput.WIFI, '--key',
                                throughput.CREDENTIALS / 'test-client', args.out / 'kmsg.log'])
@@ -74,7 +76,7 @@ def main():
         time.sleep(3)
         if not wired(args.ticket):
             sys.exit('the wired address does not answer before the test')
-        for case in CASES:
+        for case in args.cases:
             result = {'fixture_shipped': ship(args.ticket, builds[case])}
             # The fixture took over with a handoff; the wired link must come back as after any restart.
             result['fixture_up_seconds'] = back(args.ticket, args.limit)
