@@ -5,11 +5,17 @@ static POWER_REQUEST: AtomicU32 = AtomicU32::new(0);
 pub fn initialize_power(channel: dross_rt::Handle) {
     assert_eq!(POWER_REQUEST.swap(channel.0, Ordering::AcqRel), 0);
 }
-/// The first connection from another machine that a Linux program accepted (an SSH login): powerd passes it to the
-/// watchdog, so a test session nobody can reach resets itself to the gate. Said once; powerd sends no reply.
-static REACHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub fn reached_remotely() {
-    if REACHED.swap(true, Ordering::AcqRel) {
+/// Traffic from another machine: a connection a Linux program accepted (an SSH login), or bytes it read from one.
+/// powerd passes it to the watchdog, so a test session nobody can reach, or nobody has reached for 10 minutes,
+/// resets itself to the gate. The first is said at once, later ones at most once a minute; powerd sends no reply.
+static LAST_HERE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub fn remote_traffic() {
+    let now = dross_rt::sys::clock().max(1);
+    let last = LAST_HERE.load(Ordering::Acquire);
+    if last != 0 && now.saturating_sub(last) < 60_000_000_000 {
+        return;
+    }
+    if LAST_HERE.compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return;
     }
     let channel = POWER_REQUEST.load(Ordering::Acquire);
