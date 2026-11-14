@@ -46,11 +46,9 @@ drivers = [
 rules = "power:power"
 tray-rules = "power:power"
 broker = "@poweradmin=admin/power"
-# The data disk is the USB disk's partition labelled DROSSDATA, whatever its UUID: a new or reformatted disk needs no
-# new image. A test image may also pin its UUID. The disk keeps the user's files, the programs folder and the Wi-Fi
-# store under /dross-m2, where the images it can still boot (the installed one, previous.bin) read them: fsd links the
-# shared names to them. Nothing moves.
-fsd = "%label=DROSSDATA{uuid} %link=/home:/dross-m2/home,/oscar:/dross-m2/oscar,/wifi:/dross-m2/wifi"
+# The data disk is the USB disk's partition labelled DROSSDATA, whatever its UUID, with the standard layout at its root
+# (desktop/APPS.md): a new or reformatted disk needs no new image. A test image may also pin its UUID.
+fsd = "%label=DROSSDATA{uuid}"
 netd = "%ip={ip} %prefix={prefix}{via} %dns-server={dns}"
 late = ["check /usr/bin/kmsg 0 /tmp/boot.log"]
 session = "%offset=$display-offset %scale=2"
