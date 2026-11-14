@@ -14,7 +14,10 @@ extern void oscar_flush_failed(int);
 /* As in fsd: a flush begun is done before the next command, or when waited for. */
 int fsd_flush_wait(void) {if(!flush_pending)return 0;flush_pending=0;return flush_failed || fsync(disk)?EIO:0;}
 int fsd_flush_begin(void) {flushes++;int e=fsd_flush_wait();if(e)oscar_flush_failed(e);else flush_pending=1;return e;}
+/* What reached the device, as fsd's block requests would: requests and 512-byte sectors, by direction. */
+static long requests[2],sectors[2],largest[2];
 int fsd_blocks(int write,uint64_t at,uint32_t count,void *buf) {
+    requests[write!=0]++;sectors[write!=0]+=count;if(count>largest[write!=0])largest[write!=0]=count;
     int e=fsd_flush_wait();if(e){oscar_flush_failed(e);return e;}
     if(write && failed)return EIO;
     size_t len=(size_t)count*512;
@@ -138,6 +141,7 @@ int main(int argc,char **argv){
     if(!strcmp(argv[2],"format")){
         static const uint8_t uuid[16]={0x54,0x27,0xc8,0x68,0x97,0xce,0x40,0xd8,0x8a,0xda,0x0c,0xab,0x94,0xb3,0x57,0x36};
         ok(oscar_format(512,st.st_size/512,"dross-data",uuid));
+        printf("format requests: %ld writes (%ld KiB, largest %ld KiB), %ld reads (%ld KiB), %ld flushes\n",requests[1],sectors[1]/2,largest[1]/2,requests[0],sectors[0]/2,flushes);
         ok(oscar_mount(512,st.st_size/512,0));
         size_t n;ok(oscar_create("/home",0040755,0,0));ok(oscar_create("/home/note",0100644,0,0));
         ok(oscar_write("/home/note",0,"formatted by fsd",16,&n));assert(n==16);
@@ -148,7 +152,7 @@ int main(int argc,char **argv){
         assert(oscar_format(512,st.st_size/512,"dross-data",uuid)==EEXIST);puts("format: existing filesystem refused");return 0;
     }
     if(!strcmp(argv[2],"seed") || !strcmp(argv[2],"posix"))ext4_dmask_set(UINT32_MAX);
-    int e=oscar_mount(512,st.st_size/512,(!strcmp(argv[2],"readonly") || !strcmp(argv[2],"large") || !strcmp(argv[2],"seed") || !strcmp(argv[2],"integrity") || !strcmp(argv[2],"replay-readonly")));
+    int e=oscar_mount(512,st.st_size/512,(!strcmp(argv[2],"readonly") || !strcmp(argv[2],"readonly-orphans") || !strcmp(argv[2],"large") || !strcmp(argv[2],"seed") || !strcmp(argv[2],"integrity") || !strcmp(argv[2],"replay-readonly")));
     if(!strcmp(argv[2],"directory-rename")){
         ok(e);ok(oscar_create("/left",0040700,0,0));ok(oscar_create("/right",0040700,0,0));
         ok(oscar_create("/left/child",0040700,0,0));ok(oscar_create("/left/child/payload",0100600,0,0));
@@ -196,7 +200,28 @@ int main(int argc,char **argv){
     if(!strcmp(argv[2],"reject")){assert(e);puts("unsupported image rejected");return 0;}ok(e);
     if(!strcmp(argv[2],"seed")){unsigned char b[8192];size_t n;for(int i=0;i<300;i++){char path[64];snprintf(path,sizeof path,"/many/file-%d",i);ok(oscar_read(path,0,b,sizeof b,&n));assert(n==12 && !memcmp(b,"seed fixture",12));}for(int i=0;i<20;i++){ok(oscar_read("/extents",(uint64_t)i*8192,b,4096,&n));assert(n==4096);for(size_t j=0;j<n;j++)assert(b[j]==0);}assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("stored metadata checksum seed: read-only ok");return 0;}
     if(!strcmp(argv[2],"readonly")){assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("readonly: ok");return 0;}
+    /* After a stop mid-session: orphans pending and an unclean state, still readable without writing anything. */
+    if(!strcmp(argv[2],"readonly-orphans")){
+        struct oscar_stat st;ok(oscar_stat("/keep",&st));assert(oscar_stat("/gone",&st)==ENOENT);
+        char data[4];size_t n;ok(oscar_read("/keep",0,data,4,&n));assert(n==4 && !memcmp(data,"kept",4));
+        assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("read-only after an unclean stop with orphans: ok");return 0;}
     if(!strcmp(argv[2],"sparse")){sparse_model(strtoul(argv[3],0,10));ok(oscar_unmount());return 0;}
+    /* A new filesystem's groups are initialized when first used (uninit_bg; ext4_mkfs.c init_bgs): more files than
+     * one group has inodes, and files larger than a group, over a disk whose inode tables still hold stale bytes. */
+    if(!strcmp(argv[2],"lazy-fill")){
+        ok(e);static unsigned char b[1<<20];size_t n;uint64_t end;char name[48];
+        ok(oscar_create("/many",0040755,0,0));
+        for(int i=0;i<20000;i++){
+            snprintf(name,sizeof name,"/many/f-%d",i);ok(oscar_create(name,0100644,0,0));
+            ok(oscar_write(name,0,name,strlen(name),&n));if(i%512==0)ok(oscar_maintain());
+        }
+        for(int f=0;f<3;f++){
+            snprintf(name,sizeof name,"/big-%d",f);int fd;ok(oscar_create(name,0100644,0,0));ok(oscar_open(name,2,&fd));
+            for(int k=0;k<200;k++){memset(b,f*7+k,sizeof b);ok(oscar_fd_write(fd,(uint64_t)k<<20,b,sizeof b,&n,&end));assert(n==sizeof b);if(k%16==0)ok(oscar_maintain());}
+            ok(oscar_close(fd));
+        }
+        ok(oscar_sync());ok(oscar_unmount());puts("lazy-fill: 20000 files and 600 MiB across groups");return 0;
+    }
     /* A file far larger than the journal: removing or shrinking it takes more transactions than one request can commit in a row. */
     /* Blocks with holes between them can't share an extent, so the tree needs two levels of index. Cutting across a
      * whole leaf changes an index block, in steps of CONFIG_MAX_TRUNCATE_SIZE, the later of which read it back. */
@@ -245,6 +270,12 @@ int main(int argc,char **argv){
     if(!strcmp(argv[2],"verify-crash")){struct oscar_stat info;assert(oscar_stat("/gone",&info)==ENOENT);ok(oscar_sync());_exit(77);}
     if(!strcmp(argv[2],"reap-crash") || !strcmp(argv[2],"reap-cut")){
         ok(oscar_create("/gone",0100600,0,0));int fd;ok(oscar_open("/gone",O_RDWR,&fd));size_t n;ok(oscar_write("/gone",0,"orphan",6,&n));ok(oscar_remove("/gone",0));if(argc>3)stop_after=strtol(argv[3],0,10);ok(oscar_close(fd));ok(oscar_sync());_exit(77);
+    }
+    /* A file deleted while open, synced, then a stop: the orphan is on the disk. */
+    if(!strcmp(argv[2],"orphan-sync-crash")){
+        size_t n;ok(oscar_create("/keep",0100644,0,0));ok(oscar_write("/keep",0,"kept",4,&n));
+        ok(oscar_create("/gone",0100600,0,0));int fd;ok(oscar_open("/gone",O_RDWR,&fd));ok(oscar_write("/gone",0,"orphan",6,&n));
+        ok(oscar_remove("/gone",0));ok(oscar_sync());_exit(77);
     }
     if(!strcmp(argv[2],"rename-prepare")){
         size_t n;ok(oscar_create("/source",0100644,0,0));ok(oscar_create("/target",0100644,0,0));ok(oscar_write("/source",0,"new",3,&n));ok(oscar_write("/target",0,"old",3,&n));ok(oscar_sync());ok(oscar_unmount());return 0;

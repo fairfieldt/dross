@@ -5,6 +5,18 @@ static POWER_REQUEST: AtomicU32 = AtomicU32::new(0);
 pub fn initialize_power(channel: dross_rt::Handle) {
     assert_eq!(POWER_REQUEST.swap(channel.0, Ordering::AcqRel), 0);
 }
+/// The first connection from another machine that a Linux program accepted (an SSH login): powerd passes it to the
+/// watchdog, so a test session nobody can reach resets itself to the gate. Said once; powerd sends no reply.
+static REACHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn reached_remotely() {
+    if REACHED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let channel = POWER_REQUEST.load(Ordering::Acquire);
+    if channel != 0 {
+        let _ = dross_rt::sys::channel_write(dross_rt::Handle(channel), b"here", &[]);
+    }
+}
 /// Asks powerd to end the session with a restart or power-off, as the launcher's menu does. On `ok`, init stops
 /// the applications, unmounts through this service (on another worker) and the platform resets; this call never
 /// returns. Without an answer within 2 s, the caller falls back to ending the run here.
@@ -73,7 +85,7 @@ const OPEN_MS: u64 = 60_000;
 
 /// Asks the user's session to start an app (`open APP`, desktop/oscar/open.sh): the launcher's answer, 0 if it started.
 /// None: no session to ask. `Error::TimedOut`: no answer within OPEN_MS. One open at a time; a second waits its turn.
-pub fn request_open(app: &str, command: &str, pid: u32) -> Option<i32> {
+pub fn request_open(kind: dross_rt::shell_grant::Kind, app: &str, command: &str, pid: u32) -> Option<i32> {
     use dross_rt::{shell_grant, sys};
     let channel = dross_rt::Handle(GRANT_REQUEST.load(Ordering::Acquire));
     if channel.0 == 0 {
@@ -81,7 +93,7 @@ pub fn request_open(app: &str, command: &str, pid: u32) -> Option<i32> {
     }
     let _turn = GRANT_TURN.lock();
     let id = GRANT_ID.fetch_add(1, Ordering::Relaxed);
-    let request = shell_grant::Request { kind: shell_grant::Kind::Open, id, pid, reach: app.into(), command: command.into() };
+    let request = shell_grant::Request { kind, id, pid, reach: app.into(), command: command.into() };
     sys::channel_write(channel, &request.encode(), &[]).ok()?;
     let until = sys::after_ms(OPEN_MS);
     loop {
@@ -138,14 +150,16 @@ pub fn request_grant(reach: &str, command: &str, pid: u32) -> Option<dross_rt::H
 /// Power off: through powerd's session end; otherwise as a reset.
 pub fn power_off(reason: &str) -> ! {
     end_session(reason, true);
-    reset(reason, false, 0)
+    reset(reason, dross_rt::abi::restart::NORMAL)
 }
 /// The private init owner closes applications, restores scanout and checks DMA
 /// before a Unix reboot may release this native graphics epoch.
 pub fn initialize_shutdown(channel: dross_rt::Handle) {
     assert_eq!(NATIVE_SHUTDOWN.swap(channel.0, Ordering::AcqRel), 0);
 }
-pub fn reset(reason: &str, _: bool, _: u64) -> ! {
+/// Restarts the machine; `restart` (`dross_abi::restart`) says what the firmware does next. Through powerd's session
+/// end first, where there is one.
+pub fn reset(reason: &str, restart: u64) -> ! {
     end_session(reason, false);
     let channel = NATIVE_SHUTDOWN.load(Ordering::Acquire);
     if channel != 0 {
@@ -162,7 +176,11 @@ pub fn reset(reason: &str, _: bool, _: u64) -> ! {
     }
     crate::linux::unix::vfs::unmount_all();
     if let Some(h) = crate::mem::system_handle() {
-        let _ = dross_rt::sys::raw(94, [h.0 as u64, 0, 0, 0, 0, 0]);
+        // As Linux, a reason the machine can't carry still restarts it, as usual.
+        if let Err(error) = dross_rt::sys::system_reset(h, restart) {
+            crate::println!("{reason}: restart reason {restart} refused ({error:?}); restarting as usual");
+            let _ = dross_rt::sys::system_reset(h, dross_rt::abi::restart::NORMAL);
+        }
     }
     dross_rt::sys::exit(-1)
 }

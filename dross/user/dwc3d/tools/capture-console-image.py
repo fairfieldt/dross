@@ -37,10 +37,10 @@ p.add_argument('--session-ms', type=int,
                help='with --network: a USB session this long (/chosen dross,usb-session-ms, at most 600000): the kernel '
                     'feeds the probe watchdog while the host frames move, tcp6-relay takes ssh on the phone\'s IPv6 '
                     'link-local address, and the console runs until 11 s after the span')
-p.add_argument('--ufs-check', choices=['nv-inventory', 'wifi-gate', 'modem-partition', 'adsp-start', 'amp-probe', 'tone',
+p.add_argument('--ufs-check', choices=['nv-inventory', 'gpt-survey', 'wifi-gate', 'modem-partition', 'adsp-start', 'amp-probe', 'tone',
                                       'battery'],
                help='a UFS check run by dwc3d once the console is up, on the Apps/UFS domain dwc3d installs, so its '
-                    'lines reach the host even if it fails: nv-inventory, the LUN5 GPT report; wifi-gate, the RMTFS '
+                    'lines reach the host even if it fails: nv-inventory, the LUN5 GPT report; gpt-survey, every LUN\'s GPT read-only (ufsd::survey); wifi-gate, the RMTFS '
                     'seal, MSS start, WLFW to FW_READY and a WLAN scan (ufsd::rfsa), on its own thread; adsp-start, '
                     'the ADSP start of capture-start-image.py (power, PAS1, load, auth, ready, APR GET_STATE), on its '
                     'own thread; amp-probe, that ADSP start, then the 6T TFA9894 revision read with the amplifier left '

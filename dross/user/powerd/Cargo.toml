@@ -7,6 +7,9 @@ license = "GPL-2.0-or-later"
 [features]
 default = ["native"]
 native = ["dross-rt/runtime"]
+# Lid suspend on even where the image says %lid-suspend=0: a build to ship (ship.py --restart powerd) for the
+# attended lid test on images built with --no-lid-suspend. Remove once lid suspend is on in every image.
+lid-test = []
 
 [[bin]]
 name = "powerd"

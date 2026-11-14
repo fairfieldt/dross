@@ -13,7 +13,7 @@ import sys
 from abl_sim import ARM64_MAGIC, BUDGET, DTB_PAD, DTB_ROOM, KERNEL_ADDR, PAGE, layout
 import fdt
 
-BUNDLE_MAGIC = b'DROSSRV1'  # rv64/pack.py
+BUNDLE_MAGICS = (b'DROSSRV1', b'DROSSRZ1')  # rv64/pack.py, as it is or --deflate
 
 
 def boot_image(kernel, ramdisk=b''):
@@ -46,7 +46,7 @@ def build(image, dtb, ramdisk=b''):
     chosen = fdt.parse(dtb).find('/chosen')
     if chosen is not None and 'bootargs' in chosen.props:
         raise ValueError("DTB sets /chosen/bootargs; ABL appends after a NUL, where a C string reader misses ABL's arguments")
-    if ramdisk and ramdisk[:8] != BUNDLE_MAGIC:
+    if ramdisk and ramdisk[:8] not in BUNDLE_MAGICS:
         raise ValueError('ramdisk is not a module bundle from rv64/pack.py')
     # Python's gzip writes the plain 10-byte header, which is all ABL's decompress is sure to read.
     kernel = gzip.compress(image, 9, mtime=0) + dtb

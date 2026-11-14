@@ -192,6 +192,8 @@ fn install_from(root: &mut Directory, path: &str, sha256: [u8; 32], trial: bool,
 
 const PENDING: &str = ".dross-boot/update/pending";
 const TRIAL_OK_SECONDS: u64 = 30;
+/// Inside apple-watchdog's 180 s trial window, so a confirmation is never late for it.
+const BOOTED_WAIT_SECONDS: u64 = 150;
 const STAGED: &str = ".dross-boot/update/boot.bin";
 const RESULT: &str = ".dross-boot/update/result";
 
@@ -209,8 +211,24 @@ fn settle(boot: &Bootstrap, root: &mut Directory, fs: &fatfs::FileSystem<boot_sl
     }
     match boot.value("slot") {
         Some("trial") => {
-            println!("boot-update: a trial start; confirming after {TRIAL_OK_SECONDS} s");
-            dross_rt::thread::sleep(Duration::from_secs(TRIAL_OK_SECONDS));
+            // Booted OK: init's word on @booted once the data disk is ready, the desktop session has started and SSH
+            // listens. Without the channel (older graphs), TRIAL_OK_SECONDS of this start stands in for it.
+            if let Some(booted) = boot.handle("booted") {
+                println!("boot-update: a trial start; confirming when init reports booted OK");
+                let mut word = [0u8; 16];
+                match sys::channel_read(booted, &mut word, &mut [], sys::after_ms(BOOTED_WAIT_SECONDS * 1000)) {
+                    Ok(_) => {}
+                    Err(error) => {
+                        println!("boot-update: no booted OK from init ({error:?}); leaving the trial for the watchdog");
+                        let _ = write_file(root, RESULT, "trial not confirmed: init never reported booted OK; the next \
+                            start goes back to the previous image\n");
+                        return Ok(());
+                    }
+                }
+            } else {
+                println!("boot-update: a trial start; confirming after {TRIAL_OK_SECONDS} s");
+                dross_rt::thread::sleep(Duration::from_secs(TRIAL_OK_SECONDS));
+            }
             boot_slots::confirm(fs)?;
             let _ = write_file(root, RESULT, "confirmed: the trial image booted OK and is now the current one\n");
             // apple-watchdog stops stage 1's recovery timer on this.

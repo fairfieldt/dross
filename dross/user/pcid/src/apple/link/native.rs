@@ -93,7 +93,15 @@ fn read_handoff(channel: &OwnedHandle) -> Option<(link::wifi_handoff::Saved, Vec
     let (n, nh) = sys::channel_read(channel.as_handle().as_raw(), &mut bytes, &mut handles, 0).ok()?;
     // SAFETY: handles just received on this channel, owned here from now on.
     let owned: Vec<OwnedHandle> = handles[..nh].iter().map(|h| unsafe { OwnedHandle::from_raw(*h) }).collect();
-    let saved = link::wifi_handoff::Saved::decode(&bytes[..n], nh);
+    // Typed (dross_rt::service::Reader checks the count and each handle's kind and rights); else a run built
+    // before typed handoffs, which wrote the state raw.
+    let handoff = dross_rt::service::Handoff { bytes: bytes[..n].to_vec(), handles: handles[..nh].to_vec() };
+    let mut r = dross_rt::service::Reader::new(&handoff);
+    let typed = r.bytes().map(<[u8]>::to_vec).filter(|_| (0..nh).all(|_| r.handle().is_some()) && r.done());
+    let saved = match typed {
+        Some(state) => link::wifi_handoff::Saved::decode(&state, nh),
+        None => link::wifi_handoff::Saved::decode(&bytes[..n], nh),
+    };
     if saved.is_none() {
         println!("apple-pcie-link: handoff of {n} bytes and {nh} handles not understood; cold start");
     }
@@ -826,6 +834,8 @@ impl<P: PinCtrl> Native<P> {
     pub fn mode(&self) -> link::cold_deny::Mode { self.mode }
     /// A later run that took over a running link: skip the cold path.
     pub fn adopted(&self) -> bool { self.adopted.is_some() }
+    /// A later run of the service this boot (`service-start` above 1).
+    pub fn restarted(&self) -> bool { self.resumed }
     pub fn cold_mode(&self) -> bool { self.mode.cold() }
     pub fn cold_topology_mode(&self)->bool { self.mode.topology() }
     pub fn cold_passive1_mode(&self)->bool { self.mode.passive1() }

@@ -6,6 +6,9 @@
 //! wlanmdsp are read from the active slot's modem partition and sealed, unless
 //! the image carries them as boot modules (test images). `%backend=fake` serves the scripted fake instead, needing only
 //! `services`, so the GPS app can be run where there is no modem.
+//!
+//! With `disk` (fsd's `block`), it also serves Dross's own disk, LUN 0's `dross` partition (src/storage.rs): this
+//! process owns UFS, and the modem's start-up borrows the controller from the disk.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -16,14 +19,25 @@ dross_rt::main!(main);
 fn main(handle: Handle) -> i32 {
     use dross_rt::{bootstrap::Bootstrap, deadline::Duration, owned::OwnedHandle, sys, thread};
     use oscar_location_control::{fake::Fake, server::Server, service::Controller};
-    use phone_modemd::modem::Modem;
+    use phone_modemd::{modem::Modem, storage};
     let Ok(boot) = Bootstrap::read(handle) else { return 1 };
     let services = boot.handle("services");
     let fake = boot.value("backend") == Some("fake");
     // The UFS lease and Apps/UFS domain before anything that can wait or fail: the USB console's bank goes beside
     // that domain, and dwc3d waits for it only a few seconds. Should the service not come up, the process stays,
     // and the domain with it.
-    let modem = (!fake).then(|| Modem::new(boot));
+    let ufs = if fake { None } else { storage::take(&boot) };
+    // The disk: through the broker as block/userdata (`disk-services`, an admin connection), so a restarted fsd
+    // connects again; or on a fixed init channel (`disk`), which serves only the first fsd.
+    if let Some((_, owner)) = &ufs {
+        if let Some(admin) = boot.handle("disk-services") {
+            // SAFETY: the bootstrap handed this process the handle; nothing else owns it.
+            storage::provide(owner.clone(), unsafe { OwnedHandle::from_raw(admin) });
+        } else if let Some(disk) = boot.handle("disk") {
+            storage::serve(owner.clone(), disk);
+        }
+    }
+    let modem = (!fake).then(|| Modem::new(boot, ufs));
     let keep = || -> ! {
         println!("modemd: location unavailable; the process stays for the USB console's sake");
         loop {

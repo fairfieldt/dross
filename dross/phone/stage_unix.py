@@ -22,6 +22,9 @@ SSHD = '''mkdir -p /etc/dropbear
 echo "unix: sshd on port 22"
 exec /usr/sbin/dropbear -F -r /etc/dropbear/hostkey -p 22
 '''
+# The directories a new disk lacks: programs (`/oscar`, through the link in the root) and people's files.
+DISK = '''mkdir -p /disk/oscar/bin /disk/home && echo "unix: disk ready at /disk"
+'''
 # A bounded check: five tries a second apart, then a named failure. Its last line is the stage's result.
 CHECK = '''echo "unix: shell up on $(uname -sm)"
 /usr/sbin/dropbearconvert openssh dropbear /etc/phone-client /tmp/client >/dev/null 2>&1 || { echo "unix: FAIL client key"; exit 1; }
@@ -78,6 +81,15 @@ def stage(unix, out):
             info.linkname = '/bin/busybox'
             info.mode = 0o777
             archive.addfile(info)
+        # The disk is mounted at /disk when the image has one. /oscar is the same path as on a desktop's root disk,
+        # where tools/ship.py puts programs and the launcher's `programs` service reads them.
+        for name, target in [('oscar', '/disk/oscar')]:
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            info.mode = 0o777
+            archive.addfile(info)
+        data('etc/phone-disk.sh', DISK.encode())
         data('etc/passwd', b'root:x:0:0:root:/root:/bin/sh\n')
         data('etc/group', b'root:x:0:\n')
         data('etc/shells', b'/bin/sh\n/bin/ash\n')

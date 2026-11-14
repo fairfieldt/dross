@@ -164,11 +164,16 @@ late = ["native apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple-
 # The internal SSD's FAT boot partition (DROSSBOOT): apple-ans serves only it, by GUID, to boot-update, which installs
 # an image ship.py --boot staged, keeping the current one as previous.bin. Nothing staged: it only reads and reports.
 [features.boot-update]
-channels = ["channel bootslots", "channel bootview", "channel trialok"]
+channels = ["channel bootslots", "channel bootview", "channel trialok", "channel trialbooted"]
 broker = "@bootview=view/bootupdate %rules/bootupdate=files:files"
 late = ["service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @bootslots=block %partition=8BA673CE-7483-40A4-B417-94081283AA78 %writable=1"]
-# After the desktop: a trial image is confirmed once boot-update has run 30 s.
-after-session = ["service boot-update @+bootslots=block @bootview=view %command=apply %slot=$dross-boot-slot @trialok=watchdog"]
+after-session = [
+    "service boot-update @+bootslots=block @bootview=view %command=apply %slot=$dross-boot-slot @trialok=watchdog @trialbooted=booted",
+    # Booted OK, only if every line before passed (the disk among them) and the launcher and SSH are up: boot-update
+    # then confirms a trial image. A boot without its disk stays reachable, and the next start rolls back.
+    "check /bin/busybox 0 sh /etc/booted-ok.sh",
+    "send trialbooted ok",
+]
 # On a trial start, apple-watchdog feeds the timer stage 1 armed until boot-update confirms, giving up after 180 s.
 add = { apple-watchdog = "%slot=$dross-boot-slot @trialok=trial" }
 

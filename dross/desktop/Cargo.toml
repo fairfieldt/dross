@@ -1,6 +1,6 @@
 [workspace]
-members = ["browser/shell", "touch-seat", "gps", "supervisor", "keyboard", "markdown", "core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "ui-native", "term", "trash", "notepad", "camera", "recorder", "six", "six-run", "scrawl", "image", "launcher", "tray", "webb3", "lichess", "rag", "host", "native", "glwindow", "windowd-gl", "chat", "http", "tls", "gpu", "wgpu", "doom", "quake", "quakegl", "quake-session"]
-default-members = ["gps", "core", "text", "text-native", "msgc", "intl", "markdown", "ui", "ui-gallery", "chat-window", "term", "trash", "notepad", "camera", "recorder", "six", "six-run", "scrawl", "image", "launcher", "tray", "webb3", "lichess", "rag", "host", "chat", "http", "tls", "quake"]
+members = ["browser/shell", "touch-seat", "gps", "settings", "supervisor", "keyboard", "markdown", "core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "ui-native", "term", "trash", "notepad", "camera", "recorder", "six", "six-run", "scrawl", "image", "launcher", "tray", "webb3", "lichess", "rag", "host", "native", "glwindow", "windowd-gl", "chat", "http", "tls", "gpu", "wgpu", "doom", "quake", "quakegl", "quake-session"]
+default-members = ["gps", "settings", "core", "text", "text-native", "msgc", "intl", "markdown", "ui", "ui-gallery", "chat-window", "term", "trash", "notepad", "camera", "recorder", "six", "six-run", "scrawl", "image", "launcher", "tray", "webb3", "lichess", "rag", "host", "chat", "http", "tls", "quake"]
 resolver = "2"
 
 [patch.crates-io]
