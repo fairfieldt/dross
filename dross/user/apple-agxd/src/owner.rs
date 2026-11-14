@@ -713,6 +713,19 @@ fn log_snapshot(name: &str, snapshot: Snapshot) {
         snapshot.active_contexts, snapshot.context0, snapshot.upper_root
     );
 }
+/// For a restarted owner: the flush slots an earlier run used keep their last request (a cache flush, state 1,
+/// or an unmap, state 2), since completion is tracked through the firmware's ring rather than by clearing the slot.
+/// The earlier run handed over only with no retirement in progress, so none of them is pending; only a word no
+/// owner writes refuses the epoch.
+fn settled_flush_records(view: View) -> Result<(), Error> {
+    for index in 0..handoff::FLUSH_SLOTS {
+        let offset = handoff::FLUSH_BASE + index * handoff::FLUSH_BYTES;
+        if view.read64(offset as u64)? > 2 {
+            return Err(Error::Busy);
+        }
+    }
+    Ok(())
+}
 fn empty_flush_records(view: View) -> Result<(), Error> {
     for index in 0..handoff::FLUSH_SLOTS {
         let offset = handoff::FLUSH_BASE + index * handoff::FLUSH_BYTES;
@@ -851,7 +864,7 @@ fn run(b: &Bootstrap, report: &mut Preflight, adopt: bool) -> Result<(), Error> 
         let budget = Budget::new()?;
         let mut waiting = Budget::new()?;
         let guard = lock(views.handoff, &mut waiting)?;
-        admit_tables(views, &budget, report)?;
+        admit_tables(views, &budget, report, true)?;
         drop(guard);
         report.stage(Stage::Complete);
         return Ok(());
@@ -903,7 +916,7 @@ fn run(b: &Bootstrap, report: &mut Preflight, adopt: bool) -> Result<(), Error> 
     loop {
         let guard = lock(h, &mut budget)?;
         if h.read64(handoff::MAGIC_FW as u64)? == handoff::PPL_MAGIC {
-            admit_tables(views, &budget, report)?;
+            admit_tables(views, &budget, report, false)?;
             drop(guard);
             report.stage(Stage::Complete);
             return Ok(());
@@ -915,12 +928,16 @@ fn run(b: &Bootstrap, report: &mut Preflight, adopt: bool) -> Result<(), Error> 
 
 /// With the handoff lock held and the firmware ready: its tables are validated and must not change meanwhile.
 /// No logging while holding the peer's lock.
-fn admit_tables(views: Views, budget: &Budget, report: &mut Preflight) -> Result<(), Error> {
+fn admit_tables(views: Views, budget: &Budget, report: &mut Preflight, adopt: bool) -> Result<(), Error> {
     let h = views.handoff;
     report.handoff_ready = true;
     report.stage = Stage::FirmwareReady;
     report.after = Some(snapshot(views, true)?);
-    empty_flush_records(h)?;
+    if adopt {
+        settled_flush_records(h)?;
+    } else {
+        empty_flush_records(h)?;
+    }
     report.stage = Stage::TableAdmission;
     validate_tables(views.tables, budget, report)?;
     let after = snapshot(views, true)?;
