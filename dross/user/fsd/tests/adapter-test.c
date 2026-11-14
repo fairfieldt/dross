@@ -152,7 +152,7 @@ int main(int argc,char **argv){
         assert(oscar_format(512,st.st_size/512,"dross-data",uuid)==EEXIST);puts("format: existing filesystem refused");return 0;
     }
     if(!strcmp(argv[2],"seed") || !strcmp(argv[2],"posix"))ext4_dmask_set(UINT32_MAX);
-    int e=oscar_mount(512,st.st_size/512,(!strcmp(argv[2],"readonly") || !strcmp(argv[2],"large") || !strcmp(argv[2],"seed") || !strcmp(argv[2],"integrity") || !strcmp(argv[2],"replay-readonly")));
+    int e=oscar_mount(512,st.st_size/512,(!strcmp(argv[2],"readonly") || !strcmp(argv[2],"readonly-orphans") || !strcmp(argv[2],"large") || !strcmp(argv[2],"seed") || !strcmp(argv[2],"integrity") || !strcmp(argv[2],"replay-readonly")));
     if(!strcmp(argv[2],"directory-rename")){
         ok(e);ok(oscar_create("/left",0040700,0,0));ok(oscar_create("/right",0040700,0,0));
         ok(oscar_create("/left/child",0040700,0,0));ok(oscar_create("/left/child/payload",0100600,0,0));
@@ -200,6 +200,11 @@ int main(int argc,char **argv){
     if(!strcmp(argv[2],"reject")){assert(e);puts("unsupported image rejected");return 0;}ok(e);
     if(!strcmp(argv[2],"seed")){unsigned char b[8192];size_t n;for(int i=0;i<300;i++){char path[64];snprintf(path,sizeof path,"/many/file-%d",i);ok(oscar_read(path,0,b,sizeof b,&n));assert(n==12 && !memcmp(b,"seed fixture",12));}for(int i=0;i<20;i++){ok(oscar_read("/extents",(uint64_t)i*8192,b,4096,&n));assert(n==4096);for(size_t j=0;j<n;j++)assert(b[j]==0);}assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("stored metadata checksum seed: read-only ok");return 0;}
     if(!strcmp(argv[2],"readonly")){assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("readonly: ok");return 0;}
+    /* After a stop mid-session: orphans pending and an unclean state, still readable without writing anything. */
+    if(!strcmp(argv[2],"readonly-orphans")){
+        struct oscar_stat st;ok(oscar_stat("/keep",&st));assert(oscar_stat("/gone",&st)==ENOENT);
+        char data[4];size_t n;ok(oscar_read("/keep",0,data,4,&n));assert(n==4 && !memcmp(data,"kept",4));
+        assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("read-only after an unclean stop with orphans: ok");return 0;}
     if(!strcmp(argv[2],"sparse")){sparse_model(strtoul(argv[3],0,10));ok(oscar_unmount());return 0;}
     /* A new filesystem's groups are initialized when first used (uninit_bg; ext4_mkfs.c init_bgs): more files than
      * one group has inodes, and files larger than a group, over a disk whose inode tables still hold stale bytes. */
@@ -265,6 +270,12 @@ int main(int argc,char **argv){
     if(!strcmp(argv[2],"verify-crash")){struct oscar_stat info;assert(oscar_stat("/gone",&info)==ENOENT);ok(oscar_sync());_exit(77);}
     if(!strcmp(argv[2],"reap-crash") || !strcmp(argv[2],"reap-cut")){
         ok(oscar_create("/gone",0100600,0,0));int fd;ok(oscar_open("/gone",O_RDWR,&fd));size_t n;ok(oscar_write("/gone",0,"orphan",6,&n));ok(oscar_remove("/gone",0));if(argc>3)stop_after=strtol(argv[3],0,10);ok(oscar_close(fd));ok(oscar_sync());_exit(77);
+    }
+    /* A file deleted while open, synced, then a stop: the orphan is on the disk. */
+    if(!strcmp(argv[2],"orphan-sync-crash")){
+        size_t n;ok(oscar_create("/keep",0100644,0,0));ok(oscar_write("/keep",0,"kept",4,&n));
+        ok(oscar_create("/gone",0100600,0,0));int fd;ok(oscar_open("/gone",O_RDWR,&fd));ok(oscar_write("/gone",0,"orphan",6,&n));
+        ok(oscar_remove("/gone",0));ok(oscar_sync());_exit(77);
     }
     if(!strcmp(argv[2],"rename-prepare")){
         size_t n;ok(oscar_create("/source",0100644,0,0));ok(oscar_create("/target",0100644,0,0));ok(oscar_write("/source",0,"new",3,&n));ok(oscar_write("/target",0,"old",3,&n));ok(oscar_sync());ok(oscar_unmount());return 0;

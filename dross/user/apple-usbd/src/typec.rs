@@ -2,7 +2,7 @@
 //! The two CD3217 USB-C port controllers on J413's I2C bus. They negotiate power and roles on their own;
 //! this reads what is plugged in, and which way up, for the owners of the two USB controllers.
 //! Bus access follows m1n1's src/i2c.c and tps6598x.c, the registers Linux drivers/usb/typec/tipd.
-use crate::{cable::Cable, handoff, phy::{Regs, udelay}};
+use crate::{cable::Cable, phy::{Regs, udelay}};
 use alloc::vec::Vec;
 use dross_rt::{Handle, bootstrap::Bootstrap, deadline::Duration, println, service::Service, sys, thread};
 
@@ -91,7 +91,9 @@ pub fn serve(b: &Bootstrap, service: &Service, kept: (Vec<u8>, Vec<Handle>)) -> 
         }
         if service.stop_requested() {
             // Nothing to quiesce: the bus is idle between reads. The next run reports every port again at once.
-            if let Err(e) = service.stopped(&handoff::watcher(&kept.0), &kept.1) { println!("apple-usbd: handoff refused: {e:?}"); }
+            let w = crate::typed::write_watcher(&kept);
+            // Refused (a handle that cannot move), the next run starts cold and reads the kernel's description again.
+            if let Err(e) = service.stopped(&w.bytes, &w.handles) { println!("apple-usbd: handoff refused: {e:?}"); }
             return 0;
         }
         thread::sleep(Duration::from_millis(100));

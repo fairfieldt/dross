@@ -7,3 +7,5 @@ pub mod handoff;
 pub mod phy;
 #[cfg(not(test))]
 pub mod typec;
+#[cfg(not(test))]
+pub mod typed;

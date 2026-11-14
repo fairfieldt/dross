@@ -8,7 +8,7 @@
 #![no_main]
 extern crate alloc;
 use alloc::vec::Vec;
-use apple_usbd::{cable::Cable, handoff, phy::{Mode, Phy, Regs}, typec};
+use apple_usbd::{cable::Cable, handoff, phy::{Mode, Phy, Regs}, typec, typed};
 use dross_abi::vm;
 use dross_rt::{Handle, bootstrap::Bootstrap, pci::{DmaBuffer, DmaSpace, IrqEvent, Mmio}, println, service::Service, sys};
 dross_rt::main!(main);
@@ -101,9 +101,8 @@ impl Port {
         self.dwc.set(GUSB2PHYCFG, GUSB2PHYCFG_SUSPHY);
         self.dwc.set(GUSB3PIPECTL, GUSB3PIPECTL_SUSPHY);
         self.phy.shutdown();
-        let bytes = handoff::port(self.cable, domain.map(|(_, next)| next), disk.as_ref().map(|(_, d)| d), &self.description.0);
-        let handles: Vec<Handle> = domain.map(|(domain, _)| domain).into_iter().chain(disk.map(|(window, _)| window))
-            .chain(self.description.1.iter().copied()).collect();
+        let w = typed::write_port(&typed::Port { cable: self.cable, domain, disk, description: self.description.clone() });
+        let (bytes, handles) = (w.bytes, w.handles);
         // Temporary, for the disk test's refusal case: a run that ends with no handoff, as a crash does.
         if option_env!("DROSS_APPLE_USB_DROP_HANDOFF").is_some() {
             println!("apple-usbd: port {}: stopped with no handoff (test build)", self.index);
@@ -162,7 +161,7 @@ fn main(boot: Handle) -> i32 {
     let first = service.start() == 1;
     let wait = if first { dross_rt::FOREVER } else { sys::after_ms(100) };
     if let Some(hardware) = b.handle("pd") {
-        let description = match left.as_ref().and_then(|h| handoff::parse_watcher(&h.bytes).map(|d| (d.to_vec(), h.handles.clone()))) {
+        let description = match left.as_ref().and_then(typed::read_watcher) {
             Some(d) => Some(d),
             None => description(hardware, wait),
         };
@@ -182,14 +181,13 @@ fn main(boot: Handle) -> i32 {
     // Whether a client can still hold a window this run won't get: any later start without a disk record that says
     // otherwise (a crash leaves no handoff; an older build's handoff carries no window).
     let mut disk_unknown = !first;
-    let phy_description = match left.as_ref().and_then(|h| handoff::parse_port(&h.bytes).map(|p| (p, h))) {
+    let phy_description = match left.as_ref().and_then(|h| typed::read_port(h).map(|p| (p, h))) {
         Some((p, h)) => {
             handed_cable = Some(p.cable);
             disk_unknown = h.bytes.starts_with(b"USB1");
-            let mut skip = 0;
-            if let (Some(next), Some(&domain)) = (p.domain, h.handles.first()) { adopted = Some((domain, next)); skip += 1; }
-            if let (Some(disk), Some(&window)) = (p.disk.clone(), h.handles.get(skip)) { handed_disk = Some((window, disk)); skip += 1; }
-            Some((p.description.to_vec(), h.handles.get(skip..).unwrap_or(&[]).to_vec()))
+            adopted = p.domain;
+            handed_disk = p.disk;
+            Some(p.description)
         }
         None => b.handle("phy").and_then(|h| description(h, wait)),
     };
