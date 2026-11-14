@@ -355,6 +355,12 @@ impl<B: Bus> Device<B> {
 
     /// `bcm4377_boot`: hand the firmware to the chip's loader by DMA address.
     fn boot(&mut self, code: &[u8]) -> Result<()> {
+        // Bring-up diagnostics (results/apple-m2/bluetooth/run-7, run-8: the first read of BAR2 at
+        // 0x200454 reset the machine). A read at the window's start first: if it answers, BAR2 itself
+        // decodes and only the boot-stage area does not.
+        self.bus.step("read BAR2 at offset 0");
+        let first = self.bus.bar2_read32(0);
+        log!(self.bus, "bluetooth: BAR2[0] = {first:#010x}");
         self.bus.step("read bootstage through BAR2");
         let (bootstage, rti) = self.stage();
         log!(self.bus, "bluetooth: bootstage {bootstage} RTI status {rti}");

@@ -253,6 +253,39 @@ fn place_bar(config: u64, offset: u64, bus: u32, limit: u64) -> Result<u64, Erro
 }
 /// The function's own set-up once the owner has opened the root port for it:
 /// reset, BARs and COMMAND. Stateless, so it is repeated after a power cycle.
+/// Diagnostic (`%diag-msi=1`): one MSI vector, as Linux allocates before its first BAR2 read. Data 1:
+/// the port's second vector (AIC 794); nothing binds it, and the firmware raises it only once booted.
+static DIAG_MSI: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn enable_msi(config: u64) {
+    let mut at = io::read32(config + 0x34) & 0xfc;
+    let mut hops = 0;
+    while at != 0 && hops < 48 && io::read32(config + at as u64) & 0xff != 5 {
+        at = (io::read32(config + at as u64) >> 8) & 0xfc;
+        hops += 1;
+    }
+    if at == 0 || hops == 48 {
+        println!("apple-bluetoothd: no MSI capability");
+        return;
+    }
+    let cap = config + at as u64;
+    let wide = (io::read32(cap) >> 16) & 0x80 != 0;
+    io::write32(cap + 4, 0xffff_f000);
+    if wide {
+        io::write32(cap + 8, 0);
+    }
+    let data = cap + if wide { 12 } else { 8 };
+    io::write32(data, (io::read32(data) & 0xffff_0000) | 1);
+    io::write32(cap, (io::read32(cap) & !(0x71 << 16)) | (1 << 16));
+    io::device_fence();
+    println!(
+        "apple-bluetoothd: MSI at {at:#x}: control={:#x} address={:#x} data={:#x}",
+        io::read32(cap) >> 16,
+        io::read32(cap + 4),
+        io::read32(data) & 0xffff
+    );
+}
+
 fn configure(config: u64) -> Result<(), Error> {
     if io::read32(config) != IDENTITY {
         println!("apple-bluetoothd: identity {:#x}", io::read32(config));
@@ -290,6 +323,10 @@ fn configure(config: u64) -> Result<(), Error> {
     // Memory decoding and bus mastering, INTx off: completions are polled.
     // SAFETY: COMMAND in the owned Bluetooth ECAM page.
     unsafe { store16(config + 4, 6 | 1 << 10) };
+    if DIAG_MSI.load(core::sync::atomic::Ordering::Relaxed) {
+        step("enable one MSI vector");
+        enable_msi(config);
+    }
     println!(
         "apple-bluetoothd: BAR0 {bar0_size:#x} at {BAR0_BUS:#x}, BAR2 {bar2_size:#x} at {BAR2_BUS:#x}; command={:#x}",
         io::read32(config + 4) & 0xffff
@@ -435,6 +472,7 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
     let service = dross_rt::service::Service::from(b);
     let start = service.start();
     println!("apple-bluetoothd: run {start}{}", if service.supervised() { " as a service" } else { "" });
+    DIAG_MSI.store(b.value("diag-msi") == Some("1"), core::sync::atomic::Ordering::Relaxed);
     // SAFETY: the one write, before any reader.
     unsafe { *core::ptr::addr_of_mut!(SERVICE) = Some(service) };
     // The firmware module, mapped for the life of the process.
