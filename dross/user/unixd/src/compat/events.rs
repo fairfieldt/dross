@@ -43,12 +43,21 @@ const POKE: u64 = 0;
 /// What a channel can signal; a notification signals PENDING.
 const CHANNEL_BITS: u64 =
     dross_abi::event::READABLE | dross_abi::event::WRITABLE | dross_abi::event::PEER_CLOSED | dross_abi::event::USER;
-fn poke(watch: &NativeWatch) {
+/// A source's key in the monitor: its address, odd so it is never POKE. Its subscription's events carry it too.
+fn source_key(source: &Signals) -> u64 {
+    source as *const Signals as u64 | 1
+}
+/// Wakes the monitor to look again at one source (its new waiter may want a signal the subscription leaves out).
+fn poke(watch: &NativeWatch, key: u64) {
     if let Some(queue) = watch.queue {
-        // A full queue already holds a wake for the monitor.
-        let _ = sys::event_post(queue, POKE, 0);
+        // A full queue already holds a wake for the monitor, which then looks at every source.
+        if sys::event_post(queue, key, 0).is_err() {
+            FULL_LOOK.store(true, Ordering::Release);
+        }
     }
 }
+/// A poke couldn't be posted: the monitor's next pass looks at every source.
+static FULL_LOOK: AtomicBool = AtomicBool::new(false);
 
 impl Signals {
     fn make(bits: u64, native: Option<Weak<Cap>>) -> Arc<Self> {
@@ -142,7 +151,7 @@ impl Signals {
     fn watch(&self) -> bool {
         if self.watched.swap(true, Ordering::AcqRel) {
             // A new waiter may want a signal the monitor's subscription leaves out: it looks again.
-            poke(&NATIVE_WATCH.lock());
+            poke(&NATIVE_WATCH.lock(), source_key(self));
             return true;
         }
         let start = {
@@ -155,7 +164,7 @@ impl Signals {
             let start = !watch.running;
             watch.running = true;
             if !start {
-                poke(&watch);
+                poke(&watch, source_key(self));
             }
             start
         };
@@ -210,6 +219,8 @@ struct Watched {
     fired: bool,
     /// What the object can signal, once a subscription has succeeded.
     supported: u64,
+    /// Not yet looked at, or it couldn't be subscribed and is polled: looked at on every pass.
+    pending: bool,
 }
 impl Watched {
     fn cancel(&mut self, queue: dross_rt::Handle) {
@@ -274,22 +285,28 @@ fn native_monitor() {
     };
     NATIVE_WATCH.lock().queue = Some(queue);
     let mut watched: Vec<Watched> = Vec::new();
-    let mut next_key = POKE + 1;
     let mut events = [Event::default(); 16];
+    // Keys of the sources a subscription event or a poke named since the last pass: only those, new sources and
+    // polled ones are looked at, so one waiter doesn't cost a query of every source.
+    let mut named: Vec<u64> = Vec::new();
     loop {
         let mut poll = false;
         {
             let mut watch = NATIVE_WATCH.lock();
             if watched.try_reserve(watch.sources.len()).is_ok() {
-                for source in watch.sources.drain(..) {
-                    watched.push(Watched { source, key: next_key, subscription: None, mask: 0, fired: false, supported: 0 });
-                    next_key += 1;
+                for weak in watch.sources.drain(..) {
+                    let key = weak.upgrade().map_or(POKE + 1, |s| source_key(&s));
+                    watched.push(Watched { source: weak, key, subscription: None, mask: 0, fired: false, supported: 0, pending: true });
                 }
             } else {
                 poll = true;
             }
         }
+        let everything = FULL_LOOK.swap(false, Ordering::AcqRel);
         watched.retain_mut(|w| {
+            if !(everything || w.pending || w.fired || named.contains(&w.key)) {
+                return true;
+            }
             let Some(source) = w.source.upgrade() else {
                 w.cancel(queue);
                 return false;
@@ -300,9 +317,11 @@ fn native_monitor() {
                 return false;
             }
             let bits = source.inner.lock().bits;
-            poll |= !w.arm(queue, &source, bits);
+            w.pending = !w.arm(queue, &source, bits);
+            poll |= w.pending;
             true
         });
+        named.clear();
         {
             let mut watch = NATIVE_WATCH.lock();
             if watched.is_empty() && watch.sources.is_empty() {
@@ -316,6 +335,10 @@ fn native_monitor() {
             for event in &events[..count] {
                 if let Some(w) = watched.iter_mut().find(|w| w.subscription == Some(event.subscription)) {
                     w.fired = true;
+                } else if event.key != POKE && named.try_reserve(1).is_ok() {
+                    named.push(event.key);
+                } else {
+                    FULL_LOOK.store(true, Ordering::Release);
                 }
             }
         }
