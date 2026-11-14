@@ -63,6 +63,25 @@ fn factory(boot: &mut Bootstrap) -> Result<Channel, Error> {
     Native::adopt(handle).map_err(|_| Error::AccessDenied)
 }
 
+/// Like `park`, after a start that cannot serve, answering each CONNECT on the factory at once with ENODEV instead
+/// of never: a program asking for a renderer then falls back without waiting out its 10 s deadline (#2028 on
+/// 93e95f472: the launcher's `open browser` hung 10 s on a parked agxd).
+fn park_refusing<T>(event: Handle, factory: Option<Handle>, custody: &T) -> ! {
+    if let Some(channel) = factory {
+        let mut bytes = [0u8; 64];
+        let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+        while let Ok((_, count)) = sys::channel_read(channel, &mut bytes, &mut handles, dross_rt::FOREVER) {
+            core::hint::black_box(custody);
+            for handle in &handles[..count] {
+                let _ = sys::close(*handle);
+            }
+            let mut reply = [0u8; 8];
+            reply[..4].copy_from_slice(&(-19i32).to_le_bytes());
+            let _ = sys::channel_write(channel, &reply, &[]);
+        }
+    }
+    park(event, custody)
+}
 fn park<T>(event: Handle, custody: &T) -> ! {
     loop {
         core::hint::black_box(custody);
@@ -267,7 +286,8 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
     let handoff = service.handoff();
     let mut from = handoff.as_ref().map(Reader::new);
     let terminal = crate::terminal_owner::Endpoint::from_boot(boot)?;
-    let endpoint = factory(boot)?;
+    // Kept here, not moved into the start: a run that cannot serve still answers the factory (park_refusing).
+    let mut endpoint = Some(factory(boot)?);
     let mailbox = boot
         .handle("mailbox-irq")
         .zip(boot.value_u64("mailbox-irq").and_then(|n| u32::try_from(n).ok()));
@@ -287,7 +307,7 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
                     }
                     println!("agx service: resumed the epoch an earlier run handed over");
                 }
-                run(hardware, endpoint, event, terminal, mailbox, &service)
+                run(hardware, endpoint.take().ok_or(Error::NotFound)?, event, terminal, mailbox, &service)
             })
         })
     } else {
@@ -310,7 +330,8 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
     }
     if report.asc_may_be_running {
         println!("agx service: startup {:?}; retaining firmware and live views until reset", result.as_ref().map(|_| ()));
-        park(event, &(report, epoch));
+        let factory = endpoint.as_ref().map(|channel| channel.as_handle().as_raw());
+        park_refusing(event, factory, &(report, epoch, endpoint));
     }
     result.map(|_| ())
 }
