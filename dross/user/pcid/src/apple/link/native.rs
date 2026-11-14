@@ -121,6 +121,8 @@ fn seed_values(meta: &Bootstrap) -> bool {
         "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
         // Init's `service` line (DRIVER-RESTART.md).
         "service-start" => meta.value_u64("service-start").is_some(),
+        // init passes `%cpu=N` on to the program as well as placing it; a scheduling hint, no authority.
+        "cpu" => meta.value_u64("cpu").is_some(),
         "mode" => value == "wifi" || link::cold_deny::mode(Some(value.as_str()), 0, 1).is_some(),
         _ => false,
     })
