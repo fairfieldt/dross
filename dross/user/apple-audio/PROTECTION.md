@@ -198,15 +198,32 @@ is justified by this investigation alone.
 ## Muted-init window
 
 The kernel issues a second fixed AP88 capsule, `apple-audio-muted-init`
-(scope `0x81120089`, flag `FLAG_MUTED_INIT_ONLY`). Its mode allows CLAIM,
-one `BEGIN_MUTED_INIT`, REVOKE and QUERY; RENEW is refused, and the native
-epoch is one-use, so AP88 can be high at most once per boot. The window is
-200 ms; the deadline is 195.999 ms after the request (IRQ, critical-section
-and tick budgets plus a 2 ms SDZ allowance). The kernel timer, REVOKE or
-owner loss drives AP88 low under the same Gate as the low-check. QUERY reports
-the high time, the deadline the cut served, the cut's start and checked
-readback times and its reason (`reserved[0]`: 1 expired, 2 owner lost,
-3 revoke).
+(scope `0x81120089`). CLAIM starts a lease, and one `BEGIN_MUTED_INIT` raises
+AP88 for a 250 ms window. Its deadline is 245.999 ms after the request, which
+leaves room for the IRQ, critical-section and tick budgets plus a 2 ms SDZ
+allowance. RENEW with feedback for each capture extends it (see above).
+
+A lease retires when its owner is gone, its cut has completed and AP88 reads
+low, as long as no pin, clock or timer fault was recorded. Late, malformed or
+replayed feedback doesn't count as such a fault. The next claim, a restarted
+apple-audio's, then gets a fresh epoch and window.
+
+The kernel timer, REVOKE or owner loss drives AP88 low under the same Gate as
+the low-check. QUERY reports:
+- the high time;
+- the deadline the cut served;
+- the cut's start and checked readback times;
+- its reason in `reserved[0]`: 1 expired, 2 owner lost, 3 revoke, 4 reset,
+  5 fault.
+
+**The window's budget is tight.** Setting up the four amplifiers takes about
+133 ms. Sense starts then, and its first 85.3 ms block ends at about 219 ms.
+The model's decision and the gain and latch reads bring the first renewal to
+about 231 ms, about 15 ms before the deadline.
+
+Keep any other I2C work out of the window. On b6638f55, the headphone codec's
+bring-up (about 12 ms) pushed the first renewal past the deadline. It now runs
+about 1 s in, after a renewal.
 
 `apple-audio` uses the window only for codec identification. It powers and
 inspects both I2C controllers while AP88 is still low, requests the window,
