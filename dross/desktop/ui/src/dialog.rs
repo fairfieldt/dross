@@ -92,23 +92,48 @@ struct Buttons {
 }
 impl Buttons {
     fn new() -> Self {
-        Self { confirm: None, others: Vec::new(), dismiss: None }
+        Self {
+            confirm: None,
+            others: Vec::new(),
+            dismiss: None,
+        }
     }
 
     /// Adds them to a row in reading order, the one that goes ahead last. Returns it and the cancel button, which are
     /// the same if it's alone, and the others, and which Enter uses.
-    fn add(self, window: &mut Ui<Headless>, row: Id<Row>) -> (Id<Button>, Id<Button>, Vec<Id<Button>>, Id<Button>) {
-        let others = self.others.into_iter().map(|label| window.add(row, Button::new(label))).collect();
+    fn add(
+        self,
+        window: &mut Ui<Headless>,
+        row: Id<Row>,
+    ) -> (Id<Button>, Id<Button>, Vec<Id<Button>>, Id<Button>) {
+        let others = self
+            .others
+            .into_iter()
+            .map(|label| window.add(row, Button::new(label)))
+            .collect();
         let Some((label, enter)) = self.confirm else {
             let label = self.dismiss.unwrap_or_else(m::ok);
             let only = window.add(row, Button::new(label).default().cancel());
             return (only, only, others, only);
         };
-        let cancel = if enter { Button::new(m::cancel()).cancel() } else { Button::new(m::cancel()).default().cancel() };
+        let cancel = if enter {
+            Button::new(m::cancel()).cancel()
+        } else {
+            Button::new(m::cancel()).default().cancel()
+        };
         let cancel = window.add(row, cancel);
-        let confirm = if enter { Button::new(label).default() } else { Button::new(label) };
+        let confirm = if enter {
+            Button::new(label).default()
+        } else {
+            Button::new(label)
+        };
         let confirm = window.add(row, confirm);
-        (confirm, cancel, others, if enter { confirm } else { cancel })
+        (
+            confirm,
+            cancel,
+            others,
+            if enter { confirm } else { cancel },
+        )
     }
 }
 
@@ -151,12 +176,22 @@ pub struct Dialog {
 impl Dialog {
     /// A form with this title, with the fonts and languages of the window it's for.
     pub fn new<B: Backend>(parent: &Ui<B>, title: Msg) -> Self {
-        let mut window = parent.draft(MOST_WIDTH, MOST_HEIGHT).expect("a window of a fixed size");
+        let mut window = parent
+            .draft(MOST_WIDTH, MOST_HEIGHT)
+            .expect("a window of a fixed size");
         let column = window.add(window.root(), Column::new().padding(PADDING).gap(GAP));
         window.set_flex(column, 1);
         let body = window.add(column, Column::new());
         window.set_flex(body, 1);
-        Self { window, column, body, title, buttons: Buttons::new(), most: (MOST_WIDTH, MOST_HEIGHT), closes_itself: false }
+        Self {
+            window,
+            column,
+            body,
+            title,
+            buttons: Buttons::new(),
+            most: (MOST_WIDTH, MOST_HEIGHT),
+            closes_itself: false,
+        }
     }
 
     /// Where to add its controls and to give them focus. They keep working through the handles it gives once it's open.
@@ -180,16 +215,31 @@ impl Dialog {
     /// Opens it over this window, which takes no input until it closes. It stays until [`OpenDialog::close`]. Fails if
     /// the window server has no room for it, and nothing has been asked.
     pub fn open<B: Backend>(self, parent: &mut Ui<B>) -> Result<OpenDialog, BackendError> {
-        let Self { mut window, column, body, title, buttons, most, closes_itself } = self;
+        let Self {
+            mut window,
+            column,
+            body,
+            title,
+            buttons,
+            most,
+            closes_itself,
+        } = self;
         let row = window.add(column, Row::new().at_end());
         let (confirm, cancel, others, first) = buttons.add(&mut window, row);
         let least = LEAST_WIDTH.min(most.0);
+        // How wide and tall it may be is what the program said and what the screen lets it:
+        // `open_child` below takes the size the window server will actually give, and a form
+        // taller than that is scrolled to below. A form is not bounded by the window it is
+        // over: a big form opened from a small window is a thing people do, and the server
+        // places it on the screen rather than inside the window.
         let width = window.natural_width().clamp(least, most.0).max(MIN_WIDTH);
         let height = window.height_at(width).min(most.1).max(MIN_HEIGHT);
         let scale = window.scale();
         let title = parent.title_of(&title);
         let (backend, width, height) =
-            parent.backend().open_child(width * scale, height * scale, &title, Relation::Modal)?;
+            parent
+                .backend()
+                .open_child(width * scale, height * scale, &title, Relation::Modal)?;
         let mut window = window.fitted(backend, width, height)?;
         // What the screen or the limit took off the bottom can be scrolled to.
         if window.height_at(width / scale) > height / scale {
@@ -204,8 +254,19 @@ impl Dialog {
         let id = parent.next_dialog;
         let mut every: Vec<AnyId> = vec![confirm.into(), cancel.into()];
         every.extend(others.iter().map(|id: &Id<Button>| AnyId::from(*id)));
-        parent.dialogs.push(Held { id, window, cancel: cancel.into(), buttons: every, closes_itself });
-        Ok(OpenDialog { id, confirm, cancel, others })
+        parent.dialogs.push(Held {
+            id,
+            window,
+            cancel: cancel.into(),
+            buttons: every,
+            closes_itself,
+        });
+        Ok(OpenDialog {
+            id,
+            confirm,
+            cancel,
+            others,
+        })
     }
 }
 
@@ -220,7 +281,12 @@ pub struct Alert {
 impl Alert {
     /// The window's title, and what it says.
     pub fn new(title: Msg, message: Msg) -> Self {
-        Self { title, message, detail: None, buttons: Buttons::new() }
+        Self {
+            title,
+            message,
+            detail: None,
+            buttons: Buttons::new(),
+        }
     }
 
     /// More to say, below the message.
@@ -257,6 +323,11 @@ pub struct OpenDialog {
 }
 
 impl OpenDialog {
+    /// Which one this is, for [`Ui::describe_dialog`] — what's in it, and where.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
     /// Takes an event from the window it's over, and says which button was used, if one was.
     pub fn handle(&self, event: &Event) -> Option<Answer> {
         let Event::Activated(id) = *event else {
@@ -267,7 +338,10 @@ impl OpenDialog {
         } else if id == self.cancel {
             Some(Answer::Cancel)
         } else {
-            self.others.iter().position(|other| id == *other).map(Answer::Other)
+            self.others
+                .iter()
+                .position(|other| id == *other)
+                .map(Answer::Other)
         }
     }
 
@@ -285,7 +359,7 @@ impl OpenDialog {
 
 /// A dialog's window, kept by the window it's over.
 pub(crate) struct Held<B: Backend> {
-    id: u32,
+    pub(crate) id: u32,
     pub(crate) window: Ui<B>,
     pub(crate) cancel: AnyId,
     pub(crate) buttons: Vec<AnyId>,
