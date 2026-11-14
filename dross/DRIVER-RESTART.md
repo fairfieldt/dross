@@ -59,6 +59,14 @@ The driver side is `dross_rt::service::Service` (user/rt/src/service.rs).
   init passes exactly that message to the next run on `service/handoff` (`Service::handoff()`). Handles in a
   handoff keep their objects alive across the gap: a DMA domain handle keeps the domain and every page it maps
   pinned, so the device can keep using them.
+- **A handoff is whole or nothing.** `Service::stopped` refuses (AccessDenied, with a log line) if any handle
+  cannot be transferred, and sends nothing; the run then exits and the next starts cold. Build handoffs with
+  `service::Writer::default()`: its header counts the handles and each handle's object kind and rights are
+  recorded beside it. `Reader` refuses the whole handoff if the count differs, and any handle whose kind or
+  rights differ from the record (`handle_of(kind, rights)` also checks what the caller expects), so a missing
+  handle can never shift the next one into its place. A handoff that arrived in part is dropped. A handoff
+  without the header (an older build's, or a `Writer` made by hand) is read as written, unchecked; a driver
+  should use `Writer::default()`.
 - A handoff may carry up to 16384 handles (CHANNEL_DEPTH x MSG_HANDLES). Beyond one message's 64,
   `Service::stopped` sends them on a channel of their own and `Service::handoff` gathers them back; init passes
   the first message on unchanged.
