@@ -363,13 +363,14 @@ impl LegacyDomain {
                 }
                 true
             }
-            // The ISP's coprocessor cannot run without its inner power domains: the kernel turns them off,
-            // highest first, and each reading off is the proof. Then isp_sys, so the next owner starts from
-            // the state m1n1 left.
-            Master::Isp { power, sets, .. } => {
+            // The ISP's coprocessor cannot run without its inner power domains (isp_set0..12), which its owner
+            // turns off when a session ends. Released only if all thirteen read off; the kernel never writes them,
+            // as for ADMAC: an owner that died with them on leaves the group reserved, and the next run's domain
+            // creation fails Busy rather than finding the ISP unpowered behind its back. isp_sys stays as it is:
+            // the kernel raises it again (a no-op) when the next owner takes the group.
+            Master::Isp { sets, .. } => {
                 let sets = mem::map_mmio(sets, 0x68);
-                (0..13u64).rev().fold(true, |off, index| pmgr_state(sets + index * 8, 0) && off)
-                    && pmgr_state(mem::map_mmio(power, 4), 0)
+                (0..13u64).all(|index| io::read32(sets + index * 8) >> 4 & 15 == 0)
             }
             // Its firmware keeps running on these tables: never released.
             Master::AdoptedAsc { .. } => false,
