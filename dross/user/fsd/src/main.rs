@@ -1728,7 +1728,7 @@ fn main(boot: Handle) -> i32 {
     let root = |name: &str| b.value(name).map(resolved_root);
     let (files_root, programs_root, source_root, assets_root, wifi_root) =
         (root("files-root"), root("programs-root"), root("source-root"), root("assets-root"), root("wifi-root"));
-    let mut native = match native::start(files, b.handle("services"), files_root.as_deref().unwrap_or("/"), programs_root.as_deref(), source_root.as_deref(), assets_root.as_deref(), b.value("assets-only") == Some("1"), !readonly, wifi_root.as_deref(), ready) {
+    let mut native = match native::start(files, b.handle("services"), files_root.as_deref().unwrap_or("/"), programs_root.as_deref(), source_root.as_deref(), assets_root.as_deref(), b.value("assets-only") == Some("1"), !readonly, wifi_root.as_deref(), b.value("private-only") == Some("1"), ready) {
         Ok(native) => native,
         Err(e) => {
             println!("{e}");

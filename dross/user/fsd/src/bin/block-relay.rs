@@ -12,7 +12,7 @@
 #![no_main]
 extern crate alloc;
 use dross_abi::{rights, vm};
-use dross_rt::{Handle, bootstrap::Bootstrap, println, service::Service, sys};
+use dross_rt::{Handle, bootstrap::Bootstrap, println, service::{Reader, Service, Writer}, sys};
 dross_rt::main!(main);
 
 const WINDOW: u64 = 1 << 20;
@@ -71,13 +71,23 @@ fn main(handle: Handle) -> i32 {
     };
     let handover = boot.value("mode") == Some("handover");
     let delay = boot.value_u64("delay-ms").unwrap_or(0);
-    // What the last run left: the window of the provider behind, then (handing over) its own.
-    let left = run.handoff().map(|h| h.handles).unwrap_or_default();
-    let Some((mut up, up_memory)) = upstream(up, left.first().copied()) else {
+    // What the last run left, read through Reader (counted and typed where the runtime checks handoffs): whether it
+    // handed its own window over, the window of the provider behind, then its own.
+    let handoff = run.handoff();
+    let mut reader = handoff.as_ref().map(Reader::new);
+    let (kept_up, kept_own) = match reader.as_mut() {
+        Some(reader) => {
+            let own = reader.u64() == Some(1);
+            let up = reader.handle();
+            (up, if own { reader.handle() } else { None })
+        }
+        None => (None, None),
+    };
+    let Some((mut up, up_memory)) = upstream(up, kept_up) else {
         println!("block-relay: the provider behind gave no window");
         return 1;
     };
-    let left = left.get(1).copied().filter(|_| handover);
+    let left = kept_own.filter(|_| handover);
     let (memory, informed) = match left {
         Some(memory) => (memory, true),
         None => match sys::mem_create(WINDOW, 0) {
@@ -157,7 +167,13 @@ fn main(handle: Handle) -> i32 {
     }
     println!("block-relay: run {} stopping: served {served}, refused {refused}", run.start());
     // Moved, not copied: the provider behind sent its window without the right to duplicate it.
-    let handles = if handover { alloc::vec![up_memory, memory] } else { alloc::vec![up_memory] };
-    let _ = run.stopped(b"windows", &handles);
+    let mut writer = Writer::default();
+    writer.u64(handover as u64).handle(up_memory);
+    if handover {
+        writer.handle(memory);
+    }
+    if let Err(error) = run.stopped(&writer.bytes, &writer.handles) {
+        println!("block-relay: no handoff ({error:?}); the next run starts cold");
+    }
     0
 }

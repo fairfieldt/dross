@@ -460,5 +460,7 @@ The independent recovery, parent check and physical boot logs are
 interruption tests stop between block writes. No throughput measurements were taken.
 
 `%assets-only=1 %assets-root=PATH` registers only the read-only `assets` service.
+`%private-only=1` registers only the private stores (`%wifi-root=PATH` as `wifi`): hallow's `/system` fsd on the
+internal dross-data partition keeps Wi-Fi's saved networks there, away from the user's files and data disk.
 Use it for a separate immutable RAM asset image beside a writable home fsd; it
 does not register or replace `files`, `files-read`, `programs` or `source`.
