@@ -462,5 +462,25 @@ class ImageCheck(unittest.TestCase):
             self.assertEqual(app_catalog.check('five', app_catalog.image_entries(directory)), [])
 
 
+class Packs(unittest.TestCase):
+    def test_pack_programs_are_stripped_and_cut_to_what_they_load(self):
+        import desktop_graph
+        built = DROSS / 'desktop/target/aarch64-unknown-none/release/oscar-notepad'
+        if not built.exists():
+            self.skipTest('needs an AArch64 build of oscar-notepad')
+        data = built.read_bytes()
+        packed = desktop_graph.packed_program(data)
+        self.assertLess(len(packed), len(data))
+        self.assertEqual(packed[:4], b'\x7fELF')
+        # No section headers left: compact clears e_shoff and the section counts.
+        self.assertEqual(packed[40:48], b'\0' * 8)
+        self.assertEqual(desktop_graph.packed_program(packed), packed)
+
+    def test_what_is_not_a_program_goes_as_it_is(self):
+        import desktop_graph
+        for data in [b'\x7fELF', b'# apps.conf\n', bytes(100)]:
+            self.assertEqual(desktop_graph.packed_program(data), data)
+
+
 if __name__ == '__main__':
     unittest.main()

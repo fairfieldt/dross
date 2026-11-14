@@ -84,6 +84,24 @@ def unpack(blob):
     return files
 
 
+def packed_program(data):
+    """A program as a launcher pack carries it: an executable stripped of symbols and debug sections, and a static
+    AArch64 or RISC-V one also cut to the bytes it loads (rv64/module.py compact), as its own module would be. Anything
+    else goes as it is."""
+    import sys
+    sys.path.insert(0, str(app_catalog.DROSS / 'rv64'))
+    import ship
+    from module import compact
+    data = bytes(data)
+    if len(data) < 64 or data[:4] != b'\x7fELF':
+        return data
+    data = ship.stripped(data)
+    try:
+        return compact(data)
+    except ValueError:
+        return data
+
+
 def launcher_packs(name, modules, inputs=(), catalog=None):
     """An image's modules with the launcher's packs: every catalog program it lists for `name` (and its helpers) moved
     from its own module into launcher-programs.pack, and the fonts into launcher-fonts.pack. `modules` maps a module
@@ -97,7 +115,8 @@ def launcher_packs(name, modules, inputs=(), catalog=None):
     for program in sorted(shipped.programs - unlisted):
         if program in modules:
             programs[program] = content(modules.pop(program))
-    modules[PROGRAMS_PACK] = pack(dict(sorted(programs.items())))
+    # The pack goes through the boot loader with the rest of the bundle, so it holds only what each program loads.
+    modules[PROGRAMS_PACK] = pack({name: packed_program(data) for name, data in sorted(programs.items())})
     modules[FONTS_PACK] = pack({path.name: path.read_bytes() for path in fonts()[0]})
     return modules
 

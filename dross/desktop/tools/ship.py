@@ -165,11 +165,18 @@ def built(name, build, directory, *, env=None):
                        env={**(os.environ if env is None else env), **{key: value for key, value in MUSL_ENV.items()
                                                                         if key.startswith(('CC_', 'AR_')) or build[-1].endswith('musl')}},
                        check=True, stderr=subprocess.DEVNULL)
+    return stripped((directory / name).read_bytes(), env=env)
+
+
+def stripped(data, *, env=None):
+    """An executable without its symbols and debug sections (llvm-objcopy --strip-all), for any architecture."""
     sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True, env=env).strip())
     objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
-    with tempfile.NamedTemporaryFile() as stripped:
-        subprocess.run([objcopy, '--strip-all', directory / name, stripped.name], check=True)
-        return Path(stripped.name).read_bytes()
+    with tempfile.TemporaryDirectory() as scratch:
+        given, out = Path(scratch) / 'given', Path(scratch) / 'out'
+        given.write_bytes(data)
+        subprocess.run([objcopy, '--strip-all', given, out], check=True)
+        return out.read_bytes()
 
 
 def source_record():
