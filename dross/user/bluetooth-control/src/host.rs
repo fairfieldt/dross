@@ -62,6 +62,8 @@ pub struct HostBackend<L: Link> {
     link_failed: bool,
     /// Paired devices with their keys (kept in memory; a platform may persist them).
     bonds: Vec<(Device, Bond)>,
+    /// The bonds changed since the platform last took them for its store.
+    bonds_changed: bool,
     pairing: Pairing,
     /// The connection being made, and why.
     procedure: Option<Procedure>,
@@ -114,6 +116,7 @@ impl<L: Link> HostBackend<L> {
             discovery: DiscoveryConfig::new(),
             link_failed: false,
             bonds: Vec::new(),
+            bonds_changed: false,
             pairing: Pairing::IDLE,
             procedure: None,
             connected: None,
@@ -145,6 +148,11 @@ impl<L: Link> HostBackend<L> {
     pub fn restore_bonds(&mut self, bonds: Vec<(Device, Bond)>) {
         self.bonds = bonds;
         self.bonds.truncate(MAX_PAIRED);
+        self.bonds_changed = false;
+    }
+    /// The bonds to store, once after each pairing or Forget; None if nothing changed since the last call.
+    pub fn changed_bonds(&mut self) -> Option<&[(Device, Bond)]> {
+        core::mem::take(&mut self.bonds_changed).then_some(&self.bonds[..])
     }
 
     fn pairing_ended(&mut self, state: PairingState) {
@@ -215,6 +223,7 @@ impl<L: Link> HostBackend<L> {
                 self.bonds.retain(|(d, _)| d.id != id);
                 if self.bonds.len() < MAX_PAIRED {
                     self.bonds.push((device, bond));
+                    self.bonds_changed = true;
                     self.pairing_ended(PairingState::Paired);
                 } else {
                     self.pairing_ended(PairingState::Failed);
@@ -441,6 +450,7 @@ impl<L: Link> Backend for HostBackend<L> {
     fn forget(&mut self, id: DeviceId) -> Result<()> {
         let at = self.bonds.iter().position(|(d, _)| d.id == id).ok_or(Error::BadState)?;
         self.bonds.remove(at);
+        self.bonds_changed = true;
         if self.pairing.device == Some(id) {
             self.pairing = Pairing::IDLE;
         }
@@ -861,6 +871,36 @@ mod tests {
             assert_eq!(c.handle(Authority::Manage, Request::Forget(mouse), now), Ok(Reply::Forgotten));
             assert_eq!(c.handle(Authority::Manage, Request::Connect(mouse), now), Err(Error::BadState));
             assert_eq!(c.status().paired, 0);
+        }
+
+        #[test]
+        fn a_bond_from_the_store_reconnects_after_a_restart_without_pairing() {
+            let (mut c, mut now, mouse) = ready(false);
+            assert!(c.backend().changed_bonds().is_none());
+            c.handle(Authority::Manage, Request::Pair(mouse), now).unwrap();
+            settle(&mut c, &mut now, 500);
+            // Stored once, after the pairing.
+            let bytes = crate::store::encode(c.backend().changed_bonds().expect("changed")).unwrap();
+            assert!(c.backend().changed_bonds().is_none());
+
+            // The next boot: a new backend with the stored bonds connects with the key; nothing pairs again.
+            let (mut c, mut now, _) = ready(false);
+            c.backend().restore_bonds(crate::store::decode(&bytes).unwrap());
+            assert!(c.backend().changed_bonds().is_none());
+            assert_eq!(c.status().paired, 1);
+            c.handle(Authority::Manage, Request::Connect(mouse), now).unwrap();
+            settle(&mut c, &mut now, 200);
+            assert_eq!((c.status().paired, c.status().connected), (1, 1));
+            assert!(c.backend().link().linked);
+            assert_eq!(c.backend().pairing().state, PairingState::Idle);
+            let bond = &c.backend().bonds()[0].1;
+            assert_eq!((bond.ltk, bond.irk), ([0x5A; 16], Some([0x99; 16])));
+
+            // Forget is stored too.
+            c.handle(Authority::Manage, Request::Disconnect(mouse), now).unwrap();
+            settle(&mut c, &mut now, 200);
+            c.handle(Authority::Manage, Request::Forget(mouse), now).unwrap();
+            assert_eq!(c.backend().changed_bonds().map(|b| b.len()), Some(0));
         }
 
         #[test]

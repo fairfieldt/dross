@@ -1513,6 +1513,40 @@ echo failed-test: rebooting
     print('ok failed-mount: the healthy disk finished clean beside a refused one', flush=True)
 
 
+def bonds(work, accel):
+    """Paired Bluetooth devices across a reboot, as on hallow's /system fsd: a private `bluetooth` store beside Wi-Fi's
+    (%bluetooth-root, %wifi-root), which only a view with `bluetooth:files` reaches. bluetooth-store-check saves two
+    bonds, the guest reboots, and the next boot reads them back field by field; both boots check that the same fsd's
+    `files` service, which serves the disk's root, can't reach the store. (Root's own mount of the disk can, as it can
+    Wi-Fi's.) Needs bluetooth-store-check built for
+    aarch64-unknown-none (user/bluetooth-control, --features native) beside init."""
+    image = disk(work)
+    fsd = 'native fsd @disk=block @root=service %writable=1 %files-root=/ %wifi-root=/wifi %bluetooth-root=/bluetooth'
+    for phase in ['save', 'load']:
+        conf = ('channel disk\nchannel fsadmin\nchannel fsready\nchannel store\nchannel user\nmount root /disk\n'
+                'broker @fsadmin=admin/files @store=view/bluetooth %rules/bluetooth=bluetooth:files '
+                '@user=view/user %rules/user=files:files\n'
+                + VIRTIOD.format(extra='@disk=disk') + fsd + ' @fsadmin=services @fsready=ready\n'
+                'require fsready 60000 7265616479\n'
+                f'native-check bluetooth-store-check 0 @store=store @user=user %phase={phase}\nreboot\n')
+        guest = Guest(work, conf, disk=image, accel=accel,
+                      modules=[('serviced', NATIVE / 'serviced'), ('bluetooth-store-check', NATIVE / 'bluetooth-store-check')])
+        try:
+            guest.finish(120)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{phase}.log')
+        if b'bluetooth-store-check: PASS' not in guest.output:
+            raise RuntimeError(f'bonds {phase}: no PASS; see {work / (phase + ".log")}')
+        clean(image, f'bonds {phase}')
+        print(f'ok bonds {phase}', flush=True)
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    mode = subprocess.run([str(sbin / 'debugfs'), '-R', 'stat /bluetooth/bonds', str(image)], capture_output=True, text=True).stdout
+    if 'Mode:  0600' not in mode and 'Mode: 0600' not in mode:
+        raise RuntimeError('bonds: the file is not 0600: ' + mode[:200])
+    print('ok bonds: the file is 0600 on the disk', flush=True)
+
+
 def layout(work, accel):
     """Hallow's USB disk getting the layout every data disk shares (desktop/APPS.md), on a copy of its folders, with
     hallow's own fsd words (desktop/oscar/platforms/hallow.toml): links at the shared names, nothing moved. The Linux side
@@ -1695,7 +1729,7 @@ def main():
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
-             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

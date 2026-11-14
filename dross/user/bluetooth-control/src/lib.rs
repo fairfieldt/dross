@@ -11,6 +11,7 @@ pub mod fake;
 pub mod host;
 pub mod server;
 pub mod service;
+pub mod store;
 pub mod wire;
 
 use alloc::vec::Vec;

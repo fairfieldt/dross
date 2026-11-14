@@ -25,3 +25,10 @@ path = "src/bin/bluetooth-control-check.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "bluetooth-store-check"
+path = "src/bin/bluetooth-store-check.rs"
+required-features = ["native"]
+test = false
+bench = false

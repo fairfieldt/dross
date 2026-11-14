@@ -93,10 +93,12 @@ add = { apple-pmgr = "@pmgrwifi=wifi", apple-smc = "@smcradio=radio %radio-profi
 # A service: init restarts it with the same grants and replaces it with a shipped build. It asks the Wi-Fi owner,
 # over `btowner`, for what only the owner may do (the DMA region, the root port, chip power), and serves the shared
 # Bluetooth control API.
+# Paired devices are kept in the private `bluetooth` store on dross-data (system-disk's fsd), beside Wi-Fi's networks.
 [features.bluetooth]
-channels = ["channel btowner", "channel btadmin"]
-services = ["service apple-bluetoothd @resource/apple-bluetooth-cfg=cfg @resource/apple-bluetooth-bar2=bar2 @resource/apple-bluetooth-bar0=bar0 @resource/apple-bluetooth-data=data @btowner=owner @/usr/lib/dross/firmware/bluetooth-4387.bin=firmware @btadmin=services"]
-broker = "@btadmin=admin/bluetooth"
+requires = ["system-disk"]
+channels = ["channel btowner", "channel btadmin", "channel btstore"]
+services = ["service apple-bluetoothd @resource/apple-bluetooth-cfg=cfg @resource/apple-bluetooth-bar2=bar2 @resource/apple-bluetooth-bar0=bar0 @resource/apple-bluetooth-data=data @btowner=owner @/usr/lib/dross/firmware/bluetooth-4387.bin=firmware @btadmin=services @btstore=store"]
+broker = "@btadmin=admin/bluetooth @btstore=view/btstore %rules/btstore=bluetooth:files"
 # Programs whose catalog entry has `bluetooth` reach (Settings) get it through the launcher's view.
 rules = "bluetooth/control:bluetooth"
 add = { apple-pcie-link = "@btowner=bluetooth" }
@@ -193,8 +195,8 @@ late = ["service apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple
 # The machine's own state, on the internal SSD: apple-ans serves the dross-data partition (by GUID, writable, never
 # macOS's) to a second fsd, which makes its ext4 filesystem on first use (%format=1, refused if anything else is
 # there) and serves it at /system. What keeps the machine reachable and updatable lives here, not on the user's data
-# disk: OS update staging (boot-update) and Wi-Fi's saved networks (a private `wifi` store, registered on
-# admin/system; %private-only=1 registers nothing else). The wait is bounded and not required: a first start formats
+# disk: OS update staging (boot-update), Wi-Fi's saved networks and Bluetooth's paired devices (private `wifi` and
+# `bluetooth` stores, registered on admin/system; %private-only=1 registers nothing else). The wait is bounded and not required: a first start formats
 # 64 GiB, and the desktop goes on without it.
 [features.system-disk]
 # tailscaled's node keys too (/var/lib/tailscale leads here), so the tailnet needs no data disk.
@@ -208,7 +210,7 @@ drivers = [
 # unserved mount held up init's own file lookups for 150 s in #264). Only the bounded wait comes later, before the
 # services that read it (the Wi-Fi owner's saved networks).
 disks = [
-    "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready @sysadmin=services %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %private-only=1 %wifi-root=/wifi %epoch=$boot-epoch",
+    "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready @sysadmin=services %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %private-only=1 %wifi-root=/wifi %bluetooth-root=/bluetooth %epoch=$boot-epoch",
 ]
 services = ["wait sysready 60000"]
 

@@ -51,8 +51,20 @@ class Bluetooth(unittest.TestCase):
         self.assertEqual(daemon.split()[2:], ['@resource/apple-bluetooth-cfg=cfg', '@resource/apple-bluetooth-bar2=bar2',
                                               '@resource/apple-bluetooth-bar0=bar0', '@resource/apple-bluetooth-data=data',
                                               '@btowner=owner', '@/usr/lib/dross/firmware/bluetooth-4387.bin=firmware',
-                                              '@btadmin=services'])
+                                              '@btadmin=services', '@btstore=store'])
         self.assertNotIn('bluetooth-control-check', text)
+
+    def test_paired_devices_live_in_a_private_store_on_the_system_disk(self):
+        text = configure()
+        self.assertIn('channel btstore\n', text)
+        brokers = ' '.join(l for l in text.splitlines() if l.startswith('broker ')).split()
+        self.assertIn('@btstore=view/btstore', brokers)
+        self.assertIn('%rules/btstore=bluetooth:files', brokers)
+        system = line(text, 'native fsd @+sysdisk=block ')
+        self.assertIn('%bluetooth-root=/bluetooth', system.split())
+        self.assertIn('%private-only=1', system.split())
+        # Only the Bluetooth owner's view names the store.
+        self.assertEqual([w for w in brokers if 'bluetooth:files' in w], ['%rules/btstore=bluetooth:files'])
 
     def test_programs_reach_the_service_through_the_desktop_view_and_the_check_through_its_own(self):
         text = configure(bluetooth_check=True)
