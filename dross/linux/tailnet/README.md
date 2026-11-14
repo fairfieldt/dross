@@ -35,8 +35,14 @@ same tree:
 | curl of 1 MiB over HTTPS, ms | 232 (216-382) | |
 
 In the other 2 (run 4 and the third repeat) the path stopped about 10 s into a bulk transfer and stayed down until
-tailscaled restarted. tailscaled's goroutine dump then had its UDP socket waiting both to read and to write while netd's NIC
-counted a few packets each 5 s. What stops isn't known yet.
+tailscaled restarted. Instrumented runs (`results/net-tun-unixd/diag/`) found two causes, both fixed since:
+
+- unixd recorded a channel's readiness bits from a kernel query made outside its lock, so an older answer could land
+  after a newer one and leave the bits saying readable over an empty TUN channel. The next packet was then no change,
+  and Go's edge-triggered epoll never woke tailscaled's TUN reader, though the packet sat in the channel.
+- netd made datagram sends wait while the sum of all links' output queues was full, TUN links included. A bulk transfer
+  filled tailscale0's queue, tailscaled's WireGuard sends out of eth0 then got EAGAIN for good, and its TUN reader
+  blocked behind them, so nothing drained tailscale0. `netstack3/engine` tun-test now checks this.
 
 ## Results
 
