@@ -1134,6 +1134,12 @@ impl Renderer {
     /// this helper. The following actual GPU copy must overwrite every poison
     /// word before a compositor reference comparison can succeed.
     #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+    /// This renderer's device is gone (its GPU owner restarted): dropping it then leaks its Vulkan objects, as for a
+    /// poisoned one, instead of destroying each through a connection that will never answer. Destroying them
+    /// blocked windowd for good after a reconnect (results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1513).
+    pub fn abandon(&mut self) {
+        self.poisoned = true;
+    }
     pub fn poison_readback_for_check(&mut self) -> Result<()> {
         ensure!(!self.in_flight && !self.poisoned && !self.readback.imported, "private completed readback required");
         ensure!(!self.readback.mapped.is_null() && self.readback.bytes % 4 == 0, "readback mapping missing");
