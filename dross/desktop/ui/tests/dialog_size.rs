@@ -116,3 +116,42 @@ fn a_form_that_isnt_open_is_said_to_be_closed() {
         "an id that isn't open says nothing"
     );
 }
+
+fn buttons(ui: &mut Ui<Headless>, id: u32) -> Vec<u32> {
+    ui.describe_dialog(id)
+        .into_iter()
+        .filter(|info| info.shown && info.role == Role::Button)
+        .map(|info| info.rect.h)
+        .collect()
+}
+
+#[test]
+fn a_form_asked_for_thumb_targets_has_targets_a_thumb_lands_in() {
+    let mut ui = window(360, 500);
+    let mut form = Dialog::new(&ui, msg());
+    let body = form.body();
+    let line = form.window().add(body, Label::new(msg()));
+    form.window().set_min_size(line, 300, 20);
+    let opened = form.button_least(44).confirm(msg()).open(&mut ui).unwrap();
+    let asked = buttons(&mut ui, opened.id());
+    assert!(
+        asked.len() >= 2,
+        "it has the two it answers with: {asked:?}"
+    );
+    assert!(
+        asked.iter().all(|tall| *tall >= 44),
+        "every one of them is a target a thumb lands in: {asked:?}"
+    );
+
+    // And not asked for, not given: the same form as another program would open it is as
+    // short as it has always been.
+    let (mut plain, plain_id) = wide(900, 700);
+    let plain = buttons(&mut plain, plain_id);
+    assert!(plain.iter().all(|tall| *tall < 44), "untouched: {plain:?}");
+    assert!(
+        ui.describe_dialog(opened.id())
+            .iter()
+            .any(|info| info.shown),
+        "the taller form still shows, and {line:?} is in it"
+    );
+}

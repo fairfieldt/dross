@@ -170,6 +170,9 @@ pub struct Dialog {
     title: Msg,
     buttons: Buttons,
     most: (u32, u32),
+    /// How tall its buttons are asked to be, 0 for however tall they come out. A thumb
+    /// needs more room than a mouse pointer does.
+    button_least: u32,
     closes_itself: bool,
 }
 
@@ -190,6 +193,7 @@ impl Dialog {
             title,
             buttons: Buttons::new(),
             most: (MOST_WIDTH, MOST_HEIGHT),
+            button_least: 0,
             closes_itself: false,
         }
     }
@@ -210,6 +214,15 @@ impl Dialog {
         self
     }
 
+    /// Asks its buttons to be at least this tall, as a list can be asked for its rows. A
+    /// form a thumb will answer wants targets a thumb lands in; the height is asked for
+    /// before the form is sized, so the form is tall enough for them. A button taller than
+    /// this is left as tall as it is.
+    pub fn button_least(mut self, height: u32) -> Self {
+        self.button_least = height;
+        self
+    }
+
     button_choices!();
 
     /// Opens it over this window, which takes no input until it closes. It stays until [`OpenDialog::close`]. Fails if
@@ -222,10 +235,21 @@ impl Dialog {
             title,
             buttons,
             most,
+            button_least,
             closes_itself,
         } = self;
         let row = window.add(column, Row::new().at_end());
         let (confirm, cancel, others, first) = buttons.add(&mut window, row);
+        if button_least > 0 {
+            for at in others
+                .iter()
+                .copied()
+                .map(AnyId::from)
+                .chain([confirm.into(), cancel.into()])
+            {
+                window.set_min_size(at, 0, button_least);
+            }
+        }
         let least = LEAST_WIDTH.min(most.0);
         // How wide and tall it may be is what the program said and what the screen lets it:
         // `open_child` below takes the size the window server will actually give, and a form
