@@ -1,5 +1,6 @@
 """Build the catalog's apps for an x86_64 platform and prepare a new data tree without touching a disk."""
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -96,10 +97,18 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=N
     return tree
 
 
-def add_root_assets(archive):
-    """The runtime's own pinned fonts, spelling data, CA and freely distributable Doom data."""
-    for font in ship.FONTS:
-        archive.add(font, arcname='usr/share/fonts/' + font.name)
+def add_root_assets(archive, packed_fonts=False):
+    """The runtime's own pinned fonts, spelling data, CA and freely distributable Doom data. A desktop's fonts are one
+    pack (desktop_graph.fonts_pack); other images' sessions are given them one by one (font_grants)."""
+    if packed_fonts:
+        import desktop_graph
+        fonts = desktop_graph.fonts_pack()
+        entry = tarfile.TarInfo(desktop_graph.FONTS_PACK)
+        entry.mode, entry.size = 0o644, len(fonts)
+        archive.addfile(entry, io.BytesIO(fonts))
+    else:
+        for font in ship.FONTS:
+            archive.add(font, arcname='usr/share/fonts/' + font.name)
     for notice in sorted((DESKTOP / 'fonts').glob('*.txt')):
         archive.add(notice, arcname='usr/share/licenses/fonts/' + notice.name)
     for name, path in ship.DATA.items():

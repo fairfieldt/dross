@@ -53,7 +53,7 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=
         ('wifi', wifi), ('wifi-shared', wifi and not separate), ('wifi-separate', separate), ('wifi-check', bool(wifi_check)),
         ('soak', soak), ('soak-shared', soak and not separate), ('audio', audio), ('mic', mic), ('mic-check', mic_check is not None),
         ('dcp', dcp is not None), ('dcp-scanout', windowd_gpu and dcp is not None), ('gpu', agx), ('vulkan-driver', vulkan_driver),
-        ('vkcheck', vkcheck), ('gpu-session', windowd_gpu), ('vkcheck-driver', vkcheck and vulkan_driver), ('quake-demo', bool(quake_demo)), ('browser', browser),
+        ('vkcheck', vkcheck), ('gpu-session', windowd_gpu), ('vkcheck-driver', vkcheck and vulkan_driver), ('quake-demo', bool(quake_demo)),
         ('browser-url', bool(browser_url)), ('browser-start', bool(browser_url) and 'browser' in start.split(',')),
         ('screenshot', bool(screenshot_port)), ('no-lid-suspend', not lid_suspend), ('observe', bool(observe)),
         ('mic-restart', mic_restart and mic_check is not None), ('camera', camera), ('camera-test', not camera and camera_test is not None),
@@ -109,7 +109,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     if chosen_out is not None:
         chosen_out.update(chosen)
     sha = source_sha or next((line.split('=', 1)[1] for line in base.splitlines() if 'DROSS_SOURCE_SHA=' in line), '0' * 40)
-    return desktop_graph.init_conf('hallow', source_sha=sha, fonts=desktop_graph.fonts()[1], features=chosen, packs=True,
+    return desktop_graph.init_conf('hallow', source_sha=sha, features=chosen, packs=True,
                                    inputs=({'agx'} if agx else set()) | ({'browser'} if browser else set()),
                                    values=values, start=start, tailscale=tailscale, launcher_extra=extra,
                                    read_only=read_only)
@@ -418,11 +418,12 @@ def main():
     conf = out / 'init.conf'
     conf.write_text(configuration(base_conf, source_sha=manifest['source_sha'], **options))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
-    # The launcher's programs (this image's own among them) and fonts as two packs, in place of a module each.
+    # The launcher's programs (this image's own among them) as one pack, in place of a module each. The fonts are one
+    # pack in the root (aarch64/build-desktop.py).
     packed = desktop_graph.launcher_packs('hallow', modules, inputs_given)
-    for name in [desktop_graph.PROGRAMS_PACK, desktop_graph.FONTS_PACK]:
-        (out / name).write_bytes(packed[name])
-        packed[name] = out / name
+    name = desktop_graph.PROGRAMS_PACK
+    (out / name).write_bytes(packed[name])
+    packed[name] = out / name
     modules = packed
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})

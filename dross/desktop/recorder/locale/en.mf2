@@ -12,5 +12,5 @@ cant_save = {{Can't save: {$why}}}
 disk_full = {{the disk is full}}
 not_allowed = {{not allowed}}
 busy = {{the microphone is busy}}
-gone = {{the microphone was restarted. Close Recorder and open it again.}}
+gone = {{the microphone stopped working}}
 failed = {{it failed ({$code})}}

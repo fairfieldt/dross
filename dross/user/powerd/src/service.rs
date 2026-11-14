@@ -259,6 +259,48 @@ impl Service {
             *slot = None;
         }
     }
+    /// Takes the clients' connections and their outstanding call or watch out, for the next run of powerd under
+    /// init's `service` supervision: the clients keep their connection and never see the restart. Six words per
+    /// connection (kind 0 none, 1 call, 2 watch; ordinal, id, deadline, after_revision, wait_until) and its handle.
+    /// The supervisor's control connection isn't included: init gives the next run its own.
+    pub fn handoff(&mut self, words: &mut [u64; 6 * MAX_SESSIONS], handles: &mut [Handle; MAX_SESSIONS]) -> usize {
+        let mut n = 0;
+        for slot in self.sessions.iter_mut() {
+            if !slot.as_ref().is_some_and(|s| !s.control && s.active) {
+                continue;
+            }
+            let Some(s) = slot.take() else { continue };
+            let none = wire::Request { ordinal: 0, id: 0, deadline: 0 };
+            let (kind, r, after, until) = match s.pending {
+                Some(Pending::Call(r)) => (1, r, 0, 0),
+                Some(Pending::Watch(w)) => (2, w.request, w.after_revision, w.wait_until),
+                _ => (0, none, 0, 0),
+            };
+            words[n * 6..n * 6 + 6].copy_from_slice(&[kind, r.ordinal as u64, r.id, r.deadline, after, until]);
+            handles[n] = s.endpoint.into_raw();
+            n += 1;
+        }
+        n
+    }
+    /// The connections a previous run handed over (`handoff`), served from now on. How many were taken.
+    pub fn resume(&mut self, words: &[u64], handles: &[Handle]) -> usize {
+        let mut taken = 0;
+        for (w, &handle) in words.chunks_exact(6).zip(handles) {
+            // SAFETY: the handoff moved this channel end to this process; nothing else owns its slot.
+            let Ok(id) = self.add(unsafe { OwnedHandle::from_raw(handle) }, false, true) else { continue };
+            let request = wire::Request { ordinal: w[1] as u32, id: w[2], deadline: w[3] };
+            let pending = match w[0] {
+                1 => Some(Pending::Call(request)),
+                2 => Some(Pending::Watch(wire::WatchRequest { request, after_revision: w[4], wait_until: w[5] })),
+                _ => None,
+            };
+            if let Some(s) = self.sessions.iter_mut().flatten().find(|s| s.id == id) {
+                s.pending = pending;
+            }
+            taken += 1;
+        }
+        taken
+    }
     /// Connections added from now on signal `wake` bit 1 when readable.
     pub fn set_wake(&mut self, wake: Handle) {
         self.wake = Some(wake);

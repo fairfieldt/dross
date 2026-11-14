@@ -2,12 +2,17 @@
 //!
 //! Grants: `window` (the window server), `network` and `resolver` (TCP and names),
 //! `ca` (PEM roots to trust: with them TLS 1.3 and only those roots, without them plain
-//! HTTP), `proxy` (a SOCKS5 `ADDRESS:PORT` to connect through, which resolves names),
+//! HTTP),
 //! `epoch` (Unix time at boot: without it no certificate can be checked and no row says
 //! an age), `files` (where settings and read state are kept), `rag` (qoi as `HOST` or
 //! `HOST:PORT`; port 443 with `ca`, 80 without), `rag-at` (`ADDRESS:PORT` to connect to
 //! instead of what `rag` names, which is still what's verified), `width`, `height`,
 //! `locale`, and the fonts as `file/NAME`.
+//!
+//! It asks for a name and opens a TCP connection to what it resolves to, as every other
+//! program does. It used to go through a SOCKS5 proxy the launcher named, because names
+//! didn't reach the tailnet without it; Tailscale is a link now and they do, so that is
+//! gone — and a Rag that isn't given `proxy` works on an image that still passes it.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -27,7 +32,7 @@ use dross_rt::{
     sync::channel,
     sys,
 };
-use oscar_http::{native::NativeNetwork, socks::Socks5};
+use oscar_http::native::NativeNetwork;
 use oscar_intl::Intl;
 use oscar_rag::{
     App, HEIGHT, MIN_HEIGHT, MIN_WIDTH, WIDTH,
@@ -142,12 +147,11 @@ fn address(value: &str, tls: bool) -> String {
     format!("{value}:{}", if tls { 443 } else { 80 })
 }
 
-/// Talking to qoi: TLS only with certificates to trust, and then only those (2.5).
-fn connector(b: &Bootstrap, network: &NativeNetwork) -> MaybeTls<Socks5<NativeNetwork>> {
-    let inner = Socks5 {
-        inner: network.clone(),
-        proxy: b.value("proxy").map(String::from),
-    };
+/// Talking to qoi: TLS only with certificates to trust, and then only those (2.5). The
+/// address is connected to as it is: names go to the resolver and the socket is plain TCP,
+/// which is what a Tailscale-as-link host expects (2.4).
+fn connector(b: &Bootstrap, network: &NativeNetwork) -> MaybeTls<NativeNetwork> {
+    let inner = network.clone();
     match b
         .handle("ca")
         .and_then(read_text)
@@ -204,10 +208,19 @@ fn main(bootstrap: Handle) -> i32 {
         println!("rag: can't open the window");
         return 1;
     };
-    let _ = ui.set_resizable(MIN_WIDTH, MIN_HEIGHT);
+    // The desktop layout stops being readable below 640x420, so that is what it offers to
+    // be shrunk to (1.3). The window server refuses a minimum bigger than the window
+    // (`core/src/server.rs`: a `SetResizable` over the front is a Geometry fault), and the
+    // window is smaller than what was asked for by whatever the shell keeps for itself, so
+    // a program can't offer a minimum it hasn't been given room for. A window that small is
+    // a small one: it keeps the size it was given and asks for nothing (1.13). A phone
+    // changes size by rotating, which is not something a minimum governs.
+    if width >= MIN_WIDTH && height >= MIN_HEIGHT {
+        let _ = ui.set_resizable(MIN_WIDTH, MIN_HEIGHT);
+    }
     BOOT_EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
 
-    let mut app = App::build(&mut ui, height);
+    let mut app = App::build(&mut ui, width, height);
     app.set_clock(now());
     // What the last run left, if there is somewhere to have left it (2.6).
     let mut keep = Keeping::open(&b);

@@ -58,7 +58,7 @@ class SixBuilderTests(unittest.TestCase):
     def test_full_desktop_has_every_app_without_tool_bundle(self):
         line = launcher(desktop)
         self.assertIn('@module/launcher-programs.pack=programs-pack', line)
-        self.assertIn('@module/launcher-fonts.pack=fonts-pack', line)
+        self.assertIn('@/usr/share/fonts/fonts.pack=fonts-pack', line)
         programs = {name: b'\x7fELF' for name in desktop.app_catalog.platform('deck').programs}
         packed = desktop.desktop_graph.unpack(desktop.desktop_graph.launcher_packs('deck', programs)['launcher-programs.pack'])
         self.assertEqual(set(packed), desktop.app_catalog.platform('deck').programs - {'oscar-tray'})

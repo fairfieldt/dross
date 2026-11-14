@@ -448,10 +448,11 @@ const HANDOFF: u64 = 0x0001_4850_4f41;
 /// Leaves the running AOP to the next run. A halted AOP does not start again (not from the memory it left,
 /// and not from its memory as iBoot loaded it: results/apple-m2/mic/run-4), so a restart never stops it: the
 /// microphones go off, and the RTKit session, the endpoints' rings and every buffer go over as they are.
-fn hand_over(aop: &mut Aop, ledger: &Ledger, supervisor: &Service) -> Result<()> {
+fn hand_over(aop: &mut Aop, ledger: &Ledger, server: Option<&Server>, supervisor: &Service) -> Result<()> {
     if aop.streaming {
         aop.stop();
     }
+    let stopped = sys::clock();
     let until = sys::after_ms(200);
     loop {
         aop.work()?;
@@ -485,13 +486,18 @@ fn hand_over(aop: &mut Aop, ledger: &Ledger, supervisor: &Service) -> Result<()>
     let (ep, channel) = aop.audio.unwrap_or((0, 0));
     w.u64(ep as u64).u64(channel as u64).u64(aop.seq as u64).u64(aop.cookie as u64);
     w.u64(aop.ring.as_ref().map_or(0, |ring| ring.iova));
+    // The capture services' channels and every program's open endpoint, and when the microphones went off.
+    w.u64(stopped).u64(server.is_some() as u64);
+    if let Some(server) = server {
+        server.hand_over(&mut w);
+    }
     supervisor.stopped(&w.bytes, &w.handles).map_err(|e| alloc::format!("handoff refused: {e:?}"))?;
     println!("aop: stopped; the running AOP and {} buffers handed over", buffers.len());
     Ok(())
 }
 
 /// The running AOP an earlier run handed over. None if the handoff is not one this build reads.
-fn take_over(handoff: &service::Handoff, mailbox: u64, admac: u64, verbose: bool) -> Option<(Aop, Ledger)> {
+fn take_over(handoff: &service::Handoff, mailbox: u64, admac: u64, verbose: bool) -> Option<(Aop, Ledger, Option<(Server, u64)>)> {
     let mut r = service::Reader::new(handoff);
     if r.u64()? != HANDOFF {
         return None;
@@ -532,6 +538,11 @@ fn take_over(handoff: &service::Handoff, mailbox: u64, admac: u64, verbose: bool
         0 => None,
         iova => Some(find(iova)?),
     };
+    let stopped = r.u64()?;
+    let server = match r.u64()? {
+        0 => None,
+        _ => Some((Server::resume(&mut r, audio::CHANNELS)?, stopped)),
+    };
     if !r.done() {
         return None;
     }
@@ -550,7 +561,7 @@ fn take_over(handoff: &service::Handoff, mailbox: u64, admac: u64, verbose: bool
         streaming: false,
         verbose,
     };
-    Some((aop, ledger))
+    Some((aop, ledger, server))
 }
 
 /// Boot arguments, patched in the AOP's SRAM before it starts.
@@ -599,11 +610,11 @@ fn run(boot: &Bootstrap) -> Result<()> {
     let verbose = boot.value_u64("verbose") == Some(1);
     let mut supervisor = Service::from(boot);
     let running = r(asc, 0x44) & 0x10 != 0;
-    let (mut aop, ledger, fresh) = match (supervisor.handoff(), running) {
+    let (mut aop, ledger, mut handed) = match (supervisor.handoff(), running) {
         (Some(handoff), true) => {
-            let Some((aop, ledger)) = take_over(&handoff, mailbox, admac, verbose) else { fail!("the last run's handoff could not be read") };
+            let Some((aop, ledger, server)) = take_over(&handoff, mailbox, admac, verbose) else { fail!("the last run's handoff could not be read") };
             println!("aop: took over the running AOP and {} buffers (start {})", ledger.borrow().len(), supervisor.start());
-            (aop, ledger, false)
+            (aop, ledger, Some(server))
         }
         // Its last owner ended without handing it over. It cannot be started again once halted, and its
         // buffers went with that owner, so the microphones stay off until the machine restarts.
@@ -636,11 +647,11 @@ fn run(boot: &Bootstrap) -> Result<()> {
             println!("aop: running, {} services, audio ready after {} ms", aop.services.len(), (sys::clock() - start) / 1_000_000);
             aop.configure()?;
             println!("aop: microphones configured, off");
-            (aop, ledger, true)
+            (aop, ledger, None)
         }
     };
     // The check runs once a boot, not again after each restart.
-    if boot.value("mode") == Some("check") && fresh {
+    if boot.value("mode") == Some("check") && handed.is_none() {
         let ms = boot.value_u64("ms").unwrap_or(2000).min(5000);
         let mut meter = level::Meter::new();
         let start = sys::clock();
@@ -649,12 +660,25 @@ fn run(boot: &Bootstrap) -> Result<()> {
         result?;
         println!("mic: capture check passed; microphones off");
     }
-    match boot.handle("services") {
-        Some(admin) => {
-            let mut service = Server::register(admin, audio::CHANNELS, supervisor.start() > 1).map_err(|e| alloc::format!("register: {e:?}"))?;
-            println!("mic: capture service registered (start {})", supervisor.start());
-            serve(&mut aop, &mut service, &supervisor);
+    // The last run's services, with every program's endpoint still open; else a new registration.
+    let mut service = match (handed.take().flatten(), boot.handle("services")) {
+        (Some((mut service, stopped)), _) => {
+            // The microphones were off from the last run's stop until this run turns them on again: a capturing
+            // session reads that as dropped frames. The 150 ms is the microphones' own turn-on and settle time.
+            let off = (sys::clock().saturating_sub(stopped) / 1_000_000 + 150) * audio::RATE as u64 / 1000;
+            service.captures.gap(off);
+            println!("mic: capture service carried over, {} sessions capturing (start {})", service.captures.capturing(), supervisor.start());
+            Some(service)
         }
+        (None, Some(admin)) => {
+            let service = Server::register(admin, audio::CHANNELS, supervisor.start() > 1).map_err(|e| alloc::format!("register: {e:?}"))?;
+            println!("mic: capture service registered (start {})", supervisor.start());
+            Some(service)
+        }
+        (None, None) => None,
+    };
+    match &mut service {
+        Some(service) => serve(&mut aop, service, &supervisor),
         None => {
             while !supervisor.stop_requested() {
                 aop.work()?;
@@ -663,7 +687,10 @@ fn run(boot: &Bootstrap) -> Result<()> {
         }
     }
     // Init asked this run to stop.
-    hand_over(&mut aop, &ledger, &supervisor)
+    hand_over(&mut aop, &ledger, service.as_ref(), &supervisor)?;
+    // The handles went with the handoff: nothing here closes them.
+    core::mem::forget(service);
+    Ok(())
 }
 
 fn main(handle: Handle) -> i32 {

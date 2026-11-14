@@ -85,10 +85,13 @@ fn pump(take: &mut Take, microphone: Handle) -> Result<u16, Why> {
     let mut peak = 0;
     for _ in 0..8 {
         let (reply, mut frames) = client::read(microphone, MAX_READ_FRAMES, call()).map_err(native_why)?;
-        if reply.frames == 0 {
+        if reply.frames == 0 && reply.dropped == 0 {
             break;
         }
         take.samples.clear();
+        // Frames the service could not deliver (the microphone's driver was replaced, or this program read too
+        // slowly) are silence in the file, so the recording keeps its time.
+        take.samples.resize(reply.dropped as usize * 2, 0);
         peak = peak.max(mix(&frames, reply.channels as usize, &mut take.samples));
         frames.fill(0);
         let room = ((MAX_FRAMES - take.frames) * 2) as usize;

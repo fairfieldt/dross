@@ -229,11 +229,6 @@ add = { oscar-vkcheck = "@module/vulkan-honeykrisp=vulkan-driver" }
 [features.quake-demo]
 launcher = "%demo={quake_demo}"
 
-[features.browser]
-channels = ["channel resolver"]
-netd = "@resolver=native/resolver"
-launcher = "@resolver=grant/oscar-browser-window/resolver"
-
 [features.browser-url]
 launcher = "%browser-url={browser_url}"
 
@@ -255,7 +250,7 @@ add = { powerd = "%lid-suspend=0" }
 [features.observe]
 end = ["sleep {observe_ms}"]
 
-# With --tailscale, Rag reaches its server by the server's MagicDNS name through tailscaled's SOCKS proxy (rd.tdf.sh
+# With --tailscale, Rag reaches its server by the server's MagicDNS name, which netd's resolver asks MagicDNS for (rd.tdf.sh
 # is known only to the tailnet's split DNS); TLS still verifies rd.tdf.sh.
 [features.tailscale]
 launcher = "%rag-at=rd.camel-vibes.ts.net:443"
