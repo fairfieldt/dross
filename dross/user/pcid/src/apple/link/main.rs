@@ -239,9 +239,9 @@ mod target {
                 Ok(()) => println!("apple-pcie-link: restart without handoff: chip powered off before the cold path"),
                 Err(failure) => println!("apple-pcie-link: restart without handoff: power-off failed {failure:?}; trying the cold path"),
             }
-            if let Some((before, after)) = hardware.clear_stale_link() {
-                if before != after {
-                    println!("apple-pcie-link: restart without handoff: link status {before:#x} after power-off; secondary bus reset -> {after:#x}");
+            if let Some([command, memory, prefetch]) = hardware.reset_root_windows() {
+                if [command, memory, prefetch] != [0, 0, 0x0001_0001] {
+                    println!("apple-pcie-link: restart without handoff: root COMMAND {command:#x}, windows {memory:#x}/{prefetch:#x} back to the cold path's 0, 0/0x10001");
                 }
             }
             dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(100));

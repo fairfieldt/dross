@@ -119,7 +119,7 @@ pub(crate) fn io_counts(d:&Arc<Mutex<Device>>)->(usize,usize){let d=d.lock().unw
 pub(crate) fn disable_power(d:&Arc<Mutex<Device>>){d.lock().unwrap().power=false}
 /// What a running Wi-Fi owner leaves behind: bus mastering on at the root port, the port's MSI set up and its
 /// function's RID2SID route valid.
-pub(crate) fn owner_ran(d:&Arc<Mutex<Device>>){let mut d=d.lock().unwrap();d.port[0x80/4]=1;d.config.get_mut(&0).unwrap()[8]=0xc300c000;d.config.get_mut(&0).unwrap()[1]|=4;d.port[0x124/4]=1;d.port[0x128/4]=0xfffff000;d.port[0x168/4]=0xfffff000;d.port[(0x828+3*4)/4]=0x8000_0100;}
+pub(crate) fn owner_ran(d:&Arc<Mutex<Device>>){let mut d=d.lock().unwrap();d.port[0x80/4]=1;d.config.get_mut(&0).unwrap()[1]|=4;d.port[0x124/4]=1;d.port[0x128/4]=0xfffff000;d.port[0x168/4]=0xfffff000;d.port[(0x828+3*4)/4]=0x8000_0100;}
 /// The root port, the port registers and the owned SID as at the first claim (`Device::new`).
 /// Link training still runs (the release has not taken the link down).
 pub(crate) fn link_trained(d:&Arc<Mutex<Device>>)->bool{d.lock().unwrap().port[0x80/4]&1!=0}
