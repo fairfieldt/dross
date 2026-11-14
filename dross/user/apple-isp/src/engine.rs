@@ -357,10 +357,6 @@ impl<H: Hw> Engine<H> {
         Ok(())
     }
 
-    fn power_off(&mut self) -> bool {
-        (0..POWER_SETS).rev().fold(true, |ok, index| self.power(index, false) && ok)
-    }
-
     /// Linux's isp_reset_coproc: the coprocessor must be idle in WFI before it is started.
     fn reset(&mut self) -> Result<(), String> {
         self.hw.write(Block::Debug, EDPRCR, 2);
@@ -573,8 +569,8 @@ impl<H: Hw> Engine<H> {
         if let Some(frame) = self.frames.get_mut(index).filter(|f| f.owner == Owner::Client) { frame.owner = Owner::Idle; }
     }
 
-    /// Stops the sensor, suspends the firmware, stops the coprocessor, turns the ISP's power domains off
-    /// and unmaps the session's frame memory. Safe to call in any state.
+    /// Stops the sensor, suspends the firmware, stops the coprocessor and unmaps the session's frame memory.
+    /// The ISP's power domains stay on. Safe to call in any state.
     pub fn session_stop(&mut self) -> Result<(), String> {
         let mut result = Ok(());
         if self.streaming.take().is_some() {
@@ -591,8 +587,8 @@ impl<H: Hw> Engine<H> {
             self.hw.write(Block::Control, CONTROL, 0);
         }
         let running = self.running();
-        let off = self.power_off();
-        self.powered = false;
+        // The power domains stay on between sessions: domains 1 and 2 do not come back once turned off
+        // (results/apple-m2/m2-camera/run-277-power*). With them on the kernel can see the coprocessor stopped.
         self.booted = false;
         self.channels.clear();
         self.failed = None;
@@ -605,7 +601,6 @@ impl<H: Hw> Engine<H> {
         }
         match result {
             Ok(()) if running => Err(String::from("coprocessor still running")),
-            Ok(()) if !off => Err(String::from("an ISP power domain stayed on")),
             Ok(()) if !unmapped => Err(String::from("frame memory stayed mapped for the device")),
             other => other,
         }

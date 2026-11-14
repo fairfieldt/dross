@@ -31,8 +31,9 @@ backend of the [camera service](../camera/PROTOCOL.md). References: Asahi Linux'
 5. Load the sensor's calibration file, select firmware configuration 0 (the whole 1920x1920 sensor), crop and
    scale to the mode asked for, hand over sixteen metadata buffers and four frame buffers, start the channel.
 6. Frames come back as NV12. The newest finished frame waits for the client; older ones go straight back.
-7. Stop: stop the channel, suspend the firmware, stop the coprocessor, turn the thirteen domains off, and
-   unmap the session's frame buffers from the DARTs. `isp_sys` stays on until reboot.
+7. Stop: stop the channel, suspend the firmware, stop the coprocessor, and unmap the session's frame buffers
+   from the DARTs. The thirteen domains and `isp_sys` stay on until reboot: `isp_set1` and `isp_set2` do not
+   come back once turned off (Asahi marks them `apple,force-reset`), and the coprocessor reset needs them.
 
 Each session's frame buffers are new memory, so a client that keeps its mapping after stopping sees nothing
 of a later session. Memory the firmware asked for is kept and reused, zeroed, by the next session.

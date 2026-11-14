@@ -311,7 +311,7 @@ fn calibration() -> Option<Vec<u8>> {
 
 fn off(engine: &mut Engine<Sim>) {
     assert!(!engine.running() && !engine.hw.running);
-    assert!((0..POWER_SETS as u64).all(|i| engine.hw.registers[&(Block::Power, i * 8)] & 0xff == 0), "a power domain is on");
+    // The power domains stay on: on hardware two of them do not come back once turned off.
     assert!(engine.hw.frames.is_empty() && engine.frames.is_empty());
     assert_eq!(engine.hw.frame_maps, engine.hw.frame_unmaps);
     assert!(engine.streaming.is_none());
@@ -347,6 +347,7 @@ fn two_sessions_stream_and_leave_the_camera_off() {
     assert!((11 * FRAME_NS..14 * FRAME_NS + 150_000_000).contains(&elapsed), "{elapsed}");
     engine.session_stop().unwrap();
     off(&mut engine);
+    assert!((0..POWER_SETS as u64).all(|i| engine.hw.registers[&(Block::Power, i * 8)] >> 4 & 0xf == 0xf), "a power domain went off");
     // Boot, identification and the configuration, in Linux's order, then stop, return and suspend.
     let commands = engine.hw.commands.clone();
     assert_eq!(commands[..9], [0x0004, 0x0011, 0x3205, 0x001c, 0x0000, 0x0003, 0x010d, 0x0106, 0x0106]);

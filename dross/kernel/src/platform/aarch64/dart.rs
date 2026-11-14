@@ -380,14 +380,18 @@ impl LegacyDomain {
                 }
                 true
             }
-            // The ISP's coprocessor cannot run without its inner power domains (isp_set0..12), which its owner
-            // turns off when a session ends. Released only if all thirteen read off; the kernel never writes them,
-            // as for ADMAC: an owner that died with them on leaves the group reserved, and the next run's domain
-            // creation fails Busy rather than finding the ISP unpowered behind its back. isp_sys stays as it is:
-            // the kernel raises it again (a no-op) when the next owner takes the group.
-            Master::Isp { sets, .. } => {
+            // The ISP's coprocessor cannot run without its inner power domains (isp_set0..12). Its owner raises
+            // them for the first session and leaves them on: domains 1 and 2 do not come back once turned off
+            // (results/apple-m2/m2-camera/run-277-power*). Released when all thirteen read off, or all read on
+            // and the coprocessor's run bit is clear; its registers are read only then, as with a domain off a
+            // read never returns. The kernel never writes these domains. An owner that died with the
+            // coprocessor running leaves the group reserved. isp_sys stays as it is: the kernel raises it again
+            // (a no-op) when the next owner takes the group.
+            Master::Isp { control, sets, .. } => {
                 let sets = mem::map_mmio(sets, 0x68);
-                (0..13u64).all(|index| io::read32(sets + index * 8) >> 4 & 15 == 0)
+                let actual = |index: u64| io::read32(sets + index * 8) >> 4 & 15;
+                (0..13u64).all(|index| actual(index) == 0)
+                    || (0..13u64).all(|index| actual(index) == 15) && io::read32(mem::map_mmio(control, 4)) & 0x10 == 0
             }
             // Its firmware keeps running on these tables: never released.
             Master::AdoptedAsc { .. } => false,
