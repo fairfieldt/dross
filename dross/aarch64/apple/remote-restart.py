@@ -2,7 +2,8 @@
 """Restart a hallow whose session end is stuck, over SSH, through its SMC.
 
 Builds apple-smc with the restart-now feature and ships it as the running SMC owner's replacement
-(/tmp/services/apple-smc, as ship.py --restart does). Init stops the running owner, which hands over the SMC;
+(/tmp/services/apple-smc and `initctl restart apple-smc`, as ship.py --restart does; images that still poll for shipped
+builds pick the file up by themselves). Init stops the running owner, which hands over the SMC;
 the new run takes it over and sends the SMC restart at once. Nothing is unmounted first: use it only when
 `reboot` has failed. Needs an image whose apple-smc runs from a `service` line (integration 71361045 or later).
 A reboot needs the hallow lease, so run it under `gpuq --on hallow run ID --`.
@@ -44,7 +45,12 @@ def main():
               ' && mv /tmp/services/apple-smc.new /tmp/services/apple-smc', data=program)
     if put.returncode != 0:
         sys.exit(f'{args.host}: shipping failed: {put.stderr.decode(errors="replace").strip()}')
-    print(f'shipped {len(program)} bytes; init replaces the SMC owner within 3 s and the machine restarts')
+    print(f'shipped {len(program)} bytes; init replaces the SMC owner and the machine restarts')
+    try:
+        # No answer is expected: the machine restarts while initctl waits. Older images have no initctl and poll.
+        ssh(args.host, 'test -x /usr/bin/initctl && /usr/bin/initctl restart apple-smc', timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
     until = time.monotonic() + 30
     while time.monotonic() < until:
         time.sleep(2)

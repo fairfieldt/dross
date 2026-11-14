@@ -21,6 +21,11 @@ to write a test or example app and run it: ship it to an already running Dross w
 add it to the image. Interactive sessions run like a normal OS; strict boot-time guards such as the phones'
 progress-gated probe watchdog belong only in automated test images.
 
+Every userland driver and service must be restartable and updateable on a running system: stop it, ship a new
+build, and start it again with the same device grants, without rebooting. Its device must be quiesced (DMA and
+interrupts stopped) before the grants pass to the new instance, and its clients must reconnect rather than fail.
+A driver that only works when started at boot is unfinished; build its restart path along with the driver.
+
 Dross is one cross-platform OS with one set of applications. Don't give a machine, port or image its own app
 list or its own way to deploy: apps come from the shared program table and launcher registry, built for each
 architecture, and reach running machines through the shared tools (`dross/desktop/tools/ship.py`). Extend those

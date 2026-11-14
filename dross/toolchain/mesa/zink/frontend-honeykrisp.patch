@@ -144,24 +144,27 @@
  
  VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 -radv_GetInstanceProcAddr(VkInstance instance, const char *name);
-+hk_GetInstanceProcAddr(VkInstance instance, const char *name);
++dross_native_vkGetInstanceProcAddr(VkInstance instance, const char *name);
  VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
- vk_common_GetDeviceProcAddr(VkDevice device, const char *name);
+-vk_common_GetDeviceProcAddr(VkDevice device, const char *name);
++dross_native_vkGetDeviceProcAddr(VkDevice device, const char *name);
  
  PFN_vkGetInstanceProcAddr dross_zink_instance_proc_addr(void)
  {
 -    return radv_GetInstanceProcAddr;
-+    return hk_GetInstanceProcAddr;
++    return dross_native_vkGetInstanceProcAddr;
  }
  
  PFN_vkGetDeviceProcAddr dross_zink_device_proc_addr(void)
  {
 -    /* RADV installs Mesa's common implementation in its device dispatch
 -     * table. It applies the real device's API/extension checks; RADV has no
-+    /* Honeykrisp installs Mesa's common implementation in its device dispatch
-+     * table. It applies the real device's API/extension checks; Honeykrisp has no
-      * separate GetDeviceProcAddr definition behind its weak entrypoint. */
-     return vk_common_GetDeviceProcAddr;
+-     * separate GetDeviceProcAddr definition behind its weak entrypoint. */
+-    return vk_common_GetDeviceProcAddr;
++    /* The program's Vulkan driver module (toolchain/driver-module), through its
++     * native Vulkan: the driver's own vkGetDeviceProcAddr, which Zink takes
++     * before it has an instance. */
++    return dross_native_vkGetDeviceProcAddr;
  }
  
 -struct pipe_screen *dross_gl_zink_radv_screen(void)

@@ -14,7 +14,10 @@ extern void oscar_flush_failed(int);
 /* As in fsd: a flush begun is done before the next command, or when waited for. */
 int fsd_flush_wait(void) {if(!flush_pending)return 0;flush_pending=0;return flush_failed || fsync(disk)?EIO:0;}
 int fsd_flush_begin(void) {flushes++;int e=fsd_flush_wait();if(e)oscar_flush_failed(e);else flush_pending=1;return e;}
+/* What reached the device, as fsd's block requests would: requests and 512-byte sectors, by direction. */
+static long requests[2],sectors[2],largest[2];
 int fsd_blocks(int write,uint64_t at,uint32_t count,void *buf) {
+    requests[write!=0]++;sectors[write!=0]+=count;if(count>largest[write!=0])largest[write!=0]=count;
     int e=fsd_flush_wait();if(e){oscar_flush_failed(e);return e;}
     if(write && failed)return EIO;
     size_t len=(size_t)count*512;
@@ -138,6 +141,7 @@ int main(int argc,char **argv){
     if(!strcmp(argv[2],"format")){
         static const uint8_t uuid[16]={0x54,0x27,0xc8,0x68,0x97,0xce,0x40,0xd8,0x8a,0xda,0x0c,0xab,0x94,0xb3,0x57,0x36};
         ok(oscar_format(512,st.st_size/512,"dross-data",uuid));
+        printf("format requests: %ld writes (%ld KiB, largest %ld KiB), %ld reads (%ld KiB), %ld flushes\n",requests[1],sectors[1]/2,largest[1]/2,requests[0],sectors[0]/2,flushes);
         ok(oscar_mount(512,st.st_size/512,0));
         size_t n;ok(oscar_create("/home",0040755,0,0));ok(oscar_create("/home/note",0100644,0,0));
         ok(oscar_write("/home/note",0,"formatted by fsd",16,&n));assert(n==16);
@@ -202,6 +206,22 @@ int main(int argc,char **argv){
         char data[4];size_t n;ok(oscar_read("/keep",0,data,4,&n));assert(n==4 && !memcmp(data,"kept",4));
         assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("read-only after an unclean stop with orphans: ok");return 0;}
     if(!strcmp(argv[2],"sparse")){sparse_model(strtoul(argv[3],0,10));ok(oscar_unmount());return 0;}
+    /* A new filesystem's groups are initialized when first used (uninit_bg; ext4_mkfs.c init_bgs): more files than
+     * one group has inodes, and files larger than a group, over a disk whose inode tables still hold stale bytes. */
+    if(!strcmp(argv[2],"lazy-fill")){
+        ok(e);static unsigned char b[1<<20];size_t n;uint64_t end;char name[48];
+        ok(oscar_create("/many",0040755,0,0));
+        for(int i=0;i<20000;i++){
+            snprintf(name,sizeof name,"/many/f-%d",i);ok(oscar_create(name,0100644,0,0));
+            ok(oscar_write(name,0,name,strlen(name),&n));if(i%512==0)ok(oscar_maintain());
+        }
+        for(int f=0;f<3;f++){
+            snprintf(name,sizeof name,"/big-%d",f);int fd;ok(oscar_create(name,0100644,0,0));ok(oscar_open(name,2,&fd));
+            for(int k=0;k<200;k++){memset(b,f*7+k,sizeof b);ok(oscar_fd_write(fd,(uint64_t)k<<20,b,sizeof b,&n,&end));assert(n==sizeof b);if(k%16==0)ok(oscar_maintain());}
+            ok(oscar_close(fd));
+        }
+        ok(oscar_sync());ok(oscar_unmount());puts("lazy-fill: 20000 files and 600 MiB across groups");return 0;
+    }
     /* A file far larger than the journal: removing or shrinking it takes more transactions than one request can commit in a row. */
     /* Blocks with holes between them can't share an extent, so the tree needs two levels of index. Cutting across a
      * whole leaf changes an index block, in steps of CONFIG_MAX_TRUNCATE_SIZE, the later of which read it back. */

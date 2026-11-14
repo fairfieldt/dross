@@ -375,7 +375,7 @@ fn descriptor_ceiling_accepts_only_fixed_rw_and_ro_grants() {
     for window in WINDOWS {
         let resource_info = [
             8,
-            if window.writable { 0x13 } else { 0x31 },
+            if window.writable { 0x33 } else { 0x31 },
             PAGE_BYTES,
             2,
             0,
@@ -383,7 +383,7 @@ fn descriptor_ceiling_accepts_only_fixed_rw_and_ro_grants() {
         ];
         let memory_info = [
             1,
-            if window.writable { 0x1b } else { 0x39 },
+            if window.writable { 0x3b } else { 0x39 },
             PAGE_BYTES,
             0,
             0,
@@ -413,11 +413,10 @@ fn descriptor_ceiling_accepts_only_fixed_rw_and_ro_grants() {
             bad[index] = value;
             assert!(!memory(&bad, window));
         }
-        if window.writable {
-            let mut bad = resource_info;
-            bad[1] |= 0x20;
-            assert!(!resource(&bad, window), "RW grant has unnecessary DUP");
-        }
+        // Every grant carries DUPLICATE: init gives each start of the owner its own copy.
+        let mut bad = resource_info;
+        bad[1] &= !0x20;
+        assert!(!resource(&bad, window), "grant without DUP");
     }
 }
 

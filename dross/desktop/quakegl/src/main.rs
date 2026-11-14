@@ -4,6 +4,8 @@
 //! argument `-basedir` says where the player's data is.
 #[path = "../../quake/src/bin/oscar-quake/audio.rs"]
 mod audio;
+// oscar-quake's: QuakeGL uses its one-surface part, not the swapchain's surfaces.
+#[allow(dead_code)]
 #[path = "../../quake/src/bin/oscar-quake/platform.rs"]
 mod platform;
 
@@ -26,7 +28,7 @@ unsafe extern "C" {
 /// The window's Memory, for `gl.c`.
 #[unsafe(no_mangle)]
 pub extern "C" fn oscar_surface() -> *mut u8 {
-    platform::surface().0
+    platform::surface_at(0).expect("window surface").0
 }
 
 /// Waits for the window server to take the last frame. Zero if it hasn't in `ms`, and this frame should be dropped.
@@ -46,7 +48,8 @@ fn main() {
     let width = b.value_u64("width").map_or(WIDTH, |w| w as u32);
     let height = b.value_u64("height").map_or(HEIGHT, |h| h as u32);
     let window = Window::open(b.handle("window").expect("window capability"), width, height, "Quake").expect("Quake window");
-    platform::install(window);
+    // QuakeGL draws on the CPU into the one surface, free again at FrameDone.
+    platform::install(window, None);
     if let Some(stream) = b.handle("audio") {
         audio::install(stream);
     }

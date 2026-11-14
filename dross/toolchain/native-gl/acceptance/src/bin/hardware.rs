@@ -20,8 +20,8 @@ fn retain_custody(error: impl std::fmt::Debug) -> ! {
 
 fn main() {
     let boot = dross_host::take_bootstrap().expect("explicit native GPU bootstrap");
-    dross_native_honeykrisp::initialize(&boot).expect("fresh delegated native GPU connection");
-    let device = dross_native_honeykrisp::device().expect("successful native GPU initialization");
+    dross_native_vulkan::initialize(&boot).expect("fresh delegated native GPU connection");
+    let device = dross_native_gl::device().expect("successful native GPU initialization");
     let context = Context::hardware(
         device,
         Driver::ZinkHoneykrisp,

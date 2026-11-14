@@ -48,7 +48,8 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 base,
                 size: inventory::VIEW_BYTES,
             })),
-            rights::READ | rights::WRITE | rights::TRANSFER,
+            // DUPLICATE: init replays this capsule to each run of apple-audio's service.
+            rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE,
         ));
     }
     // Read-only Memory handle/view, deliberately not a Physical resource.
@@ -65,7 +66,7 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             inventory::PINCTRL_BASE,
             inventory::VIEW_BYTES,
         ))),
-        rights::READ | rights::MAP | rights::TRANSFER,
+        rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
     ));
     let (producer, consumer) = ChannelEnd::pair();
     producer

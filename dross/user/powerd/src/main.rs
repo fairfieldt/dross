@@ -87,12 +87,15 @@ fn main(boot: Handle) -> i32 {
             dross_rt::thread::sleep(Duration::from_secs(1));
         },
     };
-    // End-of-session restart/power-off: init's private request, the platform owner's private route.
-    let mut system = match (b.handle("system"), b.handle("smc-system")) {
-        (None, None) => None,
-        (Some(control), Some(smc)) => {
-            sys::channel_bind(control, wake, 1).expect("system wake");
-            Some(powerd::system::Service::new(control, smc).expect("private system routes"))
+    // End-of-session restart/power-off: init's private request, the platform owner's private route. `system/initctl`
+    // is init's control thread, for a root shell's `initctl reset` (powerd::system).
+    let mut system = match (b.handle("system"), b.handle("system/initctl"), b.handle("smc-system")) {
+        (None, None, None) => None,
+        (control, forced, Some(smc)) if control.is_some() || forced.is_some() => {
+            for channel in control.iter().chain(forced.iter()) {
+                sys::channel_bind(*channel, wake, 1).expect("system wake");
+            }
+            Some(powerd::system::Service::new(control, forced, smc).expect("private system routes"))
         }
         _ => {
             println!("powerd: incomplete system power route; restart and power-off unavailable");
@@ -121,7 +124,7 @@ fn main(boot: Handle) -> i32 {
     );
     let mut suspend = powerd::suspend::Coordinator::new();
     // `%lid-suspend=0`: closing the lid changes nothing (an image whose suspend hasn't been qualified on hardware).
-    let lid_suspend = b.value("lid-suspend") != Some("0");
+    let lid_suspend = cfg!(feature = "lid-test") || b.value("lid-suspend") != Some("0");
     // A press that resumes is followed by its release, which must not end the session.
     let mut swallow_release = false;
     for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()) {

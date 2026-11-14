@@ -30,6 +30,9 @@ pub fn connect(channel: Handle) -> Result<Handle, Error> {
     }
 }
 
+/// The bootstrap name of a channel to the GPU service's factory, which a parent may give a child (a compositor)
+/// so its driver can connect again if the service restarts. Not passed on by [`connections`].
+pub const FACTORY: &str = "gpu-factory";
 /// The bootstrap name of the Vulkan driver module a program is granted (toolchain/driver-module).
 pub const VULKAN_DRIVER: &str = "vulkan-driver";
 /// What a child gets of its parent's driver module: it can map and run it, and pass it on, never write it.

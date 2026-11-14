@@ -668,6 +668,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         resource.check(Kind::System, 0, 1)?;
         if n == sys::SYSTEM_RESET {
             drop(t);
+            // a[1]: the reason (`dross_abi::restart`). One this machine can't carry restarts nothing.
+            crate::power::set_restart_reason(a[1])?;
             #[cfg(feature = "apple-restart-qualification")]
             crate::power::reset();
             #[cfg(not(feature = "apple-restart-qualification"))]

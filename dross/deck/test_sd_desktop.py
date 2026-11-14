@@ -12,17 +12,17 @@ sd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sd)
 SOURCE = 'a' * 40
 IMAGE = b'qualified module source=' + SOURCE.encode()
-CONFIG = b'''mount data /data
+CONFIG = b'''mount root /disk
 channel disk
-broker @netadmin=admin/net @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files,source:files,net/connect:network
+broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop %rules/desktop=programs:files,files:files,source:files,net/connect:network
 native usbd @disk=block @ethernet=ethernet @seat=seat %width=1280 %height=800
-native fsd @disk=block @data=service @fsadmin=services @fsready=ready %files-root=/home %source-root=/src %epoch=$boot-epoch %writable=1
+native fsd @disk=block @root=service @fsadmin=services @fsready=ready %files-root=/home %programs-root=/oscar %epoch=$boot-epoch %source-root=/src %writable=1
 native usbd @seat=seat %controller=0x0404 %width=1280 %height=800
 require fsready 60000 7265616479
 native deck-watchdog @watchdog=resource/physical
 native oscar-session @keyboard=client/keyboard %mobile=1 @module/oscar-windowd-gpu=module/oscar-windowd-gpu
+service oscar-launcher %shipped=/oscar/bin/3/oscar-launcher @services=services @module/apps.conf=apps %source-path=/disk/src %quake=/disk/quake
 native oscar-keyboard @keyboard=window
-native oscar-launcher @services=services @module/apps.conf=apps %source-path=/data/src %quake=/data/quake
 '''
 
 
@@ -57,15 +57,16 @@ class ProductionTests(unittest.TestCase):
     def test_finite_still_starts_full_apps_but_returns_without_feeder(self):
         output = sd.sd_config(CONFIG, IMAGE, SOURCE, True).decode().splitlines()
         self.assertNotIn('native deck-watchdog @watchdog=resource/physical', output)
-        self.assertTrue(output[-3].startswith('native oscar-launcher '))
+        self.assertTrue(output[-3].startswith('native oscar-keyboard '))
+        self.assertTrue(any(line.startswith('service oscar-launcher ') for line in output))
         self.assertEqual(output[-2:], ['sleep 30000', 'reboot'])
 
     def test_captured_namespace_keeps_existing_source_and_home_paths(self):
         output = sd.sd_config(CONFIG, IMAGE, SOURCE, False, sd.state.NAMESPACE).decode()
         self.assertIn('%files-root=/' + sd.state.NAMESPACE + '/home', output)
         self.assertIn('%source-root=/' + sd.state.NAMESPACE + '/src', output)
-        self.assertIn('%source-path=/data/' + sd.state.NAMESPACE + '/src', output)
-        self.assertIn('%quake=/data/' + sd.state.NAMESPACE + '/quake', output)
+        self.assertIn('%source-path=/disk/' + sd.state.NAMESPACE + '/src', output)
+        self.assertIn('%quake=/disk/' + sd.state.NAMESPACE + '/quake', output)
 
     def test_wrong_or_unstamped_source_rejected(self):
         for source, image in [('b' * 40, IMAGE), (SOURCE, b'no source'), ('bad', IMAGE)]:
@@ -85,8 +86,8 @@ class ProductionTests(unittest.TestCase):
     def test_competing_block_owner_and_fixture_input_rejected(self):
         for config in [CONFIG + b'native other @disk=block\n',
                        CONFIG + b'reboot\n',
-                       CONFIG.replace(b'native oscar-launcher ', b'native limited '),
-                       CONFIG.replace(b'mount data /data', b'mount data /other')]:
+                       CONFIG.replace(b'service oscar-launcher ', b'native limited '),
+                       CONFIG.replace(b'mount root /disk', b'mount root /other')]:
             with self.assertRaises(ValueError):
                 sd.sd_config(config, IMAGE, SOURCE, False)
 
@@ -108,9 +109,9 @@ class ProductionTests(unittest.TestCase):
             root = Path(temporary)
             (root / 'home').mkdir()
             (root / 'home/note').write_text('saved')
-            (root / 'tools').symlink_to('/data/tools', target_is_directory=True)
+            (root / 'tools').symlink_to('/disk/tools', target_is_directory=True)
             record = sd.tree_manifest(root)
-            self.assertEqual((record['tools']['type'], record['tools']['target']), ('symlink', '/data/tools'))
+            self.assertEqual((record['tools']['type'], record['tools']['target']), ('symlink', '/disk/tools'))
             self.assertEqual(record['home/note']['bytes'], 5)
 
 

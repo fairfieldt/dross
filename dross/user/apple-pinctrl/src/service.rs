@@ -26,6 +26,10 @@ impl Session {
     pub fn adopt_last_id(&mut self, id: u64) {
         self.last_id = id;
     }
+    /// The client endpoint, to wake on its messages.
+    pub fn channel(&self) -> Option<Handle> {
+        self.channel
+    }
     pub fn connected(&self) -> bool {
         self.channel.is_some()
     }

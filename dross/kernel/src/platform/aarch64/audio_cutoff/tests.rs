@@ -503,3 +503,21 @@ fn j413_lease_renews_from_contiguous_captures_and_cuts_after_the_last() {
     assert_eq!(c.renew(1, e, gap, &mut io), Err(Error::Feedback));
     assert!(!io.high);
 }
+#[test]
+fn a_late_renewal_is_a_protocol_fault_and_a_later_pin_fault_replaces_it() {
+    let (mut c, mut io, e) = begun();
+    // Renewed with under the critical tail (1 us here) left: refused, cut, recorded.
+    io.now = c.deadline().unwrap() - 500;
+    let mut f = feedback();
+    f.gains_observed_ns = io.now;
+    assert_eq!(c.renew(1, e, f, &mut io), Err(Error::Expired));
+    assert!(!io.high);
+    assert_eq!(c.fault(), Some(Error::Expired));
+    assert!(protocol_only(c.fault().unwrap()));
+    // The next epoch's pin failure is what counts from then on.
+    let e2 = c.prepare_epoch(1, &mut io).unwrap();
+    io.bad_pin = true;
+    assert!(c.begin_muted_init(1, e2, &mut io).is_err());
+    assert_eq!(c.fault(), Some(Error::Hardware));
+    assert!(!protocol_only(Error::Hardware));
+}

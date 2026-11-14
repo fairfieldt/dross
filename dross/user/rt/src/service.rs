@@ -48,6 +48,14 @@ impl Service {
     pub fn start(&self) -> u64 {
         self.start
     }
+    /// A generation for something this run serves its clients (a disk, a buffer window, a session), never reused
+    /// within a boot: the run number above, the provider's own count below. A provider counting from 1 again in a
+    /// new run would otherwise hand a client a number it has already seen, and the client would keep a window or
+    /// state from the dead run (#2050's disk window, run 252). A client must treat any change as a new provider:
+    /// remount, map again, drop what it cached.
+    pub fn generation(&self, local: u32) -> u64 {
+        self.start << 32 | local as u64
+    }
     /// The stop channel, to wait on alongside other work.
     pub fn stop_channel(&self) -> Option<Handle> {
         self.stop

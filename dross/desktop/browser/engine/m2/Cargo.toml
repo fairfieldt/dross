@@ -27,7 +27,7 @@ url = { workspace = true }
 [target.'cfg(target_os = "dross")'.dependencies]
 dross-host = { path = "../../../../../../toolchain/host" }
 dross-c-runtime = { path = "../../../../../../toolchain/c-runtime" }
-dross-native-honeykrisp = { path = "../../../../../../toolchain/native-honeykrisp" }
+dross-native-vulkan = { path = "../../../../../../toolchain/native-vulkan" }
 dross-rt = { path = "../../../../../../user/rt", default-features = false }
 dross-sqlite = { path = "../../../../../../toolchain/sqlite" }
 rustls = { workspace = true, default-features = false }

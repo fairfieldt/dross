@@ -812,7 +812,9 @@ fn validate_tables(view: View, budget: &Budget, report: &mut Preflight) -> Resul
     Ok(())
 }
 
-fn run(b: &Bootstrap, report: &mut Preflight) -> Result<(), Error> {
+/// `adopt`: the owner restarted (RESTART.md), so the firmware an earlier run started must still be running
+/// with its handoff live; nothing is started.
+fn run(b: &Bootstrap, report: &mut Preflight, adopt: bool) -> Result<(), Error> {
     let inputs = Inputs::read(b)?;
     report.authority = Some(inputs);
     report.stage(Stage::MapViews);
@@ -838,6 +840,22 @@ fn run(b: &Bootstrap, report: &mut Preflight) -> Result<(), Error> {
     let before = snapshot(views, false)?;
     report.before = Some(before);
     log_snapshot("before", before);
+    if adopt {
+        if before.cpu_control & CPU_RUN == 0
+            || before.magic_ap != handoff::PPL_MAGIC
+            || before.magic_fw != handoff::PPL_MAGIC
+        {
+            return Err(Error::Busy);
+        }
+        report.asc_may_be_running = true;
+        let budget = Budget::new()?;
+        let mut waiting = Budget::new()?;
+        let guard = lock(views.handoff, &mut waiting)?;
+        admit_tables(views, &budget, report)?;
+        drop(guard);
+        report.stage(Stage::Complete);
+        return Ok(());
+    }
     // This probe admits only a fresh AP handoff. Unknown prior state is retained
     // for supervisor reset, never overwritten as a shortcut to initialization.
     if before.cpu_control & CPU_RUN != 0
@@ -885,26 +903,7 @@ fn run(b: &Bootstrap, report: &mut Preflight) -> Result<(), Error> {
     loop {
         let guard = lock(h, &mut budget)?;
         if h.read64(handoff::MAGIC_FW as u64)? == handoff::PPL_MAGIC {
-            report.handoff_ready = true;
-            // No logging while holding the peer's lock.
-            report.stage = Stage::FirmwareReady;
-            report.after = Some(snapshot(views, true)?);
-            empty_flush_records(h)?;
-            report.stage = Stage::TableAdmission;
-            validate_tables(views.tables, &budget, report)?;
-            let after = snapshot(views, true)?;
-            budget.check()?;
-            let earlier = report.after.unwrap();
-            report.after = Some(after);
-            if earlier.upper_root != after.upper_root
-                || earlier.context0 != after.context0
-                || earlier.active_contexts != after.active_contexts
-                || after.magic_ap != handoff::PPL_MAGIC
-                || after.magic_fw != handoff::PPL_MAGIC
-            {
-                return Err(Error::Busy);
-            }
-            report.table_links_validated = true;
+            admit_tables(views, &budget, report)?;
             drop(guard);
             report.stage(Stage::Complete);
             return Ok(());
@@ -914,12 +913,46 @@ fn run(b: &Bootstrap, report: &mut Preflight) -> Result<(), Error> {
     }
 }
 
+/// With the handoff lock held and the firmware ready: its tables are validated and must not change meanwhile.
+/// No logging while holding the peer's lock.
+fn admit_tables(views: Views, budget: &Budget, report: &mut Preflight) -> Result<(), Error> {
+    let h = views.handoff;
+    report.handoff_ready = true;
+    report.stage = Stage::FirmwareReady;
+    report.after = Some(snapshot(views, true)?);
+    empty_flush_records(h)?;
+    report.stage = Stage::TableAdmission;
+    validate_tables(views.tables, budget, report)?;
+    let after = snapshot(views, true)?;
+    budget.check()?;
+    let earlier = report.after.unwrap();
+    report.after = Some(after);
+    if earlier.upper_root != after.upper_root
+        || earlier.context0 != after.context0
+        || earlier.active_contexts != after.active_contexts
+        || after.magic_ap != handoff::PPL_MAGIC
+        || after.magic_fw != handoff::PPL_MAGIC
+    {
+        return Err(Error::Busy);
+    }
+    report.table_links_validated = true;
+    Ok(())
+}
+
 /// Consumes no bootstrap handles and allocates no DMA. The caller retains the
 /// hardware Bootstrap and this report; an ASC control attempt always requires
 /// supervisor watchdog reset, regardless of whether handoff/table admission passed.
 pub fn preflight(b: &Bootstrap) -> Preflight {
+    checked(b, false)
+}
+/// Preflight for a restarted owner (RESTART.md): the same views and table admission, on firmware that an
+/// earlier run started and handed over. Refuses an ASC that is not running with its handoff live.
+pub fn preflight_adopted(b: &Bootstrap) -> Preflight {
+    checked(b, true)
+}
+fn checked(b: &Bootstrap, adopt: bool) -> Preflight {
     let mut report = Preflight::new();
-    if let Err(error) = run(b, &mut report) {
+    if let Err(error) = run(b, &mut report, adopt) {
         report.error = Some(error);
     }
     if report.after.is_none() && report.asc_may_be_running {

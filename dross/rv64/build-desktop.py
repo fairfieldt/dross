@@ -32,6 +32,11 @@ def root(data):
         seen.add(name)
         return True
     with tarfile.open(path, 'w', format=tarfile.PAX_FORMAT) as tar:
+        # The catalog's command-line tools (curl, iperf3, ping...), first, so they win over the staged root's.
+        files, links = app_catalog.tool_root('five')
+        for name in [*files, *links]:
+            keep(name)
+        app_catalog.add_tools(tar, 'five', (files, links))
         # Mesa, what reaches gpud, and the player's data.
         for local, inside in [(OUTPUT / 'root/usr/lib', 'usr/lib'), (Path(data), 'root/quake/id1')]:
             for file in [Path(local), *sorted(Path(local).rglob('*'))]:

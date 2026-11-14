@@ -415,6 +415,63 @@ impl<'a> Engine<'a> {
             grows: VecDeque::new(),
         }
     }
+    /// What the next run must carry on from (RESTART.md): the id counter, which event and buffer slots are
+    /// taken, and the events seen per slot. Only with no job, operation or growth request outstanding.
+    /// What keeps the epoch from going to the next run now, for the log; None when it can.
+    pub fn not_ready_to_hand_over(&self) -> Option<&'static str> {
+        if self.busy() {
+            Some("a GPU operation or job is in flight")
+        } else if !self.grows.is_empty() {
+            Some("a TVB growth request is open")
+        } else if self.kit.has_queued() {
+            Some("firmware messages are queued")
+        } else {
+            self.space.borrow().not_ready_to_hand_over()
+        }
+    }
+    pub fn hand_over(&self, out: &mut dross_rt::service::Writer) -> Result<(), Error> {
+        if self.busy() || !self.grows.is_empty() {
+            return Err(Error::Busy);
+        }
+        out.u64(self.next);
+        let bits = |slots: &[bool]| {
+            slots
+                .iter()
+                .enumerate()
+                .fold([0u64; 2], |mut words, (n, taken)| {
+                    words[n / 64] |= u64::from(*taken) << (n % 64);
+                    words
+                })
+        };
+        for word in bits(&self.event_slots)
+            .into_iter()
+            .chain(bits(&self.buffer_slots))
+        {
+            out.u64(word);
+        }
+        for count in self.fired {
+            out.u64(count);
+        }
+        Ok(())
+    }
+    pub fn resume(&mut self, from: &mut dross_rt::service::Reader) -> Result<(), Error> {
+        let mut field = || from.u64().ok_or(Error::InvalidArgs);
+        self.next = field()?;
+        let words = [field()?, field()?, field()?, field()?];
+        if self.next == 0 || words[3] >> 63 != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        for (n, slot) in self.event_slots.iter_mut().enumerate() {
+            *slot = words[n / 64] >> (n % 64) & 1 != 0;
+        }
+        for (n, slot) in self.buffer_slots.iter_mut().enumerate() {
+            *slot = words[2 + n / 64] >> (n % 64) & 1 != 0;
+        }
+        for count in &mut self.fired {
+            *count = field()?;
+        }
+        Ok(())
+    }
     /// Whether an exclusive operation must wait: jobs or another operation run.
     pub fn busy(&self) -> bool {
         self.failed.is_some() || self.active.is_some() || !self.jobs.is_empty()

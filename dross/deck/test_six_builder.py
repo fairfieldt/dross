@@ -1,34 +1,53 @@
 #!/usr/bin/env python3
 """What deck/build-desktop.py --six puts in init.conf and the root. test-qemu.py --six-deck boots the same names."""
 import importlib.util
+import ipaddress
 from pathlib import Path
 import types
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('deck_desktop', Path(__file__).with_name('build-desktop.py'))
 desktop = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(desktop)
 
 
+def desktop_lines(module, **options):
+    """A desktop image's init.conf lines from desktop_conf, for a Deck unless `profile` says otherwise."""
+    fields = dict(profile='deck', address=ipaddress.IPv4Interface('192.168.0.206/24'), gateway=ipaddress.IPv4Address('192.168.0.1'),
+                  display_core=False, wifi_credentials=None, sd_data=False, source_sha='a' * 40, check=False, bench=False,
+                  s3_cycles=None, webb3=module.WEBB3_SERVER, webb3_at=None, proxy=None, data=True, trashcan=None,
+                  trashcan_in_place=False, full_check=False)
+    fields.update(options)
+    with patch.object(module, 'native_gpu_grants', return_value='@acpi-vfct=vfct'):
+        return module.desktop_conf(types.SimpleNamespace(**fields))
+
+
+def launcher(module, **options):
+    return next(line for line in desktop_lines(module, **options) if line.startswith('service oscar-launcher ')) + ' '
+
+
 class SixBuilderTests(unittest.TestCase):
     def test_fsd_and_the_launcher_name_one_place(self):
-        args = types.SimpleNamespace(data=True, six=True, wifi_credentials=None)
-        lines = desktop.network_driver_lines(args)
+        lines = desktop_lines(desktop, six=True)
         fsd = next(line for line in lines if line.startswith('native fsd'))
         self.assertIn('channel services', lines)
-        self.assertIn('@data=service', fsd)
-        self.assertIn('%files-root=/home %source-root=/src', fsd)
-        self.assertNotIn('%programs-root=', fsd)
+        self.assertIn('@root=service', fsd.split())
+        self.assertIn('%files-root=/home', fsd.split())
+        self.assertIn('%source-root=' + desktop.SOURCE_ON_DISK, fsd.split())
+        self.assertEqual(fsd.count('%source-root='), 1)
+        self.assertIn('%programs-root=/oscar', fsd.split())
         self.assertIn('@fsadmin=services @fsready=ready', fsd)
         # Cargo goes by when files changed: without this, what's saved looks older than what's built.
         self.assertIn('%epoch=$boot-epoch', fsd)
-        launcher = desktop.launcher_line(args, '')
-        self.assertIn('@module/oscar-six=module/oscar-six', launcher)
-        self.assertIn('@module/six-run=module/six-run', launcher)
-        self.assertIn('@services=services', launcher)
-        self.assertIn('@module/apps.conf=apps', launcher)
-        self.assertIn('%source-path=/data/src', launcher)
-        self.assertEqual('/data' + desktop.SOURCE_ON_DISK, desktop.SOURCE_PATH)
+        line = launcher(desktop, six=True)
+        # The programs come in the launcher's pack (desktop_graph.launcher_packs).
+        self.assertIn('@module/launcher-programs.pack=programs-pack', line)
+        self.assertIn('@services=services', line)
+        self.assertIn('@module/apps.conf=apps', line)
+        self.assertIn('%source-path=' + desktop.SOURCE_PATH + ' ', line)
+        self.assertEqual(line.count('%source-path='), 1)
+        self.assertEqual('/disk' + desktop.SOURCE_ON_DISK, desktop.SOURCE_PATH)
 
     def test_small_check_keeps_the_existing_layout(self):
         args = types.SimpleNamespace(data=True, wifi_credentials=None, check=True)
@@ -37,19 +56,21 @@ class SixBuilderTests(unittest.TestCase):
         self.assertNotIn('channel services', desktop.network_driver_lines(args))
 
     def test_full_desktop_has_every_app_without_tool_bundle(self):
-        args = types.SimpleNamespace(data=True, six=False, wifi_credentials=None)
-        line = desktop.launcher_line(args, '')
-        for name in desktop.package_apps.ship.PROGRAMS:
-            self.assertIn(f'@module/{name}=module/{name}', line)
+        line = launcher(desktop)
+        self.assertIn('@module/launcher-programs.pack=programs-pack', line)
+        self.assertIn('@module/launcher-fonts.pack=fonts-pack', line)
+        programs = {name: b'\x7fELF' for name in desktop.app_catalog.platform('deck').programs}
+        packed = desktop.desktop_graph.unpack(desktop.desktop_graph.launcher_packs('deck', programs)['launcher-programs.pack'])
+        self.assertEqual(set(packed), desktop.app_catalog.platform('deck').programs - {'oscar-tray'})
         self.assertIn('grant/oscar-webb3/ca', line)
         self.assertNotIn('grant/oscar-six/files', line)
 
     def test_links_reach_the_disk_and_replace_nothing(self):
         links = desktop.tool_links(['usr/bin/git', 'usr/bin/gcc', 'usr/bin/env', 'usr/lib/libz.so.1', 'usr/libexec/git-core/git-add'], {'usr/bin/env', 'usr/include'})
-        self.assertEqual(links['usr/bin/git'], '/data/tools/wrappers/git')
+        self.assertEqual(links['usr/bin/git'], '/disk/tools/wrappers/git')
         self.assertNotIn('usr/local', links)
-        self.assertEqual(links['usr/local/bin/cargo'], '/data/tools/wrappers/cargo')
-        self.assertEqual(links['usr/libexec/git-core'], '/data/tools/usr/libexec/git-core')
+        self.assertEqual(links['usr/local/bin/cargo'], '/disk/tools/wrappers/cargo')
+        self.assertEqual(links['usr/libexec/git-core'], '/disk/tools/usr/libexec/git-core')
         self.assertNotIn('usr/bin/env', links)
         self.assertNotIn('usr/include', links)
         self.assertNotIn('usr/lib/libz.so.1', links)

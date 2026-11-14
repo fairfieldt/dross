@@ -22,7 +22,7 @@ class StateTests(unittest.TestCase):
         return member(state.NAMESPACE, tarfile.DIRTYPE)
 
     def test_absolute_guest_link_is_preserved_without_traversal(self):
-        items = [self.root(), member(state.NAMESPACE + '/link', tarfile.SYMTYPE, '/data/' + state.NAMESPACE + '/src')]
+        items = [self.root(), member(state.NAMESPACE + '/link', tarfile.SYMTYPE, '/disk/' + state.NAMESPACE + '/src')]
         self.assertEqual(len(state.paths(items)), 2)
 
     def test_parent_escape_absolute_and_other_namespace_are_rejected(self):
@@ -46,15 +46,15 @@ class StateTests(unittest.TestCase):
     def test_runtime_only_rebases_known_configs_and_disk_links(self):
         source = io.BytesIO()
         with tarfile.open(fileobj=source, mode='w') as archive:
-            for name, data in [('etc/gitconfig', b'[safe]\n directory = /data/src\n'),
-                               ('etc/ld-musl-x86_64.path', b'/lib\n/data/tools/lib\n'),
-                               ('etc/tailscale.sh', b'state=/data/var/lib/tailscale\n'),
+            for name, data in [('etc/gitconfig', b'[safe]\n directory = /disk/src\n'),
+                               ('etc/ld-musl-x86_64.path', b'/lib\n/disk/tools/lib\n'),
+                               ('etc/tailscale.sh', b'state=/disk/var/lib/tailscale\n'),
                                ('root/.ssh/authorized_keys', b'public fixture'),
                                ('usr/share/user-note', b'preserve /data/src verbatim')]:
                 info = member(name)
                 info.size = len(data)
                 archive.addfile(info, io.BytesIO(data))
-            archive.addfile(member('usr/local/bin/cc', tarfile.SYMTYPE, '/data/tools/wrappers/cc'))
+            archive.addfile(member('usr/local/bin/cc', tarfile.SYMTYPE, '/disk/tools/wrappers/cc'))
         output, changed = state.rebase_root(source.getvalue())
         with tarfile.open(fileobj=io.BytesIO(output)) as archive:
             self.assertEqual(archive.extractfile('root/.ssh/authorized_keys').read(), b'public fixture')

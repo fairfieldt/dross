@@ -112,5 +112,5 @@ def has_service(entries, name):
         member = next((m for m in root.getmembers() if m.name.removeprefix('./') == PREFIX + name), None)
         if member is None or not member.isfile() or member.size == 0:
             return False
-    return any(words[:2] in (['native', '/' + PREFIX + name], ['native-check', '/' + PREFIX + name])
+    return any(words[:2] in (['native', '/' + PREFIX + name], ['native-check', '/' + PREFIX + name], ['service', '/' + PREFIX + name])
                for words in (line.split() for line in entries['init.conf'].decode(errors='replace').splitlines()))

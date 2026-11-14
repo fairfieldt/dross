@@ -243,32 +243,39 @@ impl Aop {
         if self.streaming {
             self.stop();
         }
+        // Ask each endpoint, then RTKit, to stop; none of it is needed for the halt that follows. On hallow
+        // endpoint 0x20 never acknowledges a shutdown (results/apple-m2/mic/restart-1).
+        let mut unanswered = Vec::new();
         for index in 0..afk::ENDPOINTS {
             let ep = afk::FIRST_ENDPOINT + index;
             if !self.endpoints[index as usize].started {
                 continue;
             }
             self.rt.send(ep, afk::SHUTDOWN);
-            let until = sys::after_ms(500);
-            while !self.endpoints[index as usize].stopped {
-                if sys::clock() >= until {
-                    fail!("endpoint {ep:#x} did not shut down")
+            let until = sys::after_ms(200);
+            while !self.endpoints[index as usize].stopped && sys::clock() < until {
+                if self.work().is_err() {
+                    break;
                 }
-                self.work()?;
                 pause();
+            }
+            if !self.endpoints[index as usize].stopped {
+                unanswered.push(ep);
             }
         }
         // The AP side quiesced, then the AOP asleep (Linux apple_rtkit_shutdown).
-        for (kind, state, name) in [(0xbu64, 0x10u16, "AP"), (6, 0x01, "AOP")] {
+        let mut asleep = true;
+        for (kind, state) in [(0xbu64, 0x10u16), (6, 0x01)] {
             self.rt.send(0, (kind << 52) | state as u64);
-            let until = sys::after_ms(1000);
-            while (if kind == 6 { self.rt.iop } else { self.rt.ap }) != state {
-                if sys::clock() >= until {
-                    fail!("RTKit did not take the {name} power state {state:#x}")
-                }
+            let until = sys::after_ms(500);
+            while (if kind == 6 { self.rt.iop } else { self.rt.ap }) != state && sys::clock() < until {
                 self.rt.work();
                 pause();
             }
+            asleep &= (if kind == 6 { self.rt.iop } else { self.rt.ap }) == state;
+        }
+        if !unanswered.is_empty() || !asleep {
+            println!("aop: halting without a full shutdown (endpoints unanswered {unanswered:x?}, asleep {asleep})");
         }
         w(asc, 0x44, r(asc, 0x44) & !0x10);
         if r(asc, 0x44) & 0x10 != 0 {
@@ -496,7 +503,13 @@ fn run(boot: &Bootstrap) -> Result<()> {
     let (nub, nub_size) = map("nub")?;
     let (admac, _) = map("admac")?;
     if r(asc, 0x44) & 0x10 != 0 {
-        fail!("the AOP is already running")
+        // The last owner ended without stopping it. The kernel disabled its DART streams then, so it has had
+        // no memory to reach; halt it, and it boots afresh below like one iBoot left stopped.
+        println!("aop: found the AOP running; halting it");
+        w(asc, 0x44, r(asc, 0x44) & !0x10);
+        if r(asc, 0x44) & 0x10 != 0 {
+            fail!("the AOP did not halt")
+        }
     }
     let (Some(authority), Some(device)) = (d.handle("dma"), d.value_u64("dma")) else { fail!("no DMA grant") };
     let space = DmaSpace::platform(authority, device, 16384).map_err(|e| alloc::format!("AOP DART: {e:?}"))?;

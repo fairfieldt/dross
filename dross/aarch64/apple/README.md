@@ -32,7 +32,7 @@ The existing Cruzer partition 2 mounts as ext4. A scoped 16 KiB write, readback,
 rename, fsync and removal passed, followed by a fresh read-only mount confirming
 that the test directory was gone. The writable app profile pins filesystem UUID
 `5427c868-97ce-40d8-8ada-0cab94b35735`; native app capabilities are confined to the
-new `/dross-m2/home` directory. Existing Deck files remain in place. A 64 KiB
+new `/home` directory. Existing Deck files remain in place. A 64 KiB
 persistence fixture passed an independent boot/readback with its exact SHA-256,
 then its temporary file and directory were removed. USB3/ATC takeover and hub hotplug remain open.
 

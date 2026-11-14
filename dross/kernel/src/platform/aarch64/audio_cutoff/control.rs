@@ -38,14 +38,15 @@ impl<A: LowActuator> EpochControl<A> for Mode {
     }
 }
 impl Mode {
-    /// The protected lease is closed with no fault ever recorded and AP88 reads
-    /// low now. Low-check leases stay single-use.
+    /// The protected lease is closed, no pin, clock or timer fault was ever
+    /// recorded (an owner's late or bad feedback is not one: its cut completed),
+    /// and AP88 reads low now. Low-check leases stay single-use.
     fn retirable(&self, io: &mut impl LowActuator) -> bool {
         match self {
             Self::Low(_) => false,
             Self::Protected(s) => {
                 matches!(s.phase(), core::Phase::Closed(_))
-                    && s.fault().is_none()
+                    && s.fault().is_none_or(core::protocol_only)
                     && io.read_latch() == Ok(false)
             }
         }
