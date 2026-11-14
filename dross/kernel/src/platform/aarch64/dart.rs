@@ -158,6 +158,21 @@ impl LegacyDomain {
                 }
                 streams.push(Stream { base, sid });
             }
+            if isp {
+                // The ISP's engines use several streams of each of its DARTs, all in the firmware's one address space:
+                // its firmware faulted with "no TTBR" on stream 15 of the second DART when only stream 0 was given the
+                // table (results/apple-m2/m2-camera/run-270-first-start-2). Give every stream of the three the table.
+                let bases: Vec<u64> = streams.iter().map(|s| s.base).collect();
+                for base in bases {
+                    let count = (io::read32(base + 12) & 0x1ff).min(32);
+                    for sid in 0..count {
+                        if !streams.iter().any(|s| s.base == base && s.sid == sid) {
+                            streams.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                            streams.push(Stream { base, sid });
+                        }
+                    }
+                }
+            }
             if !adopted { return Ok((streams, Table::new(usize::MAX)?)); }
             let [stream] = streams[..] else { return Err(Error::NotSupported); };
             let root = ttbr_root(io::read32(stream.base + 0x1400 + stream.sid as u64 * 4)).ok_or(Error::NotSupported)?;
@@ -488,7 +503,9 @@ pub fn handle_fault(source: u32) -> bool {
             // ISP starved the machine (results/apple-m2/m2-camera/run-1).
             let (error, address) = fault::block(sid, |at| io::read32(base + at), |at, value| io::write32(base + at, value));
             if first {
-                crate::println!("dart: blocked faulting group at {base:#x}, stream {sid}, error {error:#x}, IOVA {address:#x}");
+                // The stream that faulted is in the error word (bits 27:20); `sid` is the group's registered one.
+                crate::println!("dart: blocked faulting group at {base:#x}, stream {sid} (faulting stream {}), error {error:#x}, IOVA {address:#x}",
+                    error >> 20 & 0xff);
             }
         }
     }
