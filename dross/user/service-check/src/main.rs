@@ -25,11 +25,16 @@ fn main(boot: Handle) -> i32 {
     let start = service.start();
     match service.handoff() {
         Some(handoff) => {
-            let page = !handoff.handles.is_empty() && handoff.handles.iter().all(|&memory| holds_mark(memory));
+            // Read back through the typed Reader: words, then each page, checked against what was written.
+            let mut r = dross_rt::service::Reader::new(&handoff);
+            let words = r.bytes().map(|w| alloc::string::String::from(core::str::from_utf8(w).unwrap_or("?")));
+            let mut pages = alloc::vec::Vec::new();
+            while let Some(page) = r.handle() { pages.push(page); }
+            let page = !pages.is_empty() && r.done() && pages.iter().all(|&memory| holds_mark(memory));
             println!(
                 "service-check: start {start}, handoff {:?} with {} handles, page {}",
-                core::str::from_utf8(&handoff.bytes).unwrap_or("?"),
-                handoff.handles.len(),
+                words.as_deref().unwrap_or("?"),
+                pages.len(),
                 if page { "intact" } else { "missing" }
             );
         }
@@ -56,9 +61,15 @@ fn main(boot: Handle) -> i32 {
         if service.stop_requested() {
             // `%handoff-pages=N`: that many pages, to cross one message's handle limit.
             let pages = b.value_u64("handoff-pages").unwrap_or(1).max(1);
-            let memory: alloc::vec::Vec<Handle> = (0..pages).map(|_| marked()).collect();
-            let words = alloc::format!("from start {start}");
-            match service.stopped(words.as_bytes(), &memory) {
+            let mut w = dross_rt::service::Writer::default();
+            w.bytes(alloc::format!("from start {start}").as_bytes());
+            for _ in 0..pages { w.handle(marked()); }
+            // `%handoff-bad=N`: run N puts in a handle it cannot transfer; the handoff must be refused whole.
+            if b.value_u64("handoff-bad") == Some(start) {
+                let page = marked();
+                w.handle(sys::dup(page, dross_abi::rights::READ | dross_abi::rights::MAP).expect("untransferable copy"));
+            }
+            match service.stopped(&w.bytes, &w.handles) {
                 Ok(()) => println!("service-check: stopped, handing over"),
                 Err(error) => println!("service-check: could not hand over: {error:?}"),
             }
