@@ -68,14 +68,8 @@ class Camera(unittest.TestCase):
         self.assertIn('%rules/camcheck=camera:camera,camera/status:camera,files:files ', line(text, 'broker '))
         self.assertNotIn('files:files @camdenied', line(configure(camera_check=''), 'broker '))
 
-    def test_capture_test_serves_nothing(self):
-        text = configure(camera_test='%frames=8 %sessions=2')
-        self.assertTrue(line(text, 'native apple-isp ').endswith('=calibration %frames=8 %sessions=2'))
-        self.assertNotIn('camadmin', text)
-        self.assertNotIn('camera:camera', text)
-
     def test_every_image_serves_the_camera(self):
-        # No option leaves the camera out; --camera-test puts the driver's own capture in the service's place.
+        # No option leaves the camera out or puts anything in its service's place.
         text = configure()
         for word in ['apple-isp', 'camera:camera', 'camadmin']:
             self.assertIn(word, text)

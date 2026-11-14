@@ -44,14 +44,12 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, brow
                         wifi_check=False, dcp='', screenshot_port=None,
                         vkcheck=False, observe=0, mic_check=None, quake_demo=None,
                         wifi_netd='shared', soak_minutes=30, lid_suspend=True, mic_restart=False,
-                        camera_test=None, camera_check=None, camera_settings='', boot_update=False, tailscale=False,
+                        camera_check=None, camera_settings='', boot_update=False, tailscale=False,
                         writable_root=None, format_replace=None, bluetooth_check=False):
     """This builder's options as hallow's feature groups and values (desktop/oscar/platforms/hallow.toml). Every image
     is the whole machine and the whole catalog: the GPU (the AGX owner, its Vulkan driver, the compositor on it), Wi-Fi
     and Bluetooth, speaker audio, the microphones, the camera and the display service are always on, so a test image is
-    the standard image plus its change. What's left are checks and settings; `camera_test` puts the driver's own
-    capture test in the camera service's place for that run."""
-    camera = camera_test is None
+    the standard image plus its change. What's left are checks and settings: nothing replaces a standard service."""
     soak = wifi_check == 'soak'
     separate = wifi_netd == 'separate'
     chosen = {name for name, on in [
@@ -61,7 +59,7 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, brow
         ('vkcheck', vkcheck), ('gpu-session', True), ('vkcheck-driver', vkcheck), ('quake-demo', bool(quake_demo)),
         ('browser-url', bool(browser_url)), ('browser-start', bool(browser_url) and 'browser' in start.split(',')),
         ('screenshot', bool(screenshot_port)), ('no-lid-suspend', not lid_suspend), ('observe', bool(observe)),
-        ('mic-restart', mic_restart and mic_check is not None), ('camera', camera), ('camera-test', not camera and camera_test is not None),
+        ('mic-restart', mic_restart and mic_check is not None), ('camera', True),
         ('camera-check', camera_check is not None), ('boot-update', boot_update), ('tailscale', tailscale),
         ('bluetooth', True), ('bluetooth-check', bluetooth_check)] if on}
     values = {'ip': address.ip, 'prefix': address.network.prefixlen, 'dns': dns,
@@ -79,7 +77,7 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, brow
                           if mic_check is not None else '', 'mic_ms': mic_check,
               'dcp': dcp, 'quake_demo': quake_demo, 'browser_url': browser_url, 'screenshot_port': screenshot_port,
               'observe_ms': observe * 1000, 'root_prefix': PREFIX, 'camera_settings': camera_settings or '',
-              'camera_test': camera_test or '', 'camera_check': camera_check or '',
+              'camera_check': camera_check or '',
               # With writable storage the camera check can save a frame where programs keep their files.
               'camera_files': ',files:files' if writable_root else ''}
     return chosen, values
@@ -94,7 +92,7 @@ def carries(modules, program):
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, browser_url=None,
                   wifi_check=False, dcp='', screenshot_port=None, vkcheck=False, observe=0,
                   mic_check=None, mic_restart=False, quake_demo=None, wifi_netd='shared', soak_minutes=30,
-                  lid_suspend=True, tailscale=False, camera_test=None, camera_check=None, camera_settings='',
+                  lid_suspend=True, tailscale=False, camera_check=None, camera_settings='',
                   boot_update=False, source_sha=None, read_only=False, format_replace=None, chosen_out=None,
                   bluetooth_check=False):
     """Hallow's init.conf: the one desktop graph (desktop/tools/desktop_graph.py) with this machine's devices. `base` is
@@ -103,15 +101,13 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     if writable_root not in (None, desktop_graph.FILES_ROOT):
         raise ValueError(f'the user\'s files are at {desktop_graph.FILES_ROOT} on every data disk')
     launcher = next((line for line in base.splitlines() if line.split()[1:2] == ['oscar-launcher']), '')
-    # The browser's grants name it whether it comes as its own module or in the launcher's programs pack. Every image
-    # carries it: a base built without it is refused, not shipped with an app fewer.
-    if 'oscar-browser-window' not in launcher:
-        raise ValueError('the base desktop has no browser: build it with --browser ELF --browser-roots PEM')
+    # The browser's checked asset grants come from the base's launcher line. Whether the base carries the browser at all
+    # is main's check (carries: its own module or in the launcher's programs pack), not this line's words.
     extra = ' '.join(word for word in launcher.split() if word.startswith(('@module/tls-roots.pem=', '@module/NotoSans-', '%asset-', '%font-')))
     chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, browser_url,
                                          wifi_check, dcp, screenshot_port, vkcheck, observe, mic_check,
                                          quake_demo, wifi_netd, soak_minutes, lid_suspend, mic_restart,
-                                         camera_test, camera_check, camera_settings, boot_update, tailscale, writable_root,
+                                         camera_check, camera_settings, boot_update, tailscale, writable_root,
                                          format_replace, bluetooth_check)
     if chosen_out is not None:
         chosen_out.update(chosen)
@@ -159,9 +155,6 @@ def main():
     parser.add_argument('--camera-check', nargs='?', const='', metavar='SETTINGS',
                         help='run camera-check against the camera service; SETTINGS are its %%key=value options, '
                              'e.g. "%%frames=60 %%mode=0"')
-    parser.add_argument('--camera-test', metavar='SETTINGS',
-                        help='for this run, the driver captures by itself in the camera service\'s place, logs frame '
-                             'statistics and exits; SETTINGS are its %%key=value options, e.g. "%%frames=8 %%sessions=2"')
     parser.add_argument('--camera-daemon', type=Path, default=Path('/usr/sbin/appleh13camerad'),
                         help='macOS camera daemon holding the IMX558 calibration file (macOS keeps it here)')
     parser.add_argument('--wifi-netd', choices=['shared', 'separate'], default='shared',
@@ -204,7 +197,7 @@ def main():
         parser.error('--browser-url takes an absolute http(s) URL without spaces')
     # The whole machine, always: no option leaves a device out. What each needs must be here, or no image.
     args.wifi = args.bluetooth = args.mic = True
-    args.camera = args.camera_test is None
+    args.camera = True
     args.audio = args.speaker_model
     args.dcp = args.dcp_settings
     for what, path in [('the speaker model (--speaker-model)', args.speaker_model), ('Wi-Fi firmware (--wifi-firmware)', args.wifi_firmware),
@@ -218,8 +211,6 @@ def main():
         parser.error('--mic-restart-check needs --mic-check')
     if args.mic_check is not None and not 100 <= args.mic_check <= 5000:
         parser.error('--mic-check takes 100 to 5000 ms')
-    if args.camera_test is not None and args.camera_check is not None:
-        parser.error('--camera-check checks the camera service, which --camera-test replaces for its run.')
     if args.gateway not in args.address.network:
         parser.error('Gateway must be on the selected wired subnet.')
     if args.writable_files_root is not None:
@@ -268,8 +259,8 @@ def main():
                      '--browser ELF --browser-roots PEM (cargo xtask image hallow does).')
     native = ROOT / 'target/aarch64-unknown-none/release'
     services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd', 'apple-agxd']
-                + ['apple-pmgr', 'apple-dcpd', 'apple-isp']
-                + (['apple-ans'] if args.boot_update else []))
+                # The internal SSD's owner too: every image has the system disk (Wi-Fi's networks, Tailscale's state).
+                + ['apple-pmgr', 'apple-dcpd', 'apple-isp', 'apple-ans'])
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                     '--config', 'profile.release.debug=0', *[a for name in services for a in ('-p', name)]],
                    cwd=ROOT, check=True)
@@ -328,7 +319,7 @@ def main():
                    mic_restart=args.mic_restart_check, quake_demo=args.quake_demo,
                    wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
                    lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale,
-                   camera_test=args.camera_test, camera_check=args.camera_check, camera_settings=args.camera_settings,
+                   camera_check=args.camera_check, camera_settings=args.camera_settings,
                    boot_update=args.boot_update, read_only=args.read_only_disk,
                    format_replace=str(args.format_data_disk) if args.format_data_disk else None,
                    bluetooth_check=args.bluetooth_check)
@@ -399,7 +390,7 @@ def main():
         target = directory / 'camera-check'
         target.write_bytes(compact((native / 'camera-check').read_bytes()))
         modules['camera-check'] = target
-    if args.camera or args.camera_test is not None:
+    if args.camera:
         sys.path.insert(0, str(ROOT / 'aarch64/apple'))
         from camera_calibration import calibration
         camera_calibration, camera_record = calibration(args.camera_daemon)
@@ -488,7 +479,7 @@ def main():
         'usb_format_replacing': str(args.format_data_disk) if args.format_data_disk else None,
         'network': str(args.address), 'start': args.start, 'mic': mic, 'mic_check': args.mic_check, 'browser_url': args.browser_url, 'dcp': args.dcp,
         'bluetooth_firmware': bluetooth_record,
-        'camera': args.camera, 'camera_test': args.camera_test, 'camera_check': args.camera_check,
+        'camera': args.camera, 'camera_check': args.camera_check,
         'camera_calibration': camera_record,
         'windowd_gpu': hashlib.sha256(args.windowd_gpu.read_bytes()).hexdigest(),
         'quake': hashlib.sha256(args.quake.read_bytes()).hexdigest(),

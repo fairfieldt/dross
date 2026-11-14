@@ -23,8 +23,8 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS
   hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle, always the whole machine and the whole catalog: the
            AGX owner, the Honeykrisp driver module, the compositor on the GPU and the native vkQuake
-           (desktop/gpu/build-m2.py --quake), Wi-Fi and Bluetooth, speaker audio (--speaker-model FILE, default
-           ../target/apple-m2/audio/model-native/.../dross-speaker-model from toolchain/speaker-safety/qualify.py),
+           (desktop/gpu/build-m2.py --quake), Wi-Fi and Bluetooth, speaker audio (--speaker-model FILE, default the audio lane's
+           ~/dev/dross/results/apple-m2/20261110-preflight/audio/speaker-model-3d7093e7/dross-speaker-model),
            the microphones, the camera, the display service, and the Servo browser. --quake-data DIR (pak0.pak); --browser ELF
            (default desktop/browser/target/m2/oscar-browser-window, where desktop/browser/tools/build-m2.py --bin
            oscar-browser-window leaves it) and
@@ -32,8 +32,7 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
            aarch64/apple/desktop.py (--address IP/PREFIX --gateway IP, its storage options, --dcp-settings SETTINGS
            for the display service, its checks such as --mic-check [MS], --wifi-check, --camera-check); --gpu-check runs
            oscar-vkcheck at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake);
-           --camera for the built-in camera and the Camera program, with --camera-check [SETTINGS] to exercise
-           the service, or --camera-test SETTINGS for a capture by the driver alone
+           camera checks run through the camera service (--camera-check [SETTINGS])
 
   --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)
 
@@ -340,7 +339,7 @@ fn aarch64(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
 /// with the trackpad firmware fetched once per tree (aarch64/apple/firmware.py).
 fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let data = b.o.quake_data.clone().ok_or("hallow needs --quake-data DIR, holding the player's pak0.pak")?;
-    for gone in ["--agx", "--wifi", "--mic", "--camera", "--audio", "--no-bluetooth", "--dcp"] {
+    for gone in ["--agx", "--wifi", "--mic", "--camera", "--camera-test", "--audio", "--no-bluetooth", "--dcp"] {
         if b.o.rest.iter().any(|a| a == gone) {
             return Err(format!("{gone} is gone: every hallow image is the whole machine (desktop.py's --dcp-settings, \
                 --speaker-model and the checks remain)"));
@@ -358,9 +357,10 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
         return Err(format!("no certificate roots for the browser at {}: give --browser-roots PEM", roots.display()));
     }
     // And the whole machine: the speakers' safety model, built outside the image (toolchain/speaker-safety/qualify.py).
-    let top = b.root.parent().map(PathBuf::from).unwrap_or_else(|| b.root.clone());
-    let speaker_model = b.o.speaker_model.clone()
-        .unwrap_or_else(|| top.join("target/apple-m2/audio/model-native/aarch64-unknown-dross/release/dross-speaker-model"));
+    // By default the one the audio lane keeps for every build, which integration's apple-audio expects (#2024).
+    let home = PathBuf::from(std::env::var("HOME").map_err(|e| e.to_string())?);
+    let speaker_model = b.o.speaker_model.clone().unwrap_or_else(|| home.join(
+        "dev/dross/results/apple-m2/20261110-preflight/audio/speaker-model-3d7093e7/dross-speaker-model"));
     if !speaker_model.is_file() {
         return Err(format!("hallow images have the whole machine, and there is no speaker model at {}: build it with \
             toolchain/speaker-safety/qualify.py (its README), or give --speaker-model FILE", speaker_model.display()));
