@@ -45,7 +45,6 @@ const CMD_RUN: u32 = 1;
 const CMD_RESET: u32 = 1 << 1;
 const CMD_INTE: u32 = 1 << 2;
 const STS_HALTED: u32 = 1;
-const STS_EVENT_INTERRUPT: u32 = 1 << 3;
 const STS_NOT_READY: u32 = 1 << 11;
 
 const PORT_CONNECTED: u32 = 1;
@@ -289,21 +288,6 @@ impl Xhci {
     }
 
     /// The next event, if the controller has posted one.
-    /// Rearms the interrupter at the end of a service pass, as Linux's xhci_irq ends: the event interrupt cleared in
-    /// USBSTS, Event Handler Busy cleared by writing the dequeue pointer back with EHB set (whether or not this pass
-    /// consumed an event), and the interrupter's pending bit cleared. The controller sets EHB with each interrupt and
-    /// raises no further one while it stays set. Clearing it only when an event was consumed left it set after an
-    /// interrupt whose events an earlier pass had already taken, so the next events waited for the 100 ms timeout:
-    /// on hallow every timeout found an event posted while IMAN showed no interrupt pending
-    /// (results/apple-m2/m2-usb3/run-3-252).
-    fn rearm(&self) {
-        self.opw(USBSTS, STS_EVENT_INTERRUPT);
-        let erdp = self.events.iova + (self.ev_idx * 16) as u64 | 1 << 3;
-        self.m.write32(self.rt + 0x20 + 0x18, erdp as u32);
-        self.m.write32(self.rt + 0x20 + 0x1c, (erdp >> 32) as u32);
-        self.m.write32(self.rt + 0x20, 0b11);
-    }
-
     fn poll_event(&mut self) -> Option<Trb> {
         if let Some((last, longest)) = &mut self.attach_gap {
             let now = sys::clock();
@@ -358,8 +342,8 @@ impl Xhci {
                 return None;
             }
             if self.input_live && let Some(seat) = &mut self.seat {seat.repeat();}
-            // Rearm the interrupter, then wait for the next interrupt (or poll every 10 ms).
-            self.rearm();
+            // Clear the interrupter's pending bit, then wait for the next MSI (or poll every 10 ms).
+            self.m.write32(self.rt + 0x20, 0b11);
             let _ = self.irq.wait(sys::after_ms(10).min(end));
         }
     }
@@ -1421,7 +1405,7 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>) -> i32 {
             network.poll(&x);
             x.network = Some(network);
         }
-        x.rearm();
+        x.m.write32(x.rt + 0x20, 0b11);
         // A held key repeats on time; otherwise wait for the controller.
         let next = x.seat.as_mut().and_then(|s| s.repeat());
         let _ = x.irq.wait(next.unwrap_or(sys::after_ms(100)).min(sys::after_ms(100)));
@@ -1478,7 +1462,8 @@ impl Native {
             self.x.event(&t);
         }
         if let Some(seat)=&mut self.x.seat {seat.repeat();}
-        self.x.rearm();
+        self.x.opw(USBSTS,8);
+        self.x.m.write32(self.x.rt+0x20,3);
     }
     pub fn wait(&self,deadline:u64) {let _=self.x.irq.wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool) {self.x.seen}
