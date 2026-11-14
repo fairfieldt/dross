@@ -48,6 +48,7 @@ pub const ENOMEM: Errno = 12;
 pub const EACCES: Errno = 13;
 pub const EFAULT: Errno = 14;
 pub const EIO: Errno = 5;
+pub const ENXIO: Errno = 6;
 pub const EEXIST: Errno = 17;
 pub const ENOTDIR: Errno = 20;
 pub const EISDIR: Errno = 21;

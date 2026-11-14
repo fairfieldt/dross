@@ -1010,10 +1010,14 @@ pub(super) fn opened(p: &Process, app: &str, flags: u32) -> Result<Arc<File>, Er
         return Err(ENOENT);
     }
     let command = super::unix::procfs::comm(p);
+    // Each outcome its own error, which open.sh tells apart: not in the list, no session, no answer in time, or the
+    // app didn't start.
     match crate::qemu::request_open(app, &command, p.pid()) {
         Some(0) => open_path("/dev/null", flags),
         Some(status) if status == dross_rt::Error::NotFound as i32 => Err(ENOENT),
-        _ => Err(EACCES),
+        Some(status) if status == dross_rt::Error::TimedOut as i32 => Err(ETIMEDOUT),
+        None => Err(ENXIO),
+        Some(_) => Err(EIO),
     }
 }
 
