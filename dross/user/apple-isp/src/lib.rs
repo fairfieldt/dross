@@ -146,6 +146,31 @@ impl Command {
 }
 
 /// Commands, each with the reply length the firmware is asked for (zero: none).
+/// The camera's exposure and colour settings: the camera service's controls (user/camera's `Controls`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Controls {
+    pub auto_exposure: bool,
+    pub scene_white_balance: bool,
+    /// The frame rate may fall to half in the dark, for longer exposures.
+    pub low_light: bool,
+    pub flicker_hz: u32,
+}
+impl Default for Controls {
+    fn default() -> Self {
+        Self { auto_exposure: true, scene_white_balance: true, low_light: true, flicker_hz: 60 }
+    }
+}
+impl Controls {
+    pub fn valid(&self) -> bool {
+        matches!(self.flicker_hz, 50 | 60)
+    }
+}
+/// Auto-exposure's frame-rate limits, in 1/256 frames a second: 30, and 15 with low light (Linux's values).
+pub const FRAME_RATE_MAX: u32 = 7680;
+pub fn frame_rate_min(controls: &Controls) -> u32 {
+    if controls.low_light { FRAME_RATE_MAX / 2 } else { FRAME_RATE_MAX }
+}
+
 pub mod command {
     use super::{Command, META_BYTES, POOL_BUFFERS, t8112};
     pub fn start() -> (Command, usize) { (Command::new(0x0000, 0xc), 0) }
@@ -182,6 +207,12 @@ pub mod command {
     }
     pub fn sbs_enable(c: u32, on: bool) -> (Command, usize) { (channel(0x013b, 0x10, c).u32(0xc, on as u32), 0) }
     pub fn ae_frame_rate_max_set(c: u32, rate: u32) -> (Command, usize) { (channel(0x0208, 0x10, c).u32(0xc, rate), 0) }
+    /// Auto-exposure on and off (opcodes from Asahi's isp-cmd.h; Linux never sends them).
+    pub fn ae_start(c: u32) -> (Command, usize) { (channel(0x0200, 0xc, c), 0) }
+    pub fn ae_stop(c: u32) -> (Command, usize) { (channel(0x0201, 0xc, c), 0) }
+    /// The lights' mains frequency in Hz, for auto-exposure to avoid their flicker.
+    pub fn ae_flicker_frequency_set(c: u32, hz: u32) -> (Command, usize) { (channel(0x8212, 0x10, c).u32(0xc, hz), 0) }
+    pub fn semantic_awb_enable(c: u32, on: bool) -> (Command, usize) { (channel(0x0b18, 0x10, c).u32(0xc, on as u32), 0) }
     pub fn ae_frame_rate_min_set(c: u32, rate: u32) -> (Command, usize) { (channel(0x020a, 0x10, c).u32(0xc, rate), 0) }
     pub fn ae_stability_set(c: u32, value: u32) -> (Command, usize) { (channel(0x021a, 0x10, c).u32(0xc, value), 0) }
     pub fn ae_stability_to_stable_set(c: u32, value: u32) -> (Command, usize) { (channel(0x0229, 0x10, c).u32(0xc, value), 0) }

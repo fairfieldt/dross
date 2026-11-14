@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Client for a camera connection from the broker's `camera` (or `camera/status`, which only answers
 //! `status`). One request at a time; a failed or malformed exchange retires the client.
-use crate::{Error, FrameInfo, Mode, Result, Status, wire::{Reply, ReplyPacket, Request, RequestPacket, decode_reply, encode_request}};
+use crate::{Controls, Error, FrameInfo, Mode, Result, Status, wire::{Reply, ReplyPacket, Request, RequestPacket, decode_reply, encode_request}};
 use alloc::vec::Vec;
 use dross_abi::vm;
 use dross_rt::{Handle, deadline::Deadline, owned::OwnedHandle, sys};
@@ -108,6 +108,19 @@ impl Camera {
     pub fn frame(&mut self, wait_ms: u32, deadline: Deadline) -> Result<FrameInfo> {
         match self.call(Request::Frame(wait_ms), deadline)?.0 {
             Reply::Frame(info) => Ok(info),
+            _ => Err(Error::Malformed),
+        }
+    }
+    pub fn controls(&mut self, deadline: Deadline) -> Result<Controls> {
+        match self.call(Request::Controls, deadline)?.0 {
+            Reply::Controls(controls) => Ok(controls),
+            _ => Err(Error::Malformed),
+        }
+    }
+    /// Changes the camera's controls; returns them as the camera now has them.
+    pub fn set_controls(&mut self, controls: Controls, deadline: Deadline) -> Result<Controls> {
+        match self.call(Request::SetControls(controls), deadline)?.0 {
+            Reply::Controls(controls) => Ok(controls),
             _ => Err(Error::Malformed),
         }
     }

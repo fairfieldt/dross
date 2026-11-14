@@ -2,7 +2,7 @@
 //! Serves `camera` and `camera/status` through the broker. `poll` never blocks, so the camera's owner
 //! calls it from its own loop. One client streams at a time; when it stops, or its connection closes,
 //! the backend is told to stop, so the camera is never left on for a client that has gone.
-use crate::{Error, FrameInfo, MAX_BUFFERS, Mode, Result, SERVICE, STATUS_SERVICE, Status,
+use crate::{Controls, Error, FrameInfo, MAX_BUFFERS, Mode, Result, SERVICE, STATUS_SERVICE, Status,
     wire::{Reply, ReplyPacket, Request, decode_request, encode_reply}};
 use alloc::vec::Vec;
 use dross_rt::{Handle, deadline::{Deadline, Duration}, owned::{self, Channel, OwnedHandle}, protocol::{directory, schema}, sys};
@@ -20,6 +20,10 @@ pub trait Backend {
     fn release(&mut self, buffer: u32);
     /// Stops capturing and turns the camera off. Buffers already shared stay readable.
     fn stop(&mut self);
+    /// The camera's controls. A camera without any reports the defaults and refuses changes.
+    fn controls(&self) -> Controls { Controls::default() }
+    /// Changes the controls, at once if a session is on and for later sessions. Returns them as they now are.
+    fn set_controls(&mut self, _controls: Controls) -> Result<Controls> { Err(Error::Unsupported) }
 }
 
 struct Client {
@@ -99,6 +103,8 @@ impl Server {
             Request::Status => (Some(Ok(Reply::Status(Status { streaming: self.stream.is_some(), frames: self.frames }))), none),
             _ if !control => (Some(Err(Error::Denied)), none),
             Request::Describe => (Some(Ok(Reply::Describe(backend.modes()))), none),
+            Request::Controls => (Some(Ok(Reply::Controls(backend.controls()))), none),
+            Request::SetControls(controls) => (Some(backend.set_controls(controls).map(Reply::Controls)), none),
             Request::Start(_) if mine => (Some(Err(Error::BadState)), none),
             Request::Start(_) if self.stream.is_some() => (Some(Err(Error::Busy)), none),
             Request::Start(index) => {
