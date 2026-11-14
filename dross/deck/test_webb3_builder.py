@@ -32,9 +32,8 @@ class Webb3BuilderTests(unittest.TestCase):
         line = launcher(desktop)
         self.assertIn('%webb3=webb3.tdf.sh:443 ', line)
         self.assertNotIn('%webb3-at=', line)
-        # Tailscale's SOCKS proxy on the machine, as on every desktop.
-        self.assertEqual(line.count('%proxy='), 1)
-        self.assertIn('%proxy=127.0.0.1:1055 ', line)
+        # No proxy: netd resolves the name and tailscale0 reaches it.
+        self.assertNotIn('%proxy=', line)
         self.assertIn('grant/oscar-webb3/ca', line)
         self.assertNotIn('grant/oscar-webb3/key', line)
 
