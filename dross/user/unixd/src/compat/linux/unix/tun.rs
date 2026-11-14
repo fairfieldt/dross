@@ -42,6 +42,8 @@ struct Attached {
     up: AtomicBool,
     /// Packets read and written, writes refused because netd's channel was full, and what netd sent that wasn't a packet.
     counts: [AtomicU64; 4],
+    /// DIAGNOSTIC: read calls, reads that found nothing, polls, polls that found it readable.
+    diag: [AtomicU64; 4],
 }
 /// The attached TUN files, by name, for what rtnetlink sets on their links.
 static ATTACHED: Mutex<Vec<Weak<Attached>>> = Mutex::new(Vec::new());
@@ -52,8 +54,10 @@ pub fn diag() -> alloc::string::String {
     for a in ATTACHED.lock().iter().filter_map(Weak::upgrade) {
         let [read, written, full, bad] = a.counts.each_ref().map(|c| c.load(Ordering::Relaxed));
         let (bits, actual, waiters, watched) = a.endpoint.signals().diag();
+        let [calls, empty, polls, pollin] = a.diag.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let [changes, notified] = a.endpoint.signals().diag_counts.each_ref().map(|c| c.load(Ordering::Relaxed));
         out.push_str(&alloc::format!(
-            " | tun read {read} written {written} full {full} bad {bad} bits {bits:#x} actual {actual:#x} waiters {waiters} watched {watched}"
+            " | tun read {read} written {written} full {full} bad {bad} bits {bits:#x} actual {actual:#x} waiters {waiters} watched {watched} calls {calls} empty {empty} polls {polls} pollin {pollin} changes {changes} notified {notified}"
         ));
     }
     out
@@ -208,6 +212,7 @@ impl Tun {
             flags: flags & (IFF_TUN | IFF_NO_PI | IFF_ONE_QUEUE | IFF_TUN_EXCL),
             up: AtomicBool::new(false),
             counts: Default::default(),
+            diag: Default::default(),
         });
         ATTACHED.lock().push(Arc::downgrade(&attached));
         *slot = Some(attached);
@@ -223,6 +228,7 @@ impl Tun {
     /// One packet from netd, cut to `len` as Linux does a short read.
     pub fn read(&self, len: usize, nonblocking: bool) -> Result<Vec<u8>, Errno> {
         let attached = self.attached()?;
+        attached.diag[0].fetch_add(1, Ordering::Relaxed);
         loop {
             let message = match attached.endpoint.read(
                 dross_abi::MSG_BYTES,
@@ -232,7 +238,10 @@ impl Tun {
                 Ok(message) => message,
                 // netd removed the link.
                 Err(ReadError::PeerClosed) => return Err(EBADFD),
-                Err(ReadError::Wait(WaitError::TimedOut)) => return Err(EAGAIN),
+                Err(ReadError::Wait(WaitError::TimedOut)) => {
+                    attached.diag[1].fetch_add(1, Ordering::Relaxed);
+                    return Err(EAGAIN);
+                }
                 Err(ReadError::Wait(_)) => return Err(EINTR),
                 Err(ReadError::TooSmall(..)) => return Err(EIO),
             };
@@ -306,7 +315,12 @@ impl Tun {
             return 8 & (events | 0x18);
         };
         let end = attached.endpoint.clone();
-        end.signals().poll(me, |_| end.readiness() & (events | 0x18))
+        attached.diag[2].fetch_add(1, Ordering::Relaxed);
+        let found = end.signals().poll(me, |_| end.readiness() & (events | 0x18));
+        if found & 1 != 0 {
+            attached.diag[3].fetch_add(1, Ordering::Relaxed);
+        }
+        found
     }
     pub fn unpoll(&self, me: &Arc<dyn sched::Waiter>) {
         if let Ok(attached) = self.attached() {
