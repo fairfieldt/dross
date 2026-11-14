@@ -130,6 +130,7 @@ const PCIE_SOURCES:[u32;34]={let mut out=[0;34];out[0]=781;out[1]=782;let mut i=
 pub(crate) fn reserve_pcie(scope:&'static Scope)->Result<(),Error>{BINDINGS.lock().reserve(scope,&PCIE_SOURCES,enable)}
 pub(crate) fn poison_pcie(scope:&Scope){let _=BINDINGS.lock().poison(scope,&PCIE_SOURCES,enable);}
 pub(crate) fn arm_pcie_fault(scope:&Scope)->Result<(),Error>{BINDINGS.lock().arm_kernel(scope,782,enable)}
+pub(crate) fn renew_pcie(scope:&Scope)->Result<(),Error>{BINDINGS.lock().renew(scope,&PCIE_SOURCES)}
 
 pub fn dispatch() {
     for _ in 0..32 {

@@ -1,25 +1,38 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Exact Process/epoch ownership over the actual policy; CPU-testable.
 use alloc::sync::{Arc,Weak};
-use core::sync::atomic::{AtomicBool,Ordering};
+use core::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 use spin::{Mutex,Once};
 use dross_abi::Error;
 use crate::process::Process;
 use super::trace::{Trace,Stage};
 use super::core::{Backend,Engine,Lease,SCOPE};
-pub trait Boundary:Sync{fn cold_supported(&self)->bool{false}fn available(&self)->bool{true}fn closed(&self);fn faulted(&self,source:u32);fn qualified(&self)->Result<(),Error>;fn cold_closed(&self){}fn cold_faulted(&self,_source:u32){}fn cold_passive_word(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}fn cold_topology_word(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}fn cold_evidence(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}}
+pub trait Boundary:Sync{fn cold_supported(&self)->bool{false}fn available(&self)->bool{true}fn closed(&self);
+/// After a proven release: reopen fault custody and the interrupt scope for the next owner; false keeps them closed.
+fn released(&self)->bool{false}
+/// What became of a View's last close: released for the next owner (true: the release stopped link training and
+/// saw the link go down; false: training already read stopped), or kept sealed (the error says why).
+fn release_report(&self,_result:Result<bool,Error>){}
+fn faulted(&self,source:u32);fn qualified(&self)->Result<(),Error>;fn cold_closed(&self){}fn cold_faulted(&self,_source:u32){}fn cold_passive_word(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}fn cold_topology_word(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}fn cold_evidence(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}}
 struct NoBoundary;static NO_BOUNDARY:NoBoundary=NoBoundary;
-impl Boundary for NoBoundary{fn cold_supported(&self)->bool{true}fn closed(&self){}fn faulted(&self,_:u32){}fn qualified(&self)->Result<(),Error>{Ok(())}}
+impl Boundary for NoBoundary{fn cold_supported(&self)->bool{true}fn released(&self)->bool{true}fn closed(&self){}fn faulted(&self,_:u32){}fn qualified(&self)->Result<(),Error>{Ok(())}}
 /// `process` is whoever uses the lease now. A map-capable owner's death detaches it (an empty Weak) instead of
 /// closing the lease: while a handle to its View lives, for example in a driver's restart handoff
 /// (DRIVER-RESTART.md), the next process to use that handle adopts the lease. The View's last handle closing
-/// still closes, poisons and blocks exactly as before.
+/// still closes, poisons and blocks; then, if no fault was seen, the kernel proves the group stopped and releases
+/// it to the next claim (`release`).
 struct Owner{process:Mutex<Weak<Process>>,lease:Arc<Lease>}
-pub struct Group<B:Backend>{claimed:AtomicBool,cold:AtomicBool,faulted:AtomicBool,owner:Once<Owner>,engine:Mutex<Engine<B>>,boundary:&'static dyn Boundary}
+/// Owners per boot: the first claim and one per proven release. Each generation has its own write-once slot, so
+/// the fault and death paths read the owner without a lock.
+pub const OWNERS:usize=32;
+pub struct Group<B:Backend>{claimed:AtomicBool,cold:AtomicBool,faulted:AtomicBool,owners:[Once<Owner>;OWNERS],current:AtomicUsize,engine:Mutex<Engine<B>>,boundary:&'static dyn Boundary}
 impl<B:Backend> Group<B>{
     pub fn new(engine:Engine<B>)->Self{Self::with_boundary(engine,&NO_BOUNDARY)}
-    pub fn with_boundary(engine:Engine<B>,boundary:&'static dyn Boundary)->Self{Self{claimed:AtomicBool::new(false),cold:AtomicBool::new(false),faulted:AtomicBool::new(false),owner:Once::new(),engine:Mutex::new(engine),boundary}}
-    fn cached_owner(&self,p:&Process)->Result<(),Error>{if self.cold.load(Ordering::Acquire)&&self.owner.get().is_some_and(|o|self.matches(p,&o.lease)){Ok(())}else{Err(Error::AccessDenied)}}
+    pub fn with_boundary(engine:Engine<B>,boundary:&'static dyn Boundary)->Self{Self{claimed:AtomicBool::new(false),cold:AtomicBool::new(false),faulted:AtomicBool::new(false),owners:[const{Once::new()};OWNERS],current:AtomicUsize::new(0),engine:Mutex::new(engine),boundary}}
+    fn owner(&self)->Option<&Owner>{self.owners.get(self.current.load(Ordering::Acquire))?.get()}
+    /// The lease epoch of the current generation (the Engine's `generation`).
+    pub fn generation(&self)->u64{self.current.load(Ordering::Acquire)as u64+1}
+    fn cached_owner(&self,p:&Process)->Result<(),Error>{if self.cold.load(Ordering::Acquire)&&self.owner().is_some_and(|o|self.matches(p,&o.lease)){Ok(())}else{Err(Error::AccessDenied)}}
     pub fn cached_fault(&self,p:&Process,index:u64)->Result<u64,Error>{self.cached_owner(p)?;self.boundary.cold_evidence(index)}
     pub fn cached_info(&self,p:&Process,index:u64)->Result<u64,Error>{self.cached_owner(p)?;self.engine.try_lock().ok_or(Error::Busy)?.cold_info(index)}
     pub fn cached_word(&self,p:&Process,which:u64,index:u64)->Result<u64,Error>{self.cached_owner(p)?;self.engine.try_lock().ok_or(Error::Busy)?.cold_word(which,index)}
@@ -29,10 +42,10 @@ impl<B:Backend> Group<B>{
     /// report explicit unavailable owner evidence; callbacks run without Gate.
     pub fn report<R>(&self,report:impl FnOnce(Trace)->R)->R{let trace={self.engine.try_lock().map(|engine|engine.diagnostic()).unwrap_or_else(Trace::unavailable)};report(trace)}
     fn matches(&self,p:&Process,lease:&Lease)->bool{
-        self.owner.get().is_some_and(|o|o.lease.owner==lease.owner&&o.lease.epoch==lease.epoch&&core::ptr::eq(o.process.lock().as_ptr(),p))
+        self.owner().is_some_and(|o|o.lease.owner==lease.owner&&o.lease.epoch==lease.epoch&&core::ptr::eq(o.process.lock().as_ptr(),p))
     }
     pub fn cold_handle_lost(&self,p:&Process){if self.cold.load(Ordering::Acquire){self.process_dying(p)}}
-    pub fn process_dying(&self,p:&Process){if let Some(o)=self.owner.get(){if self.matches(p,&o.lease){
+    pub fn process_dying(&self,p:&Process){if let Some(o)=self.owner(){if self.matches(p,&o.lease){
         // The one-use cold owner still closes at death. A map-capable lease waits for its View's last handle.
         if self.cold.load(Ordering::Acquire){self.close(&o.lease)}else{*o.process.lock()=Weak::new()}
     }}}
@@ -41,14 +54,30 @@ impl<B:Backend> Group<B>{
         // Even before owner publication, an event permanently refuses claim.
         // No owner means no device reads or attempted containment stores.
         self.faulted.store(true,Ordering::Release);
-        if let Some(o)=self.owner.get(){o.lease.close()}
+        if let Some(o)=self.owner(){o.lease.close()}
         if self.cold.load(Ordering::Acquire){self.boundary.cold_faulted(source)}else{self.boundary.faulted(source);}
-        if let Some(o)=self.owner.get(){self.close(&o.lease)}
+        if let Some(o)=self.owner(){self.close(&o.lease)}
     }
     fn close(&self,lease:&Lease){
         lease.close();if self.cold.load(Ordering::Acquire){self.boundary.cold_closed()}else{self.boundary.closed();}
         // Reentrant fault/death cannot spin on the interrupted operation.
         if let Some(mut engine)=self.engine.try_lock(){engine.seal(lease)}
+    }
+    /// Proven release, after the current owner's View closed: never for the one-use cold owner or after any fault
+    /// event; the Engine proves the stop and frees the tables (core.rs `release`), the boundary reopens fault
+    /// custody and the interrupt scope, and only then may the next generation claim. Anything short keeps the seal.
+    fn release(&self,lease:&Lease){
+        let result=(||{
+            if self.cold.load(Ordering::Acquire)||self.faulted.load(Ordering::Acquire){return Err(Error::AccessDenied)}
+            let index=self.current.load(Ordering::Acquire);
+            // The last generation's group stays sealed until a reboot (the report says so once, at that close).
+            if index+1>=OWNERS{return Err(Error::NoResources)}
+            if !self.owner().is_some_and(|o|o.lease.owner==lease.owner&&o.lease.epoch==lease.epoch){return Err(Error::AccessDenied)}
+            let stopped_here={let mut engine=self.engine.try_lock().ok_or(Error::Busy)?;engine.release(lease)?};
+            if self.faulted.load(Ordering::Acquire)||!self.boundary.released(){return Err(Error::AccessDenied)}
+            self.current.store(index+1,Ordering::Release);self.claimed.store(false,Ordering::Release);Ok(stopped_here)
+        })();
+        self.boundary.release_report(result);
     }
     fn run<T>(&self,lease:&Lease,f:impl FnOnce(&mut Engine<B>)->Result<T,Error>)->Result<T,Error>{
         let (result,sealed)={let mut engine=self.engine.lock();let result=f(&mut engine);(result,engine.phase()==super::core::Phase::Sealed)};
@@ -69,14 +98,15 @@ impl<B:Backend+'static> View<B>{
         let result=(||->Result<Self,Error>{
         if cold.is_some()&&!group.boundary.cold_supported(){return Err(Error::NotSupported)}
         if device!=SCOPE{return Err(Error::NotFound)}
-        let lease=Arc::new(Lease::new(Arc::as_ptr(p)as usize as u64,1));
+        let lease=Arc::new(Lease::new(Arc::as_ptr(p)as usize as u64,group.generation()));
         let owner=Owner{process:Mutex::new(Arc::downgrade(p)),lease:lease.clone()};
         // Only a CAS and immutable, allocation-free pointer publication inside
         // the Process thread lock. Every device Gate and I/O is outside it.
         p.pcie_initial_publish(||{
             group.claimed.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).map_err(|_|Error::Busy)?;
             group.cold.store(cold.is_some(),Ordering::Release);
-            group.owner.call_once(||owner);Ok(())
+            // `current` only moves while unclaimed, so this slot is this generation's and still empty.
+            group.owners[group.current.load(Ordering::Acquire)].call_once(||owner);Ok(())
         })?;
         if cancelled.is_some_and(|c|c.load(Ordering::Acquire))||group.faulted.load(Ordering::Acquire)||p.is_dying()||!group.boundary.available(){group.close(&lease);return Err(Error::AccessDenied)}
         group.run(&lease,|e|match cold{Some((deadline,floor))=>e.claim_cold_deny_only_v1(&lease,deadline,floor),None=>e.claim(&lease)})?;
@@ -92,7 +122,7 @@ impl<B:Backend+'static> View<B>{
     /// A process holding this View's handle takes over a lease whose owner died without closing it.
     pub fn adopt(&self,p:&Arc<Process>){
         if self.group.cold.load(Ordering::Acquire)||self.lease.closing.load(Ordering::Acquire)||p.is_dying(){return}
-        if let Some(o)=self.group.owner.get(){let mut owner=o.process.lock();if owner.strong_count()==0{*owner=Arc::downgrade(p)}}
+        if let Some(o)=self.group.owner(){let mut owner=o.process.lock();if owner.strong_count()==0{*owner=Arc::downgrade(p)}}
     }
     pub fn authorize(&self,p:&Process)->Result<(),Error>{
         if p.is_dying()||!self.group.matches(p,&self.lease)||self.lease.closing.load(Ordering::Acquire){return Err(Error::AccessDenied)}
@@ -103,7 +133,7 @@ impl<B:Backend+'static> View<B>{
     }
     pub fn close_for(&self,p:&Process){if self.group.matches(p,&self.lease){self.group.close(&self.lease)}}
 }
-impl<B:Backend+'static> Drop for View<B>{fn drop(&mut self){self.group.close(&self.lease)}}
+impl<B:Backend+'static> Drop for View<B>{fn drop(&mut self){self.group.close(&self.lease);self.group.release(&self.lease)}}
 
 #[cfg(test)]
 #[path="owner_tests.rs"]
