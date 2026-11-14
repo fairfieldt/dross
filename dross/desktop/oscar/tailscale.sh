@@ -11,6 +11,8 @@
 # /etc/tailscale.env, if there is one, has settings for a test's private control server.
 [ -f /etc/tailscale.env ] && . /etc/tailscale.env
 mkdir -p /run/tailscale
+# The CLI looks for the daemon at /var/run/tailscale/tailscaled.sock, as on Linux, where /var/run is /run.
+[ -e /var/run ] || ln -s /run /var/run
 state=$(readlink /var/lib/tailscale || echo /var/lib/tailscale)
 waited=0
 until mkdir -p "$state" 2>/dev/null; do
