@@ -132,23 +132,32 @@ static uint64_t now_ns(void) {
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
 
+/* The disk can't be written (read-only, or not there): say so once and stay, rather than exit and be started again
+ * every few seconds. The kernel log is then not kept on the disk this boot. */
+static void idle(const char *dir, const char *what) {
+    fprintf(stderr, "logd: %s: %s; the kernel log is not kept on the disk this boot\n", what, strerror(errno));
+    fprintf(stderr, "logd: %s stays as it was\n", dir);
+    fflush(stderr);
+    for (;;) pause();
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 || argv[1][0] != '/') {
         fprintf(stderr, "usage: logd DIRECTORY\n");
         return 2;
     }
     const char *dir = argv[1];
-    if (mkdirs(dir) < 0) { perror("logd: directory"); return 1; }
+    if (mkdirs(dir) < 0) idle(dir, "directory");
     int fresh = access(MARKER, F_OK) < 0;
     if (fresh) {
-        if (rotate(dir) < 0) return 1;
+        if (rotate(dir) < 0) idle(dir, "rotating the boots' logs");
         (void)mkdir("/run", 0755);
         int marker = open(MARKER, O_WRONLY | O_CREAT, 0644);
         if (marker < 0) { perror("logd: " MARKER); return 1; }
         close(marker);
     }
     int fd = open(in(dir, "kernel.log"), O_RDWR | O_CREAT | O_APPEND, 0644);
-    if (fd < 0) { perror("logd: kernel.log"); return 1; }
+    if (fd < 0) idle(dir, "kernel.log");
     off_t size;
     long long last = last_sequence(fd, &size);
     int input = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
@@ -168,23 +177,23 @@ int main(int argc, char **argv) {
                 char line[128];
                 int k = snprintf(line, sizeof line, "logd: %lld kernel log records were lost before logd read them\n",
                                  seq - last - 1);
-                if (add(fd, line, (size_t)k) < 0) return 1;
+                if (add(fd, line, (size_t)k) < 0) idle(dir, "writing kernel.log");
                 size += k;
             }
             if (size + n > (off_t)LIMIT) {
                 static const char stop[] = "logd: this boot's log reached its size limit; no more records are kept\n";
-                if (add(fd, stop, sizeof stop - 1) < 0) return 1;
+                if (add(fd, stop, sizeof stop - 1) < 0) idle(dir, "writing kernel.log");
                 full = 1;
             } else {
                 if (record[n - 1] != '\n' && n < (ssize_t)sizeof record) record[n++] = '\n';
-                if (add(fd, record, (size_t)n) < 0) return 1;
+                if (add(fd, record, (size_t)n) < 0) idle(dir, "writing kernel.log");
                 size += n;
             }
             if (seq >= 0) last = seq;
             unsynced = 1;
         } else if (n < 0 && errno == EINVAL) {
             static const char skipped[] = "logd: a kernel log record longer than 64 KiB was skipped\n";
-            if (add(fd, skipped, sizeof skipped - 1) < 0) return 1;
+            if (add(fd, skipped, sizeof skipped - 1) < 0) idle(dir, "writing kernel.log");
             size += sizeof skipped - 1;
             unsynced = 1;
             continue;

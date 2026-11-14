@@ -100,6 +100,18 @@ class BootUpdate(unittest.TestCase):
         wifi = next(line for line in configure(wifi=True).splitlines() if line.startswith('native fsd ')).split()
         self.assertIn('%wifi-root=/wifi', wifi)
 
+    def test_a_read_only_disk_is_written_by_nothing(self):
+        text = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735', tailscale=True,
+                         read_only=True)
+        fsd = next(line for line in text.splitlines() if line.startswith('native fsd ')).split()
+        self.assertNotIn('%writable=1', fsd)
+        self.assertFalse([w for w in fsd if w.startswith('%link=')])
+        for word in ['logd', 'mkdir', 'tailscale']:
+            self.assertNotIn(word, text)
+        # SSH comes first, and the disk is waited for, not required.
+        lines = text.splitlines()
+        self.assertLess(next(i for i, l in enumerate(lines) if 'sshd-loop.sh' in l), lines.index(desktop_graph.READY))
+
     def test_a_writable_disk_keeps_the_kernel_log(self):
         lines = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735').splitlines()
         logd = lines.index('service /usr/bin/logd %unix=1 /disk/log')

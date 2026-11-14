@@ -79,7 +79,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
                   mic=False, mic_check=None, mic_restart=False, quake=False, quake_demo=None, vulkan_driver=False, wifi_netd='shared', soak_minutes=30,
                   lid_suspend=True, tailscale=False, camera=False, camera_test=None, camera_check=None, camera_settings='',
-                  boot_update=False, source_sha=None):
+                  boot_update=False, source_sha=None, read_only=False):
     """Hallow's init.conf: the one desktop graph (desktop/tools/desktop_graph.py) with this machine's devices. `base` is
     the AArch64 build's init.conf, read only for its browser grants and source; the graph is not edited from it."""
     if (windowd_gpu or vkcheck or quake) and not agx:
@@ -96,7 +96,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     sha = source_sha or next((line.split('=', 1)[1] for line in base.splitlines() if 'DROSS_SOURCE_SHA=' in line), '0' * 40)
     return desktop_graph.init_conf('hallow', source_sha=sha, fonts=desktop_graph.fonts()[1], features=chosen,
                                    inputs=({'agx'} if agx else set()) | ({'browser'} if browser else set()),
-                                   values=values, start=start, tailscale=tailscale, launcher_extra=extra)
+                                   values=values, start=start, tailscale=tailscale, launcher_extra=extra,
+                                   read_only=read_only)
 
 
 def main():
@@ -157,6 +158,9 @@ def main():
     parser.add_argument('--mic-check', nargs='?', const=2000, type=int, metavar='MS',
                         help='with the microphone service: measure the internal microphones for MS ms (default 2000, at most '
                              '5000), directly and through the service; logs levels and a spectrum, keeps no audio')
+    parser.add_argument('--read-only-disk', action='store_true',
+                        help='mount the USB data disk read-only and write nothing to it (no logd, no links, no Tailscale '
+                             'state, no shipped programs): for a disk that must not change until it is understood')
     parser.add_argument('--tailscale', action='store_true',
                         help='run tailscaled (state in the writable files root\'s .tailscale; enroll once with tailscale up) '
                              'and give apps its SOCKS proxy, for tailnet-only servers; requires --writable-files-root')
@@ -373,7 +377,8 @@ def main():
                                   wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
                                   lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale,
                                   camera=args.camera, camera_test=args.camera_test, camera_check=args.camera_check,
-                                  camera_settings=args.camera_settings, boot_update=args.boot_update, source_sha=manifest['source_sha']))
+                                  camera_settings=args.camera_settings, boot_update=args.boot_update, source_sha=manifest['source_sha'],
+                                  read_only=args.read_only_disk))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
