@@ -450,7 +450,8 @@ impl<B: Backend> Engine<B> {
     /// Proven release (DRIVER-RESTART.md section 3), for a sealed map-capable owner whose View is gone. It reads
     /// only the PCIe power, clock and port registers the kernel trusts, never the endpoint (it may be unpowered):
     /// 1. the owned stream reads blocked (the seal's DART stores took effect);
-    /// 2. bus mastering stops at the root port: COMMAND back to its claim-time 2 (memory space only), read back.
+    /// 2. bus mastering stops at the root port: COMMAND back to its boot value 0, read back, which is what the next
+    ///    owner's cold path admits before it sizes the BARs (run 280 refused 2, the claim-time value).
     ///    A bridge without BME forwards no request from bus 1 upstream, so no DMA or MSI reaches the DART;
     /// 3. the SID is flushed, then its TTBR and TCR return to the boot values, flushed again;
     /// 4. the endpoint is reset, so a chip that kept its old ring addresses cannot resume DMA when the next owner
@@ -479,8 +480,8 @@ impl<B: Backend> Engine<B> {
         self.generation.checked_add(1).ok_or(Error::NoResources)?;
         let mut r = Released::new(&mut self.backend)?;
         if r.read(Register::Dart(0x1000))? != 0 || r.read(Register::Dart(0xc00))? & 1 != 0 { return Err(Error::Busy); }
-        r.store(Register::Config(0, 4), 2)?;
-        if r.read(Register::Config(0, 4))? & 0xffff != 2 { return Err(Error::Busy); }
+        r.store(Register::Config(0, 4), 0)?;
+        if r.read(Register::Config(0, 4))? & 0xffff != 0 { return Err(Error::Busy); }
         r.flush()?;
         r.store(Register::Dart(0x1400), 0)?;
         r.store(Register::Dart(0x1000), 1)?;
@@ -552,8 +553,8 @@ impl<B: Backend> Engine<B> {
                 r.store(Register::Config(0, offset), value)?;
                 if r.read(Register::Config(0, offset))? != value { return Err(Error::Busy); }
             }
-            r.store(Register::Config(0, 4), 2)?;
-            if r.read(Register::Config(0, 4))? & 0xffff != 2 { return Err(Error::Busy); }
+            r.store(Register::Config(0, 4), 0)?;
+            if r.read(Register::Config(0, 4))? & 0xffff != 0 { return Err(Error::Busy); }
         }
         r.store(Register::Port(LTSSM), 0)?;
         r.store(Register::Port(PORT_EVENTS), LINK_DOWN)?;

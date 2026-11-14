@@ -129,9 +129,11 @@ pub(crate) fn link_stuck(d:&Arc<Mutex<Device>>){d.lock().unwrap().link_stuck=tru
 pub(crate) fn port_reset_ignored(d:&Arc<Mutex<Device>>){d.lock().unwrap().port_reset_ignored=true}
 /// The root port's reset holds, but the link shows neither an event nor its status bit clearing.
 pub(crate) fn reset_silent(d:&Arc<Mutex<Device>>){d.lock().unwrap().reset_silent=true}
+/// What the next owner's cold path does before it claims: the root port's memory space on again (COMMAND 2).
+pub(crate) fn next_owner_cold_path(d:&Arc<Mutex<Device>>){let mut d=d.lock().unwrap();let w=&mut d.config.get_mut(&0).unwrap()[1];*w=*w&0xffff_0000|2;}
 pub(crate) fn released_to_baseline(d:&Arc<Mutex<Device>>)->bool{let d=d.lock().unwrap();if d.port[0x80/4]&1!=0||d.port[0x100/4]&(1<<14)!=0||d.port[0x814/4]!=1{return false}
  {let c=&d.config[&0];if c[6]!=0x10100||c[8]!=0xc100c000||c[9]!=0x1fff1||c[0x3c/4]&(1<<22)!=0{return false}}let mut routes=vec![0;64];routes[17]=1;routes[18]=2;
- d.config[&0][1]&0xffff==2&&[0x124,0x128,0x168].iter().all(|o|d.port[o/4]==0)&&(0..64).all(|i|d.port[(0x828+i*4)/4]==routes[i])
+ d.config[&0][1]&0xffff==0&&[0x124,0x128,0x168].iter().all(|o|d.port[o/4]==0)&&(0..64).all(|i|d.port[(0x828+i*4)/4]==routes[i])
  &&d.dart[0xc00/4]&1==0&&d.dart[0x1000/4]==1&&d.dart[0x1400/4]==0}
 pub(crate) fn fail_store_after(d:&Arc<Mutex<Device>>,more:usize){let mut d=d.lock().unwrap();d.fail_store=Some(d.writes.len()+more)}
 
