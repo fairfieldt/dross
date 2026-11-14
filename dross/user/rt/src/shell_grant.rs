@@ -11,7 +11,8 @@
 //! The shell's `open NAME` (/dev/open/NAME) asks on the same channel: `OPEN`, then the same fields with the app's
 //! catalog name in place of the reach. The launcher starts it in the user's session as a click would, and replies
 //! `OPEN`, id, status, with no handle. `open NAME ARGUMENT` adds, after the command, a u16 length and the argument (an
-//! app that takes one: the browser's start page); a request without one ends at the command, as before.
+//! app that takes one: the browser's start page); a request without one ends at the command, as before. A close may
+//! carry one too: `force` (the shell's `close -f`), to end the app at once rather than ask its windows.
 //! The id pairs a reply with its request: a reply to an abandoned request is discarded by its id.
 extern crate alloc;
 use alloc::{string::String, vec::Vec};
@@ -46,7 +47,7 @@ pub struct Request {
     pub reach: String,
     /// What the program calls itself: shown to the user, never trusted.
     pub command: String,
-    /// For an `open`: what the app is given to start with, or empty.
+    /// For an `open`: what the app is given to start with; for a `close`, `force`; or empty.
     pub argument: String,
 }
 impl Request {
@@ -88,7 +89,7 @@ impl Request {
         let mut argument = String::new();
         if at < bytes.len() {
             let length = u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().unwrap()) as usize;
-            let value = bytes.get(at + 2..at + 2 + length).filter(|_| kind == Kind::Open && (1..=MAX_ARGUMENT).contains(&length))?;
+            let value = bytes.get(at + 2..at + 2 + length).filter(|_| kind != Kind::Grant && (1..=MAX_ARGUMENT).contains(&length))?;
             argument = value.iter().all(|b| (0x21..0x7f).contains(b)).then(|| String::from_utf8_lossy(value).into_owned())?;
             at += 2 + length;
         }
@@ -181,9 +182,12 @@ mod tests {
         // Without one the request is as before, so a launcher that doesn't know arguments still reads it.
         let plain = Request { argument: String::new(), ..request.clone() }.encode();
         assert_eq!(&bytes[..plain.len()], &plain[..]);
-        // A grant or a close carries none; spaces, controls, an empty or cut-off argument are refused.
-        let close = Request { kind: Kind::Close, ..request.clone() }.encode();
-        assert_eq!(Request::decode(&close), None);
+        // A close carries one too (`force`); a grant carries none; spaces, controls, an empty or cut-off argument are
+        // refused.
+        let close = Request { kind: Kind::Close, argument: "force".into(), ..request.clone() };
+        assert_eq!(Request::decode(&close.encode()), Some(close));
+        let grant = Request { kind: Kind::Grant, ..request.clone() }.encode();
+        assert_eq!(Request::decode(&grant), None);
         for bad in ["a b", "a\nb"] {
             assert_eq!(Request::decode(&Request { argument: bad.into(), ..request.clone() }.encode()), None);
         }
