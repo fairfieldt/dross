@@ -84,10 +84,12 @@ def main():
         stream = subprocess.Popen([sys.executable, '-u', HERE / 'kmsg-follow.py', '--host', address, '--key', KEY,
                                    args.out / 'boot1-kmsg.log'], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         # Both disks up (fsd's lines in the log), then a file on each.
+        # kmsg-follow.py makes its file once it has connected: until then the log is empty.
+        streamed = lambda: (args.out / 'boot1-kmsg.log').read_text(errors='replace') if (args.out / 'boot1-kmsg.log').exists() else ''
         until = time.monotonic() + 240
-        while time.monotonic() < until and not all(x in (args.out / 'boot1-kmsg.log').read_text(errors='replace')
-                                                   for x in ('wait fsready', 'wait sysready')):
+        while time.monotonic() < until and not all(x in streamed() for x in ('wait fsready', 'wait sysready')):
             time.sleep(10)
+        record['boot1_disks_up'] = all(x in streamed() for x in ('wait fsready', 'wait sysready'))
         stamp = str(int(time.time()))
         _, wrote = ssh(f'echo {stamp} > /disk/home/reboot-clean && echo {stamp} > /system/reboot-clean && sync && echo written')
         record['boot1_written'] = wrote is not None and b'written' in wrote.stdout
@@ -97,7 +99,7 @@ def main():
         time.sleep(5)
         stream.terminate()
         stream = None
-        end = (args.out / 'boot1-kmsg.log').read_text(errors='replace')
+        end = streamed()
         record['boot1_end'] = [line for line in end.splitlines()
                                if any(w in line for w in ('session ending', 'power:', 'vfs:', 'graphics shutdown', 'powerd: the session end',
                                                           'powerd: Restart', 'did not finish'))][-24:]
