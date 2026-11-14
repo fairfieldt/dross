@@ -268,8 +268,8 @@ def main():
                      '--browser ELF --browser-roots PEM (cargo xtask image hallow does).')
     native = ROOT / 'target/aarch64-unknown-none/release'
     services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd', 'apple-agxd']
-                + ['apple-pmgr', 'apple-dcpd', 'apple-isp']
-                + (['apple-ans'] if args.boot_update else []))
+                # The internal SSD's owner too: every image has the system disk (Wi-Fi's networks, Tailscale's state).
+                + ['apple-pmgr', 'apple-dcpd', 'apple-isp', 'apple-ans'])
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                     '--config', 'profile.release.debug=0', *[a for name in services for a in ('-p', name)]],
                    cwd=ROOT, check=True)
