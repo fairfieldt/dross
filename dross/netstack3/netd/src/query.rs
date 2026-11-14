@@ -326,7 +326,8 @@ fn handle(d: &mut Daemon, q: &mut Query, mut m: Message) {
     }));
 }
 pub fn process(d: &mut Daemon) -> Result<(), Error> {
-    if let Some(mut f) = d.resolver_factory.take() {
+    for _ in 0..d.resolvers.len() {
+        let mut f = d.resolvers.remove(0);
         flush(&f.endpoint, &mut f.reply, &mut f.dead);
         if !f.dead && f.reply.is_none() {
             match owned::receive(f.endpoint.as_handle(), Deadline::IMMEDIATE) {
@@ -336,7 +337,7 @@ pub fn process(d: &mut Daemon) -> Result<(), Error> {
             }
         }
         if !f.dead {
-            d.resolver_factory = Some(f);
+            d.resolvers.push(f);
         }
     }
     let count = d.queries.len();
@@ -370,7 +371,7 @@ pub fn wait(d: &mut Daemon, delivered: &[u64], rearm: &mut alloc::vec::Vec<u64>)
     use dross_abi::event::{PEER_CLOSED, READABLE, WRITABLE};
     let queue = d.queue.as_handle().as_raw();
     let mut failed = false;
-    if let Some(f) = &mut d.resolver_factory {
+    for f in &mut d.resolvers {
         if Registration::update(
             &mut f.wait,
             queue,
