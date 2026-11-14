@@ -284,6 +284,15 @@ int SDL_OpenAudio (SDL_AudioSpec *desired, SDL_AudioSpec *obtained)
 		obtained->silence = 0;
 		obtained->size = (Uint32) desired->samples * 4;
 	}
+	else
+	{
+		/* No obtained spec asks SDL to convert to the device; there is no converter here, so the device's format
+		   becomes the desired one. vkQuake reads desired back after this call and mixes at 48 kHz (asking for
+		   44.1 kHz otherwise plays about 9% fast). */
+		desired->freq = 48000;
+		desired->format = AUDIO_S16SYS;
+		desired->channels = 2;
+	}
 	return 0;
 }
 void SDL_CloseAudio (void) { oscar_audio_close (); }
