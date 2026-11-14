@@ -2138,6 +2138,20 @@ impl Uat {
             total.checked_add(run.bytes).ok_or(Error::OutOfRange)
         })?;
         let realm = binding.realm;
+        // Each realm has one unmap at a time. Since jobs and other realms' operations overlap, a finished job's
+        // metadata and another realm's queue teardown can both want the kernel's; the later one waits for it
+        // (results/apple-m2/session/run-277-c44a89db/kmsg-follow-boot2.log: closing Quake failed windowd's
+        // realm this way). A quarantined unmap never ends, so it stays an error.
+        let held = match realm {
+            Realm::Kernel => self.clients.kernel_unmap.is_some() && !self.clients.kernel_quarantined,
+            Realm::Timestamp => {
+                self.clients.timestamp_unmap.is_some() && !self.clients.timestamp_quarantined
+            }
+            Realm::Vm(_) => false,
+        };
+        if held {
+            return Err(Error::ShouldWait);
+        }
         self.prepare_client_unmap(realm, first, bytes)
     }
     /// The context slot of the client VM an unmap is in, or None for the owner's own mappings.

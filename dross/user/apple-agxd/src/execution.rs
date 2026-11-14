@@ -322,11 +322,15 @@ struct Running {
 struct QueueRetirement {
     invalidation: Option<u32>,
     retirement: Retirement,
+    started: u64,
 }
 struct Retirement {
     index: usize,
     current: Option<UnmapId>,
     flush: Option<FlushRequest>,
+    /// Steps taken, and those that found the unmap waiting for GPU uses or another unmap.
+    passes: u32,
+    waits: u32,
 }
 impl Retirement {
     fn new() -> Self {
@@ -334,6 +338,8 @@ impl Retirement {
             index: 0,
             current: None,
             flush: None,
+            passes: 0,
+            waits: 0,
         }
     }
 }

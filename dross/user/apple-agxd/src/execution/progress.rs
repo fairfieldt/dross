@@ -281,14 +281,23 @@ fn retire_buffers(
     if state.index == buffers.len() {
         return Ok(Progress::Complete);
     }
+    state.passes = state.passes.saturating_add(1);
     let buffer = buffers[state.index];
     let id = match state.current {
         Some(id) => id,
         None => {
-            let id = engine
+            let id = match engine
                 .space
                 .borrow_mut()
-                .begin_owner_unmap(buffer.mapping())?;
+                .begin_owner_unmap(buffer.mapping())
+            {
+                Ok(id) => id,
+                Err(Error::ShouldWait) => {
+                    state.waits = state.waits.saturating_add(1);
+                    return Ok(Progress::Pending);
+                }
+                Err(error) => return Err(error),
+            };
             state.current = Some(id);
             id
         }
@@ -309,7 +318,10 @@ fn retire_buffers(
                 Progress::Pending
             })
         }
-        Err(Error::ShouldWait) => Ok(Progress::Pending),
+        Err(Error::ShouldWait) => {
+            state.waits = state.waits.saturating_add(1);
+            Ok(Progress::Pending)
+        }
         Err(error) => {
             let _ = engine.space.borrow_mut().quarantine_unmap(id, error);
             Err(error)
@@ -440,6 +452,7 @@ pub(super) fn retire_queue(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Prog
         q.borrow_mut().retirement = Some(QueueRetirement {
             invalidation: None,
             retirement: Retirement::new(),
+            started: dross_rt::sys::clock(),
         });
     }
     let result = (|| {
@@ -497,6 +510,18 @@ pub(super) fn retire_queue(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Prog
             engine.finish()?;
             let mut q = q.borrow_mut();
             let data = q.memory.take().unwrap();
+            if let Some(state) = &q.retirement {
+                // One line per queue destroyed: how long its teardown held the operation, and how often its
+                // unmaps waited for other realms' GPU work (QueueDestroy took 590 ms on hallow and failed
+                // with the deferred-call limit: results/apple-m2/servo-network/hallow-c44a89dbc-slot).
+                dross_rt::println!(
+                    "agx execution: queue retired in {} us: {} buffers, {} passes, {} waiting",
+                    dross_rt::sys::clock().saturating_sub(state.started) / 1000,
+                    data.buffers.len(),
+                    state.retirement.passes,
+                    state.retirement.waits
+                );
+            }
             for p in data.pipes {
                 engine.event_slots[p.slot.number() as usize] = false;
             }

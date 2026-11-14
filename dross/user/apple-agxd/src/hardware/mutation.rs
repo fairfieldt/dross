@@ -294,7 +294,11 @@ fn timestamp(
             if h.engine.exclusive_busy(None) {
                 return Ok(false);
             }
-            let id = h.space.borrow_mut().begin_owner_unmap(alias.mapping)?;
+            let id = match h.space.borrow_mut().begin_owner_unmap(alias.mapping) {
+                Ok(id) => id,
+                Err(Error::ShouldWait) => return Ok(false),
+                Err(error) => return Err(error),
+            };
             *unmap = Some(id);
             id
         }
