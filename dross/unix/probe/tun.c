@@ -74,13 +74,16 @@ static void tun_checks(void){
  strcpy(ifr.ifr_name,"probe%d");ifr.ifr_flags=IFF_TAP|IFF_NO_PI;check("tun refuses TAP",ioctl(fd,TUNSETIFF,&ifr)==-1&&errno==EINVAL);
  ifr.ifr_flags=IFF_TUN|IFF_NO_PI|IFF_MULTI_QUEUE;check("tun refuses multiqueue",ioctl(fd,TUNSETIFF,&ifr)==-1&&errno==EINVAL);
  strcpy(ifr.ifr_name,"Bad!");ifr.ifr_flags=IFF_TUN|IFF_NO_PI;check("tun refuses a bad name",ioctl(fd,TUNSETIFF,&ifr)==-1&&errno==EINVAL);
- /* As wireguard-go asks: virtio headers too, which this leaves out of TUNGETIFF so it reads plain packets. */
+ /* As wireguard-go asks: a virtio-net header before each packet, with TCP's offloads and not UDP's. */
  strcpy(ifr.ifr_name,"probe%d");ifr.ifr_flags=IFF_TUN|IFF_NO_PI|IFF_VNET_HDR;
  int made=ioctl(fd,TUNSETIFF,&ifr);
  if(made==-1&&errno==ENODEV){puts("unix: tun link checks skipped: netd makes no links (ONET 4)");close(fd);return;}
  check("TUNSETIFF makes a link",made==0&&!strcmp(ifr.ifr_name,"probe0"));if(made)return;
  memset(&ifr,0,sizeof ifr);
- check("TUNGETIFF names it, without virtio headers",ioctl(fd,TUNGETIFF,&ifr)==0&&!strcmp(ifr.ifr_name,"probe0")&&ifr.ifr_flags==(IFF_TUN|IFF_NO_PI));
+ check("TUNGETIFF names it, with virtio headers",ioctl(fd,TUNGETIFF,&ifr)==0&&!strcmp(ifr.ifr_name,"probe0")&&ifr.ifr_flags==(IFF_TUN|IFF_NO_PI|IFF_VNET_HDR));
+ /* TUN_F_USO4 and TUN_F_USO6 are 0x20 and 0x40. */
+ check("TUNSETOFFLOAD refuses UDP's",ioctl(fd,TUNSETOFFLOAD,TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6|0x20|0x40)==-1&&errno==EINVAL);
+ check("TUNSETOFFLOAD takes TCP's",ioctl(fd,TUNSETOFFLOAD,TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6)==0);
  check("a second TUNSETIFF is refused",ioctl(fd,TUNSETIFF,&ifr)==-1&&errno==EINVAL);
  int other=open("/dev/net/tun",O_RDWR);strcpy(ifr.ifr_name,"probe0");ifr.ifr_flags=IFF_TUN|IFF_NO_PI;
  check("a name in use is busy",other>=0&&ioctl(other,TUNSETIFF,&ifr)==-1&&errno==EBUSY);close(other);
@@ -114,22 +117,23 @@ static void tun_checks(void){
  rtnl_start(&r,RTM_NEWROUTE,NLM_F_CREATE|NLM_F_REPLACE,&everything,sizeof everything);rtnl_attr(&r,RTA_OIF,&index,4);
  check("no default route through it",rtnl_ack(s,&r)==EOPNOTSUPP);
  rtnl_start(&r,RTM_GETRULE,NLM_F_DUMP,&everything,sizeof everything);check("no policy rules",rtnl_ack(s,&r)==EOPNOTSUPP);
- /* Out: a datagram to the routed prefix comes out of the TUN file as one IPv4 packet. */
+ /* Out: a datagram to the routed prefix comes out of the TUN file as one IPv4 packet, after a header of no GSO type. */
  int udp=socket(AF_INET,SOCK_DGRAM,0);struct sockaddr_in to={.sin_family=AF_INET,.sin_port=htons(9)};memcpy(&to.sin_addr,far,4);
  int n=sendto(udp,"tun-out",7,0,(struct sockaddr*)&to,sizeof to)==7?tun_read(fd,buffer,sizeof buffer):-1;
- check("a routed datagram leaves through the TUN",n==20+8+7&&buffer[0]==0x45&&buffer[9]==17&&!memcmp(buffer+16,far,4)&&!memcmp(buffer+28,"tun-out",7));
+ unsigned char *b=buffer+10;
+ check("a routed datagram leaves through the TUN",n==10+20+8+7&&buffer[1]==0&&b[0]==0x45&&b[9]==17&&!memcmp(b+16,far,4)&&!memcmp(b+28,"tun-out",7));
  /* In: a datagram written to the TUN file reaches a socket, and a ping is answered back through it. */
  struct sockaddr_in at={.sin_family=AF_INET,.sin_port=htons(4000)};int in=socket(AF_INET,SOCK_DGRAM,0);
- unsigned char packet[64];ip_header(packet,17,8+6,peer,here);
+ unsigned char frame[74]={0},*packet=frame+10;ip_header(packet,17,8+6,peer,here);
  unsigned char *u=packet+20;u[0]=5000>>8;u[1]=5000&255;u[2]=4000>>8;u[3]=4000&255;u[4]=0;u[5]=14;u[6]=u[7]=0;memcpy(u+8,"tun-in",6);
  struct sockaddr_in from;socklen_t length=sizeof from;char got[16]={0};struct pollfd ready={in,POLLIN,0};
- int ok=bind(in,(struct sockaddr*)&at,sizeof at)==0&&write(fd,packet,20+14)==20+14&&poll(&ready,1,1000)==1;
+ int ok=bind(in,(struct sockaddr*)&at,sizeof at)==0&&write(fd,frame,10+20+14)==10+20+14&&poll(&ready,1,1000)==1;
  ok&=recvfrom(in,got,sizeof got,MSG_DONTWAIT,(struct sockaddr*)&from,&length)==6&&!memcmp(got,"tun-in",6)&&!memcmp(&from.sin_addr,peer,4);
  check("a written datagram reaches a socket",ok);
  int size=echo_request(packet+20,0x7a,1,"tun-ping");ip_header(packet,1,size,peer,here);
- n=write(fd,packet,20+size)==20+size?tun_read(fd,buffer,sizeof buffer):-1;
- check("a written ping is answered through the TUN",n==20+size&&buffer[9]==1&&buffer[20]==0&&!memcmp(buffer+12,here,4)&&!memcmp(buffer+16,peer,4));
- check("tun refuses what isn't IP",write(fd,"\x50\0\0\0",4)==-1&&errno==EINVAL);
+ n=write(fd,frame,10+20+size)==10+20+size?tun_read(fd,buffer,sizeof buffer):-1;
+ check("a written ping is answered through the TUN",n==10+20+size&&buffer[1]==0&&b[9]==1&&b[20]==0&&!memcmp(b+12,here,4)&&!memcmp(b+16,peer,4));
+ check("tun refuses what isn't IP",write(fd,"\0\0\0\0\0\0\0\0\0\0\x50\0\0\0",14)==-1&&errno==EINVAL);
  close(udp);close(in);
  added.h.nlmsg_type=RTM_DELROUTE;added.h.nlmsg_flags=NLM_F_REQUEST;added.h.nlmsg_seq=++rtnl_seq;
  check("RTM_DELROUTE",rtnl_ack(s,&added)==0&&rtnl_dump_has(s,RTM_GETROUTE,RTM_NEWROUTE,net78,4)==0);
