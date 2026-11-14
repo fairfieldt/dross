@@ -38,8 +38,9 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 Process,
                 rights::SIGNAL
             )?;
-            // A job the caller is part of is no job to end: refused, as ACCOUNT_TERMINATE would refuse it.
-            if p.account.within(&process.account) {
+            // Only a job strictly below the caller's own: not its own, one above it, or one it shares with others
+            // (processes spawned into one account), which SIGNAL on one of them must not reach.
+            if !process.account.below(&p.account) {
                 return Err(Error::AccessDenied);
             }
             // To end or count its job, not to charge memory to it.
@@ -52,11 +53,13 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 Account,
                 rights::SIGNAL
             )?;
-            // Never the caller's own job, or one above it: a launcher ends an app's, not its own.
-            if p.account.within(&account) {
+            // Only a job strictly below the caller's own, as for PROCESS_ACCOUNT.
+            if !account.below(&p.account) {
                 return Err(Error::AccessDenied);
             }
-            let processes = crate::process::within_account(&account);
+            // Closed first, so a member in the middle of starting a process or a thread can't outrun the kill.
+            account.close();
+            let processes = crate::process::within_account(&account)?;
             for process in &processes {
                 process.kill(a[1] as i64);
             }
@@ -69,7 +72,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 Account,
                 rights::READ
             )?;
-            Ok(crate::process::within_account(&account).len() as u64)
+            Ok(crate::process::within_account(&account)?.len() as u64)
         }
         sys::PROCESS_BARRIER => {
             let _target = get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,Process,rights::SIGNAL)?;

@@ -123,7 +123,7 @@ fn forward(
                             ),
                             Entry::new(Object::Process(p.clone())),
                             Entry::new(Object::Thread(me.clone())),
-                            Entry::new(Object::Account(p.account.clone()))
+                            Entry::with_rights(Object::Account(p.account.clone()), dross_abi::rights::READ | dross_abi::rights::WRITE | dross_abi::rights::TRANSFER | dross_abi::rights::DUPLICATE)
                         ],
                         budget.clone(),
                     )

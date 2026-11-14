@@ -1256,6 +1256,25 @@ def session_end(work, accel):
         guest.close()
         shutil.copy(guest.log, work / 'serial.log')
 
+def jobs(work, accel):
+    """Jobs from accounts (abi PROCESS_ACCOUNT, ACCOUNT_TERMINATE, ACCOUNT_PROCESSES): user/job-test, given its own image,
+    checks the refusals (a shared account's job, a third party's, a parent's; an account handle with no kill
+    authority), a grandchild ended with its job, a job that keeps spawning ended by one terminate, and a process that
+    never started counted, ended and seen to exit. Needs job-test built for aarch64-unknown-none beside init."""
+    conf = 'native-check job-test 0 @module/job-test=image\nreboot\n'
+    guest = Guest(work, conf, accel=accel, modules=[('job-test', NATIVE / 'job-test')])
+    try:
+        guest.wait_for(b'job-test: PASS', 120)
+        text = bytes(guest.output)
+        for line in re.findall(rb'job-test: (?:ok|FAIL) [^\r\n]*', text):
+            print(line.decode(), flush=True)
+        if b'job-test: FAIL' in text:
+            raise RuntimeError(f'jobs: a check failed; see {work / "serial.log"}')
+        print('ok jobs: refusals, grandchildren, spawning jobs and unstarted processes', flush=True)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
+
 def unclean(work, accel):
     """An unclean stop must never strand the data disk. A session that appends and syncs as logd does, with a file held
     open after it was deleted (an orphan), is killed mid-write. The next boot mounts the disk read-only, leaving it
@@ -1650,7 +1669,7 @@ def main():
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
-             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 
