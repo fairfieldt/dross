@@ -15,6 +15,7 @@ Nothing here touches Reddit: the fixtures in tests/fixtures are what answers.
 """
 from pathlib import Path
 import argparse
+import collections
 import os
 import socket
 import subprocess
@@ -33,6 +34,15 @@ FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
 READY = b'rag: ready'
 # A guest that hasn't said it started in this long has failed; the log says why.
 START_TIMEOUT = 120
+# The OnePlus 6T's panel, as `aarch64/phone.py` gives it to the same QEMU machine: the
+# physical framebuffer, and the integer scale that makes it a window 360 or 780 wide. A
+# phone is what the small layout is for (1.13), and this is how a run gets one without a
+# real phone.
+# What Rag asks its window for (`window::WIDTH`/`HEIGHT`); `fit` is what stops it asking
+# for more than the screen has.
+WIDTH, HEIGHT = 960, 680
+Phone = collections.namedtuple('Phone', 'width height scale')
+PHONES = {'portrait': Phone(1080, 2340, 3), 'landscape': Phone(2340, 1080, 3)}
 
 sys.path.insert(0, str(AARCH))
 sys.path.insert(0, str(HERE / 'tests'))
@@ -72,14 +82,33 @@ def build(out):
             raise SystemExit(f'{path} was not built')
 
 
-def conf(port):
+def conf(port, screen=None, mobile=True):
     """The bundle's init: the display and the network, the window server, and Rag.
 
     An `@SOURCE=GRANT` names where a handle comes from and what the program calls it,
     so `@ragwindow=window` hands Rag the other half of a channel the session hands the
     window server as `client/rag` (1.11). No disk and no Unix root: what Rag keeps is
     not being checked here, and without a `ca` it connects in plain HTTP, which is what
-    a qoi on the same LAN is (2.5)."""
+    a qoi on the same LAN is (2.5).
+
+    `screen` is the panel: its size, and the integer scale a phone draws at. `@scale=3`
+    puts the compositor's pixels three times across the panel and `@mobile=1` places a
+    program's window over the whole screen, which is what a phone does and what makes
+    1080x2340 a window 360 wide (1.13). Nothing else about the guest is different.
+
+    The size Rag is handed is what the launcher would hand it: `aarch64/phone.py` tells
+    the launcher the usable area is the screen over the scale less the strip the shell
+    keeps, and `oscar-launcher`'s `fit` gives a program the smaller of what it asks for
+    and that. A program started without a launcher has to be told the same, or it opens a
+    window the screen doesn't have.
+    """
+    scale = f' %scale={screen.scale}' if screen and screen.scale > 1 else ''
+    full = ' %mobile=1' if screen and screen.scale > 1 and mobile else ''
+    mobile = f'{full}{scale}'
+    # 120x80 are the floors `oscar-launcher.fit` and the window server itself hold to.
+    given = '' if screen is None else (
+        f' %width={min(WIDTH, max(120, screen.width))}'
+        f' %height={min(HEIGHT, max(80, screen.height))}')
     return (
         'check-timeout 900000\n'
         'channel seat\nchannel ethernet\nchannel connect\nchannel resolver\nchannel ragwindow\n'
@@ -92,9 +121,9 @@ def conf(port):
           'wait netready 60000\n'
           'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display '
           '@seat=input @ragwindow=client/rag %app=none '
-          '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'
+          f'%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format{mobile}\n'
           'native oscar-rag @ragwindow=window @connect=network @resolver=resolver '
-        + ' '.join(f'@module/{name}=file/{name}' for name in FONTS) + ' '
+        + ' '.join(f'@module/{name}=file/{name}' for name in FONTS) + given + ' ' +
         f'%rag=10.0.2.2:{port} %epoch=$boot-epoch\n'
         'sleep 3000000\nreboot\n'
     )
@@ -178,6 +207,21 @@ def tail(log, lines):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        '--size',
+        metavar='WIDTHxHEIGHT',
+        help='the panel at this size, unscaled: what a window of a given size does (1.13)',
+    )
+    parser.add_argument(
+        '--nomobile',
+        action='store_true',
+        help='with --phone, keep windowed placement: separates the scale from going full screen',
+    )
+    parser.add_argument(
+        '--phone',
+        choices=sorted(PHONES),
+        help='the 6T panel at 3x, which is what a small window is for (1.13)',
+    )
     parser.add_argument('--out', type=Path, default=DESKTOP / 'target/rag-qemu')
     parser.add_argument('--no-build', action='store_true')
     parser.add_argument('--keys', action='store_true', help='drive it after the first screen')
@@ -221,11 +265,35 @@ def main():
     # Short, because macOS's Unix socket paths are limited to 104 bytes.
     socket_path = Path(tempfile.gettempdir()) / f'dross-rag-{os.getpid()}.sock'
     socket_path.unlink(missing_ok=True)
-    guest = Guest(out, conf(port), modules=modules(), monitor=f'unix:{socket_path},server,nowait',
+    # A phone is a different framebuffer and a different scale, said the way
+    # `aarch64/desktop_profile.py` says them to the same machine: the kernel is told the
+    # size, the GPU is told the same size, and the session is told to scale it.
+    if args.size:
+        width, height = (int(at) for at in args.size.lower().split('x'))
+        print(f'a panel {width}x{height}, no scaling', flush=True)
+        given_size = Phone(width, height, 1)
+        screen_devices = ['-device', f'virtio-gpu-device,xres={width},yres={height}']
+        boot = ['-append', f'dross.display={width}x{height}']
+    elif args.phone:
+        phone = PHONES[args.phone]
+        width, height, scale = phone.width, phone.height, phone.scale
+        print(f'a {args.phone} 6T: {width}x{height} at {scale}x, so a window {width // scale}'
+              f' wide', flush=True)
+        # -12 and -28 are the strip `aarch64/phone.py` keeps for the shell.
+        given_size = Phone(phone.width // phone.scale - 12, phone.height // phone.scale - 28,
+                           phone.scale)
+        screen_devices = ['-device', f'virtio-gpu-device,xres={phone.width},yres={phone.height}']
+        boot = ['-append', f'dross.display={phone.width}x{phone.height}']
+    else:
+        given_size = None
+        screen_devices = ['-device', 'virtio-gpu-device']
+        boot = []
+    guest = Guest(out, conf(port, given_size, not args.nomobile), modules=modules(),
+                  monitor=f'unix:{socket_path},server,nowait',
                   rootfs=False,
                   arguments=['-netdev', 'user,id=net', '-device', 'virtio-net-device,netdev=net',
-                             '-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
-                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
+                             *screen_devices, '-device', 'virtio-keyboard-device',
+                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device', *boot])
     code = 1
     try:
         try:
