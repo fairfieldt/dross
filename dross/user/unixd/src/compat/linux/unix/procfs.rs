@@ -212,7 +212,7 @@ fn status_text(p: &Process) -> String {
         (0, 0)
     };
     alloc::format!(
-        "Name:\t{}\nState:\t{letter} ({word})\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
+        "Name:\t{}\nState:\t{letter} ({word})\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n{}",
         comm(p),
         p.pid(),
         p.pid(),
@@ -220,6 +220,12 @@ fn status_text(p: &Process) -> String {
         vsize / 1024,
         rss / 1024,
         p.live_threads(),
+        // Not a Linux field: the system calls unixd has served for this program (unixd's time goes to them).
+        if is_linux(p) {
+            alloc::format!("Syscalls:\t{}\n", state(p).syscalls.load(Ordering::Relaxed))
+        } else {
+            String::new()
+        },
     )
 }
 fn meminfo_text() -> String {
