@@ -1142,7 +1142,7 @@ def shell_mic(work, accel):
 def shell_open(work, accel):
     """The shell's `open APP` (desktop/oscar/open.sh): unixd's /dev/open/APP asks the launcher on `unix-grants`, and the
     launcher starts the app in the session as a click would. `open notepad` starts Notepad and exits 0; an app not in
-    the list exits 1. Needs oscar-notepad built for aarch64-unknown-none beside the session and launcher."""
+    the list exits 1, and so does an argument to an app that takes none (only the browser takes one, a URL). Needs oscar-notepad built for aarch64-unknown-none beside the session and launcher."""
     session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     home = work / 'disk-root'
@@ -1160,6 +1160,7 @@ def shell_open(work, accel):
     (home / 'run.sh').write_text('echo shellopen: asking\n'
                                  'sh /disk/open notepad; echo shellopen: notepad exit=$?\n'
                                  'sh /disk/open nosuchapp; echo shellopen: nosuchapp exit=$?\n'
+                                 'sh /disk/open notepad https://example.com/a?b; echo shellopen: notepad url exit=$?\n'
                                  'sleep 3; sh /disk/close notepad; echo shellopen: close notepad exit=$?\n'
                                  'sh /disk/close notepad; echo shellopen: close again exit=$?\n')
     image = work / 'disk.img'
@@ -1186,6 +1187,9 @@ def shell_open(work, accel):
                      f'launcher: started oscar-notepad from disk (0123abcd, shipped at 1700000000, {shipped.stat().st_size} bytes)'.encode(),
                      b'shellopen: notepad exit=0', b'launcher: open nosuchapp from a shell', b'no such app',
                      b"open: nosuchapp is not in the launcher's list", b'shellopen: nosuchapp exit=1',
+                     # An argument reaches the launcher whole (slashes and all), and an app that takes none refuses it.
+                     b'launcher: notepad takes no such argument', b'open: notepad doesn\'t take "https://example.com/a?b"',
+                     b'shellopen: notepad url exit=1',
                      b'launcher: close oscar-notepad from a shell', b'launcher: closed oscar-notepad',
                      b'shellopen: close notepad exit=0', b'close: notepad is not running', b'shellopen: close again exit=1']:
             guest.wait_for(line, 90)
@@ -1194,6 +1198,102 @@ def shell_open(work, accel):
         guest.close()
         shutil.copy(guest.log, work / 'serial.log')
 
+
+def session_end(work, accel):
+    """The session's end with the launcher as an init `service`, as the one desktop graph runs it, and nothing an app
+    started left running on any path. Each started app is a job (the account it is charged to): oscar-jobcheck leaves a
+    child behind as it exits (`jobleave`), or stays and won't close (`jobstay`), and only its job can end the child.
+    The launcher ends the child when the app exits, ends the app with its child when `close` has to force it, and at
+    the session's end stops Notepad and a running `jobstay` with its child, then exits 0, which init reports as a clean
+    stop. Each child says it runs every half second: none may go on after the launcher says it ended it."""
+    session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    home = work / 'disk-root'
+    (home / 'home').mkdir(parents=True)
+    for script in ['open', 'close']:
+        shutil.copy(ROOT / f'desktop/oscar/{script}.sh', home / script)
+        (home / script).chmod(0o755)
+    (home / 'run.sh').write_text('sleep 2\n'
+                                 'sh /disk/open jobleave; echo jobtest: leave exit=$?\n'
+                                 'sleep 3; sh /disk/open jobstay; echo jobtest: stay exit=$?\n'
+                                 'sleep 2; sh /disk/close jobstay; echo jobtest: close stay exit=$?\n'
+                                 'sleep 2; sh /disk/open jobstay; echo jobtest: stay again exit=$?\n')
+    apps = work / 'apps.conf'
+    apps.write_text('notepad oscar-notepad native 720x800 - Notepad\n'
+                    'jobleave oscar-jobcheck native 200x100 - Jobleave\n'
+                    'jobstay oscar-jobstay native 200x100 - Jobstay\n')
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel disk\nchannel fsadmin\nchannel fsready\n'
+            'mount root /disk\n'
+            'broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files\n'
+            + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
+                                   '%width=$display-width %height=$display-height %stride=$display-stride')
+            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home\n'
+            'require fsready 60000 7265616479\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
+            'service oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants @module/apps.conf=apps '
+            '@module/oscar-notepad=module/oscar-notepad @module/oscar-jobcheck=module/oscar-jobcheck '
+            '@module/oscar-jobstay=module/oscar-jobstay @module/oscar-jobcheck=grant/oscar-jobcheck/image '
+            f'@module/oscar-jobcheck=grant/oscar-jobstay/image @module/apps.conf=grant/oscar-jobstay/stay {fonts} %start=notepad\n'
+            'start /bin/busybox sh /disk/run.sh\n'
+            'sleep 30000\nreboot\n')
+    modules = [('serviced', NATIVE / 'serviced'), ('apps.conf', apps), ('oscar-jobstay', DESKTOP / 'oscar-jobcheck'),
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-notepad', 'oscar-jobcheck']],
+               *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
+    guest = Guest(work, conf, accel=accel, modules=modules, disk=image,
+                  arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
+                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
+    try:
+        for line in [b'launcher: started oscar-notepad',
+                     b'jobcheck: leaving the child running', b'jobtest: leave exit=0',
+                     b'launcher: oscar-jobcheck ended, leaving 1 of its processes running; ending them',
+                     b'jobcheck: staying, and not closing when asked', b'jobtest: stay exit=0',
+                     b'launcher: oscar-jobstay did not close in time; ending it and all it started',
+                     b'launcher: closed oscar-jobstay', b'jobtest: close stay exit=0', b'jobtest: stay again exit=0',
+                     b'launcher: oscar-jobstay ended, leaving 1 of its processes running; ending them',
+                     b'graphics shutdown: the oscar-launcher service stopped its programs and exited',
+                     b'service oscar-launcher: exited with 0']:
+            guest.wait_for(line, 90)
+            print(f'ok {line.decode()}', flush=True)
+        time.sleep(2)
+        text = bytes(guest.output)
+        if b'did not exit normally after stop' in text or b'still has processes running' in text:
+            raise RuntimeError(f'session-end: the launcher\'s stop was not clean; see {work / "serial.log"}')
+        # The orphan check: each child ran, and stopped once the launcher ended it (one line may already be on its way).
+        children = [int(pid) for pid in re.findall(rb'jobcheck: started child (\d+)', text)]
+        ends = [m.end() for m in re.finditer(rb'(ended, leaving 1 of its processes running; ending them|ending it and all it started)', text)]
+        if len(children) != 3 or len(ends) != 3:
+            raise RuntimeError(f'session-end: {len(children)} children started, {len(ends)} ended; see {work / "serial.log"}')
+        for pid, end in zip(children, ends):
+            running = re.findall(rb'jobcheck: child %d running' % pid, text)
+            after = re.findall(rb'jobcheck: child %d running' % pid, text[end:])
+            if not running or len(after) > 1:
+                raise RuntimeError(f'session-end: child {pid} ran {len(running)} times, {len(after)} after it was ended')
+            print(f'ok child {pid}: ran, and stopped when its job was ended', flush=True)
+        print('ok session-end: no app left anything running, and the service launcher exited 0', flush=True)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
+
+def jobs(work, accel):
+    """Jobs from accounts (abi PROCESS_ACCOUNT, ACCOUNT_TERMINATE, ACCOUNT_PROCESSES): user/job-test, given its own image,
+    checks the refusals (a shared account's job, a third party's, a parent's; an account handle with no kill
+    authority), a grandchild ended with its job, a job that keeps spawning ended by one terminate, and a process that
+    never started counted, ended and seen to exit. Needs job-test built for aarch64-unknown-none beside init."""
+    conf = 'native-check job-test 0 @module/job-test=image\nreboot\n'
+    guest = Guest(work, conf, accel=accel, modules=[('job-test', NATIVE / 'job-test')])
+    try:
+        guest.wait_for(b'job-test: PASS', 120)
+        text = bytes(guest.output)
+        for line in re.findall(rb'job-test: (?:ok|FAIL) [^\r\n]*', text):
+            print(line.decode(), flush=True)
+        if b'job-test: FAIL' in text:
+            raise RuntimeError(f'jobs: a check failed; see {work / "serial.log"}')
+        print('ok jobs: refusals, grandchildren, spawning jobs and unstarted processes', flush=True)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
 
 def unclean(work, accel):
     """An unclean stop must never strand the data disk. A session that appends and syncs as logd does, with a file held
@@ -1589,7 +1689,7 @@ def main():
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
-             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

@@ -408,6 +408,11 @@ struct Desktop<'a> {
     running: Vec<Handle>,
     /// Which program each running process is (a duplicate of its handle), for a shell's `close NAME`.
     named: Vec<(Handle, String)>,
+    /// Each started process's job: the account it is charged to, which everything it starts is charged below
+    /// (sys::process_account). Ending the job ends the app with all it started, so nothing is left running untracked.
+    jobs: Vec<Job>,
+    /// What the shell's `open NAME ARGUMENT` gives the app it starts: the browser's start page.
+    open_argument: Option<String>,
     /// The image's programs, as one pack: each copied into a memory of its own the first time it starts.
     pack: ProgramPack,
     managed: Vec<(Handle, Handle)>,
@@ -474,7 +479,9 @@ impl Desktop<'_> {
             let _ = sys::channel_write(*control, b"stop", &[]);
         }
         let until = sys::after_ms(5_000);
-        let mut clean = self.checked_exits.clean();
+        // Whether every program has stopped is checked against the jobs, after the waits below: what an app that
+        // ended with a failure earlier left running was ended with it then (end_jobs).
+        let mut clean = true;
         for process in &self.running {
             println!(
                 "launcher: stop owned child {:?}",
@@ -524,6 +531,10 @@ impl Desktop<'_> {
             }
         }
         self.running = retained;
+        // Nothing any app started may outlive the session's programs.
+        if !self.end_jobs(true) {
+            clean = false;
+        }
         clean
     }
     /// Initial content bounds supplied by the shell on a small display, in compositor coordinates.
@@ -822,8 +833,49 @@ impl Desktop<'_> {
             if let Ok(copy) = sys::dup(process, rights::ALL) {
                 self.named.push((copy, entry.program.clone()));
             }
+            match (sys::dup(process, rights::ALL), sys::process_account(process)) {
+                (Ok(leader), Ok(account)) => self.jobs.push(Job { leader, account, program: entry.program.clone() }),
+                (leader, account) => {
+                    println!("launcher: {} has no job to end it by: {:?}", entry.program, account.as_ref().err());
+                    for handle in [leader.ok(), account.ok()].into_iter().flatten() {
+                        let _ = sys::close(handle);
+                    }
+                }
+            }
         }
         result
+    }
+
+    /// Ends what is left of each job whose first process has ended (or of every job, with `all`), waits for it, and
+    /// lets go of the empty ones. False if a job still has a process running.
+    fn end_jobs(&mut self, all: bool) -> bool {
+        let mut ended = true;
+        for job in core::mem::take(&mut self.jobs) {
+            let leader_gone = sys::process_wait(job.leader, 0).is_ok();
+            if !leader_gone && !all {
+                self.jobs.push(job);
+                continue;
+            }
+            let left = sys::account_processes(job.account).unwrap_or(0);
+            if left != 0 {
+                let what = if leader_gone { "ended" } else { "is stopping" };
+                println!("launcher: {} {what}, leaving {left} of its processes running; ending them", job.program);
+                let _ = sys::account_terminate(job.account, -9);
+                let until = sys::after_ms(2000);
+                while sys::account_processes(job.account).unwrap_or(0) != 0 && sys::clock() < until {
+                    dross_rt::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if sys::account_processes(job.account).unwrap_or(0) != 0 {
+                println!("launcher: {} still has processes running after they were ended", job.program);
+                ended = false;
+                self.jobs.push(job);
+            } else {
+                let _ = sys::close(job.leader);
+                let _ = sys::close(job.account);
+            }
+        }
+        ended
     }
     fn start_app(&mut self, entry: &App) -> Result<(), Error> {
         // The browser is a supervised local-page application. Its fixed route
@@ -857,7 +909,8 @@ impl Desktop<'_> {
             }
             if reply[4] != 0 {
                 println!("launcher: activated {}", entry.program);
-                return Ok(());
+                // Its window came forward, but a page to open in it can't be given to a browser that is running.
+                return if self.open_argument.is_some() { Err(Error::Busy) } else { Ok(()) };
             }
             break;
         }
@@ -1086,8 +1139,10 @@ impl Desktop<'_> {
         let fixture = match b.value("browser-page") {
             None => false, Some("fixture") => true, _ => return Err(Error::InvalidArgs),
         };
-        // An explicit start page; the browser parses it again and refuses what it can't load.
-        let url = b.value("browser-url");
+        // An explicit start page, from the shell's `open browser URL` or the image; the browser parses it again and
+        // refuses what it can't load.
+        let opened = self.open_argument.clone();
+        let url = opened.as_deref().or(b.value("browser-url"));
         if url.is_some_and(|url| fixture || !browser_url(url)) {
             return Err(Error::InvalidArgs);
         }
@@ -1360,9 +1415,23 @@ impl Desktop<'_> {
 
     /// Lets go of programs that have ended.
     fn reap(&mut self) {
+        // A program that ends with a failure says so, by name: a GPU owner's or a supervised app's also keeps this
+        // launcher from claiming a clean stop at the session's end (stop_children).
+        let names: Vec<(u64, String)> = self.named.iter()
+            .filter_map(|(process, name)| Some((sys::process_info(*process).ok()?.pid, name.clone()))).collect();
         reap_children(&mut self.running, &mut self.graphics_owned, &mut self.managed,
-            &mut self.checked_exits, |process| sys::process_wait(process, 0).ok(),
+            &mut self.checked_exits, |process| {
+                let status = sys::process_wait(process, 0).ok()?;
+                if status != 0 {
+                    let pid = sys::process_info(process).map(|info| info.pid).unwrap_or(0);
+                    let name = names.iter().find(|(p, _)| *p == pid).map_or("a program", |(_, name)| name.as_str());
+                    println!("launcher: {name} (pid {pid}) ended with status {status}");
+                }
+                Some(status)
+            },
             |handle| { let _ = sys::close(handle); });
+        // An app whose first process has ended is over: anything it started that is still running ends with it.
+        self.end_jobs(false);
         self.named.retain(|(process, _)| {
             let gone = sys::process_wait(*process, 0).is_ok();
             if gone {
@@ -1416,8 +1485,13 @@ impl Desktop<'_> {
         let until = sys::after_ms(if supervised { SUPERVISED_CLOSE_MS } else { CLOSE_MS });
         for process in processes {
             if sys::process_wait(process, until).is_err() {
-                println!("launcher: {program} did not close in time; ending it");
-                let _ = sys::process_terminate(process, -9);
+                // The whole job, so that an app its supervisor started doesn't outlive it.
+                println!("launcher: {program} did not close in time; ending it and all it started");
+                let pid = sys::process_info(process).map(|info| info.pid).ok();
+                match self.jobs.iter().find(|job| sys::process_info(job.leader).map(|info| info.pid).ok() == pid) {
+                    Some(job) => { let _ = sys::account_terminate(job.account, -9); }
+                    None => { let _ = sys::process_terminate(process, -9); }
+                }
                 let _ = sys::process_wait(process, sys::after_ms(2000));
             }
         }
@@ -1483,7 +1557,17 @@ impl Desktop<'_> {
             return Error::NotFound as i32;
         };
         println!("launcher: open {} from a shell (pid {})", entry.command, request.pid);
-        match self.start(&entry) {
+        // Only the browser takes an argument, a page to start at; anything else given one doesn't start.
+        if !request.argument.is_empty() {
+            if entry.program != "oscar-browser-window" || !browser_url(&request.argument) {
+                println!("launcher: {} takes no such argument", entry.command);
+                return Error::InvalidArgs as i32;
+            }
+            self.open_argument = Some(request.argument.clone());
+        }
+        let started = self.start(&entry);
+        self.open_argument = None;
+        match started {
             Ok(()) => 0,
             Err(error) => {
                 println!("launcher: {} didn't start: {error:?}", entry.command);
@@ -1670,6 +1754,13 @@ impl Desktop<'_> {
     }
 }
 
+/// A started process and the account it is charged to: its job (see the launcher's `jobs`).
+struct Job {
+    leader: Handle,
+    account: Handle,
+    program: String,
+}
+
 /// What a program that draws with Mesa needs, as the session gives its GPU window server.
 fn graphics_environment(b: &Bootstrap) -> Vec<String> {
     let mut environment: Vec<String> = [
@@ -1809,6 +1900,8 @@ fn main(bootstrap: Handle) -> i32 {
         available: Vec::new(),
         running: Vec::new(),
         named: Vec::new(),
+        jobs: Vec::new(),
+        open_argument: None,
         pack,
         managed: Vec::new(),
         graphics_owned: Vec::new(),

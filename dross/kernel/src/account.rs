@@ -12,20 +12,54 @@ pub struct Account {
     peak: AtomicU64,
     depth: usize,
     _metadata: Option<Charge>,
+    /// Ended as a job (ACCOUNT_TERMINATE): nothing new may start charged to it or below it.
+    closed: core::sync::atomic::AtomicBool,
 }
 impl Account {
     /// Boot/audit roots only. User-created accounts always have a parent.
     pub fn new(limit: u64) -> Arc<Self> {
-        Arc::new(Self { parent: None, limit, used: AtomicU64::new(0), peak: AtomicU64::new(0), depth: 1, _metadata: None })
+        Arc::new(Self { parent: None, limit, used: AtomicU64::new(0), peak: AtomicU64::new(0), depth: 1, _metadata: None,
+            closed: core::sync::atomic::AtomicBool::new(false) })
     }
     pub fn child(parent: Arc<Account>, limit: u64) -> Result<Arc<Self>, Error> {
         if parent.depth >= MAX_DEPTH { return Err(Error::NoResources); }
         let metadata = parent.reserve(METADATA_BYTES)?;
         Ok(Arc::new(Self { depth: parent.depth + 1, parent: Some(parent), limit,
-            used: AtomicU64::new(0), peak: AtomicU64::new(0), _metadata: Some(metadata) }))
+            used: AtomicU64::new(0), peak: AtomicU64::new(0), _metadata: Some(metadata),
+            closed: core::sync::atomic::AtomicBool::new(false) }))
     }
     pub fn inherited() -> Result<Arc<Self>, Error> {
         let parent = current(); Self::child(parent.clone(), parent.limit)
+    }
+    /// Whether this account is strictly below `ancestor`.
+    pub fn below(&self, ancestor: &Account) -> bool {
+        !core::ptr::eq(self, ancestor) && self.within(ancestor)
+    }
+    /// Ends it as a job: from now on nothing starts charged to it or below it (`closed`).
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+    /// Whether it, or an account above it, has been ended as a job.
+    pub fn closed(&self) -> bool {
+        let mut node = Some(self);
+        while let Some(account) = node {
+            if account.closed.load(Ordering::Acquire) {
+                return true;
+            }
+            node = account.parent.as_deref();
+        }
+        false
+    }
+    /// Whether this account is `ancestor` or below it.
+    pub fn within(&self, ancestor: &Account) -> bool {
+        let mut node = Some(self);
+        while let Some(account) = node {
+            if core::ptr::eq(account, ancestor) {
+                return true;
+            }
+            node = account.parent.as_deref();
+        }
+        false
     }
     pub fn stats(&self) -> [u64; 3] {
         let used = self.used.load(Ordering::Acquire);
