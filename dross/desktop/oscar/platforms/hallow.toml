@@ -70,7 +70,7 @@ channels = ["channel pinctrlreset", "channel pinctrlready", "channel pmgrwifi", 
 drivers = ["service apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=power @pinctrlreset=reset @pinctrlready=ready",
            "require pinctrlready 5000 7265616479",
            "native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0"]
-services = ["service apple-pcie-link %mode=wifi %cpu=7 @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma @pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @/usr/lib/dross/firmware/wifi-4387.bin=firmware @wifiethernet=ethernet @wifistore=store @wifiadmin=services @wifisuspend=power-participant"]
+services = ["service apple-pcie-link %mode=wifi @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma @pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @/usr/lib/dross/firmware/wifi-4387.bin=firmware @wifiethernet=ethernet @wifistore=store @wifiadmin=services @wifisuspend=power-participant"]
 # power:power: the Wi-Fi owner reads the adapter state, power save off on AC and on on battery.
 broker = "@wifistore=view/wifi %rules/wifi=wifi:files,power:power @wifiadmin=admin/wifi @wifiui=view/wifiui %rules/wifiui=wifi/control:wifi"
 fsd = "%wifi-root=/wifi"
