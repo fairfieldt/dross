@@ -113,7 +113,9 @@ fn main(boot: Handle) -> i32 {
             let _ = sys::channel_write(channel, b"ending", &[]);
         }
     };
-    // unixd's `here`: a remote login reached the session. The watchdog lets a test session nobody reaches reset.
+    // unixd's `here`: traffic from another machine (at most once a minute). The watchdog lets a test session nobody
+    // reaches, or nobody has reached for 10 minutes, reset to the gate.
+    let mut told_reached = false;
     let reached = move || {
         if let Some(channel) = watchdog {
             let _ = sys::channel_write(channel, b"reached", &[]);
@@ -263,7 +265,9 @@ fn main(boot: Handle) -> i32 {
                     b"poff" => powerd::system::Action::PowerOff,
                     // No reply: the requester reads replies only to `rest` and `poff`.
                     b"here" => {
-                        println!("powerd: a remote login reached this session");
+                        if !core::mem::replace(&mut told_reached, true) {
+                            println!("powerd: a remote login reached this session");
+                        }
                         reached();
                         continue;
                     }

@@ -116,6 +116,8 @@ pub struct Socket {
     datagram: bool,
     /// A connected datagram socket's peer, which the kernel keeps.
     peer: Mutex<Option<Vec<u8>>>,
+    /// Accepted from another machine: bytes read from or sent to it are remote traffic (qemu::remote_traffic).
+    remote: AtomicBool,
     /// A raw socket's bound address, which netd hears with the first request's identifier; `bound` once it has.
     raw_local: Mutex<Option<Vec<u8>>>,
     bound: AtomicBool,
@@ -140,6 +142,7 @@ impl Socket {
             kind,
             datagram: kind != Kind::Tcp,
             peer: Mutex::new(None),
+            remote: AtomicBool::new(false),
             raw_local: Mutex::new(None),
             bound: AtomicBool::new(false),
         }
@@ -342,10 +345,11 @@ impl Socket {
         }
         let mut request = (len.min(60 * 1024) as u32).to_le_bytes().to_vec();
         request.extend_from_slice(&u32::from(peek).to_le_bytes());
-        Ok(self
-            .retry(5, &request, nonblocking, &self.read_timeout)?
-            .bytes[8..]
-            .to_vec())
+        let data = self.retry(5, &request, nonblocking, &self.read_timeout)?.bytes[8..].to_vec();
+        if !data.is_empty() && self.remote.load(Ordering::Relaxed) {
+            crate::qemu::remote_traffic();
+        }
+        Ok(data)
     }
     pub fn write(&self, bytes: &[u8], nonblocking: bool) -> Result<usize, Errno> {
         if self.datagram {
@@ -358,7 +362,12 @@ impl Socket {
             nonblocking,
             &self.write_timeout,
         )?;
-        Ok(u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as usize)
+        let written = u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as usize;
+        // Sent and accepted by the network service: on a dead link its buffers fill and this stops.
+        if written != 0 && self.remote.load(Ordering::Relaxed) {
+            crate::qemu::remote_traffic();
+        }
+        Ok(written)
     }
     fn timeout_option(&self, level: u64, name: u64) -> Option<&AtomicU64> {
         match (level, name) {
@@ -529,14 +538,16 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             }
             let reply = socket.retry(4, &[], nb, &socket.read_timeout)?;
             address_out(p, a[1], a[2], &reply.bytes[8..])?;
-            if remote_peer(&reply.bytes[8..]) {
-                crate::qemu::reached_remotely();
+            let remote = remote_peer(&reply.bytes[8..]);
+            if remote {
+                crate::qemu::remote_traffic();
             }
             let endpoint = match reply.handles.into_iter().next().map(|e| e.object) {
                 Some(Object::Channel(ch)) => ch,
                 _ => return Err(5),
             };
             let accepted = Arc::new(Socket::with_endpoint(endpoint, Kind::Tcp));
+            accepted.remote.store(remote, Ordering::Relaxed);
             linux(p).files.insert(
                 super::super::fs::File::new(
                     super::super::fs::Kind::Net(accepted),
