@@ -83,12 +83,13 @@ add = { apple-pmgr = "@pmgrwifi=wifi", apple-smc = "@smcradio=radio %radio-profi
 # Bluetooth, the same chip's second PCIe function, in its own process so that a fault there cannot stop Wi-Fi.
 # A service: init restarts it with the same grants and replaces it with a shipped build. It asks the Wi-Fi owner,
 # over `btowner`, for what only the owner may do (the DMA region, the root port, chip power), and serves the shared
-# Bluetooth control API; the launcher's view of that is `bluetooth`.
+# Bluetooth control API.
 [features.bluetooth]
-channels = ["channel btowner", "channel btadmin", "channel btui"]
+channels = ["channel btowner", "channel btadmin"]
 services = ["service apple-bluetoothd @resource/apple-bluetooth-cfg=cfg @resource/apple-bluetooth-bar2=bar2 @resource/apple-bluetooth-bar0=bar0 @resource/apple-bluetooth-data=data @btowner=owner @/usr/lib/dross/firmware/bluetooth-4387.bin=firmware @btadmin=services"]
-broker = "@btadmin=admin/bluetooth @btui=view/btui %rules/btui=bluetooth/control:bluetooth"
-launcher = "@btui=bluetooth"
+broker = "@btadmin=admin/bluetooth"
+# Programs whose catalog entry has `bluetooth` reach (Settings) get it through the launcher's view.
+rules = "bluetooth/control:bluetooth"
 add = { apple-pcie-link = "@btowner=bluetooth" }
 
 # One read of the Bluetooth service: describe, status, a discovery and the paired devices. Pairs with nothing.

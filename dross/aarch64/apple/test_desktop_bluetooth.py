@@ -56,15 +56,17 @@ class Bluetooth(unittest.TestCase):
                                               '@btadmin=services'])
         self.assertNotIn('bluetooth-control-check', text)
 
-    def test_service_reaches_the_launcher_and_the_check_through_the_broker(self):
+    def test_programs_reach_the_service_through_the_desktop_view_and_the_check_through_its_own(self):
         text = configure(wifi=True, bluetooth=True, bluetooth_check=True)
-        for channel in ('btowner', 'btadmin', 'btui', 'btcheck'):
+        for channel in ('btowner', 'btadmin', 'btcheck'):
             self.assertIn(f'channel {channel}\n', text)
-        brokers = ' '.join(l for l in text.splitlines() if l.startswith('broker '))
-        for word in ('@btadmin=admin/bluetooth', '@btui=view/btui', '%rules/btui=bluetooth/control:bluetooth',
-                     '@btcheck=view/btcheck', '%rules/btcheck=bluetooth/control:bluetooth'):
-            self.assertIn(word, brokers.split())
-        self.assertIn('@btui=bluetooth', line(text, 'service oscar-launcher ').split())
+        brokers = ' '.join(l for l in text.splitlines() if l.startswith('broker ')).split()
+        for word in ('@btadmin=admin/bluetooth', '@btcheck=view/btcheck', '%rules/btcheck=bluetooth/control:bluetooth'):
+            self.assertIn(word, brokers)
+        # Settings' `bluetooth` reach: the launcher connects through the desktop view.
+        desktop = next(w for w in brokers if w.startswith('%rules/desktop='))
+        self.assertIn('bluetooth/control:bluetooth', desktop.split('=', 1)[1].split(','))
+        self.assertNotIn('bluetooth/control', ' '.join(l for l in configure(wifi=True).splitlines() if l.startswith('broker ')))
         self.assertEqual(line(text, 'native bluetooth-control-check ').split()[2:], ['@btcheck=view', '%mode=read'])
 
     def test_module_holds_exactly_one_bin_and_one_ptb(self):
