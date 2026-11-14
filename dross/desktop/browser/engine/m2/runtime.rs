@@ -685,6 +685,7 @@ impl Ui<'_> {
             }
         }
         let joined = self.worker.join();
+        println!("browser: shutdown engine joined");
         let deadline = Instant::now() + Duration::from_secs(3);
         while !self.disconnected && !self.window.can_present() && Instant::now() < deadline {
             let _ = self.poll(sys::after_ms(8));
