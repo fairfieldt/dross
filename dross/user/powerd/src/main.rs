@@ -56,6 +56,10 @@ fn main(boot: Handle) -> i32 {
     if let Some(handoff) = supervision.handoff() {
         let mut r = dross_rt::service::Reader::new(&handoff);
         let words = r.u64().and_then(|n| (0..n * 6).map(|_| r.u64()).collect::<Option<alloc::vec::Vec<u64>>>());
+        // A handoff from a build without it ends here; its clients' watches may then be refused once.
+        if let Some(revision) = r.u64() {
+            service.resume_revision(revision);
+        }
         let handles: alloc::vec::Vec<_> = core::iter::from_fn(|| r.handle()).collect();
         match words {
             Some(words) => println!("powerd: took over {} client connections from the previous run", service.resume(&words, &handles)),
@@ -201,6 +205,7 @@ fn main(boot: Handle) -> i32 {
             for &word in &words[..n * 6] {
                 w.u64(word);
             }
+            w.u64(service.revision());
             for &handle in &handles[..n] {
                 w.handle(handle);
             }
@@ -326,20 +331,22 @@ fn main(boot: Handle) -> i32 {
                             if value.flags & SYSTEM_CHARGING != 0 { "charging" } else { "not charging" },
                         );
                     }
-                    snapshot = Some(value);
+                    // An SMC owner that just restarted answers before it has sampled: keep the last reading, which
+                    // the cache shows as stale once it is older than battery::MAX_AGE_NS (15 s).
+                    if value.valid != 0 {
+                        snapshot = Some(value);
+                    }
                     query_at = sys::after_ms(1000);
                 }
-                Err(_) => snapshot = None,
+                // A request the SMC owner didn't answer (it may be restarting): the next second's tries again.
+                Err(_) => {}
                 Ok(None) => {}
             }
             if !source.lost() && !source.pending() && now >= query_at {
                 match source.begin(now, sys::after_ms(1000)) {
                     Ok(()) => {}
                     Err(Error::ShouldWait) => query_at = sys::after_ms(20),
-                    Err(_) => {
-                        snapshot = None;
-                        query_at = sys::after_ms(1000);
-                    }
+                    Err(_) => query_at = sys::after_ms(1000),
                 }
             }
         }
