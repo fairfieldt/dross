@@ -33,7 +33,7 @@ use dross_rt::{
 };
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_text_native::map_font;
+use oscar_text_native::{map_font, packed_fonts};
 use oscar_tray::{
     icons, m,
     microphone,
@@ -620,7 +620,9 @@ fn main(bootstrap: Handle) -> i32 {
     };
     let notify = sys::notify_create().expect("notification");
     sys::channel_bind(tray, notify, 1 << TRAY_BIT).expect("bind window server");
-    let fonts = b.handles.iter().filter(|(name, _)| name.starts_with("file/")).filter_map(|(_, handle)| map_font(*handle).ok()).collect();
+    // The image's fonts as one pack in its root, or one by one as `file/NAME`.
+    let mut fonts: Vec<&'static [u8]> = packed_fonts(&b).into_iter().map(|(_, font)| font).collect();
+    fonts.extend(b.handles.iter().filter(|(name, _)| name.starts_with("file/")).filter_map(|(_, handle)| map_font(*handle).ok()));
     let mut tray = Tray {
         tray,
         notify,
