@@ -130,6 +130,9 @@ impl Pool {
         };
         match result {
             Ok(finish) => finish,
+            // init looks for each service's shipped build every few seconds; no file is the usual answer, and
+            // logging it pushed everything else out of the kernel log.
+            Err(Error::NotFound) if request.number == wire::IMAGE => None,
             Err(error) => {
                 dross_rt::sys::log(&alloc::format!(
                     "unixd: request {} failed {:?}",
