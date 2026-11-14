@@ -167,6 +167,9 @@ def main():
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--data-uuid', help='the UUID the image formats the USB data disk with (--format-data-disk)')
     args = p.parse_args()
+    # An image built with --format-data-disk says so in its record: then its data disk's checks run too.
+    image = json.loads((args.inputs / 'manifest.json').read_text()) if (args.inputs / 'manifest.json').exists() else {}
+    args.data_uuid = args.data_uuid or (image.get('usb_filesystem_uuid') if image.get('usb_format_replacing') else None)
     args_data_uuid = args.data_uuid
     if args.out.exists() or 'results' not in args.out.parts:
         p.error('--out must be a new directory under results/')
@@ -174,7 +177,9 @@ def main():
     args_tools_proxyclient = args.tools / 'vendor/m1n1/proxyclient'
     sys.path.insert(0, str(args_tools_proxyclient))
     record = {'inputs': {name: hashlib.sha256((args.inputs / name).read_bytes()).hexdigest()
-                         for name in ('kernel.Image', 'desktop.bundle')}}
+                         for name in ('kernel.Image', 'desktop.bundle')},
+              'image_source': image.get('source_sha') or image.get('application_source'), 'data_uuid': args.data_uuid,
+              'data_replacing': image.get('usb_format_replacing')}
     try:
         record['proxy'] = ensure_proxy(args_tools_proxyclient)
         record['boot1_ssh_seconds'] = boot(args, args.out, 'boot1')
