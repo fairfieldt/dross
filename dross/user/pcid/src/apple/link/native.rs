@@ -849,6 +849,11 @@ impl<P: PinCtrl> Native<P> {
     pub fn adopted(&self) -> bool { self.adopted.is_some() }
     /// A later run of the service this boot (`service-start` above 1).
     pub fn restarted(&self) -> bool { self.resumed }
+    /// Where the kernel's DMA group stands (abi pcie_dependent GROUP_STATE), or None on a kernel without the query.
+    pub fn dma_group_state(&self) -> Option<u64> {
+        let authority = self.dma.as_ref()?.authority()?.as_handle().as_raw();
+        sys::raw(number::PCIE_DEPENDENT, [authority.0 as u64, dross_abi::pcie_dependent::GROUP_STATE, 0, 0, 0, 0]).ok()
+    }
     pub fn cold_mode(&self) -> bool { self.mode.cold() }
     pub fn cold_topology_mode(&self)->bool { self.mode.topology() }
     pub fn cold_passive1_mode(&self)->bool { self.mode.passive1() }

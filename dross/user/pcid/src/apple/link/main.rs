@@ -188,6 +188,28 @@ mod target {
             engine.cold_custody().wifi();
         }
     }
+    fn wait_for_released_group<P: PinCtrl>(hardware: &Native<P>) {
+        use dross_abi::pcie_dependent as s;
+        let mut waited = 0u64;
+        loop {
+            match hardware.dma_group_state() {
+                None | Some(s::GROUP_FREE) => {
+                    if waited > 0 {
+                        println!("apple-pcie-link: restart without handoff: DMA group released after {waited} ms");
+                    }
+                    return;
+                }
+                Some(state) => {
+                    if waited == 5_000 {
+                        println!("apple-pcie-link: restart without handoff: DMA group not released (state {state}); the link stays untouched");
+                    }
+                    let pause = if waited < 5_000 { 20 } else { 10_000 };
+                    dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(pause));
+                    waited += pause;
+                }
+            }
+        }
+    }
     pub fn run(boot: Handle) -> Result<i32, dross_rt::Error> {
         let mut seed = Seed::receive(boot)?;
         let owned = seed.pinctrl.take().ok_or(dross_rt::Error::BadHandle)?;
@@ -205,9 +227,13 @@ mod target {
             return Ok(0);
         }
         if hardware.restarted() && hardware.mode() == apple::link::cold_deny::Mode::Wifi {
-            // A later run with no handoff: the run before ended without one (a crash or a failed start), and the
-            // kernel released its DMA group only after proving the root port stopped it. The chip may still be
-            // powered and linked; power it off as radio-off does, so the cold path starts from a cold link.
+            // A later run with no handoff: the run before ended without one (a crash or a failed start). Its DMA
+            // group's release may still be running in the dead run's teardown, or waiting for Bluetooth, and it ends
+            // by taking the link down: touch nothing until the kernel reports the group free (run 274 reset hallow
+            // when both happened at once). Sealed, or never free: Wi-Fi stays off without touching the hardware.
+            wait_for_released_group(&hardware);
+            // The chip may still be powered and linked; power it off as radio-off does, so the cold path starts from
+            // a cold link.
             let off_by = sys::clock().checked_add(MAX_RUN_NS).ok_or(dross_rt::Error::InvalidArgs)?;
             match Engine::new(&mut hardware).power_off(off_by) {
                 Ok(()) => println!("apple-pcie-link: restart without handoff: chip powered off before the cold path"),
