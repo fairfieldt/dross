@@ -101,10 +101,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     if writable_root not in (None, desktop_graph.FILES_ROOT):
         raise ValueError(f'the user\'s files are at {desktop_graph.FILES_ROOT} on every data disk')
     launcher = next((line for line in base.splitlines() if line.split()[1:2] == ['oscar-launcher']), '')
-    # The browser's grants name it whether it comes as its own module or in the launcher's programs pack. Every image
-    # carries it: a base built without it is refused, not shipped with an app fewer.
-    if 'oscar-browser-window' not in launcher:
-        raise ValueError('the base desktop has no browser: build it with --browser ELF --browser-roots PEM')
+    # The browser's checked asset grants come from the base's launcher line. Whether the base carries the browser at all
+    # is main's check (carries: its own module or in the launcher's programs pack), not this line's words.
     extra = ' '.join(word for word in launcher.split() if word.startswith(('@module/tls-roots.pem=', '@module/NotoSans-', '%asset-', '%font-')))
     chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, browser_url,
                                          wifi_check, dcp, screenshot_port, vkcheck, observe, mic_check,
