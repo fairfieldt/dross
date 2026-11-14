@@ -1162,7 +1162,10 @@ def shell_open(work, accel):
                                  'sh /disk/open nosuchapp; echo shellopen: nosuchapp exit=$?\n'
                                  'sh /disk/open notepad https://example.com/a?b; echo shellopen: notepad url exit=$?\n'
                                  'sleep 3; sh /disk/close notepad; echo shellopen: close notepad exit=$?\n'
-                                 'sh /disk/close notepad; echo shellopen: close again exit=$?\n')
+                                 'sh /disk/close notepad; echo shellopen: close again exit=$?\n'
+                                 # close -f reaches the launcher as a close carrying `force`; no other argument does.
+                                 'sh /disk/open notepad; sleep 3; sh /disk/close -f notepad; echo shellopen: close -f exit=$?\n'
+                                 '{ : < /dev/close/notepad/other; } 2>&1 | grep -q "nvalid argument" && echo shellopen: other refused\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel disk\nchannel fsadmin\nchannel fsready\n'
@@ -1191,7 +1194,10 @@ def shell_open(work, accel):
                      b'launcher: notepad takes no such argument', b'open: notepad doesn\'t take "https://example.com/a?b"',
                      b'shellopen: notepad url exit=1',
                      b'launcher: close oscar-notepad from a shell', b'launcher: closed oscar-notepad',
-                     b'shellopen: close notepad exit=0', b'close: notepad is not running', b'shellopen: close again exit=1']:
+                     b'shellopen: close notepad exit=0', b'close: notepad is not running', b'shellopen: close again exit=1',
+                     # close -f ends the app at once: no close request to its windows, no wait.
+                     b'launcher: close -f oscar-notepad from a shell', b'launcher: ended oscar-notepad',
+                     b'shellopen: close -f exit=0', b'shellopen: other refused']:
             guest.wait_for(line, 90)
             print(f'ok {line.decode()}', flush=True)
     finally:

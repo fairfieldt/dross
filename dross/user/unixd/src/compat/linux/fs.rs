@@ -1032,8 +1032,9 @@ pub(super) fn opened(p: &Process, app: &str, flags: u32, close: bool) -> Result<
     if app.is_empty() {
         return Err(ENOENT);
     }
-    // Printable, without spaces: it goes to the launcher, and from there to the app's command line.
-    if close && !argument.is_empty() || argument.len() > dross_rt::shell_grant::MAX_ARGUMENT
+    // Printable, without spaces: it goes to the launcher, and from there to the app's command line. A close takes only
+    // `force` (the shell's `close -f`: end the app at once).
+    if close && !matches!(argument, "" | "force") || argument.len() > dross_rt::shell_grant::MAX_ARGUMENT
         || !argument.bytes().all(|b| (0x21..0x7f).contains(&b))
     {
         return Err(EINVAL);
