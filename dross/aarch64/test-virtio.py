@@ -1175,6 +1175,45 @@ def shell_open(work, accel):
         shutil.copy(guest.log, work / 'serial.log')
 
 
+def session_end(work, accel):
+    """The session's end with the launcher as an init `service`, as the one desktop graph runs it: at `reboot` init
+    halts the service and sends stop; the launcher stops the programs it started (Notepad here), waits for them, and
+    exits 0, which init reports as a clean stop. A status other than 0 fails the test."""
+    session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    home = work / 'disk-root'
+    (home / 'home').mkdir(parents=True)
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel disk\nchannel fsadmin\nchannel fsready\n'
+            'mount root /disk\n'
+            'broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files\n'
+            + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
+                                   '%width=$display-width %height=$display-height %stride=$display-stride')
+            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home\n'
+            'require fsready 60000 7265616479\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
+            f'service oscar-launcher @launch=windowd @services=services @module/oscar-notepad=module/oscar-notepad {fonts} %start=notepad\n'
+            'sleep 8000\nreboot\n')
+    modules = [('serviced', NATIVE / 'serviced'),
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-notepad']],
+               *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
+    guest = Guest(work, conf, accel=accel, modules=modules, disk=image,
+                  arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
+                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
+    try:
+        for line in [b'launcher: started oscar-notepad', b'launcher: stop owned child', b'reaped Ok(0)',
+                     b'graphics shutdown: the oscar-launcher service stopped its programs and exited',
+                     b'service oscar-launcher: exited with 0']:
+            guest.wait_for(line, 90)
+            print(f'ok {line.decode()}', flush=True)
+        if b'did not exit normally after stop' in guest.output or b'not claiming a clean stop' in guest.output:
+            raise RuntimeError(f'session-end: the launcher\'s stop was not clean; see {work / "serial.log"}')
+        print('ok session-end: the service launcher stopped Notepad and exited 0', flush=True)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
+
 def unclean(work, accel):
     """An unclean stop must never strand the data disk. A session that appends and syncs as logd does, with a file held
     open after it was deleted (an orphan), is killed mid-write. The next boot mounts the disk read-only, leaving it
@@ -1569,7 +1608,7 @@ def main():
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
-             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

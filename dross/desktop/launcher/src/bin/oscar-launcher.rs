@@ -475,6 +475,11 @@ impl Desktop<'_> {
         }
         let until = sys::after_ms(5_000);
         let mut clean = self.checked_exits.clean();
+        if !clean {
+            // Its own processes are gone, but what it ran may not be (a supervisor ended before its app): this stop
+            // can't vouch for every program having stopped.
+            println!("launcher: a GPU owner or supervised app ended with a failure earlier (see its line above); not claiming a clean stop");
+        }
         for process in &self.running {
             println!(
                 "launcher: stop owned child {:?}",
@@ -1360,8 +1365,20 @@ impl Desktop<'_> {
 
     /// Lets go of programs that have ended.
     fn reap(&mut self) {
+        // A program that ends with a failure says so, by name: a GPU owner's or a supervised app's also keeps this
+        // launcher from claiming a clean stop at the session's end (stop_children).
+        let names: Vec<(u64, String)> = self.named.iter()
+            .filter_map(|(process, name)| Some((sys::process_info(*process).ok()?.pid, name.clone()))).collect();
         reap_children(&mut self.running, &mut self.graphics_owned, &mut self.managed,
-            &mut self.checked_exits, |process| sys::process_wait(process, 0).ok(),
+            &mut self.checked_exits, |process| {
+                let status = sys::process_wait(process, 0).ok()?;
+                if status != 0 {
+                    let pid = sys::process_info(process).map(|info| info.pid).unwrap_or(0);
+                    let name = names.iter().find(|(p, _)| *p == pid).map_or("a program", |(_, name)| name.as_str());
+                    println!("launcher: {name} (pid {pid}) ended with status {status}");
+                }
+                Some(status)
+            },
             |handle| { let _ = sys::close(handle); });
         self.named.retain(|(process, _)| {
             let gone = sys::process_wait(*process, 0).is_ok();
