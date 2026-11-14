@@ -489,6 +489,8 @@ impl<H: Hw> Engine<H> {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.hw.write(Block::Gpio, 3 * 4, MAGIC_READY);
         self.wait_gpio(3, 0, "firmware channels")?;
+        // As Linux, from here the firmware's messages raise the mailbox interrupt; `pump` acknowledges it.
+        self.hw.write(Block::Mbox, MBOX_ENABLE, 0xf);
         self.command(command::print_enable(self.firmware_log))?;
         self.command(command::set_pmu_base())?;
         self.command(command::set_dsid_clear_base())?;
