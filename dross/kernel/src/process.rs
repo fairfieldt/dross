@@ -336,6 +336,12 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 /// Loads the ELF executable in `image` into a new process, gives it `bootstrap` as handle 1 and starts its
 /// first thread on `cpu`.
 /// Live task metadata only; callers do not gain authority over the selected task.
+/// The live processes charged to `account` or an account below it (PROCESS_ACCOUNT's job).
+pub fn within_account(account: &crate::account::Account) -> Vec<Arc<Process>> {
+    let all: Vec<Arc<Process>> = ALL.lock().iter().filter_map(Weak::upgrade).collect();
+    all.into_iter().filter(|p| p.live_threads() != 0 && p.account.within(account)).collect()
+}
+
 pub fn snapshot_after(after: u64) -> Option<dross_abi::task::Snapshot> {
     let p = {
         let all = ALL.lock();

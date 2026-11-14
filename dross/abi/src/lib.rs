@@ -153,6 +153,15 @@ pub mod sys {
     /// the TFA9894's reset pulse and one read of its revision register over the speaker bus, then the amplifier held
     /// in reset. Nothing is written to the amplifier. NotSupported on a board without an admitted TFA9894.
     pub const ADSP_SPEAKER_PROBE: u64 = 155;
+    /// (process SIGNAL): the account the process is charged to, as a handle. A process started without one is charged
+    /// to a child of its creator's, so the account's subtree is the process and everything it started in turn: a job.
+    /// Refused (AccessDenied) for a process charged to an account the caller is itself charged within.
+    pub const PROCESS_ACCOUNT: u64 = 156;
+    /// (account SIGNAL, exit code): ends every live process charged to the account or one below it; returns how many.
+    /// Refused (AccessDenied) for an account the caller itself is charged within.
+    pub const ACCOUNT_TERMINATE: u64 = 157;
+    /// (account READ): how many live processes are charged to the account or one below it.
+    pub const ACCOUNT_PROCESSES: u64 = 158;
     /// (0,0,0,0,0,0) -> live | DSTS << 32. One step of a USB session, by the process holding the USB power lease, after a
     /// completed poll pass. The kernel reads the controller's DSTS itself and feeds the probe watchdog only if the core runs,
     /// the link is on and the host's start-of-frame number moves, within the session span the image's `/chosen`

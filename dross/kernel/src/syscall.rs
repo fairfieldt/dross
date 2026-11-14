@@ -621,6 +621,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::EVENT_QUEUE_CREATE
         | sys::ACCOUNT_CREATE
         | sys::ACCOUNT_CHILD
+        | sys::PROCESS_ACCOUNT
         | sys::MEM_CREATE
         | sys::MEM_CREATE_IN
         | sys::MEM_PHYSICAL

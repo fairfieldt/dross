@@ -27,6 +27,17 @@ impl Account {
     pub fn inherited() -> Result<Arc<Self>, Error> {
         let parent = current(); Self::child(parent.clone(), parent.limit)
     }
+    /// Whether this account is `ancestor` or below it.
+    pub fn within(&self, ancestor: &Account) -> bool {
+        let mut node = Some(self);
+        while let Some(account) = node {
+            if core::ptr::eq(account, ancestor) {
+                return true;
+            }
+            node = account.parent.as_deref();
+        }
+        false
+    }
     pub fn stats(&self) -> [u64; 3] {
         let used = self.used.load(Ordering::Acquire);
         [used, self.peak.load(Ordering::Acquire).max(used), self.limit]
