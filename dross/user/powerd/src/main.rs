@@ -68,7 +68,13 @@ fn main(boot: Handle) -> i32 {
         }
         let handles: alloc::vec::Vec<_> = core::iter::from_fn(|| r.handle()).collect();
         match words {
-            Some(words) => println!("powerd: took over {} client connections from the previous run", service.resume(&words, &handles)),
+            Some(words) => match service.resume(&words, &handles) {
+                (taken, None) => println!("powerd: took over {taken} client connections from the previous run"),
+                (taken, Some(error)) => println!(
+                    "powerd: took over {taken} of {} client connections from the previous run; one refused {error:?}",
+                    handles.len()
+                ),
+            },
             None => println!("powerd: the previous run's handoff didn't read; clients reconnect"),
         }
     }

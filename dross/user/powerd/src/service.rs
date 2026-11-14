@@ -290,12 +290,19 @@ impl Service {
     pub fn resume_revision(&mut self, revision: u64) {
         self.cache.resume_from(revision);
     }
-    /// The connections a previous run handed over (`handoff`), served from now on. How many were taken.
-    pub fn resume(&mut self, words: &[u64], handles: &[Handle]) -> usize {
-        let mut taken = 0;
+    /// The connections a previous run handed over (`handoff`), served from now on. How many were taken, and why
+    /// the first that couldn't be wasn't.
+    pub fn resume(&mut self, words: &[u64], handles: &[Handle]) -> (usize, Option<Error>) {
+        let (mut taken, mut refused) = (0, None);
         for (w, &handle) in words.chunks_exact(6).zip(handles) {
             // SAFETY: the handoff moved this channel end to this process; nothing else owns its slot.
-            let Ok(id) = self.add(unsafe { OwnedHandle::from_raw(handle) }, false, true) else { continue };
+            let id = match self.add(unsafe { OwnedHandle::from_raw(handle) }, false, true) {
+                Ok(id) => id,
+                Err(error) => {
+                    refused.get_or_insert(error);
+                    continue;
+                }
+            };
             let request = wire::Request { ordinal: w[1] as u32, id: w[2], deadline: w[3] };
             let pending = match w[0] {
                 1 => Some(Pending::Call(request)),
@@ -307,7 +314,7 @@ impl Service {
             }
             taken += 1;
         }
-        taken
+        (taken, refused)
     }
     /// Connections added from now on signal `wake` bit 1 when readable.
     pub fn set_wake(&mut self, wake: Handle) {
