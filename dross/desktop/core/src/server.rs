@@ -503,6 +503,8 @@ pub struct Server {
     closing_apps: bool,
     /// Clients whose windows open in the middle of the screen.
     centered: Vec<Client>,
+    /// Clients that read `Adjusted` (`Understands`).
+    adjustable: Vec<Client>,
     /// Clients whose windows open over this window of the client that connected them.
     over: Vec<(Client, u32)>,
     /// Clients whose windows are children of a window of the client that connected them.
@@ -552,6 +554,7 @@ impl Server {
             launcher_wanted: false,
             closing_apps: false,
             centered: Vec::new(),
+            adjustable: Vec::new(),
             over: Vec::new(),
             children: Vec::new(),
             refused_press: false,
@@ -929,6 +932,15 @@ impl Server {
         if self.text_request(client, &p, out)? {
             return Ok(());
         }
+        if let Message::Understands { features } = p.message {
+            if p.window != 0 {
+                return Err(Fault::Malformed);
+            }
+            if features & protocol::UNDERSTANDS_ADJUSTED != 0 && !self.adjustable.contains(&client) {
+                self.adjustable.push(client);
+            }
+            return Ok(());
+        }
         let shared = matches!(p.message, Message::CreateShared { .. });
         if let Message::Create {
             width,
@@ -1102,7 +1114,7 @@ impl Server {
                     Message::Created { width, height }
                 },
             ));
-            if (width, height) != requested {
+            if (width, height) != requested && self.adjustable.contains(&client) {
                 out.push(Self::delivery(
                     self.windows.last().unwrap(),
                     p.serial,
@@ -1216,7 +1228,7 @@ impl Server {
                     width = width.min(w.front.width().max(MIN_WIDTH));
                     height = height.min(w.front.height().max(MIN_HEIGHT));
                 }
-                if (width, height) != (min_width, min_height) {
+                if (width, height) != (min_width, min_height) && self.adjustable.contains(&client) {
                     out.push(Self::delivery(w, p.serial, Message::Adjusted { what: Adjustment::Minimum, width, height }));
                 }
                 w.min_size = Some((width, height));
@@ -1493,6 +1505,7 @@ impl Server {
         self.desktop.icons.retain(|(c, _)| *c != client);
         self.desktop.tray_clients.retain(|c| *c != client);
         self.over.retain(|(c, _)| *c != client);
+        self.adjustable.retain(|c| *c != client);
         self.children.retain(|c| c.client != client);
         let mut out = input_out;
         while let Some(i) = self.windows.iter().position(|w| w.owner == client) {
