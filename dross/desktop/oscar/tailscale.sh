@@ -25,7 +25,7 @@ tun=tailscale0
 proxy=
 while :; do
     started=$(cut -d. -f1 /proc/uptime)
-    /oscar/bin/tailscaled --tun=$tun --statedir=/var/lib/tailscale --socket=/run/tailscale/tailscaled.sock \
+    GOMAXPROCS=4 /oscar/bin/tailscaled --tun=$tun --statedir=/var/lib/tailscale --socket=/run/tailscale/tailscaled.sock \
         --port=41641 --no-logs-no-support $proxy &
     echo $! > /run/tailscale/tailscaled.pid
     wait $!
