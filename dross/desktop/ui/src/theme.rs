@@ -20,6 +20,11 @@ pub struct Theme {
     /// Space between controls.
     pub gap: u32,
     pub scrollbar: u32,
+    /// The charcoal a title bar is filled with. The same colour the window server uses
+    /// ([`oscar_desktop::theme::Theme::TITLE`]), so that a program drawing its own bar — a
+    /// phone window has no title bar of the server's to lean on — draws that bar and not a
+    /// new one. Words on it are `paper`, as the server draws an inactive title's.
+    pub title: u32,
     /// Fixed-width text on a dark ground, as in the terminal.
     pub terminal: u32,
     pub terminal_ink: u32,
@@ -42,6 +47,7 @@ impl Default for Theme {
             selection: 0x2b3a55,
             selection_ink: 0xffffff,
             caret: Desktop::INK,
+            title: Desktop::TITLE,
             text_size: 13,
             gap: 8,
             scrollbar: 18,
