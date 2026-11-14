@@ -457,12 +457,21 @@ fn request_status(answer: &Answer) -> Option<u16> {
 
 /// How many things are asked of qoi at once.
 ///
-/// Three: enough that the three questions of a start-up and the first list don't stand in
-/// each other's way, few enough that a link that is losing packets and a server that
-/// caches for one backend aren't stampeded. Each of them has its own connections: a
-/// request never waits for another's socket, which is the only way in which asking two
-/// things at once is different from asking them one after the other.
-const AT_ONCE: usize = 3;
+/// One. Asking three at a time was measured against qoi twice, on hallow over Wi-Fi, in
+/// opposite orders (`results/rag-at-once-ab-20261114`): serial was 1.9 s faster on one
+/// link and 0.17 s faster on another, and never slower. The reason is in the per-request
+/// phases rather than the totals — the same `listing` that took 145 ms on its own took
+/// 919 ms while `me` was in flight beside it, and `me` went from 242 ms to 1093 ms.
+/// qoi is HTTP/1.0 and serves one request at a time, so two requests in flight do not
+/// get two answers sooner; they only make each other look slow while the wall clock
+/// stands still. One thread asking one thing at a time is what the server can actually
+/// do, and nothing is lost by pretending otherwise.
+///
+/// This is about qoi, not about the pool or the link: connection reuse is unaffected, and
+/// the pool still keeps its one connection warm, which is the part that did help
+/// (`results/http-keepalive-20261113`). If qoi ever serves requests concurrently, this
+/// constant is the thing to revisit, and the measurement to revisit it with is there.
+const AT_ONCE: usize = 1;
 
 /// The threads that ask, and the way to them. Dropping the last of these ends them.
 ///
