@@ -274,6 +274,21 @@ def service_starts(host, name):
     return [(int(run), bool(shipped)) for run, shipped in re.findall(rf'service {re.escape(name)}: start (\d+)(, shipped)?', log)]
 
 
+# The desktop's own services, which init runs from a shipped build in /oscar/bin/VERSION (the one desktop graph).
+SHIPPED_SERVICES = ('oscar-launcher', 'oscar-tray')
+
+
+def restart_shipped(host, name):
+    """Asks init to start a desktop service again from what is now in /oscar/bin (initctl restart): init starts a
+    shipped build only when it starts a run. A machine without initctl took a new build up by itself."""
+    if remote(host, 'test -x /usr/bin/initctl && echo yes || true', capture_output=True, text=True).stdout.strip() != 'yes':
+        return
+    try:
+        remote(host, f'/usr/bin/initctl restart {name}', capture_output=True, text=True, timeout=90)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        print(f'{name}: initctl did not answer ({type(error).__name__}); it starts from the shipped build at the next boot')
+
+
 def restart_service(host, name, file):
     """Ships a new build of an init service and waits for init to stop the running one and start it."""
     machine = remote(host, 'uname -m', capture_output=True, text=True).stdout.strip()
@@ -543,11 +558,12 @@ def main():
         put(args.host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())), record=True)
         print('The list of programs is shipped. The launcher shows it when it next opens.')
         if reboot:
+            restart_shipped(args.host, 'oscar-launcher')
             print(f'A new launcher went with it, as the list needs one. {replaced}')
         return
     folder = f'/oscar/bin/{protocol_version()}'
     path, previous = f'{folder}/{args.program}', f'{folder}/{args.program}.prev'
-    after = (replaced if args.program in ('oscar-launcher', 'oscar-tray') else 'Reboot to use it.' if args.program in CORE else
+    after = (replaced if args.program in SHIPPED_SERVICES else 'Reboot to use it.' if args.program in CORE else
              'GPU programs opened from now on use it.' if args.program.startswith('vulkan-') else
              'Close it and open it again to use it.')
     if args.rollback:
@@ -561,6 +577,8 @@ def main():
         content = built(args.program, *{**CORE, **PROGRAMS}[args.program])
         put(args.host, path, content, keep=True, record=True)
         print(f'{args.program} shipped, {len(content)} bytes. {after}')
+    if args.program in SHIPPED_SERVICES:
+        restart_shipped(args.host, args.program)
 
 
 if __name__ == '__main__':
