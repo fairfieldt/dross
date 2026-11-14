@@ -22,11 +22,6 @@ fn main(handle: Handle) -> i32 {
     };
     println!("camera-fake: serving a 640x480 test pattern");
     let (mut camera, pause) = (Fake::new(), sys::notify_create().expect("notification"));
-    // Idle, it sleeps until a client offers itself or sends a request.
-    if server.bind(pause, 1).is_err() {
-        println!("camera-fake: could not watch its clients");
-        return 1;
-    }
     let mut streaming = false;
     let service = dross_rt::service::Service::from(&boot);
     let quit = boot.value_u64("quit-after-ms").filter(|_| service.start() == 1).map(sys::after_ms);
@@ -44,7 +39,6 @@ fn main(handle: Handle) -> i32 {
             streaming = server.streaming();
             println!("camera-fake: {}", if streaming { "streaming" } else { "stopped" });
         }
-        let idle = server.deadline().unwrap_or(u64::MAX).min(quit.unwrap_or(u64::MAX)).min(sys::after_ms(1_000));
-        let _ = sys::notify_wait(pause, if streaming { sys::after_ms(2) } else { idle });
+        let _ = sys::notify_wait(pause, sys::after_ms(if streaming { 2 } else { 20 }));
     }
 }

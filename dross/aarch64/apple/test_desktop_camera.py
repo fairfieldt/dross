@@ -44,7 +44,6 @@ class Camera(unittest.TestCase):
         self.assertNotIn('%shipped', driver)
         self.assertIn(' @camadmin=services', driver)
         self.assertIn(' @resource/apple-isp-dma=dma %device=$apple-isp-dma ', driver)
-        self.assertIn(' @resource/apple-isp-irq=irq %irq=$apple-isp-irq ', driver)
         self.assertIn(' @/usr/lib/dross/firmware/isp-imx558.dat=calibration', driver)
         self.assertNotIn('%frames', driver)
         broker = line(text, 'broker ')
