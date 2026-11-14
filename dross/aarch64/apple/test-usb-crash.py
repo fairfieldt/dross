@@ -59,13 +59,17 @@ def back(ticket, limit):
 
 
 def disk(ticket):
-    """What fsd serves under /disk, read over Wi-Fi: after a cold start fsd takes the new window and mounts again."""
+    """Hashes of the files fsd serves under /disk (up to 8, read in full over Wi-Fi). Listings can come from fsd's
+    cache; file data must be read. After a cold start the first read gets ESTALE and makes fsd take the new window and
+    mount again, so the files are read twice and the second reading counts."""
+    hashes = "/bin/busybox find /disk -type f | /bin/busybox sort | /bin/busybox head -8 | /bin/busybox xargs -r /bin/busybox sha256sum"
     try:
-        result = throughput.ssh(ticket, '/bin/busybox ls /disk && /bin/busybox find /disk -maxdepth 2 -type f | /bin/busybox head -3 | '
-                                '/bin/busybox xargs -r /bin/busybox md5sum', 60, throughput.WIFI)
-        return {'status': result.returncode, 'output': result.stdout[-600:]}
+        throughput.ssh(ticket, hashes + ' >/dev/null 2>&1; true', 120, throughput.WIFI)
+        time.sleep(3)
+        result = throughput.ssh(ticket, hashes, 120, throughput.WIFI)
+        return {'status': result.returncode, 'sha256': result.stdout.split('\n')[:-1], 'errors': result.stderr[-400:]}
     except subprocess.TimeoutExpired:
-        return {'status': None, 'output': 'timed out'}
+        return {'status': None, 'sha256': [], 'errors': 'timed out'}
 
 
 def main():
@@ -109,7 +113,8 @@ def main():
     record['stranded'] = re.findall(r'apple-usbd: .*(?:still held|reboot to use this port).*', log)
     record['stale'] = len(re.findall(r'ESTALE until it asks for the new one', log))
     record['passed'] = all(r['fixture_up_seconds'] is not None and r['cold_up_seconds'] is not None
-                           and r['disk'] == record['disk_before'] for r in record['cases'].values()) and not record['kept'] and not record['stranded']
+                           and r['disk']['status'] == 0 and r['disk']['sha256'] == record['disk_before']['sha256']
+                           for r in record['cases'].values()) and bool(record['disk_before']['sha256']) and not record['kept'] and not record['stranded']
     (args.out / 'result.json').write_text(json.dumps(record, indent=2) + '\n')
     print(json.dumps({k: record[k] for k in ('released', 'kept', 'stranded', 'stale', 'passed')}))
     sys.exit(0 if record['passed'] else 1)

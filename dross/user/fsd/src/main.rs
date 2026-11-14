@@ -2231,8 +2231,10 @@ fn main(boot: Handle) -> i32 {
             };
             // After an error, watch for the disk having left and come back, or for a new run of its provider (a new
             // generation, or ESTALE): fsd then maps the provider's window again and mounts afresh, with no reboot.
+            // ESTALE alone is enough: a file-data read that gets it sets no ext4 error (adapter.c dev_read), and with
+            // the metadata cached nothing else would (hallow, usb-crash-274).
             // SAFETY: as in fsd_blocks, this thread is the disk's one user.
-            let failing = unsafe { lwext4::oscar_error() } != 0 && (generation.is_some() || unsafe { (*disk).stale });
+            let failing = unsafe { (*disk).stale } || (unsafe { lwext4::oscar_error() } != 0 && generation.is_some());
             if failing {
                 // SAFETY: as above.
                 let disk = unsafe { &mut *disk };

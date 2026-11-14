@@ -1207,9 +1207,11 @@ def provider_restart(work, accel):
     20 ms so the restart lands among them. `handover`: the next run keeps the window and serves at once under a new
     generation. `fresh`: it makes a new window and refuses everything but INFO until fsd asks again, which fsd must do,
     remounting; writing from the old window would put the new run's memory on the disk. Either way a file copied after
-    the restart reads back exactly at the next boot, and the host's e2fsck finds the disk clean."""
+    the restart reads back exactly at the next boot, and the host's e2fsck finds the disk clean. `fresh-read`: as
+    `fresh`, read-only and idle, with only a file's data to read after the restart (its metadata cached before): the
+    ESTALE on a data read alone must make fsd ask again (hallow, usb-crash-274)."""
     sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
-    for mode in ('handover', 'fresh'):
+    for mode in ('handover', 'fresh', 'fresh-read'):
         run = work / mode
         root = run / 'disk-root'
         (root / 'test').mkdir(parents=True)
@@ -1234,15 +1236,29 @@ test "$(sha256sum /disk/test/copy | cut -d' ' -f1)" = "{digest}" && echo relay-t
 ''')
         (root / 'test/read.sh').write_text(f'''test "$(sha256sum /disk/test/copy | cut -d' ' -f1)" = "{digest}" && echo relay-test: read back
 ''')
+        (root / 'test/copy').write_bytes(payload)
+        (root / 'test/restart-read.sh').write_text(f'''ls -l /disk/test/copy
+sleep 2
+/usr/bin/initctl restart block-relay && echo relay-test: restarted
+i=0
+until test "$(sha256sum /disk/test/copy 2>/dev/null | cut -d' ' -f1)" = "{digest}"; do
+  i=$((i + 1)); [ $i -gt 300 ] && {{ echo relay-test: the disk never came back; exit 1; }}
+  sleep 0.1
+done
+echo relay-test: copied after the restart
+''')
         image = run / 'disk.img'
         subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(root)], check=True,
                        stdout=subprocess.DEVNULL)
-        start = 'channel disk\nchannel relayed\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
-        relay = f'service block-relay @disk=upstream @relayed=client %mode={mode} %delay-ms=20\n'
+        start = 'channel disk\nchannel relayed\nchannel fsready\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+        relay = f'service block-relay @disk=upstream @relayed=client %mode={mode.removesuffix("-read")} %delay-ms=20\n'
         modules = [('block-relay', NATIVE / 'block-relay')]
-        guest = Guest(run, start + relay + 'native fsd @relayed=block @root=service %writable=1\n'
-                      'start /bin/busybox sh /disk/test/writer.sh\ncheck /bin/busybox 0 sh /disk/test/restart.sh\nreboot\n',
-                      disk=image, accel=accel, modules=modules)
+        if mode == 'fresh-read':
+            lines = 'native fsd @relayed=block @root=service @fsready=ready\nwait fsready 60000\ncheck /bin/busybox 0 sh /disk/test/restart-read.sh\nreboot\n'
+        else:
+            lines = ('native fsd @relayed=block @root=service @fsready=ready %writable=1\nwait fsready 60000\n'
+                     'start /bin/busybox sh /disk/test/writer.sh\ncheck /bin/busybox 0 sh /disk/test/restart.sh\nreboot\n')
+        guest = Guest(run, start + relay + lines, disk=image, accel=accel, modules=modules)
         try:
             guest.finish(180)
         finally:
@@ -1252,7 +1268,7 @@ test "$(sha256sum /disk/test/copy | cut -d' ' -f1)" = "{digest}" && echo relay-t
         for needed in (b'relay-test: restarted', b'block-relay: run 2', b'relay-test: copied after the restart'):
             if needed not in output:
                 raise RuntimeError(f'{mode}: no {needed.decode()!r}; see {run}/restart.log')
-        if mode == 'fresh':
+        if mode.startswith('fresh'):
             if b'window asked for again, mounted again' not in output:
                 raise RuntimeError(f'fresh: fsd did not map the new window; see {run}/restart.log')
             if b'a new window' not in output.split(b'block-relay: run 2', 1)[1][:200]:
@@ -1261,7 +1277,7 @@ test "$(sha256sum /disk/test/copy | cut -d' ' -f1)" = "{digest}" && echo relay-t
             if b"the last run's window" not in output.split(b'block-relay: run 2', 1)[1][:200]:
                 raise RuntimeError(f'handover: run 2 did not take the window over; see {run}/restart.log')
         print(f'ok provider-restart {mode}: written across the restart', flush=True)
-        guest = Guest(run, start + 'native fsd @disk=block @root=service\ncheck /bin/busybox 0 sh /disk/test/read.sh\nreboot\n',
+        guest = Guest(run, start + 'native fsd @disk=block @root=service @fsready=ready\nwait fsready 60000\ncheck /bin/busybox 0 sh /disk/test/read.sh\nreboot\n',
                       disk=image, accel=accel)
         try:
             guest.finish(120)
