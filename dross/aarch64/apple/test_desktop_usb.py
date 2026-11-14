@@ -35,13 +35,13 @@ class UsbPorts(unittest.TestCase):
 
     def test_watcher_then_port_1_then_port_0(self):
         watcher, one, zero = self.usb
-        self.assertEqual(watcher, 'service apple-usbd @hardware/apple-typec=pd @typec0=port0 @typec1=port1')
+        self.assertEqual(watcher, 'service apple-usbd %service=apple-usbd-pd @hardware/apple-typec=pd @typec0=port0 @typec1=port1')
         self.assertNotIn('native apple-usbd ', self.text)
         for index, owner in ((1, one), (0, zero)):
             for grant in (f'@resource/apple-usb-{index}-mmio=resource/mmio', f'@resource/apple-usb-{index}-irq=resource/irq',
                           f'@resource/apple-usb-{index}-dma=resource/dma', f'@hardware/apple-usb-{index}-phy=phy',
                           f'@typec{index}=typec', f'%port={index}', f'%base=$apple-usb-{index}-base',
-                          f'%device=$apple-usb-{index}-dma'):
+                          f'%device=$apple-usb-{index}-dma', f'%service=apple-usbd-port{index}'):
                 self.assertIn(f' {grant} ', owner + ' ')
             # Never the other port's grants.
             self.assertNotIn(f'apple-usb-{1 - index}-', owner)
