@@ -406,10 +406,37 @@ impl Owner {
         }
         civac(tx.ptr, tx_bytes as u64);
         civac(rx.ptr, rx_bytes as u64);
+        let run = supervisor.start();
+        let step = |what: &str| dross_rt::println!("audio-lease: run {run}: {what}");
         // Power, clocks and controllers while AP88 is low.
+        step("powering the audio domains");
         if let Err(e) = self.power.ensure_on(apple_pmgr::Domain::AudioDma, sys::after_ms(500)) {
             return say(&alloc::format!("AudioDma {e:?}"));
         }
+        for d in [apple_pmgr::Domain::Mca1, apple_pmgr::Domain::Mca2, apple_pmgr::Domain::I2c1, apple_pmgr::Domain::I2c3] {
+            if let Err(e) = self.power.ensure_on(d, sys::after_ms(500)) {
+                return say(&alloc::format!("{d:?} {e:?}"));
+            }
+        }
+        // Read every domain back before a register access: a load from an unpowered
+        // block stalls the CPU (and this owner is on CPU 0) instead of faulting.
+        let mut states = [0u32; 5];
+        for (i, d) in [
+            apple_pmgr::Domain::AudioDma,
+            apple_pmgr::Domain::Mca1,
+            apple_pmgr::Domain::Mca2,
+            apple_pmgr::Domain::I2c1,
+            apple_pmgr::Domain::I2c3,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match self.power.read_state(d, sys::after_ms(500)) {
+                Ok(o) if !o.uncertain && (o.raw >> 4) & 15 == 15 => states[i] = o.raw,
+                other => return say(&alloc::format!("{d:?} not on ({other:?}); no register access")),
+            }
+        }
+        step(&alloc::format!("domains on {states:x?}; NCO, MCA and ADMAC next"));
         let n = nco + sp::NCO_STRIDE * sp::FE as u64;
         let (Ok(nominal), Ok(slow)) =
             (crate::nco::Image::for_j413_rate(sp::BCLK_HZ), crate::nco::Image::for_j413_rate(sp::NCO_HZ))
@@ -423,11 +450,6 @@ impl Owner {
         }
         let mut nco_slow = false;
         m(n, 0, 1 << 31, 1 << 31);
-        for d in [apple_pmgr::Domain::Mca1, apple_pmgr::Domain::Mca2, apple_pmgr::Domain::I2c1, apple_pmgr::Domain::I2c3] {
-            if let Err(e) = self.power.ensure_on(d, sys::after_ms(500)) {
-                return say(&alloc::format!("{d:?} {e:?}"));
-            }
-        }
         for c in &mut self.controllers {
             if let Err(e) = c.inspect() {
                 return say(&alloc::format!("I2C inspect {e:?}"));
@@ -466,6 +488,7 @@ impl Owner {
         w(switch, sense::DMA_ADAPTER.0, sense::DMA_ADAPTER.1);
         w(sfe, sp::SYNCGEN_MCLK_SEL, sense::MCLK_SEL);
         m(sfe, sp::SYNCGEN_STATUS, 1, 1);
+        step("MCA set; ADMAC next");
         // ADMAC: zeros out on 4, sense in on 11.
         w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
         w(admac, ad::RX_STOP, ad::start_bit(sense::CHANNEL));
@@ -488,9 +511,15 @@ impl Owner {
         m(tx_unit, sp::SERDES_STATUS, sp::SERDES_EN | sp::SERDES_RST, sp::SERDES_EN);
         spin(30_000_000);
         let mut tx_reports = 0u64;
-        while let Ok(Some(_)) = out.take() {
-            tx_reports += 1;
-            out.submit(1);
+        // Bounded: four periods were submitted; stale reports would otherwise spin here.
+        while tx_reports < 8 {
+            match out.take() {
+                Ok(Some(_)) => {
+                    tx_reports += 1;
+                    out.submit(1);
+                }
+                _ => break,
+            }
         }
         dross_rt::println!(
             "audio-lease: clocks and zeros running with AP88 low: tx_reports={tx_reports} conf={:#x}/{:#x}",
