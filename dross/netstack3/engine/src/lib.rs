@@ -51,6 +51,7 @@ mod ipv6;
 mod second;
 mod tun;
 pub use tun::{LinkAddress, LinkInfo};
+pub use second::TcpSample;
 mod udp;
 pub use icmp::ECHO_HEADER;
 #[derive(Clone)]

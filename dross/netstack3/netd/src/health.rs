@@ -1,21 +1,30 @@
-//! Which of two links new connections leave by, from how each is doing now. The first link is preferred, as a wired
-//! link's lower metric is on Linux. Every 2 s each link sends one ICMP echo from its own address to its own router (its
-//! address's table keeps it on that link); the last 10 answers give its loss and median round trip. When the
-//! preferred link's are far worse than the other's, new connections, the default route and DNS move to the other
-//! (`Engine::avoid_link`); connections already made stay where they are. They move back once it has been as good for
-//! 30 s. Each move is logged with the figures behind it.
-use alloc::collections::VecDeque;
+//! Which of two links new connections leave by, from how each is doing. The first link is preferred, as a wired link's
+//! lower metric is on Linux. When it is doing far worse than the other, new connections, the default route and DNS
+//! move to the other (`Engine::avoid_link`); connections already made stay where they are. Each move is logged with
+//! the figures behind it.
+//!
+//! What it costs a laptop: nothing on the wire or in wakeups while both links are fine and idle.
+//! - Passive: when netd is awake anyway, at most every 2 s, the TCP connections from each link's address say how it is
+//!   doing (retransmitted segments; round trips to peers on its own subnet). A link that looks bad is suspect.
+//! - Probes: one ICMP echo from each link's address to its own router (that address's table keeps it on its link).
+//!   A burst of 8 pairs, 2 s apart, when the second link comes up, when a link is suspect, or when a single pair
+//!   disagrees with what is believed; the move is decided on the burst. Otherwise one pair now and then, only when netd
+//!   is awake anyway: every 1 minute doubling to 10 while neither is avoided, every 10 s doubling to 2 minutes while one
+//!   is, to see it recover. Only a burst sets a wakeup, and a burst ends.
+use alloc::vec::Vec;
 use dross_rt::sys;
-use oscar_netstack3_engine::{Endpoint, Engine, Error, Family, IpEndpoint, SocketId};
+use oscar_netstack3_engine::{Endpoint, Engine, Error, Family, IpEndpoint, SocketId, TcpSample};
 
 const MS: u64 = 1_000_000;
-const EVERY: u64 = 2000 * MS;
+const SECOND: u64 = 1000 * MS;
 /// An answer later than this counts as lost.
-const TIMEOUT: u64 = 1000 * MS;
-const WINDOW: usize = 10;
-/// Answers each link needs before a move.
-const ENOUGH: usize = 5;
-const RECOVERY: u64 = 30_000 * MS;
+const TIMEOUT: u64 = SECOND;
+const BURST: usize = 8;
+const BURST_EVERY: u64 = 2 * SECOND;
+const PASSIVE_EVERY: u64 = 2 * SECOND;
+/// Idle pairs: (first interval, longest) while neither link is avoided, and while one is.
+const IDLE: (u64, u64) = (60 * SECOND, 600 * SECOND);
+const AVOIDING: (u64, u64) = (10 * SECOND, 120 * SECOND);
 const NAMES: [&str; 2] = ["eth0", "eth1"];
 
 #[derive(Default)]
@@ -25,43 +34,36 @@ struct Probe {
     sequence: u16,
     /// The request awaiting its answer: its sequence number and when it went.
     waiting: Option<(u16, u64)>,
-    /// The last answers' round trips; None for one lost.
-    answers: VecDeque<Option<u64>>,
-    next: u64,
-}
-#[derive(Default)]
-pub struct Health {
-    probes: [Probe; 2],
-    avoided: Option<usize>,
-    /// When the avoided link last looked far worse.
-    worse_at: u64,
-}
-
-struct Figures {
-    lost: usize,
-    count: usize,
-    median: Option<u64>,
+    /// The latest answer's round trip, None if lost, until the pair is read.
+    latest: Option<Option<u64>>,
 }
 impl Probe {
-    fn figures(&self) -> Figures {
-        let mut times: alloc::vec::Vec<u64> = self.answers.iter().flatten().copied().collect();
-        times.sort_unstable();
-        Figures { lost: self.answers.len() - times.len(), count: self.answers.len(), median: times.get(times.len() / 2).copied() }
-    }
     fn stop(&mut self, engine: &mut Engine) {
         if let Some((socket, _)) = self.socket.take() {
             let _ = engine.close(socket);
         }
         self.waiting = None;
-        self.answers.clear();
+        self.latest = None;
     }
-    fn record(&mut self, answer: Option<u64>) {
-        if self.answers.len() == WINDOW {
-            self.answers.pop_front();
+    /// Takes in answers and timeouts.
+    fn collect(&mut self, engine: &mut Engine, now: u64, router: [u8; 4]) {
+        let Some((socket, _)) = self.socket else { return };
+        let mut reply = [0u8; 64];
+        while let Ok(got) = engine.echo_recv_from(socket, &mut reply, false) {
+            let from_router = matches!(got.sender, IpEndpoint::V4(e) if e.address == router);
+            if let Some((waiting, sent)) = self.waiting {
+                if from_router && got.copied >= 8 && u16::from_be_bytes([reply[6], reply[7]]) == waiting {
+                    self.waiting = None;
+                    self.latest = Some(Some(now - sent));
+                }
+            }
         }
-        self.answers.push_back(answer);
+        if self.waiting.is_some_and(|(_, sent)| now >= sent + TIMEOUT) {
+            self.waiting = None;
+            self.latest = Some(None);
+        }
     }
-    fn service(&mut self, engine: &mut Engine, now: u64, address: [u8; 4], router: [u8; 4]) -> Result<(), Error> {
+    fn send(&mut self, engine: &mut Engine, now: u64, address: [u8; 4], router: [u8; 4]) -> Result<(), Error> {
         if self.socket.is_some_and(|(_, a)| a != address) {
             self.stop(engine);
         }
@@ -74,53 +76,83 @@ impl Probe {
                     return Err(e);
                 }
                 self.socket = Some((socket, address));
-                self.next = now;
                 socket
             }
         };
-        let mut reply = [0u8; 64];
-        while let Ok(got) = engine.echo_recv_from(socket, &mut reply, false) {
-            let from_router = matches!(got.sender, IpEndpoint::V4(e) if e.address == router);
-            let sequence = u16::from_be_bytes([reply[6], reply[7]]);
-            if let Some((waiting, sent)) = self.waiting {
-                if from_router && got.copied >= 8 && sequence == waiting {
-                    self.waiting = None;
-                    self.record(Some(now - sent));
-                }
-            }
-        }
-        if let Some((_, sent)) = self.waiting {
-            if now >= sent + TIMEOUT {
-                self.waiting = None;
-                self.record(None);
-            }
-        }
-        if self.waiting.is_none() && now >= self.next {
-            self.sequence = self.sequence.wrapping_add(1);
-            let mut request = [0u8; 16];
-            request[0] = 8;
-            request[6..8].copy_from_slice(&self.sequence.to_be_bytes());
-            request[8..].copy_from_slice(b"netd-up?");
-            // A link whose queue is full this moment tries at its next turn; that counts as no answer either.
-            match engine.echo_send_to(socket, &request, router) {
-                Ok(_) => self.waiting = Some((self.sequence, now)),
-                Err(_) => self.record(None),
-            }
-            self.next = now + EVERY;
+        self.sequence = self.sequence.wrapping_add(1);
+        let mut request = [0u8; 16];
+        request[0] = 8;
+        request[6..8].copy_from_slice(&self.sequence.to_be_bytes());
+        request[8..].copy_from_slice(b"netd-up?");
+        self.latest = None;
+        match engine.echo_send_to(socket, &request, router) {
+            Ok(_) => self.waiting = Some((self.sequence, now)),
+            // A link that can't send this moment counts as no answer.
+            Err(_) => self.latest = Some(None),
         }
         Ok(())
     }
 }
 
-/// Far worse: at least 3 more of the last 10 lost, or a median round trip both 4 times the other's and 20 ms more.
+enum Mode {
+    /// Pairs every 2 s until there are enough; then the decision.
+    Burst { next: u64, pairs: Vec<[Option<u64>; 2]> },
+    /// One pair when netd is next awake after `next`.
+    Idle { next: u64, interval: u64 },
+}
+pub struct Health {
+    probes: [Probe; 2],
+    mode: Mode,
+    /// A pair has gone and its answers are awaited.
+    pair_out: bool,
+    avoided: Option<usize>,
+    both: bool,
+    passive_at: u64,
+    /// Each connection's counts when last looked at.
+    seen: Vec<TcpSample>,
+    samples: Vec<TcpSample>,
+}
+impl Default for Health {
+    fn default() -> Self {
+        Self {
+            probes: Default::default(),
+            mode: Mode::Idle { next: 0, interval: IDLE.0 },
+            pair_out: false,
+            avoided: None,
+            both: false,
+            passive_at: 0,
+            seen: Vec::new(),
+            samples: Vec::new(),
+        }
+    }
+}
+
+struct Figures {
+    lost: usize,
+    count: usize,
+    median: Option<u64>,
+}
+fn figures(pairs: &[[Option<u64>; 2]], k: usize) -> Figures {
+    let mut times: Vec<u64> = pairs.iter().filter_map(|p| p[k]).collect();
+    times.sort_unstable();
+    Figures { lost: pairs.len() - times.len(), count: pairs.len(), median: times.get(times.len() / 2).copied() }
+}
+/// Far worse: at least 3 more lost of the burst, or a median round trip both 4 times the other's and 20 ms more.
 fn far_worse(a: &Figures, b: &Figures) -> bool {
-    let loss = a.lost >= b.lost + 3;
-    let slow = match (a.median, b.median) {
-        (Some(x), Some(y)) => x > 4 * y && x > y + 20 * MS,
+    a.lost >= b.lost + 3
+        || match (a.median, b.median) {
+            (Some(x), Some(y)) => x > 4 * y && x > y + 20 * MS,
+            (None, Some(_)) => true,
+            _ => false,
+        }
+}
+/// One pair, as far as one pair can say: `k` lost where the other answered, or far slower.
+fn pair_worse(pair: &[Option<u64>; 2], k: usize) -> bool {
+    match (pair[k], pair[1 - k]) {
         (None, Some(_)) => true,
+        (Some(x), Some(y)) => x > 4 * y && x > y + 20 * MS,
         _ => false,
-    };
-    loss || slow
+    }
 }
 fn describe(k: usize, f: &Figures) -> alloc::string::String {
     match f.median {
@@ -130,62 +162,143 @@ fn describe(k: usize, f: &Figures) -> alloc::string::String {
 }
 
 impl Health {
-    pub fn service(&mut self, engine: &mut Engine, now: u64) {
-        let mut both = engine.links() == 2;
-        for k in 0..2 {
-            match engine.probe_target(k) {
-                Some((address, router)) => {
-                    if self.probes[k].service(engine, now, address, router).is_err() {
-                        self.probes[k].stop(engine);
-                        both = false;
-                    }
-                }
-                None => {
-                    self.probes[k].stop(engine);
-                    both = false;
-                }
+    fn burst(&mut self, now: u64) {
+        if !matches!(self.mode, Mode::Burst { .. }) {
+            self.mode = Mode::Burst { next: now, pairs: Vec::new() };
+        }
+    }
+    /// A link the connections already on it say is doing badly: retransmitting over 5% of what it sent since last
+    /// looked at, or a median round trip over 20 ms to peers on its own subnet.
+    fn suspects(&mut self, engine: &mut Engine) -> [bool; 2] {
+        engine.tcp_samples(&mut self.samples);
+        let mut sent = [0u64; 2];
+        let mut again = [0u64; 2];
+        let mut near: [Vec<u64>; 2] = Default::default();
+        for s in &self.samples {
+            let before = self.seen.iter().find(|b| b.socket == s.socket);
+            sent[s.link] += s.segments - before.map_or(0, |b| b.segments.min(s.segments));
+            again[s.link] += s.retransmits - before.map_or(0, |b| b.retransmits.min(s.retransmits));
+            if s.on_link {
+                near[s.link].extend(s.rtt);
             }
         }
-        let wanted = if !both {
-            None
-        } else {
-            let figures = [self.probes[0].figures(), self.probes[1].figures()];
-            if figures.iter().any(|f| f.count < ENOUGH) {
-                self.avoided
-            } else {
-                match self.avoided {
-                    None if far_worse(&figures[0], &figures[1]) => {
-                        self.worse_at = now;
-                        Some(0)
-                    }
-                    None => None,
-                    Some(k) if far_worse(&figures[k], &figures[1 - k]) => {
-                        self.worse_at = now;
-                        Some(k)
-                    }
-                    Some(k) if far_worse(&figures[1 - k], &figures[k]) => None,
-                    Some(k) => (now < self.worse_at + RECOVERY).then_some(k),
-                }
-            }
+        core::mem::swap(&mut self.seen, &mut self.samples);
+        core::array::from_fn(|k| {
+            near[k].sort_unstable();
+            (sent[k] >= 50 && again[k] * 20 > sent[k]) || near[k].get(near[k].len() / 2).is_some_and(|&t| t > 20 * MS)
+        })
+    }
+    fn decide(&mut self, engine: &mut Engine, pairs: &[[Option<u64>; 2]]) {
+        let f = [figures(pairs, 0), figures(pairs, 1)];
+        let wanted = match self.avoided {
+            Some(k) if !far_worse(&f[k], &f[1 - k]) => None,
+            Some(k) => Some(k),
+            None => far_worse(&f[0], &f[1]).then_some(0),
         };
         if wanted != self.avoided {
-            let figures = [self.probes[0].figures(), self.probes[1].figures()];
-            let (a, b) = (describe(0, &figures[0]), describe(1, &figures[1]));
+            let (a, b) = (describe(0, &f[0]), describe(1, &f[1]));
             sys::log(&match wanted {
                 Some(k) => alloc::format!("netd: {a}, {b}: new connections leave by {}", NAMES[1 - k]),
-                None if both => alloc::format!("netd: {a}, {b}: new connections leave by {} again", NAMES[0]),
-                None => alloc::format!("netd: one link: new connections leave by whichever is up"),
+                None => alloc::format!("netd: {a}, {b}: new connections leave by {} again", NAMES[0]),
             });
             self.avoided = wanted;
             engine.avoid_link(wanted);
         }
     }
+    pub fn service(&mut self, engine: &mut Engine, now: u64) {
+        let targets = [engine.probe_target(0), engine.probe_target(1)];
+        let both = engine.links() == 2 && targets.iter().all(Option::is_some);
+        if both != self.both {
+            self.both = both;
+            for p in &mut self.probes {
+                p.stop(engine);
+            }
+            self.pair_out = false;
+            self.seen.clear();
+            if both {
+                self.burst(now);
+            } else {
+                self.mode = Mode::Idle { next: 0, interval: IDLE.0 };
+                if self.avoided.take().is_some() {
+                    sys::log("netd: one link: new connections leave by whichever is up");
+                    engine.avoid_link(None);
+                }
+            }
+        }
+        if !both {
+            return;
+        }
+        let targets = targets.map(Option::unwrap);
+        if now >= self.passive_at + PASSIVE_EVERY {
+            self.passive_at = now;
+            let suspect = self.suspects(engine);
+            // The link carrying new connections is the one whose trouble matters.
+            let carrying = if self.avoided == Some(0) { 1 } else { 0 };
+            if suspect[carrying] {
+                self.burst(now);
+            }
+        }
+        for k in 0..2 {
+            self.probes[k].collect(engine, now, targets[k].1);
+        }
+        if self.pair_out {
+            let (Some(a), Some(b)) = (self.probes[0].latest, self.probes[1].latest) else { return };
+            self.pair_out = false;
+            let pair = [a, b];
+            let mut decided = None;
+            match &mut self.mode {
+                Mode::Burst { pairs, .. } => {
+                    pairs.push(pair);
+                    if pairs.len() >= BURST {
+                        decided = Some(core::mem::take(pairs));
+                    }
+                }
+                Mode::Idle { .. } => {
+                    // A pair that disagrees with what is believed earns a burst to decide on.
+                    let disagrees = match self.avoided {
+                        Some(k) => !pair_worse(&pair, k),
+                        None => pair_worse(&pair, 0),
+                    };
+                    if disagrees {
+                        self.burst(now);
+                    }
+                }
+            }
+            if let Some(pairs) = decided {
+                self.decide(engine, &pairs);
+                let first = if self.avoided.is_some() { AVOIDING.0 } else { IDLE.0 };
+                self.mode = Mode::Idle { next: now + first, interval: first };
+            }
+        }
+        let due = match &mut self.mode {
+            Mode::Burst { next, .. } if now >= *next => {
+                *next = now + BURST_EVERY;
+                true
+            }
+            Mode::Idle { next, interval } if now >= *next => {
+                let longest = if self.avoided.is_some() { AVOIDING.1 } else { IDLE.1 };
+                *next = now + *interval;
+                *interval = (*interval * 2).min(longest);
+                true
+            }
+            _ => false,
+        };
+        if due && !self.pair_out {
+            for k in 0..2 {
+                if self.probes[k].send(engine, now, targets[k].0, targets[k].1).is_err() {
+                    self.probes[k].latest = Some(None);
+                }
+            }
+            self.pair_out = true;
+        }
+    }
+    /// Only a burst wakes netd: for its next pair, and for its answers' timeout.
     pub fn deadline(&self) -> u64 {
-        self.probes
-            .iter()
-            .filter(|p| p.socket.is_some())
-            .map(|p| p.waiting.map_or(p.next, |(_, sent)| sent + TIMEOUT))
-            .min()
-            .unwrap_or(u64::MAX)
+        let Mode::Burst { next, .. } = self.mode else { return u64::MAX };
+        if !self.pair_out {
+            return next;
+        }
+        // A pair is out: its answers wake netd, and so does the time they would be late by.
+        self.probes.iter().filter_map(|p| p.waiting.map(|(_, sent)| sent + TIMEOUT)).min().unwrap_or(next)
     }
 }

@@ -45,6 +45,19 @@ impl<C> netstack3_base::IpSocketPropertiesMatcher<C> for SourceFlows {
     }
 }
 
+/// One TCP connection's figures, for link health.
+#[derive(Clone, Copy, Debug)]
+pub struct TcpSample {
+    pub socket: SocketId,
+    pub link: usize,
+    /// Its peer is on the link's own subnet, so its round trip is the link's alone.
+    pub on_link: bool,
+    pub retransmits: u64,
+    pub segments: u64,
+    /// The smoothed round trip, in nanoseconds.
+    pub rtt: Option<u64>,
+}
+
 /// What one link is, for routing.
 #[derive(Clone, Copy)]
 pub(crate) struct Link {
@@ -164,6 +177,31 @@ impl Engine {
             self.avoid = link;
             self.set_routes4();
             self.set_routes6();
+        }
+    }
+    /// The figures of each IPv4 TCP connection from a link's address, for netd's link health: what is already known
+    /// about a link, at no cost on the wire.
+    pub fn tcp_samples(&mut self, out: &mut Vec<TcpSample>) {
+        out.clear();
+        let links: Vec<Link> = (0..self.links()).map(|k| self.link_state(k)).collect();
+        for i in 0..self.sockets.len() {
+            let CoreSocket::V4(core) = self.sockets[i].core.clone() else { continue };
+            let SocketInfo::Connection(c) = self.api().tcp::<Ipv4>().get_info(&core) else { continue };
+            let (local, remote) = (c.local_addr.ip.addr().ipv4_bytes(), c.remote_addr.ip.addr().ipv4_bytes());
+            let Some(link) = links.iter().position(|l| l.addressed() && l.config.address == local) else { continue };
+            let mask = |a: [u8; 4]| u32::from_be_bytes(a) & (!0u32).checked_shl(32 - links[link].config.prefix as u32).unwrap_or(0);
+            let info = self.api().tcp::<Ipv4>().get_tcp_info(&core);
+            if out.try_reserve(1).is_err() {
+                return;
+            }
+            out.push(TcpSample {
+                socket: self.sockets[i].id,
+                link,
+                on_link: mask(remote) == mask(local),
+                retransmits: info.retransmits,
+                segments: info.segs_out,
+                rtt: info.rtt.map(|d| d.as_nanos() as u64),
+            });
         }
     }
     /// A link's address and router, for a probe from one to the other, while it is up with both.
