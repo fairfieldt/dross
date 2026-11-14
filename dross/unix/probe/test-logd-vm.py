@@ -88,7 +88,7 @@ def main():
     shutil.copyfile(guest.UNIX / 'esp/modules/rootfs.tar', rootfs)
     # init splits its lines on spaces, so the shell command lives in a script. The shipped file has the same
     # bytes as the built-in; init starts it all the same, as it is not what runs.
-    ship = b'mkdir -p /tmp/services && cp /usr/bin/logd /tmp/services/logd\n'
+    ship = b'mkdir -p /tmp/services && cp /usr/bin/logd /tmp/services/logd && /usr/bin/initctl restart logd\n'
     with tarfile.open(rootfs, 'a', format=tarfile.USTAR_FORMAT) as archive:
         for name, data in [('usr/bin/logd', logd.read_bytes()), ('ship-logd.sh', ship), ('flood-kmsg.sh', FLOOD),
                            ('long-line.sh', LONG)]:
@@ -107,7 +107,7 @@ def main():
             machine.close()
         shutil.copy(machine.log, work / f'boot-{number}.log')
     serial = [(work / f'boot-{n}.log').read_text(errors='replace') for n in (1, 2)]
-    needed = ['logd: /disk/log/kernel.log, a new boot after record -1', 'service logd: a new program was shipped',
+    needed = ['logd: /disk/log/kernel.log, a new boot after record -1', 'service logd: restarting for initctl',
               'service logd: start 2, shipped', 'service logd: start 3, shipped', 'logd-marker-boot-1-after-kill']
     missing = [line for line in needed if line not in serial[0]]
     missing += [] if re.search(r'logd: /disk/log/kernel.log, continuing after record \d+', serial[0]) else ['continuing']

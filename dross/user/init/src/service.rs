@@ -3,8 +3,8 @@
 //!
 //! It starts like a `native` line. When the process exits, for any reason, init starts it again with the same
 //! handles and values. A file on the root replaces the built-in program when it exists: `/tmp/services/NAME`
-//! unless `%shipped=PATH` (not passed on) names another; init looks at it every few seconds, and when it changes
-//! init asks the running process to stop (the bytes `stop` on its `service/stop` channel), ends it if it has
+//! unless `%shipped=PATH` (not passed on) names another. Init looks at it when it starts a run, so a new build takes
+//! over at `initctl restart NAME` (which ship.py --restart runs after writing the file): init asks the running process to stop (the bytes `stop` on its `service/stop` channel), ends it if it has
 //! not gone in five seconds (`%stop-ms=MS`, up to a minute), and starts the new file. A service that stops must leave its hardware safe to take
 //! again. Before exiting it may answer `stopped` followed by a handoff, bytes and handles that the next start
 //! reads from `service/handoff` (dross_rt::service). `service-start` tells the program which start this is,
@@ -32,11 +32,13 @@ use alloc::{format, string::String, vec::Vec};
 use dross_abi::rights;
 use dross_rt::{Handle, bootstrap::Builder, println, sys};
 
-/// How often the shipped file is looked at, and how long a stop request is given unless the line's `%stop-ms`
-/// (not passed on) says otherwise, up to a minute.
-const WATCH_MS: u64 = 3_000;
-/// How often a running service's supervisor looks for an order from initctl.
+/// How long a stop request is given unless the line's `%stop-ms` (not passed on) says otherwise, up to a minute.
+/// A running service's supervisor sleeps until its run exits or initctl posts an order to its event queue; it
+/// looks at the shipped file only when it starts a run. Without an event queue it looks for orders this often.
 const ORDER_MS: u64 = 200;
+/// Event keys on a supervisor's queue.
+const EXITED_KEY: u64 = 1;
+const ORDER_KEY: u64 = 2;
 pub const STOP_MS: u64 = 5_000;
 pub const MAX_STOP_MS: u64 = 60_000;
 /// A service that exits sooner than this after starting waits this long before its next start.
@@ -100,6 +102,8 @@ pub struct Status {
     order: Order,
     /// The supervisor waits on this between runs; initctl signals it.
     pause: Handle,
+    /// While a run is going, the supervisor waits on this queue: its run's exit, and initctl's orders.
+    queue: Option<Handle>,
 }
 
 static TABLE: dross_rt::Lock<Vec<Status>> = dross_rt::Lock::new(Vec::new());
@@ -121,6 +125,7 @@ pub fn order(id: usize, order: Order) -> Result<(), State> {
         entry.held = order == Order::Stop;
         entry.order = order;
         let _ = sys::notify_signal(entry.pause, 1);
+        if let Some(queue) = entry.queue { let _ = sys::event_post(queue, ORDER_KEY, 0); }
         Ok(())
     })
 }
@@ -176,11 +181,12 @@ fn stopped(stop: Handle, deadline: u64) -> Option<Handoff> {
     Some(Handoff { bytes, handles })
 }
 
-/// A hardware capsule's message, kept to give again.
+/// A hardware capsule's message, kept to give again. Init never gives away its own copy of a handle: a capsule
+/// holding one it cannot duplicate goes to no start at all, because a restart could never get it back.
 pub struct Capsule {
     pub name: String,
     pub bytes: Vec<u8>,
-    /// None once given away because a handle in it could not be duplicated.
+    /// None when a handle in it cannot be duplicated.
     pub handles: Option<Vec<Handle>>,
 }
 impl Capsule {
@@ -191,9 +197,21 @@ impl Capsule {
         let (n, nh) = sys::channel_read(channel, &mut bytes, &mut handles, 0).ok()?;
         let _ = sys::close(channel);
         bytes.truncate(n);
-        Some(Self { name, bytes, handles: Some(handles[..nh].to_vec()) })
+        let handles = handles[..nh].to_vec();
+        // Every handle must be one init can give again, or none of the capsule is given.
+        for &handle in &handles {
+            match sys::dup(handle, rights::ALL) {
+                Ok(copy) => { let _ = sys::close(copy); }
+                Err(error) => {
+                    println!("init.conf: capsule {name} holds a handle init cannot duplicate ({error:?}): no start gets it, \
+                              so a restart could not either; the kernel must grant it with DUPLICATE");
+                    return Some(Self { name, bytes, handles: None });
+                }
+            }
+        }
+        Some(Self { name, bytes, handles: Some(handles) })
     }
-    /// A new capsule channel for one start.
+    /// A new capsule channel for one start, made of duplicates; init keeps the originals.
     fn give(&mut self, service: &str) -> Option<Handle> {
         let kept = self.handles.as_ref()?;
         let mut copies = Vec::with_capacity(kept.len());
@@ -202,9 +220,8 @@ impl Capsule {
                 Ok(copy) => copies.push(copy),
                 Err(error) => {
                     for copy in copies { let _ = sys::close(copy); }
-                    println!("service {service}: capsule {} cannot be given again ({error:?}); this start gets the last of it", self.name);
-                    copies = self.handles.take()?;
-                    break;
+                    println!("service {service}: capsule {} could not be duplicated for this start ({error:?})", self.name);
+                    return None;
                 }
             }
         }
@@ -428,7 +445,7 @@ impl Service {
     }
 
     /// Runs the service for as long as there is a machine. `id`: its place in TABLE.
-    pub fn supervise(mut self, id: usize, pause: Handle) -> ! {
+    pub fn supervise(mut self, id: usize, pause: Handle, queue: Option<Handle>) -> ! {
         let mut starts = 0u64;
         let mut handoff = None;
         loop {
@@ -469,47 +486,29 @@ impl Service {
             if starts > 1 || running.is_some() {
                 println!("service {}: start {starts}{}", self.name, if running.is_some() { ", shipped" } else { "" });
             }
-            let mut watch = sys::after_ms(WATCH_MS);
+            // Woken by the run's exit or by an order; no timer while it runs.
+            let subscription = queue.and_then(|q| sys::object_subscribe(q, process, dross_abi::event::EXITED, EXITED_KEY).ok());
             let mut ordered = false;
             let code = loop {
-                match sys::process_wait(process, sys::after_ms(ORDER_MS)) {
-                    Ok(code) => break code,
-                    Err(_) => {
-                        let order = take_order(id);
-                        if order != Order::None {
-                            println!("service {}: {} for initctl", self.name, if order == Order::Stop { "stopping" } else { "restarting" });
-                            update(id, |s| s.state = State::Stopping);
-                            ordered = true;
-                            let (code, given) = self.stop_run(process, stop);
-                            handoff = given;
-                            break code;
-                        }
-                        if sys::clock() < watch { continue; }
-                        watch = sys::after_ms(WATCH_MS);
-                        // A file that is not a program for this machine leaves the running one alone.
-                        let now = self.shipped.as_deref().and_then(|path| identity(self.system, path)).and_then(|(memory, size, sum, valid)| {
-                            let _ = sys::close(memory);
-                            valid.then_some((size, sum))
-                        });
-                        // A file that has gone leaves the running program alone.
-                        if now.is_none() || now == running || now == self.failed { continue; }
-                        // A shipped file older than the image is not swapped in; its record may yet be renewed.
-                        if let Some(why) = self.shipped.as_deref().and_then(|path| self.older_than_image(path)) {
-                            if self.retired != now {
-                                println!("service {}: a shipped file ({why}) is retired; the running one stays", self.name);
-                                self.retired = now;
-                            }
-                            continue;
-                        }
-                        self.retired = None;
-                        println!("service {}: a new program was shipped; stopping the old one", self.name);
-                        update(id, |s| s.state = State::Stopping);
-                        let (code, given) = self.stop_run(process, stop);
-                        handoff = given;
-                        break code;
+                if let Ok(code) = sys::process_wait(process, 0) { break code; }
+                match (queue, subscription) {
+                    (Some(q), Some(_)) => {
+                        let mut events = [dross_abi::event::Event::default(); 4];
+                        let _ = sys::event_wait(q, &[], &mut events, dross_rt::FOREVER);
                     }
+                    _ => { let _ = sys::process_wait(process, sys::after_ms(ORDER_MS)); }
+                }
+                let order = take_order(id);
+                if order != Order::None {
+                    println!("service {}: {} for initctl", self.name, if order == Order::Stop { "stopping" } else { "restarting" });
+                    update(id, |s| s.state = State::Stopping);
+                    ordered = true;
+                    let (code, given) = self.stop_run(process, stop);
+                    handoff = given;
+                    break code;
                 }
             };
+            if let (Some(q), Some(sub)) = (queue, subscription) { let _ = sys::subscription_cancel(q, sub); }
             let _ = sys::close(stop);
             RUNS.with(|runs| {
                 if let Some(at) = runs.iter().position(|(run, ..)| *run == self.name) {
@@ -588,12 +587,13 @@ pub fn start(service: Service) -> Option<usize> {
     }
     let name = format!("{}", service.name);
     let pause = sys::notify_create().expect("service pause");
+    let queue = sys::event_queue_create(4).ok();
     let id = TABLE.with(|table| {
         table.push(Status { name: name.clone(), state: State::Waiting, starts: 0, shipped: false, pid: 0, last: None, held: false,
-            stop_ms: service.stop_ms, order: Order::None, pause });
+            stop_ms: service.stop_ms, order: Order::None, pause, queue });
         table.len() - 1
     });
-    match dross_rt::thread::spawn(u64::MAX, move || service.supervise(id, pause)) {
+    match dross_rt::thread::spawn(u64::MAX, move || service.supervise(id, pause, queue)) {
         Ok(thread) => {
             let _ = sys::close(thread);
             Some(id)

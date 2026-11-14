@@ -147,8 +147,15 @@ def check(text, name='init.conf', move_only=None):
         if w[0] not in LAUNCH and w[0] != 'broker':
             continue
         for source, _ in _pairs(w, '@'):
-            if source.startswith('!'):
+            if source.startswith('!') and w[0] == 'service':
+                errors.append(f'{name}:{n}: service {w[1]}: @{source} moves init\'s only copy to one run, so a restart '
+                              f'would start without it (init refuses the line)')
+            elif source.startswith('!'):
                 moved.setdefault(source[1:], []).append(n)
+            elif source.lstrip('+') in move_only and source.lstrip('+') not in ends and w[0] == 'service':
+                errors.append(f'{name}:{n}: service {w[1]}: {source.lstrip("+")} has no DUPLICATE right '
+                              f'({move_only[source.lstrip("+")]}), so init could give it to one run only and a restart '
+                              f'would start without it: grant it with DUPLICATE in the kernel, or use a native line')
             elif source.lstrip('+') in move_only and source.lstrip('+') not in ends:
                 errors.append(f'{name}:{n}: {source.lstrip("+")} has no DUPLICATE right ({move_only[source.lstrip("+")]}): '
                               f'move it to its one owner with @!{source.lstrip("+")}=...')

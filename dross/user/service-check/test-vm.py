@@ -2,7 +2,7 @@
 """Check init's service lines in an AArch64 QEMU guest (DRIVER-RESTART.md).
 
 service-check runs as a `service` and exits on its own once: init must start it again. Then a new build is
-shipped to /tmp/services/service-check, as ship.py --restart does: init must ask the running program to stop,
+shipped to /tmp/services/service-check and `initctl restart service-check` run, as ship.py --restart does: init must ask the running program to stop,
 take its handoff (bytes and a page of memory) and start the shipped program, which must read both. Build first,
 from dross/:
   sh aarch64/build.sh virtio
@@ -48,9 +48,10 @@ def main():
     rootfs = work / 'rootfs.tar'
     shutil.copyfile(guest.UNIX / 'esp/modules/rootfs.tar', rootfs)
     # init splits its lines on spaces, so the shell command lives in a script.
-    script = b'mkdir -p /tmp/services && cp /service-check.shipped /tmp/services/service-check\n'
+    # As ship.py --restart does: write the file, then ask init to restart the service.
+    script = b'mkdir -p /tmp/services && cp /service-check.shipped /tmp/services/service-check && /usr/bin/initctl restart service-check\n'
     # The same build with one zero byte after it: its pages are identical, but it is a different file.
-    zero = b'cp /service-check.zero /tmp/services/service-check\n'
+    zero = b'cp /service-check.zero /tmp/services/service-check && /usr/bin/initctl restart service-check\n'
     with tarfile.open(rootfs, 'a', format=tarfile.USTAR_FORMAT) as archive:
         for name, data in [('service-check.shipped', program.read_bytes()), ('ship-service-check.sh', script),
                            ('service-check.zero', program.read_bytes() + b'\0'), ('ship-zero.sh', zero)]:
@@ -77,7 +78,8 @@ def main():
         'service-check: exiting on my own',
         'service service-check: exited with 3',
         'service-check: start 2, no handoff',
-        'service service-check: a new program was shipped; stopping the old one',
+        'service service-check: restarting for initctl',
+        'initctl: Restart service-check: done',
         'service-check: stopped, handing over',
         # 100 pages are more than one message carries: they follow on a channel of their own.
         'service service-check: stopped with a handoff of 28 bytes and 1 handles',

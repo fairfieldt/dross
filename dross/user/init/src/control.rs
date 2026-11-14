@@ -113,7 +113,10 @@ fn connection(channel: Handle, pid: u32, system: Handle) {
         }
         op => {
             println!("initctl: {op:?} {} requested by pid {pid}", request.name);
-            let status = match find(&request.name) {
+            // Restart and start pick a service over a one-shot program of the same name; with no such service,
+            // the program is found and refused as not a service.
+            let services = matches!(op, Op::Restart | Op::Start);
+            let status = match find(&request.name, services).or_else(|e| if services && e == STATUS_NOT_FOUND { find(&request.name, false) } else { Err(e) }) {
                 Ok(number) => act(number, op),
                 Err(status) => status,
             };
@@ -186,9 +189,12 @@ fn list() -> Vec<Record> {
 }
 
 /// The program `name` names: its number in the list, or the one program with that name.
-fn find(name: &str) -> Result<usize, i32> {
+/// The program numbered or named `name`. `services`: only services count, as only they start again, so a
+/// one-shot program of the same name doesn't make the name ambiguous.
+fn find(name: &str, services: bool) -> Result<usize, i32> {
     let names: Vec<String> = ENTRIES.with(|entries| entries.iter().map(|entry| match entry {
         Entry::Service(id) => service::status(*id).map_or_else(String::new, |s| s.name),
+        Entry::Program { .. } if services => String::new(),
         Entry::Program { name, .. } => name.clone(),
     }).collect());
     if name.bytes().all(|b| b.is_ascii_digit()) {
