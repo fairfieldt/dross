@@ -3199,6 +3199,92 @@ fn going_to_a_group_on_a_phone_is_a_page_of_the_window() {
     );
 }
 
+/// Server on a phone is a page of the window, not a second one (1.13) — and it keeps the
+/// rule 1.11 has, that an address is only kept once something answers there.
+#[test]
+fn connecting_to_a_server_on_a_phone_is_a_page_of_the_window() {
+    let (mut ui, mut app) = small();
+    app.set_address(&mut ui, Some("rd.tdf.sh".into()));
+    settle(&mut ui, &mut app);
+    // What the window asks for before any of this is not part of the asking.
+    app.take_jobs();
+    command(&mut ui, &mut app, Command::Server);
+    assert!(
+        app.dialogs().is_empty(),
+        "a phone window opens nothing beside it"
+    );
+    assert!(app.server().is_none(), "the asking is not a dialog here");
+    let field = app.server_field().expect("the page asks for an address");
+    assert!(
+        ui.describe()
+            .iter()
+            .any(|at| at.shown && at.name == "Server"),
+        "the top bar says which page this is"
+    );
+    // It says what it has now, which is what a person would want to correct (1.11).
+    assert_eq!(
+        ui.get(field).map(|field| field.text()).unwrap_or_default(),
+        "rd.tdf.sh"
+    );
+    // An address that can't be one is said on the page, which stays.
+    ui.update(field, |field, cx| field.set_text(cx, ""));
+    types(&mut ui, &mut app, "no dots here");
+    app.handle(&mut ui, Event::Submitted(field.into()));
+    assert!(
+        app.server_field().is_some(),
+        "the page stays when there's no address"
+    );
+    // Connect asks that address whether it answers, and the page waits for the answer.
+    ui.update(field, |field, cx| field.set_text(cx, ""));
+    types(&mut ui, &mut app, "qoi.example");
+    app.handle(&mut ui, Event::Submitted(field.into()));
+    let jobs = app.take_jobs();
+    let asked: Vec<Request> = jobs.iter().map(|job| job.request.clone()).collect();
+    assert_eq!(asked, [Request::Health]);
+    assert!(
+        app.server_field().is_some(),
+        "the page waits: nothing is kept yet"
+    );
+    // It says no. The address is given back and the page says why (1.11).
+    app.news(
+        &mut ui,
+        Reply {
+            id: jobs[0].id,
+            generation: jobs[0].generation,
+            answer: Answer::Failed(Failure::Unreachable),
+        },
+    );
+    settle(&mut ui, &mut app);
+    assert!(app.server_field().is_some(), "the page stays to be changed");
+    assert_eq!(app.address(), Some("rd.tdf.sh"), "the old address is back");
+    let said = ui
+        .describe()
+        .into_iter()
+        .filter(|info| info.shown && info.role == Role::Label)
+        .map(|info| info.name.clone())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    assert!(said.contains("Can't reach the server"), "{said}");
+    // It says yes. The page is left, and everything is asked again there (1.11).
+    app.handle(&mut ui, Event::Submitted(field.into()));
+    let jobs = app.take_jobs();
+    assert_eq!(jobs.len(), 1, "one Health ask");
+    app.news(
+        &mut ui,
+        Reply {
+            id: jobs[0].id,
+            generation: jobs[0].generation,
+            answer: Answer::Health,
+        },
+    );
+    settle(&mut ui, &mut app);
+    assert!(
+        app.server_field().is_none(),
+        "an address that answered is a reason to leave the page"
+    );
+    assert_eq!(app.address(), Some("qoi.example"));
+}
+
 /// Typing into the page that's showing, as a person would: the field has the focus, and
 /// this is what a keyboard on the phone sends it (1.13).
 fn types(ui: &mut Ui<Headless>, app: &mut App, words: &str) {
@@ -3220,42 +3306,51 @@ fn past_the_edge(ui: &mut Ui<Headless>, at: u32, room: u32) -> Vec<(Role, i32, u
 fn a_dialog_on_a_phone_is_a_window_the_phone_has_room_for() {
     // 6T portrait: the app's window is 348x680 of a 360x780 screen. What the small layout
     // opens is a window the screen has, with nothing of it past the edge — the same rule
-    // 1.13 holds the page to, for the things that aren't a page. Go to Group is a page of
-    // the window now, so it is tested as one, above; Server is still a dialog on a phone.
-    let (mut ui, mut app) = small();
+    // 1.13 holds the page to, for the things that aren't a page. Go to Group and Server are
+    // pages of the window now, and are tested as pages; the address of a picture is still a
+    // dialog, which is what this drives.
+    let (mut ui, mut app) = posts_at(PHONE, PHONE_TALL);
     ui.backend_mut().screen = Some((PHONE, 780));
-    let what = Command::Server;
-    {
-        command(&mut ui, &mut app, what);
-        let open = app.dialogs();
-        let one = *open.first().expect("the command opens a dialog");
-        let past = past_the_edge(&mut ui, one, PHONE);
-        assert!(
-            past.is_empty(),
-            "{what:?} opened something past the phone's edge: {past:?}"
-        );
-        // What a thumb answers with is a thumb's size, as every other target on a phone is.
-        let small = ui
-            .describe_dialog(one)
-            .into_iter()
-            .filter(|info| info.shown && info.role == Role::Button)
-            .map(|info| info.rect.h)
-            .collect::<Vec<_>>();
-        assert!(
-            !small.is_empty(),
-            "{what:?} has the buttons it answers with"
-        );
-        assert!(
-            small
-                .iter()
-                .all(|tall| *tall >= oscar_rag::window::page::TARGET),
-            "{what:?} opened buttons a thumb can't be trusted to hit: {small:?}"
-        );
-        // And it is the window's to leave: Escape is how a phone user gets out.
-        ui.dialog_window()
-            .expect("it is open over the window")
-            .input(Input::press(Key::Escape, Mods::default()));
-        settle(&mut ui, &mut app);
-        assert!(app.dialogs().is_empty(), "{what:?} left a dialog open");
-    }
+    carrying(
+        preview("https://preview.redd.it/not-a-picture.jpg", 640, 480),
+        false,
+    );
+    use_row(&mut ui, &mut app, "Posts", "How to borrow without copying");
+    answering(&mut ui, &mut app, from_server);
+    // The picture is asked for once the thread is open, and what answers it is the fallback
+    // that carries the address (1.7).
+    answering(&mut ui, &mut app, from_server);
+    click_words(&mut ui, &mut app, "Link");
+    let open = app.dialogs();
+    let one = *open
+        .first()
+        .expect("the address of a picture opens a dialog");
+    let past = past_the_edge(&mut ui, one, PHONE);
+    assert!(
+        past.is_empty(),
+        "the address opened something past the phone's edge: {past:?}"
+    );
+    // What a thumb answers with is a thumb's size, as every other target on a phone is.
+    let targets = ui
+        .describe_dialog(one)
+        .into_iter()
+        .filter(|info| info.shown && info.role == Role::Button)
+        .map(|info| info.rect.h)
+        .collect::<Vec<_>>();
+    assert!(
+        !targets.is_empty(),
+        "the address has the button it closes with"
+    );
+    assert!(
+        targets
+            .iter()
+            .all(|tall| *tall >= oscar_rag::window::page::TARGET),
+        "the address opened buttons a thumb can't be trusted to hit: {targets:?}"
+    );
+    // And it is the window's to leave: Escape is how a phone user gets out.
+    ui.dialog_window()
+        .expect("it is open over the window")
+        .input(Input::press(Key::Escape, Mods::default()));
+    settle(&mut ui, &mut app);
+    assert!(app.dialogs().is_empty(), "the address left a dialog open");
 }

@@ -8,7 +8,7 @@
 use crate::{m, rows};
 use alloc::string::String;
 use oscar_ui::{
-    Answer, Backend, Dialog, Event, Id, OpenDialog, Ui,
+    Answer, Backend, Container, Dialog, Event, Id, OpenDialog, Ui,
     widgets::{Label, TextArea},
 };
 
@@ -16,13 +16,87 @@ use oscar_ui::{
 /// is nothing next to that, and this is only a limit on the field.
 const LONGEST: usize = 253;
 
+/// The field and what went wrong with the address, built into whatever is holding them:
+/// the body of a dialog on a desktop window, a page of the window on a phone (1.13). Both
+/// are the same asking, so it is written once. What goes wrong is said here rather than in
+/// the status line behind, which the person can't see from a dialog or a page.
+pub struct Form {
+    field: Id<TextArea>,
+    error: Id<Label>,
+}
+
+impl Form {
+    /// Asks for an address, inside `at`.
+    pub fn build<B: Backend, C: Container>(ui: &mut Ui<B>, at: Id<C>) -> Self {
+        let prompt = ui.add(at, Label::new(m::server_address()));
+        let field = ui.add(
+            at,
+            TextArea::field()
+                .label(m::server_address())
+                .placeholder(m::server_prompt())
+                .max_bytes(LONGEST)
+                .submit_on_enter(),
+        );
+        let error = ui.add(
+            at,
+            Label::plain("")
+                .color(rows::RED)
+                .truncate(oscar_text::Truncate::End),
+        );
+        let _ = prompt;
+        ui.set_visible(error, false);
+        Self { field, error }
+    }
+
+    /// The field, for a program or a test that needs to say what's in it.
+    pub fn field(&self) -> Id<TextArea> {
+        self.field
+    }
+
+    /// Puts the address it has now in the field, which may be nothing — and then the field
+    /// is empty and says so with its placeholder (1.11).
+    pub fn shown_with<B: Backend>(&self, ui: &mut Ui<B>, at: Option<&str>) {
+        if let Some(said) = at {
+            ui.update(self.field, |field, cx| field.set_text(cx, said));
+        }
+        ui.set_visible(self.error, false);
+    }
+
+    /// Connect, or Enter (1.11): an address to ask, or nothing and the reason said. The
+    /// real test is whether it answers, which is what the caller goes on to do.
+    pub fn asked<B: Backend>(&self, ui: &mut Ui<B>) -> Option<String> {
+        let words = ui
+            .get(self.field)
+            .map(|field| field.text())
+            .unwrap_or_default();
+        match meant(&words) {
+            Some(address) => Some(address),
+            None => {
+                self.said(ui, ui.intl().format(&m::server_no_host()));
+                None
+            }
+        }
+    }
+
+    /// That nothing answered there. The words are 1.11's, and the asking stays open to be
+    /// changed.
+    pub fn refused<B: Backend>(&self, ui: &mut Ui<B>, why: &crate::request::Failure) {
+        let words = rows::words(why, ui.intl());
+        self.said(ui, words);
+    }
+
+    /// Says something under the field, and selects the address so typing replaces it.
+    fn said<B: Backend>(&self, ui: &mut Ui<B>, words: String) {
+        ui.update(self.error, |line, _| line.set_plain(words));
+        ui.set_visible(self.error, true);
+        ui.update(self.field, |field, cx| field.select_all(cx));
+    }
+}
+
 /// The dialog, while it's open.
 pub struct Server {
     dialog: OpenDialog,
-    field: Id<TextArea>,
-    /// What went wrong with the address, said in the dialog rather than in the status
-    /// line behind it, which the person can't see from here.
-    error: Id<Label>,
+    form: Form,
 }
 
 /// What using it did.
@@ -45,34 +119,13 @@ pub fn open<B: Backend>(ui: &mut Ui<B>, at: Option<&str>, thumb: u32) -> Option<
         form = form.button_least(thumb);
     }
     let body = form.body();
-    let window = form.window();
-    let prompt = window.add(body, Label::new(m::server_address()));
-    let field = window.add(
-        body,
-        TextArea::field()
-            .label(m::server_address())
-            .placeholder(m::server_prompt())
-            .max_bytes(LONGEST),
-    );
-    let error = window.add(
-        body,
-        Label::plain("")
-            .color(rows::RED)
-            .truncate(oscar_text::Truncate::End),
-    );
-    let _ = prompt;
-    window.focus(field);
+    let asked = Form::build(form.window(), body);
+    form.window().focus(asked.field);
     let opened = form.open(ui).ok()?;
-    if let Some(said) = at {
-        ui.update(field, |field, cx| field.set_text(cx, said));
-    }
-    if let Some(window) = ui.dialog_window() {
-        window.set_visible(error, false);
-    }
+    asked.shown_with(ui, at);
     Some(Server {
         dialog: opened,
-        field,
-        error,
+        form: asked,
     })
 }
 
@@ -84,32 +137,32 @@ impl Server {
 
     /// The field, for a program or a test that needs to say what's in it.
     pub fn field(&self) -> Id<TextArea> {
-        self.field
+        self.form.field
     }
 
     /// One event from the window it's over.
     pub fn handle<B: Backend>(&self, ui: &mut Ui<B>, event: &Event) -> Done {
+        // Enter in the field is Connect, the same as its button (1.11).
+        if matches!(event, Event::Submitted(at) if *at == self.form.field) {
+            return self.connect(ui);
+        }
         match self.dialog.handle(event) {
             None => Done::Held,
             // Connect. An address that looks like nothing is said so without asking
             // anything; the rest is tried, and the dialog waits for the answer (1.11).
-            Some(Answer::Confirm) => {
-                let words = ui
-                    .get(self.field)
-                    .map(|field| field.text())
-                    .unwrap_or_default();
-                match meant(&words) {
-                    Some(address) => Done::Connect(address),
-                    None => {
-                        self.said(ui, ui.intl().format(&m::server_no_host()));
-                        Done::Held
-                    }
-                }
-            }
+            Some(Answer::Confirm) => self.connect(ui),
             Some(_) => {
                 self.dialog.close(ui);
                 Done::Closed
             }
+        }
+    }
+
+    /// Connect was used (1.11): an address to ask, or the reason there isn't one.
+    fn connect<B: Backend>(&self, ui: &mut Ui<B>) -> Done {
+        match self.form.asked(ui) {
+            Some(address) => Done::Connect(address),
+            None => Done::Held,
         }
     }
 
@@ -120,15 +173,7 @@ impl Server {
 
     /// That it didn't. The words are 1.11's, and the dialog stays open to be changed.
     pub fn refused<B: Backend>(&self, ui: &mut Ui<B>, why: &crate::request::Failure) {
-        let words = rows::words(why, ui.intl());
-        self.said(ui, words);
-    }
-
-    /// Says something under the field.
-    fn said<B: Backend>(&self, ui: &mut Ui<B>, words: String) {
-        ui.update(self.error, |line, _| line.set_plain(words));
-        ui.set_visible(self.error, true);
-        ui.update(self.field, |field, cx| field.select_all(cx));
+        self.form.refused(ui, why);
     }
 }
 

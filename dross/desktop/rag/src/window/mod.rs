@@ -323,15 +323,24 @@ struct Small {
     /// a matter of which of these is visible.
     pages: Vec<(page::Page, AnyId)>,
     /// Go to Group, as a page of this window rather than a second one (1.13).
-    go_to: Asked,
+    go_to: GoToPage,
+    /// Server, the same (1.13).
+    server: ServerPage,
 }
 
 /// A page that asks for something and then goes away: the field, and the button that says
 /// what was typed (1.13). Nothing opens as a second window on a phone, so the forms the
 /// desktop opens as dialogs are pages here, with Back like any other page.
-struct Asked {
+struct GoToPage {
     form: go_to::Form,
     go: Id<Button>,
+}
+
+/// Server (1.11), as a page (1.13). Connect is what says the address; the page stays until
+/// something answers there, and says why if nothing does.
+struct ServerPage {
+    form: server::Form,
+    connect: Id<Button>,
 }
 
 /// One target of the thumb bar, and what it asks for (1.13).
@@ -663,6 +672,14 @@ impl App {
         let go = ui.add(go_page, Button::new(m::go_to_go()));
         ui.set_min_size(go, 0, page::TARGET);
         ui.set_visible(go_page, false);
+        // Server (1.11), as a page (1.13): the address it has now, and Connect, which is
+        // only done when something answers there.
+        let server_page = ui.add(pages, Column::new().gap(8).padding(page::PAD));
+        ui.set_flex(server_page, 1);
+        let asked = server::Form::build(ui, server_page);
+        let connect = ui.add(server_page, Button::new(m::server_connect()));
+        ui.set_min_size(connect, 0, page::TARGET);
+        ui.set_visible(server_page, false);
         // The status line exists so that the window's own code has the one place it says
         // it is to talk about; on this window what a person reads is the line under the
         // top bar, and `status_line` says it to both.
@@ -692,8 +709,13 @@ impl App {
                 (page::Page::Posts, posts_page.into()),
                 (page::Page::Thread, read_page.into()),
                 (page::Page::GoTo, go_page.into()),
+                (page::Page::Server, server_page.into()),
             ],
-            go_to: Asked { form, go },
+            go_to: GoToPage { form, go },
+            server: ServerPage {
+                form: asked,
+                connect,
+            },
         };
         (
             Ids {
@@ -836,8 +858,10 @@ impl App {
         // that are about a group (1.13).
         let named = match at {
             page::Page::Groups => ui.intl().format(&m::bar_groups()),
-            // Where to go says what it is for, as the dialog's title did (1.13).
+            // Where to go and where qoi is say what they are for, as the dialogs' titles
+            // did (1.13).
             page::Page::GoTo => ui.intl().format(&m::go_to_title()),
+            page::Page::Server => ui.intl().format(&m::server_title()),
             _ => self.group_name(ui.intl()),
         };
         let open = self.open_state();
@@ -1016,6 +1040,15 @@ impl App {
             return None;
         }
         self.small.as_ref().map(|small| small.go_to.form.field())
+    }
+
+    /// The field of the Server page, while that page is the one showing (1.13), said the
+    /// same way as Go to Group's.
+    pub fn server_field(&self) -> Option<Id<TextArea>> {
+        if self.stack.top() != page::Page::Server {
+            return None;
+        }
+        self.small.as_ref().map(|small| small.server.form.field())
     }
 
     /// The Server dialog, while it's open (1.11).
@@ -1412,6 +1445,24 @@ impl App {
                 }
             }
         }
+        // Server, as a page of this window (1.13): the same asking as the dialog. Connect
+        // or Enter takes the address; the page stays until something answers there, and
+        // says why if nothing does.
+        if self.small.is_some() && self.stack.top() == page::Page::Server {
+            let page = &self.small.as_ref().expect("the window is small").server;
+            let field = page.form.field();
+            let used = matches!(&event, Event::Submitted(at) if *at == field)
+                || matches!(&event, Event::Activated(at) if *at == page.connect);
+            if used {
+                if let Some(at) = page.form.asked(ui) {
+                    self.waiting_about = Some((at.clone(), self.address.clone()));
+                    self.address = Some(at.clone());
+                    self.next_address = Some(Some(at));
+                    self.ask(Request::Health);
+                }
+                return;
+            }
+        }
         if let Some(at) = &self.server {
             // Connect (1.11): the address is used from now on, and given back if nothing
             // answers there.
@@ -1646,6 +1697,11 @@ impl App {
                     if let Some(at) = self.server.take() {
                         at.close(ui);
                     }
+                    // On a phone the asking was a page, and an address that answered is a
+                    // reason to leave it (1.13).
+                    if self.stack.top() == page::Page::Server {
+                        self.back_page(ui);
+                    }
                     self.error = None;
                     // Everything the old address was answering for has to be asked again.
                     self.opened = false;
@@ -1657,6 +1713,12 @@ impl App {
                         self.next_address = Some(was);
                         if let Some(dialog) = &self.server {
                             dialog.refused(ui, why);
+                        } else if let Some(small) = self.small.as_ref() {
+                            // On a phone the asking is a page of the window, and that is
+                            // where a refusal is said (1.13).
+                            if self.stack.top() == page::Page::Server {
+                                small.server.form.refused(ui, why);
+                            }
                         }
                     }
                     self.error = Some(why.clone());
@@ -2441,6 +2503,21 @@ impl App {
 
     /// Server (1.11).
     fn open_server<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        // On a phone this is a page of the window rather than a second one (1.13), with the
+        // address it has now in the field, as the dialog would have it.
+        if self.small.is_some() {
+            let (field, at) = {
+                let small = self.small.as_ref().expect("the window is small");
+                (small.server.form.field(), self.address.clone())
+            };
+            // The walk is what shows the page; the address goes in it after, so that a
+            // page rebuilt by the walk is the one that gets it (1.13).
+            self.walk_to(ui, page::Page::Server);
+            let small = self.small.as_ref().expect("the window is small");
+            small.server.form.shown_with(ui, at.as_deref());
+            ui.focus(field);
+            return;
+        }
         if self.server.is_some() {
             return;
         }
