@@ -207,7 +207,7 @@ fn main(bootstrap: Handle) -> i32 {
     let _ = ui.set_resizable(MIN_WIDTH, MIN_HEIGHT);
     BOOT_EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
 
-    let mut app = App::build(&mut ui, height);
+    let mut app = App::build(&mut ui, width, height);
     app.set_clock(now());
     // What the last run left, if there is somewhere to have left it (2.6).
     let mut keep = Keeping::open(&b);

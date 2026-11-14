@@ -5,7 +5,7 @@
 
 use oscar_intl::Intl;
 use oscar_rag::{
-    App, HEIGHT, MIN_HEIGHT, WIDTH,
+    App, HEIGHT, WIDTH,
     api::{self, ApiError, Code},
     net::interpret,
     request::CommentSort,
@@ -22,8 +22,8 @@ use oscar_rag::{
 };
 use oscar_text::TextSystem;
 use oscar_ui::{
-    Action, AnyId, Event, Headless, Id, Info, Input, Item, Key, KeyState, Mods, Role, Ui,
-    UiOptions, widgets::TextArea,
+    Action, AnyId, BackendEvent, Event, Headless, Id, Info, Input, Item, Key, KeyState, Mods, Role,
+    Ui, UiOptions, widgets::TextArea,
 };
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
@@ -54,24 +54,30 @@ fn text() -> TextSystem {
 
 /// A window with nothing in it yet, as it opens.
 fn opened() -> (Ui<Headless>, App) {
-    opened_at(HEIGHT)
+    opened_at(WIDTH, HEIGHT)
 }
 
 /// The same at a given height. The list and the reading pane divide what's left, so a
 /// short window is how a test gets a reading pane it has to scroll (1.3).
-fn opened_at(height: u32) -> (Ui<Headless>, App) {
+fn opened_at(width: u32, height: u32) -> (Ui<Headless>, App) {
+    opened_in(width, height, "en")
+}
+
+/// The same in another language, which is how a test finds out whether what the window
+/// says still fits where it's said (1.13).
+fn opened_in(width: u32, height: u32, language: &str) -> (Ui<Headless>, App) {
     let mut ui = Ui::open(
         Headless::default(),
         UiOptions {
-            width: WIDTH,
+            width,
             height,
             scale: 1,
             text: text(),
-            intl: Intl::new(&["en"]),
+            intl: Intl::new(&[language]),
         },
     )
     .unwrap();
-    let app = App::build(&mut ui, height);
+    let app = App::build(&mut ui, width, height);
     ui.frame().unwrap();
     (ui, app)
 }
@@ -117,11 +123,11 @@ fn pending(app: &mut App) -> Vec<Request> {
 /// Opens the window, asks what it asks at start, and answers it. The account is `dross`,
 /// and reads three groups.
 fn signed_in() -> (Ui<Headless>, App) {
-    signed_in_at(HEIGHT)
+    signed_in_at(WIDTH, HEIGHT)
 }
 
-fn signed_in_at(height: u32) -> (Ui<Headless>, App) {
-    let (mut ui, mut app) = opened_at(height);
+fn signed_in_at(width: u32, height: u32) -> (Ui<Headless>, App) {
+    let (mut ui, mut app) = opened_at(width, height);
     app.start();
     settle(&mut ui, &mut app);
     server(&mut ui, &mut app);
@@ -130,11 +136,11 @@ fn signed_in_at(height: u32) -> (Ui<Headless>, App) {
 
 /// The same, with the front page's first page read.
 fn with_posts() -> (Ui<Headless>, App) {
-    posts_at(HEIGHT)
+    posts_at(WIDTH, HEIGHT)
 }
 
-fn posts_at(height: u32) -> (Ui<Headless>, App) {
-    let (mut ui, mut app) = signed_in_at(height);
+fn posts_at(width: u32, height: u32) -> (Ui<Headless>, App) {
+    let (mut ui, mut app) = signed_in_at(width, height);
     // The front page is what a window with an account opens on (1.4).
     let asked = server(&mut ui, &mut app);
     assert!(matches!(asked.as_slice(), [Request::Listing { group, .. }] if group == "front"));
@@ -763,12 +769,18 @@ const AFTER: i64 = 1_762_100_000;
 
 /// The window with the first post open and its comments read.
 fn with_thread() -> (Ui<Headless>, App) {
-    thread_at(HEIGHT)
+    thread_at(WIDTH, HEIGHT)
 }
 
 /// The same, in a window `height` tall. Short enough that the reading pane has to scroll.
-fn thread_at(height: u32) -> (Ui<Headless>, App) {
-    let (mut ui, mut app) = posts_at(height);
+/// The shortest window that is still the desktop layout. Below this the window is a small
+/// one and shows one pane at a time (1.13), which is not what the two tests that make a
+/// short reading pane are about; at this height the pane is still short enough to need
+/// scrolling, which is what they ask.
+const DESKTOP_SHORTEST: u32 = oscar_rag::window::page::COMPACT_HEIGHT;
+
+fn thread_at(width: u32, height: u32) -> (Ui<Headless>, App) {
+    let (mut ui, mut app) = posts_at(width, height);
     app.set_clock(Some(AFTER));
     use_row(&mut ui, &mut app, "Posts", "How to borrow without copying");
     let asked = server(&mut ui, &mut app);
@@ -803,6 +815,16 @@ fn place(ui: &mut Ui<Headless>) -> (u32, u32) {
         .expect("the reading pane scrolls");
     let (here, all) = at.value.split_once('/').expect("a place is said");
     (here.parse().unwrap(), all.parse().unwrap())
+}
+
+/// Steps the reading pane down or up by one thing in it, as the arrows do (1.6). Less
+/// than a page, which is what a test that wants to stop part way down needs.
+fn step_reading(ui: &mut Ui<Headless>, app: &mut App, down: bool) {
+    ui.input(Input::press(
+        if down { Key::Down } else { Key::Up },
+        Mods::default(),
+    ));
+    settle(ui, app);
 }
 
 /// Clicks a point in the reading pane, given in the document's own heights.
@@ -1034,7 +1056,7 @@ fn reading_on_walks_the_unread_and_says_when_there_are_none() {
 
 #[test]
 fn a_page_up_goes_back_up_the_thread() {
-    let (mut ui, mut app) = thread_at(MIN_HEIGHT);
+    let (mut ui, mut app) = thread_at(WIDTH, DESKTOP_SHORTEST);
     read_with_keyboard(&mut ui, &mut app);
     press(&mut ui, &mut app, ' ');
     assert!(place(&mut ui).0 > 0, "Space went down the page");
@@ -1054,14 +1076,19 @@ fn a_page_up_goes_back_up_the_thread() {
 #[test]
 fn coming_back_to_a_thread_returns_to_where_it_was() {
     // A window short enough that the thread doesn't fit its reading pane.
-    let (mut ui, mut app) = thread_at(MIN_HEIGHT);
+    let (mut ui, mut app) = thread_at(WIDTH, DESKTOP_SHORTEST);
     read_with_keyboard(&mut ui, &mut app);
-    // Part way down, and not to the bottom: two pages of a pane this short is less than
-    // the thread is tall.
-    for _ in 0..2 {
-        press(&mut ui, &mut app, ' ');
+    // Part way down, and not to the bottom: the thread is taller than a pane this short.
+    // Stepping a little at a time rather than by pages, because how far a page goes
+    // depends on how tall the pane is, and this is about coming back, not about that.
+    let mut left = place(&mut ui);
+    for _ in 0..10 {
+        step_reading(&mut ui, &mut app, true);
+        left = place(&mut ui);
+        if left.0 > 0 {
+            break;
+        }
     }
-    let left = place(&mut ui);
     assert!(left.0 > 0 && left.0 < left.1, "part way down: {left:?}");
     // On to the next post, and back.
     press(&mut ui, &mut app, 'n');
@@ -1145,7 +1172,7 @@ fn answering(
 
 /// A post carrying `media`, marked over 18 or not, opened and read as far as its comments (1.7).
 fn reading_a_post(media: Value, marked: bool) -> (Ui<Headless>, App) {
-    let (mut ui, mut app) = posts_at(HEIGHT);
+    let (mut ui, mut app) = posts_at(WIDTH, HEIGHT);
     carrying(media, marked);
     use_row(&mut ui, &mut app, "Posts", "How to borrow without copying");
     let asked = answering(&mut ui, &mut app, from_server);
@@ -1185,7 +1212,7 @@ fn gallery() -> Value {
 fn a_list_never_asks_for_a_picture() {
     // The front page here has a link post with a preview and an image post, and a picture
     // is not a thing a row shows (1.5).
-    let (mut ui, mut app) = posts_at(HEIGHT);
+    let (mut ui, mut app) = posts_at(WIDTH, HEIGHT);
     assert!(pending(&mut app).is_empty());
     use_row(&mut ui, &mut app, "Posts", "Load more posts");
     let asked = server(&mut ui, &mut app);
@@ -1202,7 +1229,7 @@ fn a_list_never_asks_for_a_picture() {
 
 #[test]
 fn a_picture_post_asks_for_its_picture_once_and_shows_it() {
-    let (mut ui, mut app) = posts_at(HEIGHT);
+    let (mut ui, mut app) = posts_at(WIDTH, HEIGHT);
     // The image post the list has, at the size qoi offers it.
     use_row(&mut ui, &mut app, "Posts", "Two days with the D700");
     // Its place says what's on its way before anything is answered (1.7).
@@ -1332,7 +1359,7 @@ fn the_link_dialog_shows_the_address_and_not_the_words() {
 #[test]
 fn clicking_a_picture_opens_a_window_that_steps_one_at_a_time() {
     // A tall window, so that the whole of the post is on the page to be clicked (1.3).
-    let (mut ui, mut app) = posts_at(1_200);
+    let (mut ui, mut app) = posts_at(WIDTH, 1_200);
     carrying(gallery(), false);
     use_row(&mut ui, &mut app, "Posts", "How to borrow without copying");
     answering(&mut ui, &mut app, from_server);
@@ -1820,7 +1847,7 @@ fn the_field_takes_what_a_person_might_have() {
         go_to::meant("https://reddit.com/r/rust/comments/z1/a_post/"),
         Some(Place::Thread {
             group: "rust".into(),
-            link: "z1".into(),
+            link: "z1".into()
         })
     );
     // A pasted address that lost its scheme is still Reddit's.
@@ -2209,7 +2236,7 @@ fn the_window_starts_again_from_what_it_wrote() {
             group: "rust".into(),
             sort: Sort::Top,
             t: Top::All,
-            after: None,
+            after: None
         }),
         "{asked:?}"
     );
@@ -2234,7 +2261,7 @@ fn the_window_starts_again_from_what_it_wrote() {
             group: "rust".into(),
             sort: Sort::Top,
             t: Top::All,
-            after: None,
+            after: None
         }),
         "{asked:?}"
     );
@@ -2293,12 +2320,12 @@ fn held(ui: &mut Ui<Headless>) -> String {
 
 /// A thread being read, and the reply window `R` opened on the post (1.8).
 fn replying() -> (Ui<Headless>, App, Ui<Headless>) {
-    replying_at(HEIGHT)
+    replying_at(WIDTH, HEIGHT)
 }
 
-/// The same, in a window `height` tall, so that a thread has a part out of sight.
-fn replying_at(height: u32) -> (Ui<Headless>, App, Ui<Headless>) {
-    let (mut ui, mut app) = thread_at(height);
+/// The same, in a window of a given size, so that a thread has a part out of sight.
+fn replying_at(width: u32, height: u32) -> (Ui<Headless>, App, Ui<Headless>) {
+    let (mut ui, mut app) = thread_at(width, height);
     read_with_keyboard(&mut ui, &mut app);
     press(&mut ui, &mut app, 'r');
     let child = opening_reply(&mut ui, &mut app, "t3_z1", "seaofbroccoli");
@@ -2346,7 +2373,7 @@ fn send_reply(app: &mut App, at: &str, child: &mut Ui<Headless>) {
 fn a_reply_asks_once_and_waits_for_the_answer() {
     // A short window, so that the comment that arrives is out of sight until the reading
     // pane comes down to it (1.8).
-    let (mut ui, mut app, mut child) = replying_at(MIN_HEIGHT);
+    let (mut ui, mut app, mut child) = replying_at(WIDTH, DESKTOP_SHORTEST);
     // Nothing to send yet, so the button isn't there to use (1.8).
     assert!(
         !control(&mut child, Role::Button, "Send").is_some_and(|info| info.enabled),
@@ -2489,7 +2516,7 @@ fn choosing_an_account_asks_for_it_and_asks_again_what_it_changes() {
             group: "front".to_string(),
             sort: Sort::Best,
             t: Top::All,
-            after: None,
+            after: None
         }));
     // The File menu's Account line is built from what qoi said; the second of its two
     // accounts is the one the menu's number stands for (1.11).
@@ -2524,7 +2551,7 @@ fn choosing_an_account_asks_for_it_and_asks_again_what_it_changes() {
             group: "front".to_string(),
             sort: Sort::Best,
             t: Top::All,
-            after: None,
+            after: None
         }),
         "{asked:?}"
     );
@@ -2656,9 +2683,7 @@ fn a_toolbar_button_is_the_same_command_as_its_line_in_the_menu() {
         settle(&mut ui, &mut app);
         let asked = app.take_jobs();
         assert!(
-            asked
-                .iter()
-                .any(|job| matches!(&job.request, Request::Vote { id, dir } if id == "t3_z1" && *dir == want)),
+            asked.iter().any(|job| matches!(&job.request, Request::Vote { id, dir } if id == "t3_z1" && *dir == want)),
             "{want:?}: {:?}",
             asked.iter().map(|job| &job.request).collect::<Vec<_>>()
         );
@@ -2807,4 +2832,317 @@ fn a_group_comes_up_reading_what_it_landed_on() {
         "{:?}",
         asked.iter().map(|job| &job.request).collect::<Vec<_>>()
     );
+}
+
+// --- a small window (1.13) ---
+
+/// A phone in portrait, which is the shape the small layout is drawn for. Nothing here
+/// asks what machine it is on: the size is the only thing that decides (1.13).
+const PHONE: u32 = 360;
+const PHONE_TALL: u32 = 732;
+
+/// A small window with an account. The front page is what a window with an account opens
+/// on, so its posts page is what the person is looking at (1.4, 1.13).
+fn small() -> (Ui<Headless>, App) {
+    signed_in_at(PHONE, PHONE_TALL)
+}
+
+/// A list by name, whether or not it's showing. The small layout keeps the pages a person
+/// isn't on rather than tearing them down, so a test asks about both.
+fn listed(ui: &mut Ui<Headless>, name: &str) -> Option<Info> {
+    ui.describe()
+        .into_iter()
+        .find(|info| info.role == Role::List && info.name == name)
+}
+
+fn showing(ui: &mut Ui<Headless>, name: &str) -> bool {
+    listed(ui, name).is_some_and(|at| at.shown)
+}
+
+/// The thumb bar's targets (1.13): the window's own buttons that aren't the top bar's
+/// Back and Menu, which are the same kind of thing but belong to the bar above.
+fn thumb_bar(ui: &mut Ui<Headless>) -> Vec<Info> {
+    toolbar(ui)
+        .into_iter()
+        .filter(|at| {
+            let said = plain(&at.name);
+            said != "Back" && said != "Menu"
+        })
+        .collect()
+}
+
+/// A button the person can see and press.
+fn button(ui: &mut Ui<Headless>, words: &str) -> Option<Info> {
+    control(ui, Role::Button, words).filter(|at| at.shown)
+}
+
+/// Presses a button the window has, by what it says.
+fn press_button(ui: &mut Ui<Headless>, app: &mut App, words: &str) {
+    let at = button(ui, words).unwrap_or_else(|| panic!("there's a {words} button"));
+    app.handle(ui, Event::Activated(at.id));
+    settle(ui, app);
+}
+
+/// Gives the window a new size, as the seat does when a phone is turned or a window is
+/// dragged. The window hears it as one event and changes what it shows (1.13).
+fn resized(ui: &mut Ui<Headless>, app: &mut App, width: u32, height: u32) {
+    ui.backend_mut()
+        .pending
+        .push_back(BackendEvent::Resize { width, height });
+    settle(ui, app);
+}
+
+/// What the bar across the top says about where the person is.
+fn named_in_bar(ui: &mut Ui<Headless>, words: &str) -> bool {
+    control(ui, Role::Label, words).is_some_and(|at| at.shown)
+}
+
+#[test]
+fn a_small_window_shows_one_page_at_a_time() {
+    let (mut ui, _) = small();
+    // The front page is what it opened on, so the posts page is what's showing, and the
+    // groups page is there but not drawn (1.13).
+    assert!(showing(&mut ui, "Posts"), "the posts page is showing");
+    assert!(
+        listed(&mut ui, "Groups").is_some_and(|at| !at.shown),
+        "the groups page is not"
+    );
+    // There's no menu bar: the top bar's button and the thumb bar are how anything is
+    // asked for here.
+    assert!(
+        ui.describe()
+            .into_iter()
+            .all(|at| at.role != Role::MenuBar || !at.shown),
+        "a small window has no menu bar"
+    );
+    // The top bar: back from here, the page's name, and the menu.
+    assert!(button(&mut ui, "Back").is_some(), "back from the posts");
+    assert!(button(&mut ui, "Menu").is_some(), "the menu is asked for");
+    // The thumb bar, in the order 1.13 gives it, with the words of the menu lines each
+    // one is (1.9).
+    let names: Vec<String> = thumb_bar(&mut ui)
+        .iter()
+        .map(|at| plain(&at.name))
+        .collect();
+    assert_eq!(
+        names,
+        ["Get New Posts", "Search…", "Sort", "Next Unread Post"]
+    );
+    // And the rows are thumb-sized, not the two lines a desktop list packs in.
+    let tall = ui
+        .describe()
+        .into_iter()
+        .find(|at| at.role == Role::List && at.name == "Posts")
+        .expect("the posts are listed");
+    assert!(
+        tall.items.iter().all(|row| row.rect.h >= 56),
+        "a row is something a thumb can hit"
+    );
+}
+
+#[test]
+fn back_on_a_small_window_returns_to_the_page_under_this_one() {
+    let (mut ui, mut app) = small();
+    // The groups page, from the posts page.
+    press_button(&mut ui, &mut app, "Back");
+    assert!(showing(&mut ui, "Groups"), "the groups are showing");
+    assert!(
+        listed(&mut ui, "Posts").is_some_and(|at| !at.shown),
+        "the posts are not"
+    );
+    // The program's own name is what the bar says when the person is on the list of
+    // groups, and there's nowhere further back to go (1.13).
+    assert!(
+        named_in_bar(&mut ui, "Rag"),
+        "the bar says what the window is"
+    );
+    assert!(
+        button(&mut ui, "Back").is_none(),
+        "Groups is the first page"
+    );
+    // And no thumb bar: a group list asks for nothing at the bottom of the window.
+    let names: Vec<String> = thumb_bar(&mut ui)
+        .iter()
+        .map(|at| plain(&at.name))
+        .collect();
+    assert!(names.is_empty(), "{names:?}");
+    // Into a group, and it's the group's posts, named for the group.
+    use_row(&mut ui, &mut app, "Groups", "rust");
+    assert!(
+        showing(&mut ui, "Posts"),
+        "opening a group is going to its posts"
+    );
+    assert!(
+        listed(&mut ui, "Groups").is_some_and(|at| !at.shown),
+        "and not staying where the person was"
+    );
+    // Back again, and the window is where it was.
+    press_button(&mut ui, &mut app, "Back");
+    assert!(showing(&mut ui, "Groups"), "back to the groups");
+}
+
+#[test]
+fn a_small_window_says_what_went_wrong_and_how_to_answer_it() {
+    let (mut ui, mut app) = signed_in_at(PHONE, PHONE_TALL);
+    // The front page comes back with nothing answering.
+    let jobs = app.take_jobs();
+    for job in jobs {
+        let answer = if matches!(job.request, Request::Listing { .. }) {
+            Answer::Failed(Failure::Unreachable)
+        } else {
+            let (status, body) = said(&job.request);
+            interpret(&job.request, status, &body)
+        };
+        app.news(
+            &mut ui,
+            Reply {
+                id: job.id,
+                generation: job.generation,
+                answer,
+            },
+        );
+    }
+    settle(&mut ui, &mut app);
+    // There's no status line at the bottom of a small window (1.13): what went wrong is
+    // said under the top bar, with the one thing to do about it.
+    let said = status(&mut ui, &app);
+    assert_eq!(said, "Can't reach the server. Try again.");
+    assert!(
+        button(&mut ui, "Try again").is_some(),
+        "and it can be asked again"
+    );
+    press_button(&mut ui, &mut app, "Try again");
+    assert!(
+        matches!(
+            pending(&mut app).as_slice(),
+            [Request::Listing { group, after: None, .. }] if group == "front"
+        ),
+        "the same place is asked for"
+    );
+}
+
+#[test]
+fn a_small_window_opens_the_same_menus_the_menu_bar_is() {
+    // The top bar's button isn't a new set of commands: it opens the table's own lines,
+    // under the names the desktop window's menu bar files them under (1.13, 1.9). What
+    // each page carries is tested a level above this, where it is decided.
+    let (mut ui, mut app) = small();
+    press_button(&mut ui, &mut app, "Menu");
+    let opened = ui
+        .describe()
+        .into_iter()
+        .find(|at| at.role == Role::Menu)
+        .expect("the top bar's button opens a menu");
+    let titles: Vec<String> = opened
+        .items
+        .iter()
+        .map(|line| plain(&line.name).replace("&&", "&"))
+        .collect();
+    assert_eq!(
+        titles,
+        ["File", "Edit", "View", "Group", "Post", "Help"],
+        "the same menus, in the same order"
+    );
+    // A menu is only a way of asking: what's on the way is what was on the way before,
+    // and the front page is answered as it would otherwise have been (1.9).
+    let asked = server(&mut ui, &mut app);
+    assert!(
+        matches!(asked.as_slice(), [Request::Listing { group, .. }] if group == "front"),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn a_thread_page_asks_for_what_a_thread_needs() {
+    let (mut ui, mut app) = thread_at(PHONE, PHONE_TALL);
+    let names: Vec<String> = thumb_bar(&mut ui)
+        .iter()
+        .map(|at| plain(&at.name))
+        .collect();
+    assert_eq!(names, ["Upvote", "Downvote", "Reply…", "Next Unread Post"]);
+    // Back from a thread is its group's posts, not the history of places (1.13).
+    press_button(&mut ui, &mut app, "Back");
+    assert!(showing(&mut ui, "Posts"));
+    assert!(
+        listed(&mut ui, "Groups").is_some_and(|at| !at.shown),
+        "one back is one page"
+    );
+}
+
+#[test]
+fn a_window_that_grows_gets_its_panes_back() {
+    // With the front page read, so that there is a list to lose.
+    let (mut ui, mut app) = posts_at(PHONE, PHONE_TALL);
+    // A window dragged wide is the desktop window again: the panes are there together and
+    // the menu bar is back (1.13). Nothing about what was being read is lost.
+    resized(&mut ui, &mut app, WIDTH, HEIGHT);
+    assert!(showing(&mut ui, "Groups"), "both panes at once");
+    assert!(showing(&mut ui, "Posts"), "both panes at once");
+    assert!(
+        ui.describe()
+            .into_iter()
+            .any(|at| at.role == Role::MenuBar && at.shown),
+        "the menu bar is back"
+    );
+    assert!(button(&mut ui, "Menu").is_none(), "the top bar is gone");
+    // Turned small again, it is one page again, and still the same list.
+    resized(&mut ui, &mut app, PHONE, PHONE_TALL);
+    assert!(showing(&mut ui, "Posts"));
+    assert!(
+        listed(&mut ui, "Groups").is_some_and(|at| !at.shown),
+        "one page at a time again"
+    );
+    assert!(shown(&mut ui, "Posts", "How to borrow without copying"));
+}
+
+#[test]
+fn a_small_window_keeps_what_it_says_inside_itself() {
+    // A longer language and a direction the other way are the two things that push words
+    // out of a bar (1.13). Nothing here is about which words are said, and nothing looks
+    // for a particular word: it's that whatever the words are, the window keeps them to
+    // itself and still leaves a thumb something to aim at.
+    for language in ["en", "en-XA", "ar-XB"] {
+        let (mut ui, mut app) = opened_in(PHONE, PHONE_TALL, language);
+        app.start();
+        settle(&mut ui, &mut app);
+        server(&mut ui, &mut app);
+        // The front page's posts, so that there are lines of someone else's words in it.
+        server(&mut ui, &mut app);
+        let out: Vec<String> = ui
+            .describe()
+            .into_iter()
+            .filter(|at| at.shown)
+            .filter(|at| {
+                let (x, y) = (at.rect.x as i64, at.rect.y as i64);
+                let (w, h) = (at.rect.w as i64, at.rect.h as i64);
+                x < 0 || y < 0 || x + w > PHONE as i64 || y + h > PHONE_TALL as i64
+            })
+            .map(|at| format!("{:?} {:?} {:?}", at.role, at.name, at.rect))
+            .collect();
+        assert!(
+            out.is_empty(),
+            "{language}: says something outside itself: {out:?}"
+        );
+        // Every target the person can press is a thumb's target, however long the word
+        // beside it is (1.13).
+        let thin: Vec<String> = ui
+            .describe()
+            .into_iter()
+            .filter(|at| at.shown && at.role == Role::Button)
+            .filter(|at| at.rect.w < 44 || at.rect.h < 44)
+            .map(|at| format!("{:?} {:?}", at.name, at.rect))
+            .collect();
+        assert!(
+            thin.is_empty(),
+            "{language}: a target a thumb can't hit: {thin:?}"
+        );
+        // And the window is still itself: there are posts there to read. By role and
+        // rows, not by name, since the name is what the language changes.
+        assert!(
+            ui.describe()
+                .into_iter()
+                .any(|at| at.shown && at.role == Role::List && !at.items.is_empty()),
+            "{language}: the posts are showing"
+        );
+    }
 }
