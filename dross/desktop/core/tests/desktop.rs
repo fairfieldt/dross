@@ -314,17 +314,19 @@ fn a_child_opens_centered_over_its_parent_and_on_the_screen() {
     let large = child(&mut s, 1, page, 3, true, 1500, 900);
     let (lx, ly, lw, lh) = s.window_rect(large).unwrap();
     assert!(lx >= 0 && ly >= 0 && lx + lw as i32 <= 1920 && ly + lh as i32 <= 1080);
-    // One that wouldn't fit at all is made to, as other windows aren't.
+    // One that wouldn't fit at all is made to, and told what it got.
     let huge = s.request(4, Packet::new(1, 0, Message::Create { width: 3000, height: 2000, title: "Big".into() }));
-    assert_eq!(huge[0].packet.message, Message::Error(Fault::Geometry));
+    assert_eq!(huge[0].packet.message, Message::Created { width: 1914, height: 1053 });
+    assert_eq!(huge[1].packet.message, Message::Adjusted { what: Adjustment::Size, width: 1914, height: 1053 });
     assert!(s.open_child(1, page, 5, true, true));
     let fitted = s.request(5, Packet::new(1, 0, Message::CreateShared { width: 3000, height: 2000, title: "Big".into() }));
     assert_eq!(fitted[0].packet.message, Message::CreatedShared { width: 1914, height: 1021 });
     assert_eq!(s.window_rect(fitted[0].packet.window).unwrap(), (0, 0, 1920, 1048));
-    // Too small is still too small.
+    // Too small is made a window's smallest.
     assert!(s.open_child(1, page, 6, true, true));
     let small = s.request(6, Packet::new(1, 0, Message::Create { width: 40, height: 40, title: "Small".into() }));
-    assert_eq!(small[0].packet.message, Message::Error(Fault::Geometry));
+    assert_eq!(small[0].packet.message, Message::Created { width: 120, height: 80 });
+    assert_eq!(small[1].packet.message, Message::Adjusted { what: Adjustment::Size, width: 120, height: 80 });
 }
 
 #[test]
@@ -1613,10 +1615,12 @@ fn only_a_window_that_says_so_can_be_resized() {
     assert!(configures(&pointer(&mut s, RIGHT + 50, BOTTOM + 50, true)).is_empty());
     pointer(&mut s, RIGHT + 50, BOTTOM + 50, false);
 
-    // Nor can a client make its own window bigger, or ask for an impossible minimum.
+    // Nor can a client make its own window bigger: an impossible minimum is made possible, and the client told.
     let mut s = Server::new(1280, 800).unwrap();
     let id = shared_window(&mut s, 7, 400, 300);
-    for (min_width, min_height) in [(100, 150), (200, 50), (500, 150), (200, 400)] {
+    for ((min_width, min_height), made) in
+        [((100, 150), (120, 150)), ((200, 50), (200, 80)), ((500, 150), (400, 150)), ((200, 400), (200, 300))]
+    {
         let replies = s.request(
             7,
             Packet::new(
@@ -1628,8 +1632,14 @@ fn only_a_window_that_says_so_can_be_resized() {
                 },
             ),
         );
-        assert_eq!(replies[0].packet.message, Message::Error(Fault::Geometry));
+        assert_eq!(
+            replies[0].packet.message,
+            Message::Adjusted { what: Adjustment::Minimum, width: made.0, height: made.1 }
+        );
     }
+    // A minimum that fits is taken as it is, without a reply.
+    let fits = Message::SetResizable { min_width: 200, min_height: 150 };
+    assert!(s.request(7, Packet::new(2, id, fits)).is_empty());
     // Another client's window, and a window whose client uploads its frames, are refused.
     let setting = Message::SetResizable {
         min_width: 200,
