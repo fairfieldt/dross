@@ -309,9 +309,9 @@ impl ResetLog {
 }
 /// `generation`: the lease epoch the next claim must carry; a proven release moves it on. `stopped`: a release has
 /// done its first half (`release_stop`) and waits to finish.
-pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, generation: u64, stopped: bool, reset_log: ResetLog, state: Option<State<B>>, trace:Trace, cold: Option<(u64,u64)>, cold_after:Option<Snapshot>, cold_topology:Option<super::cold_boundary::TopologyEvidence>, cold_passive1:Option<super::cold_boundary::PassiveEvidence> }
+pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, generation: u64, stopped: bool, reset_log: ResetLog, root_baseline: Option<[u32; 2]>, state: Option<State<B>>, trace:Trace, cold: Option<(u64,u64)>, cold_after:Option<Snapshot>, cold_topology:Option<super::cold_boundary::TopologyEvidence>, cold_passive1:Option<super::cold_boundary::PassiveEvidence> }
 impl<B: Backend> Engine<B> {
-    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, generation: 1, stopped: false, reset_log: ResetLog { steps: [(ResetStep::Before, [0; 4]); 4], count: 0 }, state: None, trace:Trace::new(), cold:None, cold_after:None, cold_topology:None, cold_passive1:None } }
+    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, generation: 1, stopped: false, reset_log: ResetLog { steps: [(ResetStep::Before, [0; 4]); 4], count: 0 }, root_baseline: None, state: None, trace:Trace::new(), cold:None, cold_after:None, cold_topology:None, cold_passive1:None } }
     pub fn diagnostic(&self)->Trace{self.trace}
     pub fn phase(&self) -> Phase { self.phase }
     pub fn generation(&self) -> u64 { self.generation }
@@ -344,6 +344,11 @@ impl<B: Backend> Engine<B> {
         let mut a = Access::new(&mut self.backend, lease, false,&mut self.trace)?;
         a.trace.stage(Stage::Discovery);a.block(|a|config::discover(a))?;
         let baseline = Snapshot::read(&mut a, self.profile, geometry)?;
+        // The root port's memory windows as the owner's cold path left them, from the snapshot: a release returns
+        // them, since a running owner widens the window for Bluetooth (run 280: c300c000) and the next cold path
+        // expects these. Bus numbers need no record: every access checks them (`Access::fixed`).
+        let word = |offset| baseline.config.words.iter().find(|w| w.rid == 0 && w.offset == offset).map(|w| w.value);
+        self.root_baseline = word(0x20).zip(word(0x24)).map(|(memory, prefetch)| [memory, prefetch]);
         a.trace.stage(Stage::Inactive);
         if !baseline.inactive(){baseline.inactive_refusal(a.trace);return Err(Error::Busy)}
         state.baseline = Some(baseline);
@@ -499,7 +504,8 @@ impl<B: Backend> Engine<B> {
         let next = self.generation.checked_add(1).ok_or(Error::NoResources)?;
         let mut r = Released::new(&mut self.backend)?;
         let mut log = ResetLog::default();
-        let reset = Self::reset_endpoint(&mut r, &mut log);
+        let windows = self.root_baseline.ok_or(Error::NotFound)?;
+        let reset = Self::reset_endpoint(&mut r, &mut log, windows);
         self.reset_log = log;
         reset?;
         for offset in [0x124, 0x128, 0x168] {
@@ -519,8 +525,8 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
     /// Step 4 (see `release`). Ok once one of the two resets is proven.
-    fn reset_endpoint(r: &mut Released<'_, B>, log: &mut ResetLog) -> Result<(), Error> {
-        let root = [r.read(Register::Config(0, 0x18))?, r.read(Register::Config(0, 0x20))?, r.read(Register::Config(0, 0x24))?];
+    fn reset_endpoint(r: &mut Released<'_, B>, log: &mut ResetLog, windows: [u32; 2]) -> Result<(), Error> {
+        let root = [r.read(Register::Config(0, 0x18))?, windows[0], windows[1]];
         log.sample(r, ResetStep::Before)?;
         r.store(Register::Port(PORT_EVENTS), LINK_DOWN)?;
         let bridge = r.read(Register::Config(0, BRIDGE))?;
@@ -549,12 +555,14 @@ impl<B: Backend> Engine<B> {
             })();
             r.port_reset = false;
             proven = result?;
-            for (offset, value) in [0x18u16, 0x20, 0x24].into_iter().zip(root) {
-                r.store(Register::Config(0, offset), value)?;
-                if r.read(Register::Config(0, offset))? != value { return Err(Error::Busy); }
-            }
             r.store(Register::Config(0, 4), 0)?;
             if r.read(Register::Config(0, 4))? & 0xffff != 0 { return Err(Error::Busy); }
+        }
+        // Either way, the root port's bus numbers and windows as at the claim (the port reset clears them; a running
+        // owner may have widened the window).
+        for (offset, value) in [0x18u16, 0x20, 0x24].into_iter().zip(root) {
+            if r.read(Register::Config(0, offset))? != value { r.store(Register::Config(0, offset), value)?; }
+            if r.read(Register::Config(0, offset))? != value { return Err(Error::Busy); }
         }
         r.store(Register::Port(LTSSM), 0)?;
         r.store(Register::Port(PORT_EVENTS), LINK_DOWN)?;
