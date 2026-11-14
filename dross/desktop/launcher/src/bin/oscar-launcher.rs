@@ -1153,12 +1153,21 @@ impl Desktop<'_> {
             boot = boot.handle("files", profile.as_handle().as_raw());
             owners.push(profile);
         }
-        // Name lookup: a resolver channel serves one client, so only the first start gets it.
+        // Name lookup: a resolver of its own from netd's `net/resolve`, as every app with network reach gets. A test
+        // packet that grants one instead (toolchain/servo-runtime) gives it to the first start only.
         if let Some(at) = self.grants.iter().position(|(name, _)| name == "grant/oscar-browser-window/resolver") {
             let (_, resolver) = self.grants.remove(at);
             println!("launcher: browser resolver granted");
             boot = boot.handle("resolver", resolver);
             owners.push(unsafe { OwnedHandle::from_raw(resolver) });
+        } else if let Some(broker) = self.services.as_mut() {
+            match broker.connect(RESOLVE.1, RESOLVE.2, ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(5))) {
+                Ok(resolver) => {
+                    boot = boot.handle(RESOLVE.0, resolver.endpoint.as_handle().as_raw());
+                    owners.push(resolver.endpoint);
+                }
+                Err(error) => println!("launcher: browser {}: {error:?}", RESOLVE.1),
+            }
         }
         let (ours, theirs) = sys::channel_create()?;
         owners.push(unsafe { OwnedHandle::from_raw(ours) });
