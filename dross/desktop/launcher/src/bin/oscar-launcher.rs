@@ -402,6 +402,8 @@ struct Desktop<'a> {
     tags: Vec<String>,
     available: Vec<App>,
     running: Vec<Handle>,
+    /// The image's programs, as one pack: each copied into a memory of its own the first time it starts.
+    pack: ProgramPack,
     managed: Vec<(Handle, Handle)>,
     graphics_owned: Vec<Handle>,
     checked_exits: CheckedExits,
@@ -597,7 +599,7 @@ impl Desktop<'_> {
 
     /// The shipped version of a program, as memory, if there is one. Anything wrong with it leaves the built-in one.
     fn shipped(&mut self, program: &str) -> Option<Handle> {
-        let own = self.b.handle(&format!("module/{program}")).is_some();
+        let own = self.has_module(program);
         let bytes = self.current_shipped(&format!("bin/{VERSION}/{program}"), own)?;
         let size = (bytes.len() as u64).next_multiple_of(4096);
         let memory = sys::mem_create(size, 0).ok()?;
@@ -634,6 +636,15 @@ impl Desktop<'_> {
             return Ok(Some(unsafe { OwnedHandle::from_raw(driver?) }));
         }
         Ok(dross_rt::protocol::gpu::driver(b)?.map(|h| unsafe { OwnedHandle::from_raw(h) }))
+    }
+
+    /// Whether the image has program `name`, given alone or in its pack.
+    fn has_module(&self, name: &str) -> bool {
+        self.b.handle(&format!("module/{name}")).is_some() || self.pack.has(name)
+    }
+    /// The image's own program `name`: given alone, or copied out of its pack the first time it starts.
+    fn module(&mut self, name: &str) -> Option<Handle> {
+        self.b.handle(&format!("module/{name}")).or_else(|| self.pack.module(name))
     }
 
     /// A shipped file, unless this image has its own copy (`own`) and is newer than what the file was built from: the
@@ -692,7 +703,7 @@ impl Desktop<'_> {
         programs
             .iter()
             .map(|program| {
-                self.b.handle(&format!("module/{program}")).is_some()
+                self.has_module(program)
                     || shipped.as_mut().is_some_and(|directory| {
                         directory.open(&format!("bin/{VERSION}/{program}"), open_flags::READ, until()).is_ok()
                     })
@@ -910,7 +921,7 @@ impl Desktop<'_> {
         // A helper's image goes with it, which it starts by itself and can read but not change.
         if let Some(helper) = entry.helper {
             let shipped_helper = self.shipped(helper);
-            let image = shipped_helper.or(self.b.handle(&format!("module/{helper}")));
+            let image = shipped_helper.or_else(|| self.module(helper));
             if let Some(image) = image {
                 boot = boot.handle(
                     "helper",
@@ -937,7 +948,7 @@ impl Desktop<'_> {
             for (name, program) in helpers {
                 let shipped = self.shipped(program);
                 let image = shipped
-                    .or(self.b.handle(&format!("module/{program}")))
+                    .or_else(|| self.module(program))
                     .ok_or(Error::InvalidArgs)?;
                 boot = boot.handle(
                     name,
@@ -951,7 +962,7 @@ impl Desktop<'_> {
         let program = entry.program.as_str();
         let shipped = self.shipped(program);
         let image = shipped
-            .or(self.b.handle(&format!("module/{program}")))
+            .or_else(|| self.module(program))
             .ok_or(Error::InvalidArgs)?;
         let started = self.run(entry, boot, image, program, graphics);
         if let Some(memory) = shipped {
@@ -1568,37 +1579,70 @@ fn browser_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// The image's programs and fonts, given as two packs (`programs-pack`, `fonts-pack`) so the bootstrap message carries
-/// two handles however many apps there are: each file becomes a memory of its own, `module/NAME` or `file/NAME`, as if
-/// given one by one.
-fn unpack_into(b: &mut Bootstrap) {
-    for (role, prefix) in [("programs-pack", "module/"), ("fonts-pack", "file/")] {
-        let Some(pack) = b.handle(role) else { continue };
-        let Ok(size) = sys::mem_size(pack) else { continue };
-        let Ok(at) = sys::vm_map(pack, 0, size, 0, dross_abi::vm::READ) else { continue };
-        // SAFETY: mapped just now for `size` bytes, read-only, and unmapped below after the copies.
+/// The image's fonts, given as one pack (`fonts-pack`) so the bootstrap message carries one handle for all of them:
+/// each becomes a memory of its own, `file/NAME`, as if given one by one. Every app is given every font.
+fn unpack_fonts(b: &mut Bootstrap) {
+    let Some(pack) = ProgramPack::open(b, "fonts-pack") else { return };
+    for at in 0..pack.index.len() {
+        let name = format!("file/{}", pack.index[at].0);
+        if let Some(memory) = pack.copy(at) {
+            b.handles.push((name, memory));
+        }
+    }
+    println!("launcher: {} files from fonts-pack", pack.index.len());
+}
+
+/// A pack the image gives the launcher (desktop_graph.launcher_packs), mapped for the launcher's life: its files by name,
+/// and a memory of its own for each one asked for, made once.
+struct ProgramPack {
+    at: u64,
+    index: Vec<(String, usize, usize)>,
+    made: Vec<(String, Handle)>,
+}
+impl ProgramPack {
+    fn open(b: &Bootstrap, role: &str) -> Option<Self> {
+        let pack = b.handle(role)?;
+        let size = sys::mem_size(pack).ok()?;
+        let at = sys::vm_map(pack, 0, size, 0, dross_abi::vm::READ).ok()?;
+        // SAFETY: mapped just now for `size` bytes, read-only, and kept mapped for the launcher's life.
         let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) };
         let Some(files) = oscar_launcher::unpack(bytes) else {
             println!("launcher: {role} is not a pack");
             let _ = sys::vm_unmap(at, size);
-            continue;
+            return None;
         };
-        let mut count = 0;
-        for (name, data) in files {
-            let length = (data.len() as u64).next_multiple_of(4096).max(4096);
-            let Ok(memory) = sys::mem_create(length, 0) else { continue };
-            if let Ok(to) = sys::vm_map(memory, 0, length, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) {
-                // SAFETY: the mapping just made holds `length` bytes, at least `data.len()`, and nothing else has it.
-                unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), to as *mut u8, data.len()) };
-                let _ = sys::vm_unmap(to, length);
-                b.handles.push((format!("{prefix}{name}"), memory));
-                count += 1;
-            } else {
-                let _ = sys::close(memory);
-            }
+        let index = files.iter().map(|(name, data)| (String::from(*name), data.as_ptr() as usize - at as usize, data.len())).collect();
+        Some(Self { at, index, made: Vec::new() })
+    }
+    fn empty() -> Self {
+        Self { at: 0, index: Vec::new(), made: Vec::new() }
+    }
+    fn has(&self, name: &str) -> bool {
+        self.index.iter().any(|(n, ..)| n == name)
+    }
+    /// A new memory holding file `at`.
+    fn copy(&self, at: usize) -> Option<Handle> {
+        let (_, offset, length) = &self.index[at];
+        let size = (*length as u64).next_multiple_of(4096).max(4096);
+        let memory = sys::mem_create(size, 0).ok()?;
+        let Ok(to) = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) else {
+            let _ = sys::close(memory);
+            return None;
+        };
+        // SAFETY: the pack stays mapped at `self.at` and holds `length` bytes at `offset`; the new mapping holds `size`.
+        unsafe { core::ptr::copy_nonoverlapping((self.at as usize + offset) as *const u8, to as *mut u8, *length) };
+        let _ = sys::vm_unmap(to, size);
+        Some(memory)
+    }
+    /// The memory for program `name`, made the first time it is asked for.
+    fn module(&mut self, name: &str) -> Option<Handle> {
+        if let Some((_, memory)) = self.made.iter().find(|(n, _)| n == name) {
+            return Some(*memory);
         }
-        let _ = sys::vm_unmap(at, size);
-        println!("launcher: {count} files from {role}");
+        let at = self.index.iter().position(|(n, ..)| n == name)?;
+        let memory = self.copy(at)?;
+        self.made.push((String::from(name), memory));
+        Some(memory)
     }
 }
 
@@ -1606,7 +1650,9 @@ dross_rt::main!(main);
 fn main(bootstrap: Handle) -> i32 {
     let mut b = Bootstrap::read(bootstrap).expect("bootstrap");
     let _ = sys::close(bootstrap);
-    unpack_into(&mut b);
+    unpack_fonts(&mut b);
+    let pack = ProgramPack::open(&b, "programs-pack").unwrap_or_else(ProgramPack::empty);
+    println!("launcher: {} programs in programs-pack", pack.index.len());
     let windowd = b.handle("windowd").expect("window server channel");
     let notify = sys::notify_create().expect("notification");
     sys::channel_bind(windowd, notify, 1 << WINDOW_SERVER_BIT).expect("bind window server");
@@ -1645,6 +1691,7 @@ fn main(bootstrap: Handle) -> i32 {
         tags,
         available: Vec::new(),
         running: Vec::new(),
+        pack,
         managed: Vec::new(),
         graphics_owned: Vec::new(),
         checked_exits: CheckedExits::default(),
