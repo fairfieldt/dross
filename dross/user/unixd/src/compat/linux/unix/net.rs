@@ -426,6 +426,18 @@ fn address(p: &Process, ptr: u64, len: u64) -> Result<Vec<u8>, Errno> {
     }
     Ok(bytes)
 }
+/// A peer address (sockaddr_in or sockaddr_in6) that isn't this machine's loopback.
+fn remote_peer(address: &[u8]) -> bool {
+    match address.get(..2).map(|f| u16::from_le_bytes([f[0], f[1]])) {
+        Some(2) => address.get(4).is_some_and(|&first| first != 127),
+        Some(10) => address.get(8..24).is_some_and(|ip| {
+            let loopback = ip[..15].iter().all(|&b| b == 0) && ip[15] == 1;
+            let mapped_loopback = ip[..10].iter().all(|&b| b == 0) && ip[10..12] == [0xff, 0xff] && ip[12] == 127;
+            !loopback && !mapped_loopback
+        }),
+        _ => false,
+    }
+}
 pub(super) fn address_out(p: &Process, ptr: u64, len: u64, bytes: &[u8]) -> R {
     if ptr != 0 {
         let capacity = read_u32(p, len)? as usize;
@@ -517,6 +529,9 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             }
             let reply = socket.retry(4, &[], nb, &socket.read_timeout)?;
             address_out(p, a[1], a[2], &reply.bytes[8..])?;
+            if remote_peer(&reply.bytes[8..]) {
+                crate::qemu::reached_remotely();
+            }
             let endpoint = match reply.handles.into_iter().next().map(|e| e.object) {
                 Some(Object::Channel(ch)) => ch,
                 _ => return Err(5),

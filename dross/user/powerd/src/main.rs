@@ -113,6 +113,12 @@ fn main(boot: Handle) -> i32 {
             let _ = sys::channel_write(channel, b"ending", &[]);
         }
     };
+    // unixd's `here`: a remote login reached the session. The watchdog lets a test session nobody reaches reset.
+    let reached = move || {
+        if let Some(channel) = watchdog {
+            let _ = sys::channel_write(channel, b"reached", &[]);
+        }
+    };
     // The desktop's Restart and Shut Down: `rest` or `poff`, then the session ends.
     // The launcher's menu is `power-menu`; other requesters (unixd's reboot and poweroff) are `power-menu/NAME`.
     let menus: alloc::vec::Vec<Handle> = b.handles.iter()
@@ -255,6 +261,12 @@ fn main(boot: Handle) -> i32 {
                 let action = match &bytes[..4] {
                     b"rest" => powerd::system::Action::Restart,
                     b"poff" => powerd::system::Action::PowerOff,
+                    // No reply: the requester reads replies only to `rest` and `poff`.
+                    b"here" => {
+                        println!("powerd: a remote login reached this session");
+                        reached();
+                        continue;
+                    }
                     _ => continue,
                 };
                 let Some(system) = &mut system else { continue };
