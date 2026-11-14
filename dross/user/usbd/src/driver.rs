@@ -1573,7 +1573,9 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
         // At most 10 ms, as the waits for a command's event: on hallow the controller posts events without raising
         // its interrupt (IMAN.IP stays clear; clearing USBSTS.EINT or rewriting ERDP with EHB doesn't change that), so
         // an idle link's next frame waited for this timer. At 100 ms wired idle pings had a 72 ms median and every TCP
-        // connect cost 101 ms; at 10 ms, 2.6 ms and 11 ms (results/apple-m2/m2-usb3/irq-variants-282).
+        // connect cost 101 ms; at 10 ms, 2.6 ms and 11 ms (results/apple-m2/m2-usb3/irq-variants-282). Idle, the port
+        // costs 9 ticks of 10 ms a minute instead of 2, about 0.15% of a core (results/apple-m2/20261110-preflight/
+        // power-f26a0071c against power-6352a7600).
         match x.irq.wait(next.unwrap_or(sys::after_ms(10)).min(sys::after_ms(10))) {
             Ok(bits) if bits & 1 != 0 => wakes.0 += 1,
             Ok(_) => wakes.1 += 1,
