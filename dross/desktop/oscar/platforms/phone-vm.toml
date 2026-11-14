@@ -5,6 +5,8 @@ arch = "aarch64"
 ssh-hostkey = "openssh:/etc/phone-hostkey"
 # No cable, as on a phone without a host: nothing serves its Ethernet.
 network-optional = true
+# As on a phone: a disk fault leaves the shell up.
+disk-optional = true
 
 [touch]
 session = "{cutout}"
