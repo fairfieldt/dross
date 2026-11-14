@@ -176,11 +176,12 @@ fn stopped(stop: Handle, deadline: u64) -> Option<Handoff> {
     Some(Handoff { bytes, handles })
 }
 
-/// A hardware capsule's message, kept to give again.
+/// A hardware capsule's message, kept to give again. Init never gives away its own copy of a handle: a capsule
+/// holding one it cannot duplicate goes to no start at all, because a restart could never get it back.
 pub struct Capsule {
     pub name: String,
     pub bytes: Vec<u8>,
-    /// None once given away because a handle in it could not be duplicated.
+    /// None when a handle in it cannot be duplicated.
     pub handles: Option<Vec<Handle>>,
 }
 impl Capsule {
@@ -191,9 +192,21 @@ impl Capsule {
         let (n, nh) = sys::channel_read(channel, &mut bytes, &mut handles, 0).ok()?;
         let _ = sys::close(channel);
         bytes.truncate(n);
-        Some(Self { name, bytes, handles: Some(handles[..nh].to_vec()) })
+        let handles = handles[..nh].to_vec();
+        // Every handle must be one init can give again, or none of the capsule is given.
+        for &handle in &handles {
+            match sys::dup(handle, rights::ALL) {
+                Ok(copy) => { let _ = sys::close(copy); }
+                Err(error) => {
+                    println!("init.conf: capsule {name} holds a handle init cannot duplicate ({error:?}): no start gets it, \
+                              so a restart could not either; the kernel must grant it with DUPLICATE");
+                    return Some(Self { name, bytes, handles: None });
+                }
+            }
+        }
+        Some(Self { name, bytes, handles: Some(handles) })
     }
-    /// A new capsule channel for one start.
+    /// A new capsule channel for one start, made of duplicates; init keeps the originals.
     fn give(&mut self, service: &str) -> Option<Handle> {
         let kept = self.handles.as_ref()?;
         let mut copies = Vec::with_capacity(kept.len());
@@ -202,9 +215,8 @@ impl Capsule {
                 Ok(copy) => copies.push(copy),
                 Err(error) => {
                     for copy in copies { let _ = sys::close(copy); }
-                    println!("service {service}: capsule {} cannot be given again ({error:?}); this start gets the last of it", self.name);
-                    copies = self.handles.take()?;
-                    break;
+                    println!("service {service}: capsule {} could not be duplicated for this start ({error:?})", self.name);
+                    return None;
                 }
             }
         }

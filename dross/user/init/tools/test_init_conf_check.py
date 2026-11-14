@@ -59,6 +59,15 @@ class Capacities(unittest.TestCase):
         self.assertIn('move it to its one owner', ' '.join(checker.check(line, move_only=move_only)))
         self.assertEqual(checker.check(line.replace('@hardware', '@!hardware'), move_only=move_only), [])
 
+    def test_a_service_never_takes_a_grant_init_cannot_duplicate(self):
+        # #2019, run 242: a failed first start used up the Wi-Fi owner's only copies, so no restart could follow.
+        line = 'service apple-pcie-link @hardware/apple-pcie-cold-deny=deny\n'
+        errors = checker.check(line)
+        self.assertEqual(len(errors), 1)
+        self.assertIn('init could give it to one run only', errors[0])
+        self.assertIn("moves init's only copy to one run", ' '.join(checker.check(line.replace('@hardware', '@!hardware'))))
+        self.assertEqual(checker.check(line.replace('service', 'native').replace('@hardware', '@!hardware')), [])
+
     def test_a_capsule_is_moved_once(self):
         line = 'native apple-platform @!hardware/apple-platform=platform\n'
         self.assertIn('moved on lines 1, 2', ' '.join(checker.check(line + line)))
