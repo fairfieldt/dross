@@ -3147,6 +3147,65 @@ fn a_small_window_keeps_what_it_says_inside_itself() {
     }
 }
 
+/// Go to Group on a phone is a page of the window, not a second one (1.13): the same
+/// asking, with the window's own Back as the way out.
+#[test]
+fn going_to_a_group_on_a_phone_is_a_page_of_the_window() {
+    let (mut ui, mut app) = small();
+    command(&mut ui, &mut app, Command::GoTo);
+    // The phone has one window, and nothing opened beside it.
+    assert!(
+        app.dialogs().is_empty(),
+        "a phone window opens nothing beside it"
+    );
+    assert!(app.go_to().is_none(), "the asking is not a dialog here");
+    let field = app.go_to_field().expect("the page asks for a name");
+    // The page says what it is for, in the bar the window already has.
+    assert!(
+        ui.describe()
+            .iter()
+            .any(|at| at.shown && at.name == "Go to Group"),
+        "the top bar says which page this is"
+    );
+    // A name that isn't one is said on the page, and the words stay to be corrected.
+    types(&mut ui, &mut app, "r/not a group");
+    app.handle(&mut ui, Event::Submitted(field.into()));
+    assert!(
+        app.go_to_field().is_some(),
+        "the page stays when the name isn't one"
+    );
+    assert!(
+        ui.describe()
+            .iter()
+            .any(|at| at.shown && at.name == "No such group."),
+        "the page says why nothing happened"
+    );
+    // A name that is one opens it, and the page is behind — the same as Back would have
+    // done, and the group's list is what's showing.
+    types(&mut ui, &mut app, "r/golang");
+    app.handle(&mut ui, Event::Submitted(field.into()));
+    settle(&mut ui, &mut app);
+    assert!(
+        app.go_to_field().is_none(),
+        "the page is behind once the name is said"
+    );
+    assert!(showing(&mut ui, "Posts"), "the group's posts are showing");
+    let asked = server(&mut ui, &mut app);
+    assert!(
+        asked
+            .iter()
+            .any(|at| matches!(at, Request::Listing { group, .. } if group == "golang")),
+        "the group asked for is the one named: {asked:?}"
+    );
+}
+
+/// Typing into the page that's showing, as a person would: the field has the focus, and
+/// this is what a keyboard on the phone sends it (1.13).
+fn types(ui: &mut Ui<Headless>, app: &mut App, words: &str) {
+    ui.type_text(words);
+    settle(ui, app);
+}
+
 /// What of an open dialog reaches past `room`. A dialog's controls are in the dialog's own
 /// tree, which is why the toolkit will say them out (2.9).
 fn past_the_edge(ui: &mut Ui<Headless>, at: u32, room: u32) -> Vec<(Role, i32, u32)> {
@@ -3161,10 +3220,12 @@ fn past_the_edge(ui: &mut Ui<Headless>, at: u32, room: u32) -> Vec<(Role, i32, u
 fn a_dialog_on_a_phone_is_a_window_the_phone_has_room_for() {
     // 6T portrait: the app's window is 348x680 of a 360x780 screen. What the small layout
     // opens is a window the screen has, with nothing of it past the edge — the same rule
-    // 1.13 holds the page to, for the things that aren't a page.
+    // 1.13 holds the page to, for the things that aren't a page. Go to Group is a page of
+    // the window now, so it is tested as one, above; Server is still a dialog on a phone.
     let (mut ui, mut app) = small();
     ui.backend_mut().screen = Some((PHONE, 780));
-    for what in [Command::GoTo, Command::Server] {
+    let what = Command::Server;
+    {
         command(&mut ui, &mut app, what);
         let open = app.dialogs();
         let one = *open.first().expect("the command opens a dialog");

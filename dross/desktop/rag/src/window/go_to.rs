@@ -14,7 +14,7 @@ use crate::{
 };
 use alloc::{string::String, string::ToString};
 use oscar_ui::{
-    Answer, Backend, Dialog, Event, Id, OpenDialog, Ui,
+    Answer, Backend, Container, Dialog, Event, Id, OpenDialog, Ui,
     widgets::{Label, TextArea},
 };
 
@@ -72,12 +72,61 @@ fn addressed(words: &str) -> String {
 /// A dialog's field, for a program or a test that needs to say what's in it.
 pub type Field = Id<TextArea>;
 
-/// The dialog, while it's open.
-pub struct GoTo {
-    dialog: OpenDialog,
+/// The field and the words for a name that isn't one, built into whatever is holding them:
+/// the body of a dialog on a desktop window, a page of the window on a phone (1.13). Both
+/// are the same asking, so it is written once: what differs is where the controls go and
+/// what closes them.
+pub struct Form {
     field: Id<TextArea>,
     /// The words for a name that isn't one, shown where the field is (1.9).
     error: Id<Label>,
+}
+
+impl Form {
+    /// Asks for a group, inside `at`.
+    pub fn build<B: Backend, C: Container>(ui: &mut Ui<B>, at: Id<C>) -> Self {
+        let prompt = ui.add(at, Label::new(m::go_to_prompt()));
+        let field = ui.add(
+            at,
+            TextArea::field()
+                .label(m::go_to_prompt())
+                .max_bytes(LONGEST)
+                .submit_on_enter(),
+        );
+        let error = ui.add(at, Label::new(m::no_such_group()).color(RED));
+        let _ = prompt;
+        ui.set_visible(error, false);
+        Self { field, error }
+    }
+
+    /// The field, for a program or a test that needs to say what's in it (1.9).
+    pub fn field(&self) -> Field {
+        self.field
+    }
+
+    /// Go, or Enter (1.9). A name that isn't one is said here, and nothing is asked: the
+    /// caller leaves the words where they are, all of them selected so that typing replaces
+    /// what was wrong.
+    pub fn asked<B: Backend>(&self, ui: &mut Ui<B>) -> Option<Place> {
+        let words = ui
+            .get(self.field)
+            .map(|field| field.text())
+            .unwrap_or_default();
+        match meant(&words) {
+            Some(at) => Some(at),
+            None => {
+                ui.set_visible(self.error, true);
+                ui.update(self.field, |field, cx| field.select_all(cx));
+                None
+            }
+        }
+    }
+}
+
+/// The dialog, while it's open.
+pub struct GoTo {
+    dialog: OpenDialog,
+    form: Form,
 }
 
 /// What using it did.
@@ -100,26 +149,12 @@ pub fn open<B: Backend>(ui: &mut Ui<B>, thumb: u32) -> Option<GoTo> {
         form = form.button_least(thumb);
     }
     let body = form.body();
-    let window = form.window();
-    let prompt = window.add(body, Label::new(m::go_to_prompt()));
-    let field = window.add(
-        body,
-        TextArea::field()
-            .label(m::go_to_prompt())
-            .max_bytes(LONGEST),
-    );
-    let error = window.add(body, Label::new(m::no_such_group()).color(RED));
-    let _ = prompt;
-    window.focus(field);
+    let form2 = Form::build(form.window(), body);
+    form.window().focus(form2.field);
     let opened = form.open(ui).ok()?;
-    // The words for a name that isn't one are said only when one has been asked for.
-    if let Some(window) = ui.dialog_window() {
-        window.set_visible(error, false);
-    }
     Some(GoTo {
         dialog: opened,
-        field,
-        error,
+        form: form2,
     })
 }
 
@@ -130,39 +165,38 @@ impl GoTo {
     }
 
     /// The field, for a program or a test that needs to say what's in it (1.9).
-    pub fn field(&self) -> Id<TextArea> {
-        self.field
+    pub fn field(&self) -> Field {
+        self.form.field
     }
 
     /// One event from the window it's over.
     pub fn handle<B: Backend>(&self, ui: &mut Ui<B>, event: &Event) -> Done {
+        // Enter in the field is Go, the same as its button (1.9) — the field asks for
+        // Enter for itself, so this is where it becomes the answer.
+        if matches!(event, Event::Submitted(at) if *at == self.form.field) {
+            return self.went(ui);
+        }
         match self.dialog.handle(event) {
             // Still typing, or a key the field itself wants.
             None => Done::Held,
             // Go, or Enter (1.9). A name Reddit doesn't have is said, and the dialog
             // stays open with the words still in it to be corrected.
-            Some(Answer::Confirm) => {
-                let words = ui
-                    .get(self.field)
-                    .map(|field| field.text())
-                    .unwrap_or_default();
-                match meant(&words) {
-                    Some(place) => {
-                        self.dialog.close(ui);
-                        Done::Went(place)
-                    }
-                    None => {
-                        ui.set_visible(self.error, true);
-                        // All of it, so that typing replaces what was wrong.
-                        ui.update(self.field, |field, cx| field.select_all(cx));
-                        Done::Held
-                    }
-                }
-            }
+            Some(Answer::Confirm) => self.went(ui),
             Some(_) => {
                 self.dialog.close(ui);
                 Done::Closed
             }
+        }
+    }
+
+    /// Go was used: a place, or the words said and the dialog left open (1.9).
+    fn went<B: Backend>(&self, ui: &mut Ui<B>) -> Done {
+        match self.form.asked(ui) {
+            Some(place) => {
+                self.dialog.close(ui);
+                Done::Went(place)
+            }
+            None => Done::Held,
         }
     }
 }

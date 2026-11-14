@@ -322,6 +322,16 @@ struct Small {
     /// The three reading pages' containers, shallowest first, so that showing a page is
     /// a matter of which of these is visible.
     pages: Vec<(page::Page, AnyId)>,
+    /// Go to Group, as a page of this window rather than a second one (1.13).
+    go_to: Asked,
+}
+
+/// A page that asks for something and then goes away: the field, and the button that says
+/// what was typed (1.13). Nothing opens as a second window on a phone, so the forms the
+/// desktop opens as dialogs are pages here, with Back like any other page.
+struct Asked {
+    form: go_to::Form,
+    go: Id<Button>,
 }
 
 /// One target of the thumb bar, and what it asks for (1.13).
@@ -644,6 +654,15 @@ impl App {
         ui.set_flex(reading_frame, 1);
         let reading_scroll = ui.add(reading_frame, Scroll::new());
         let reading = ui.add(reading_scroll, Document::new().padding(page::PAD));
+        // Go to Group (1.9), as a page (1.13): the same asking as the dialog has, in this
+        // window — the field, the words for a name that isn't one, and the button that
+        // says it, tall enough for a thumb.
+        let go_page = ui.add(pages, Column::new().gap(8).padding(page::PAD));
+        ui.set_flex(go_page, 1);
+        let form = go_to::Form::build(ui, go_page);
+        let go = ui.add(go_page, Button::new(m::go_to_go()));
+        ui.set_min_size(go, 0, page::TARGET);
+        ui.set_visible(go_page, false);
         // The status line exists so that the window's own code has the one place it says
         // it is to talk about; on this window what a person reads is the line under the
         // top bar, and `status_line` says it to both.
@@ -672,7 +691,9 @@ impl App {
                 (page::Page::Groups, groups_frame.into()),
                 (page::Page::Posts, posts_page.into()),
                 (page::Page::Thread, read_page.into()),
+                (page::Page::GoTo, go_page.into()),
             ],
+            go_to: Asked { form, go },
         };
         (
             Ids {
@@ -813,10 +834,11 @@ impl App {
         let at = self.stack.top();
         // The page's own name: the program's on Groups, and the group's on the two pages
         // that are about a group (1.13).
-        let named = if at == page::Page::Groups {
-            ui.intl().format(&m::bar_groups())
-        } else {
-            self.group_name(ui.intl())
+        let named = match at {
+            page::Page::Groups => ui.intl().format(&m::bar_groups()),
+            // Where to go says what it is for, as the dialog's title did (1.13).
+            page::Page::GoTo => ui.intl().format(&m::go_to_title()),
+            _ => self.group_name(ui.intl()),
         };
         let open = self.open_state();
         let labels = self.menu_labels;
@@ -984,6 +1006,16 @@ impl App {
     /// The Go to Group dialog, while it's open (1.9).
     pub fn go_to(&self) -> Option<&go_to::GoTo> {
         self.go_to.as_ref()
+    }
+
+    /// The field of the Go to Group page, while that page is the one showing (1.13). On a
+    /// desktop window the asking is a dialog and this says nothing; on a phone it is a page
+    /// of this window and there is no second window to ask about.
+    pub fn go_to_field(&self) -> Option<go_to::Field> {
+        if self.stack.top() != page::Page::GoTo {
+            return None;
+        }
+        self.small.as_ref().map(|small| small.go_to.form.field())
     }
 
     /// The Server dialog, while it's open (1.11).
@@ -1341,6 +1373,25 @@ impl App {
                 return;
             }
             self.link = None;
+        }
+        // Go to Group, as a page of this window (1.13): the same asking as the dialog —
+        // Enter or the button says the name, a name that isn't one is said on the page and
+        // the words stay — and Back is what closes it.
+        if self.small.is_some() && self.stack.top() == page::Page::GoTo {
+            let asked = &self.small.as_ref().expect("the window is small").go_to;
+            let field = asked.form.field();
+            let used = matches!(&event, Event::Submitted(at) if *at == field)
+                || matches!(&event, Event::Activated(at) if *at == asked.go);
+            if used {
+                if let Some(place) = asked.form.asked(ui) {
+                    self.back_page(ui);
+                    match place {
+                        Place::List(view) => self.show_view(ui, view),
+                        Place::Thread { group, link } => self.open_at(ui, &group, &link),
+                    }
+                }
+                return;
+            }
         }
         if let Some(at) = &self.go_to {
             // Go to Group (1.9). A name that isn't one is said in the dialog, which
@@ -2373,6 +2424,14 @@ impl App {
 
     /// Go to Group (1.9). One at a time; asking again brings the same one forward.
     fn open_go_to<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        // On a phone this is a page of the window rather than a second one: Back is how it
+        // goes away, and there is only ever one of it (1.13).
+        if let Some(small) = self.small.as_ref() {
+            let field = small.go_to.form.field();
+            self.walk_to(ui, page::Page::GoTo);
+            ui.focus(field);
+            return;
+        }
         if self.go_to.is_some() {
             return;
         }
