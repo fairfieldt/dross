@@ -347,11 +347,14 @@ fn local(address: [u8; 4]) {
     .unwrap();
     e.listen(listener, 1).unwrap();
     let client = e.create().unwrap();
+    assert_eq!(e.tcp_info(client).unwrap().state, 7, "TCP_CLOSE before connect");
+    assert_eq!(e.tcp_info(listener).unwrap().state, 10, "TCP_LISTEN");
     let remote = Endpoint {
         address,
         port: 22333,
     };
     assert_eq!(e.connect(client, remote), Err(Error::WouldBlock));
+    assert_eq!(e.tcp_info(client).unwrap().state, 2, "TCP_SYN_SENT");
     let mut accepted = None;
     for _ in 0..64 {
         assert!(!e.pump(0).failed);
@@ -385,6 +388,13 @@ fn local(address: [u8; 4]) {
         }
     }
     assert_eq!(&bytes[..count], b"local bytes");
+    let info = e.tcp_info(client).unwrap();
+    assert!(info.state == 1 && info.snd_mss > 0 && info.snd_cwnd > 0 && info.segs_out >= 2, "{info:?}");
+    assert!(
+        info.snd_cwnd < 1000 && info.snd_ssthresh == 0x7fff_ffff,
+        "cwnd in segments, ssthresh unset: {info:?}"
+    );
+    assert_eq!(e.tcp_info(server).unwrap().state, 1);
     assert!(
         e.take_ethernet().is_none(),
         "local packet leaked to physical NIC"
@@ -481,7 +491,7 @@ fn pressure_and_link_loss() {
     while e.take_ethernet().is_some() {
         count += 1;
     }
-    assert!(count <= 64);
+    assert!(count <= oscar_netstack3_native::MAX_FRAMES);
     let mut fragment = [0u8; 42];
     fragment[12..14].copy_from_slice(&[8, 0]);
     fragment[20] = 0x20;

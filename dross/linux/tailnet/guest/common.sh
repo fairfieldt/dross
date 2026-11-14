@@ -7,3 +7,5 @@ node() { $TS status --json 2>/dev/null | grep '"PublicKey"' | head -1; }
 running() { $TS status --json 2>/dev/null | grep -q '"BackendState": "Running"'; }
 await() { i=0; until "$@"; do i=$((i+1)); [ $i -gt ${TRIES:-90} ] && return 1; sleep 1; done; return 0; }
 listening() { $TS version --daemon >/dev/null 2>&1; }
+# With a TUN device (run.sh ... tun) programs reach peers directly, and there is no firewall for tailscaled to set up.
+if [ -f /etc/tailnet-tun ]; then SOCKS=direct; UP="$UP --netfilter-mode=off"; fi

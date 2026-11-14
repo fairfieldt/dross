@@ -131,6 +131,18 @@ pub fn account_child(parent: Handle, limit: u64) -> Result<Handle> {
     syscall(n::ACCOUNT_CHILD, [parent.0 as u64, limit, 0, 0, 0, 0]).map(|h| Handle(h as u32))
 }
 
+/// The account `process` is charged to: with everything below it, the process and all it started (abi PROCESS_ACCOUNT).
+pub fn process_account(process: Handle) -> Result<Handle> {
+    syscall(n::PROCESS_ACCOUNT, [process.0 as u64, 0, 0, 0, 0, 0]).map(|h| Handle(h as u32))
+}
+/// Ends every live process charged to `account` or below it; how many (abi ACCOUNT_TERMINATE).
+pub fn account_terminate(account: Handle, code: i64) -> Result<u64> {
+    syscall(n::ACCOUNT_TERMINATE, [account.0 as u64, code as u64, 0, 0, 0, 0])
+}
+/// How many live processes are charged to `account` or below it (abi ACCOUNT_PROCESSES).
+pub fn account_processes(account: Handle) -> Result<u64> {
+    syscall(n::ACCOUNT_PROCESSES, [account.0 as u64, 0, 0, 0, 0, 0])
+}
 pub fn account_info(account: Handle) -> Result<[u64; 3]> {
     let mut info = [0u64; 3];
     syscall(n::ACCOUNT_INFO, [account.0 as u64, info.as_mut_ptr() as u64, 0, 0, 0, 0])?;
@@ -584,6 +596,12 @@ pub fn handle_fd(h: Handle) -> Result<i32> {
 /// Finishes the disks (sync and unmount) without ending the run, before a platform service restarts or powers off.
 pub fn system_prepare_exit(system: Handle) -> Result<()> {
     syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 1, 0, 0, 0]).map(|_| ())
+}
+
+/// Restarts the machine; `reason` (`dross_abi::restart`) says what the firmware does next. Returns only if the
+/// kernel refused, as for a reason this machine can't carry.
+pub fn system_reset(system: Handle, reason: u64) -> Result<()> {
+    syscall(n::SYSTEM_RESET, [system.0 as u64, reason, 0, 0, 0, 0]).map(|_| ())
 }
 
 pub fn system_exit(system: Handle, code: u64) -> ! {

@@ -1,35 +1,7 @@
 //! Explicit per-launch preferences; absent flags retain Servo's defaults.
 use std::any::type_name;
 
-use crate::{PrefValue, Preferences, Url};
-
-/// Seed the engine's standard proxy preferences from the shared launch contract.
-/// Explicit `--pref` assignments are applied afterwards.
-pub(crate) fn proxy(
-    preferences: &mut Option<Preferences>,
-    endpoint: Option<&str>,
-) -> Result<(), String> {
-    let Some(endpoint) = endpoint else {
-        return Ok(());
-    };
-    let uri = format!("socks5h://{endpoint}");
-    let parsed = Url::parse(&uri).map_err(|_| "proxy must be HOST:PORT".to_owned())?;
-    if endpoint.chars().any(char::is_whitespace)
-        || parsed.host_str().is_none()
-        || parsed.port().is_none_or(|port| port == 0)
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || !parsed.path().is_empty()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err("proxy must be HOST:PORT".to_owned());
-    }
-    let preferences = preferences.get_or_insert_with(Preferences::default);
-    preferences.network_http_proxy_uri = uri.clone();
-    preferences.network_https_proxy_uri = uri;
-    Ok(())
-}
+use crate::{PrefValue, Preferences};
 
 /// Apply the NAME=VALUE part of `--pref=NAME=VALUE`.
 ///

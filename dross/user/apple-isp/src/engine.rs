@@ -4,9 +4,9 @@
 //! simulated firmware. Sequence follows Asahi Linux's apple-isp driver (see lib.rs).
 use crate::{
     ACK, BOOTARGS_BYTES, BUFFER_ACK, BUFFER_COMMAND, BUFFER_RENDER, BootArgs, Buffer, CHANNEL_DESCRIPTION_BYTES, Channel,
-    ChannelKind, Command, IMX558_VERSION, IPC_BYTES, MAGIC_READY, MAGIC_REQUEST, MESSAGE_BYTES, META_BYTES, POOL_BUFFERS,
-    POOL_META, POOL_META_CAPTURE, POOL_RENDERED, Preset, SETFILE_BYTES, command, decode_buffers, encode_buffers, get16, get32,
-    report_pending,
+    ChannelKind, Command, Controls, FRAME_RATE_MAX, IMX558_VERSION, IPC_BYTES, MAGIC_READY, MAGIC_REQUEST, MESSAGE_BYTES, META_BYTES, POOL_BUFFERS,
+    POOL_META, POOL_META_CAPTURE, POOL_RENDERED, Preset, SETFILE_BYTES, command, decode_buffers, encode_buffers, frame_rate_min, get16,
+    get32, report_pending,
 };
 use alloc::{format, string::String, vec::Vec};
 
@@ -38,6 +38,12 @@ pub const MBOX2_ACK: u64 = 0xc;
 pub const GPIO_CLOCK: u64 = 0x20;
 /// isp_set0..2, isp_fe, isp_set4..12, in the order they are raised.
 pub const POWER_SETS: usize = 13;
+/// The domains Asahi marks `apple,force-disable` and `apple,force-reset`.
+const FORCED: [usize; 2] = [1, 2];
+const PMGR_PS_RESET: u32 = 1 << 12;
+const PMGR_DEV_DISABLE: u32 = 1 << 10;
+const PMGR_FLAGS: u32 = 3 << 8;
+const PMGR_AUTO_ENABLE: u32 = 1 << 28;
 pub const FRAME_BUFFERS: usize = 4;
 const COMMAND_MS: u64 = 3_000;
 
@@ -63,8 +69,15 @@ pub trait Hw {
     fn clock(&mut self) -> u64;
     fn sleep(&mut self, ms: u64);
     fn log(&mut self, line: &str);
-    /// New zeroed memory mapped for the firmware, kept for the program's life. Addresses rise from the top
-    /// of the firmware's heap: the first allocation is exactly there.
+    /// Takes the ISP's DMA group for a session: the kernel raises isp_sys, programs the DARTs and maps the
+    /// firmware. Addresses of `allocate` start again at the top of the firmware's heap.
+    fn open(&mut self) -> Result<(), String>;
+    /// Frees every allocation and gives the DMA group back. With the inner domains off the kernel then turns
+    /// isp_sys off, as Linux does between sessions: with it left on the next session could not start. Only
+    /// with the coprocessor stopped. False if anything stayed mapped.
+    fn close(&mut self) -> bool;
+    /// New zeroed memory mapped for the firmware until `close`. Addresses rise from the top of the
+    /// firmware's heap: the first allocation is exactly there.
     fn allocate(&mut self, bytes: usize) -> Result<Memory, String>;
     /// Fresh zeroed memory for one session's frames, each of `bytes`, mapped for the firmware.
     fn map_frames(&mut self, bytes: usize, count: usize) -> Result<Vec<Memory>, String>;
@@ -117,11 +130,15 @@ pub struct Engine<H: Hw> {
     /// The ISP's inner power domains are up: only then do the coprocessor's registers answer. Touching
     /// them before never returns on hardware.
     powered: bool,
+    /// The DMA group is taken (`Hw::open`).
+    open: bool,
     booted: bool,
     identified: bool,
     /// Frames finished in this session.
     pub sequence: u64,
     pub sessions: u32,
+    /// Applied to every session; changed live by `set_controls`.
+    pub controls: Controls,
 }
 
 impl<H: Hw> Engine<H> {
@@ -129,7 +146,8 @@ impl<H: Hw> Engine<H> {
     pub fn new(hw: H, heap_top: u64, platform: u32, calibration: Option<Vec<u8>>) -> Self {
         Self { hw, heap_top, platform, surfaces: Vec::new(), ipc: None, channels: Vec::new(), command_iova: 0, command_at: 0,
             firmware_log: false, log_lines: 0, meta: Vec::new(), frames: Vec::new(), failed: None, calibration, calibration_iova: 0,
-            streaming: None, powered: false, booted: false, identified: false, sequence: 0, sessions: 0 }
+            streaming: None, powered: false, open: false, booted: false, identified: false, sequence: 0, sessions: 0,
+            controls: Controls::default() }
     }
 
     /// The coprocessor is running. Known only while the ISP is powered; otherwise it cannot be.
@@ -137,14 +155,31 @@ impl<H: Hw> Engine<H> {
         self.powered && self.hw.read(Block::Control, CONTROL) & RUN != 0
     }
 
-    /// One PMGR power-state word: request active or off, as Linux's apple_pmgr_ps_set does.
+    /// One PMGR power-state word: request active or off, as Linux's apple_pmgr_ps_set does (asahi
+    /// drivers/pmdomain/apple/pmgr-pwrstate.c). `isp_set1` and `isp_set2` are `apple,force-disable` and
+    /// `apple,force-reset`: while still powered they get DEV_DISABLE and PS_RESET before they go off, and both
+    /// are cleared when they come on. Turned off without that they stay off, busy, until reboot
+    /// (results/apple-m2/m2-camera/run-277*).
     fn power(&mut self, index: usize, on: bool) -> bool {
         let at = index as u64 * 8;
         let target = if on { 0xf } else { 0 };
         let word = self.hw.read(Block::Power, at);
-        self.hw.write(Block::Power, at, word & !(0xf | 3 << 8 | 1 << 28) | target);
+        if !on && FORCED.contains(&index) {
+            let pre = word & !(PMGR_AUTO_ENABLE | PMGR_FLAGS) | PMGR_DEV_DISABLE | PMGR_PS_RESET;
+            self.hw.write(Block::Power, at, pre);
+            if !self.wait_power(at, |w| w & (PMGR_DEV_DISABLE | PMGR_PS_RESET) == PMGR_DEV_DISABLE | PMGR_PS_RESET) { return false; }
+        }
+        let word = self.hw.read(Block::Power, at) & !(PMGR_DEV_DISABLE | PMGR_PS_RESET | PMGR_AUTO_ENABLE | PMGR_FLAGS | 0xf) | target;
+        self.hw.write(Block::Power, at, word);
+        if !self.wait_power(at, |w| w >> 4 & 0xf == target) { return false; }
+        // As Linux: hardware power management may gate an idle domain that is on; a no-op where not implemented.
+        if on { self.hw.write(Block::Power, at, word | PMGR_AUTO_ENABLE); }
+        true
+    }
+
+    fn wait_power(&mut self, at: u64, done: impl Fn(u32) -> bool) -> bool {
         let until = self.hw.clock() + 50_000_000;
-        while self.hw.read(Block::Power, at) >> 4 & 0xf != target {
+        while !done(self.hw.read(Block::Power, at)) {
             if self.hw.clock() >= until { return false; }
             self.hw.sleep(1);
         }
@@ -161,7 +196,7 @@ impl<H: Hw> Engine<H> {
         }
     }
 
-    /// Zeroed memory mapped for the firmware: a buffer of that size left from an earlier session, or new.
+    /// Zeroed memory mapped for the firmware: a buffer of that size freed earlier in the session, or new.
     fn allocate(&mut self, bytes: usize) -> Result<Memory, String> {
         let size = bytes.next_multiple_of(16384);
         if let Some(surface) = self.surfaces.iter_mut().find(|s| s.free && s.memory.len == size) {
@@ -348,6 +383,10 @@ impl<H: Hw> Engine<H> {
         self.send(channel, [self.command_iova, bytes, BUFFER_COMMAND], "buffer submission").map(|_| ())
     }
 
+    fn power_off(&mut self) -> bool {
+        (0..POWER_SETS).rev().fold(true, |ok, index| self.power(index, false) && ok)
+    }
+
     fn power_on(&mut self) -> Result<(), String> {
         for index in 0..POWER_SETS {
             if !self.power(index, true) {
@@ -355,10 +394,6 @@ impl<H: Hw> Engine<H> {
             }
         }
         Ok(())
-    }
-
-    fn power_off(&mut self) -> bool {
-        (0..POWER_SETS).rev().fold(true, |ok, index| self.power(index, false) && ok)
     }
 
     /// Linux's isp_reset_coproc: the coprocessor must be idle in WFI before it is started.
@@ -457,6 +492,8 @@ impl<H: Hw> Engine<H> {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.hw.write(Block::Gpio, 3 * 4, MAGIC_READY);
         self.wait_gpio(3, 0, "firmware channels")?;
+        // As Linux, from here the firmware's messages raise the mailbox interrupt; `pump` acknowledges it.
+        self.hw.write(Block::Mbox, MBOX_ENABLE, 0xf);
         self.command(command::print_enable(self.firmware_log))?;
         self.command(command::set_pmu_base())?;
         self.command(command::set_dsid_clear_base())?;
@@ -506,11 +543,41 @@ impl<H: Hw> Engine<H> {
             command::output_config_set(0, preset.width, preset.height, preset.stride()), command::preview_stream_set(0, 1),
             command::cnr_start(0), command::mbnr_enable(0), command::ae_scene_metering_config_set(0),
             command::ae_metering_mode_set(0, 3), command::ae_stability_set(0, 32), command::ae_stability_to_stable_set(0, 20),
-            command::sif_pixel_format_set(0), command::ae_frame_rate_max_set(0, 7680), command::ae_frame_rate_min_set(0, 3840),
+            command::sif_pixel_format_set(0), command::ae_frame_rate_max_set(0, FRAME_RATE_MAX),
             command::temporal_filter_start(0, 1), command::motion_history_start(0), command::temporal_filter_enable(0),
             command::buffer_pool_config_set(0, POOL_META as u16), command::buffer_pool_config_set(0, POOL_META_CAPTURE as u16),
         ];
         for step in steps { self.command(step)?; }
+        // The frame-rate floor is part of the stream's setup, as in Linux; the other controls are optional
+        // firmware commands, so a refusal is logged and the session goes on.
+        self.command(command::ae_frame_rate_min_set(0, frame_rate_min(&self.controls)))?;
+        let controls = self.controls;
+        if let Err(line) = self.apply_optional(&controls, None) { self.hw.log(&format!("controls: {line}")); }
+        Ok(())
+    }
+
+    /// The firmware commands for the controls that differ from `previous` (all of them when `None`).
+    fn apply_optional(&mut self, controls: &Controls, previous: Option<&Controls>) -> Result<(), String> {
+        let changed = |f: fn(&Controls) -> u32| previous.is_none_or(|p| f(p) != f(controls));
+        if changed(|c| c.flicker_hz) { self.command(command::ae_flicker_frequency_set(0, controls.flicker_hz))?; }
+        // The firmware's auto-exposure is on from the start: only a change needs a command.
+        if previous.is_some_and(|p| p.auto_exposure != controls.auto_exposure) || previous.is_none() && !controls.auto_exposure {
+            self.command(if controls.auto_exposure { command::ae_start(0) } else { command::ae_stop(0) })?;
+        }
+        Ok(())
+    }
+
+    /// Changes the controls for this session, if one is on, and the next.
+    pub fn set_controls(&mut self, controls: Controls) -> Result<(), String> {
+        if !controls.valid() { return Err(String::from("invalid controls")); }
+        let previous = self.controls;
+        if self.streaming.is_some() {
+            if previous.low_light != controls.low_light {
+                self.command(command::ae_frame_rate_min_set(0, frame_rate_min(&controls)))?;
+            }
+            self.apply_optional(&controls, Some(&previous))?;
+        }
+        self.controls = controls;
         Ok(())
     }
 
@@ -525,6 +592,8 @@ impl<H: Hw> Engine<H> {
         let started = self.hw.clock();
         self.sessions += 1;
         self.sequence = 0;
+        self.hw.open()?;
+        self.open = true;
         self.power_on()?;
         self.powered = true;
         if self.running() { return Err(String::from("coprocessor already running; refusing to take it over")); }
@@ -573,8 +642,8 @@ impl<H: Hw> Engine<H> {
         if let Some(frame) = self.frames.get_mut(index).filter(|f| f.owner == Owner::Client) { frame.owner = Owner::Idle; }
     }
 
-    /// Stops the sensor, suspends the firmware, stops the coprocessor, turns the ISP's power domains off
-    /// and unmaps the session's frame memory. Safe to call in any state.
+    /// Stops the sensor, suspends the firmware, stops the coprocessor, turns the ISP's power domains off,
+    /// unmaps the session's frame memory and gives the DMA group back. Safe to call in any state.
     pub fn session_stop(&mut self) -> Result<(), String> {
         let mut result = Ok(());
         if self.streaming.take().is_some() {
@@ -600,13 +669,20 @@ impl<H: Hw> Engine<H> {
         // A coprocessor that may still run keeps everything it was given: nothing else may reuse those pages.
         let unmapped = !running && self.hw.unmap_frames();
         self.frames.clear();
-        if !running {
-            for surface in &mut self.surfaces { surface.free = true; }
-        }
+        // Everything the firmware was given goes with the DMA group, so the kernel can turn isp_sys off.
+        let closed = !self.open || !running && off && unmapped && {
+            self.surfaces.clear();
+            self.ipc = None;
+            self.meta.clear();
+            self.calibration_iova = 0;
+            self.open = false;
+            self.hw.close()
+        };
         match result {
             Ok(()) if running => Err(String::from("coprocessor still running")),
             Ok(()) if !off => Err(String::from("an ISP power domain stayed on")),
             Ok(()) if !unmapped => Err(String::from("frame memory stayed mapped for the device")),
+            Ok(()) if !closed => Err(String::from("firmware memory stayed mapped for the device")),
             other => other,
         }
     }

@@ -66,15 +66,15 @@ struct Chain {
     f: ash::DeviceFnV1_0,
     images: Vec<(vk::Image, vk::DeviceMemory)>,
     pool: vk::CommandPool,
-    /// Copies each image to `buffer`.
-    copies: Vec<vk::CommandBuffer>,
+    /// Copies each image to each slot's buffer: `copies[image][slot]`.
+    copies: Vec<Vec<vk::CommandBuffer>>,
     /// Does nothing: for signalling and waiting on semaphores when there's nothing to do.
     nothing: vk::CommandBuffer,
-    buffer: vk::Buffer,
-    buffer_memory: vk::DeviceMemory,
-    /// Where `buffer` is: the window's own Memory, imported, or memory of the GPU's that each frame is copied from.
-    target: Target,
-    fence: vk::Fence,
+    /// One for each of the window's surfaces that frames go to.
+    slots: Vec<Slot>,
+    /// The window server gives each surface back itself as it's done with it (`PresentSurface`, from a server that
+    /// says `window-surfaces`), rather than at FrameDone.
+    released: bool,
     presenter: Option<Presenter>,
     next: u32,
 }
@@ -94,10 +94,8 @@ impl Chain {
             pool: vk::CommandPool::null(),
             copies: Vec::new(),
             nothing: vk::CommandBuffer::null(),
-            buffer: vk::Buffer::null(),
-            buffer_memory: vk::DeviceMemory::null(),
-            target: Target::Window(None),
-            fence: vk::Fence::null(),
+            slots: Vec::new(),
+            released: false,
             presenter: None,
             next: 0,
         };
@@ -129,84 +127,131 @@ impl Chain {
             .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)
     }
 
-    /// Makes `buffer` the window's Memory itself, imported. Honeykrisp takes only whole 16 KiB granules at a 16 KiB
-    /// address (the window server sizes surfaces so); where this process's mapping isn't so placed, an alias that is
-    /// is made, and returned so that it lives as long as the import.
+    /// A buffer that is the window surface at `pointer` itself, imported. Honeykrisp takes only whole 16 KiB granules
+    /// at a 16 KiB address (the window server sizes surfaces so); where this process's mapping isn't so placed, an
+    /// alias that is is made, and returned so that it lives as long as the import.
     fn import(
-        &mut self,
+        &self,
         host_properties: vk::PFN_vkGetMemoryHostPointerPropertiesEXT,
         pointer: *mut u8,
         bytes: u64,
-    ) -> Result<Option<Alias>, vk::Result> {
+    ) -> Result<(vk::Buffer, vk::DeviceMemory, Option<Alias>), vk::Result> {
         let device = self.device;
-        let alias = if pointer as u64 % GRANULE == 0 { None } else { Some(Alias::new(pointer, bytes)?) };
+        // Which step refused, for the kernel log: the import has failed on hallow without saying where.
+        let failed = |step: &str, error: vk::Result| {
+            println!("oscar-quake: window Memory import: {step}: {error:?} (surface at {pointer:p}, {bytes} bytes)");
+            error
+        };
+        let alias = if pointer as u64 % GRANULE == 0 { None } else { Some(Alias::new(pointer, bytes).map_err(|e| failed("aligned alias", e))?) };
         let at = alias.as_ref().map_or(pointer, |alias| alias.at as *mut u8);
+        let (mut buffer, mut memory) = (vk::Buffer::null(), vk::DeviceMemory::null());
         // SAFETY: valid structures, on this chain's device.
-        unsafe {
-            let mut external = vk::ExternalMemoryBufferCreateInfo::default()
-                .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
-            let create = vk::BufferCreateInfo::default()
-                .size(bytes)
-                .usage(vk::BufferUsageFlags::TRANSFER_DST)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                .push_next(&mut external);
-            (self.f.create_buffer)(device, &create, std::ptr::null(), &mut self.buffer).result()?;
-            let mut needs = vk::MemoryRequirements::default();
-            (self.f.get_buffer_memory_requirements)(device, self.buffer, &mut needs);
-            let mut host = vk::MemoryHostPointerPropertiesEXT::default();
-            host_properties(device, vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, at.cast(), &mut host).result()?;
-            let kind = self.memory_type(
-                host.memory_type_bits & needs.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )?;
-            let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
-                .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
-                .host_pointer(at.cast());
-            let allocate = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(kind).push_next(&mut import);
-            (self.f.allocate_memory)(device, &allocate, std::ptr::null(), &mut self.buffer_memory).result()?;
-            (self.f.bind_buffer_memory)(device, self.buffer, self.buffer_memory, 0).result()?;
+        let made = unsafe {
+            (|| {
+                let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+                    .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+                let create = vk::BufferCreateInfo::default()
+                    .size(bytes)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .push_next(&mut external);
+                (self.f.create_buffer)(device, &create, std::ptr::null(), &mut buffer).result().map_err(|e| failed("buffer", e))?;
+                let mut needs = vk::MemoryRequirements::default();
+                (self.f.get_buffer_memory_requirements)(device, buffer, &mut needs);
+                let mut host = vk::MemoryHostPointerPropertiesEXT::default();
+                host_properties(device, vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, at.cast(), &mut host)
+                    .result()
+                    .map_err(|e| failed("host pointer properties", e))?;
+                let kind = self
+                    .memory_type(
+                        host.memory_type_bits & needs.memory_type_bits,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+                    .map_err(|e| failed(&format!("memory type (host {:#x}, buffer {:#x}, size {})", host.memory_type_bits, needs.memory_type_bits, needs.size), e))?;
+                let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+                    .host_pointer(at.cast());
+                let allocate = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(kind).push_next(&mut import);
+                (self.f.allocate_memory)(device, &allocate, std::ptr::null(), &mut memory)
+                    .result()
+                    .map_err(|e| failed(&format!("allocate at {at:p}"), e))?;
+                (self.f.bind_buffer_memory)(device, buffer, memory, 0).result().map_err(|e| failed("bind", e))
+            })()
+        };
+        match made {
+            Ok(()) => Ok((buffer, memory, alias)),
+            Err(error) => {
+                self.release(buffer, memory);
+                Err(error)
+            }
         }
-        Ok(alias)
     }
 
-    /// Makes `buffer` ordinary host-visible memory of the GPU's, mapped; returns the mapping.
-    fn host_buffer(&mut self, bytes: u64) -> Result<*mut u8, vk::Result> {
+    /// A buffer of ordinary host-visible memory of the GPU's, and its mapping.
+    fn host_buffer(&self, bytes: u64) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), vk::Result> {
         let device = self.device;
+        let (mut buffer, mut memory) = (vk::Buffer::null(), vk::DeviceMemory::null());
+        let mut mapped = std::ptr::null_mut();
         // SAFETY: valid structures, on this chain's device.
-        unsafe {
-            let create = vk::BufferCreateInfo::default()
-                .size(bytes)
-                .usage(vk::BufferUsageFlags::TRANSFER_DST)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE);
-            (self.f.create_buffer)(device, &create, std::ptr::null(), &mut self.buffer).result()?;
-            let mut needs = vk::MemoryRequirements::default();
-            (self.f.get_buffer_memory_requirements)(device, self.buffer, &mut needs);
-            let visible = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let kind = self
-                .memory_type(needs.memory_type_bits, visible | vk::MemoryPropertyFlags::HOST_CACHED)
-                .or_else(|_| self.memory_type(needs.memory_type_bits, visible))?;
-            let allocate = vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind);
-            (self.f.allocate_memory)(device, &allocate, std::ptr::null(), &mut self.buffer_memory).result()?;
-            (self.f.bind_buffer_memory)(device, self.buffer, self.buffer_memory, 0).result()?;
-            let mut mapped = std::ptr::null_mut();
-            (self.f.map_memory)(device, self.buffer_memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty(), &mut mapped)
-                .result()?;
-            Ok(mapped.cast())
+        let made = unsafe {
+            (|| {
+                let create = vk::BufferCreateInfo::default()
+                    .size(bytes)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE);
+                (self.f.create_buffer)(device, &create, std::ptr::null(), &mut buffer).result()?;
+                let mut needs = vk::MemoryRequirements::default();
+                (self.f.get_buffer_memory_requirements)(device, buffer, &mut needs);
+                let visible = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+                let kind = self
+                    .memory_type(needs.memory_type_bits, visible | vk::MemoryPropertyFlags::HOST_CACHED)
+                    .or_else(|_| self.memory_type(needs.memory_type_bits, visible))?;
+                let allocate = vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind);
+                (self.f.allocate_memory)(device, &allocate, std::ptr::null(), &mut memory).result()?;
+                (self.f.bind_buffer_memory)(device, buffer, memory, 0).result()?;
+                (self.f.map_memory)(device, memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty(), &mut mapped).result()
+            })()
+        };
+        match made {
+            Ok(()) => Ok((buffer, memory, mapped.cast())),
+            Err(error) => {
+                self.release(buffer, memory);
+                Err(error)
+            }
         }
     }
 
-    fn release_buffer(&mut self) {
-        // SAFETY: not yet used by the GPU.
+    fn release(&self, buffer: vk::Buffer, memory: vk::DeviceMemory) {
+        // SAFETY: not in use by the GPU.
         unsafe {
-            if self.buffer != vk::Buffer::null() {
-                (self.f.destroy_buffer)(self.device, self.buffer, std::ptr::null());
-                self.buffer = vk::Buffer::null();
+            if buffer != vk::Buffer::null() {
+                (self.f.destroy_buffer)(self.device, buffer, std::ptr::null());
             }
-            if self.buffer_memory != vk::DeviceMemory::null() {
-                (self.f.free_memory)(self.device, self.buffer_memory, std::ptr::null());
-                self.buffer_memory = vk::DeviceMemory::null();
+            if memory != vk::DeviceMemory::null() {
+                (self.f.free_memory)(self.device, memory, std::ptr::null());
             }
         }
+    }
+
+    /// The slot for window surface `index`: its own Memory imported, or, failing that, the GPU's memory that each
+    /// frame is copied from on the CPU (the agreed fallback).
+    fn slot(&self, host_properties: vk::PFN_vkGetMemoryHostPointerPropertiesEXT, index: u32) -> Result<Slot, vk::Result> {
+        let (pointer, bytes) = platform::surface_at(index).ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+        let (buffer, memory, target) = match self.import(host_properties, pointer, bytes) {
+            Ok((buffer, memory, alias)) => (buffer, memory, Target::Window(alias)),
+            Err(error) => {
+                println!("oscar-quake: window Memory import failed ({error:?}); copying each frame on the CPU");
+                let (buffer, memory, mapped) = self.host_buffer(bytes)?;
+                (buffer, memory, Target::Copy(mapped))
+            }
+        };
+        let mut fence = vk::Fence::null();
+        // SAFETY: a valid structure, on this chain's device.
+        if let Err(error) = unsafe { (self.f.create_fence)(self.device, &vk::FenceCreateInfo::default(), std::ptr::null(), &mut fence).result() } {
+            self.release(buffer, memory);
+            return Err(error);
+        }
+        Ok(Slot { buffer, memory, target, fence })
     }
 
     fn build(&mut self, info: &vk::SwapchainCreateInfoKHR) -> Result<(), vk::Result> {
@@ -251,34 +296,41 @@ impl Chain {
                 (self.f.bind_image_memory)(device, image, memory, 0).result()?;
             }
 
-            let (pointer, bytes) = platform::surface();
-            match self.import(host_properties, pointer, bytes) {
-                Ok(alias) => {
-                    self.target = Target::Window(alias);
-                    println!("oscar-quake: frames are copied on the GPU into the window's Memory");
-                }
-                Err(error) => {
-                    // The agreed fallback: the GPU copies into memory of its own, and the CPU into the window.
-                    println!("oscar-quake: window Memory import failed ({error:?}); copying each frame on the CPU");
-                    self.release_buffer();
-                    self.target = Target::Copy(self.host_buffer(bytes)?);
+            // A server that gives surfaces back (window-surfaces) gets frames in up to SURFACES of them.
+            if let Some(limit) = platform::window_surfaces() {
+                self.released = true;
+                let wanted = limit.clamp(1, SURFACES);
+                platform::request_surfaces(wanted - 1);
+                let until = Instant::now() + SURFACES_LIMIT;
+                while platform::surface_count() < wanted && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(2));
                 }
             }
+            for index in 0..platform::surface_count() {
+                let slot = self.slot(host_properties, index)?;
+                self.slots.push(slot);
+            }
+            println!(
+                "oscar-quake: frames go to {} window surface(s), {}",
+                self.slots.len(),
+                if self.slots.iter().all(|s| matches!(s.target, Target::Window(_))) { "copied on the GPU" } else { "some copied on the CPU" }
+            );
 
-            let create = vk::FenceCreateInfo::default();
-            (self.f.create_fence)(device, &create, std::ptr::null(), &mut self.fence).result()?;
             let create = vk::CommandPoolCreateInfo::default().queue_family_index(oscar_quake_queue_family());
             (self.f.create_command_pool)(device, &create, std::ptr::null(), &mut self.pool).result()?;
+            let count = IMAGES as usize * self.slots.len() + 1;
             let allocate = vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.pool)
                 .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(IMAGES + 1);
-            let mut buffers = vec![vk::CommandBuffer::null(); IMAGES as usize + 1];
+                .command_buffer_count(count as u32);
+            let mut buffers = vec![vk::CommandBuffer::null(); count];
             (self.f.allocate_command_buffers)(device, &allocate, buffers.as_mut_ptr()).result()?;
             self.nothing = buffers.pop().unwrap();
-            self.copies = buffers;
-            for index in 0..IMAGES as usize {
-                self.record_copy(index, extent)?;
+            self.copies = buffers.chunks(self.slots.len()).map(<[_]>::to_vec).collect();
+            for image in 0..IMAGES as usize {
+                for slot in 0..self.slots.len() {
+                    self.record_copy(image, slot, extent)?;
+                }
             }
             self.record_nothing()?;
         }
@@ -286,9 +338,10 @@ impl Chain {
     }
 
     /// # Safety: from `build`, with this chain's command buffers.
-    unsafe fn record_copy(&self, index: usize, extent: vk::Extent2D) -> Result<(), vk::Result> {
-        let commands = self.copies[index];
+    unsafe fn record_copy(&self, index: usize, slot: usize, extent: vk::Extent2D) -> Result<(), vk::Result> {
+        let commands = self.copies[index][slot];
         let image = self.images[index].0;
+        let target = self.slots[slot].buffer;
         let whole = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
         let barrier = |from, to, source, destination| {
             vk::ImageMemoryBarrier::default()
@@ -326,13 +379,13 @@ impl Chain {
             let region = vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
                 .image_extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 });
-            (self.f.cmd_copy_image_to_buffer)(commands, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.buffer, 1, &region);
+            (self.f.cmd_copy_image_to_buffer)(commands, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, target, 1, &region);
             let to_host = vk::BufferMemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .buffer(self.buffer)
+                .buffer(target)
                 .size(vk::WHOLE_SIZE);
             let to_present = barrier(
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -391,12 +444,12 @@ impl Chain {
             if self.pool != vk::CommandPool::null() {
                 (self.f.destroy_command_pool)(device, self.pool, std::ptr::null());
             }
-            if self.fence != vk::Fence::null() {
-                (self.f.destroy_fence)(device, self.fence, std::ptr::null());
+            for slot in std::mem::take(&mut self.slots) {
+                (self.f.destroy_fence)(device, slot.fence, std::ptr::null());
+                self.release(slot.buffer, slot.memory);
+                // Its alias, if any, goes after the import that used it.
+                drop(slot.target);
             }
-            self.release_buffer();
-            // After the import that used it.
-            self.target = Target::Window(None);
             for (image, memory) in self.images.drain(..) {
                 (self.f.destroy_image)(device, image, std::ptr::null());
                 if memory != vk::DeviceMemory::null() {
@@ -415,8 +468,13 @@ struct Timing {
     last: Option<Instant>,
     frames: u32,
     intervals: u32,
+    /// Slow frames logged in this window, at most `Timing::SLOW_LINES`.
+    slow: u32,
     shown: u32,
     dropped: u32,
+    /// Shown frames by how they reached the window: copied on the GPU into its imported surface, or by the CPU.
+    gpu_copied: u32,
+    cpu_copied: u32,
     interval: (Duration, Duration),
     fence: (Duration, Duration, u32),
     server: (Duration, Duration, u32),
@@ -425,8 +483,12 @@ static TIMING: Mutex<Timing> = Mutex::new(Timing::new());
 
 impl Timing {
     const EVERY: Duration = Duration::from_secs(10);
+    /// A frame interval this long is logged on its own line (`oscar-quake: slow frame`), whose kernel log time places
+    /// it among what else the system logged then.
+    const SLOW: Duration = Duration::from_millis(40);
+    const SLOW_LINES: u32 = 8;
     const fn new() -> Self {
-        Self { since: None, last: None, frames: 0, intervals: 0, shown: 0, dropped: 0, interval: (Duration::ZERO, Duration::ZERO),
+        Self { since: None, last: None, frames: 0, intervals: 0, slow: 0, shown: 0, dropped: 0, gpu_copied: 0, cpu_copied: 0, interval: (Duration::ZERO, Duration::ZERO),
                fence: (Duration::ZERO, Duration::ZERO, 0), server: (Duration::ZERO, Duration::ZERO, 0) }
     }
     fn add(sum: &mut (Duration, Duration), value: Duration) {
@@ -443,6 +505,10 @@ impl Timing {
         if let Some(last) = self.last.replace(at) {
             Self::add(&mut self.interval, at - last);
             self.intervals += 1;
+            if at - last >= Self::SLOW && self.slow < Self::SLOW_LINES {
+                self.slow += 1;
+                println!("oscar-quake: slow frame {:.1} ms (frame {} of the window)", (at - last).as_secs_f64() * 1e3, self.frames);
+            }
         }
         self.frames += 1;
         if at - since >= Self::EVERY {
@@ -450,11 +516,13 @@ impl Timing {
                 format!("{:.3}/{:.3}", sum.as_secs_f64() * 1e3 / n.max(1) as f64, max.as_secs_f64() * 1e3)
             };
             println!(
-                "oscar-quake: timing seconds={:.1} frames={} shown={} dropped={} interval_ms={} fence_ms={} server_ms={}",
+                "oscar-quake: timing seconds={:.1} frames={} shown={} dropped={} gpu_copied={} cpu_copied={} interval_ms={} fence_ms={} server_ms={}",
                 (at - since).as_secs_f64(),
                 self.frames,
                 self.shown,
                 self.dropped,
+                self.gpu_copied,
+                self.cpu_copied,
                 ms(self.interval, self.intervals),
                 ms((self.fence.0, self.fence.1), self.fence.2),
                 ms((self.server.0, self.server.1), self.server.2)
@@ -468,34 +536,48 @@ impl Timing {
     fn server_seen(&mut self, value: Duration) {
         Self::wait(&mut self.server, value);
     }
-    fn presented(&mut self, shown: bool) {
-        if shown { self.shown += 1 } else { self.dropped += 1 }
+    /// A frame shown, copied on the GPU (true) or by the CPU (false), or None if it was dropped.
+    fn presented(&mut self, gpu: Option<bool>) {
+        match gpu {
+            Some(true) => (self.shown, self.gpu_copied) = (self.shown + 1, self.gpu_copied + 1),
+            Some(false) => (self.shown, self.cpu_copied) = (self.shown + 1, self.cpu_copied + 1),
+            None => self.dropped += 1,
+        }
     }
 }
 
 /// The thread that takes copied frames to the window server.
 struct Presenter {
-    /// A copy is on its way, or the window server has the surface: a frame that comes now is dropped.
-    busy: Arc<AtomicBool>,
+    /// Each slot's frame: its copy is on its way, or (without `released`) the window server has it. A slot is taken
+    /// for a frame only when this is clear and, with `released`, the server has given its surface back.
+    pending: Arc<Vec<AtomicBool>>,
     stopping: Arc<AtomicBool>,
-    go: mpsc::Sender<()>,
+    go: mpsc::Sender<usize>,
     thread: std::thread::JoinHandle<()>,
 }
 
 impl Presenter {
     fn start(chain: &Chain) -> Self {
-        let busy = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new((0..chain.slots.len()).map(|_| AtomicBool::new(false)).collect::<Vec<_>>());
         let stopping = Arc::new(AtomicBool::new(false));
-        let (go, frames) = mpsc::channel::<()>();
-        let (device, f, fence) = (chain.device.as_raw(), chain.f.clone(), chain.fence.as_raw());
-        let copy = match chain.target {
-            Target::Copy(from) => Some(from as usize),
-            Target::Window(_) => None,
-        };
-        let (thread_busy, thread_stopping) = (busy.clone(), stopping.clone());
+        let (go, frames) = mpsc::channel::<usize>();
+        let (device, f, released) = (chain.device.as_raw(), chain.f.clone(), chain.released);
+        let slots: Vec<(u64, Option<usize>)> = chain
+            .slots
+            .iter()
+            .map(|slot| {
+                let copy = match slot.target {
+                    Target::Copy(from) => Some(from as usize),
+                    Target::Window(_) => None,
+                };
+                (slot.fence.as_raw(), copy)
+            })
+            .collect();
+        let (thread_pending, thread_stopping) = (pending.clone(), stopping.clone());
         let thread = std::thread::spawn(move || {
-            let (device, fence) = (vk::Device::from_raw(device), vk::Fence::from_raw(fence));
-            while frames.recv().is_ok() {
+            let device = vk::Device::from_raw(device);
+            while let Ok(slot) = frames.recv() {
+                let (fence, copy) = (vk::Fence::from_raw(slots[slot].0), slots[slot].1);
                 let submitted = Instant::now();
                 // The GPU's work is bounded by its own job limits; this only stops waiting when the swapchain goes.
                 loop {
@@ -510,39 +592,66 @@ impl Presenter {
                     }
                 }
                 TIMING.lock().unwrap().fence_seen(submitted.elapsed());
-                // SAFETY: as above; the fence is signalled and nothing else uses it until `busy` clears.
+                // SAFETY: as above; the fence is signalled and nothing else uses it until `pending` clears.
                 unsafe {
                     let _ = (f.reset_fences)(device, 1, &fence);
                 }
-                if let Some(from) = copy {
-                    let (to, bytes) = platform::surface();
+                if let Some(from) = copy
+                    && let Some((to, bytes)) = platform::surface_at(slot as u32)
+                {
                     let (width, height) = platform::window_size();
                     let frame = (width as usize * height as usize * 4).min(bytes as usize);
                     // SAFETY: the copy's fence has signalled, the mapping is coherent and holds a whole frame, and
-                    // the window server is done with the surface (`busy` was clear when the copy was submitted).
+                    // the window server isn't reading the surface (it was free when the copy was submitted).
                     unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to, frame) };
                 }
-                let presented = Instant::now();
-                platform::present_ready();
-                while !platform::wait_for_frame(SERVER_LIMIT) {
-                    if thread_stopping.load(Ordering::Acquire) {
-                        return;
+                if released {
+                    // The server gives the surface back when it's done; the next frame may go into another.
+                    platform::present_surface(slot as u32);
+                    thread_pending[slot].store(false, Ordering::Release);
+                } else {
+                    let presented = Instant::now();
+                    platform::present_ready();
+                    while !platform::wait_for_frame(SERVER_LIMIT) {
+                        if thread_stopping.load(Ordering::Acquire) {
+                            return;
+                        }
                     }
+                    TIMING.lock().unwrap().server_seen(presented.elapsed());
+                    thread_pending[slot].store(false, Ordering::Release);
                 }
-                TIMING.lock().unwrap().server_seen(presented.elapsed());
-                thread_busy.store(false, Ordering::Release);
             }
         });
-        Self { busy, stopping, go, thread }
+        Self { pending, stopping, go, thread }
     }
 
-    /// Ends the thread, after which the fence and target can go.
+    /// A slot to copy the next frame into, if any is free.
+    fn free(&self, released: bool) -> Option<usize> {
+        (0..self.pending.len())
+            .find(|&slot| !self.pending[slot].load(Ordering::Acquire) && (!released || platform::surface_free(slot as u32)))
+    }
+
+    /// Ends the thread, after which the fences and targets can go.
     fn stop(self) {
         self.stopping.store(true, Ordering::Release);
         drop(self.go);
         let _ = self.thread.join();
     }
 }
+
+/// One window surface that frames go to: a buffer over it (or the GPU's memory copied into it) and the fence of the
+/// copy into it.
+struct Slot {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    target: Target,
+    fence: vk::Fence,
+}
+
+/// The most window surfaces frames go to, the server permitting: one the server holds, one being copied into, one free.
+const SURFACES: u32 = 3;
+/// How long the swapchain waits for the server's added surfaces before going on with those it has.
+const SURFACES_LIMIT: Duration = Duration::from_secs(2);
 
 /// Honeykrisp's import granule, VkPhysicalDeviceExternalMemoryHostPropertiesEXT's minImportedHostPointerAlignment.
 const GRANULE: u64 = 16384;
@@ -564,11 +673,18 @@ impl Alias {
     fn new(pointer: *mut u8, bytes: u64) -> Result<Self, vk::Result> {
         use dross_rt::sys;
         let failed = vk::Result::ERROR_INVALID_EXTERNAL_HANDLE;
-        let (memory, offset, remaining) = sys::vm_memory(pointer as u64).map_err(|_| failed)?;
+        let (memory, offset, remaining) = sys::vm_memory(pointer as u64).map_err(|e| {
+            println!("oscar-quake: aligned alias: vm_memory: {e:?}");
+            failed
+        })?;
         let mapped = if remaining < bytes {
+            println!("oscar-quake: aligned alias: {remaining} bytes mapped from offset {offset}, {bytes} needed");
             Err(failed)
         } else {
-            oscar_desktop_native::window::map_aligned(memory, offset, bytes, GRANULE).map_err(|_| failed)
+            oscar_desktop_native::window::map_aligned(memory, offset, bytes, GRANULE).map_err(|e| {
+                println!("oscar-quake: aligned alias: map_aligned at offset {offset}: {e:?}");
+                failed
+            })
         };
         let _ = sys::close(memory);
         Ok(Self { at: mapped?, bytes })
@@ -822,20 +938,21 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
     let mut guard = CHAIN.lock().unwrap();
     let Some(chain) = guard.as_mut() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
     let Some(presenter) = chain.presenter.as_ref() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
-    let free = !presenter.busy.load(Ordering::Acquire);
-    let buffers = [if free { chain.copies[index] } else { chain.nothing }];
+    let slot = presenter.free(chain.released);
+    let buffers = [slot.map_or(chain.nothing, |slot| chain.copies[index][slot])];
     let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
     let submit = vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(&stages).command_buffers(&buffers);
-    let fence = if free { chain.fence } else { vk::Fence::null() };
-    // SAFETY: the engine holds the queue, and the buffers and fence are idle: `busy` was clear, and `nothing` is
+    let fence = slot.map_or(vk::Fence::null(), |slot| chain.slots[slot].fence);
+    // SAFETY: the engine holds the queue, and the buffers and fence are idle: the slot wasn't pending, and `nothing` is
     // recorded for simultaneous use.
     let result = unsafe { (chain.f.queue_submit)(queue, 1, &submit, fence) };
     if result == vk::Result::SUCCESS {
-        if free {
-            presenter.busy.store(true, Ordering::Release);
-            let _ = presenter.go.send(());
+        if let Some(slot) = slot {
+            presenter.pending[slot].store(true, Ordering::Release);
+            let _ = presenter.go.send(slot);
         }
-        TIMING.lock().unwrap().presented(free);
+        let gpu = slot.map(|slot| matches!(chain.slots[slot].target, Target::Window(_)));
+        TIMING.lock().unwrap().presented(gpu);
     }
     if !results.is_null() {
         // SAFETY: one result per swapchain.

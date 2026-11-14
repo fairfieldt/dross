@@ -92,8 +92,9 @@ def main():
     run(sys.executable, 'aarch64/image.py',
         out / 'cargo/aarch64-unknown-none-softfloat/release/dross', out / 'dross.Image')
     (out / 'init.conf').write_bytes(config)
-    # Generate new entropy on every invocation, including subsequent physical boots.
-    run(sys.executable, 'rv64/pack.py', out / 'native.bundle',
+    # Generate new entropy on every invocation, including subsequent physical boots. Deflated: boot_a and boot_b are
+    # 64 MiB on both phones, and the shell image's bundle is 81 MB as it is (results/oneplus-6t/install-20261113/).
+    run(sys.executable, 'rv64/pack.py', '--deflate', out / 'native.bundle',
         f'init={out / "init.elf"}', f'init.conf={out / "init.conf"}', *modules)
     image = mkboot.build((out / 'dross.Image').read_bytes(), tree.pack(),
                          (out / 'native.bundle').read_bytes())

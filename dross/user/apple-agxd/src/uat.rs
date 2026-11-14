@@ -19,7 +19,7 @@ use apple_agx::{
 };
 use core::sync::atomic::{AtomicU64, Ordering};
 use dross_abi::{Error, dma, io, vm};
-use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
+use dross_rt::{Handle, bootstrap::Bootstrap, println, service::{Reader, Writer}, sys};
 
 const PAGE: u64 = encoding::PAGE_SIZE;
 const PHYSICAL_LIMIT: u64 = 1 << 40;
@@ -27,6 +27,10 @@ const PHYSICAL_LIMIT: u64 = 1 << 40;
 // retired table/dummy pages. This is not a reclamation or quiescence proof.
 // Rationale and CPU qualification: results/apple-m2/20261110-preflight/agx-lifecycle-next/.
 const MAX_RETAINED_BYTES: u64 = 64 << 20;
+/// Where every firmware block's CPU view goes, one after another with a page between: a fixed window, so the
+/// next run can map a handed-over block at the same address and every copied CPU address stays valid
+/// (RESTART.md). Automatic placement starts at layout::AUTO_BASE and stays far below it.
+const CPU_WINDOW: u64 = 0x0000_6000_0000_0000;
 const PHYSICAL_MASK: u64 = 0x0000_ffff_ffff_c000;
 pub const TIMESTAMP_BASE: u64 = 0xffffffae10000000;
 pub const UNKNOWN_PAGE: u64 = 0x7fffff8000;
@@ -419,8 +423,25 @@ impl<M: Memory> Tables<M> {
         Ok((self.child(table, l2, 3)?.ok_or(Error::NotFound)?, l3))
     }
 
+    /// The leaf table that holds `address`'s leaf, if its tables exist: what `lookup_with` reads through.
+    fn leaf_table(&self, address: GpuVa, lower: u64) -> Result<Option<u64>, Error> {
+        let (mut table, l2, _) = self.start_with(address, lower)?;
+        let indices = address.indices();
+        if indices[0] == 0 {
+            let Some(child) = self.child(table, indices[1], 2)? else {
+                return Ok(None);
+            };
+            table = child;
+        }
+        self.child(table, l2, 3)
+    }
+
     fn verify_runs(&self, runs: &[PteRun], lower: u64) -> Result<(), Error> {
         self.validate_runs(runs, lower)?;
+        // The same words as a lookup per page, but the leaf table is found once per 32 MiB it covers: every bind
+        // proves the VM's whole mapping three times, at about 1.5 ms each for a browser
+        // (results/servo-network/hallow-6834bded2-browser24).
+        let mut cached: Option<(u64, Option<u64>)> = None;
         for run in runs {
             for offset in (0..run.bytes).step_by(PAGE as usize) {
                 let va = protocol(GpuVa::new(run.address.raw() + offset))?;
@@ -431,7 +452,20 @@ impl<M: Memory> Tables<M> {
                     va.indices()[0] == 0,
                 ))?
                 .bits();
-                if self.lookup_with(va, lower)? != expected {
+                let key = va.raw() >> 25;
+                let table = match cached {
+                    Some((cached_key, table)) if cached_key == key => table,
+                    _ => {
+                        let table = self.leaf_table(va, lower)?;
+                        cached = Some((key, table));
+                        table
+                    }
+                };
+                let word = match table {
+                    Some(table) => self.memory.read64(table, va.indices()[3] as u64 * 8)?,
+                    None => 0,
+                };
+                if word != expected {
                     return Err(Error::AccessDenied);
                 }
             }
@@ -560,6 +594,8 @@ struct NativeMemory {
     block_index: PhysicalIndex,
     source_views: Vec<(Handle, u64, u64)>,
     line: u64,
+    /// The next free address in CPU_WINDOW.
+    window: u64,
 }
 fn cache_line_minimum(minimum: u64, local: u64) -> Result<u64, Error> {
     // Each CPU view is 4 KiB aligned. A larger align-down stride could name
@@ -591,6 +627,7 @@ impl NativeMemory {
                 block_index: PhysicalIndex::default(),
                 source_views: Vec::new(),
                 line,
+                window: CPU_WINDOW,
             })
         }
     }
@@ -613,6 +650,54 @@ impl NativeMemory {
             return Err(Error::OutOfRange);
         }
         Ok(block)
+    }
+    /// Every block for the next run (RESTART.md): its CPU address, physical base, size, whether lookups find
+    /// it, and its memory. Blocks that failed their checks go too: their custody is kept, not their use.
+    fn export(&self, out: &mut Writer) {
+        out.u64(self.window).u64(self.blocks.len() as u64);
+        for (index, block) in self.blocks.iter().enumerate() {
+            let indexed = self.block_index.lookup(block.physical) == Some(index);
+            out.u64(block.cpu).u64(block.physical).u64(block.bytes).u64(indexed as u64).handle(block.memory);
+        }
+    }
+    /// The previous run's blocks, each mapped again at its old CPU address in the window. Any difference from
+    /// what `export` wrote, or an address already taken, refuses the whole handoff.
+    fn adopt(resource: Handle, minimum: u64, from: &mut Reader) -> Result<Self, Error> {
+        let mut memory = Self::new(resource, minimum)?;
+        let window = from.u64().ok_or(Error::InvalidArgs)?;
+        let count = usize::try_from(from.u64().ok_or(Error::InvalidArgs)?).map_err(|_| Error::InvalidArgs)?;
+        if !(CPU_WINDOW..=CPU_WINDOW + 2 * MAX_RETAINED_BYTES).contains(&window) || count > (MAX_RETAINED_BYTES / PAGE) as usize {
+            return Err(Error::InvalidArgs);
+        }
+        memory.blocks.try_reserve(count).map_err(|_| Error::NoMemory)?;
+        memory.block_index.entries.try_reserve(count).map_err(|_| Error::NoMemory)?;
+        memory.window = window;
+        for index in 0..count {
+            let field = |value: Option<u64>| value.ok_or(Error::InvalidArgs);
+            let (cpu, physical, bytes) = (field(from.u64())?, field(from.u64())?, field(from.u64())?);
+            let indexed = field(from.u64())? != 0;
+            let handle = from.handle().ok_or(Error::InvalidArgs)?;
+            memory.blocks.push(Block { memory: handle, cpu: 0, physical, bytes });
+            if sys::mem_size(handle)? != bytes {
+                return Err(Error::InvalidArgs);
+            }
+            if cpu != 0 {
+                if cpu < CPU_WINDOW || cpu.checked_add(bytes).is_none_or(|end| end > window) {
+                    return Err(Error::InvalidArgs);
+                }
+                if sys::vm_map(handle, 0, bytes, cpu, vm::READ | vm::WRITE)? != cpu {
+                    return Err(Error::InvalidArgs);
+                }
+                memory.blocks[index].cpu = cpu;
+            }
+            if indexed {
+                if cpu == 0 {
+                    return Err(Error::InvalidArgs);
+                }
+                memory.block_index.insert_reserved(physical, index)?;
+            }
+        }
+        Ok(memory)
     }
     fn clean_cpu(&self, address: u64, bytes: u64) -> Result<(), Error> {
         let end = address.checked_add(bytes).ok_or(Error::OutOfRange)?;
@@ -670,9 +755,11 @@ impl Memory for NativeMemory {
         {
             return Err(Error::InvalidArgs);
         }
-        let cpu = sys::vm_map(memory, 0, bytes, 0, vm::READ | vm::WRITE)?;
+        let at = self.window;
+        self.window = at.checked_add(bytes + PAGE).ok_or(Error::OutOfRange)?;
+        let cpu = sys::vm_map(memory, 0, bytes, at, vm::READ | vm::WRITE)?;
         self.blocks[index].cpu = cpu;
-        if cpu == 0 || cpu % 4096 != 0 {
+        if cpu != at {
             return Err(Error::InvalidArgs);
         }
         // SAFETY: this fresh private allocation is exclusive to the CPU and no
@@ -988,8 +1075,37 @@ pub struct Uat {
     execution: Option<Execution>,
     clients: client::Clients,
 }
+/// The owner arenas' first addresses and ends, in Usage order.
+const ARENAS: [(u64, u64); 5] = [
+    (0xffffffa000000000, 0xffffffa600000000),
+    (0xffffffa800000000, 0xffffffaa00000000),
+    (0xffffffaa00000000, 0xffffffac00000000),
+    (0xffffffae00000000, 0xffffffae10000000),
+    (0xffffffa600000000, 0xffffffa800000000),
+];
+fn write_buffer(out: &mut Writer, buffer: &Buffer) {
+    out.u64(buffer.block.physical).u64(buffer.address.raw()).u64(buffer.used).u64(buffer.space.into());
+}
+/// A Buffer the previous run wrote, on the block this run adopted at the same physical base.
+fn read_buffer(memory: &NativeMemory, from: &mut Reader) -> Result<Buffer, Error> {
+    let field = |value: Option<u64>| value.ok_or(Error::InvalidArgs);
+    let (physical, address, used, space) = (field(from.u64())?, field(from.u64())?, field(from.u64())?, field(from.u64())?);
+    let block = memory.block(physical, 0, used)?;
+    let space = u8::try_from(space).map_err(|_| Error::InvalidArgs)?;
+    Ok(Buffer { block, address: GpuVa::new(address).map_err(|_| Error::InvalidArgs)?, used, space })
+}
+/// An arena the previous run wrote: the same end, its cursor between its first address and its end.
+fn read_arena(from: &mut Reader, first: u64, end: u64) -> Result<Arena, Error> {
+    let next = from.u64().ok_or(Error::InvalidArgs)?;
+    if from.u64() != Some(end) || !(first..=end).contains(&next) || next % PAGE != 0 {
+        return Err(Error::InvalidArgs);
+    }
+    Ok(Arena { next, end })
+}
 impl Uat {
-    pub fn prepare(b: &Bootstrap, preflight: &Preflight) -> Result<Self, Error> {
+    /// What both a first start and an adopting one take from the bootstrap: the supported firmware, the
+    /// publication layout, the root and TTB views and the cache line minimum.
+    fn inputs(b: &Bootstrap, preflight: &Preflight) -> Result<(PublicationLayout, Borrowed, Borrowed, u64), Error> {
         if b.value("firmware-io-policy") != Some("t8112-g14g-v1")
             || b.value_u64("chip") != Some(0x8112)
             || b.value_u64("firmware-major") != Some(13)
@@ -1009,39 +1125,19 @@ impl Uat {
             layout.ttbs_base,
             layout.ttbs_size,
         )?;
-        let memory = NativeMemory::new(
-            layout.dma,
-            b.value_u64("cpu-data-cache-line-min")
-                .ok_or(Error::NotFound)?,
-        )?;
+        let minimum = b.value_u64("cpu-data-cache-line-min").ok_or(Error::NotFound)?;
+        Ok((layout, root, ttbs, minimum))
+    }
+    pub fn prepare(b: &Bootstrap, preflight: &Preflight) -> Result<Self, Error> {
+        let (layout, root, ttbs, minimum) = Self::inputs(b, preflight)?;
+        let memory = NativeMemory::new(layout.dma, minimum)?;
         let tables = Tables::new(memory)?;
         Ok(Self {
             tables,
             layout,
             root,
             ttbs,
-            arenas: [
-                Arena {
-                    next: 0xffffffa000000000,
-                    end: 0xffffffa600000000,
-                },
-                Arena {
-                    next: 0xffffffa800000000,
-                    end: 0xffffffaa00000000,
-                },
-                Arena {
-                    next: 0xffffffaa00000000,
-                    end: 0xffffffac00000000,
-                },
-                Arena {
-                    next: 0xffffffae00000000,
-                    end: 0xffffffae10000000,
-                },
-                Arena {
-                    next: 0xffffffa600000000,
-                    end: 0xffffffa800000000,
-                },
-            ],
+            arenas: ARENAS.map(|(next, end)| Arena { next, end }),
             buffers: Vec::new(),
             io_addresses: None,
             published: false,
@@ -1051,6 +1147,156 @@ impl Uat {
             execution: None,
             clients: client::Clients::new(),
         })
+    }
+    /// The epoch's address translation for the next run (RESTART.md): the client ledger, every block, the
+    /// table pages, the arenas' cursors, the firmware buffers and the owner's execution space. Only a
+    /// published, healthy UAT with a settled ledger goes.
+    /// What keeps this UAT from going to the next run now, for the log; None when it can.
+    pub(crate) fn not_ready_to_hand_over(&self) -> Option<&'static str> {
+        if !self.published || !self.graph_ready {
+            Some("the UAT is not published")
+        } else if self.poisoned {
+            Some("the UAT is poisoned")
+        } else {
+            self.clients.unsettled()
+        }
+    }
+    pub(crate) fn export(&self, out: &mut Writer) -> Result<(), Error> {
+        if !self.published || self.poisoned || !self.graph_ready {
+            return Err(Error::Busy);
+        }
+        self.clients.export(out)?;
+        self.tables.memory.export(out);
+        out.u64(self.tables.pages.len() as u64);
+        for page in &self.tables.pages {
+            out.u64(page.physical).u64(page.level.into());
+        }
+        out.u64(self.tables.lower).u64(self.tables.upper_l2);
+        for arena in &self.arenas {
+            out.u64(arena.next).u64(arena.end);
+        }
+        out.u64(self.buffers.len() as u64);
+        for buffer in &self.buffers {
+            write_buffer(out, buffer);
+        }
+        match &self.io_addresses {
+            Some(addresses) => {
+                out.u64(1);
+                for address in addresses {
+                    out.u64(address.raw());
+                }
+            }
+            None => {
+                out.u64(0);
+            }
+        }
+        out.u64(self.publication_attempted.into());
+        match &self.execution {
+            Some(execution) => {
+                out.u64(1).u64(execution.lower).u64(execution.attempted.into()).u64(execution.published.into());
+                for arena in &execution.arenas {
+                    out.u64(arena.next).u64(arena.end);
+                }
+                out.u64(execution.buffers.len() as u64);
+                for buffer in &execution.buffers {
+                    write_buffer(out, buffer);
+                }
+            }
+            None => {
+                out.u64(0);
+            }
+        }
+        Ok(())
+    }
+    /// The previous run's UAT, as `export` wrote it, on this run's bootstrap. The tables stay where the
+    /// firmware already reads them; nothing is published again.
+    pub fn adopt(b: &Bootstrap, preflight: &Preflight, from: &mut Reader) -> Result<Self, Error> {
+        let (layout, root, ttbs, minimum) = Self::inputs(b, preflight)?;
+        let field = |value: Option<u64>| value.ok_or(Error::InvalidArgs);
+        let count = |value: Option<u64>, limit: usize| {
+            usize::try_from(field(value)?).ok().filter(|n| *n <= limit).ok_or(Error::InvalidArgs)
+        };
+        let clients = client::Clients::adopt(from)?;
+        let memory = NativeMemory::adopt(layout.dma, minimum, from)?;
+        let mut pages = Vec::new();
+        for _ in 0..count(from.u64(), memory.blocks.len())? {
+            let (physical, level) = (field(from.u64())?, field(from.u64())?);
+            memory.block(physical, 0, PAGE)?;
+            pages.push(TablePage { physical, level: u8::try_from(level).map_err(|_| Error::InvalidArgs)? });
+        }
+        // The preflight followed only the granted tables: each link it found out of them must be a page handed over.
+        for &child in &preflight.owned_links[..preflight.owned_link_count] {
+            if !pages.iter().any(|page| page.physical == child) {
+                println!("agx uat: adopted tables link {child:#x}, which no handed-over table page is");
+                return Err(Error::AccessDenied);
+            }
+        }
+        let (lower, upper_l2) = (field(from.u64())?, field(from.u64())?);
+        if !pages.iter().any(|page| page.physical == lower) || !pages.iter().any(|page| page.physical == upper_l2) {
+            return Err(Error::InvalidArgs);
+        }
+        let mut arenas = ARENAS.map(|(next, end)| Arena { next, end });
+        for (arena, (first, end)) in arenas.iter_mut().zip(ARENAS) {
+            *arena = read_arena(from, first, end)?;
+        }
+        let mut buffers = Vec::new();
+        for _ in 0..count(from.u64(), memory.blocks.len())? {
+            buffers.push(read_buffer(&memory, from)?);
+        }
+        let io_addresses = match field(from.u64())? {
+            0 => None,
+            1 => {
+                let mut addresses = [GpuVa::new(0).map_err(|_| Error::InvalidArgs)?; 12];
+                for address in &mut addresses {
+                    *address = GpuVa::new(field(from.u64())?).map_err(|_| Error::InvalidArgs)?;
+                }
+                Some(addresses)
+            }
+            _ => return Err(Error::InvalidArgs),
+        };
+        let publication_attempted = field(from.u64())? != 0;
+        let execution = match field(from.u64())? {
+            0 => None,
+            1 => {
+                let lower = field(from.u64())?;
+                let (attempted, published) = (field(from.u64())? != 0, field(from.u64())? != 0);
+                let first = [(EXECUTION_USC_BASE + 0x10000, EXECUTION_USC_BASE + (1 << 32)), (0x1500000000, 0x1600000000)];
+                let arenas = [read_arena(from, first[0].0, first[0].1)?, read_arena(from, first[1].0, first[1].1)?];
+                let mut buffers = Vec::new();
+                for _ in 0..count(from.u64(), memory.blocks.len())? {
+                    buffers.push(read_buffer(&memory, from)?);
+                }
+                Some(Execution { lower, arenas, buffers, attempted, published })
+            }
+            _ => return Err(Error::InvalidArgs),
+        };
+        Ok(Self {
+            tables: Tables { memory, pages, lower, upper_l2 },
+            layout,
+            root,
+            ttbs,
+            arenas,
+            buffers,
+            io_addresses,
+            published: true,
+            publication_attempted,
+            poisoned: false,
+            graph_ready: true,
+            execution,
+            clients,
+        })
+    }
+    /// A firmware buffer this UAT recorded, by its GPU address: how the graph and RTKit find theirs again in
+    /// an adopted UAT.
+    /// The graph and RTKit record `gpu_address()`, the canonical form, so an upper-half buffer is found by either
+    /// (results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1243: by its raw address only, the graph's first buffer
+    /// was not found and the adoption stopped at TablesPrepared).
+    pub(crate) fn recorded(&self, address: u64) -> Result<Buffer, Error> {
+        self.buffers
+            .iter()
+            .find(|buffer| buffer.address.canonical() == address || buffer.address.raw() == address)
+            .copied()
+            .ok_or(Error::InvalidArgs)
     }
     pub fn published(&self) -> bool {
         self.published

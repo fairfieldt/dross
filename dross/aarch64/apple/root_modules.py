@@ -8,7 +8,8 @@ PREFIX = 'usr/lib/dross/modules/'
 # These have no init-side special-name dispatch. init and unixd must remain boot modules.
 APPLE_SERVICES = ('apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog')
 # Wi-Fi's owners, relocated as well when a desktop includes them.
-WIFI_SERVICES = ('apple-pmgr', 'apple-pinctrl', 'apple-pcie-link', 'apple-audio-cutoff-low-check', 'wifi-control-check')
+WIFI_SERVICES = ('apple-pmgr', 'apple-pinctrl', 'apple-pcie-link', 'apple-audio-cutoff-low-check', 'wifi-control-check',
+                 'apple-bluetoothd', 'bluetooth-control-check')
 # The camera's ISP driver and its service check.
 CAMERA_SERVICES = ('apple-isp', 'camera-check')
 # The internal SSD's boot partition (DROSSBOOT): its storage owner and the boot-slot updater.
@@ -112,5 +113,5 @@ def has_service(entries, name):
         member = next((m for m in root.getmembers() if m.name.removeprefix('./') == PREFIX + name), None)
         if member is None or not member.isfile() or member.size == 0:
             return False
-    return any(words[:2] in (['native', '/' + PREFIX + name], ['native-check', '/' + PREFIX + name])
+    return any(words[:2] in (['native', '/' + PREFIX + name], ['native-check', '/' + PREFIX + name], ['service', '/' + PREFIX + name])
                for words in (line.split() for line in entries['init.conf'].decode(errors='replace').splitlines()))

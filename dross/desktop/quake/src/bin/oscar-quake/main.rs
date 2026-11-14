@@ -14,6 +14,7 @@ mod platform;
 mod wsi;
 
 use dross_rt::bootstrap::Bootstrap;
+use oscar_desktop::protocol::UNDERSTANDS_ADJUSTED;
 use oscar_desktop_native::window::Window;
 use oscar_quake::data;
 use std::ffi::{CString, c_char, c_int};
@@ -62,6 +63,15 @@ fn prepare(_: &Bootstrap, directory: &str) -> Result<(), String> {
 #[cfg(target_os = "dross")]
 fn prepare(b: &Bootstrap, _: &str) -> Result<(), String> {
     dross_c_runtime::link();
+    // The engine ends the process itself (Sys_Quit); this line is how a benchmark knows it did (deck/build-desktop.py).
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> c_int;
+    }
+    extern "C" fn quit() {
+        println!("oscar-quake: quit");
+    }
+    // SAFETY: registers a function with no preconditions, run once at exit.
+    unsafe { atexit(quit) };
     if let Err(error) = dross_native_vulkan::initialize(b) {
         println!("oscar-quake: GPU: {error}");
         return Err(String::from("Quake can't use the GPU."));
@@ -76,8 +86,12 @@ fn main() {
     let b = bootstrap();
     let width = b.value_u64("width").map_or(WIDTH, |w| w as u32);
     let height = b.value_u64("height").map_or(HEIGHT, |h| h as u32);
-    let window = Window::open(b.handle("window").expect("window capability"), width, height, "Quake").expect("Quake window");
-    platform::install(window);
+    let understands = if b.value("window-adjusted").is_some() { UNDERSTANDS_ADJUSTED } else { 0 };
+    let window = Window::open_reading(b.handle("window").expect("window capability"), width, height, "Quake", understands)
+        .expect("Quake window");
+    // The server may have made it fit the screen.
+    let (width, height) = window.dimensions();
+    platform::install(window, b.value_u64("window-surfaces").map(|n| n as u32));
     if let Some(stream) = b.handle("audio") {
         audio::install(stream);
     }

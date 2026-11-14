@@ -27,7 +27,7 @@ impl Authority {
     pub fn permits(self, domain: Domain, operation: Operation) -> bool {
         match self {
             Self::Audio => {
-                matches!(domain, Domain::I2c1 | Domain::I2c3 | Domain::AudioDma | Domain::Mca1 | Domain::Mca2)
+                matches!(domain, Domain::I2c1 | Domain::I2c3 | Domain::AudioDma | Domain::Mca1 | Domain::Mca2 | Domain::Mca0)
                     || (domain == Domain::Gpio && operation == Operation::ReadState)
             }
             Self::Wifi => domain == Domain::PcieGp,

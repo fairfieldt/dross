@@ -40,13 +40,14 @@ fn main(boot: Handle) -> i32 {
         Err(error) => println!("virtiod: {name} thread: {error:?}"),
     };
     let (mut disk, mut ethernet, mut display) = (b.handle("disk"), b.handle("ethernet"), b.handle("display"));
-    // A second network device, if there is one, as a second link.
+    // A second network device, if there is one, as a second link; a second block device as a second disk.
     let mut ethernet2 = b.handle("ethernet2");
+    let mut disk2 = b.handle("disk2");
     for index in 0..count {
         let device = Device::new(mapped + index * TRANSPORT_BYTES, irq, first_irq + index as u32, dma);
         match device.id() {
             BLOCK => {
-                if let Some(channel) = disk.take() {
+                if let Some(channel) = disk.take().or_else(|| disk2.take()) {
                     spawn("block", alloc::boxed::Box::new(move || block::run(device, channel)));
                 }
             }

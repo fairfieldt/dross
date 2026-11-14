@@ -20,6 +20,7 @@ from desktop_profile import geometry, phone_configuration
 from fetch_git import fetch as fetch_git
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
+import desktop_graph
 # rv64 is on sys.path for the shared bundle packer, but has a different
 # fetch_tools module. Bind this profile to its own pinned architecture even if
 # another builder has already imported the unqualified module name.
@@ -44,6 +45,10 @@ def main():
     args = parser.parse_args()
     if bool(args.browser) != bool(args.browser_roots):
         parser.error('--browser and --browser-roots go together')
+    # Every hallow image carries the whole catalog: its base is never built without the browser.
+    if args.platform == 'hallow' and not args.browser:
+        parser.error('a hallow base carries the whole catalog: give --browser ELF (desktop/browser/tools/build-m2.py '
+                     '--bin oscar-browser-window) and --browser-roots PEM')
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
         parser.error('--source-sha must be a full lowercase Git SHA')
     if not os.environ.get('MESA') or not os.environ.get('QUAKE_DATA'):
@@ -91,57 +96,14 @@ def main():
     run(['sh', 'desktop/fonts/fetch.sh'])
     native = ROOT / 'target/aarch64-unknown-none/release'
     desktop = ROOT / 'desktop/target/aarch64-unknown-none/release'
-    fonts = (sorted((ROOT / 'desktop/fonts').glob('*.ttf')) + sorted((ROOT / 'desktop/fonts').glob('*.otf'))
-             + sorted((ROOT / 'desktop/fonts/cjk').glob('*.otf')))
-    font_args = ' '.join(f'@/usr/share/fonts/{p.name}=file/{p.name}' for p in fonts)
-    # The launcher gets the listed apps' programs; the tray, unlisted, runs as a service of its own.
-    unlisted = {e.program for e in shipped.entries if not e.listed}
-    grants = '@module/apps.conf=apps ' + ' '.join(f'@module/{n}=module/{n}' for n in sorted(apps) if n not in unlisted)
-    # The browser gets copies of exactly these read-only assets, checked against their lengths and hashes.
-    browser_assets = [('tls-roots.pem', args.browser_roots, 'asset/tls-roots', 'tls-roots'),
-                      ('NotoSans-Regular.ttf', ROOT / 'desktop/fonts/NotoSans-Regular.ttf', 'font/noto-sans', 'noto-sans'),
-                      ('NotoSans-Bold.ttf', ROOT / 'desktop/fonts/NotoSans-Bold.ttf', 'font/noto-sans-bold', 'noto-sans-bold')] if args.browser else []
-    browser = ''
-    if args.browser:
-        browser = ' @resolver=grant/oscar-browser-window/resolver %gpu-software=1'
-        for name, path, role, key in browser_assets:
-            data = path.read_bytes()
-            assert 0 < len(data) <= 1 << 20, path
-            kind = 'asset' if role.startswith('asset/') else 'font'
-            browser += (f' @module/{name}={role} %{kind}-bytes/{key}={len(data)}'
-                        f' %{kind}-sha256/{key}={hashlib.sha256(data).hexdigest()}')
-    conf = f'''channel disk
-channel seat
-channel launch
-channel fsadmin
-channel services
-channel fsready
-channel ethernet
-channel netready
-channel netadmin
-{'channel resolver' + chr(10) if args.browser else ''}mount root /disk
-netservice netservice
-channel tray
-channel trayview
-broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop %rules/desktop=files:files,source:files,net/connect:network @trayview=view/tray %rules/tray=files:files,net/connect:network
-native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @disk=disk @ethernet=ethernet @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
-native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home %source-root=/home %epoch=$boot-epoch
-native unix-netd @ethernet=ethernet @netservice=service @netadmin=services @netready=ready{' @resolver=native/resolver %dns-server=10.0.2.3' if args.browser else ''}
-require fsready 60000 7265616479
-check /bin/busybox 0 mkdir -p /disk/.tailscale
-check /bin/busybox 0 chmod 700 /disk/.tailscale
-start /bin/busybox sh /etc/tailscale.sh
-native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @tray=tray %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
-native oscar-launcher @launch=windowd @services=services {grants} {font_args} {shipped.launcher_grants()} {shipped.launcher_values()} %start=terminal %proxy=127.0.0.1:1055 %source-path=/disk/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe{browser}
-TRAY
-check /bin/busybox 0 echo DROSS_SOURCE_SHA={args.source_sha}
-check /bin/busybox 0 uname -m
-sleep 604800000
-reboot
-'''
-    # The taskbar's status icons, run as a service so a new build can replace them on a running desktop. A touch
-    # shell has no taskbar to show them on.
-    conf = conf.replace('TRAY\n', '' if display else f'service oscar-tray @tray=tray @trayview=services {font_args}\n')
+    browser_assets = ({'tls-roots.pem': args.browser_roots, 'NotoSans-Regular.ttf': ROOT / 'desktop/fonts/NotoSans-Regular.ttf',
+                       'NotoSans-Bold.ttf': ROOT / 'desktop/fonts/NotoSans-Bold.ttf'} if args.browser else {})
+    browser = desktop_graph.browser_words({n: p.read_bytes() for n, p in browser_assets.items()}) if args.browser else ''
+    # The one desktop graph, with this platform's devices (desktop/oscar/platforms/aarch64.toml).
+    inputs = {'browser'} if args.browser else set()
+    conf = desktop_graph.init_conf('aarch64', source_sha=args.source_sha, inputs=inputs,
+                                   features={'browser'} if args.browser else set(), launcher_extra=browser.strip(),
+                                   catalog=args.platform, packs=True)
     if display:
         conf = phone_configuration(conf, display)
         conf = conf.replace('require fsready 60000 7265616479\n',
@@ -164,26 +126,52 @@ reboot
         programs[name] = {'bytes': path.stat().st_size,
                           'sha256': hashlib.file_digest(path.open('rb'), 'sha256').hexdigest()}
     rootfs = out / 'rootfs.tar'
+    # The catalog's command-line tools (curl, iperf3, ping...), in place of any the base root has at those places.
+    tools = app_catalog.tool_root(args.platform)
+    replaced = set(tools[0]) | set(tools[1])
     with tarfile.open(rootfs, 'w', format=tarfile.PAX_FORMAT) as archive:
         with tarfile.open(unix / 'rootfs.tar') as base:
             profile_loader = base.extractfile('lib/ld-musl-aarch64.so.1').read()
             for member in base:
-                archive.addfile(member, base.extractfile(member) if member.isfile() else None)
+                if member.name.removeprefix('./') not in replaced:
+                    archive.addfile(member, base.extractfile(member) if member.isfile() else None)
+        app_catalog.add_tools(archive, args.platform, tools)
+        # Tailscale in /usr/bin, as on x86: /oscar is the programs folder.
         for program, path in tailnet.items():
-            archive.add(path, arcname='oscar/bin/' + program)
-        archive.add(ROOT / 'desktop/oscar/tailscale.sh', arcname='etc/tailscale.sh')
+            archive.add(path, arcname='usr/bin/' + program)
+        script = (ROOT / 'desktop/oscar/tailscale.sh').read_bytes().replace(b'/oscar/bin/', b'/usr/bin/')
+        entry = tarfile.TarInfo('etc/tailscale.sh')
+        entry.size, entry.mode = len(script), 0o755
+        archive.addfile(entry, io.BytesIO(script))
+        # tools/ship.py's side of the machine: the programs folder on the data disk at /oscar, and what this is.
+        link = tarfile.TarInfo('oscar')
+        link.type, link.linkname, link.mode = tarfile.SYMTYPE, '/disk' + desktop_graph.PROGRAMS_ROOT, 0o777
+        archive.addfile(link)
+        identity = desktop_graph.record(args.platform, inputs)
+        entry = tarfile.TarInfo('etc/dross-platform')
+        entry.size, entry.mode = len(identity), 0o644
+        archive.addfile(entry, io.BytesIO(identity))
         # The shell's `open APP`: the user's session starts it (desktop/oscar/open.sh, unixd's /dev/open/APP).
         archive.add(ROOT / 'desktop/oscar/open.sh', arcname='usr/bin/open')
+        # SSH whenever the network can take it, started before the disk is waited for (desktop_graph).
+        archive.add(ROOT / 'desktop/oscar/sshd-loop.sh', arcname='etc/sshd-loop.sh')
+        archive.add(ROOT / 'desktop/oscar/booted-ok.sh', arcname='etc/booted-ok.sh')
+        archive.add(ROOT / 'desktop/oscar/close.sh', arcname='usr/bin/close')
+        for name, path in desktop_graph.unix_tools('aarch64', out).items():
+            archive.add(path, arcname=name)
         state = tarfile.TarInfo('var/lib/tailscale')
         state.type = tarfile.SYMTYPE
-        state.linkname = '/disk/.tailscale'
+        state.linkname = desktop_graph.tailscale_state(args.platform)
         state.mode = 0o777
         archive.addfile(state)
         for name in ['freedoom1.wad', 'COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
             archive.add(ROOT / 'desktop/target/freedoom' / name,
                         arcname=name if name.endswith('.wad') else 'usr/share/licenses/freedoom/' + name)
-        for font in fonts:
-            archive.add(font, arcname='usr/share/fonts/' + font.name)
+        # The fonts, once: one pack the launcher and the tray are given.
+        fonts = desktop_graph.fonts_pack()
+        entry = tarfile.TarInfo(desktop_graph.FONTS_PACK)
+        entry.mode, entry.size = 0o644, len(fonts)
+        archive.addfile(entry, io.BytesIO(fonts))
         archive.add(mesa / 'usr/lib', arcname='usr/lib',
                     filter=lambda member: None if git_manifest and member.name in git_manifest['files'] and not member.isdir() else member)
         if git_archive:
@@ -214,7 +202,13 @@ reboot
             archive.add(notices, arcname='usr/share/licenses/mesa/licenses')
     modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'), ('apps.conf', apps_conf)]
     modules += sorted(shipped.grant_files.items())
-    modules += [(name, path.resolve()) for name, path, _, _ in browser_assets]
+    modules += [(name, Path(path).resolve()) for name, path in browser_assets.items()]
+    # The launcher's programs as one pack (desktop_graph.launcher_packs), in place of a module each.
+    packed = desktop_graph.launcher_packs(args.platform, dict(modules), inputs)
+    name = desktop_graph.PROGRAMS_PACK
+    (out / name).write_bytes(packed[name])
+    packed[name] = out / name
+    modules = list(packed.items())
     pack(out / 'desktop.bundle', modules)
     shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')
     disk = out / 'data.img'
@@ -245,7 +239,7 @@ reboot
                 'programs': programs,
                 'apps': app_catalog.record(args.platform, {n: p.read_bytes() for n, p in apps.items()}, args.source_sha,
                                            app_catalog.protocol_version(), {'browser'} if args.browser else ()),
-                'browser_assets': {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path, _, _ in browser_assets},
+                'browser_assets': {name: hashlib.sha256(Path(path).read_bytes()).hexdigest() for name, path in browser_assets.items()},
                 'tailnet': json.loads((out / 'tailnet/manifest.json').read_text()),
                 'files': {p.name: {'sha256': hashlib.file_digest(p.open('rb'), 'sha256').hexdigest(),
                                    'bytes': p.stat().st_size}

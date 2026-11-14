@@ -63,7 +63,8 @@ fn exchange<T: Transport>(
             .max(transport.clock().saturating_add(RPC_MARGIN_NS)),
         _ => transport.clock().saturating_add(RPC_MARGIN_NS),
     };
-    let deadline = deadline_limit.map_or(deadline, |limit| deadline.min(limit));
+    // A caller's own deadline (a final close's) stands for the request, rather than one RPC margin from now.
+    let deadline = deadline_limit.unwrap_or(deadline);
     if deadline <= transport.clock() {
         return Err(Error::NO_DEVICE);
     }

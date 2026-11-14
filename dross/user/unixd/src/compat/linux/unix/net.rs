@@ -17,6 +17,27 @@ pub fn register(channel: Arc<ChannelEnd>) -> Result<(), dross_abi::Error> {
     *service = Some(channel);
     Ok(())
 }
+/// A new channel to netd's ONET service: `ONET`, `kind` and three zero bytes, then `payload`, with the other end. This end.
+pub(super) fn open(kind: u8, payload: &[u8]) -> Result<Arc<ChannelEnd>, Errno> {
+    let service = SERVICE.lock().clone().ok_or(EAFNOSUPPORT)?;
+    let (endpoint, b) = ChannelEnd::try_pair().map_err(|_| ENOMEM)?;
+    let mut request = alloc::vec![b'O', b'N', b'E', b'T', kind, 0, 0, 0];
+    request.extend_from_slice(payload);
+    service
+        .write(Message::new(request, alloc::vec![Entry::new(Object::Channel(b))]))
+        .map_err(|_| EAGAIN)?;
+    Ok(endpoint)
+}
+/// What SO_SNDBUF and SO_RCVBUF read as before a program sets them: netd's TCP window, 1 MiB.
+const BUFFER_DEFAULT: u64 = 1 << 20;
+/// SO_SNDBUF, SO_RCVBUF and their FORCE forms: which of `Socket::buffers`.
+fn buffer_option(level: u64, name: u64) -> Option<usize> {
+    match (level, name) {
+        (1, 7) | (1, 32) => Some(0),
+        (1, 8) | (1, 33) => Some(1),
+        _ => None,
+    }
+}
 /// Compatibility flags for reuse and UDP; TCP settings go to the real engine.
 fn option_bit(level: u64, name: u64, datagram: bool) -> Option<u32> {
     match (level, name) {
@@ -41,6 +62,71 @@ fn tcp_option(level: u64, name: u64, datagram: bool) -> Option<u32> {
         _ => None,
     }
 }
+/// Linux's `struct tcp_info` through `tcpi_snd_wnd` (include/uapi/linux/tcp.h), as kernels before `tcpi_rcv_wnd`
+/// returned it. Programs pass their own size and read what was filled.
+const TCP_INFO_BYTES: usize = 232;
+/// Netd's TCP info record (ONET opcode 18) as `struct tcp_info`: zero, then what the record has. `tcpi_retransmits`
+/// stays 0: Linux counts unrecovered timeouts of the current segment there, which netd doesn't report; the total is
+/// `tcpi_total_retrans`. Counters wrap at 32 bits, as Linux's do.
+fn linux_tcp_info(record: &[u8]) -> Option<[u8; TCP_INFO_BYTES]> {
+    if record.len() < 56 {
+        return None;
+    }
+    let u32_at = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+    let u64_at = |at: usize| u64::from_le_bytes(record[at..at + 8].try_into().unwrap());
+    let mut info = [0; TCP_INFO_BYTES];
+    info[0] = record[0]; // tcpi_state
+    info[1] = record[1]; // tcpi_ca_state
+    for (offset, value) in [
+        (8, u32_at(4)),           // tcpi_rto
+        (16, u32_at(16)),         // tcpi_snd_mss
+        (20, u32_at(20)),         // tcpi_rcv_mss
+        (68, u32_at(8)),          // tcpi_rtt
+        (72, u32_at(12)),         // tcpi_rttvar
+        (76, u32_at(28)),         // tcpi_snd_ssthresh
+        (80, u32_at(24)),         // tcpi_snd_cwnd
+        (100, u64_at(32) as u32), // tcpi_total_retrans
+        (136, u64_at(40) as u32), // tcpi_segs_out
+        (140, u64_at(48) as u32), // tcpi_segs_in
+    ] {
+        info[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    Some(info)
+}
+/// Which Linux socket: AF_INET stream or datagram, or ICMP echo as a ping socket (SOCK_DGRAM, IPPROTO_ICMP) or a raw
+/// one (SOCK_RAW, IPPROTO_ICMP). Both ICMP kinds are netd echo sockets; a raw one gets its identifier from the first
+/// request the program sends, and its replies with an IPv4 header in front.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Tcp,
+    Udp,
+    Ping,
+    Raw,
+}
+/// ICMP echo request and its header, the only ICMP messages these sockets send.
+const ECHO_REQUEST: u8 = 8;
+const ICMP_HEADER: usize = 8;
+const IPV4_HEADER: usize = 20;
+/// The IPv4 header in front of a reply a raw socket reads, as Linux's would be. Netd doesn't say what the reply's TTL
+/// was; 64 is what Linux and Netstack3 send with.
+fn ipv4_header(source: &[u8], destination: &[u8], length: usize) -> [u8; IPV4_HEADER] {
+    let mut h = [0u8; IPV4_HEADER];
+    h[0] = 0x45;
+    h[2..4].copy_from_slice(&((IPV4_HEADER + length).min(0xffff) as u16).to_be_bytes());
+    h[8] = 64;
+    h[9] = 1;
+    h[12..16].copy_from_slice(source);
+    h[16..20].copy_from_slice(destination);
+    let mut sum = 0u32;
+    for pair in h.chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    h[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    h
+}
 pub struct Socket {
     endpoint: Arc<ChannelEnd>,
     busy: WaitCell<bool>,
@@ -50,10 +136,22 @@ pub struct Socket {
     write_timeout: AtomicU64,
     /// Which options in `option_bit` a program has turned on. Nothing acts on them; they read back as on Linux.
     options: core::sync::atomic::AtomicU32,
-    /// UDP rather than TCP.
+    /// SO_SNDBUF and SO_RCVBUF as a program set them, or zero. netd sizes its own windows (up to `BUFFER_DEFAULT`);
+    /// these read back doubled, as on Linux, so programs that set them (iperf3) go on.
+    buffers: [AtomicU64; 2],
+    /// SO_MARK, which root may set. Only policy routing reads a mark, and netd has none, so it changes nothing, as on a
+    /// Linux machine without fwmark rules; tailscaled marks its own sockets this way when it runs with a TUN device.
+    mark: core::sync::atomic::AtomicU32,
+    kind: Kind,
+    /// Anything but TCP: whole messages, each sent to and received from an address.
     datagram: bool,
-    /// A connected UDP socket's peer, which the kernel keeps.
+    /// A connected datagram socket's peer, which the kernel keeps.
     peer: Mutex<Option<Vec<u8>>>,
+    /// Accepted from another machine: bytes read from or sent to it are remote traffic (qemu::remote_traffic).
+    remote: AtomicBool,
+    /// A raw socket's bound address, which netd hears with the first request's identifier; `bound` once it has.
+    raw_local: Mutex<Option<Vec<u8>>>,
+    bound: AtomicBool,
 }
 struct Guard<'a>(&'a WaitCell<bool>);
 impl Drop for Guard<'_> {
@@ -62,7 +160,7 @@ impl Drop for Guard<'_> {
     }
 }
 impl Socket {
-    fn with_endpoint(endpoint: Arc<ChannelEnd>, datagram: bool) -> Self {
+    pub(super) fn with_endpoint(endpoint: Arc<ChannelEnd>, kind: Kind) -> Self {
         Self {
             endpoint,
             busy: WaitCell::new(false),
@@ -70,28 +168,39 @@ impl Socket {
             read_timeout: AtomicU64::new(0),
             write_timeout: AtomicU64::new(0),
             options: core::sync::atomic::AtomicU32::new(0),
-            datagram,
+            buffers: [AtomicU64::new(0), AtomicU64::new(0)],
+            mark: core::sync::atomic::AtomicU32::new(0),
+            kind,
+            datagram: kind != Kind::Tcp,
             peer: Mutex::new(None),
+            remote: AtomicBool::new(false),
+            raw_local: Mutex::new(None),
+            bound: AtomicBool::new(false),
         }
     }
-    fn new(datagram: bool) -> Result<Arc<Self>, Errno> {
-        let service = SERVICE.lock().clone().ok_or(EAFNOSUPPORT)?;
-        let (endpoint, b) = ChannelEnd::try_pair().map_err(|_| ENOMEM)?;
-        service
-            .write(Message::new(
-                if datagram {
-                    b"ONET\x02\0\0\0".to_vec()
-                } else {
-                    b"ONET\x01\0\0\0".to_vec()
-                },
-                alloc::vec![Entry::new(Object::Channel(b))],
-            ))
-            .map_err(|_| EAGAIN)?;
-        let socket = Arc::new(Self::with_endpoint(endpoint, datagram));
+    fn icmp(&self) -> bool {
+        matches!(self.kind, Kind::Ping | Kind::Raw)
+    }
+    fn new(kind: Kind) -> Result<Arc<Self>, Errno> {
+        let endpoint = open(
+            match kind {
+                Kind::Tcp => 1,
+                Kind::Udp => 2,
+                Kind::Ping | Kind::Raw => 3,
+            },
+            &[],
+        )?;
+        let socket = Arc::new(Self::with_endpoint(endpoint, kind));
         socket.rpc(0, &[])?;
         Ok(socket)
     }
-    fn rpc(&self, op: u32, bytes: &[u8]) -> Result<Message, Errno> {
+    pub(super) fn endpoint(&self) -> &Arc<ChannelEnd> {
+        &self.endpoint
+    }
+    pub(super) fn dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+    pub(super) fn rpc(&self, op: u32, bytes: &[u8]) -> Result<Message, Errno> {
         if self.dead.load(Ordering::Acquire) {
             return Err(5);
         }
@@ -140,7 +249,7 @@ impl Socket {
         // What would let this go on: netd sets it before it answers, so "try again" and the bit agree.
         let wanted = match op {
             4 => SOCKET_READABLE | SOCKET_ERROR,
-            5 | 13 => SOCKET_READABLE | SOCKET_ERROR | SOCKET_HANGUP,
+            5 | 13 | 17 => SOCKET_READABLE | SOCKET_ERROR | SOCKET_HANGUP,
             _ => SOCKET_WRITABLE | SOCKET_ERROR | SOCKET_HANGUP,
         };
         loop {
@@ -185,6 +294,27 @@ impl Socket {
         if request[4..8] == [0; 4] {
             request[4..8].copy_from_slice(&[127, 0, 0, 1]);
         }
+        if self.icmp() {
+            // Only echo requests: the kernel sends other ICMP messages itself.
+            if bytes.len() < ICMP_HEADER || bytes[0] != ECHO_REQUEST || bytes[1] != 0 {
+                return Err(EINVAL);
+            }
+            if self.kind == Kind::Raw && !self.bound.load(Ordering::Acquire) {
+                // The program matches replies by the identifier it chose, so the socket takes that one.
+                let mut local = self.raw_local.lock();
+                if !self.bound.load(Ordering::Acquire) {
+                    let mut name = local.clone().unwrap_or_else(|| {
+                        let mut any = alloc::vec![0u8; 16];
+                        any[0] = 2;
+                        any
+                    });
+                    name[2..4].copy_from_slice(&bytes[4..6]);
+                    self.rpc(1, &name)?;
+                    self.bound.store(true, Ordering::Release);
+                    *local = None;
+                }
+            }
+        }
         request.extend_from_slice(&bytes[..bytes.len().min(60 * 1024)]);
         let reply = self.retry(12, &request, nonblocking, &self.write_timeout)?;
         Ok(u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as usize)
@@ -196,22 +326,46 @@ impl Socket {
         nonblocking: bool,
         peek: bool,
     ) -> Result<(Vec<u8>, Vec<u8>), Errno> {
-        let mut request = (len.min(60 * 1024) as u32).to_le_bytes().to_vec();
+        // A raw socket's reader wants an IPv4 header first, which this makes.
+        let room = if self.kind == Kind::Raw {
+            len.saturating_sub(IPV4_HEADER)
+        } else {
+            len
+        };
+        let mut request = (room.min(60 * 1024) as u32).to_le_bytes().to_vec();
         request.extend_from_slice(&u32::from(peek).to_le_bytes());
         let peer = self.peer.lock().clone();
+        // An echo reply comes with the address it was sent to, after its sender's.
+        let (op, data) = if self.icmp() { (17, 40) } else { (13, 24) };
         loop {
-            let reply = self.retry(13, &request, nonblocking, &self.read_timeout)?;
+            let reply = self.retry(op, &request, nonblocking, &self.read_timeout)?;
             let address = reply.bytes.get(8..24).ok_or(5i64)?.to_vec();
-            if peer.as_ref().is_some_and(|peer| *peer != address) {
+            let message = reply.bytes.get(data..).ok_or(5i64)?;
+            // An ICMP socket's peer is only an address: the port it was given means nothing.
+            let other = |peer: &Vec<u8>| {
+                if self.icmp() {
+                    peer[4..8] != address[4..8]
+                } else {
+                    *peer != address
+                }
+            };
+            if peer.as_ref().is_some_and(other) {
                 // Peeking would find the same one again, so take it to get past it.
                 if peek {
                     let mut take = request.clone();
                     take[4..].fill(0);
-                    let _ = self.rpc(13, &take);
+                    let _ = self.rpc(op, &take);
                 }
                 continue;
             }
-            return Ok((address, reply.bytes[24..].to_vec()));
+            if self.kind == Kind::Raw {
+                let mut packet =
+                    ipv4_header(&address[4..8], &reply.bytes[28..32], message.len()).to_vec();
+                packet.extend_from_slice(message);
+                packet.truncate(len);
+                return Ok((address, packet));
+            }
+            return Ok((address, message.to_vec()));
         }
     }
     pub fn read(&self, len: usize, nonblocking: bool, peek: bool) -> Result<Vec<u8>, Errno> {
@@ -222,10 +376,11 @@ impl Socket {
         }
         let mut request = (len.min(60 * 1024) as u32).to_le_bytes().to_vec();
         request.extend_from_slice(&u32::from(peek).to_le_bytes());
-        Ok(self
-            .retry(5, &request, nonblocking, &self.read_timeout)?
-            .bytes[8..]
-            .to_vec())
+        let data = self.retry(5, &request, nonblocking, &self.read_timeout)?.bytes[8..].to_vec();
+        if !data.is_empty() && self.remote.load(Ordering::Relaxed) {
+            crate::qemu::remote_traffic();
+        }
+        Ok(data)
     }
     pub fn write(&self, bytes: &[u8], nonblocking: bool) -> Result<usize, Errno> {
         if self.datagram {
@@ -238,7 +393,12 @@ impl Socket {
             nonblocking,
             &self.write_timeout,
         )?;
-        Ok(u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as usize)
+        let written = u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as usize;
+        // Sent and accepted by the network service: on a dead link its buffers fill and this stops.
+        if written != 0 && self.remote.load(Ordering::Relaxed) {
+            crate::qemu::remote_traffic();
+        }
+        Ok(written)
     }
     fn timeout_option(&self, level: u64, name: u64) -> Option<&AtomicU64> {
         match (level, name) {
@@ -275,9 +435,11 @@ pub(super) struct Interface {
     pub prefix: u8,
     pub mtu: u32,
     pub address: [u8; 4],
+    /// The default route's next hop, zero if none.
+    pub gateway: [u8; 4],
 }
 pub(super) fn interface() -> Option<Interface> {
-    let reply = Socket::new(true).ok()?.rpc(14, &[]).ok()?;
+    let reply = Socket::new(Kind::Udp).ok()?.rpc(14, &[]).ok()?;
     let info: &[u8; 20] = reply.bytes.get(8..)?.try_into().ok()?;
     Some(Interface {
         mac: info[..6].try_into().ok()?,
@@ -285,6 +447,7 @@ pub(super) fn interface() -> Option<Interface> {
         prefix: info[7],
         mtu: u32::from_le_bytes(info[8..12].try_into().ok()?),
         address: info[12..16].try_into().ok()?,
+        gateway: info[16..20].try_into().ok()?,
     })
 }
 fn get(p: &Process, fd: u64) -> Result<Arc<Socket>, Errno> {
@@ -303,6 +466,18 @@ fn address(p: &Process, ptr: u64, len: u64) -> Result<Vec<u8>, Errno> {
     }
     Ok(bytes)
 }
+/// A peer address (sockaddr_in or sockaddr_in6) that isn't this machine's loopback.
+fn remote_peer(address: &[u8]) -> bool {
+    match address.get(..2).map(|f| u16::from_le_bytes([f[0], f[1]])) {
+        Some(2) => address.get(4).is_some_and(|&first| first != 127),
+        Some(10) => address.get(8..24).is_some_and(|ip| {
+            let loopback = ip[..15].iter().all(|&b| b == 0) && ip[15] == 1;
+            let mapped_loopback = ip[..10].iter().all(|&b| b == 0) && ip[10..12] == [0xff, 0xff] && ip[12] == 127;
+            !loopback && !mapped_loopback
+        }),
+        _ => false,
+    }
+}
 pub(super) fn address_out(p: &Process, ptr: u64, len: u64, bytes: &[u8]) -> R {
     if ptr != 0 {
         let capacity = read_u32(p, len)? as usize;
@@ -314,14 +489,18 @@ pub(super) fn address_out(p: &Process, ptr: u64, len: u64, bytes: &[u8]) -> R {
 pub fn dispatch(p: &Arc<Process>, n: u64, a: [u64; 6]) -> Option<R> {
     if n == 41 && a[0] == 2 {
         return Some((|| {
-            let datagram = match (a[1] & 15, a[2]) {
-                (1, 0 | 6) => false,
-                (2, 0 | 17) => true,
+            let kind = match (a[1] & 15, a[2]) {
+                (1, 0 | 6) => Kind::Tcp,
+                (2, 0 | 17) => Kind::Udp,
+                // Ping sockets are for everyone, as if net.ipv4.ping_group_range held every group.
+                (2, 1) => Kind::Ping,
+                (3, 1) if state(p).credentials.lock().uid[1] == 0 => Kind::Raw,
+                (3, _) if state(p).credentials.lock().uid[1] != 0 => return Err(EPERM),
                 _ => return Err(93),
             };
             linux(p).files.insert(
                 super::super::fs::File::new(
-                    super::super::fs::Kind::Net(Socket::new(datagram)?),
+                    super::super::fs::Kind::Net(Socket::new(kind)?),
                     a[1] as u32 & 0x800,
                 ),
                 a[1] & 0x80000 != 0,
@@ -339,6 +518,20 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
     let nb = file.nonblocking();
     match n {
         299 | 307 => many(p, n, a),
+        49 if socket.kind == Kind::Raw => {
+            // Bound for real at the first send, which brings the identifier.
+            let address = address(p, a[1], a[2])?;
+            if socket.bound.load(Ordering::Acquire) {
+                return Err(EINVAL);
+            }
+            *socket.raw_local.lock() = Some(address);
+            Ok(0)
+        }
+        // A ping socket's port is its ICMP identifier, which needs no privilege.
+        49 if socket.kind == Kind::Ping => {
+            socket.rpc(1, &address(p, a[1], a[2])?)?;
+            Ok(0)
+        }
         49 => {
             let address = address(p, a[1], a[2])?;
             let port = u16::from_be_bytes([address[2], address[3]]);
@@ -376,11 +569,16 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             }
             let reply = socket.retry(4, &[], nb, &socket.read_timeout)?;
             address_out(p, a[1], a[2], &reply.bytes[8..])?;
+            let remote = remote_peer(&reply.bytes[8..]);
+            if remote {
+                crate::qemu::remote_traffic();
+            }
             let endpoint = match reply.handles.into_iter().next().map(|e| e.object) {
                 Some(Object::Channel(ch)) => ch,
                 _ => return Err(5),
             };
-            let accepted = Arc::new(Socket::with_endpoint(endpoint, false));
+            let accepted = Arc::new(Socket::with_endpoint(endpoint, Kind::Tcp));
+            accepted.remote.store(remote, Ordering::Relaxed);
             linux(p).files.insert(
                 super::super::fs::File::new(
                     super::super::fs::Kind::Net(accepted),
@@ -479,6 +677,12 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     Ordering::Relaxed,
                 );
                 Ok(0)
+            } else if let Some(which) = buffer_option(a[1], a[2]) {
+                if a[4] < 4 {
+                    return Err(EINVAL);
+                }
+                socket.buffers[which].store(u64::from(read_u32(p, a[3])?), Ordering::Relaxed);
+                Ok(0)
             } else if let Some(option) = tcp_option(a[1], a[2], socket.datagram) {
                 if a[4] < 4 {
                     return Err(EINVAL);
@@ -494,6 +698,16 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     socket.options.fetch_and(!bit, Ordering::Relaxed);
                 }
                 Ok(0)
+            } else if (a[1], a[2]) == (1, 36) {
+                // SO_MARK
+                if state(p).credentials.lock().uid[1] != 0 {
+                    return Err(EPERM);
+                }
+                if a[4] < 4 {
+                    return Err(EINVAL);
+                }
+                socket.mark.store(read_u32(p, a[3])?, Ordering::Relaxed);
+                Ok(0)
             } else {
                 Err(92)
             }
@@ -507,15 +721,43 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     timeout.load(Ordering::Relaxed),
                 );
             }
+            if (a[1], a[2]) == (6, 11) && socket.kind == Kind::Tcp {
+                // TCP_INFO: as Linux, a negative length is EINVAL, a short one gets the start of the struct.
+                let len = read_u32(p, a[4])? as i32;
+                if len < 0 {
+                    return Err(EINVAL);
+                }
+                let reply = socket.rpc(18, &[])?;
+                let info = linux_tcp_info(&reply.bytes[8..]).ok_or(EIO)?;
+                let len = (len as usize).min(info.len());
+                write_u32(p, a[4], len as u32)?;
+                write_user(p, a[3], &info[..len])?;
+                return Ok(0);
+            }
             let value: u32 = if a[1] == 1 && a[2] == 4 {
                 let reply = socket.rpc(11, &[])?;
                 u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as u32
             } else if a[1] == 1 && a[2] == 3 {
-                if socket.datagram { 2 } else { 1 }
+                match socket.kind {
+                    Kind::Tcp => 1,
+                    Kind::Udp | Kind::Ping => 2,
+                    Kind::Raw => 3,
+                }
+            } else if let Some(which) = buffer_option(a[1], a[2]) {
+                match socket.buffers[which].load(Ordering::Relaxed) {
+                    0 => BUFFER_DEFAULT as u32,
+                    set => (set * 2).min(u64::from(u32::MAX)) as u32,
+                }
+            } else if a[1] == 1 && a[2] == 36 {
+                socket.mark.load(Ordering::Relaxed)
             } else if a[1] == 1 && a[2] == 39 {
                 2
             } else if a[1] == 1 && a[2] == 38 {
-                if socket.datagram { 17 } else { 6 }
+                match socket.kind {
+                    Kind::Tcp => 6,
+                    Kind::Udp => 17,
+                    Kind::Ping | Kind::Raw => 1,
+                }
             } else if let Some(option) = tcp_option(a[1], a[2], socket.datagram) {
                 let reply = socket.rpc(16, &option.to_le_bytes())?;
                 u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as u32
@@ -568,5 +810,61 @@ fn many(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
 impl Drop for Socket {
     fn drop(&mut self) {
         crate::ipc::request_collection();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record as netd's opcode 18 sends it (ONET.md).
+    fn record() -> [u8; 56] {
+        let mut b = [0; 56];
+        b[0] = 1;
+        b[1] = 3;
+        for (at, value) in [(4, 204_000u32), (8, 1_500), (12, 750), (16, 1448), (20, 536), (24, 10), (28, 0x7fff_ffff)] {
+            b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (at, value) in [(32, 7u64), (40, (1 << 32) + 5), (48, 9)] {
+            b[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        b
+    }
+    fn u32_at(info: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(info[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn tcp_info_fields_land_at_linux_offsets() {
+        let info = linux_tcp_info(&record()).unwrap();
+        assert_eq!((info[0], info[1], info[2]), (1, 3, 0));
+        let expected = [
+            (8, 204_000),
+            (16, 1448),
+            (20, 536),
+            (68, 1_500),
+            (72, 750),
+            (76, 0x7fff_ffff),
+            (80, 10),
+            (100, 7),
+            (136, 5),
+            (140, 9),
+        ];
+        for (at, value) in expected {
+            assert_eq!(u32_at(&info, at), value, "offset {at}");
+        }
+        // Everything else is zero.
+        let mut rest = info;
+        rest[..2].fill(0);
+        for (at, _) in expected {
+            rest[at..at + 4].fill(0);
+        }
+        assert!(rest.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn tcp_info_needs_a_whole_record() {
+        assert!(linux_tcp_info(&record()[..55]).is_none());
+        assert!(linux_tcp_info(&[]).is_none());
     }
 }

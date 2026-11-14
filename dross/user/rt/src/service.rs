@@ -7,8 +7,20 @@
 //! next run receives on `service/handoff` (`Service::handoff`). A handoff is for state the hardware cannot be
 //! made to forget, such as a coprocessor that keeps running with buffers it was given; a driver whose device
 //! simply resets needs none. `service-start` counts the runs, from 1.
-use crate::{Handle, bootstrap::Bootstrap, sys};
+use crate::{Handle, bootstrap::Bootstrap, println, sys};
 use alloc::vec::Vec;
+
+/// A handle's object kind and rights (OBJECT_INFO), as a `Writer` records them beside it.
+fn info(handle: Handle) -> Option<(u64, u32)> {
+    let mut words = [0u64; 6];
+    sys::raw(dross_abi::sys::OBJECT_INFO, [handle.0 as u64, words.as_mut_ptr() as u64, 0, 0, 0, 0]).ok()?;
+    Some((words[0], words[1] as u32))
+}
+
+/// Starts a `Writer`'s bytes, followed by its handle count (u64): a handoff whose handles are typed and counted.
+/// One without it is from an older build and is read as it was written.
+const TYPED: &[u8; 8] = b"handoff3";
+const HEADER: usize = TYPED.len() + 8;
 
 /// What init writes on `service/stop`.
 pub const STOP: &[u8; 4] = b"stop";
@@ -48,6 +60,14 @@ impl Service {
     pub fn start(&self) -> u64 {
         self.start
     }
+    /// A generation for something this run serves its clients (a disk, a buffer window, a session), never reused
+    /// within a boot: the run number above, the provider's own count below. A provider counting from 1 again in a
+    /// new run would otherwise hand a client a number it has already seen, and the client would keep a window or
+    /// state from the dead run (#2050's disk window, run 252). A client must treat any change as a new provider:
+    /// remount, map again, drop what it cached.
+    pub fn generation(&self, local: u32) -> u64 {
+        self.start << 32 | local as u64
+    }
     /// The stop channel, to wait on alongside other work.
     pub fn stop_channel(&self) -> Option<Handle> {
         self.stop
@@ -82,14 +102,29 @@ impl Service {
             }
         }
         let _ = sys::close(rest);
+        if all.len() != count {
+            // Never a partial handoff: the next run would take a wrong handle for a missing one.
+            println!("service: handoff refused: {} of its {count} handles arrived; starting cold", all.len());
+            for handle in all { let _ = sys::close(handle); }
+            return None;
+        }
         Some(Handoff { bytes, handles: all })
     }
     /// Tell init this run has stopped and leave `bytes` and `handles` for the next one. Call it after the
     /// device is quiesced, then exit. The handles are moved: they must carry TRANSFER. Up to
     /// CHANNEL_DEPTH x MSG_HANDLES of them (16384); beyond one message's MSG_HANDLES they travel on a channel
     /// of their own, which `handoff` reads back.
+    ///
+    /// Strict: every handle must be one this process can transfer, or nothing is sent and this fails (the caller
+    /// then exits without a handoff and the next run starts cold).
     pub fn stopped(&self, bytes: &[u8], handles: &[Handle]) -> Result<(), dross_abi::Error> {
         let stop = self.stop.ok_or(dross_abi::Error::NotFound)?;
+        for (i, &handle) in handles.iter().enumerate() {
+            if info(handle).is_none_or(|(_, rights)| rights & dross_abi::rights::TRANSFER == 0) {
+                println!("service: handoff refused: handle {i} of {} cannot be transferred", handles.len());
+                return Err(dross_abi::Error::AccessDenied);
+            }
+        }
         let split = handles.len() > dross_abi::MSG_HANDLES;
         let header = STOPPED.len() + if split { SPLIT.len() + 8 } else { 0 };
         if header + bytes.len() > dross_abi::MSG_BYTES
@@ -122,11 +157,19 @@ impl Service {
     }
 }
 
-/// A handoff built in order: numbers, byte strings and handles. `Reader` takes them back in the same order.
-#[derive(Default)]
+/// A handoff built in order: numbers, byte strings and handles. `Reader` takes them back in the same order. Each
+/// handle's kind and rights are recorded beside it and the header counts them, so a reader can never take one
+/// handle for another.
 pub struct Writer {
     pub bytes: Vec<u8>,
     pub handles: Vec<Handle>,
+}
+impl Default for Writer {
+    fn default() -> Self {
+        let mut bytes = TYPED.to_vec();
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        Self { bytes, handles: Vec::new() }
+    }
 }
 impl Writer {
     pub fn u64(&mut self, value: u64) -> &mut Self {
@@ -138,25 +181,43 @@ impl Writer {
         self.bytes.extend_from_slice(data);
         self
     }
-    /// The handle goes with the handoff; it must carry TRANSFER.
+    /// The handle goes with the handoff; it must carry TRANSFER (`Service::stopped` refuses otherwise).
     pub fn handle(&mut self, handle: Handle) -> &mut Self {
+        let (kind, rights) = info(handle).unwrap_or((u64::MAX, 0));
+        self.u64(kind << 32 | rights as u64);
         self.handles.push(handle);
+        if self.bytes.starts_with(TYPED) {
+            self.bytes[TYPED.len()..HEADER].copy_from_slice(&(self.handles.len() as u64).to_le_bytes());
+        }
         self
     }
 }
 
-/// Reads a `Writer`'s handoff back. None at any short or missing field: a handoff from another build.
+/// Reads a `Writer`'s handoff back. None at any short or missing field, at a handle whose kind or rights differ
+/// from what was recorded, and from the start if the handle count differs: the next run then starts cold.
 pub struct Reader<'a> {
     bytes: &'a [u8],
     handles: &'a [Handle],
     at: usize,
     handle: usize,
+    typed: bool,
+    failed: bool,
 }
 impl<'a> Reader<'a> {
     pub fn new(handoff: &'a Handoff) -> Self {
-        Self { bytes: &handoff.bytes, handles: &handoff.handles, at: 0, handle: 0 }
+        let (bytes, handles) = (&handoff.bytes[..], &handoff.handles[..]);
+        if !bytes.starts_with(TYPED) || bytes.len() < HEADER {
+            return Self { bytes, handles, at: 0, handle: 0, typed: false, failed: false };
+        }
+        let count = u64::from_le_bytes(bytes[TYPED.len()..HEADER].try_into().unwrap());
+        let failed = count != handles.len() as u64;
+        if failed {
+            println!("service: handoff refused: {} handles where {count} were written; starting cold", handles.len());
+        }
+        Self { bytes, handles, at: HEADER, handle: 0, typed: true, failed }
     }
     pub fn u64(&mut self) -> Option<u64> {
+        if self.failed { return None; }
         let value = u64::from_le_bytes(self.bytes.get(self.at..self.at + 8)?.try_into().unwrap());
         self.at += 8;
         Some(value)
@@ -168,12 +229,29 @@ impl<'a> Reader<'a> {
         Some(data)
     }
     pub fn handle(&mut self) -> Option<Handle> {
+        if self.failed { return None; }
+        let expected = if self.typed { Some(self.u64()?) } else { None };
         let handle = *self.handles.get(self.handle)?;
+        if let Some(expected) = expected {
+            let (kind, rights) = info(handle)?;
+            if kind << 32 | rights as u64 != expected {
+                println!("service: handoff refused: handle {} is kind {kind} rights {rights:#x}, written as kind {} rights {:#x}",
+                    self.handle, expected >> 32, expected as u32);
+                self.failed = true;
+                return None;
+            }
+        }
         self.handle += 1;
         Some(handle)
     }
+    /// The next handle, if it is also of `kind` with at least `rights`.
+    pub fn handle_of(&mut self, kind: u64, rights: u32) -> Option<Handle> {
+        let handle = self.handle()?;
+        let (actual, held) = info(handle)?;
+        (actual == kind && held & rights == rights).then_some(handle).or_else(|| { self.failed = true; None })
+    }
     /// True once every field and handle has been read.
     pub fn done(&self) -> bool {
-        self.at == self.bytes.len() && self.handle == self.handles.len()
+        !self.failed && self.at == self.bytes.len() && self.handle == self.handles.len()
     }
 }

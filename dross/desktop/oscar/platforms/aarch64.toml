@@ -1,0 +1,19 @@
+# QEMU virt (and the OnePlus 6T desktop profile): what this platform adds to the one desktop graph
+# (desktop/tools/desktop_graph.py). Only devices and their services; the desktop itself is the graph's.
+arch = "aarch64"
+
+[base]
+# virtiod owns the disk, the network card, the seat and the display.
+channels = ["channel disk", "channel seat", "channel ethernet"]
+drivers = [
+    "native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @disk=disk @ethernet=ethernet @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride",
+]
+# Software rendering for Linux GL programs: QEMU gives programs no GPU.
+launcher = "%LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe"
+# QEMU's user network answers DNS at 10.0.2.3: netd's resolver, which every app with network reach is given, asks it.
+netd = "%dns-server=10.0.2.3"
+end = ["sleep 604800000", "reboot"]
+
+[features.browser]
+# The Servo browser renders on the CPU here.
+launcher = "%gpu-software=1"

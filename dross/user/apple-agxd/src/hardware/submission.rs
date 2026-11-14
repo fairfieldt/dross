@@ -201,8 +201,10 @@ pub(super) fn publish(h: &mut Hardware<'_>, realm: RealmId, s: &mut Submission) 
     if let Err(error) = checked(h, realm, s).and_then(|_| h.live()) {
         return Decision::RejectedUnpublished(errno(error));
     }
-    // Jobs overlap; queue setup, retirement and mappings still run alone.
-    if h.serial.is_some() || !h.engine.can_publish() {
+    // Jobs overlap. A realm's own queue setup, retirement and mappings still run alone, but another realm's
+    // (its mutation or its close holding the serial) touch only that realm's VMs, so this realm's jobs go on;
+    // the engine applies the same rule to its operations by VM (Engine::can_publish).
+    if mutation::serial_holds(h, realm) {
         return Decision::RejectedUnpublished(-16);
     }
     let mut state = s.state.borrow_mut();
@@ -270,7 +272,7 @@ pub(super) fn retire(
     let job = state.job.take().ok_or(Error::Busy)?;
     if let Err(error) = job.retire(proof) {
         state.error = Some(error);
-        h.failed = Some(error);
+        h.fail(error);
         return Err(error);
     }
     state.retired = true;

@@ -122,6 +122,9 @@ ORDINAL CAMERA STATUS 1
 ORDINAL CAMERA START 2
 ORDINAL CAMERA FRAME 3
 ORDINAL CAMERA STOP 4
+# The camera's exposure and colour settings, and setting them.
+ORDINAL CAMERA CONTROLS 5
+ORDINAL CAMERA SET_CONTROLS 6
 # Microphone capture and its state-only monitor: audiod's version-2 capture messages (user/audiod/src/capture.rs).
 PROTOCOL MICROPHONE 0x43494d4f 1
 # Bluetooth: discovery, pairing, connections and radio power; one protocol for every controller.
@@ -146,6 +149,13 @@ ORDINAL LOCATION_CONTROL DESCRIBE 0
 ORDINAL LOCATION_CONTROL STATUS 1
 ORDINAL LOCATION_CONTROL START 2
 ORDINAL LOCATION_CONTROL STOP 3
+# Block device: one client, one shared window, user/fsd/README.md's block protocol (INFO, READ, WRITE, FLUSH).
+# A provider gets a fresh endpoint per connection, so a restarted client connects again.
+PROTOCOL BLOCK 0x4b4c4250 1
+ORDINAL BLOCK INFO 0
+ORDINAL BLOCK READ 1
+ORDINAL BLOCK WRITE 2
+ORDINAL BLOCK FLUSH 3
 # Shared power policy; platform backends retain raw hardware ownership.
 PROTOCOL POWER 0x5257504f 1
 ORDINAL POWER DESCRIBE 0

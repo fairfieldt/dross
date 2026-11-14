@@ -11,6 +11,13 @@
 //! FAT boot partition's basic data), never macOS's. `%writable=1` needs it: this driver never writes outside a named
 //! dross partition. More clients take numbered keys, each with its own channel and window: `@x=block2
 //! %partition2=GUID %writable2=1`, up to block4; those must name a partition.
+//!
+//! As an init `service`: a stop flushes every writable client and shuts the controller down as at exit. A later run
+//! serves nothing. fsd maps its window once, at its first INFO, and a new run's windows would be new memory, so a
+//! client still writing from the old run's window would put that memory on the disk (how #252's usbd restart wrote
+//! garbage over the USB data disk; DRIVER-RESTART.md, "Clients reconnect"). Until windows are handed from run to run,
+//! a restarted apple-ans answers every request with ESTALE and touches no hardware: the clients see a failed disk,
+//! nothing is written, and the next boot serves again.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -36,6 +43,8 @@ const POWER_ON: u16 = 0x20;
 const POWER_QUIESCED: u16 = 0x10;
 const POWER_SLEEP: u16 = 0x01;
 const IDLE_MS: u64 = 1_000;
+/// What a restarted run answers: the window and disk the client holds belong to a run that has gone.
+const ESTALE: i64 = -116;
 
 struct Window {
     at: u64,
@@ -172,6 +181,10 @@ fn check(controller: &mut Controller<Ans>) -> Result<String, String> {
 }
 
 fn run(boot: &Bootstrap) -> (i32, String) {
+    let run = dross_rt::service::Service::from(boot);
+    if run.start() > 1 {
+        return refuse(boot, &run);
+    }
     let fail = |what: &str, error: Error| (1, format!("{what}: {error:?}"));
     let (Ok(coprocessor), Ok(nvme), Ok(sart_at)) = (map(boot, "coprocessor"), map(boot, "nvme"), map(boot, "sart")) else {
         return (1, String::from("missing ANS register grants"));
@@ -229,7 +242,7 @@ fn run(boot: &Bootstrap) -> (i32, String) {
                 match bindings(boot, &mut controller, authority, &window) {
                     Ok(mut clients) if !clients.is_empty() => {
                         let data = window.ptr as *mut u8;
-                        serve(&mut controller, &mut clients, data);
+                        serve(&mut controller, &mut clients, data, &run);
                         code = 0;
                         String::from("ans: clients left")
                     }
@@ -290,8 +303,8 @@ fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handl
                 .map_err(|error| format!("ans: partition {}: {error:?}", text.unwrap_or("")))?),
         };
         if let Some(range) = range {
-            println!("ans: {} serves partition at block {} ({} blocks){}", key("block"), range.first, range.blocks,
-                if writable { ", writable" } else { "" });
+            println!("ans: {} serves partition {} at block {} ({} blocks){}", key("block"), text.unwrap_or(""), range.first,
+                range.blocks, if writable { ", writable" } else { "" });
         }
         let (mem, cpu, own) = if n == 1 {
             (window.mem, window.ptr as *mut u8, false)
@@ -343,8 +356,9 @@ fn answer(controller: &mut Controller<Ans>, client: &mut Client, request: &[u8],
     sent
 }
 
-/// Answers block requests until every client has gone, as nvmed does for one.
-fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8) {
+/// Answers block requests until every client has gone or init asks this run to stop, as nvmed does for one. A stop
+/// flushes the writable clients first.
+fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8, run: &dross_rt::service::Service) {
     let mut request = [0u8; 16];
     let Ok(wake) = sys::notify_create() else { return };
     for (index, client) in clients.iter().enumerate() {
@@ -352,7 +366,16 @@ fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8
             return;
         }
     }
+    if let Some(stop) = run.stop_channel() {
+        let _ = sys::channel_bind(stop, wake, 0);
+    }
     loop {
+        if run.stop_requested() {
+            let writable = clients.iter().any(|client| client.service.writable);
+            let flushed = if writable { controller.flush() } else { Ok(()) };
+            println!("ans: stop requested; flush {}", match flushed { Ok(()) => "ok", Err(_) => "failed" });
+            return;
+        }
         let mut busy = false;
         for client in clients.iter_mut().filter(|client| !client.gone) {
             match sys::channel_read(client.channel, &mut request, &mut [], 0) {
@@ -377,6 +400,34 @@ fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8
             let _ = sys::notify_wait(wake, sys::after_ms(IDLE_MS));
         }
     }
+}
+
+/// A restarted run: no hardware, ESTALE to every request, until init asks it to stop.
+fn refuse(boot: &Bootstrap, run: &dross_rt::service::Service) -> (i32, String) {
+    println!("ans: run {} serves nothing: a restarted apple-ans can't hand its clients' windows over; restart the \
+        machine to use the internal SSD again", run.start());
+    let Ok(wake) = sys::notify_create() else { return (1, String::from("ans: notification")) };
+    let channels: Vec<Handle> = (1..=4)
+        .filter_map(|n| boot.handle(&if n == 1 { String::from("block") } else { format!("block{n}") }))
+        .collect();
+    for (index, &channel) in channels.iter().enumerate() {
+        let _ = sys::channel_bind(channel, wake, 1 + index as u64);
+    }
+    if let Some(stop) = run.stop_channel() {
+        let _ = sys::channel_bind(stop, wake, 0);
+    }
+    let mut request = [0u8; 16];
+    let mut refused = 0u64;
+    while !run.stop_requested() {
+        for &channel in &channels {
+            while let Ok(_) = sys::channel_read(channel, &mut request, &mut [], 0) {
+                refused += 1;
+                let _ = sys::channel_write(channel, &ESTALE.to_le_bytes(), &[]);
+            }
+        }
+        let _ = sys::notify_wait(wake, sys::after_ms(IDLE_MS));
+    }
+    (0, format!("ans: run {} stopped; refused {refused} requests", run.start()))
 }
 
 fn main(handle: Handle) -> i32 {

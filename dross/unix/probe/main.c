@@ -13,6 +13,9 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <linux/if_tun.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <spawn.h>
@@ -183,10 +186,17 @@ static void netlink_checks(void){
  char byte;check("netlink has nothing unasked",recv(s,&byte,1,MSG_DONTWAIT)==-1&&errno==EAGAIN);
  struct{struct nlmsghdr h;struct ifinfomsg i;}change={.h={.nlmsg_len=sizeof(change),.nlmsg_type=RTM_NEWLINK,.nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK,.nlmsg_seq=8}};
  char reply[256];int got=send(s,&change,sizeof(change),0)==sizeof(change)?recv(s,reply,sizeof(reply),0):-1;
- check("netlink refuses changes",got>=(int)sizeof(struct nlmsghdr)&&((struct nlmsghdr*)reply)->nlmsg_type==NLMSG_ERROR&&*(int*)NLMSG_DATA((struct nlmsghdr*)reply)==-EOPNOTSUPP);
+ check("netlink refuses a change to no link",got>=(int)sizeof(struct nlmsghdr)&&((struct nlmsghdr*)reply)->nlmsg_type==NLMSG_ERROR&&*(int*)NLMSG_DATA((struct nlmsghdr*)reply)==-ENODEV);
+ change.i.ifi_index=1;change.i.ifi_change=IFF_UP;change.h.nlmsg_seq=9;
+ got=send(s,&change,sizeof(change),0)==sizeof(change)?recv(s,reply,sizeof(reply),0):-1;
+ check("netlink changes only added links",got>=(int)sizeof(struct nlmsghdr)&&((struct nlmsghdr*)reply)->nlmsg_type==NLMSG_ERROR&&*(int*)NLMSG_DATA((struct nlmsghdr*)reply)==-EOPNOTSUPP);
+ const unsigned char any[4]={0};int found_route=0;
+ check("netlink lists routes",netlink_dump(s,RTM_GETROUTE,RTM_NEWROUTE,(const char*)any,0,&found_route)>=0);
  close(s);
- s=socket(AF_NETLINK,SOCK_RAW,NETLINK_ROUTE);struct sockaddr_nl group={.nl_family=AF_NETLINK,.nl_groups=RTMGRP_LINK};
- check("netlink can't listen for changes",s>=0&&bind(s,(struct sockaddr*)&group,sizeof(group))==-1&&errno==EOPNOTSUPP);close(s);
+ s=socket(AF_NETLINK,SOCK_RAW,NETLINK_ROUTE);struct sockaddr_nl group={.nl_family=AF_NETLINK,.nl_groups=RTMGRP_LINK|RTMGRP_IPV4_RULE};
+ socklen_t named=sizeof(group);
+ check("netlink listens for changes",s>=0&&bind(s,(struct sockaddr*)&group,sizeof(group))==0&&getsockname(s,(struct sockaddr*)&group,&named)==0&&group.nl_groups==(RTMGRP_LINK|RTMGRP_IPV4_RULE));
+ int member=RTNLGRP_IPV4_ROUTE;check("netlink joins a group",setsockopt(s,SOL_NETLINK,NETLINK_ADD_MEMBERSHIP,&member,sizeof member)==0);close(s);
  check("netlink is route only",socket(AF_NETLINK,SOCK_RAW,NETLINK_GENERIC)==-1&&errno==EPROTONOSUPPORT);
 }
 static void many_messages_checks(void){
@@ -212,6 +222,7 @@ static void splice_checks(void){
  check("splice refuses with EINVAL, which Go falls back on",s>=0&&pipe(p)==0&&splice(s,0,p[1],0,4096,SPLICE_F_NONBLOCK)==-1&&errno==EINVAL);
  close(s);close(p[0]);close(p[1]);
 }
+#include "tcp-info.c"
 static void network_checks(void) {
  netlink_checks();many_messages_checks();splice_checks();
  struct sockaddr_in address = {.sin_family=AF_INET, .sin_port=htons(2345), .sin_addr={.s_addr=htonl(INADDR_ANY)}};
@@ -234,10 +245,81 @@ static void network_checks(void) {
   struct iovec iov[3]={{0,0},{buf,2},{buf+2,2}};struct msghdr msg={.msg_iov=iov,.msg_iovlen=3};
   good=a>=0&&write(c,"ping",4)==4&&recvmsg(a,&msg,0)==4&&!memcmp(buf,"ping",4)&&write(a,"pong",4)==4&&read(c,buf,4)==4&&!memcmp(buf,"pong",4);
   (void)one;check("TCP over loopback",good);if(a>=0)close(a);close(c);close(l);}
- socket_timeout_checks();
+ socket_timeout_checks();tcp_info_checks();
  pid_t child=fork();if(!child){setgid(1000);setuid(1000);int fd=socket(AF_INET,SOCK_STREAM,0);address.sin_port=htons(22);_exit(fd>=0&&bind(fd,(struct sockaddr*)&address,sizeof(address))==-1&&errno==EACCES?0:1);}int status=0;waitpid(child,&status,0);
  check("privileged port permission",WIFEXITED(status)&&WEXITSTATUS(status)==0);
 }
+/* ICMP echo through netd: ping sockets for anyone, as iputils ping uses them, and raw ICMP sockets for root, as BusyBox
+   ping uses them. Each set of steps runs in a child, which exits with 0 or the number of the step that failed. */
+static unsigned icmp_sum(const unsigned char *b,int n){unsigned s=0;for(int i=0;i+1<n;i+=2)s+=b[i]<<8|b[i+1];if(n&1)s+=b[n-1]<<8;while(s>>16)s=(s&0xffff)+(s>>16);return ~s&0xffff;}
+static int echo_request(unsigned char *m,int id,int seq,const char *data){int n=strlen(data);m[0]=8;m[1]=0;m[2]=m[3]=0;m[4]=id>>8;m[5]=id&255;m[6]=seq>>8;m[7]=seq&255;memcpy(m+8,data,n);unsigned c=icmp_sum(m,8+n);m[2]=c>>8;m[3]=c&255;return 8+n;}
+/* Whom to ping: this machine, or with --ping ADDRESS another. */
+static struct in_addr icmp_peer;
+static struct sockaddr_in icmp_target(void){struct sockaddr_in a={.sin_family=AF_INET,.sin_addr=icmp_peer};return a;}
+static void icmp_timeout(int s){struct timeval t={2,0};setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&t,sizeof t);}
+/* An echo reply's ICMP message: type 0, the identifier, sequence and data, a good checksum. */
+static int echo_reply_ok(const unsigned char *m,int n,int id,int seq,const char *data){int k=strlen(data);return n==8+k&&m[0]==0&&m[1]==0&&(m[4]<<8|m[5])==id&&(m[6]<<8|m[7])==seq&&!memcmp(m+8,data,k)&&icmp_sum(m,n)==0;}
+static int ping_socket_steps(void){
+ if(setgid(1000)||setuid(1000))return 1;
+ struct sockaddr_in to=icmp_target(),me,from;socklen_t l;
+ int s=socket(AF_INET,SOCK_DGRAM,IPPROTO_ICMP);if(s<0)return 2;icmp_timeout(s);
+ /* The program's identifier is replaced by the socket's own, chosen at this first send. */
+ unsigned char m[128],r[128];int n=echo_request(m,0x1234,1,"dross-ping");
+ if(sendto(s,m,n,0,(struct sockaddr*)&to,sizeof to)!=n)return 3;
+ l=sizeof me;if(getsockname(s,(struct sockaddr*)&me,&l)||!me.sin_port)return 4;
+ l=sizeof from;int got=recvfrom(s,r,sizeof r,0,(struct sockaddr*)&from,&l);
+ if(!echo_reply_ok(r,got,ntohs(me.sin_port),1,"dross-ping"))return 5;
+ if(from.sin_family!=AF_INET||from.sin_addr.s_addr!=to.sin_addr.s_addr||from.sin_port)return 6;
+ int type=0,protocol=0;l=sizeof type;getsockopt(s,SOL_SOCKET,SO_TYPE,&type,&l);l=sizeof protocol;getsockopt(s,SOL_SOCKET,SO_PROTOCOL,&protocol,&l);
+ if(type!=SOCK_DGRAM||protocol!=IPPROTO_ICMP)return 7;
+ /* Only echo requests. */
+ unsigned char timestamp[20]={13};
+ if(sendto(s,timestamp,sizeof timestamp,0,(struct sockaddr*)&to,sizeof to)!=-1||errno!=EINVAL)return 8;
+ if(sendto(s,m,4,0,(struct sockaddr*)&to,sizeof to)!=-1||errno!=EINVAL)return 9;
+ close(s);
+ /* A chosen identifier, connected. */
+ s=socket(AF_INET,SOCK_DGRAM,IPPROTO_ICMP);icmp_timeout(s);struct sockaddr_in id={.sin_family=AF_INET,.sin_port=htons(4321)};
+ if(bind(s,(struct sockaddr*)&id,sizeof id))return 10;
+ l=sizeof me;if(getsockname(s,(struct sockaddr*)&me,&l)||ntohs(me.sin_port)!=4321)return 11;
+ if(connect(s,(struct sockaddr*)&to,sizeof to))return 12;
+ n=echo_request(m,7,2,"connected");if(send(s,m,n,0)!=n)return 13;
+ got=recv(s,r,sizeof r,0);if(!echo_reply_ok(r,got,4321,2,"connected"))return 14;
+ if(recv(s,r,sizeof r,MSG_DONTWAIT)!=-1||errno!=EAGAIN)return 15;
+ close(s);return 0;}
+static int raw_socket_steps(void){
+ struct sockaddr_in to=icmp_target(),from;socklen_t l;
+ int s=socket(AF_INET,SOCK_RAW,IPPROTO_ICMP);if(s<0)return 1;icmp_timeout(s);
+ /* As BusyBox ping: its own identifier, and an IPv4 header before each reply. */
+ int id=getpid()&0xffff;unsigned char m[128],r[256];int n=echo_request(m,id,3,"dross-raw");
+ if(sendto(s,m,n,0,(struct sockaddr*)&to,sizeof to)!=n)return 2;
+ l=sizeof from;int got=recvfrom(s,r,sizeof r,0,(struct sockaddr*)&from,&l);
+ if(got!=20+n)return 3;
+ if(r[0]!=0x45||r[9]!=IPPROTO_ICMP||(r[2]<<8|r[3])!=got||!r[8]||icmp_sum(r,20))return 4;
+ /* From whom it pinged, to this machine: itself if it pinged itself. */
+ unsigned char none[4]={0};int self=icmp_peer.s_addr==htonl(INADDR_LOOPBACK);
+ if(memcmp(r+12,&to.sin_addr,4)||(self?memcmp(r+16,&to.sin_addr,4):!memcmp(r+16,none,4))||from.sin_addr.s_addr!=to.sin_addr.s_addr)return 5;
+ if(!echo_reply_ok(r+20,got-20,id,3,"dross-raw"))return 6;
+ int type=0;l=sizeof type;getsockopt(s,SOL_SOCKET,SO_TYPE,&type,&l);if(type!=SOCK_RAW)return 7;
+ unsigned char unreachable[8]={3,1};
+ if(sendto(s,unreachable,8,0,(struct sockaddr*)&to,sizeof to)!=-1||errno!=EINVAL)return 8;
+ close(s);return 0;}
+static int raw_refused_steps(void){if(setgid(1000)||setuid(1000))return 1;return socket(AF_INET,SOCK_RAW,IPPROTO_ICMP)==-1&&errno==EPERM?0:2;}
+static int forked(int (*steps)(void)){pid_t c=fork();if(!c)_exit(steps());int status=0;if(c<0||waitpid(c,&status,0)!=c||!WIFEXITED(status))return -1;return WEXITSTATUS(status);}
+static int as_user(const char *command){pid_t c=fork();if(!c){if(setgid(1000)||setuid(1000))_exit(126);execl("/bin/sh","sh","-c",command,(char*)0);_exit(127);}int status=0;if(c<0||waitpid(c,&status,0)!=c)return -1;return WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status);}
+static void icmp_checks(void){
+ if(!icmp_peer.s_addr)icmp_peer.s_addr=htonl(INADDR_LOOPBACK);
+ char peer[16],command[256];inet_ntop(AF_INET,&icmp_peer,peer,sizeof peer);printf("unix: ICMP echo to %s\n",peer);
+ int step=forked(ping_socket_steps);check("ping socket for a user: echo, identifier, connect, refusals",step==0);if(step)printf("unix: ping socket step %d\n",step);
+ step=forked(raw_socket_steps);check("raw ICMP socket for root: echo reply with an IPv4 header",step==0);if(step)printf("unix: raw ICMP socket step %d\n",step);
+ check("raw ICMP socket refused to a user",forked(raw_refused_steps)==0);
+ if(access("/usr/bin/ping",X_OK)==0){
+  snprintf(command,sizeof command,"out=$(/usr/bin/ping -c 3 %s 2>&1); s=$?; echo \"$out\" | sed 's/^/unix: ping: /'; test $s = 0 && echo \"$out\" | grep -q '3 packets received'",peer);
+  check("BusyBox ping",run(command)==0);
+  snprintf(command,sizeof command,"out=$(/usr/bin/ping -c 1 %s 2>&1); s=$?; echo \"$out\" | sed 's/^/unix: ping: /'; test $s != 0 && echo \"$out\" | grep -q 'permission denied'",peer);
+  check("BusyBox ping needs root",as_user(command)==0);
+ }else puts("unix: skip BusyBox ping: no /usr/bin/ping (ship.py --net-tools installs it)");
+}
+#include "tun.c"
 static void namespace_checks(void) {
  char path[64];int count;
  for(count=0;count<4096;count++){snprintf(path,sizeof(path),"/tmp/entry-%d",count);int fd=open(path,O_CREAT|O_WRONLY,0600);if(fd<0)break;close(fd);}
@@ -301,6 +383,7 @@ int main(int argc,char **argv) {
  if(argc==2&&!strcmp(argv[1],"--affinity-only")){setbuf(stdout,0);affinity_checks();return failures?1:0;}
  if(argc==2&&!strcmp(argv[1],"--check-auxv"))return auxv_matches_stack()?0:1;
  if(argc==3&&!strcmp(argv[1],"--check-fd"))return fcntl(atoi(argv[2]),F_GETFD)==-1&&errno==EBADF?0:1;
+ if(argc==3&&!strcmp(argv[1],"--ping")){setbuf(stdout,0);if(inet_pton(AF_INET,argv[2],&icmp_peer)!=1)return 2;icmp_checks();return failures?1:0;}
  int auxonly=argc==2&&!strcmp(argv[1],"--check-auxv-lifecycle");
  int local=argc==2&&!strcmp(argv[1],"--local");
  if(argc!=1&&!local&&!auxonly)return 2;
@@ -366,7 +449,7 @@ int main(int argc,char **argv) {
  #if defined(__x86_64__)
  check("Go's runtime and net package",run("/bin/gocheck 10.0.2.15/24")==0);
 #endif
- flock_checks();network_checks();namespace_checks();directory_checks();fifo_checks();madvise_checks();usage_checks();
+ flock_checks();network_checks();icmp_checks();tun_checks();namespace_checks();directory_checks();fifo_checks();madvise_checks();usage_checks();
  check("missing executable",run("/does-not-exist")==127);
  // Without staged identities, which a network boot won't carry, they're made here from this boot's entropy.
  int staged=access("/etc/test-hostkey",F_OK)==0;

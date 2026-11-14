@@ -26,7 +26,9 @@
 //!
 //! CAPTURE_READ's frames follow the header in the same message: S16 LE,
 //! interleaved, one channel per microphone. A session that doesn't read keeps
-//! only its newest QUEUE_FRAMES.
+//! only its newest QUEUE_FRAMES. Dropped frames are also how a session sees the
+//! microphones' owner being replaced: its endpoint stays open across the
+//! restart, and the time the microphones were off is reported as dropped.
 use alloc::{collections::VecDeque, vec::Vec};
 use dross_abi::Error;
 
@@ -202,6 +204,23 @@ impl Captures {
             }
         }
     }
+    /// Every session, for an owner's restart handoff: key, kind and whether it is capturing.
+    pub fn sessions(&self) -> Vec<(u64, Endpoint, bool)> {
+        self.sessions.iter().map(|s| (s.key, s.endpoint, s.capturing)).collect()
+    }
+    /// A session an earlier run of the owner handed over, with its endpoint still open.
+    pub fn restore(&mut self, key: u64, endpoint: Endpoint, capturing: bool) -> Result<(), Error> {
+        self.open(key, endpoint)?;
+        self.sessions.last_mut().unwrap().capturing = capturing;
+        Ok(())
+    }
+    /// The microphones were off for `frames` while sessions stayed open (the owner restarted): each capturing
+    /// session's next read reports them as dropped, so a recording can keep its time.
+    pub fn gap(&mut self, frames: u64) {
+        for session in self.sessions.iter_mut().filter(|s| s.capturing) {
+            session.dropped = session.dropped.saturating_add(frames.min(u16::MAX as u64) as u16);
+        }
+    }
     /// The microphones failed: every session stops, as if each had sent CAPTURE_STOP.
     pub fn stop_all(&mut self) {
         for session in &mut self.sessions {
@@ -324,6 +343,42 @@ pub mod server {
             // The admin connection stays open for as long as the services exist.
             core::mem::forget(admin);
             Ok(Self { providers, clients: Vec::new(), captures: Captures::new(channels), next: 1 })
+        }
+        /// For the owner's restart: the provider channels and every open endpoint go to the next run, so no
+        /// program's connection closes and none has to connect again. Queued audio and a held watch do not go:
+        /// a capturing session reads a gap, and a watcher's request times out and is sent again.
+        pub fn hand_over(&self, w: &mut dross_rt::service::Writer) {
+            w.u64(self.next).u64(self.providers.len() as u64);
+            for (provider, kind) in &self.providers {
+                w.u64((*kind == Endpoint::Capture) as u64).handle(provider.as_handle().as_raw());
+            }
+            let sessions = self.captures.sessions();
+            w.u64(self.clients.len() as u64);
+            for (key, endpoint) in &self.clients {
+                let (_, kind, capturing) = sessions.iter().find(|s| s.0 == *key).copied().unwrap_or((*key, Endpoint::Monitor, false));
+                w.u64(*key).u64((kind == Endpoint::Capture) as u64).u64(capturing as u64).handle(endpoint.as_handle().as_raw());
+            }
+        }
+        /// The server an earlier run handed over. None if the handoff does not read.
+        pub fn resume(r: &mut dross_rt::service::Reader, channels: usize) -> Option<Self> {
+            let kind = |capture: u64| if capture != 0 { Endpoint::Capture } else { Endpoint::Monitor };
+            let next = r.u64()?;
+            let mut providers = Vec::new();
+            for _ in 0..r.u64()? {
+                let provider = kind(r.u64()?);
+                // SAFETY: the handoff moved this handle to this process alone.
+                providers.push((unsafe { OwnedHandle::from_raw(r.handle()?) }, provider));
+            }
+            let mut captures = Captures::new(channels);
+            let mut clients = Vec::new();
+            for _ in 0..r.u64()? {
+                let (key, endpoint, capturing) = (r.u64()?, kind(r.u64()?), r.u64()? != 0);
+                // SAFETY: as above.
+                let handle = unsafe { OwnedHandle::from_raw(r.handle()?) };
+                captures.restore(key, endpoint, capturing).ok()?;
+                clients.push((key, handle));
+            }
+            Some(Self { providers, clients, captures, next })
         }
         /// Accepts offered endpoints and answers every pending request.
         pub fn poll(&mut self) {
@@ -549,6 +604,30 @@ mod tests {
         assert_eq!(captures.watches(NOW).len(), 1);
         captures.stop_all();
         assert_eq!(captures.capturing(), 0);
+    }
+    #[test]
+    fn sessions_survive_an_owner_restart_with_a_gap() {
+        let mut before = Captures::new(3);
+        before.open(1, Endpoint::Capture).unwrap();
+        before.open(2, Endpoint::Capture).unwrap();
+        before.open(9, Endpoint::Monitor).unwrap();
+        before.handle(1, request(CAPTURE_START, 0));
+        before.push(&[1, 2, 3]);
+        let mut after = Captures::new(3);
+        for (key, endpoint, capturing) in before.sessions() {
+            after.restore(key, endpoint, capturing).unwrap();
+        }
+        assert_eq!((after.capturing(), after.kind(2), after.kind(9)), (1, Endpoint::Capture, Endpoint::Monitor));
+        // What was queued is gone; the time the microphones were off is reported once, to the capturing session.
+        after.gap(4800);
+        after.push(&[7, 8, 9]);
+        let message = after.handle(1, request(CAPTURE_READ, 16)).unwrap();
+        let (reply, samples) = Reply::decode(&message).unwrap();
+        assert_eq!((reply.frames, reply.dropped, samples), (1, 4800, &[7u8, 0, 8, 0, 9, 0][..]));
+        assert_eq!(Reply::decode(&after.handle(1, request(CAPTURE_READ, 16)).unwrap()).unwrap().0.dropped, 0);
+        after.handle(2, request(CAPTURE_START, 0));
+        assert_eq!(Reply::decode(&after.handle(2, request(CAPTURE_READ, 16)).unwrap()).unwrap().0.dropped, 0);
+        assert_eq!(after.restore(1, Endpoint::Capture, false), Err(Error::InvalidArgs));
     }
     #[test]
     fn samples_convert_with_saturation() {

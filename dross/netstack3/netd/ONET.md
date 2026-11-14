@@ -6,7 +6,8 @@ using its System resource. Netd receives the other end as `@service`; it receive
 no System or PCI capability. A new registration replaces only a closed service.
 
 To create a socket, unixd sends eight bytes and transfers one new channel
-endpoint: `ONET\x01\0\0\0` for TCP, `ONET\x02\0\0\0` for UDP. That endpoint
+endpoint: `ONET\x01\0\0\0` for TCP, `ONET\x02\0\0\0` for UDP, `ONET\x03\0\0\0` for
+an IPv4 ICMP echo socket. That endpoint
 identifies the socket. Requests have no client-selected socket ID and cannot name
 another endpoint's socket.
 
@@ -32,9 +33,59 @@ little endian, port in network order, four IPv4 bytes, eight reserved bytes.
 | 12, UDP send to | Address, then the datagram | Count sent; binds to an available port first if unbound |
 | 13, UDP receive from | u32 maximum bytes, u32 peek boolean | Count, sender's address, bytes; the rest of a longer datagram is lost |
 | 14, interface | Empty | 0, then 20 bytes: MAC (6), link up (1), prefix (1), MTU (u32), IPv4 address (4), gateway (4, zero if none) |
+| 15, set TCP option | u32 option, u32 value | 0 |
+| 16, get TCP option | u32 option | The value |
+| 17, ICMP echo receive from | u32 maximum bytes, u32 peek boolean | Count, sender's address, the local address the reply was sent to, bytes; the rest of a longer reply is lost |
+| 18, TCP info | Empty | 0, then the 56-byte record below; EOPNOTSUPP on a UDP or ICMP socket |
+
+TCP options 15 and 16 name: 0 keepalive enabled, 1 keepalive idle seconds,
+2 keepalive interval seconds, 3 keepalive probe count, 4 Nagle disabled, 5 IPv4
+type of service.
+
+TCP info (18) works in every state, including before connect and while
+listening. Its record uses the units of Linux's `struct tcp_info`; a value the
+connection doesn't have yet, such as an RTT before the first sample, is 0.
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 1 | State, Linux numbering: 1 ESTABLISHED, 2 SYN_SENT, 3 SYN_RECV, 4 FIN_WAIT1, 5 FIN_WAIT2, 6 TIME_WAIT, 7 CLOSE, 8 CLOSE_WAIT, 9 LAST_ACK, 10 LISTEN, 11 CLOSING |
+| 1 | 1 | Congestion state: 0 open, 1 disorder, 2 CWR, 3 recovery, 4 loss |
+| 2 | 2 | Zero |
+| 4 | 4 | Retransmission timeout, microseconds |
+| 8 | 4 | Smoothed RTT, microseconds |
+| 12 | 4 | RTT variation, microseconds |
+| 16 | 4 | Send MSS, bytes |
+| 20 | 4 | Receive MSS, bytes |
+| 24 | 4 | Congestion window, segments |
+| 28 | 4 | Slow start threshold, segments; 0x7fffffff until the first loss |
+| 32 | 8 | Segments retransmitted |
+| 40 | 8 | Segments sent |
+| 48 | 8 | Segments received |
 
 A UDP socket uses bind, local address and socket error as above. Connect is kept
 in unixd, which sends to that peer and drops what others send.
+
+An ICMP echo socket has an identifier where a UDP socket has a port. Bind (1)
+takes an address whose port is the identifier, 0 for a free one; it binds once,
+and a second bind is EINVAL. Send to (12) takes an address, whose port is ignored,
+then an echo request: its ICMP header (type 8, code 0) and data. Anything else is
+EINVAL. The first send binds an unbound socket to any address and a free
+identifier. The service sends the request with the socket's identifier and a new
+checksum, keeping the sequence number and data. ICMP echo receive from (17)
+returns an echo reply with that identifier: its ICMP header and data, the
+sender's address with port 0, and the local address with the identifier as its
+port. Local address (9) is all zero until the socket is bound. A socket holds at
+most 16 replies, 32 KiB in all, and drops the rest. Echo sockets count against the
+same limit as other sockets. Only IPv4 is implemented; there is no ICMPv6 echo
+socket for ping6 yet.
+
+Unixd uses this for Linux ping sockets, `socket(AF_INET, SOCK_DGRAM,
+IPPROTO_ICMP)`, which any user may open, as if `net.ipv4.ping_group_range`
+included every group. Root's `socket(AF_INET, SOCK_RAW, IPPROTO_ICMP)`, as
+BusyBox ping uses, is the same socket: unixd keeps a bind's address until the
+first send, then binds with the identifier that request carries, and puts a
+20-byte IPv4 header (TTL 64, valid checksum) before each reply it reads. Other
+users get EPERM. Raw sockets carry only echo requests and replies.
 
 Nothing asks for a socket's readiness. The service keeps it on the client's end of
 the channel with `CHANNEL_SIGNAL_PEER`, as `event::SOCKET_READABLE`, `SOCKET_WRITABLE`,

@@ -236,7 +236,7 @@ Remaining baseline acceptance:
   without that, pages loaded before link-up failed as unreachable.
 - [x] Browser in the full desktop with the AGX owner keeps its profile on the
   USB disk: a page's localStorage written in one boot is read back in the next.
-  Its profile is `.apps/oscar-browser-window` in `/dross-m2/home`. The first
+  Its profile is `.apps/oscar-browser-window` in the user's files (`/home` on the disk). The first
   AGX desktops did not unmount cleanly (init refused the graphics drain with the
   AGX owner), leaving the journal dirty; a non-AGX writable boot replayed it.
   Built with `cargo xtask image hallow --browser ... -- --agx`, the desktop ends
@@ -609,7 +609,11 @@ under the run's primary results.
   microphone rule is refused. The microphones are powered only while a session captures; checks log levels and a
   spectrum and keep no audio. Evidence: `results/apple-m2/mic/run-2/acceptance.md`. See
   [the owner's notes](../../user/apple-aop/README.md).
-- [ ] Microphone processing (beamforming, gain) and an application that records; the tray's indicator.
+- [x] The microphone owner restarts on a running system. Mic run 5: `initctl restart apple-aop` hands the running
+  AOP, its DMA domain and 16 buffers to the next run in 24 ms, and a capture through the service passes after it.
+  A halted AOP does not start again, so a restart never halts it. Evidence: `results/apple-m2/mic/run-5/result.md`.
+- [ ] Microphone processing (beamforming, gain); a recording made in the Recorder app on hardware; a shell
+  program's capture after the user's answer to the permission prompt.
 - [ ] Capture, cancellation and latency. Playback, mixing and application
   streams are done (above).
 
@@ -903,10 +907,10 @@ These items are separate from the active main bring-up checklist above.
 | Item | Current position and remaining work |
 | --- | --- |
 | External displays | USB-C DisplayPort, detection, routing, modes and audio; define the initial monitor/dock combination. |
-| USB3 and hotplug | Only the attached USB2 path has acceptance. Add PHY/ATC/role handling, hotplug/removal and both-port tests. |
+| USB3 and hotplug | Port 1 runs at SuperSpeed: apple-usbd reads each port's CD3217 over I2C (plug, orientation, role, DisplayPort pin assignment) and sets the Type-C PHY and DWC3 up for it in Linux's order, with m1n1's calibration tables. The Anker hub's USB 3 side (`2109:0817`) and its card reader enumerate at SuperSpeed beside DisplayPort pin assignment D; the Cruzer is a USB 2 stick. A 64 MB download ran at 42 Mb/s and a 16 MB Cruzer read at 3.7 MB/s (`results/apple-m2/m2-usb3/run-2-usb3`). A cable change removes the devices and rebuilds PHY and controller; that path, an orientation flip and hosting on port 0 have not run on hardware. Port 0 serves only keyboards and mice. |
 | USB-C power and USB4/Thunderbolt | Power negotiation, roles, controllers and tunneled-device isolation need separate work. Preserve the development cable's role during tests. |
-| Bluetooth | Confirm transport/firmware and provide pairing, reconnect and a capability-based service. HID and audio profiles have separate acceptance. |
-| Webcam | Native ISP/firmware and camera service, capture formats and permissions. Pinkerton's C922 observes the screen; it does not exercise hallow's camera. |
+| Bluetooth | Running (results/apple-m2/bluetooth/run-11, run-12): `apple-bluetoothd`, its own process beside the Wi-Fi owner, boots the Hokkaido firmware, brings up HCI 5.3 and serves `bluetooth/control`; one discovery listed 31 LE devices while Wi-Fi joined and fetched over HTTP in the same boot. Part of the standard image with Wi-Fi. Open: no function-level reset (it breaks BAR2), so a restart needs a chip power cycle; no BR/EDR device answered the inquiry; LE pairing and connections are built and VM-tested, not yet tried with a real device; bonds kept in memory only; no HID input yet. |
+| Webcam | Working (`m2/camera`): `apple-isp` boots the ISP firmware, identifies the IMX558, loads its calibration and streams NV12 at 1920x1080, 1280x720 or 640x480 through the camera service, which only programs with `camera` authority reach; the tray shows an icon while it streams. On #280 (e4530a68a) four sessions on one boot each started; 60 frames at 1920x1080 ran at 30.0 frames/s, first frame after 1.31 s, with the ISP power-cycled between sessions (`results/apple-m2/m2-camera/run-280-e4530a68a`). On #280 (65028db45) the driver waits on the ISP's mailbox interrupt (0.43% of a core while streaming, none idle), the service's controls (auto-exposure, low light, the lights' 50/60 Hz) change live without breaking the stream, and the Camera app showed 1280x720 live video at 29.8 frames/s (`results/apple-m2/m2-camera/run-280-65028db45`). Remaining: per-frame metadata, suspend/resume; manual exposure and white-balance values have no known firmware commands. Pinkerton's C922 observes the screen; it does not exercise hallow's camera. |
 | Video codecs | Decoder, encoder and ProRes are separate hardware/API tracks. Encoding is not implied by decoding. |
 | Input refinements | Keyboard backlight, function/media keys, trackpad haptics, gestures, palm rejection and accessibility behavior. |
 | Sensors | Ambient light, lid and other board sensors; inventory each before choosing interfaces. |

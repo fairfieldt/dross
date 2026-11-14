@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "admac-muted-plan"
+version = "0.1.0"
+dependencies = [
+ "apple-sio-admac-deny-probe",
+]
+
+[[package]]
 name = "apple-pinctrl"
 version = "0.1.0"
 dependencies = [
@@ -15,6 +22,8 @@ dependencies = [
 name = "apple-pmgr"
 version = "0.1.0"
 dependencies = [
+ "admac-muted-plan",
+ "apple-sio-admac-deny-probe",
  "bootinfo",
  "dross-abi",
  "dross-rt",
@@ -41,6 +50,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-sio-admac-deny-probe"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+]
+
+[[package]]
 name = "apple-smc"
 version = "0.1.0"
 dependencies = [
@@ -48,6 +64,13 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "powerd",
+]
+
+[[package]]
+name = "apple-wifi"
+version = "0.1.0"
+dependencies = [
+ "oscar-wifi-control",
 ]
 
 [[package]]
@@ -88,14 +111,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-ethernet"
+version = "0.1.0"
+
+[[package]]
+name = "oscar-wifi-control"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "pcid"
 version = "0.1.0"
 dependencies = [
  "apple-pinctrl",
  "apple-pmgr",
  "apple-smc",
+ "apple-wifi",
  "dross-abi",
  "dross-rt",
+ "oscar-ethernet",
+ "oscar-wifi-control",
+ "powerd",
 ]
 
 [[package]]

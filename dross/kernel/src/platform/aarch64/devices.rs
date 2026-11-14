@@ -58,6 +58,11 @@ pub fn interrupt_of(node: &fdt::node::FdtNode<'_, '_>) -> Option<u32> {
 pub fn interrupt_named(node: &fdt::node::FdtNode<'_, '_>, name: &str) -> Option<u32> {
     let names = node.property("interrupt-names")?.value;
     let index = names.split(|&b| b == 0).position(|n| n == name.as_bytes())?;
+    interrupt_at(node, index)
+}
+
+/// A node's `index`th interrupt (three cells each, as `interrupt_of` reads the first).
+pub fn interrupt_at(node: &fdt::node::FdtNode<'_, '_>, index: usize) -> Option<u32> {
     let cells = node.property("interrupts")?.value;
     let word = |at: usize| Some(u32::from_be_bytes(cells.get(at..at + 4)?.try_into().ok()?));
     let at = index * 12;
@@ -86,6 +91,10 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         // Keep the platform collection in its own message as owners are added;
         // init expands it without changing any individual grant or its rights.
         let mut description = String::from("apple-platform-version 1\n");
+        // Which DROSSBOOT slot stage 1 loaded (m1n1_trial): boot, previous or trial; none for RAM boots.
+        let slot = fdt.find_node("/chosen").and_then(|n| n.property("dross,boot-slot")).and_then(|p| p.as_str())
+            .filter(|s| matches!(*s, "boot" | "previous" | "trial")).unwrap_or("none");
+        description.push_str(&format!("dross-boot-slot {slot}\n"));
         let mut grants = Vec::new();
         direct_resources(fdt, &mut description, &mut grants);
         isp_resources(fdt, &mut description, &mut grants);
@@ -109,6 +118,7 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
 fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
     super::qcom::resources(fdt, text, handles);
     usb_resources(fdt, text, handles);
+    super::typec::resources(fdt, text, handles);
     mtp_resources(fdt, text, handles);
     dcp_resources(fdt, text, handles);
     smc_resources(fdt, text, handles);
@@ -247,6 +257,13 @@ fn mtp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     // The mailbox is selected by the MTP phandle, rather than the first ASC on the machine.
     let mailbox = mtp.property("mboxes").and_then(|p| p.as_usize()).and_then(|p| fdt.find_phandle(p as u32)).expect("MTP mailbox phandle");
     assert!(mailbox.compatible().is_some_and(|c| c.all().any(|s| s == "apple,asc-mailbox-v4")));
+    // RTKit management and log messages raise this level interrupt while the inbox holds any;
+    // with it the owner sleeps instead of polling the mailbox.
+    // Trees without interrupt-names list an ASC mailbox's four in the binding's order: send-empty,
+    // send-not-empty, recv-empty, recv-not-empty (J413's MTP mailbox).
+    let mailbox_irq = interrupt_named(&mailbox, "recv-not-empty").or_else(|| {
+        (mailbox.property("interrupts").map(|p| p.value.len()) == Some(48)).then(|| interrupt_at(&mailbox, 3)).flatten()
+    });
     let Some(dock) = find("apple,t8112-dockchannel") else { return; };
     let Some(hid) = dock.children().find(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,dockchannel-hid"))) else { return; };
     let mut registers = mtp.reg().expect("MTP registers");
@@ -286,6 +303,10 @@ fn mtp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     text.push_str(&format!("@resource/apple-mtp-irq\n@resource/apple-mtp-dma\napple-mtp-irq {irq}\napple-mtp-dma {group}\napple-mtp-granule 16384\n"));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: irq as u64, size: 1 }))));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: group, size: 1 }))));
+    if let Some(irq) = mailbox_irq {
+        text.push_str(&format!("@resource/apple-mtp-mailbox-irq\napple-mtp-mailbox-irq {irq}\n"));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: irq as u64, size: 1 }))));
+    }
 }
 
 /// The top of the DCP's device-address window the kernel keeps for display registers.
@@ -493,7 +514,16 @@ fn usb_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
                 let register = pmgr.children().find(|n| n.property("phandle").and_then(|p| p.as_usize()) == Some(power as usize))?;
                 Some(pmgr.reg()?.next()?.starting_address as u64 + register.reg()?.next()?.starting_address as u64)
             }).expect("USB PMGR register");
-        let Ok(group) = crate::iommu::register(base, power, streams, fault_irq.unwrap()) else { continue; };
+        // The Type-C PHY holds the controller in reset between owners (PIPEHANDLER_AON_GEN, register 0x1c, bit 0).
+        let reset = node.property("phys").and_then(|p| p.value.get(..4)).map(|c| u32::from_be_bytes(c.try_into().unwrap()))
+            .and_then(|p| fdt.find_phandle(p))
+            .filter(|phy| phy.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8103-atcphy")))
+            .and_then(|phy| {
+                let names = phy.property("reg-names")?.value;
+                let index = names.split(|&b| b == 0).position(|n| n == b"pipehandler")?;
+                Some(phy.reg()?.nth(index)?.starting_address as u64 + 0x1c)
+            });
+        let Ok(group) = crate::iommu::register(base, power, reset, streams, fault_irq.unwrap()) else { continue; };
         WINDOWS.lock().push((base, 0x10000));
         text.push_str(&format!("@resource/apple-usb-{index}-mmio\n@resource/apple-usb-{index}-irq\n@resource/apple-usb-{index}-dma\napple-usb-{index}-base {base}\napple-usb-{index}-irq {source}\napple-usb-{index}-dma {group}\napple-usb-{index}-granule 16384\n"));
         handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size: 0x10000 }))));

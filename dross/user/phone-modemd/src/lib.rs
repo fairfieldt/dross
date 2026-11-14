@@ -13,3 +13,5 @@ pub mod stats;
 pub mod loc;
 #[cfg(all(feature = "native", target_arch = "aarch64"))]
 pub mod modem;
+#[cfg(all(feature = "native", target_arch = "aarch64"))]
+pub mod storage;

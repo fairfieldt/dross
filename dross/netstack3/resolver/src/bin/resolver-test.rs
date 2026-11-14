@@ -307,6 +307,29 @@ fn main(_boot: Handle) -> i32 {
     }
     assert_eq!(lab.requests, count);
     lab.resolver.remove(id, &mut lab.engine).unwrap();
+    // Split DNS: names under a link's domains go to its server, the rest to the default; the longest suffix wins.
+    let at = |port| IpEndpoint::V4(Endpoint { address: [127, 0, 0, 1], port });
+    let server = lab.resolver.server().unwrap();
+    lab.resolver.set_server(at(9)).unwrap();
+    lab.resolver.set_domains(4, server, &["TEST."]).unwrap();
+    lab.resolver.set_domains(5, at(10), &["deep.a.test", "ts.net"]).unwrap();
+    for (name, want) in [("a.test", server), ("A.Test.", server), ("test", server), ("x.deep.a.test", at(10)),
+                         ("deep.a.test", at(10)), ("rd.ts.net", at(10)), ("atest", at(9)), ("example.com", at(9))] {
+        assert_eq!(lab.resolver.server_for(name), Some(want), "{name}");
+    }
+    let id = lab.start("a.test", QueryType::A);
+    assert_eq!(lab.finish(id).unwrap().answer.addresses[0], Address::V4([192, 0, 2, 77]), "asked of the link's server");
+    lab.resolver.remove(id, &mut lab.engine).unwrap();
+    lab.resolver.set_domains(4, server, &[]).unwrap();
+    assert_eq!(lab.resolver.server_for("a.test"), Some(at(9)), "no suffixes clears the link's");
+    lab.resolver.set_domains(6, at(11), &["."]).unwrap();
+    for (name, want) in [("example.com", at(11)), ("x.deep.a.test", at(10)), ("rd.tdf.sh", at(11))] {
+        assert_eq!(lab.resolver.server_for(name), Some(want), "{name}: the root matches what nothing longer does");
+    }
+    assert_eq!(lab.resolver.set_domains(6, at(11), &[""]), Err(Error::Invalid));
+    lab.resolver.set_domains(6, server, &[]).unwrap();
+    lab.resolver.set_domains(5, server, &[]).unwrap();
+    lab.resolver.set_server(server).unwrap();
     let mut ids = Vec::new();
     for _ in 0..oscar_resolver::MAX_JOBS {
         ids.push(lab.start("cancel.test", QueryType::A));
@@ -329,7 +352,7 @@ fn main(_boot: Handle) -> i32 {
         lab.engine.abort(id).unwrap();
     }
     dross_rt::println!(
-        "resolver-test: PASS A AAAA spoof rejection retry TCP fallback CNAME TTL cancel timeout admission"
+        "resolver-test: PASS A AAAA spoof rejection retry TCP fallback CNAME TTL cancel split timeout admission"
     );
     0
 }

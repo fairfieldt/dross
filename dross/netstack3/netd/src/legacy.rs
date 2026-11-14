@@ -6,7 +6,7 @@ use dross_rt::{
     owned::{Channel, Message},
     sys,
 };
-use oscar_netstack3_engine::{Endpoint, Error as NetError, Family, IpEndpoint, Shutdown};
+use oscar_netstack3_engine::{Endpoint, Error as NetError, Family, IpEndpoint, Shutdown, TcpInfo};
 const MAX_IO: usize = 60 * 1024;
 pub fn errno(error: NetError) -> i64 {
     match error {
@@ -42,6 +42,28 @@ fn sockaddr(e: Endpoint) -> [u8; 16] {
     b[4..8].copy_from_slice(&e.address);
     b
 }
+/// Opcode 18's reply body, little endian; ONET.md has the layout.
+const TCP_INFO_BYTES: usize = 56;
+fn tcp_info_record(info: &TcpInfo) -> [u8; TCP_INFO_BYTES] {
+    let mut b = [0; TCP_INFO_BYTES];
+    b[0] = info.state;
+    b[1] = info.ca_state;
+    for (at, value) in [
+        (4, info.rto_us),
+        (8, info.rtt_us),
+        (12, info.rttvar_us),
+        (16, info.snd_mss),
+        (20, info.rcv_mss),
+        (24, info.snd_cwnd),
+        (28, info.snd_ssthresh),
+    ] {
+        b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (at, value) in [(32, info.retransmits), (40, info.segs_out), (48, info.segs_in)] {
+        b[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    b
+}
 fn output(value: u64, body: &[u8]) -> Result<Message, Error> {
     let mut m = message_with_space(8 + body.len())?;
     m.bytes_mut()[..8].copy_from_slice(&(value as i64).to_le_bytes());
@@ -49,9 +71,16 @@ fn output(value: u64, body: &[u8]) -> Result<Message, Error> {
     Ok(m)
 }
 pub fn admit(d: &mut Daemon, mut m: Message) -> Result<(), Error> {
-    let datagram = match m.bytes() {
-        b"ONET\x01\0\0\0" => false,
-        b"ONET\x02\0\0\0" => true,
+    if m.handle_count() == 1 && m.bytes().starts_with(b"ONET\x04\0\0\0") {
+        return crate::links::admit_tun(d, m);
+    }
+    if m.handle_count() == 1 && m.bytes() == b"ONET\x05\0\0\0" {
+        return crate::links::admit_config(d, m);
+    }
+    let kind = match m.bytes() {
+        b"ONET\x01\0\0\0" => Phase::New,
+        b"ONET\x02\0\0\0" => Phase::DatagramNew,
+        b"ONET\x03\0\0\0" => Phase::EchoNew,
         _ => return Ok(()),
     };
     if m.handle_count() != 1 {
@@ -73,10 +102,12 @@ pub fn admit(d: &mut Daemon, mut m: Message) -> Result<(), Error> {
     };
     let socket = if d.connections.len() + usize::from(d.processing) >= MAX_CONNECTIONS {
         Err(NetError::NoResources)
-    } else if datagram {
-        d.engine.create_udp(Family::Ipv4)
     } else {
-        d.engine.create()
+        match kind {
+            Phase::DatagramNew => d.engine.create_udp(Family::Ipv4),
+            Phase::EchoNew => d.engine.create_echo(Family::Ipv4),
+            _ => d.engine.create(),
+        }
     };
     let socket = match socket {
         Ok(s) => s,
@@ -89,17 +120,8 @@ pub fn admit(d: &mut Daemon, mut m: Message) -> Result<(), Error> {
             return Ok(());
         }
     };
-    if d.admit(Connection::new(
-        endpoint,
-        socket,
-        Role::Legacy(if datagram {
-            Phase::DatagramNew
-        } else {
-            Phase::New
-        }),
-        wait,
-    ))
-    .is_err()
+    if d.admit(Connection::new(endpoint, socket, Role::Legacy(kind), wait))
+        .is_err()
     {
         let _ = d.engine.close(socket);
     }
@@ -110,7 +132,7 @@ pub fn left_unchanged(op: Option<u32>, reply: Option<&Message>) -> bool {
     let status = reply
         .and_then(|m| m.bytes().get(..8))
         .map(|b| i64::from_le_bytes(b.try_into().unwrap()));
-    matches!(op, Some(4 | 5 | 6 | 12 | 13)) && status == Some(-11)
+    matches!(op, Some(4 | 5 | 6 | 12 | 13 | 17)) && status == Some(-11)
 }
 /// A socket's state as its client's kernel sees it, on its channel.
 pub fn publish(c: &mut Connection) {
@@ -146,7 +168,7 @@ pub fn publish(c: &mut Connection) {
         0
     };
     let bits = match c.role {
-        Role::Legacy(Phase::New | Phase::DatagramNew) => SOCKET_WRITABLE,
+        Role::Legacy(Phase::New | Phase::DatagramNew | Phase::EchoNew) => SOCKET_WRITABLE,
         Role::Legacy(Phase::Listen) => listening & SOCKET_READABLE,
         Role::Legacy(_) => connected,
         // A native handle sees this with the right to observe it, as its observers do.
@@ -188,6 +210,67 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                 d.engine
                     .udp_bind(c.socket, IpEndpoint::V4(endpoint(arg)?))?;
                 c.role = Role::Legacy(Phase::Datagram);
+            }
+            // ICMP echo bind: the port is the identifier, 0 for a free one.
+            1 if matches!(c.role, Role::Legacy(Phase::EchoNew | Phase::Echo)) => {
+                if matches!(c.role, Role::Legacy(Phase::Echo)) {
+                    return Err(NetError::Invalid);
+                }
+                d.engine.echo_bind(c.socket, endpoint(arg)?)?;
+                c.role = Role::Legacy(Phase::Echo);
+            }
+            // ICMP echo send to: an address, whose port is ignored, then an echo request's ICMP header and data.
+            12 if matches!(c.role, Role::Legacy(Phase::EchoNew | Phase::Echo)) => {
+                if arg.len() < 16 {
+                    return Err(NetError::Invalid);
+                }
+                let destination = endpoint(&arg[..16])?;
+                let message = &arg[16..];
+                if message.len() < oscar_netstack3_engine::ECHO_HEADER || message[..2] != [8, 0] {
+                    return Err(NetError::Invalid);
+                }
+                if matches!(c.role, Role::Legacy(Phase::EchoNew)) {
+                    d.engine.echo_bind(
+                        c.socket,
+                        Endpoint {
+                            address: [0; 4],
+                            port: 0,
+                        },
+                    )?;
+                    c.role = Role::Legacy(Phase::Echo);
+                }
+                let count = d
+                    .engine
+                    .echo_send_to(c.socket, message, destination.address)?;
+                scalar.bytes_mut()[..8].copy_from_slice(&(count as i64).to_le_bytes());
+            }
+            // ICMP echo receive from: the count, who replied, the address it replied to, then the reply's ICMP header
+            // and data, cut to the maximum.
+            17 => {
+                if arg.len() != 8 {
+                    return Err(NetError::Invalid);
+                }
+                match c.role {
+                    Role::Legacy(Phase::Echo) => {}
+                    Role::Legacy(Phase::EchoNew) => return Err(NetError::WouldBlock),
+                    _ => return Err(NetError::Invalid),
+                }
+                let max = (u32::from_le_bytes(arg[..4].try_into().unwrap()) as usize).min(MAX_IO);
+                let peek = u32::from_le_bytes(arg[4..].try_into().unwrap()) != 0;
+                let mut response =
+                    message_with_space(40 + max).map_err(|_| NetError::NoResources)?;
+                let read =
+                    d.engine
+                        .echo_recv_from(c.socket, &mut response.bytes_mut()[40..], peek)?;
+                let (IpEndpoint::V4(sender), IpEndpoint::V4(local)) = (read.sender, read.local)
+                else {
+                    return Err(NetError::Unsupported);
+                };
+                response.truncate_bytes(40 + read.copied);
+                response.bytes_mut()[..8].copy_from_slice(&(read.copied as i64).to_le_bytes());
+                response.bytes_mut()[8..24].copy_from_slice(&sockaddr(sender));
+                response.bytes_mut()[24..40].copy_from_slice(&sockaddr(local));
+                return Ok(Some(response));
             }
             // send to: an address, then the datagram. The first send gives an unbound socket a port.
             12 => {
@@ -358,7 +441,9 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                 if !arg.is_empty() {
                     return Err(NetError::Invalid);
                 }
-                let ep = if op == 9 && matches!(c.role, Role::Legacy(Phase::DatagramNew)) {
+                let ep = if op == 9
+                    && matches!(c.role, Role::Legacy(Phase::DatagramNew | Phase::EchoNew))
+                {
                     Endpoint {
                         address: [0; 4],
                         port: 0,
@@ -404,6 +489,22 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                     .engine
                     .tcp_option(c.socket, u32::from_le_bytes(arg.try_into().unwrap()))?;
                 scalar.bytes_mut()[..8].copy_from_slice(&u64::from(value).to_le_bytes());
+            }
+            // TCP info: the record ONET.md lays out.
+            18 => {
+                if !arg.is_empty() {
+                    return Err(NetError::Invalid);
+                }
+                if !matches!(
+                    c.role,
+                    Role::Legacy(Phase::New | Phase::Listen | Phase::Stream)
+                ) {
+                    return Err(NetError::Unsupported);
+                }
+                let record = tcp_info_record(&d.engine.tcp_info(c.socket)?);
+                return Ok(Some(
+                    output(0, &record).map_err(|_| NetError::NoResources)?,
+                ));
             }
             14 => {
                 if !arg.is_empty() {

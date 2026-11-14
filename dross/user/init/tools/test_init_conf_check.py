@@ -59,6 +59,22 @@ class Capacities(unittest.TestCase):
         self.assertIn('move it to its one owner', ' '.join(checker.check(line, move_only=move_only)))
         self.assertEqual(checker.check(line.replace('@hardware', '@!hardware'), move_only=move_only), [])
 
+    def test_a_service_never_takes_a_grant_init_cannot_duplicate(self):
+        # #2019, run 242: a failed first start used up the Wi-Fi owner's only copies, so no restart could follow.
+        line = 'service apple-pcie-link @hardware/apple-pcie-cold-deny=deny\n'
+        errors = checker.check(line)
+        self.assertEqual(len(errors), 1)
+        self.assertIn('init could give it to one run only', errors[0])
+        self.assertIn("moves init's only copy to one run", ' '.join(checker.check(line.replace('@hardware', '@!hardware'))))
+        self.assertEqual(checker.check(line.replace('service', 'native').replace('@hardware', '@!hardware')), [])
+
+    def test_services_running_one_program_need_their_own_names(self):
+        # #2050: apple-usbd runs as the PD watcher and as each port's owner.
+        twice = 'service apple-usbd %port=1\nservice apple-usbd %port=0\n'
+        self.assertIn('name each with %service=NAME', ' '.join(checker.check(twice)))
+        named = 'service apple-usbd %service=apple-usbd-port1 %port=1\nservice apple-usbd %service=apple-usbd-port0 %port=0\n'
+        self.assertEqual(checker.check(named), [])
+
     def test_a_capsule_is_moved_once(self):
         line = 'native apple-platform @!hardware/apple-platform=platform\n'
         self.assertIn('moved on lines 1, 2', ' '.join(checker.check(line + line)))
@@ -86,6 +102,22 @@ class Capacities(unittest.TestCase):
         for line in ('service apple-dcpd\n', 'service apple-dcpd %shipped=/tmp/services/dcp\n'):
             self.assertEqual(checker.check(HALLOW.replace(ready, line + ready)), [])
 
+    def test_a_unix_service_on_a_disk_comes_after_the_disk_is_ready(self):
+        # logd's directory is on the data disk: started before fsd is ready, its first start finds no disk.
+        line = 'service /usr/bin/logd %unix=1 /disk/log\n'
+        ready = 'require fsready 60000 7265616479\n'
+        errors = checker.check(HALLOW.replace(ready, line + ready))
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn('argument /disk/log may be on the disk mounted at /disk', errors[0])
+        self.assertEqual(checker.check(HALLOW.replace(ready, ready + line)), [])
+        # Without %unix=1 the arguments are not a Unix program's, and init passes them to no one.
+        self.assertEqual(checker.check(HALLOW.replace(ready, line.replace(' %unix=1', '') + ready)), [])
+
+    def test_unix_is_a_service_value(self):
+        self.assertIn('%unix=1 on a service line only', ' '.join(checker.check('native x %unix=1\n')))
+        self.assertIn('%unix=yes', ' '.join(checker.check('service x %unix=yes\n')))
+        self.assertEqual(checker.check('service /usr/bin/x %unix=1 /tmp/x\n'), [])
+
     def test_a_service_shipped_on_the_root_comes_after_the_root_moves(self):
         conf = 'channel r\nchannel ready\nroot r ready\nnative fsd @r=service @ready=ready\n'
         line = 'service x %shipped=/srv/x\n'
@@ -95,6 +127,28 @@ class Capacities(unittest.TestCase):
     def test_a_mount_nothing_waits_for_is_reported(self):
         conf = 'channel fs\nmount fs /disk\nnative fsd @fs=service\nservice x %shipped=/disk/x\n'
         self.assertIn('nothing waits for its server', ' '.join(checker.check(conf)))
+
+    def test_the_initctl_power_route(self):
+        # A root shell's `initctl reset` asks powerd through init's own channel (desktop/oscar/platforms/hallow.toml).
+        powerd = '@poweradmin=services/broker-admin'
+        self.assertIn(powerd, HALLOW)
+        wired = HALLOW.replace(powerd, powerd + ' @initctl-power=system/initctl')
+        self.assertEqual(checker.check(wired), [])
+        # One end: a second taker would find none at boot.
+        errors = checker.check(wired + 'native other @initctl-power=system/initctl\n')
+        self.assertTrue(any('initctl-power has one end' in e for e in errors), errors)
+        # Only powerd takes it, by that name, and only with its route to the SMC owner.
+        self.assertIn('it is powerd\'s `system/initctl`', ' '.join(checker.check('native other @initctl-power=system/initctl\n')))
+        self.assertIn('it is powerd\'s', ' '.join(checker.check(HALLOW.replace(powerd, powerd + ' @initctl-power=system'))))
+        self.assertIn('no `smc-system` route', ' '.join(checker.check('service powerd @initctl-power=system/initctl\n')))
+        self.assertEqual(checker.check('channel s\nservice powerd @s=smc-system @initctl-power=system/initctl\n'), [])
+        # init makes it: a `channel` line of the same name would be another channel.
+        self.assertIn('init makes this channel itself', ' '.join(checker.check('channel initctl-power\n' + wired)))
+
+    def test_init_made_channels_have_one_end(self):
+        line = 'native x @unix-grants=shell-grants\n'
+        self.assertEqual(checker.check(line), [])
+        self.assertIn('unix-grants has one end', ' '.join(checker.check(line + line)))
 
     def test_channel_sender_count(self):
         self.assertTrue(checker.check(f'channel c {checker.limits()["CHANNEL_SENDERS"] + 1}\n'))

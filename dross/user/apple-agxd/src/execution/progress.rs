@@ -281,14 +281,23 @@ fn retire_buffers(
     if state.index == buffers.len() {
         return Ok(Progress::Complete);
     }
+    state.passes = state.passes.saturating_add(1);
     let buffer = buffers[state.index];
     let id = match state.current {
         Some(id) => id,
         None => {
-            let id = engine
+            let id = match engine
                 .space
                 .borrow_mut()
-                .begin_owner_unmap(buffer.mapping())?;
+                .begin_owner_unmap(buffer.mapping())
+            {
+                Ok(id) => id,
+                Err(Error::ShouldWait) => {
+                    state.waits = state.waits.saturating_add(1);
+                    return Ok(Progress::Pending);
+                }
+                Err(error) => return Err(error),
+            };
             state.current = Some(id);
             id
         }
@@ -309,7 +318,10 @@ fn retire_buffers(
                 Progress::Pending
             })
         }
-        Err(Error::ShouldWait) => Ok(Progress::Pending),
+        Err(Error::ShouldWait) => {
+            state.waits = state.waits.saturating_add(1);
+            Ok(Progress::Pending)
+        }
         Err(error) => {
             let _ = engine.space.borrow_mut().quarantine_unmap(id, error);
             Err(error)
@@ -327,17 +339,22 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
     {
         return Err(Failure::Rejected(Error::AccessDenied));
     }
+    // Which step failed: an unknown error fails every realm, so its line must say where it came from.
+    let mut step = "deadline";
     let result = (|| {
         engine
             .job_deadline(job.ticket)
             .map_err(|failure| match failure {
                 Failure::Rejected(e) | Failure::Unknown(e) => e,
             })?;
+        step = "events";
         job_events(engine, job)?;
         if job.phase == JobPhase::Running {
+            step = "image-completed";
             if !image_completed(engine, job)? {
                 return Ok(None);
             }
+            step = "detach";
             if job.running.as_ref().unwrap().batched {
                 // The last image's exact stamp and read pointer cover every
                 // earlier one on the same pipe: detach them all, in order.
@@ -355,12 +372,14 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
             }
             let run = job.running.as_mut().unwrap();
             if run.next < run.images.len() {
+                step = "start-image";
                 encode::start_image(engine, job)?;
                 return Ok(None);
             }
             // Every command has an actual event/exact stamp and consumed ring
             // proof. Only now end GPU uses to permit metadata retirement. The
             // service Job, all unretired pins, operation and vote stay retained.
+            step = "end-uses";
             {
                 let mut memory = engine.space.borrow_mut();
                 if let Some(lease) = run.owner_use.take() {
@@ -373,6 +392,7 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
             job.phase = JobPhase::Retiring;
             // Completion is proven and every use has ended: idle metadata
             // returns to the queue's pool without a firmware TLB flush.
+            step = "recycle";
             let mut q = job.queue.borrow_mut();
             let data = q.memory.as_mut().ok_or(Error::Busy)?;
             job.running
@@ -381,6 +401,7 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
                 .metadata
                 .recycle(&mut data.spare);
         }
+        step = "retire-buffers";
         let run = job.running.as_mut().unwrap();
         match retire_buffers(engine, &mut run.retirement, &run.metadata.buffers)? {
             Progress::Pending => Ok(None),
@@ -398,6 +419,13 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
             }))
         }
         Err(error) => {
+            if engine.failed.is_none() {
+                dross_rt::println!(
+                    "agx execution: job {} on VM {} failed at {step}: {error:?}",
+                    job.ticket,
+                    job.queue.borrow().vm.slot()
+                );
+            }
             job.phase = JobPhase::Unknown;
             Err(engine.unknown(error))
         }
@@ -422,7 +450,9 @@ pub(super) fn retire_queue(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Prog
             return Ok(Progress::Pending);
         }
     }
-    if engine.active.is_none() && !engine.jobs.is_empty() {
+    // Only jobs on this queue's VM need to finish first; other VMs' work goes on.
+    let scope = Some(q.borrow().vm.slot());
+    if engine.active.is_none() && conflicts(&engine.jobs, scope) {
         return Ok(Progress::Pending);
     }
     if engine.active.is_none() {
@@ -434,10 +464,11 @@ pub(super) fn retire_queue(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Prog
                 return Ok(Progress::Complete);
             }
         }
-        engine.begin(key)?;
+        engine.begin(key, scope)?;
         q.borrow_mut().retirement = Some(QueueRetirement {
             invalidation: None,
             retirement: Retirement::new(),
+            started: dross_rt::sys::clock(),
         });
     }
     let result = (|| {
@@ -495,6 +526,18 @@ pub(super) fn retire_queue(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Prog
             engine.finish()?;
             let mut q = q.borrow_mut();
             let data = q.memory.take().unwrap();
+            if let Some(state) = &q.retirement {
+                // One line per queue destroyed: how long its teardown held the operation, and how often its
+                // unmaps waited for other realms' GPU work (QueueDestroy took 590 ms on hallow and failed
+                // with the deferred-call limit: results/apple-m2/servo-network/hallow-c44a89dbc-slot).
+                dross_rt::println!(
+                    "agx execution: queue retired in {} us: {} buffers, {} passes, {} waiting",
+                    dross_rt::sys::clock().saturating_sub(state.started) / 1000,
+                    data.buffers.len(),
+                    state.retirement.passes,
+                    state.retirement.waits
+                );
+            }
             for p in data.pipes {
                 engine.event_slots[p.slot.number() as usize] = false;
             }
@@ -516,11 +559,17 @@ pub(super) fn retire_unmap(engine: &mut Engine<'_>, id: UnmapId) -> Result<Progr
             return Ok(Progress::Pending);
         }
     }
-    if engine.active.is_none() && !engine.jobs.is_empty() {
+    // An unmap in a client VM waits only for that VM's jobs; one of the owner's own mappings waits for all.
+    let scope = engine
+        .space
+        .borrow()
+        .unmap_scope(id)
+        .map_err(Failure::Rejected)?;
+    if engine.active.is_none() && conflicts(&engine.jobs, scope) {
         return Ok(Progress::Pending);
     }
     if engine.active.is_none() {
-        engine.begin(key)?;
+        engine.begin(key, scope)?;
     }
     let result = (|| {
         engine.deadline().map_err(|failure| match failure {

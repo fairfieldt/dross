@@ -140,9 +140,11 @@ fn key(value: &str) -> bool {
     !value.is_empty() && !value.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 fn memory_grant(name: &str) -> bool {
-    ["font/", "asset/", "file/"]
-        .iter()
-        .any(|prefix| name.strip_prefix(prefix).is_some_and(key))
+    // The program's Vulkan driver module, which its GPU connection is useless without.
+    name == dross_rt::protocol::gpu::VULKAN_DRIVER
+        || ["font/", "asset/", "file/"]
+            .iter()
+            .any(|prefix| name.strip_prefix(prefix).is_some_and(key))
 }
 fn channel_grant(name: &str) -> bool {
     matches!(
@@ -174,8 +176,8 @@ impl Exit {
 
 /// Own a real child and its private kernel fault route until verified exit.
 /// Interactive lifetime requires an explicit `run-ms=0`; the default is finite.
-/// A failed shutdown deadline retains custody and keeps servicing faults. It
-/// never sends a success ACK while alive, or drops/terminates a live child.
+/// A missed shutdown deadline ends the child, whose GPU memory the GPU service
+/// keeps until it is idle. It never sends a success ACK while the child is alive.
 pub fn supervise(boot: Bootstrap) -> Result<Exit, Error> {
     let mut seed = Seed::new(boot)?;
     let name = String::from(seed.value("child-name")?.ok_or(Error::NotFound)?);
@@ -298,7 +300,11 @@ pub fn supervise(boot: Bootstrap) -> Result<Exit, Error> {
             if until.has_elapsed() && !stop_expired {
                 failure.get_or_insert(Failure::ShutdownTimeout);
                 stop_expired = true;
-                dross_rt::println!("native-supervisor: shutdown deadline; custody retained");
+                // The GPU service, not the app, holds custody of its GPU memory, and releases it only once the
+                // GPU is proven idle, so ending an app that won't stop frees nothing in use. Its window and its
+                // grants go with it, and it can be started again.
+                let ended = sys::process_terminate(child.process().as_raw(), -9);
+                dross_rt::println!("native-supervisor: shutdown deadline; ending the app ({ended:?})");
             }
         }
         let poll = Deadline::from_now(Duration::from_millis(50));

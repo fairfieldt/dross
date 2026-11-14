@@ -4,14 +4,14 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use dross_rt::{Handle, bootstrap::Bootstrap, deadline::{Deadline, Duration}, owned::OwnedHandle, println, sys};
-use oscar_camera::{Error, client::{Camera, Stream}};
+use oscar_camera::{Controls, Error, client::{Camera, Stream}};
 use oscar_camera_view::{HEIGHT, PREVIEW, WIDTH, m, preview};
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{BackendError, Event, Ui, UiOptions, widgets::{Image, Label, Picture}};
+use oscar_ui::{BackendError, Event, Ui, UiOptions, widgets::{Checkbox, Image, Label, Picture, Row, Select}};
 use oscar_ui_native::{WindowBackend, preferences};
 
 fn soon() -> Deadline {
@@ -26,6 +26,18 @@ fn start(camera: &mut Camera) -> Result<Stream, Error> {
     camera.start(index as u32, soon())
 }
 
+/// Asks the camera for `wanted`; `controls` follows what it reports.
+fn change(camera: &mut Option<Camera>, controls: &mut Option<Controls>, wanted: Option<Controls>) {
+    let (Some(camera), Some(wanted)) = (camera.as_mut(), wanted) else { return };
+    match camera.set_controls(wanted, soon()) {
+        Ok(now) => {
+            *controls = Some(now);
+            println!("camera: low light {}, lights {} Hz", now.low_light, now.flicker_hz);
+        }
+        Err(error) => println!("camera: settings not changed: {error:?}"),
+    }
+}
+
 fn run(b: &Bootstrap) -> Result<(), BackendError> {
     let channel = b.handle("window").ok_or(BackendError::Disconnected)?;
     let languages = preferences(b);
@@ -38,10 +50,21 @@ fn run(b: &Bootstrap) -> Result<(), BackendError> {
     let mut ui = Ui::open(backend, UiOptions { width: WIDTH, height: HEIGHT, scale: 1, text, intl })?;
     let root = ui.root();
     let image = ui.add(root, Image::new(m::preview()).fixed_size(PREVIEW.0, PREVIEW.1));
-    let status = ui.add(root, Label::new(m::starting()));
+    let bar = ui.add(root, Row::new().gap(12).padding(4));
+    let status = ui.add(bar, Label::new(m::starting()));
     ui.frame()?;
     // SAFETY: the launcher gave this one handle to this program.
     let mut camera = b.handle("camera").map(|handle| Camera::new(unsafe { OwnedHandle::from_raw(handle) }));
+    // The camera's settings: only those a user can judge by eye. They belong to the camera, so they hold for later use.
+    let mut controls = camera.as_mut().and_then(|camera| camera.controls(soon()).ok());
+    const FLICKER: [u32; 2] = [50, 60];
+    let settings = controls.map(|now| {
+        let low = ui.add(bar, Checkbox::new(m::low_light()).checked(now.low_light));
+        ui.add(bar, Label::new(m::flicker()));
+        let flicker = ui.add(bar, Select::new(m::flicker(), vec!["50 Hz".into(), "60 Hz".into()]));
+        ui.update(flicker, |select, _| select.set_chosen(FLICKER.iter().position(|&hz| hz == now.flicker_hz)));
+        (low, flicker)
+    });
     let mut stream = match camera.as_mut().map(start) {
         Some(Ok(stream)) => Some(stream),
         Some(Err(Error::Busy)) => { ui.update(status, |label, _| label.set_message(m::busy())); None }
@@ -92,6 +115,15 @@ fn run(b: &Bootstrap) -> Result<(), BackendError> {
             match ui.wait(wait)? {
                 Event::Timeout => break,
                 Event::CloseRequested => { closing = true; break; }
+                Event::Changed(id) if settings.is_some_and(|(low, _)| id == low) => {
+                    let checked = settings.and_then(|(low, _)| ui.get(low)).is_some_and(|check| check.is_checked());
+                    let wanted = controls.map(|now| Controls { low_light: checked, ..now });
+                    change(&mut camera, &mut controls, wanted);
+                }
+                Event::RowChosen(id, index) if settings.is_some_and(|(_, flicker)| id == flicker) && index < FLICKER.len() => {
+                    let wanted = controls.map(|now| Controls { flicker_hz: FLICKER[index], ..now });
+                    change(&mut camera, &mut controls, wanted);
+                }
                 _ => (),
             }
         }

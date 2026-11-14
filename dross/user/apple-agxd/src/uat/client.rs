@@ -406,6 +406,53 @@ impl Clients {
             kernel_quarantined: false,
         }
     }
+    /// Whether this ledger can go to the next run (RESTART.md, stop step 4a): every VM retired and unused,
+    /// nothing bound, in use, being retired or released, no unmap pending or quarantined, identity certain.
+    pub(super) fn settled(&self) -> bool {
+        self.unsettled().is_none()
+    }
+    /// The first thing that keeps this ledger from being settled, for the log.
+    pub(super) fn unsettled(&self) -> Option<&'static str> {
+        let checks: [(bool, &'static str); 9] = [
+            (self.vms.iter().all(|vm| {
+                vm.phase == VmPhase::Retired && !vm.root_visible && vm.uses.is_empty() && vm.unmap.is_none()
+            }), "a VM is not retired"),
+            (self.backings.iter().all(|backing| backing.released && !backing.uncertain), "a backing is not released"),
+            (self.bindings.iter().all(|binding| binding.runs.is_empty() && !binding.uncertain), "a binding is mapped"),
+            // A finished retirement stays in its row as Complete; only an unfinished one holds the ledger
+            // (LedgerCounts::pending_retirements counts the same way).
+            (self.retirements.iter().flatten().all(|ticket| ticket.phase == RetirePhase::Complete),
+             "a retirement is in progress"),
+            (self.owner_uses.is_empty(), "an owner use is open"),
+            (self.timestamp_unmap.is_none() && !self.timestamp_quarantined, "the timestamp unmap is pending"),
+            (self.kernel_unmap.is_none() && !self.kernel_quarantined, "the kernel unmap is pending"),
+            (!self.identity_uncertain, "the client identity is uncertain"),
+            (true, ""),
+        ];
+        checks.into_iter().find(|(ok, _)| !ok).map(|(_, why)| why)
+    }
+    /// A settled ledger for the next run: what it must not repeat. Ids come from `next`, so no retired VM's
+    /// generation or receipt is issued again; firmware timestamp addresses come from the arena's cursor.
+    /// Retired rows, released backings, receipts and free VA extents stay behind: the next run does not
+    /// reuse those ranges, and orphans and table pages stay pinned by the kernel and among the blocks.
+    pub(super) fn export(&self, out: &mut Writer) -> Result<(), Error> {
+        if !self.settled() {
+            return Err(Error::Busy);
+        }
+        out.u64(self.next).u64(self.timestamp.next).u64(self.timestamp.end);
+        Ok(())
+    }
+    pub(super) fn adopt(from: &mut Reader) -> Result<Self, Error> {
+        let mut clients = Self::new();
+        let field = |value: Option<u64>| value.ok_or(Error::InvalidArgs);
+        let (next, timestamp, end) = (field(from.u64())?, field(from.u64())?, field(from.u64())?);
+        if next == 0 || end != TIMESTAMP_END || !(TIMESTAMP_BASE..=TIMESTAMP_END).contains(&timestamp) {
+            return Err(Error::InvalidArgs);
+        }
+        clients.next = next;
+        clients.timestamp.next = timestamp;
+        Ok(clients)
+    }
     fn nonce(&mut self) -> Result<u64, Error> {
         let value = self.next;
         self.next = value.checked_add(1).ok_or(Error::NoResources)?;
@@ -643,6 +690,36 @@ impl Clients {
             Realm::Kernel => (),
         }
         Ok(())
+    }
+    /// Whether the owner may touch the binding at `row` through its CPU view. A pending unmap excludes only the
+    /// bindings it cuts: the kernel realm's one unmap at a time is often another realm's queue teardown, while every
+    /// running job reads its own queue's stamps and pointers. Refusing those failed every realm on hallow
+    /// (results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-0531: a stop retiring Quake's queue while windowd's job
+    /// finished). A quarantined realm, or a VM no longer published, still refuses everything.
+    fn binding_available(&self, realm: Realm, row: usize) -> Result<(), Error> {
+        let pending = match realm {
+            Realm::Vm(id) => {
+                let vm = self.vm(id)?;
+                if !matches!(vm.phase, VmPhase::Prepared | VmPhase::Published) {
+                    return Err(Error::Busy);
+                }
+                vm.unmap
+            }
+            Realm::Timestamp if self.timestamp_quarantined => return Err(Error::Busy),
+            Realm::Timestamp => self.timestamp_unmap,
+            Realm::Kernel if self.kernel_quarantined => return Err(Error::Busy),
+            Realm::Kernel => self.kernel_unmap,
+        };
+        let Some(id) = pending else {
+            return Ok(());
+        };
+        let cut = self
+            .retirements
+            .iter()
+            .flatten()
+            .find(|retirement| retirement.id == id)
+            .is_none_or(|retirement| retirement.cuts.iter().any(|cut| cut.binding == row));
+        if cut { Err(Error::Busy) } else { Ok(()) }
     }
     fn idle(&self, realm: Realm) -> Result<(), Error> {
         match realm {
@@ -1794,12 +1871,13 @@ impl Uat {
         {
             return Err(Error::AccessDenied);
         }
-        let binding = self
+        let row = self
             .clients
             .bindings
             .iter()
-            .find(|mapping| mapping.id == buffer.mapping)
+            .position(|mapping| mapping.id == buffer.mapping)
             .ok_or(Error::NotFound)?;
+        let binding = &self.clients.bindings[row];
         let mapped: u64 = binding.runs.iter().map(|run| run.bytes).sum();
         if binding.backing != buffer.backing
             || binding.uncertain
@@ -1811,7 +1889,7 @@ impl Uat {
         {
             return Err(Error::AccessDenied);
         }
-        self.clients.realm_available(binding.realm)?;
+        self.clients.binding_available(binding.realm, row)?;
         buffer.cpu.checked_add(offset).ok_or(Error::OutOfRange)
     }
     pub(crate) fn write_owner(
@@ -2091,7 +2169,29 @@ impl Uat {
             total.checked_add(run.bytes).ok_or(Error::OutOfRange)
         })?;
         let realm = binding.realm;
+        // Each realm has one unmap at a time. Since jobs and other realms' operations overlap, a finished job's
+        // metadata and another realm's queue teardown can both want the kernel's; the later one waits for it
+        // (results/apple-m2/session/run-277-c44a89db/kmsg-follow-boot2.log: closing Quake failed windowd's
+        // realm this way). A quarantined unmap never ends, so it stays an error.
+        let held = match realm {
+            Realm::Kernel => self.clients.kernel_unmap.is_some() && !self.clients.kernel_quarantined,
+            Realm::Timestamp => {
+                self.clients.timestamp_unmap.is_some() && !self.clients.timestamp_quarantined
+            }
+            Realm::Vm(_) => false,
+        };
+        if held {
+            return Err(Error::ShouldWait);
+        }
         self.prepare_client_unmap(realm, first, bytes)
+    }
+    /// The context slot of the client VM an unmap is in, or None for the owner's own mappings.
+    pub(crate) fn unmap_scope(&self, id: UnmapId) -> Result<Option<u8>, Error> {
+        let index = self.retirement_index(id)?;
+        match self.clients.retirements[index].as_ref().ok_or(Error::NotFound)?.realm {
+            Realm::Vm(vm) => Ok(Some(vm.slot())),
+            Realm::Kernel | Realm::Timestamp => Ok(None),
+        }
     }
     fn retirement_index(&self, id: UnmapId) -> Result<usize, Error> {
         self.clients

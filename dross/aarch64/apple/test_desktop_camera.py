@@ -19,7 +19,7 @@ native fsd @disk=block @root=service %writable=1 %files-root=/home %source-root=
 broker @services=view/desktop %rules/desktop=files:files,source:files,net/connect:network
 native unix-netd @ethernet=ethernet @netadmin=services @netready=ready %dns-server=10.0.2.3
 native oscar-session @display=display
-native oscar-launcher @services=services %start=terminal %source-path=/disk/home
+native oscar-launcher @services=services %start=terminal %source-path=/disk/home @module/oscar-browser-window=module/oscar-browser-window
 sleep 604800000
 reboot
 '''
@@ -38,22 +38,24 @@ def line(text, prefix):
 
 class Camera(unittest.TestCase):
     def test_service_registers_with_the_broker_and_the_launcher_gets_the_program(self):
-        text = configure(camera=True)
+        text = configure()
         # A service: init restarts it, and a shipped driver replaces it on the running machine.
         driver = line(text, 'service apple-isp ')
         self.assertNotIn('%shipped', driver)
         self.assertIn(' @camadmin=services', driver)
         self.assertIn(' @resource/apple-isp-dma=dma %device=$apple-isp-dma ', driver)
+        self.assertIn(' @resource/apple-isp-irq=irq %irq=$apple-isp-irq ', driver)
         self.assertIn(' @/usr/lib/dross/firmware/isp-imx558.dat=calibration', driver)
         self.assertNotIn('%frames', driver)
         broker = line(text, 'broker ')
-        self.assertIn('%rules/desktop=camera:camera,camera/status:camera,power:power,files:files', broker)
+        rules = next(w for w in broker.split() if w.startswith('%rules/desktop=')).split('=', 1)[1].split(',')
+        self.assertLessEqual({'camera:camera', 'camera/status:camera', 'power:power', 'files:files'}, set(rules))
         self.assertIn(' @camadmin=admin/camera', broker)
         self.assertIn('channel camadmin\n', text)
         self.assertNotIn('camera-check', text)
 
     def test_check_gets_one_view_with_the_camera_and_one_without(self):
-        text = configure(camera=True, camera_check='%frames=60')
+        text = configure(camera_check='%frames=60')
         broker = line(text, 'broker ')
         self.assertIn(' @camcheck=view/camcheck %rules/camcheck=camera:camera,camera/status:camera', broker)
         self.assertIn(' @camdenied=view/camdenied %rules/camdenied=camera/status:camera', broker)
@@ -61,21 +63,25 @@ class Camera(unittest.TestCase):
         self.assertLess(text.index('service apple-isp '), text.index('service camera-check '))
 
     def test_check_reaches_files_only_with_writable_storage(self):
-        text = configure(camera=True, camera_check='%save=still.nv12', writable_root='/dross-m2/home',
+        text = configure(camera_check='%save=still.nv12', writable_root='/home',
                          filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735')
         self.assertIn('%rules/camcheck=camera:camera,camera/status:camera,files:files ', line(text, 'broker '))
-        self.assertNotIn('files:files @camdenied', line(configure(camera=True, camera_check=''), 'broker '))
+        self.assertNotIn('files:files @camdenied', line(configure(camera_check=''), 'broker '))
 
-    def test_capture_test_serves_nothing(self):
-        text = configure(camera_test='%frames=8 %sessions=2')
-        self.assertTrue(line(text, 'native apple-isp ').endswith('=calibration %frames=8 %sessions=2'))
-        self.assertNotIn('camadmin', text)
-        self.assertNotIn('camera:camera', text)
-
-    def test_default_desktop_has_no_camera(self):
+    def test_every_image_serves_the_camera(self):
+        # No option leaves the camera out or puts anything in its service's place.
         text = configure()
-        for word in ['apple-isp', 'camera', 'camadmin']:
-            self.assertNotIn(word, text)
+        for word in ['apple-isp', 'camera:camera', 'camadmin']:
+            self.assertIn(word, text)
+        self.assertNotIn('camera-check', text)
+
+
+class Packing(unittest.TestCase):
+    def test_calibration_is_packed_where_init_reads_it(self):
+        # It was lost once in a merge (ab8ab407 booted with "no file .../isp-imx558.dat"); keep it in the root archive.
+        source = (HERE / 'desktop.py').read_text()
+        self.assertIn('archive.addfile(entry, io.BytesIO(camera_calibration))', source)
+        self.assertIn("CAMERA_CALIBRATION = '/usr/lib/dross/firmware/isp-imx558.dat'", source)
 
 
 if __name__ == '__main__':

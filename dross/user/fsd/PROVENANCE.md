@@ -72,6 +72,21 @@ that revision. Local changes are recorded in `patches/`:
 - `0022-mkfs-no-checksum-seed-without-checksums.patch` stops mkfs storing a metadata checksum seed on a filesystem
   it makes without metadata checksums; e2fsck otherwise asks to clear it. fsd's `oscar_format` uses this mkfs for a
   new dross partition; `tests/run-adapter.sh` checks the result with e2fsck.
+- `0023-mkfs-partial-last-group-free-count.patch` gives a partial last block group the free count of the blocks it
+  has. Upstream counted it as a whole group, so any disk that ends inside a group (a phone's userdata, 8.5 groups,
+  100 MiB) got "Free blocks count wrong" from e2fsck; lwext4's own lazy bitmap already marked the missing blocks
+  used. `tests/run-adapter.sh` formats a disk ending in a partial group and checks it with e2fsck.
+- `0024-mkfs-lazy-group-init.patch` keeps `uninit_bg` (GDT_CSUM) and initializes only the first and last block
+  groups at mkfs; the others keep BLOCK_UNINIT and INODE_UNINIT without ITABLE_ZEROED, with `itable_unused` at the
+  whole group and a valid descriptor checksum, and lwext4's existing `get_block_group_ref` builds their bitmaps and
+  zeroes their inode table when each is first used. Formatting a phone's 229 GiB userdata wrote 3.7 GiB in 243 s on
+  the host before and 150 MiB in 2.7 s after (results/phone-storage/format-sizes-2). `tests/run-adapter.sh` formats
+  over random bytes, fills past one group's inodes and blocks, and checks it with e2fsck.
+- `0025-mkfs-descriptor-copies-and-bitmaps-only-where-needed.patch` writes the group descriptor table's copies only
+  into groups that hold a superblock backup (sparse_super; elsewhere those blocks are free space, and upstream filled
+  them with copies nobody reads), and zeroes bitmap blocks only for the groups mkfs initializes. With the adapter no
+  longer flushing after each write while formatting, the 6T's 229 GiB userdata formats in 1822 writes and 2 flushes
+  instead of 32785 writes each followed by a flush (18.2 s on the phone).
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with

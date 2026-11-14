@@ -1,8 +1,8 @@
 //! The window: the tree, the frame cycle and input routing.
 use crate::{
-    Action, AnyId, Backend, BackendError, BackendEvent, Container, Cursor, Handled, Headless, Id, Input,
-    InputEvent, Item, Key, KeyState, Mods, PaintCx, Preedit, Proposal, Rect, Relation, Role, Size, State,
-    TextState, Theme, Widget,
+    Action, AnyId, Backend, BackendError, BackendEvent, Container, Cursor, Handled, Headless, Id,
+    Input, InputEvent, Item, Key, KeyState, Mods, PaintCx, Preedit, Proposal, Rect, Relation, Role,
+    Size, State, TextState, Theme, Widget,
     dialog::Held,
     tree::{self, Tree},
     widget::{Cx, DefaultRole, Shared, merge_damage},
@@ -176,8 +176,13 @@ struct Title {
 
 enum PopupSurface {
     /// No answer yet. The keyboard can already work the popup. `widened` says it's been asked for again.
-    Asked { widened: bool },
-    Placed { canvas: Canvas, damage: Vec<Rect> },
+    Asked {
+        widened: bool,
+    },
+    Placed {
+        canvas: Canvas,
+        damage: Vec<Rect>,
+    },
 }
 
 /// What the pointer is resting on that has something to say.
@@ -217,10 +222,24 @@ const CHILD_GLYPHS: usize = 1 << 20;
 
 impl Ui<Headless> {
     /// What's been built here, in a window of the program's own, whose size the window server has said.
-    pub(crate) fn fitted<B: Backend>(self, backend: B, width: u32, height: u32) -> Result<Ui<B>, BackendError> {
+    pub(crate) fn fitted<B: Backend>(
+        self,
+        backend: B,
+        width: u32,
+        height: u32,
+    ) -> Result<Ui<B>, BackendError> {
         let (text, intl) = (TextSystem::new(0), Intl::new(&[]));
         let scale = self.shared.scale;
-        let mut window = Ui::opened(backend, UiOptions { width, height, scale, text, intl })?;
+        let mut window = Ui::opened(
+            backend,
+            UiOptions {
+                width,
+                height,
+                scale,
+                text,
+                intl,
+            },
+        )?;
         let now = window.shared.now;
         let clipboard = window.shared.system_clipboard;
         (window.tree, window.shared, window.root) = (self.tree, self.shared, self.root);
@@ -341,13 +360,30 @@ impl<B: Backend> Ui<B> {
     /// Opens a window related to this one, with the same fonts and languages, to fill and to wait on with
     /// [`AnyWindow`]. A logical size; it's smaller if the screen is. For a window that's only a question or a form,
     /// [`Dialog`](crate::Dialog) and [`Alert`](crate::Alert) are less to do.
-    pub fn open_child(&mut self, width: u32, height: u32, title: &Msg, relation: Relation) -> Result<Ui<B>, BackendError> {
+    pub fn open_child(
+        &mut self,
+        width: u32,
+        height: u32,
+        title: &Msg,
+        relation: Relation,
+    ) -> Result<Ui<B>, BackendError> {
         let scale = self.shared.scale;
         let title = self.title_of(title);
-        let (backend, width, height) = self.backend.open_child(width * scale, height * scale, &title, relation)?;
+        let (backend, width, height) =
+            self.backend
+                .open_child(width * scale, height * scale, &title, relation)?;
         let text = self.shared.text.another(CHILD_GLYPHS);
         let intl = self.shared.intl.another();
-        Ui::open(backend, UiOptions { width, height, scale, text, intl })
+        Ui::open(
+            backend,
+            UiOptions {
+                width,
+                height,
+                scale,
+                text,
+                intl,
+            },
+        )
     }
 
     /// A window's title in the user's language. `Ui::set_title` makes it fit.
@@ -361,18 +397,33 @@ impl<B: Backend> Ui<B> {
         let text = self.shared.text.another(CHILD_GLYPHS);
         let intl = self.shared.intl.another();
         let scale = self.shared.scale;
-        Ui::open(Headless::default(), UiOptions { width: width * scale, height: height * scale, scale, text, intl })
+        Ui::open(
+            Headless::default(),
+            UiOptions {
+                width: width * scale,
+                height: height * scale,
+                scale,
+                text,
+                intl,
+            },
+        )
     }
 
     /// The width this window's content wants, with its text all on one line.
     pub(crate) fn natural_width(&mut self) -> u32 {
-        let unwrapped = Proposal { width: None, height: None };
+        let unwrapped = Proposal {
+            width: None,
+            height: None,
+        };
         measure_node(&mut self.tree, &mut self.shared, self.root, unwrapped).width
     }
 
     /// How tall this window's content is at this width.
     pub(crate) fn height_at(&mut self, width: u32) -> u32 {
-        let wrapped = Proposal { width: Some(width), height: None };
+        let wrapped = Proposal {
+            width: Some(width),
+            height: None,
+        };
         measure_node(&mut self.tree, &mut self.shared, self.root, wrapped).height
     }
 
@@ -493,10 +544,22 @@ impl<B: Backend> Ui<B> {
 
     /// Whether this control is in a dialog open over this window, and so which.
     fn dialog_with(&mut self, id: AnyId) -> Option<&mut Ui<B>> {
-        self.dialogs.iter_mut().map(|held| &mut held.window).find(|window| window.has(id))
+        self.dialogs
+            .iter_mut()
+            .map(|held| &mut held.window)
+            .find(|window| window.has(id))
     }
     fn has(&self, id: AnyId) -> bool {
         self.tree.valid(id) || self.dialogs.iter().any(|held| held.window.has(id))
+    }
+
+    /// What's in the dialog with this id, in that dialog's own window coordinates. Nothing
+    /// for an id that isn't open — a closed dialog is gone, not hidden.
+    pub fn describe_dialog(&mut self, id: u32) -> Vec<Info> {
+        let Some(held) = self.dialogs.iter_mut().find(|held| held.id == id) else {
+            return Vec::new();
+        };
+        held.window.describe()
     }
 
     /// Reads a control, here or in a dialog open over this window. `None` for a stale handle.
@@ -615,7 +678,11 @@ impl<B: Backend> Ui<B> {
             if self.shared.capture.is_some_and(|c| !usable(&self.tree, c)) {
                 self.shared.capture = None;
             }
-            if self.hover.as_ref().is_some_and(|h| self.tree.valid(h.id) && !shown_all_around(&self.tree, h.id.index)) {
+            if self
+                .hover
+                .as_ref()
+                .is_some_and(|h| self.tree.valid(h.id) && !shown_all_around(&self.tree, h.id.index))
+            {
                 self.hover = None;
                 self.quiet_tip();
             }
@@ -717,7 +784,8 @@ impl<B: Backend> Ui<B> {
                 Ok(_) => None,
             };
             // A window that's gone can't be asked again, and an alert goes when it's answered.
-            let answered = matches!(event, Some(Event::Activated(id)) if held.buttons.contains(&id));
+            let answered =
+                matches!(event, Some(Event::Activated(id)) if held.buttons.contains(&id));
             if heard.is_err() || (answered && held.closes_itself) {
                 self.dialogs.remove(at);
             }
@@ -766,17 +834,23 @@ impl<B: Backend> Ui<B> {
     }
     fn text_edit(&mut self, edit: oscar_desktop::input::TextEdit) -> Result<(), BackendError> {
         self.sync_text_input()?;
-        let valid = self
-            .edit_state
-            .as_ref()
-            .is_some_and(|s| s.widget == edit.widget && s.revision == edit.revision && (!matches!(edit.command,oscar_desktop::input::EditCommand::Action)||s.options.action_enabled));
+        let valid = self.edit_state.as_ref().is_some_and(|s| {
+            s.widget == edit.widget
+                && s.revision == edit.revision
+                && (!matches!(edit.command, oscar_desktop::input::EditCommand::Action)
+                    || s.options.action_enabled)
+        });
         let mut accepted = false;
         if valid && let Some(focus) = self.shared.focus {
             accepted = match &edit.command {
                 oscar_desktop::input::EditCommand::Key { key, mods } => {
                     self.key(0, *key, KeyState::Press, *mods);
-                    if let Key::Character(c) = key && !mods.shortcut() && !mods.has(Mods::ALT) {
-                        let mut bytes = [0;4];self.text(c.encode_utf8(&mut bytes));
+                    if let Key::Character(c) = key
+                        && !mods.shortcut()
+                        && !mods.has(Mods::ALT)
+                    {
+                        let mut bytes = [0; 4];
+                        self.text(c.encode_utf8(&mut bytes));
                     }
                     true
                 }
@@ -860,7 +934,12 @@ impl<B: Backend> Ui<B> {
             && usable(&self.tree, id.index)
             && !text.is_empty()
         {
-            dispatch(&mut self.tree, &mut self.shared, id.index, &InputEvent::Paste(&text));
+            dispatch(
+                &mut self.tree,
+                &mut self.shared,
+                id.index,
+                &InputEvent::Paste(&text),
+            );
         }
     }
 
@@ -940,7 +1019,11 @@ impl<B: Backend> Ui<B> {
             .filter_map(|n| n.timer)
             .chain(self.tip_at)
             .chain(self.tip.as_ref().map(|t| t.until))
-            .chain(self.dialogs.iter().filter_map(|held| held.window.next_timer()))
+            .chain(
+                self.dialogs
+                    .iter()
+                    .filter_map(|held| held.window.next_timer()),
+            )
             .min()
     }
 
@@ -976,7 +1059,11 @@ impl<B: Backend> Ui<B> {
         let (text, part) = widget
             .tooltip_at(x.saturating_sub(ox), y.saturating_sub(oy))
             .or_else(|| widget.tooltip().map(|text| (text, whole)))?;
-        Some(Hover { id: self.tree.any_id(index), text: String::from(text), part })
+        Some(Hover {
+            id: self.tree.any_id(index),
+            text: String::from(text),
+            part,
+        })
     }
 
     /// Notes what the pointer is over now. A tooltip belongs to one control, or one part of it.
@@ -987,7 +1074,9 @@ impl<B: Backend> Ui<B> {
             None
         };
         if over != self.hover {
-            self.tip_at = over.as_ref().map(|_| self.backend.now().saturating_add(TIP_DELAY));
+            self.tip_at = over
+                .as_ref()
+                .map(|_| self.backend.now().saturating_add(TIP_DELAY));
             self.hover = over;
             self.hide_tip();
         }
@@ -1018,7 +1107,11 @@ impl<B: Backend> Ui<B> {
         let style = oscar_text::Style {
             size: self.shared.theme.text_size.saturating_mul(scale),
             locale: Some(&self.shared.language),
-            direction: if rtl { oscar_text::Direction::Rtl } else { oscar_text::Direction::Ltr },
+            direction: if rtl {
+                oscar_text::Direction::Rtl
+            } else {
+                oscar_text::Direction::Ltr
+            },
             ..oscar_text::Style::default()
         };
         let layout = self.shared.text.layout(&text, &style, None);
@@ -1034,7 +1127,11 @@ impl<B: Backend> Ui<B> {
         } else {
             (y - height as i32 - 2).max(0)
         };
-        let wanted = if rtl { x + control.w as i32 - width as i32 } else { x };
+        let wanted = if rtl {
+            x + control.w as i32 - width as i32
+        } else {
+            x
+        };
         let tip_x = wanted.clamp(0, (self.width as i32 - width as i32).max(0));
         let rect = Rect::new(tip_x, tip_y, width, height);
         self.shared.add_damage(rect);
@@ -1160,13 +1257,16 @@ impl<B: Backend> Ui<B> {
                     if x < 0 || x >= width as i32 {
                         continue;
                     }
-                    let alpha = glyph.coverage[row as usize * glyph.width as usize + column as usize] as u32;
+                    let alpha = glyph.coverage
+                        [row as usize * glyph.width as usize + column as usize]
+                        as u32;
                     let pixel = &mut coverage[y as usize * width as usize + x as usize];
                     *pixel = (alpha + *pixel as u32 * (255 - alpha) / 255) as u8;
                 }
             }
         });
-        self.backend.set_title_mask(&plain, width, height, &coverage)
+        self.backend
+            .set_title_mask(&plain, width, height, &coverage)
     }
 
     /// What a copy or cut in this window last put here.
@@ -1222,7 +1322,9 @@ impl<B: Backend> Ui<B> {
             self.sent_cursor = self.cursor;
             self.backend.set_cursor(self.cursor)?;
         }
-        if matches!(self.popup, Some(PopupSurface::Placed { .. })) && self.cursor != self.popup_cursor {
+        if matches!(self.popup, Some(PopupSurface::Placed { .. }))
+            && self.cursor != self.popup_cursor
+        {
             self.popup_cursor = self.cursor;
             self.backend.set_popup_cursor(self.cursor)?;
         }
@@ -1260,10 +1362,15 @@ impl<B: Backend> Ui<B> {
     /// Hands what changed to what shows it: the window, and a popup on its own surface, which can overlap.
     fn sort_damage(&mut self) {
         let bounds = Rect::new(0, 0, self.width, self.height);
-        let popup = self.shared.overlay.map(|index| self.tree.nodes[index as usize].rect);
+        let popup = self
+            .shared
+            .overlay
+            .map(|index| self.tree.nodes[index as usize].rect);
         for rect in core::mem::take(&mut self.shared.damage) {
             merge_damage(&mut self.window_damage, rect.intersect(bounds));
-            if let (Some(PopupSurface::Placed { damage, .. }), Some(popup)) = (&mut self.popup, popup) {
+            if let (Some(PopupSurface::Placed { damage, .. }), Some(popup)) =
+                (&mut self.popup, popup)
+            {
                 merge_damage(damage, rect.intersect(popup));
             }
         }
@@ -1274,7 +1381,8 @@ impl<B: Backend> Ui<B> {
         let Some(overlay) = self.shared.overlay else {
             return Ok(());
         };
-        let ready = matches!(&self.popup, Some(PopupSurface::Placed { damage, .. }) if !damage.is_empty());
+        let ready =
+            matches!(&self.popup, Some(PopupSurface::Placed { damage, .. }) if !damage.is_empty());
         if !ready || !self.backend.popup_can_present() {
             return Ok(());
         }
@@ -1304,8 +1412,13 @@ impl<B: Backend> Ui<B> {
             self.paint_node(overlay, origin, clip, true);
         }
         core::mem::swap(&mut self.canvas, &mut canvas);
-        let result = self.backend.present_popup(canvas.pixels(), canvas.width(), &physical);
-        self.popup = Some(PopupSurface::Placed { canvas, damage: Vec::new() });
+        let result = self
+            .backend
+            .present_popup(canvas.pixels(), canvas.width(), &physical);
+        self.popup = Some(PopupSurface::Placed {
+            canvas,
+            damage: Vec::new(),
+        });
         result
     }
 
@@ -1314,7 +1427,10 @@ impl<B: Backend> Ui<B> {
     fn send_text_state(&mut self) -> Result<(), BackendError> {
         let popup = self.shared.overlay.is_some() || self.shared.open_overlay.is_some();
         let wanted = self.shared.focus.filter(|_| !popup).and_then(|focus| {
-            let input = self.tree.nodes[focus as usize].widget.as_ref()?.text_input()?;
+            let input = self.tree.nodes[focus as usize]
+                .widget
+                .as_ref()?
+                .text_input()?;
             Some((focus, input))
         });
         let state = wanted.map_or(TextState::default(), |(focus, input)| {
@@ -1399,7 +1515,13 @@ impl<B: Backend> Ui<B> {
 
     /// Paints a control and its children, in physical pixels, parents first. A control is enabled
     /// only if everything around it is.
-    fn paint_node(&mut self, index: u32, parent_origin: (i32, i32), clip: Rect, around_enabled: bool) {
+    fn paint_node(
+        &mut self,
+        index: u32,
+        parent_origin: (i32, i32),
+        clip: Rect,
+        around_enabled: bool,
+    ) {
         let node = &self.tree.nodes[index as usize];
         let scale = self.shared.scale;
         let origin = (
@@ -1437,7 +1559,9 @@ impl<B: Backend> Ui<B> {
         // One already waiting stands, so that a run of repaints can't keep putting it off.
         if let Some(after) = cx.timer {
             let now = self.shared.now;
-            self.tree.nodes[index as usize].timer.get_or_insert(now.saturating_add(after));
+            self.tree.nodes[index as usize]
+                .timer
+                .get_or_insert(now.saturating_add(after));
         }
         let count = self.tree.nodes[index as usize].children.len();
         for at in 0..count {
@@ -1482,7 +1606,10 @@ impl<B: Backend> Ui<B> {
             return;
         }
         let commands = self.shared.focus.is_some_and(|focus| {
-            self.tree.nodes[focus as usize].widget.as_ref().is_some_and(|widget| widget.takes_commands())
+            self.tree.nodes[focus as usize]
+                .widget
+                .as_ref()
+                .is_some_and(|widget| widget.takes_commands())
         });
         let mut latin = [0; 4];
         let text = match typed_latin {
@@ -1505,7 +1632,9 @@ impl<B: Backend> Ui<B> {
             // `retype_in`, which is about typing.
             let key = typed_latin.unwrap_or(key);
             self.unhandled = Some((key, mods, String::from(text)));
-            self.shared.events.push_back(Event::UnhandledKey { key, mods });
+            self.shared
+                .events
+                .push_back(Event::UnhandledKey { key, mods });
         }
         self.settle_overlay();
     }
@@ -1513,7 +1642,12 @@ impl<B: Backend> Ui<B> {
     /// Routes what the user is composing, as `text` does, to what has focus.
     pub fn preedit(&mut self, preedit: &Preedit) {
         if let Some(focus) = self.shared.focus {
-            dispatch(&mut self.tree, &mut self.shared, focus, &InputEvent::Preedit(preedit));
+            dispatch(
+                &mut self.tree,
+                &mut self.shared,
+                focus,
+                &InputEvent::Preedit(preedit),
+            );
         }
     }
 
@@ -1582,7 +1716,12 @@ impl<B: Backend> Ui<B> {
         }
         if let Some((widget, anchor)) = self.shared.open_overlay.take() {
             if let Some(focus) = self.shared.focus {
-                dispatch(&mut self.tree, &mut self.shared, focus, &InputEvent::EndComposition);
+                dispatch(
+                    &mut self.tree,
+                    &mut self.shared,
+                    focus,
+                    &InputEvent::EndComposition,
+                );
             }
             // Asking again replaces a popup on its own surface, which needs no new input from the user, as when a
             // submenu opens under the pointer.
@@ -1637,7 +1776,12 @@ impl<B: Backend> Ui<B> {
         };
         let scale = self.shared.scale;
         let logical = |r: Rect| {
-            Rect::new(r.x.div_euclid(scale as i32), r.y.div_euclid(scale as i32), r.w / scale, r.h / scale)
+            Rect::new(
+                r.x.div_euclid(scale as i32),
+                r.y.div_euclid(scale as i32),
+                r.w / scale,
+                r.h / scale,
+            )
         };
         let rect = logical(placed);
         self.shared.popup_room = Some(logical(room));
@@ -1649,7 +1793,13 @@ impl<B: Backend> Ui<B> {
         // Cut down, a menu scrolls, and its scrollbar wants room. Only this once, in case that doesn't fit either.
         if size.width > rect.w
             && matches!(self.popup, Some(PopupSurface::Asked { widened: false }))
-            && self.ask_backend(self.overlay_anchor, Size { width: size.width, height: rect.h })
+            && self.ask_backend(
+                self.overlay_anchor,
+                Size {
+                    width: size.width,
+                    height: rect.h,
+                },
+            )
         {
             self.popup = Some(PopupSurface::Asked { widened: true });
             return;
@@ -1735,7 +1885,11 @@ impl<B: Backend> Ui<B> {
             return true;
         }
         let event = if down && !was_down {
-            Some(InputEvent::PointerDown { x: lx, y: ly, clicks: 1 })
+            Some(InputEvent::PointerDown {
+                x: lx,
+                y: ly,
+                clicks: 1,
+            })
         } else if !down && was_down {
             Some(InputEvent::PointerUp { x: lx, y: ly })
         } else if moved {
@@ -1888,7 +2042,12 @@ impl<B: Backend> Ui<B> {
         // An open popup takes the wheel, or lets it go nowhere if the pointer's outside it.
         if let Some(overlay) = self.shared.overlay {
             if self.tree.nodes[overlay as usize].rect.contains(x, y) {
-                dispatch(&mut self.tree, &mut self.shared, overlay, &InputEvent::Wheel { delta });
+                dispatch(
+                    &mut self.tree,
+                    &mut self.shared,
+                    overlay,
+                    &InputEvent::Wheel { delta },
+                );
             }
             return;
         }
@@ -1954,7 +2113,10 @@ impl<B: Backend> Ui<B> {
     /// Offers an access letter to every control the user could use.
     fn offer_access_key(&mut self, c: char) -> Handled {
         let letter = access_letter(&self.shared.intl, c);
-        let reachable = self.all().into_iter().filter(|index| usable(&self.tree, *index));
+        let reachable = self
+            .all()
+            .into_iter()
+            .filter(|index| usable(&self.tree, *index));
         for index in reachable.collect::<Vec<u32>>() {
             if access_key(&mut self.tree, &mut self.shared, index, letter) == Handled::Yes {
                 return Handled::Yes;
@@ -1979,7 +2141,12 @@ impl<B: Backend> Ui<B> {
         // An open popup takes the keyboard, and what a key types goes nowhere.
         if let Some(overlay) = self.shared.overlay {
             self.eat_text = typing;
-            let mut handled = dispatch(&mut self.tree, &mut self.shared, overlay, &InputEvent::Key { key, mods });
+            let mut handled = dispatch(
+                &mut self.tree,
+                &mut self.shared,
+                overlay,
+                &InputEvent::Key { key, mods },
+            );
             if let (Handled::No, Some(latin)) = (handled, latin) {
                 let event = InputEvent::Key { key: latin, mods };
                 handled = dispatch(&mut self.tree, &mut self.shared, overlay, &event);
@@ -2074,12 +2241,21 @@ impl<B: Backend> Ui<B> {
         let node = &self.tree.nodes[index as usize];
         let (mut y, height, mut at) = (node.rect.y, node.rect.h, node.parent);
         while let Some(parent) = at {
-            let moved = self.tree.nodes[parent as usize].widget.take().map(|mut widget| {
-                let mut cx = Cx { tree: &mut self.tree, shared: &mut self.shared, node: parent };
-                let moved = (widget.as_mut() as &mut dyn core::any::Any).downcast_mut::<Scroll>().map_or(0, |scroll| scroll.reveal(&mut cx, y, height));
-                self.tree.nodes[parent as usize].widget = Some(widget);
-                moved
-            });
+            let moved = self.tree.nodes[parent as usize]
+                .widget
+                .take()
+                .map(|mut widget| {
+                    let mut cx = Cx {
+                        tree: &mut self.tree,
+                        shared: &mut self.shared,
+                        node: parent,
+                    };
+                    let moved = (widget.as_mut() as &mut dyn core::any::Any)
+                        .downcast_mut::<Scroll>()
+                        .map_or(0, |scroll| scroll.reveal(&mut cx, y, height));
+                    self.tree.nodes[parent as usize].widget = Some(widget);
+                    moved
+                });
             let node = &self.tree.nodes[parent as usize];
             y = y + moved.unwrap_or(0) + node.rect.y;
             at = node.parent;
@@ -2244,8 +2420,13 @@ impl<B: Backend> Ui<B> {
 
 /// Copies part of a popup's rectangle from the window it's over. `origin` is the window's corner on the popup.
 fn copy_from_window(popup: &mut Canvas, window: &Canvas, origin: (i32, i32), part: Rect) {
-    let on_window = Rect::new(part.x - origin.0, part.y - origin.1, part.w, part.h).intersect(window.bounds());
-    let (popup_width, window_width, wide) = (popup.width() as usize, window.width() as usize, on_window.w as usize);
+    let on_window =
+        Rect::new(part.x - origin.0, part.y - origin.1, part.w, part.h).intersect(window.bounds());
+    let (popup_width, window_width, wide) = (
+        popup.width() as usize,
+        window.width() as usize,
+        on_window.w as usize,
+    );
     for row in 0..on_window.h as i32 {
         let y = on_window.y + row;
         let from = y as usize * window_width + on_window.x as usize;
@@ -2344,7 +2525,10 @@ impl AnyWindow {
             if windows[0].backend.now() >= deadline {
                 return Ok((0, Event::Timeout));
             }
-            let next = windows.iter().filter_map(|w| w.next_timer()).fold(deadline, u64::min);
+            let next = windows
+                .iter()
+                .filter_map(|w| w.next_timer())
+                .fold(deadline, u64::min);
             windows[0].backend.wait(next).map_err(|error| (0, error))?;
         }
     }
@@ -2359,7 +2543,10 @@ fn focusable(tree: &Tree, index: u32) -> bool {
 }
 
 fn tab_only(tree: &Tree, index: u32) -> bool {
-    tree.nodes[index as usize].widget.as_ref().is_some_and(|w| w.tab_only())
+    tree.nodes[index as usize]
+        .widget
+        .as_ref()
+        .is_some_and(|w| w.tab_only())
 }
 
 /// The first control that can take focus in what's nearest around this one.
@@ -2503,7 +2690,9 @@ pub(crate) fn set_focus(tree: &mut Tree, shared: &mut Shared, focus: Option<u32>
 fn report_focus(tree: &Tree, shared: &mut Shared, index: u32, gained: bool) {
     let node = &tree.nodes[index as usize];
     if node.live && node.reports_focus {
-        shared.events.push_back(Event::FocusChanged(tree.any_id(index), gained));
+        shared
+            .events
+            .push_back(Event::FocusChanged(tree.any_id(index), gained));
     }
 }
 

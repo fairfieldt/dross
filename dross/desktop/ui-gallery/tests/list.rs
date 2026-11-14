@@ -1145,3 +1145,29 @@ fn rows_in_the_users_scripts_are_one_height_and_only_a_taller_one_grows() {
     assert!(latin[1] > latin[0], "{latin:?}: text taller than the strut grows the line rather than clipping it");
     assert_eq!(latin[1], arabic[1]);
 }
+
+/// A list told the least a row is gives a short row that much — and gives a row that's already
+/// taller nothing, because it was never short. This is for a list a thumb is aimed at (Rag's
+/// 1.13), where a row of two lines of text is a row a finger misses.
+#[test]
+fn a_row_told_its_least_height_is_that_tall_and_a_taller_row_is_left_as_it_is() {
+    let rows = || {
+        let long = "a long title that wraps over more than one line ".repeat(6);
+        vec![ListRow::item("short", "One"), ListRow::item("tall", "Two").detail(long).detail_lines(0)]
+    };
+    let heights = |least: u32| -> Vec<u32> {
+        let mut ui = open("en");
+        let scroll = ui.add(ui.root(), Scroll::new());
+        ui.set_flex(scroll, 1);
+        let list = ui.add(scroll, List::new().label(m::name()).row_least(least));
+        show(&mut ui, list, rows());
+        let list = ui.describe().into_iter().find(|i| i.role == Role::List).unwrap();
+        list.items.iter().map(|item| item.rect.h).collect()
+    };
+
+    let plain = heights(0);
+    let thumb = heights(56);
+    assert!(plain[0] < 56, "the point of the test: {plain:?} was already tall enough");
+    assert_eq!(thumb[0], 56, "a short row is given the room it was asked for");
+    assert_eq!(thumb[1], plain[1], "a row with more in it is as tall as its content, not less");
+}

@@ -51,7 +51,16 @@ pub struct Served {
 impl Server {
     /// Registers `bluetooth/control` on the broker admin connection `services`.
     pub fn register(services: OwnedHandle) -> Result<Self, Error> {
-        let mut admin = directory::Client::new(services);
+        Self::register_with(directory::Client::new(services))
+    }
+
+    /// For a later run of a restarted provider (init's `service` lines): registers again on the admin
+    /// connection an earlier run used; the broker replaces the old registration, and clients connect anew.
+    pub fn resume(services: OwnedHandle) -> Result<Self, Error> {
+        Self::register_with(directory::Client::resumed(services))
+    }
+
+    fn register_with(mut admin: directory::Client) -> Result<Self, Error> {
         let (ours, theirs) = Channel::pair().map_err(|_| Error::Unavailable)?;
         admin
             .register(

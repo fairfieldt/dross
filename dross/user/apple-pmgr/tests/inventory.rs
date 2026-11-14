@@ -77,7 +77,7 @@ impl Tree {
 
 fn tree(change: &str) -> Vec<u8> {
     // This literal is deliberately separate from the owner's shared topology.
-    let nodes: [(&str, u32, &[u32], bool); 14] = [
+    let nodes: [(&str, u32, &[u32], bool); 15] = [
         ("sio_busif", 0x1b0, &[], false),
         ("sio", 0x1b8, &[1], true),
         ("i2c1", 0x1e8, &[2], false),
@@ -92,6 +92,7 @@ fn tree(change: &str) -> Vec<u8> {
         ("sio_adma", 0x2a8, &[10, 11], false),
         ("mca1", 0x2c8, &[12, 11], false),
         ("mca2", 0x2d0, &[12, 11], false),
+        ("mca0", 0x2c0, &[12, 11], false),
     ];
     let mut b = Tree::new();
     b.begin("");

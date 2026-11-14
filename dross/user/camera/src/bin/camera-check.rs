@@ -11,7 +11,7 @@
 extern crate alloc;
 use dross_rt::{Handle, bootstrap::Bootstrap, deadline::{Deadline, Duration}, owned::OwnedHandle, println,
     protocol::{directory, filesystem::{Directory, open_flags}, schema}, sys};
-use oscar_camera::{Error, SERVICE, STATUS_SERVICE, client::Camera};
+use oscar_camera::{Controls, Error, SERVICE, STATUS_SERVICE, client::Camera};
 dross_rt::main!(main);
 
 fn deadline() -> Deadline {
@@ -48,13 +48,16 @@ fn save(broker: &mut directory::Client, name: &str, pixels: &[u8]) -> Result<(),
 fn run(b: &Bootstrap) -> Result<(), &'static str> {
     let view = b.handle("view").ok_or("no view")?;
     // SAFETY: the bootstrap's handles, used only here.
-    let mut broker = directory::Client::new(unsafe { OwnedHandle::from_raw(view) });
+    let mut broker = directory::Client::resumed(unsafe { OwnedHandle::from_raw(view) });
     if let Some(denied) = b.handle("denied") {
-        let mut other = directory::Client::new(unsafe { OwnedHandle::from_raw(denied) });
+        let mut other = directory::Client::resumed(unsafe { OwnedHandle::from_raw(denied) });
         let mut status = connect(&mut other, STATUS_SERVICE, 150).ok_or("status connect without authority")?;
         if connect(&mut other, SERVICE, 1).is_some() { return Err("a view without camera authority reached the camera"); }
         if status.start(0, deadline()).err() != Some(Error::Denied) { return Err("a status connection could start the camera"); }
         if status.describe(deadline()).err() != Some(Error::Denied) { return Err("a status connection could describe the camera"); }
+        if status.set_controls(Controls::default(), deadline()).err() != Some(Error::Denied) {
+            return Err("a status connection could change the camera's controls");
+        }
         println!("camera-check: without authority: camera refused, status allowed");
     }
     let mut status = connect(&mut broker, STATUS_SERVICE, 150).ok_or("status connect")?;
@@ -66,6 +69,10 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
         println!("camera-check: mode {index}: {}x{} stride {} at {}.{:03} Hz", mode.width, mode.height, mode.stride,
             mode.millihertz / 1000, mode.millihertz % 1000);
     }
+    // Controls belong to the camera: note them, change them during the stream, and put them back after.
+    let original = camera.controls(deadline()).map_err(|_| "controls")?;
+    println!("camera-check: controls {original:?}");
+    let changed = Controls { low_light: !original.low_light, flicker_hz: if original.flicker_hz == 60 { 50 } else { 60 }, ..original };
     let index = b.value_u64("mode").unwrap_or(0) as u32;
     let count = b.value_u64("frames").unwrap_or(8).clamp(2, 600);
     if camera.frame(0, deadline()).err() != Some(Error::BadState) { return Err("a frame before start"); }
@@ -95,6 +102,12 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
         if number == count && let Some(name) = b.value("save") {
             save(&mut broker, name, pixels)?;
         }
+        if number == count / 2 {
+            if camera.set_controls(changed, deadline()).map_err(|_| "set controls while streaming")? != changed {
+                return Err("controls not as set");
+            }
+            println!("camera-check: frame {number}: controls changed to {changed:?}");
+        }
         if number <= 8 || number == count {
             println!("camera-check: frame {number}: sequence {} buffer {} luma mean {} min {low} max {high}", frame.sequence,
                 frame.buffer, sum / samples);
@@ -104,6 +117,8 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
     println!("camera-check: {count} frames of {}x{}, first after {} ms, {}.{:03} frames/s", stream.mode.width, stream.mode.height,
         (first.saturating_sub(started)) / 1_000_000, rate / 1000, rate % 1000);
     camera.stop(deadline()).map_err(|_| "stop")?;
+    if camera.controls(deadline()).map_err(|_| "controls")? != changed { return Err("controls did not outlast the session"); }
+    camera.set_controls(original, deadline()).map_err(|_| "restore controls")?;
     let after = status.status(deadline()).map_err(|_| "status")?;
     if after.streaming { return Err("streaming after stop"); }
     if after.frames < before.frames + count { return Err("frame count did not advance"); }

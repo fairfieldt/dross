@@ -72,9 +72,14 @@ impl Worker {
                     timings: Timings::default(),
                 };
                 let result = engine.run(&reader, &waker, &stop);
+                // Each shutdown step is logged, so a close that hangs shows where.
+                let stopping = Instant::now();
+                let step = |what: &str| println!("browser: shutdown {what} ms={}", stopping.elapsed().as_millis());
+                step("engine loop ended");
                 clipboard.shutdown();
                 engine.tabs.shutdown(&engine.state.seat);
                 let contexts = engine.tabs.take_contexts();
+                step("tabs closed");
                 engine.timings.report();
                 drop(engine);
                 servo.start_shutting_down();
@@ -84,8 +89,10 @@ impl Worker {
                     servo.spin_event_loop();
                     waker.0.wait(Duration::from_millis(1));
                 }
+                step("servo shut down");
                 drop(servo);
                 drop(clipboard);
+                step("servo dropped");
                 for context in contexts {
                     assert_eq!(
                         Rc::strong_count(&context),
@@ -95,6 +102,7 @@ impl Worker {
                     context.make_current().expect("final tab context current");
                     drop(context);
                 }
+                step("contexts dropped");
                 // Returning is the real JS engine/context destruction boundary.
                 result
             })?;
@@ -160,17 +168,6 @@ impl Timings {
         #[cfg(target_os = "dross")]
         for (op, count, total, max) in dross_native_vulkan::driver_call_timings() {
             println!("browser: timing agx={op} count={count} total_ns={total} max_ns={max}");
-        }
-        #[cfg(target_os = "dross")]
-        {
-            unsafe extern "C" {
-                fn dross_gl_shader_cache_stats(out: *mut u64);
-            }
-            let mut c = [0u64; 5];
-            // SAFETY: five writable values.
-            unsafe { dross_gl_shader_cache_stats(c.as_mut_ptr()) };
-            println!("browser: timing shader_cache hits={} misses={} stores={} too_large={} failures={}",
-                     c[0], c[1], c[2], c[3], c[4]);
         }
         println!("browser: timing engine_loops={}", self.loops);
     }

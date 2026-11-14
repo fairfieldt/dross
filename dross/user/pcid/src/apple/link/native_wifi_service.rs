@@ -182,11 +182,30 @@ impl<B: Bus> Backend for AppleBackend<B> {
 /// `wifi` service.
 pub(super) struct Store {
     broker: Option<directory::Client>,
+    power: Option<powerd::client::Client>,
 }
 impl Store {
+    /// Whether the machine runs on its adapter, from powerd's status (the same view as the store).
+    /// None while powerd or the rule `power:power` is unavailable. A connection that fails (powerd restarted or
+    /// crashed) is dropped and made again once, through the broker, before giving up for this check.
+    pub fn on_ac(&mut self) -> Option<bool> {
+        let deadline = Deadline::from_now(Duration::from_secs(1));
+        if self.power.as_ref().is_none_or(|p| p.retired()) {
+            self.power = powerd::client::Client::connect(self.broker.as_mut()?, deadline).ok();
+        }
+        let s = match self.power.as_mut()?.state(deadline) {
+            Ok(s) => s,
+            Err(_) => {
+                self.power = powerd::client::Client::connect(self.broker.as_mut()?, deadline).ok();
+                self.power.as_mut()?.state(deadline).ok()?
+            }
+        };
+        let bit = powerd::battery::ADAPTER_ONLINE;
+        (s.valid & bit != 0).then_some(s.flags & bit != 0)
+    }
     /// `resumed`: a later run of the service on the same view, whose request IDs continue.
     pub fn new(view: Option<OwnedHandle>, resumed: bool) -> Self {
-        Self { broker: view.map(if resumed { directory::Client::resumed } else { directory::Client::new }) }
+        Self { broker: view.map(if resumed { directory::Client::resumed } else { directory::Client::new }), power: None }
     }
     fn directory(&mut self) -> Result<Directory, alloc::string::String> {
         let broker = self.broker.as_mut().ok_or("no store")?;
@@ -421,6 +440,9 @@ pub(super) fn run<B: Bus>(
     let (mut rx, mut tx, mut report) = (0u64, 0u64, sys::clock());
     // Frames lost between the radio and netd: RX when the OETH channel is full, TX when the firmware refuses one.
     let (mut rx_dropped, mut tx_dropped, mut tx_peak) = (0u64, 0u64, 0usize);
+    // Power save follows the adapter: off on AC, where the ~100 ms first-packet wait after an idle
+    // spell costs latency for nothing; on (PM_FAST) on battery or when the state is unknown.
+    let (mut power_checked, mut power_save) = (0u64, None::<bool>);
     let mut store_seen = false;
     loop {
         let mut busy = false;
@@ -579,6 +601,24 @@ pub(super) fn run<B: Bus>(
                 d.rx_frames.clear();
             }
         }
+        if sys::clock() - power_checked > 10_000_000_000 {
+            power_checked = sys::clock();
+            // No answer keeps the setting: a powerd restart is not a switch to battery (#2025, run 270). Before
+            // any answer, power save is on, as on battery.
+            let wanted = store.on_ac().map_or(power_save.unwrap_or(true), |ac| !ac);
+            let backend = controller.backend_mut();
+            // Firmware start sets PM_FAST; apply the policy after every start and on every change.
+            if let Some(d) = backend.device.as_mut().filter(|_| backend.radio && !suspended) {
+                if power_save != Some(wanted) || d.power_mode().ok() != Some(if wanted { pcie::PM_FAST } else { pcie::PM_OFF }) {
+                    match d.set_power_save(wanted) {
+                        Ok(()) => println!("apple-pcie-link: Wi-Fi power save {}", if wanted { "on (battery)" } else { "off (adapter)" }),
+                        Err(e) => println!("apple-pcie-link: Wi-Fi power save {e:?}"),
+                    }
+                    power_save = Some(wanted);
+                }
+            }
+        }
+        let backend = controller.backend_mut();
         if sys::clock() - report > 30_000_000_000 {
             report = sys::clock();
             let state = if backend.device.is_none() { "off" } else if backend.joined.is_some() { "connected" } else { "disconnected" };

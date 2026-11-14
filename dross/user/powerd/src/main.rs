@@ -51,6 +51,33 @@ fn main(boot: Handle) -> i32 {
     // With nothing pending, the loop waits here for a message or its next battery query.
     let wake = sys::notify_create().expect("power wake");
     service.set_wake(wake);
+    // The generation clients see on each battery reading: powerd's own, rising across restarts of the SMC owner
+    // (whose sampler counts from 0 again) and of powerd, since clients refuse a reading older than the last.
+    let mut served_generation = 0u64;
+    // A previous run's clients: their connections and outstanding requests, so a restart doesn't drop them.
+    let mut supervision = supervision;
+    if let Some(handoff) = supervision.handoff() {
+        let mut r = dross_rt::service::Reader::new(&handoff);
+        let words = r.u64().and_then(|n| (0..n * 6).map(|_| r.u64()).collect::<Option<alloc::vec::Vec<u64>>>());
+        // A handoff from a build without it ends here; its clients' watches may then be refused once.
+        if let Some(revision) = r.u64() {
+            service.resume_revision(revision);
+        }
+        if let Some(generation) = r.u64() {
+            served_generation = generation;
+        }
+        let handles: alloc::vec::Vec<_> = core::iter::from_fn(|| r.handle()).collect();
+        match words {
+            Some(words) => match service.resume(&words, &handles) {
+                (taken, None) => println!("powerd: took over {taken} client connections from the previous run"),
+                (taken, Some(error)) => println!(
+                    "powerd: took over {taken} of {} client connections from the previous run; one refused {error:?}",
+                    handles.len()
+                ),
+            },
+            None => println!("powerd: the previous run's handoff didn't read; clients reconnect"),
+        }
+    }
     // A complete, private bootstrap route is the only terminal authority. OPWR
     // status/control/Directory requests cannot obtain or select these handles.
     let mut restart = match (
@@ -87,12 +114,15 @@ fn main(boot: Handle) -> i32 {
             dross_rt::thread::sleep(Duration::from_secs(1));
         },
     };
-    // End-of-session restart/power-off: init's private request, the platform owner's private route.
-    let mut system = match (b.handle("system"), b.handle("smc-system")) {
-        (None, None) => None,
-        (Some(control), Some(smc)) => {
-            sys::channel_bind(control, wake, 1).expect("system wake");
-            Some(powerd::system::Service::new(control, smc).expect("private system routes"))
+    // End-of-session restart/power-off: init's private request, the platform owner's private route. `system/initctl`
+    // is init's control thread, for a root shell's `initctl reset` (powerd::system).
+    let mut system = match (b.handle("system"), b.handle("system/initctl"), b.handle("smc-system")) {
+        (None, None, None) => None,
+        (control, forced, Some(smc)) if control.is_some() || forced.is_some() => {
+            for channel in control.iter().chain(forced.iter()) {
+                sys::channel_bind(*channel, wake, 1).expect("system wake");
+            }
+            Some(powerd::system::Service::new(control, forced, smc).expect("private system routes"))
         }
         _ => {
             println!("powerd: incomplete system power route; restart and power-off unavailable");
@@ -103,6 +133,21 @@ fn main(boot: Handle) -> i32 {
     // through init's `require` on the `session` channel, once.
     let events = b.handle("events");
     let mut session = b.handle("session");
+    // The watchdog, told when the session ends, so a session end that hangs still resets the machine.
+    let watchdog = b.handle("watchdog");
+    let ending = move || {
+        if let Some(channel) = watchdog {
+            let _ = sys::channel_write(channel, b"ending", &[]);
+        }
+    };
+    // unixd's `here`: traffic from another machine (at most once a minute). The watchdog lets a test session nobody
+    // reaches, or nobody has reached for 10 minutes, reset to the gate.
+    let mut told_reached = false;
+    let reached = move || {
+        if let Some(channel) = watchdog {
+            let _ = sys::channel_write(channel, b"reached", &[]);
+        }
+    };
     // The desktop's Restart and Shut Down: `rest` or `poff`, then the session ends.
     // The launcher's menu is `power-menu`; other requesters (unixd's reboot and poweroff) are `power-menu/NAME`.
     let menus: alloc::vec::Vec<Handle> = b.handles.iter()
@@ -114,7 +159,7 @@ fn main(boot: Handle) -> i32 {
     );
     let mut suspend = powerd::suspend::Coordinator::new();
     // `%lid-suspend=0`: closing the lid changes nothing (an image whose suspend hasn't been qualified on hardware).
-    let lid_suspend = b.value("lid-suspend") != Some("0");
+    let lid_suspend = cfg!(feature = "lid-test") || b.value("lid-suspend") != Some("0");
     // A press that resumes is followed by its release, which must not end the session.
     let mut swallow_release = false;
     for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()) {
@@ -150,7 +195,9 @@ fn main(boot: Handle) -> i32 {
     if let Some(provider) = &provider {
         provider.bind(wake).expect("provider wake");
     }
-    let mut snapshot = None;
+    let mut snapshot: Option<powerd::battery::Snapshot> = None;
+    // The SMC owner's generation of the last reading taken, to tell a new batch from a repeated one.
+    let mut source_generation = None;
     // Charger, charging state and percentage, logged when they change.
     let mut reported = None;
     let mut query_at = 0;
@@ -164,7 +211,23 @@ fn main(boot: Handle) -> i32 {
             if suspend.state() == powerd::suspend::State::Suspended {
                 suspend.resume(&mut participants, 4_000_000_000);
             }
-            println!("powerd: stopping for a restart");
+            let mut words = [0u64; 6 * powerd::service::MAX_SESSIONS];
+            let mut handles = [Handle(0); powerd::service::MAX_SESSIONS];
+            let n = service.handoff(&mut words, &mut handles);
+            let mut w = dross_rt::service::Writer::default();
+            w.u64(n as u64);
+            for &word in &words[..n * 6] {
+                w.u64(word);
+            }
+            w.u64(service.revision());
+            w.u64(served_generation);
+            for &handle in &handles[..n] {
+                w.handle(handle);
+            }
+            match supervision.stopped(&w.bytes, &w.handles) {
+                Ok(()) => println!("powerd: stopping for a restart; {} client connections handed over", w.handles.len()),
+                Err(error) => println!("powerd: stopping for a restart; handoff refused {error:?}, clients reconnect"),
+            }
             return 0;
         }
         if let Some(retained) = &mut retained {
@@ -233,6 +296,7 @@ fn main(boot: Handle) -> i32 {
                         if let Some(system) = &mut system {
                             system.choose(powerd::system::Action::PowerOff);
                         }
+                        ending();
                         let _ = sys::channel_write(end, b"done", &[]);
                     }
                 }
@@ -244,12 +308,21 @@ fn main(boot: Handle) -> i32 {
                 let action = match &bytes[..4] {
                     b"rest" => powerd::system::Action::Restart,
                     b"poff" => powerd::system::Action::PowerOff,
+                    // No reply: the requester reads replies only to `rest` and `poff`.
+                    b"here" => {
+                        if !core::mem::replace(&mut told_reached, true) {
+                            println!("powerd: a remote login reached this session");
+                        }
+                        reached();
+                        continue;
+                    }
                     _ => continue,
                 };
                 let Some(system) = &mut system else { continue };
                 if let Some(end) = session.take() {
                     println!("powerd: {action:?} requested");
                     system.choose(action);
+                    ending();
                     let _ = sys::channel_write(end, b"done", &[]);
                 }
                 // The session is ending (now or already): the requester need not end the run itself.
@@ -273,20 +346,28 @@ fn main(boot: Handle) -> i32 {
                             if value.flags & SYSTEM_CHARGING != 0 { "charging" } else { "not charging" },
                         );
                     }
-                    snapshot = Some(value);
+                    // An SMC owner that just restarted answers before it has sampled: keep the last reading, which
+                    // the cache shows as stale once it is older than battery::MAX_AGE_NS (15 s).
+                    if value.valid != 0 {
+                        let mut value = value;
+                        if source_generation != Some(value.generation) {
+                            source_generation = Some(value.generation);
+                            served_generation += 1;
+                        }
+                        value.generation = served_generation;
+                        snapshot = Some(value);
+                    }
                     query_at = sys::after_ms(1000);
                 }
-                Err(_) => snapshot = None,
+                // A request the SMC owner didn't answer (it may be restarting): the next second's tries again.
+                Err(_) => {}
                 Ok(None) => {}
             }
             if !source.lost() && !source.pending() && now >= query_at {
                 match source.begin(now, sys::after_ms(1000)) {
                     Ok(()) => {}
                     Err(Error::ShouldWait) => query_at = sys::after_ms(20),
-                    Err(_) => {
-                        snapshot = None;
-                        query_at = sys::after_ms(1000);
-                    }
+                    Err(_) => query_at = sys::after_ms(1000),
                 }
             }
         }

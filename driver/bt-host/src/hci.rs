@@ -42,6 +42,7 @@ pub mod op {
     pub const LE_SET_SCAN_ENABLE: u16 = opcode(0x08, 0x000C);
     pub const LE_CREATE_CONNECTION: u16 = opcode(0x08, 0x000D);
     pub const LE_CREATE_CONNECTION_CANCEL: u16 = opcode(0x08, 0x000E);
+    pub const LE_ENABLE_ENCRYPTION: u16 = opcode(0x08, 0x0019);
 }
 
 /// Event codes (§7.7).
@@ -49,6 +50,8 @@ pub mod event_code {
     pub const INQUIRY_COMPLETE: u8 = 0x01;
     pub const INQUIRY_RESULT: u8 = 0x02;
     pub const DISCONNECTION_COMPLETE: u8 = 0x05;
+    pub const ENCRYPTION_CHANGE: u8 = 0x08;
+    pub const ENCRYPTION_KEY_REFRESH_COMPLETE: u8 = 0x30;
     pub const INQUIRY_RESULT_WITH_RSSI: u8 = 0x22;
     pub const EXTENDED_INQUIRY_RESULT: u8 = 0x2F;
     pub const COMMAND_COMPLETE: u8 = 0x0E;
@@ -84,6 +87,9 @@ pub const EVENT_MASK: u64 = (1 << 4) | (1 << 15) | (1 << 61);
 /// [`EVENT_MASK`] plus what device discovery needs: Inquiry Complete (bit 0), Inquiry Result (bit 1),
 /// Inquiry Result with RSSI (bit 33) and Extended Inquiry Result (bit 46).
 pub const DISCOVERY_EVENT_MASK: u64 = EVENT_MASK | (1 << 0) | (1 << 1) | (1 << 33) | (1 << 46);
+/// [`DISCOVERY_EVENT_MASK`] plus what link encryption needs: Encryption Change (bit 7) and
+/// Encryption Key Refresh Complete (bit 47).
+pub const SECURITY_EVENT_MASK: u64 = DISCOVERY_EVENT_MASK | (1 << 7) | (1 << 47);
 /// The general inquiry access code (Assigned Numbers, baseband), least significant byte first.
 pub const GIAC: [u8; 3] = [0x33, 0x8B, 0x9E];
 /// LE_Set_Event_Mask bits (§7.8.1): LE Connection Complete (bit 0) and LE Advertising Report (bit 1).
@@ -177,6 +183,9 @@ pub enum Command {
     LeCreateConnectionCancel,
     /// §7.1.6
     Disconnect { handle: u16, reason: u8 },
+    /// §7.8.24: encrypt the link as central with this key (the short term key while pairing, a
+    /// bond's long term key after).
+    LeEnableEncryption { handle: u16, rand: [u8; 8], ediv: u16, ltk: [u8; 16] },
 }
 
 fn scan_range(v: u16) -> bool {
@@ -202,12 +211,19 @@ impl Command {
             Command::LeCreateConnection { .. } => op::LE_CREATE_CONNECTION,
             Command::LeCreateConnectionCancel => op::LE_CREATE_CONNECTION_CANCEL,
             Command::Disconnect { .. } => op::DISCONNECT,
+            Command::LeEnableEncryption { .. } => op::LE_ENABLE_ENCRYPTION,
         }
     }
 
     /// Commands answered by Command_Status rather than Command_Complete.
     pub fn answered_by_status(&self) -> bool {
-        matches!(self, Command::LeCreateConnection { .. } | Command::Disconnect { .. } | Command::Inquiry { .. })
+        matches!(
+            self,
+            Command::LeCreateConnection { .. }
+                | Command::Disconnect { .. }
+                | Command::Inquiry { .. }
+                | Command::LeEnableEncryption { .. }
+        )
     }
 
     /// Checks parameter ranges against the command's section.
@@ -217,6 +233,7 @@ impl Command {
                 scan_range(p.interval) && scan_range(p.window) && p.window <= p.interval
             }
             Command::Inquiry { length } => (0x01..=0x30).contains(&length),
+            Command::LeEnableEncryption { handle, .. } => handle <= MAX_HANDLE,
             Command::WriteInquiryMode(mode) => mode <= 2,
             Command::LeCreateConnection { params: p, .. } => {
                 let interval = 0x0006..=0x0C80;
@@ -299,6 +316,12 @@ impl Command {
             Command::Disconnect { handle, reason } => {
                 p.extend_from_slice(&handle.to_le_bytes());
                 p.push(reason);
+            }
+            Command::LeEnableEncryption { handle, rand, ediv, ltk } => {
+                p.extend_from_slice(&handle.to_le_bytes());
+                p.extend_from_slice(&rand);
+                p.extend_from_slice(&ediv.to_le_bytes());
+                p.extend_from_slice(&ltk);
             }
         }
         let mut out = Vec::with_capacity(3 + p.len());

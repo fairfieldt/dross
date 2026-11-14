@@ -3,7 +3,7 @@
 //! `service/stop`, keeping nothing that isn't already on the disk, and init starts the new one on the same channels.
 //! Bootstrap: `tray`, its channel to the window server, which stays open across its runs (`CLER`, `ICON`, `ZONE`,
 //! `CONN` and `PRES` in `windowd.rs`); `services`, a view of the service broker holding any of
-//! `wifi/control`, `power`, `net/connect`, `files` and `microphone/state`; optionally `wifi`, a view holding `wifi/control` alone, asked first, and `volume`, the audio service's control
+//! `wifi/control`, `power`, `net/connect`, `files`, `microphone/state` and `camera/status`; optionally `wifi`, a view holding `wifi/control` alone, asked first, and `volume`, the audio service's control
 //! endpoint;
 //! fonts as `file/NAME`; value `locale`.
 //!
@@ -27,17 +27,17 @@ use dross_rt::{
         directory::{self, ENDPOINT_RIGHTS},
         filesystem::{Directory, FileError, open_flags},
         network::Network,
-        schema::{PROTOCOL_FILES, PROTOCOL_MICROPHONE, PROTOCOL_NETWORK, PROTOCOL_WIFI_CONTROL},
+        schema::{PROTOCOL_CAMERA, PROTOCOL_FILES, PROTOCOL_MICROPHONE, PROTOCOL_NETWORK, PROTOCOL_POWER, PROTOCOL_WIFI_CONTROL},
     },
     sys,
 };
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_text_native::map_font;
+use oscar_text_native::{map_font, packed_fonts};
 use oscar_tray::{
     icons, m,
     microphone,
-    model::{self, BATTERY_ICON, Battery, MICROPHONE_ICON, VOLUME_ICON, WIFI_ICON, WIRED_ICON, Wired},
+    model::{self, BATTERY_ICON, Battery, CAMERA_ICON, MICROPHONE_ICON, VOLUME_ICON, WIFI_ICON, WIRED_ICON, Wired},
     panel::{
         BATTERY_SIZE, BatteryPanel, NETWORK_SIZE, NetworkPanel, Outcome, VOLUME_SIZE, VolumePanel, WIFI_SIZE, Wifi, WifiPanel, ZONE_SIZE,
         ZonePanel,
@@ -106,6 +106,9 @@ struct Services {
     wifi: Option<WifiService>,
     power: Option<powerd::client::Client>,
     network: Option<Network>,
+    /// The camera's status-only connection, and when to ask it next: about once a second.
+    camera: Option<oscar_camera::client::Camera>,
+    next_camera: u64,
     /// The capture service's monitor endpoint: whether a microphone is in use.
     microphone: Option<OwnedHandle>,
     microphone_monitor: microphone::Monitor,
@@ -118,9 +121,27 @@ struct Services {
     /// The files have just been reached, so the settings are to be read.
     files_new: bool,
     next_connect: u64,
+    power_health: oscar_tray::health::Health<Battery>,
+    network_health: oscar_tray::health::Health<Wired>,
     next_volume: u64,
 }
 impl Services {
+    /// Whether the camera streams, asked about once a second. None until it next needs asking.
+    fn camera(&mut self) -> Option<bool> {
+        let now = sys::clock();
+        let camera = self.camera.as_mut()?;
+        if now < self.next_camera {
+            return None;
+        }
+        self.next_camera = sys::after_ms(1000);
+        let streaming = camera.status(soon(1500)).map(|status| status.streaming);
+        if camera.retired() {
+            // Looked for again with the other services; no indicator meanwhile.
+            self.camera = None;
+            return Some(false);
+        }
+        Some(streaming.unwrap_or(false))
+    }
     /// Takes the microphone monitor's answers and keeps one request with it. Whether a microphone is in use.
     fn microphone(&mut self) -> bool {
         let Some(channel) = self.microphone.as_ref().map(|channel| channel.as_handle().as_raw()) else { return false };
@@ -228,6 +249,12 @@ impl Services {
             self.files = Some(files);
             self.files_new = true;
         }
+        if self.camera.is_none()
+            && let Ok(connection) = directory.connect(oscar_camera::STATUS_SERVICE, PROTOCOL_CAMERA, ENDPOINT_RIGHTS, soon(4000))
+        {
+            println!("tray: camera");
+            self.camera = Some(oscar_camera::client::Camera::new(connection.endpoint));
+        }
         if self.microphone.is_none()
             && let Ok(connection) = directory.connect("microphone/state", PROTOCOL_MICROPHONE, ENDPOINT_RIGHTS, soon(4000))
             && sys::channel_bind(connection.endpoint.as_handle().as_raw(), self.notify, 1 << MICROPHONE_BIT).is_ok()
@@ -235,13 +262,17 @@ impl Services {
             println!("tray: microphone");
             self.microphone = Some(connection.endpoint);
         }
+        // The broker may wait up to two seconds for a provider that's restarting, so its answer gets longer than that:
+        // a broker request that runs out of time ends the view for good. (powerd's own connect is bound to the two
+        // seconds powerd allows a request.)
         if self.power.is_none()
             && !directory.is_retired()
-            // powerd takes no deadline further off than two seconds.
-            && let Ok(client) = powerd::client::Client::connect(directory, soon(1500))
+            && let Ok(connection) = directory.connect(powerd::provider::NAME, PROTOCOL_POWER, ENDPOINT_RIGHTS, soon(4000))
+            && let Ok(client) = powerd::client::Client::from_endpoint(connection.endpoint)
         {
             println!("tray: power");
             self.power = Some(client);
+            self.power_health.reconnected();
         }
         if self.network.is_none()
             && !directory.is_retired()
@@ -250,6 +281,7 @@ impl Services {
         {
             println!("tray: network");
             self.network = Some(network);
+            self.network_health.reconnected();
         }
     }
     fn wifi_status(&mut self) -> Option<Status> {
@@ -264,21 +296,52 @@ impl Services {
         }
         status
     }
+    /// The battery, holding the last reading for a while when powerd stops answering, as when it restarts. A
+    /// connection that answers only errors for that long is replaced by a new one.
     fn battery(&mut self) -> Option<Battery> {
-        let power = self.power.as_mut()?;
+        let now = sys::clock();
+        let Some(power) = self.power.as_mut() else { return self.power_health.lost(now) };
         let state = power.state(soon(1500));
-        if power.retired() {
+        let reading = state.as_ref().ok().and_then(|snapshot| model::battery(snapshot, now));
+        if let Some(battery) = reading {
+            return self.power_health.good(battery, now);
+        }
+        let (shown, first) = self.power_health.failed(now);
+        if first {
+            println!("tray: power answered {:?}", state.err());
+        }
+        if power.retired() || self.power_health.give_up(now) {
+            println!("tray: power connection {}, looking again", if power.retired() { "lost" } else { "only failing" });
             self.power = None;
+            self.next_connect = 0;
         }
-        model::battery(&state.ok()?, sys::clock())
+        shown
     }
+    /// The wired link, by the same rules as the battery.
     fn wired(&mut self) -> Option<Wired> {
-        let network = self.network.as_mut()?;
+        let now = sys::clock();
+        let Some(network) = self.network.as_mut() else { return self.network_health.lost(now) };
         let links = network.links(soon(2000));
-        if network.is_retired() {
-            self.network = None;
+        if let Ok(links) = &links {
+            // No wired link is an answer, not a failure.
+            return match model::wired(links) {
+                Some(wired) => self.network_health.good(wired, now),
+                None => {
+                    self.network_health = Default::default();
+                    None
+                }
+            };
         }
-        model::wired(&links.ok()?)
+        let (shown, first) = self.network_health.failed(now);
+        if first {
+            println!("tray: network answered {:?}", links.err());
+        }
+        if network.is_retired() || self.network_health.give_up(now) {
+            println!("tray: network connection {}, looking again", if network.is_retired() { "lost" } else { "only failing" });
+            self.network = None;
+            self.next_connect = 0;
+        }
+        shown
     }
 }
 
@@ -340,6 +403,7 @@ struct Tray {
     wired: Option<Wired>,
     volume: Option<Volume>,
     microphone: bool,
+    camera: bool,
     said: (Option<model::WifiGlyph>, Option<Battery>, Option<Wired>),
     settings: Settings,
     service: dross_rt::service::Service,
@@ -495,6 +559,16 @@ impl Tray {
         }
     }
 
+    /// Asks the camera when it's time, and shows or hides its indicator.
+    fn show_camera(&mut self) {
+        let Some(in_use) = self.services.camera() else { return };
+        if in_use != self.camera {
+            println!("tray: camera {}", if in_use { "in use" } else { "not in use" });
+            self.camera = in_use;
+        }
+        self.shown.set(self.tray, CAMERA_ICON, in_use.then(icons::camera));
+    }
+
     /// Takes the microphone monitor's answers and shows or hides the indicator.
     fn show_microphone(&mut self) {
         let in_use = self.services.microphone();
@@ -543,8 +617,10 @@ impl Tray {
                 next_poll = sys::after_ms(if self.open.is_some() { OPEN_POLL_MS } else { IDLE_POLL_MS });
             }
             let mut close = false;
+            // The camera is asked about once a second, whatever else the loop waits for.
+            let wake = if self.services.camera.is_some() { next_poll.min(self.services.next_camera) } else { next_poll };
             match &mut self.open {
-                Some(open) => match open.ui.wait(next_poll) {
+                Some(open) => match open.ui.wait(wake) {
                     Ok(Event::Timeout | Event::Ready(_)) => {}
                     Ok(event) => {
                         let event_name = match event {
@@ -577,7 +653,7 @@ impl Tray {
                         close = true;
                     }
                 },
-                None => match sys::notify_wait(self.notify, next_poll) {
+                None => match sys::notify_wait(self.notify, wake) {
                     Ok(_) | Err(Error::TimedOut | Error::ShouldWait) => {}
                     Err(_) => return,
                 },
@@ -603,6 +679,9 @@ impl Tray {
             if self.services.microphone.is_some() {
                 self.show_microphone();
             }
+            if self.services.camera.is_some() || self.camera {
+                self.show_camera();
+            }
             if !self.presses() {
                 return;
             }
@@ -620,7 +699,9 @@ fn main(bootstrap: Handle) -> i32 {
     };
     let notify = sys::notify_create().expect("notification");
     sys::channel_bind(tray, notify, 1 << TRAY_BIT).expect("bind window server");
-    let fonts = b.handles.iter().filter(|(name, _)| name.starts_with("file/")).filter_map(|(_, handle)| map_font(*handle).ok()).collect();
+    // The image's fonts as one pack in its root, or one by one as `file/NAME`.
+    let mut fonts: Vec<&'static [u8]> = packed_fonts(&b).into_iter().map(|(_, font)| font).collect();
+    fonts.extend(b.handles.iter().filter(|(name, _)| name.starts_with("file/")).filter_map(|(_, handle)| map_font(*handle).ok()));
     let mut tray = Tray {
         tray,
         notify,
@@ -637,6 +718,8 @@ fn main(bootstrap: Handle) -> i32 {
             network: None,
             microphone: None,
             microphone_monitor: microphone::Monitor::default(),
+            camera: None,
+            next_camera: 0,
             notify,
             volume: b.handle("volume").filter(|volume| sys::channel_bind(*volume, notify, 1 << VOLUME_BIT).is_ok()),
             volume_client: volume::Client::default(),
@@ -644,6 +727,8 @@ fn main(bootstrap: Handle) -> i32 {
             files_new: false,
             next_connect: 0,
             next_volume: 0,
+            power_health: Default::default(),
+            network_health: Default::default(),
         },
         shown: Shown::default(),
         open: None,
@@ -652,6 +737,7 @@ fn main(bootstrap: Handle) -> i32 {
         wired: None,
         volume: None,
         microphone: false,
+        camera: false,
         said: (None, None, None),
         settings: Settings::default(),
         service: dross_rt::service::Service::from(&b),

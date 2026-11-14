@@ -621,6 +621,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::EVENT_QUEUE_CREATE
         | sys::ACCOUNT_CREATE
         | sys::ACCOUNT_CHILD
+        | sys::PROCESS_ACCOUNT
         | sys::MEM_CREATE
         | sys::MEM_CREATE_IN
         | sys::MEM_PHYSICAL
@@ -668,6 +669,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         resource.check(Kind::System, 0, 1)?;
         if n == sys::SYSTEM_RESET {
             drop(t);
+            // a[1]: the reason (`dross_abi::restart`). One this machine can't carry restarts nothing.
+            crate::power::set_restart_reason(a[1])?;
             #[cfg(feature = "apple-restart-qualification")]
             crate::power::reset();
             #[cfg(not(feature = "apple-restart-qualification"))]
@@ -782,7 +785,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     entry,
                     Entry::new(Object::Process(p.clone())),
                     Entry::new(Object::Thread(sched::current())),
-                    Entry::new(Object::Account(p.account.clone()))
+                    // The adapter funds the caller's work from it and keeps a copy (unixd duplicates it); never ends a job with it.
+                    Entry::with_rights(Object::Account(p.account.clone()), rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE)
                 ],
             )?;
             let status = crate::supervisor::adapter_status(&reply)?;
@@ -2241,6 +2245,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             Ok(reply.epoch)
         },
         sys::PCIE_COLD_DENY => pcie_cold_deny(&p,a),
+        sys::PCIE_DEPENDENT => crate::platform::pcie_dependent(&p,a),
         sys::DMA_DOMAIN_CREATE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             #[cfg(target_arch = "aarch64")]

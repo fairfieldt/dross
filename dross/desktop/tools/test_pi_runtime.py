@@ -102,7 +102,7 @@ class PiRuntimeTest(unittest.TestCase):
             with tarfile.open(fileobj=io.BytesIO(), mode='w') as archive:
                 runtime.add_root(archive)
                 self.assertLessEqual(len(archive.getmembers()), 6)
-                self.assertEqual(archive.getmember('opt/pi').linkname, '/data/opt/pi')
+                self.assertEqual(archive.getmember('opt/pi').linkname, '/disk/opt/pi')
                 self.assertLess(sum(m.size for m in archive.getmembers()), 512)
                 self.assertFalse(any(m.name.startswith(('root/', 'home/', 'lib/')) for m in archive))
                 with self.assertRaisesRegex(ValueError, 'already exists'):
@@ -117,11 +117,11 @@ class PiRuntimeTest(unittest.TestCase):
             for command in ['pi', 'webb3-daemon']:
                 script = root / command
                 script.write_bytes(pi_runtime.entrypoint(command).replace(
-                    ('exec /data/usr/bin/' + command).encode(), ('exec ' + shlex.quote(str(spy))).encode()))
+                    ('exec /disk/usr/bin/' + command).encode(), ('exec ' + shlex.quote(str(spy))).encode()))
                 env = {'HOME': '/root', 'PATH': '/bin:/usr/bin'}
                 seen = subprocess.check_output(['/bin/sh', script, 'argument with spaces'], env=env).decode().splitlines()
-                self.assertEqual(seen[0], '/data/home/.pi/agent')
-                self.assertEqual(seen[1], '/data/home/.local/state/webb3')
+                self.assertEqual(seen[0], '/disk/home/.pi/agent')
+                self.assertEqual(seen[1], '/disk/home/.local/state/webb3')
                 self.assertEqual(seen[2:], ['/root', 'argument with spaces'])
                 xdg = {'HOME': '/root', 'PATH': '/bin:/usr/bin', 'XDG_STATE_HOME': '/custom/xdg'}
                 seen = subprocess.check_output(['/bin/sh', script], env=xdg).decode().splitlines()
@@ -129,8 +129,8 @@ class PiRuntimeTest(unittest.TestCase):
                 env.update(PI_CODING_AGENT_DIR='/custom/pi', WEBB3_STATE_DIR='/custom/webb')
                 seen = subprocess.check_output(['/bin/sh', script], env=env).decode().splitlines()
                 self.assertEqual(seen[:3], ['/custom/pi', '/custom/webb', '/root'])
-                seen = subprocess.check_output(['/bin/sh', script], env={'HOME': '/data/other', 'PATH': '/bin:/usr/bin'}).decode().splitlines()
-                self.assertEqual(seen[:3], ['unset', 'unset', '/data/other'])
+                seen = subprocess.check_output(['/bin/sh', script], env={'HOME': '/disk/other', 'PATH': '/bin:/usr/bin'}).decode().splitlines()
+                self.assertEqual(seen[:3], ['unset', 'unset', '/disk/other'])
 
 
 if __name__ == '__main__':

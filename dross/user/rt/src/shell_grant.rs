@@ -10,13 +10,16 @@
 //!
 //! The shell's `open NAME` (/dev/open/NAME) asks on the same channel: `OPEN`, then the same fields with the app's
 //! catalog name in place of the reach. The launcher starts it in the user's session as a click would, and replies
-//! `OPEN`, id, status, with no handle.
+//! `OPEN`, id, status, with no handle. `open NAME ARGUMENT` adds, after the command, a u16 length and the argument (an
+//! app that takes one: the browser's start page); a request without one ends at the command, as before.
 //! The id pairs a reply with its request: a reply to an abandoned request is discarded by its id.
 extern crate alloc;
 use alloc::{string::String, vec::Vec};
 
 const MAGIC: &[u8; 4] = b"GRNT";
 const OPEN: &[u8; 4] = b"OPEN";
+/// The shell's `close NAME` (/dev/close/NAME): `CLOS`, the same fields, answered as an `OPEN` is.
+const CLOSE: &[u8; 4] = b"CLOS";
 
 /// What a request asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,8 +28,12 @@ pub enum Kind {
     Grant,
     /// To start an app in the user's session (`reach` is its catalog name).
     Open,
+    /// To close an app running in the user's session (`reach` is its catalog name).
+    Close,
 }
 pub const MAX_NAME: usize = 64;
+/// The longest argument an `open` can carry.
+pub const MAX_ARGUMENT: usize = 1024;
 /// How long the asker waits for the user.
 pub const ANSWER_MS: u64 = 30_000;
 
@@ -39,15 +46,22 @@ pub struct Request {
     pub reach: String,
     /// What the program calls itself: shown to the user, never trusted.
     pub command: String,
+    /// For an `open`: what the app is given to start with, or empty.
+    pub argument: String,
 }
 impl Request {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::from(&(if self.kind == Kind::Open { OPEN } else { MAGIC })[..]);
+        let mut out = Vec::from(&(match self.kind { Kind::Open => OPEN, Kind::Close => CLOSE, Kind::Grant => MAGIC })[..]);
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.pid.to_le_bytes());
         for text in [&self.reach, &self.command] {
             let bytes = &text.as_bytes()[..text.len().min(MAX_NAME)];
             out.push(bytes.len() as u8);
+            out.extend_from_slice(bytes);
+        }
+        if !self.argument.is_empty() {
+            let bytes = &self.argument.as_bytes()[..self.argument.len().min(MAX_ARGUMENT)];
+            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
             out.extend_from_slice(bytes);
         }
         out
@@ -56,6 +70,7 @@ impl Request {
         let kind = match bytes.get(..4) {
             Some(magic) if magic == MAGIC => Kind::Grant,
             Some(magic) if magic == OPEN => Kind::Open,
+            Some(magic) if magic == CLOSE => Kind::Close,
             _ => return None,
         };
         if bytes.len() < 16 {
@@ -70,12 +85,20 @@ impl Request {
             value.iter().all(|b| (0x20..0x7f).contains(b)).then(|| String::from_utf8_lossy(value).into_owned())
         };
         let (reach, command) = (text()?, text()?);
+        let mut argument = String::new();
+        if at < bytes.len() {
+            let length = u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().unwrap()) as usize;
+            let value = bytes.get(at + 2..at + 2 + length).filter(|_| kind == Kind::Open && (1..=MAX_ARGUMENT).contains(&length))?;
+            argument = value.iter().all(|b| (0x21..0x7f).contains(b)).then(|| String::from_utf8_lossy(value).into_owned())?;
+            at += 2 + length;
+        }
         (at == bytes.len() && !reach.is_empty()).then(|| Self {
             kind,
             id: u64::from_le_bytes(bytes[4..12].try_into().unwrap()),
             pid: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
             reach,
             command,
+            argument,
         })
     }
 }
@@ -125,7 +148,7 @@ mod tests {
     use super::*;
     #[test]
     fn requests_round_trip_and_reject_what_cannot_be_shown() {
-        let request = Request { kind: Kind::Grant, id: 7, pid: 412, reach: "microphone".into(), command: "mic-level".into() };
+        let request = Request { kind: Kind::Grant, id: 7, pid: 412, reach: "microphone".into(), command: "mic-level".into(), argument: String::new() };
         let bytes = request.encode();
         assert_eq!(Request::decode(&bytes), Some(request.clone()));
         assert_eq!(Request::decode(&bytes[..bytes.len() - 1]), None);
@@ -142,11 +165,32 @@ mod tests {
     }
     #[test]
     fn open_requests_name_an_app_and_are_answered_by_id() {
-        let request = Request { kind: Kind::Open, id: 3, pid: 9, reach: "quake".into(), command: "sh".into() };
+        let request = Request { kind: Kind::Open, id: 3, pid: 9, reach: "quake".into(), command: "sh".into(), argument: String::new() };
         let bytes = request.encode();
         assert_eq!(&bytes[..4], b"OPEN");
         assert_eq!(Request::decode(&bytes), Some(request));
         assert_eq!(decode_reply(&open_reply(3, 0)), Some((3, 0)));
+    }
+
+    #[test]
+    fn an_open_may_carry_an_argument_and_nothing_else_may() {
+        let url = String::from("https://example.com/a?b=c");
+        let request = Request { kind: Kind::Open, id: 4, pid: 9, reach: "browser".into(), command: "sh".into(), argument: url.clone() };
+        let bytes = request.encode();
+        assert_eq!(Request::decode(&bytes).map(|r| r.argument), Some(url));
+        // Without one the request is as before, so a launcher that doesn't know arguments still reads it.
+        let plain = Request { argument: String::new(), ..request.clone() }.encode();
+        assert_eq!(&bytes[..plain.len()], &plain[..]);
+        // A grant or a close carries none; spaces, controls, an empty or cut-off argument are refused.
+        let close = Request { kind: Kind::Close, ..request.clone() }.encode();
+        assert_eq!(Request::decode(&close), None);
+        for bad in ["a b", "a\nb"] {
+            assert_eq!(Request::decode(&Request { argument: bad.into(), ..request.clone() }.encode()), None);
+        }
+        let mut empty = plain.clone();
+        empty.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(Request::decode(&empty), None);
+        assert_eq!(Request::decode(&bytes[..bytes.len() - 1]), None);
     }
     #[test]
     fn replies_carry_the_request_id() {

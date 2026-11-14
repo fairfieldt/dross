@@ -1,36 +1,47 @@
-//! Bounded, whole-datagram receive storage shared with the engine.
+//! Bounded, whole-datagram receive storage shared with the engine: UDP datagrams and ICMP echo replies.
 use crate::sync::Mutex;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::fmt;
 use net_types::ip::Ip;
 use netstack3_datagram::PendingDatagramSocketError;
-use netstack3_udp::{ReceiveUdpError, UdpPacketMeta};
+use netstack3_udp::UdpPacketMeta;
 pub const MAX_DATAGRAMS: usize = 16;
 pub const MAX_DATAGRAM_BYTES: usize = 32 * 1024;
-pub struct Datagram<I: Ip> {
-    pub meta: UdpPacketMeta<I>,
+/// Where an echo reply came from and the local address it was sent to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EchoMeta<I: Ip> {
+    pub src: I::Addr,
+    pub dst: I::Addr,
+}
+pub struct Datagram<M> {
+    pub meta: M,
     pub interface: u32,
     pub body: Vec<u8>,
 }
-struct Queue<I: Ip> {
-    packets: VecDeque<Datagram<I>>,
+struct Queue<M> {
+    packets: VecDeque<Datagram<M>>,
     bytes: usize,
     error: Option<PendingDatagramSocketError>,
     drops: u64,
     closed: bool,
 }
-pub struct UdpRx<I: Ip>(Arc<Mutex<Queue<I>>>);
-impl<I: Ip> Clone for UdpRx<I> {
+/// One socket's received datagrams: at most `MAX_DATAGRAMS`, and `MAX_DATAGRAM_BYTES` of them.
+pub struct Rx<M>(Arc<Mutex<Queue<M>>>);
+/// A UDP socket's datagrams.
+pub type UdpRx<I> = Rx<UdpPacketMeta<I>>;
+/// An ICMP echo socket's replies, each its ICMP header and data.
+pub type EchoRx<I> = Rx<EchoMeta<I>>;
+impl<M> Clone for Rx<M> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
 }
-impl<I: Ip> fmt::Debug for UdpRx<I> {
+impl<M> fmt::Debug for Rx<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("UdpRx")
+        f.write_str("Rx")
     }
 }
-impl<I: Ip> Default for UdpRx<I> {
+impl<M> Default for Rx<M> {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(Queue {
             packets: VecDeque::new(),
@@ -41,23 +52,19 @@ impl<I: Ip> Default for UdpRx<I> {
         })))
     }
 }
-impl<I: Ip> UdpRx<I> {
-    pub(crate) fn push(
-        &self,
-        meta: UdpPacketMeta<I>,
-        interface: u32,
-        body: &[u8],
-    ) -> Result<(), ReceiveUdpError> {
+impl<M: Clone> Rx<M> {
+    /// False if it was dropped: the queue was full or closed, or there was no memory for it.
+    pub(crate) fn push(&self, meta: M, interface: u32, body: &[u8]) -> bool {
         let mut q = self.0.lock();
         if q.closed || q.packets.len() >= MAX_DATAGRAMS || body.len() > MAX_DATAGRAM_BYTES - q.bytes
         {
             q.drops = q.drops.saturating_add(1);
-            return Err(ReceiveUdpError::QueueFull);
+            return false;
         }
         let mut bytes = Vec::new();
         if bytes.try_reserve_exact(body.len()).is_err() || q.packets.try_reserve(1).is_err() {
             q.drops = q.drops.saturating_add(1);
-            return Err(ReceiveUdpError::QueueFull);
+            return false;
         }
         bytes.extend_from_slice(body);
         q.bytes += bytes.len();
@@ -66,7 +73,7 @@ impl<I: Ip> UdpRx<I> {
             interface,
             body: bytes,
         });
-        Ok(())
+        true
     }
     pub(crate) fn set_error(&self, e: PendingDatagramSocketError) {
         self.0.lock().error = Some(e);
@@ -94,11 +101,7 @@ impl<I: Ip> UdpRx<I> {
         (q.packets.len(), q.bytes, q.drops)
     }
     /// Copy only the requested prefix; consuming a truncated datagram discards its tail.
-    pub fn receive(
-        &self,
-        out: &mut [u8],
-        peek: bool,
-    ) -> Option<(UdpPacketMeta<I>, u32, usize, usize)> {
+    pub fn receive(&self, out: &mut [u8], peek: bool) -> Option<(M, u32, usize, usize)> {
         let mut q = self.0.lock();
         let p = q.packets.front()?;
         let n = out.len().min(p.body.len());

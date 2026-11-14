@@ -31,6 +31,10 @@ FLAGS = '-C link-arg=-zmax-page-size=4096'
 WIFI_NET = ('native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready '
             '@wifinetadmin=services @wifiresolver=native/resolver %dns-server=1.1.1.1 %dhcp=1')
 WIFI_BROKER = 'broker @wifinetadmin=admin/wifi @wifiview=view/wifitest %rules/wifitest=net/connect:network'
+BLUETOOTH_SERVICE = ('service apple-bluetoothd @resource/apple-bluetooth-cfg=cfg @resource/apple-bluetooth-bar2=bar2 '
+                     '@resource/apple-bluetooth-bar0=bar0 @resource/apple-bluetooth-data=data @btowner=owner '
+                     '@module/bluetooth-4387.bin=firmware @btadmin=services')
+BLUETOOTH_BROKER = 'broker @btadmin=admin/bluetooth @btview=view/btcheck %rules/btcheck=bluetooth/control:bluetooth'
 CHECKS = {
     'http': 'native wifi-http-check @wifiview=view @wifiresolver=resolver',
     # 1 KiB to time the handshake, then three 10 MB downloads (speed.cloudflare.com refuses over 10 MiB).
@@ -71,6 +75,9 @@ def main():
     ap.add_argument('--private', type=Path, required=True, help='loader capture with mac-address-wifi0.bin')
     ap.add_argument('--firmware', type=Path, default=FIRMWARE)
     ap.add_argument('--credentials', type=Path, help='JSON {ssid, password, security}; joins and runs a DHCP netd on Wi-Fi')
+    ap.add_argument('--bluetooth', action='store_true',
+                    help='also bring up Bluetooth, with the Hokkaido firmware from --bluetooth-firmware')
+    ap.add_argument('--bluetooth-firmware', type=Path, default=Path('/usr/share/firmware/bluetooth'))
     ap.add_argument('--check', choices=CHECKS, default='http',
                     help='with --credentials: DNS and HTTP to example.com, or measured HTTPS downloads')
     a = ap.parse_args()
@@ -144,8 +151,18 @@ def main():
     # The Wi-Fi run needs no external disk: drop fsd so a changed or absent
     # USB disk cannot stop the boot at `require fsready`.
     base = '\n'.join(l for l in base.splitlines()
-                     if not l.startswith(('native fsd ', 'require fsready ', 'mount root '))) + '\n'
+                     if not l.startswith(('native fsd ', 'require fsready ', 'wait fsready ', 'mount root '))) + '\n'
     owner = WIFI + (' @wifiethernet=ethernet' if a.credentials else '')
+    bluetooth = None
+    if a.bluetooth:
+        blob, bluetooth = load('bluetooth_firmware_module', HERE / 'bluetooth_firmware.py').module(a.bluetooth_firmware)
+        (modules / 'bluetooth-4387.bin').write_bytes(blob)
+        owner += ' @btowner=bluetooth'
+        run(common + ['--target-dir', actors, '-p', 'oscar-bluetooth-control', '--features', 'native',
+                      '--bin', 'bluetooth-control-check'], extra={'RUSTFLAGS': FLAGS})
+        run(common + ['--target-dir', actors, '-p', 'apple-bluetoothd'], extra={'RUSTFLAGS': FLAGS})
+        for name in ('bluetooth-control-check', 'apple-bluetoothd'):
+            (modules / name).write_bytes(compact((actors / 'aarch64-unknown-none/release' / name).read_bytes()))
     lines = [owner if line.startswith('native apple-pcie-link ') else line for line in base.splitlines()]
     if lines.count(owner) != 1:
         raise SystemExit('recipe has no apple-pcie-link line')
@@ -155,6 +172,14 @@ def main():
         lines.insert(next(i for i, l in enumerate(lines) if l.startswith('broker ')) + 1, WIFI_BROKER)
         at = lines.index(owner)
         lines[at + 1:at + 1] = [WIFI_NET, CHECKS[a.check]]
+    if a.bluetooth:
+        # The Bluetooth control service through its own broker, and one read of it: describe, status, a
+        # discovery (device list in the log) and the paired devices. Nothing is paired or connected.
+        lines = ['channel btowner', 'channel btadmin', 'channel btview', *lines]
+        lines.insert(next(i for i, l in enumerate(lines) if l.startswith('broker ')) + 1, BLUETOOTH_BROKER)
+        # Bluetooth's own process, started first so its DMA region is waiting when the owner starts.
+        lines.insert(lines.index(owner), BLUETOOTH_SERVICE)
+        lines.insert(lines.index(owner) + 1, 'native bluetooth-control-check @btview=view %mode=read')
     # A fed watchdog lets the run outlast the loader's 60 s timer (wifi-capture.py --runtime). When the session
     # ends, init restarts through powerd and the SMC: back at m1n1 in about 27 s instead of a watchdog reset.
     lines = [l.replace('%seconds=0', '%seconds=$apple-watchdog-seconds') if l.startswith('native apple-watchdog ') else l
@@ -172,12 +197,16 @@ def main():
     selected['wifi-4387.bin'] = modules / 'wifi-4387.bin'
     if tls:
         selected['tls-roots.pem'] = TLS_ROOTS
+    if a.bluetooth:
+        selected['bluetooth-4387.bin'] = modules / 'bluetooth-4387.bin'
+        selected['bluetooth-control-check'] = modules / 'bluetooth-control-check'
+        selected['apple-bluetoothd'] = modules / 'apple-bluetoothd'
     selected['init.conf'] = out / 'init.conf'
     packer = load('wifi_pack', ROOT / 'dross/rv64/pack.py')
     packer.pack(out / 'desktop.bundle', sorted(selected.items()), include_entropy=False)
     head = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
     dirty = bool(subprocess.check_output(['git', '-C', str(ROOT), 'status', '--porcelain'], text=True).strip())
-    manifest = {'source': head, 'dirty': dirty, 'firmware_source': str(a.firmware), 'firmware': firmware,
+    manifest = {'source': head, 'dirty': dirty, 'firmware_source': str(a.firmware), 'firmware': firmware, 'bluetooth_firmware': bluetooth,
                 'Image': {'sha256': sha(out / 'kernel.Image')}, 'bundle': {'sha256': sha(out / 'desktop.bundle')},
                 'init.conf': conf}
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')

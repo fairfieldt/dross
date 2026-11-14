@@ -1,4 +1,4 @@
-//! Bounded dual-stack TCP/UDP engine shared by native and compatibility service adapters.
+//! Bounded dual-stack TCP/UDP engine, with IPv4 ICMP echo sockets, shared by native and compatibility service adapters.
 //! The caller supplies monotonic nanoseconds and bounded Ethernet frames. No RPC,
 //! Linux errno, NIC authority, or polling thread is part of this library.
 #![no_std]
@@ -38,17 +38,22 @@ use packet::Buf;
 
 pub const MAX_SOCKETS: usize = 1024;
 pub const MAX_BACKLOG: usize = 128;
-/// 32 KiB held a one-way transfer on the Unmatched to 147 Mb/s up and 124 down, against 172 and 139 with this:
-/// results/rv64-net-20261106/logs/s3-up.log, s3-down.log, cpu-up.log and cpu-down.log.
-pub const BUFFER_BYTES: usize = 128 * 1024;
+/// The window each direction of a connection can offer. Storage grows to it only while that much is waiting (see
+/// oscar_netstack3_native::buffers). 128 KiB, fixed, held one connection to 5.8 Mb/s on a 180 ms path.
+pub const BUFFER_BYTES: usize = oscar_netstack3_native::buffers::MAX_TCP_BYTES;
 /// How long a closed socket waits for its peer to take more of its data, or to finish. Giving up sends a reset, which
 /// loses what is undelivered, and shows a reader that hasn't reached the end yet an error instead.
 const ABANDON_NS: u64 = 30_000_000_000;
 const TIMER_BATCH: usize = 64;
 const LOOPBACK_BATCH: usize = 8;
+mod icmp;
 mod ipv6;
 mod second;
+mod tun;
+pub use tun::{LinkAddress, LinkInfo};
+pub use second::TcpSample;
 mod udp;
+pub use icmp::ECHO_HEADER;
 #[derive(Clone)]
 enum CoreSocket {
     V4(TcpSocketId<Ipv4, WeakDeviceId<Bindings>, Bindings>),
@@ -83,6 +88,75 @@ impl IpEndpoint {
         match self {
             Self::V4(_) => Family::Ipv4,
             Self::V6(_) => Family::Ipv6,
+        }
+    }
+}
+/// A TCP connection's state and estimates, in the units Linux's `struct tcp_info` uses so adapters can copy them.
+/// Values the state machine doesn't have yet (no RTT sample, no MSS before the handshake) are 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpInfo {
+    /// Linux's TCP_* numbering: 1 ESTABLISHED, 2 SYN_SENT, 3 SYN_RECV, 4 FIN_WAIT1, 5 FIN_WAIT2, 6 TIME_WAIT,
+    /// 7 CLOSE, 8 CLOSE_WAIT, 9 LAST_ACK, 10 LISTEN, 11 CLOSING.
+    pub state: u8,
+    /// Linux's TCP_CA_*: 0 open, 1 disorder, 2 CWR, 3 recovery, 4 loss.
+    pub ca_state: u8,
+    pub rto_us: u32,
+    /// Smoothed round-trip time and its variation.
+    pub rtt_us: u32,
+    pub rttvar_us: u32,
+    pub snd_mss: u32,
+    pub rcv_mss: u32,
+    /// Congestion window and slow start threshold in segments of `snd_mss`; `ssthresh` is 0x7fffffff (Linux's
+    /// TCP_INFINITE_SSTHRESH) until the first loss sets it.
+    pub snd_cwnd: u32,
+    pub snd_ssthresh: u32,
+    /// Segments retransmitted, sent and received over the connection's life.
+    pub retransmits: u64,
+    pub segs_out: u64,
+    pub segs_in: u64,
+}
+impl<I> From<netstack3_tcp::TcpSocketInfo<I>> for TcpInfo {
+    fn from(info: netstack3_tcp::TcpSocketInfo<I>) -> Self {
+        use netstack3_tcp::CongestionControlState as Ca;
+        let us = |d: Option<core::time::Duration>| d.map_or(0, |d| d.as_micros().min(u32::MAX.into()) as u32);
+        let snd_mss = info.snd_mss.unwrap_or(0);
+        // Netstack3 keeps cwnd and ssthresh in bytes (CongestionWindow rounds cwnd down to a multiple of the MSS;
+        // its tests expect 14600 + 1460 for MSS 1460); Linux reports segments.
+        let segments = |bytes: u32| if snd_mss == 0 { 0 } else { bytes / snd_mss };
+        Self {
+            state: match info.state {
+                TcpSocketState::Established => 1,
+                TcpSocketState::SynSent => 2,
+                TcpSocketState::SynRecv => 3,
+                TcpSocketState::FinWait1 => 4,
+                TcpSocketState::FinWait2 => 5,
+                TcpSocketState::TimeWait => 6,
+                TcpSocketState::Close => 7,
+                TcpSocketState::CloseWait => 8,
+                TcpSocketState::LastAck => 9,
+                TcpSocketState::Listen => 10,
+                TcpSocketState::Closing => 11,
+            },
+            ca_state: match info.ca_state {
+                Ca::Open => 0,
+                Ca::Disorder => 1,
+                Ca::CongestionWindowReduced => 2,
+                Ca::Recovery => 3,
+                Ca::Loss => 4,
+            },
+            rto_us: us(info.rto),
+            // A round trip netd measures within one pass of its loop (loopback) reads 0; Linux reports a sampled
+            // one as at least 1, and 0 means none yet, which is what programs take it to mean.
+            rtt_us: info.rtt.map_or(0, |rtt| (rtt.as_micros().min(u32::MAX as u128) as u32).max(1)),
+            rttvar_us: us(info.rtt_var),
+            snd_mss,
+            rcv_mss: info.rcv_mss.unwrap_or(0),
+            snd_cwnd: segments(info.snd_cwnd),
+            // Netstack3's u32::MAX is "not set yet".
+            snd_ssthresh: if info.snd_ssthresh == u32::MAX { 0x7fff_ffff } else { segments(info.snd_ssthresh) },
+            retransmits: info.retransmits,
+            segs_out: info.segs_out,
+            segs_in: info.segs_in,
         }
     }
 }
@@ -270,9 +344,16 @@ pub struct Engine {
     external: Option<External>,
     /// A second Ethernet link, IPv4 only.
     second: Option<second::Second>,
+    /// A link new connections should leave by only when the other can't take them: netd's health probe found it
+    /// much worse (`avoid_link`).
+    avoid: Option<usize>,
+    /// Raw-IP links added at run time (a TUN device).
+    tuns: [Option<tun::Tun>; oscar_netstack3_native::TUN_LINKS],
     loopback: Option<LoopbackDeviceId<Bindings>>,
     sockets: Vec<Socket>,
     datagrams: Vec<udp::DatagramSocket>,
+    /// ICMP echo sockets.
+    echoes: Vec<icmp::EchoSocket>,
     ipv6: Option<Ipv6Config>,
     link_local: [u8; 16],
     /// From router advertisements. Plain data: the routing table is built from it, for the one device with neighbors.
@@ -450,9 +531,12 @@ impl Engine {
             bindings,
             external: Some(external),
             second: None,
+            avoid: None,
+            tuns: Default::default(),
             loopback: Some(loopback),
             sockets,
             datagrams: Vec::new(),
+            echoes: Vec::new(),
             ipv6: None,
             link_local: [0; 16],
             discovered_routes: Vec::new(),
@@ -581,10 +665,12 @@ impl Engine {
                 continue;
             }
             if l.up || !any_up {
-                routes.extend(self.link_routes(link, default == Some(link), 100 * (link as u32 + 1)));
+                let avoided = if self.avoid == Some(link) { 1000 } else { 0 };
+                routes.extend(self.link_routes(link, default == Some(link), 100 * (link as u32 + 1) + avoided));
             }
             routes.push(route(Subnet::new(Ipv4Addr::new(l.config.address), 32).unwrap(), loopback.clone(), None, 0));
         }
+        self.tun_routes4(&mut routes, &loopback);
         drop(loopback);
         let table = self.api().routes::<Ipv4>().main_table_id();
         self.api().routes::<Ipv4>().set_routes(
@@ -611,6 +697,7 @@ impl Engine {
             }
         }
         self.udp_lost_address(address);
+        self.echo_lost_address(address);
     }
     fn api(&mut self) -> CoreApi<'_, &mut Bindings> {
         self.core.api(&mut self.bindings)
@@ -626,6 +713,7 @@ impl Engine {
     fn accounted(&self) -> usize {
         self.sockets.len()
             + self.datagrams.len()
+            + self.echoes.len()
             + self
                 .sockets
                 .iter()
@@ -744,6 +832,11 @@ impl Engine {
             })
         );
         Ok(())
+    }
+    /// What the TCP state machine knows about a connection, for diagnosing it; works in every state.
+    pub fn tcp_info(&mut self, id: SocketId) -> Result<TcpInfo, Error> {
+        let core = self.sockets[self.index(id)?].core.clone();
+        Ok(TcpInfo::from(tcp!(self, &core, get_tcp_info())))
     }
     pub fn bind(&mut self, id: SocketId, address: Endpoint) -> Result<(), Error> {
         self.bind_ip(id, IpEndpoint::V4(address))
@@ -1044,6 +1137,9 @@ impl Engine {
         if self.udp_index(id).is_some() {
             return self.udp_shutdown(id, direction);
         }
+        if self.echo_index(id).is_some() {
+            return self.echo_shutdown(id, direction);
+        }
         let i = self.index(id)?;
         self.refresh(i);
         if self.sockets[i].mode != Mode::Connected {
@@ -1067,6 +1163,9 @@ impl Engine {
     pub fn readiness(&mut self, id: SocketId) -> Result<Readiness, Error> {
         if self.udp_index(id).is_some() {
             return self.udp_readiness(id);
+        }
+        if self.echo_index(id).is_some() {
+            return self.echo_readiness(id);
         }
         let i = self.index(id)?;
         self.refresh(i);
@@ -1114,6 +1213,9 @@ impl Engine {
         if self.udp_index(id).is_some() {
             return self.udp_local_addr(id);
         }
+        if self.echo_index(id).is_some() {
+            return self.echo_local_addr(id);
+        }
         let i = self.index(id)?;
         let CoreSocket::V4(core) = self.sockets[i].core.clone() else {
             return self.local_addr6(id).map(IpEndpoint::V6);
@@ -1142,6 +1244,9 @@ impl Engine {
         if let Some(i) = self.udp_index(id) {
             return self.datagrams[i].remote.ok_or(Error::NotConnected);
         }
+        if self.echo_index(id).is_some() {
+            return Err(Error::NotConnected);
+        }
         Ok(self.sockets[self.index(id)?]
             .remote
             .ok_or(Error::NotConnected)?)
@@ -1149,6 +1254,9 @@ impl Engine {
     pub fn peek_error(&mut self, id: SocketId) -> Result<Option<Error>, Error> {
         if self.udp_index(id).is_some() {
             return self.udp_error(id, false);
+        }
+        if self.echo_index(id).is_some() {
+            return self.echo_error(id, false);
         }
         let i = self.index(id)?;
         self.refresh(i);
@@ -1158,6 +1266,9 @@ impl Engine {
         if self.udp_index(id).is_some() {
             return self.udp_error(id, true);
         }
+        if self.echo_index(id).is_some() {
+            return self.echo_error(id, true);
+        }
         let i = self.index(id)?;
         self.refresh(i);
         Ok(self.sockets[i].error.take())
@@ -1165,6 +1276,9 @@ impl Engine {
     pub fn close(&mut self, id: SocketId) -> Result<(), Error> {
         if self.udp_index(id).is_some() {
             return self.udp_close(id);
+        }
+        if self.echo_index(id).is_some() {
+            return self.echo_close(id);
         }
         let i = self.index(id)?;
         if self.sockets[i].mode == Mode::Connecting {
@@ -1198,6 +1312,9 @@ impl Engine {
     pub fn abort(&mut self, id: SocketId) -> Result<(), Error> {
         if self.udp_index(id).is_some() {
             return self.udp_close(id);
+        }
+        if self.echo_index(id).is_some() {
+            return self.echo_close(id);
         }
         let i = self.index(id)?;
         self.force(i);
@@ -1344,7 +1461,8 @@ impl Engine {
         address[0] == 127
             || (address != [0; 4]
                 && (address == self.config.address
-                    || self.second.as_ref().is_some_and(|s| s.config.address == address)))
+                    || self.second.as_ref().is_some_and(|s| s.config.address == address)
+                    || self.tun_has4(address)))
     }
     fn ensure_local_alias(&mut self, address: [u8; 4]) -> Result<(), Error> {
         if address[0] != 127 || address == [127, 0, 0, 1] || self.aliases.contains(&address) {
@@ -1392,7 +1510,7 @@ impl Engine {
                 }
             }
             if !used {
-                used = self.udp_uses_alias(alias);
+                used = self.udp_uses_alias(alias) || self.echo_uses_alias(alias);
             }
             if used {
                 n += 1
@@ -1509,6 +1627,7 @@ impl Engine {
             conntrack: false,
         });
         resources.queued_frames = self.bindings.frame_count();
+        resources.dropped_frames = self.bindings.frames_dropped();
         resources.scheduled_timers = self.bindings.timer_count();
         resources
     }
@@ -1599,6 +1718,9 @@ impl Engine {
         for d in &self.datagrams {
             self.changed.push(d.id);
         }
+        for e in &self.echoes {
+            self.changed.push(e.id);
+        }
     }
     /// Adds the sockets whose readiness may have changed since this was last asked, not counting what the caller did to
     /// them itself. True if that could be any socket.
@@ -1651,7 +1773,7 @@ impl Engine {
             self.closing
                 .retain(|id| sockets.binary_search_by_key(&id.0, |s| s.id.0).is_ok());
         }
-        let sockets = self.sockets.len() + self.datagrams.len();
+        let sockets = self.sockets.len() + self.datagrams.len() + self.echoes.len();
         if !self.aliases.is_empty() && sockets < self.alias_check {
             self.prune_aliases();
         }
@@ -1744,7 +1866,12 @@ impl Drop for Engine {
             let id = socket.id;
             let _ = self.udp_close(id);
         }
+        while let Some(socket) = self.echoes.last() {
+            let id = socket.id;
+            let _ = self.echo_close(id);
+        }
         self.remove_second();
+        self.remove_tuns();
         let table6 = self.api().routes::<Ipv6>().main_table_id();
         self.api().routes::<Ipv6>().set_routes(&table6, Vec::new());
         drop(table6);
@@ -1777,6 +1904,8 @@ pub struct Resources {
     pub connection_alignment: usize,
     pub tuple_bytes: usize,
     pub queued_frames: usize,
+    /// Output frames lost to a full link queue since the engine started.
+    pub dropped_frames: u64,
     pub scheduled_timers: usize,
     pub ipv6_conntrack_entries: usize,
     pub ipv6_conntrack_capacity: usize,

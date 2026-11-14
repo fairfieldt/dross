@@ -1,5 +1,6 @@
 """Build the catalog's apps for an x86_64 platform and prepare a new data tree without touching a disk."""
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -70,7 +71,7 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=N
             project = '' if (tree / 'src/Cargo.toml').exists() else '/dross' if (tree / 'src/dross/Cargo.toml').exists() else None
             if project is not None:
                 config.parent.mkdir(parents=True, exist_ok=True)
-                config.write_text(f'rundir = "/data/src{project}"\n')
+                config.write_text(f'rundir = "/disk/src{project}"\n')
         for command in [['init', '-q'], ['add', '.'],
                         ['-c', 'user.name=Dross source', '-c', 'user.email=source@example.invalid', 'commit', '-qm', 'Packaged source']]:
             subprocess.run(['git', '-C', tree / 'src', *command], check=True)
@@ -96,10 +97,18 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=N
     return tree
 
 
-def add_root_assets(archive):
-    """The runtime's own pinned fonts, spelling data, CA and freely distributable Doom data."""
-    for font in ship.FONTS:
-        archive.add(font, arcname='usr/share/fonts/' + font.name)
+def add_root_assets(archive, packed_fonts=False):
+    """The runtime's own pinned fonts, spelling data, CA and freely distributable Doom data. A desktop's fonts are one
+    pack (desktop_graph.fonts_pack); other images' sessions are given them one by one (font_grants)."""
+    if packed_fonts:
+        import desktop_graph
+        fonts = desktop_graph.fonts_pack()
+        entry = tarfile.TarInfo(desktop_graph.FONTS_PACK)
+        entry.mode, entry.size = 0o644, len(fonts)
+        archive.addfile(entry, io.BytesIO(fonts))
+    else:
+        for font in ship.FONTS:
+            archive.add(font, arcname='usr/share/fonts/' + font.name)
     for notice in sorted((DESKTOP / 'fonts').glob('*.txt')):
         archive.add(notice, arcname='usr/share/licenses/fonts/' + notice.name)
     for name, path in ship.DATA.items():

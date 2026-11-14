@@ -415,7 +415,7 @@ fn hand_over(service: &dross_rt::service::Service, smc: &Smc, sram: u64, sram_ba
         println!("SMC: stopping without a handoff (owner-allocated buffers)");
         return 0;
     };
-    let mut w = dross_rt::service::Writer { bytes: Vec::new(), handles: Vec::new() };
+    let mut w = dross_rt::service::Writer::default();
     w.u64(smc.shared - sram + sram_base).u64(smc.id as u64).u64(words.len() as u64);
     for word in words {
         w.u64(word);
@@ -486,6 +486,17 @@ fn main(boot: Handle) -> i32 {
         "SMC shared memory outside firmware SRAM"
     );
     smc.shared = sram + address - region.0;
+    if cfg!(feature = "restart-now") {
+        // Takes over the running SMC (the handoff above) and restarts at once, without the session's
+        // unmount: the way back for a machine whose session end is stuck (aarch64/apple/remote-restart.py).
+        println!("SMC: remote restart build; restarting the machine now");
+        let request = powerd::restart::Request { epoch: 1, deadline: sys::after_ms(1500) };
+        let status = restart::Engine::new().run_kind(&mut smc, request, restart::Kind::Restart);
+        println!("SMC: remote restart {status:?}");
+        loop {
+            sleep(1000);
+        }
+    }
     println!("SMC GPIO service ready, shared SRAM {address:#x}");
     // Read-only discovery and telemetry stay within this owner.
     let count = smc

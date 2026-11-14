@@ -53,12 +53,14 @@ pub enum Reach {
     Location,
     /// It may turn the camera on and see its frames, through a connection passed as `camera`.
     Camera,
+    /// The Bluetooth service's control, as `bluetooth`: power, and a search whose devices it shows only on screen.
+    Bluetooth,
 }
 
 /// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
-/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `audio`, `microphone`, `location`, `camera`, `folder:NAME`, any
-/// together, or `-` for nothing. `folder:NAME` is one folder at the root of the user's files, made if missing, passed alone as
-/// `files`.
+/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `audio`, `microphone`, `location`, `camera`, `bluetooth`,
+/// `folder:NAME`, any together, or `-` for nothing. `folder:NAME` is one folder at the root of the user's files, made if missing,
+/// passed alone as `files`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
     pub command: String,
@@ -107,6 +109,8 @@ fn reach(word: &str) -> Option<(Vec<Reach>, Option<String>)> {
             "linux" => Reach::Linux,
             "audio" => Reach::Audio,
             "location" => Reach::Location,
+            "camera" => Reach::Camera,
+            "bluetooth" => Reach::Bluetooth,
             _ => return None,
         };
         if reach.contains(&one) {
@@ -149,6 +153,7 @@ impl Permission {
         use oscar_ui::widgets::{Button, Column, Label, Row};
         let message = match reach {
             Reach::Microphone => m::permission_microphone(command),
+            Reach::Bluetooth => m::permission_bluetooth(command),
             _ => return None,
         };
         let root = ui.root();
@@ -443,3 +448,4 @@ impl Launcher {
         }
     }
 }
+

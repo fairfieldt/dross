@@ -147,7 +147,7 @@ inventory. All eleven existing software desktop app entries are present. Local
 startup does not wait for network readiness or start a development SSH daemon.
 The existing J413 USB/SMC/MTP wiring is retained, and fsd must match external
 partition 2 UUID `5427c868-97ce-40d8-8ada-0cab94b35735` before mounting writable
-`/dross-m2/home`. Absence/mismatch stops readiness; no internal fallback is added.
+`/home`. Absence/mismatch stops readiness; no internal fallback is added.
 
 After readiness, the one-shot `apple-boot-state` obtains a fresh Files connection
 through its own broker view. `.dross-boot/bootstrap.state` holds a non-secret

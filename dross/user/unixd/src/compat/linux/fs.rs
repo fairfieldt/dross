@@ -148,6 +148,7 @@ pub enum Kind {
     Pty(Arc<super::unix::pty::End>),
     Net(Arc<super::unix::net::Socket>),
     Netlink(Arc<super::unix::netlink::Netlink>),
+    Tun(Arc<super::unix::tun::Tun>),
     Channel(Arc<super::unix::channel::Stream>),
     Epoll(Arc<super::unix::epoll::Epoll>),
     Null,
@@ -427,6 +428,7 @@ impl File {
             Kind::Pty(end) => end.poll(me, events),
             Kind::Net(socket) => socket.poll(me, events),
             Kind::Netlink(netlink) => netlink.poll(me, events),
+            Kind::Tun(tun) => tun.poll(me, events),
             Kind::Channel(stream) => stream.poll(me, events),
             Kind::Epoll(epoll) => epoll.poll(me) & events,
             Kind::Stream(e) => e.poll(me, events),
@@ -455,6 +457,7 @@ impl File {
             Kind::Pty(end) => end.unpoll(me),
             Kind::Net(socket) => socket.unpoll(me),
             Kind::Netlink(netlink) => netlink.unpoll(me),
+            Kind::Tun(tun) => tun.unpoll(me),
             Kind::Channel(stream) => stream.unpoll(me),
             Kind::Epoll(epoll) => epoll.unpoll(me),
             Kind::Stream(e) => e.unpoll(me),
@@ -474,6 +477,7 @@ impl File {
                 message.truncate(buf_len);
                 message
             }),
+            Kind::Tun(tun) => tun.read(buf_len, self.nonblocking()),
             Kind::Epoll(_) => Err(EINVAL),
             Kind::Channel(stream) => stream.read(buf_len, self.nonblocking()),
             Kind::Node(node) => {
@@ -608,6 +612,7 @@ impl File {
             Kind::Pty(end) => end.write(data, self.nonblocking()),
             Kind::Net(socket) => socket.write(data, self.nonblocking()),
             Kind::Netlink(netlink) => netlink.write(data),
+            Kind::Tun(tun) => tun.write(data, self.nonblocking()),
             Kind::Epoll(_) => Err(EINVAL),
             Kind::Channel(stream) => stream.write(data, self.nonblocking()),
             Kind::Node(node) => {
@@ -1003,17 +1008,49 @@ pub(super) fn granted(p: &Process, reach: &str, flags: u32) -> Result<Arc<File>,
     }
 }
 
-/// `/dev/open/NAME`: the shell's `open NAME`. The user's session starts the app as a click would; the open file is
-/// an empty one. ENOENT for no such app, EACCES with no session to start it in.
-pub(super) fn opened(p: &Process, app: &str, flags: u32) -> Result<Arc<File>, Errno> {
-    if app.is_empty() || app.contains('/') {
+/// `/dev/initctl`: init's control (dross_rt::initctl, unix/probe/initctl.c), for root only (EACCES otherwise). The
+/// open file is one connection to init's control thread, a message a read or write. ENOENT where init gave none.
+pub(super) fn initctl(p: &Process, flags: u32) -> Result<Arc<File>, Errno> {
+    if super::unix::state(p).credentials.lock().uid[1] != 0 {
+        return Err(EACCES);
+    }
+    let handle = crate::qemu::initctl_connect(p.pid()).ok_or(ENOENT)?;
+    match crate::object::Object::adopt(handle) {
+        Ok(crate::object::Object::Channel(end)) => {
+            Ok(File::new(Kind::Channel(Arc::new(super::unix::channel::Stream::new(end))), flags & !O_CLOEXEC))
+        }
+        _ => Err(EIO),
+    }
+}
+
+/// `/dev/open/NAME` and `/dev/close/NAME`: the shell's `open NAME` and `close NAME`. The user's session starts the
+/// app as a click would, or closes it as its windows' close button does; the open file is an empty one.
+/// `/dev/open/NAME/ARGUMENT` is `open NAME ARGUMENT`: everything after the name, slashes and all (the path reaches
+/// here as the program wrote it), so a URL goes as it is.
+pub(super) fn opened(p: &Process, app: &str, flags: u32, close: bool) -> Result<Arc<File>, Errno> {
+    let (app, argument) = app.split_once('/').unwrap_or((app, ""));
+    if app.is_empty() {
         return Err(ENOENT);
     }
+    // Printable, without spaces: it goes to the launcher, and from there to the app's command line.
+    if close && !argument.is_empty() || argument.len() > dross_rt::shell_grant::MAX_ARGUMENT
+        || !argument.bytes().all(|b| (0x21..0x7f).contains(&b))
+    {
+        return Err(EINVAL);
+    }
     let command = super::unix::procfs::comm(p);
-    match crate::qemu::request_open(app, &command, p.pid()) {
+    // Each outcome its own error, which open.sh tells apart: not in the list, no session, no answer in time, or the
+    // app didn't start.
+    let kind = if close { dross_rt::shell_grant::Kind::Close } else { dross_rt::shell_grant::Kind::Open };
+    match crate::qemu::request_open(kind, app, argument, &command, p.pid()) {
         Some(0) => open_path("/dev/null", flags),
         Some(status) if status == dross_rt::Error::NotFound as i32 => Err(ENOENT),
-        _ => Err(EACCES),
+        Some(status) if status == dross_rt::Error::TimedOut as i32 => Err(ETIMEDOUT),
+        // An argument the app doesn't take, or one given to an app that is already open.
+        Some(status) if status == dross_rt::Error::InvalidArgs as i32 => Err(EINVAL),
+        Some(status) if status == dross_rt::Error::Busy as i32 => Err(EBUSY),
+        None => Err(ENXIO),
+        Some(_) => Err(EIO),
     }
 }
 
@@ -1508,6 +1545,14 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             if let Kind::Pty(end) = &f.kind {
                 if !matches!(a[1], 0x5421 | 0x5451 | 0x5450) {
                     return end.ioctl(p, a[1] as u32 as u64, a[2]);
+                }
+            }
+            if !matches!(a[1], 0x5421 | 0x5451 | 0x5450) {
+                if let Kind::Tun(tun) = &f.kind {
+                    return tun.ioctl(p, a[1] as u32 as u64, a[2]);
+                }
+                if super::unix::links::takes_interface_ioctls(&f) && super::unix::links::interface_request(a[1] as u32 as u64) {
+                    return super::unix::links::interface_ioctl(p, a[1] as u32 as u64, a[2]);
                 }
             }
             match a[1] {

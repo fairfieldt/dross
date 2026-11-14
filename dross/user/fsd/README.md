@@ -44,7 +44,9 @@ requests. fsd logs the superblock's state and feature flags before every mount.
 
 `oscar_format` makes a new journaled ext4 filesystem with lwext4's own mkfs, which
 writes every metadata block itself, so stale data in a new partition is never read as
-metadata. It refuses a device that already holds ext4, APFS or HFS+.
+metadata. Block groups other than the first and last are left uninitialized (`uninit_bg`):
+their bitmaps are built and their inode table zeroed when each is first used, so formatting
+takes seconds even on hundreds of GiB. It refuses a device that already holds ext4, APFS or HFS+.
 There is no fallback that writes an unsupported volume.
 
 The lwext4 block cache has 8192 entries, at most 32 MiB of block data, in memory of
@@ -300,7 +302,7 @@ change the window while a command is outstanding. Integers are little-endian.
 
 | Request | Layout | Success reply |
 |---|---|---|
-| INFO (0) | `u8 op` | `i64 status, u32 block_size, u64 block_count`, window handle on first request |
+| INFO (0) | `u8 op` | `i64 status, u32 block_size, u64 block_count`, window handle if the client doesn't hold it yet |
 | READ (1) | `u8 op, u64 lba, u32 count` | `i64 status`; blocks start at window offset zero |
 | WRITE (2) | same as READ | `i64 status`; blocks come from window offset zero |
 | FLUSH (3) | `u8 op` | `i64 status`; preceding writes reached stable storage |
@@ -308,6 +310,13 @@ change the window while a command is outstanding. Integers are little-endian.
 
 A negative status is an errno. READ/WRITE reject empty, oversized or out-of-range
 requests. INFO gives READ, WRITE, MAP and TRANSFER rights on the window.
+
+A provider restarted as an init service (DRIVER-RESTART.md, "Clients reconnect") reports a new GENERATION. If it
+handed its window over to the new run, it serves the client at once and sends no window with a later INFO. If it
+couldn't, its new window is new memory: it answers READ, WRITE and FLUSH with ESTALE (-116) until the client's INFO,
+which carries the new window. fsd, on a new generation after an error or on ESTALE, asks with INFO, maps what comes
+(keeping its window if nothing does), drops what it read and mounts again; it never writes from a window the provider
+has replaced. aarch64/test-virtio.py `provider-restart` runs both kinds of restart under a writer (user/fsd/src/bin/block-relay.rs).
 
 `usbd %block-start=N %block-count=N` delegates only that physical block range.
 Both values are required; count must be nonzero and the range must fit the device.
@@ -451,5 +460,7 @@ The independent recovery, parent check and physical boot logs are
 interruption tests stop between block writes. No throughput measurements were taken.
 
 `%assets-only=1 %assets-root=PATH` registers only the read-only `assets` service.
+`%private-only=1` registers only the private stores (`%wifi-root=PATH` as `wifi`): hallow's `/system` fsd on the
+internal dross-data partition keeps Wi-Fi's saved networks there, away from the user's files and data disk.
 Use it for a separate immutable RAM asset image beside a writable home fsd; it
 does not register or replace `files`, `files-read`, `programs` or `source`.

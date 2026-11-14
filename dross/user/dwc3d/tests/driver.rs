@@ -1123,22 +1123,30 @@ mod console {
     }
 
     #[test]
-    fn only_the_restart_line_alone_asks_for_a_restart() {
+    fn only_a_restart_line_alone_asks_for_a_restart() {
+        use dwc3d::console::Restart;
         let mut world = opened();
         let asked = |world: &World| world.console.as_ref().unwrap().0.restart;
-        for other in [&b"reboot\n"[..], b"\n\n", b"dross: restart now\n", b"x dross: restart\n", b"dross: restart"] {
+        for other in [&b"reboot\n"[..], b"\n\n", b"dross: restart now\n", b"x dross: restart\n",
+                      b"dross: restart bootloaderx\n", b"dross: restart  bootloader\n", b"dross: restart"] {
             world.write_console(other);
-            assert!(!asked(&world), "{:?}", core::str::from_utf8(other));
+            assert_eq!(asked(&world), None, "{:?}", core::str::from_utf8(other));
         }
         // The line above was left unfinished: this newline ends it, and it is the request.
         world.write_console(b"\n");
-        assert!(asked(&world));
+        assert_eq!(asked(&world), Some(Restart::Normal));
         // Split across packets, and with a carriage return, as a terminal sends it.
         let mut world = opened();
         world.write_console(b"dross: res");
-        assert!(!asked(&world));
+        assert_eq!(asked(&world), None);
         world.write_console(b"tart\r\n");
-        assert!(asked(&world));
+        assert_eq!(asked(&world), Some(Restart::Normal));
+        // Into the bootloader, also split.
+        let mut world = opened();
+        world.write_console(b"dross: restart boot");
+        assert_eq!(asked(&world), None);
+        world.write_console(b"loader\n");
+        assert_eq!(asked(&world), Some(Restart::Bootloader));
     }
 
     #[test]

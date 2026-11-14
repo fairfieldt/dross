@@ -10,6 +10,7 @@ An unclaimed restart leaves hallow on the installed desktop, which is where the 
 """
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 from m1n1_installed import claim_proxy, installed_proxy
@@ -45,16 +46,47 @@ def claim_when_up(proxyclient, deadline, primary=PRIMARY, secondary=SECONDARY, p
     return False
 
 
-def restart_dross(target=DROSS, key=KEY):
-    """Asks the running dross to restart, through powerd (reboot from a shell). True if the request went through."""
-    argv = ['/usr/bin/ssh', '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
-            '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR', target, 'reboot']
+def restart_dross(target=DROSS, key=KEY, primary=PRIMARY, secondary=SECONDARY, patience=120):
+    """Asks the running dross to restart: one `reboot`, which powerd ends cleanly (about 70 s on hallow). Only if the
+    session is still up after `patience` s, the SMC restart remote-restart.py ships (images from 71361045 on). Never
+    sends `reboot` twice: a slow one is already ending the session. True if a restart is under way."""
+    before = uptime(target, key)
+    request_reboot(target, key)
+    deadline = time.monotonic() + patience
+    while time.monotonic() < deadline:
+        if proxy_up(primary, secondary):
+            return True
+        now = uptime(target, key)
+        if now is None or (before is not None and now < before):
+            return True
+        time.sleep(3)
+    host = target.split('@', 1)[-1]
+    result = subprocess.run([sys.executable, str(Path(__file__).with_name('remote-restart.py')), '--host', host],
+                            capture_output=True, text=True, timeout=300)
+    return result.returncode == 0
+
+
+def ssh_argv(target, key, timeout=6):
+    return ['/usr/bin/ssh', '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={timeout}',
+            '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR', target]
+
+
+def uptime(target, key):
+    """Seconds the running dross has been up, or None if it doesn't answer."""
     try:
-        result = subprocess.run(argv, capture_output=True, timeout=30)
+        result = subprocess.run(ssh_argv(target, key, 4) + ['cut -d" " -f1 /proc/uptime'], capture_output=True,
+                                text=True, timeout=12)
+        return float(result.stdout.strip()) if result.returncode == 0 else None
+    except (subprocess.TimeoutExpired, ValueError):
+        return None
+
+
+def request_reboot(target, key):
+    """Sends `reboot` once. It may not return: the session can end before ssh hears back."""
+    try:
+        subprocess.run(ssh_argv(target, key) + ['reboot'], capture_output=True, timeout=30)
     except subprocess.TimeoutExpired:
-        return False
-    # The session may end before ssh hears back; 255 then is the connection closing, not a refusal.
-    return result.returncode in (0, 255)
+        pass
 
 
 def ensure_proxy(proxyclient, primary=PRIMARY, secondary=SECONDARY, timeout=240, target=DROSS, key=KEY, log=print):

@@ -11,6 +11,8 @@ use oscar_netstack3_engine::{
     Config, Endpoint, Engine, Error, Family, IpEndpoint, Ipv4Settings, SocketId,
 };
 dross_rt::main!(main);
+#[path = "two-link-test/same_subnet.rs"]
+mod same_subnet;
 const WIRED_MAC: [u8; 6] = [2, 0, 0, 0, 1, 10];
 const WIFI_MAC: [u8; 6] = [2, 0, 0, 0, 2, 10];
 const SERVER_MAC: [u8; 6] = [2, 0, 0, 0, 3, 5];
@@ -399,6 +401,7 @@ fn main(_bootstrap: Handle) -> i32 {
     switching();
     inbound();
     datagrams_and_addresses();
+    same_subnet::run();
     dross_rt::println!("two-link-test: ALL PASSED");
     0
 }

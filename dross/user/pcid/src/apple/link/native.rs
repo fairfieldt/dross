@@ -26,6 +26,8 @@ mod retained_topology;
 mod progress;
 #[path = "native_wifi.rs"]
 mod wifi;
+#[path = "native_bluetooth.rs"]
+mod bluetooth;
 #[path = "chip_power.rs"]
 pub(super) mod chip_power;
 
@@ -93,7 +95,15 @@ fn read_handoff(channel: &OwnedHandle) -> Option<(link::wifi_handoff::Saved, Vec
     let (n, nh) = sys::channel_read(channel.as_handle().as_raw(), &mut bytes, &mut handles, 0).ok()?;
     // SAFETY: handles just received on this channel, owned here from now on.
     let owned: Vec<OwnedHandle> = handles[..nh].iter().map(|h| unsafe { OwnedHandle::from_raw(*h) }).collect();
-    let saved = link::wifi_handoff::Saved::decode(&bytes[..n], nh);
+    // Typed (dross_rt::service::Reader checks the count and each handle's kind and rights); else a run built
+    // before typed handoffs, which wrote the state raw.
+    let handoff = dross_rt::service::Handoff { bytes: bytes[..n].to_vec(), handles: handles[..nh].to_vec() };
+    let mut r = dross_rt::service::Reader::new(&handoff);
+    let typed = r.bytes().map(<[u8]>::to_vec).filter(|_| (0..nh).all(|_| r.handle().is_some()) && r.done());
+    let saved = match typed {
+        Some(state) => link::wifi_handoff::Saved::decode(&state, nh),
+        None => link::wifi_handoff::Saved::decode(&bytes[..n], nh),
+    };
     if saved.is_none() {
         println!("apple-pcie-link: handoff of {n} bytes and {nh} handles not understood; cold start");
     }
@@ -104,6 +114,8 @@ pub(super) struct Adopted {
     pub saved: link::wifi_handoff::Saved,
     pub domain: OwnedHandle,
     pub memory: OwnedHandle,
+    /// Bluetooth's DMA region, if Bluetooth was running.
+    pub bluetooth: Option<OwnedHandle>,
 }
 fn take(seed: &mut owned::Message, meta: &Bootstrap, name: &str) -> Result<OwnedHandle, Error> {
     let at = meta
@@ -114,15 +126,17 @@ fn take(seed: &mut owned::Message, meta: &Bootstrap, name: &str) -> Result<Owned
     seed.take_handle(at).ok_or(Error::BadHandle)
 }
 fn seed_values(meta: &Bootstrap) -> bool {
-    // init::launch_native appends these ordinary bootstrap values even when
-    // the fixed driver command has no arguments. Neither grants authority.
+    // Values carry no authority, so a word this program does not know (a new
+    // `%word` on init's line) is reported and ignored; it must not stop Wi-Fi
+    // (run 242: `%cpu=7` did). Words it uses must be well formed.
     meta.values.iter().all(|(name, value)| match name.as_str() {
         "program" => value == "apple-pcie-link",
-        "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
-        // Init's `service` line (DRIVER-RESTART.md).
-        "service-start" => meta.value_u64("service-start").is_some(),
+        "boot-epoch" | "service-start" | "cpu" => meta.value_u64(name).is_some(),
         "mode" => value == "wifi" || link::cold_deny::mode(Some(value.as_str()), 0, 1).is_some(),
-        _ => false,
+        _ => {
+            println!("apple-pcie-link: ignoring unknown value {name}");
+            true
+        }
     })
 }
 fn seed_mode(meta: &Bootstrap) -> Option<link::cold_deny::Mode> {
@@ -138,7 +152,7 @@ fn seed_roles(meta: &Bootstrap) -> bool {
             matches!(
                 v.0.as_str(),
                 "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store" | "services"
-                    | "power-participant" | "service/stop" | "service/handoff"
+                    | "power-participant" | "bluetooth" | "service/stop" | "service/handoff"
             )
         })
         && ["hardware", "pmgr", "pinctrl", "radio"]
@@ -334,6 +348,8 @@ pub struct Seed {
     pub ethernet: Option<OwnedHandle>,
     pub store: Option<OwnedHandle>,
     pub services: Option<OwnedHandle>,
+    /// The channel to the Bluetooth process (`apple_bluetooth::owner`).
+    pub bluetooth: Option<OwnedHandle>,
     /// powerd's suspend participant channel (quiesce/resume).
     pub power: Option<OwnedHandle>,
     /// Init's service channels: stop requests, and the previous run's handoff.
@@ -533,7 +549,7 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 5..=13) {
+        if !matches!(seed.handle_count(), 5..=14) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
@@ -577,6 +593,11 @@ impl Seed {
             },
             services: if meta.handle("services").is_some() {
                 Some(take(&mut seed, &meta, "services")?)
+            } else {
+                None
+            },
+            bluetooth: if meta.handle("bluetooth").is_some() {
+                Some(take(&mut seed, &meta, "bluetooth")?)
             } else {
                 None
             },
@@ -649,6 +670,7 @@ pub struct Native<P> {
     adopted: Option<Adopted>,
     wifi_windows: Vec<OwnedHandle>,
     wifi_irq: Option<OwnedHandle>,
+    bluetooth: Option<OwnedHandle>,
     /// Loader MAC and calibration from the device tree, if present.
     wifi_mac: Option<[u8; 6]>,
     wifi_cal: Option<Vec<u8>>,
@@ -669,6 +691,7 @@ impl<P: PinCtrl> Native<P> {
             ethernet,
             store,
             services,
+            bluetooth,
             power,
             service_stop,
             service_handoff,
@@ -705,6 +728,7 @@ impl<P: PinCtrl> Native<P> {
             let wifi_irq = Some(next()?);
             let domain = next()?;
             let memory = next()?;
+            let bluetooth_region = handles.next();
             println!(
                 "apple-pcie-link: run {service_start}: adopting the previous run's link (RID2SID slot {}, chip off {})",
                 saved.state.slot, saved.state.off
@@ -724,12 +748,13 @@ impl<P: PinCtrl> Native<P> {
                 ethernet,
                 store,
                 services,
+                bluetooth,
                 power,
                 service_stop,
                 resumed,
                 wifi_mac: saved.mac,
                 wifi_cal: saved.cal.clone(),
-                adopted: Some(Adopted { saved, domain, memory }),
+                adopted: Some(Adopted { saved, domain, memory, bluetooth: bluetooth_region }),
                 wifi_windows,
                 wifi_irq,
                 trace: Vec::new(),
@@ -811,6 +836,7 @@ impl<P: PinCtrl> Native<P> {
             adopted: None,
             wifi_windows,
             wifi_irq,
+            bluetooth,
             wifi_mac: meta.value("wifi-mac").and_then(unhex).and_then(|v| v.try_into().ok()),
             wifi_cal: meta.value("wifi-cal").and_then(unhex),
             trace: {
@@ -824,6 +850,36 @@ impl<P: PinCtrl> Native<P> {
     pub fn mode(&self) -> link::cold_deny::Mode { self.mode }
     /// A later run that took over a running link: skip the cold path.
     pub fn adopted(&self) -> bool { self.adopted.is_some() }
+    /// A later run of the service this boot (`service-start` above 1).
+    pub fn restarted(&self) -> bool { self.resumed }
+    /// A restart's power-off leaves LINKSTS reading up (run 280's run 4), and the cold path then refuses a live
+    /// link. A secondary bus reset from the root port clears it, as the kernel's release showed (run 280's run 3):
+    /// Bridge Control bit 6 held 2 ms, only with the controller clocked and out of reset. Returns LINKSTS before and
+    /// after, or None if the port was not ready.
+    pub fn clear_stale_link(&self) -> Option<(u32, u32)> {
+        let (port, root) = (self.pages[0].view.address(), self.pages[2].view.address());
+        let ready = |o: u64| { let v = io::read32(port + o); v != u32::MAX && v & 1 != 0 };
+        if !(ready(0x800) && ready(0x804) && ready(0x814)) {
+            return None;
+        }
+        let before = io::read32(port + 0x208);
+        if before & 5 == 0 {
+            return Some((before, before));
+        }
+        let bridge = io::read32(root + 0x3c);
+        io::write32(root + 0x3c, bridge | 1 << 22);
+        io::device_fence();
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(2));
+        io::write32(root + 0x3c, bridge & !(1 << 22));
+        io::device_fence();
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10));
+        Some((before, io::read32(port + 0x208)))
+    }
+    /// Where the kernel's DMA group stands (abi pcie_dependent GROUP_STATE), or None on a kernel without the query.
+    pub fn dma_group_state(&self) -> Option<u64> {
+        let authority = self.dma.as_ref()?.authority()?.as_handle().as_raw();
+        sys::raw(number::PCIE_DEPENDENT, [authority.0 as u64, dross_abi::pcie_dependent::GROUP_STATE, 0, 0, 0, 0]).ok()
+    }
     pub fn cold_mode(&self) -> bool { self.mode.cold() }
     pub fn cold_topology_mode(&self)->bool { self.mode.topology() }
     pub fn cold_passive1_mode(&self)->bool { self.mode.passive1() }
@@ -1218,13 +1274,17 @@ mod tests {
         for values in [
             "program another-driver\n",
             "boot-epoch not-a-number\n",
-            "pin 166\n",
-            "profile forged\n",
-            "arg force\n",
-            "cpu 0\n",
+            "service-start x\n",
+            "cpu seven\n",
+            "mode force\n",
         ] {
             let input = format!("{handles}{values}");
             assert!(!seed_values(&metadata(input.as_bytes(), 4).unwrap()));
+        }
+        // Words it does not use carry no authority and do not stop the start.
+        for values in ["pin 166\n", "profile forged\n", "arg force\n", "cpu 7\n"] {
+            let input = format!("{handles}program apple-pcie-link\n{values}");
+            assert!(seed_values(&metadata(input.as_bytes(), 4).unwrap()));
         }
         assert!(
             metadata(

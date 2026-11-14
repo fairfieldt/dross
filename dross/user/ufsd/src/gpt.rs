@@ -153,6 +153,25 @@ pub fn parse_entries(bytes: &[u8], header: &Header) -> Result<Vec<Partition>, Gp
     Ok(partitions)
 }
 
+/// The usable blocks no partition covers, as inclusive (first, last) runs in order: where a new partition could go
+/// without moving another. `partitions` must be a table `parse_entries` accepted (inside usable, no overlap).
+pub fn free_extents(header: &Header, partitions: &[Partition]) -> Vec<(u64, u64)> {
+    let mut sorted: Vec<(u64, u64)> = partitions.iter().map(|p| (p.first, p.last)).collect();
+    sorted.sort_unstable();
+    let mut free = Vec::new();
+    let mut next = header.first_usable;
+    for (first, last) in sorted {
+        if first > next {
+            free.push((next, first - 1));
+        }
+        next = next.max(last + 1);
+    }
+    if next <= header.last_usable {
+        free.push((next, header.last_usable));
+    }
+    free
+}
+
 /// Builds tables for tests, sound until a test breaks them.
 #[cfg(test)]
 pub mod image {
@@ -245,6 +264,23 @@ mod tests {
 
     fn parse(bytes: &[u8]) -> Result<Header, GptError> {
         parse_header(bytes, 1, BLOCKS, BLOCK)
+    }
+
+    #[test]
+    fn free_extents_are_the_usable_runs_no_partition_covers() {
+        let (h, table) = valid();
+        let header = parse(&h).unwrap();
+        let usable = (header.first_usable, header.last_usable);
+        assert_eq!(usable, (6, BLOCKS - 8));
+        let partitions = parse_entries(&table, &header).unwrap();
+        assert_eq!(free_extents(&header, &partitions), [(6, 9), (500, BLOCKS - 8)]);
+        let part = |name: &str, first, last| Partition { name: name.into(), first, last };
+        // Out of order in the table, touching, and filling everything.
+        let full = [part("b", 501, BLOCKS - 8), part("a", 6, 500)];
+        assert_eq!(free_extents(&header, &full), []);
+        let holes = [part("c", 300, 300), part("a", 7, 7), part("b", 9, 299)];
+        assert_eq!(free_extents(&header, &holes), [(6, 6), (8, 8), (301, BLOCKS - 8)]);
+        assert_eq!(free_extents(&header, &[]), [usable]);
     }
 
     #[test]
