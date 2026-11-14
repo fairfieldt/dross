@@ -70,6 +70,7 @@ mod carrier {
         REPORTS.fetch_add(1, Ordering::SeqCst);
     }
     fn release_line(_: Result<owner::Released, Error>) {}
+    fn reset_lines(_: &policy::ResetLog) {}
     fn signal_dependent() -> bool {
         false
     }

@@ -21,6 +21,7 @@ impl owner::Boundary for Boundary{
  fn qualified(&self)->Result<(),Error>{FAULT.get().ok_or(Error::NotFound)?.qualify()?;crate::irq::arm_pcie_fault(&IRQ_SCOPE)}
  fn released(&self)->bool{FAULT.get().is_some_and(|f|f.reopen())&&crate::irq::renew_pcie(&IRQ_SCOPE).is_ok()}
  fn release_report(&self,result:Result<owner::Released,Error>){release_line(result)}
+ fn reset_report(&self,log:&policy::ResetLog){reset_lines(log)}
  fn dependent_signal(&self)->bool{signal_dependent()}
  fn cold_passive_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.passive_word(index)}
  fn cold_topology_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.topology_word(index)}
@@ -189,6 +190,8 @@ impl Backend for Native {
             Register::Config(0,4)=>self.views.root+4,
             Register::Port(o @ (0x124|0x128|0x168))=>self.views.port+o as u64,
             Register::Port(0x80) if value==0=>self.views.port+0x80,
+            Register::Config(0,o @ (0x18|0x20|0x24|0x3c))=>self.views.root+o as u64,
+            Register::Port(0x814) if value<=1=>self.views.port+0x814,
             Register::Port(0x100) if value==1<<14=>self.views.port+0x100,
             Register::Port(o) if (0x828..0x928).contains(&o)&&o%4==0=>self.views.port+o as u64,
             Register::Dart(o @ (0x80|0x1000|0x1400))=>self.views.dart+o as u64,
@@ -217,11 +220,15 @@ impl Backend for Native {
     fn contiguous(m:&Arc<Memory>,offset:u64,length:u64)->Option<u64>{m.owned_contiguous_dma_range(offset,length)}
 }
 
+/// The endpoint reset's steps: LTSSM control, link status, PORT_INTSTAT, PORT_PERST_OFF.
+fn reset_lines(log:&policy::ResetLog){
+    for (step,w) in &log.steps[..log.count]{crate::println!("pcie-dma: reset {step:?}: ltssm={:#x} link={:#x} events={:#x} perst_off={:#x}",w[0],w[1],w[2],w[3]);}
+}
 /// One line per owner whose View closed (owner.rs `release`).
 fn release_line(result:Result<owner::Released,Error>){match result{
     Ok(owner::Released::Waiting)=>crate::println!("pcie-dma: owner gone; bus mastering off at the root port, DART reset; waiting for the dependent function to stop before the link goes down"),
-    Ok(how)=>crate::println!("pcie-dma: owner gone; bus mastering off at the root port, endpoint reset by link down ({}), tables freed, group released for the next owner",
-        if how==owner::Released::LinkStopped{"training stopped here, link-down event seen"}else{"training already stopped"}),
+    Ok(owner::Released::Done)=>crate::println!("pcie-dma: owner gone; bus mastering off at the root port, endpoint reset (secondary bus reset, link-down event seen), tables freed, group released for the next owner"),
+    Err(Error::TimedOut)=>crate::println!("pcie-dma: owner gone; kept sealed until reset: neither the secondary bus reset nor the port reset was proven"),
     Err(Error::NoResources)=>crate::println!("pcie-dma: owner gone; kept sealed: no owner generations left this boot, a reboot frees the group"),
     Err(error)=>crate::println!("pcie-dma: owner gone; kept sealed until reset ({error:?})"),
 }}

@@ -13,6 +13,8 @@ fn released(&self)->bool{false}
 /// What became of a View's last close, or of a dependent's ack: released for the next owner, waiting for the
 /// dependent, or kept sealed (the error says why).
 fn release_report(&self,_result:Result<Released,Error>){}
+/// What the release's endpoint reset saw, step by step (logged before `release_report`).
+fn reset_report(&self,_log:&super::core::ResetLog){}
 /// A release's first half is done (DMA stopped at the bridge, the link still up): signal the function another
 /// process owns (Bluetooth) to stop touching its BARs. True if a live dependent was signalled; the release then
 /// finishes at its ack (`Group::finish_release`) or once it has died.
@@ -21,10 +23,8 @@ fn faulted(&self,source:u32);fn qualified(&self)->Result<(),Error>;fn cold_close
 /// How a release ended.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Released{
-    /// Released; this release stopped link training and saw the link go down.
-    LinkStopped,
-    /// Released; training already read stopped.
-    AlreadyStopped,
+    /// Released: the endpoint was reset (secondary bus reset, link-down event seen) and the tables freed.
+    Done,
     /// The first half is done; the dependent was signalled and the group waits for it.
     Waiting,
 }
@@ -107,10 +107,10 @@ impl<B:Backend> Group<B>{
     fn finish(&self,lease:&Lease)->Result<Released,Error>{
         if self.faulted.load(Ordering::Acquire){return Err(Error::AccessDenied)}
         let index=self.current.load(Ordering::Acquire);
-        let stopped_here={let mut engine=self.engine.try_lock().ok_or(Error::Busy)?;engine.release_finish(lease)?};
+        {let mut engine=self.engine.try_lock().ok_or(Error::Busy)?;let result=engine.release_finish(lease);self.boundary.reset_report(&engine.reset_log());result?;}
         if self.faulted.load(Ordering::Acquire)||!self.boundary.released(){return Err(Error::AccessDenied)}
         self.current.store(index+1,Ordering::Release);self.claimed.store(false,Ordering::Release);
-        Ok(if stopped_here{Released::LinkStopped}else{Released::AlreadyStopped})
+        Ok(Released::Done)
     }
     pub fn release_pending(&self)->bool{self.pending.load(Ordering::Acquire)}
     /// abi pcie_dependent GROUP_STATE: free, owned (or a release running), waiting for the dependent, or sealed.
