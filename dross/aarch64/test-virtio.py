@@ -109,7 +109,7 @@ def formatted(work, accel):
     subprocess.run([sys.executable, str(ROOT / 'user/fsd/tests/check-recovery.py'), str(image)], check=True,
                    env=dict(os.environ, E2FSCK=str(sbin / 'e2fsck')), stdout=subprocess.DEVNULL)
     header = subprocess.run([str(sbin / 'dumpe2fs'), '-h', str(image)], capture_output=True, text=True).stdout
-    if f'Filesystem UUID:          {uuid}' not in header or 'Filesystem volume name:   dross-data' not in header:
+    if f'Filesystem UUID:          {uuid}' not in header or 'Filesystem volume name:   DROSSDATA' not in header:
         raise RuntimeError('format: label or UUID\n' + header)
     print('ok format: e2fsck, label and UUID on the host', flush=True)
 

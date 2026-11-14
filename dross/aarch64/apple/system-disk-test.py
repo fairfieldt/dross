@@ -11,7 +11,10 @@ Boot 1 (run.py --open-session, the image INPUTS built with --read-only-disk):
              fsd fails, and a write to /system is refused
   then one `reboot` (an SMC restart if that hangs) and the gate is claimed.
 Boot 2, the same image: the system fsd mounts dross-data again (no format), and the refused write is not there.
-Nothing touches the USB data disk beyond its read-only mount, nor the internal SSD outside dross-data and DROSSBOOT.
+With --data-uuid (an image built with --format-data-disk): boot 1 also checks the USB data disk was formatted afresh
+with that UUID over the filesystem %replace named (fsd's `format:` and `partition` lines) and is mounted writable, and
+boot 2 that it mounts again with nothing formatted. Otherwise the data disk is only mounted read-only. The internal
+SSD is written only in dross-data and DROSSBOOT.
 Usage: system-disk-test.py --ticket T --tools TOOLS --inputs DIR --out results/...
 """
 import argparse
@@ -28,6 +31,7 @@ sys.path.insert(0, str(HERE))
 from hallow_gate import PRIMARY, KEY, claim_when_up, ensure_proxy, restart_dross
 
 ROOT = HERE.parents[1]
+args_data_uuid = None
 ADDRESSES = ('192.168.0.206', '192.168.0.27', '100.127.3.7')
 DATA_GUID = '25F00017-230B-4A7B-8726-AF814DDFAA01'
 
@@ -103,6 +107,13 @@ def first_boot(out, record):
     (out / 'boot1-system.txt').write_text(listing)
     record['system_mounted'] = ssh('test -d /system/wifi', timeout=15).returncode == 0
     record['status_before'] = status_line(log)
+    if args_data_uuid:
+        record['data_lines'] = [line for line in log.splitlines()
+                                if 'fsd: partition' in line or 'fsd: format: %replace' in line or "'DROSSDATA'" in line
+                                or 'not the filesystem %replace names' in line or 'filesystem UUID mismatch' in line]
+        record['data_formatted'] = any("new ext4 filesystem 'DROSSDATA' " + args_data_uuid.replace('-', '') in line
+                                       for line in record['data_lines'])
+        record['data_disk_writable'] = ssh('touch /disk/home/.format-check && rm /disk/home/.format-check', timeout=20).returncode == 0
 
     # Staging: a pending image whose hash is wrong. boot-update copies it to next.bin and refuses it.
     image = os.urandom(1 << 20)
@@ -140,17 +151,23 @@ def second_boot(out, record):
     record['boot2_system_mounted'] = ssh('test -d /system/wifi', timeout=15).returncode == 0
     record['boot2_refused_write_absent'] = ssh('test ! -e /system/after-restart', timeout=15).returncode == 0
     record['boot2_status'] = status_line(log)
+    if args_data_uuid:
+        record['boot2_data_lines'] = [line for line in log.splitlines() if 'fsd: format:' in line or 'fsd: partition' in line]
+        record['boot2_data_unformatted'] = any('nothing to format' in line for line in record['boot2_data_lines'])
+        record['boot2_data_mounted'] = ssh('test -d /disk/home', timeout=15).returncode == 0
     (out / 'boot2-system.txt').write_text(text(ssh('ls -la /system /system/.dross-boot/update; df -k /system', timeout=20)))
 
 
 def main():
-    global args_tools_proxyclient
+    global args_tools_proxyclient, args_data_uuid
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--ticket', type=int, required=True)
     p.add_argument('--tools', type=Path, required=True)
     p.add_argument('--inputs', type=Path, required=True, help='kernel.Image and desktop.bundle')
     p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--data-uuid', help='the UUID the image formats the USB data disk with (--format-data-disk)')
     args = p.parse_args()
+    args_data_uuid = args.data_uuid
     if args.out.exists() or 'results' not in args.out.parts:
         p.error('--out must be a new directory under results/')
     args.out.mkdir(parents=True)
@@ -174,6 +191,8 @@ def main():
         record['stopped'] = f'{type(error).__name__}: {error}'
     checks = ('data_partition_named', 'system_mounted', 'staged_sha_matches', 'staging_refused', 'staging_cleared',
               'ans_refused', 'write_after_restart_refused', 'boot2_system_mounted', 'boot2_refused_write_absent')
+    if args.data_uuid:
+        checks += ('data_formatted', 'data_disk_writable', 'boot2_data_unformatted', 'boot2_data_mounted')
     record['passed'] = 'stopped' not in record and all(record.get(name) for name in checks)
     (args.out / 'record.json').write_text(json.dumps(record, indent=2) + '\n')
     print(json.dumps({k: v for k, v in record.items() if k not in ('after_restart', 'ans_lines')}, indent=1), flush=True)

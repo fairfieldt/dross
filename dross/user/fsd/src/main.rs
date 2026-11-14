@@ -205,7 +205,89 @@ impl Disk {
     }
 
     /// Picks the partition: number `want` (from 1), else the first Linux filesystem; the whole disk without GPT.
-    fn partition(&mut self, want: Option<u64>) -> Result<(), i64> {
+    /// `%label=NAME`: the one partition of Linux filesystem type whose ext4 volume name is NAME (the whole disk if it
+    /// has no GPT). None or more than one is refused. `want` and `want_guid`, if given, must match it too. Every
+    /// candidate is logged, and why the one taken was taken.
+    fn by_label(&mut self, label: &str, want: Option<u64>, want_guid: Option<&str>) -> Result<(), i64> {
+        let named = |disk: &mut Disk, start: u64| -> Option<(alloc::string::String, [u8; 16])> {
+            let mut sb = [0u8; 1024];
+            disk.read_disk(start.checked_add(1024)?, &mut sb).ok()?;
+            if sb[56..58] != [0x53, 0xef] {
+                return None;
+            }
+            let name = &sb[120..136];
+            let end = name.iter().position(|&b| b == 0).unwrap_or(16);
+            Some((alloc::string::String::from_utf8_lossy(&name[..end]).into_owned(), sb[104..120].try_into().unwrap()))
+        };
+        let hex = |b: &[u8]| b.iter().map(|x| alloc::format!("{x:02x}")).collect::<alloc::string::String>();
+        let mut header = alloc::vec![0u8; 92];
+        self.read_disk(self.block_size, &mut header)?;
+        if &header[..8] != b"EFI PART" {
+            return match named(self, 0) {
+                Some((name, uuid)) if name == label && want.is_none() => {
+                    println!("disk: no GPT; the whole disk is ext4 '{name}' {}: taken by %label", hex(&uuid));
+                    Ok(())
+                }
+                found => {
+                    println!("disk: no GPT, and the whole disk is {}: not %label={label}",
+                        found.map_or(alloc::string::String::from("not ext4"), |(name, _)| alloc::format!("ext4 '{name}'")));
+                    Err(-2)
+                }
+            };
+        }
+        let entries = u64::from_le_bytes(header[72..80].try_into().unwrap());
+        let count = u32::from_le_bytes(header[80..84].try_into().unwrap()) as u64;
+        let size = u32::from_le_bytes(header[84..88].try_into().unwrap()) as u64;
+        if !(128..=4096).contains(&size) || !size.is_multiple_of(128) {
+            return Err(-22);
+        }
+        let entries_at = entries.checked_mul(self.block_size).ok_or(-22)?;
+        let mut e = alloc::vec![0u8; size as usize];
+        let mut chosen = alloc::vec::Vec::new();
+        for i in 0..count.min(128) {
+            self.read_disk(entries_at.checked_add(i * size).ok_or(-22)?, &mut e)?;
+            if e[..16].iter().all(|&b| b == 0) {
+                continue;
+            }
+            let (first, last) = (u64::from_le_bytes(e[32..40].try_into().unwrap()), u64::from_le_bytes(e[40..48].try_into().unwrap()));
+            let unique = guid_text(&e[16..32]);
+            if e[..16] != LINUX_FS || first > last || last >= self.blocks {
+                println!("disk: partition {} (type {}, GUID {unique}): not a Linux filesystem partition", i + 1, guid_text(&e[..16]));
+                continue;
+            }
+            let start = first.checked_mul(self.block_size).ok_or(-22)?;
+            let found = named(self, start);
+            let wanted = found.as_ref().is_some_and(|(name, _)| name == label)
+                && want.is_none_or(|n| n == i + 1)
+                && want_guid.is_none_or(|guid| guid.eq_ignore_ascii_case(&unique));
+            println!("disk: partition {} (GUID {unique}, {} MiB): {}{}", i + 1, (last - first + 1) * self.block_size >> 20,
+                found.as_ref().map_or(alloc::string::String::from("not ext4"), |(name, uuid)| alloc::format!("ext4 '{name}' {}", hex(uuid))),
+                if wanted { ", matches" } else { "" });
+            if wanted {
+                chosen.push((i + 1, start, (last - first + 1).checked_mul(self.block_size).ok_or(-22)?));
+            }
+        }
+        match chosen[..] {
+            [(n, start, len)] => {
+                self.start = start;
+                self.len = len;
+                println!("disk: partition {n} taken: the one Linux filesystem partition labelled {label}{}{}",
+                    want.map_or(alloc::string::String::new(), |n| alloc::format!(", partition {n} as pinned")),
+                    want_guid.map_or(alloc::string::String::new(), |g| alloc::format!(", GUID {g} as pinned")));
+                Ok(())
+            }
+            [] => {
+                println!("disk: no Linux filesystem partition labelled {label} (with the pins given): refused");
+                Err(-2)
+            }
+            _ => {
+                println!("disk: {} partitions labelled {label}: refused, as which is meant can't be told", chosen.len());
+                Err(-17)
+            }
+        }
+    }
+    /// `want_guid` (the entry's unique GUID, as GPT tools print it) must match the chosen entry, if given.
+    fn partition(&mut self, want: Option<u64>, want_guid: Option<&str>) -> Result<(), i64> {
         let mut header = alloc::vec![0u8; 92];
         self.read_disk(self.block_size, &mut header)?;
         if &header[..8] != b"EFI PART" {
@@ -237,7 +319,12 @@ impl Disk {
                 }
                 self.start = first.checked_mul(self.block_size).ok_or(-22)?;
                 self.len = (last - first + 1).checked_mul(self.block_size).ok_or(-22)?;
-                println!("partition {}: {} MiB", i + 1, self.len >> 20);
+                let (kind, unique) = (guid_text(&e[..16]), guid_text(&e[16..32]));
+                println!("partition {}: {} MiB, type {kind}, GUID {unique}", i + 1, self.len >> 20);
+                if want_guid.is_some_and(|want| !want.eq_ignore_ascii_case(&unique)) {
+                    println!("partition {}: not the partition %partition-guid names", i + 1);
+                    return Err(-2);
+                }
                 return Ok(());
             }
         }
@@ -499,6 +586,12 @@ unsafe extern "C" fn fsd_integrity(file: *const core::ffi::c_char, line: u32) {
     println!("metadata checksum failed at {}:{}", file, line);
 }
 /// A filesystem UUID in its text form, as the superblock stores it.
+/// A GPT GUID as tools print it: the first three fields little-endian.
+fn guid_text(b: &[u8]) -> alloc::string::String {
+    alloc::format!("{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15])
+}
+
 fn parse_uuid(text: &str) -> Option<[u8; 16]> {
     let digits: Vec<u8> = text.bytes().filter(|b| *b != b'-').collect();
     if digits.len() != 32 {
@@ -1617,7 +1710,11 @@ fn main(boot: Handle) -> i32 {
             return 1;
         }
     };
-    if let Err(e) = disk.partition(b.value_u64("partition")) {
+    let chosen = match b.value("label") {
+        Some(label) => disk.by_label(label, b.value_u64("partition"), b.value("partition-guid")),
+        None => disk.partition(b.value_u64("partition"), b.value("partition-guid")),
+    };
+    if let Err(e) = chosen {
         println!("partition: {e}");
         return 1;
     }
@@ -1625,13 +1722,39 @@ fn main(boot: Handle) -> i32 {
         return 1;
     }
     // `%format=1` makes a new filesystem on a writable device that has none, with the expected `%uuid`; a device
-    // with any filesystem on it is refused by oscar_format itself.
+    // with any filesystem on it is refused by oscar_format itself. `%replace=UUID` formats over the one ext4
+    // filesystem with that UUID (in the primary superblock, or the first backup if the primary is damaged), and over
+    // nothing else: for a data disk its owner has given up, said in the log before anything is written.
+    let replace = b.value("replace").and_then(parse_uuid);
     if b.value("format") == Some("1") {
         let mut superblock = [0u8; 1024];
         if disk.start.checked_add(1024).is_none_or(|at| disk.read_disk(at, &mut superblock).is_err()) {
             return 1;
         }
-        if superblock[56..58] == [0x53, 0xef] {
+        let ext4 = |sb: &[u8]| sb[56..58] == [0x53, 0xef];
+        let hex = |b: &[u8]| b.iter().map(|x| alloc::format!("{x:02x}")).collect::<alloc::string::String>();
+        // Already the filesystem this would make: a later boot of the same image formats nothing.
+        let made = b.value("uuid").and_then(parse_uuid).is_some_and(|uuid| ext4(&superblock) && superblock[104..120] == uuid);
+        if made {
+            println!("format: the device already holds the filesystem %uuid names; nothing to format");
+        } else if let Some(replace) = replace {
+            // 4 KiB blocks: group 1's backup at block 32768.
+            let mut backup = [0u8; 1024];
+            let backup_at = disk.start + 32768 * 4096 + 0;
+            let backup_ok = backup_at + 1024 <= disk.start + disk.len && disk.read_disk(backup_at, &mut backup).is_ok();
+            let primary = ext4(&superblock).then(|| superblock[104..120].to_vec());
+            let second = (backup_ok && ext4(&backup)).then(|| backup[104..120].to_vec());
+            println!("format: %replace={}: primary superblock {}, backup at block 32768 {}", hex(&replace),
+                primary.as_ref().map_or(alloc::format!("not ext4 (magic {:#06x})", u16::from_le_bytes([superblock[56], superblock[57]])),
+                    |uuid| alloc::format!("ext4 {}", hex(uuid))),
+                second.as_ref().map_or(alloc::string::String::from("not ext4"), |uuid| alloc::format!("ext4 {}", hex(uuid))));
+            if primary.as_deref().or(second.as_deref()) != Some(&replace[..]) {
+                println!("format: that is not the filesystem %replace names; not formatting");
+                return 1;
+            }
+        }
+        if made {
+        } else if ext4(&superblock) && replace.is_none() {
             println!("format: the device already holds ext4; not formatting");
         } else {
             // What the device holds before anything is written, for the log: oscar_format refuses these same
@@ -1657,13 +1780,20 @@ fn main(boot: Handle) -> i32 {
                 println!("format: needs %writable=1");
                 return 1;
             }
-            let label = b"dross-data\0";
+            // DROSSDATA, so `%label=DROSSDATA` finds a data disk fsd made; the internal system disk names its own.
+            let mut label = alloc::vec::Vec::from(b.value("format-label").unwrap_or("DROSSDATA").as_bytes());
+            label.truncate(15);
+            label.push(0);
             let (block_size, blocks) = (disk.block_size, disk.len / disk.block_size as u64);
             DISK.store(&mut disk as *mut Disk, Ordering::Relaxed);
-            let result = check(unsafe { lwext4::oscar_format(block_size as u32, blocks, label.as_ptr().cast(), uuid.as_ptr()) });
+            let result = check(unsafe {
+                lwext4::oscar_format(block_size as u32, blocks, label.as_ptr().cast(), uuid.as_ptr(), replace.is_some() as i32)
+            });
             DISK.store(core::ptr::null_mut(), Ordering::Relaxed);
             match result {
-                Ok(()) => println!("format: new ext4 filesystem 'dross-data' on {} blocks", blocks),
+                Ok(()) => println!("format: new ext4 filesystem '{}' {} on {} blocks{}",
+                    alloc::string::String::from_utf8_lossy(&label[..label.len() - 1]), hex(&uuid), blocks,
+                    if replace.is_some() { ", replacing the one %replace named" } else { "" }),
                 Err(e) => {
                     println!("format: {e}");
                     return 1;
