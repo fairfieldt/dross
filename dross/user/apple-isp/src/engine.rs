@@ -38,6 +38,12 @@ pub const MBOX2_ACK: u64 = 0xc;
 pub const GPIO_CLOCK: u64 = 0x20;
 /// isp_set0..2, isp_fe, isp_set4..12, in the order they are raised.
 pub const POWER_SETS: usize = 13;
+/// The domains Asahi marks `apple,force-disable` and `apple,force-reset`.
+const FORCED: [usize; 2] = [1, 2];
+const PMGR_PS_RESET: u32 = 1 << 12;
+const PMGR_DEV_DISABLE: u32 = 1 << 10;
+const PMGR_FLAGS: u32 = 3 << 8;
+const PMGR_AUTO_ENABLE: u32 = 1 << 28;
 pub const FRAME_BUFFERS: usize = 4;
 const COMMAND_MS: u64 = 3_000;
 
@@ -146,14 +152,31 @@ impl<H: Hw> Engine<H> {
         self.powered && self.hw.read(Block::Control, CONTROL) & RUN != 0
     }
 
-    /// One PMGR power-state word: request active or off, as Linux's apple_pmgr_ps_set does.
+    /// One PMGR power-state word: request active or off, as Linux's apple_pmgr_ps_set does (asahi
+    /// drivers/pmdomain/apple/pmgr-pwrstate.c). `isp_set1` and `isp_set2` are `apple,force-disable` and
+    /// `apple,force-reset`: while still powered they get DEV_DISABLE and PS_RESET before they go off, and both
+    /// are cleared when they come on. Turned off without that they stay off, busy, until reboot
+    /// (results/apple-m2/m2-camera/run-277*).
     fn power(&mut self, index: usize, on: bool) -> bool {
         let at = index as u64 * 8;
         let target = if on { 0xf } else { 0 };
         let word = self.hw.read(Block::Power, at);
-        self.hw.write(Block::Power, at, word & !(0xf | 3 << 8 | 1 << 28) | target);
+        if !on && FORCED.contains(&index) {
+            let pre = word & !(PMGR_AUTO_ENABLE | PMGR_FLAGS) | PMGR_DEV_DISABLE | PMGR_PS_RESET;
+            self.hw.write(Block::Power, at, pre);
+            if !self.wait_power(at, |w| w & (PMGR_DEV_DISABLE | PMGR_PS_RESET) == PMGR_DEV_DISABLE | PMGR_PS_RESET) { return false; }
+        }
+        let word = self.hw.read(Block::Power, at) & !(PMGR_DEV_DISABLE | PMGR_PS_RESET | PMGR_AUTO_ENABLE | PMGR_FLAGS | 0xf) | target;
+        self.hw.write(Block::Power, at, word);
+        if !self.wait_power(at, |w| w >> 4 & 0xf == target) { return false; }
+        // As Linux: hardware power management may gate an idle domain that is on; a no-op where not implemented.
+        if on { self.hw.write(Block::Power, at, word | PMGR_AUTO_ENABLE); }
+        true
+    }
+
+    fn wait_power(&mut self, at: u64, done: impl Fn(u32) -> bool) -> bool {
         let until = self.hw.clock() + 50_000_000;
-        while self.hw.read(Block::Power, at) >> 4 & 0xf != target {
+        while !done(self.hw.read(Block::Power, at)) {
             if self.hw.clock() >= until { return false; }
             self.hw.sleep(1);
         }
