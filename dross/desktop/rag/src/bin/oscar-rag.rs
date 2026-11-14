@@ -204,7 +204,16 @@ fn main(bootstrap: Handle) -> i32 {
         println!("rag: can't open the window");
         return 1;
     };
-    let _ = ui.set_resizable(MIN_WIDTH, MIN_HEIGHT);
+    // The desktop layout stops being readable below 640x420, so that is what it offers to
+    // be shrunk to (1.3). The window server refuses a minimum bigger than the window
+    // (`core/src/server.rs`: a `SetResizable` over the front is a Geometry fault), and the
+    // window is smaller than what was asked for by whatever the shell keeps for itself, so
+    // a program can't offer a minimum it hasn't been given room for. A window that small is
+    // a small one: it keeps the size it was given and asks for nothing (1.13). A phone
+    // changes size by rotating, which is not something a minimum governs.
+    if width >= MIN_WIDTH && height >= MIN_HEIGHT {
+        let _ = ui.set_resizable(MIN_WIDTH, MIN_HEIGHT);
+    }
     BOOT_EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
 
     let mut app = App::build(&mut ui, width, height);
