@@ -113,7 +113,7 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Python (`oscar-python`) | native | native | native | native | native | no |
 | Every Control (`oscar-controls`) | native | native | native | native | native | native |
 | GPS (`oscar-gps`) | native | native | native | native | native | native |
-| Settings (`oscar-settings`) | native | native | native | native | no | native |
+| Settings (`oscar-settings`) | native | native | native | native | native | native |
 | Camera (`oscar-camera-view`) | native | native | native | native | native | native |
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | no |
 | Quake (`oscar-quake`) | native | native | oscar-quakegl (linux) | oscar-quakegl (linux) | with `--agx` | no |

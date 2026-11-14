@@ -41,8 +41,8 @@ class SixBuilderTests(unittest.TestCase):
         # Cargo goes by when files changed: without this, what's saved looks older than what's built.
         self.assertIn('%epoch=$boot-epoch', fsd)
         line = launcher(desktop, six=True)
-        self.assertIn('@module/oscar-six=module/oscar-six', line)
-        self.assertIn('@module/six-run=module/six-run', line)
+        # The programs come in the launcher's pack (desktop_graph.launcher_packs).
+        self.assertIn('@module/launcher-programs.pack=programs-pack', line)
         self.assertIn('@services=services', line)
         self.assertIn('@module/apps.conf=apps', line)
         self.assertIn('%source-path=' + desktop.SOURCE_PATH + ' ', line)
@@ -57,8 +57,11 @@ class SixBuilderTests(unittest.TestCase):
 
     def test_full_desktop_has_every_app_without_tool_bundle(self):
         line = launcher(desktop)
-        for name in sorted(desktop.app_catalog.platform('deck').programs - {'oscar-tray'}):
-            self.assertIn(f'@module/{name}=module/{name}', line)
+        self.assertIn('@module/launcher-programs.pack=programs-pack', line)
+        self.assertIn('@module/launcher-fonts.pack=fonts-pack', line)
+        programs = {name: b'\x7fELF' for name in desktop.app_catalog.platform('deck').programs}
+        packed = desktop.desktop_graph.unpack(desktop.desktop_graph.launcher_packs('deck', programs)['launcher-programs.pack'])
+        self.assertEqual(set(packed), desktop.app_catalog.platform('deck').programs - {'oscar-tray'})
         self.assertIn('grant/oscar-webb3/ca', line)
         self.assertNotIn('grant/oscar-six/files', line)
 

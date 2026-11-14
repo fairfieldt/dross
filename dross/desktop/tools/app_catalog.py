@@ -622,6 +622,10 @@ def check(name, modules):
     if 'oscar-launcher' not in modules and not any(n.startswith('oscar-launcher') for n in modules):
         if not any(line for line in launcher_lines(modules)):
             return [f'{name}: the image has no launcher']
+    if 'launcher-programs.pack' in modules:
+        # The launcher's programs come in its pack (desktop_graph.launcher_packs): check them as modules.
+        import desktop_graph
+        modules = {**desktop_graph.unpack(modules['launcher-programs.pack']), **modules}
     inputs = image_inputs(modules)
     shipped = platform(name, inputs)
     expected = apps_conf(name, inputs)

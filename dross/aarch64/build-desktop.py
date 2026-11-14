@@ -100,7 +100,7 @@ def main():
     inputs = {'browser'} if args.browser else set()
     conf = desktop_graph.init_conf('aarch64', source_sha=args.source_sha, fonts=font_args, inputs=inputs,
                                    features={'browser'} if args.browser else set(), launcher_extra=browser.strip(),
-                                   catalog=args.platform)
+                                   catalog=args.platform, packs=True)
     if display:
         conf = phone_configuration(conf, display)
         conf = conf.replace('require fsready 60000 7265616479\n',
@@ -197,6 +197,12 @@ def main():
     modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'), ('apps.conf', apps_conf)]
     modules += sorted(shipped.grant_files.items())
     modules += [(name, Path(path).resolve()) for name, path in browser_assets.items()]
+    # The launcher's programs and fonts as two packs (desktop_graph.launcher_packs), in place of a module each.
+    packed = desktop_graph.launcher_packs(args.platform, dict(modules), inputs)
+    for name in [desktop_graph.PROGRAMS_PACK, desktop_graph.FONTS_PACK]:
+        (out / name).write_bytes(packed[name])
+        packed[name] = out / name
+    modules = list(packed.items())
     pack(out / 'desktop.bundle', modules)
     shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')
     disk = out / 'data.img'
