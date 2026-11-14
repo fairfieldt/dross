@@ -1564,6 +1564,10 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             network.poll(&x);
             x.network = Some(network);
         }
+        // EXPERIMENT (interrupt variants): rewrite ERDP with EHB before each idle wait.
+        let erdp = x.events.iova + (x.ev_idx * 16) as u64 | 1 << 3;
+        x.m.write32(x.rt + 0x20 + 0x18, erdp as u32);
+        x.m.write32(x.rt + 0x20 + 0x1c, (erdp >> 32) as u32);
         x.m.write32(x.rt + 0x20, 0b11);
         // A held key repeats on time; otherwise wait for the controller.
         let next = x.seat.as_mut().and_then(|s| s.repeat());
