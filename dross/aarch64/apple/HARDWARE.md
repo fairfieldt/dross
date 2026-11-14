@@ -593,6 +593,14 @@ under the run's primary results.
   playing at volume 100 kept every renewal and raised no amplifier fault.
   Evidence: `audio/quake-daily-b869dfc6/acceptance.json` (run
   `daily-driver/hallow-b869dfc6-test-1/`), `audio/ratematch-native-1/`.
+- [x] apple-audio restarts on a running session. `ship.py --restart apple-audio`
+  replaced the driver twice on one boot: each stop cut AP88, returned the MCA and
+  NCO clocks to their boot state and handed over the DMA domain and buffers. Each
+  new run re-claimed the kernel cutoff and unmuted under the model 3 s later.
+  Earlier attempts stalled CPU 0 reprogramming clocks left running, until the
+  watchdog reset hallow; MCA0 is now powered and read back too. Idle, nothing
+  playing: apple-audio uses 1.3% of a core (it was 15.7%) and the speaker model
+  0.6%. Evidence: `audio/restart-280d-1/`, `audio/restart-280d-2/`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume. The CS42L84 at I2C3
