@@ -495,6 +495,10 @@ impl<'a> Engine<'a> {
         }
         Ok(())
     }
+    /// An exclusive operation is under way.
+    pub fn operating(&self) -> bool {
+        self.active.is_some()
+    }
     /// Whether an exclusive operation must wait: jobs or another operation run.
     pub fn busy(&self) -> bool {
         self.failed.is_some() || self.active.is_some() || !self.jobs.is_empty()

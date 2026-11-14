@@ -268,7 +268,10 @@ fn run(
             || broker.peers().any(|peer| peer.state == State::Quarantined);
         let wait = match (irq.is_some(), busy) {
             // Not every round trip of a retirement is known to raise the mailbox interrupt: poll as a polling build would.
-            _ if retiring => BUSY_POLL_NS,
+            // So too for an ordinary close's teardown: its TLB flushes don't, and at one 1 ms wait per round trip the
+            // browser's QueueDestroy took 532 ms over 176 passes and failed at DRAIN_NS, where a realm's retirement
+            // of 277 buffers took 70 ms (results/apple-m2/servo-network/hallow-592f73b3b-slot, 213.5-214.5 s).
+            _ if retiring || broker.backend_mut().tearing_down() => BUSY_POLL_NS,
             (true, true) => IRQ_BUSY_NS,
             (true, false) => IRQ_IDLE_NS,
             (false, true) => BUSY_POLL_NS,
