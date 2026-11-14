@@ -449,6 +449,9 @@ pub const LAUNCHER_OPEN: &[u8] = b"OPEN";
 /// on to the programs it starts as `window-surfaces`, so they ask for more (`AddSurface`) only of a server that has
 /// them. A server before this sends nothing, and a launcher before this leaves it unread.
 pub const LAUNCHER_SURFACES: &[u8] = b"SURF";
+/// Also heard once at start: this server takes `Understands`, and tells a client that sends it what it adjusted
+/// (`Adjusted`); others' windows are made to fit silently. The launcher passes it on as `window-adjusted`.
+pub const LAUNCHER_ADJUSTS: &[u8] = b"ADJU";
 
 /// The wall clock from the boot's epoch, and a radio and battery that are fixed or come from a status service.
 struct BootStatus {
@@ -1129,6 +1132,7 @@ fn run_common(
         let mut surfaces = LAUNCHER_SURFACES.to_vec();
         surfaces.extend_from_slice(&MAX_SURFACES.to_le_bytes());
         let _ = sys::channel_write(channel, &surfaces, &[]);
+        let _ = sys::channel_write(channel, LAUNCHER_ADJUSTS, &[]);
     }
     // `timezone`, an IANA name, until the desktop's own setting says another.
     if !server.set_time_zone(b.value("timezone").unwrap_or(oscar_desktop::timezone::DEFAULT)) {

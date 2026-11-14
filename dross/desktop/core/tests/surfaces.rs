@@ -29,10 +29,11 @@ fn present_surface_refuses_an_index_or_damage_out_of_range() {
 }
 
 #[test]
-fn adjusted_round_trips_and_refuses_an_unknown_kind() {
+fn adjusted_and_understands_round_trip_and_an_unknown_kind_is_refused() {
     use oscar_desktop::protocol::Adjustment;
     round_trip(Message::Adjusted { what: Adjustment::Size, width: 1914, height: 1053 });
     round_trip(Message::Adjusted { what: Adjustment::Minimum, width: 120, height: 80 });
+    round_trip(Message::Understands { features: 1 });
     let mut bytes = Packet::new(1, 1, Message::Adjusted { what: Adjustment::Size, width: 1, height: 1 }).encode().unwrap();
     let at = bytes.len() - 12;
     bytes[at..at + 4].copy_from_slice(&3u32.to_le_bytes());

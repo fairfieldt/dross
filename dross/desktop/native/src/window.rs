@@ -171,15 +171,24 @@ fn map_surface(memory: Handle, width: u32, height: u32) -> Result<(u64, u64), Er
 }
 impl Window {
     pub fn open(channel: Handle, width: u32, height: u32, title: &str) -> Result<Self, Error> {
-        let result = Self::open_inner(channel, width, height, title);
+        Self::open_reading(channel, width, height, title, 0)
+    }
+    /// Like `open`, first telling the server which newer replies this client reads (`UNDERSTANDS_*`): only for a
+    /// server that takes it (launcher value `window-adjusted`), as an older one ends the client.
+    pub fn open_reading(channel: Handle, width: u32, height: u32, title: &str, understands: u32) -> Result<Self, Error> {
+        let result = Self::open_inner(channel, width, height, title, understands);
         if result.is_err() {
             let _ = sys::close(channel);
         }
         result
     }
-    fn open_inner(channel: Handle, width: u32, height: u32, title: &str) -> Result<Self, Error> {
+    fn open_inner(channel: Handle, width: u32, height: u32, title: &str, understands: u32) -> Result<Self, Error> {
         if width < 120 || height < 80 || width > MAX_DIMENSION || height > MAX_DIMENSION {
             return Err(Error::InvalidArgs);
+        }
+        if understands != 0 {
+            let packet = Packet::new(1, 0, Message::Understands { features: understands });
+            sys::channel_write(channel, &packet.encode().map_err(|_| Error::InvalidArgs)?, &[])?;
         }
         let packet = Packet::new(
             1,
