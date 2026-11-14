@@ -835,6 +835,8 @@ impl Owner {
                             dross_rt::println!("audio-lease: renewed {k} deadline=+{}ns", d - observed);
                         }
                         last_deadline = d;
+                        // Past the window's tight first renewal: transfers may now sleep.
+                        SLEEP_POLLS.store(true, core::sync::atomic::Ordering::Relaxed);
                     }
                     Err(e) => {
                         dross_rt::println!("audio-lease: RENEW {k} refused {e:?}");
