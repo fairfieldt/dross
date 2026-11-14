@@ -613,12 +613,25 @@ def tray(work, accel):
     home = work / 'disk-root'
     (home / 'home').mkdir(parents=True)
     # And, for the last session, a build of the tray to put where init looks for a shipped service while the desktop
-    # runs, as `desktop/tools/ship.py --restart oscar-tray` does on a real machine (user/init/src/service.rs).
+    # runs, then `initctl restart`, as `desktop/tools/ship.py --restart oscar-tray` does on a real machine
+    # (user/init/src/service.rs).
     (home / 'staged').mkdir()
     (home / 'test').mkdir()
-    shutil.copy(DESKTOP / 'oscar-tray', home / 'staged/oscar-tray')
-    (home / 'test/ship.sh').write_text('sleep 25\nmkdir -p /tmp/services\ncp /disk/staged/oscar-tray /tmp/services/oscar-tray.new\n'
-                                       'mv /tmp/services/oscar-tray.new /tmp/services/oscar-tray\n')
+    # Without their debug lines, as ship.py sends them: the guest's /tmp is small.
+    sys.path.insert(0, str(ROOT / 'rv64'))
+    from module import compact
+    for name in ['oscar-tray', 'tray-power-fake']:
+        (home / 'staged' / name).write_bytes(compact((DESKTOP / name).read_bytes()))
+    (home / 'test/ship.sh').write_text('echo ship: waiting\nsleep 25\nmkdir -p /tmp/services\ncp /disk/staged/oscar-tray /tmp/services/oscar-tray.new\n'
+                                       'mv /tmp/services/oscar-tray.new /tmp/services/oscar-tray\necho ship: tray in place\n'
+                                       # Init takes a shipped build when it starts a run, which initctl asks for.
+                                       '/usr/bin/initctl restart oscar-tray\n'
+                                       # Then the battery's service restarts under the tray, as powerd's does.
+                                       # The guest's /tmp holds one build at a time; init leaves a running program alone when its
+                                       # shipped file goes.
+                                       'sleep 20\nrm /tmp/services/oscar-tray\ncp /disk/staged/tray-power-fake /tmp/services/tray-power-fake.new\n'
+                                       'mv /tmp/services/tray-power-fake.new /tmp/services/tray-power-fake\necho ship: battery service in place\n'
+                                       '/usr/bin/initctl restart tray-power-fake\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '160', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel wifiadmin\nchannel poweradmin\nchannel netadmin\n'
@@ -631,7 +644,7 @@ def tray(work, accel):
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             + 'native fsd @disk=block @root=service @fsadmin=services %writable=1 %files-root=/home\n'
             'native wifi-fake @wifiadmin=services\n'
-            'native tray-power-fake @poweradmin=services %percent=82 %charging=1\n'
+            'service tray-power-fake @poweradmin=services %percent=82 %charging=1\n'
             'native tray-volume-fake @audiocontrol=control\n'
             'native tray-mic-fake @micadmin=services MICROPHONE\n'
             'native unix-netd @ethernet=ethernet @netadmin=services @netready=ready @shotnet=native/listen %dhcp=1\n'
@@ -856,7 +869,7 @@ def tray(work, accel):
         for marker in [b'tray: started', b'tray: battery Some', b'tray: wired Some(Wired { up: true']:
             guest.wait_for(marker, 90)
         first = settle('the desktop a third time')
-        for marker in [b'service oscar-tray: a new program was shipped; stopping the old one', b'tray: stopping, as asked',
+        for marker in [b'service oscar-tray: restarting for initctl', b'tray: stopping, as asked',
                        b'service oscar-tray: start 2, shipped', b'tray: started, run 2']:
             guest.wait_for(marker, 120)
         if b'did not stop when asked' in guest.output:
@@ -874,6 +887,23 @@ def tray(work, accel):
         click(qmp_path, *BATTERY)
         settle('the shipped tray\'s battery panel', again)
         print('ok a tray shipped to the running desktop replaces the old one through init, icons and panels working', flush=True)
+        # The battery's service restarts: the tray keeps its icon meanwhile, finds the new run and goes on.
+        held = settle('before the battery service restarts')
+        for marker in [b'service tray-power-fake: start 2, shipped', b'tray: power connection lost, looking again']:
+            guest.wait_for(marker, 90)
+        after_loss = guest.output.rfind(b'tray: power connection lost')
+        deadline = time.monotonic() + 30
+        while b'tray: power\r\n' not in guest.output[after_loss:] and b'tray: power\n' not in guest.output[after_loss:]:
+            guest.check()
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'the tray did not reconnect to the restarted battery service; see {guest.log}')
+            time.sleep(.2)
+        if b'tray: battery None' in guest.output[after_loss:]:
+            raise RuntimeError('the battery icon went away while its service restarted')
+        time.sleep(4)
+        if icon(settle('after the battery service restarted'), 3) != icon(held, 3):
+            raise RuntimeError('the battery icon is not as it was after its service restarted')
+        print('ok the battery service restarts under the tray: its icon stays, and the tray reconnects', flush=True)
     finally:
         guest.close()
         shutil.copy(guest.log, work / 'serial.log')
