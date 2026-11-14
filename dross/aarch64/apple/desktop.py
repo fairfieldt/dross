@@ -240,6 +240,11 @@ def main():
             # QuakeGL uses the Unix dynamic interpreter and is already stripped; preserve it unchanged.
             if struct.unpack_from('<H', payload, 16)[0] == 2:
                 payload = compact(payload)
+        elif name == desktop_graph.PROGRAMS_PACK:
+            # The launcher's programs come packed from the AArch64 build: compact each executable in it as above.
+            payload = desktop_graph.pack({program: compact(body) if body[:6] == b'\x7fELF\x02\x01'
+                                          and struct.unpack_from('<HH', body, 16) == (2, 183) else body
+                                          for program, body in desktop_graph.unpack(payload).items()})
         target = directory / name
         target.write_bytes(payload)
         modules[name] = target

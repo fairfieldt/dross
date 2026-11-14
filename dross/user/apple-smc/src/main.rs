@@ -415,7 +415,7 @@ fn hand_over(service: &dross_rt::service::Service, smc: &Smc, sram: u64, sram_ba
         println!("SMC: stopping without a handoff (owner-allocated buffers)");
         return 0;
     };
-    let mut w = dross_rt::service::Writer { bytes: Vec::new(), handles: Vec::new() };
+    let mut w = dross_rt::service::Writer::default();
     w.u64(smc.shared - sram + sram_base).u64(smc.id as u64).u64(words.len() as u64);
     for word in words {
         w.u64(word);
