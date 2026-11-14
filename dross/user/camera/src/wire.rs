@@ -96,14 +96,13 @@ fn put_mode(body: &mut Vec<u8>, mode: &Mode) {
     }
 }
 fn put_controls(body: &mut Vec<u8>, c: &Controls) {
-    for word in [c.auto_exposure as u32, c.scene_white_balance as u32, c.low_light as u32, c.flicker_hz] {
+    for word in [c.auto_exposure as u32, c.low_light as u32, c.flicker_hz] {
         body.extend_from_slice(&word.to_le_bytes());
     }
 }
 fn get_controls(b: &[u8]) -> Result<Controls> {
-    if b.len() != 16 || (0..3).any(|i| u32le(b, i * 4) > 1) { return Err(Error::Malformed); }
-    let controls = Controls { auto_exposure: u32le(b, 0) == 1, scene_white_balance: u32le(b, 4) == 1, low_light: u32le(b, 8) == 1,
-        flicker_hz: u32le(b, 12) };
+    if b.len() != 12 || (0..2).any(|i| u32le(b, i * 4) > 1) { return Err(Error::Malformed); }
+    let controls = Controls { auto_exposure: u32le(b, 0) == 1, low_light: u32le(b, 4) == 1, flicker_hz: u32le(b, 8) };
     if controls.valid() { Ok(controls) } else { Err(Error::Malformed) }
 }
 fn get_mode(b: &[u8], at: usize) -> Result<Mode> {

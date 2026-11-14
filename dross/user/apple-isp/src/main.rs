@@ -30,10 +30,13 @@ mod driver {
     use alloc::{format, string::String, vec::Vec};
     use apple_isp::{IMX558, SETFILE_BYTES, engine::{Block, Engine, Hw, Memory}, statistics};
     use dross_abi::{dma, io, rights, vm};
-    use dross_rt::{Error, Handle, bootstrap::Bootstrap, owned::OwnedHandle, pci::DmaSpace, println, sys};
+    use dross_rt::{Error, Handle, bootstrap::Bootstrap, owned::OwnedHandle, pci::{DmaSpace, IrqEvent}, println, sys};
     use oscar_camera::{FrameInfo, Mode, server::{Backend, Server}};
 
     const DEBUG_PAGE: u64 = 0x101_0000;
+    /// The service loop's notification bits: a client or init, and the ISP's mailbox.
+    const EVENT_CLIENT: u64 = 1;
+    const EVENT_ISP: u64 = 2;
     const CONTROL_PAGE: u64 = 0x140_0000;
     /// Frame buffers are mapped for the device at fixed addresses above everything the bump allocator
     /// hands out, so each session can map fresh memory there and unmap it when it ends.
@@ -281,7 +284,20 @@ mod driver {
         };
         println!("isp: camera service ready; the ISP stays unpowered until a client starts the camera");
         let service = dross_rt::service::Service::from(boot);
-        let pause = sys::notify_create().expect("notification");
+        // One notification for everything this loop waits on: a client's request or offer, init's stop, and the ISP's
+        // mailbox interrupt. Without the interrupt (an older graph) it polls the firmware every millisecond.
+        let events = sys::notify_create().expect("notification");
+        if let Err(error) = server.bind(events, EVENT_CLIENT) {
+            return (1, format!("isp: could not watch the camera service: {error:?}"));
+        }
+        if let Some(stop) = service.stop_channel() { let _ = sys::channel_bind(stop, events, EVENT_CLIENT); }
+        let irq = match (boot.handle("irq"), boot.value_u64("irq")) {
+            (Some(resource), Some(source)) => match IrqEvent::wired(resource, source as u32, events, EVENT_ISP, 0) {
+                Ok(irq) => Some(irq),
+                Err(error) => return (1, format!("isp: the ISP's interrupt: {error:?}")),
+            },
+            _ => None,
+        };
         let mut lazy = Lazy { camera: None, open: &mut open, controls: apple_isp::Controls::default() };
         loop {
             if service.stop_requested() {
@@ -300,8 +316,21 @@ mod driver {
                     camera.stop();
                     server.stopped();
                 }
+                // A frame the pump just finished goes to a waiting client now, not at the next wake.
+                server.poll(&mut lazy);
             }
-            let _ = sys::notify_wait(pause, sys::after_ms(if streaming { 1 } else { 20 }));
+            let streaming = lazy.camera.as_ref().is_some_and(|c| c.0.streaming.is_some());
+            // With the interrupt, wake for a message, a client's FRAME wait running out, or at most every 100 ms
+            // while streaming in case the firmware has gone quiet.
+            let deadline = match (&irq, streaming) {
+                (None, true) => sys::after_ms(1),
+                (Some(_), true) => server.deadline().unwrap_or(u64::MAX).min(sys::after_ms(100)),
+                (_, false) => server.deadline().unwrap_or(u64::MAX).min(sys::after_ms(1_000)),
+            };
+            let _ = match &irq {
+                Some(irq) => irq.wait(deadline),
+                None => sys::notify_wait(events, deadline),
+            };
         }
     }
 
@@ -314,12 +343,10 @@ mod driver {
     }
 
     fn to_service(c: apple_isp::Controls) -> oscar_camera::Controls {
-        oscar_camera::Controls { auto_exposure: c.auto_exposure, scene_white_balance: c.scene_white_balance, low_light: c.low_light,
-            flicker_hz: c.flicker_hz }
+        oscar_camera::Controls { auto_exposure: c.auto_exposure, low_light: c.low_light, flicker_hz: c.flicker_hz }
     }
     fn from_service(c: oscar_camera::Controls) -> apple_isp::Controls {
-        apple_isp::Controls { auto_exposure: c.auto_exposure, scene_white_balance: c.scene_white_balance, low_light: c.low_light,
-            flicker_hz: c.flicker_hz }
+        apple_isp::Controls { auto_exposure: c.auto_exposure, low_light: c.low_light, flicker_hz: c.flicker_hz }
     }
     impl Backend for Lazy<'_> {
         fn modes(&self) -> Vec<Mode> {
@@ -364,8 +391,8 @@ mod driver {
                 }
             }
             self.controls = wanted;
-            println!("isp: controls: auto-exposure {}, scene white balance {}, low light {}, flicker {} Hz", wanted.auto_exposure,
-                wanted.scene_white_balance, wanted.low_light, wanted.flicker_hz);
+            println!("isp: controls: auto-exposure {}, low light {}, flicker {} Hz", wanted.auto_exposure, wanted.low_light,
+                wanted.flicker_hz);
             Ok(controls)
         }
     }

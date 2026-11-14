@@ -63,8 +63,6 @@ pub struct FrameInfo {
 pub struct Controls {
     /// The camera sets exposure and gain itself. Off holds them where they are.
     pub auto_exposure: bool,
-    /// The camera corrects white balance by what is in the scene, beyond its usual automatic white balance.
-    pub scene_white_balance: bool,
     /// In a dark room the frame rate may drop to half, for longer exposures and a brighter picture.
     pub low_light: bool,
     /// The mains frequency of the room's lights, 50 or 60 Hz: exposures avoid their flicker.
@@ -72,7 +70,7 @@ pub struct Controls {
 }
 impl Default for Controls {
     fn default() -> Self {
-        Self { auto_exposure: true, scene_white_balance: true, low_light: true, flicker_hz: 60 }
+        Self { auto_exposure: true, low_light: true, flicker_hz: 60 }
     }
 }
 impl Controls {

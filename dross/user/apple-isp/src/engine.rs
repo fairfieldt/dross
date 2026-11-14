@@ -492,6 +492,8 @@ impl<H: Hw> Engine<H> {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.hw.write(Block::Gpio, 3 * 4, MAGIC_READY);
         self.wait_gpio(3, 0, "firmware channels")?;
+        // As Linux, from here the firmware's messages raise the mailbox interrupt; `pump` acknowledges it.
+        self.hw.write(Block::Mbox, MBOX_ENABLE, 0xf);
         self.command(command::print_enable(self.firmware_log))?;
         self.command(command::set_pmu_base())?;
         self.command(command::set_dsid_clear_base())?;
@@ -558,7 +560,6 @@ impl<H: Hw> Engine<H> {
     fn apply_optional(&mut self, controls: &Controls, previous: Option<&Controls>) -> Result<(), String> {
         let changed = |f: fn(&Controls) -> u32| previous.is_none_or(|p| f(p) != f(controls));
         if changed(|c| c.flicker_hz) { self.command(command::ae_flicker_frequency_set(0, controls.flicker_hz))?; }
-        if changed(|c| c.scene_white_balance as u32) { self.command(command::semantic_awb_enable(0, controls.scene_white_balance))?; }
         // The firmware's auto-exposure is on from the start: only a change needs a command.
         if previous.is_some_and(|p| p.auto_exposure != controls.auto_exposure) || previous.is_none() && !controls.auto_exposure {
             self.command(if controls.auto_exposure { command::ae_start(0) } else { command::ae_stop(0) })?;

@@ -390,9 +390,9 @@ fn controls_apply_at_start_and_change_a_running_session() {
     let mut engine = Engine::new(Sim::new(), HEAP_TOP, 14, None);
     engine.session_start(&IMX558[0]).unwrap();
     let opcodes = |engine: &Engine<Sim>| engine.hw.commands.clone();
-    // Defaults: low light (15 frames a second floor), 60 Hz, scene white balance on; auto-exposure is already on.
+    // Defaults: low light (15 frames a second floor) and 60 Hz; auto-exposure is already on. Never semantic AWB.
     let started = opcodes(&engine);
-    assert!(started.contains(&0x020a) && started.contains(&0x8212) && started.contains(&0x0b18));
+    assert!(started.contains(&0x020a) && started.contains(&0x8212) && !started.contains(&0x0b18));
     assert!(!started.contains(&0x0200) && !started.contains(&0x0201));
     let before = started.len();
     engine.set_controls(Controls { auto_exposure: false, low_light: false, ..Controls::default() }).unwrap();
