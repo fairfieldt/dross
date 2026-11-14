@@ -942,22 +942,18 @@ fn send_many(p: &Process, socket: &Socket, vec: u64, count: u64, stride: u64, no
 /// recvmmsg on an unconnected UDP socket with no timeout: what netd has queued, up to `count`, in one ONET 20 request,
 /// waiting for the first unless nonblocking. Each message gets its sender and its bytes, cut to its buffers (MSG_TRUNC).
 fn receive_many(p: &Process, socket: &Socket, vec: u64, count: u64, stride: u64, nonblocking: bool) -> R {
-    let count = count.min(64);
-    if count == 0 {
-        return Ok(0);
-    }
-    // The headers are read in one go and written back in one go: each is a copy between address spaces.
-    let mut table = read_user(p, vec, count * stride)?;
-    let at = |i: usize| i * stride as usize;
     let mut headers = Vec::new();
     let mut each = 0;
-    for i in 0..count as usize {
-        let header = super::super::abi::MessageHeader::decode(&table[at(i)..at(i) + super::super::abi::MSGHDR_BYTES])
-            .ok_or(EINVAL)?;
+    for i in 0..count.min(64) {
+        let bytes = read_user(p, vec + i * stride, super::super::abi::MSGHDR_BYTES as u64)?;
+        let header = super::super::abi::MessageHeader::decode(&bytes).ok_or(EINVAL)?;
         let iov = read_iov(p, header.iov, header.iov_len)?;
         let capacity = iov.iter().try_fold(0u64, |sum, &(_, len)| sum.checked_add(len)).ok_or(EINVAL)?;
         each = each.max(capacity);
         headers.push((header, iov, capacity));
+    }
+    if headers.is_empty() {
+        return Ok(0);
     }
     let mut request = (headers.len() as u32).to_le_bytes().to_vec();
     request.extend_from_slice(&(each.min(MANY_BYTES as u64) as u32).to_le_bytes());
@@ -965,23 +961,18 @@ fn receive_many(p: &Process, socket: &Socket, vec: u64, count: u64, stride: u64,
     let got = u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()).min(headers.len() as u64);
     let mut rest = reply.bytes.get(8..).ok_or(5i64)?;
     for (i, (header, iov, capacity)) in headers.iter().take(got as usize).enumerate() {
+        let message = vec + i as u64 * stride;
         let from = rest.get(..16).ok_or(5i64)?;
         let copied = u32::from_le_bytes(rest.get(16..20).ok_or(5i64)?.try_into().unwrap()) as usize;
         let whole = u32::from_le_bytes(rest.get(20..24).ok_or(5i64)?.try_into().unwrap()) as u64;
         let data = rest.get(24..24 + copied).ok_or(5i64)?;
-        // As recvmsg: the sender cut to msg_namelen, which then says its whole length; no control data.
-        let entry = &mut table[at(i)..at(i) + stride as usize];
-        if header.name != 0 {
-            write_user(p, header.name, &from[..(header.name_len as usize).min(from.len())])?;
-            entry[8..12].copy_from_slice(&(from.len() as u32).to_le_bytes());
-        }
-        entry[40..48].fill(0);
+        address_out(p, header.name, message + 8, from)?;
+        write_user(p, message + 40, &0u64.to_le_bytes())?;
         let taken = scatter(p, iov, &data[..data.len().min(*capacity as usize)])?;
-        entry[48..52].copy_from_slice(&(if whole > taken as u64 { 0x20u32 } else { 0 }).to_le_bytes());
-        entry[56..60].copy_from_slice(&(taken as u32).to_le_bytes());
+        write_user(p, message + 48, &(if whole > taken as u64 { 0x20u32 } else { 0 }).to_le_bytes())?;
+        write_u32(p, message + super::super::abi::MSGHDR_BYTES as u64, taken as u32)?;
         rest = &rest[24 + copied..];
     }
-    write_user(p, vec, &table[..at(got as usize)])?;
     PERF[7].fetch_add(got, Ordering::Relaxed);
     Ok(got)
 }
