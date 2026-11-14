@@ -45,6 +45,7 @@ const CMD_RUN: u32 = 1;
 const CMD_RESET: u32 = 1 << 1;
 const CMD_INTE: u32 = 1 << 2;
 const STS_HALTED: u32 = 1;
+const STS_EVENT_INTERRUPT: u32 = 1 << 3;
 const STS_NOT_READY: u32 = 1 << 11;
 
 const PORT_CONNECTED: u32 = 1;
@@ -288,6 +289,21 @@ impl Xhci {
     }
 
     /// The next event, if the controller has posted one.
+    /// Rearms the interrupter at the end of a service pass, as Linux's xhci_irq ends: the event interrupt cleared in
+    /// USBSTS, Event Handler Busy cleared by writing the dequeue pointer back with EHB set (whether or not this pass
+    /// consumed an event), and the interrupter's pending bit cleared. The controller sets EHB with each interrupt and
+    /// raises no further one while it stays set. Clearing it only when an event was consumed left it set after an
+    /// interrupt whose events an earlier pass had already taken, so the next events waited for the 100 ms timeout:
+    /// on hallow every timeout found an event posted while IMAN showed no interrupt pending
+    /// (results/apple-m2/m2-usb3/run-3-252).
+    fn rearm(&self) {
+        self.opw(USBSTS, STS_EVENT_INTERRUPT);
+        let erdp = self.events.iova + (self.ev_idx * 16) as u64 | 1 << 3;
+        self.m.write32(self.rt + 0x20 + 0x18, erdp as u32);
+        self.m.write32(self.rt + 0x20 + 0x1c, (erdp >> 32) as u32);
+        self.m.write32(self.rt + 0x20, 0b11);
+    }
+
     fn poll_event(&mut self) -> Option<Trb> {
         if let Some((last, longest)) = &mut self.attach_gap {
             let now = sys::clock();
@@ -322,20 +338,28 @@ impl Xhci {
                 if want(&t) {
                     return Some(t);
                 }
-                // Serving input touches only its endpoint and the seat, and never waits. Everything
-                // else, port changes above all, waits for the main loop: no device goes mid-setup.
-                if !self.input_live || !self.is_input(&t) {
-                    self.pending.push_back(t);
-                } else {
+                // Serving input or the network touches only its own endpoints and channel, and never waits.
+                // Everything else, port changes above all, waits for the main loop: no device goes mid-setup.
+                if self.input_live && self.is_input(&t) {
                     self.input_event(&t);
+                } else if self.input_live && self.is_network(&t) {
+                    self.network_event(&t);
+                } else {
+                    self.pending.push_back(t);
                 }
+            }
+            // Frames netd has queued go out during the wait too: a disk command takes hundreds of milliseconds,
+            // and the network stopped for all of it while only the main loop served it.
+            if self.input_live && let Some(mut network) = self.network.take() {
+                network.poll(self);
+                self.network = Some(network);
             }
             if late {
                 return None;
             }
             if self.input_live && let Some(seat) = &mut self.seat {seat.repeat();}
-            // Clear the interrupter's pending bit, then wait for the next MSI (or poll every 10 ms).
-            self.m.write32(self.rt + 0x20, 0b11);
+            // Rearm the interrupter, then wait for the next interrupt (or poll every 10 ms).
+            self.rearm();
             let _ = self.irq.wait(sys::after_ms(10).min(end));
         }
     }
@@ -1029,6 +1053,19 @@ impl Xhci {
         self.input_event(ev);
     }
 
+    fn is_network(&self, ev: &Trb) -> bool {
+        let (slot, dci) = ((ev[3] >> 24) as usize, (ev[3] >> 16 & 0x1f) as usize);
+        trb_type(ev) == EV_TRANSFER && self.network.as_ref().is_some_and(|n| n.owns_endpoint(slot, dci))
+    }
+
+    /// A completion on the network's endpoints, served where it arrives (`try_wait_event`).
+    fn network_event(&mut self, ev: &Trb) {
+        if let Some(mut network) = self.network.take() {
+            network.event(self, ev);
+            self.network = Some(network);
+        }
+    }
+
     fn is_input(&self, ev: &Trb) -> bool {
         let (slot, dci) = ((ev[3] >> 24) as u8, (ev[3] >> 16 & 0x1f) as u8);
         trb_type(ev) == EV_TRANSFER && self.endpoints.iter().any(|e| e.slot == slot && e.dci == dci)
@@ -1384,7 +1421,7 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>) -> i32 {
             network.poll(&x);
             x.network = Some(network);
         }
-        x.m.write32(x.rt + 0x20, 0b11);
+        x.rearm();
         // A held key repeats on time; otherwise wait for the controller.
         let next = x.seat.as_mut().and_then(|s| s.repeat());
         let _ = x.irq.wait(next.unwrap_or(sys::after_ms(100)).min(sys::after_ms(100)));
@@ -1441,8 +1478,7 @@ impl Native {
             self.x.event(&t);
         }
         if let Some(seat)=&mut self.x.seat {seat.repeat();}
-        self.x.opw(USBSTS,8);
-        self.x.m.write32(self.x.rt+0x20,3);
+        self.x.rearm();
     }
     pub fn wait(&self,deadline:u64) {let _=self.x.irq.wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool) {self.x.seen}
