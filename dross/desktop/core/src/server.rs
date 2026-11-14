@@ -13,7 +13,7 @@ use crate::{
     composer::{Composed, TestComposer},
     keyboard::Keyboard,
     protocol::{
-        self, ContentType, Fault, Input, Key, KeyState, MAX_DIMENSION, MAX_PRESENT_DAMAGE, Message, Mods, Packet,
+        self, Adjustment, ContentType, Fault, Input, Key, KeyState, MAX_DIMENSION, MAX_PRESENT_DAMAGE, Message, Mods, Packet,
         Preedit, TextState,
     },
     theme::{Theme, bevel},
@@ -947,6 +947,7 @@ impl Server {
             {
                 return Err(Fault::Malformed);
             }
+            let requested = (width, height);
             let child = self.children.iter().find(|c| c.client == client).copied();
             let (width, height) = if self.text_seat.mobile && shared {
                 let size = self.work_size();
@@ -974,16 +975,17 @@ impl Server {
                 let size = self.work_size();
                 (width.min(size.0), height.min(size.1))
             } else { (width, height) };
-            let n = width as u64 * height as u64;
-            if width < MIN_WIDTH
-                || height < MIN_HEIGHT
-                || width > MAX_DIMENSION
-                || height > MAX_DIMENSION
-                || width + BORDER * 2 > self.screen.width()
-                || height + TITLE_H + BORDER > self.screen.height()
-            {
+            // What doesn't fit is made to fit, and the client told (`Adjusted`): only a screen too small for any window
+            // refuses one.
+            let most = (
+                self.screen.width().saturating_sub(BORDER * 2).min(MAX_DIMENSION),
+                self.screen.height().saturating_sub(TITLE_H + BORDER).min(MAX_DIMENSION),
+            );
+            if most.0 < MIN_WIDTH || most.1 < MIN_HEIGHT {
                 return Err(Fault::Geometry);
             }
+            let (width, height) = (width.clamp(MIN_WIDTH, most.0), height.clamp(MIN_HEIGHT, most.1));
+            let n = width as u64 * height as u64;
             // It'll take focus, and a popup doesn't hold up a window.
             self.dismiss_popup(out);
             let allocated: u64 = self.windows.iter().map(Window::charged).sum();
@@ -1100,6 +1102,13 @@ impl Server {
                     Message::Created { width, height }
                 },
             ));
+            if (width, height) != requested {
+                out.push(Self::delivery(
+                    self.windows.last().unwrap(),
+                    p.serial,
+                    Message::Adjusted { what: Adjustment::Size, width, height },
+                ));
+            }
             self.raise(id);
             self.set_focus(Some(id), out);
             if self.closing_apps && self.launcher_owns(client) {
@@ -1200,13 +1209,17 @@ impl Server {
                 if w.pending.is_some() {
                     return Err(Fault::Unknown);
                 }
-                if min_width < MIN_WIDTH
-                    || min_height < MIN_HEIGHT
-                    || (!mobile && (min_width > w.front.width() || min_height > w.front.height()))
-                {
-                    return Err(Fault::Geometry);
+                // A minimum below a window's smallest is raised to it, and one larger than the window lowered to the
+                // window's size, which the client is told.
+                let (mut width, mut height) = (min_width.max(MIN_WIDTH), min_height.max(MIN_HEIGHT));
+                if !mobile {
+                    width = width.min(w.front.width().max(MIN_WIDTH));
+                    height = height.min(w.front.height().max(MIN_HEIGHT));
                 }
-                w.min_size = Some((min_width, min_height));
+                if (width, height) != (min_width, min_height) {
+                    out.push(Self::delivery(w, p.serial, Message::Adjusted { what: Adjustment::Minimum, width, height }));
+                }
+                w.min_size = Some((width, height));
                 let area = w.area();
                 self.add_damage(area);
             }

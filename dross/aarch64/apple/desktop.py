@@ -359,6 +359,11 @@ def main():
             entry = tarfile.TarInfo('usr/lib/dross/firmware/wifi-4387.bin')
             entry.mode, entry.size = 0o444, len(wifi_firmware)
             archive.addfile(entry, io.BytesIO(wifi_firmware))
+        if camera_record:
+            # The ISP firmware's sensor calibration, read by apple-isp at init's `@/usr/lib/...=calibration`.
+            entry = tarfile.TarInfo(CAMERA_CALIBRATION[1:])
+            entry.mode, entry.size = 0o444, len(camera_calibration)
+            archive.addfile(entry, io.BytesIO(camera_calibration))
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,

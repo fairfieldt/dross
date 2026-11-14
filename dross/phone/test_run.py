@@ -57,8 +57,8 @@ class RunTests(unittest.TestCase):
         status, said = self.boot(fake)
         self.assertEqual(status, 0)
         self.assertEqual(fake.commands, [['boot', str(self.image)]])
-        self.assertIn('look at the screen', said)
-        self.assertIn('Vol Up + Vol Down + Power', said)
+        self.assertIn('display capture', said)
+        self.assertIn('authorized ADB', said)
 
     def test_failed_boot_ends_the_session_while_usb_answers(self):
         fake = FakeFastboot(boot_code=1)
@@ -67,7 +67,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual(fake.commands, [['boot', str(self.image)], ['reboot', 'bootloader']])
         self.assertIn('new session', said)
 
-    def test_failed_boot_with_usb_gone_asks_for_the_keys(self):
+    def test_failed_boot_with_usb_gone_asks_to_inspect(self):
         class DropsOnFailure(FakeFastboot):
             def __call__(self, command, **kwargs):
                 result = super().__call__(command, **kwargs)
@@ -78,14 +78,14 @@ class RunTests(unittest.TestCase):
         status, said = self.boot(fake)
         self.assertEqual(status, 1)
         self.assertEqual(fake.commands, [['boot', str(self.image)]])
-        self.assertIn('keys', said)
+        self.assertIn('USB has dropped', said)
 
-    def test_bootloader_that_does_not_come_back_asks_for_the_keys(self):
+    def test_bootloader_that_does_not_come_back_asks_to_inspect(self):
         fake = FakeFastboot(boot_code=1, comes_back=False)
         status, said = self.boot(fake)
         self.assertEqual(status, 1)
-        self.assertIn('did not come back', said)
-        self.assertIn('keys', said)
+        self.assertIn('did not return', said)
+        self.assertIn('Inspect the display', said)
 
     def test_okay_with_usb_still_up_ends_the_session(self):
         fake = FakeFastboot(drops_after_boot=False)
