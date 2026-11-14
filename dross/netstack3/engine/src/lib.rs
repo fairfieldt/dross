@@ -145,7 +145,9 @@ impl<I> From<netstack3_tcp::TcpSocketInfo<I>> for TcpInfo {
                 Ca::Loss => 4,
             },
             rto_us: us(info.rto),
-            rtt_us: us(info.rtt),
+            // A round trip netd measures within one pass of its loop (loopback) reads 0; Linux reports a sampled
+            // one as at least 1, and 0 means none yet, which is what programs take it to mean.
+            rtt_us: info.rtt.map_or(0, |rtt| (rtt.as_micros().min(u32::MAX as u128) as u32).max(1)),
             rttvar_us: us(info.rtt_var),
             snd_mss,
             rcv_mss: info.rcv_mss.unwrap_or(0),

@@ -69,7 +69,7 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=
               'soak_minutes': f' %minutes={soak_minutes}' if soak else '',
               'soak_separate': ' @soaknet=native/network @soakresolver=native/resolver' if soak and separate else '',
               # It first measures the microphones itself, then a client does through the service.
-              'mic_mode': (f' %mode=check %ms={mic_check} %verbose=1' + (' %restart-check=1' if mic_restart else ''))
+              'mic_mode': f' %mode=check %ms={mic_check} %verbose=1'
                           if mic_check is not None else '', 'mic_ms': mic_check,
               'dcp': dcp or '', 'quake_demo': quake_demo, 'browser_url': browser_url, 'screenshot_port': screenshot_port,
               'observe_ms': observe * 1000, 'root_prefix': PREFIX, 'camera_settings': camera_settings or '',

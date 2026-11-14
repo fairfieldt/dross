@@ -609,7 +609,11 @@ under the run's primary results.
   microphone rule is refused. The microphones are powered only while a session captures; checks log levels and a
   spectrum and keep no audio. Evidence: `results/apple-m2/mic/run-2/acceptance.md`. See
   [the owner's notes](../../user/apple-aop/README.md).
-- [ ] Microphone processing (beamforming, gain) and an application that records; the tray's indicator.
+- [x] The microphone owner restarts on a running system. Mic run 5: `initctl restart apple-aop` hands the running
+  AOP, its DMA domain and 16 buffers to the next run in 24 ms, and a capture through the service passes after it.
+  A halted AOP does not start again, so a restart never halts it. Evidence: `results/apple-m2/mic/run-5/result.md`.
+- [ ] Microphone processing (beamforming, gain); a recording made in the Recorder app on hardware; a shell
+  program's capture after the user's answer to the permission prompt.
 - [ ] Capture, cancellation and latency. Playback, mixing and application
   streams are done (above).
 

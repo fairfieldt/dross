@@ -20,6 +20,9 @@ pub fn remote_traffic() {
     }
     let channel = POWER_REQUEST.load(Ordering::Acquire);
     if channel != 0 {
+        if last == 0 {
+            crate::println!("unixd: remote login reported to powerd");
+        }
         let _ = dross_rt::sys::channel_write(dross_rt::Handle(channel), b"here", &[]);
     }
 }
