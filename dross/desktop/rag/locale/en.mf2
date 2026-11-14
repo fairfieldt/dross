@@ -75,6 +75,13 @@ heading_other = {{Other}}
 # The window (1.3). The title is the group's name, then the program's.
 window_title = {{{$group} - Rag}}
 
+# The small layout's top bar (1.13). The Groups page is the program itself, so the bar
+# says what the window title does without a group in front of it. Back and the menu are
+# named for what they are; neither is drawn with the word on it.
+bar_groups = {{Rag}}
+bar_back = {{Back}}
+bar_menu = {{Menu}}
+
 # The sort row (1.5). The words are the option a person chooses; the `param` of the same
 # name is what is sent. `best` is the front page's own start (1.5).
 sort = {{Sort}}
@@ -84,7 +91,9 @@ sort_top = {{Top}}
 sort_rising = {{Rising}}
 sort_best = {{Best}}
 
-# Over what period Top counts.
+# Over what period Top counts. `top_period` is the name of the choice, which a phone's
+# sort menu puts beside the sorts; the others are its lines.
+top_period = {{Past}}
 top_hour = {{Past hour}}
 top_day = {{Today}}
 top_week = {{This week}}

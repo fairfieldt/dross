@@ -41,7 +41,7 @@ pub fn entries(menu: Menu, labels: Labels) -> Vec<MenuEntry> {
     if menu == Menu::File {
         // The accounts come first: they're what the window is about, and the rest of File
         // is where the program itself is (1.11).
-        let mut accounts = Vec::from([accounts_line(Vec::new(), None)]);
+        let mut accounts = Vec::from([account_line(Vec::new(), None)]);
         accounts.append(&mut out);
         out = accounts;
     }
@@ -49,7 +49,7 @@ pub fn entries(menu: Menu, labels: Labels) -> Vec<MenuEntry> {
 }
 
 /// A line with the table's words on it.
-fn labeled(command: Command, words: oscar_ui::Msg) -> MenuEntry {
+pub fn labeled(command: Command, words: oscar_ui::Msg) -> MenuEntry {
     super::keys::labeled(command, words)
 }
 
@@ -76,7 +76,7 @@ pub fn accounts(names: &[String], chosen: Option<usize>, signed_in: bool) -> Vec
 
 /// The File menu with its accounts: the one place a menu holds something the table can't,
 /// because what's in it is what the server says (1.11).
-fn accounts_line(names: Vec<String>, chosen: Option<usize>) -> MenuEntry {
+pub fn account_line(names: Vec<String>, chosen: Option<usize>) -> MenuEntry {
     MenuEntry::Item(MenuItem::new(m::account(), ACCOUNT_FIRST).submenu(accounts(
         &names,
         chosen,
