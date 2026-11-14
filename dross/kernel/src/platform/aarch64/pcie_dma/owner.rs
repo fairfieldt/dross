@@ -10,10 +10,24 @@ use super::core::{Backend,Engine,Lease,SCOPE};
 pub trait Boundary:Sync{fn cold_supported(&self)->bool{false}fn available(&self)->bool{true}fn closed(&self);
 /// After a proven release: reopen fault custody and the interrupt scope for the next owner; false keeps them closed.
 fn released(&self)->bool{false}
-/// What became of a View's last close: released for the next owner (true: the release stopped link training and
-/// saw the link go down; false: training already read stopped), or kept sealed (the error says why).
-fn release_report(&self,_result:Result<bool,Error>){}
+/// What became of a View's last close, or of a dependent's ack: released for the next owner, waiting for the
+/// dependent, or kept sealed (the error says why).
+fn release_report(&self,_result:Result<Released,Error>){}
+/// A release's first half is done (DMA stopped at the bridge, the link still up): signal the function another
+/// process owns (Bluetooth) to stop touching its BARs. True if a live dependent was signalled; the release then
+/// finishes at its ack (`Group::finish_release`) or once it has died.
+fn dependent_signal(&self)->bool{false}
 fn faulted(&self,source:u32);fn qualified(&self)->Result<(),Error>;fn cold_closed(&self){}fn cold_faulted(&self,_source:u32){}fn cold_passive_word(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}fn cold_topology_word(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}fn cold_evidence(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}}
+/// How a release ended.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Released{
+    /// Released; this release stopped link training and saw the link go down.
+    LinkStopped,
+    /// Released; training already read stopped.
+    AlreadyStopped,
+    /// The first half is done; the dependent was signalled and the group waits for it.
+    Waiting,
+}
 struct NoBoundary;static NO_BOUNDARY:NoBoundary=NoBoundary;
 impl Boundary for NoBoundary{fn cold_supported(&self)->bool{true}fn released(&self)->bool{true}fn closed(&self){}fn faulted(&self,_:u32){}fn qualified(&self)->Result<(),Error>{Ok(())}}
 /// `process` is whoever uses the lease now. A map-capable owner's death detaches it (an empty Weak) instead of
@@ -25,10 +39,11 @@ struct Owner{process:Mutex<Weak<Process>>,lease:Arc<Lease>}
 /// Owners per boot: the first claim and one per proven release. Each generation has its own write-once slot, so
 /// the fault and death paths read the owner without a lock.
 pub const OWNERS:usize=32;
-pub struct Group<B:Backend>{claimed:AtomicBool,cold:AtomicBool,faulted:AtomicBool,owners:[Once<Owner>;OWNERS],current:AtomicUsize,engine:Mutex<Engine<B>>,boundary:&'static dyn Boundary}
+/// `pending`: a release waits for its dependent (`Released::Waiting`).
+pub struct Group<B:Backend>{claimed:AtomicBool,cold:AtomicBool,faulted:AtomicBool,pending:AtomicBool,owners:[Once<Owner>;OWNERS],current:AtomicUsize,engine:Mutex<Engine<B>>,boundary:&'static dyn Boundary}
 impl<B:Backend> Group<B>{
     pub fn new(engine:Engine<B>)->Self{Self::with_boundary(engine,&NO_BOUNDARY)}
-    pub fn with_boundary(engine:Engine<B>,boundary:&'static dyn Boundary)->Self{Self{claimed:AtomicBool::new(false),cold:AtomicBool::new(false),faulted:AtomicBool::new(false),owners:[const{Once::new()};OWNERS],current:AtomicUsize::new(0),engine:Mutex::new(engine),boundary}}
+    pub fn with_boundary(engine:Engine<B>,boundary:&'static dyn Boundary)->Self{Self{claimed:AtomicBool::new(false),cold:AtomicBool::new(false),faulted:AtomicBool::new(false),pending:AtomicBool::new(false),owners:[const{Once::new()};OWNERS],current:AtomicUsize::new(0),engine:Mutex::new(engine),boundary}}
     fn owner(&self)->Option<&Owner>{self.owners.get(self.current.load(Ordering::Acquire))?.get()}
     /// The lease epoch of the current generation (the Engine's `generation`).
     pub fn generation(&self)->u64{self.current.load(Ordering::Acquire)as u64+1}
@@ -66,19 +81,38 @@ impl<B:Backend> Group<B>{
     /// Proven release, after the current owner's View closed: never for the one-use cold owner or after any fault
     /// event; the Engine proves the stop and frees the tables (core.rs `release`), the boundary reopens fault
     /// custody and the interrupt scope, and only then may the next generation claim. Anything short keeps the seal.
+    /// A function owned by another process (Bluetooth) must stop touching its BARs before the link goes down: if
+    /// one is registered, the release stops after its first half (DMA stopped at the bridge, the DART reset, the link
+    /// still up), signals it, and finishes at its ack or once it has died (`finish_release`). No ack keeps the seal
+    /// with the link up, which is what that process expects.
     fn release(&self,lease:&Lease){
         let result=(||{
             if self.cold.load(Ordering::Acquire)||self.faulted.load(Ordering::Acquire){return Err(Error::AccessDenied)}
-            let index=self.current.load(Ordering::Acquire);
             // The last generation's group stays sealed until a reboot (the report says so once, at that close).
-            if index+1>=OWNERS{return Err(Error::NoResources)}
+            if self.current.load(Ordering::Acquire)+1>=OWNERS{return Err(Error::NoResources)}
             if !self.owner().is_some_and(|o|o.lease.owner==lease.owner&&o.lease.epoch==lease.epoch){return Err(Error::AccessDenied)}
-            let stopped_here={let mut engine=self.engine.try_lock().ok_or(Error::Busy)?;engine.release(lease)?};
-            if self.faulted.load(Ordering::Acquire)||!self.boundary.released(){return Err(Error::AccessDenied)}
-            self.current.store(index+1,Ordering::Release);self.claimed.store(false,Ordering::Release);Ok(stopped_here)
+            {let mut engine=self.engine.try_lock().ok_or(Error::Busy)?;engine.release_stop(lease)?;}
+            if self.boundary.dependent_signal(){self.pending.store(true,Ordering::Release);return Ok(Released::Waiting)}
+            self.finish(lease)
         })();
         self.boundary.release_report(result);
     }
+    /// The dependent acked, or died with no thread left: finish a waiting release.
+    pub fn finish_release(&self)->Result<(),Error>{
+        if !self.pending.swap(false,Ordering::AcqRel){return Err(Error::InvalidArgs)}
+        let result=self.owner().ok_or(Error::NotFound).and_then(|o|{let lease=o.lease.clone();self.finish(&lease)});
+        self.boundary.release_report(result);
+        result.map(|_|())
+    }
+    fn finish(&self,lease:&Lease)->Result<Released,Error>{
+        if self.faulted.load(Ordering::Acquire){return Err(Error::AccessDenied)}
+        let index=self.current.load(Ordering::Acquire);
+        let stopped_here={let mut engine=self.engine.try_lock().ok_or(Error::Busy)?;engine.release_finish(lease)?};
+        if self.faulted.load(Ordering::Acquire)||!self.boundary.released(){return Err(Error::AccessDenied)}
+        self.current.store(index+1,Ordering::Release);self.claimed.store(false,Ordering::Release);
+        Ok(if stopped_here{Released::LinkStopped}else{Released::AlreadyStopped})
+    }
+    pub fn release_pending(&self)->bool{self.pending.load(Ordering::Acquire)}
     fn run<T>(&self,lease:&Lease,f:impl FnOnce(&mut Engine<B>)->Result<T,Error>)->Result<T,Error>{
         let (result,sealed)={let mut engine=self.engine.lock();let result=f(&mut engine);(result,engine.phase()==super::core::Phase::Sealed)};
         if sealed{lease.close();if self.cold.load(Ordering::Acquire){self.boundary.cold_closed()}else{self.boundary.closed();}}
