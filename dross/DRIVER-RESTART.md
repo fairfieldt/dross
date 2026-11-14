@@ -133,7 +133,42 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
 to `/tmp/services/NAME` over SSH and waits for init's `service NAME: start N, shipped` line in the kernel log.
 `/tmp` is RAM, so a reboot returns to the image's build; shipping the previous build is the rollback.
 
-### 6. Honest exceptions
+### 6. Init control: `initctl` from a root shell
+
+Every image's init serves a control channel on a thread of its own (user/init/src/control.rs). unixd exposes it as
+`/dev/initctl` (uid 0, 0600; anyone else gets EACCES) and the root carries `/usr/bin/initctl`
+(unix/probe/initctl.c), so a root shell over SSH can:
+
+- `initctl list`: every `service`, `native` and `start` line's program: number, kind, process id, state
+  (running, waiting, stopping, stopped, exited, halted), starts, last exit code, and whether the run is a shipped
+  build.
+- `initctl stop NAME|NUMBER`: a service is stopped as for a shipped build (`stop`, its handoff kept for the next
+  start, `%stop-ms`, then terminated) and stays stopped until `initctl start` or `initctl restart`. Any other
+  program is terminated and not started again; this is the way to end a native process, which a shell's `kill`
+  can't reach. A name two programs share is refused; use the number.
+- `initctl restart NAME|NUMBER` / `initctl start NAME|NUMBER`: services only. A service halted for the session's
+  end is refused.
+- `initctl reset [--power-off]`: restarts (or powers off) without waiting for the session's end or any drain. The
+  control thread answers first, then finishes the disks (the kernel bounds this), asks powerd for 1.9 s on its own
+  route, and if the machine is still running 2 s after powerd accepted (or powerd refused or did not answer), the
+  kernel resets it (SYSTEM_RESET; on Apple it ends in the watchdog; with `--power-off`, the exit init's own end
+  uses). Each step is in the kernel log as `initctl: ...`. It works while init's main thread is stuck in a
+  session end, as on hallow when a graphics drain failed and the session end never asked for the restart.
+
+Wiring: init gives unixd the channel whenever the image has unixd; nothing in init.conf. powerd's route is
+`@initctl-power=system/initctl` on powerd's line, beside its `smc-system` (init makes the channel; hallow's
+graph has it). powerd takes one platform request per boot: a forced request runs the action it names, whatever the
+session chose, and after the session end's request it is refused and the kernel resets. Without powerd the
+kernel resets at once. init_conf_check holds `initctl-power` to one taker, powerd, as `system/initctl`.
+
+The protocol (dross_rt::initctl) is one 64-byte request per open and 96-byte records back; anything else is
+refused. Requests are served one at a time: a service stop can hold the next request for its `%stop-ms`.
+
+Test: user/init/tools/test-initctl-vm.py (AArch64 QEMU under HVF) wedges a session end the way hallow's was (a
+graphics owner that never answers the drain) and, from a root script, lists, stops and restarts a service, ends a
+native program and resets the guest through powerd's route and the kernel while the session end is still stuck.
+
+### 7. Honest exceptions
 
 - **The driver carrying the link.** Restarting apple-usbd (M2: USB Ethernet), ethd (indite), usbd (Deck: USB
   Ethernet), dwc3d (phones: USB console and SSH), virtiod (aarch64 QEMU) or the Wi-Fi owner when it is the only

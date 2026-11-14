@@ -62,6 +62,10 @@ func serve(addr string) {
 }
 
 func socks(proxy, target string) (net.Conn, error) {
+	// "direct": no proxy, as with a TUN device, where the name is MagicDNS's.
+	if proxy == "direct" {
+		return net.DialTimeout("tcp4", target, 10*time.Second)
+	}
 	host, ps, err := net.SplitHostPort(target)
 	if err != nil {
 		return nil, err

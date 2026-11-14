@@ -112,6 +112,28 @@ class Capacities(unittest.TestCase):
         conf = 'channel fs\nmount fs /disk\nnative fsd @fs=service\nservice x %shipped=/disk/x\n'
         self.assertIn('nothing waits for its server', ' '.join(checker.check(conf)))
 
+    def test_the_initctl_power_route(self):
+        # A root shell's `initctl reset` asks powerd through init's own channel (desktop/oscar/platforms/hallow.toml).
+        powerd = '@poweradmin=services/broker-admin'
+        self.assertIn(powerd, HALLOW)
+        wired = HALLOW.replace(powerd, powerd + ' @initctl-power=system/initctl')
+        self.assertEqual(checker.check(wired), [])
+        # One end: a second taker would find none at boot.
+        errors = checker.check(wired + 'native other @initctl-power=system/initctl\n')
+        self.assertTrue(any('initctl-power has one end' in e for e in errors), errors)
+        # Only powerd takes it, by that name, and only with its route to the SMC owner.
+        self.assertIn('it is powerd\'s `system/initctl`', ' '.join(checker.check('native other @initctl-power=system/initctl\n')))
+        self.assertIn('it is powerd\'s', ' '.join(checker.check(HALLOW.replace(powerd, powerd + ' @initctl-power=system'))))
+        self.assertIn('no `smc-system` route', ' '.join(checker.check('service powerd @initctl-power=system/initctl\n')))
+        self.assertEqual(checker.check('channel s\nservice powerd @s=smc-system @initctl-power=system/initctl\n'), [])
+        # init makes it: a `channel` line of the same name would be another channel.
+        self.assertIn('init makes this channel itself', ' '.join(checker.check('channel initctl-power\n' + wired)))
+
+    def test_init_made_channels_have_one_end(self):
+        line = 'native x @unix-grants=shell-grants\n'
+        self.assertEqual(checker.check(line), [])
+        self.assertIn('unix-grants has one end', ' '.join(checker.check(line + line)))
+
     def test_channel_sender_count(self):
         self.assertTrue(checker.check(f'channel c {checker.limits()["CHANNEL_SENDERS"] + 1}\n'))
 

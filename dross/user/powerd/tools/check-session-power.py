@@ -16,7 +16,7 @@ from module import compact
 from pack import pack
 
 CASES = {'menu-restart': 'Restart', 'menu-off': 'PowerOff', 'button': 'PowerOff', 'lid': 'PowerOff',
-         'lid-button': 'Restart', 'unix-poweroff': 'PowerOff', 'unix-reboot': 'Restart'}
+         'lid-button': 'Restart', 'unix-poweroff': 'PowerOff', 'unix-reboot': 'Restart', 'stuck-end': 'Restart'}
 
 
 def main():
@@ -86,7 +86,7 @@ panic = "abort"
                                   stderr=subprocess.STDOUT) as child:
                 selector = selectors.DefaultSelector()
                 selector.register(child.stdout, selectors.EVENT_READ)
-                while time.monotonic() - started < 30 and child.poll() is None:
+                while time.monotonic() - started < (90 if case == 'stuck-end' else 30) and child.poll() is None:
                     if selector.select(0.1):
                         output.extend(os.read(child.stdout.fileno(), 65536))
                 if child.poll() is None:
@@ -99,11 +99,15 @@ panic = "abort"
             acknowledged = 'power: platform Restart: Ok(CommandAcknowledged)'
             wanted = [f'session-power CPU: {case} participant ', f'powerd: {action} status=CommandAcknowledged', acknowledged,
                       'system: exit requested by production-init']
+            if case == 'stuck-end':
+                # init never asks: powerd acts after its bound, and the model SMC doesn't stop the guest.
+                wanted = [f'session-power CPU: {case} participant ', 'powerd: the session end did not finish in 60 s; Restart without it',
+                          f'powerd: {action} status=CommandAcknowledged']
             missing = [marker for marker in wanted if marker not in text]
             sequence = next((line for line in text.splitlines() if 'SMC sequence' in line), '')
             if not sequence.endswith('PASS'):
                 missing.append('sequence PASS')
-            if not missing and text.find('system: exit requested') < text.find(acknowledged):
+            if not missing and case != 'stuck-end' and text.find('system: exit requested') < text.find(acknowledged):
                 missing.append('kernel exit after the acknowledgement')
             print(f'{case} cpus={cpus}: {"PASS" if not missing else "FAIL " + repr(missing)}', flush=True)
             if missing:

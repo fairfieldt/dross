@@ -7,6 +7,7 @@ pub mod files;
 pub mod locks;
 pub mod mount;
 mod multiplex;
+pub mod links;
 pub mod net;
 pub mod netlink;
 mod processes;
@@ -15,6 +16,7 @@ pub mod pty;
 mod ramfs_quota;
 pub mod signals;
 pub mod timerfd;
+pub mod tun;
 pub mod vfs;
 
 pub use signals::ThreadSignals;

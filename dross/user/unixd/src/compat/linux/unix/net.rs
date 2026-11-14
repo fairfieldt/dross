@@ -17,6 +17,17 @@ pub fn register(channel: Arc<ChannelEnd>) -> Result<(), dross_abi::Error> {
     *service = Some(channel);
     Ok(())
 }
+/// A new channel to netd's ONET service: `ONET`, `kind` and three zero bytes, then `payload`, with the other end. This end.
+pub(super) fn open(kind: u8, payload: &[u8]) -> Result<Arc<ChannelEnd>, Errno> {
+    let service = SERVICE.lock().clone().ok_or(EAFNOSUPPORT)?;
+    let (endpoint, b) = ChannelEnd::try_pair().map_err(|_| ENOMEM)?;
+    let mut request = alloc::vec![b'O', b'N', b'E', b'T', kind, 0, 0, 0];
+    request.extend_from_slice(payload);
+    service
+        .write(Message::new(request, alloc::vec![Entry::new(Object::Channel(b))]))
+        .map_err(|_| EAGAIN)?;
+    Ok(endpoint)
+}
 /// What SO_SNDBUF and SO_RCVBUF read as before a program sets them: netd's TCP window, 1 MiB.
 const BUFFER_DEFAULT: u64 = 1 << 20;
 /// SO_SNDBUF, SO_RCVBUF and their FORCE forms: which of `Socket::buffers`.
@@ -97,6 +108,9 @@ pub struct Socket {
     /// SO_SNDBUF and SO_RCVBUF as a program set them, or zero. netd sizes its own windows (up to `BUFFER_DEFAULT`);
     /// these read back doubled, as on Linux, so programs that set them (iperf3) go on.
     buffers: [AtomicU64; 2],
+    /// SO_MARK, which root may set. Only policy routing reads a mark, and netd has none, so it changes nothing, as on a
+    /// Linux machine without fwmark rules; tailscaled marks its own sockets this way when it runs with a TUN device.
+    mark: core::sync::atomic::AtomicU32,
     kind: Kind,
     /// Anything but TCP: whole messages, each sent to and received from an address.
     datagram: bool,
@@ -113,7 +127,7 @@ impl Drop for Guard<'_> {
     }
 }
 impl Socket {
-    fn with_endpoint(endpoint: Arc<ChannelEnd>, kind: Kind) -> Self {
+    pub(super) fn with_endpoint(endpoint: Arc<ChannelEnd>, kind: Kind) -> Self {
         Self {
             endpoint,
             busy: WaitCell::new(false),
@@ -122,6 +136,7 @@ impl Socket {
             write_timeout: AtomicU64::new(0),
             options: core::sync::atomic::AtomicU32::new(0),
             buffers: [AtomicU64::new(0), AtomicU64::new(0)],
+            mark: core::sync::atomic::AtomicU32::new(0),
             kind,
             datagram: kind != Kind::Tcp,
             peer: Mutex::new(None),
@@ -133,23 +148,25 @@ impl Socket {
         matches!(self.kind, Kind::Ping | Kind::Raw)
     }
     fn new(kind: Kind) -> Result<Arc<Self>, Errno> {
-        let service = SERVICE.lock().clone().ok_or(EAFNOSUPPORT)?;
-        let (endpoint, b) = ChannelEnd::try_pair().map_err(|_| ENOMEM)?;
-        service
-            .write(Message::new(
-                match kind {
-                    Kind::Tcp => b"ONET\x01\0\0\0".to_vec(),
-                    Kind::Udp => b"ONET\x02\0\0\0".to_vec(),
-                    Kind::Ping | Kind::Raw => b"ONET\x03\0\0\0".to_vec(),
-                },
-                alloc::vec![Entry::new(Object::Channel(b))],
-            ))
-            .map_err(|_| EAGAIN)?;
+        let endpoint = open(
+            match kind {
+                Kind::Tcp => 1,
+                Kind::Udp => 2,
+                Kind::Ping | Kind::Raw => 3,
+            },
+            &[],
+        )?;
         let socket = Arc::new(Self::with_endpoint(endpoint, kind));
         socket.rpc(0, &[])?;
         Ok(socket)
     }
-    fn rpc(&self, op: u32, bytes: &[u8]) -> Result<Message, Errno> {
+    pub(super) fn endpoint(&self) -> &Arc<ChannelEnd> {
+        &self.endpoint
+    }
+    pub(super) fn dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+    pub(super) fn rpc(&self, op: u32, bytes: &[u8]) -> Result<Message, Errno> {
         if self.dead.load(Ordering::Acquire) {
             return Err(5);
         }
@@ -378,6 +395,8 @@ pub(super) struct Interface {
     pub prefix: u8,
     pub mtu: u32,
     pub address: [u8; 4],
+    /// The default route's next hop, zero if none.
+    pub gateway: [u8; 4],
 }
 pub(super) fn interface() -> Option<Interface> {
     let reply = Socket::new(Kind::Udp).ok()?.rpc(14, &[]).ok()?;
@@ -388,6 +407,7 @@ pub(super) fn interface() -> Option<Interface> {
         prefix: info[7],
         mtu: u32::from_le_bytes(info[8..12].try_into().ok()?),
         address: info[12..16].try_into().ok()?,
+        gateway: info[16..20].try_into().ok()?,
     })
 }
 fn get(p: &Process, fd: u64) -> Result<Arc<Socket>, Errno> {
@@ -621,6 +641,16 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     socket.options.fetch_and(!bit, Ordering::Relaxed);
                 }
                 Ok(0)
+            } else if (a[1], a[2]) == (1, 36) {
+                // SO_MARK
+                if state(p).credentials.lock().uid[1] != 0 {
+                    return Err(EPERM);
+                }
+                if a[4] < 4 {
+                    return Err(EINVAL);
+                }
+                socket.mark.store(read_u32(p, a[3])?, Ordering::Relaxed);
+                Ok(0)
             } else {
                 Err(92)
             }
@@ -648,6 +678,8 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     0 => BUFFER_DEFAULT as u32,
                     set => (set * 2).min(u64::from(u32::MAX)) as u32,
                 }
+            } else if a[1] == 1 && a[2] == 36 {
+                socket.mark.load(Ordering::Relaxed)
             } else if a[1] == 1 && a[2] == 39 {
                 2
             } else if a[1] == 1 && a[2] == 38 {

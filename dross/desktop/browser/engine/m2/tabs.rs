@@ -39,6 +39,9 @@ pub struct Delegate {
     admission: RefCell<Option<(u64, Admission<WebViewDocumentId>)>>,
     admitted_document: Cell<Option<WebViewDocumentId>>,
     admission_commit: Cell<Option<WebViewDocumentId>>,
+    /// When the current load started, until its first frame has been reported.
+    load_started: Cell<Option<std::time::Instant>>,
+    frame_reported: Cell<bool>,
 }
 
 impl Delegate {
@@ -65,6 +68,8 @@ impl Delegate {
             admission: RefCell::new(None),
             admitted_document: Cell::new(None),
             admission_commit: Cell::new(None),
+            load_started: Cell::new(None),
+            frame_reported: Cell::new(false),
         }
     }
     fn update_input_document(&self, document: Option<WebViewDocumentId>) {
@@ -98,6 +103,10 @@ impl WebViewDelegate for Delegate {
         );
     }
     fn notify_new_frame_ready(&self, _: WebView) {
+        if let Some(started) = self.load_started.get().filter(|_| !self.frame_reported.get()) {
+            self.frame_reported.set(true);
+            println!("browser: load frame tab={} ms={}", self.snapshot.borrow().id.0, started.elapsed().as_millis());
+        }
         self.has_frame.set(true);
         self.redraw.set(true);
     }
@@ -137,7 +146,18 @@ impl WebViewDelegate for Delegate {
                     .expect("browser terminal load counter exhausted"),
             );
         }
-        println!("browser: load={status:?} tab={}", snapshot.id.0);
+        if status == LoadStatus::Started {
+            self.load_started.set(Some(std::time::Instant::now()));
+            self.frame_reported.set(false);
+        }
+        match self.load_started.get() {
+            Some(started) if status != LoadStatus::Started => println!(
+                "browser: load={status:?} tab={} ms={}",
+                snapshot.id.0,
+                started.elapsed().as_millis()
+            ),
+            _ => println!("browser: load={status:?} tab={}", snapshot.id.0),
+        }
     }
     fn notify_page_title_changed(&self, _: WebView, title: Option<String>) {
         let mut snapshot = self.snapshot.borrow_mut();

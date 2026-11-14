@@ -58,6 +58,11 @@ pub fn interrupt_of(node: &fdt::node::FdtNode<'_, '_>) -> Option<u32> {
 pub fn interrupt_named(node: &fdt::node::FdtNode<'_, '_>, name: &str) -> Option<u32> {
     let names = node.property("interrupt-names")?.value;
     let index = names.split(|&b| b == 0).position(|n| n == name.as_bytes())?;
+    interrupt_at(node, index)
+}
+
+/// A node's `index`th interrupt (three cells each, as `interrupt_of` reads the first).
+pub fn interrupt_at(node: &fdt::node::FdtNode<'_, '_>, index: usize) -> Option<u32> {
     let cells = node.property("interrupts")?.value;
     let word = |at: usize| Some(u32::from_be_bytes(cells.get(at..at + 4)?.try_into().ok()?));
     let at = index * 12;
@@ -254,7 +259,11 @@ fn mtp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     assert!(mailbox.compatible().is_some_and(|c| c.all().any(|s| s == "apple,asc-mailbox-v4")));
     // RTKit management and log messages raise this level interrupt while the inbox holds any;
     // with it the owner sleeps instead of polling the mailbox.
-    let mailbox_irq = interrupt_named(&mailbox, "recv-not-empty");
+    // Trees without interrupt-names list an ASC mailbox's four in the binding's order: send-empty,
+    // send-not-empty, recv-empty, recv-not-empty (J413's MTP mailbox).
+    let mailbox_irq = interrupt_named(&mailbox, "recv-not-empty").or_else(|| {
+        (mailbox.property("interrupts").map(|p| p.value.len()) == Some(48)).then(|| interrupt_at(&mailbox, 3)).flatten()
+    });
     let Some(dock) = find("apple,t8112-dockchannel") else { return; };
     let Some(hid) = dock.children().find(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,dockchannel-hid"))) else { return; };
     let mut registers = mtp.reg().expect("MTP registers");

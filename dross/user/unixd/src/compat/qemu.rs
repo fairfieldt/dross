@@ -28,6 +28,32 @@ fn end_session(reason: &str, power_off: bool) {
         let _ = dross_rt::sys::park(&word, 0, dross_rt::FOREVER);
     }
 }
+/// init's control channel (`initctl`), served to root as /dev/initctl (dross_rt::initctl).
+static INITCTL: AtomicU32 = AtomicU32::new(0);
+pub fn initialize_initctl(channel: dross_rt::Handle) {
+    assert_eq!(INITCTL.swap(channel.0, Ordering::AcqRel), 0);
+}
+pub fn initctl_available() -> bool {
+    INITCTL.load(Ordering::Acquire) != 0
+}
+/// A new connection to init's control thread for process `pid`: init is sent one end, the caller gets the other.
+pub fn initctl_connect(pid: u32) -> Option<dross_rt::Handle> {
+    use dross_rt::sys;
+    let channel = dross_rt::Handle(INITCTL.load(Ordering::Acquire));
+    if channel.0 == 0 {
+        return None;
+    }
+    let (ours, theirs) = sys::channel_create().ok()?;
+    let mut message = [0u8; 8];
+    message[..4].copy_from_slice(dross_rt::initctl::CONNECT);
+    message[4..].copy_from_slice(&pid.to_le_bytes());
+    if sys::channel_write(channel, &message, &[theirs]).is_err() {
+        let _ = sys::close(ours);
+        let _ = sys::close(theirs);
+        return None;
+    }
+    Some(ours)
+}
 /// The user's session, for a program that opens a reach's device node (dross_rt::shell_grant).
 static GRANT_REQUEST: AtomicU32 = AtomicU32::new(0);
 static GRANT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -41,21 +67,31 @@ pub fn initialize_grants(channel: dross_rt::Handle) {
 /// No session, a refusal and no answer in time are all a refusal here.
 /// The shell's `open NAME`: asks the user's session to start an app, on the same channel and turn as a grant.
 /// The launcher's status, or None with no session or no answer in time.
+/// How long `open` waits for the launcher to say whether the app started: longer than a large program's first load
+/// from a USB disk (Rag's 43 MB took 12 s).
+const OPEN_MS: u64 = 60_000;
+
+/// Asks the user's session to start an app (`open APP`, desktop/oscar/open.sh): the launcher's answer, 0 if it started.
+/// None: no session to ask. `Error::TimedOut`: no answer within OPEN_MS. One open at a time; a second waits its turn.
 pub fn request_open(app: &str, command: &str, pid: u32) -> Option<i32> {
     use dross_rt::{shell_grant, sys};
     let channel = dross_rt::Handle(GRANT_REQUEST.load(Ordering::Acquire));
     if channel.0 == 0 {
         return None;
     }
-    let _turn = GRANT_TURN.try_lock()?;
+    let _turn = GRANT_TURN.lock();
     let id = GRANT_ID.fetch_add(1, Ordering::Relaxed);
     let request = shell_grant::Request { kind: shell_grant::Kind::Open, id, pid, reach: app.into(), command: command.into() };
     sys::channel_write(channel, &request.encode(), &[]).ok()?;
-    let until = sys::after_ms(10_000);
+    let until = sys::after_ms(OPEN_MS);
     loop {
         let mut bytes = [0u8; 16];
         let mut handles = [dross_rt::Handle(0); 2];
-        let (length, count) = sys::channel_read(channel, &mut bytes, &mut handles, until).ok()?;
+        let (length, count) = match sys::channel_read(channel, &mut bytes, &mut handles, until) {
+            Ok(read) => read,
+            Err(dross_rt::Error::TimedOut) => return Some(dross_rt::Error::TimedOut as i32),
+            Err(_) => return None,
+        };
         for handle in &handles[..count] {
             let _ = sys::close(*handle);
         }

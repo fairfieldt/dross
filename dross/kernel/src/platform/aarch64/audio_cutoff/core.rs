@@ -24,6 +24,11 @@ pub enum Error {
     LateCutoff,
     Exhausted,
 }
+/// A failure of the owner's protocol (late, malformed, replayed or misdirected
+/// feedback), not of the pin, clock or timer: the cut itself completed normally.
+pub const fn protocol_only(error: Error) -> bool {
+    matches!(error, Error::Expired | Error::Feedback | Error::Replay | Error::Epoch | Error::Owner)
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     Expired,
@@ -275,7 +280,9 @@ impl Core {
     }
     fn fail<T>(&mut self, error: Error, io: &mut impl Actuator) -> Result<T, Error> {
         let _ = self.cut(Reason::Fault, io);
-        if self.fault.is_none() {
+        // Keep the first fault, except that a pin, clock or timer fault replaces a
+        // protocol one: whether a later owner may re-arm depends on the worst.
+        if self.fault.is_none_or(|f| protocol_only(f) && !protocol_only(error)) {
             self.fault = Some(error);
         }
         Err(error)

@@ -132,6 +132,12 @@ impl Owner {
     }
     pub fn serve(mut self) -> ! {
         let mut reported = None;
+        // Sleep until the client writes or init asks to stop, not on a 1 ms poll (0.7% of a core idle);
+        // the one-client protocol has a single request in flight, and a 1 s backstop covers anything missed.
+        let wake = sys::notify_create().expect("pinctrl wake");
+        for channel in self.session.channel().iter().chain(self.service.stop_channel().iter()) {
+            sys::channel_bind(*channel, wake, 1).expect("pinctrl wake binding");
+        }
         loop {
             if self.service.stop_requested() {
                 // Nothing to quiesce: the pin keeps its level. Hand over who asserted it.
@@ -154,7 +160,7 @@ impl Owner {
                 }
                 reported = fault;
             }
-            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(1));
+            let _ = sys::notify_wait(wake, sys::after_ms(1000));
         }
     }
 }
