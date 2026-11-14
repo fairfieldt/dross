@@ -109,10 +109,10 @@ TESTS = r'''
  let mut out=service::Writer::default();m.export(&mut out);
  let short=service::Handoff{bytes:out.bytes[..out.bytes.len()-8].to_vec(),handles:out.handles.clone()};
  assert!(NativeMemory::adopt(Handle(9),64,&mut service::Reader::new(&short)).is_err());
- let mut bytes=out.bytes.clone();bytes[16+16..16+24].copy_from_slice(&(2*PAGE).to_le_bytes());
+ let base=if out.bytes.starts_with(b"handoff3"){16}else{0};let mut bytes=out.bytes.clone();bytes[base+16+16..base+16+24].copy_from_slice(&(2*PAGE).to_le_bytes());
  let resized=service::Handoff{bytes,handles:out.handles.clone()};
  assert_eq!(NativeMemory::adopt(Handle(9),64,&mut service::Reader::new(&resized)).err(),Some(Error::InvalidArgs));
- let mut bytes=out.bytes.clone();bytes[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+ let mut bytes=out.bytes.clone();bytes[base+16..base+24].copy_from_slice(&0x1000u64.to_le_bytes());
  let outside=service::Handoff{bytes,handles:out.handles.clone()};
  assert_eq!(NativeMemory::adopt(Handle(9),64,&mut service::Reader::new(&outside)).err(),Some(Error::InvalidArgs));
 }
@@ -208,6 +208,12 @@ def main():
         'adopt': block(source, '    fn adopt(resource: Handle, minimum: u64, from: &mut Reader) -> Result<Self, Error> {'),
         'Handoff': block(service.read_text(), 'pub struct Handoff {'),
         'Writer': block(service.read_text(), 'pub struct Writer {') + '\n' + block(service.read_text(), 'impl Writer {'),
+        # A typed handoff (m2/driver-restart f5b614b31) starts with a header and records each handle's kind and
+        # rights; its Default writes the header. An older one derives Default.
+        'typed': ''.join(line + '\n' for line in service.read_text().splitlines()
+                         if line.startswith(('const TYPED:', 'const HEADER:'))),
+        'default': block(service.read_text(), 'impl Default for Writer {')
+                   if 'impl Default for Writer {' in service.read_text() else '',
         'Reader': block(service.read_text(), "pub struct Reader<'a> {") + '\n' + block(service.read_text(), "impl<'a> Reader<'a> {"),
     }
     projection = (PREAMBLE.replace('__ABI_MAX_ALLOCATION__', str(maximum))
@@ -216,7 +222,10 @@ def main():
                   + '\n' + fragments['NativeMemory'] + '\nimpl NativeMemory{\n'
                   + fragments['block'] + '\n' + fragments['allocate'] + '\n'
                   + fragments['read64'] + '\n' + fragments['export'] + '\n' + fragments['adopt'] + '\n}\n'
-                  + 'mod service{use super::*;\n' + fragments['Handoff'] + '\n#[derive(Default)]\n' + fragments['Writer']
+                  + 'mod service{use super::*;\n' + fragments['Handoff'] + '\n' + fragments['typed']
+                  # The handle's kind and rights come from the kernel; the fixture's handles are all private DMA memory.
+                  + ('fn info(_: Handle) -> Option<(u64, u32)> { Some((7, 0xff)) }\n' + fragments['default'] + '\n'
+                     if fragments['default'] else '#[derive(Default)]\n') + fragments['Writer']
                   + '\n' + fragments['Reader'] + '\n}\nuse service::{Reader,Writer};\n' + TESTS)
     paths = [uat, abi, runtime, service, Path(__file__).resolve()]
     before = {str(p.relative_to(ROOT)): sha(p) for p in paths}
