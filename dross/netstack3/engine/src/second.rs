@@ -151,10 +151,29 @@ impl Engine {
         let links = [self.link_state(0), self.link_state(1)];
         let links = &links[..self.links()];
         if links.iter().any(|l| l.up && l.addressed()) {
-            links.iter().position(|l| l.up && l.addressed() && l.config.gateway.is_some())
+            let usable = |k: &usize| links[*k].up && links[*k].addressed() && links[*k].config.gateway.is_some();
+            (0..links.len()).filter(usable).find(|&k| Some(k) != self.avoid).or_else(|| (0..links.len()).find(usable))
         } else {
             (links[0].addressed() && links[0].config.gateway.is_some()).then_some(0)
         }
+    }
+    /// Moves new connections, the default route and DNS off `link` while the other link can take them, or back with
+    /// None. Connections already made keep their link: each address has a table of its own.
+    pub fn avoid_link(&mut self, link: Option<usize>) {
+        if self.avoid != link {
+            self.avoid = link;
+            self.set_routes4();
+            self.set_routes6();
+        }
+    }
+    /// A link's address and router, for a probe from one to the other, while it is up with both.
+    pub fn probe_target(&self, link: usize) -> Option<([u8; 4], [u8; 4])> {
+        if link >= self.links() {
+            return None;
+        }
+        let l = self.link_state(link);
+        (l.up && l.addressed()).then_some(())?;
+        Some((l.config.address, l.config.gateway?))
     }
     /// The link whose settings, DNS among them, apply now: the default route's, else the first up with an address.
     pub fn preferred_link(&self) -> Option<usize> {

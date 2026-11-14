@@ -712,6 +712,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     drop(ready);
     sys::log("netd: Netstack3 ready");
     let mut reported_dad_failure = false;
+    let mut health = crate::health::Health::default();
     // Whether anything may have changed since the stack was last looked at. All that a wake for a request that changes
     // nothing has to do is answer it.
     let mut changed = true;
@@ -758,6 +759,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 more |= second.service(&mut daemon.engine);
             }
             more |= crate::links::service(&mut daemon);
+            health.service(&mut daemon.engine, sys::clock());
             if let Some(resolver) = &mut daemon.resolver {
                 dns.update(
                     resolver,
@@ -869,6 +871,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 more |= second.service(&mut daemon.engine);
             }
             more |= crate::links::service(&mut daemon);
+            health.service(&mut daemon.engine, sys::clock());
             daemon.look_at_changes(&mut sockets);
             // What changed, and what was just made; those that die here are dealt with on their next turn.
             core::mem::swap(&mut batch, &mut daemon.connections.active);
@@ -896,6 +899,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             if let Some(second) = &second {
                 deadline = deadline.min(second.deadline());
             }
+            deadline = deadline.min(health.deadline());
             if let Some(resolver) = &daemon.resolver {
                 if let Some(d) = resolver.next_deadline() {
                     deadline = deadline.min(d);

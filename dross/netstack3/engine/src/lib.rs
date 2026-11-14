@@ -274,6 +274,9 @@ pub struct Engine {
     external: Option<External>,
     /// A second Ethernet link, IPv4 only.
     second: Option<second::Second>,
+    /// A link new connections should leave by only when the other can't take them: netd's health probe found it
+    /// much worse (`avoid_link`).
+    avoid: Option<usize>,
     /// Raw-IP links added at run time (a TUN device).
     tuns: [Option<tun::Tun>; oscar_netstack3_native::TUN_LINKS],
     loopback: Option<LoopbackDeviceId<Bindings>>,
@@ -458,6 +461,7 @@ impl Engine {
             bindings,
             external: Some(external),
             second: None,
+            avoid: None,
             tuns: Default::default(),
             loopback: Some(loopback),
             sockets,
@@ -591,7 +595,8 @@ impl Engine {
                 continue;
             }
             if l.up || !any_up {
-                routes.extend(self.link_routes(link, default == Some(link), 100 * (link as u32 + 1)));
+                let avoided = if self.avoid == Some(link) { 1000 } else { 0 };
+                routes.extend(self.link_routes(link, default == Some(link), 100 * (link as u32 + 1) + avoided));
             }
             routes.push(route(Subnet::new(Ipv4Addr::new(l.config.address), 32).unwrap(), loopback.clone(), None, 0));
         }
