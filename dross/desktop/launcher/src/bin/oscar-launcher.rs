@@ -39,6 +39,7 @@ use dross_rt::{
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
     LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+    LAUNCHER_SURFACES,
 };
 use oscar_intl::Intl;
 use oscar_launcher::{Decision, HEIGHT, Launcher, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, Permission, Program, Reach, WIDTH, app_line, m};
@@ -374,6 +375,9 @@ struct Desktop<'a> {
     pending_hot_key: bool,
     /// Commands tapped on Home, not yet started.
     pending_open: Vec<String>,
+    /// How many surfaces the window server gives a shared window, as it said (LAUNCHER_SURFACES); programs get it as
+    /// `window-surfaces`. None from a server that doesn't say.
+    window_surfaces: Option<u32>,
     stopping: bool,
     b: &'a Bootstrap,
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
@@ -786,6 +790,9 @@ impl Desktop<'_> {
             .value("height", &format!("{height}"));
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
+        }
+        if let Some(count) = self.window_surfaces {
+            boot = boot.value("window-surfaces", &format!("{count}"));
         }
         if entry.audio {
             if let Some(stream) = self.audio_stream() {
@@ -1445,6 +1452,10 @@ impl Desktop<'_> {
     fn heard(&mut self, message: &[u8]) -> bool {
         if message == LAUNCHER_HOT_KEY {
             self.pending_hot_key = true;
+        } else if let Some(count) = message.strip_prefix(LAUNCHER_SURFACES)
+            && let Ok(count) = <[u8; 4]>::try_from(count)
+        {
+            self.window_surfaces = Some(u32::from_le_bytes(count));
         } else if let Some(command) = message.strip_prefix(LAUNCHER_OPEN)
             && let Ok(command) = core::str::from_utf8(command)
         {
@@ -1539,6 +1550,7 @@ fn main(bootstrap: Handle) -> i32 {
     let mut desktop = Desktop {
         pending_hot_key: false,
         pending_open: Vec::new(),
+        window_surfaces: None,
         stopping: false,
         b: &b,
         grants,

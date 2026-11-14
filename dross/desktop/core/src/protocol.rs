@@ -21,6 +21,8 @@ pub const MAX_PREEDIT_SEGMENTS: usize = 32;
 /// The most rectangles a present can name: as many as the toolkit and the window server each keep before they merge
 /// them. A client with more merges them or names none, and more than this on the wire is `Fault::Malformed`.
 pub const MAX_PRESENT_DAMAGE: usize = 8;
+/// Surfaces a shared window may have, its first included (`AddSurface`).
+pub const MAX_SURFACES: u32 = 3;
 /// A rectangle of a present on the wire: x and y as `i32`, then width and height as `u32`.
 const PRESENT_RECT: usize = 16;
 
@@ -339,6 +341,25 @@ pub enum Message {
     PresentConfigured {
         generation: u32,
     },
+    /// Asks for another surface the size of the window's, so the client can draw into one while the server holds
+    /// another, as a swapchain does. The server answers `SurfaceAdded`, or `Error` past `MAX_SURFACES` per window.
+    AddSurface,
+    /// Exactly one mapped-memory capability, a surface like the window's, accompanies it. The window's first surface
+    /// (from `CreatedShared` or `Configure`) is index 0. A `Configure` ends every surface but its own; add them again.
+    SurfaceAdded {
+        index: u32,
+    },
+    /// `PresentShared` for the surface numbered `index`. The client doesn't write it again until `SurfaceReleased`;
+    /// `FrameDone` still follows the frame that shows it, for pacing, but the next frame may go into a released surface.
+    PresentSurface {
+        index: u32,
+        damage: Vec<Rect>,
+    },
+    /// The server reads that surface no longer: the client may draw into it. Only a surface presented with
+    /// `PresentSurface` is released this way, and the window's current content never is.
+    SurfaceReleased {
+        index: u32,
+    },
     /// This is what the user copied: `len` bytes of UTF-8 in the one memory capability with it.
     ClipboardOffer {
         len: u32,
@@ -611,6 +632,28 @@ impl Packet {
             Message::PresentConfigured { generation } => {
                 put(&mut p, *generation);
                 20
+            }
+            Message::AddSurface => 44,
+            Message::SurfaceAdded { index } => {
+                put(&mut p, *index);
+                45
+            }
+            Message::PresentSurface { index, damage } => {
+                if damage.len() > MAX_PRESENT_DAMAGE || *index >= MAX_SURFACES {
+                    return Err(Fault::Malformed);
+                }
+                put(&mut p, *index);
+                for rect in damage {
+                    put(&mut p, rect.x as u32);
+                    put(&mut p, rect.y as u32);
+                    put(&mut p, rect.w);
+                    put(&mut p, rect.h);
+                }
+                46
+            }
+            Message::SurfaceReleased { index } => {
+                put(&mut p, *index);
+                47
             }
             Message::Input(Input::Wheel { x, y, delta }) => {
                 put(&mut p, *x as u32);
@@ -954,6 +997,20 @@ impl Packet {
             (20, 4) => Message::PresentConfigured {
                 generation: get(p, 0)?,
             },
+            (44, 0) => Message::AddSurface,
+            (45, 4) => Message::SurfaceAdded { index: get(p, 0)? },
+            (46, n) if n >= 4 && (n - 4) % PRESENT_RECT == 0 && (n - 4) / PRESENT_RECT <= MAX_PRESENT_DAMAGE => {
+                let index = get(p, 0)?;
+                if index >= MAX_SURFACES {
+                    return Err(Fault::Malformed);
+                }
+                let mut damage = Vec::with_capacity((n - 4) / PRESENT_RECT);
+                for rect in p[4..].as_chunks::<PRESENT_RECT>().0 {
+                    damage.push(Rect::new(get(rect, 0)? as i32, get(rect, 4)? as i32, get(rect, 8)?, get(rect, 12)?));
+                }
+                Message::PresentSurface { index, damage }
+            }
+            (47, 4) => Message::SurfaceReleased { index: get(p, 0)? },
             (21, 12) => Message::Input(Input::Wheel {
                 x: get(p, 0)? as i32,
                 y: get(p, 4)? as i32,
