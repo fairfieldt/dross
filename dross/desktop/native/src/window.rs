@@ -519,6 +519,10 @@ impl Window {
             n => self.extra.get(n as usize - 1).map(|s| (s.at as *mut u8, s.size)),
         }
     }
+    /// Whether surface `index` exists and the server isn't holding it.
+    pub fn is_free(&self, index: u32) -> bool {
+        index < self.surface_count() && !self.busy[index as usize]
+    }
     /// A surface the server isn't holding, to draw the next frame into.
     pub fn free_surface(&self) -> Option<u32> {
         (0..self.surface_count()).find(|&i| !self.busy[i as usize])

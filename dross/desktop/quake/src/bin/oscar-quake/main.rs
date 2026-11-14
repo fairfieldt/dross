@@ -86,7 +86,7 @@ fn main() {
     let width = b.value_u64("width").map_or(WIDTH, |w| w as u32);
     let height = b.value_u64("height").map_or(HEIGHT, |h| h as u32);
     let window = Window::open(b.handle("window").expect("window capability"), width, height, "Quake").expect("Quake window");
-    platform::install(window);
+    platform::install(window, b.value_u64("window-surfaces").map(|n| n as u32));
     if let Some(stream) = b.handle("audio") {
         audio::install(stream);
     }
