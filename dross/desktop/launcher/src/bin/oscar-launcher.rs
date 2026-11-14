@@ -1362,6 +1362,8 @@ impl Desktop<'_> {
     /// waited for; one still running after CLOSE_MS is ended. NotFound if the app isn't running.
     fn close_from_shell(&mut self, request: &shell_grant::Request) -> i32 {
         const CLOSE_MS: u64 = 10_000;
+        // Past the supervisor's own stop deadline (oscar_native_supervisor::STOP_MS, 15 s).
+        const SUPERVISED_CLOSE_MS: u64 = 20_000;
         self.reap();
         let program = self.available.iter().find(|e| e.command == request.reach || e.program == request.reach)
             .map(|e| e.program.clone()).unwrap_or_else(|| request.reach.clone());
@@ -1385,10 +1387,18 @@ impl Desktop<'_> {
             return Error::NotFound as i32;
         }
         println!("launcher: close {program} from a shell (pid {})", request.pid);
-        let until = sys::after_ms(CLOSE_MS);
+        // A supervised app (the browser) is stopped by its supervisor, which ends the app itself if it won't stop
+        // in time; ending only the supervisor would leave the app and its window behind.
+        let supervised = processes.iter().any(|process| self.managed.iter().any(|(p, _)| p == process));
+        for (process, control) in &self.managed {
+            if processes.contains(process) {
+                let _ = sys::channel_write(*control, b"stop", &[]);
+            }
+        }
+        let until = sys::after_ms(if supervised { SUPERVISED_CLOSE_MS } else { CLOSE_MS });
         for process in processes {
             if sys::process_wait(process, until).is_err() {
-                println!("launcher: {program} did not close in {CLOSE_MS} ms; ending it");
+                println!("launcher: {program} did not close in time; ending it");
                 let _ = sys::process_terminate(process, -9);
                 let _ = sys::process_wait(process, sys::after_ms(2000));
             }
