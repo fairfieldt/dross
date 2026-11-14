@@ -282,8 +282,13 @@ def restart_service(host, name, file):
     if not put(host, f'{SERVICE_DIR}/{name}', content, mode='755'):
         print(f'{name} on {host} is already this build; nothing to restart.')
         return
-    print(f'{name} shipped, {len(content)} bytes; waiting for init to restart it.')
-    # A driver that carries the link drops this session while it restarts: keep asking until it is back.
+    print(f'{name} shipped, {len(content)} bytes; asking init to restart it.')
+    # init looks at the shipped file when it starts a run. A driver that carries the link drops this session while
+    # it restarts, so the answer may never come back: keep asking the log until the session is back.
+    try:
+        remote(host, f'/usr/bin/initctl restart {name}', capture_output=True, text=True, timeout=90)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        print(f'{name}: initctl did not answer ({type(error).__name__}); watching the log')
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         time.sleep(2)
