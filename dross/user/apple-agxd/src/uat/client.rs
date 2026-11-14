@@ -419,7 +419,10 @@ impl Clients {
             }), "a VM is not retired"),
             (self.backings.iter().all(|backing| backing.released && !backing.uncertain), "a backing is not released"),
             (self.bindings.iter().all(|binding| binding.runs.is_empty() && !binding.uncertain), "a binding is mapped"),
-            (self.retirements.iter().all(Option::is_none), "a retirement is in progress"),
+            // A finished retirement stays in its row as Complete; only an unfinished one holds the ledger
+            // (LedgerCounts::pending_retirements counts the same way).
+            (self.retirements.iter().flatten().all(|ticket| ticket.phase == RetirePhase::Complete),
+             "a retirement is in progress"),
             (self.owner_uses.is_empty(), "an owner use is open"),
             (self.timestamp_unmap.is_none() && !self.timestamp_quarantined, "the timestamp unmap is pending"),
             (self.kernel_unmap.is_none() && !self.kernel_quarantined, "the kernel unmap is pending"),

@@ -582,7 +582,7 @@ rag/
     lib.rs
     api.rs        Post, Media, Preview, Node, More, Me, ApiError: serde_json::Value in, typed values out, with limits
     request.rs    Request and Reply enums; a Request's method, path and body; nothing about sockets
-    net.rs        the network thread: takes Requests, does one exchange at a time, sends Replies and wakes the UI
+    net.rs        the threads that ask: one queue between them, one exchange each at a time, Replies back to the UI
     model.rs      Groups, Listing, Thread, votes: all state that isn't a control. No UI types
     read.rs       what has been read: load, mark, query, save, bound
     store.rs      settings and drafts in the files directory
@@ -607,21 +607,36 @@ turns events into model calls and model state into `set_rows` / `set_sections`.
 
 ### 2.4 Threads and the network
 
-Two threads, as `TOOLKIT.md` requires: the UI thread, and one network thread. Follow `lichess/src/net.rs` for the
-connection (TCP from the `network` grant, optional `resolver`, optional SOCKS5 `proxy`, TLS when there's a `ca`
-grant, plain HTTP without one) and webb3's use of a `Waker` and `Event::Woken` for getting replies back.
+The UI thread, and three threads that ask qoi. `TOOLKIT.md` asks only that all UI work happen on one thread and that
+other threads reach it through a `Waker`; how many threads ask the server is this program's to choose. Follow
+`lichess/src/net.rs` for the connection (TCP from the `network` grant, optional `resolver`, optional SOCKS5 `proxy`,
+TLS when there's a `ca` grant, plain HTTP without one) and webb3's use of a `Waker` and `Event::Woken` for getting
+replies back.
 
-- The UI sends `Request { id, generation, kind }` on a channel. The thread performs them one at a time, in order,
-  except that a picture request waits behind any other kind.
+Three, because the first screen needs four things — who is signed in, what they're subscribed to, which accounts there
+are, and the first list — and none of those can be answered out of another. One at a time is four round trips added
+up, on a link where a round trip is the expensive part; asking them together is what makes the first screen wait for
+one exchange instead of four. What each thread holds is a connection nobody else is using, so a slow answer leaves the
+others alone (`results/http-keepalive-20261113` — on the guest the three now finish together rather than one after
+another, which is the shape of it, though the link there is a process on the same machine).
+
+- The UI sends `Request { id, generation, kind }`. One queue is shared by the threads; each takes from it and carries
+  out one exchange at a time. A picture request waits behind any other kind.
 - Each reply carries the request's `id` and `generation`. The model bumps a pane's generation when the user goes
-  elsewhere, and drops replies from an older one. That is all cancellation is; the thread isn't interrupted.
-- At most one request of each of these is outstanding: groups, listing, thread. A newer one replaces an unsent
-  older one in the queue.
-- Timeouts: 10 s to connect, 30 s for an answer. Limits: 4 MiB for a JSON body, 3 MiB for a picture. Past a limit
-  the exchange stops and the reply is an error.
-- Reuse the connection between requests if `oscar-http` allows it; otherwise connect per request. Log one line per
-  exchange: kind, status, bytes, milliseconds. Never log a title, a name, a body or an address's query.
-- The thread never retries.
+  elsewhere, and drops replies from an older one. That is all cancellation is; a thread isn't interrupted.
+- At most one request of each of these is outstanding: groups, listing, thread. A newer one replaces an unsent older
+  one in the queue. What has already been taken from it is on its way: it is answered, and the model drops it.
+- Timeouts: 10 s to connect, 30 s for an answer. Limits: 4 MiB for a JSON body, 3 MiB for a picture. Past a limit the
+  exchange stops and the reply is an error.
+- Connections are kept and asked again — `oscar_http::pool::Pool`, in the shared client rather than in Rag. The
+  server in front of qoi agrees to this: it answers HTTP/1.1 and keeps what a client asks to keep. A connection is
+  kept only when the answer ended exactly where its own framing said it would.
+- Nothing is asked twice that qoi was seen to receive. A connection that had gone quiet in the meantime is not that:
+  nobody read the request, so a `GET` is asked once more on a fresh one. A write never is — a comment written twice
+  is two comments.
+- Log one line per exchange: kind, status, bytes, milliseconds, and where the milliseconds went — `new` or `kept`,
+  `connect`, `wait`, `body`. That is how a slow server is told apart from a slow link from a serial log. Never log a
+  title, a name, a body or an address's query.
 
 ### 2.5 Bootstrap
 
@@ -811,8 +826,8 @@ So that nobody reopens them without a reason:
 | Post list rows, not a table with columns | The toolkit has no `Table` yet, and titles need two lines |
 | No thumbnails in the list | The newsreader look; and qoi archives every fetch, so the list stays cheap and private |
 | Arrow keys don't load | Requests are rate limited by Reddit and recorded by qoi |
-| Nothing retried automatically | qoi's own rule; Reddit punishes retries |
+| Nothing retried automatically | qoi's own rule; Reddit punishes retries. A connection the server closed before reading the request isn't asking twice, and only a `GET` is asked again |
 | Markdown from `body`, not `body_html` | A Markdown layout already exists; an HTML one doesn't |
 | Sign-in stays in qoi | It needs a browser's cookies, which dross can't supply |
-| One network thread, one exchange at a time | qoi's backend is single-purpose and cached; simpler to bound and to test |
+| Three threads asking, one queue between them | The first screen needs four things that none of the others can answer, and on a link where a round trip is the cost, one at a time is the start-up multiplied (`results/http-keepalive-20261113`) |
 | Ages, not dates | dross doesn't know the user's time zone |

@@ -116,6 +116,13 @@ class Packaging(unittest.TestCase):
         with self.assertRaises(ValueError):
             relocate(modules, conf, ['init'])
 
+    def test_root_relocation_moves_service_lines(self):
+        modules = dict(init=b'init', unixd=b'unixd', **{'rootfs.tar': archive()})
+        modules.update({name: native_elf(name.encode()) for name in APPLE_SERVICES})
+        _, text = relocate(modules, 'service apple-usbd @typec1=typec\nservice apple-usbd @typec0=typec\n')
+        self.assertEqual(text.count('service /'+PREFIX+'apple-usbd '), 2)
+        self.assertEqual(text.count('%program=apple-usbd'), 2)
+
     def test_relocated_native_inventory_and_global_pax_rejection(self):
         modules = {'init':native_elf(), 'unixd':native_elf(), 'rootfs.tar':archive()}
         modules.update({name:native_elf() for name in APPLE_SERVICES})

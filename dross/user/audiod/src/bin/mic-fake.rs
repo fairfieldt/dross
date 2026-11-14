@@ -1,12 +1,19 @@
 //! A microphone for VMs: audiod's capture services (`microphone` and `microphone/state`) with a 1 kHz triangle
 //! wave at a tenth of full scale on three channels, produced in real time while a session captures. Bootstrap:
-//! `services`, a broker admin connection.
+//! `services`, a broker admin connection. As an init `service` it can be restarted: the capture services' channels
+//! and every open endpoint go to the next run, as the real microphone owner hands them over.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use alloc::vec::Vec;
 use audiod::capture::{RATE, server::Server};
-use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
+use dross_rt::{
+    Handle,
+    bootstrap::Bootstrap,
+    println,
+    service::{Reader, Service, Writer},
+    sys,
+};
 dross_rt::main!(main);
 
 const CHANNELS: usize = 3;
@@ -29,15 +36,41 @@ fn main(boot: Handle) -> i32 {
         println!("mic-fake: no services connection");
         return 1;
     };
-    let Ok(mut server) = Server::register(services, CHANNELS, false) else {
-        println!("mic-fake: register failed");
-        return 1;
+    let mut supervisor = Service::from(&b);
+    let mut server = match supervisor.handoff() {
+        Some(handoff) => {
+            let mut r = Reader::new(&handoff);
+            let (Some(stopped), Some(mut server)) = (r.u64(), Server::resume(&mut r, CHANNELS)) else {
+                println!("mic-fake: the handoff could not be read");
+                return 1;
+            };
+            server.captures.gap(sys::clock().saturating_sub(stopped) * RATE as u64 / 1_000_000_000);
+            println!("mic-fake: carried over, {} capturing (start {})", server.captures.capturing(), supervisor.start());
+            server
+        }
+        None => {
+            let Ok(server) = Server::register(services, CHANNELS, supervisor.start() > 1) else {
+                println!("mic-fake: register failed");
+                return 1;
+            };
+            println!("mic-fake: serving microphone and microphone/state");
+            server
+        }
     };
-    println!("mic-fake: serving microphone and microphone/state");
     let mut started: Option<u64> = None;
     let mut frames = 0u64;
     let mut samples = Vec::new();
     loop {
+        if supervisor.stop_requested() {
+            let mut w = Writer::default();
+            w.u64(sys::clock());
+            server.hand_over(&mut w);
+            let handed = supervisor.stopped(&w.bytes, &w.handles);
+            println!("mic-fake: stopped for a restart: {handed:?}");
+            // The handles went with the handoff.
+            core::mem::forget(server);
+            return 0;
+        }
         server.poll();
         let capturing = server.captures.capturing() > 0;
         match (capturing, started) {

@@ -609,7 +609,11 @@ under the run's primary results.
   microphone rule is refused. The microphones are powered only while a session captures; checks log levels and a
   spectrum and keep no audio. Evidence: `results/apple-m2/mic/run-2/acceptance.md`. See
   [the owner's notes](../../user/apple-aop/README.md).
-- [ ] Microphone processing (beamforming, gain) and an application that records; the tray's indicator.
+- [x] The microphone owner restarts on a running system. Mic run 5: `initctl restart apple-aop` hands the running
+  AOP, its DMA domain and 16 buffers to the next run in 24 ms, and a capture through the service passes after it.
+  A halted AOP does not start again, so a restart never halts it. Evidence: `results/apple-m2/mic/run-5/result.md`.
+- [ ] Microphone processing (beamforming, gain); a recording made in the Recorder app on hardware; a shell
+  program's capture after the user's answer to the permission prompt.
 - [ ] Capture, cancellation and latency. Playback, mixing and application
   streams are done (above).
 
@@ -903,9 +907,9 @@ These items are separate from the active main bring-up checklist above.
 | Item | Current position and remaining work |
 | --- | --- |
 | External displays | USB-C DisplayPort, detection, routing, modes and audio; define the initial monitor/dock combination. |
-| USB3 and hotplug | Only the attached USB2 path has acceptance. Add PHY/ATC/role handling, hotplug/removal and both-port tests. |
+| USB3 and hotplug | Port 1 runs at SuperSpeed: apple-usbd reads each port's CD3217 over I2C (plug, orientation, role, DisplayPort pin assignment) and sets the Type-C PHY and DWC3 up for it in Linux's order, with m1n1's calibration tables. The Anker hub's USB 3 side (`2109:0817`) and its card reader enumerate at SuperSpeed beside DisplayPort pin assignment D; the Cruzer is a USB 2 stick. A 64 MB download ran at 42 Mb/s and a 16 MB Cruzer read at 3.7 MB/s (`results/apple-m2/m2-usb3/run-2-usb3`). A cable change removes the devices and rebuilds PHY and controller; that path, an orientation flip and hosting on port 0 have not run on hardware. Port 0 serves only keyboards and mice. |
 | USB-C power and USB4/Thunderbolt | Power negotiation, roles, controllers and tunneled-device isolation need separate work. Preserve the development cable's role during tests. |
-| Bluetooth | Confirm transport/firmware and provide pairing, reconnect and a capability-based service. HID and audio profiles have separate acceptance. |
+| Bluetooth | Running (results/apple-m2/bluetooth/run-11, run-12): `apple-bluetoothd`, its own process beside the Wi-Fi owner, boots the Hokkaido firmware, brings up HCI 5.3 and serves `bluetooth/control`; one discovery listed 31 LE devices while Wi-Fi joined and fetched over HTTP in the same boot. Part of the standard image with Wi-Fi. Open: no function-level reset (it breaks BAR2), so a restart needs a chip power cycle; no BR/EDR device answered the inquiry; LE pairing and connections are built and VM-tested, not yet tried with a real device; bonds kept in memory only; no HID input yet. |
 | Webcam | Native ISP/firmware and camera service, capture formats and permissions. Pinkerton's C922 observes the screen; it does not exercise hallow's camera. |
 | Video codecs | Decoder, encoder and ProRes are separate hardware/API tracks. Encoding is not implied by decoding. |
 | Input refinements | Keyboard backlight, function/media keys, trackpad haptics, gestures, palm rejection and accessibility behavior. |

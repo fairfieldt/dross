@@ -186,13 +186,20 @@ pub(super) struct Store {
 }
 impl Store {
     /// Whether the machine runs on its adapter, from powerd's status (the same view as the store).
-    /// None while powerd or the rule `power:power` is unavailable.
+    /// None while powerd or the rule `power:power` is unavailable. A connection that fails (powerd restarted or
+    /// crashed) is dropped and made again once, through the broker, before giving up for this check.
     pub fn on_ac(&mut self) -> Option<bool> {
         let deadline = Deadline::from_now(Duration::from_secs(1));
         if self.power.as_ref().is_none_or(|p| p.retired()) {
             self.power = powerd::client::Client::connect(self.broker.as_mut()?, deadline).ok();
         }
-        let s = self.power.as_mut()?.state(deadline).ok()?;
+        let s = match self.power.as_mut()?.state(deadline) {
+            Ok(s) => s,
+            Err(_) => {
+                self.power = powerd::client::Client::connect(self.broker.as_mut()?, deadline).ok();
+                self.power.as_mut()?.state(deadline).ok()?
+            }
+        };
         let bit = powerd::battery::ADAPTER_ONLINE;
         (s.valid & bit != 0).then_some(s.flags & bit != 0)
     }
@@ -596,7 +603,9 @@ pub(super) fn run<B: Bus>(
         }
         if sys::clock() - power_checked > 10_000_000_000 {
             power_checked = sys::clock();
-            let wanted = !store.on_ac().unwrap_or(false);
+            // No answer keeps the setting: a powerd restart is not a switch to battery (#2025, run 270). Before
+            // any answer, power save is on, as on battery.
+            let wanted = store.on_ac().map_or(power_save.unwrap_or(true), |ac| !ac);
             let backend = controller.backend_mut();
             // Firmware start sets PM_FAST; apply the policy after every start and on every change.
             if let Some(d) = backend.device.as_mut().filter(|_| backend.radio && !suspended) {

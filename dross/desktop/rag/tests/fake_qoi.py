@@ -68,8 +68,10 @@ def answer(path, query, anonymous):
 
 
 class Handler(BaseHTTPRequestHandler):
-    # One request per connection, which is what Rag's client does with a socket: it
-    # asks, reads the answer and closes. Nothing here needs the next request.
+    # HTTP/1.1, and the connection is kept when the client asks for that, as any
+    # conforming server does: every answer carries its length, so one connection can
+    # carry the next request. `--close` makes it hang up after each answer instead,
+    # which is what qoi does today, since it still answers as HTTP/1.0.
     protocol_version = "HTTP/1.1"
     server: "Fake"
 
@@ -93,10 +95,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", kind or JSON)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
+        if self.server.closing:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
-        self.close_connection = True
+        if self.server.closing:
+            self.close_connection = True
 
     def log_request(self, code="-", size="-"):
         # One line per request: what was asked, and the status it was answered with.
@@ -108,8 +112,9 @@ class Fake(ThreadingHTTPServer):
 
     daemon_threads = True
 
-    def __init__(self, address, anonymous=False, picture=b"", log=None):
+    def __init__(self, address, anonymous=False, picture=b"", log=None, closing=False):
         super().__init__(address, Handler)
+        self.closing = closing
         self.anonymous = anonymous
         self.picture = picture
         self.log = log
@@ -123,9 +128,11 @@ class Fake(ThreadingHTTPServer):
                 kept.write(line + "\n")
 
 
-def start(port=0, anonymous=False, log=None):
+def start(port=0, anonymous=False, log=None, closing=False):
     """Serves on a background thread; the port actually used is the server's own."""
-    server = Fake(("127.0.0.1", port), anonymous, (FIXTURES / "picture.png").read_bytes(), log)
+    server = Fake(
+        ("127.0.0.1", port), anonymous, (FIXTURES / "picture.png").read_bytes(), log, closing
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread
@@ -136,8 +143,13 @@ def main():
     p.add_argument("--port", type=int, default=0, help="a port to serve on; 0 picks one")
     p.add_argument("--log", type=Path, help="a file to keep the request lines in as well")
     p.add_argument("--anon", action="store_true", help="answer /api/me with no account")
+    p.add_argument(
+        "--close",
+        action="store_true",
+        help="hang up after every answer, as qoi does today",
+    )
     a = p.parse_args()
-    server, thread = start(a.port, a.anon, a.log)
+    server, thread = start(a.port, a.anon, a.log, a.close)
     print(f"fake-qoi listening 127.0.0.1:{server.server_address[1]}", flush=True)
     try:
         thread.join()

@@ -92,13 +92,12 @@ def main():
     run(['sh', 'desktop/fonts/fetch.sh'])
     native = ROOT / 'target/aarch64-unknown-none/release'
     desktop = ROOT / 'desktop/target/aarch64-unknown-none/release'
-    fonts, font_args = desktop_graph.fonts()
     browser_assets = ({'tls-roots.pem': args.browser_roots, 'NotoSans-Regular.ttf': ROOT / 'desktop/fonts/NotoSans-Regular.ttf',
                        'NotoSans-Bold.ttf': ROOT / 'desktop/fonts/NotoSans-Bold.ttf'} if args.browser else {})
     browser = desktop_graph.browser_words({n: p.read_bytes() for n, p in browser_assets.items()}) if args.browser else ''
     # The one desktop graph, with this platform's devices (desktop/oscar/platforms/aarch64.toml).
     inputs = {'browser'} if args.browser else set()
-    conf = desktop_graph.init_conf('aarch64', source_sha=args.source_sha, fonts=font_args, inputs=inputs,
+    conf = desktop_graph.init_conf('aarch64', source_sha=args.source_sha, inputs=inputs,
                                    features={'browser'} if args.browser else set(), launcher_extra=browser.strip(),
                                    catalog=args.platform, packs=True)
     if display:
@@ -158,14 +157,17 @@ def main():
             archive.add(path, arcname=name)
         state = tarfile.TarInfo('var/lib/tailscale')
         state.type = tarfile.SYMTYPE
-        state.linkname = '/disk/.tailscale'
+        state.linkname = desktop_graph.tailscale_state(args.platform)
         state.mode = 0o777
         archive.addfile(state)
         for name in ['freedoom1.wad', 'COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
             archive.add(ROOT / 'desktop/target/freedoom' / name,
                         arcname=name if name.endswith('.wad') else 'usr/share/licenses/freedoom/' + name)
-        for font in fonts:
-            archive.add(font, arcname='usr/share/fonts/' + font.name)
+        # The fonts, once: one pack the launcher and the tray are given.
+        fonts = desktop_graph.fonts_pack()
+        entry = tarfile.TarInfo(desktop_graph.FONTS_PACK)
+        entry.mode, entry.size = 0o644, len(fonts)
+        archive.addfile(entry, io.BytesIO(fonts))
         archive.add(mesa / 'usr/lib', arcname='usr/lib',
                     filter=lambda member: None if git_manifest and member.name in git_manifest['files'] and not member.isdir() else member)
         if git_archive:
@@ -197,11 +199,11 @@ def main():
     modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'), ('apps.conf', apps_conf)]
     modules += sorted(shipped.grant_files.items())
     modules += [(name, Path(path).resolve()) for name, path in browser_assets.items()]
-    # The launcher's programs and fonts as two packs (desktop_graph.launcher_packs), in place of a module each.
+    # The launcher's programs as one pack (desktop_graph.launcher_packs), in place of a module each.
     packed = desktop_graph.launcher_packs(args.platform, dict(modules), inputs)
-    for name in [desktop_graph.PROGRAMS_PACK, desktop_graph.FONTS_PACK]:
-        (out / name).write_bytes(packed[name])
-        packed[name] = out / name
+    name = desktop_graph.PROGRAMS_PACK
+    (out / name).write_bytes(packed[name])
+    packed[name] = out / name
     modules = list(packed.items())
     pack(out / 'desktop.bundle', modules)
     shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')

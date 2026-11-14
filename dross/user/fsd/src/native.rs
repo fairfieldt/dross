@@ -752,6 +752,7 @@ impl Objects {
         assets: Option<&str>,
         assets_only: bool,
         wifi: Option<&str>,
+        private_only: bool,
     ) -> Result<(), String> {
         // SAFETY: the bootstrap's handle, which this program uses only here.
         let mut admin = directory::Client::new(unsafe { OwnedHandle::from_raw(admin) });
@@ -795,11 +796,11 @@ impl Objects {
             ("files-read", root.as_str(), false),
         ]
         .into_iter()
-        .filter(|_| !assets_only)
-        .chain(programs.filter(|_| !assets_only))
-        .chain(source.filter(|_| !assets_only))
+        .filter(|_| !assets_only && !private_only)
+        .chain(programs.filter(|_| !assets_only && !private_only))
+        .chain(source.filter(|_| !assets_only && !private_only))
         .chain(wifi.filter(|_| !assets_only))
-        .chain(assets)
+        .chain(assets.filter(|_| !private_only))
         {
             let (ours, theirs) = Channel::pair().map_err(|e| format!("services: {e:?}"))?;
             let ours = ours.into_untyped();
@@ -1166,6 +1167,7 @@ pub fn start(
     assets_only: bool,
     writable: bool,
     wifi: Option<&str>,
+    private_only: bool,
     notify: Handle,
 ) -> Result<Option<Objects>, String> {
     if channel.is_none() && services.is_none() {
@@ -1197,7 +1199,7 @@ pub fn start(
         if assets_only && assets.is_none() {
             return Err(String::from("assets-only requires assets-root"));
         }
-        objects.register(admin, writable, programs, source, assets, assets_only, wifi)?;
+        objects.register(admin, writable, programs, source, assets, assets_only, wifi, private_only)?;
     }
     Ok(Some(objects))
 }

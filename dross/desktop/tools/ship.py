@@ -106,8 +106,9 @@ def image_apps(arch):
     return listed, {n: programs[n] for n in carried}, grants, environment
 
 use_architecture('x86_64')
+# Every image's fonts (desktop_graph.fonts_pack).
 FONTS = [*sorted((desktop / 'fonts').glob('*.ttf')), *sorted((desktop / 'fonts').glob('*.otf')),
-         desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf']
+         desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf', desktop / 'fonts/cjk/NotoSansCJKsc-Regular.otf']
 DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': desktop / 'webb3/ca/roots.pem',
         'lichess-ca.pem': desktop / 'lichess/ca/roots.pem',
         'lichess-pieces-attribution.md': desktop / 'lichess/assets/cburnett/ATTRIBUTION.md',
@@ -165,11 +166,18 @@ def built(name, build, directory, *, env=None):
                        env={**(os.environ if env is None else env), **{key: value for key, value in MUSL_ENV.items()
                                                                         if key.startswith(('CC_', 'AR_')) or build[-1].endswith('musl')}},
                        check=True, stderr=subprocess.DEVNULL)
+    return stripped((directory / name).read_bytes(), env=env)
+
+
+def stripped(data, *, env=None):
+    """An executable without its symbols and debug sections (llvm-objcopy --strip-all), for any architecture."""
     sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True, env=env).strip())
     objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
-    with tempfile.NamedTemporaryFile() as stripped:
-        subprocess.run([objcopy, '--strip-all', directory / name, stripped.name], check=True)
-        return Path(stripped.name).read_bytes()
+    with tempfile.TemporaryDirectory() as scratch:
+        given, out = Path(scratch) / 'given', Path(scratch) / 'out'
+        given.write_bytes(data)
+        subprocess.run([objcopy, '--strip-all', given, out], check=True)
+        return out.read_bytes()
 
 
 def source_record():
@@ -215,12 +223,12 @@ def put(host, path, content, keep=False, mode=None, record=False):
 
 
 def user_files(host):
-    """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`.
-    /disk/home on every data disk; /disk/dross-m2/home on a hallow disk that hasn't booted an image that moves it."""
-    for path in ['/disk/home', '/disk/dross-m2/home']:
-        if subprocess.run(ssh_command(host, f'test -d {path}')).returncode == 0:
-            return path
-    sys.exit(f'{host}: no user files at /disk/home or /disk/dross-m2/home')
+    """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`,
+    /disk/home on every data disk."""
+    path = '/disk/home'
+    if subprocess.run(ssh_command(host, f'test -d {path}')).returncode == 0:
+        return path
+    sys.exit(f'{host}: no user files at {path}')
 
 
 def ship_data(host, app, directory):

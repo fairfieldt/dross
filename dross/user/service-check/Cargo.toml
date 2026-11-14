@@ -17,6 +17,11 @@ name = "initctl-fixture"
 path = "src/bin/initctl-fixture.rs"
 test = false
 bench = false
+[[bin]]
+name = "hung-fs"
+path = "src/bin/hung-fs.rs"
+test = false
+bench = false
 [dependencies]
 dross-rt = {path="../rt"}
 dross-abi = {path="../../abi"}

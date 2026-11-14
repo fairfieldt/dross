@@ -45,7 +45,6 @@ const CMD_RUN: u32 = 1;
 const CMD_RESET: u32 = 1 << 1;
 const CMD_INTE: u32 = 1 << 2;
 const STS_HALTED: u32 = 1;
-const STS_EVENT_INTERRUPT: u32 = 1 << 3;
 const STS_NOT_READY: u32 = 1 << 11;
 
 const PORT_CONNECTED: u32 = 1;
@@ -183,6 +182,8 @@ struct Xhci {
     ev_idx: usize,
     ev_cycle: u32,
     dcbaa: DmaBuffer,
+    /// The event ring segment table, kept so a restart can reuse it.
+    erst: DmaBuffer,
     contexts: Vec<Option<DmaBuffer>>,
     irq: IrqEvent,
     pending: VecDeque<Trb>,
@@ -197,6 +198,9 @@ struct Xhci {
     storage_kept: Option<(DmaBuffer, Option<storage::Identity>)>,
     /// How many times a disk has come up, so a client can tell it came back (block protocol GENERATION).
     storage_generation: u64,
+    /// This run's part of GENERATION (dross_rt::service::Service::generation): a restarted driver's numbers never repeat
+    /// one an earlier run gave, so its client mounts again even when the disk count starts over.
+    run_generation: u64,
     ethernet: Option<Handle>,
     network: Option<ethernet::Network>,
     /// Keep exact hub/port ancestry, which a route-string nibble can lose for
@@ -227,6 +231,9 @@ struct Xhci {
     idle_reports: u8,
     /// Native platforms can enable disks independently of networking.
     storage_enabled: bool,
+    /// The client may still map an earlier run's window: READ, WRITE and FLUSH get ESTALE until its INFO takes the
+    /// new one (fsd README, "Clients reconnect").
+    pub(crate) storage_stale: bool,
 }
 
 struct Ep0Host<'a> { x: &'a mut Xhci, slot: u8, end: u64 }
@@ -289,21 +296,6 @@ impl Xhci {
     }
 
     /// The next event, if the controller has posted one.
-    /// Rearms the interrupter at the end of a service pass, as Linux's xhci_irq ends: the event interrupt cleared in
-    /// USBSTS, Event Handler Busy cleared by writing the dequeue pointer back with EHB set (whether or not this pass
-    /// consumed an event), and the interrupter's pending bit cleared. The controller sets EHB with each interrupt and
-    /// raises no further one while it stays set. Clearing it only when an event was consumed left it set after an
-    /// interrupt whose events an earlier pass had already taken, so the next events waited for the 100 ms timeout:
-    /// on hallow every timeout found an event posted while IMAN showed no interrupt pending
-    /// (results/apple-m2/m2-usb3/run-3-252).
-    fn rearm(&self) {
-        self.opw(USBSTS, STS_EVENT_INTERRUPT);
-        let erdp = self.events.iova + (self.ev_idx * 16) as u64 | 1 << 3;
-        self.m.write32(self.rt + 0x20 + 0x18, erdp as u32);
-        self.m.write32(self.rt + 0x20 + 0x1c, (erdp >> 32) as u32);
-        self.m.write32(self.rt + 0x20, 0b11);
-    }
-
     fn poll_event(&mut self) -> Option<Trb> {
         if let Some((last, longest)) = &mut self.attach_gap {
             let now = sys::clock();
@@ -358,8 +350,8 @@ impl Xhci {
                 return None;
             }
             if self.input_live && let Some(seat) = &mut self.seat {seat.repeat();}
-            // Rearm the interrupter, then wait for the next interrupt (or poll every 10 ms).
-            self.rearm();
+            // Clear the interrupter's pending bit, then wait for the next MSI (or poll every 10 ms).
+            self.m.write32(self.rt + 0x20, 0b11);
             let _ = self.irq.wait(sys::after_ms(10).min(end));
         }
     }
@@ -478,6 +470,7 @@ impl Xhci {
             ev_idx: 0,
             ev_cycle: 1,
             dcbaa,
+            erst,
             contexts: (0..=max_slots).map(|_|None).collect(),
             irq,
             pending: VecDeque::new(),
@@ -488,6 +481,7 @@ impl Xhci {
             storage: None,
             storage_kept: None,
             storage_generation: 0,
+            run_generation: 0,
             ethernet: None,
             network: None,
             devices: (0..=max_slots).map(|_| None).collect(),
@@ -503,6 +497,7 @@ impl Xhci {
             input_only: false,
             idle_reports: 0,
             storage_enabled: true,
+            storage_stale: false,
             resume_scratch: None,
         };
 
@@ -529,26 +524,86 @@ impl Xhci {
             xh.dcbaa.write32(4, (array.iova >> 32) as u32);
             core::mem::forget(array);
         }
-        xh.opw64(DCBAAP, xh.dcbaa.iova);
-        xh.opw64(CRCR, xh.cmd.buf.iova | 1);
-
-        // One event ring segment for interrupter 0.
-        erst.write32(0, xh.events.iova as u32);
-        erst.write32(4, (xh.events.iova >> 32) as u32);
-        erst.write32(8, RING_TRBS as u32);
-        let ir = xh.rt + 0x20;
-        xh.m.write32(ir + 0x08, 1);
-        xh.m.write32(ir + 0x18, xh.events.iova as u32);
-        xh.m.write32(ir + 0x1c, (xh.events.iova >> 32) as u32);
-        xh.m.write32(ir + 0x10, erst.iova as u32);
-        xh.m.write32(ir + 0x14, (erst.iova >> 32) as u32);
-        core::mem::forget(erst);
-        // At most one interrupt per 250 us; interrupter on.
-        xh.m.write32(ir + 0x04, 1000);
-        xh.m.write32(ir, 0b11);
-        xh.opw(USBCMD, CMD_RUN | CMD_INTE);
+        xh.program();
         xh.wait("run", || xh.opr(USBSTS) & STS_HALTED == 0);
         xh
+    }
+
+    /// Points a reset controller at the command ring, the device contexts and one event ring segment
+    /// for interrupter 0, then runs it.
+    fn program(&mut self) {
+        self.opw64(DCBAAP, self.dcbaa.iova);
+        self.opw64(CRCR, self.cmd.buf.iova | 1);
+        self.erst.write32(0, self.events.iova as u32);
+        self.erst.write32(4, (self.events.iova >> 32) as u32);
+        self.erst.write32(8, RING_TRBS as u32);
+        let ir = self.rt + 0x20;
+        self.m.write32(ir + 0x08, 1);
+        self.m.write32(ir + 0x18, self.events.iova as u32);
+        self.m.write32(ir + 0x1c, (self.events.iova >> 32) as u32);
+        self.m.write32(ir + 0x10, self.erst.iova as u32);
+        self.m.write32(ir + 0x14, (self.erst.iova >> 32) as u32);
+        // At most one interrupt per 250 us; interrupter on.
+        self.m.write32(ir + 0x04, 1000);
+        self.m.write32(ir, 0b11);
+        self.opw(USBCMD, CMD_RUN | CMD_INTE);
+    }
+
+    /// The cable on a port whose PHY follows the cable changed (`Cable`). Everything on the bus leaves as
+    /// if unplugged, the platform rebuilds the PHY and controller for the new cable, and the bus starts
+    /// again on the same rings, DMA domain, interrupt and client channels.
+    /// Every device leaves as if unplugged, then the controller halts with its interrupter off.
+    fn empty_and_halt(&mut self) {
+        let roots: Vec<u8> = (1..self.devices.len()).filter(|&slot| self.devices[slot].is_some_and(|d| d.parent.is_none()))
+            .map(|slot| slot as u8).collect();
+        for slot in roots { self.remove_device(slot); }
+        self.opw(USBCMD, self.opr(USBCMD) & !CMD_RUN);
+        let end = sys::after_ms(100);
+        while self.opr(USBSTS) & STS_HALTED == 0 && sys::clock() < end { core::hint::spin_loop(); }
+        self.m.write32(self.rt + 0x20, 0);
+    }
+
+    /// For a restart: no device left, and a reset controller that holds no pointer into this run's memory.
+    #[cfg(target_arch = "aarch64")]
+    fn quiesce(&mut self) -> Result<(), Error> {
+        self.empty_and_halt();
+        self.opw(USBCMD, CMD_RESET);
+        let end = sys::after_ms(1_000);
+        while self.opr(USBCMD) & CMD_RESET != 0 {
+            if sys::clock() >= end { return Err(Error::TimedOut); }
+            sys::yield_now();
+        }
+        Ok(())
+    }
+
+    fn cable_changed(&mut self, cable: &mut dyn Cable) -> Result<(), Error> {
+        self.empty_and_halt();
+        cable.rebuild();
+        // A slot that would not disable may still own memory: start over without reusing any of it.
+        if self.wedged || self.devices.iter().any(|d| d.is_some()) { return self.reinitialize(); }
+        self.opw(USBCMD, CMD_RESET);
+        let end = sys::after_ms(10_000);
+        while self.opr(USBCMD) & CMD_RESET != 0 || self.opr(USBSTS) & STS_NOT_READY != 0 {
+            if sys::clock() >= end { return Err(Error::TimedOut); }
+            sys::yield_now();
+        }
+        self.pending.clear();
+        self.cmd.clear();
+        self.events.slice().fill(0);
+        self.ev_idx = 0;
+        self.ev_cycle = 1;
+        self.opw(CONFIG, (self.contexts.len() - 1) as u32);
+        self.program();
+        let end = sys::after_ms(100);
+        while self.opr(USBSTS) & STS_HALTED != 0 {
+            if sys::clock() >= end { return Err(Error::TimedOut); }
+            core::hint::spin_loop();
+        }
+        let _ = self.irq.wait(sys::after_ms(50));
+        for port in 1..=(self.m.read32(0x04) >> 24) as usize {
+            if self.portsc(port) & PORT_CONNECTED != 0 { self.enumerate(port); }
+        }
+        Ok(())
     }
 
     /// Reset the controller after it lost its state and enumerate again, keeping the
@@ -590,28 +645,15 @@ impl Xhci {
         self.events = self.space.alloc(RING_TRBS * 16)?;
         self.ev_idx = 0;
         self.ev_cycle = 1;
-        let erst = self.space.alloc(4096)?;
+        // The old table stays allocated like the old rings.
+        core::mem::forget(core::mem::replace(&mut self.erst, self.space.alloc(4096)?));
         // Slot 0 keeps the firmware-required scratchpad array.
         for slot in 1..slots {
             self.dcbaa.write32(slot * 8, 0);
             self.dcbaa.write32(slot * 8 + 4, 0);
         }
         self.opw(CONFIG, (slots - 1) as u32);
-        self.opw64(DCBAAP, self.dcbaa.iova);
-        self.opw64(CRCR, self.cmd.buf.iova | 1);
-        erst.write32(0, self.events.iova as u32);
-        erst.write32(4, (self.events.iova >> 32) as u32);
-        erst.write32(8, RING_TRBS as u32);
-        let ir = self.rt + 0x20;
-        self.m.write32(ir + 0x08, 1);
-        self.m.write32(ir + 0x18, self.events.iova as u32);
-        self.m.write32(ir + 0x1c, (self.events.iova >> 32) as u32);
-        self.m.write32(ir + 0x10, erst.iova as u32);
-        self.m.write32(ir + 0x14, (erst.iova >> 32) as u32);
-        core::mem::forget(erst);
-        self.m.write32(ir + 0x04, 1000);
-        self.m.write32(ir, 0b11);
-        self.opw(USBCMD, CMD_RUN | CMD_INTE);
+        self.program();
         let end = sys::after_ms(100);
         while halted(self) {
             if sys::clock() >= end {
@@ -1339,7 +1381,7 @@ pub fn run(boot: Handle) -> i32 {
     };
     let x = Xhci::init(&pci, bdf);
     let power=b.handle("power").map(|ch|power::Power::new(ch,pci.open(bdf).expect("power PCI owner")));
-    serve(b, x, power)
+    serve(b, x, power, None)
 }
 
 /// An already halted MMIO controller and an isolated DMA domain, supplied by the platform glue service.
@@ -1347,10 +1389,92 @@ pub fn run(boot: Handle) -> i32 {
 /// Caller owns this controller, its stream group and IRQ exclusively; no inherited DMA remains active.
 pub unsafe fn run_mmio(b: Bootstrap, mmio: Mmio, space: DmaSpace, irq: IrqEvent) -> i32 {
     let x = Xhci::init_host(None, mmio, || (space, irq), || {});
-    serve(b, x, None)
+    serve(b, x, None, None)
 }
 
-fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>) -> i32 {
+/// A root port whose PHY has to be rebuilt, with the controller, each time its cable changes: Apple's
+/// Type-C ports see only the first device otherwise (Linux drivers/usb/dwc3/dwc3-apple.c).
+pub trait Cable {
+    /// Whether the cable changed since the last call. The watcher signals `CABLE_EVENT` on the
+    /// notification of the controller's interrupt when it may have.
+    fn changed(&mut self) -> bool;
+    /// The controller is halted and no device is left. Rebuild the PHY and the controller for the cable
+    /// there now and leave the controller halted, as `run_mmio_cable` first found it.
+    fn rebuild(&mut self);
+    /// Whether this run is asked to end, so a new build of the driver can take the port (init's `service`
+    /// lines). The owner signals `CABLE_EVENT` when it may be.
+    fn stop_requested(&mut self) -> bool { false }
+    /// No device is left and the controller is reset. Leave the domain and its next free address for the next
+    /// run (`DmaSpace::adopt`), and the disk window its client still maps (`disk`), and put the port's hardware where
+    /// the next run starts from; the run then ends.
+    fn stopped(&mut self, _domain: Handle, _next: u64, _disk: Option<DiskHandover>) {}
+}
+
+/// The disk's window and what its client knows, carried from one run of a restarted driver to the next. fsd maps the
+/// window once and keeps it, so the next run must read and write through that same memory, and must count the disk's
+/// return as a new generation so fsd mounts again. A fresh window would send fsd's writes to the disk as zeros.
+pub struct DiskHandover {
+    /// The window's memory (TRANSFER), its device address and size, in the handed-over domain.
+    pub window: Handle,
+    pub iova: u64,
+    pub len: usize,
+    /// The block protocol's GENERATION so far; the disk's return in the next run makes it one more.
+    pub generation: u64,
+    /// The client already holds the window (it is not sent again).
+    pub shared: bool,
+    /// The disk the client mounted, so the next run refuses another (storage::Identity::encode).
+    pub identity: Option<Vec<u8>>,
+}
+
+/// How a restarted driver's disk service starts.
+pub enum DiskStart {
+    /// No client can hold a window from an earlier run: the first start, or one whose run before served no disk.
+    Fresh,
+    /// The run before handed its window on.
+    Kept(KeptDisk),
+    /// A client may still map a window this run cannot have (a crash, an older build's handoff, a window that would not
+    /// map again). The disk is served through a new window, but READ, WRITE and FLUSH get ESTALE until the client's
+    /// INFO has taken it: serving the old window's requests from the new one would write its bytes where the client's
+    /// writes belong.
+    Replaced,
+}
+
+/// A handed-over disk, as the next run takes it: the window mapped again, with the rest of `DiskHandover`.
+pub struct KeptDisk {
+    pub window: DmaBuffer,
+    pub generation: u64,
+    pub shared: bool,
+    pub identity: Option<Vec<u8>>,
+}
+pub const CABLE_EVENT: u64 = 1 << 59;
+
+/// `run_mmio` for a port with a `Cable`.
+/// # Safety
+/// As `run_mmio`; `cable` touches only what belongs to this controller.
+pub unsafe fn run_mmio_cable(b: Bootstrap, mmio: Mmio, space: DmaSpace, irq: IrqEvent, cable: &mut dyn Cable,
+    disk: DiskStart, run_generation: u64) -> i32 {
+    let mut x = Xhci::init_host(None, mmio, || (space, irq), || {});
+    x.run_generation = run_generation;
+    let mut shared = false;
+    if let DiskStart::Replaced = disk {
+        println!("disk: a client may still map an earlier run's window, which this run does not have: ESTALE until it asks for the new one");
+        x.storage_stale = true;
+    }
+    if let DiskStart::Kept(disk) = disk {
+        let identity = disk.identity.as_deref().and_then(storage::Identity::decode);
+        println!("disk: taking over the window at {:#x} from the run before (generation {})", disk.window.iova, disk.generation);
+        x.storage_kept = Some((disk.window, identity));
+        x.storage_generation = disk.generation;
+        shared = disk.shared;
+    }
+    serve_shared(b, x, None, Some(cable), shared)
+}
+
+fn serve(b: Bootstrap, x: Xhci, power: Option<power::Power>, cable: Option<&mut dyn Cable>) -> i32 {
+    serve_shared(b, x, power, cable, false)
+}
+
+fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut cable: Option<&mut dyn Cable>, shared: bool) -> i32 {
     let report = b.handle("report");
     let block_view=match(b.value("block-start"),b.value("block-count")){
         (None,None)=>None,
@@ -1368,7 +1492,7 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>) -> i32 {
     if let Some(ch) = block {
         let _ = sys::channel_bind(ch, x.irq.notification, 1 << 62);
     }
-    let mut window_shared = false;
+    let mut window_shared = shared;
     x.seat = b.handle("seat").map(|h| seat::Seat::new(h, b.value_u64("width").unwrap_or(1024) as u32, b.value_u64("height").unwrap_or(768) as u32));
     let ports = (x.m.read32(0x04) >> 24) as usize;
     // Give devices time to connect after the reset.
@@ -1396,12 +1520,31 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>) -> i32 {
     }
     println!("input ready");
     let mut reported = false;
+    let (mut wakes, mut wakes_since, mut missed) = ((0u32, 0u32, 0u32, 0u32), sys::clock(), ((0u32, 0u32), (0u32, 0u32)));
     loop {
         if let Some(p)=&mut power {
             x.input_live=false;
             p.poll(&mut x);
             x.input_live=true;
             if p.paused() {let _=x.irq.wait(sys::after_ms(10));continue;}
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(cable) = cable.as_deref_mut() && cable.stop_requested() {
+            println!("USB: stopping for a restart");
+            if let Err(e) = x.quiesce() { println!("USB: controller did not reset: {e:?}"); }
+            // Every device has left, so a disk's window is in storage_kept; its client keeps mapping it.
+            let disk = x.storage_kept.as_ref().and_then(|(window, identity)| {
+                let handle = sys::dup(window.mem, dross_abi::rights::ALL).ok()?;
+                Some(DiskHandover { window: handle, iova: window.iova, len: window.len, generation: x.storage_generation,
+                    shared: window_shared, identity: identity.as_ref().map(storage::Identity::encode) })
+            });
+            cable.stopped(x.space.domain(), x.space.next(), disk);
+            return 0;
+        }
+        if let Some(cable) = cable.as_deref_mut() && cable.changed() {
+            println!("USB cable changed");
+            if let Err(e) = x.cable_changed(cable) { println!("USB cable: controller did not restart: {e:?}"); }
+            x.report_usage();
         }
         while let Some(t) = x.pending.pop_front().or_else(|| x.poll_event()) {
             x.event(&t);
@@ -1421,10 +1564,32 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>) -> i32 {
             network.poll(&x);
             x.network = Some(network);
         }
-        x.rearm();
+        x.m.write32(x.rt + 0x20, 0b11);
         // A held key repeats on time; otherwise wait for the controller.
         let next = x.seat.as_mut().and_then(|s| s.repeat());
-        let _ = x.irq.wait(next.unwrap_or(sys::after_ms(100)).min(sys::after_ms(100)));
+        // Measurement for the wired-network stall on hallow: what ends each wait, and whether an event was
+        // already posted when a wait ran out (an interrupt that never woke us).
+        let before = (x.opr(USBSTS), x.m.read32(x.rt + 0x20));
+        match x.irq.wait(next.unwrap_or(sys::after_ms(100)).min(sys::after_ms(100))) {
+            Ok(bits) if bits & 1 != 0 => wakes.0 += 1,
+            Ok(_) => wakes.1 += 1,
+            Err(_) => {
+                wakes.2 += 1;
+                if x.events.read32(x.ev_idx * 16 + 12) & 1 == x.ev_cycle {
+                    wakes.3 += 1;
+                    missed = (before, (x.opr(USBSTS), x.m.read32(x.rt + 0x20)));
+                }
+            }
+        }
+        if sys::clock() - wakes_since >= 5_000_000_000 {
+            if wakes.3 != 0 {
+                println!("USB wakes in 5 s: interrupt {} channel {} timeout {}, {} with an event waiting (USBSTS/IMAN before the wait {:#x}/{:#x}, after {:#x}/{:#x})",
+                    wakes.0, wakes.1, wakes.2, wakes.3, missed.0.0, missed.0.1, missed.1.0, missed.1.1);
+            } else {
+                println!("USB wakes in 5 s: interrupt {} channel {} timeout {}", wakes.0, wakes.1, wakes.2);
+            }
+            (wakes, wakes_since) = ((0, 0, 0, 0), sys::clock());
+        }
     }
 }
 
@@ -1478,7 +1643,8 @@ impl Native {
             self.x.event(&t);
         }
         if let Some(seat)=&mut self.x.seat {seat.repeat();}
-        self.x.rearm();
+        self.x.opw(USBSTS,8);
+        self.x.m.write32(self.x.rt+0x20,3);
     }
     pub fn wait(&self,deadline:u64) {let _=self.x.irq.wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool) {self.x.seen}

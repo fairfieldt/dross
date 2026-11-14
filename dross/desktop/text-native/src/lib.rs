@@ -20,10 +20,24 @@ pub fn map_font(handle: Handle) -> Result<&'static [u8], Error> {
     Ok(unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) })
 }
 
-/// Registers every `file/NAME` the bootstrap carries that holds a font. Returns the names of
-/// those that hold no font or can't be mapped.
+/// The fonts in the bootstrap's `fonts-pack`, if it has one: an image's fonts as one file in its root
+/// (desktop/tools/desktop_graph.py), mapped once, by name.
+pub fn packed_fonts(bootstrap: &Bootstrap) -> Vec<(&'static str, &'static [u8])> {
+    let Some(bytes) = bootstrap.handle("fonts-pack").and_then(|handle| map_font(handle).ok()) else {
+        return Vec::new();
+    };
+    oscar_desktop::pack::unpack(bytes).unwrap_or_default()
+}
+
+/// Registers every font the bootstrap carries: each `file/NAME` that holds one, and those in its
+/// `fonts-pack`. Returns the names of those that hold no font or can't be mapped.
 pub fn register_fonts(system: &mut TextSystem, bootstrap: &Bootstrap) -> Vec<String> {
     let mut rejected = Vec::new();
+    for (name, bytes) in packed_fonts(bootstrap) {
+        if system.register(bytes).is_empty() {
+            rejected.push(String::from(name));
+        }
+    }
     for (name, handle) in &bootstrap.handles {
         let Some(file) = name.strip_prefix("file/") else {
             continue;

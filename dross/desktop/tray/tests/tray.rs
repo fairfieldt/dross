@@ -580,3 +580,26 @@ fn microphone_monitor_asks_once_then_watches_and_shows_only_while_in_use() {
     let icon = icons::microphone();
     assert!(icon.contains(&0xa02020) && dark(&icon) > 20 && icon[0] == icons::FACE);
 }
+
+#[test]
+fn a_failing_service_keeps_its_last_answer_for_a_while_then_is_replaced() {
+    use oscar_tray::health::{HOLD_NS, Health};
+    let mut health = Health::<u8>::default();
+    assert_eq!(health.lost(0), None, "nothing to hold before any answer");
+    assert_eq!(health.good(80, 1_000), Some(80));
+    assert_eq!(health.failed(2_000), (Some(80), true));
+    assert_eq!(health.failed(3_000), (Some(80), false), "logged once per streak");
+    assert!(!health.give_up(2_000 + HOLD_NS - 1));
+    assert!(health.give_up(2_000 + HOLD_NS));
+    assert_eq!(health.failed(1_000 + HOLD_NS).0, None, "too old to show");
+    // A new connection, and good answers again.
+    health.reconnected();
+    assert!(!health.give_up(1_000 + HOLD_NS));
+    assert_eq!(health.good(81, 5 * HOLD_NS), Some(81));
+    assert_eq!(health.failed(5 * HOLD_NS + 1).1, true, "a new streak");
+    // A lost connection holds the last answer the same way.
+    let mut health = Health::<u8>::default();
+    health.good(7, 0);
+    assert_eq!(health.lost(HOLD_NS - 1), Some(7));
+    assert_eq!(health.lost(HOLD_NS), None);
+}

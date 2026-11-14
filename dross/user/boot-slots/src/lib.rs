@@ -431,5 +431,9 @@ pub fn open<B: BlockDevice>(device: B) -> Outcome<FileSystem<Disk<B>>> {
     FileSystem::new(Disk::new(device), FsOptions::new().update_accessed_date(false)).map_err(fail("FAT"))
 }
 
+pub mod update;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod update_tests;

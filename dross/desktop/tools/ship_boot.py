@@ -2,12 +2,13 @@
 """OS updates on a running dross machine: `ship.py --boot IMAGE` calls ship_boot(). Generic over platforms; the
 platform's boot-update service and its slot backend do the platform part (hallow: DROSSBOOT through apple-ans).
 
-1. Copies IMAGE to the user's files, .dross-boot/update/boot.bin, and checks its SHA-256 there.
+1. Copies IMAGE to the platform's staging folder, {boot-staging}/.dross-boot/update/boot.bin, and checks its SHA-256
+   there. On hallow that is /system, the internal dross-data partition, so an update needs no USB data disk.
 2. Writes .dross-boot/update/pending (the SHA-256, and `trial` for a trial).
-3. Restarts dross. boot-update installs the image early in that start, keeping the current one as previous.bin,
-   and writes .dross-boot/update/result.
-4. Reads the result and, if it installed, restarts once more into the new image.
-The machine's files are at /disk{files-root} on its Unix side; files-root comes from the platform's graph data.
+3. Restarts the boot-update service (initctl), which installs the image, keeping the current one as previous.bin,
+   and writes .dross-boot/update/result. A machine without initctl installs it at its next start instead.
+4. Reads the result and, if it installed, restarts dross once into the new image.
+boot-staging comes from the platform's graph data (desktop/oscar/platforms/PLATFORM.toml).
 Usage: ship_boot.py --host root@hallow-dross --platform hallow IMAGE [--trial] [--no-restart]
 """
 import argparse
@@ -35,9 +36,11 @@ def run(host, key, command, timeout=60, check=True):
     return result.stdout
 
 
-def files_root(platform):
+def staging(platform):
     data = tomllib.loads((DESKTOP / 'oscar/platforms' / f'{platform}.toml').read_text())
-    return '/disk' + data['files-root']
+    if 'boot-staging' not in data:
+        raise RuntimeError(f'{platform} has no boot-staging: it takes no OS updates over SSH')
+    return data['boot-staging']
 
 
 def uptime(host, key):
@@ -66,7 +69,7 @@ def ship_boot(host, platform, image, trial=False, restart=True, key=KEY, log=pri
     image = Path(image)
     data = image.read_bytes()
     sha = hashlib.sha256(data).hexdigest()
-    update = files_root(platform) + '/.dross-boot/update'
+    update = staging(platform) + '/.dross-boot/update'
     run(host, key, f'mkdir -p {shlex.quote(update)} && rm -f {shlex.quote(update)}/pending {shlex.quote(update)}/result')
     log(f'copying {image.name} ({len(data) >> 20} MiB, sha256 {sha[:12]}) to {host}:{update}')
     copy = subprocess.run(['/usr/bin/scp', '-q', '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
@@ -82,9 +85,13 @@ def ship_boot(host, platform, image, trial=False, restart=True, key=KEY, log=pri
     if not restart:
         log('staged; boot-update installs it at the next start')
         return None
-    restart_and_wait(host, key, log)
+    if run(host, key, 'test -x /usr/bin/initctl && echo yes || true').strip() == 'yes':
+        run(host, key, 'initctl restart boot-update')
+        log('restarted boot-update')
+    else:
+        restart_and_wait(host, key, log)
     result = ''
-    for _ in range(40):
+    for _ in range(60):
         result = run(host, key, f'cat {shlex.quote(update)}/result 2>/dev/null', check=False).strip()
         if result:
             break
@@ -94,7 +101,6 @@ def ship_boot(host, platform, image, trial=False, restart=True, key=KEY, log=pri
         raise RuntimeError('the image was not installed; the machine still boots its previous image')
     restart_and_wait(host, key, log)
     return result
-
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

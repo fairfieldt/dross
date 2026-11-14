@@ -51,6 +51,17 @@ fn main(boot: Handle) -> i32 {
     // With nothing pending, the loop waits here for a message or its next battery query.
     let wake = sys::notify_create().expect("power wake");
     service.set_wake(wake);
+    // A previous run's clients: their connections and outstanding requests, so a restart doesn't drop them.
+    let mut supervision = supervision;
+    if let Some(handoff) = supervision.handoff() {
+        let mut r = dross_rt::service::Reader::new(&handoff);
+        let words = r.u64().and_then(|n| (0..n * 6).map(|_| r.u64()).collect::<Option<alloc::vec::Vec<u64>>>());
+        let handles: alloc::vec::Vec<_> = core::iter::from_fn(|| r.handle()).collect();
+        match words {
+            Some(words) => println!("powerd: took over {} client connections from the previous run", service.resume(&words, &handles)),
+            None => println!("powerd: the previous run's handoff didn't read; clients reconnect"),
+        }
+    }
     // A complete, private bootstrap route is the only terminal authority. OPWR
     // status/control/Directory requests cannot obtain or select these handles.
     let mut restart = match (
@@ -111,6 +122,14 @@ fn main(boot: Handle) -> i32 {
     let ending = move || {
         if let Some(channel) = watchdog {
             let _ = sys::channel_write(channel, b"ending", &[]);
+        }
+    };
+    // unixd's `here`: traffic from another machine (at most once a minute). The watchdog lets a test session nobody
+    // reaches, or nobody has reached for 10 minutes, reset to the gate.
+    let mut told_reached = false;
+    let reached = move || {
+        if let Some(channel) = watchdog {
+            let _ = sys::channel_write(channel, b"reached", &[]);
         }
     };
     // The desktop's Restart and Shut Down: `rest` or `poff`, then the session ends.
@@ -174,7 +193,21 @@ fn main(boot: Handle) -> i32 {
             if suspend.state() == powerd::suspend::State::Suspended {
                 suspend.resume(&mut participants, 4_000_000_000);
             }
-            println!("powerd: stopping for a restart");
+            let mut words = [0u64; 6 * powerd::service::MAX_SESSIONS];
+            let mut handles = [Handle(0); powerd::service::MAX_SESSIONS];
+            let n = service.handoff(&mut words, &mut handles);
+            let mut w = dross_rt::service::Writer::default();
+            w.u64(n as u64);
+            for &word in &words[..n * 6] {
+                w.u64(word);
+            }
+            for &handle in &handles[..n] {
+                w.handle(handle);
+            }
+            match supervision.stopped(&w.bytes, &w.handles) {
+                Ok(()) => println!("powerd: stopping for a restart; {} client connections handed over", w.handles.len()),
+                Err(error) => println!("powerd: stopping for a restart; handoff refused {error:?}, clients reconnect"),
+            }
             return 0;
         }
         if let Some(retained) = &mut retained {
@@ -255,6 +288,14 @@ fn main(boot: Handle) -> i32 {
                 let action = match &bytes[..4] {
                     b"rest" => powerd::system::Action::Restart,
                     b"poff" => powerd::system::Action::PowerOff,
+                    // No reply: the requester reads replies only to `rest` and `poff`.
+                    b"here" => {
+                        if !core::mem::replace(&mut told_reached, true) {
+                            println!("powerd: a remote login reached this session");
+                        }
+                        reached();
+                        continue;
+                    }
                     _ => continue,
                 };
                 let Some(system) = &mut system else { continue };

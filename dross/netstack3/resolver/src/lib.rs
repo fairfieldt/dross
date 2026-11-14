@@ -122,7 +122,7 @@ impl Resolver {
         Ok(())
     }
     /// Names at or below `suffixes` go to `server`, for `key`, in place of what `key` set before; no suffixes clears
-    /// it. The longest matching suffix wins.
+    /// it. The longest matching suffix wins; ".", the root, matches every name, ahead of the default server.
     pub fn set_domains(&mut self, key: u32, server: IpEndpoint, suffixes: &[&str]) -> Result<(), Error> {
         self.domains.retain(|d| d.0 != key);
         if suffixes.is_empty() {
@@ -131,8 +131,9 @@ impl Resolver {
         let mut list = Vec::new();
         list.try_reserve_exact(suffixes.len()).map_err(|_| Error::NoResources)?;
         for s in suffixes {
+            let root = *s == ".";
             let s = s.trim_end_matches('.').to_ascii_lowercase();
-            if s.is_empty() || s.len() > 253 {
+            if (s.is_empty() && !root) || s.len() > 253 {
                 return Err(Error::Invalid);
             }
             list.push(s);
@@ -147,7 +148,8 @@ impl Resolver {
         let mut best: Option<(usize, IpEndpoint)> = None;
         for (_, server, suffixes) in &self.domains {
             for s in suffixes {
-                let under = name.len() > s.len()
+                let under = s.is_empty()
+                    || name.len() > s.len()
                     && name.as_bytes()[name.len() - s.len() - 1] == b'.'
                     && name[name.len() - s.len()..].eq_ignore_ascii_case(s);
                 if (name.eq_ignore_ascii_case(s) || under) && best.is_none_or(|b| s.len() > b.0) {

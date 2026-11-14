@@ -251,11 +251,18 @@ impl<P: PinCtrl> Native<P> {
         let root = self.pages[2].view.address();
         let wifi = self.pages[3].view.address();
         let adopted = self.adopted.take();
+        // Bluetooth's DMA region, mapped with Wi-Fi's before any bus mastering. A later run of this owner
+        // (adopted state) gets the first run's region in the handoff, and lends it again.
+        let bluetooth: Option<Memory>;
+        let mut adopted_bluetooth = false;
         let (memory, domain, slot, root_saved) = match adopted {
             // A later run: the cold path, the DMA mapping and the route are the first run's.
             Some(a) => {
                 // SAFETY: the previous run's DMA region; the retained domain maps it at DMA_IOVA.
                 let memory = unsafe { Memory::from_raw(a.memory.into_raw()) };
+                // SAFETY: the previous run's Bluetooth region; the same domain maps it at owner::DMA_IOVA.
+                bluetooth = a.bluetooth.map(|h| unsafe { Memory::from_raw(h.into_raw()) });
+                adopted_bluetooth = bluetooth.is_some();
                 (memory, Some(a.domain), a.saved.state.slot as u64, Some(a.saved.state.root))
             }
             None => {
@@ -264,6 +271,7 @@ impl<P: PinCtrl> Native<P> {
                 let memory = Memory::create(DMA_BYTES, vm::CONTIGUOUS)?;
                 self.dma.as_mut().ok_or(Error::NotFound)?.map_extra(&memory, DMA_BYTES, DMA_IOVA)?;
                 println!("apple-pcie-link: Wi-Fi DMA {DMA_BYTES:#x} bytes at IOVA {DMA_IOVA:#x}");
+                bluetooth = self.bluetooth_map();
                 // apple_pcie_add_device: route the Wi-Fi requester (bus 1, 00.0) to
                 // DART stream 0 (iommu-map <0x100 &pcie0_dart 0 1>) in a free slot.
                 let slot = (0..apple::RID2SID_ENTRIES as u64)
@@ -290,6 +298,11 @@ impl<P: PinCtrl> Native<P> {
             }
         };
         let view = memory.map(0, DMA_BYTES, vm::READ | vm::WRITE)?;
+        // Opens the root port for Bluetooth and starts its bridge; the bridge lets Bluetooth go only once
+        // Wi-Fi's firmware is up (`bluetooth::wifi_up`).
+        if let Some(region) = bluetooth {
+            self.bluetooth_start(region, adopted_bluetooth);
+        }
         let msi_port = self.wifi_irq.is_some().then_some(port);
         // Everything the service loop owns, before the chip borrows this owner.
         let store_view = self.store.take();
@@ -345,6 +358,7 @@ impl<P: PinCtrl> Native<P> {
             device
         };
         let mut device = device;
+        super::bluetooth::wifi_up();
         let seen = match pcie::escan(&mut device, 15_000_000_000) {
             Ok(seen) => {
                 let wanted = module.part(7).and_then(|c| c.split(|&b| b == b'\n').next());
@@ -464,9 +478,16 @@ impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
         }
         handles.extend(rest.iter().map(|h| h.unwrap().as_handle().as_raw()));
         handles.push(self.memory.as_handle().as_raw());
+        handles.extend(super::bluetooth::region());
+        // Typed and counted (dross_rt::service::Writer): the next run refuses it whole if a handle differs.
+        let mut w = dross_rt::service::Writer::default();
+        w.bytes(&saved.encode());
+        for &handle in &handles {
+            w.handle(handle);
+        }
         let mut message = Vec::from(&dross_rt::service::STOPPED[..]);
-        message.extend_from_slice(&saved.encode());
-        match sys::channel_write(stop, &message, &handles) {
+        message.extend_from_slice(&w.bytes);
+        match sys::channel_write(stop, &message, &w.handles) {
             Ok(()) => println!("apple-pcie-link: Wi-Fi stopped (chip off {off}); handed over {} handles", handles.len()),
             Err(e) => println!("apple-pcie-link: Wi-Fi stop: handoff refused {e:?}; exiting without one"),
         }
