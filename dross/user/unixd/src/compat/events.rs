@@ -23,8 +23,6 @@ pub struct Signals {
     native: Option<Weak<Cap>>,
     myself: Weak<Signals>,
     watched: AtomicBool,
-    /// DIAGNOSTIC: changes seen, and waiters notified.
-    pub diag_counts: [AtomicU64; 2],
 }
 struct NativeWatch {
     /// Sources not yet taken by the monitor.
@@ -60,7 +58,6 @@ impl Signals {
             native,
             myself: myself.clone(),
             watched: AtomicBool::new(false),
-            diag_counts: Default::default(),
         })
     }
     pub fn new(bits: u64) -> Arc<Self> {
@@ -83,12 +80,6 @@ impl Signals {
                     .map(|info| info.aux0)
             })
             .unwrap_or(dross_abi::event::PEER_CLOSED)
-    }
-    /// DIAGNOSTIC: the bits as last seen, how many wait on them, and whether the monitor watches them.
-    pub fn diag(&self) -> (u64, u64, usize, bool) {
-        let actual = self.native_bits();
-        let state = self.inner.lock();
-        (state.bits, actual, state.waiters.len(), self.watched.load(Ordering::Relaxed))
     }
     pub fn refresh(&self) {
         if self.native.is_some() {
@@ -113,8 +104,6 @@ impl Signals {
             }
             core::mem::take(&mut state.waiters)
         };
-        self.diag_counts[0].fetch_add(1, Ordering::Relaxed);
-        self.diag_counts[1].fetch_add(waiters.len() as u64, Ordering::Relaxed);
         for waiter in waiters {
             waiter.notify();
         }

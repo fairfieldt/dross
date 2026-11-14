@@ -15,7 +15,6 @@ mod native;
 mod observer;
 mod query;
 mod links;
-mod diag;
 mod second;
 mod seed;
 mod service;
