@@ -64,6 +64,9 @@ pub struct State {
     pub exe: Mutex<String>,
     /// The nice value setpriority gave it, -20 to 19. The kernel's scheduler has no priorities, so nothing else reads it.
     pub nice: core::sync::atomic::AtomicI32,
+    /// System calls this process made, for /proc/PID/status: unixd's own time is spent serving them, so this is what
+    /// tells which program keeps it busy.
+    pub syscalls: core::sync::atomic::AtomicU64,
 }
 #[derive(Clone)]
 pub struct Credentials {
@@ -102,6 +105,7 @@ impl State {
             auxv: Mutex::new(Vec::new()),
             exe: Mutex::new(String::new()),
             nice: core::sync::atomic::AtomicI32::new(0),
+            syscalls: core::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -111,6 +115,7 @@ pub fn state(p: &Process) -> &State {
 }
 pub fn dispatch(p: &Arc<Process>, frame: &mut Frame, n: u64, a: [u64; 6]) -> Option<R> {
     processes::track(p);
+    state(p).syscalls.fetch_add(1, Ordering::Relaxed);
     if !state(p).vfork_ending.load(Ordering::Acquire) && state(p).vfork.lock().is_some() && matches!(n, 9..=12 | 25 | 28 | 56..=58) {
         return Some(Err(ENOSYS));
     }
