@@ -1570,7 +1570,8 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
         // Measurement for the wired-network stall on hallow: what ends each wait, and whether an event was
         // already posted when a wait ran out (an interrupt that never woke us).
         let before = (x.opr(USBSTS), x.m.read32(x.rt + 0x20));
-        match x.irq.wait(next.unwrap_or(sys::after_ms(100)).min(sys::after_ms(100))) {
+        // EXPERIMENT (interrupt variants): idle wait 10 ms.
+        match x.irq.wait(next.unwrap_or(sys::after_ms(10)).min(sys::after_ms(10))) {
             Ok(bits) if bits & 1 != 0 => wakes.0 += 1,
             Ok(_) => wakes.1 += 1,
             Err(_) => {
