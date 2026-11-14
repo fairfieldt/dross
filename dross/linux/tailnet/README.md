@@ -15,6 +15,8 @@ and rtnetlink over netd's run-time links, netstack3/netd/LINKS.md), with `--netf
 client reaches the peer by its MagicDNS name directly: TCP, ping, curl and iperf3 (from linux/nettools, built if missing).
 A native program fetches by name through netd's resolver, which unixd points at 100.100.100.100 when tailscaled rewrites
 `/etc/resolv.conf`. The control server turns MagicDNS on for this, and the client's root gets a resolv.conf to take over.
+Throughout the transfers the client also looks the peer up once a second, at 100.100.100.100 (`sbx dnsloop`, 2 s limit)
+and through the C library (BusyBox ping), and any miss fails the run.
 
 ## TUN results
 
@@ -47,6 +49,12 @@ tailscaled restarted. Instrumented runs (`results/net-tun-unixd/diag/`) found tw
 - netd made datagram sends wait while the sum of all links' output queues was full, TUN links included. A bulk transfer
   filled tailscale0's queue, tailscaled's WireGuard sends out of eth0 then got EAGAIN for good, and its TUN reader
   blocked behind them, so nothing drained tailscale0. `netstack3/engine` tun-test now checks this.
+
+A third, later: MagicDNS lookups missed for 2 to 5 s right after the bulk receive. A query sat in the TUN channel unread
+while the CPU of unixd's readiness monitor was held in the kernel writing console lines: a program's `LOG` wrote the
+whole backlog (the client's goroutine dump) at UART speed, and other CPUs' `LOG` calls spun with interrupts off behind a
+kernel line doing the same ("rescheduled 1952.9 ms after its timer", last system call `LOG`). The kernel now writes about
+1 ms of a stale backlog per `LOG` and skips the console while another CPU holds it (`results/net-tun-unixd/dns-miss/`).
 
 ## Results
 
