@@ -1403,9 +1403,13 @@ impl Desktop<'_> {
         println!("launcher: close {program} from a shell (pid {})", request.pid);
         // A supervised app (the browser) is stopped by its supervisor, which ends the app itself if it won't stop
         // in time; ending only the supervisor would leave the app and its window behind.
-        let supervised = processes.iter().any(|process| self.managed.iter().any(|(p, _)| p == process));
+        // `named` holds copies of the process handles, so match the managed ones by process id.
+        let pid = |process: Handle| sys::process_info(process).ok().map(|info| info.pid);
+        let pids: Vec<u64> = processes.iter().filter_map(|process| pid(*process)).collect();
+        let mut supervised = false;
         for (process, control) in &self.managed {
-            if processes.contains(process) {
+            if pid(*process).is_some_and(|id| pids.contains(&id)) {
+                supervised = true;
                 let _ = sys::channel_write(*control, b"stop", &[]);
             }
         }

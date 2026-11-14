@@ -673,9 +673,20 @@ impl Ui<'_> {
         }
     }
     fn finish(&mut self) -> Result<()> {
-        // A slow/hung paint is never declared cancelled. Continue native packet
-        // draining and retain worker custody until its real JS/GL teardown ends.
+        // Continue native packet draining while the engine tears down JS and GL. An engine that hasn't
+        // finished within ENGINE_STOP of the close (a GL call that can't complete once the GPU is lost)
+        // ends the process: the GPU service, not this process, keeps its GPU memory until the GPU is idle,
+        // so exiting frees nothing in use, and the window goes with it.
+        const ENGINE_STOP: Duration = Duration::from_secs(1);
+        let closing = Instant::now();
         while !self.worker.finished() {
+            if closing.elapsed() > ENGINE_STOP {
+                println!(
+                    "browser: shutdown engine still running after {} ms; exiting",
+                    closing.elapsed().as_millis()
+                );
+                std::process::exit(70);
+            }
             while self.worker.events.try_recv().is_ok() {}
             self.worker.frames.take(u64::MAX);
             if !self.disconnected {
