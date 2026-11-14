@@ -61,6 +61,7 @@ mod audio_jack;
 mod aop;
 pub(crate) mod audio_cutoff;
 mod pinctrl;
+mod typec;
 mod pcie_link_inventory;
 mod pcie_link;
 pub(crate) mod pcie_dma;

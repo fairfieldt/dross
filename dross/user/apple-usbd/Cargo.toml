@@ -13,3 +13,10 @@ bench = false
 dross-rt = { path = "../rt" }
 dross-abi = { path = "../../abi" }
 usbd = { path = "../usbd" }
+
+# Test fixtures for restart tests only (aarch64/apple/test-usb-crash.py); never in an image.
+[features]
+# The run panics when asked to stop, leaving the controller running: a crash.
+fixture-crash = []
+# The run turns the PHY off and holds the controller in reset, then exits without a handoff.
+fixture-drop-handoff = []

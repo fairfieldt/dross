@@ -1,0 +1,8 @@
+[package]
+name = "apple-bluetooth"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "BCM4387 Bluetooth PCIe transport (Apple converged IPC rings) for dross"
+
+[workspace]

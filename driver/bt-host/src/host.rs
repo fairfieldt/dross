@@ -22,6 +22,7 @@ use crate::hci::{
     PacketType, ScanParameters, status,
 };
 use crate::l2cap::{self, Reassembler};
+use crate::smp::{self, Bond};
 use crate::scan::ScanStats;
 pub use crate::scan::{Rssi, ScanSummary};
 
@@ -162,6 +163,10 @@ pub enum Step {
     Inquiry,
     Inquiring,
     InquiryCancel,
+    SecurityEventMask,
+    Pairing,
+    EnableEncryption,
+    Write,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -248,6 +253,21 @@ pub enum HostEvent {
     Failed(Failure),
     /// A vendor-specific event's parameters (event code 0xFF).
     Vendor(Vec<u8>),
+    /// Pairing by passkey entry: show this six-digit number; the user types it on the peer.
+    Passkey(u32),
+    /// Pairing finished: store this to encrypt with the peer again ([`Host::encrypt`]).
+    Paired(Bond),
+    /// Pairing ended without a bond, with this reason (Vol 3 Part H §3.5.5), ours or the peer's.
+    PairingFailed(u8),
+    /// The peer asked to be paired or to have the link encrypted (SMP Security Request).
+    SecurityRequested,
+    /// Encryption Change (Vol 4 Part E §7.7.8) or a key refresh: the link's encryption is now on
+    /// or off.
+    Encrypted { enabled: bool },
+    /// The server accepted a Write Request.
+    Written { handle: u16 },
+    /// A Handle Value Notification or Indication from the server.
+    Notification { handle: u16, value: Vec<u8> },
 }
 
 /// A packet to send, without transport framing.
@@ -359,6 +379,8 @@ struct AttPending {
 
 struct Link {
     handle: u16,
+    peer: Peer,
+    encrypted: bool,
     mtu: u16,
     mtu_exchanged: bool,
     att: Option<AttPending>,
@@ -397,6 +419,8 @@ pub struct Host {
     discover: Option<DiscoverRun>,
     connect: Option<ConnectRun>,
     link: Option<Link>,
+    /// The pairing on the link, with the deadline for its next step (Vol 3 Part H §3.4).
+    pairing: Option<(smp::Pairing, Millis)>,
     acl_out: Vec<Vec<u8>>,
     events: Vec<HostEvent>,
     counters: Counters,
@@ -419,6 +443,7 @@ impl Host {
             discover: None,
             connect: None,
             link: None,
+            pairing: None,
             acl_out: Vec::new(),
             events: Vec::new(),
             counters: Counters::default(),
@@ -680,10 +705,99 @@ impl Host {
         }
     }
 
+    /// Pairs with the connected peer as central (LE legacy pairing, [`crate::smp`]): `random` is
+    /// 16 fresh random bytes, `passkey` a fresh random number, shown with [`HostEvent::Passkey`] if
+    /// the peer has a keyboard. Ends in [`HostEvent::Paired`] or [`HostEvent::PairingFailed`].
+    pub fn pair(&mut self, now: Millis, random: [u8; 16], passkey: u32) -> Result<(), Error> {
+        if self.phase != Phase::Connected {
+            return Err(Error::NotConnected);
+        }
+        if self.pairing.is_some() {
+            return Err(Error::Busy);
+        }
+        let own = self.random_address.ok_or(Error::InvalidState)?;
+        let link = self.link.as_ref().ok_or(Error::NotConnected)?;
+        let ends = smp::Ends { own: (AddressKind::Random, own), peer: (link.peer.kind, link.peer.address) };
+        let (pairing, actions) = smp::Pairing::start(ends, random, passkey);
+        self.pairing = Some((pairing, now.saturating_add(smp::TIMEOUT_MS as u64)));
+        self.queue(now, Step::SecurityEventMask, Command::SetEventMask(hci::SECURITY_EVENT_MASK));
+        self.smp_actions(now, actions);
+        Ok(())
+    }
+
+    /// Encrypts the link with a bond from an earlier pairing. Ends in [`HostEvent::Encrypted`].
+    pub fn encrypt(&mut self, now: Millis, bond: &Bond) -> Result<(), Error> {
+        if self.phase != Phase::Connected {
+            return Err(Error::NotConnected);
+        }
+        let handle = self.link.as_ref().ok_or(Error::NotConnected)?.handle;
+        self.queue(now, Step::SecurityEventMask, Command::SetEventMask(hci::SECURITY_EVENT_MASK));
+        self.queue(now, Step::EnableEncryption, Command::LeEnableEncryption { handle, rand: bond.rand, ediv: bond.ediv, ltk: bond.ltk });
+        Ok(())
+    }
+
+    /// Whether the link is encrypted.
+    pub fn encrypted(&self) -> bool {
+        self.link.as_ref().is_some_and(|l| l.encrypted)
+    }
+
+    /// Writes an attribute (ATT Write Request). Ends in [`HostEvent::Written`].
+    pub fn write(&mut self, now: Millis, handle: u16, value: &[u8]) -> Result<(), Error> {
+        let mtu = self.link.as_ref().ok_or(Error::NotConnected)?.mtu as usize;
+        if handle == 0 || value.len() + 3 > mtu {
+            return Err(Error::InvalidParameter);
+        }
+        let mut pdu = alloc::vec![att::opcode::WRITE_REQ];
+        pdu.extend_from_slice(&handle.to_le_bytes());
+        pdu.extend_from_slice(value);
+        self.att_request(now, Step::Write, handle, pdu)
+    }
+
+    fn smp_actions(&mut self, now: Millis, actions: Vec<smp::Action>) {
+        for action in actions {
+            match action {
+                smp::Action::Send(pdu) => self.send_l2cap(smp::CID, &pdu),
+                smp::Action::DisplayPasskey(passkey) => self.events.push(HostEvent::Passkey(passkey)),
+                smp::Action::Encrypt(ltk) => {
+                    if let Some(handle) = self.link.as_ref().map(|l| l.handle) {
+                        let command = Command::LeEnableEncryption { handle, rand: [0; 8], ediv: 0, ltk };
+                        self.queue(now, Step::EnableEncryption, command);
+                    }
+                }
+                smp::Action::Done(bond) => {
+                    self.pairing = None;
+                    self.events.push(HostEvent::Paired(bond));
+                }
+                smp::Action::Failed(reason) => {
+                    self.pairing = None;
+                    self.events.push(HostEvent::PairingFailed(reason));
+                }
+            }
+        }
+        if let Some((_, deadline)) = self.pairing.as_mut() {
+            *deadline = now.saturating_add(smp::TIMEOUT_MS as u64);
+        }
+    }
+
+    fn on_encryption(&mut self, now: Millis, params: &[u8], refresh: bool) {
+        let ok = params.first() == Some(&status::SUCCESS) && (refresh || params.get(3).is_some_and(|&e| e != 0));
+        let handle = params.get(1..3).map(|h| u16::from_le_bytes([h[0], h[1]]));
+        let Some(link) = self.link.as_mut().filter(|l| Some(l.handle) == handle) else {
+            self.counters.unexpected_events += 1;
+            return;
+        };
+        link.encrypted = ok;
+        self.events.push(HostEvent::Encrypted { enabled: ok });
+        if let Some((pairing, _)) = self.pairing.as_mut() {
+            let actions = pairing.encrypted(ok);
+            self.smp_actions(now, actions);
+        }
+    }
+
     pub fn handle_packet(&mut self, now: Millis, kind: PacketType, packet: &[u8]) -> Result<(), Error> {
         match kind {
             PacketType::Event => self.handle_event(now, packet),
-            PacketType::Acl => self.handle_acl(packet),
+            PacketType::Acl => self.handle_acl_at(now, packet),
             PacketType::Command => Err(Error::Malformed),
         }
     }
@@ -725,6 +839,14 @@ impl Host {
             }
             Phase::Connect(ConnectPhase::CancelWaiting { deadline }) => add(deadline),
             Phase::Disconnecting(Some(t)) => add(t),
+            Phase::Connected if self.pairing.is_some() => {
+                if let Some((_, d)) = &self.pairing {
+                    add(*d)
+                }
+                if let Some(a) = self.link.as_ref().and_then(|l| l.att) {
+                    add(a.deadline)
+                }
+            }
             Phase::Connected => {
                 if let Some(a) = self.link.as_ref().and_then(|l| l.att) {
                     add(a.deadline)
@@ -763,6 +885,12 @@ impl Host {
             }
             Phase::Connect(ConnectPhase::CancelWaiting { deadline }) if now >= deadline => {
                 self.broken(Step::ConnectionComplete, FailureKind::Timeout);
+            }
+            Phase::Connected if self.pairing.as_ref().is_some_and(|(_, d)| now >= *d) => {
+                if let Some((pairing, _)) = self.pairing.as_mut() {
+                    let actions = pairing.timed_out();
+                    self.smp_actions(now, actions);
+                }
             }
             Phase::Disconnecting(Some(t)) if now >= t => {
                 self.broken(Step::DisconnectionComplete, FailureKind::Timeout);
@@ -867,6 +995,10 @@ impl Host {
                     self.counters.unexpected_events += 1;
                 }
             }
+            Event::Other { code: hci::event_code::ENCRYPTION_CHANGE, params } => self.on_encryption(now, params, false),
+            Event::Other { code: hci::event_code::ENCRYPTION_KEY_REFRESH_COMPLETE, params } => {
+                self.on_encryption(now, params, true)
+            }
             Event::Other { code: hci::event_code::INQUIRY_COMPLETE, .. }
                 if matches!(self.phase, Phase::Discover(DiscoverPhase::Inquiring { .. })) =>
             {
@@ -893,6 +1025,12 @@ impl Host {
 
     /// Takes one HCI ACL packet (header first, no transport byte).
     pub fn handle_acl(&mut self, packet: &[u8]) -> Result<(), Error> {
+        let now = self.pairing.as_ref().map_or(0, |(_, d)| d.saturating_sub(smp::TIMEOUT_MS as u64));
+        self.handle_acl_at(now, packet)
+    }
+
+    /// [`Host::handle_acl`] with the time, which a pairing step needs for its deadline.
+    pub fn handle_acl_at(&mut self, now: Millis, packet: &[u8]) -> Result<(), Error> {
         let (header, data) = match hci::parse_acl(packet) {
             Ok(x) => x,
             Err(e) => {
@@ -920,6 +1058,16 @@ impl Host {
         };
         match cid {
             l2cap::CID_ATT => self.on_att(&pdu),
+            smp::CID => match self.pairing.as_mut() {
+                Some((pairing, _)) => {
+                    let actions = pairing.handle(&pdu);
+                    self.smp_actions(now, actions);
+                }
+                None if pdu.first() == Some(&0x0B) => self.events.push(HostEvent::SecurityRequested),
+                // Pairing the peer starts is refused: this host pairs as central only.
+                None if pdu.first() == Some(&0x01) => self.send_l2cap(smp::CID, &[0x05, smp::reason::COMMAND_NOT_SUPPORTED]),
+                None => self.counters.acl_dropped += 1,
+            },
             l2cap::CID_LE_SIGNALING => match l2cap::signaling_reply(&pdu) {
                 Ok(Some(reply)) => self.send_l2cap(l2cap::CID_LE_SIGNALING, &reply),
                 Ok(None) => {}
@@ -944,6 +1092,7 @@ impl Host {
         self.discover = None;
         self.connect = None;
         self.link = None;
+        self.pairing = None;
         self.acl_out.clear();
         self.pending_address = None;
     }
@@ -1056,6 +1205,21 @@ impl Host {
             | Step::InquiryMode
             | Step::Inquiry
             | Step::InquiryCancel => self.discovery_result(now, step, r),
+            Step::SecurityEventMask => {
+                if let Err(k) = r {
+                    self.fail(step, k);
+                }
+            }
+            // Command Status; Encryption Change follows.
+            Step::EnableEncryption => {
+                if let Err(k) = r {
+                    self.fail(step, k);
+                    if let Some((pairing, _)) = self.pairing.as_mut() {
+                        let actions = pairing.encrypted(false);
+                        self.smp_actions(now, actions);
+                    }
+                }
+            }
             Step::SetRandomAddress => {
                 let address = self.pending_address.take();
                 self.phase = Phase::Ready;
@@ -1221,6 +1385,8 @@ impl Host {
         }
         self.link = Some(Link {
             handle: c.handle,
+            peer: run.peer,
+            encrypted: false,
             mtu: att::DEFAULT_MTU,
             mtu_exchanged: false,
             att: None,
@@ -1257,6 +1423,9 @@ impl Host {
         if let Some(a) = self.link.take().and_then(|l| l.att) {
             self.fail(a.step, FailureKind::Disconnected(reason));
         }
+        if self.pairing.take().is_some() {
+            self.events.push(HostEvent::PairingFailed(smp::reason::UNSPECIFIED));
+        }
         // §4.3: buffers of a disconnected handle are free again.
         self.acl_out.clear();
         self.acl_credits = self.info.map_or(0, |i| i.acl_packets);
@@ -1284,7 +1453,7 @@ impl Host {
                 }
                 _ => self.att_mismatch(),
             },
-            EXCHANGE_MTU_RSP | READ_BY_TYPE_RSP | READ_RSP if outstanding.is_some_and(|r| r + 1 == op) => {
+            EXCHANGE_MTU_RSP | READ_BY_TYPE_RSP | READ_RSP | WRITE_RSP if outstanding.is_some_and(|r| r + 1 == op) => {
                 let Some(a) = link.att.take() else { return };
                 let event = match op {
                     EXCHANGE_MTU_RSP => att::parse_mtu(pdu).map(|server| {
@@ -1295,6 +1464,8 @@ impl Host {
                         HostEvent::MtuExchanged { mtu }
                     }),
                     READ_BY_TYPE_RSP => att::parse_read_by_type_response(pdu).map(HostEvent::ReadByType),
+                    WRITE_RSP if pdu.len() == 1 => Ok(HostEvent::Written { handle: a.handle }),
+                    WRITE_RSP => Err(Error::Malformed),
                     _ => Ok(HostEvent::ReadValue { handle: a.handle, value: pdu[1..].to_vec() }),
                 };
                 match event {
@@ -1315,7 +1486,14 @@ impl Host {
                     self.send_l2cap(l2cap::CID_ATT, &att::error_response(op, 0, att::error_code::INVALID_PDU));
                 }
             },
-            // §3.4.7.2: every indication is confirmed.
+            // §3.4.7.1 and §3.4.7.2: every indication is confirmed.
+            HANDLE_VALUE_NTF | HANDLE_VALUE_IND if pdu.len() >= 3 => {
+                let handle = u16::from_le_bytes([pdu[1], pdu[2]]);
+                self.events.push(HostEvent::Notification { handle, value: pdu[3..].to_vec() });
+                if op == HANDLE_VALUE_IND {
+                    self.send_l2cap(l2cap::CID_ATT, &[HANDLE_VALUE_CFM]);
+                }
+            }
             HANDLE_VALUE_IND => self.send_l2cap(l2cap::CID_ATT, &[HANDLE_VALUE_CFM]),
             op if att::is_request(op) => {
                 self.send_l2cap(l2cap::CID_ATT, &att::error_response(op, 0, att::error_code::REQUEST_NOT_SUPPORTED));

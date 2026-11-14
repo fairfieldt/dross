@@ -103,6 +103,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-bluetooth"
+version = "0.1.0"
+
+[[package]]
+name = "apple-bluetoothd"
+version = "0.1.0"
+dependencies = [
+ "apple-bluetooth",
+ "bt-host",
+ "dross-abi",
+ "dross-rt",
+ "oscar-bluetooth-control",
+]
+
+[[package]]
 name = "apple-boot-state"
 version = "0.1.0"
 dependencies = [
@@ -696,6 +711,7 @@ dependencies = [
 name = "pcid"
 version = "0.1.0"
 dependencies = [
+ "apple-bluetooth",
  "apple-pinctrl",
  "apple-pmgr",
  "apple-smc",

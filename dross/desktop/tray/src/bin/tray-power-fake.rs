@@ -1,6 +1,6 @@
 //! A battery for VMs: powerd's own `power` service and wire protocol, fed fixed readings instead of a machine's.
 //! Bootstrap: `services`, a broker admin connection; values `percent` (default 82) and `charging` (1 or 0, default 1;
-//! 0 is on battery).
+//! 0 is on battery). It can run as an init `service`, and then leaves when asked, as powerd does.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -19,7 +19,8 @@ fn main(boot: Handle) -> i32 {
     let charging = b.value_u64("charging").unwrap_or(1) != 0;
     // SAFETY: the bootstrap's handle, used only here.
     let admin = unsafe { OwnedHandle::from_raw(services) };
-    let mut provider = match Provider::register(admin, Deadline::from_now(Duration::from_secs(5)), false) {
+    let supervision = dross_rt::service::Service::from(&b);
+    let mut provider = match Provider::register(admin, Deadline::from_now(Duration::from_secs(5)), supervision.start() > 1) {
         Ok(provider) => provider,
         Err(error) => {
             println!("tray-power-fake: register {error:?}");
@@ -30,6 +31,10 @@ fn main(boot: Handle) -> i32 {
     println!("tray-power-fake: serving power, {percent}%{}", if charging { ", charging" } else { "" });
     let (mut generation, mut next) = (0, 0);
     loop {
+        if supervision.stop_requested() {
+            println!("tray-power-fake: stopping, as asked");
+            return 0;
+        }
         let now = sys::clock();
         provider.step(&mut service, now);
         // A reading goes stale after 15 s, so there's a new one well inside that.
