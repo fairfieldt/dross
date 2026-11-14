@@ -391,7 +391,8 @@ fn late_release(group: &Arc<Group>) {
     // Dropping the state frees the tables and unpins every mapping.
     held.retain(|(other, _)| !Arc::ptr_eq(other, group));
     group.busy.store(false, Ordering::Release);
-    crate::println!("dart: a reserved group released: its coprocessor has been halted");
+    let (base, sid) = group.streams.first().map_or((0, 0), |&(base, sid)| (mem::map_mmio(base, 0x4000), sid));
+    crate::println!("dart: group of stream {sid} at {base:#x} released: its master has stopped");
 }
 
 impl Drop for LegacyDomain {
