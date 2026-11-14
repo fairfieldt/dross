@@ -42,6 +42,9 @@ fn broker_registrations_ok() -> bool {
     ok
 }
 static GRAPHICS: dross_rt::Lock<alloc::vec::Vec<(&'static str, Handle, Handle)>> = dross_rt::Lock::new(alloc::vec::Vec::new());
+/// The restart reason (`dross_abi::restart`) for the run's end: a program `wait` heard from answered `bootloader`
+/// (dwc3d, when the host on the console asked for the phone's fastboot screen).
+static RESTART_REASON: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(dross_rt::abi::restart::NORMAL);
 /// `reboot CHANNEL` / `poweroff CHANNEL`: init's end of powerd's `system` route, used once the disks finish.
 static PLATFORM_POWER: dross_rt::Lock<Option<(powerd::system::Action, Handle)>> = dross_rt::Lock::new(None);
 
@@ -201,7 +204,7 @@ fn main(boot: Handle) -> i32 {
 
     // `broker @CHANNEL=admin/LABEL ... @CHANNEL=view/LABEL ... %rules/LABEL=NAME:KIND,...`: the service broker. A provider
     // holds an admin end and registers its services; a client holds a view and connects, a fresh channel each time, to
-    // the names its rules list. KIND is network or files.
+    // the names its rules list. KIND is network, files, power, bluetooth, wifi, location or block.
     for w in all.iter().filter(|w| w[0] == "broker") {
         ok &= start_broker(&mut b, &mut channels, &w[1..]);
     }
@@ -577,11 +580,27 @@ fn ensure_graphics_drained() {
 fn checked_exit(system: Handle, status: u64) -> ! {
     if terminal::enabled() {terminal::retain();}
     ensure_graphics_drained();
+    let reason = RESTART_REASON.load(core::sync::atomic::Ordering::Relaxed);
+    if reason != dross_rt::abi::restart::NORMAL {
+        restart_for(system, reason);
+    }
     let platform = PLATFORM_POWER.with(|p| p.take());
     if let Some((action, channel)) = platform {
         platform_power(system, action, channel);
     }
     sys::system_exit(system, status)
+}
+/// Finish the disks, then restart with `reason`. Returns only if that failed; the usual end follows, as Linux
+/// restarts as usual when the reboot mode can't be set.
+fn restart_for(system: Handle, reason: u64) {
+    if let Err(e) = sys::system_prepare_exit(system) {
+        println!("restart: disks did not finish ({e:?}); no restart with reason {reason}");
+        return;
+    }
+    println!("restart: reason {reason}");
+    if let Err(e) = sys::system_reset(system, reason) {
+        println!("restart: reason {reason} refused ({e:?}); ending as usual");
+    }
 }
 /// Finish the disks, then ask powerd to restart or power off. If the machine is
 /// still running afterwards, the kernel's own exit path follows.
@@ -710,9 +729,51 @@ fn wait(channels: &mut Channels, words: &[&str]) -> bool {
         return false;
     };
     let mut buf = [0u8; 64];
-    let got = sys::channel_read(end, &mut buf, &mut [], sys::after_ms(ms));
+    let got = read_serving_stop(end, &mut buf, sys::after_ms(ms));
     println!("{}: {:?}", words.join(" "), got.map(|(n, _)| core::str::from_utf8(&buf[..n]).unwrap_or("?")));
+    if got.is_ok_and(|(n, _)| &buf[..n] == b"bootloader") {
+        RESTART_REASON.store(dross_rt::abi::restart::BOOTLOADER, core::sync::atomic::Ordering::Relaxed);
+    }
     got.is_ok()
+}
+
+/// Reads one message from `end` by `deadline`, answering unixd's `stop` meanwhile as `sleep` does: a phone in
+/// normal use spends its whole life in `wait usbdone`, and a `reboot` from its shell waits for that answer.
+fn read_serving_stop(end: Handle, buf: &mut [u8], deadline: u64) -> sys::Result<(usize, usize)> {
+    let listener = Handle(SHUTDOWN_LISTENER.load(core::sync::atomic::Ordering::Relaxed));
+    if listener.0 == 0 {
+        return sys::channel_read(end, buf, &mut [], deadline);
+    }
+    let wake = sys::notify_create()?;
+    let _ = sys::channel_bind(end, wake, 1);
+    let _ = sys::channel_bind(listener, wake, 2);
+    let got = loop {
+        match sys::channel_read(end, buf, &mut [], 0) {
+            Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => {}
+            other => break other,
+        }
+        let _ = serve_stop(listener, 0);
+        if sys::clock() >= deadline {
+            break Err(dross_rt::Error::TimedOut);
+        }
+        let _ = sys::notify_wait(wake, deadline);
+    };
+    let _ = sys::close(wake);
+    got
+}
+
+/// Answers one `stop` from unixd's reset if it comes by `deadline`; false if nothing more will (deadline or closed).
+fn serve_stop(listener: Handle, deadline: u64) -> bool {
+    let mut request = [0u8; 4];
+    match sys::channel_read(listener, &mut request, &mut [], deadline) {
+        Ok((4, 0)) if &request == b"stop" => {
+            let status = if drain_graphics() { 0i64 } else { -16i64 };
+            let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
+            true
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    }
 }
 
 fn sleep(words: &[&str]) {
@@ -721,17 +782,7 @@ fn sleep(words: &[&str]) {
     // A reboot (unixd's reset) asks init to drain native graphics and waits for the
     // answer, so a configured sleep must serve that request rather than outlast it.
     let listener = Handle(SHUTDOWN_LISTENER.load(core::sync::atomic::Ordering::Relaxed));
-    while listener.0 != 0 && sys::clock() < end {
-        let mut request = [0u8; 4];
-        match sys::channel_read(listener, &mut request, &mut [], end) {
-            Ok((4, 0)) if &request == b"stop" => {
-                let status = if drain_graphics() { 0i64 } else { -16i64 };
-                let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
-            }
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
+    while listener.0 != 0 && sys::clock() < end && serve_stop(listener, end) {}
     if sys::clock() < end {
         let _ = sys::notify_wait(sys::notify_create().unwrap(), end);
     }
@@ -920,6 +971,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "camera")) => Some((service, schema::PROTOCOL_CAMERA)),
                 Some((service, "microphone")) => Some((service, schema::PROTOCOL_MICROPHONE)),
                 Some((service, "location")) => Some((service, schema::PROTOCOL_LOCATION_CONTROL)),
+                Some((service, "block")) => Some((service, schema::PROTOCOL_BLOCK)),
                 _ => None,
             };
             let Some((service, protocol)) = protocol else {

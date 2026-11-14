@@ -53,6 +53,11 @@ class Test(unittest.TestCase):
     def test_parsers(self):
         self.assertEqual(usb_host.find(tree('en9'))[1], ['en9'])
         self.assertIsNone(usb_host.find(tree('en9', product=2)))
+        two = tree('en9') + tree('en10')
+        two[1]['USB Serial Number'], two[3]['USB Serial Number'] = '26f89353', '3563e30d'
+        self.assertEqual(usb_host.find(two)[1], ['en9'])
+        self.assertEqual(usb_host.find(two, '3563e30d')[1], ['en10'])
+        self.assertIsNone(usb_host.find(two, 'other'))
         self.assertEqual(usb_host.interface_state(IFCONFIG_UP),
                          {'active': True, 'inet': '169.254.12.34', 'ether': '06:64:72:6f:73:73'})
         self.assertEqual(usb_host.counters(NETSTAT, 'en9'),

@@ -134,6 +134,9 @@ TOOLS = ['rust.tar', 'alpine-cc.tar', 'rust-analyzer.tar']
 TOOLS_LIST = '/oscar/tools-added.txt'
 # More ways to reach a machine, for a test.
 ssh_options = []
+# Where the machines' host keys are kept. A phone image has its own host key at the same link-local address as every
+# other image, so with that image's --key they are kept beside the key instead: one image's key can't refuse the next.
+known_hosts = [Path.home() / '.ssh/known_hosts.oscar']
 
 
 def protocol_version():
@@ -141,7 +144,7 @@ def protocol_version():
 
 
 def ssh_command(host, command):
-    known = Path.home() / '.ssh/known_hosts.oscar'
+    known = known_hosts[0]
     return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new',
             '-o', f'UserKnownHostsFile={known}', *ssh_options, f'root@{host}', command]
 
@@ -484,6 +487,7 @@ def main():
         parser.error('set OSCAR_HOST or use --host')
     if args.key:
         ssh_options.extend(['-i', str(args.key.resolve()), '-o', 'IdentitiesOnly=yes'])
+        known_hosts[0] = args.key.resolve().with_name(args.key.name + '.known_hosts')
     if args.port:
         ssh_options.extend(['-p', str(args.port)])
     if not (args.program or args.apps or args.system or args.tools or args.net_tools or args.restart or args.data):

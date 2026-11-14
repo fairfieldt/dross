@@ -13,7 +13,8 @@
 //! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the
 //! list of programs as `apps.conf`, read at each opening, and their images as `bin/VERSION/NAME` for this window protocol,
 //! read at each start. They take the place of what's built in. An optional `apps` memory object is a complete image's list
-//! (desktop/oscar/catalog.toml), used where nothing was shipped.
+//! (desktop/oscar/catalog.toml), used where nothing was shipped. Of either list, only the programs that are here to start
+//! are offered: an image that came with the boot, or one shipped to `bin/VERSION`.
 //! See `tools/ship.py`.
 #![no_std]
 #![no_main]
@@ -32,7 +33,7 @@ use dross_rt::{
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{Client, ENDPOINT_RIGHTS},
-        schema::{PROTOCOL_CAMERA, PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
+        schema::{PROTOCOL_BLUETOOTH_CONTROL, PROTOCOL_CAMERA, PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
     },
     sys,
 };
@@ -48,6 +49,8 @@ use oscar_text_native::map_font;
 use oscar_ui::{BackendError, Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
+/// How often the list of programs is read again while nothing asks for it.
+const LOOK_MS: u64 = 3000;
 const WINDOW_SERVER_BIT: u64 = 40;
 const CONTROL_BIT: u64 = 41;
 
@@ -63,6 +66,7 @@ fn reach_service(reach: &Reach) -> Option<(&'static str, &'static str, u32)> {
         Reach::Camera => Some(CAMERA),
         Reach::Microphone => Some(MICROPHONE),
         Reach::Location => Some(LOCATION),
+        Reach::Bluetooth => Some(BLUETOOTH),
         Reach::Linux | Reach::Gpu | Reach::Audio => None,
     }
 }
@@ -88,6 +92,7 @@ struct Entry {
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
 const LOCATION: (&str, &str, u32) = ("location", "location/control", PROTOCOL_LOCATION_CONTROL);
+const BLUETOOTH: (&str, &str, u32) = ("bluetooth", "bluetooth/control", PROTOCOL_BLUETOOTH_CONTROL);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
 const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
 const ASSETS: (&str, &str, u32) = ("files", "assets", PROTOCOL_FILES);
@@ -113,6 +118,12 @@ const ENTRIES: &[Entry] = &[
         command: "gps", module: "module/oscar-gps", name: m::gps,
         size: (340, 300), environment: Environment::Native, gpu: false,
         services: &[LOCATION], helper: None, audio: false,
+        folder: None,
+    },
+    Entry {
+        command: "settings", module: "module/oscar-settings", name: m::settings,
+        size: (340, 420), environment: Environment::Native, gpu: false,
+        services: &[BLUETOOTH], helper: None, audio: false,
         folder: None,
     },
     Entry {
@@ -374,6 +385,8 @@ struct Desktop<'a> {
     pending_hot_key: bool,
     /// Commands tapped on Home, not yet started.
     pending_open: Vec<String>,
+    /// The list Home was last told, so that it hears only of a change.
+    published: Vec<u8>,
     stopping: bool,
     b: &'a Bootstrap,
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
@@ -557,7 +570,8 @@ impl Desktop<'_> {
                 Err(error)
                     if (*protocol == PROTOCOL_FILES && *service != ASSETS.1)
                         || *service == NETWORK.1
-                        || *service == LOCATION.1 =>
+                        || *service == LOCATION.1
+                        || *service == BLUETOOTH.1 =>
                 {
                     println!("launcher: {service}: {error:?}");
                     continue;
@@ -662,7 +676,28 @@ impl Desktop<'_> {
             .ok()
     }
 
-    /// Finds out what can be started, and logs the list when it changes.
+    /// Which of these programs can be started here: its image came with the boot, or is on the disk where
+    /// tools/ship.py puts it. One look at the disk for all of them.
+    fn present(&mut self, programs: &[String]) -> Vec<bool> {
+        let until = || Deadline::from_now(Duration::from_secs(35));
+        let mut shipped = self
+            .services
+            .as_mut()
+            .and_then(|broker| broker.connect("programs", PROTOCOL_FILES, ENDPOINT_RIGHTS, until()).ok())
+            .and_then(|connection| Directory::new(connection.endpoint).ok());
+        programs
+            .iter()
+            .map(|program| {
+                self.b.handle(&format!("module/{program}")).is_some()
+                    || shipped.as_mut().is_some_and(|directory| {
+                        directory.open(&format!("bin/{VERSION}/{program}"), open_flags::READ, until()).is_ok()
+                    })
+            })
+            .collect()
+    }
+
+    /// Finds out what can be started: the list on the disk, or else what's built in, and of either only the
+    /// programs that are here to start.
     fn refresh(&mut self) {
         self.load();
         let listed = self.available.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
@@ -700,21 +735,28 @@ impl Desktop<'_> {
         if let Some(text) = shipped.or_else(bundled) {
             // Quake wgpu needs a GPU; without one it isn't listed, and the log says so.
             let gpu = self.b.value("gpu-hardware") == Some("1") || self.b.value("gpu-software") == Some("1");
-            let (available, hidden): (Vec<App>, Vec<App>) = text
+            let (listed, hidden): (Vec<App>, Vec<App>) = text
                 .lines()
                 .filter_map(app_line)
                 .map(App::from_line)
                 .partition(|e| e.command != "quake-wgpu" || gpu);
-            self.available = available;
+            // Of the list, only the programs that are here to start: an image from the boot, or one shipped to the disk.
+            let programs: Vec<String> = listed.iter().map(|app| app.program.clone()).collect();
+            let present = self.present(&programs);
+            self.available = listed.into_iter().zip(present).filter(|(_, here)| *here).map(|(app, _)| app).collect();
             self.hidden = hidden.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
             return;
         }
         let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
         let intl = Intl::new(&tags);
         let b = self.b;
+        let programs: Vec<String> = ENTRIES.iter().map(|e| String::from(e.module.trim_start_matches("module/"))).collect();
+        let present = self.present(&programs);
         self.available = ENTRIES
             .iter()
-            .filter(|e| b.handle(e.module).is_some())
+            .zip(present)
+            .filter(|(_, here)| *here)
+            .map(|(e, _)| e)
             // The browser renders through a gpu grant, or on the CPU where that is configured.
             .filter(|e| e.command != "browser" || b.handle("module/oscar-native-supervisor").is_some()
                 && (b.handle("gpu").is_some() || b.value("gpu-software") == Some("1")))
@@ -1467,12 +1509,14 @@ impl Desktop<'_> {
     }
 
     /// Tells the window server what Home can show: this list, which is also what the window searches.
-    fn publish(&self) {
+    fn publish(&mut self) {
         let mut message = LAUNCHER_APPS.to_vec();
         for app in &self.available {
             message.extend_from_slice(format!("{}\t{}\n", app.command, app.name).as_bytes());
         }
-        let _ = sys::channel_write(self.windowd, &message, &[]);
+        if message != self.published && sys::channel_write(self.windowd, &message, &[]).is_ok() {
+            self.published = message;
+        }
     }
 
     /// Starts, or brings forward, what was tapped on Home.
@@ -1539,6 +1583,7 @@ fn main(bootstrap: Handle) -> i32 {
     let mut desktop = Desktop {
         pending_hot_key: false,
         pending_open: Vec::new(),
+        published: Vec::new(),
         stopping: false,
         b: &b,
         grants,
@@ -1573,6 +1618,7 @@ fn main(bootstrap: Handle) -> i32 {
             println!("launcher: {} didn't start: {error:?}", entry.command);
         }
     }
+    let mut next_look = sys::after_ms(LOOK_MS);
     let exit = loop {
         if desktop.stop_requested() {
             break 0;
@@ -1583,6 +1629,13 @@ fn main(bootstrap: Handle) -> i32 {
         }
         desktop.reap();
         desktop.shell_grants(notify);
+        // The disk may have come up since, or a program been shipped to it: Home shows it within a few seconds,
+        // with no search opened first.
+        if sys::clock() >= next_look {
+            next_look = sys::after_ms(LOOK_MS);
+            desktop.refresh();
+            desktop.publish();
+        }
         let pressed = desktop.hot_key_pressed();
         desktop.open_tapped();
         if !pressed {

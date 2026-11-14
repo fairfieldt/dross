@@ -139,6 +139,13 @@ size = "340x300"
 reach = ["location"]
 uses = { location = "says there is no receiver" }
 
+[apps.settings]
+name = "Settings"
+program = "oscar-settings"
+runs = "native"
+size = "340x420"
+reach = ["bluetooth"]
+
 [apps.camera]
 name = "Camera"
 program = "oscar-camera-view"

@@ -16,7 +16,7 @@ platform's image takes its apps from there:
   step of the stability suite (`stability/run.py`, `host-app-catalog`).
 
 A platform declares the capabilities it gives programs (`provides`): `gpu`, `vulkan`, `gl`, `network`, `audio`,
-`files`, `camera`, `microphone`, `location` and `linux` (the Linux compatibility layer with a root). An app lists what it can't run without (`needs`), and what it uses when it's there and
+`files`, `camera`, `microphone`, `location`, `bluetooth` and `linux` (the Linux compatibility layer with a root). An app lists what it can't run without (`needs`), and what it uses when it's there and
 does without otherwise (`uses`): Quake plays silent without audio, Notepad edits without saving without files. An app
 whose needs a platform lacks, or that a platform doesn't ship for any other reason, has an exception under that platform
 with the reason. Without one, the catalog doesn't load. An exception may name a `substitute` that ships in the app's place
@@ -112,6 +112,7 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Python (`oscar-python`) | native | native | native | native | native | no |
 | Every Control (`oscar-controls`) | native | native | native | native | native | native |
 | GPS (`oscar-gps`) | native | native | native | native | native | native |
+| Settings (`oscar-settings`) | native | native | native | native | native | native |
 | Camera (`oscar-camera-view`) | native | native | native | native | native | native |
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | no |
 | Quake (`oscar-quake`) | native | native | oscar-quakegl (linux) | oscar-quakegl (linux) | with `--agx` | no |

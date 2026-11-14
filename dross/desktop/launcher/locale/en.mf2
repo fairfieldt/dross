@@ -19,6 +19,7 @@ rag = {{Rag}}
 
 browser = {{Browser}}
 gps = {{GPS}}
+settings = {{Settings}}
 
 restart = {{Restart}}
 shut-down = {{Shut Down}}

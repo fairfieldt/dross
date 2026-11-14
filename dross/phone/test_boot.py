@@ -16,6 +16,8 @@ import fdt
 from mkboot import boot_image, build
 from no_map import regions
 from test_fdt import dump, nop_out
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'rv64'))
+from pack import deflate, encode, inflate, unpack  # noqa: E402
 
 HERE = Path(__file__).parent
 DTB = (HERE / 'fixtures/sdm845-oneplus-fajita-dross.dtb').read_bytes()
@@ -222,6 +224,16 @@ class MkbootLimitTests(unittest.TestCase):
         with self.assertRaises(fdt.InvalidDTB):
             build(kernel(), b'not a tree'.ljust(64, b'\0'))
         self.assert_refused('module bundle', kernel(), DTB, b'070701')
+
+    def test_takes_a_deflated_bundle(self):
+        # build_enchilada.py packs with --deflate: the phones' boot_a is 64 MiB.
+        bundle = encode([('init', b'\x7fELF' * 3000), ('init.conf', b'sleep 1\n')])
+        packed = deflate(bundle)
+        self.assertEqual((packed[:8], len(packed) % 4096), (b'DROSSRZ1', 0))
+        self.assertLess(len(packed), len(bundle))
+        self.assertEqual(inflate(packed), bundle)
+        self.assertEqual(unpack(packed)['init.conf'], b'sleep 1\n')
+        self.assertEqual(abl_sim.load(build(kernel(), DTB, packed), 8).ramdisk, packed)
 
 
 class RejectionTests(unittest.TestCase):
