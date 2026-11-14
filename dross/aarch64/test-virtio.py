@@ -1122,7 +1122,7 @@ def shell_mic(work, accel):
 def shell_open(work, accel):
     """The shell's `open APP` (desktop/oscar/open.sh): unixd's /dev/open/APP asks the launcher on `unix-grants`, and the
     launcher starts the app in the session as a click would. `open notepad` starts Notepad and exits 0; an app not in
-    the list exits 1. Needs oscar-notepad built for aarch64-unknown-none beside the session and launcher."""
+    the list exits 1, and so does an argument to an app that takes none (only the browser takes one, a URL). Needs oscar-notepad built for aarch64-unknown-none beside the session and launcher."""
     session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     home = work / 'disk-root'
@@ -1140,6 +1140,7 @@ def shell_open(work, accel):
     (home / 'run.sh').write_text('echo shellopen: asking\n'
                                  'sh /disk/open notepad; echo shellopen: notepad exit=$?\n'
                                  'sh /disk/open nosuchapp; echo shellopen: nosuchapp exit=$?\n'
+                                 'sh /disk/open notepad https://example.com/a?b; echo shellopen: notepad url exit=$?\n'
                                  'sleep 3; sh /disk/close notepad; echo shellopen: close notepad exit=$?\n'
                                  'sh /disk/close notepad; echo shellopen: close again exit=$?\n')
     image = work / 'disk.img'
@@ -1166,6 +1167,9 @@ def shell_open(work, accel):
                      f'launcher: started oscar-notepad from disk (0123abcd, shipped at 1700000000, {shipped.stat().st_size} bytes)'.encode(),
                      b'shellopen: notepad exit=0', b'launcher: open nosuchapp from a shell', b'no such app',
                      b"open: nosuchapp is not in the launcher's list", b'shellopen: nosuchapp exit=1',
+                     # An argument reaches the launcher whole (slashes and all), and an app that takes none refuses it.
+                     b'launcher: notepad takes no such argument', b'open: notepad doesn\'t take "https://example.com/a?b"',
+                     b'shellopen: notepad url exit=1',
                      b'launcher: close oscar-notepad from a shell', b'launcher: closed oscar-notepad',
                      b'shellopen: close notepad exit=0', b'close: notepad is not running', b'shellopen: close again exit=1']:
             guest.wait_for(line, 90)

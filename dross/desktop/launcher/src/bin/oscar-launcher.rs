@@ -411,6 +411,8 @@ struct Desktop<'a> {
     /// Each started process's job: the account it is charged to, which everything it starts is charged below
     /// (sys::process_account). Ending the job ends the app with all it started, so nothing is left running untracked.
     jobs: Vec<Job>,
+    /// What the shell's `open NAME ARGUMENT` gives the app it starts: the browser's start page.
+    open_argument: Option<String>,
     /// The image's programs, as one pack: each copied into a memory of its own the first time it starts.
     pack: ProgramPack,
     managed: Vec<(Handle, Handle)>,
@@ -907,7 +909,8 @@ impl Desktop<'_> {
             }
             if reply[4] != 0 {
                 println!("launcher: activated {}", entry.program);
-                return Ok(());
+                // Its window came forward, but a page to open in it can't be given to a browser that is running.
+                return if self.open_argument.is_some() { Err(Error::Busy) } else { Ok(()) };
             }
             break;
         }
@@ -1136,8 +1139,10 @@ impl Desktop<'_> {
         let fixture = match b.value("browser-page") {
             None => false, Some("fixture") => true, _ => return Err(Error::InvalidArgs),
         };
-        // An explicit start page; the browser parses it again and refuses what it can't load.
-        let url = b.value("browser-url");
+        // An explicit start page, from the shell's `open browser URL` or the image; the browser parses it again and
+        // refuses what it can't load.
+        let opened = self.open_argument.clone();
+        let url = opened.as_deref().or(b.value("browser-url"));
         if url.is_some_and(|url| fixture || !browser_url(url)) {
             return Err(Error::InvalidArgs);
         }
@@ -1548,7 +1553,17 @@ impl Desktop<'_> {
             return Error::NotFound as i32;
         };
         println!("launcher: open {} from a shell (pid {})", entry.command, request.pid);
-        match self.start(&entry) {
+        // Only the browser takes an argument, a page to start at; anything else given one doesn't start.
+        if !request.argument.is_empty() {
+            if entry.program != "oscar-browser-window" || !browser_url(&request.argument) {
+                println!("launcher: {} takes no such argument", entry.command);
+                return Error::InvalidArgs as i32;
+            }
+            self.open_argument = Some(request.argument.clone());
+        }
+        let started = self.start(&entry);
+        self.open_argument = None;
+        match started {
             Ok(()) => 0,
             Err(error) => {
                 println!("launcher: {} didn't start: {error:?}", entry.command);
@@ -1882,6 +1897,7 @@ fn main(bootstrap: Handle) -> i32 {
         running: Vec::new(),
         named: Vec::new(),
         jobs: Vec::new(),
+        open_argument: None,
         pack,
         managed: Vec::new(),
         graphics_owned: Vec::new(),
