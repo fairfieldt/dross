@@ -312,6 +312,7 @@ fn session(
     loader: &Loader,
     controller: &mut Option<Controller<HostBackend<RingLink>>>,
     server: &mut Option<Server>,
+    services: &mut Option<(Handle, bool)>,
     owner: Handle,
 ) -> Option<u32> {
     let firmware = transport::Firmware {
@@ -345,6 +346,18 @@ fn session(
         }
         None => controller.insert(Controller::new(backend)),
     };
+    // A later run takes up the name its first run registered on the same admin connection.
+    if let Some((handle, resumed)) = services.take() {
+        // SAFETY: the bootstrap's handle, used only here.
+        let admin = unsafe { OwnedHandle::from_raw(handle) };
+        match if resumed { Server::resume(admin) } else { Server::register(admin) } {
+            Ok(registered) => {
+                println!("apple-bluetoothd: serving bluetooth/control");
+                *server = Some(registered);
+            }
+            Err(error) => println!("apple-bluetoothd: control service not registered: {error:?}"),
+        }
+    }
     let mut wanted = true;
     loop {
         stop_if_asked();
@@ -486,29 +499,14 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
         }
     }
     send(owner, owner::WANTED, 1);
-    let mut server = match b.handle("services") {
-        // SAFETY: the bootstrap's handle, used only here.
-        // A later run takes up the name its first run registered on the same admin connection.
-        Some(services) => match if start > 1 {
-            Server::resume(unsafe { OwnedHandle::from_raw(services) })
-        } else {
-            Server::register(unsafe { OwnedHandle::from_raw(services) })
-        } {
-            Ok(server) => {
-                println!("apple-bluetoothd: serving bluetooth/control");
-                Some(server)
-            }
-            Err(error) => {
-                println!("apple-bluetoothd: control service not registered: {error:?}");
-                None
-            }
-        },
-        None => None,
-    };
+    // The control service is registered once the controller is up (see `session`): a client that
+    // connects to a provider that does not yet answer waits out its own deadline.
+    let mut services = b.handle("services").map(|h| (h, start > 1));
+    let mut server: Option<Server> = None;
     let mut controller: Option<Controller<HostBackend<RingLink>>> = None;
     loop {
         let stopping = match configure(bus.config) {
-            Ok(()) => session(bus, va, &loader, &mut controller, &mut server, owner),
+            Ok(()) => session(bus, va, &loader, &mut controller, &mut server, &mut services, owner),
             Err(error) => {
                 println!("apple-bluetoothd: function set-up failed {error:?}");
                 None

@@ -95,6 +95,7 @@ fn run_counts(b: &Bootstrap) -> Result<(), &'static str> {
 
 fn run(b: &Bootstrap) -> Result<(), &'static str> {
     let mut c = connect(b, 600)?;
+    println!("bluetooth-control-check: connected");
     let description = c.describe(d()).map_err(|_| "describe")?;
     println!(
         "bluetooth-control-check: backend {:?} {:?} operations {:#x} transports {:#x}",
