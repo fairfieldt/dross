@@ -483,7 +483,9 @@ def ship_net_tools(host):
 def main():
     global PLATFORM
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
+    # Every architecture's programs: the machine, and so its table, is only known once it answers.
+    names = {name for arch in sorted(set(ARCHITECTURES.values())) for table in tables(arch)[:2] for name in table}
+    parser.add_argument('program', nargs='?', choices=sorted(names))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
     parser.add_argument('--port', type=int, help='the SSH port, where it isn\'t 22 (a VM: aarch64/run-desktop.py --ssh PORT)')
     parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers "
