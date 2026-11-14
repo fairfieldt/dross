@@ -11,6 +11,7 @@ sys.path[:0] = [str(HERE), str(HERE.parents[1] / 'rv64')]
 spec = importlib.util.spec_from_file_location('apple_desktop', HERE / 'desktop.py')
 desktop = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(desktop)
+desktop_graph = desktop.desktop_graph
 
 BASE = '''channel seat
 native virtiod @disk=disk @ethernet=ethernet
@@ -42,7 +43,7 @@ class Programs(unittest.TestCase):
         self.assertIn('programs:files', rules)
         made = next(i for i, line in enumerate(lines)
                     if line.startswith(f'check /bin/busybox 0 mkdir -p /disk/oscar/bin/{desktop.PROTOCOL_VERSION} '))
-        self.assertLess(lines.index('require fsready 60000 7265616479'), made)
+        self.assertLess(lines.index(desktop_graph.READY), made)
         self.assertLess(made, next(i for i, line in enumerate(lines) if line.startswith('service oscar-launcher ')))
 
     def test_every_image_serves_the_programs_folder(self):
@@ -102,7 +103,7 @@ class BootUpdate(unittest.TestCase):
     def test_a_writable_disk_keeps_the_kernel_log(self):
         lines = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735').splitlines()
         logd = lines.index('service /usr/bin/logd %unix=1 /disk/log')
-        self.assertLess(lines.index('require fsready 60000 7265616479'), logd)
+        self.assertLess(lines.index(desktop_graph.READY), logd)
         # Every hallow image has the writable disk (the one desktop graph), so every one keeps the log.
         self.assertIn('service /usr/bin/logd %unix=1 /disk/log', configure().splitlines())
 
