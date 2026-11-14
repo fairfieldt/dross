@@ -27,16 +27,6 @@ pub fn configure() -> servo::Opts {
         temporary_directory: temporary,
     })
     .expect("native browser SQLite VFS");
-    // Compiled shaders and pipelines, so a later start skips the driver's compile.
-    unsafe extern "C" {
-        fn dross_gl_shader_cache_enable(path: *const u8, length: usize) -> std::ffi::c_int;
-    }
-    let cache = "/profile/gpu-cache";
-    // SAFETY: the path is live UTF-8 for the call; native-gl copies it.
-    match unsafe { dross_gl_shader_cache_enable(cache.as_ptr(), cache.len()) } {
-        0 => println!("browser: shader cache={cache}"),
-        _ => println!("browser: shader cache off"),
-    }
     println!("browser: profile=/profile");
     servo::Opts {
         config_dir: Some(profile),
