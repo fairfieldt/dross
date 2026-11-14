@@ -825,10 +825,19 @@ impl<H: Hardware> Engine<H> {
         self.apply(Action::AllowAppClockGating, deadline)?;
         self.phase = Phase::Training;
         if stale {
-            // The bit already reads up: only a link-up event raised after this start proves training.
-            self.apply(Action::ClearLinkEvents, deadline)?;
-            self.apply(Action::StartLtssm, deadline)?;
-            if self.wait_events(LINK_NS, deadline)? & LINK_EVENTS != LINK_UP_EVENT {
+            // The bit already reads up: only a link-up event raised after a start proves training. As in
+            // `relink`, a start after power-on can be missed (runs 23-24, and run 280's sixth): up to three.
+            let mut up = false;
+            for _ in 0..3 {
+                self.apply(Action::StopLtssm, deadline)?;
+                self.apply(Action::ClearLinkEvents, deadline)?;
+                self.apply(Action::StartLtssm, deadline)?;
+                if self.wait_events(LINK_NS, deadline)? & LINK_EVENTS == LINK_UP_EVENT {
+                    up = true;
+                    break;
+                }
+            }
+            if !up {
                 return Err(Fault::LiveLink);
             }
         } else {

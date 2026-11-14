@@ -789,6 +789,15 @@ fn a_cold_start_after_this_owners_power_off_admits_its_stale_link_bit_and_trains
     let actions = model.actions();
     let start = actions.iter().position(|a| *a == Action::StartLtssm).unwrap();
     assert_eq!(actions[start - 1], Action::ClearLinkEvents, "events cleared just before training starts");
+    // A missed first start is retried.
+    let mut model = Model::new();
+    Engine::new(&mut model).bring_up(model_deadline()).unwrap();
+    model.stale_link = true;
+    let deadline = model.now + MAX_RUN_NS;
+    Engine::new(&mut model).power_off(deadline).unwrap();
+    model.missed_starts = 1;
+    let deadline = model.now + MAX_RUN_NS;
+    Engine::new(&mut model).bring_up(deadline).unwrap();
     // No fresh event after the start: refused, whatever the bit says.
     let mut model = Model::new();
     Engine::new(&mut model).bring_up(model_deadline()).unwrap();
