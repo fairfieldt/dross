@@ -501,6 +501,27 @@ fn clone(p: &Arc<Process>, f: &Frame, flags: u64, stack: u64, ptid: u64, ctid: u
     Ok(t.tid as u64)
 }
 
+/// DIAGNOSTIC ONLY (scratch commit): tailscaled's calls by Linux number, and the nanoseconds unixd took over them.
+const DIAG_CALLS: usize = 512;
+static DIAG_SYSCALLS: [core::sync::atomic::AtomicU64; 2 * DIAG_CALLS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 2 * DIAG_CALLS];
+/// DIAGNOSTIC: the twelve calls unixd spent longest on since the last report: number, count, total microseconds.
+pub fn diag_syscalls() -> String {
+    use core::sync::atomic::Ordering;
+    let mut all: Vec<(usize, u64, u64)> = (0..DIAG_CALLS)
+        .map(|n| (n, DIAG_SYSCALLS[n].swap(0, Ordering::Relaxed), DIAG_SYSCALLS[DIAG_CALLS + n].swap(0, Ordering::Relaxed)))
+        .filter(|&(_, count, _)| count != 0)
+        .collect();
+    let calls: u64 = all.iter().map(|c| c.1).sum();
+    let ns: u64 = all.iter().map(|c| c.2).sum();
+    all.sort_by_key(|&(_, _, ns)| core::cmp::Reverse(ns));
+    let mut line = alloc::format!(" | ts-calls {calls} in {} us:", ns / 1000);
+    for (n, count, ns) in all.into_iter().take(12) {
+        line.push_str(&alloc::format!(" {n}x{count}={}us", ns / 1000));
+    }
+    line
+}
+
 /// Decode the guest ABI and execute one shared Unix operation.
 pub fn syscall(f: &mut Frame) -> u64 {
     let p = sched::current_process();
@@ -509,10 +530,27 @@ pub fn syscall(f: &mut Frame) -> u64 {
         return (-ENOSYS) as u64;
     };
 
+    static TS_PID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let pid = p.pid() as u64;
+    let mut diag = pid == TS_PID.load(core::sync::atomic::Ordering::Relaxed);
+    if !diag && TS_PID.load(core::sync::atomic::Ordering::Relaxed) == 0 && p.linux.is_some() {
+        let line = unix::state(&p).cmdline.lock().clone();
+        if line.starts_with(b"/oscar/bin/tailscaled\0") {
+            TS_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
+            diag = true;
+        }
+    }
+    let diag = diag && (n as usize) < DIAG_CALLS;
+    let started = if diag { time::now_ns() } else { 0 };
     let r = match unix::dispatch(&p, f, n, a) {
         Some(r) => r,
         None => dispatch(&p, f, n, a),
     };
+    if diag {
+        use core::sync::atomic::Ordering;
+        DIAG_SYSCALLS[n as usize].fetch_add(1, Ordering::Relaxed);
+        DIAG_SYSCALLS[DIAG_CALLS + n as usize].fetch_add(time::now_ns() - started, Ordering::Relaxed);
+    }
 
     if TRACE {
         crate::println!(
