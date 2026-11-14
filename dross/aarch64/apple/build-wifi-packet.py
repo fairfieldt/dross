@@ -77,10 +77,6 @@ def main():
     ap.add_argument('--credentials', type=Path, help='JSON {ssid, password, security}; joins and runs a DHCP netd on Wi-Fi')
     ap.add_argument('--bluetooth', action='store_true',
                     help='also bring up Bluetooth, with the Hokkaido firmware from --bluetooth-firmware')
-    ap.add_argument('--bluetooth-msi', action='store_true',
-                    help='bring-up diagnostic: Bluetooth enables one MSI vector before its first BAR2 read')
-    ap.add_argument('--bluetooth-no-flr', action='store_true',
-                    help='bring-up diagnostic: Bluetooth skips its function-level reset')
     ap.add_argument('--bluetooth-firmware', type=Path, default=Path('/usr/share/firmware/bluetooth'))
     ap.add_argument('--check', choices=CHECKS, default='http',
                     help='with --credentials: DNS and HTTP to example.com, or measured HTTPS downloads')
@@ -182,8 +178,7 @@ def main():
         lines = ['channel btowner', 'channel btadmin', 'channel btview', *lines]
         lines.insert(next(i for i, l in enumerate(lines) if l.startswith('broker ')) + 1, BLUETOOTH_BROKER)
         # Bluetooth's own process, started first so its DMA region is waiting when the owner starts.
-        lines.insert(lines.index(owner), BLUETOOTH_SERVICE + (' %diag-msi=1' if a.bluetooth_msi else '')
-                     + (' %diag-no-flr=1' if a.bluetooth_no_flr else ''))
+        lines.insert(lines.index(owner), BLUETOOTH_SERVICE)
         lines.insert(lines.index(owner) + 1, 'native bluetooth-control-check @btview=view %mode=read')
     # A fed watchdog lets the run outlast the loader's 60 s timer (wifi-capture.py --runtime). When the session
     # ends, init restarts through powerd and the SMC: back at m1n1 in about 27 s instead of a watchdog reset.
