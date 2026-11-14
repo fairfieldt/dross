@@ -137,7 +137,12 @@ impl Chain {
         bytes: u64,
     ) -> Result<(vk::Buffer, vk::DeviceMemory, Option<Alias>), vk::Result> {
         let device = self.device;
-        let alias = if pointer as u64 % GRANULE == 0 { None } else { Some(Alias::new(pointer, bytes)?) };
+        // Which step refused, for the kernel log: the import has failed on hallow without saying where.
+        let failed = |step: &str, error: vk::Result| {
+            println!("oscar-quake: window Memory import: {step}: {error:?} (surface at {pointer:p}, {bytes} bytes)");
+            error
+        };
+        let alias = if pointer as u64 % GRANULE == 0 { None } else { Some(Alias::new(pointer, bytes).map_err(|e| failed("aligned alias", e))?) };
         let at = alias.as_ref().map_or(pointer, |alias| alias.at as *mut u8);
         let (mut buffer, mut memory) = (vk::Buffer::null(), vk::DeviceMemory::null());
         // SAFETY: valid structures, on this chain's device.
@@ -150,21 +155,27 @@ impl Chain {
                     .usage(vk::BufferUsageFlags::TRANSFER_DST)
                     .sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .push_next(&mut external);
-                (self.f.create_buffer)(device, &create, std::ptr::null(), &mut buffer).result()?;
+                (self.f.create_buffer)(device, &create, std::ptr::null(), &mut buffer).result().map_err(|e| failed("buffer", e))?;
                 let mut needs = vk::MemoryRequirements::default();
                 (self.f.get_buffer_memory_requirements)(device, buffer, &mut needs);
                 let mut host = vk::MemoryHostPointerPropertiesEXT::default();
-                host_properties(device, vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, at.cast(), &mut host).result()?;
-                let kind = self.memory_type(
-                    host.memory_type_bits & needs.memory_type_bits,
-                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                )?;
+                host_properties(device, vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, at.cast(), &mut host)
+                    .result()
+                    .map_err(|e| failed("host pointer properties", e))?;
+                let kind = self
+                    .memory_type(
+                        host.memory_type_bits & needs.memory_type_bits,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+                    .map_err(|e| failed(&format!("memory type (host {:#x}, buffer {:#x}, size {})", host.memory_type_bits, needs.memory_type_bits, needs.size), e))?;
                 let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
                     .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
                     .host_pointer(at.cast());
                 let allocate = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(kind).push_next(&mut import);
-                (self.f.allocate_memory)(device, &allocate, std::ptr::null(), &mut memory).result()?;
-                (self.f.bind_buffer_memory)(device, buffer, memory, 0).result()
+                (self.f.allocate_memory)(device, &allocate, std::ptr::null(), &mut memory)
+                    .result()
+                    .map_err(|e| failed(&format!("allocate at {at:p}"), e))?;
+                (self.f.bind_buffer_memory)(device, buffer, memory, 0).result().map_err(|e| failed("bind", e))
             })()
         };
         match made {
@@ -662,11 +673,18 @@ impl Alias {
     fn new(pointer: *mut u8, bytes: u64) -> Result<Self, vk::Result> {
         use dross_rt::sys;
         let failed = vk::Result::ERROR_INVALID_EXTERNAL_HANDLE;
-        let (memory, offset, remaining) = sys::vm_memory(pointer as u64).map_err(|_| failed)?;
+        let (memory, offset, remaining) = sys::vm_memory(pointer as u64).map_err(|e| {
+            println!("oscar-quake: aligned alias: vm_memory: {e:?}");
+            failed
+        })?;
         let mapped = if remaining < bytes {
+            println!("oscar-quake: aligned alias: {remaining} bytes mapped from offset {offset}, {bytes} needed");
             Err(failed)
         } else {
-            oscar_desktop_native::window::map_aligned(memory, offset, bytes, GRANULE).map_err(|_| failed)
+            oscar_desktop_native::window::map_aligned(memory, offset, bytes, GRANULE).map_err(|e| {
+                println!("oscar-quake: aligned alias: map_aligned at offset {offset}: {e:?}");
+                failed
+            })
         };
         let _ = sys::close(memory);
         Ok(Self { at: mapped?, bytes })
