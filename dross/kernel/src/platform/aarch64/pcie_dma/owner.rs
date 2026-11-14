@@ -10,8 +10,9 @@ use super::core::{Backend,Engine,Lease,SCOPE};
 pub trait Boundary:Sync{fn cold_supported(&self)->bool{false}fn available(&self)->bool{true}fn closed(&self);
 /// After a proven release: reopen fault custody and the interrupt scope for the next owner; false keeps them closed.
 fn released(&self)->bool{false}
-/// What became of a View's last close: released for the next owner, or kept sealed (the error says why).
-fn release_report(&self,_result:Result<(),Error>){}
+/// What became of a View's last close: released for the next owner (true: the release stopped link training and
+/// saw the link go down; false: training already read stopped), or kept sealed (the error says why).
+fn release_report(&self,_result:Result<bool,Error>){}
 fn faulted(&self,source:u32);fn qualified(&self)->Result<(),Error>;fn cold_closed(&self){}fn cold_faulted(&self,_source:u32){}fn cold_passive_word(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}fn cold_topology_word(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}fn cold_evidence(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}}
 struct NoBoundary;static NO_BOUNDARY:NoBoundary=NoBoundary;
 impl Boundary for NoBoundary{fn cold_supported(&self)->bool{true}fn released(&self)->bool{true}fn closed(&self){}fn faulted(&self,_:u32){}fn qualified(&self)->Result<(),Error>{Ok(())}}
@@ -72,9 +73,9 @@ impl<B:Backend> Group<B>{
             // The last generation's group stays sealed until a reboot (the report says so once, at that close).
             if index+1>=OWNERS{return Err(Error::NoResources)}
             if !self.owner().is_some_and(|o|o.lease.owner==lease.owner&&o.lease.epoch==lease.epoch){return Err(Error::AccessDenied)}
-            {let mut engine=self.engine.try_lock().ok_or(Error::Busy)?;engine.release(lease)?;}
+            let stopped_here={let mut engine=self.engine.try_lock().ok_or(Error::Busy)?;engine.release(lease)?};
             if self.faulted.load(Ordering::Acquire)||!self.boundary.released(){return Err(Error::AccessDenied)}
-            self.current.store(index+1,Ordering::Release);self.claimed.store(false,Ordering::Release);Ok(())
+            self.current.store(index+1,Ordering::Release);self.claimed.store(false,Ordering::Release);Ok(stopped_here)
         })();
         self.boundary.release_report(result);
     }

@@ -444,8 +444,9 @@ impl<B: Backend> Engine<B> {
     ///    already reads stopped, the link went down when it stopped, and only the dead owner could have restarted it;
     /// 5. the port's MSI and RID2SID registers return to the claim's baseline, read back;
     /// 6. only then are the tables, maps and metadata freed and the phase made Fresh for the next generation.
-    /// Any failure keeps the seal and everything it retains, as before.
-    pub fn release(&mut self, lease: &Lease) -> Result<(), Error> {
+    /// Any failure keeps the seal and everything it retains, as before. Returns how the endpoint was reset: true
+    /// if this release stopped training and saw the link go down, false if training already read stopped.
+    pub fn release(&mut self, lease: &Lease) -> Result<bool, Error> {
         if self.owner != lease.owner || self.epoch != lease.epoch || self.phase != Phase::Sealed || self.cold.is_some() || lease.live() {
             return Err(Error::AccessDenied);
         }
@@ -462,7 +463,8 @@ impl<B: Backend> Engine<B> {
         r.store(Register::Dart(0x1000), 1)?;
         r.flush()?;
         if r.read(Register::Dart(0x1400))? != 0 || r.read(Register::Dart(0x1000))? != 1 || r.read(Register::Dart(0xc00))? & 1 != 0 { return Err(Error::Busy); }
-        if r.read(Register::Port(LTSSM))? & 1 != 0 {
+        let stopped_here = r.read(Register::Port(LTSSM))? & 1 != 0;
+        if stopped_here {
             r.store(Register::Port(PORT_EVENTS), LINK_DOWN)?;
             r.store(Register::Port(LTSSM), 0)?;
             if !r.wait(Register::Port(PORT_EVENTS), LINK_DOWN, LINK_DOWN_NS)? { return Err(Error::TimedOut); }
@@ -482,7 +484,7 @@ impl<B: Backend> Engine<B> {
         state.published = false;
         drop(state);
         self.phase = Phase::Fresh; self.owner = 0; self.epoch = 0; self.generation = next;
-        Ok(())
+        Ok(stopped_here)
     }
 }
 

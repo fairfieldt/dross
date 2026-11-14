@@ -20,7 +20,7 @@ impl owner::Boundary for Boundary{
  fn faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.event(source,now)}}
  fn qualified(&self)->Result<(),Error>{FAULT.get().ok_or(Error::NotFound)?.qualify()?;crate::irq::arm_pcie_fault(&IRQ_SCOPE)}
  fn released(&self)->bool{FAULT.get().is_some_and(|f|f.reopen())&&crate::irq::renew_pcie(&IRQ_SCOPE).is_ok()}
- fn release_report(&self,result:Result<(),Error>){release_line(result)}
+ fn release_report(&self,result:Result<bool,Error>){release_line(result)}
  fn cold_passive_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.passive_word(index)}
  fn cold_topology_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.topology_word(index)}
  fn cold_evidence(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.cached_fault_word(index)}
@@ -172,8 +172,9 @@ impl Backend for Native {
 }
 
 /// One line per owner whose View closed (owner.rs `release`).
-fn release_line(result:Result<(),Error>){match result{
-    Ok(())=>crate::println!("pcie-dma: owner gone; bus mastering off at the root port, tables freed, group released for the next owner"),
+fn release_line(result:Result<bool,Error>){match result{
+    Ok(stopped_here)=>crate::println!("pcie-dma: owner gone; bus mastering off at the root port, endpoint reset by link down ({}), tables freed, group released for the next owner",
+        if stopped_here{"training stopped here, link-down event seen"}else{"training already stopped"}),
     Err(Error::NoResources)=>crate::println!("pcie-dma: owner gone; kept sealed: no owner generations left this boot, a reboot frees the group"),
     Err(error)=>crate::println!("pcie-dma: owner gone; kept sealed until reset ({error:?})"),
 }}
