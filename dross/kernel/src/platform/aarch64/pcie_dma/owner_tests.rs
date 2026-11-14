@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::{make,memory,io_counts,disable_power,owner_ran,released_to_baseline,fail_store_after,link_stuck,link_trained,port_reset_ignored};
+use crate::tests::{make,memory,io_counts,disable_power,owner_ran,released_to_baseline,fail_store_after,link_stuck,link_trained,port_reset_ignored,reset_silent};
 use crate::policy::{Phase,GRANULE};
 use ::core::sync::atomic::Ordering;
 fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex<crate::tests::Device>>){
@@ -119,6 +119,9 @@ fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex
  v.map(&p,m,0,GRANULE,GRANULE,3).unwrap();owner_ran(&d);link_stuck(&d);port_reset_ignored(&d);drop(v);
  assert_eq!(g.engine.lock().phase(),Phase::Sealed);assert!(weak.upgrade().is_some());
  assert!(matches!(View::create(g,&Process::new(p.account.clone()),SCOPE),Err(Error::Busy)));
+ // The port reset holds but the link shows nothing: the register took the write, the chip may not have reset.
+ let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();
+ owner_ran(&d);link_stuck(&d);reset_silent(&d);drop(v);assert_eq!(g.engine.lock().phase(),Phase::Sealed);
 }
 
 /// A boundary with a registered dependent (Bluetooth in its own process).

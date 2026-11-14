@@ -302,7 +302,7 @@ pub struct ResetLog { pub steps: [(ResetStep, [u32; 4]); 4], pub count: usize }
 impl ResetLog {
     fn sample<B: Backend>(&mut self, r: &mut Released<'_, B>, step: ResetStep) -> Result<(), Error> {
         let mut words = [0; 4];
-        for (word, offset) in words.iter_mut().zip([LTSSM, 0x208, PORT_EVENTS, PORT_PERST]) { *word = r.read(Register::Port(offset))?; }
+        for (word, offset) in words.iter_mut().zip([LTSSM, LINK_STATUS, PORT_EVENTS, PORT_PERST]) { *word = r.read(Register::Port(offset))?; }
         if self.count < self.steps.len() { self.steps[self.count] = (step, words); self.count += 1; }
         Ok(())
     }
@@ -459,7 +459,8 @@ impl<B: Backend> Engine<B> {
     ///    (results/apple-m2/wifi-pcie/restart-tests/run-277-slot), and neither way below is proven here yet, so
     ///    each step is logged (`ResetLog`): (a) a secondary bus reset from the root port (Bridge Control bit 6, held
     ///    2 ms), proven by the port's link-down event within 50 ms; else (b) the root port itself held in reset
-    ///    (PORT_PERST_OFF cleared, read back, for 2 ms), which no link survives, then out of reset with its bus
+    ///    (PORT_PERST_OFF cleared and read back), proven by a link-down event or the link-status bit clearing
+    ///    within 50 ms (the register taking the write is not the chip's reset), then out of reset with its bus
     ///    numbers and windows restored, since that reset clears them (run 22). Training is then stopped so the link
     ///    stays down for the next owner's cold path. Neither proven: kept sealed;
     /// 5. the port's MSI and RID2SID registers return to the claim's baseline, read back;
@@ -535,11 +536,15 @@ impl<B: Backend> Engine<B> {
                 r.store(Register::Port(PORT_PERST), 0)?;
                 let held = r.read(Register::Port(PORT_PERST))? & 1 == 0;
                 r.hold(RESET_HOLD_NS)?;
+                // The register taking the write is not the chip's reset: the link must be seen to go, as a
+                // link-down event or the link-status bit clear, within 50 ms.
+                let gone = r.until(LINK_DOWN_NS, |r| Ok(r.read(Register::Port(PORT_EVENTS))? & LINK_DOWN != 0
+                    || r.read(Register::Port(LINK_STATUS))? & 1 == 0))?;
                 let still = r.read(Register::Port(PORT_PERST))? & 1 == 0;
                 log.sample(r, ResetStep::PortInReset)?;
                 r.store(Register::Port(PORT_PERST), 1)?;
                 r.hold(RESET_HOLD_NS)?;
-                Ok::<bool, Error>(held && still)
+                Ok::<bool, Error>(held && still && gone)
             })();
             r.port_reset = false;
             proven = result?;
@@ -574,6 +579,8 @@ const LINK_DOWN_NS: u64 = 50_000_000;
 /// The root port's Interrupt Line/Pin and Bridge Control dword, and Bridge Control's Secondary Bus Reset bit in it.
 const BRIDGE: u16 = 0x3c;
 const SECONDARY_RESET: u32 = 1 << 22;
+/// LINKSTS: bit 0 reads 1 while the link is up (it can stay 1 after a power-off, so 0 is evidence and 1 is not).
+const LINK_STATUS: u16 = 0x208;
 /// PORT_PERST_OFF: bit 0 holds the root port out of reset.
 const PORT_PERST: u16 = 0x814;
 /// How long each reset is held (PCIe asks for at least 1 ms).
@@ -632,6 +639,14 @@ impl<'a, B: Backend> Released<'a, B> {
         while self.io.now() < until {}
         if self.io.now() >= self.until { return Err(Error::TimedOut); }
         Ok(())
+    }
+    /// Whether `seen` holds within `ns`.
+    fn until(&mut self, ns: u64, mut seen: impl FnMut(&mut Self) -> Result<bool, Error>) -> Result<bool, Error> {
+        let until = self.io.now().saturating_add(ns);
+        loop {
+            if seen(self)? { return Ok(true); }
+            if self.io.now() >= until { return Ok(false); }
+        }
     }
     /// Whether `bits` read set in `r` within `ns`.
     fn wait(&mut self, r: Register, bits: u32, ns: u64) -> Result<bool, Error> {
