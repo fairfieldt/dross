@@ -27,7 +27,7 @@ use dross_rt::{
         directory::{self, ENDPOINT_RIGHTS},
         filesystem::{Directory, FileError, open_flags},
         network::Network,
-        schema::{PROTOCOL_FILES, PROTOCOL_MICROPHONE, PROTOCOL_NETWORK, PROTOCOL_WIFI_CONTROL},
+        schema::{PROTOCOL_FILES, PROTOCOL_MICROPHONE, PROTOCOL_NETWORK, PROTOCOL_POWER, PROTOCOL_WIFI_CONTROL},
     },
     sys,
 };
@@ -118,6 +118,8 @@ struct Services {
     /// The files have just been reached, so the settings are to be read.
     files_new: bool,
     next_connect: u64,
+    power_health: oscar_tray::health::Health<Battery>,
+    network_health: oscar_tray::health::Health<Wired>,
     next_volume: u64,
 }
 impl Services {
@@ -235,13 +237,17 @@ impl Services {
             println!("tray: microphone");
             self.microphone = Some(connection.endpoint);
         }
+        // The broker may wait up to two seconds for a provider that's restarting, so its answer gets longer than that:
+        // a broker request that runs out of time ends the view for good. (powerd's own connect is bound to the two
+        // seconds powerd allows a request.)
         if self.power.is_none()
             && !directory.is_retired()
-            // powerd takes no deadline further off than two seconds.
-            && let Ok(client) = powerd::client::Client::connect(directory, soon(1500))
+            && let Ok(connection) = directory.connect(powerd::provider::NAME, PROTOCOL_POWER, ENDPOINT_RIGHTS, soon(4000))
+            && let Ok(client) = powerd::client::Client::from_endpoint(connection.endpoint)
         {
             println!("tray: power");
             self.power = Some(client);
+            self.power_health.reconnected();
         }
         if self.network.is_none()
             && !directory.is_retired()
@@ -250,6 +256,7 @@ impl Services {
         {
             println!("tray: network");
             self.network = Some(network);
+            self.network_health.reconnected();
         }
     }
     fn wifi_status(&mut self) -> Option<Status> {
@@ -264,21 +271,52 @@ impl Services {
         }
         status
     }
+    /// The battery, holding the last reading for a while when powerd stops answering, as when it restarts. A
+    /// connection that answers only errors for that long is replaced by a new one.
     fn battery(&mut self) -> Option<Battery> {
-        let power = self.power.as_mut()?;
+        let now = sys::clock();
+        let Some(power) = self.power.as_mut() else { return self.power_health.lost(now) };
         let state = power.state(soon(1500));
-        if power.retired() {
+        let reading = state.as_ref().ok().and_then(|snapshot| model::battery(snapshot, now));
+        if let Some(battery) = reading {
+            return self.power_health.good(battery, now);
+        }
+        let (shown, first) = self.power_health.failed(now);
+        if first {
+            println!("tray: power answered {:?}", state.err());
+        }
+        if power.retired() || self.power_health.give_up(now) {
+            println!("tray: power connection {}, looking again", if power.retired() { "lost" } else { "only failing" });
             self.power = None;
+            self.next_connect = 0;
         }
-        model::battery(&state.ok()?, sys::clock())
+        shown
     }
+    /// The wired link, by the same rules as the battery.
     fn wired(&mut self) -> Option<Wired> {
-        let network = self.network.as_mut()?;
+        let now = sys::clock();
+        let Some(network) = self.network.as_mut() else { return self.network_health.lost(now) };
         let links = network.links(soon(2000));
-        if network.is_retired() {
-            self.network = None;
+        if let Ok(links) = &links {
+            // No wired link is an answer, not a failure.
+            return match model::wired(links) {
+                Some(wired) => self.network_health.good(wired, now),
+                None => {
+                    self.network_health = Default::default();
+                    None
+                }
+            };
         }
-        model::wired(&links.ok()?)
+        let (shown, first) = self.network_health.failed(now);
+        if first {
+            println!("tray: network answered {:?}", links.err());
+        }
+        if network.is_retired() || self.network_health.give_up(now) {
+            println!("tray: network connection {}, looking again", if network.is_retired() { "lost" } else { "only failing" });
+            self.network = None;
+            self.next_connect = 0;
+        }
+        shown
     }
 }
 
@@ -646,6 +684,8 @@ fn main(bootstrap: Handle) -> i32 {
             files_new: false,
             next_connect: 0,
             next_volume: 0,
+            power_health: Default::default(),
+            network_health: Default::default(),
         },
         shown: Shown::default(),
         open: None,
