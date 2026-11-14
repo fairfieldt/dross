@@ -338,8 +338,15 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                     }
                     let length = u32::from_le_bytes(rest[16..20].try_into().unwrap()) as usize;
                     let Some(bytes) = rest.get(20..20 + length) else { return Err(NetError::Invalid) };
-                    let result = endpoint(&rest[..16])
-                        .and_then(|to| d.engine.send_to(c.socket, bytes, Some(IpEndpoint::V4(to))));
+                    let send = |d: &mut Daemon| {
+                        endpoint(&rest[..16]).and_then(|to| d.engine.send_to(c.socket, bytes, Some(IpEndpoint::V4(to))))
+                    };
+                    let mut result = send(d);
+                    if sent > 0 && matches!(result, Err(NetError::WouldBlock)) {
+                        // One to this machine waits for the last to be delivered, as the loop would between requests.
+                        d.engine.pump(sys::clock());
+                        result = send(d);
+                    }
                     match result {
                         Ok(_) => sent += 1,
                         Err(e) if sent == 0 => return Err(e),
