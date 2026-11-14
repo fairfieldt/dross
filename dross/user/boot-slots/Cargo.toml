@@ -1,0 +1,34 @@
+[package]
+name = "boot-slots"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+
+[lib]
+test = true
+
+[[bin]]
+name = "boot-slots-host"
+path = "src/bin/boot-slots-host.rs"
+required-features = ["host"]
+test = false
+
+[[bin]]
+name = "boot-update"
+path = "src/bin/boot-update.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[features]
+# The host tool for tests: a disk image file as the block device.
+host = []
+# The dross program.
+native = ["dep:dross-rt", "dep:dross-abi", "dross-rt/runtime"]
+
+[dependencies]
+# The FAT reader stage 1 m1n1 chainloads with, at the same revision, so both agree on what they read.
+fatfs = { git = "https://github.com/rafalh/rust-fatfs", rev = "4eccb50d011146fbed20e133d33b22f3c27292e7", default-features = false, features = ["lfn", "alloc"] }
+sha2 = { version = "0.10.9", default-features = false }
+dross-rt = { path = "../rt", default-features = false, optional = true }
+dross-abi = { path = "../../abi", optional = true }

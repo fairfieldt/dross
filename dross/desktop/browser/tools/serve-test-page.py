@@ -54,6 +54,18 @@ def main():
             b'let timer; addEventListener("scroll", () => { clearTimeout(timer);'
             b' timer = setTimeout(() => report("scrolled-" + Math.round(scrollY)), 400); });'
             b'report("long-loaded");</script>')
+    # /anim: text and a box that move every animation frame, so the browser renders continuously;
+    # it reports frames-N every 5 s (requestAnimationFrame callbacks) for steady-state timings.
+    anim = (b'<!doctype html><meta charset="utf-8"><title>Animation</title>'
+            b'<body style="margin:0;font:20px sans-serif"><p>Text that stays put, with <b>bold</b> and <i>italic</i> runs, '
+            b'as a page would have.</p><div id="box" style="position:absolute;width:120px;height:120px;'
+            b'background:linear-gradient(45deg,#c33,#36c);border-radius:16px"></div><script>' + report +
+            b'let frames = 0, start = performance.now(), last = start;'
+            b'function step(now) { frames++; const t = (now - start) / 1000;'
+            b' const box = document.getElementById("box");'
+            b' box.style.left = (200 + 150 * Math.sin(t * 2)) + "px"; box.style.top = (150 + 100 * Math.cos(t * 3)) + "px";'
+            b' if (now - last > 5000) { report("frames-" + frames); last = now; } requestAnimationFrame(step); }'
+            b'requestAnimationFrame(step);</script>')
     second = (b'<!doctype html><meta charset="utf-8"><title>Second page</title><h1>Second page</h1><script>'
               + report + b'report("second-loaded");</script>')
 
@@ -62,7 +74,7 @@ def main():
 
         def do_GET(self):
             path = self.path.split('?')[0]
-            data = {'/page': body, '/storage': storage, '/long': long, '/second': second,
+            data = {'/page': body, '/storage': storage, '/long': long, '/second': second, '/anim': anim,
                     '/report': b'ok\n'}.get(path)
             status = 200 if data else 404
             data = data or b'not found\n'

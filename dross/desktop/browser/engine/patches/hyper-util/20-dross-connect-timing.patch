@@ -1,0 +1,36 @@
+--- a/src/client/legacy/connect/http.rs
++++ b/src/client/legacy/connect/http.rs
+@@ -560,12 +560,18 @@
+ 
+         // If the host is already an IP addr (v4 or v6),
+         // skip resolving the dns and start connecting right away.
++        #[cfg(target_os = "dross")]
++        let started = std::time::Instant::now();
+         let addrs = if let Some(addrs) = dns::SocketAddrs::try_parse(host, port) {
+             addrs
+         } else {
+             let addrs = resolve(&mut self.resolver, dns::Name::new(host.into()))
+                 .await
+-                .map_err(ConnectError::dns)?;
++                .map_err(ConnectError::dns);
++            // One line per new connection: how long the lookup took.
++            #[cfg(target_os = "dross")]
++            println!("browser-net: dns host={host} ok={} ms={}", addrs.is_ok(), started.elapsed().as_millis());
++            let addrs = addrs?;
+             let addrs = addrs
+                 .map(|mut addr| {
+                     set_port(&mut addr, port, dst.port().is_some());
+@@ -578,7 +584,12 @@
+ 
+         let c = ConnectingTcp::new(addrs, config);
+ 
+-        let sock = c.connect().await?;
++        #[cfg(target_os = "dross")]
++        let connecting = std::time::Instant::now();
++        let sock = c.connect().await;
++        #[cfg(target_os = "dross")]
++        println!("browser-net: tcp host={host} ok={} ms={}", sock.is_ok(), connecting.elapsed().as_millis());
++        let sock = sock?;
+ 
+         if let Err(e) = sock.set_nodelay(config.nodelay) {
+             warn!("tcp set_nodelay error: {}", e);

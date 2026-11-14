@@ -12,6 +12,8 @@ ROOT = HERE.parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--arch', choices=['x86_64', 'aarch64', 'riscv64'], default='x86_64')
 parser.add_argument('--out-dir', type=Path, help='Disposable directory for objects and libnativecxx.a')
+parser.add_argument('--pic', action='store_true',
+                    help='position-independent, for a Mesa tree whose driver goes into a GPU driver module (../driver-module)')
 args = parser.parse_args()
 default_out = ROOT/'target/native-graphics'/('cxx' if args.arch == 'x86_64' else f'cxx-{args.arch}')
 OUT = args.out_dir.resolve() if args.out_dir else default_out
@@ -45,6 +47,8 @@ flags = ['-O2', '-std=c++23', '-fno-exceptions', '-frtti',
          '-D_LIBCPP_ENABLE_EXPERIMENTAL', '-DNDEBUG', '-I'+str(cpp/'src')]
 if args.arch == 'x86_64':
     flags += ['-mno-red-zone']
+if args.pic:
+    flags += ['-fPIC']
 objects = []
 commands = []
 for source in sources:

@@ -1,88 +1,130 @@
-//! One build-selected native AArch64 Vulkan provider. Admission and device
-//! properties remain with the actual GPU owner; this adapter supplies no GPU.
-#[cfg(all(feature = "honeykrisp", feature = "turnip"))]
-compile_error!("select exactly one native Vulkan provider; disable default features for Turnip");
-#[cfg(not(any(feature = "honeykrisp", feature = "turnip")))]
-compile_error!("select a native Vulkan provider");
+//! The Vulkan driver the platform grants this program: a module for its GPU family, granted as the bootstrap
+//! handle `vulkan-driver` and loaded into this process (`../driver-module/DESIGN.md`). One program binary per
+//! CPU architecture runs on any GPU its platform has.
+//!
+//! Call `initialize` once with the program's bootstrap; afterwards `entry()` and the C symbol
+//! `dross_native_vkGetInstanceProcAddr` reach the driver. Before a successful `initialize` they reach nothing.
+use dross_rt::bootstrap::Bootstrap;
 
-#[cfg(all(
-    target_os = "dross",
-    target_arch = "aarch64",
-    feature = "honeykrisp",
-    not(feature = "turnip")
-))]
-use dross_native_honeykrisp as provider;
-#[cfg(all(
-    target_os = "dross",
-    target_arch = "aarch64",
-    feature = "turnip",
-    not(feature = "honeykrisp")
-))]
+#[cfg(all(target_os = "dross", not(feature = "turnip")))]
+mod module;
+#[cfg(all(target_os = "dross", not(feature = "turnip")))]
+use module as provider;
+#[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
 use dross_native_turnip as provider;
 
-#[cfg(all(target_os = "dross", target_arch = "aarch64"))]
-pub fn take_bootstrap() -> Option<dross_rt::bootstrap::Bootstrap> {
+#[cfg(target_os = "dross")]
+pub fn take_bootstrap() -> Option<Bootstrap> {
     dross_host::take_bootstrap()
 }
 
-pub fn initialize(boot: &dross_rt::bootstrap::Bootstrap) -> Result<(), String> {
-    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+/// Loads the granted driver and admits the program's `gpu` connections through it. The result is kept: a
+/// second call returns the first one's.
+pub fn initialize(boot: &Bootstrap) -> Result<(), String> {
+    #[cfg(target_os = "dross")]
     {
         #[cfg(feature = "turnip")]
         dross_c_runtime::link();
         provider::initialize(boot)
     }
-    #[cfg(not(all(target_os = "dross", target_arch = "aarch64")))]
+    #[cfg(not(target_os = "dross"))]
     {
         let _ = boot;
-        Err("native Vulkan requires AArch64 Dross".into())
+        Err("native Vulkan requires dross".into())
     }
 }
+
+/// The driver's entry points, once `initialize` succeeded.
 pub fn entry() -> Result<ash::Entry, String> {
-    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+    #[cfg(target_os = "dross")]
     {
         provider::entry()
     }
-    #[cfg(not(all(target_os = "dross", target_arch = "aarch64")))]
+    #[cfg(not(target_os = "dross"))]
     {
-        Err("native Vulkan requires AArch64 Dross".into())
+        Err("native Vulkan requires dross".into())
     }
 }
+
 pub fn require_initialized() -> Result<(), String> {
     entry().map(|_| ())
 }
 
-/// HAL admission guard: selected provider must prove an actual initialized
-/// owner. A feature or firmware flag alone cannot make this return1.
-#[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+/// The GPU family of the loaded driver (`honeykrisp`, `radv`), once `initialize` succeeded.
+pub fn family() -> Option<&'static str> {
+    #[cfg(all(target_os = "dross", not(feature = "turnip")))]
+    {
+        provider::family()
+    }
+    #[cfg(not(all(target_os = "dross", not(feature = "turnip"))))]
+    {
+        cfg!(feature = "turnip").then_some("turnip")
+    }
+}
+
+/// For wgpu-hal and C callers: 1 once a driver is admitted.
+#[cfg(target_os = "dross")]
 #[unsafe(no_mangle)]
 pub extern "C" fn dross_native_vulkan_initialized() -> i32 {
     i32::from(require_initialized().is_ok())
 }
-/// Static entry guarded by the same actual provider admission used by callers.
+
+/// `vkGetInstanceProcAddr` of the admitted driver; null for everything before that.
 ///
 /// # Safety
 /// Vulkan's `vkGetInstanceProcAddr` pointer and instance validity rules apply.
-#[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+#[cfg(target_os = "dross")]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn dross_native_vkGetInstanceProcAddr(
     instance: ash::vk::Instance,
     name: *const core::ffi::c_char,
 ) -> ash::vk::PFN_vkVoidFunction {
-    let Ok(entry) = entry() else {
-        return None;
-    };
-    unsafe { (entry.static_fn().get_instance_proc_addr)(instance, name) }
+    #[cfg(not(feature = "turnip"))]
+    {
+        unsafe { provider::get_instance_proc_addr(instance, name) }
+    }
+    #[cfg(feature = "turnip")]
+    {
+        let Ok(entry) = entry() else { return None };
+        unsafe { (entry.static_fn().get_instance_proc_addr)(instance, name) }
+    }
 }
 
-/// Finish this trusted finite Turnip fixture after every Vulkan object/job has
-/// retired. This is not a general suspend or long-lived runtime handoff.
-#[cfg(all(
-    target_os = "dross",
-    target_arch = "aarch64",
-    feature = "turnip",
-    not(feature = "honeykrisp")
-))]
+/// `vkGetDeviceProcAddr` of the admitted driver, which callers such as Zink take before they have an instance;
+/// null for everything before that.
+///
+/// # Safety
+/// Vulkan's `vkGetDeviceProcAddr` pointer and device validity rules apply.
+#[cfg(target_os = "dross")]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn dross_native_vkGetDeviceProcAddr(
+    device: ash::vk::Device,
+    name: *const core::ffi::c_char,
+) -> ash::vk::PFN_vkVoidFunction {
+    #[cfg(not(feature = "turnip"))]
+    {
+        unsafe { provider::get_device_proc_addr(device, name) }
+    }
+    #[cfg(feature = "turnip")]
+    {
+        unsafe extern "system" {
+            fn vk_common_GetDeviceProcAddr(device: ash::vk::Device, name: *const core::ffi::c_char)
+                -> ash::vk::PFN_vkVoidFunction;
+        }
+        if entry().is_err() { return None }
+        unsafe { vk_common_GetDeviceProcAddr(device, name) }
+    }
+}
+
+/// The driver's timing of its calls to its GPU service: `(operation, count, total_ns, max_ns)` (Honeykrisp's to
+/// agxd); empty if it keeps none.
+#[cfg(all(target_os = "dross", not(feature = "turnip")))]
+pub fn driver_call_timings() -> Vec<(String, u64, u64, u64)> {
+    provider::call_timings()
+}
+
+/// For a program that ends its use of the GPU before exiting, after every Vulkan object is destroyed.
+#[cfg(target_os = "dross")]
 pub fn shutdown_finite() {
     provider::shutdown();
 }

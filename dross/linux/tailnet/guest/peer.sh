@@ -4,6 +4,8 @@
 ctrl 10.0.2.2 /etc/tailnet-authkey 2>&1 &
 sleep 1
 sbx serve 127.0.0.1:5000 &
+# For a TUN client's iperf3 (run.sh ... tun), when the network tools were built.
+command -v iperf3 >/dev/null && iperf3 -s -D
 sbx https 127.0.0.1:8443 /etc/tailnet-leaf.pem /etc/tailnet-leaf.key &
 sh /etc/tailscale.sh 2>&1 &
 await listening

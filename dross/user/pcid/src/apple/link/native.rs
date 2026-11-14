@@ -88,6 +88,25 @@ pub(crate) fn dma_descriptor(bytes: &[u8], count: usize) -> Result<Bootstrap, Er
     }
     Ok(meta)
 }
+/// The previous run's state and handles, or None if it left no usable handoff.
+fn read_handoff(channel: &OwnedHandle) -> Option<(link::wifi_handoff::Saved, Vec<OwnedHandle>)> {
+    let mut bytes = alloc::vec![0u8; dross_abi::MSG_BYTES];
+    let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+    let (n, nh) = sys::channel_read(channel.as_handle().as_raw(), &mut bytes, &mut handles, 0).ok()?;
+    // SAFETY: handles just received on this channel, owned here from now on.
+    let owned: Vec<OwnedHandle> = handles[..nh].iter().map(|h| unsafe { OwnedHandle::from_raw(*h) }).collect();
+    let saved = link::wifi_handoff::Saved::decode(&bytes[..n], nh);
+    if saved.is_none() {
+        println!("apple-pcie-link: handoff of {n} bytes and {nh} handles not understood; cold start");
+    }
+    Some((saved?, owned))
+}
+/// The previous run's hand-over: its state, the DMA domain and the DMA region.
+pub(super) struct Adopted {
+    pub saved: link::wifi_handoff::Saved,
+    pub domain: OwnedHandle,
+    pub memory: OwnedHandle,
+}
 fn take(seed: &mut owned::Message, meta: &Bootstrap, name: &str) -> Result<OwnedHandle, Error> {
     let at = meta
         .handles
@@ -102,6 +121,8 @@ fn seed_values(meta: &Bootstrap) -> bool {
     meta.values.iter().all(|(name, value)| match name.as_str() {
         "program" => value == "apple-pcie-link",
         "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
+        // Init's `service` line (DRIVER-RESTART.md).
+        "service-start" => meta.value_u64("service-start").is_some(),
         "mode" => value == "wifi" || link::cold_deny::mode(Some(value.as_str()), 0, 1).is_some(),
         _ => false,
     })
@@ -118,8 +139,8 @@ fn seed_roles(meta: &Bootstrap) -> bool {
         && meta.handles.iter().all(|v| {
             matches!(
                 v.0.as_str(),
-                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store" | "services" | "bluetooth"
-                    | "power-participant"
+                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store" | "services"
+                    | "power-participant" | "bluetooth" | "service/stop" | "service/handoff"
             )
         })
         && ["hardware", "pmgr", "pinctrl", "radio"]
@@ -319,6 +340,10 @@ pub struct Seed {
     pub bluetooth: Option<OwnedHandle>,
     /// powerd's suspend participant channel (quiesce/resume).
     pub power: Option<OwnedHandle>,
+    /// Init's service channels: stop requests, and the previous run's handoff.
+    pub service_stop: Option<OwnedHandle>,
+    pub service_handoff: Option<OwnedHandle>,
+    pub service_start: u64,
     pub mode: link::cold_deny::Mode,
 }
 
@@ -512,7 +537,7 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 5..=12) {
+        if !matches!(seed.handle_count(), 5..=14) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
@@ -569,6 +594,17 @@ impl Seed {
             } else {
                 None
             },
+            service_stop: if meta.handle("service/stop").is_some() {
+                Some(take(&mut seed, &meta, "service/stop")?)
+            } else {
+                None
+            },
+            service_handoff: if meta.handle("service/handoff").is_some() {
+                Some(take(&mut seed, &meta, "service/handoff")?)
+            } else {
+                None
+            },
+            service_start: meta.value_u64("service-start").unwrap_or(1),
             mode: seed_mode(&meta).unwrap(),
         };
         for c in [
@@ -615,6 +651,11 @@ pub struct Native<P> {
     store: Option<OwnedHandle>,
     services: Option<OwnedHandle>,
     power: Option<OwnedHandle>,
+    service_stop: Option<OwnedHandle>,
+    /// A later run of the service: its clients' endpoints are the previous run's.
+    resumed: bool,
+    /// What the previous run handed over; the cold path has already run this boot.
+    adopted: Option<Adopted>,
     wifi_windows: Vec<OwnedHandle>,
     wifi_irq: Option<OwnedHandle>,
     bluetooth: Option<OwnedHandle>,
@@ -640,12 +681,72 @@ impl<P: PinCtrl> Native<P> {
             services,
             bluetooth,
             power,
+            service_stop,
+            service_handoff,
+            service_start,
             mode,
         } = seed;
+        let resumed = service_start > 1;
         // Require the caller to move the checked endpoint into the real fixed
         // pinctrl Client before supplying P; no duplicate raw owner or alias.
         if pinctrl.is_some() {
             return Err(Error::InvalidArgs);
+        }
+        let new_pmgr = |pmgr: OwnedHandle| -> Result<apple_pmgr::client::Client, Error> {
+            let raw = pmgr.as_handle().as_raw();
+            let client = if resumed { apple_pmgr::client::Client::resumed(raw) } else { apple_pmgr::client::Client::new(raw) }?;
+            let _ = pmgr.into_raw();
+            Ok(client)
+        };
+        let new_radio = |radio: OwnedHandle| -> Result<apple_smc::radio::Client, Error> {
+            let raw = radio.as_handle().as_raw();
+            let client = if resumed { apple_smc::radio::Client::resumed(raw) } else { apple_smc::radio::Client::new(raw) }?;
+            let _ = radio.into_raw();
+            Ok(client)
+        };
+        // A later run with a handoff takes the previous run's SoC side; the capsules were read once.
+        if let Some((saved, handles)) = service_handoff.as_ref().and_then(read_handoff) {
+            let mut handles = handles.into_iter();
+            let mut next = || handles.next().ok_or(Error::BadHandle);
+            let mut pages = Vec::new();
+            for w in link::WINDOWS {
+                pages.push(MmioPage::map(next()?, w)?);
+            }
+            let wifi_windows = alloc::vec![next()?, next()?];
+            let wifi_irq = Some(next()?);
+            let domain = next()?;
+            let memory = next()?;
+            println!(
+                "apple-pcie-link: run {service_start}: adopting the previous run's link (RID2SID slot {}, chip off {})",
+                saved.state.slot, saved.state.off
+            );
+            return Ok(Self {
+                pages,
+                _capsule: capsule,
+                pmgr: new_pmgr(pmgr)?,
+                radio: new_radio(radio)?,
+                pins,
+                ready,
+                dma: None,
+                _dma_capsule: dma,
+                deny: None,
+                mode,
+                firmware,
+                ethernet,
+                store,
+                services,
+                bluetooth,
+                power,
+                service_stop,
+                resumed,
+                wifi_mac: saved.mac,
+                wifi_cal: saved.cal.clone(),
+                adopted: Some(Adopted { saved, domain, memory }),
+                wifi_windows,
+                wifi_irq,
+                trace: Vec::new(),
+                seen_registers: 0,
+            });
         }
         let mut message = owned::receive(
             capsule.as_handle(),
@@ -699,10 +800,8 @@ impl<P: PinCtrl> Native<P> {
             meta.value_u64("radio-power-dtb-binding").unwrap(),
             meta.value_u64("power-domain-bindings").unwrap()
         );
-        let pmgr_client = apple_pmgr::client::Client::new(pmgr.as_handle().as_raw())?;
-        let _ = pmgr.into_raw();
-        let radio_client = apple_smc::radio::Client::new(radio.as_handle().as_raw())?;
-        let _ = radio.into_raw();
+        let pmgr_client = new_pmgr(pmgr)?;
+        let radio_client = new_radio(radio)?;
         Ok(Self {
             pages,
             _capsule: capsule,
@@ -719,6 +818,9 @@ impl<P: PinCtrl> Native<P> {
             store,
             services,
             power,
+            service_stop,
+            resumed,
+            adopted: None,
             wifi_windows,
             wifi_irq,
             bluetooth,
@@ -733,6 +835,8 @@ impl<P: PinCtrl> Native<P> {
         })
     }
     pub fn mode(&self) -> link::cold_deny::Mode { self.mode }
+    /// A later run that took over a running link: skip the cold path.
+    pub fn adopted(&self) -> bool { self.adopted.is_some() }
     pub fn cold_mode(&self) -> bool { self.mode.cold() }
     pub fn cold_topology_mode(&self)->bool { self.mode.topology() }
     pub fn cold_passive1_mode(&self)->bool { self.mode.passive1() }

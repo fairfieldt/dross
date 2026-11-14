@@ -103,7 +103,7 @@ fn main() {
     let graphics = if software {
         context::Graphics::Software
     } else {
-        dross_native_honeykrisp::initialize(&boot).expect("browser renderer connection");
+        dross_native_vulkan::initialize(&boot).expect("browser renderer connection");
         context::Graphics::Hardware
     };
     let options = storage::configure();

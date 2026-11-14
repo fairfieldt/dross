@@ -1499,6 +1499,11 @@ impl<B: Backend> Ui<B> {
             at = self.tree.nodes[index as usize].parent;
         }
         if let Some((key, mods)) = typed {
+            // A key a program uses for a command is the key, not the letter: on a layout
+            // that isn't Latin the same physical key does the same thing, so what the
+            // program is offered is the Latin letter on it. What was typed is kept for
+            // `retype_in`, which is about typing.
+            let key = typed_latin.unwrap_or(key);
             self.unhandled = Some((key, mods, String::from(text)));
             self.shared.events.push_back(Event::UnhandledKey { key, mods });
         }

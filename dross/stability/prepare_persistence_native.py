@@ -20,9 +20,12 @@ def configuration(phase,run):
         if line=='mount root /disk' or line.startswith(('native fsd ','require fsready ')) or line in ('channel fsadmin','channel fsready'):continue
         if line.startswith('broker '):line=line.replace('@fsadmin=admin/files ','').replace('files:files,source:files,','')
         if line=='sleep 604800000':
-            lines+=['check-timeout 240000',f'native-check oscar-persistencecheck 0 @disk=block @module/fsd=fsd @module/oscar-windowd=windowd @module/oscar-persistencecheck=self @module/NotoSans-Regular.ttf=file/NotoSans-Regular.ttf @display=display %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=$display-offset %epoch=$boot-epoch %phase={phase} %run-id={run} %partition=2 %uuid={UUID} %files-root=/dross-m2/home']
+            lines+=['check-timeout 240000',f'native-check oscar-persistencecheck 0 @disk=block @module/fsd=fsd @module/oscar-windowd=windowd @module/oscar-persistencecheck=self @module/NotoSans-Regular.ttf=file/NotoSans-Regular.ttf @display=display %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=$display-offset %epoch=$boot-epoch %phase={phase} %run-id={run} %partition=2 %uuid={UUID} %files-root=/home {MOVE}']
         lines.append(line)
     return '\n'.join(lines)+'\n'
+
+# Hallow's disk gets the shared layout's links first, as its desktop does (desktop/oscar/platforms/hallow.toml).
+MOVE = next(w for w in __import__('tomllib').loads((Path(__file__).resolve().parents[1] / 'desktop/oscar/platforms/hallow.toml').read_text())['base']['fsd'].split() if w.startswith('%link='))
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
@@ -47,7 +50,7 @@ def main():
     run=uuid.uuid4().hex
     tracked=subprocess.check_output(['git','-C',str(ROOT),'ls-files','-z'],text=True).split('\0')
     sources={n:sha(ROOT/n) for n in tracked if n and (ROOT/n).is_file()}
-    record={'source':head,'tracked_source_hashes':sources,'reference_sha256':sha(REF),'run_id':run,'fixture_path':'/dross-m2/home/notepad-persistence-'+run,'expected_hex':f'Dross Notepad persistence {run}\nExact UTF-8 readback: café\n'.encode().hex(),'external_uuid':UUID,'partition':2,'application_handles':['window','files (scope narrowed; read-only in denial control)','file/NotoSans-Regular.ttf'],'synthetic_input':True,'physical_HID_acceptance':False,'normal_kernel_binding':bind,'normal_low_audit_sha256':sha(a.binding.with_name('audit.json')),'native_ELFs':native,'hardware_actions':False,'boots':{},'retained_fixture':'Only the new dedicated fixture directory and its note.txt; no existing user/Deck file is written or removed.'}
+    record={'source':head,'tracked_source_hashes':sources,'reference_sha256':sha(REF),'run_id':run,'fixture_path':'/home/notepad-persistence-'+run,'expected_hex':f'Dross Notepad persistence {run}\nExact UTF-8 readback: café\n'.encode().hex(),'external_uuid':UUID,'partition':2,'application_handles':['window','files (scope narrowed; read-only in denial control)','file/NotoSans-Regular.ttf'],'synthetic_input':True,'physical_HID_acceptance':False,'normal_kernel_binding':bind,'normal_low_audit_sha256':sha(a.binding.with_name('audit.json')),'native_ELFs':native,'hardware_actions':False,'boots':{},'retained_fixture':'Only the new dedicated fixture directory and its note.txt; no existing user/Deck file is written or removed.'}
     a.out.mkdir(parents=True);a.evidence.mkdir(parents=True)
     for phase in ('seed','cold'):
         folder=a.out/phase;folder.mkdir();config=configuration(phase,run);cp=folder/'init.conf';cp.write_text(config)

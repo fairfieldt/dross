@@ -1,0 +1,216 @@
+--- a/src/client/legacy/client.rs
++++ b/src/client/legacy/client.rs
+@@ -43,6 +43,7 @@
+     #[cfg(feature = "http2")]
+     h2_builder: hyper::client::conn::http2::Builder<Exec>,
+     pool: pool::Pool<PoolClient<B>, PoolKey>,
++    alpn: AlpnHosts,
+ }
+ 
+ #[derive(Clone, Copy, Debug)]
+@@ -414,8 +415,9 @@
+         //   connection future is spawned into the runtime to complete,
+         //   and then be inserted into the pool as an idle connection.
+         let checkout = self.pool.checkout(pool_key.clone());
++        let (alpn, key) = (self.alpn.clone(), pool_key.clone());
+         let connect = self.connect_to(pool_key);
+-        let is_ver_h2 = self.config.ver == Ver::Http2;
++        let config_h2 = self.config.ver == Ver::Http2;
+ 
+         // The order of the `select` is depended on below...
+ 
+@@ -467,7 +469,9 @@
+             Either::Right((Err(err), checkout)) => {
+                 if err.is_canceled() {
+                     checkout.await.map_err(move |err| {
+-                        if is_ver_h2 && err.is_canceled() {
++                        // A request that waited on an HTTP/2 host's connection retries like one
++                        // configured for HTTP/2 only.
++                        if (config_h2 || alpn.is_h2(&key)) && err.is_canceled() {
+                             ClientConnectError::CheckoutIsClosed(err)
+                         } else {
+                             ClientConnectError::Normal(e!(Connect, err))
+@@ -492,10 +496,26 @@
+         let h1_builder = self.h1_builder.clone();
+         #[cfg(feature = "http2")]
+         let h2_builder = self.h2_builder.clone();
+-        let ver = self.config.ver;
+-        let is_ver_h2 = ver == Ver::Http2;
++        let config_ver = self.config.ver;
++        let config_h2 = config_ver == Ver::Http2;
+         let connector = self.connector.clone();
++        let hosts = self.alpn.clone();
+         hyper_lazy(move || {
++            let gate = hosts.gate(&pool_key);
++            Box::pin(async move {
++            // An HTTPS host's first connection learns its ALPN. Connects that start
++            // meanwhile wait for it, and an HTTP/2 host's later requests share its one
++            // connection, as if this client were HTTP/2 only for that host.
++            let (ver, probe) = match gate {
++                Gate::Known(true) => (Ver::Http2, None),
++                Gate::Known(false) | Gate::Plain => (config_ver, None),
++                Gate::First(probe) => (config_ver, Some(probe)),
++                Gate::Wait(result) => match result.await {
++                    Ok(true) => return Err(e!(Canceled, "HTTP/2 connection in progress")),
++                    _ => (config_ver, None),
++                },
++            };
++            let is_ver_h2 = ver == Ver::Http2;
+             // Try to take a "connecting lock".
+             //
+             // If the pool_key is for HTTP/2, and there is already a
+@@ -507,16 +527,23 @@
+                     let canceled = e!(Canceled);
+                     // TODO
+                     //crate::Error::new_canceled().with("HTTP/2 connection in progress");
+-                    return Either::Right(future::err(canceled));
++                    return Err(canceled);
+                 }
+             };
+-            let dst = domain_as_uri(pool_key);
+-            Either::Left(
++            let dst = domain_as_uri(pool_key.clone());
+                 connector
+                     .connect(super::connect::sealed::Internal, dst)
+                     .map_err(|src| e!(Connect, src))
+                     .and_then(move |io| {
+                         let connected = io.connected();
++                        let negotiated_h2 = connected.alpn == Alpn::H2;
++                        match probe {
++                            Some(probe) => probe.learned(negotiated_h2),
++                            None if is_ver_h2 && !negotiated_h2 && !config_h2 => {
++                                hosts.set(&pool_key, false)
++                            }
++                            None => {}
++                        }
+                         // If ALPN is h2 and we aren't http2_only already,
+                         // then we need to convert our pool checkout into
+                         // a single HTTP2 one.
+@@ -538,7 +565,7 @@
+                         };
+ 
+                         #[cfg_attr(not(feature = "http2"), allow(unused))]
+-                        let is_h2 = is_ver_h2 || connected.alpn == Alpn::H2;
++                        let is_h2 = config_h2 || connected.alpn == Alpn::H2;
+ 
+                         Either::Left(Box::pin(async move {
+                             let tx = if is_h2 {
+@@ -660,12 +687,100 @@
+                                 },
+                             ))
+                         }))
+-                    }),
+-            )
++                    })
++                    .await
++            })
+         })
+     }
+ }
+ 
++/// What ALPN each HTTPS host negotiated, so one connection's answer serves all of a
++/// host's requests: those that start while its first connection is still negotiating
++/// wait for it, and an HTTP/2 host gets one shared connection instead of one per
++/// request. A host whose first connection fails is probed again.
++#[derive(Clone, Default)]
++struct AlpnHosts(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<PoolKey, HostAlpn>>>);
++
++enum HostAlpn {
++    Probing(Vec<tokio::sync::oneshot::Sender<bool>>),
++    Known(bool),
++}
++
++enum Gate {
++    /// Not HTTPS: no ALPN to wait for.
++    Plain,
++    /// Whether the host speaks HTTP/2.
++    Known(bool),
++    /// This connection is the host's first; it reports what it negotiated.
++    First(Probe),
++    /// Another connection is negotiating; true if it got HTTP/2.
++    Wait(tokio::sync::oneshot::Receiver<bool>),
++}
++
++struct Probe {
++    hosts: AlpnHosts,
++    key: PoolKey,
++    done: bool,
++}
++
++impl AlpnHosts {
++    fn gate(&self, key: &PoolKey) -> Gate {
++        if key.0 != Scheme::HTTPS {
++            return Gate::Plain;
++        }
++        let mut hosts = self.0.lock().unwrap();
++        match hosts.get_mut(key) {
++            Some(HostAlpn::Known(h2)) => Gate::Known(*h2),
++            Some(HostAlpn::Probing(waiters)) => {
++                let (sender, receiver) = tokio::sync::oneshot::channel();
++                waiters.push(sender);
++                Gate::Wait(receiver)
++            }
++            None => {
++                hosts.insert(key.clone(), HostAlpn::Probing(Vec::new()));
++                Gate::First(Probe { hosts: self.clone(), key: key.clone(), done: false })
++            }
++        }
++    }
++
++    fn is_h2(&self, key: &PoolKey) -> bool {
++        matches!(self.0.lock().unwrap().get(key), Some(HostAlpn::Known(true)))
++    }
++
++    /// Records a host's ALPN and wakes the connects waiting for it.
++    fn set(&self, key: &PoolKey, h2: bool) {
++        let previous = self.0.lock().unwrap().insert(key.clone(), HostAlpn::Known(h2));
++        if let Some(HostAlpn::Probing(waiters)) = previous {
++            for waiter in waiters {
++                let _ = waiter.send(h2);
++            }
++        }
++    }
++}
++
++impl Probe {
++    fn learned(mut self, h2: bool) {
++        self.done = true;
++        self.hosts.set(&self.key, h2);
++    }
++}
++
++impl Drop for Probe {
++    fn drop(&mut self) {
++        if self.done {
++            return;
++        }
++        // The first connection failed: its waiters connect themselves, and the next
++        // connect to the host probes again.
++        let previous = self.hosts.0.lock().unwrap().remove(&self.key);
++        if let Some(HostAlpn::Probing(waiters)) = previous {
++            for waiter in waiters {
++                let _ = waiter.send(false);
++            }
++        }
++    }
++}
++
+ impl<C, B> tower_service::Service<Request<B>> for Client<C, B>
+ where
+     C: Connect + Clone + Send + Sync + 'static,
+@@ -717,6 +832,7 @@
+             h2_builder: self.h2_builder.clone(),
+             connector: self.connector.clone(),
+             pool: self.pool.clone(),
++            alpn: self.alpn.clone(),
+         }
+     }
+ }
+@@ -1641,6 +1757,7 @@
+             h2_builder: self.h2_builder.clone(),
+             connector,
+             pool: pool::Pool::new(self.pool_config, exec, timer),
++            alpn: AlpnHosts::default(),
+         }
+     }
+ }

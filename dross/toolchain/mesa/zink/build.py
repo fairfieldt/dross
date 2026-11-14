@@ -209,7 +209,7 @@ default_library = 'static'
                    'opengl=true', 'gles1=disabled', 'gles2=enabled', 'shared-glapi=disabled',
                    'xmlconfig=disabled', 'zstd=disabled', 'zlib=disabled', 'expat=disabled',
                    'valgrind=disabled', 'libunwind=disabled', 'lmsensors=disabled', 'build-tests=false',
-                   'video-codecs=[]', 'tools=[]', 'shader-cache=disabled', 'gallium-va=disabled',
+                   'video-codecs=[]', 'tools=[]', 'shader-cache=enabled', 'shader-cache-default=false', 'gallium-va=disabled',
                    'vulkan-layers=[]', 'mesa-clc=system', 'precomp-compiler=system']
         identity = {**compiler_identity, 'mesa': record['mesa'], 'frontend': record['frontend'],
                     'host_tools': record['host_tools'], 'options': options,

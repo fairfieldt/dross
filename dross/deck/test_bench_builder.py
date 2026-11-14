@@ -97,12 +97,14 @@ class BenchBuilder(unittest.TestCase):
                     if name == 'init' else name.encode())
             for name in ['oscar-session', 'oscar-launcher']:
                 put(root / 'desktop/target/x86_64-unknown-none/release' / name)
-            put(root / 'desktop/target/quake-musl/bin/oscar-quake', b'quake')
+            put(root / 'toolchain/target/build/x86_64-unknown-dross/release/oscar-quake', b'quake')
+            put(out / 'ram-assets-cargo/x86_64-unknown-none/release/ram-assets', b'ram-assets')
+            put(root / 'quake/id1/pak0.pak', b'PACK' + b'\0' * 8)
             for name in ['gpud', 'oscar-windowd-gpu']:
                 put(root / 'toolchain/target/build/x86_64-unknown-dross/release' / name)
+            put(root / 'toolchain/target/modules/x86_64/vulkan-radv')
             for name in desktop.FONTS:
                 put(root / 'desktop/fonts' / name)
-            put(root / 'desktop/oscar/apps.conf')
             put(root / 'unix/target/native/x86_64-unknown-none/release/unix-netd')
             put(root / 'unix/target/native/x86_64-unknown-linux-musl/release/unix-terminal-bridge')
             put(root / 'unix/target/src/busybox-1.37.0/busybox')
@@ -113,7 +115,7 @@ class BenchBuilder(unittest.TestCase):
                 put(path)
             args = types.SimpleNamespace(profile='indite', data=False, check=True, full_check=False, bench=True,
                 source_sha='a' * 40, boot_return_data=None, trashcan=None, trashcan_in_place=False,
-                firmware=root / 'firmware', address=ipaddress.IPv4Interface('192.0.2.2/24'),
+                firmware=root / 'firmware', address=ipaddress.IPv4Interface('192.0.2.2/24'), quake_data=root / 'quake',
                 gateway=ipaddress.IPv4Address('192.0.2.1'))
             with patch.object(desktop, 'ROOT', root), patch.object(desktop, 'OUT', out), \
                  patch.object(desktop, 'runtime_root', return_value=b'rootfs'), patch.object(build, 'run'), \
@@ -123,6 +125,17 @@ class BenchBuilder(unittest.TestCase):
         self.assertEqual(files['selftest-bench'], b'selftest')
         self.assertNotIn('selftest', files)
         self.assertEqual(files['oscar-quake'], b'quake')
+        # Quake's folder, in RAM: the user's files, read-only, from ram-assets (no data volume).
+        self.assertEqual(files['ram-assets'], b'ram-assets')
+        self.assertEqual(files['quake-files'][0x438:0x43a], b'\x53\xef')  # an ext4 superblock
+        conf = files['init.conf'].decode().splitlines()
+        assets = [i for i, line in enumerate(conf) if line.startswith('native ram-assets ')]
+        self.assertEqual(len(assets), 1)
+        self.assertIn('%serve=files', conf[assets[0]])
+        self.assertIn('@module/quake-files=image', conf[assets[0]])
+        self.assertEqual(conf[assets[0] + 1], 'require fsready 60000 7265616479')
+        self.assertLess(assets[0], next(i for i, line in enumerate(conf) if line.startswith('native oscar-launcher ')))
+        self.assertIn('oscar-quake: quit', desktop.BENCH_QUAKE_DONE)
         self.assertNotIn('oscar-sessioncheck', files)
         conf = files['init.conf'].decode().splitlines()
         self.assertFalse([line for line in conf if 'vkcheck' in line or 'sessioncheck' in line])

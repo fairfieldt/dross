@@ -5,7 +5,7 @@ supplies one trusted recursive server. Clients cannot select an upstream through
 a lookup request. There are no ambient resolver files, search suffixes or shared
 answer cache. A and AAAA are separate query kinds.
 
-`start` admits one of eight jobs. `pump` advances local work after Ethernet input,
+`start` admits one of 64 jobs. `pump` advances local work after Ethernet input,
 engine progress or a real deadline; it never blocks or polls on a fixed interval.
 UDP attempts use fresh secure transaction IDs per question and randomized source
 ports. Retries wait two and then four seconds. An active job lasts at most ten

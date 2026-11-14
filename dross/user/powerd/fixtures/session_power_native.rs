@@ -6,7 +6,8 @@
 //! `menu-off`, `button`, `lid` (close, open, then the button powers off) and
 //! `lid-button` (close, a press resumes and its release is ignored, then the
 //! menu restarts), `unix-poweroff` and `unix-reboot` (BusyBox's poweroff/reboot
-//! in the real unixd, through powerd's `power-menu/unix`).
+//! in the real unixd, through powerd's `power-menu/unix`), and `stuck-end` (the menu restarts, but init's
+//! session end never finishes: powerd restarts through the SMC after its 60 s bound).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -126,7 +127,7 @@ fn smc(b: Bootstrap) -> i32 {
 /// The launcher's power menu: one choice.
 fn launcher(b: Bootstrap) -> i32 {
     let choice = match b.value("case") {
-        Some("menu-restart" | "lid-button") => b"rest",
+        Some("menu-restart" | "lid-button" | "stuck-end") => b"rest",
         _ => b"poff",
     };
     // After lid-button's events, so a release that wrongly ended the session would show.
@@ -178,16 +179,23 @@ fn main(boot: Handle) -> i32 {
     } else {
         ("", "")
     };
+    // A session end that never finishes: init waits on a channel nobody writes.
+    let (stuck_channel, stuck) = if case == "stuck-end" {
+        ("channel stuck\n", "require stuck 90000 646f6e65\n")
+    } else {
+        ("", "")
+    };
     let conf = alloc::format!(
-        "channel smcpower\nchannel smcsystem\nchannel smcevents\nchannel smcready\nchannel sessiondone\n\
+        "{stuck_channel}channel smcpower\nchannel smcsystem\nchannel smcevents\nchannel smcready\nchannel sessiondone\n\
          channel powersystem\nchannel powermenu\nchannel powerready\n\
          native apple-smc @report=report @smcpower=power @smcsystem=restart @smcevents=events @smcready=ready %chip=33042 %board=apple,j413\n\
          require smcready 5000 7265616479\n\
          {part_conf}\
-         native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events @sessiondone=session{menu}{part_route} @powerready=ready\n\
+         service powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events @sessiondone=session{menu}{part_route} @powerready=ready\n\
          require powerready 5000 7265616479\n\
          {launcher}\
          require sessiondone 20000 646f6e65\n\
+         {stuck}\
          reboot powersystem\n"
     );
     dross_rt::println!("session-power CPU: {case}");
@@ -213,14 +221,14 @@ fn main(boot: Handle) -> i32 {
     bootstrap::spawn(b.handle("module/production-init").unwrap(), "production-init", seed, u64::MAX).unwrap();
     // The model's commands, in order, until it reports the sequence finished.
     let mut sequence = String::new();
-    while let Some(bytes) = receive(report, 10_000) {
+    while let Some(bytes) = receive(report, if case == "stuck-end" { 75_000 } else { 10_000 }) {
         if bytes == b"." {
             break;
         }
         sequence.push_str(core::str::from_utf8(&bytes).unwrap());
     }
     // Metadata, warning, PMU cells (F sets the shutdown flag), final command.
-    let expected = if matches!(case, "menu-restart" | "lid-button" | "unix-reboot") { "MWPR" } else { "MwFO" };
+    let expected = if matches!(case, "menu-restart" | "lid-button" | "unix-reboot" | "stuck-end") { "MWPR" } else { "MwFO" };
     let mut quiesce = String::new();
     while let Some(bytes) = receive(preport, 0) {
         quiesce.push_str(core::str::from_utf8(&bytes).unwrap());

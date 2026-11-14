@@ -5,9 +5,8 @@ edition = "2024"
 license = "MIT"
 links = "dross_native_mesa"
 [workspace]
+# RADV's transport to gpud, linked into the RADV driver module (../vulkan-module).
 [dependencies]
-ash = { version = "0.38", default-features = false, features = ["std", "debug"] }
-dross-c-runtime = { path = "../c-runtime" }
+dross-c-runtime = { path = "../c-runtime", default-features = false }
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi" }
-dross-host = { path = "../host" }

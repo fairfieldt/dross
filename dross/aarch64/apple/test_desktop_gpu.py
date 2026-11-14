@@ -44,18 +44,29 @@ class GpuCompositor(unittest.TestCase):
         self.assertIn(' %windowd=native', session)
         # Without DCP it copies to the boot framebuffer: no scanout channel anywhere.
         self.assertNotIn('scanout', text)
-        self.assertLess(text.index('native apple-agxd '), text.index('native oscar-session '))
+        self.assertLess(text.index('service apple-agxd '), text.index('native oscar-session '))
 
     def test_with_dcp_it_draws_into_the_scanout_surface(self):
         text = configure(agx=True, windowd_gpu=True, dcp='%iomfb=1')
-        dcpd = line(text, 'native apple-dcpd ')
-        self.assertTrue(dcpd.endswith(' %iomfb=1 @scanout=scanout @dcpready=ready'))
+        dcpd = line(text, 'service apple-dcpd ')
+        self.assertLessEqual({'%iomfb=1', '@scanout=scanout', '@dcpready=ready'}, set(dcpd.split()))
         self.assertIn('channel scanout\n', text)
         self.assertIn('channel dcpready\n', text)
         self.assertIn(' @scanout=scanout', line(text, 'native oscar-session '))
         # The session's scanout acquire waits only 2 s; it starts once dcpd serves.
         self.assertLess(text.index('require dcpready 30000 7265616479'), text.index('native oscar-session '))
-        self.assertLess(text.index('native apple-dcpd '), text.index('require dcpready '))
+        self.assertLess(text.index('service apple-dcpd '), text.index('require dcpready '))
+
+    def test_gpu_programs_get_the_driver_module_with_their_connections(self):
+        text = configure(agx=True, windowd_gpu=True, vkcheck=True, vulkan_driver=True)
+        grant = ' @module/vulkan-honeykrisp=vulkan-driver'
+        for prefix in ['native oscar-session ', 'native-check oscar-vkcheck ', 'service oscar-launcher ']:
+            found = line(text, prefix)
+            self.assertIn(' @+agx=gpu', found)
+            self.assertIn(grant, found)
+        self.assertEqual(text.count(grant), 3)
+        self.assertIn(' %vulkan-driver=vulkan-honeykrisp', line(text, 'service oscar-launcher '))
+        self.assertNotIn('vulkan-driver', configure(agx=True, windowd_gpu=True))
 
     def test_default_desktop_is_unchanged(self):
         for options in [{}, {'agx': True}, {'agx': True, 'dcp': ''}]:
@@ -68,7 +79,7 @@ class GpuCompositor(unittest.TestCase):
     def test_vkcheck_runs_once_the_agx_owner_starts(self):
         text = configure(agx=True, vkcheck=True)
         self.assertEqual(text.count('native-check oscar-vkcheck 0 @+agx=gpu'), 1)
-        self.assertLess(text.index('native apple-agxd '), text.index('native-check oscar-vkcheck '))
+        self.assertLess(text.index('service apple-agxd '), text.index('native-check oscar-vkcheck '))
         self.assertLess(text.index('native-check oscar-vkcheck '), text.index('native oscar-session '))
         with self.assertRaises(ValueError):
             configure(vkcheck=True)

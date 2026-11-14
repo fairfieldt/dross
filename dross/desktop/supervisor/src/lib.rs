@@ -140,9 +140,11 @@ fn key(value: &str) -> bool {
     !value.is_empty() && !value.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 fn memory_grant(name: &str) -> bool {
-    ["font/", "asset/", "file/"]
-        .iter()
-        .any(|prefix| name.strip_prefix(prefix).is_some_and(key))
+    // The program's Vulkan driver module, which its GPU connection is useless without.
+    name == dross_rt::protocol::gpu::VULKAN_DRIVER
+        || ["font/", "asset/", "file/"]
+            .iter()
+            .any(|prefix| name.strip_prefix(prefix).is_some_and(key))
 }
 fn channel_grant(name: &str) -> bool {
     matches!(

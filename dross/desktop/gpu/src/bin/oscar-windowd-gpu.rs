@@ -1,9 +1,10 @@
-//! Linux-compat windowd adapter using native OSCR channels and Vulkan/RADV.
+//! Linux-compat windowd adapter using native OSCR channels and the platform's Vulkan driver.
 //! A supplied scanout capability imports native staging memory and page-flips;
 //! otherwise completed graphics copy to the firmware framebuffer.
 #[cfg(not(target_os = "dross"))]
 use dross_rt::{Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_gpu::{Frame, Renderer, TOTAL_PIXELS, Turns};
+use std::time::{Duration, Instant};
 #[path = "../power.rs"]
 mod power;
 fn main() {
@@ -13,9 +14,7 @@ fn main() {
         dross_c_runtime::link();
         dross_rt::sys::log("windowd: C runtime initialized\n");
     }
-    #[cfg(all(target_os = "dross", not(target_arch = "aarch64")))]
-    let b = dross_native_mesa::take_bootstrap().expect("windowd bootstrap");
-    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+    #[cfg(target_os = "dross")]
     let b = dross_native_vulkan::take_bootstrap().expect("windowd bootstrap");
     #[cfg(not(target_os = "dross"))]
     let b = {
@@ -23,8 +22,6 @@ fn main() {
         let _ = sys::close(Handle(1));
         b
     };
-    #[cfg(all(target_os = "dross", not(target_arch = "aarch64")))]
-    dross_native_mesa::initialize(&b).expect("native compositor GPU connection");
     #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
     {
         dross_rt::sys::log("windowd: bootstrap received\n");
@@ -34,8 +31,10 @@ fn main() {
         assert!(b.handle("power").is_none(), "TU runtime power handoff is not qualified");
         assert!(b.handle("scanout").is_none(), "TU currently presents through the firmware display capability");
     }
-    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
-    dross_native_vulkan::initialize(&b).expect("native compositor GPU connection");
+    #[cfg(target_os = "dross")]
+    if let Err(e) = dross_native_vulkan::initialize(&b) {
+        cpu_instead(&b, format_args!("no GPU: {e}"));
+    }
     let width = b
         .value_u64("width")
         .and_then(|v| u32::try_from(v).ok())
@@ -62,9 +61,11 @@ fn main() {
         Ok(r) => r,
         Err(e) => {
             eprintln!("windowd graphics: {e:#}");
+            #[cfg(all(target_os = "dross", not(feature = "turnip")))]
+            cpu_instead(&b, "the renderer failed");
             #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
             hold_uncertain("renderer initialization failed");
-            #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
+            #[cfg(not(target_os = "dross"))]
             std::process::exit(1);
         }
     };
@@ -117,7 +118,7 @@ fn main() {
     #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
     let mut ready = b.handle("compositor-ready");
     let code = oscar_desktop_native::windowd::run_with_dimensions_step(b, TOTAL_PIXELS, (logical_width, logical_height), |server, display| {
-        turns.run(&mut renderer, &mut frame, server, |pixels| {
+        let result = turns.run(&mut renderer, &mut frame, server, |pixels| {
             if let Some(output) = &mut scanout {
                 output.present_ready()?;
             } else {
@@ -135,7 +136,50 @@ fn main() {
                 }
             }
             Ok(())
-        })
+        });
+        #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
+        if result.is_err() {
+            // The GPU went away, as when its owner restarts (apple-agxd RESTART.md): start again on a new device
+            // and draw everything, keeping every window. Without a GPU in time, the window server ends.
+            eprintln!("windowd graphics: the GPU was lost; starting again");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let fresh = loop {
+                let attempt = if clockwise { Renderer::new_rotated(logical_width, logical_height, bus, None) }
+                    else { Renderer::new_scaled(logical_width, logical_height, scale, bus, None) };
+                match attempt {
+                    Ok(mut fresh) => {
+                        let imported = match &scanout {
+                            Some(output) => {
+                                let (pointer, bytes, pitch) = output.shared_memory();
+                                unsafe { fresh.import_output(pointer, bytes, pitch) }
+                            }
+                            None => Ok(()),
+                        };
+                        match imported {
+                            Ok(()) => break Some(fresh),
+                            Err(error) => eprintln!("windowd graphics: scanout import after restart: {error:#}"),
+                        }
+                    }
+                    Err(error) if Instant::now() >= deadline => {
+                        eprintln!("windowd graphics: no GPU after restart: {error:#}");
+                        break None;
+                    }
+                    Err(_) => {}
+                }
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            };
+            let Some(fresh) = fresh else { return result };
+            // The old device is lost; dropping it keeps whatever it may still name until the process ends.
+            drop(core::mem::replace(&mut renderer, fresh));
+            frame = Frame::new(logical_width, logical_height).map_err(|_| dross_rt::Error::NoResources)?;
+            server.damage_everything();
+            eprintln!("windowd graphics: {} again", renderer.device_name);
+            return Ok(());
+        }
+        result
     });
     #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
     if code != 0 { hold_uncertain(format_args!("window protocol ended with {code}")); }
@@ -181,6 +225,41 @@ fn main() {
         }
     }
     std::process::exit(code);
+}
+
+/// Before it has used the display or the scanout: the CPU window server (`fallback/oscar-windowd`, from the
+/// session) takes over with everything this one was given but the GPU's, and this one waits for it. With no
+/// fallback, it exits as it did before there was one.
+#[cfg(target_os = "dross")]
+fn cpu_instead(b: &dross_rt::bootstrap::Bootstrap, why: impl std::fmt::Display) -> ! {
+    use dross_rt::bootstrap::{Builder, spawn};
+    let Some(image) = b.handle("fallback/oscar-windowd") else {
+        eprintln!("windowd: {why}");
+        std::process::exit(1);
+    };
+    eprintln!("windowd: {why}; composing on the CPU instead");
+    let mut child = Builder::default();
+    for (name, handle) in &b.handles {
+        if !matches!(name.as_str(), "gpu" | "scanout" | "fallback/oscar-windowd")
+            && name != dross_rt::protocol::gpu::VULKAN_DRIVER
+            && name != dross_rt::protocol::gpu::FACTORY
+        {
+            child = child.handle(name, *handle);
+        }
+    }
+    for (key, value) in &b.values {
+        child = child.value(key, value);
+    }
+    match spawn(image, "oscar-windowd", child, u64::MAX) {
+        Ok(process) => {
+            let code = dross_rt::sys::process_wait(process, u64::MAX).unwrap_or(1);
+            std::process::exit(code as i32)
+        }
+        Err(e) => {
+            eprintln!("windowd: the CPU window server didn't start: {e:?}");
+            std::process::exit(1)
+        }
+    }
 }
 
 #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]

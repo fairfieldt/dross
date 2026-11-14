@@ -1,0 +1,15 @@
+[package]
+name = "dross-module-check"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+dross-host = { path = "../../host" }
+dross-rt = { path = "../../../user/rt", default-features = false }
+dross-driver-module = { path = "../../driver-module" }
+
+[profile.release]
+panic = "abort"

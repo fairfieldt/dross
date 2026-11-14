@@ -743,6 +743,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 if !matches!(entry.object, Object::Memory(_)) {
                     return Err(Error::WrongType);
                 }
+                // a[3], if set: where the file's exact length goes (the memory is whole pages); u64::MAX when the
+                // Unix server does not say.
+                if a[3] != 0 {
+                    let length = reply.bytes.get(8..16).map_or(u64::MAX, |b| u64::from_le_bytes(b.try_into().unwrap()));
+                    copy_out(&p, a[3], &length.to_le_bytes())?;
+                }
                 incoming.one(entry)
             } else {
                 Ok(0)
@@ -2249,7 +2255,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 let domain=Domain::new_platform_for(&p,a[1])?;
                 let restricted=domain.retained_pcie();
                 let object=Object::Domain(Arc::new(domain));
-                return if restricted {incoming.one(Entry::with_rights(object,rights::READ|rights::WRITE|rights::MAP))}
+                // TRANSFER lets a driver hand the view to its next run (owner.rs `adopt`); one handle, never duplicated.
+                return if restricted {incoming.one(Entry::with_rights(object,rights::READ|rights::WRITE|rights::MAP|rights::TRANSFER))}
                     else {insert(&mut incoming,object)};
             }
             r.check(Kind::Iommu, 0, 1)?;

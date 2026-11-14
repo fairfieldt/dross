@@ -28,6 +28,103 @@ fn end_session(reason: &str, power_off: bool) {
         let _ = dross_rt::sys::park(&word, 0, dross_rt::FOREVER);
     }
 }
+/// init's control channel (`initctl`), served to root as /dev/initctl (dross_rt::initctl).
+static INITCTL: AtomicU32 = AtomicU32::new(0);
+pub fn initialize_initctl(channel: dross_rt::Handle) {
+    assert_eq!(INITCTL.swap(channel.0, Ordering::AcqRel), 0);
+}
+pub fn initctl_available() -> bool {
+    INITCTL.load(Ordering::Acquire) != 0
+}
+/// A new connection to init's control thread for process `pid`: init is sent one end, the caller gets the other.
+pub fn initctl_connect(pid: u32) -> Option<dross_rt::Handle> {
+    use dross_rt::sys;
+    let channel = dross_rt::Handle(INITCTL.load(Ordering::Acquire));
+    if channel.0 == 0 {
+        return None;
+    }
+    let (ours, theirs) = sys::channel_create().ok()?;
+    let mut message = [0u8; 8];
+    message[..4].copy_from_slice(dross_rt::initctl::CONNECT);
+    message[4..].copy_from_slice(&pid.to_le_bytes());
+    if sys::channel_write(channel, &message, &[theirs]).is_err() {
+        let _ = sys::close(ours);
+        let _ = sys::close(theirs);
+        return None;
+    }
+    Some(ours)
+}
+/// The user's session, for a program that opens a reach's device node (dross_rt::shell_grant).
+static GRANT_REQUEST: AtomicU32 = AtomicU32::new(0);
+static GRANT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+/// One question to the user at a time; a second asker is refused, not queued behind a prompt.
+static GRANT_TURN: spin::Mutex<()> = spin::Mutex::new(());
+pub fn initialize_grants(channel: dross_rt::Handle) {
+    assert_eq!(GRANT_REQUEST.swap(channel.0, Ordering::AcqRel), 0);
+}
+/// Asks the user's session for `reach` on behalf of a Linux program, and waits for the answer: a standing
+/// grant, or the user's reply to a prompt, for at most `shell_grant::ANSWER_MS`. The connection on success.
+/// No session, a refusal and no answer in time are all a refusal here.
+/// The shell's `open NAME`: asks the user's session to start an app, on the same channel and turn as a grant.
+/// The launcher's status, or None with no session or no answer in time.
+pub fn request_open(app: &str, command: &str, pid: u32) -> Option<i32> {
+    use dross_rt::{shell_grant, sys};
+    let channel = dross_rt::Handle(GRANT_REQUEST.load(Ordering::Acquire));
+    if channel.0 == 0 {
+        return None;
+    }
+    let _turn = GRANT_TURN.try_lock()?;
+    let id = GRANT_ID.fetch_add(1, Ordering::Relaxed);
+    let request = shell_grant::Request { kind: shell_grant::Kind::Open, id, pid, reach: app.into(), command: command.into() };
+    sys::channel_write(channel, &request.encode(), &[]).ok()?;
+    let until = sys::after_ms(10_000);
+    loop {
+        let mut bytes = [0u8; 16];
+        let mut handles = [dross_rt::Handle(0); 2];
+        let (length, count) = sys::channel_read(channel, &mut bytes, &mut handles, until).ok()?;
+        for handle in &handles[..count] {
+            let _ = sys::close(*handle);
+        }
+        // Answers to requests this side gave up on are skipped by id.
+        if let Some((got, status)) = shell_grant::decode_reply(&bytes[..length]) && got == id {
+            return Some(status);
+        }
+    }
+}
+
+pub fn request_grant(reach: &str, command: &str, pid: u32) -> Option<dross_rt::Handle> {
+    use dross_rt::{shell_grant, sys};
+    let channel = dross_rt::Handle(GRANT_REQUEST.load(Ordering::Acquire));
+    if channel.0 == 0 {
+        return None;
+    }
+    let _turn = GRANT_TURN.try_lock()?;
+    let id = GRANT_ID.fetch_add(1, Ordering::Relaxed);
+    let request = shell_grant::Request { kind: shell_grant::Kind::Grant, id, pid, reach: reach.into(), command: command.into() };
+    sys::channel_write(channel, &request.encode(), &[]).ok()?;
+    let until = sys::after_ms(shell_grant::ANSWER_MS);
+    loop {
+        let mut bytes = [0u8; 16];
+        let mut handles = [dross_rt::Handle(0); 2];
+        let (length, count) = sys::channel_read(channel, &mut bytes, &mut handles, until).ok()?;
+        let answer = shell_grant::decode_reply(&bytes[..length]);
+        match (answer, count) {
+            (Some((got, 0)), 1) if got == id => return Some(handles[0]),
+            (Some((got, _)), _) if got == id => {
+                for handle in &handles[..count] {
+                    let _ = sys::close(*handle);
+                }
+                return None;
+            }
+            // An answer to a request this side gave up on.
+            _ => {
+                for handle in &handles[..count] {
+                    let _ = sys::close(*handle);
+                }
+            }
+        }
+    }
+}
 /// Power off: through powerd's session end; otherwise as a reset.
 pub fn power_off(reason: &str) -> ! {
     end_session(reason, true);

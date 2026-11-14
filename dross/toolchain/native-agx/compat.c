@@ -10,9 +10,12 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
+#include <pwd.h>
+#include <utime.h>
 #include <xf86drm.h>
 
 static int result(int status)
@@ -111,11 +114,7 @@ void *mmap(void *hint, size_t bytes, int prot, int flags, int fd, off_t offset)
 }
 int munmap(void *address, size_t bytes) { return result(dross_agx_unmap((uintptr_t)address, bytes)); }
 
-/* No ambient filesystem or auxiliary executable authority accompanies the GPU. */
-int unlink(const char *path) { (void)path; errno = EACCES; return -1; }
-FILE *fopen(const char *path, const char *mode) { (void)path; (void)mode; errno = EACCES; return NULL; }
-DIR *opendir(const char *path) { (void)path; errno = EACCES; return NULL; }
-int closedir(DIR *directory) { (void)directory; errno = EBADF; return -1; }
+/* The filesystem stubs Mesa links but must not use: ../native-gpu/files.c. */
 
 static char *render_name(int fd)
 {

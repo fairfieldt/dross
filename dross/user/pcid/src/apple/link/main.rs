@@ -191,9 +191,19 @@ mod target {
     pub fn run(boot: Handle) -> Result<i32, dross_rt::Error> {
         let mut seed = Seed::receive(boot)?;
         let owned = seed.pinctrl.take().ok_or(dross_rt::Error::BadHandle)?;
-        let pins = apple_pinctrl::client::Client::new(owned.as_handle().as_raw())?;
+        // A later run of the service reuses the same endpoint: its request IDs continue from the clock.
+        let pins = if seed.service_start > 1 {
+            apple_pinctrl::client::Client::resumed(owned.as_handle().as_raw())?
+        } else {
+            apple_pinctrl::client::Client::new(owned.as_handle().as_raw())?
+        };
         let _ = owned.into_raw(); // Client now owns this actual checked endpoint.
-        let hardware = Native::new(seed, Pins(pins))?;
+        let mut hardware = Native::new(seed, Pins(pins))?;
+        if hardware.adopted() {
+            // The cold path ran in an earlier run this boot; the link is kept and the chip is off.
+            hardware.wifi();
+            return Ok(0);
+        }
         let mut engine = Engine::new(hardware);
         if !engine.custody().start_progress_observer()? {
             println!("apple-pcie-link: progress observer startup timed out; retained without admission");

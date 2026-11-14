@@ -32,7 +32,7 @@ The existing Cruzer partition 2 mounts as ext4. A scoped 16 KiB write, readback,
 rename, fsync and removal passed, followed by a fresh read-only mount confirming
 that the test directory was gone. The writable app profile pins filesystem UUID
 `5427c868-97ce-40d8-8ada-0cab94b35735`; native app capabilities are confined to the
-new `/dross-m2/home` directory. Existing Deck files remain in place. A 64 KiB
+new `/home` directory. Existing Deck files remain in place. A 64 KiB
 persistence fixture passed an independent boot/readback with its exact SHA-256,
 then its temporary file and directory were removed. USB3/ATC takeover and hub hotplug remain open.
 
@@ -427,7 +427,12 @@ Build the existing `rv-smoke` Image with `sh aarch64/build.sh rv-smoke` from
 `dross/`. Start hallow's **Dross development** boot volume and identify the
 m1n1 serial ports on pinkerton. The tested primary port was
 `/dev/cu.usbmodemRP40JV9R5W1`, USB `1209:316d`; do not assume that path is stable.
-The installed proxy identifies as `m1n1 uartproxy v1.6.1`.
+Since 2026-11-13 hallow's stage 1 is dross's (`prepare_install.py`): it waits 5 s for a USB host, comes up as
+`m1n1 uartproxy dross-gate` when the development cable is attached, and otherwise chainloads `dross/boot.bin`
+from DROSSBOOT. Asahi's stage 1 identified as `m1n1 uartproxy v1.6.1`; `m1n1_installed.installed_proxy`
+accepts both. To undo, run `restore-asahi.sh` from the install package in macOS and finish step 2 from
+Startup Options (hold the power button from off without releasing; success ends "Installation complete!
+Press enter to reboot.").
 
 The following commands assume the host builder's default output directory and
 an active hallow lease. Chainload the pinned m1n1 into RAM to match its Python

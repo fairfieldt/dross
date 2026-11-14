@@ -1,15 +1,32 @@
 #!/usr/bin/env python3
 """Canonical Wi-Fi builder checks; public fixtures only."""
 import importlib.util
+import ipaddress
 from pathlib import Path
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 from test_wifi_build import fixture
 
 spec = importlib.util.spec_from_file_location('deck_desktop', Path(__file__).with_name('build-desktop.py'))
 desktop = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(desktop)
+
+
+def desktop_lines(module, **options):
+    """A desktop image's init.conf lines from desktop_conf, for a Deck unless `profile` says otherwise."""
+    fields = dict(profile='deck', address=ipaddress.IPv4Interface('192.168.0.206/24'), gateway=ipaddress.IPv4Address('192.168.0.1'),
+                  display_core=False, wifi_credentials=None, sd_data=False, source_sha='a' * 40, check=False, bench=False,
+                  s3_cycles=None, webb3=module.WEBB3_SERVER, webb3_at=None, proxy=None, data=True, trashcan=None,
+                  trashcan_in_place=False, full_check=False)
+    fields.update(options)
+    with patch.object(module, 'native_gpu_grants', return_value='@acpi-vfct=vfct'):
+        return module.desktop_conf(types.SimpleNamespace(**fields))
+
+
+def launcher(module, **options):
+    return next(line for line in desktop_lines(module, **options) if line.startswith('service oscar-launcher ')) + ' '
 
 
 class WifiBuilderTests(unittest.TestCase):
@@ -58,15 +75,13 @@ class WifiBuilderTests(unittest.TestCase):
         self.assertTrue(line.endswith('GEOMETRY ENVIRONMENT'))
 
     def test_full_launcher_names_the_prepared_quake_directory(self):
-        line = desktop.launcher_line(types.SimpleNamespace(data=False), '%VK_DRIVER_FILES=/x')
+        line = launcher(desktop)
         self.assertIn('@launch=windowd', line)
         self.assertIn('@module/oscar-quake=module/oscar-quake', line)
-        self.assertTrue(line.endswith('%VK_DRIVER_FILES=/x'))
+        self.assertIn('%VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json ', line)
         self.assertNotIn('pak', line)
-        self.assertIn('%quake=/data/quake', line)
-        on_the_disk = desktop.launcher_line(types.SimpleNamespace(data=True), '%VK_DRIVER_FILES=/x')
-        self.assertIn('%quake=/data/quake', on_the_disk)
-        self.assertTrue(on_the_disk.endswith('%VK_DRIVER_FILES=/x'))
+        self.assertIn('%quake=/disk/quake ', line)
+        self.assertEqual(line.count('%quake='), 1)
 
     def test_wifi_remote_observation_is_finite_without_a_new_option(self):
         # Wired: one runner log poll (an SSH call of up to 8 s, then 2 s) must see the verdict before the reset.

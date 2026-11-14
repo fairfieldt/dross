@@ -26,6 +26,8 @@ class Cohort(unittest.TestCase):
                 summarize(bad)
 
     def test_prepare_hashes_sources_and_unique_scope_without_running(self):
+        # target/ is made by a build; a fresh checkout has none.
+        (cohort.ROOT/'target').mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cohort.ROOT/'target') as tmp:
             root = Path(tmp)
             elf = root/'elf'

@@ -1,0 +1,29 @@
+[package]
+name = "oscar-camera-view"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Shows what the camera sees, on the toolkit"
+
+[features]
+# The program itself: native on dross, with the camera connection the launcher gives it.
+app = ["dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native", "dep:oscar-camera"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+oscar-ui-native = { path = "../ui-native", optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+oscar-camera = { path = "../../user/camera", optional = true }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "oscar-camera-view"
+path = "src/bin/oscar-camera-view.rs"
+required-features = ["app"]
+test = false
+bench = false

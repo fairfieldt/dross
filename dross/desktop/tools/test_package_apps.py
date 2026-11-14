@@ -37,8 +37,10 @@ class RuntimeLoaderTest(unittest.TestCase):
             selected.write_bytes(b'exact image loader')
             loader.symlink_to(selected.name)
             with patch.object(package_apps, 'ROOT', root), \
-                 patch.object(ship, 'TOOLS', ['tools.tar']):
+                 patch.object(ship, 'TOOLS', ['tools.tar']), \
+                 patch.object(package_apps.app_catalog, 'install_data') as install:
                 tree = package_apps.data_tree(root / 'prepared', tools=True, musl_libc=loader)
+            install.assert_called_once_with('deck', tree / 'home', {})
             libc = tree / 'tools/usr/lib/libc.so'
             self.assertTrue(libc.is_symlink())
             self.assertEqual(libc.resolve(strict=True), (tree / 'tools/lib' / loader.name).resolve())
@@ -90,7 +92,7 @@ class RuntimeLoaderTest(unittest.TestCase):
                  patch.dict(ship.PROGRAMS, {'test-app': (recipe, output)}, clear=True), \
                  patch.object(ship, 'tailscale_binaries', return_value=[]), \
                  patch.object(ship.subprocess, 'check_output', return_value=str(sysroot)), \
-                 patch.object(package_apps.app_catalog, 'manifest', return_value={}):
+                 patch.object(package_apps.app_catalog, 'record', return_value={}):
                 programs = package_apps.build(out, '1' * 40, musl_libc=loader)
                 self.assertEqual(programs['test-app'], b'image runtime')
                 self.assertEqual((out / 'programs/test-app').read_bytes(), b'image runtime')

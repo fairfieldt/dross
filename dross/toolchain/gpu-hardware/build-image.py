@@ -90,7 +90,7 @@ def main():
     files['rootfs.tar']=root.getvalue()
     conf=['channel ethernet','channel netready','netservice network','start ethd serve 0000:0c:00.0 @ethernet=ethernet',
           'native unix-netd @ethernet=ethernet @network=service @netready=ready %ip=192.168.0.252 %prefix=24 %gateway=192.168.0.1',
-          'wait netready 15000','start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p 192.168.0.252:2222',
+          'wait netready 15000','start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p 192.168.0.252:22',
           'native dross-gpu-hardware @resource/system=resource/system @module/gpud=gpud '+f'%gpud-size={len(files["gpud"])} '+(' %cpu-control=1 ' if a.cpu_control else '')+' '.join(grants),
           'sleep 86400000']
     files['init.conf']=('\n'.join(conf)+'\n').encode();files['entropy.seed']=os.urandom(32);files['boot.trace']=b'1\n'

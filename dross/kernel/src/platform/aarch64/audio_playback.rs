@@ -79,8 +79,9 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
         .write(crate::ipc::Message::new(description.into_bytes(), grants))
         .unwrap_or_else(|_| panic!("audio playback descriptor"));
     text.push_str("@hardware/apple-audio-playback\n");
+    // DUPLICATE: init may keep the capsule for a restartable `service` owner.
     handles.push(Entry::with_rights(
         Object::Channel(consumer),
-        rights::READ | rights::WAIT | rights::TRANSFER,
+        rights::READ | rights::WAIT | rights::TRANSFER | rights::DUPLICATE,
     ));
 }

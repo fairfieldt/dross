@@ -44,6 +44,8 @@ fn take(b: &mut Bootstrap, name: &str) -> Option<OwnedHandle> {
 }
 fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("power bootstrap");
+    // Under an init `service` line, a stop request ends this run and init starts the next with the same grants.
+    let supervision = dross_rt::service::Service::from(&b);
     let mut source = StateSource::new(b.handle("smc").expect("restricted SMC state channel"));
     let mut service = Service::new();
     // With nothing pending, the loop waits here for a message or its next battery query.
@@ -85,12 +87,15 @@ fn main(boot: Handle) -> i32 {
             dross_rt::thread::sleep(Duration::from_secs(1));
         },
     };
-    // End-of-session restart/power-off: init's private request, the platform owner's private route.
-    let mut system = match (b.handle("system"), b.handle("smc-system")) {
-        (None, None) => None,
-        (Some(control), Some(smc)) => {
-            sys::channel_bind(control, wake, 1).expect("system wake");
-            Some(powerd::system::Service::new(control, smc).expect("private system routes"))
+    // End-of-session restart/power-off: init's private request, the platform owner's private route. `system/initctl`
+    // is init's control thread, for a root shell's `initctl reset` (powerd::system).
+    let mut system = match (b.handle("system"), b.handle("system/initctl"), b.handle("smc-system")) {
+        (None, None, None) => None,
+        (control, forced, Some(smc)) if control.is_some() || forced.is_some() => {
+            for channel in control.iter().chain(forced.iter()) {
+                sys::channel_bind(*channel, wake, 1).expect("system wake");
+            }
+            Some(powerd::system::Service::new(control, forced, smc).expect("private system routes"))
         }
         _ => {
             println!("powerd: incomplete system power route; restart and power-off unavailable");
@@ -101,6 +106,13 @@ fn main(boot: Handle) -> i32 {
     // through init's `require` on the `session` channel, once.
     let events = b.handle("events");
     let mut session = b.handle("session");
+    // The watchdog, told when the session ends, so a session end that hangs still resets the machine.
+    let watchdog = b.handle("watchdog");
+    let ending = move || {
+        if let Some(channel) = watchdog {
+            let _ = sys::channel_write(channel, b"ending", &[]);
+        }
+    };
     // The desktop's Restart and Shut Down: `rest` or `poff`, then the session ends.
     // The launcher's menu is `power-menu`; other requesters (unixd's reboot and poweroff) are `power-menu/NAME`.
     let menus: alloc::vec::Vec<Handle> = b.handles.iter()
@@ -111,9 +123,11 @@ fn main(boot: Handle) -> i32 {
         b.handles.iter().filter(|(name, _)| name.starts_with("participant/")).map(|(_, h)| *h).collect(),
     );
     let mut suspend = powerd::suspend::Coordinator::new();
+    // `%lid-suspend=0`: closing the lid changes nothing (an image whose suspend hasn't been qualified on hardware).
+    let lid_suspend = b.value("lid-suspend") != Some("0");
     // A press that resumes is followed by its release, which must not end the session.
     let mut swallow_release = false;
-    for channel in events.into_iter().chain(menus.iter().copied()) {
+    for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()) {
         sys::channel_bind(channel, wake, 1).expect("event wake");
     }
     if restart.is_some() && retained.is_some() {
@@ -135,7 +149,7 @@ fn main(boot: Handle) -> i32 {
             .expect("private power control channel");
     }
     let mut provider = take(&mut b, "services/broker-admin").map(|admin| {
-        Provider::register(admin, Deadline::from_now(Duration::from_secs(2)))
+        Provider::register(admin, Deadline::from_now(Duration::from_secs(2)), supervision.start() > 1)
             .expect("power registration")
     });
     assert!(
@@ -155,6 +169,14 @@ fn main(boot: Handle) -> i32 {
         sys::channel_write(ready, b"ready", &[]).expect("power ready");
     }
     loop {
+        // A terminal restart or power-off already handed to the SMC keeps this run (and its custody) to the end.
+        if supervision.stop_requested() && !system.as_ref().is_some_and(|s| s.taken()) {
+            if suspend.state() == powerd::suspend::State::Suspended {
+                suspend.resume(&mut participants, 4_000_000_000);
+            }
+            println!("powerd: stopping for a restart");
+            return 0;
+        }
         if let Some(retained) = &mut retained {
             retained.step();
             if retained.consumed() {
@@ -190,7 +212,12 @@ fn main(boot: Handle) -> i32 {
                 println!("powerd: {event:?}");
                 use powerd::suspend::Decision;
                 const BUDGET_NS: u64 = 4_000_000_000;
-                match powerd::suspend::decide(suspend.state(), event) {
+                let decision = if !lid_suspend && matches!(event, powerd::platform::Event::Lid { .. }) {
+                    Decision::Ignore
+                } else {
+                    powerd::suspend::decide(suspend.state(), event)
+                };
+                match decision {
                     Decision::Suspend => {
                         match suspend.suspend(&mut participants, BUDGET_NS) {
                             Ok(()) => println!("powerd: suspended {} participants", participants.0.len()),
@@ -216,6 +243,7 @@ fn main(boot: Handle) -> i32 {
                         if let Some(system) = &mut system {
                             system.choose(powerd::system::Action::PowerOff);
                         }
+                        ending();
                         let _ = sys::channel_write(end, b"done", &[]);
                     }
                 }
@@ -233,6 +261,7 @@ fn main(boot: Handle) -> i32 {
                 if let Some(end) = session.take() {
                     println!("powerd: {action:?} requested");
                     system.choose(action);
+                    ending();
                     let _ = sys::channel_write(end, b"done", &[]);
                 }
                 // The session is ending (now or already): the requester need not end the run itself.

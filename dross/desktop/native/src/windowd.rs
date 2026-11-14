@@ -473,9 +473,11 @@ impl StatusSource for BootStatus {
 }
 /// Requests normal application close while the window server keeps serving frames.
 pub const LAUNCHER_CLOSE_APPS: &[u8] = b"QUIT";
-/// What a launcher sends, with one channel endpoint, to hand over the status tray's private channel. The program
-/// at its other end sends `TRAY_ICON` and `TRAY_CONNECT`, and hears `TRAY_PRESSED`. A new one replaces the last.
-pub const LAUNCHER_TRAY: &[u8] = b"TRAY";
+/// The status tray's channel is the optional bootstrap handle `tray`, which stays open for the whole session: init
+/// runs the tray as a service and gives each of its runs the other end again. The tray sends `TRAY_CLEAR` when it
+/// starts, then `TRAY_ICON`, `TRAY_ZONE` and `TRAY_CONNECT`, and hears `TRAY_PRESSED`.
+/// Takes every icon away: what a new run of the tray sends first, as the last one's are no longer kept up to date.
+pub const TRAY_CLEAR: &[u8] = b"CLER";
 /// Then an icon's number (u32) and its 16 by 16 pixels (u32 each, top row first), or the number alone to take it away.
 pub const TRAY_ICON: &[u8] = b"ICON";
 /// With one channel endpoint: a connection for a panel, whose window opens above the tray with no taskbar button.
@@ -492,8 +494,12 @@ pub const SCREENSHOT: &[u8] = b"SHOT";
 /// From the same channel: a press and release of the pointer's button at this place (i32 x, then y, in the server's own
 /// pixels), as if from the seat. A test on a machine nobody is at has no other hand. No answer.
 pub const SCREENSHOT_CLICK: &[u8] = b"CLIK";
+/// From the same channel: then a program's command (`quake`), which the launcher starts as if it were tapped on Home.
+/// A test's way to open a program on a machine nobody is at. No answer.
+pub const SCREENSHOT_OPEN: &[u8] = b"STRT";
 /// What a tray message asks for.
 enum TrayRequest {
+    Clear,
     Icon(u32, Option<Canvas>),
     Zone(String),
     Connect,
@@ -502,6 +508,7 @@ enum TrayRequest {
 fn tray_request(bytes: &[u8], handles: usize) -> Option<TrayRequest> {
     match (bytes.len(), handles) {
         (4, 1) if bytes == TRAY_CONNECT => Some(TrayRequest::Connect),
+        (4, 0) if bytes == TRAY_CLEAR => Some(TrayRequest::Clear),
         (5..=68, 0) if bytes[..4] == *TRAY_ZONE => Some(TrayRequest::Zone(String::from(core::str::from_utf8(&bytes[4..]).ok()?))),
         (8 | TRAY_ICON_BYTES, 0) if bytes[..4] == *TRAY_ICON => {
             let id = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
@@ -1109,8 +1116,10 @@ fn run_common(
     if let Some(channel) = screenshot {
         sys::channel_bind(channel, notify, 1 << LAUNCHER_BIT).expect("bind screenshot");
     }
-    // The status tray's program, once the launcher has started one.
-    let mut tray: Option<Handle> = None;
+    // The status tray's channel, for the whole session. The tray is also where the clock's time zone is chosen.
+    let tray = b.handle("tray").filter(|channel| sys::channel_bind(*channel, notify, 1 << LAUNCHER_BIT).is_ok());
+    server.set_clock_pressable(tray.is_some());
+    let mut tray_gone = false;
     let mut next_connection = connections.len() as u32 + 1;
     let mut presented = false;
     let mut bytes = vec![0; MAX_PACKET];
@@ -1185,6 +1194,9 @@ fn run_common(
                         server.set_home_apps(home_apps(core::str::from_utf8(&bytes[4..n]).unwrap_or("")));
                     }
                     Ok((n, 0)) if n > 4 && bytes[..4] == *LAUNCHER_ACTIVATE => {
+                        // Every start begins here, and a stopping launcher starts nothing: a launcher that asks is
+                        // running again (a shipped build after a restart), so its apps are no longer being closed.
+                        server.resume_apps();
                         let name = core::str::from_utf8(&bytes[4..n]).unwrap_or("");
                         let result = server.activate_app(name);
                         let found = result.is_some();
@@ -1196,21 +1208,6 @@ fn run_common(
                             &[b'A', b'C', b'T', b'V', u8::from(found)],
                             &[],
                         );
-                    }
-                    Ok((4, 1)) if bytes[..4] == *LAUNCHER_TRAY => {
-                        if let Some(old) = tray.take() {
-                            let _ = sys::close(old);
-                            server.clear_tray();
-                        }
-                        // The tray's program is also where the clock's time zone is chosen.
-                        server.set_clock_pressable(true);
-                        // Its messages are read every time round; the bit only wakes the loop for them.
-                        if sys::channel_bind(handles[0], notify, 1 << LAUNCHER_BIT).is_ok() {
-                            tray = Some(handles[0]);
-                        } else {
-                            let _ = sys::close(handles[0]);
-                            server.set_clock_pressable(false);
-                        }
                     }
                     Ok((n, 1)) if n > 4 && bytes[..4] == *LAUNCHER_CONNECT_APP => {
                         let name = core::str::from_utf8(&bytes[4..n]).unwrap_or("");
@@ -1243,6 +1240,14 @@ fn run_common(
             }
         }
         let asked = screenshot.and_then(|channel| sys::channel_read(channel, &mut bytes, &mut [], 0).ok().map(|(n, _)| (channel, n)));
+        if let (Some((_, n)), Some(channel)) = (asked, launcher)
+            && n > 4
+            && bytes[..4] == *SCREENSHOT_OPEN
+        {
+            let mut request = LAUNCHER_OPEN.to_vec();
+            request.extend_from_slice(&bytes[4..n]);
+            let _ = sys::channel_write(channel, &request, &[]);
+        }
         if let Some((_, 12)) = asked
             && bytes[..4] == *SCREENSHOT_CLICK
         {
@@ -1272,7 +1277,7 @@ fn run_common(
                 }
             }
         }
-        if let Some(channel) = tray {
+        if let Some(channel) = tray.filter(|_| !tray_gone) {
             let mut gone = false;
             while let Some(id) = server.take_tray_press() {
                 let mut pressed = [0; 8];
@@ -1285,6 +1290,7 @@ fn run_common(
                 let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
                 match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
                     Ok((n, count)) => match tray_request(&bytes[..n], count) {
+                        Some(TrayRequest::Clear) => server.clear_tray(),
                         Some(TrayRequest::Icon(id, icon)) => {
                             let _ = server.set_tray_icon(id, icon);
                         }
@@ -1299,11 +1305,10 @@ fn run_common(
                             }
                         }
                         None => {
+                            // Not what the tray sends. The channel stays: only a new run of the tray could replace it.
                             for handle in &handles[..count] {
                                 let _ = sys::close(*handle);
                             }
-                            gone = true;
-                            break;
                         }
                     },
                     Err(e) if idle(e) => break,
@@ -1313,10 +1318,10 @@ fn run_common(
                     }
                 }
             }
-            // Icons nothing keeps up to date would mislead, so they go with their program.
-            if gone {
-                let _ = sys::close(channel);
-                tray = None;
+            // Init holds the other end between the tray's runs, so a closed channel means it never will again: icons
+            // nothing keeps up to date would mislead.
+            if gone && !tray_gone {
+                tray_gone = true;
                 server.clear_tray();
                 server.set_clock_pressable(false);
             }
@@ -1685,6 +1690,8 @@ mod seat_tests {
         assert!(tray_request(TRAY_CONNECT, 0).is_none());
         assert!(tray_request(b"", 0).is_none());
         assert!(tray_request(TRAY_PRESSED, 0).is_none());
+        assert!(matches!(tray_request(TRAY_CLEAR, 0), Some(TrayRequest::Clear)));
+        assert!(tray_request(TRAY_CLEAR, 1).is_none());
         assert!(matches!(tray_request(b"ZONEEurope/London", 0), Some(TrayRequest::Zone(name)) if name == "Europe/London"));
         assert!(tray_request(b"ZONE", 0).is_none());
         assert!(tray_request(b"ZONE\xff", 0).is_none());

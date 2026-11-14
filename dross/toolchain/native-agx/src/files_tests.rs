@@ -663,3 +663,38 @@ fn ioctl_lease_extends_through_post_reply_copyout() {
     closer.join().unwrap().unwrap();
     assert_eq!(server.count(Op::VmDestroy), 1);
 }
+
+#[test]
+fn a_lost_anchor_reconnects_through_the_factory_only_when_one_is_given() {
+    let (files, server, anchor) = fixture();
+    let old = files.lock().unwrap().open(anchor).unwrap();
+    let old_vm = vm(&files, old);
+    *server.fail.lock().unwrap() = Some((Op::GetTime, Error::NO_DEVICE));
+    assert_eq!(call(&files, old, Request::GetTime), Err(Error::NO_DEVICE));
+    // No factory: the program's first connection was its only one.
+    assert_eq!(files.lock().unwrap().open(anchor), Err(Error::NO_DEVICE));
+    let restarted = Arc::new(Server::default());
+    let factory = restarted.clone();
+    let mut refused = true;
+    files.lock().unwrap().set_reconnect(Box::new(move || {
+        if std::mem::take(&mut refused) {
+            return Err(Error::NO_DEVICE);
+        }
+        Connection::admit(Owner(factory.clone()))
+    }));
+    // A failed reconnect leaves the anchor as it was, and the next open tries again.
+    assert_eq!(files.lock().unwrap().open(anchor), Err(Error::NO_DEVICE));
+    let fresh = files.lock().unwrap().open(anchor).unwrap();
+    assert_eq!(restarted.count(Op::Hello), 1);
+    assert_eq!(call(&files, fresh, Request::GetTime), Ok(Reply::Time(19)));
+    vm(&files, fresh);
+    assert!(restarted.rows.lock().unwrap().len() == 1);
+    // Files of the old connection stay lost, and a second open shares the new connection.
+    assert_eq!(call(&files, old, Request::VmDestroy { vm: old_vm }), Err(Error::NO_DEVICE));
+    let second = files.lock().unwrap().open(anchor).unwrap();
+    assert_eq!(call(&files, second, Request::GetTime), Ok(Reply::Time(19)));
+    assert_eq!(restarted.count(Op::Hello), 1);
+    // Only the anchor reconnects; a lost ordinary file is not a factory.
+    assert_eq!(files.lock().unwrap().open(old), Err(Error::NO_DEVICE));
+    assert!(matches!(files.lock().unwrap().close(anchor), Err(Error::ACCESS)));
+}

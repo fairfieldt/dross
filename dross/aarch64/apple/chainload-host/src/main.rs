@@ -26,14 +26,43 @@ pub mod chainload {
 
 static DISK: Mutex<Option<File>> = Mutex::new(None);
 
-/// m1n1's NVMe read: namespace 1, one 4 KiB block.
+/// chainload.c's DROSS-TRIAL-V1 side: how the last start ended (DROSS_LAST_FAILED=1) and whether this is a trial.
 #[no_mangle]
-pub extern "C" fn nvme_read(nsid: u32, lba: u64, buffer: *mut c_void) -> bool {
+pub extern "C" fn dross_chainload_last_failed() -> bool {
+    std::env::var("DROSS_LAST_FAILED").as_deref() == Ok("1")
+}
+
+#[no_mangle]
+pub extern "C" fn dross_chainload_mark_trial() {
+    println!("TRIAL BOOT");
+}
+
+#[no_mangle]
+pub extern "C" fn dross_chainload_mark_previous() {
+    println!("PREVIOUS SLOT");
+}
+static COMMANDS: Mutex<u64> = Mutex::new(0);
+
+/// m1n1's NVMe read: namespace 1, COUNT 4 KiB blocks into a 4 KiB-aligned buffer, at most 256 per command.
+fn read_blocks(nsid: u32, lba: u64, count: u32, buffer: *mut c_void) -> bool {
     assert_eq!(nsid, 1);
+    assert!((1..=256).contains(&count), "m1n1 reads 1 to 256 blocks per command");
+    assert_eq!(buffer as usize % 4096, 0, "m1n1 reads into 4 KiB-aligned buffers");
+    *COMMANDS.lock().unwrap() += 1;
     let mut disk = DISK.lock().unwrap();
     let file = disk.as_mut().unwrap();
-    let block = unsafe { std::slice::from_raw_parts_mut(buffer as *mut u8, 4096) };
-    file.seek(SeekFrom::Start(lba * 4096)).is_ok() && file.read_exact(block).is_ok()
+    let blocks = unsafe { std::slice::from_raw_parts_mut(buffer as *mut u8, count as usize * 4096) };
+    file.seek(SeekFrom::Start(lba * 4096)).is_ok() && file.read_exact(blocks).is_ok()
+}
+
+#[no_mangle]
+pub extern "C" fn nvme_read(nsid: u32, lba: u64, buffer: *mut c_void) -> bool {
+    read_blocks(nsid, lba, 1, buffer)
+}
+
+#[no_mangle]
+pub extern "C" fn nvme_read_blocks(nsid: u32, lba: u64, count: u32, buffer: *mut c_void) -> bool {
+    read_blocks(nsid, lba, count, buffer)
 }
 
 fn main() {
@@ -45,6 +74,7 @@ fn main() {
     if unsafe { chainload::rust_load_image(spec.as_ptr(), &mut image, &mut size) } != 0 {
         std::process::exit(1);
     }
+    println!("NVMe read commands: {}", *COMMANDS.lock().unwrap());
     let bytes = unsafe { std::slice::from_raw_parts(image as *const u8, size) };
     std::fs::write(&args[3], bytes).unwrap();
 }

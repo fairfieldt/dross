@@ -16,13 +16,13 @@ spec.loader.exec_module(desktop)
 import bluetooth_firmware
 
 BASE = '''channel seat
-channel netadmin
 native virtiod @disk=disk @ethernet=ethernet
+broker @services=view/desktop %rules/desktop=files:files
 native fsd @disk=block @root=service %writable=1 %files-root=/home %source-root=/home
-broker @netadmin=admin/net %rules/desktop=files:files
 native unix-netd @ethernet=ethernet @netadmin=services @netready=ready %dns-server=10.0.2.3
 native oscar-session @display=display
 native oscar-launcher @services=services %start=terminal %source-path=/disk/home
+service oscar-tray @tray=tray @trayview=services
 sleep 604800000
 reboot
 '''
@@ -39,39 +39,33 @@ def line(text, prefix):
 
 
 def owner(**options):
-    return line(configure(**options), 'native apple-pcie-link ')
+    return line(configure(**options), 'service apple-pcie-link ')
 
 
 class Bluetooth(unittest.TestCase):
-    def test_owner_gets_the_firmware_only_with_bluetooth(self):
-        self.assertNotIn('bluetooth', owner(wifi=True))
-        # The Wi-Fi owner gets only the channel; the firmware and the service belong to Bluetooth's own process.
-        self.assertEqual(owner(wifi=True, bluetooth=True), owner(wifi=True) + ' @btowner=bluetooth')
+    def test_owner_gets_only_the_channel_and_the_driver_its_own_service_line(self):
+        plain = configure(wifi=True)
+        self.assertNotIn('bluetooth', plain)
+        self.assertNotIn('channel bt', plain)
         text = configure(wifi=True, bluetooth=True)
+        self.assertEqual(owner(wifi=True, bluetooth=True).split(), owner(wifi=True).split() + ['@btowner=bluetooth'])
         daemon = line(text, 'service apple-bluetoothd ')
         self.assertEqual(daemon.split()[2:], ['@resource/apple-bluetooth-cfg=cfg', '@resource/apple-bluetooth-bar2=bar2',
                                               '@resource/apple-bluetooth-bar0=bar0', '@resource/apple-bluetooth-data=data',
                                               '@btowner=owner', '@/usr/lib/dross/firmware/bluetooth-4387.bin=firmware',
                                               '@btadmin=services'])
-        lines = text.splitlines()
-        self.assertEqual(lines.index(daemon) + 1, lines.index(line(text, 'native apple-pcie-link ')))
+        self.assertNotIn('bluetooth-control-check', text)
 
     def test_service_reaches_the_launcher_and_the_check_through_the_broker(self):
-        plain = configure(wifi=True)
-        self.assertNotIn('bluetooth', plain)
-        self.assertNotIn('channel bt', plain)
         text = configure(wifi=True, bluetooth=True, bluetooth_check=True)
         for channel in ('btowner', 'btadmin', 'btui', 'btcheck'):
             self.assertIn(f'channel {channel}\n', text)
-        broker = line(text, 'broker ')
+        brokers = ' '.join(l for l in text.splitlines() if l.startswith('broker '))
         for word in ('@btadmin=admin/bluetooth', '@btui=view/btui', '%rules/btui=bluetooth/control:bluetooth',
                      '@btcheck=view/btcheck', '%rules/btcheck=bluetooth/control:bluetooth'):
-            self.assertIn(word, broker.split())
-        self.assertIn('@btui=bluetooth', line(text, 'native oscar-launcher ').split())
-        lines = text.splitlines()
-        self.assertEqual(lines.index('native bluetooth-control-check @btcheck=view %mode=read'),
-                         lines.index(line(text, 'native apple-pcie-link ')) + 1)
-        self.assertNotIn('btcheck', configure(wifi=True, bluetooth=True))
+            self.assertIn(word, brokers.split())
+        self.assertIn('@btui=bluetooth', line(text, 'service oscar-launcher ').split())
+        self.assertEqual(line(text, 'native bluetooth-control-check ').split()[2:], ['@btcheck=view', '%mode=read'])
 
     def test_module_holds_exactly_one_bin_and_one_ptb(self):
         with tempfile.TemporaryDirectory() as d:

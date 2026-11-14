@@ -70,6 +70,21 @@ pub unsafe extern "C" fn dross_agx_initialize(channel: u32) -> i32 {
     status(unsafe { initialize_channel(channel) })
 }
 
+/// Gives the adapter the factory it reconnects through when the owner restarted (apple-agxd RESTART.md): after
+/// that, opening a device on the lost anchor CONNECTs through `channel` for a fresh connection. Without it the
+/// first connection is the program's only one. The adapter owns `channel` from the call on, keeps it for the
+/// life of the process and only writes CONNECT requests on it.
+pub fn hold_factory(channel: u32) -> Result<()> {
+    let factory = dross_rt::sys::Handle(channel);
+    FILES.lock().unwrap().set_reconnect(Box::new(move || {
+        let channel = dross_rt::protocol::gpu::connect(factory).map_err(|_| Error::NO_DEVICE)?;
+        // SAFETY: CONNECT's reply moved this new channel to us alone.
+        let channel = unsafe { channel_from_raw(channel.0)? };
+        Connection::admit(NativeTransport::new(channel))
+    }));
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dross_agx_default_fd() -> i32 {
     DEFAULT.get().copied().unwrap_or(-Error::NO_DEVICE.0)
@@ -403,7 +418,10 @@ unsafe fn rpc_body(
         let request = wire::decode_request(&channel, memory.then_some(body))
             .map_err(crate::input_error)?
             .request;
-        let reply = call.request(request)?;
+        let started = dross_rt::sys::clock();
+        let reply = call.request(request);
+        crate::timing::record(op, dross_rt::sys::clock().saturating_sub(started));
+        let reply = reply?;
         let packet = wire::encode_reply(&wire::ReplyPacket {
             request_id: 1,
             op,

@@ -1,6 +1,7 @@
 //! Native offscreen GL contexts with explicitly selected implementations.
 //! Software rendering needs no GPU capability. Hardware rendering uses the
-//! shared process-owned native AGX transport and never falls back to software.
+//! GPU the program's Vulkan driver module admitted (dross-native-vulkan), through Zink, and never falls back
+//! to software.
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -31,7 +32,14 @@ unsafe extern "C" {
     fn dross_gl_drain(context: *mut c_void, error: *mut RawDrainError) -> c_int;
     fn dross_gl_destroy_checked(context: *mut c_void, error: *mut RawDrainError) -> c_int;
     fn dross_gl_get_proc_address(name: *const c_char) -> Option<unsafe extern "C" fn()>;
+    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+    fn dross_gl_set_blob_cache(
+        put: unsafe extern "C" fn(*const c_void, std::ffi::c_long, *const c_void, std::ffi::c_long),
+        get: unsafe extern "C" fn(*const c_void, std::ffi::c_long, *mut c_void, std::ffi::c_long) -> std::ffi::c_long,
+    );
 }
+
+pub mod shader_cache;
 
 #[repr(C)]
 struct RawCreationError {
@@ -200,6 +208,20 @@ pub struct Context {
     _thread: PhantomData<Rc<()>>,
 }
 
+/// Proof that the program's Vulkan driver module admitted its GPU (`dross_native_vulkan::initialize`), not of
+/// current GPU health or completion. Zink renders through that module.
+#[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+pub struct Device {
+    _private: (),
+}
+
+/// The GPU's token once the program's driver module has admitted it.
+#[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+pub fn device() -> Option<&'static Device> {
+    static DEVICE: Device = Device { _private: () };
+    dross_native_vulkan::require_initialized().ok().map(|()| &DEVICE)
+}
+
 impl Context {
     /// Create and make current a software context. Version requests are minimums;
     /// unsupported versions fail rather than changing the requested API/profile.
@@ -212,13 +234,13 @@ impl Context {
     /// transfer ownership or promise that a disconnected device remains usable.
     #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
     pub fn hardware(
-        _device: &'static dross_native_honeykrisp::Device,
+        _device: &'static Device,
         driver: Driver,
         api: Api,
         width: u32,
         height: u32,
     ) -> Result<Self, Error> {
-        dross_native_honeykrisp::require_initialized().map_err(|_| {
+        dross_native_vulkan::require_initialized().map_err(|_| {
             Error::Create(CreationError {
                 stage: CreationStage::Backend,
                 native_errno: 19, // ENODEV: no admitted owner, before enumeration.

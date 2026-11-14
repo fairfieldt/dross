@@ -481,7 +481,7 @@ fn pressure_and_link_loss() {
     while e.take_ethernet().is_some() {
         count += 1;
     }
-    assert!(count <= 64);
+    assert!(count <= oscar_netstack3_native::MAX_FRAMES);
     let mut fragment = [0u8; 42];
     fragment[12..14].copy_from_slice(&[8, 0]);
     fragment[20] = 0x20;

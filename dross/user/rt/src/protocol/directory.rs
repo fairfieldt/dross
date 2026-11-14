@@ -858,8 +858,11 @@ impl Server {
             _ => self.answer(view, h, STATUS_UNSUPPORTED, &[], None),
         }
     }
-    /// Nonblocking bounded work: at most four receives per connection per step.
-    pub fn step(&mut self) {
+    /// Nonblocking bounded work: at most four receives per connection per step. True if work is
+    /// left that no channel will signal: queued replies, a connection with more to read, or a
+    /// pending handoff with a deadline.
+    pub fn step(&mut self) -> bool {
+        let mut more = false;
         let mut i = 0;
         while i < self.views.len() {
             let id = self.views[i].id;
@@ -882,12 +885,15 @@ impl Server {
                 self.close_view(id);
                 continue;
             }
-            for _ in 0..4 {
+            for n in 0..4 {
                 let Some(v) = self.views.iter().find(|v| v.id == id) else {
                     break;
                 };
                 match owned::receive(v.endpoint.as_handle(), Deadline::IMMEDIATE) {
-                    Ok(m) => self.handle(id, m),
+                    Ok(m) => {
+                        self.handle(id, m);
+                        more |= n == 3;
+                    }
                     Err(Error::ShouldWait | Error::TimedOut) => break,
                     Err(_) => {
                         self.close_view(id);
@@ -925,12 +931,15 @@ impl Server {
             i += 1;
         }
         for pi in 0..self.providers.len() {
-            for _ in 0..4 {
+            for n in 0..4 {
                 let Some(endpoint) = self.providers[pi].endpoint.as_ref() else {
                     break;
                 };
                 let m = match owned::receive(endpoint.as_handle(), Deadline::IMMEDIATE) {
-                    Ok(m) => m,
+                    Ok(m) => {
+                        more |= n == 3;
+                        m
+                    }
                     Err(Error::ShouldWait | Error::TimedOut) => break,
                     Err(_) => {
                         self.retire_provider(pi, STATUS_UNAVAILABLE);
@@ -974,19 +983,19 @@ impl Server {
                 }
             }
         }
+        more || !self.pending.is_empty() || self.views.iter().any(|v| !v.replies.is_empty())
     }
     /// The prototype exits once all supplied/delegated views close and pending
-    /// handoffs drain. Periodic 5ms wakeups also bound outbound backpressure.
+    /// handoffs drain. Every endpoint is bound to the notification, so an idle broker sleeps
+    /// until a message arrives; 5 ms wakeups only while work is left that nothing will signal.
     pub fn run(mut self) -> Result<(), Error> {
         loop {
-            self.step();
+            let more = self.step();
             if self.views.is_empty() && self.pending.is_empty() {
                 return Ok(());
             }
-            match sys::notify_wait(
-                self.notification.as_handle().as_raw(),
-                Deadline::from_now(Duration::from_millis(5)).as_monotonic_ns(),
-            ) {
+            let deadline = if more { Deadline::from_now(Duration::from_millis(5)) } else { Deadline::FOREVER };
+            match sys::notify_wait(self.notification.as_handle().as_raw(), deadline.as_monotonic_ns()) {
                 Ok(_) | Err(Error::TimedOut) => {}
                 Err(e) => return Err(e),
             }

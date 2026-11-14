@@ -10,6 +10,13 @@ use super::*;
 use super::chip_power::Function;
 use apple_bluetooth::owner::{self, DMA_BYTES, DMA_IOVA, REQUESTER, ROOT_MEMORY};
 
+/// Set once Wi-Fi's firmware is up: Bluetooth starts only after it, since Wi-Fi's start resets chip state
+/// whose effect on a running Bluetooth function has not been measured.
+static WIFI_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub(super) fn wifi_up() {
+    WIFI_UP.store(true, core::sync::atomic::Ordering::Release);
+}
+
 fn send(channel: Handle, operation: u32, argument: u32) -> bool {
     sys::channel_write(channel, &owner::message(operation, argument), &[]).is_ok()
 }
@@ -129,7 +136,7 @@ fn bridge(channel: Handle, region: Handle) {
             generation = now;
             returning = send(channel, owner::QUIESCE, generation);
         }
-        if returning && chip.wait_powered(generation, sys::clock()) {
+        if returning && WIFI_UP.load(core::sync::atomic::Ordering::Acquire) && chip.wait_powered(generation, sys::clock()) {
             returning = false;
             send(channel, owner::GO, generation);
         }

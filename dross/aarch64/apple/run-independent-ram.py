@@ -18,12 +18,15 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from m1n1_installed import installed_proxy, claim_proxy, PRODUCT
+from hallow_gate import ensure_proxy
+
 HERE = Path(__file__).resolve().parent
-INSTALLED_PROXY = 'm1n1 uartproxy v1.6.1'
 ADDRESS = '192.168.0.206'
 KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
 REMOTE = ('uname -a; echo UTC $(date -u +%s); ls -la /etc/dropbear /disk/dross-m2/keys; '
-          'ls -la /disk/dross-m2/home/.dross-boot; od -x /disk/dross-m2/home/.dross-boot/bootstrap.state; '
+          'ls -la /disk/home/.dross-boot; od -x /disk/home/.dross-boot/bootstrap.state; '
           '/usr/bin/kmsg /tmp/kmsg.log; tail -c 60000 /tmp/kmsg.log')
 
 
@@ -32,12 +35,22 @@ def ports():
     return {p.device: p.description for p in list_ports.comports() if p.vid == 0x1209 and p.pid == 0x316d}
 
 
-def wait_ports(primary, secondary, description, deadline):
+PROXYCLIENT = None
+
+
+def wait_ports(primary, secondary, deadline):
+    """Both ports from the installed proxy (Asahi's stage 1, or dross's gate), claimed at once so the gate stays."""
     while time.monotonic() < deadline:
         found = ports()
-        if found.get(primary, '').startswith(description) and found.get(secondary, '').startswith(description):
+        if installed_proxy(found.get(primary)) and installed_proxy(found.get(secondary)):
+            if PROXYCLIENT is not None:
+                try:
+                    claim_proxy(PROXYCLIENT, primary)
+                except Exception:
+                    time.sleep(0.1)
+                    continue
             return found
-        time.sleep(1)
+        time.sleep(0.1)
     return None
 
 
@@ -56,7 +69,7 @@ def boot(args, case, payload, out):
         (out / 'known_hosts').write_bytes(shared.read_bytes())
     record = {'case': case, 'payload': str(payload), 'payload_sha256': hashlib.sha256(payload.read_bytes()).hexdigest(),
               'host_monotonic_start': time.monotonic(), 'host_utc_start': time.time()}
-    if not wait_ports(args.primary, args.secondary, INSTALLED_PROXY, time.monotonic() + 5):
+    if not wait_ports(args.primary, args.secondary, time.monotonic() + 5):
         raise RuntimeError('start from the installed proxy on both ports')
     python = args.tools / 'venv/bin/python'
     with (out / 'chainload.log').open('wb') as log:
@@ -78,7 +91,7 @@ def boot(args, case, payload, out):
             if current != last:
                 seen.append({'seconds': round(time.monotonic() - armed, 2), 'ports': current})
                 last = current
-            if all(current.get(port, '').startswith('m1n1 uartproxy dross-gate') for port in (args.primary, args.secondary)):
+            if all(current.get(port) == PRODUCT for port in (args.primary, args.secondary)):
                 found = current
             elif time.monotonic() > armed + 25 and 'ssh' not in record:
                 result = ssh(out, False, 'uname -a; /usr/bin/kmsg /tmp/k.log; head -c 3000 /tmp/k.log', timeout=8)
@@ -106,7 +119,7 @@ def boot(args, case, payload, out):
             record['ssh_seconds'] = None
     # Session: fed for session-seconds, 45 s drain, 60 s timer, then installed m1n1 enumerates.
     limit = armed + (args.session_seconds + 45 if case != 'installed-gate' else 0) + 60 + 40
-    back = wait_ports(args.primary, args.secondary, INSTALLED_PROXY, limit)
+    back = wait_ports(args.primary, args.secondary, limit)
     record['recovered_seconds'] = time.monotonic() - armed if back else None
     (out / 'boot.json').write_text(json.dumps(record, indent=2, default=str) + '\n')
     if not back:
@@ -154,6 +167,9 @@ def main():
     if args.known_hosts:
         (args.out / 'known_hosts').write_bytes(args.known_hosts.read_bytes())
     sys.path.insert(0, str(args.tools / 'vendor/m1n1/proxyclient'))
+    global PROXYCLIENT
+    PROXYCLIENT = args.tools / 'vendor/m1n1/proxyclient'
+    ensure_proxy(PROXYCLIENT, args.primary, args.secondary)
     plan = []
     if args.session:
         plan += [('first' if index == 0 and not args.strict else 'repeat', args.session.resolve(), args.out / f'session-{index + 1}')

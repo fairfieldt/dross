@@ -1,0 +1,55 @@
+# Steam Deck LCD: what this platform adds to the one desktop graph (desktop/tools/desktop_graph.py). Only devices and
+# their services; the desktop itself is the graph's. deck/build-desktop.py fills {NAME}.
+arch = "x86_64"
+# deck/build-desktop.py's --host-key is Dropbear's own.
+ssh-hostkey = "dropbear:/etc/dropbear/hostkey"
+
+# gpud drives the GPU and the display; each client gets a channel of its own.
+[gpu]
+channels = ["channel scanout"]
+driver = ["native gpud @scanout=display {serve} {gpu_grants} serve --discovery /discovery.bin{display_core} 0000:04:00.0"]
+channel = "channel gpu-{client}"
+serve = "@gpu-{client}=client"
+client = "@gpu-{client}=gpu"
+vulkan-driver = "vulkan-radv"
+session = "@scanout=scanout %gpu-bus=4"
+launcher = "%gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=4"
+
+# The panel is portrait, shown turned: the keyboard spans the turned width.
+[touch]
+session = "%client-width=800 %client-height=500"
+keyboard = "%width=1280 %screen-height=800"
+
+[base]
+channels = ["channel acpi-ready", "channel seat 3", "channel ethernet", "channel disk"]
+# ACPI first ({acpi}: its I/O ports, memory regions and acpid), then the platform's devices.
+drivers = [
+    "{acpi}",
+    "physical watchdog 0xfed80000 4096", "physical touch-i2c 0xfedc3000 4096", "physical touch-gpio 0xfed81000 4096",
+    "ioport i8042 0x60 5", "physical ec-mmio 0xfe700000 4096",
+    "native usbd @seat=seat %controller=0x0404 %width=1280 %height=800",
+    "native deck-power @i8042=i8042 @ec-mmio=ec-mmio",
+    "native deck-input @touch-i2c=i2c @touch-gpio=gpio @seat=seat",
+]
+# The source this image reports, which the hardware runner reads (stability/deck_run.py).
+session = "%offset=0 %rotation=90"
+services = ["native deck-watchdog @watchdog=resource/physical", "check busybox 0 cat /etc/dross-build.json"]
+netd = "%ip={ip} %prefix={prefix} %gateway={gateway}"
+# The volume keeps the source tree and QuakeSpasm's data at its root; Tailscale's state was in var/lib/tailscale.
+fsd = "%source-root=/src %assets-root=/quake %link=/.tailscale:/var/lib/tailscale"
+# Linux programs reach the GPU through gpud (libgpud_drm.so, RADV).
+launcher = "%LD_LIBRARY_PATH=/usr/lib:/lib %LD_PRELOAD=/usr/lib/libgpud_drm.so %VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json %source-path=/disk/src %quake=/disk/quake %webb3={webb3}"
+
+# The data volume on the USB stick, through the hub's controller, with the wired network.
+[features.usb-data]
+drivers = ["native usbd @disk=block @ethernet=ethernet @seat=seat %width=1280 %height=800"]
+
+# The data partition on the prepared microSD card, its loader checked against this image.
+[features.sd-data]
+drivers = ["native sdhcid @disk=block @module/sdhcid=self-image %source={source_sha} %module-sha={sd_module_sha} %module-bytes={sd_module_bytes}",
+           "native usbd @ethernet=ethernet @seat=seat %width=1280 %height=800"]
+fsd = "%uuid=ea51d279-682c-45ac-bc9f-e19915151515"
+
+# Wi-Fi in place of the wired network.
+[features.wifi]
+drivers = ["native deck-wifi @ethernet=ethernet @module/rtw8822c_fw.bin=file/rtw8822c_fw.bin @module/wifi.credentials=wifi/credentials %wifi-mode=station %wifi-country=US %wifi-channel=48"]

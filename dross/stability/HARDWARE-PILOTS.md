@@ -49,7 +49,7 @@ Required guest contract:
   watchdog** behavior. Retain the owner's evidence that this loader actually
   arms it; presence of a `watchdog.seconds` file alone is not proof.
 - Use the known USB NIC path and static address `192.168.0.206/24`; bring up the
-  existing native network service and development SSH listener on port 2222.
+  existing native network service and development SSH listener on port 22.
 - Keep SSH available for the reference fixture's **50-second observation window**
   after network readiness, then request ordinary guest reboot. Every startup wait
   must have a finite bound; retain the actual `init.conf` and total bound. Do not

@@ -1,4 +1,4 @@
-"""Build the existing app list and prepare a new data tree without touching a disk."""
+"""Build the catalog's apps for an x86_64 platform and prepare a new data tree without touching a disk."""
 import hashlib
 import json
 import os
@@ -15,7 +15,8 @@ ROOT = ship.dross
 DESKTOP = ship.desktop
 
 
-def build(out, source_sha, *, musl_libc=None):
+def build(out, source_sha, *, musl_libc=None, platform='deck'):
+    """Every program the catalog ships on `platform` (an x86_64 one), stripped, and its record in apps-manifest.json."""
     environment = dict(os.environ)
     if musl_libc is not None:
         loader = Path(musl_libc).resolve(strict=True)
@@ -26,7 +27,7 @@ def build(out, source_sha, *, musl_libc=None):
     subprocess.run([DESKTOP / 'doom/build-musl.sh'], check=True, env=environment)
     programs = {name: ship.built(name, recipe, directory, env=environment)
                 for name, (recipe, directory) in ship.PROGRAMS.items()}
-    record=app_catalog.manifest(programs,source_sha,ship.protocol_version())
+    record = app_catalog.record(platform, programs, source_sha, ship.protocol_version())
     directory = out / 'programs'
     directory.mkdir(parents=True, exist_ok=True)
     for name, data in programs.items():
@@ -40,8 +41,9 @@ def build(out, source_sha, *, musl_libc=None):
     return programs
 
 
-def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=None):
-    """A regenerable initial ext4 tree; the caller decides how and where to install it."""
+def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=None, platform='deck'):
+    """A regenerable initial ext4 tree; the caller decides how and where to install it. Each app's data goes in its
+    folder of the user's files, home/ (desktop/APPS.md)."""
     loader = None
     if tools:
         if musl_libc is None:
@@ -59,6 +61,7 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=N
         if not (quake / 'id1/pak0.pak').is_file():
             raise ValueError('Quake data must contain id1/pak0.pak')
         shutil.copytree(quake, tree / 'quake')
+    app_catalog.install_data(platform, tree / 'home', {'quake-data': quake / 'id1'} if quake else {})
     if source:
         shutil.copytree(source, tree / 'src', dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns('target', 'results', '.git', '__pycache__'))
@@ -67,7 +70,7 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=N
             project = '' if (tree / 'src/Cargo.toml').exists() else '/dross' if (tree / 'src/dross/Cargo.toml').exists() else None
             if project is not None:
                 config.parent.mkdir(parents=True, exist_ok=True)
-                config.write_text(f'rundir = "/data/src{project}"\n')
+                config.write_text(f'rundir = "/disk/src{project}"\n')
         for command in [['init', '-q'], ['add', '.'],
                         ['-c', 'user.name=Dross source', '-c', 'user.email=source@example.invalid', 'commit', '-qm', 'Packaged source']]:
             subprocess.run(['git', '-C', tree / 'src', *command], check=True)
@@ -101,6 +104,9 @@ def add_root_assets(archive):
         archive.add(notice, arcname='usr/share/licenses/fonts/' + notice.name)
     for name, path in ship.DATA.items():
         archive.add(path, arcname='usr/share/dross/' + name)
+    # What the catalog grants each app (desktop/oscar/catalog.toml), by module name.
+    for name, path in sorted(app_catalog.load_grant_files().items()):
+        archive.add(path, arcname='usr/share/dross/apps/' + name)
     archive.add(DESKTOP / 'target/freedoom/freedoom1.wad', arcname='freedoom1.wad')
     for name in ['COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
         archive.add(DESKTOP / 'target/freedoom' / name, arcname='usr/share/licenses/freedoom/' + name)
