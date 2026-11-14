@@ -80,12 +80,11 @@ fn batch(image: Handle, account: Handle, seed: u64) {
     assert_eq!(sys::account_info(account).unwrap()[0], 0);
 }
 
-/// Readings 10 ms apart that must agree before one is taken: 3 for an epoch, and for the baseline more than a
-/// second's worth, longer than any other program's periodic activity. Beside the log reader, a reading can still
-/// settle inside one of its waits, which holds a small kernel object for a while (heap_used 64 bytes over the
-/// baseline, results/soak-log-reader/baa89b863 run 5); each epoch therefore also waits for the exact values.
+/// Readings 10 ms apart that must agree before one is taken. Beside the log reader, a reading can settle inside one
+/// of its short waits, which hold a small kernel object (heap_used 64 bytes off the baseline, results/
+/// soak-log-reader/baa89b863 run 5); each epoch therefore waits for the exact values. A long baseline settle does
+/// not help: those waits come every few tens of milliseconds (results/soak-log-reader/1e8b37a08, runs 22 and 26).
 const SETTLED: u32 = 3;
-const BASELINE_SETTLED: u32 = 120;
 
 fn sample(system: Handle, timer: Handle) -> SystemMemoryInfo {
     sample_for(system, timer, SETTLED)
@@ -126,7 +125,7 @@ pub fn run(boot: &Bootstrap) -> i32 {
     let timer = sys::notify_create().unwrap();
     // Warm the exact workload before defining its retained-resource baseline.
     for i in 0..8 { batch(image, account, 2 * i); }
-    let baseline = sample_for(system, timer, BASELINE_SETTLED);
+    let baseline = sample(system, timer);
     report(0, baseline);
     let started = sys::clock();
     let mut epoch = 0;
