@@ -61,10 +61,10 @@ the image manifest.
 
 ```sh
 cargo xtask image hallow --out DIR --quake-data DIR_WITH_PAK0 -- \
-  --address 192.168.0.206/24 --gateway 192.168.0.1 --wifi --bluetooth [--bluetooth-check]
+  --address 192.168.0.206/24 --gateway 192.168.0.1 --wifi [--bluetooth-check]
 ```
 
-`--bluetooth-check` adds one read of the control service to the boot: describe,
+Bluetooth comes with `--wifi` (`--no-bluetooth` leaves it out). `--bluetooth-check` adds one read of the control service to the boot: describe,
 status, a discovery whose device list goes to the log, and the paired devices.
 It pairs with and connects to nothing. The short test packet takes the same
 option: `build-wifi-packet.py ... --bluetooth`.

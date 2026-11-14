@@ -146,7 +146,8 @@ def main():
                         help='the launcher\'s Quake is this native oscar-quake (desktop/gpu/build-m2.py --quake) on the GPU, '
                              'with its data in the folder Quake of the user\'s files; needs --agx')
     parser.add_argument('--quake-demo', metavar='NAME', help='with --quake: Quake runs timedemo NAME when it starts')
-    parser.add_argument('--bluetooth', action='store_true', help='with --wifi: bring up Bluetooth on the same chip')
+    parser.add_argument('--no-bluetooth', action='store_true',
+                        help='leave out Bluetooth, which comes with --wifi (the same chip): results/apple-m2/bluetooth/run-12')
     parser.add_argument('--bluetooth-check', action='store_true',
                         help='with --bluetooth: log one read of the Bluetooth control service, with a discovery')
     parser.add_argument('--bluetooth-firmware', type=Path, default=Path('/usr/share/firmware/bluetooth'),
@@ -204,10 +205,10 @@ def main():
         parser.error('Inputs and output must be under this checkout\'s target/.')
     if args.browser_url and not re.fullmatch(r'https?://\S{1,2000}', args.browser_url):
         parser.error('--browser-url takes an absolute http(s) URL without spaces')
-    if args.bluetooth and not args.wifi:
-        parser.error('--bluetooth needs --wifi: the Wi-Fi owner runs both functions of the chip.')
+    # Bluetooth is the Wi-Fi chip's second function: part of the standard image whenever Wi-Fi is.
+    args.bluetooth = args.wifi and not args.no_bluetooth
     if args.bluetooth_check and not args.bluetooth:
-        parser.error('--bluetooth-check needs --bluetooth.')
+        parser.error('--bluetooth-check needs Wi-Fi (Bluetooth comes with it) and no --no-bluetooth.')
     if args.quake_demo and (not args.quake or not re.fullmatch(r'[A-Za-z0-9_]{1,32}', args.quake_demo)):
         parser.error('--quake-demo takes a demo name and needs --quake')
     if (args.windowd_gpu or args.vkcheck or args.quake or args.vulkan_driver) and not args.agx:
