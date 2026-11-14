@@ -196,7 +196,7 @@ def unix_tools(arch, out):
     return tools
 
 
-def image_time():
+def build_time():
     """When the image is built (seconds), which init and the launcher compare with when a build was shipped
     (ship.py's NAME.source): a build shipped before this image was built gives way to the image's own."""
     return int(time.time())
@@ -223,7 +223,7 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     files, programs = FILES_ROOT, PROGRAMS_ROOT
     version = app_catalog.protocol_version()
     # A launcher, tray, program or app list shipped before this image was built gives way to the image's own.
-    when = image_time()
+    when = build_time()
     image_time = f'%image-time={when}' if when else ''
     unlisted = {e.program for e in shipped.entries if not e.listed}
     apps = joined('@module/apps.conf=apps', ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
