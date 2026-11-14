@@ -26,7 +26,7 @@ use dross_abi::{io, sys as number, vm};
 use dross_rt::{
     Error, Handle,
     bootstrap::Bootstrap,
-    deadline::{Deadline, Duration},
+    deadline::Duration,
     owned::{Memory, OwnedHandle},
     println, sys,
 };
@@ -130,8 +130,47 @@ fn link_going_down() -> bool {
     let cfg = CFG_GRANT.load(core::sync::atomic::Ordering::Relaxed);
     let acked = sys::raw(number::PCIE_DEPENDENT, [cfg as u64, dross_abi::pcie_dependent::QUIESCED, 0, 0, 0, 0]);
     println!("apple-bluetoothd: Wi-Fi owner gone; quiesced for the link release ({acked:?})");
+    LINK_LOST.store(true, core::sync::atomic::Ordering::Release);
     true
 }
+
+/// Asks the owner for the DMA region it mapped for this function and maps it here. Each owner run has its
+/// own region (a new run after a crash maps a fresh one before any bus mastering).
+fn lend_region(owner: Handle) -> Result<usize, Error> {
+    send(owner, owner::MAP, 0);
+    loop {
+        stop_if_asked();
+        let mut bytes = [0u8; 16];
+        let mut handles = [Handle(0); 2];
+        let (n, count) = match sys::channel_read(owner, &mut bytes, &mut handles, sys::clock() + 500_000_000) {
+            Err(Error::TimedOut | Error::ShouldWait) => continue,
+            other => other?,
+        };
+        match (owner::parse(&bytes[..n]), count) {
+            (Some((owner::MAPPED, 0)), 1) => {
+                // SAFETY: the handle just received is ours.
+                let memory = unsafe { Memory::from_raw(handles[0]) };
+                if sys::mem_size(memory.as_handle().as_raw())? < DMA_BYTES {
+                    return Err(Error::InvalidArgs);
+                }
+                let view = memory.map(0, DMA_BYTES, vm::READ | vm::WRITE)?;
+                let va = view.address() as usize;
+                core::mem::forget((view, memory));
+                println!("apple-bluetoothd: DMA region at IOVA {DMA_IOVA:#x}");
+                return Ok(va);
+            }
+            (Some((owner::MAPPED, _)), _) => return Err(Error::AccessDenied),
+            _ => {
+                for h in &handles[..count] {
+                    let _ = sys::close(*h);
+                }
+            }
+        }
+    }
+}
+
+/// Set when the link went down under us after the Wi-Fi owner died.
+static LINK_LOST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The next message from the owner, answering a stop request while it waits.
 fn receive_or_stop(owner: Handle) -> Result<(u32, u32), Error> {
@@ -512,34 +551,7 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
     CONFIG.store(bus.config, core::sync::atomic::Ordering::Relaxed);
     // The DMA region belongs to the owner, which mapped it for the device before any bus
     // mastering; it lends it to us (and to any later instance of this process).
-    send(owner, owner::MAP, 0);
-    let mut va = None;
-    while va.is_none() {
-        let mut bytes = [0u8; 16];
-        let mut handles = [Handle(0); 2];
-        let deadline = Deadline::from_now(Duration::from_secs(120)).as_monotonic_ns();
-        let (n, count) = sys::channel_read(owner, &mut bytes, &mut handles, deadline)?;
-        match (owner::parse(&bytes[..n]), count) {
-            (Some((owner::MAPPED, 0)), 1) => {
-                // SAFETY: the handle just received is ours.
-                let memory = unsafe { Memory::from_raw(handles[0]) };
-                if sys::mem_size(memory.as_handle().as_raw())? < DMA_BYTES {
-                    return Err(Error::InvalidArgs);
-                }
-                let view = memory.map(0, DMA_BYTES, vm::READ | vm::WRITE)?;
-                va = Some(view.address() as usize);
-                core::mem::forget((view, memory));
-                println!("apple-bluetoothd: DMA region at IOVA {DMA_IOVA:#x}");
-            }
-            (Some((owner::MAPPED, _)), _) => return Err(Error::AccessDenied),
-            _ => {
-                for h in &handles[..count] {
-                    let _ = sys::close(*h);
-                }
-            }
-        }
-    }
-    let va = va.unwrap_or(0);
+    let mut va = lend_region(owner)?;
     // Then the owner brings Wi-Fi up and opens the root port before telling us to go.
     loop {
         if let (owner::GO, _) = receive_or_stop(owner)? {
@@ -560,6 +572,19 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
                 None
             }
         };
+        // The Wi-Fi owner died and its link is down: the next owner run powers the chip and maps a fresh
+        // region; it lends that and says go once the chip is up, so Bluetooth comes back in the same boot.
+        if LINK_LOST.swap(false, core::sync::atomic::Ordering::AcqRel) {
+            println!("apple-bluetoothd: waiting for the next Wi-Fi owner");
+            va = lend_region(owner)?;
+            loop {
+                if let (owner::GO, g) = receive_or_stop(owner)? {
+                    println!("apple-bluetoothd: restarting with the new owner ({g})");
+                    break;
+                }
+            }
+            continue;
+        }
         // Either the owner asked us to stop, or the session failed and we wait for its next cycle.
         let generation = match stopping {
             Some(generation) => generation,
