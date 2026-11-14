@@ -931,9 +931,15 @@ impl Owner {
                     renewing = false;
                 }
             }
-            // A period is 85 ms and the deadline follows each capture by 246 ms, so a 1 ms sleep
-            // between polls costs no margin and leaves the CPU idle for a session of hours.
-            sleep(1);
+            // Wake for the next capture's end (its nominal end plus 1 ms; the clock runs at
+            // most a few ms behind), then poll each ms until its report is in. Between, wake
+            // every 5 ms while applications stream (their writes wait for an answer), 20 ms
+            // while not renewing (the 60 ms cut watch) and otherwise not at all: about 12
+            // wakes a second at idle instead of 1000.
+            let due = sense::capture(anchor, k).1 + 1_000_000;
+            let cap = if service.mixer.streams() > 0 { 5 } else if !renewing { 20 } else { 100 };
+            let now = sys::clock();
+            sleep(if due > now { ((due - now) / 1_000_000).clamp(1, cap) } else { 1 });
         }
         match sys::audio_cutoff_query(cutoff, epoch) {
             Ok(s) => dross_rt::println!(
