@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -15,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -303,5 +305,56 @@ func main() {
 		socksTest(os.Args[2], os.Args[3], secs)
 	case "ssh":
 		sshTest(os.Args[2], os.Args[3], os.Args[4], os.Args[5])
+	case "dnsloop":
+		dnsLoop(os.Args[2], os.Args[3], os.Args[4], os.Args[5:])
 	}
+}
+
+// dnsLoop looks NAME up at SERVER (host:port, UDP) once a second, each with a 2 s limit, until the file STOP exists. It
+// reports each miss as it happens, a count every 10 s, and a summary. On the first miss of a run of them it runs the
+// command given after STOP, if any, and prints its output (tailscaled's goroutines, to see where they wait).
+func dnsLoop(server, name, stop string, onMiss []string) {
+	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "udp4", server)
+	}}
+	n, miss, streak := 0, 0, 0
+	var worst time.Duration
+	start := time.Now()
+	for {
+		if _, err := os.Stat(stop); err == nil {
+			break
+		}
+		t := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err := r.LookupIP(ctx, "ip4", name)
+		cancel()
+		d := time.Since(t)
+		n++
+		if err != nil {
+			miss++
+			streak++
+			fmt.Printf("SBX DNS miss %d at %.1fs after %v: %v\n", n, time.Since(start).Seconds(), d.Round(time.Millisecond), err)
+			if streak == 1 && len(onMiss) > 0 {
+				out, _ := exec.Command(onMiss[0], onMiss[1:]...).CombinedOutput()
+				for _, line := range strings.Split(string(out), "\n") {
+					fmt.Println("SBX DNS-G", line)
+				}
+			}
+		} else {
+			if streak > 0 {
+				fmt.Printf("SBX DNS answered again at %.1fs after %d misses\n", time.Since(start).Seconds(), streak)
+			}
+			streak = 0
+			worst = max(worst, d)
+			if d > 500*time.Millisecond {
+				fmt.Printf("SBX DNS slow %d at %.1fs: %v\n", n, time.Since(start).Seconds(), d.Round(time.Millisecond))
+			}
+		}
+		if n%10 == 0 {
+			fmt.Printf("SBX DNS %d lookups, %d missed\n", n, miss)
+		}
+		time.Sleep(time.Second - min(d, time.Second))
+	}
+	fmt.Printf("SBX RESULT dns-loop n=%d miss=%d slowest-answer=%v over %.0fs\n", n, miss, worst.Round(time.Millisecond), time.Since(start).Seconds())
 }
