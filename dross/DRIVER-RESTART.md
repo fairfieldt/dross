@@ -190,6 +190,20 @@ native program and resets the guest through powerd's route and the kernel while 
   Adreno ZAP, acpid's `_INI`/`_REG`, and the Deck's PSP: these restart only by handing the running session over
   (section 2), never by starting the hardware twice.
 
+## Status on hardware
+
+hallow, integration ab8ab407 (2026-11-14, `initctl list` and the kernel log, run 251):
+- Started as `service` lines: apple-watchdog, apple-smc, powerd, apple-pmgr, apple-pinctrl, dross-speaker-model,
+  apple-audio, logd, apple-pcie-link (Wi-Fi), apple-aop, apple-agxd, apple-dcpd, apple-isp, apple-ans,
+  camera-check, oscar-launcher, oscar-tray, boot-update. Still `native`: apple-usbd (waits for `%service=`
+  lines), apple-mtp, fsd, unix-netd, oscar-session.
+- Every capsule was replayable: no "cannot duplicate" line at boot.
+- Proven on hardware: apple-dcpd handing its session to a shipped build three times (results/driver-restart/
+  hallow-dcpd-1); logd keeping the previous boots (kernel.1.log held the last boot from record 0 to its end);
+  the batched PCIe DMA checks (Wi-Fi's DMA CREATE 64 ms to 14 ms).
+- Not yet proven on hardware: a crash restart with no handoff of a DMA master (the PCIe view's release is
+  #2023's next test), `initctl reset` through the real SMC, pcid's release between runs (x86).
+
 ## The audit
 
 Records name how each driver starts, the grants it holds, the state a restart must preserve, what its clients
