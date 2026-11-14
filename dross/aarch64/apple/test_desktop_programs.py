@@ -73,6 +73,21 @@ class Rag(unittest.TestCase):
         self.assertFalse(any(word.startswith('%rag-at=') for word in words))
 
 
+class DataDisk(unittest.TestCase):
+    def fsd(self, **options):
+        lines = configure(writable_root='/home', **options).splitlines()
+        return next(line for line in lines if line.startswith('native fsd ')).split()
+
+    def test_the_data_disk_is_found_by_its_label(self):
+        words = self.fsd()
+        self.assertIn('%label=DROSSDATA', words)
+        self.assertFalse(any(word.startswith(('%uuid=', '%partition=')) for word in words))
+
+    def test_a_test_image_may_pin_the_uuid_too(self):
+        words = self.fsd(filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735')
+        self.assertIn('%label=DROSSDATA', words)
+        self.assertIn('%uuid=5427c868-97ce-40d8-8ada-0cab94b35735', words)
+
 class BootUpdate(unittest.TestCase):
     def test_boot_update_serves_drossboot_only_and_passes_init_checks(self):
         text = configure(boot_update=True)
