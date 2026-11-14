@@ -1025,18 +1025,30 @@ pub(super) fn initctl(p: &Process, flags: u32) -> Result<Arc<File>, Errno> {
 
 /// `/dev/open/NAME` and `/dev/close/NAME`: the shell's `open NAME` and `close NAME`. The user's session starts the
 /// app as a click would, or closes it as its windows' close button does; the open file is an empty one.
+/// `/dev/open/NAME/ARGUMENT` is `open NAME ARGUMENT`: everything after the name, slashes and all (the path reaches
+/// here as the program wrote it), so a URL goes as it is.
 pub(super) fn opened(p: &Process, app: &str, flags: u32, close: bool) -> Result<Arc<File>, Errno> {
-    if app.is_empty() || app.contains('/') {
+    let (app, argument) = app.split_once('/').unwrap_or((app, ""));
+    if app.is_empty() {
         return Err(ENOENT);
+    }
+    // Printable, without spaces: it goes to the launcher, and from there to the app's command line.
+    if close && !argument.is_empty() || argument.len() > dross_rt::shell_grant::MAX_ARGUMENT
+        || !argument.bytes().all(|b| (0x21..0x7f).contains(&b))
+    {
+        return Err(EINVAL);
     }
     let command = super::unix::procfs::comm(p);
     // Each outcome its own error, which open.sh tells apart: not in the list, no session, no answer in time, or the
     // app didn't start.
     let kind = if close { dross_rt::shell_grant::Kind::Close } else { dross_rt::shell_grant::Kind::Open };
-    match crate::qemu::request_open(kind, app, &command, p.pid()) {
+    match crate::qemu::request_open(kind, app, argument, &command, p.pid()) {
         Some(0) => open_path("/dev/null", flags),
         Some(status) if status == dross_rt::Error::NotFound as i32 => Err(ENOENT),
         Some(status) if status == dross_rt::Error::TimedOut as i32 => Err(ETIMEDOUT),
+        // An argument the app doesn't take, or one given to an app that is already open.
+        Some(status) if status == dross_rt::Error::InvalidArgs as i32 => Err(EINVAL),
+        Some(status) if status == dross_rt::Error::Busy as i32 => Err(EBUSY),
         None => Err(ENXIO),
         Some(_) => Err(EIO),
     }

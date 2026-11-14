@@ -16,7 +16,7 @@ pub(super) fn prepare(
     })?;
     // A host-only BO grant need not stall behind another renderer. VM/queue/
     // timestamp preparation is serialized against actual device operations.
-    if !matches!(recipe, Create::Bo { .. }) && (h.serial.is_some() || h.engine.exclusive_busy()) {
+    if !matches!(recipe, Create::Bo { .. }) && (h.serial.is_some() || h.engine.exclusive_busy(None)) {
         return Err(PrepareFailure {
             errno: -16,
             retained: None,
@@ -210,7 +210,7 @@ pub(super) fn commit(
                 }
                 Err(error) => {
                     vm.uncertain = true;
-                    h.failed = Some(error);
+                    h.fail(error);
                     Decision::Unknown(errno(error))
                 }
             }
@@ -275,7 +275,7 @@ pub(super) fn commit(
                 }
                 Err(error) => {
                     timestamp.uncertain = true;
-                    h.failed = Some(error);
+                    h.fail(error);
                     Decision::Unknown(errno(error))
                 }
             }

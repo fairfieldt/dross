@@ -24,13 +24,56 @@ pub(super) fn dispatch(
     n: u64,
     a: [u64; 6],
 ) -> Option<R> {
-    if !(77..=92).contains(&n) && !(95..=101).contains(&n) && !(105..=107).contains(&n) {
+    if !(77..=92).contains(&n) && !(95..=101).contains(&n) && !(105..=107).contains(&n) && !(156..=158).contains(&n) {
         return None;
     }
     Some(run(p, incoming, n, a))
 }
 fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) -> R {
     match n {
+        sys::PROCESS_ACCOUNT => {
+            let process = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Process,
+                rights::SIGNAL
+            )?;
+            // Only a job strictly below the caller's own: not its own, one above it, or one it shares with others
+            // (processes spawned into one account), which SIGNAL on one of them must not reach.
+            if !process.account.below(&p.account) {
+                return Err(Error::AccessDenied);
+            }
+            // To end or count its job, not to charge memory to it.
+            incoming.one(Entry::with_rights(Object::Account(process.account.clone()), rights::READ | rights::SIGNAL | rights::DUPLICATE))
+        }
+        sys::ACCOUNT_TERMINATE => {
+            let account = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Account,
+                rights::SIGNAL
+            )?;
+            // Only a job strictly below the caller's own, as for PROCESS_ACCOUNT.
+            if !account.below(&p.account) {
+                return Err(Error::AccessDenied);
+            }
+            // Closed first, so a member in the middle of starting a process or a thread can't outrun the kill.
+            account.close();
+            let processes = crate::process::within_account(&account)?;
+            for process in &processes {
+                process.kill(a[1] as i64);
+            }
+            Ok(processes.len() as u64)
+        }
+        sys::ACCOUNT_PROCESSES => {
+            let account = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Account,
+                rights::READ
+            )?;
+            Ok(crate::process::within_account(&account)?.len() as u64)
+        }
         sys::PROCESS_BARRIER => {
             let _target = get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,Process,rights::SIGNAL)?;
             crate::barrier::synchronize()?;

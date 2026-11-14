@@ -190,12 +190,20 @@ fn main(bootstrap: Handle) -> i32 {
     let intl = Intl::new(&tags);
     let width = b.value_u64("width").map_or(WIDTH, |w| w as u32);
     let height = b.value_u64("height").map_or(HEIGHT, |h| h as u32);
-    let Ok(backend) = WindowBackend::open(window, width, height, "Rag") else {
-        println!("rag: the window server refused the window");
-        return 1;
+    // What was asked for and what came back. This line used to be a fixed sentence about
+    // the window server refusing the window, and that cost two measurement slots on hallow:
+    // a GPU that had gone away, a window wider than a scaled screen, and a surface this
+    // client wouldn't map (before 290998784, which takes surfaces in 16 KiB granules) all
+    // printed the same words, so the log said nothing about which of them had happened.
+    let backend = match WindowBackend::open(window, width, height, "Rag") {
+        Ok(at) => at,
+        Err(why) => {
+            println!("rag: no window {width}x{height}: {why:?}");
+            return 1;
+        }
     };
     let waker: Waker = backend.waker();
-    let Ok(mut ui) = Ui::open(
+    let mut ui = match Ui::open(
         backend,
         UiOptions {
             width,
@@ -204,9 +212,12 @@ fn main(bootstrap: Handle) -> i32 {
             text,
             intl,
         },
-    ) else {
-        println!("rag: can't open the window");
-        return 1;
+    ) {
+        Ok(at) => at,
+        Err(why) => {
+            println!("rag: no UI in a {width}x{height} window: {why:?}");
+            return 1;
+        }
     };
     // The desktop layout stops being readable below 640x420, so that is what it offers to
     // be shrunk to (1.3). The window server refuses a minimum bigger than the window

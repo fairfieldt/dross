@@ -13,6 +13,8 @@ pub(crate) struct Device {
     fail_store: Option<usize>, fail_table: Option<usize>, table_calls: usize,
     death_store: Option<(usize, Arc<Lease>)>,
     link_stuck: bool,
+    port_reset_ignored: bool,
+    reset_silent: bool,
 }
 impl Device {
     fn new() -> Self {
@@ -29,7 +31,7 @@ impl Device {
         dart[0x80/4]=0x30b;dart[0x100/4]=0xf00000;dart[0x170/4]=0x1dfff677;
         let mut port=vec![0;1024];for(o,v)in[(0x800,1),(0x804,1),(0x814,1),(0x208,1)]{port[o/4]=v}
         port[(0x828+17*4)/4]=1;port[(0x828+18*4)/4]=2;
-        Self{config,config_ids:BTreeMap::new(),dart,port,now:1,reverse:false,expired:false,power:true,clock_step:1,late_case:None,dart_zero_reads:0,read_trace:vec![],sticky:None,mutate_store:None,reads:0,writes:vec![],ptes:vec![],cold_boundary:None,cold_fault:false,cold_busy:false,cold_expire_store:None,cold_callback:None,fail_store:None,fail_table:None,table_calls:0,death_store:None,link_stuck:false}
+        Self{config,config_ids:BTreeMap::new(),dart,port,now:1,reverse:false,expired:false,power:true,clock_step:1,late_case:None,dart_zero_reads:0,read_trace:vec![],sticky:None,mutate_store:None,reads:0,writes:vec![],ptes:vec![],cold_boundary:None,cold_fault:false,cold_busy:false,cold_expire_store:None,cold_callback:None,fail_store:None,fail_table:None,table_calls:0,death_store:None,link_stuck:false,port_reset_ignored:false,reset_silent:false}
     }
 }
 pub(crate) struct Memory { pa:u64,size:u64,contiguous:bool,_charge:account::Charge }
@@ -69,9 +71,16 @@ impl Backend for Cpu {
         if d.fail_store==Some(n){return Err(Error::TimedOut)}
         match r{
             Register::Config(0,4)=>{let w=&mut d.config.get_mut(&0).unwrap()[1];*w=*w&0xffff_0000|value&0xffff}
+            // A secondary bus reset raises the port's link-down event when it is released, unless this link does not.
+            Register::Config(0,0x3c)=>{let w=&mut d.config.get_mut(&0).unwrap()[0x3c/4];let was=*w;*w=value;if was&(1<<22)!=0&&value&(1<<22)==0&&!d.link_stuck{d.port[0x100/4]|=1<<14}}
+            Register::Config(0,o)=>d.config.get_mut(&0).unwrap()[o as usize/4]=value,
+            // The root port held in reset loses its bus numbers and windows (run 22), unless its reset does not hold.
+            // Holding it takes the link down: the link-status bit clears (no event on this model).
+            Register::Port(0x814)=>{if value==0&&!d.port_reset_ignored{d.port[0x814/4]=0;if !d.reset_silent{d.port[0x208/4]&=!1};let c=d.config.get_mut(&0).unwrap();c[6]=0;c[8]=0;c[9]=0;}else if value==1{d.port[0x814/4]=1;d.port[0x208/4]|=1}}
             // PORT_INTSTAT is write-one-to-clear; stopping a trained link raises its link-down event.
             Register::Port(0x100)=>d.port[0x100/4]&=!value,
-            Register::Port(0x80)=>{if d.port[0x80/4]&1!=0&&value&1==0&&!d.link_stuck{d.port[0x100/4]|=1<<14}d.port[0x80/4]=value}
+            // Stopping training does not take a trained link down (run 277).
+            Register::Port(0x80)=>d.port[0x80/4]=value,
             Register::Port(o)=>d.port[o as usize/4]=value,
             Register::Dart(0x80)=>{}
             Register::Dart(o)=>d.dart[o as usize/4]=value,
@@ -114,9 +123,14 @@ pub(crate) fn owner_ran(d:&Arc<Mutex<Device>>){let mut d=d.lock().unwrap();d.por
 /// The root port, the port registers and the owned SID as at the first claim (`Device::new`).
 /// Link training still runs (the release has not taken the link down).
 pub(crate) fn link_trained(d:&Arc<Mutex<Device>>)->bool{d.lock().unwrap().port[0x80/4]&1!=0}
-/// The link never reports going down when training stops.
+/// A secondary bus reset raises no link-down event on this link.
 pub(crate) fn link_stuck(d:&Arc<Mutex<Device>>){d.lock().unwrap().link_stuck=true}
-pub(crate) fn released_to_baseline(d:&Arc<Mutex<Device>>)->bool{let d=d.lock().unwrap();if d.port[0x80/4]&1!=0||d.port[0x100/4]&(1<<14)!=0{return false}let mut routes=vec![0;64];routes[17]=1;routes[18]=2;
+/// Clearing PORT_PERST_OFF does not hold the root port in reset.
+pub(crate) fn port_reset_ignored(d:&Arc<Mutex<Device>>){d.lock().unwrap().port_reset_ignored=true}
+/// The root port's reset holds, but the link shows neither an event nor its status bit clearing.
+pub(crate) fn reset_silent(d:&Arc<Mutex<Device>>){d.lock().unwrap().reset_silent=true}
+pub(crate) fn released_to_baseline(d:&Arc<Mutex<Device>>)->bool{let d=d.lock().unwrap();if d.port[0x80/4]&1!=0||d.port[0x100/4]&(1<<14)!=0||d.port[0x814/4]!=1{return false}
+ {let c=&d.config[&0];if c[6]!=0x10100||c[8]!=0xc100c000||c[9]!=0x1fff1||c[0x3c/4]&(1<<22)!=0{return false}}let mut routes=vec![0;64];routes[17]=1;routes[18]=2;
  d.config[&0][1]&0xffff==2&&[0x124,0x128,0x168].iter().all(|o|d.port[o/4]==0)&&(0..64).all(|i|d.port[(0x828+i*4)/4]==routes[i])
  &&d.dart[0xc00/4]&1==0&&d.dart[0x1000/4]==1&&d.dart[0x1400/4]==0}
 pub(crate) fn fail_store_after(d:&Arc<Mutex<Device>>,more:usize){let mut d=d.lock().unwrap();d.fail_store=Some(d.writes.len()+more)}

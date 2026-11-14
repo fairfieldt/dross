@@ -18,7 +18,7 @@ broker @services=view/desktop %rules/desktop=files:files
 native fsd @disk=block @root=service %writable=1 %files-root=/home %source-root=/home
 native unix-netd @ethernet=ethernet @netadmin=services @netready=ready %dns-server=10.0.2.3
 native oscar-session @display=display
-native oscar-launcher @services=services %start=terminal %source-path=/disk/home
+native oscar-launcher @services=services %start=terminal %source-path=/disk/home @module/oscar-browser-window=module/oscar-browser-window
 service oscar-tray @tray=tray @trayview=services
 sleep 604800000
 reboot
@@ -32,16 +32,16 @@ def configure(**options):
 
 
 class Mic(unittest.TestCase):
-    def test_the_default_desktop_never_names_the_microphone_grant(self):
-        # The kernel issues the AOP capsule only to a boot whose init.conf names it.
+    def test_every_image_has_the_microphones(self):
+        # No option leaves them out: the AOP owner and its capture service are in every image.
         text = configure()
-        self.assertNotIn('apple-aop', text)
-        self.assertNotIn('microphone', text)
+        self.assertIn('apple-aop', text)
+        self.assertIn('microphone:microphone', text)
         # The shell's `open` uses the same channel, so every image has it.
         self.assertEqual(text.count('@unix-grants=shell-grants'), 1)
 
     def test_service_starts_one_owner_with_the_broker_admin_and_both_rules(self):
-        text = configure(mic=True)
+        text = configure()
         [owner] = [l for l in text.splitlines() if 'apple-aop' in l]
         self.assertEqual(owner, 'service apple-aop @hardware/apple-aop=hardware @micadmin=services')
         self.assertLess(text.index('native fsd '), text.index(owner))
@@ -59,10 +59,10 @@ class Mic(unittest.TestCase):
         self.assertEqual(text.count('@unix-grants='), 1)
 
     def test_check_measures_directly_and_through_a_view_and_proves_a_plain_view_is_refused(self):
-        text = configure(mic=True, mic_check=1500)
+        text = configure(mic_check=1500)
         self.assertIn('service apple-aop @hardware/apple-aop=hardware @micadmin=services %mode=check %ms=1500 %verbose=1\n', text)
         self.assertIn('native mic-service-check @miccheck=view @micdenied=denied %ms=1500\n', text)
-        restart = configure(mic=True, mic_check=1500, mic_restart=True)
+        restart = configure(mic_check=1500, mic_restart=True)
         # The same build shipped to where init looks, then a second client after the restart.
         shipped = restart.index('cp /usr/lib/dross/modules/apple-aop /tmp/services/apple-aop')
         self.assertLess(restart.index('native mic-service-check @miccheck=view'), shipped)
@@ -75,7 +75,7 @@ class Mic(unittest.TestCase):
     def test_speakers_wifi_and_microphones_together_keep_every_rule_and_owner(self):
         # The daily-driver image has all three. Power, Wi-Fi and the microphone each edit the broker line;
         # speaker audio reaches the launcher and the tray by their own channels and leaves the broker alone.
-        text = configure(audio=True, wifi=True, mic=True)
+        text = configure()
         [broker] = [l for l in text.splitlines() if l.startswith('broker ')]
         rules = next(w for w in broker.split() if w.startswith('%rules/desktop=')).split('=', 1)[1].split(',')
         for rule in ['microphone:microphone', 'microphone/state:microphone', 'power:power', 'files:files']:
@@ -96,10 +96,10 @@ class Mic(unittest.TestCase):
         # init's capacities and move-only grants hold for the combined graph (the check every image build runs).
         sys.path.insert(0, str(HERE.parents[1] / 'user/init/tools'))
         import init_conf_check
-        for options in [dict(audio=True, wifi=True, mic=True), dict(audio=True, wifi=True, mic=True, mic_check=2000)]:
+        for options in [dict(), dict(mic_check=2000)]:
             self.assertEqual(init_conf_check.check(configure(**options)), [])
         # Either option alone gives the same broker rules as it does beside the other.
-        alone = next(l for l in configure(mic=True).splitlines() if l.startswith('broker '))
+        alone = next(l for l in configure().splitlines() if l.startswith('broker '))
         self.assertIn('%rules/desktop=' + ','.join(rules), alone)
 
 

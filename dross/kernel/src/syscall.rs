@@ -621,6 +621,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::EVENT_QUEUE_CREATE
         | sys::ACCOUNT_CREATE
         | sys::ACCOUNT_CHILD
+        | sys::PROCESS_ACCOUNT
         | sys::MEM_CREATE
         | sys::MEM_CREATE_IN
         | sys::MEM_PHYSICAL
@@ -784,7 +785,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     entry,
                     Entry::new(Object::Process(p.clone())),
                     Entry::new(Object::Thread(sched::current())),
-                    Entry::new(Object::Account(p.account.clone()))
+                    // The adapter funds the caller's work from it and keeps a copy (unixd duplicates it); never ends a job with it.
+                    Entry::with_rights(Object::Account(p.account.clone()), rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE)
                 ],
             )?;
             let status = crate::supervisor::adapter_status(&reply)?;

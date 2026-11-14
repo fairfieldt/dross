@@ -334,6 +334,15 @@ impl<'a> Hardware<'a> {
         self.records.retain(|old| !Rc::ptr_eq(old, record));
         Ok(())
     }
+    /// Fails the whole owner, saying where: every realm loses the GPU, so the first line must name the site.
+    #[track_caller]
+    fn fail(&mut self, error: Error) {
+        if self.failed.is_none() {
+            let site = core::panic::Location::caller();
+            println!("agx hardware: first unknown error={error:?} site={}:{}", site.file(), site.line());
+        }
+        self.failed = Some(error);
+    }
     #[track_caller]
     fn failure(&mut self, failure: execution::Failure) -> (Error, bool) {
         match failure {

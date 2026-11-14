@@ -79,7 +79,9 @@ do pairing, connections, power and Forget. The broker offers the service as
 pairs with and connects to nothing; `%mode=counts` where the radio may only
 receive, `counts.rs`: power on, one discovery, power off, the refusals of a
 backend that cannot pair or connect, and counts and signal strength only,
-never an address or a name). `server::answer` is the server's reply to one
+never an address or a name). From a shell, `bluetooth-scan` (`unix/probe/bluetooth-scan.c`) opens
+`/dev/bluetooth`, which asks the user through the launcher, runs one discovery
+and prints counts only. `server::answer` is the server's reply to one
 request, for host tests that go through the codec without a broker.
 
 ```

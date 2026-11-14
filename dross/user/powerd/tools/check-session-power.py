@@ -16,13 +16,16 @@ from module import compact
 from pack import pack
 
 CASES = {'menu-restart': 'Restart', 'menu-off': 'PowerOff', 'button': 'PowerOff', 'lid': 'PowerOff',
-         'lid-button': 'Restart', 'unix-poweroff': 'PowerOff', 'unix-reboot': 'Restart', 'stuck-end': 'Restart'}
+         'lid-button': 'Restart', 'unix-poweroff': 'PowerOff', 'unix-reboot': 'Restart', 'stuck-end': 'Restart',
+         'unix-reboot-disk': 'Restart'}
+E2FSPROGS = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work', type=Path, default=ROOT / 'target/session-power')
     parser.add_argument('--log', type=Path, help='directory for guest logs (default: WORK/logs)')
+    parser.add_argument('cases', nargs='*', choices=[[]] + list(CASES), help='cases to run (default: all)')
     args = parser.parse_args()
     work = args.work.resolve()
     logs = (args.log or work / 'logs').resolve()
@@ -33,7 +36,9 @@ def main():
     def run(*command, env=None):
         subprocess.run(command, cwd=ROOT, check=True, env={**os.environ, **(env or {})})
 
-    run('cargo', 'build', *common, '--target', 'aarch64-unknown-none', '-p', 'init', '-p', 'powerd', '-p', 'dross-unixd')
+    run('cargo', 'build', *common, '--target', 'aarch64-unknown-none', '-p', 'init', '-p', 'powerd', '-p', 'dross-unixd',
+        '-p', 'fsd', '--bin', 'init', '--bin', 'powerd', '--bin', 'unixd', '--bin', 'fsd')
+    run('cargo', 'build', *common, '--target', 'aarch64-unknown-none', '-p', 'virtiod', '--features', 'native', '--bin', 'virtiod')
     # The Unix root with BusyBox, as unix/build.py stages it.
     rootfs = ROOT / 'unix/target/aarch64/esp/modules/rootfs.tar'
     if not rootfs.is_file():
@@ -62,7 +67,7 @@ panic = "abort"
     inputs = work / 'inputs'
     inputs.mkdir(exist_ok=True)
     binaries = {}
-    for name in ['init', 'powerd', 'unixd', 'session-power-fixture']:
+    for name in ['init', 'powerd', 'unixd', 'fsd', 'virtiod', 'session-power-fixture']:
         binaries[name] = inputs / name
         binaries[name].write_bytes(compact((target / 'aarch64-unknown-none/release' / name).read_bytes()))
     run('cargo', 'build', *common, '--target', 'aarch64-unknown-none-softfloat', '-p', 'dross',
@@ -71,22 +76,37 @@ panic = "abort"
     run('python3', 'aarch64/image.py', str(target / 'aarch64-unknown-none-softfloat/release/dross'), str(image))
     failures = []
     for case, action in CASES.items():
+        if args.cases and case not in args.cases:
+            continue
         (inputs / 'case').write_text(case)
         bundle = inputs / f'{case}.bundle'
+        disk = case == 'unix-reboot-disk'
         pack(bundle, [('init', binaries['session-power-fixture']), ('production-init', binaries['init']), ('powerd', binaries['powerd']),
                       ('fixture', binaries['session-power-fixture']), ('case', inputs / 'case'),
-                      ('unixd', binaries['unixd']), ('rootfs.tar', rootfs)], include_entropy=False)
+                      ('unixd', binaries['unixd']), ('rootfs.tar', rootfs)]
+             + ([('virtiod', binaries['virtiod']), ('fsd', binaries['fsd'])] if disk else []), include_entropy=False)
         for cpus in [1, 4]:
             command = ['qemu-system-aarch64', '-machine', 'virt,gic-version=3', '-accel', 'hvf', '-cpu', 'host',
                        '-smp', str(cpus), '-m', '1G', '-kernel', str(image), '-initrd', str(bundle), '-nographic',
                        '-monitor', 'none', '-no-reboot', '-nic', 'none']
+            image_file = inputs / f'{case}-{cpus}.img'
+            if disk:
+                # A fresh journaled ext4 disk each run; the guest writes a file and syncs it before the session ends.
+                image_file.unlink(missing_ok=True)
+                tree = inputs / 'disk-tree'
+                tree.mkdir(exist_ok=True)
+                (tree / 'reboot.sh').write_text('echo written > /disk/written\nsync\nsleep 2\nreboot\n')
+                subprocess.run([str(E2FSPROGS / 'mkfs.ext4'), '-q', '-F', '-b', '4096', '-O', '^orphan_file,^metadata_csum_seed',
+                                '-d', str(tree), str(image_file), '64M'], check=True)
+                command += ['-global', 'virtio-mmio.force-legacy=false',
+                            '-drive', f'if=none,id=disk,format=raw,file={image_file}', '-device', 'virtio-blk-device,drive=disk']
             output = bytearray()
             started = time.monotonic()
             with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT) as child:
                 selector = selectors.DefaultSelector()
                 selector.register(child.stdout, selectors.EVENT_READ)
-                while time.monotonic() - started < (90 if case == 'stuck-end' else 30) and child.poll() is None:
+                while time.monotonic() - started < (90 if case in ('stuck-end', 'unix-reboot-disk') else 30) and child.poll() is None:
                     if selector.select(0.1):
                         output.extend(os.read(child.stdout.fileno(), 65536))
                 if child.poll() is None:
@@ -103,11 +123,26 @@ panic = "abort"
                 # init never asks: powerd acts after its bound, and the model SMC doesn't stop the guest.
                 wanted = [f'session-power CPU: {case} participant ', 'powerd: the session end did not finish in 60 s; Restart without it',
                           f'powerd: {action} status=CommandAcknowledged']
+            if disk:
+                # The platform restart cut the power; init's own exit never comes. What matters is the disk.
+                wanted = [f'powerd: {action} status=CommandAcknowledged', 'model SMC cuts the power',
+                          'power: disks finished in']
             missing = [marker for marker in wanted if marker not in text]
+            if disk:
+                header = subprocess.run([str(E2FSPROGS / 'dumpe2fs'), '-h', str(image_file)], capture_output=True, text=True).stdout
+                state = next((l.split(':', 1)[1].strip() for l in header.splitlines() if l.startswith('Filesystem state:')), '?')
+                features = next((l for l in header.splitlines() if l.startswith('Filesystem features:')), '')
+                print(f'{case} cpus={cpus}: disk state {state!r}{", needs_recovery" if "needs_recovery" in features else ""}', flush=True)
+                if state != 'clean' or 'needs_recovery' in features:
+                    missing.append('disk clean with no journal to replay')
+                debugfs = subprocess.run([str(E2FSPROGS / 'debugfs'), '-R', 'cat /written', str(image_file)],
+                                         capture_output=True, text=True).stdout
+                if 'written' not in debugfs:
+                    missing.append('the synced file on the disk')
             sequence = next((line for line in text.splitlines() if 'SMC sequence' in line), '')
             if not sequence.endswith('PASS'):
                 missing.append('sequence PASS')
-            if not missing and case != 'stuck-end' and text.find('system: exit requested') < text.find(acknowledged):
+            if not missing and case not in ('stuck-end', 'unix-reboot-disk') and text.find('system: exit requested') < text.find(acknowledged):
                 missing.append('kernel exit after the acknowledgement')
             print(f'{case} cpus={cpus}: {"PASS" if not missing else "FAIL " + repr(missing)}', flush=True)
             if missing:

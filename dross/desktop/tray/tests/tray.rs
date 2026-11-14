@@ -603,3 +603,10 @@ fn a_failing_service_keeps_its_last_answer_for_a_while_then_is_replaced() {
     assert_eq!(health.lost(HOLD_NS - 1), Some(7));
     assert_eq!(health.lost(HOLD_NS), None);
 }
+
+#[test]
+fn camera_icon_is_marked_live() {
+    let icon = icons::camera();
+    assert!(icon.contains(&0xa02020) && dark(&icon) > 20 && icon[255] == icons::FACE);
+    assert_ne!(icon, icons::microphone());
+}

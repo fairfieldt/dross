@@ -2,7 +2,7 @@
 //! The session state machine against a simulated ISP firmware: the three GPIO handshakes, the channel
 //! table, command acknowledgement, memory requests, buffer exchange at 30 frames a second, suspend.
 use apple_isp::{
-    ACK, BUFFER_RENDER, Buffer, CHANNEL_DESCRIPTION_BYTES, IMX558, MAGIC_READY, MAGIC_REQUEST, MESSAGE_BYTES, POOL_META,
+    ACK, BUFFER_RENDER, Buffer, CHANNEL_DESCRIPTION_BYTES, Controls, IMX558, MAGIC_READY, MAGIC_REQUEST, MESSAGE_BYTES, POOL_META,
     decode_buffers, encode_buffers,
     engine::{Block, CONTROL, Engine, Hw, Memory, Owner, POWER_SETS, RUN, STATUS},
     get32, get64,
@@ -21,6 +21,8 @@ struct Sim {
     now: u64,
     log: Vec<String>,
     next_iova: u64,
+    open: bool,
+    opens: u32,
     memory: Vec<(Memory, Vec<u8>)>,
     frames: Vec<(Memory, Vec<u8>)>,
     frame_maps: u32,
@@ -277,7 +279,22 @@ impl Hw for Sim {
     fn log(&mut self, line: &str) {
         self.log.push(line.into());
     }
+    fn open(&mut self) -> Result<(), String> {
+        assert!(!self.open, "the DMA group was taken twice");
+        self.open = true;
+        self.opens += 1;
+        Ok(())
+    }
+    fn close(&mut self) -> bool {
+        assert!(self.open && !self.running && self.frames.is_empty());
+        assert!((0..POWER_SETS as u64).all(|i| self.registers[&(Block::Power, i * 8)] >> 4 & 0xf == 0), "group given back powered");
+        self.open = false;
+        self.memory.clear();
+        self.next_iova = HEAP_TOP;
+        true
+    }
     fn allocate(&mut self, bytes: usize) -> Result<Memory, String> {
+        assert!(self.open, "allocated without the DMA group");
         let len = bytes.next_multiple_of(16384);
         let mut backing = vec![0u8; len];
         let memory = Memory { iova: self.next_iova, at: backing.as_mut_ptr() as u64, len };
@@ -311,7 +328,8 @@ fn calibration() -> Option<Vec<u8>> {
 
 fn off(engine: &mut Engine<Sim>) {
     assert!(!engine.running() && !engine.hw.running);
-    assert!((0..POWER_SETS as u64).all(|i| engine.hw.registers[&(Block::Power, i * 8)] & 0xff == 0), "a power domain is on");
+    assert!((0..POWER_SETS as u64).all(|i| engine.hw.registers.get(&(Block::Power, i * 8)).is_none_or(|w| w & 0xff == 0)), "a power domain is on");
+    assert!(!engine.hw.open && engine.hw.memory.is_empty(), "the DMA group is still taken");
     assert!(engine.hw.frames.is_empty() && engine.frames.is_empty());
     assert_eq!(engine.hw.frame_maps, engine.hw.frame_unmaps);
     assert!(engine.streaming.is_none());
@@ -356,15 +374,40 @@ fn two_sessions_stream_and_leave_the_camera_off() {
     assert!(engine.hw.log.iter().any(|l| l.contains("sensor 0x558, module SIM0001")));
     assert!(engine.hw.log.iter().any(|l| l.contains("session 1: streaming 1920x1080") && l.ends_with(", calibrated")));
 
-    let allocations = engine.hw.memory.len();
     engine.session_start(&IMX558[1]).unwrap();
+    let allocations = engine.hw.memory.len();
     assert_eq!(take(&mut engine, 5), [1, 2, 3, 4, 5]);
     engine.session_stop().unwrap();
     off(&mut engine);
-    // The second session reused the first's firmware memory and mapped fresh frames.
-    assert_eq!(engine.hw.memory.len(), allocations);
-    assert_eq!((engine.hw.frame_maps, engine.sessions), (2, 2));
+    // Each session took the DMA group again, with fresh firmware memory and frames.
+    assert!(allocations > 0);
+    assert_eq!((engine.hw.frame_maps, engine.sessions, engine.hw.opens), (2, 2, 2));
     assert!(!engine.hw.log.iter().any(|l| l.contains("session 2") && l.contains("module")));
+}
+
+#[test]
+fn controls_apply_at_start_and_change_a_running_session() {
+    let mut engine = Engine::new(Sim::new(), HEAP_TOP, 14, None);
+    engine.session_start(&IMX558[0]).unwrap();
+    let opcodes = |engine: &Engine<Sim>| engine.hw.commands.clone();
+    // Defaults: low light (15 frames a second floor), 60 Hz, scene white balance on; auto-exposure is already on.
+    let started = opcodes(&engine);
+    assert!(started.contains(&0x020a) && started.contains(&0x8212) && started.contains(&0x0b18));
+    assert!(!started.contains(&0x0200) && !started.contains(&0x0201));
+    let before = started.len();
+    engine.set_controls(Controls { auto_exposure: false, low_light: false, ..Controls::default() }).unwrap();
+    // Only what changed: the frame-rate floor and auto-exposure off.
+    assert_eq!(opcodes(&engine)[before..], [0x020a, 0x0201]);
+    assert!(engine.set_controls(Controls { flicker_hz: 55, ..Controls::default() }).is_err());
+    engine.session_stop().unwrap();
+    off(&mut engine);
+    // Kept for the next session, and sent without one.
+    let stopped = opcodes(&engine).len();
+    engine.set_controls(Controls { flicker_hz: 50, ..engine.controls }).unwrap();
+    assert_eq!(opcodes(&engine).len(), stopped);
+    engine.session_start(&IMX558[0]).unwrap();
+    assert!(opcodes(&engine)[stopped..].contains(&0x0201));
+    engine.session_stop().unwrap();
 }
 
 #[test]

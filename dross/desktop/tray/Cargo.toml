@@ -17,6 +17,7 @@ oscar-desktop = { path = "../core" }
 oscar-wifi-control = { path = "../../user/wifi-control" }
 powerd = { path = "../../user/powerd", default-features = false }
 audiod = { path = "../../user/audiod" }
+oscar-camera = { path = "../../user/camera" }
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi", optional = true }
 oscar-ui-native = { path = "../ui-native", optional = true }

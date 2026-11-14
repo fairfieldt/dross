@@ -7,7 +7,9 @@
 //! `%mode=fresh` keeps nothing of its own: the next run makes a new window and answers ESTALE to reads, writes and
 //! flushes until the client asks for it with INFO, as a provider that can't hand its window over must. Either way the
 //! window of the provider behind is handed on, as virtiod and usbd send theirs with the first INFO only. `%delay-ms=MS` holds
-//! each write that long first, so a test's restart lands while writes are in flight.
+//! each write that long first, so a test's restart lands while writes are in flight. `%mode=refuse` is apple-ans's
+//! restarted run: from the second run on it answers every request, INFO included, with ESTALE and touches nothing, so
+//! its client's disk stays failed until the machine resets.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -70,6 +72,22 @@ fn main(handle: Handle) -> i32 {
         return 1;
     };
     let handover = boot.value("mode") == Some("handover");
+    if boot.value("mode") == Some("refuse") && run.start() > 1 {
+        println!("block-relay: run {} refuses everything", run.start());
+        let Ok(wake) = sys::notify_create() else { return 1 };
+        let _ = sys::channel_bind(client, wake, 1);
+        if let Some(stop) = run.stop_channel() {
+            let _ = sys::channel_bind(stop, wake, 0);
+        }
+        let mut request = [0u8; 16];
+        while !run.stop_requested() {
+            while sys::channel_read(client, &mut request, &mut [], 0).is_ok() {
+                let _ = sys::channel_write(client, &ESTALE.to_le_bytes(), &[]);
+            }
+            let _ = sys::notify_wait(wake, sys::after_ms(100));
+        }
+        return 0;
+    }
     let delay = boot.value_u64("delay-ms").unwrap_or(0);
     // What the last run left, read through Reader (counted and typed where the runtime checks handoffs): whether it
     // handed its own window over, the window of the provider behind, then its own.

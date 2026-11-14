@@ -30,3 +30,10 @@ path = "src/bin/oscar-launcher.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "oscar-jobcheck"
+path = "src/bin/oscar-jobcheck.rs"
+required-features = ["native"]
+test = false
+bench = false

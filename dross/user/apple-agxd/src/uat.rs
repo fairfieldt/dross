@@ -423,8 +423,25 @@ impl<M: Memory> Tables<M> {
         Ok((self.child(table, l2, 3)?.ok_or(Error::NotFound)?, l3))
     }
 
+    /// The leaf table that holds `address`'s leaf, if its tables exist: what `lookup_with` reads through.
+    fn leaf_table(&self, address: GpuVa, lower: u64) -> Result<Option<u64>, Error> {
+        let (mut table, l2, _) = self.start_with(address, lower)?;
+        let indices = address.indices();
+        if indices[0] == 0 {
+            let Some(child) = self.child(table, indices[1], 2)? else {
+                return Ok(None);
+            };
+            table = child;
+        }
+        self.child(table, l2, 3)
+    }
+
     fn verify_runs(&self, runs: &[PteRun], lower: u64) -> Result<(), Error> {
         self.validate_runs(runs, lower)?;
+        // The same words as a lookup per page, but the leaf table is found once per 32 MiB it covers: every bind
+        // proves the VM's whole mapping three times, at about 1.5 ms each for a browser
+        // (results/servo-network/hallow-6834bded2-browser24).
+        let mut cached: Option<(u64, Option<u64>)> = None;
         for run in runs {
             for offset in (0..run.bytes).step_by(PAGE as usize) {
                 let va = protocol(GpuVa::new(run.address.raw() + offset))?;
@@ -435,7 +452,20 @@ impl<M: Memory> Tables<M> {
                     va.indices()[0] == 0,
                 ))?
                 .bits();
-                if self.lookup_with(va, lower)? != expected {
+                let key = va.raw() >> 25;
+                let table = match cached {
+                    Some((cached_key, table)) if cached_key == key => table,
+                    _ => {
+                        let table = self.leaf_table(va, lower)?;
+                        cached = Some((key, table));
+                        table
+                    }
+                };
+                let word = match table {
+                    Some(table) => self.memory.read64(table, va.indices()[3] as u64 * 8)?,
+                    None => 0,
+                };
+                if word != expected {
                     return Err(Error::AccessDenied);
                 }
             }
@@ -1193,6 +1223,13 @@ impl Uat {
             let (physical, level) = (field(from.u64())?, field(from.u64())?);
             memory.block(physical, 0, PAGE)?;
             pages.push(TablePage { physical, level: u8::try_from(level).map_err(|_| Error::InvalidArgs)? });
+        }
+        // The preflight followed only the granted tables: each link it found out of them must be a page handed over.
+        for &child in &preflight.owned_links[..preflight.owned_link_count] {
+            if !pages.iter().any(|page| page.physical == child) {
+                println!("agx uat: adopted tables link {child:#x}, which no handed-over table page is");
+                return Err(Error::AccessDenied);
+            }
         }
         let (lower, upper_l2) = (field(from.u64())?, field(from.u64())?);
         if !pages.iter().any(|page| page.physical == lower) || !pages.iter().any(|page| page.physical == upper_l2) {

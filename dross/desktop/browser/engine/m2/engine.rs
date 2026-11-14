@@ -72,9 +72,14 @@ impl Worker {
                     timings: Timings::default(),
                 };
                 let result = engine.run(&reader, &waker, &stop);
+                // Each shutdown step is logged, so a close that hangs shows where.
+                let stopping = Instant::now();
+                let step = |what: &str| println!("browser: shutdown {what} ms={}", stopping.elapsed().as_millis());
+                step("engine loop ended");
                 clipboard.shutdown();
                 engine.tabs.shutdown(&engine.state.seat);
                 let contexts = engine.tabs.take_contexts();
+                step("tabs closed");
                 engine.timings.report();
                 drop(engine);
                 servo.start_shutting_down();
@@ -84,8 +89,10 @@ impl Worker {
                     servo.spin_event_loop();
                     waker.0.wait(Duration::from_millis(1));
                 }
+                step("servo shut down");
                 drop(servo);
                 drop(clipboard);
+                step("servo dropped");
                 for context in contexts {
                     assert_eq!(
                         Rc::strong_count(&context),
@@ -95,6 +102,7 @@ impl Worker {
                     context.make_current().expect("final tab context current");
                     drop(context);
                 }
+                step("contexts dropped");
                 // Returning is the real JS engine/context destruction boundary.
                 result
             })?;

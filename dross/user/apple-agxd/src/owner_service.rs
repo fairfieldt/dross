@@ -148,7 +148,12 @@ fn run(
         // Each retirement attempt advances one firmware round trip. During a stop every pass tries, so the realms of
         // a busy desktop retire within its deadline (results/apple-m2/m2-gpu/agxd-restart/slot-20261113-1949: five
         // realms, 1143 buffers, two not retired in 4 s at one attempt per 10 ms).
-        if stopping.is_some() || now >= next_retirement {
+        // Each retirement attempt advances one firmware round trip, and a retiring realm holds the one exclusive
+        // operation, so other realms' calls wait behind it and fail after DRAIN_NS. While a realm awaits
+        // retirement every pass tries: at one attempt per 10 ms, Quake's realm took 4.8 s and the browser's and
+        // another realm's Submits failed (results/apple-m2/servo-network/hallow-9bf999d21-browser-cache).
+        let retiring = broker.peers().any(|peer| peer.state == State::Quarantined);
+        if stopping.is_some() || retiring || now >= next_retirement {
             next_retirement = now.saturating_add(10_000_000);
             let mut candidates = [None; crate::service::MAX_CONNECTIONS];
             for (entry, peer) in candidates.iter_mut().zip(broker.peers()) {
@@ -243,6 +248,8 @@ fn run(
             || broker.has_pending_work()
             || broker.peers().any(|peer| peer.state == State::Quarantined);
         let wait = match (irq.is_some(), busy) {
+            // Not every round trip of a retirement is known to raise the mailbox interrupt: poll as a polling build would.
+            _ if retiring => BUSY_POLL_NS,
             (true, true) => IRQ_BUSY_NS,
             (true, false) => IRQ_IDLE_NS,
             (false, true) => BUSY_POLL_NS,

@@ -47,6 +47,12 @@ static GRAPHICS: dross_rt::Lock<alloc::vec::Vec<(&'static str, Handle, Handle)>>
 static RESTART_REASON: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(dross_rt::abi::restart::NORMAL);
 /// `reboot CHANNEL` / `poweroff CHANNEL`: init's end of powerd's `system` route, used once the disks finish.
 static PLATFORM_POWER: dross_rt::Lock<Option<(powerd::system::Action, Handle)>> = dross_rt::Lock::new(None);
+/// The system resource, for finishing the disks partway through a session end (finish_disks).
+static SYSTEM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// The disks have been finished for this session end: nothing more is written, and they are marked clean.
+static DISKS_FINISHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Before a platform reset, the graphics drain runs once: its result, once known (0 none yet, 1 drained, 2 not).
+static PLATFORM_DRAIN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 
 fn main(boot: Handle) -> i32 {
@@ -62,6 +68,7 @@ fn main(boot: Handle) -> i32 {
         println!("{text}");
     }
     let system = b.handle("resource/system").expect("system resource");
+    SYSTEM.store(system.0, core::sync::atomic::Ordering::Relaxed);
     let ioport = b.handle("resource/ioport");
 
     let mut ok = true;
@@ -504,7 +511,47 @@ fn main(boot: Handle) -> i32 {
 /// to save, and the disks time to finish before powerd stops waiting (60 s).
 const DRAIN_BEFORE_RESET_MS: u64 = 20_000;
 /// Stop applications and presentation before asking gpud to prove DMA drain.
+/// Finishes the disks once per session end (the kernel asks the Unix server to unmount every disk, bounded), logged
+/// before and after: the kernel log is the only record once they are finished. True if they finished.
+fn finish_disks(why: &str) -> bool {
+    use core::sync::atomic::Ordering;
+    if DISKS_FINISHED.load(Ordering::Relaxed) {
+        return true;
+    }
+    println!("power: finishing the disks {why}");
+    let started = sys::clock();
+    match sys::system_prepare_exit(Handle(SYSTEM.load(Ordering::Relaxed))) {
+        Ok(()) => {
+            println!("power: disks finished in {} ms", (sys::clock() - started) / 1_000_000);
+            DISKS_FINISHED.store(true, Ordering::Relaxed);
+            true
+        }
+        Err(e) => {
+            println!("power: disks did not finish ({e:?})");
+            false
+        }
+    }
+}
+
 fn drain_graphics() -> bool {
+    use core::sync::atomic::Ordering;
+    // Before a platform reset the drain runs once. The session end calls it at the `reboot` line and again at the
+    // exit; a second full budget for owners that already failed to prove their drain pushed the disks past powerd's
+    // bound, and powerd restarted without them (#272: both disks needed journal replay).
+    if PLATFORM_POWER.with(|p| p.is_some()) {
+        match PLATFORM_DRAIN.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        let drained = drain_graphics_once();
+        PLATFORM_DRAIN.store(if drained { 1 } else { 2 }, Ordering::Relaxed);
+        return drained;
+    }
+    drain_graphics_once()
+}
+
+fn drain_graphics_once() -> bool {
     GRAPHICS.with(|owners| {
         // There is no AGX whole-owner stop/firmware proof yet. Refuse before
         // stopping any other graphics owner; an idle client graph or process
@@ -547,7 +594,15 @@ fn drain_graphics() -> bool {
                 println!("graphics shutdown: the oscar-launcher service stopped its programs and exited");
             }
         }
+        // The programs have ended (or the reset will end them): the disks finish now, before the display and GPU
+        // owners, whose drains can take the rest of powerd's bound and write nothing to a disk.
+        if platform_reset && !owners.iter().any(|(name, process, _)| *name == "oscar-launcher" && process.0 != 0) {
+            finish_disks("once the programs have stopped, before the graphics owners");
+        }
         for kind in ["oscar-launcher", "oscar-session", "trashcan", "gpud"] {
+            if platform_reset && kind == "oscar-session" {
+                finish_disks("once the programs have stopped, before the graphics owners");
+            }
             for (name, process, control) in owners.iter_mut().filter(|(name, process, _)| *name == kind && process.0 != 0) {
                 let command: &[u8] = if kind == "gpud" { &1u32.to_le_bytes() } else { b"stop" };
                 // Driver channel-close cleanup is asynchronous. Busy may be
@@ -630,14 +685,11 @@ fn restart_for(system: Handle, reason: u64) {
 /// still running afterwards, the kernel's own exit path follows.
 fn platform_power(system: Handle, action: powerd::system::Action, channel: Handle) {
     use powerd::restart::{Reply, Request, Status, REPLY_BYTES};
-    // Logged before and after: the kernel log is the only record once the disks are finished.
-    println!("power: finishing the disks before the platform {action:?}");
-    let started = sys::clock();
-    if let Err(e) = sys::system_prepare_exit(system) {
-        println!("power: disks did not finish ({e:?}); no platform {action:?}");
+    let _ = system;
+    if !finish_disks(&alloc::format!("before the platform {action:?}")) {
+        println!("power: no platform {action:?}");
         return;
     }
-    println!("power: disks finished in {} ms", (sys::clock() - started) / 1_000_000);
     let request = Request { epoch: sys::clock().max(1), deadline: sys::after_ms(1900) };
     let route = action.route();
     let status = sys::channel_write(channel, &request.encode(route), &[]).and_then(|()| {

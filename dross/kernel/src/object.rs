@@ -70,6 +70,8 @@ impl Entry {
             Object::Memory(m) if m.is_normal_noncached() => rights::ALL & !rights::EXECUTE
                 & if m.writable() { rights::ALL } else { !rights::WRITE },
             Object::Memory(m) if !m.writable() => rights::ALL & !rights::WRITE,
+            // SIGNAL on an account ends everything charged within it (ACCOUNT_TERMINATE): only PROCESS_ACCOUNT gives it.
+            Object::Account(_) => rights::ALL & !rights::SIGNAL,
             _ => rights::ALL,
         };
         Self::with_rights(object, r)

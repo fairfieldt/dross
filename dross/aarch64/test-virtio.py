@@ -61,9 +61,29 @@ def disk(work):
     return image
 
 
+# A disk's fsd with its ready channel and init's wait for it: since unixd refuses a look into a mount nobody serves yet
+# (EAGAIN, 7fae890f2), a script on /disk may start only once fsd serves it.
+DISK_READY = 'channel fsready\n'
+def served(fsd_line):
+    return fsd_line.rstrip('\n') + ' @fsready=ready\nrequire fsready 60000 7265616479\n'
+
+
+def clean(image, phase):
+    """A boot ended by init.conf's `reboot` must leave its disk finished: marked clean, nothing in the journal to replay.
+    (A disk the session end skipped needs replay at the next mount: #272 on hallow.)"""
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    header = subprocess.run([str(sbin / 'dumpe2fs'), '-h', str(image)], capture_output=True, text=True).stdout
+    state = next((l.split(':', 1)[1].strip() for l in header.splitlines() if l.startswith('Filesystem state:')), '?')
+    features = next((l for l in header.splitlines() if l.startswith('Filesystem features:')), '')
+    if state != 'clean' or 'needs_recovery' in features:
+        raise RuntimeError(f'{phase}: the reboot left the disk {state!r}'
+                           f'{" with a journal to replay" if "needs_recovery" in features else ""}')
+
+
 def block(work, accel):
     image = disk(work)
-    start = 'channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk') + 'native fsd @disk=block @root=service %writable=1\n'
+    start = 'channel disk\n' + DISK_READY + 'mount root /disk\n' + VIRTIOD.format(extra='@disk=disk') \
+        + served('native fsd @disk=block @root=service %writable=1')
     for phase in ['write', 'verify']:
         guest = Guest(work, start + f'check /bin/busybox 0 sh /disk/test/{phase}.sh\nreboot\n', disk=image, accel=accel)
         try:
@@ -71,6 +91,7 @@ def block(work, accel):
         finally:
             guest.close()
         shutil.copy(guest.log, work / f'{phase}.log')
+        clean(image, f'disk {phase}')
         print(f'ok disk {phase}', flush=True)
     # The filesystem as Linux's tools see it, after the guest's journal commits.
     e2fsck = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin')) / 'e2fsck'
@@ -86,8 +107,8 @@ def formatted(work, accel):
     image = work / 'blank.img'
     image.write_bytes(os.urandom(256 << 20))
     uuid = '5427c868-97ce-40d8-8ada-0cab94b35737'
-    start = 'channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
-    fsd = f'native fsd @disk=block @root=service %uuid={uuid}'
+    start = 'channel disk\n' + DISK_READY + 'mount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    fsd = f'native fsd @disk=block @root=service @fsready=ready %uuid={uuid}'
     boots = [
         ('format', ' %writable=1 %format=1', ['mkdir /disk/formatted', 'cp /etc/os-release /disk/formatted/os-release']),
         ('read-only', '', ['test -f /disk/formatted/os-release', 'cmp /etc/os-release /disk/formatted/os-release']),
@@ -95,12 +116,14 @@ def formatted(work, accel):
     ]
     for phase, options, commands in boots:
         checks = ''.join(f'check /bin/busybox 0 {command}\n' for command in commands)
-        guest = Guest(work, start + fsd + options + '\n' + checks + 'reboot\n', disk=image, accel=accel)
+        guest = Guest(work, start + fsd + options + '\nrequire fsready 60000 7265616479\n' + checks + 'reboot\n',
+                      disk=image, accel=accel)
         try:
             guest.finish(120)
         finally:
             guest.close()
         shutil.copy(guest.log, work / f'{phase}.log')
+        clean(image, f'format {phase}')
         made = b'format: new ext4 filesystem' in guest.output
         if made != (phase == 'format'):
             raise RuntimeError(f'{phase}: format ran {made}; see {work / (phase + ".log")}')
@@ -121,8 +144,8 @@ def relabelled(work, accel):
     image = work / 'blank.img'
     image.write_bytes(os.urandom(256 << 20))
     old, new = '5427c868-97ce-40d8-8ada-0cab94b35737', '1fe568c6-a67c-41f2-b572-c20e9a12f582'
-    start = 'channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
-    fsd = 'native fsd @disk=block @root=service'
+    start = 'channel disk\n' + DISK_READY + 'mount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    fsd = 'native fsd @disk=block @root=service @fsready=ready'
     boots = [
         ('format', f' %writable=1 %format=1 %uuid={old}', ['mkdir /disk/old', 'cp /etc/os-release /disk/old/file'],
          b"format: new ext4 filesystem 'DROSSDATA'"),
@@ -138,12 +161,15 @@ def relabelled(work, accel):
     for phase, options, commands, expected in boots:
         before = hashlib.sha256(image.read_bytes()).hexdigest()
         checks = ''.join(f'check /bin/busybox 0 {command}\n' for command in commands)
-        guest = Guest(work, start + fsd + options + '\n' + checks + 'reboot\n', disk=image, accel=accel)
+        # A refused disk never reports ready (and init counts a wait that fails): only boots with checks wait for it.
+        ready = 'require fsready 60000 7265616479\n' if commands else ''
+        guest = Guest(work, start + fsd + options + '\n' + ready + checks + 'reboot\n', disk=image, accel=accel)
         try:
             guest.finish(120)
         finally:
             guest.close()
         shutil.copy(guest.log, work / f'{phase}.log')
+        clean(image, f'relabel {phase}')
         if expected not in guest.output:
             raise RuntimeError(f'{phase}: no {expected.decode()!r}; see {work / (phase + ".log")}')
         if phase in ('label-other', 'replace-wrong') and hashlib.sha256(image.read_bytes()).hexdigest() != before:
@@ -636,10 +662,11 @@ def tray(work, accel):
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '160', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel wifiadmin\nchannel poweradmin\nchannel netadmin\n'
             'channel ethernet\nchannel netready\nchannel shot\nchannel shotnet\nchannel disk\nchannel fsadmin\nmount root /disk\n'
-            'channel audiocontrol\nchannel micadmin\nchannel tray\nchannel trayview\n'
+            'channel audiocontrol\nchannel micadmin\nchannel tray\nchannel trayview\nchannel camadmin\nchannel camview\n'
             'broker @wifiadmin=admin/wifi @poweradmin=admin/power @netadmin=admin/net @fsadmin=admin/files @micadmin=admin/microphone '
             '@services=view/desktop %rules/desktop=net/connect:network,files:files '
-            '@trayview=view/tray %rules/tray=wifi/control:wifi,power:power,net/connect:network,files:files,microphone/state:microphone\n'
+            '@trayview=view/tray %rules/tray=wifi/control:wifi,power:power,net/connect:network,files:files,microphone/state:microphone,camera/status:camera '
+            '@camadmin=admin/camera @camview=view/check %rules/check=camera:camera,camera/status:camera\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display @ethernet=ethernet %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             + 'native fsd @disk=block @root=service @fsadmin=services %writable=1 %files-root=/home\n'
@@ -647,11 +674,13 @@ def tray(work, accel):
             'service tray-power-fake @poweradmin=services %percent=82 %charging=1\n'
             'native tray-volume-fake @audiocontrol=control\n'
             'native tray-mic-fake @micadmin=services MICROPHONE\n'
+            'native camera-fake @camadmin=services\n'
             'native unix-netd @ethernet=ethernet @netadmin=services @netready=ready @shotnet=native/listen %dhcp=1\n'
             f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @tray=tray @shot=screenshot %app=none {session}\n'
             'native oscar-screenshot @shot=windowd @shotnet=network %port=5999\n'
             f'native oscar-launcher @launch=windowd @services=services {fonts}\n'
             f'service oscar-tray @tray=tray @trayview=services @audiocontrol=volume {fonts}\n'
+            'CAMERA'
             'SHIP'
             'sleep 3000000\nreboot\n')
     modules = [('serviced', NATIVE / 'serviced'), ('wifi-fake', NATIVE / 'wifi-fake'), 
@@ -659,11 +688,12 @@ def tray(work, accel):
                ('unix-netd', UNIX / 'native/aarch64-unknown-none/release/unix-netd'),
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-tray',
                                                      'tray-power-fake', 'tray-volume-fake', 'tray-mic-fake', 'oscar-screenshot']],
+               ('camera-fake', NATIVE / 'camera-fake'), ('camera-check', NATIVE / 'camera-check'),
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
-    def boot(microphone='', ship=''):
+    def boot(microphone='', ship='', camera=''):
         # In the first session nothing uses the microphone; in the second something does for a while. In the third
         # the Unix side's shell ships a new tray.
-        return Guest(work, conf.replace(' MICROPHONE', microphone).replace('SHIP', ship), accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
+        return Guest(work, conf.replace(' MICROPHONE', microphone).replace('SHIP', ship).replace('CAMERA', camera), accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
                      arguments=['-qmp', f'unix:{qmp_path},server,nowait',
                                 '-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
                                 '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device',
@@ -840,13 +870,27 @@ def tray(work, accel):
         guest.close()
         shutil.copy(guest.log, work / 'serial-1.log')
         # The next session starts in that zone: the setting is in the user's files.
-        guest = boot(' %start-ms=40000 %for-ms=8000')
+        # And, once the microphone is done with, a program streams from the camera for a while.
+        # A program streams from the camera from the start, for about 20 s; later something captures from a microphone.
+        guest = boot(' %start-ms=45000 %for-ms=8000', camera='native camera-check @camview=view %frames=600\n')
         # Every icon is up before this session's pictures: the wired one waits for its address.
-        for marker in [b'tray: time zone Asia/Kolkata', b'tray: wired Some(Wired { up: true', b'tray: volume Some', b'tray: battery Some']:
+        for marker in [b'tray: time zone Asia/Kolkata', b'tray: wired Some(Wired { up: true', b'tray: volume Some', b'tray: battery Some',
+                       b'tray: camera in use']:
             guest.wait_for(marker, 90)
-        quiet = settle('the desktop again')
-        shot('next-session')
+        streaming = settle('the camera indicator')
+        shot('camera-in-use')
         print('ok the time zone is kept for the next session', flush=True)
+        # The camera indicator: there only while a program streams, between volume and battery.
+        guest.wait_for(b'tray: camera not in use', 60)
+        quiet = settle('the camera indicator gone', streaming)
+        shot('next-session')
+        if icon(streaming, 3) == icon(quiet, 3) or icon(streaming, 4) != icon(quiet, 3):
+            raise RuntimeError('the camera indicator is not between volume and battery')
+        if b'tray: camera in use' in guest.output[guest.output.rfind(b'tray: camera not in use'):]:
+            raise RuntimeError('the camera indicator came back after the stream ended')
+        if b'camera-check: camera off after its client left' not in guest.output:
+            raise RuntimeError('camera-check did not finish; see the log')
+        print('ok the camera indicator shows only while a program streams', flush=True)
         # The microphone indicator: there only while something captures, between volume and battery.
         if b'tray: microphone\n' not in guest.output.replace(b'\r', b'') or b'tray: microphone in use' in guest.output:
             raise RuntimeError('the microphone service was not reached, or something already captures')
@@ -856,6 +900,8 @@ def tray(work, accel):
         shot('microphone-in-use')
         if icon(live, 3) == icon(quiet, 3) or icon(live, 4) != icon(quiet, 3):
             raise RuntimeError('the microphone indicator is not between volume and battery')
+        if icon(live, 3) == icon(streaming, 3):
+            raise RuntimeError('the microphone indicator looks like the camera\'s')
         guest.wait_for(b'tray-mic-fake: stopped', 20)
         guest.wait_for(b'tray: microphone not in use', 10)
         after = settle('the indicator gone', live)
@@ -1096,27 +1142,35 @@ def shell_mic(work, accel):
 def shell_open(work, accel):
     """The shell's `open APP` (desktop/oscar/open.sh): unixd's /dev/open/APP asks the launcher on `unix-grants`, and the
     launcher starts the app in the session as a click would. `open notepad` starts Notepad and exits 0; an app not in
-    the list exits 1. Needs oscar-notepad built for aarch64-unknown-none beside the session and launcher."""
+    the list exits 1, and so does an argument to an app that takes none (only the browser takes one, a URL). Needs oscar-notepad built for aarch64-unknown-none beside the session and launcher."""
     session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     home = work / 'disk-root'
     (home / 'home').mkdir(parents=True)
+    # Notepad shipped to the disk, with the record ship.py writes: the launcher starts it rather than the image's, and
+    # says which build it ran.
+    version = re.search(r'pub const VERSION: u16 = (\d+);', (ROOT / 'desktop/core/src/protocol.rs').read_text())[1]
+    shipped = home / 'oscar/bin' / version / 'oscar-notepad'
+    shipped.parent.mkdir(parents=True)
+    shutil.copy(DESKTOP / 'oscar-notepad', shipped)
+    shipped.with_name('oscar-notepad.source').write_text('0123abcd 1700000000\n')
     for script in ['open', 'close']:
         shutil.copy(ROOT / f'desktop/oscar/{script}.sh', home / script)
         (home / script).chmod(0o755)
     (home / 'run.sh').write_text('echo shellopen: asking\n'
                                  'sh /disk/open notepad; echo shellopen: notepad exit=$?\n'
                                  'sh /disk/open nosuchapp; echo shellopen: nosuchapp exit=$?\n'
+                                 'sh /disk/open notepad https://example.com/a?b; echo shellopen: notepad url exit=$?\n'
                                  'sleep 3; sh /disk/close notepad; echo shellopen: close notepad exit=$?\n'
                                  'sh /disk/close notepad; echo shellopen: close again exit=$?\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel disk\nchannel fsadmin\nchannel fsready\n'
             'mount root /disk\n'
-            'broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files\n'
+            'broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files,programs:files\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
-            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home\n'
+            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home %programs-root=/oscar\n'
             'require fsready 60000 7265616479\n'
             f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
             f'native oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants @module/oscar-notepad=module/oscar-notepad {fonts}\n'
@@ -1129,9 +1183,13 @@ def shell_open(work, accel):
                   arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
                              '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
     try:
-        for line in [b'shellopen: asking', b'launcher: open notepad from a shell', b'launcher: started oscar-notepad',
+        for line in [b'shellopen: asking', b'launcher: open notepad from a shell',
+                     f'launcher: started oscar-notepad from disk (0123abcd, shipped at 1700000000, {shipped.stat().st_size} bytes)'.encode(),
                      b'shellopen: notepad exit=0', b'launcher: open nosuchapp from a shell', b'no such app',
                      b"open: nosuchapp is not in the launcher's list", b'shellopen: nosuchapp exit=1',
+                     # An argument reaches the launcher whole (slashes and all), and an app that takes none refuses it.
+                     b'launcher: notepad takes no such argument', b'open: notepad doesn\'t take "https://example.com/a?b"',
+                     b'shellopen: notepad url exit=1',
                      b'launcher: close oscar-notepad from a shell', b'launcher: closed oscar-notepad',
                      b'shellopen: close notepad exit=0', b'close: notepad is not running', b'shellopen: close again exit=1']:
             guest.wait_for(line, 90)
@@ -1140,6 +1198,102 @@ def shell_open(work, accel):
         guest.close()
         shutil.copy(guest.log, work / 'serial.log')
 
+
+def session_end(work, accel):
+    """The session's end with the launcher as an init `service`, as the one desktop graph runs it, and nothing an app
+    started left running on any path. Each started app is a job (the account it is charged to): oscar-jobcheck leaves a
+    child behind as it exits (`jobleave`), or stays and won't close (`jobstay`), and only its job can end the child.
+    The launcher ends the child when the app exits, ends the app with its child when `close` has to force it, and at
+    the session's end stops Notepad and a running `jobstay` with its child, then exits 0, which init reports as a clean
+    stop. Each child says it runs every half second: none may go on after the launcher says it ended it."""
+    session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    home = work / 'disk-root'
+    (home / 'home').mkdir(parents=True)
+    for script in ['open', 'close']:
+        shutil.copy(ROOT / f'desktop/oscar/{script}.sh', home / script)
+        (home / script).chmod(0o755)
+    (home / 'run.sh').write_text('sleep 2\n'
+                                 'sh /disk/open jobleave; echo jobtest: leave exit=$?\n'
+                                 'sleep 3; sh /disk/open jobstay; echo jobtest: stay exit=$?\n'
+                                 'sleep 2; sh /disk/close jobstay; echo jobtest: close stay exit=$?\n'
+                                 'sleep 2; sh /disk/open jobstay; echo jobtest: stay again exit=$?\n')
+    apps = work / 'apps.conf'
+    apps.write_text('notepad oscar-notepad native 720x800 - Notepad\n'
+                    'jobleave oscar-jobcheck native 200x100 - Jobleave\n'
+                    'jobstay oscar-jobstay native 200x100 - Jobstay\n')
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel disk\nchannel fsadmin\nchannel fsready\n'
+            'mount root /disk\n'
+            'broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files\n'
+            + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
+                                   '%width=$display-width %height=$display-height %stride=$display-stride')
+            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home\n'
+            'require fsready 60000 7265616479\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
+            'service oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants @module/apps.conf=apps '
+            '@module/oscar-notepad=module/oscar-notepad @module/oscar-jobcheck=module/oscar-jobcheck '
+            '@module/oscar-jobstay=module/oscar-jobstay @module/oscar-jobcheck=grant/oscar-jobcheck/image '
+            f'@module/oscar-jobcheck=grant/oscar-jobstay/image @module/apps.conf=grant/oscar-jobstay/stay {fonts} %start=notepad\n'
+            'start /bin/busybox sh /disk/run.sh\n'
+            'sleep 30000\nreboot\n')
+    modules = [('serviced', NATIVE / 'serviced'), ('apps.conf', apps), ('oscar-jobstay', DESKTOP / 'oscar-jobcheck'),
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-notepad', 'oscar-jobcheck']],
+               *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
+    guest = Guest(work, conf, accel=accel, modules=modules, disk=image,
+                  arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
+                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
+    try:
+        for line in [b'launcher: started oscar-notepad',
+                     b'jobcheck: leaving the child running', b'jobtest: leave exit=0',
+                     b'launcher: oscar-jobcheck ended, leaving 1 of its processes running; ending them',
+                     b'jobcheck: staying, and not closing when asked', b'jobtest: stay exit=0',
+                     b'launcher: oscar-jobstay did not close in time; ending it and all it started',
+                     b'launcher: closed oscar-jobstay', b'jobtest: close stay exit=0', b'jobtest: stay again exit=0',
+                     b'launcher: oscar-jobstay ended, leaving 1 of its processes running; ending them',
+                     b'graphics shutdown: the oscar-launcher service stopped its programs and exited',
+                     b'service oscar-launcher: exited with 0']:
+            guest.wait_for(line, 90)
+            print(f'ok {line.decode()}', flush=True)
+        time.sleep(2)
+        text = bytes(guest.output)
+        if b'did not exit normally after stop' in text or b'still has processes running' in text:
+            raise RuntimeError(f'session-end: the launcher\'s stop was not clean; see {work / "serial.log"}')
+        # The orphan check: each child ran, and stopped once the launcher ended it (one line may already be on its way).
+        children = [int(pid) for pid in re.findall(rb'jobcheck: started child (\d+)', text)]
+        ends = [m.end() for m in re.finditer(rb'(ended, leaving 1 of its processes running; ending them|ending it and all it started)', text)]
+        if len(children) != 3 or len(ends) != 3:
+            raise RuntimeError(f'session-end: {len(children)} children started, {len(ends)} ended; see {work / "serial.log"}')
+        for pid, end in zip(children, ends):
+            running = re.findall(rb'jobcheck: child %d running' % pid, text)
+            after = re.findall(rb'jobcheck: child %d running' % pid, text[end:])
+            if not running or len(after) > 1:
+                raise RuntimeError(f'session-end: child {pid} ran {len(running)} times, {len(after)} after it was ended')
+            print(f'ok child {pid}: ran, and stopped when its job was ended', flush=True)
+        print('ok session-end: no app left anything running, and the service launcher exited 0', flush=True)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
+
+def jobs(work, accel):
+    """Jobs from accounts (abi PROCESS_ACCOUNT, ACCOUNT_TERMINATE, ACCOUNT_PROCESSES): user/job-test, given its own image,
+    checks the refusals (a shared account's job, a third party's, a parent's; an account handle with no kill
+    authority), a grandchild ended with its job, a job that keeps spawning ended by one terminate, and a process that
+    never started counted, ended and seen to exit. Needs job-test built for aarch64-unknown-none beside init."""
+    conf = 'native-check job-test 0 @module/job-test=image\nreboot\n'
+    guest = Guest(work, conf, accel=accel, modules=[('job-test', NATIVE / 'job-test')])
+    try:
+        guest.wait_for(b'job-test: PASS', 120)
+        text = bytes(guest.output)
+        for line in re.findall(rb'job-test: (?:ok|FAIL) [^\r\n]*', text):
+            print(line.decode(), flush=True)
+        if b'job-test: FAIL' in text:
+            raise RuntimeError(f'jobs: a check failed; see {work / "serial.log"}')
+        print('ok jobs: refusals, grandchildren, spawning jobs and unstarted processes', flush=True)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
 
 def unclean(work, accel):
     """An unclean stop must never strand the data disk. A session that appends and syncs as logd does, with a file held
@@ -1171,8 +1325,8 @@ echo unclean: written
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(root)], check=True,
                    stdout=subprocess.DEVNULL)
-    start = 'channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
-    guest = Guest(work, start + 'native fsd @disk=block @root=service %writable=1\nstart /bin/busybox sh /disk/test/churn.sh\n',
+    start = 'channel disk\n' + DISK_READY + 'mount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    guest = Guest(work, start + served('native fsd @disk=block @root=service %writable=1') + 'start /bin/busybox sh /disk/test/churn.sh\n',
                   disk=image, accel=accel)
     try:
         guest.wait_for(b'churn: writing', 120)
@@ -1186,7 +1340,7 @@ echo unclean: written
     print('killed mid-write: ' + '; '.join(unclean_state), flush=True)
     before = hashlib.sha256(image.read_bytes()).hexdigest()
     for phase, options, script in [('read-only', '', 'read'), ('writable', ' %writable=1', 'write')]:
-        guest = Guest(work, start + 'native fsd @disk=block @root=service' + options + '\n'
+        guest = Guest(work, start + served('native fsd @disk=block @root=service' + options)
                       + f'check /bin/busybox 0 sh /disk/test/{script}.sh\nreboot\n', disk=image, accel=accel)
         try:
             guest.finish(120)
@@ -1195,6 +1349,8 @@ echo unclean: written
         shutil.copy(guest.log, work / f'{phase}.log')
         if phase == 'read-only' and hashlib.sha256(image.read_bytes()).hexdigest() != before:
             raise RuntimeError('the read-only boot changed the disk')
+        if phase == 'writable':
+            clean(image, 'unclean: writable boot after the kill')
         print(f'ok unclean: {phase} boot after the kill', flush=True)
     result = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(image)], capture_output=True, text=True)
     if result.returncode != 0:
@@ -1207,9 +1363,11 @@ def provider_restart(work, accel):
     20 ms so the restart lands among them. `handover`: the next run keeps the window and serves at once under a new
     generation. `fresh`: it makes a new window and refuses everything but INFO until fsd asks again, which fsd must do,
     remounting; writing from the old window would put the new run's memory on the disk. Either way a file copied after
-    the restart reads back exactly at the next boot, and the host's e2fsck finds the disk clean."""
+    the restart reads back exactly at the next boot, and the host's e2fsck finds the disk clean. `fresh-read`: as
+    `fresh`, read-only and idle, with only a file's data to read after the restart (its metadata cached before): the
+    ESTALE on a data read alone must make fsd ask again (hallow, usb-crash-274)."""
     sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
-    for mode in ('handover', 'fresh'):
+    for mode in ('handover', 'fresh', 'fresh-read'):
         run = work / mode
         root = run / 'disk-root'
         (root / 'test').mkdir(parents=True)
@@ -1234,25 +1392,41 @@ test "$(sha256sum /disk/test/copy | cut -d' ' -f1)" = "{digest}" && echo relay-t
 ''')
         (root / 'test/read.sh').write_text(f'''test "$(sha256sum /disk/test/copy | cut -d' ' -f1)" = "{digest}" && echo relay-test: read back
 ''')
+        (root / 'test/copy').write_bytes(payload)
+        (root / 'test/restart-read.sh').write_text(f'''ls -l /disk/test/copy
+sleep 2
+/usr/bin/initctl restart block-relay && echo relay-test: restarted
+i=0
+until test "$(sha256sum /disk/test/copy 2>/dev/null | cut -d' ' -f1)" = "{digest}"; do
+  i=$((i + 1)); [ $i -gt 300 ] && {{ echo relay-test: the disk never came back; exit 1; }}
+  sleep 0.1
+done
+echo relay-test: copied after the restart
+''')
         image = run / 'disk.img'
         subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(root)], check=True,
                        stdout=subprocess.DEVNULL)
-        start = 'channel disk\nchannel relayed\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
-        relay = f'service block-relay @disk=upstream @relayed=client %mode={mode} %delay-ms=20\n'
+        start = 'channel disk\nchannel relayed\nchannel fsready\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+        relay = f'service block-relay @disk=upstream @relayed=client %mode={mode.removesuffix("-read")} %delay-ms=20\n'
         modules = [('block-relay', NATIVE / 'block-relay')]
-        guest = Guest(run, start + relay + 'native fsd @relayed=block @root=service %writable=1\n'
-                      'start /bin/busybox sh /disk/test/writer.sh\ncheck /bin/busybox 0 sh /disk/test/restart.sh\nreboot\n',
-                      disk=image, accel=accel, modules=modules)
+        if mode == 'fresh-read':
+            lines = 'native fsd @relayed=block @root=service @fsready=ready\nwait fsready 60000\ncheck /bin/busybox 0 sh /disk/test/restart-read.sh\nreboot\n'
+        else:
+            lines = ('native fsd @relayed=block @root=service @fsready=ready %writable=1\nwait fsready 60000\n'
+                     'start /bin/busybox sh /disk/test/writer.sh\ncheck /bin/busybox 0 sh /disk/test/restart.sh\nreboot\n')
+        guest = Guest(run, start + relay + lines, disk=image, accel=accel, modules=modules)
         try:
             guest.finish(180)
         finally:
             guest.close()
         shutil.copy(guest.log, run / 'restart.log')
+        # The session's own `reboot`, after the provider restarted under the mount: the disk must still finish.
+        clean(image, f'provider-restart {mode}')
         output = guest.output
         for needed in (b'relay-test: restarted', b'block-relay: run 2', b'relay-test: copied after the restart'):
             if needed not in output:
                 raise RuntimeError(f'{mode}: no {needed.decode()!r}; see {run}/restart.log')
-        if mode == 'fresh':
+        if mode.startswith('fresh'):
             if b'window asked for again, mounted again' not in output:
                 raise RuntimeError(f'fresh: fsd did not map the new window; see {run}/restart.log')
             if b'a new window' not in output.split(b'block-relay: run 2', 1)[1][:200]:
@@ -1261,7 +1435,7 @@ test "$(sha256sum /disk/test/copy | cut -d' ' -f1)" = "{digest}" && echo relay-t
             if b"the last run's window" not in output.split(b'block-relay: run 2', 1)[1][:200]:
                 raise RuntimeError(f'handover: run 2 did not take the window over; see {run}/restart.log')
         print(f'ok provider-restart {mode}: written across the restart', flush=True)
-        guest = Guest(run, start + 'native fsd @disk=block @root=service\ncheck /bin/busybox 0 sh /disk/test/read.sh\nreboot\n',
+        guest = Guest(run, start + 'native fsd @disk=block @root=service @fsready=ready\nwait fsready 60000\ncheck /bin/busybox 0 sh /disk/test/read.sh\nreboot\n',
                       disk=image, accel=accel)
         try:
             guest.finish(120)
@@ -1274,6 +1448,63 @@ test "$(sha256sum /disk/test/copy | cut -d' ' -f1)" = "{digest}" && echo relay-t
         if result.returncode != 0:
             raise RuntimeError(f'{mode}: e2fsck: ' + result.stdout + result.stderr)
         print(f'ok provider-restart {mode}: read back, e2fsck clean', flush=True)
+
+
+def failed_mount(work, accel):
+    """A machine reset with one disk whose provider refuses everything (apple-ans after a restart, as #272 tested on
+    hallow) and one healthy disk: the healthy disk must still finish (clean, no journal to replay), and the failed one
+    must not hold the reset up. block-relay %mode=refuse serves the second disk; after `initctl restart block-relay`
+    every request on it is ESTALE until the reset."""
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    healthy, failing = work / 'healthy-root', work / 'failing-root'
+    (healthy / 'test').mkdir(parents=True)
+    failing.mkdir()
+    (healthy / 'test/failed.sh').write_text('''echo first > /disk/test/first
+echo first > /second/first
+sync
+/usr/bin/initctl restart block-relay && echo failed-test: provider restarted
+sleep 1
+echo after > /second/after 2>/dev/null; sync
+echo after > /disk/test/after
+sync
+echo failed-test: rebooting
+''')
+    images = []
+    for name, tree in (('healthy', healthy), ('failing', failing)):
+        image = work / f'{name}.img'
+        subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(tree)], check=True,
+                       stdout=subprocess.DEVNULL)
+        images.append(image)
+    conf = ('channel disk\nchannel disk2\nchannel relayed\nchannel fsready\nchannel fsready2\n'
+            'mount root /disk\nmount second /second\n'
+            + VIRTIOD.format(extra='@disk=disk @disk2=disk2')
+            + 'native fsd @disk=block @root=service @fsready=ready %writable=1\n'
+            'service block-relay @disk2=upstream @relayed=client %mode=refuse\n'
+            'native fsd @relayed=block @second=service @fsready=ready2 %writable=1\n'
+            'require fsready 60000 7265616479\nrequire fsready2 60000 7265616479\n'
+            'check /bin/busybox 0 sh /disk/test/failed.sh\nreboot\n')
+    conf = conf.replace('@fsready=ready2', '@fsready2=ready')
+    # QEMU's virt machine puts the device added last at the lowest transport, which virtiod finds first and gives
+    # @disk: so the healthy image goes second on the command line.
+    guest = Guest(work, conf, disk=images[1], disk2=images[0], accel=accel, modules=[('block-relay', NATIVE / 'block-relay')])
+    try:
+        guest.wait_for(b'failed-test: rebooting', 120)
+        rebooting = time.monotonic()
+        guest.finish(120)
+        took = time.monotonic() - rebooting
+    finally:
+        guest.close()
+    shutil.copy(guest.log, work / 'failed-mount.log')
+    for needed in (b'failed-test: provider restarted', b'refuses a new window (-116): staying failed'):
+        if needed not in guest.output:
+            raise RuntimeError(f'failed-mount: no {needed.decode()!r}; see {work}/failed-mount.log')
+    lines = [line for line in guest.output.decode(errors='replace').splitlines() if 'vfs:' in line]
+    print(f'failed-mount: reset {took:.1f} s after the script; ' + '; '.join(lines), flush=True)
+    clean(images[0], 'failed-mount: the healthy disk')
+    debugfs = subprocess.run([str(sbin / 'debugfs'), '-R', 'cat /test/after', str(images[0])], capture_output=True, text=True).stdout
+    if 'after' not in debugfs:
+        raise RuntimeError('failed-mount: what the healthy disk took after the other failed is not on it')
+    print('ok failed-mount: the healthy disk finished clean beside a refused one', flush=True)
 
 
 def layout(work, accel):
@@ -1457,8 +1688,8 @@ def main():
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'desktop': desktop,
-             'unclean': unclean, 'provider-restart': provider_restart,
-             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
+             'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
+             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

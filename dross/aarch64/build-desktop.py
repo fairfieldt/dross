@@ -45,6 +45,10 @@ def main():
     args = parser.parse_args()
     if bool(args.browser) != bool(args.browser_roots):
         parser.error('--browser and --browser-roots go together')
+    # Every hallow image carries the whole catalog: its base is never built without the browser.
+    if args.platform == 'hallow' and not args.browser:
+        parser.error('a hallow base carries the whole catalog: give --browser ELF (desktop/browser/tools/build-m2.py '
+                     '--bin oscar-browser-window) and --browser-roots PEM')
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
         parser.error('--source-sha must be a full lowercase Git SHA')
     if not os.environ.get('MESA') or not os.environ.get('QUAKE_DATA'):
