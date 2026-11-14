@@ -88,6 +88,8 @@ pub enum Order {
 #[derive(Clone)]
 pub struct Status {
     pub name: String,
+    /// The program it runs; several services may share one.
+    pub program: String,
     pub state: State,
     pub starts: u64,
     /// The current run is a shipped build.
@@ -230,7 +232,10 @@ impl Capsule {
 }
 
 pub struct Service {
+    /// The service's name: `%service=NAME`, or the program's.
     pub name: String,
+    /// The program's name, the basename of the line's first word.
+    pub program: String,
     /// The program in the boot image, if there is one.
     pub built_in: Option<Handle>,
     pub shipped: Option<String>,
@@ -400,7 +405,7 @@ impl Service {
         for (key, value) in &self.values {
             boot = boot.value(key, value);
         }
-        if !self.values.iter().any(|(key, _)| key == "program") { boot = boot.value("program", &self.name); }
+        if !self.values.iter().any(|(key, _)| key == "program") { boot = boot.value("program", &self.program); }
         let process = boot.value("service-start", &format!("{start}")).send().and_then(|channel| {
             match &self.unix {
                 Some(unix) => unix.spawn(image, channel),
@@ -589,7 +594,7 @@ pub fn start(service: Service) -> Option<usize> {
     let pause = sys::notify_create().expect("service pause");
     let queue = sys::event_queue_create(4).ok();
     let id = TABLE.with(|table| {
-        table.push(Status { name: name.clone(), state: State::Waiting, starts: 0, shipped: false, pid: 0, last: None, held: false,
+        table.push(Status { name: name.clone(), program: service.program.clone(), state: State::Waiting, starts: 0, shipped: false, pid: 0, last: None, held: false,
             stop_ms: service.stop_ms, order: Order::None, pause, queue });
         table.len() - 1
     });

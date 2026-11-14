@@ -28,10 +28,13 @@ native service-check %write-capsule=1 @hardware/check=capsule @done=done
 wait done 10000
 service service-check %exit-first=1 %handoff-pages=100 @hardware/check=capsule
 service boot-shipped %exit-first=1 %shipped=/service-check.shipped
+service pair %service=pair-a
+service pair %service=pair-b
 sleep 8000
 check /bin/busybox 0 sh /ship-service-check.sh
 sleep 9000
 check /bin/busybox 0 sh /ship-zero.sh
+check /bin/busybox 0 sh /ship-pair.sh
 sleep 9000
 reboot
 '''
@@ -52,16 +55,19 @@ def main():
     script = b'mkdir -p /tmp/services && cp /service-check.shipped /tmp/services/service-check && /usr/bin/initctl restart service-check\n'
     # The same build with one zero byte after it: its pages are identical, but it is a different file.
     zero = b'cp /service-check.zero /tmp/services/service-check && /usr/bin/initctl restart service-check\n'
+    # One program on two lines with their own names: one build, restarted on both by the program's name.
+    pair = b'cp /service-check.shipped /tmp/services/pair && /usr/bin/initctl restart pair\n'
     with tarfile.open(rootfs, 'a', format=tarfile.USTAR_FORMAT) as archive:
         for name, data in [('service-check.shipped', program.read_bytes()), ('ship-service-check.sh', script),
-                           ('service-check.zero', program.read_bytes() + b'\0'), ('ship-zero.sh', zero)]:
+                           ('service-check.zero', program.read_bytes() + b'\0'), ('ship-zero.sh', zero),
+                           ('ship-pair.sh', pair)]:
             entry = tarfile.TarInfo(name)
             entry.mode, entry.size = 0o755, len(data)
             archive.addfile(entry, io.BytesIO(data))
     # boot-shipped: a build already shipped at boot runs from the start; one that fails at once gives way to the
     # built-in, for good.
     modules = [('rootfs.tar', rootfs), ('serviced', guest.NATIVE / 'serviced'), ('service-check', program),
-               ('boot-shipped', program)]
+               ('boot-shipped', program), ('pair', program)]
     machine = guest.Guest(work, CONF, modules=modules, rootfs=False)
     try:
         machine.wait_for(b'service-check: start 4', 90)
@@ -87,6 +93,8 @@ def main():
         'service-check: start 3, handoff "from start 2" with 100 handles, page intact',
         'service service-check: start 4, shipped',
         'service-check: start 4, handoff "from start 3" with 100 handles, page intact',
+        'service pair-a: start 2, shipped',
+        'service pair-b: start 2, shipped',
         'service boot-shipped: start 1, shipped',
         'service boot-shipped: the shipped build failed at its start; the next start runs the built-in',
         'service boot-shipped: start 2\r',

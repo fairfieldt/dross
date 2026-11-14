@@ -22,6 +22,10 @@ A driver or service that must be replaceable runs from an init `service` line (u
   original. A move-only grant (`@!NAME=`) cannot belong to a service; init refuses the line.
 - When the process exits, for any reason, init starts it again with the same grants; a run that ends within
   five seconds of starting waits five seconds first.
+- A service is named after its program, or `%service=NAME` (not passed on) where one program runs on several
+  lines (apple-usbd's PD watcher and two ports). initctl and the log use that name; the shipped build stays the
+  program's, and `initctl restart PROGRAM` restarts every line running it. init_conf_check refuses two service
+  lines with one name.
 - A new build at `/tmp/services/NAME` (or `%shipped=PATH`) replaces the running one at `initctl restart NAME`,
   which `ship.py --restart` runs after writing the file: init asks the program to stop and starts the file. Init
   looks at the shipped path only when it starts a run, so an idle machine has no timer for it; it tells builds
