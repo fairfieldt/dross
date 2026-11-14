@@ -396,10 +396,12 @@ static int q_on_read(void *buf,uint64_t at,uint32_t n){
 static int check_superblock(const struct ext4_sblock *sb,int readonly,int replayed){
     if(to_le16(sb->magic)!=0xef53 || to_le32(sb->log_block_size)>2)return ENOTSUP;
     uint32_t compat=to_le32(sb->features_compatible),inc=to_le32(sb->features_incompatible),ro=to_le32(sb->features_read_only);
-    /* orphan_file can be ignored only for clean, read-only filesystems without
-     * ORPHAN_PRESENT. Writable mounts continue to use the classic orphan chain. */
+    /* A read-only mount reads what is there, as Linux does on a read-only device: an unclean state (a stop that never
+     * unmounted, with the journal already checkpointed) or orphans waiting for cleanup (files deleted while open, by a
+     * stop mid-session) don't stop it; the orphans stay for the next writable mount, which cleans them up. Refusing
+     * left every read-only desktop unbootable after one unclean stop (hallow, 2026-11-14). Writable mounts use the
+     * classic orphan chain. */
     if(compat&~(EXT4_FCOM_HAS_JOURNAL|EXT4_FCOM_EXT_ATTR|EXT4_FCOM_RESIZE_INODE|EXT4_FCOM_DIR_INDEX|0x1000u))return ENOTSUP;
-    if(readonly && (compat&0x1000u) && ((replayed==0 && !(to_le16(sb->state)&EXT4_SUPERBLOCK_STATE_VALID_FS)) || to_le32(sb->last_orphan) || (ro&0x10000u)))return EROFS;
     if(inc&~(EXT4_SUPPORTED_FINCOM|EXT4_FINCOM_RECOVER))return ENOTSUP;
     if(ro&~EXT4_SUPPORTED_FRO_COM)return ENOTSUP;
     if(replayed==2 && inc&EXT4_FINCOM_RECOVER)return EIO;
