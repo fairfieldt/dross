@@ -243,26 +243,20 @@ impl Aop {
         if self.streaming {
             self.stop();
         }
-        // Ask each endpoint, then RTKit, to stop; none of it is needed for the halt that follows. On hallow
-        // endpoint 0x20 never acknowledges a shutdown (results/apple-m2/mic/restart-1).
-        let mut unanswered = Vec::new();
-        for index in 0..afk::ENDPOINTS {
-            let ep = afk::FIRST_ENDPOINT + index;
-            if !self.endpoints[index as usize].started {
-                continue;
-            }
-            self.rt.send(ep, afk::SHUTDOWN);
-            let until = sys::after_ms(200);
-            while !self.endpoints[index as usize].stopped && sys::clock() < until {
-                if self.work().is_err() {
-                    break;
-                }
-                pause();
-            }
-            if !self.endpoints[index as usize].stopped {
-                unanswered.push(ep);
-            }
+        // Ask each endpoint, then RTKit, to stop; none of it is needed for the halt that follows. On hallow no
+        // endpoint acknowledges a shutdown (results/apple-m2/mic/restart-2).
+        let started: Vec<u8> = (0..afk::ENDPOINTS).filter(|i| self.endpoints[*i as usize].started).collect();
+        for index in &started {
+            self.rt.send(afk::FIRST_ENDPOINT + index, afk::SHUTDOWN);
         }
+        let until = sys::after_ms(200);
+        while started.iter().any(|i| !self.endpoints[*i as usize].stopped) && sys::clock() < until {
+            if self.work().is_err() {
+                break;
+            }
+            pause();
+        }
+        let unanswered = started.iter().filter(|i| !self.endpoints[**i as usize].stopped).count();
         // The AP side quiesced, then the AOP asleep (Linux apple_rtkit_shutdown).
         let mut asleep = true;
         for (kind, state) in [(0xbu64, 0x10u16), (6, 0x01)] {
@@ -274,8 +268,8 @@ impl Aop {
             }
             asleep &= (if kind == 6 { self.rt.iop } else { self.rt.ap }) == state;
         }
-        if !unanswered.is_empty() || !asleep {
-            println!("aop: halting without a full shutdown (endpoints unanswered {unanswered:x?}, asleep {asleep})");
+        if self.verbose || !asleep {
+            println!("aop: halting; {unanswered} of {} endpoints did not acknowledge, RTKit asleep {asleep}", started.len());
         }
         w(asc, 0x44, r(asc, 0x44) & !0x10);
         if r(asc, 0x44) & 0x10 != 0 {
@@ -482,6 +476,71 @@ fn report(meter: &level::Meter, elapsed_ms: u64) {
     }
 }
 
+/// The AOP's memory before its first start, in RAM of this owner's.
+struct Pristine {
+    memory: Handle,
+    at: u64,
+    words: u64,
+}
+impl Pristine {
+    fn map(memory: Handle, size: u64) -> Result<Self> {
+        let at = sys::vm_map(memory, 0, size, 0, vm::READ | vm::WRITE).map_err(|e| alloc::format!("memory image: {e:?}"))?;
+        Ok(Self { memory, at, words: size / 4 })
+    }
+    fn take(nub: u64, size: u64) -> Result<Self> {
+        let memory = sys::mem_create(size, 0).map_err(|e| alloc::format!("memory image: {e:?}"))?;
+        let image = Self::map(memory, size)?;
+        for word in 0..image.words {
+            // SAFETY: inside this owner's new mapping.
+            unsafe { ((image.at + word * 4) as *mut u32).write(io::read32(nub + word * 4)) };
+        }
+        Ok(image)
+    }
+    fn adopt(memory: Handle, size: u64) -> Result<Self> {
+        if sys::mem_size(memory).map_err(|e| alloc::format!("memory image: {e:?}"))? != size {
+            fail!("the handed-over memory image is the wrong size")
+        }
+        Self::map(memory, size)
+    }
+    /// Puts the image back; how many words differed.
+    fn restore(&self, nub: u64) -> u64 {
+        let mut changed = 0;
+        for word in 0..self.words {
+            // SAFETY: inside the image's mapping.
+            let saved = unsafe { ((self.at + word * 4) as *const u32).read() };
+            if io::read32(nub + word * 4) != saved {
+                io::write32(nub + word * 4, saved);
+                changed += 1;
+            }
+        }
+        io::device_fence();
+        changed
+    }
+}
+
+/// Boot arguments, patched in the AOP's SRAM before it starts.
+fn patch_bootargs(nub: u64, nub_size: u64, verbose: bool) -> Result<()> {
+    let (offset, size) = (r(nub, bootargs::OFFSET) as u64, r(nub, bootargs::SIZE) as usize);
+    if size == 0 || size > bootargs::MAX || offset + size as u64 > nub_size {
+        fail!("boot arguments at {offset:#x}+{size:#x} are outside the AOP's memory")
+    }
+    let mut blob: Vec<u8> = (0..size as u64).map(|i| io::read8(nub + offset + i)).collect();
+    if verbose {
+        let keys: Vec<String> = bootargs::keys(&blob).iter().map(|(k, n)| alloc::format!("{}:{n}", String::from_utf8_lossy(k))).collect();
+        println!("aop: boot arguments at {offset:#x}, {size} bytes: {}", keys.join(" "));
+    }
+    let found = bootargs::patch(&mut blob, &bootargs::T8112).map_err(|e| alloc::format!("boot arguments: {e:?}"))?;
+    if found != bootargs::T8112.len() {
+        fail!("boot arguments: {found} of {} keys present", bootargs::T8112.len())
+    }
+    for (i, byte) in blob.iter().enumerate() {
+        io::write8(nub + offset + i as u64, *byte);
+    }
+    io::device_fence();
+
+    Ok(())
+}
+
 fn run(boot: &Bootstrap) -> Result<()> {
     let Some(hardware) = boot.handle("hardware") else { fail!("no hardware grant") };
     let Ok(d) = Bootstrap::read(hardware) else { fail!("hardware descriptor unreadable") };
@@ -502,7 +561,9 @@ fn run(boot: &Bootstrap) -> Result<()> {
     let (mailbox, _) = map("mailbox")?;
     let (nub, nub_size) = map("nub")?;
     let (admac, _) = map("admac")?;
-    if r(asc, 0x44) & 0x10 != 0 {
+    let mut supervisor = Service::from(boot);
+    let found_running = r(asc, 0x44) & 0x10 != 0;
+    if found_running {
         // The last owner ended without stopping it. The kernel disabled its DART streams then, so it has had
         // no memory to reach; halt it, and it boots afresh below like one iBoot left stopped.
         println!("aop: found the AOP running; halting it");
@@ -515,24 +576,23 @@ fn run(boot: &Bootstrap) -> Result<()> {
     let space = DmaSpace::platform(authority, device, 16384).map_err(|e| alloc::format!("AOP DART: {e:?}"))?;
     let verbose = boot.value_u64("verbose") == Some(1);
 
-    // Boot arguments, patched in the AOP's SRAM before it starts.
-    let (offset, size) = (r(nub, bootargs::OFFSET) as u64, r(nub, bootargs::SIZE) as usize);
-    if size == 0 || size > bootargs::MAX || offset + size as u64 > nub_size {
-        fail!("boot arguments at {offset:#x}+{size:#x} are outside the AOP's memory")
-    }
-    let mut blob: Vec<u8> = (0..size as u64).map(|i| io::read8(nub + offset + i)).collect();
-    if verbose {
-        let keys: Vec<String> = bootargs::keys(&blob).iter().map(|(k, n)| alloc::format!("{}:{n}", String::from_utf8_lossy(k))).collect();
-        println!("aop: boot arguments at {offset:#x}, {size} bytes: {}", keys.join(" "));
-    }
-    let found = bootargs::patch(&mut blob, &bootargs::T8112).map_err(|e| alloc::format!("boot arguments: {e:?}"))?;
-    if found != bootargs::T8112.len() {
-        fail!("boot arguments: {found} of {} keys present", bootargs::T8112.len())
-    }
-    for (i, byte) in blob.iter().enumerate() {
-        io::write8(nub + offset + i as u64, *byte);
-    }
-    io::device_fence();
+    // The AOP's memory as iBoot loaded it. A firmware that has run does not start again from the memory it
+    // left (results/apple-m2/mic/restart-2), so the image is kept from before the first start, handed from
+    // run to run, and put back before every later one.
+    let handed = supervisor.handoff().and_then(|handoff| handoff.handles.first().copied());
+    let pristine = match handed {
+        Some(memory) => {
+            let image = Pristine::adopt(memory, nub_size)?;
+            println!("aop: memory image restored, {} words had changed", image.restore(nub));
+            Some(image)
+        }
+        None if !found_running && supervisor.start() <= 1 => Some(Pristine::take(nub, nub_size)?),
+        None => {
+            println!("aop: no memory image from before the first start; this start may fail");
+            None
+        }
+    };
+    patch_bootargs(nub, nub_size, verbose)?;
 
     let mut rt = Rtkit::new(mailbox, Some(space), (0, 0));
     rt.syslog = verbose;
@@ -556,7 +616,6 @@ fn run(boot: &Bootstrap) -> Result<()> {
     println!("aop: running, {} services, audio ready after {} ms", aop.services.len(), (sys::clock() - start) / 1_000_000);
     aop.configure()?;
     println!("aop: microphones configured, off");
-    let supervisor = Service::from(boot);
     // The checks run once a boot, not again after each restart.
     if boot.value("mode") == Some("check") && supervisor.start() <= 1 {
         let ms = boot.value_u64("ms").unwrap_or(2000).min(5000);
@@ -571,6 +630,10 @@ fn run(boot: &Bootstrap) -> Result<()> {
             let start = sys::clock();
             aop.shutdown(asc)?;
             let stopped = sys::clock();
+            if let Some(image) = &pristine {
+                println!("aop: memory image restored, {} words had changed", image.restore(nub));
+            }
+            patch_bootargs(nub, nub_size, verbose)?;
             aop.boot(asc)?;
             aop.configure()?;
             println!(
@@ -604,6 +667,12 @@ fn run(boot: &Bootstrap) -> Result<()> {
     let start = sys::clock();
     aop.shutdown(asc)?;
     println!("aop: stopped for a restart in {} ms", (sys::clock() - start) / 1_000_000);
+    // The image goes to the next run, which puts it back before starting the AOP.
+    if let Some(image) = &pristine {
+        if let Err(error) = supervisor.stopped(&[], &[image.memory]) {
+            println!("aop: memory image not handed over: {error:?}");
+        }
+    }
     Ok(())
 }
 

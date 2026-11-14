@@ -123,14 +123,15 @@ channels = ["channel miccheck", "channel micdenied"]
 broker = "@miccheck=view/miccheck %rules/miccheck=microphone:microphone,microphone/state:microphone @micdenied=view/micdenied %rules/micdenied=files:files,net/connect:network"
 services = ["native mic-service-check @miccheck=view @micdenied=denied %ms={mic_ms}"]
 
-# Then a restart as ship.py --restart does it: the same build shipped, init stops the running owner and starts the
-# shipped one, and a second client measures again.
+# Then a restart as ship.py --restart does it: the same build shipped and `initctl restart`, so init stops the
+# running owner and starts the shipped one, and a second client measures again.
 [features.mic-restart]
 requires = ["mic-check"]
 channels = ["channel miccheck2"]
 broker = "@miccheck2=view/miccheck2 %rules/miccheck2=microphone:microphone,microphone/state:microphone"
 services = ["check /bin/busybox 0 sleep 16", "check /bin/busybox 0 mkdir -p /tmp/services",
-            "check /bin/busybox 0 cp /{root_prefix}apple-aop /tmp/services/apple-aop", "check /bin/busybox 0 sleep 8",
+            "check /bin/busybox 0 cp /{root_prefix}apple-aop /tmp/services/apple-aop",
+            "check /usr/bin/initctl 0 restart apple-aop", "check /bin/busybox 0 sleep 8",
             "native mic-service-check @miccheck2=view %ms={mic_ms}"]
 
 # The internal display service.
