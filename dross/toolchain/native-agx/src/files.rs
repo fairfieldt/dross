@@ -12,7 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CLOSE_NS: u64 = 1_000_000_000;
+/// How long a file's final close may take, its destroy requests included. Retiring a queue serializes firmware
+/// round trips in agxd and took up to about 0.9 s at a session end on hallow, where 1 s for the whole close ran
+/// out mid-QueueDestroy and windowd kept custody instead of exiting
+/// (results/apple-m2/session/run-274-6834bded/kmsg-follow-boot4.log, 379.8-380.3 s).
+const CLOSE_NS: u64 = 8_000_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
