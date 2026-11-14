@@ -10,7 +10,10 @@
 //!   A burst of 8 pairs, 2 s apart, when the second link comes up, when a link is suspect, or when a single pair
 //!   disagrees with what is believed; the move is decided on the burst. Otherwise one pair now and then, only when netd
 //!   is awake anyway: every 1 minute doubling to 10 while neither is avoided, every 10 s doubling to 2 minutes while one
-//!   is, to see it recover. Only a burst sets a wakeup, and a burst ends.
+//!   is, to see it recover. Only a burst sets a wakeup, and a burst ends. Bursts after a link's first are at least 30 s
+//!   apart, the gap doubling to 10 minutes while they change nothing; going back to the preferred link takes two clean
+//!   bursts in a row (on hallow's old usbd, wired answered in 1 ms busy and 100 ms idle, and bursts every 25-35 s
+//!   flipped new connections back and forth: results/net-perf-2045/slot-280).
 use alloc::vec::Vec;
 use dross_rt::sys;
 use oscar_netstack3_engine::{Endpoint, Engine, Error, Family, IpEndpoint, SocketId, TcpSample};
@@ -25,6 +28,11 @@ const PASSIVE_EVERY: u64 = 2 * SECOND;
 /// Idle pairs: (first interval, longest) while neither link is avoided, and while one is.
 const IDLE: (u64, u64) = (60 * SECOND, 600 * SECOND);
 const AVOIDING: (u64, u64) = (10 * SECOND, 120 * SECOND);
+/// Bursts after the first: at least this far apart, the gap doubling up to the second each time one changes nothing.
+const BURST_GAP: (u64, u64) = (30 * SECOND, 600 * SECOND);
+/// Clean bursts in a row before new connections go back to the preferred link: one bad burst moves them off at once,
+/// but a link that is slow only now and then (or one a lucky moment flatters) mustn't flip them back and forth.
+const CLEAN_TO_RETURN: u32 = 2;
 const NAMES: [&str; 2] = ["eth0", "eth1"];
 
 #[derive(Default)]
@@ -106,6 +114,11 @@ pub struct Health {
     /// A pair has gone and its answers are awaited.
     pair_out: bool,
     avoided: Option<usize>,
+    /// Clean bursts in a row while a link is avoided.
+    clean: u32,
+    /// No burst before this, but for a link coming up; and the gap that set it.
+    burst_after: u64,
+    burst_gap: u64,
     both: bool,
     passive_at: u64,
     /// Each connection's counts when last looked at.
@@ -119,6 +132,9 @@ impl Default for Health {
             mode: Mode::Idle { next: 0, interval: IDLE.0 },
             pair_out: false,
             avoided: None,
+            clean: 0,
+            burst_after: 0,
+            burst_gap: BURST_GAP.0,
             both: false,
             passive_at: 0,
             seen: Vec::new(),
@@ -163,7 +179,7 @@ fn describe(k: usize, f: &Figures) -> alloc::string::String {
 
 impl Health {
     fn burst(&mut self, now: u64) {
-        if !matches!(self.mode, Mode::Burst { .. }) {
+        if now >= self.burst_after && !matches!(self.mode, Mode::Burst { .. }) {
             self.mode = Mode::Burst { next: now, pairs: Vec::new() };
         }
     }
@@ -188,13 +204,21 @@ impl Health {
             (sent[k] >= 50 && again[k] * 20 > sent[k]) || near[k].get(near[k].len() / 2).is_some_and(|&t| t > 20 * MS)
         })
     }
-    fn decide(&mut self, engine: &mut Engine, pairs: &[[Option<u64>; 2]]) {
+    fn decide(&mut self, engine: &mut Engine, pairs: &[[Option<u64>; 2]], now: u64) {
         let f = [figures(pairs, 0), figures(pairs, 1)];
         let wanted = match self.avoided {
-            Some(k) if !far_worse(&f[k], &f[1 - k]) => None,
-            Some(k) => Some(k),
+            Some(k) if !far_worse(&f[k], &f[1 - k]) => {
+                self.clean += 1;
+                (self.clean < CLEAN_TO_RETURN).then_some(k)
+            }
+            Some(k) => {
+                self.clean = 0;
+                Some(k)
+            }
             None => far_worse(&f[0], &f[1]).then_some(0),
         };
+        self.burst_gap = if wanted != self.avoided { BURST_GAP.0 } else { (self.burst_gap * 2).min(BURST_GAP.1) };
+        self.burst_after = now + self.burst_gap;
         if wanted != self.avoided {
             let (a, b) = (describe(0, &f[0]), describe(1, &f[1]));
             sys::log(&match wanted {
@@ -202,11 +226,13 @@ impl Health {
                 None => alloc::format!("netd: {a}, {b}: new connections leave by {} again", NAMES[0]),
             });
             self.avoided = wanted;
+            self.clean = 0;
             engine.avoid_link(wanted);
         } else {
             // Bursts are rare (a link coming up, a suspect link), and what they found explains what didn't move.
             let keeps = NAMES[if wanted == Some(0) { 1 } else { 0 }];
-            sys::log(&alloc::format!("netd: {}, {}: new connections keep to {keeps}", describe(0, &f[0]), describe(1, &f[1])));
+            let pending = if self.clean > 0 { alloc::format!(" ({} of {CLEAN_TO_RETURN} clean bursts to go back)", self.clean) } else { alloc::string::String::new() };
+            sys::log(&alloc::format!("netd: {}, {}: new connections keep to {keeps}{pending}", describe(0, &f[0]), describe(1, &f[1])));
         }
     }
     pub fn service(&mut self, engine: &mut Engine, now: u64) {
@@ -220,6 +246,9 @@ impl Health {
             self.pair_out = false;
             self.seen.clear();
             if both {
+                // A link coming up is always checked.
+                self.burst_after = 0;
+                self.burst_gap = BURST_GAP.0;
                 self.burst(now);
             } else {
                 self.mode = Mode::Idle { next: 0, interval: IDLE.0 };
@@ -269,7 +298,7 @@ impl Health {
                 }
             }
             if let Some(pairs) = decided {
-                self.decide(engine, &pairs);
+                self.decide(engine, &pairs, now);
                 let first = if self.avoided.is_some() { AVOIDING.0 } else { IDLE.0 };
                 self.mode = Mode::Idle { next: now + first, interval: first };
             }
