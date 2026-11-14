@@ -88,15 +88,15 @@ def running_build(chain_tools):
 
 
 def recover(record, proxyclient, armed):
-    # The 60 s guard fires; iBoot starts the installed stage 1, whose gate this claims.
-    back = claim_when_up(proxyclient, armed + 180)
+    # The 60 s guard fires (or the requested restart ends the session); iBoot starts the installed stage 1, whose
+    # gate this claims. SSH polling across three addresses can take minutes, so the window runs from now too.
+    back = claim_when_up(proxyclient, max(armed + 180, time.monotonic() + 150))
     record['recovered_seconds'] = round(time.monotonic() - armed, 2) if back else None
     if not back:
         raise RuntimeError('hallow did not come back to the installed proxy')
 
 
-def unclaimed(args, out, proxyclient):
-    record = {'case': 'unclaimed'}
+def unclaimed(args, out, proxyclient, record):
     armed = dispatch(args.tools, args.payload, out)
     watch_ports(record, armed, armed + 12)
     for _ in range(20):
@@ -109,11 +109,9 @@ def unclaimed(args, out, proxyclient):
     recover(record, proxyclient, armed)
     seen = [change['ports'].get(PRIMARY) for change in record.get('port_changes', [])]
     record['passed'] = PRODUCT in seen and 'ssh_seconds' in record
-    return record
 
 
-def claimed(args, out, proxyclient):
-    record = {'case': 'claimed'}
+def claimed(args, out, proxyclient, record):
     armed = dispatch(args.tools, args.payload, out)
     # The dispatching proxy's own ports go first; then claim the new gate as it appears.
     while time.monotonic() < armed + 10 and proxy_up():
@@ -130,11 +128,10 @@ def claimed(args, out, proxyclient):
         time.sleep(0.2)
     recover(record, proxyclient, armed)
     record['passed'] = record['claimed'] and record['stayed'] and record['v4_build'] and record['ssh_refused']
-    return record
 
 
-def chained(args, out, proxyclient):
-    record = {'case': 'chained', 'boot_bin_sha256': hashlib.sha256(args.chained_boot.read_bytes()).hexdigest()}
+def chained(args, out, proxyclient, record):
+    record['boot_bin_sha256'] = hashlib.sha256(args.chained_boot.read_bytes()).hexdigest()
     armed = dispatch(args.tools, args.chained_boot, out)
     for _ in range(30):
         result = ssh('cat /proc/uptime; uname -a; ip -4 addr 2>/dev/null | grep inet; /usr/bin/kmsg /tmp/gate-k.log; '
@@ -149,7 +146,6 @@ def chained(args, out, proxyclient):
         record['restart_requested_seconds'] = round(time.monotonic() - armed, 2)
     recover(record, proxyclient, armed)
     record['passed'] = 'ssh_seconds' in record
-    return record
 
 
 def main():
@@ -173,10 +169,12 @@ def main():
     for name, case in cases:
         out = args.out / name
         out.mkdir()
+        # A case fills `record` as it goes, so a stop keeps what it saw before (whether SSH answered, say).
+        record = {'case': name}
         try:
-            record = case(args, out, proxyclient)
+            case(args, out, proxyclient, record)
         except Exception as error:
-            record = {'case': name, 'stopped': f'{type(error).__name__}: {error}', 'passed': False}
+            record.update(stopped=f'{type(error).__name__}: {error}', passed=False)
         (out / 'record.json').write_text(json.dumps(record, indent=2, default=str) + '\n')
         summary.append(record)
         print(json.dumps({k: v for k, v in record.items() if k not in ('port_changes', 'ssh')}), flush=True)

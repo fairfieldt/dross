@@ -1,0 +1,159 @@
+//! boot-update's `apply` mode: settle a trial, then install an image ship.py --boot staged. Here rather than in the
+//! program so the host tests run the whole path against a FAT image in memory (update_tests.rs).
+//!
+//! Settling needs only the boot partition. The staging files (on hallow, the internal dross-data partition's fsd)
+//! are needed only for a staged image and the result line, so a machine whose staging disk is missing still
+//! confirms or puts back a trial.
+use crate::{Outcome, Status, confirm, install, revert, status};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use fatfs::{FileSystem, ReadWriteSeek};
+
+pub const PENDING: &str = ".dross-boot/update/pending";
+pub const STAGED: &str = ".dross-boot/update/boot.bin";
+pub const RESULT: &str = ".dross-boot/update/result";
+
+/// Where ship.py --boot stages an image and reads the result.
+pub trait Staging {
+    /// The whole of a small file, or None if it isn't there.
+    fn read_small(&mut self, path: &str, limit: usize) -> Outcome<Option<Vec<u8>>>;
+    fn size(&mut self, path: &str) -> Outcome<u64>;
+    /// Bytes from `at` into `buf`; how many (0 at the end).
+    fn read_at(&mut self, path: &str, at: u64, buf: &mut [u8]) -> Outcome<usize>;
+    fn write(&mut self, path: &str, text: &str) -> Outcome<()>;
+    fn remove(&mut self, path: &str);
+    fn sync(&mut self);
+}
+
+/// How the program learns this start booted OK.
+pub trait Start {
+    /// The slot stage 1 loaded (`trial`, `boot` or `previous`), if it said.
+    fn slot(&self) -> Option<&str>;
+    /// Waits for init's booted-OK word (or, without that channel, a fixed time). False if it never came.
+    fn booted(&mut self) -> bool;
+    /// Tells apple-watchdog the trial is confirmed, so it stops stage 1's recovery timer.
+    fn confirmed(&mut self);
+    fn log(&mut self, line: &str);
+}
+
+/// Confirms or puts back a trial, by what stage 1 loaded. Returns the line for RESULT, if anything happened.
+pub fn settle<IO: ReadWriteSeek>(fs: &FileSystem<IO>, start: &mut dyn Start) -> Outcome<Option<String>> {
+    if !status(fs).trial {
+        return Ok(None);
+    }
+    match start.slot() {
+        Some("trial") => {
+            start.log("boot-update: a trial start; confirming when init reports booted OK");
+            if !start.booted() {
+                start.log("boot-update: no booted OK from init; leaving the trial for the watchdog");
+                return Ok(Some(String::from(
+                    "trial not confirmed: init never reported booted OK; the next start goes back to the previous image\n",
+                )));
+            }
+            confirm(fs)?;
+            start.confirmed();
+            start.log("boot-update: trial confirmed");
+            Ok(Some(String::from("confirmed: the trial image booted OK and is now the current one\n")))
+        }
+        Some("previous") => {
+            let after = revert(fs)?;
+            start.log("boot-update: the trial failed; previous image restored as current");
+            Ok(Some(format!(
+                "trial failed: stage 1 went back to the previous image, which is current again; the failed image is \
+                 dross/failed.bin. {after:?}\n"
+            )))
+        }
+        other => {
+            start.log(&format!("boot-update: trial marker set, slot {other:?}: leaving it"));
+            Ok(None)
+        }
+    }
+}
+
+fn sha256_of(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Copies `path` from the staging files into the slots, checked against `sha256`.
+pub fn install_from<IO: ReadWriteSeek>(
+    fs: &FileSystem<IO>,
+    staging: &mut dyn Staging,
+    path: &str,
+    sha256: [u8; 32],
+    trial: bool,
+) -> Outcome<Status> {
+    let size = staging.size(path)?;
+    let mut at = 0u64;
+    let mut source = |buf: &mut [u8]| -> Outcome<usize> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let n = staging.read_at(path, at, &mut buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+            at += n as u64;
+        }
+        Ok(filled)
+    };
+    install(fs, size, sha256, &mut source, trial)
+}
+
+/// The whole apply mode: settle, then install a pending image, if the staging files are there.
+pub fn apply<IO: ReadWriteSeek>(
+    fs: &FileSystem<IO>,
+    start: &mut dyn Start,
+    staging: Outcome<&mut dyn Staging>,
+) -> Outcome<Status> {
+    let settled = settle(fs, start)?;
+    apply_settled(fs, start, settled, staging)
+}
+
+/// The rest of apply once `settle` has run: the program settles first, then waits for the staging files.
+pub fn apply_settled<IO: ReadWriteSeek>(
+    fs: &FileSystem<IO>,
+    start: &mut dyn Start,
+    settled: Option<String>,
+    staging: Outcome<&mut dyn Staging>,
+) -> Outcome<Status> {
+    let staging = match staging {
+        Ok(staging) => staging,
+        Err(error) => {
+            start.log(&format!("boot-update: no staging files ({error}); nothing can be pending"));
+            return Ok(status(fs));
+        }
+    };
+    if let Some(text) = settled {
+        let _ = staging.write(RESULT, &text);
+        staging.sync();
+    }
+    let pending = match staging.read_small(PENDING, 256)? {
+        Some(bytes) => String::from_utf8(bytes).map_err(|_| String::from("pending is not text"))?,
+        None => {
+            start.log("boot-update: nothing pending");
+            return Ok(status(fs));
+        }
+    };
+    let mut words = pending.split_whitespace();
+    let sha256 = words.next().and_then(sha256_of).ok_or("pending: no SHA-256")?;
+    let trial = words.next() == Some("trial");
+    // Take the request first, so a failure isn't retried at every start.
+    staging.remove(PENDING);
+    let outcome = install_from(fs, staging, STAGED, sha256, trial);
+    let text = match &outcome {
+        Ok(status) => format!("installed {}: {status:?}\n", pending.trim()),
+        Err(error) => format!("failed {}: {error}\n", pending.trim()),
+    };
+    let _ = staging.write(RESULT, &text);
+    staging.remove(STAGED);
+    staging.sync();
+    outcome
+}

@@ -18,3 +18,10 @@ name = "block-boundary-test"
 path = "src/bin/block-boundary-test.rs"
 test = false
 bench = false
+
+# A block provider in front of another that restarts as asked, for VM tests of a client across provider runs.
+[[bin]]
+name = "block-relay"
+path = "src/bin/block-relay.rs"
+test = false
+bench = false

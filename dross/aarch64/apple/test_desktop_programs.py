@@ -74,31 +74,57 @@ class Rag(unittest.TestCase):
 
 
 class BootUpdate(unittest.TestCase):
-    def test_boot_update_serves_drossboot_only_and_passes_init_checks(self):
+    def test_boot_update_serves_only_its_two_internal_partitions_and_passes_init_checks(self):
         text = configure(boot_update=True)
-        ans = next(line for line in text.splitlines() if line.startswith('service apple-ans '))
-        self.assertIn('%partition=8BA673CE-7483-40A4-B417-94081283AA78', ans.split())
-        self.assertIn('@bootslots=block', ans.split())
-        self.assertIn('service boot-update @+bootslots=block @bootview=view %command=apply %slot=$dross-boot-slot', text)
         lines = text.splitlines()
-        self.assertGreater(next(i for i, l in enumerate(lines) if l.startswith('service boot-update ')),
-                           next(i for i, l in enumerate(lines) if l.startswith('service oscar-launcher ')))
-        self.assertIn('channel bootslots\n', text)
-        broker = next(line for line in text.splitlines() if line.startswith('broker '))
-        self.assertIn('@bootview=view/bootupdate %rules/bootupdate=files:files', broker)
+        ans = next(line for line in lines if line.startswith('service apple-ans ')).split()
+        # dross-data to its own fsd, DROSSBOOT to boot-update; never the macOS container.
+        self.assertEqual([w for w in ans if w.startswith('%partition')], ['%partition=25F00017-230B-4A7B-8726-AF814DDFAA01',
+                                                                          '%partition2=8BA673CE-7483-40A4-B417-94081283AA78'])
+        self.assertIn('@sysdisk=block', ans)
+        self.assertIn('@bootslots=block2', ans)
+        fsds = [line.split() for line in lines if line.startswith('native fsd ')]
+        self.assertEqual(len(fsds), 2)
+        system = next(words for words in fsds if '@+sysdisk=block' in words)
+        for word in ('@sysroot=service', '@sysfiles=files', '%writable=1', '%format=1',
+                     '%uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244', '%private-only=1'):
+            self.assertIn(word, system)
+        # The user's fsd comes first: tools that look for `native fsd` find the data disk's.
+        self.assertIn('@disk=block', fsds[0])
+        self.assertIn('mount sysroot /system', lines)
+        index = lambda prefix: next(i for i, l in enumerate(lines) if l.startswith(prefix))
+        self.assertLess(index('service apple-ans '), index('native fsd @+sysdisk='))
+        self.assertIn('service boot-update @+bootslots=block @+sysfiles=files %command=apply %slot=$dross-boot-slot', text)
+        self.assertGreater(index('service boot-update '), index('service oscar-launcher '))
+        # Updates don't go through the user's files or the broker.
+        self.assertNotIn('bootview', text)
         sys.path.insert(0, str(HERE.parents[1] / 'user/init/tools'))
         import init_conf_check
         self.assertEqual(init_conf_check.check(text), [])
+
+    def test_read_only_user_disk_keeps_the_staging_disk_writable(self):
+        text = configure(boot_update=True, read_only=True)
+        fsds = [line.split() for line in text.splitlines() if line.startswith('native fsd ')]
+        user = next(words for words in fsds if '@disk=block' in words)
+        system = next(words for words in fsds if '@+sysdisk=block' in words)
+        self.assertNotIn('%writable=1', user)
+        self.assertIn('%writable=1', system)
 
     def test_without_it_the_internal_disk_is_unowned(self):
         self.assertNotIn('apple-ans', configure())
 
     def test_fsd_links_the_old_usb_layout_before_serving(self):
         fsd = next(line for line in configure().splitlines() if line.startswith('native fsd ')).split()
-        self.assertIn('%link=/home:/dross-m2/home,/oscar:/dross-m2/oscar,/wifi:/dross-m2/wifi', fsd)
+        self.assertIn('%link=/home:/dross-m2/home,/oscar:/dross-m2/oscar', fsd)
         self.assertIn('%files-root=/home', fsd)
-        wifi = next(line for line in configure(wifi=True).splitlines() if line.startswith('native fsd ')).split()
-        self.assertIn('%wifi-root=/wifi', wifi)
+        # Wi-Fi's saved networks are on dross-data, served by the system fsd alone, never the user's data disk.
+        fsds = [line.split() for line in configure(wifi=True).splitlines() if line.startswith('native fsd ')]
+        self.assertEqual(len(fsds), 2)
+        user, system = fsds
+        self.assertNotIn('%wifi-root=/wifi', user)
+        self.assertIn('%wifi-root=/wifi', system)
+        self.assertIn('%private-only=1', system)
+        self.assertIn('@+sysdisk=block', system)
 
     def test_a_read_only_disk_is_written_by_nothing(self):
         text = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735', tailscale=True,
