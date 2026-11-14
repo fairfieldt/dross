@@ -16,8 +16,8 @@
 //! its reader consumes: init reads it once and gives each start a new channel holding the same bytes and
 //! duplicates of its handles, so the program reads it as before.
 //!
-//! With `%image-time=SECONDS` (passed on: the launcher reads it too), a shipped file is used only if what it was
-//! built from is no older than the image: tools/ship.py writes `PATH.source` beside it, the commit and its time. A
+//! With `%image-time=SECONDS` (passed on: the launcher reads it too), a shipped file is used only if it was shipped
+//! after the image was built: tools/ship.py writes `PATH.source` beside it, the commit and when it was shipped. A
 //! shipped file with an older record, or none, is retired: the built-in runs, and the log says so once. Shipping a
 //! newer build brings it back.
 //!
@@ -336,7 +336,7 @@ impl Service {
         self.built_in?;
         match source_record(self.system, path) {
             None => Some(String::from("no record of what it was built from")),
-            Some((sha, time)) if time < image => Some(format!("built from {sha}, older than this image")),
+            Some((sha, time)) if time < image => Some(format!("from {sha}, shipped before this image was built")),
             Some(_) => None,
         }
     }

@@ -13,6 +13,7 @@ The Linux side sees the data disk at /disk, so the user's files are /disk/home a
 from pathlib import Path
 import hashlib
 import json
+import time
 import os
 import subprocess
 import tomllib
@@ -195,12 +196,10 @@ def unix_tools(arch, out):
     return tools
 
 
-def source_time(sha):
-    """The commit time (seconds) of the image's source, which init and the launcher compare with a shipped build's
-    (ship.py's NAME.source): a shipped build older than the image is retired. None where git can't tell."""
-    result = subprocess.run(['git', 'show', '-s', '--format=%ct', sha], cwd=app_catalog.DESKTOP.parent,
-                            capture_output=True, text=True)
-    return int(result.stdout) if result.returncode == 0 and result.stdout.strip().isdigit() else None
+def image_time():
+    """When the image is built (seconds), which init and the launcher compare with when a build was shipped
+    (ship.py's NAME.source): a build shipped before this image was built gives way to the image's own."""
+    return int(time.time())
 
 
 def record(name, inputs=(), features=(), data=None):
@@ -223,8 +222,8 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     shipped = app_catalog.platform(catalog or name, inputs)
     files, programs = FILES_ROOT, PROGRAMS_ROOT
     version = app_catalog.protocol_version()
-    # A shipped launcher, tray, program or app list older than this image's source gives way to the image's own.
-    when = source_time(source_sha)
+    # A launcher, tray, program or app list shipped before this image was built gives way to the image's own.
+    when = image_time()
     image_time = f'%image-time={when}' if when else ''
     unlisted = {e.program for e in shipped.entries if not e.listed}
     apps = joined('@module/apps.conf=apps', ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))

@@ -1198,7 +1198,7 @@ def shipped_age(work, accel):
         shutil.copy(guest.log, work / 'serial.log')
     output = bytes(guest.output)
     expect = {
-        'older': b'service svc-older: the shipped /disk/ship/svc-older (built from 0123abcd, older than this image) is retired',
+        'older': b'service svc-older: the shipped /disk/ship/svc-older (from 0123abcd, shipped before this image was built) is retired',
         'unrecorded': b'service svc-unrecorded: the shipped /disk/ship/svc-unrecorded (no record of what it was built from) is retired',
         'newer': b'service svc-newer: start 1, shipped',
         'untimed': b'service svc-untimed: start 1, shipped',
