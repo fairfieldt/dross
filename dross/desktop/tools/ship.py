@@ -285,10 +285,17 @@ def restart_service(host, name, file):
     print(f'{name} shipped, {len(content)} bytes; asking init to restart it.')
     # init looks at the shipped file when it starts a run. A driver that carries the link drops this session while
     # it restarts, so the answer may never come back: keep asking the log until the session is back.
+    # initctl answers once every service running it (several, with %service= names) has started again.
     try:
-        remote(host, f'/usr/bin/initctl restart {name}', capture_output=True, text=True, timeout=90)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-        print(f'{name}: initctl did not answer ({type(error).__name__}); watching the log')
+        answer = remote(host, f'/usr/bin/initctl restart {name}', capture_output=True, text=True, timeout=90)
+        print(f'{name} restarted ({answer.stdout.strip() or "done"}).')
+        return
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 255:
+            sys.exit(f'{name}: initctl refused the restart: {(error.stdout or "").strip()} {(error.stderr or "").strip()}')
+        print(f'{name}: the session dropped during the restart; watching the log')
+    except subprocess.TimeoutExpired:
+        print(f'{name}: initctl did not answer in 90 s; watching the log')
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         time.sleep(2)
