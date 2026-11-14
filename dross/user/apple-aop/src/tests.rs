@@ -70,6 +70,11 @@ fn ring_refuses_overflow_bad_magic_and_wild_pointers() {
     assert_eq!(ring.receive(&shared, 16), Err(Error::Magic));
     shared.write32(0xc0, 0x200).unwrap();
     assert_eq!(ring.receive(&shared, 16), Err(Error::Bounds));
+    // A handed-over layout is checked against the buffer again.
+    assert_eq!(Ring::from_words(&shared, ring.words()), Ok(ring));
+    assert!(Ring::from_words(&shared, [0x40, 0x40, 0x400]).is_err());
+    assert!(Ring::from_words(&shared, [0x40, 0x30, 0x200]).is_err());
+    assert!(Ring::from_words(&shared, [u64::MAX, 0x40, 0x200]).is_err());
     // A ring that claims more than its buffer.
     assert!(Ring::parse(&shared, (0x8b << 48) | (1 << 32) | (0x100 << 16)).is_err());
 }

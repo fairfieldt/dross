@@ -12,7 +12,8 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use alloc::{string::String, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, string::String, vec::Vec};
+use core::cell::RefCell;
 use apple_aop::{Shared, admac as ad, afk, audio, bootargs, epic, level};
 use apple_rtkit::Rtkit;
 use audiod::capture::{self, server::Server};
@@ -22,7 +23,7 @@ use dross_rt::{
     bootstrap::Bootstrap,
     pci::{DmaBuffer, DmaSpace},
     println,
-    service::Service,
+    service::{self, Service},
     sys,
 };
 dross_rt::main!(main);
@@ -49,7 +50,6 @@ struct Endpoint {
     rx: Option<afk::Ring>,
     tx: Option<afk::Ring>,
     started: bool,
-    stopped: bool,
 }
 impl Endpoint {
     fn shared(&self) -> Option<Shared> {
@@ -94,18 +94,14 @@ impl Aop {
         match afk::opcode(message) {
             afk::OP_INIT => self.rt.send(ep, afk::INIT_ACK),
             afk::OP_GET_BUF => {
-                if self.endpoints[index].rx.is_some() || self.endpoints[index].tx.is_some() {
+                if self.endpoints[index].buffer.is_some() {
                     fail!("endpoint {ep:#x} asked for a second buffer")
                 }
                 let size = afk::buffer_size(message);
                 if size == 0 || size > 1 << 20 {
                     fail!("endpoint {ep:#x} asked for {size} bytes")
                 }
-                // After a stop and start the firmware asks again: the buffer it had serves, if it is big enough.
-                let buffer = match self.endpoints[index].buffer.take() {
-                    Some(old) if old.len >= size => old,
-                    _ => self.rt.allocate(size, dma::READ | dma::WRITE),
-                };
+                let buffer = self.rt.allocate(size, dma::READ | dma::WRITE);
                 // SAFETY: the new mapping, `len` bytes long.
                 unsafe { core::ptr::write_bytes(buffer.ptr as *mut u8, 0, buffer.len) };
                 io::dma_release();
@@ -126,8 +122,7 @@ impl Aop {
                 }
             }
             afk::OP_START_ACK => self.endpoints[index].started = true,
-            afk::OP_SHUTDOWN_ACK => self.endpoints[index].stopped = true,
-            afk::OP_INIT_UNK => {}
+            afk::OP_INIT_UNK | afk::OP_SHUTDOWN_ACK => {}
             afk::OP_RECV => {
                 let endpoint = &self.endpoints[index];
                 let (Some(shared), Some(ring)) = (endpoint.shared(), endpoint.rx) else {
@@ -236,53 +231,6 @@ impl Aop {
             }
             pause();
         }
-    }
-    /// Stops the AOP as iBoot left it: microphones off, every endpoint shut down, RTKit asleep, the
-    /// processor halted. After this `boot` starts it again, in this process or the next owner's.
-    fn shutdown(&mut self, asc: u64) -> Result<()> {
-        if self.streaming {
-            self.stop();
-        }
-        // Ask each endpoint, then RTKit, to stop; none of it is needed for the halt that follows. On hallow no
-        // endpoint acknowledges a shutdown (results/apple-m2/mic/restart-2).
-        let started: Vec<u8> = (0..afk::ENDPOINTS).filter(|i| self.endpoints[*i as usize].started).collect();
-        for index in &started {
-            self.rt.send(afk::FIRST_ENDPOINT + index, afk::SHUTDOWN);
-        }
-        let until = sys::after_ms(200);
-        while started.iter().any(|i| !self.endpoints[*i as usize].stopped) && sys::clock() < until {
-            if self.work().is_err() {
-                break;
-            }
-            pause();
-        }
-        let unanswered = started.iter().filter(|i| !self.endpoints[**i as usize].stopped).count();
-        // The AP side quiesced, then the AOP asleep (Linux apple_rtkit_shutdown).
-        let mut asleep = true;
-        for (kind, state) in [(0xbu64, 0x10u16), (6, 0x01)] {
-            self.rt.send(0, (kind << 52) | state as u64);
-            let until = sys::after_ms(500);
-            while (if kind == 6 { self.rt.iop } else { self.rt.ap }) != state && sys::clock() < until {
-                self.rt.work();
-                pause();
-            }
-            asleep &= (if kind == 6 { self.rt.iop } else { self.rt.ap }) == state;
-        }
-        if self.verbose || !asleep {
-            println!("aop: halting; {unanswered} of {} endpoints did not acknowledge, RTKit asleep {asleep}", started.len());
-        }
-        w(asc, 0x44, r(asc, 0x44) & !0x10);
-        if r(asc, 0x44) & 0x10 != 0 {
-            fail!("the AOP did not halt")
-        }
-        for endpoint in &mut self.endpoints {
-            (endpoint.rx, endpoint.tx, endpoint.started, endpoint.stopped) = (None, None, false, false);
-        }
-        self.audio = None;
-        self.services.clear();
-        self.reply = None;
-        self.rt.restarted();
-        Ok(())
     }
     fn configure(&mut self) -> Result<()> {
         for (name, device) in [("pdm0", audio::PDM0), ("hpai", audio::HPAI), ("lpai", audio::LPAI)] {
@@ -476,46 +424,133 @@ fn report(meter: &level::Meter, elapsed_ms: u64) {
     }
 }
 
-/// The AOP's memory before its first start, in RAM of this owner's.
-struct Pristine {
-    memory: Handle,
-    at: u64,
-    words: u64,
+/// Every DMA buffer this owner has made: memory, device address and length. A restart hands all of them to
+/// the next run with the domain, because the AOP keeps using them.
+type Ledger = Rc<RefCell<Vec<(Handle, u64, usize)>>>;
+struct Tracked {
+    space: DmaSpace,
+    ledger: Ledger,
 }
-impl Pristine {
-    fn map(memory: Handle, size: u64) -> Result<Self> {
-        let at = sys::vm_map(memory, 0, size, 0, vm::READ | vm::WRITE).map_err(|e| alloc::format!("memory image: {e:?}"))?;
-        Ok(Self { memory, at, words: size / 4 })
+impl apple_rtkit::DmaAllocator for Tracked {
+    fn allocate(&mut self, bytes: usize, access: u64) -> sys::Result<DmaBuffer> {
+        let buffer = self.space.alloc_with(bytes, access)?;
+        self.ledger.borrow_mut().push((buffer.mem, buffer.iova, buffer.len));
+        Ok(buffer)
     }
-    fn take(nub: u64, size: u64) -> Result<Self> {
-        let memory = sys::mem_create(size, 0).map_err(|e| alloc::format!("memory image: {e:?}"))?;
-        let image = Self::map(memory, size)?;
-        for word in 0..image.words {
-            // SAFETY: inside this owner's new mapping.
-            unsafe { ((image.at + word * 4) as *mut u32).write(io::read32(nub + word * 4)) };
+    fn space(&self) -> Option<(Handle, u64)> {
+        Some((self.space.domain(), self.space.next()))
+    }
+}
+
+/// "AOPH", version 1.
+const HANDOFF: u64 = 0x0001_4850_4f41;
+
+/// Leaves the running AOP to the next run. A halted AOP does not start again (not from the memory it left,
+/// and not from its memory as iBoot loaded it: results/apple-m2/mic/run-4), so a restart never stops it: the
+/// microphones go off, and the RTKit session, the endpoints' rings and every buffer go over as they are.
+fn hand_over(aop: &mut Aop, ledger: &Ledger, supervisor: &Service) -> Result<()> {
+    if aop.streaming {
+        aop.stop();
+    }
+    let until = sys::after_ms(200);
+    loop {
+        aop.work()?;
+        if !aop.rt.has_queued() || sys::clock() >= until {
+            break;
         }
-        Ok(image)
     }
-    fn adopt(memory: Handle, size: u64) -> Result<Self> {
-        if sys::mem_size(memory).map_err(|e| alloc::format!("memory image: {e:?}"))? != size {
-            fail!("the handed-over memory image is the wrong size")
+    let Some((domain, next)) = aop.rt.space() else { fail!("no DMA space to hand over") };
+    let mut w = service::Writer::default();
+    w.u64(HANDOFF).u64(next).handle(domain);
+    let buffers = ledger.borrow();
+    w.u64(buffers.len() as u64);
+    for &(memory, iova, len) in buffers.iter() {
+        w.u64(iova).u64(len as u64).handle(memory);
+    }
+    if !aop.rt.hand_over(&mut w) {
+        fail!("messages from the AOP were still queued")
+    }
+    for endpoint in &aop.endpoints {
+        w.u64(endpoint.buffer.as_ref().map_or(0, |buffer| buffer.iova)).u64(endpoint.started as u64);
+        for ring in [endpoint.rx, endpoint.tx] {
+            match ring {
+                Some(ring) => {
+                    let [offset, block, size] = ring.words();
+                    w.u64(1).u64(offset).u64(block).u64(size)
+                }
+                None => w.u64(0),
+            };
         }
-        Self::map(memory, size)
     }
-    /// Puts the image back; how many words differed.
-    fn restore(&self, nub: u64) -> u64 {
-        let mut changed = 0;
-        for word in 0..self.words {
-            // SAFETY: inside the image's mapping.
-            let saved = unsafe { ((self.at + word * 4) as *const u32).read() };
-            if io::read32(nub + word * 4) != saved {
-                io::write32(nub + word * 4, saved);
-                changed += 1;
+    let (ep, channel) = aop.audio.unwrap_or((0, 0));
+    w.u64(ep as u64).u64(channel as u64).u64(aop.seq as u64).u64(aop.cookie as u64);
+    w.u64(aop.ring.as_ref().map_or(0, |ring| ring.iova));
+    supervisor.stopped(&w.bytes, &w.handles).map_err(|e| alloc::format!("handoff refused: {e:?}"))?;
+    println!("aop: stopped; the running AOP and {} buffers handed over", buffers.len());
+    Ok(())
+}
+
+/// The running AOP an earlier run handed over. None if the handoff is not one this build reads.
+fn take_over(handoff: &service::Handoff, mailbox: u64, admac: u64, verbose: bool) -> Option<(Aop, Ledger)> {
+    let mut r = service::Reader::new(handoff);
+    if r.u64()? != HANDOFF {
+        return None;
+    }
+    let next = r.u64()?;
+    let domain = r.handle()?;
+    let ledger: Ledger = Rc::new(RefCell::new(Vec::new()));
+    let mut buffers = Vec::new();
+    for _ in 0..r.u64()? {
+        let (iova, len) = (r.u64()?, usize::try_from(r.u64()?).ok()?);
+        let memory = r.handle()?;
+        buffers.push(DmaBuffer::adopt(memory, domain, iova, len).ok()?);
+        ledger.borrow_mut().push((memory, iova, len));
+    }
+    let find = |iova: u64| buffers.iter().find(|buffer| buffer.iova == iova).map(DmaBuffer::view);
+    let space = DmaSpace::adopt(domain, 16384, next).ok()?;
+    let allocator = Tracked { space, ledger: ledger.clone() };
+    let mut rt = Rtkit::resume_owned(mailbox, Some(Box::new(allocator)), (0, 0), &mut r, |iova, len| find(iova).filter(|buffer| buffer.len == len))?;
+    rt.syslog = verbose;
+    let mut endpoints = Vec::new();
+    for _ in 0..afk::ENDPOINTS {
+        let (iova, started) = (r.u64()?, r.u64()? != 0);
+        let buffer = if iova == 0 { None } else { Some(find(iova)?) };
+        // SAFETY: the buffer stays mapped for the process's life.
+        let shared = buffer.as_ref().map(|b| unsafe { Shared::new(b.ptr as *mut u8, b.len) });
+        let mut rings = [None, None];
+        for ring in &mut rings {
+            if r.u64()? != 0 {
+                let words = [r.u64()?, r.u64()?, r.u64()?];
+                *ring = Some(afk::Ring::from_words(shared.as_ref()?, words).ok()?);
             }
         }
-        io::device_fence();
-        changed
+        endpoints.push(Endpoint { buffer, rx: rings[0], tx: rings[1], started });
     }
+    let (ep, channel) = (u8::try_from(r.u64()?).ok()?, u32::try_from(r.u64()?).ok()?);
+    let (seq, cookie) = (r.u64()? as u16, r.u64()? as u32);
+    let ring = match r.u64()? {
+        0 => None,
+        iova => Some(find(iova)?),
+    };
+    if !r.done() {
+        return None;
+    }
+    let aop = Aop {
+        rt,
+        endpoints,
+        audio: (ep != 0).then_some((ep, channel)),
+        services: Vec::new(),
+        seq,
+        reply: None,
+        cookie,
+        admac,
+        ring,
+        period: alloc::vec![0; PERIOD_BYTES as usize],
+        done: 0,
+        streaming: false,
+        verbose,
+    };
+    Some((aop, ledger))
 }
 
 /// Boot arguments, patched in the AOP's SRAM before it starts.
@@ -561,63 +596,51 @@ fn run(boot: &Bootstrap) -> Result<()> {
     let (mailbox, _) = map("mailbox")?;
     let (nub, nub_size) = map("nub")?;
     let (admac, _) = map("admac")?;
-    let mut supervisor = Service::from(boot);
-    let found_running = r(asc, 0x44) & 0x10 != 0;
-    if found_running {
-        // The last owner ended without stopping it. The kernel disabled its DART streams then, so it has had
-        // no memory to reach; halt it, and it boots afresh below like one iBoot left stopped.
-        println!("aop: found the AOP running; halting it");
-        w(asc, 0x44, r(asc, 0x44) & !0x10);
-        if r(asc, 0x44) & 0x10 != 0 {
-            fail!("the AOP did not halt")
-        }
-    }
-    let (Some(authority), Some(device)) = (d.handle("dma"), d.value_u64("dma")) else { fail!("no DMA grant") };
-    let space = DmaSpace::platform(authority, device, 16384).map_err(|e| alloc::format!("AOP DART: {e:?}"))?;
     let verbose = boot.value_u64("verbose") == Some(1);
-
-    // The AOP's memory as iBoot loaded it. A firmware that has run does not start again from the memory it
-    // left (results/apple-m2/mic/restart-2), so the image is kept from before the first start, handed from
-    // run to run, and put back before every later one.
-    let handed = supervisor.handoff().and_then(|handoff| handoff.handles.first().copied());
-    let pristine = match handed {
-        Some(memory) => {
-            let image = Pristine::adopt(memory, nub_size)?;
-            println!("aop: memory image restored, {} words had changed", image.restore(nub));
-            Some(image)
+    let mut supervisor = Service::from(boot);
+    let running = r(asc, 0x44) & 0x10 != 0;
+    let (mut aop, ledger, fresh) = match (supervisor.handoff(), running) {
+        (Some(handoff), true) => {
+            let Some((aop, ledger)) = take_over(&handoff, mailbox, admac, verbose) else { fail!("the last run's handoff could not be read") };
+            println!("aop: took over the running AOP and {} buffers (start {})", ledger.borrow().len(), supervisor.start());
+            (aop, ledger, false)
         }
-        None if !found_running && supervisor.start() <= 1 => Some(Pristine::take(nub, nub_size)?),
-        None => {
-            println!("aop: no memory image from before the first start; this start may fail");
-            None
+        // Its last owner ended without handing it over. It cannot be started again once halted, and its
+        // buffers went with that owner, so the microphones stay off until the machine restarts.
+        (None, true) => fail!("the AOP is running without a handoff from its last owner; the microphones need a restart of the machine"),
+        (Some(_), false) => fail!("a handoff for an AOP that is not running"),
+        (None, false) => {
+            let (Some(authority), Some(device)) = (d.handle("dma"), d.value_u64("dma")) else { fail!("no DMA grant") };
+            let space = DmaSpace::platform(authority, device, 16384).map_err(|e| alloc::format!("AOP DART: {e:?}"))?;
+            patch_bootargs(nub, nub_size, verbose)?;
+            let ledger: Ledger = Rc::new(RefCell::new(Vec::new()));
+            let mut rt = Rtkit::with_allocator(mailbox, Some(Box::new(Tracked { space, ledger: ledger.clone() })), (0, 0));
+            rt.syslog = verbose;
+            let mut aop = Aop {
+                rt,
+                endpoints: (0..afk::ENDPOINTS).map(|_| Endpoint { buffer: None, rx: None, tx: None, started: false }).collect(),
+                audio: None,
+                services: Vec::new(),
+                seq: 0,
+                reply: None,
+                cookie: 0,
+                admac,
+                ring: None,
+                period: alloc::vec![0; PERIOD_BYTES as usize],
+                done: 0,
+                streaming: false,
+                verbose,
+            };
+            let start = sys::clock();
+            aop.boot(asc)?;
+            println!("aop: running, {} services, audio ready after {} ms", aop.services.len(), (sys::clock() - start) / 1_000_000);
+            aop.configure()?;
+            println!("aop: microphones configured, off");
+            (aop, ledger, true)
         }
     };
-    patch_bootargs(nub, nub_size, verbose)?;
-
-    let mut rt = Rtkit::new(mailbox, Some(space), (0, 0));
-    rt.syslog = verbose;
-    let mut aop = Aop {
-        rt,
-        endpoints: (0..afk::ENDPOINTS).map(|_| Endpoint { buffer: None, rx: None, tx: None, started: false, stopped: false }).collect(),
-        audio: None,
-        services: Vec::new(),
-        seq: 0,
-        reply: None,
-        cookie: 0,
-        admac,
-        ring: None,
-        period: alloc::vec![0; PERIOD_BYTES as usize],
-        done: 0,
-        streaming: false,
-        verbose,
-    };
-    let start = sys::clock();
-    aop.boot(asc)?;
-    println!("aop: running, {} services, audio ready after {} ms", aop.services.len(), (sys::clock() - start) / 1_000_000);
-    aop.configure()?;
-    println!("aop: microphones configured, off");
-    // The checks run once a boot, not again after each restart.
-    if boot.value("mode") == Some("check") && supervisor.start() <= 1 {
+    // The check runs once a boot, not again after each restart.
+    if boot.value("mode") == Some("check") && fresh {
         let ms = boot.value_u64("ms").unwrap_or(2000).min(5000);
         let mut meter = level::Meter::new();
         let start = sys::clock();
@@ -625,30 +648,6 @@ fn run(boot: &Bootstrap) -> Result<()> {
         report(&meter, (sys::clock() - start) / 1_000_000);
         result?;
         println!("mic: capture check passed; microphones off");
-        if boot.value_u64("restart-check") == Some(1) {
-            // What a driver restart does, without leaving the process: a clean stop, then a cold start.
-            let start = sys::clock();
-            aop.shutdown(asc)?;
-            let stopped = sys::clock();
-            if let Some(image) = &pristine {
-                println!("aop: memory image restored, {} words had changed", image.restore(nub));
-            }
-            patch_bootargs(nub, nub_size, verbose)?;
-            aop.boot(asc)?;
-            aop.configure()?;
-            println!(
-                "aop: stopped in {} ms and started again in {} ms, {} services",
-                (stopped - start) / 1_000_000,
-                (sys::clock() - stopped) / 1_000_000,
-                aop.services.len()
-            );
-            let mut meter = level::Meter::new();
-            let start = sys::clock();
-            let result = aop.capture(ms, &mut meter);
-            report(&meter, (sys::clock() - start) / 1_000_000);
-            result?;
-            println!("mic: capture after restart passed; microphones off");
-        }
     }
     match boot.handle("services") {
         Some(admin) => {
@@ -663,27 +662,18 @@ fn run(boot: &Bootstrap) -> Result<()> {
             }
         }
     }
-    // Init asked this run to stop: leave the AOP halted, as the next run expects to find it.
-    let start = sys::clock();
-    aop.shutdown(asc)?;
-    println!("aop: stopped for a restart in {} ms", (sys::clock() - start) / 1_000_000);
-    // The image goes to the next run, which puts it back before starting the AOP.
-    if let Some(image) = &pristine {
-        if let Err(error) = supervisor.stopped(&[], &[image.memory]) {
-            println!("aop: memory image not handed over: {error:?}");
-        }
-    }
-    Ok(())
+    // Init asked this run to stop.
+    hand_over(&mut aop, &ledger, &supervisor)
 }
 
 fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("AOP bootstrap");
     match run(&boot) {
-        // A clean stop: exit, and init starts the next run with the same grants.
+        // A clean stop: exit, and init starts the next run with the same grants and this run's handoff.
         Ok(()) => return 0,
         Err(error) => println!("aop: stopped: {error}"),
     }
-    // A failure keeps the grants with this process: the AOP's state is unknown, and nothing else may start it.
+    // A failure keeps the grants and the buffers with this process: the AOP may still be using them.
     loop {
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_secs(1));
     }

@@ -82,7 +82,7 @@ struct Mapping { memory: Arc<Memory>, iova: u64, len: u64 }
 /// `devices` are register windows the kernel itself maps for the coprocessor: never user-mappable or unmappable.
 struct State { tables: Vec<Table>, mappings: Vec<Mapping>, devices: Vec<(u64, u64)> }
 // A dead driver cannot prove its bus master quiescent. Keep backing and table frames until reboot, after blocking its streams.
-static QUARANTINE: Mutex<Vec<(Arc<Group>, State)>> = Mutex::new(Vec::new());
+static QUARANTINE: Mutex<Vec<State>> = Mutex::new(Vec::new());
 /// `window` bounds device addresses. An adopted domain shares a running
 /// coprocessor's root table: it never rewrites stream configuration, adds
 /// second-level tables only in empty root slots and never disables the stream.
@@ -94,7 +94,6 @@ impl LegacyDomain {
 
     pub fn new_platform(device: u64) -> Result<Self, Error> {
         let group = groups::lookup(device)?;
-        late_release(&group);
         group.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).map_err(|_| Error::Busy)?;
         let (adopted, window) = match group.master {
             Master::AdoptedAsc { window, .. } => (true, window),
@@ -378,26 +377,6 @@ impl LegacyDomain {
     }
 }
 
-/// A coprocessor's group that stayed reserved because its owner died with the CPU running. Its streams were
-/// disabled then, so it has not been able to reach memory since. Once the CPU reads stopped (the next owner
-/// halts it through its own register window before asking for a domain), the group is released as a clean
-/// stop would have released it. Only for a plain ASC: the other masters' proofs need the kernel to act.
-fn late_release(group: &Arc<Group>) {
-    let Master::Asc { control } = group.master else { return };
-    let mut held = QUARANTINE.lock();
-    if !held.iter().any(|(other, _)| Arc::ptr_eq(other, group)) || group.failed.load(Ordering::Acquire) {
-        return;
-    }
-    if io::read32(mem::map_mmio(control, 4)) & (1 << 4) != 0 {
-        return;
-    }
-    // Dropping the state frees the tables and unpins every mapping.
-    held.retain(|(other, _)| !Arc::ptr_eq(other, group));
-    group.busy.store(false, Ordering::Release);
-    let (base, sid) = group.streams.first().map_or((0, 0), |&(base, sid)| (mem::map_mmio(base, 0x4000), sid));
-    crate::println!("dart: group of stream {sid} at {base:#x} released: its master has stopped");
-}
-
 impl Drop for LegacyDomain {
     fn drop(&mut self) {
         // An adopted stream still serves its coprocessor: keep it translating and keep our pages mapped.
@@ -414,7 +393,7 @@ impl Drop for LegacyDomain {
             crate::println!("dart: group of stream {sid} at {base:#x} stays reserved until reboot: its master may still run");
         }
         let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new(), devices: Vec::new() });
-        QUARANTINE.lock().push((self.group.clone(), state));
+        QUARANTINE.lock().push(state);
         // Keep the group reserved: its master may still write, so reboot is the teardown boundary.
     }
 }
