@@ -598,6 +598,13 @@ impl Server {
         self.windows.iter().filter(|w| self.launcher_owns(w.owner) && !w.popup)
             .map(|w| Self::delivery(w, 0, Message::CloseRequested)).collect()
     }
+    /// Asks one app's windows to close, as their close buttons do (a shell's `close NAME`). None if it has no window.
+    pub fn close_app(&mut self, name: &str) -> Option<Vec<Delivery>> {
+        let clients: Vec<Client> = self.text_seat.apps.iter().filter(|(_, n)| n == name).map(|(client, _)| *client).collect();
+        let out: Vec<Delivery> = self.windows.iter().filter(|w| clients.contains(&w.owner) && !w.popup)
+            .map(|w| Self::delivery(w, 0, Message::CloseRequested)).collect();
+        (!out.is_empty()).then_some(out)
+    }
     /// The launcher is starting apps again (a new run, after a stop closed its apps): their windows stay open.
     pub fn resume_apps(&mut self) {
         self.closing_apps = false;

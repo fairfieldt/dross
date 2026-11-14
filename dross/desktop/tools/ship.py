@@ -289,6 +289,18 @@ def restart_shipped(host, name):
         print(f'{name}: initctl did not answer ({type(error).__name__}); it starts from the shipped build at the next boot')
 
 
+def reopen(host, program):
+    """An app shipped while it is open runs the new build only once opened again: closes it (it can save first, as at
+    its close button) and opens it again. Nothing if it wasn't open, or the machine has no `close`."""
+    if remote(host, 'test -x /usr/bin/close && echo yes || true', capture_output=True, text=True).stdout.strip() != 'yes':
+        return False
+    closed = subprocess.run(ssh_command(host, f'/usr/bin/close {program}'), capture_output=True, text=True, timeout=90)
+    if closed.returncode != 0:
+        return False
+    remote(host, f'/usr/bin/open {program}', capture_output=True, text=True, timeout=90)
+    return True
+
+
 def restart_service(host, name, file):
     """Ships a new build of an init service and waits for init to stop the running one and start it."""
     machine = remote(host, 'uname -m', capture_output=True, text=True).stdout.strip()
@@ -585,6 +597,9 @@ def main():
     else:
         content = built(args.program, *{**CORE, **PROGRAMS}[args.program])
         put(args.host, path, content, keep=True, record=True)
+        if args.program not in SHIPPED_SERVICES and args.program not in CORE and not args.program.startswith('vulkan-') \
+                and reopen(args.host, args.program):
+            after = 'It was open: closed and opened again with this build.'
         print(f'{args.program} shipped, {len(content)} bytes. {after}')
     if args.program in SHIPPED_SERVICES:
         restart_shipped(args.host, args.program)
