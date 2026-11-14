@@ -169,6 +169,8 @@ late = ["native apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple-
 # admin/system; %private-only=1 registers nothing else). The wait is bounded and not required: a first start formats
 # 64 GiB, and the desktop goes on without it.
 [features.system-disk]
+# tailscaled's node keys too (/var/lib/tailscale leads here), so the tailnet needs no data disk.
+tailscale-state = "/system/tailscale"
 channels = ["channel sysdisk", "channel sysfiles", "channel sysready", "channel sysadmin", "mount sysroot /system"]
 broker = "@sysadmin=admin/system"
 drivers = [
