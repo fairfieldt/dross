@@ -955,35 +955,17 @@ impl Owner {
 }
 
 /// What a stopping run leaves the next: the SIO DART domain (its mappings stay live)
-/// and the two buffers, with their device addresses.
+/// and the two buffers with their device addresses, then the system volume and the
+/// applications' streams. Typed (`service::Writer`): a handoff that doesn't read back
+/// whole is refused and the next run starts cold.
 mod handover {
-    use dross_rt::{Handle, pci::{DmaBuffer, DmaSpace}, service::{Handoff, Service}, sys};
+    extern crate alloc;
     use audiod::stream::Volume;
     use dross_abi::vm;
-    extern crate alloc;
-    const MAGIC: &[u8; 16] = b"j413-audio-dma-2";
+    use dross_rt::{Handle, pci::{DmaBuffer, DmaSpace}, service::{Handoff, Reader, Service, Writer}, sys};
+    const MAGIC: &[u8; 16] = b"j413-audio-dma-3";
     const GRANULE: u64 = 16384;
 
-    pub fn encode(next: u64, tx: (u64, u64), rx: (u64, u64), volume: Volume) -> [u8; 58] {
-        let mut b = [0u8; 58];
-        b[..16].copy_from_slice(MAGIC);
-        for (i, v) in [next, tx.0, tx.1, rx.0, rx.1].into_iter().enumerate() {
-            b[16 + 8 * i..24 + 8 * i].copy_from_slice(&v.to_le_bytes());
-        }
-        b[56] = volume.level;
-        b[57] = volume.muted as u8;
-        b
-    }
-    /// (next, tx iova/len, rx iova/len), if the bytes are this driver's and the sizes match.
-    pub fn decode(b: &[u8], tx_len: u64, rx_len: u64) -> Option<(u64, (u64, u64), (u64, u64), Volume)> {
-        if b.len() != 58 || &b[..16] != MAGIC || b[56] > 100 || b[57] > 1 {
-            return None;
-        }
-        let volume = Volume { level: b[56], muted: b[57] == 1 };
-        let v = |i: usize| u64::from_le_bytes(b[16 + 8 * i..24 + 8 * i].try_into().unwrap());
-        let (next, tx, rx) = (v(0), (v(1), v(2)), (v(3), v(4)));
-        (tx.1 == tx_len.next_multiple_of(GRANULE) && rx.1 == rx_len.next_multiple_of(GRANULE)).then_some((next, tx, rx, volume))
-    }
     pub fn give(
         s: &Service,
         space: &DmaSpace,
@@ -992,23 +974,53 @@ mod handover {
         volume: Volume,
         streams: &[Handle],
     ) -> Result<(), dross_abi::Error> {
-        let bytes = encode(space.next(), (tx.iova, tx.len as u64), (rx.iova, rx.len as u64), volume);
-        let mut handles = alloc::vec![space.domain(), tx.mem, rx.mem];
-        handles.extend_from_slice(streams);
-        s.stopped(&bytes, &handles)
+        let mut w = Writer::default();
+        w.bytes(MAGIC).u64(space.next());
+        w.u64(tx.iova).u64(tx.len as u64).u64(rx.iova).u64(rx.len as u64);
+        w.u64(volume.level as u64).u64(volume.muted as u64);
+        w.handle(space.domain()).handle(tx.mem).handle(rx.mem);
+        w.u64(streams.len() as u64);
+        for &h in streams {
+            w.handle(h);
+        }
+        s.stopped(&w.bytes, &w.handles)
     }
-    /// The domain and buffers, then the system volume and the applications' streams.
+    /// The domain and buffers, the system volume and the applications' streams, or
+    /// None (start cold) unless every field reads back and the sizes match.
     pub fn adopt(
         h: &Handoff,
         tx_bytes: usize,
         rx_bytes: usize,
     ) -> Option<(DmaSpace, DmaBuffer, DmaBuffer, Volume, alloc::vec::Vec<Handle>)> {
-        let (next, tx, rx, volume) = decode(&h.bytes, tx_bytes as u64, rx_bytes as u64)?;
-        let [domain, tx_mem, rx_mem, ref streams @ ..] = h.handles[..] else { return None };
+        let mut r = Reader::new(h);
+        if r.bytes()? != MAGIC {
+            return None;
+        }
+        let next = r.u64()?;
+        let tx = (r.u64()?, r.u64()?);
+        let rx = (r.u64()?, r.u64()?);
+        let (level, muted) = (r.u64()?, r.u64()?);
+        if tx.1 != (tx_bytes as u64).next_multiple_of(GRANULE)
+            || rx.1 != (rx_bytes as u64).next_multiple_of(GRANULE)
+            || level > 100
+            || muted > 1
+        {
+            return None;
+        }
+        let (domain, tx_mem, rx_mem) = (r.handle()?, r.handle()?, r.handle()?);
+        let count = r.u64()?;
+        let mut streams = alloc::vec::Vec::new();
+        for _ in 0..count {
+            streams.push(r.handle()?);
+        }
+        if !r.done() {
+            return None;
+        }
         let view = |mem: Handle, (iova, len): (u64, u64)| {
             let ptr = sys::vm_map(mem, 0, len, 0, vm::READ | vm::WRITE).ok()?;
             Some(DmaBuffer { mem, domain, ptr, iova, len: len as usize })
         };
-        Some((DmaSpace::adopt(domain, GRANULE, next).ok()?, view(tx_mem, tx)?, view(rx_mem, rx)?, volume, streams.to_vec()))
+        let volume = Volume { level: level as u8, muted: muted == 1 };
+        Some((DmaSpace::adopt(domain, GRANULE, next).ok()?, view(tx_mem, tx)?, view(rx_mem, rx)?, volume, streams))
     }
 }
