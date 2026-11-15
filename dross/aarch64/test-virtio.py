@@ -24,6 +24,22 @@ DESKTOP = ROOT / 'desktop/target/aarch64-unknown-none/release'
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
 
 
+def resource_service(work):
+    """The resource service apps take their fonts from, as every desktop graph has it (desktop_graph.py, `service
+    oscar-resourced`): (its init lines, what the `broker` line adds for it, the rule the desktop view adds, modules).
+    The FONTS must be among the guest's modules too. Needs, in desktop/, `-p oscar-resources --features native --bin
+    oscar-resourced`."""
+    sys.path.insert(0, str(ROOT / 'desktop/tools'))
+    import desktop_graph
+    pack = work / 'resources.pack'
+    pack.write_bytes(desktop_graph.resources_pack())
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    return ('channel resourcesadmin\n',
+            f'service oscar-resourced @resourcesadmin=admin @module/resources.pack=pack {fonts}\n',
+            '@resourcesadmin=admin/resources ', ',desktop/resources:resources',
+            [('oscar-resourced', DESKTOP / 'oscar-resourced'), ('resources.pack', pack)])
+
+
 def tree(work):
     """The disk's starting contents: scripts for each boot, and a file to read back."""
     root = work / 'disk-root'
@@ -1123,7 +1139,7 @@ def recorder(work, accel):
     as long as the recording ran. During the first take the fake is restarted (`initctl restart mic-fake`): the
     recording carries on through it with a short silence. A second take becomes `Recording 2.wav`. Needs `cargo build --release --target
     aarch64-unknown-none -p audiod --features native --bin mic-fake` and, in desktop/, the same for oscar-recorder
-    (--features app), oscar-launcher and oscar-desktop-native (--features native)."""
+    (--features app), oscar-launcher, oscar-desktop-native and oscar-resourced (oscar-resources) (--features native)."""
     import struct
     socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
     socket_path.unlink(missing_ok=True)
@@ -1138,10 +1154,13 @@ def recorder(work, accel):
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     apps = work / 'apps.conf'
     # Recorder has the microphone reach; Notepad, beside it, has files only and gets no microphone handle.
-    apps.write_text('recorder oscar-recorder native 320x132 files,microphone Recorder\n')
-    conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\nmount root /disk\n'
-            'broker @micadmin=admin/microphone @fsadmin=admin/files @services=view/desktop '
-            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files\n'
+    apps.write_text('recorder oscar-recorder native 320x132 files,microphone,resources Recorder\n')
+    channel, resourced, admin, rule, resource_modules = resource_service(work)
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\n'
+            + channel + 'mount root /disk\n'
+            'broker @micadmin=admin/microphone @fsadmin=admin/files ' + admin + '@services=view/desktop '
+            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files' + rule + '\n'
+            + resourced
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             # The launcher connects a program's services when it starts it: the files must be there by then.
@@ -1153,7 +1172,7 @@ def recorder(work, accel):
             f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps '
             f'@module/oscar-recorder=module/oscar-recorder {fonts} %start=recorder\n'
             'sleep 3000000\nreboot\n')
-    modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'), ('apps.conf', apps),
+    modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'), ('apps.conf', apps), *resource_modules,
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-recorder']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
     guest = Guest(work, conf, accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
@@ -1340,11 +1359,13 @@ def shell_mic(work, accel):
         + 'echo shellmic: all written\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    channel, resourced, admin, rule, resource_modules = resource_service(work)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\n'
-            'channel settings\nchannel settingsadmin\nchannel settingsview\nmount root /disk\n'
-            'broker @micadmin=admin/microphone @fsadmin=admin/files @services=view/desktop '
-            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files,desktop/settings:settings '
+            'channel settings\nchannel settingsadmin\nchannel settingsview\n' + channel + 'mount root /disk\n'
+            'broker @micadmin=admin/microphone @fsadmin=admin/files ' + admin + '@services=view/desktop '
+            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files,desktop/settings:settings' + rule + ' '
             '@settingsadmin=admin/settings @settingsview=view/settingsd %rules/settingsd=settings:files,files:files\n'
+            + resourced
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home %settings-root=/settings\n'
@@ -1356,7 +1377,7 @@ def shell_mic(work, accel):
             f'native oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants @module/oscar-settings=module/oscar-settings {fonts}\n'
             'start /bin/busybox sh /disk/run.sh\n'
             'sleep 3000000\nreboot\n')
-    modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'),
+    modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'), *resource_modules,
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-settingsd',
                                                      'oscar-settings']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
