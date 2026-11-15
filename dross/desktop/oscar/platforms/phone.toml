@@ -18,10 +18,11 @@ launcher = "%max-width={max_width} %max-height={max_height}"
 
 [base]
 channels = ["channel usbdone", "channel frames", "channel keys", "channel status", "channel seat", "channel locadmin",
-            "channel ethernet", "channel tcp6", "channel diskadmin", "channel diskview", "channel bootgood"]
-# GPS finds location/control, which phone-modemd registers and serves; fsd's view reaches the disk service.
-broker = "@locadmin=admin/location @diskadmin=admin/storage @diskview=view/storage %rules/storage=block/userdata:block"
-rules = "location/control:location"
+            "channel ethernet", "channel tcp6", "channel diskadmin", "channel diskview", "channel bootgood", "channel vibadmin"]
+# GPS finds location/control, which phone-modemd registers and serves; fsd's view reaches the disk service;
+# phone-vibrad serves vibration/control.
+broker = "@locadmin=admin/location @diskadmin=admin/storage @diskview=view/storage %rules/storage=block/userdata:block @vibadmin=admin/vibration"
+rules = "location/control:location vibration/control:vibration"
 drivers = [
     # Before the console, so the Apps/UFS domain is installed before the USB bank.
     # It also marks the bootloader's slot successful once init says the boot is good (`send bootgood good`, below).
@@ -41,6 +42,8 @@ after-session = [
     "native phone-buttonsd @keys=keys {keys} %session-ms={session_ms} %guard-steps=0",
     "native oscar-touch-seat @frames=frames @keys=keys @seat=seat",
     "native oscar-phone-status @status=status {battery}",
+    # The vibration motor, for whoever asks; it never vibrates on its own.
+    "service phone-vibrad @vibadmin=services @resource/qcom-vibra-control=resource/qcom-vibra-control",
     # The boot is good: the shell is up and the disk has been waited for (not SSH or the network, which may never
     # come). phone-modemd then marks the slot successful, so the bootloader stops counting its retries down.
     "send bootgood good",

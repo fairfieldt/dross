@@ -64,8 +64,7 @@ CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-phone-statu
 DESKTOP = [*CORE, *APPS]
 # As phone/buttonscheck/grants.json gives them to buttonsd's self test.
 KEYS = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read', 'hardware/qcom-tlmm-gpio24',
-        'hardware/qcom-tlmm-gpio52', 'hardware/qcom-tlmm-gpio124', 'hardware/qcom-tlmm-gpio126',
-        'resource/qcom-keys-irq-control', 'resource/qcom-tlmm-irq']
+        'hardware/qcom-tlmm-gpio52', 'hardware/qcom-tlmm-gpio124', 'hardware/qcom-tlmm-gpio126', 'resource/qcom-tlmm-irq']
 # driver/pmi8998-battery GRANTS: read-only.
 BATTERY = ['resource/qcom-pmic-revid-read', 'resource/qcom-pmic-charger-read', 'resource/qcom-pmic-fg-read']
 # As user/dwc3d/tools/capture-console-image.py gives them to the console. The modem owner installs the Apps/UFS
@@ -234,11 +233,14 @@ def main():
             run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', 'desktop/Cargo.toml',
                  '--target-dir', str(desktop), *RECIPES[name][0]], **BUILD_ENV)
         run([*cargo, '--manifest-path', 'user/phone-buttonsd/Cargo.toml', '--target-dir', str(out / 'cargo-buttonsd')])
+        run([*cargo, '--manifest-path', 'user/phone-vibrad/Cargo.toml', '--features', 'native', '--bin', 'phone-vibrad',
+             '--target-dir', str(out / 'cargo-vibrad')])
         if a.bluetooth:
             run([*cargo, '--manifest-path', 'user/phone-btd/Cargo.toml', '--bin', 'phone-btd',
                  '--target-dir', str(out / 'cargo-btd')])
         modules = [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
                    module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),
+                   module(out / 'cargo-vibrad/aarch64-unknown-none/release/phone-vibrad', 'phone-vibrad'),
                    module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
                    module(user / 'aarch64-unknown-none/release/serviced', 'serviced'),
                    module(user / 'aarch64-unknown-none/release/tcp6-relay', 'tcp6-relay'),
@@ -259,7 +261,7 @@ def main():
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
-             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-modemd.elf', 'bdwlan.bundle', 'phone-buttonsd.elf',
+             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-modemd.elf', 'bdwlan.bundle', 'phone-buttonsd.elf', 'phone-vibrad.elf',
              'tcp6-relay.elf', 'fsd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
              *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else [])]
     result = {
@@ -274,8 +276,9 @@ def main():
         'artifacts': {n: {'bytes': (out / n).stat().st_size, 'sha256': sha(out / n)} for n in names},
         'commands': commands, 'toolchain': subprocess.check_output(['rustc', '-vV'], text=True),
         'scope': 'CPU oscar-windowd on the firmware framebuffer, %mobile=1 at scale 3 with the notch as %cutout; '
-                 'qcom-touchd with the Cold5 touch authority and phone-buttonsd with the PMIC and slider pin read grants '
-                 ', through oscar-touch-seat to the seat; oscar-phone-status with the three '
+                 'qcom-touchd with the Cold5 touch authority and phone-buttonsd with the PMIC read grants and the '
+                 'slider pin pages, through oscar-touch-seat to the seat; phone-vibrad with the vibration grant, '
+                 'serving vibration/control; oscar-phone-status with the three '
                  'read-only PMIC battery grants; '
                  'dwc3d as the USB console and network with USB power profile 7, installing the Apps/UFS domain itself '
                  'if phone-modemd has not within 5 s; unixd with BusyBox and Dropbear, '

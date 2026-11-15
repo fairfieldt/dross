@@ -10,6 +10,8 @@ license = "GPL-2.0-only"
 dross-rt = { path = "../../user/rt" }
 qcom-buttons = { path = "../../user/qcom-buttons" }
 qcom-tlmm = { path = "../../../driver/qcom-tlmm" }
+qcom-pmic = { path = "../../user/qcom-pmic" }
+qcom-spmi = { path = "../../../driver/qcom-spmi" }
 
 [profile.release]
 panic = "abort"

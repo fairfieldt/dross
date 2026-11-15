@@ -57,17 +57,22 @@ detection.
 - **Now:** `PMIC_CONTROL` runs named sequences: power and volume key interrupts (profile 1, sources 0 to 2) and a
   whole vibration pulse inside one call, with the kernel spinning for its length (profile 2). Only check images use
   them; the shell polls the keys with `PMIC` reads.
-- **Grants:** `PmicControl` becomes a write range like `PmicRead`: the PON, key GPIO and haptics peripherals each get
-  a write grant. Writes to `0xd0` (the unlock register) and to the PON restart-reason register stay refused.
-- **Kernel:** `PMIC_CONTROL` keeps its number (146) with generic operations: write 1 to 8 bytes inside the grant;
-  arbiter interrupt enable, status and clear for a peripheral inside the grant; and whether any other enabled
-  channel is pending (the stray check). The kernel keeps the arbiter and the restart reason.
-- **Userland:** `qcom_spmi::controls` runs over a bus trait, not the arbiter, so the same host-tested sequences run
-  in a process. A vibration service, `user/phone-vibrad`, holds the haptics grants and serves `vibration/control`:
-  one bounded pulse (at most 200 ms, at least 500 ms apart), timed by the service and always stopped. buttonscheck
-  and indicatorcheck call the same sequences.
-- **Risk:** medium. A syscall's meaning changes. A wrong write range could reach another PMIC peripheral, so the
-  ranges are one table (`grants.rs`) checked by host tests.
+- **Grants:** unchanged in number: `PmicControl` profile 1 (keys) and 2 (vibration). A profile is now the set of
+  registers its holder may read and write and the peripherals whose arbiter interrupt channel it may use
+  (`qcom_spmi::controls::{read_allowed, write_allowed, irq_ppids}`): the keys' interrupt registers `0x11..=0x16` of
+  PON, GPIO5 and GPIO6; the haptics' buffer-mode registers, never its voltage or configuration. Per-register range
+  grants would need about seven more bootstrap handles, and the bootstrap is near its 64.
+- **Kernel:** `PMIC_CONTROL` keeps its number (146) with new operation numbers (8 to 13): read and write 1 to 8 bytes
+  inside the profile, arbiter interrupt enable, status and clear for a profile peripheral, and the pending channels
+  outside the profile (the stray check). The checks are `qcom_spmi::controls::serve`, host-tested. The kernel keeps the
+  arbiter and the restart reason; it runs no key or vibration sequence.
+- **Userland:** `qcom_spmi::controls` runs over a `Bus` trait (the kernel's arbiter, or `user/qcom-pmic` over the
+  grant), so the same host-tested sequences run in a process. A vibration service, `user/phone-vibrad`, holds the
+  vibration grant and serves `vibration/control` as an init `service`: one bounded pulse (at most 200 ms, at least
+  500 ms apart), timed by the service and always stopped; at start it switches the module off. buttonscheck and
+  indicatorcheck run the same sequences.
+- **Risk:** medium. A syscall's operations change; old binaries get InvalidArgs. The register sets are host-tested by
+  enumeration.
 
 ### 3. Bluetooth UART into btd's transport
 
@@ -140,7 +145,7 @@ detection.
 |---|---|
 | 0. Homes | Done |
 | 1. Slider pins | Built and host-tested; needs a phone run |
-| 2. PMIC keys and vibration | Not started |
+| 2. PMIC keys and vibration | Built and host-tested; needs a phone run |
 | 3. Bluetooth UART | Not started |
 | 4. ADSP and speaker | Planned |
 | 5. Modem and file servers | Planned; needs the Wi-Fi boundary agreed and storage moved to ufsd |

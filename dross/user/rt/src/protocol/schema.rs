@@ -153,6 +153,9 @@ pub const LOCATION_CONTROL_DESCRIBE: u32 = 0;
 pub const LOCATION_CONTROL_STATUS: u32 = 1;
 pub const LOCATION_CONTROL_START: u32 = 2;
 pub const LOCATION_CONTROL_STOP: u32 = 3;
+/// `vibration/control` (user/phone-vibrad): one bounded pulse of the vibration motor per request. Its wire is
+/// phone_vibrad's fixed 8-byte request and reply.
+pub const PROTOCOL_VIBRATION_CONTROL: u32 = 0x54434256;
 pub const PROTOCOL_BLOCK: u32 = 0x4b4c4250;
 pub const MAJOR_BLOCK: u16 = 1;
 pub const BLOCK_INFO: u32 = 0;
