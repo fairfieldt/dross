@@ -11,7 +11,7 @@ use dross_rt::{
     owned::OwnedHandle,
     println, sys,
 };
-use powerd::{apple::StateSource, events::Input, provider::Provider, service::Service};
+use powerd::{apple::StateSource, events::Input, provider::Provider, service::Service, suspend::Participants as _};
 
 /// Suspend participants: bootstrap channels named `participant/NAME`, in launch order.
 struct Participants(alloc::vec::Vec<Handle>);
@@ -158,11 +158,19 @@ fn main(boot: Handle) -> i32 {
         b.handles.iter().filter(|(name, _)| name.starts_with("participant/")).map(|(_, h)| *h).collect(),
     );
     let mut suspend = powerd::suspend::Coordinator::new();
+    // The display's idle policy: the window server's input reports (`activity`), and the display owner among the
+    // participants (`participant/display`).
+    let activity = b.handle("activity");
+    let display = b.handles.iter().filter(|(name, _)| name.starts_with("participant/"))
+        .position(|(name, _)| name == "participant/display");
+    let mut display_idle = powerd::display_idle::Policy::new(sys::clock());
+    // After a display request failed: when to try again.
+    let mut display_retry = 0;
     // `%lid-suspend=0`: closing the lid changes nothing (an image whose suspend hasn't been qualified on hardware).
     let lid_suspend = cfg!(feature = "lid-test") || b.value("lid-suspend") != Some("0");
     // A press that resumes is followed by its release, which must not end the session.
     let mut swallow_release = false;
-    for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()) {
+    for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()).chain(activity) {
         sys::channel_bind(channel, wake, 1).expect("event wake");
     }
     if restart.is_some() && retained.is_some() {
@@ -274,12 +282,16 @@ fn main(boot: Handle) -> i32 {
                     Decision::Suspend => {
                         match suspend.suspend(&mut participants, BUDGET_NS) {
                             Ok(()) => println!("powerd: suspended {} participants", participants.0.len()),
-                            Err(i) => println!("powerd: participant {i} refused; suspend aborted and resumed"),
+                            Err(i) => {
+                                println!("powerd: participant {i} refused; suspend aborted and resumed");
+                                display_idle.resumed(sys::clock());
+                            }
                         }
                         continue;
                     }
                     Decision::Resume => {
                         suspend.resume(&mut participants, BUDGET_NS);
+                        display_idle.resumed(sys::clock());
                         swallow_release = event == powerd::platform::Event::PowerButton { pressed: true };
                         println!("powerd: resumed");
                         continue;
@@ -330,6 +342,30 @@ fn main(boot: Handle) -> i32 {
             }
         }
         let now = sys::clock();
+        if let (Some(index), true) = (display, suspend.state() != powerd::suspend::State::Suspended) {
+            let mut used = false;
+            let mut bytes = [0u8; 5];
+            while let Some(Ok((n, 0))) = activity.map(|channel| sys::channel_read(channel, &mut bytes, &mut [], 0)) {
+                used |= &bytes[..n] == b"used";
+            }
+            let on_battery = snapshot.is_some_and(|s| {
+                s.valid & powerd::battery::ADAPTER_ONLINE != 0 && s.flags & powerd::battery::ADAPTER_ONLINE == 0
+            });
+            let wanted = if used { display_idle.input(now) } else { display_idle.due(now, on_battery) };
+            if let Some(kind) = wanted.filter(|_| used || now >= display_retry) {
+                let request = powerd::participant::Request { kind, epoch: now, deadline: now + 1_000_000_000 };
+                match participants.call(index, request) {
+                    Some(reply) if reply.status == powerd::participant::Status::Done => {
+                        display_idle.done(kind);
+                        println!("powerd: display {kind:?}");
+                    }
+                    reply => {
+                        display_retry = sys::clock() + 5_000_000_000;
+                        println!("powerd: display {kind:?} not done ({:?})", reply.map(|r| r.status));
+                    }
+                }
+            }
+        }
         if !source.lost() {
             match source.poll(now) {
                 Ok(Some(value)) => {

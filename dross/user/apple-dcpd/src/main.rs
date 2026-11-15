@@ -166,7 +166,8 @@ fn resume(b: &Bootstrap, service: &Service, mailbox: u64, handoff: &service::Han
 }
 
 /// Answer powerd (powerd::participant): on a quiesce the panel goes black with its backlight off; on a resume
-/// the shown surface and backlight come back. A failed quiesce is refused, which aborts the suspend.
+/// the shown surface and backlight come back. A failed quiesce is refused, which aborts the suspend. A dim (the
+/// display's idle policy) lowers the backlight to a quarter, until the next resume or quiesce.
 fn serve_power(dcp: &mut Dcp, out: &mut Output, ch: Handle) {
     use powerd::participant::{Kind, Reply, Request, Status, BYTES};
     let mut bytes = [0u8; BYTES + 1];
@@ -178,18 +179,46 @@ fn serve_power(dcp: &mut Dcp, out: &mut Output, ch: Handle) {
     let status = match request.kind {
         Kind::Quiesce if out.suspended.is_some() => Status::Done,
         Kind::Quiesce => {
-            // Restore the level the panel had, as the DCP last reported it.
-            let level = out.display.nits.map_or(apple_dcp::iomfb::backlight::MAX / 2, |nits| {
-                (nits as u64 / out.display.scale.max(1)) as u32
-            }).clamp(1, apple_dcp::iomfb::backlight::MAX);
+            // Restore the level the panel had before any dim.
+            let level = out.dimmed.unwrap_or_else(|| out.level());
             match out.display.swap(dcp, None, true, Some(apple_dcp::iomfb::backlight::dac(0))) {
                 Ok(_) => {
+                    out.dimmed = None;
                     out.suspended = Some(level);
                     println!("dcp: display off for suspend (backlight {level} to restore)");
                     Status::Done
                 }
                 Err(error) => {
                     println!("dcp: display off for suspend failed: {error}");
+                    Status::Refused
+                }
+            }
+        }
+        Kind::Dim if out.suspended.is_some() || out.dimmed.is_some() => Status::Done,
+        Kind::Dim => {
+            let level = out.level();
+            match out.relight(dcp, (level / 4).max(1)) {
+                Ok(()) => {
+                    out.dimmed = Some(level);
+                    println!("dcp: dimmed from backlight {level}");
+                    Status::Done
+                }
+                Err(error) => {
+                    println!("dcp: dim failed: {error}");
+                    Status::Refused
+                }
+            }
+        }
+        Kind::Resume if out.suspended.is_none() && out.dimmed.is_some() => {
+            let level = out.dimmed.unwrap();
+            match out.relight(dcp, level) {
+                Ok(()) => {
+                    out.dimmed = None;
+                    println!("dcp: backlight {level} again");
+                    Status::Done
+                }
+                Err(error) => {
+                    println!("dcp: undim failed: {error}");
                     Status::Refused
                 }
             }
@@ -208,8 +237,7 @@ fn serve_power(dcp: &mut Dcp, out: &mut Output, ch: Handle) {
 /// Light the panel after a suspend: the window server's surface if it holds scanout, else the firmware's.
 fn wake(dcp: &mut Dcp, out: &mut Output) -> Result<()> {
     let Some(level) = out.suspended else { return Ok(()) };
-    out.brightness = Some(apple_dcp::iomfb::backlight::dac(level));
-    let result = if out.session.held() && out.surface.is_some() { out.present(dcp) } else { out.restore(dcp) };
+    let result = out.relight(dcp, level);
     out.suspended = None;
     if result.is_ok() {
         println!("dcp: display on after suspend");
@@ -260,6 +288,7 @@ fn output(b: &Bootstrap, display: iomfb::Iomfb, mode: &apple_dcp::dict::Mode) ->
         panel_height: mode.height,
         cleared: false,
         suspended: None,
+        dimmed: None,
     }
 }
 
@@ -302,6 +331,9 @@ fn serve_forever(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, service: &Servi
             // The next run starts awake: light the panel again first.
             if out.suspended.is_some() {
                 let _ = wake(dcp, out);
+            }
+            if let Some(level) = out.dimmed.take() {
+                let _ = out.relight(dcp, level);
             }
             return hand_over(dcp, out, service);
         }
@@ -385,8 +417,22 @@ struct Output {
     /// While powerd has the machine suspended (lid closed): the backlight level to restore. Presents are answered
     /// without a swap meanwhile, so the panel stays dark.
     suspended: Option<u32>,
+    /// While the display's idle policy has it dimmed: the backlight level to restore.
+    dimmed: Option<u32>,
 }
 impl Output {
+    /// The backlight level (0 to backlight::MAX) the DCP last reported.
+    fn level(&self) -> u32 {
+        self.display.nits.map_or(apple_dcp::iomfb::backlight::MAX / 2, |nits| {
+            (nits as u64 / self.display.scale.max(1)) as u32
+        }).clamp(1, apple_dcp::iomfb::backlight::MAX)
+    }
+    /// Set the backlight to `level` with a swap of what is shown: the window server's surface if it holds
+    /// scanout, else the firmware's.
+    fn relight(&mut self, dcp: &mut Dcp, level: u32) -> Result<()> {
+        self.brightness = Some(apple_dcp::iomfb::backlight::dac(level));
+        if self.session.held() && self.surface.is_some() { self.present(dcp) } else { self.restore(dcp) }
+    }
     fn surface(&mut self, dcp: &mut Dcp, b: &Bootstrap) -> Result<&Surface> {
         if self.surface.is_none() {
             let bytes = self.width as usize * self.height as usize * 4;
