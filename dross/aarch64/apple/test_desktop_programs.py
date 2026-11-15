@@ -133,7 +133,7 @@ class BootUpdate(unittest.TestCase):
         self.assertIn('@disk=block', fsds[0])
         at = lambda prefix: next(i for i, l in enumerate(lines) if l.startswith(prefix))
         self.assertEqual(at('native fsd @+sysdisk='), at('native fsd @disk=') + 1)
-        self.assertLess(at('native fsd @+sysdisk='), at('start /bin/busybox sh /etc/sshd-loop.sh'))
+        self.assertLess(at('native fsd @+sysdisk='), at('service /usr/sbin/dropbear '))
         self.assertLess(at('native fsd @+sysdisk='), at('wait sysready '))
         self.assertIn('mount sysroot /system', lines)
         index = lambda prefix: next(i for i, l in enumerate(lines) if l.startswith(prefix))
@@ -183,7 +183,7 @@ class BootUpdate(unittest.TestCase):
             self.assertNotIn(word, text)
         # SSH comes first, and the disk is waited for, not required.
         lines = text.splitlines()
-        self.assertLess(next(i for i, l in enumerate(lines) if 'sshd-loop.sh' in l), lines.index(desktop_graph.READY))
+        self.assertLess(next(i for i, l in enumerate(lines) if l.startswith('service /usr/sbin/dropbear ')), lines.index(desktop_graph.READY))
 
     def test_a_writable_disk_keeps_the_kernel_log(self):
         lines = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735').splitlines()

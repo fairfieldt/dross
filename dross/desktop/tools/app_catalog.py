@@ -35,7 +35,7 @@ LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unkno
 # The one `disk` entry that is not an app: the platform's Linux root (desktop_graph.linux_root) goes on its data disk at
 # /disk/linux, with every Linux program it ships, rather than in its image.
 LINUX_ROOT = 'linux-root'
-PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'image', 'exceptions', 'ship-exception', 'disk'}
+PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'exceptions', 'ship-exception', 'disk'}
 TOOL_KEYS = {'builder', 'out', 'files', 'links'}
 APP_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'helpers', 'needs', 'uses', 'data', 'grants', 'values', 'listed', 'on'}
 HEADER = ('# What the launcher can start: COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...\n'
@@ -530,9 +530,10 @@ def image_apps(name):
 # Reading images.
 
 def bundle_entries(path):
-    """{name: bytes} from a DROSSRV1 bundle (rv64/pack.py), or from the DROSSBND bundle inside an x86 DROSS.EFI."""
+    """{name: bytes} from a DROSSRV1 bundle (rv64/pack.py), deflated (DROSSRZ1, the phones') or not, or from the
+    DROSSBND bundle inside an x86 DROSS.EFI."""
     data = Path(path).read_bytes()
-    if data[:8] == b'DROSSRV1':
+    if data[:8] in (b'DROSSRV1', b'DROSSRZ1'):
         sys.path.insert(0, str(DROSS / 'rv64'))
         from pack import unpack
         return unpack(data)
@@ -555,10 +556,10 @@ def bundle_entries(path):
 
 def image_entries(directory):
     directory = Path(directory)
-    for name in ['desktop.bundle', 'image/desktop.bundle', 'DROSS.EFI']:
+    for name in ['desktop.bundle', 'image/desktop.bundle', 'DROSS.EFI', 'image/native.bundle']:
         if (directory / name).is_file():
             return bundle_entries(directory / name)
-    raise ValueError(f'{directory}: no desktop.bundle or DROSS.EFI')
+    raise ValueError(f'{directory}: no desktop.bundle, DROSS.EFI or native.bundle')
 
 
 def tools(name, catalog=None):
@@ -634,8 +635,8 @@ def ship_problems(modules):
         problems.append('the desktop view has no `programs` rule')
     if not any(w[:2] == ['service', 'oscar-launcher'] and any(x.startswith('%shipped=') for x in w) for w in conf):
         problems.append('the launcher is not a service with a %shipped build')
-    # Dropbear itself, or desktop/oscar/sshd-loop.sh, which starts it whenever the network can take it.
-    if not any(w[0] == 'start' and any('dropbear' in x or 'sshd-loop' in x for x in w[1:4]) for w in conf):
+    # Dropbear, started by a line of its own or run as an init service.
+    if not any(w[0] in ('start', 'service') and any('dropbear' in x for x in w[1:4]) for w in conf):
         problems.append('no SSH (dropbear) for ship.py')
     root = root_files(modules.get('rootfs.tar'))
     if 'etc/dross-platform' not in root:

@@ -184,6 +184,15 @@ def browser_words():
     return ' '.join(words)
 
 
+def ssh_hostkey(name):
+    """The platform's SSH host key (`ssh-hostkey`): its kind (openssh, dropbear or device) and path. A `device` key's
+    folder is where the root's /etc/dropbear leads (phone/stage_unix.py), on the machine's own disk."""
+    kind, path = platform_data(name).get('ssh-hostkey', 'openssh:/etc/test-hostkey').split(':', 1)
+    if kind not in ('openssh', 'dropbear', 'device'):
+        raise ValueError(f'{name}: ssh-hostkey {kind}:{path}')
+    return kind, path
+
+
 def platform_data(name):
     path = PLATFORMS / f'{name}.toml'
     if not path.is_file():
@@ -378,9 +387,9 @@ def linux_root(archive, name, arch, out):
     # tools/ship.py's side of the machine: the programs folder on the data disk at /oscar.
     link('oscar', '/disk' + PROGRAMS_ROOT)
     oscar = app_catalog.DESKTOP / 'oscar'
-    # The shell's `open APP` and `close APP` (unixd's /dev/open/APP); SSH whenever the network can take it.
+    # The shell's `open APP` and `close APP` (unixd's /dev/open/APP).
     for path, source, mode in [('usr/bin/open', 'open.sh', 0o755), ('usr/bin/close', 'close.sh', 0o755),
-                               ('etc/sshd-loop.sh', 'sshd-loop.sh', 0o644), ('etc/booted-ok.sh', 'booted-ok.sh', 0o644)]:
+                               ('etc/booted-ok.sh', 'booted-ok.sh', 0o644)]:
         add(path, (oscar / source).read_bytes(), mode)
     for path, built in unix_tools(arch, out).items():
         add(path, Path(built).read_bytes(), 0o755)
@@ -459,7 +468,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
     # Tailscale's state is on the data disk, which must then be writable, or on a system disk of the platform's own.
     state = next((group['tailscale-state'] for group in reversed(selected) if 'tailscale-state' in group), TAILSCALE_STATE)
     tailscale = tailscale and (bool(writable) or state != TAILSCALE_STATE)
-    key_kind, key_path = data.get('ssh-hostkey', 'openssh:/etc/test-hostkey').split(':', 1)
+    key_kind, key_path = ssh_hostkey(name)
     conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel fsready', 'channel netready',
             'channel netadmin', *(['channel tray', 'channel trayview'] if tray else []), 'channel settings', 'channel settingsadmin',
             'channel settingsview', 'channel resourcesadmin', *lines(selected, 'channels', values),
@@ -480,11 +489,16 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
             joined('native unix-netd @ethernet=ethernet @netservice=service @netadmin=services @netready=ready',
                    words(selected, 'netd', values)),
             # SSH first, on every image: a root shell needs no data disk, so a disk that fails is one command to look
-            # at. The root's host key is an OpenSSH one (`ssh-hostkey = "openssh:PATH"`, the default) converted for
-            # Dropbear, or Dropbear's own; desktop/oscar/sshd-loop.sh starts it whenever the network can take it.
+            # at. Dropbear is a service: init starts it again when it exits, as it does when it can't listen yet (no
+            # network). Its host key (`ssh-hostkey`) is an OpenSSH one in the root (`openssh:PATH`, the default)
+            # converted for it, or Dropbear's own (`dropbear:PATH`), or the machine's own (`device:FOLDER`): made on
+            # its first connection in FOLDER on its disk, where the root's /etc/dropbear leads, and kept there.
             *([f'check /usr/sbin/dropbearconvert 0 openssh dropbear {key_path} /tmp/hostkey'] if key_kind == 'openssh' else []),
-            f'start /bin/busybox sh /etc/sshd-loop.sh {"/tmp/hostkey" if key_kind == "openssh" else key_path}',
+            joined('service /usr/sbin/dropbear %unix=1 -F -s -p 22',
+                   '-R' if key_kind == 'device' else f'-r {"/tmp/hostkey" if key_kind == "openssh" else key_path}'),
             READY,
+            # The machine's own host key's folder, once its disk is there.
+            *([f'check /bin/busybox 0 mkdir -p {key_path}'] if key_kind == 'device' and writable else []),
             # The folder ship.py writes programs and the app list to; the launcher's shipped build is read from it.
             *([f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}'] if writable else []),
             # The apps' data the user's files lack (USER_DATA), in the background; nothing there is overwritten.

@@ -89,12 +89,12 @@ def native_programs(arch):
 BUILT_OUTSIDE = {'oscar-browser-window'}
 
 
-def image_apps(arch):
-    """For a boot image of a machine with no root to ship to yet (the phones, the catalog's `phone` platform): the
-    programs the launcher lists, in its order, their build recipes, the files the launcher grants them as
-    {module: (file, grant)}, and the build environment. The image carries the catalog's apps.conf for `phone` too.
-    The recipes leave out BUILT_OUTSIDE, which the builder takes as inputs."""
-    name = next(n for n, spec in app_catalog.load()['platforms'].items() if spec.get('image') and spec['arch'] == arch)
+def image_apps(name):
+    """For a boot image that carries its programs as modules, with no root to ship them to yet (the catalog's `phone`
+    platform: the phones and their QEMU twin): the programs the launcher lists, in its order, their build recipes, the
+    files the launcher grants them as {module: (file, grant)}, and the build environment. The image carries the
+    catalog's apps.conf for `name` too. The recipes leave out BUILT_OUTSIDE, which the builder takes as inputs."""
+    arch = app_catalog.load()['platforms'][name]['arch']
     listed, carried = app_catalog.image_apps(name)
     programs = native_programs(arch)
     missing = set(carried) - programs.keys() - BUILT_OUTSIDE
@@ -620,7 +620,7 @@ def main():
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
     parser.add_argument('--port', type=int, help='the SSH port, where it isn\'t 22 (a VM: aarch64/run-desktop.py --ssh PORT)')
     parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers "
-                        "(a phone image's own: its phone-client file)")
+                        "(a phone's: ~/.config/dross/oneplus-6{,t}/phone-client)")
     what = parser.add_mutually_exclusive_group()
     what.add_argument('--rollback', action='store_true', help='back to the version before')
     what.add_argument('--remove', action='store_true', help='back to the one built into the image, if any')

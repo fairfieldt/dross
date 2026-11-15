@@ -245,12 +245,11 @@ builder = "aarch64/apple/desktop.py"
 # Every hallow image is the whole machine (aarch64/apple/desktop.py has no option to leave a device out).
 provides = ["gpu", "vulkan", "gl", "network", "files", "linux", "audio", "microphone", "camera", "bluetooth"]
 
-# The OnePlus 6 and 6T touch shell (phone/shell_image.py) and its QEMU twin (aarch64/phone.py): not a cargo xtask
-# image. Its image carries native programs only; its Linux root is on its disk.
+# The OnePlus 6 and 6T touch shell (cargo xtask image phone, which runs phone/shell_image.py) and its QEMU twin
+# (aarch64/phone.py). Its image carries native programs only; its Linux root is on its disk.
 [platforms.phone]
 arch = "aarch64"
 builder = "phone/shell_image.py"
-image = "phone"
 provides = ["location", "files", "touch", "linux"]
 # Too big for the boot partition with the rest (64 MiB): the image lists them and ship.py --missing, run by the
 # install after the first boot from flash, puts them on the disk. `linux-root`: the Linux root, at /disk/linux, and

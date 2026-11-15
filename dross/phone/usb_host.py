@@ -7,7 +7,10 @@ interface an IPv4 address, which nothing waits for.
 
 Needs no administrator rights and changes no settings. Run it before the boot, beside usb_console.py:
 
-    python3 dross/phone/usb_host.py --key target/IMAGE/phone-client --out results/.../usb/network-N.json
+    python3 dross/phone/usb_host.py --key ~/.config/dross/oneplus-6t/phone-client --out results/.../usb/network-N.json
+
+The key is the one the Mac keeps for that phone (~/.config/dross/oneplus-6 for the 6), or a loopback check image's
+own (its --out/phone-client).
 
 With --shell (a dev session image) it prints the ssh command and opens an interactive shell on the phone instead of
 the scripted session; the shell ends when you leave it or when the phone's session ends.
@@ -115,7 +118,7 @@ def ssh_command(key, target, name, *extra):
 def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sleep, shell=subprocess.call):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', type=Path, required=True, help='new JSON record')
-    p.add_argument('--key', type=Path, required=True, help="the image's phone-client key")
+    p.add_argument('--key', type=Path, required=True, help="root's key: ~/.config/dross/oneplus-6{,t}/phone-client, or a check image's own")
     p.add_argument('--wait', type=float, default=180, help='seconds to wait for the device')
     p.add_argument('--hold', type=float, default=60, help='seconds to keep the ssh session open')
     p.add_argument('--every', type=float, default=5, help='seconds between commands in the session')

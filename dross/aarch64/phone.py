@@ -35,7 +35,7 @@ DEVICES = {'6t': {'size': (1080, 2340), 'scale': 3, 'cutout': (150, 96), 'corner
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import ship  # noqa: E402
 import browser_input  # noqa: E402
-APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('aarch64')
+APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('phone')
 # What cargo builds besides the session's own programs: the listed apps and their helpers, but not the browser,
 # which is an input (browser_input.py).
 SESSION = ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', 'oscar-settingsd', 'oscar-resourced']
@@ -105,6 +105,15 @@ def resources_pack(work):
     return path
 
 
+def twin_key(work):
+    """Root's key for a twin in `work`, made there: a VM's, not a phone's (those are in ~/.config/dross/oneplus-6{,t}).
+    Its public half, which the twin's root authorizes."""
+    key = work / 'phone-client'
+    if not key.exists():
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'dross-phone-twin', '-f', str(key)], check=True)
+    return key.with_suffix('.pub')
+
+
 def root_archive(work, check, browser):
     """The Unix root: BusyBox and the disk's script from phone/stage_unix.py, as a phone image has them. For the
     check, also the programs to ship and a script that installs them once the machine is up, as tools/ship.py's `put`
@@ -112,7 +121,7 @@ def root_archive(work, check, browser):
     sys.path.insert(0, str(ROOT / 'phone'))
     import stage_unix
     import tarfile, io
-    archive_path = stage_unix.stage(UNIX, work)
+    archive_path = stage_unix.stage(UNIX, work, twin_key(work))
     if check:
         version = ship.protocol_version()
         program = ship.built(SHIPPED, None, DESKTOP)
@@ -523,7 +532,7 @@ def restart_keeps_the_disk(out, accel):
         disk = work / 'disk.img'
         disk.write_bytes(b'')
         os.truncate(disk, 64 << 20)
-        archive_path = stage_unix.stage(UNIX, work)
+        archive_path = stage_unix.stage(UNIX, work, twin_key(work))
         with tarfile.open(archive_path, 'a', format=tarfile.USTAR_FORMAT) as archive:
             for boot, content in scripts.items():
                 info = tarfile.TarInfo(f'etc/restart-{boot}.sh')
