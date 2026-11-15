@@ -21,6 +21,9 @@ mod context;
 mod encode;
 #[path = "execution/progress.rs"]
 mod progress;
+#[cfg(feature = "inject-fault")]
+#[path = "execution/inject.rs"]
+mod inject;
 #[cfg(test)]
 #[path = "execution/tests.rs"]
 mod tests;
