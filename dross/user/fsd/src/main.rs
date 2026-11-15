@@ -42,6 +42,8 @@ struct Disk {
     failed: bool,
     /// The provider answered ESTALE: the window and disk this holds belong to a run of it that has gone.
     stale: bool,
+    /// The provider's channel has closed: a provider through the broker restarted (`reconnect`).
+    closed: bool,
     cache: cache::Cache,
     /// A flush is outstanding: the next command waits for it, and meanwhile fsd serves what needs no disk.
     flushing: bool,
@@ -131,6 +133,7 @@ impl Disk {
             len: block_size.checked_mul(blocks).ok_or(-22)?,
             failed: false,
             stale: false,
+            closed: false,
             cache: cache::Cache::new(),
             flushing: false,
             flushes: 0,
@@ -336,10 +339,29 @@ static DISK: AtomicPtr<Disk> = AtomicPtr::new(core::ptr::null_mut());
 /// A provider's answer to a request made with the window or disk of a run of it that has gone.
 const ESTALE: i64 = -116;
 impl Disk {
+    /// The provider's channel has closed (it restarted): connect again through the broker view the disk came from, if
+    /// it came from one, and use the new channel. The caller then asks for the window again (`refresh`).
+    fn reconnect(&mut self) -> bool {
+        let view = BLOCK_SERVICE.load(core::sync::atomic::Ordering::Acquire);
+        let Some(name) = *BLOCK_NAME.lock() else { return false };
+        if view == 0 || !self.closed {
+            return false;
+        }
+        let Some(channel) = connect_view(Handle(view as u32), name, 2_000) else { return false };
+        println!("disk: {name} closed; connected to its new run");
+        let _ = sys::close(core::mem::replace(&mut self.ch, channel));
+        self.flushing = false;
+        self.closed = false;
+        self.stale = true;
+        true
+    }
     /// How many times this disk has come up, for a server that can lose it and get it back.
     fn generation(&mut self) -> Option<u64> {
         let _ = self.settle();
-        sys::channel_write(self.ch, &[4], &[]).ok()?;
+        if let Err(e) = sys::channel_write(self.ch, &[4], &[]) {
+            self.closed |= e == dross_rt::Error::PeerClosed;
+            return None;
+        }
         let mut reply = [0u8; 16];
         let (n, _) = sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER).ok()?;
         (n == 16 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0)
@@ -1671,13 +1693,23 @@ fn close_client(client: Client, mapped: &mut [Mapped]) -> i64 {
 /// every connection a fresh channel, so an fsd started again finds the disk again. It may still be registering when
 /// this starts, so the connection is tried for a few seconds.
 fn connect_block(b: &Bootstrap) -> Option<Handle> {
+    let (view, name) = (b.handle("disk-view")?, b.value("block-service")?);
+    let name: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(name).into_boxed_str());
+    BLOCK_SERVICE.store(view.0 as u64, core::sync::atomic::Ordering::Release);
+    *BLOCK_NAME.lock() = Some(name);
+    connect_view(view, name, 10_000)
+}
+/// The view and service name fsd connected through, to connect again when the provider restarts (its channel closes).
+static BLOCK_SERVICE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static BLOCK_NAME: dross_rt::sync::Mutex<Option<&'static str>> = dross_rt::sync::Mutex::new(None);
+fn connect_view(view: Handle, name: &str, give_up_ms: u64) -> Option<Handle> {
     use dross_rt::deadline::{Deadline, Duration};
     use dross_rt::owned::OwnedHandle;
     use dross_rt::protocol::{directory, schema};
-    let (view, name) = (b.handle("disk-view")?, b.value("block-service")?);
-    // SAFETY: the bootstrap handed this process the handle; nothing else owns it.
-    let mut directory = directory::Client::new(unsafe { OwnedHandle::from_raw(view) });
-    let give_up = sys::after_ms(10_000);
+    // SAFETY: the bootstrap handed this process the handle; nothing else owns it. The directory client is forgotten
+    // after each attempt, so the view stays open; request IDs start from the clock, past any earlier attempt's.
+    let mut directory = directory::Client::resumed(unsafe { OwnedHandle::from_raw(view) });
+    let give_up = sys::after_ms(give_up_ms);
     loop {
         match directory.connect(name, schema::PROTOCOL_BLOCK, directory::ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(3))) {
             Ok(connection) => {
@@ -1688,6 +1720,7 @@ fn connect_block(b: &Bootstrap) -> Option<Handle> {
             }
             Err(e) if sys::clock() >= give_up => {
                 println!("disk: {name}: {e:?}");
+                core::mem::forget(directory);
                 return None;
             }
             Err(_) => dross_rt::thread::sleep(Duration::from_millis(200)),
@@ -2243,7 +2276,11 @@ fn main(boot: Handle) -> i32 {
                 // SAFETY: as above.
                 let disk = unsafe { &mut *disk };
                 let _ = disk.settle();
-                let now = disk.generation();
+                let mut now = disk.generation();
+                // A provider through the broker that restarted: its channel is closed, and a new run is there.
+                if now.is_none() && disk.reconnect() {
+                    now = disk.generation();
+                }
                 if disk.stale || (now.is_some() && now != generation) {
                     match disk.refresh() {
                         Ok(()) => {
