@@ -76,9 +76,7 @@ pub fn init(fb: &bootinfo::Framebuffer) {
 fn line(w: &mut Serial, args: fmt::Arguments) {
     let us = crate::time::now_ns() / 1000;
     let _ = write!(w, "[{:5}.{:06}] {}\n", us / 1_000_000, us % 1_000_000, args);
-    if let Some(mut r) = RING.try_lock() {
-        r.record(us, args);
-    }
+    crate::log_ring::add(us, args);
 }
 
 /// Queued program lines, which `f` writes in pieces through the writer it is given, all under one hold of the
@@ -105,7 +103,6 @@ fn piece(s: &mut Serial, us: u64, text: &str, start: bool, end: bool) {
 }
 
 pub use crate::log_ring::read_record;
-use crate::log_ring::RING;
 
 pub fn print(args: fmt::Arguments) {
     #[cfg(feature = "pm-probe")]

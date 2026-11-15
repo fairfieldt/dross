@@ -9,11 +9,6 @@ mod service;
 /// DMA region for rings and buffers, mapped at this device address.
 const DMA_IOVA: u64 = 0x100000;
 const DMA_BYTES: u64 = 1 << 20;
-/// Start chip operations no earlier than this uptime, so a wired log reader can
-/// attach first and a stall still leaves a trail.
-const START_NS: u64 = 12_000_000_000;
-/// Pause after announcing each early step (see `Bus::step`).
-const STEP_PAUSE_MS: u64 = 1000;
 
 pub(super) struct Window {
     view: Mapping,
@@ -85,8 +80,6 @@ struct WifiBus<'a> {
     config: u64,
     /// The root port's registers, for its MSI doorbell; None leaves MSI off.
     msi_port: Option<u64>,
-    /// First bring-up only: pause at each step so the log reader keeps up.
-    pause: bool,
     regs: &'a Window,
     tcm: &'a Window,
 }
@@ -172,9 +165,6 @@ impl Bus for WifiBus<'_> {
     }
     fn step(&mut self, what: &str) {
         println!("wifi: step {what}");
-        if self.pause {
-            dross_rt::thread::sleep(Duration::from_millis(STEP_PAUSE_MS));
-        }
     }
 }
 
@@ -205,11 +195,6 @@ impl<P: PinCtrl> Native<P> {
             }))
             .map_err(|_| Error::InvalidArgs)?;
             sys::channel_write(channel.as_handle().as_raw(), &info, &[])?;
-        }
-        let now = sys::clock();
-        if now < START_NS {
-            println!("apple-pcie-link: Wi-Fi waiting {} ms for the log reader", (START_NS - now) / 1_000_000);
-            dross_rt::thread::sleep_until(Deadline::at_monotonic_ns(START_NS));
         }
         let parts = [1, 2, 3, 4, 5, 6].map(|k| module.part(k));
         let [Some(code), Some(nvram), Some(clm), txcap, calibration, mac] = parts else {
@@ -340,7 +325,7 @@ impl<P: PinCtrl> Native<P> {
                 }
             }
         } else {
-            let bus = WifiBus { config: wifi, msi_port, pause: true, regs: &regs, tcm: &tcm };
+            let bus = WifiBus { config: wifi, msi_port, regs: &regs, tcm: &tcm };
             // SAFETY: `view` and `memory` stay alive below, and the device sees
             // the region at DMA_IOVA through the retained DART domain.
             let dma = unsafe { pcie::Dma::new(view.address() as usize, DMA_IOVA, DMA_BYTES as usize) };
@@ -579,7 +564,6 @@ impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
         let bus = WifiBus {
             config: self.config,
             msi_port: self.msi.then_some(self.port),
-            pause: false,
             regs: self.regs,
             tcm: self.tcm,
         };

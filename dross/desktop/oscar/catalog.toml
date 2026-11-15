@@ -193,7 +193,6 @@ reach = ["gpu"]
 helpers = ["oscar-native-supervisor"]
 needs = ["network"]
 uses = { gpu = "renders on the CPU" }
-# Its CA roots come from --browser-roots as checked Memory: transitional.
 
 [apps.tray]
 name = "Tray"
@@ -304,7 +303,7 @@ reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2
 
 [platforms.aarch64.exceptions.browser]
 unless = "browser"
-reason = "Servo is built outside the image (desktop/browser/tools/build-m2.py): pass --browser ELF --browser-roots PEM."
+reason = "Servo is built outside the image (desktop/browser/tools/build-m2.py): pass --browser ELF."
 
 [platforms.phone.exceptions.terminal]
 reason = "A Linux program: the phone image has no Linux root yet, only native programs."
