@@ -119,7 +119,9 @@ def add_root_assets(archive, packed_fonts=False):
     # What the catalog grants each app (desktop/oscar/catalog.toml), by module name.
     for name, path in sorted(app_catalog.load_grant_files().items()):
         archive.add(path, arcname='usr/share/dross/apps/' + name)
-    archive.add(DESKTOP / 'target/freedoom/freedoom1.wad', arcname='freedoom1.wad')
+    # A desktop's Doom reads its IWAD from the user's Doom folder (desktop_graph.DOOM_IWAD); other images from the root.
+    if not packed_fonts:
+        archive.add(DESKTOP / 'target/freedoom/freedoom1.wad', arcname='freedoom1.wad')
     for name in ['COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
         archive.add(DESKTOP / 'target/freedoom' / name, arcname='usr/share/licenses/freedoom/' + name)
     # These names are read from the boot root, so a launcher gets the complete

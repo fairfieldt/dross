@@ -221,7 +221,7 @@ uses = { files = "keeps no settings", audio = "keeps no volume" }
 
 # What still reads data outside the file service, and why. Each goes when its app reads its folder instead.
 [transitional]
-doom = "Linux Doom reads the IWAD at /freedoom1.wad in the Linux root (%iwad), not from Doom/ in the user's files."
+doom = "On five, which doesn't run the desktop graph yet, rv-desktop gives Linux Doom /freedoom1.wad in the Linux root (%iwad), not Doom/ in the user's files."
 quake-wgpu = "Its paks come through the `assets` service from a separate root (x86 /quake, the Unmatched's quake-assets disk)."
 
 # Programs a platform ships in an app's place, recorded in that platform's exception.

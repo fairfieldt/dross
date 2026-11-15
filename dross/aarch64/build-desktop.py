@@ -163,9 +163,9 @@ def main():
         state.linkname = desktop_graph.tailscale_state(args.platform)
         state.mode = 0o777
         archive.addfile(state)
-        for name in ['freedoom1.wad', 'COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
-            archive.add(ROOT / 'desktop/target/freedoom' / name,
-                        arcname=name if name.endswith('.wad') else 'usr/share/licenses/freedoom/' + name)
+        # Freedoom's notices; the IWAD itself is in the user's Doom folder (desktop_graph.DOOM_IWAD).
+        for name in ['COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
+            archive.add(ROOT / 'desktop/target/freedoom' / name, arcname='usr/share/licenses/freedoom/' + name)
         # The fonts, once: one pack the resource service, the launcher and the tray are given; and the resource
         # service's other files, the CA roots and the word list.
         for path, data in [(desktop_graph.FONTS_PACK, desktop_graph.fonts_pack()),

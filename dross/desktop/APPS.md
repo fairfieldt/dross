@@ -62,7 +62,7 @@ These still read data another way, under `[transitional]` in the catalog. The li
 | What | How it reads data now |
 | --- | --- |
 | Quake wgpu | The `assets` service, from a separate root (x86 `/quake`, the Unmatched's quake-assets disk) |
-| Doom | The IWAD at `/freedoom1.wad` in the Linux root |
+| Doom on five | The IWAD at `/freedoom1.wad` in the Linux root, until five runs the desktop graph |
 
 ## The data disk
 
