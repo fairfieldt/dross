@@ -810,10 +810,11 @@ impl Engine {
         // use, as Dropbear's does when it starts again under its open sessions.
         if option == 6 {
             let core = self.sockets[self.index(id)?].core.clone();
-            return tcp!(self, &core, set_reuseaddr(value != 0)).map_err(|error| match error {
-                netstack3_core::tcp::SetReuseAddrError::AddrInUse => Error::AddressInUse,
-                netstack3_core::tcp::SetReuseAddrError::NotSupported => Error::WrongState,
-            });
+            // Linux takes it on a connected socket too, where it changes nothing: so does this.
+            return match tcp!(self, &core, set_reuseaddr(value != 0)) {
+                Ok(()) | Err(netstack3_core::tcp::SetReuseAddrError::NotSupported) => Ok(()),
+                Err(netstack3_core::tcp::SetReuseAddrError::AddrInUse) => Err(Error::AddressInUse),
+            };
         }
         match option {
             0 | 4 => {}
