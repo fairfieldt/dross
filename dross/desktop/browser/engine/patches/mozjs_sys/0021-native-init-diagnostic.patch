@@ -1,0 +1,28 @@
+--- a/src/jsapi.cpp
++++ b/src/jsapi.cpp
+@@ -4,6 +4,8 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
++#include <stdio.h>
++
+ #include "jsapi.h"
+ 
+ #include "js/ArrayBuffer.h"
+@@ -75,7 +77,15 @@
+ 
+ // Reexport some functions that are marked inline.
+ 
+-bool JS_Init() { return ::JS_Init(); }
++// Says why, where the engine can't start: the caller only sees false.
++bool JS_Init() {
++  const char* failure = JS_InitWithFailureDiagnostic();
++  if (failure) {
++    fprintf(stderr, "SpiderMonkey initialization failed: %s\n", failure);
++    return false;
++  }
++  return true;
++}
+ 
+ JS::RealmOptions* JS_NewRealmOptions() {
+   JS::RealmOptions* result = new JS::RealmOptions;
