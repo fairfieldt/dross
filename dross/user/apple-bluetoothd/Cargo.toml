@@ -16,4 +16,3 @@ dross-abi = { path = "../../abi" }
 apple-bluetooth = { path = "../../../driver/apple-bluetooth" }
 bt-host = { path = "../../../driver/bt-host" }
 oscar-bluetooth-control = { path = "../bluetooth-control" }
-usbd = { path = "../usbd" }
