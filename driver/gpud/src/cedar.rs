@@ -904,6 +904,21 @@ pub fn run() -> Result<()> {
         let pitch = grant.pitch;
         std::thread::spawn(move || serve_scanout(device, scanout, staging, staging_gpu, staging_bytes, scanout_gpu, width, height, pitch));
     }
+    // init's stop request (a `service` line): the engine stops as for the display supervisor's Stop, and the run ends.
+    // The next run brings the card up again from what this one left.
+    if let Some(stop) = boot.handle("service/stop") {
+        let device = device.clone();
+        std::thread::spawn(move || {
+            let mut bytes = [0u8; 8];
+            if let Ok((4, 0)) = sys::channel_read(stop, &mut bytes, &mut [], dross_rt::FOREVER) {
+                let mut engine = device.engine.lock().unwrap();
+                engine.flip_start(device.vram_gpu + device.scanout_offsets[0]);
+                let stopped = engine.stop();
+                eprintln!("[cedar] stop requested; stopped: {stopped:?}");
+                std::process::exit(if stopped.is_ok() { 0 } else { 1 });
+            }
+        });
+    }
     let clients = boot.handles.iter().filter(|(name, _)| name == "client").map(|(_, h)| *h).collect();
     let spawn = Spawn::new(move |connection, spawn| {
         let device = device.clone();
