@@ -29,13 +29,19 @@ fn handle(node:&fdt::node::FdtNode<'_,'_>)->Option<u32>{
     let raw=node.property("phandle")?.value;
     Some(u32::from_be_bytes(raw.try_into().ok()?))
 }
-pub(super) fn admitted(tree:&fdt::Fdt<'_>)->bool{
-    if !crate::iommu::pcie_available(){return false}
-    let Ok(inventory)=link::inspect(tree) else{return false};
+/// The inventory (read from the tree, pinned to J413 by its checks) if the PCIe group is admitted.
+pub(super) fn admitted(tree:&fdt::Fdt<'_>)->Option<link::Inventory>{
+    let inventory=link::inspect(tree).ok()?;
+    checked(tree,&inventory).then_some(inventory)
+}
+fn checked(tree:&fdt::Fdt<'_>,inventory:&link::Inventory)->bool{
+    let g=inventory.geometry;
+    if !crate::iommu::pcie_available(&g){return false}
+    let (bus,bus_bytes)=g.bus_config();
     if inventory.windows.iter().any(|w|crate::mem::overlaps_ram(w.base,4096))
-        || crate::mem::overlaps_ram(0x681008000,16384)
-        || crate::mem::overlaps_ram(0x23b700000,4096)
-        || crate::mem::overlaps_ram(0x690100000,1<<20) {return false}
+        || crate::mem::overlaps_ram(g.dart.0,g.dart.1)
+        || crate::mem::overlaps_ram(g.pmgr,4096)
+        || crate::mem::overlaps_ram(bus,bus_bytes) {return false}
     // The older passive layout does not reject every malformed status. This
     // new authority checks every participant/dependency without changing it.
     for path in ["/","/soc","/soc/pcie@690000000","/soc/pcie@690000000/pci@0,0",
@@ -76,8 +82,9 @@ pub(super) fn admitted(tree:&fdt::Fdt<'_>)->bool{
     true
 }
 pub(crate) fn resources(tree:&fdt::Fdt<'_>,text:&mut String,handles:&mut Vec<Entry>){
-    if !admitted(tree)||!crate::iommu::reserve_pcie(){return}
-    native::register();
+    let Some(inventory)=admitted(tree) else{return};
+    if !crate::iommu::reserve_pcie(&inventory.geometry){return}
+    native::register(&inventory);
     let (producer,consumer)=ChannelEnd::pair();
     let grants=alloc::vec![Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::SocDma,base:SCOPE,size:1})),rights::READ|rights::WRITE|rights::DUPLICATE|rights::TRANSFER)];
     // DUPLICATE: init gives each start its own copy. Only one domain is ever created from it (owner.rs).

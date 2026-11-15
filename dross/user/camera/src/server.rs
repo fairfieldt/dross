@@ -2,7 +2,7 @@
 //! Serves `camera` and `camera/status` through the broker. `poll` never blocks, so the camera's owner
 //! calls it from its own loop. One client streams at a time; when it stops, or its connection closes,
 //! the backend is told to stop, so the camera is never left on for a client that has gone.
-use crate::{Error, FrameInfo, MAX_BUFFERS, Mode, Result, SERVICE, STATUS_SERVICE, Status,
+use crate::{Controls, Error, FrameInfo, MAX_BUFFERS, Mode, Result, SERVICE, STATUS_SERVICE, Status,
     wire::{Reply, ReplyPacket, Request, decode_request, encode_reply}};
 use alloc::vec::Vec;
 use dross_rt::{Handle, deadline::{Deadline, Duration}, owned::{self, Channel, OwnedHandle}, protocol::{directory, schema}, sys};
@@ -20,6 +20,10 @@ pub trait Backend {
     fn release(&mut self, buffer: u32);
     /// Stops capturing and turns the camera off. Buffers already shared stay readable.
     fn stop(&mut self);
+    /// The camera's controls. A camera without any reports the defaults and refuses changes.
+    fn controls(&self) -> Controls { Controls::default() }
+    /// Changes the controls, at once if a session is on and for later sessions. Returns them as they now are.
+    fn set_controls(&mut self, _controls: Controls) -> Result<Controls> { Err(Error::Unsupported) }
 }
 
 struct Client {
@@ -38,6 +42,8 @@ pub struct Server {
     clients: Vec<Client>,
     stream: Option<Stream>,
     frames: u64,
+    /// Where requests and offers are signalled, once `bind` is called.
+    bound: Option<(Handle, u64)>,
 }
 
 fn register(admin: &mut directory::Client, name: &str) -> Result<OwnedHandle> {
@@ -55,7 +61,25 @@ impl Server {
         let providers = [register(&mut admin, SERVICE)?, register(&mut admin, STATUS_SERVICE)?];
         // The admin connection stays open for as long as the service exists.
         core::mem::forget(admin);
-        Ok(Self { providers, clients: Vec::new(), stream: None, frames: 0 })
+        Ok(Self { providers, clients: Vec::new(), stream: None, frames: 0, bound: None })
+    }
+
+    /// From now on a new offer, a request or a closed client sets `bits` on `notification`, so the owner can
+    /// wait for that instead of calling `poll` on a timer.
+    pub fn bind(&mut self, notification: Handle, bits: u64) -> Result<()> {
+        for provider in &self.providers {
+            sys::channel_bind(provider.as_handle().as_raw(), notification, bits).map_err(|_| Error::Unavailable)?;
+        }
+        for client in &self.clients {
+            sys::channel_bind(client.endpoint.as_handle().as_raw(), notification, bits).map_err(|_| Error::Unavailable)?;
+        }
+        self.bound = Some((notification, bits));
+        Ok(())
+    }
+
+    /// When a streaming client's FRAME wait runs out, if it is waiting: `poll` must run by then.
+    pub fn deadline(&self) -> Option<u64> {
+        self.stream.as_ref()?.waiting.map(|(_, until)| until)
     }
 
     pub fn streaming(&self) -> bool {
@@ -79,6 +103,8 @@ impl Server {
             Request::Status => (Some(Ok(Reply::Status(Status { streaming: self.stream.is_some(), frames: self.frames }))), none),
             _ if !control => (Some(Err(Error::Denied)), none),
             Request::Describe => (Some(Ok(Reply::Describe(backend.modes()))), none),
+            Request::Controls => (Some(Ok(Reply::Controls(backend.controls()))), none),
+            Request::SetControls(controls) => (Some(backend.set_controls(controls).map(Reply::Controls)), none),
             Request::Start(_) if mine => (Some(Err(Error::BadState)), none),
             Request::Start(_) if self.stream.is_some() => (Some(Err(Error::Busy)), none),
             Request::Start(index) => {
@@ -126,7 +152,9 @@ impl Server {
         for (index, provider) in self.providers.iter().enumerate() {
             while let Ok(message) = owned::receive(provider.as_handle(), Deadline::IMMEDIATE) {
                 let Ok(offer) = directory::decode_offer(message) else { continue };
-                let room = self.clients.len() < MAX_CLIENTS;
+                // A client that cannot be bound would never be heard: refuse it.
+                let room = self.clients.len() < MAX_CLIENTS && self.bound.is_none_or(|(notification, bits)|
+                    sys::channel_bind(offer.endpoint.as_handle().as_raw(), notification, bits).is_ok());
                 if let Ok(reply) = directory::offer_reply(offer.id, if room { 0 } else { schema::STATUS_UNAVAILABLE }) {
                     let _ = owned::try_send(provider.as_handle(), reply);
                 }

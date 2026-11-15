@@ -1,0 +1,10 @@
+[package]
+name = "job-test"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Checks jobs from accounts (PROCESS_ACCOUNT, ACCOUNT_TERMINATE, ACCOUNT_PROCESSES) from a native program"
+
+[dependencies]
+dross-rt = { path = "../rt" }
+dross-abi = { path = "../../abi" }

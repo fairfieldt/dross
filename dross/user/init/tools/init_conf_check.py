@@ -11,11 +11,16 @@ It also checks how the kernel's platform grants are used. A grant issued without
 such as hardware/apple-audio-playback) can only be moved to its owner with `@!NAME=...`, once: a plain `@NAME=...`
 asks init to duplicate it, which fails at boot. The set comes from the kernel source (move_only_grants).
 
-Some channels init makes itself, with one end for init.conf (INIT_CHANNELS): `@unix-power=` and `@unix-grants=`
+Some channels init makes itself, with one end for init.conf (INIT_CHANNELS): `@unix-power=`, `@unix-grants=` and `@unix-storage=`
 (unixd holds the other end) and `@initctl-power=` (init's control thread holds it, for a root shell's `initctl reset`;
 only powerd takes it, as `system/initctl`, beside its `smc-system`). Each may be taken once and not declared again.
 
+It warns (never fails, until ARCHITECTURE.md's Phase 7) about a driver that isn't supervised: in a platform graph
+(desktop/oscar/platforms/*.toml), every line in `drivers`, `disks` or `services` should be a `service` line, so init
+restarts it and a shipped build replaces it (ARCHITECTURE.md §2.3). Session roots and one-shot checks are exempt.
+
 Usage: init_conf_check.py PATH...  (an init.conf, a DROSSRV1 bundle, or a directory searched for both)
+       init_conf_check.py --graphs [DIR]  (the unsupervised-driver warnings for every platform graph)
 Lines that `include` read from the root at run time are not visible here and are not checked.
 """
 from pathlib import Path
@@ -30,7 +35,7 @@ IMPLICIT_HANDLES = 3
 PLATFORM_VALUE_BYTES = 128
 LAUNCH = ('start', 'native', 'check', 'native-check', 'service')
 # Channels init makes itself when a line names them (main.rs), each with one end for init.conf.
-INIT_CHANNELS = ('unix-power', 'unix-grants', 'initctl-power')
+INIT_CHANNELS = ('unix-power', 'unix-grants', 'unix-storage', 'initctl-power')
 
 
 def limits():
@@ -86,6 +91,11 @@ def move_only_grants(kernel=None):
             push = min(pushes, key=lambda at: min(abs(at - match.start()), abs(at - match.end())))
             entry = _call_argument(text, push + len('handles.push'))
             if entry.lstrip().startswith('Entry::new('):
+                continue
+            # A platform's grant collection (devices::collection): its channel with READ, WAIT and TRANSFER, no
+            # DUPLICATE, sent in as many messages as its grants need.
+            if re.match(r'\s*(super::devices::)?collection\(', entry):
+                found[match.group(1)] = f'{source.relative_to(kernel.parent.parent) if kernel.parent.parent in source.parents else source}'
                 continue
             if not entry.lstrip().startswith('Entry::with_rights('):
                 raise ValueError(f'{source}: cannot read the rights of grant {match.group(1)}')
@@ -288,6 +298,48 @@ def shipped_order(lines, ends, name):
     return errors
 
 
+# Programs a graph's driver groups may start as `native`: the session roots ARCHITECTURE.md §2.3 names (unixd, the
+# broker's serviced and pcid; init is no line), which can't restart under init.
+SESSION_ROOTS = ('unixd', 'serviced', 'pcid')
+# The graph groups whose lines are drivers and system services.
+DRIVER_GROUPS = ('drivers', 'disks', 'services')
+
+
+def unsupervised(data, source):
+    """Warnings for the driver lines of one platform graph (a parsed platforms/NAME.toml) that aren't `service` lines,
+    from every group in it: the base, the GPU and touch groups, and each feature."""
+    warnings = []
+
+    def walk(table, path):
+        for key, value in table.items():
+            if isinstance(value, dict):
+                walk(value, path + [key])
+            elif key in DRIVER_GROUPS and isinstance(value, list):
+                for line in value:
+                    words = line.split() if isinstance(line, str) else []
+                    if len(words) < 2 or words[0] in ('service', 'check', 'native-check') or words[0] not in LAUNCH:
+                        continue
+                    program = words[1].rsplit('/', 1)[-1]
+                    # A check (`*-check`) runs for a test and ends: not a driver.
+                    if program in SESSION_ROOTS or program.endswith('-check'):
+                        continue
+                    where = '.'.join(path + [key])
+                    warnings.append(f'{source} [{where}]: {words[0]} {program}: a driver or system service should be a '
+                                    f'`service` line (ARCHITECTURE.md §2.3)')
+    walk(data, [])
+    return warnings
+
+
+def graph_warnings(directory=None):
+    """The unsupervised-driver warnings for every platforms/*.toml in DIRECTORY (the desktop's by default)."""
+    import tomllib
+    directory = Path(directory) if directory else DROSS / 'desktop/oscar/platforms'
+    warnings = []
+    for path in sorted(directory.glob('*.toml')):
+        warnings += unsupervised(tomllib.loads(path.read_text()), path.name)
+    return warnings
+
+
 def configurations(path):
     """(label, text) for each init.conf at PATH: the file, a bundle's module, or everything under a directory."""
     path = Path(path)
@@ -310,8 +362,14 @@ def configurations(path):
 
 
 def main(argv):
+    if argv[:1] == ['--graphs']:
+        warnings = graph_warnings(argv[1] if len(argv) > 1 else None)
+        for warning in warnings:
+            print('warning: ' + warning, file=sys.stderr)
+        print(f'{len(warnings)} unsupervised driver line(s)')
+        return
     if not argv:
-        sys.exit(__doc__.strip().split('\n\n')[2])
+        sys.exit(__doc__.strip().split('\n\n')[-1])
     errors = []
     checked = 0
     for arg in argv:

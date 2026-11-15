@@ -168,16 +168,31 @@ pub struct Exit {
     pub faults: u64,
     pub failure: Option<Failure>,
 }
+/// The status that asks the launcher to start the app again, on a fresh GPU connection: the app exits with it when
+/// it lost its GPU and kept what it had open (the browser's session.rs), and the supervisor ends with it then and
+/// when the app died of a fault, as a driver does on a lost GPU (results/apple-m2/servo-network/
+/// hallow-gpu-recovery-slot: Mesa's BO creation failed, then a null dereference).
+pub const START_AGAIN: i64 = 75;
+
 impl Exit {
     pub fn clean(&self) -> bool {
         self.child_status == 0 && self.failure.is_none()
+    }
+    /// The status the supervisor ends with: START_AGAIN when the app asked for it or died of a fault, 1 for any
+    /// other failure.
+    pub fn status(&self) -> i32 {
+        if self.failure.is_none() && (self.child_status == START_AGAIN || self.faults > 0) {
+            START_AGAIN as i32
+        } else {
+            i32::from(!self.clean())
+        }
     }
 }
 
 /// Own a real child and its private kernel fault route until verified exit.
 /// Interactive lifetime requires an explicit `run-ms=0`; the default is finite.
-/// A failed shutdown deadline retains custody and keeps servicing faults. It
-/// never sends a success ACK while alive, or drops/terminates a live child.
+/// A missed shutdown deadline ends the child, whose GPU memory the GPU service
+/// keeps until it is idle. It never sends a success ACK while the child is alive.
 pub fn supervise(boot: Bootstrap) -> Result<Exit, Error> {
     let mut seed = Seed::new(boot)?;
     let name = String::from(seed.value("child-name")?.ok_or(Error::NotFound)?);
@@ -300,7 +315,11 @@ pub fn supervise(boot: Bootstrap) -> Result<Exit, Error> {
             if until.has_elapsed() && !stop_expired {
                 failure.get_or_insert(Failure::ShutdownTimeout);
                 stop_expired = true;
-                dross_rt::println!("native-supervisor: shutdown deadline; custody retained");
+                // The GPU service, not the app, holds custody of its GPU memory, and releases it only once the
+                // GPU is proven idle, so ending an app that won't stop frees nothing in use. Its window and its
+                // grants go with it, and it can be started again.
+                let ended = sys::process_terminate(child.process().as_raw(), -9);
+                dross_rt::println!("native-supervisor: shutdown deadline; ending the app ({ended:?})");
             }
         }
         let poll = Deadline::from_now(Duration::from_millis(50));

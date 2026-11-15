@@ -486,6 +486,7 @@ void Mod_ClearAll (void)
 	int		  i;
 	qmodel_t *mod;
 	GL_DeleteBModelAccelerationStructures ();
+	GL_SetMapBuilt (false); // oscar: the map's models are going
 
 	for (i = 0, mod = mod_known; i < mod_numknown; i++, mod++)
 	{
@@ -512,6 +513,7 @@ void Mod_ResetAll (void)
 	// ericw -- free alias model VBOs
 	GLMesh_DeleteAllMeshBuffers ();
 	GL_DeleteBModelAccelerationStructures ();
+	GL_SetMapBuilt (false); // oscar: the map's models are going
 
 	for (i = 0, mod = mod_known; i < mod_numknown; i++, mod++)
 	{

@@ -10,6 +10,13 @@ use alloc::vec::Vec;
 /// Handles, in this order.
 pub const HANDLES: [&str; 11] =
     ["port", "phy", "root", "wifi", "bt", "bar0", "bar0rw", "tcm", "wifi-irq", "dma-domain", "dma-memory"];
+/// Then, if Bluetooth was running, its DMA region: the retained domain maps it too, so the next run lends
+/// the same region to the Bluetooth process, which still holds it.
+pub const BLUETOOTH: &str = "bt-dma-memory";
+/// Whether a handoff of this many handles is complete.
+pub fn handle_count(handles: usize) -> bool {
+    handles == HANDLES.len() || handles == HANDLES.len() + 1
+}
 pub const BYTES: usize = 32;
 /// The device tree's calibration blob is at most this long (pcie_link.rs).
 pub const MAX_CAL: usize = 8192;
@@ -40,7 +47,7 @@ impl State {
         b
     }
     pub fn decode(b: &[u8], handles: usize) -> Option<Self> {
-        if b.len() != BYTES || handles != HANDLES.len() || &b[..8] != MAGIC || b[11..16] != [0; 5] || b[9] > 1 || b[10] > 1 {
+        if b.len() != BYTES || !handle_count(handles) || &b[..8] != MAGIC || b[11..16] != [0; 5] || b[9] > 1 || b[10] > 1 {
             return None;
         }
         let mut root = [0u32; 4];
@@ -94,6 +101,8 @@ mod tests {
         let s = State { slot: 3, msi: true, off: true, root: [0x100006, 0x10100, 0xc300c000, 0x1fff1] };
         assert_eq!(State::decode(&s.encode(), HANDLES.len()), Some(s));
         assert_eq!(State::decode(&s.encode(), HANDLES.len() - 1), None);
+        assert_eq!(State::decode(&s.encode(), HANDLES.len() + 1), Some(s));
+        assert_eq!(State::decode(&s.encode(), HANDLES.len() + 2), None);
         let mut b = s.encode();
         b[0] = b'X';
         assert_eq!(State::decode(&b, HANDLES.len()), None);

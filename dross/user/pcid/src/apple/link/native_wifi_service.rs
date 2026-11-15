@@ -186,13 +186,20 @@ pub(super) struct Store {
 }
 impl Store {
     /// Whether the machine runs on its adapter, from powerd's status (the same view as the store).
-    /// None while powerd or the rule `power:power` is unavailable.
+    /// None while powerd or the rule `power:power` is unavailable. A connection that fails (powerd restarted or
+    /// crashed) is dropped and made again once, through the broker, before giving up for this check.
     pub fn on_ac(&mut self) -> Option<bool> {
         let deadline = Deadline::from_now(Duration::from_secs(1));
         if self.power.as_ref().is_none_or(|p| p.retired()) {
             self.power = powerd::client::Client::connect(self.broker.as_mut()?, deadline).ok();
         }
-        let s = self.power.as_mut()?.state(deadline).ok()?;
+        let s = match self.power.as_mut()?.state(deadline) {
+            Ok(s) => s,
+            Err(_) => {
+                self.power = powerd::client::Client::connect(self.broker.as_mut()?, deadline).ok();
+                self.power.as_mut()?.state(deadline).ok()?
+            }
+        };
         let bit = powerd::battery::ADAPTER_ONLINE;
         (s.valid & bit != 0).then_some(s.flags & bit != 0)
     }
@@ -276,11 +283,19 @@ impl Wake {
     pub fn new(resource: Option<&OwnedHandle>, oeth: Option<&OwnedHandle>, power: Option<&OwnedHandle>) -> Self {
         let mut wake = Self { events: None, notification: None, irq: None, interrupts: 0 };
         let Some(resource) = resource else { return wake };
+        // The granted interrupt resource carries the MSI's AIC source (the kernel took it from msi-ranges).
+        let msi = match info(resource.as_handle().as_raw()) {
+            Ok(r) if r[0] == 8 && r[3] == 4 && r[2] == 1 && r[5] <= u32::MAX as u64 => r[5] as u32,
+            r => {
+                println!("apple-pcie-link: Wi-Fi interrupt grant not usable ({r:?}); polling");
+                return wake;
+            }
+        };
         let bound = (|| -> sys::Result<()> {
             let mut events = dross_rt::events::Events::new(4)?;
             // SAFETY: a new notification this owner keeps.
             let notification = unsafe { OwnedHandle::from_raw(sys::notify_create()?) };
-            let irq = sys::irq_bind(resource.as_handle().as_raw(), super::WIFI_IRQ, notification.as_handle().as_raw(), 1, 0)?;
+            let irq = sys::irq_bind(resource.as_handle().as_raw(), msi, notification.as_handle().as_raw(), 1, 0)?;
             // SAFETY: the binding just returned.
             wake.irq = Some(unsafe { OwnedHandle::from_raw(irq) });
             events.watch(notification.as_handle(), dross_abi::event::PENDING, 1)?;
@@ -295,7 +310,7 @@ impl Wake {
             Ok(())
         })();
         match bound {
-            Ok(()) => println!("apple-pcie-link: Wi-Fi interrupt bound (AIC {})", super::WIFI_IRQ),
+            Ok(()) => println!("apple-pcie-link: Wi-Fi interrupt bound (AIC {msi})"),
             Err(e) => {
                 println!("apple-pcie-link: Wi-Fi interrupt not bound: {e:?}; polling");
                 wake.irq = None;
@@ -404,6 +419,8 @@ fn participate<B: Bus>(
                 *suspended = false;
                 Status::Done
             }
+            // Only the display dims.
+            Kind::Dim => Status::Done,
         };
         println!("apple-pcie-link: Wi-Fi power {:?} epoch {} -> {status:?}", request.kind, request.epoch);
         let _ = sys::channel_write(channel, &Reply { status, epoch: request.epoch }.encode(), &[]);
@@ -596,7 +613,9 @@ pub(super) fn run<B: Bus>(
         }
         if sys::clock() - power_checked > 10_000_000_000 {
             power_checked = sys::clock();
-            let wanted = !store.on_ac().unwrap_or(false);
+            // No answer keeps the setting: a powerd restart is not a switch to battery (#2025, run 270). Before
+            // any answer, power save is on, as on battery.
+            let wanted = store.on_ac().map_or(power_save.unwrap_or(true), |ac| !ac);
             let backend = controller.backend_mut();
             // Firmware start sets PM_FAST; apply the policy after every start and on every change.
             if let Some(d) = backend.device.as_mut().filter(|_| backend.radio && !suspended) {
@@ -613,11 +632,17 @@ pub(super) fn run<B: Bus>(
         if sys::clock() - report > 30_000_000_000 {
             report = sys::clock();
             let state = if backend.device.is_none() { "off" } else if backend.joined.is_some() { "connected" } else { "disconnected" };
-            let errors = backend.device.as_mut().map(|d| {
+            let device = backend.device.as_mut().map(|d| {
                 d.console();
-                d.tx_status_errors
+                let seen = (d.tx_status_errors, d.rx_batch_max, d.rx_host_dropped);
+                d.rx_batch_max = 0;
+                seen
             });
-            println!("apple-pcie-link: Wi-Fi {state} rx={rx} tx={tx} rx_dropped={rx_dropped} tx_dropped={tx_dropped} tx_in_flight_peak={tx_peak} tx_errors={errors:?} interrupts={}", wake.interrupts);
+            let (errors, rx_batch_max, rx_host_dropped) = match device {
+                Some((e, b, h)) => (Some(e), b, h),
+                None => (None, 0, 0),
+            };
+            println!("apple-pcie-link: Wi-Fi {state} rx={rx} tx={tx} rx_dropped={rx_dropped} tx_dropped={tx_dropped} tx_in_flight_peak={tx_peak} tx_errors={errors:?} rx_batch_max={rx_batch_max}/{} rx_host_dropped={rx_host_dropped} interrupts={}", apple_wifi::pcie::RX_BUFFERS, wake.interrupts);
             tx_peak = 0;
         }
         if !busy {

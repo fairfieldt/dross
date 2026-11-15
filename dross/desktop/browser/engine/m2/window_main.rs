@@ -1,6 +1,7 @@
 //! Native Oscar embedding of the pinned Servo engine.
 mod clipboard;
 mod context;
+mod controls;
 mod engine;
 mod font_assets;
 mod fonts;
@@ -9,6 +10,7 @@ mod messages;
 mod navigation;
 mod preferences;
 mod runtime;
+mod session;
 mod storage;
 mod tabs;
 mod trust;
@@ -116,7 +118,7 @@ fn main() {
         !text.families().is_empty(),
         "browser chrome requires a font"
     );
-    assert!(fonts > 0, "browser requires a delegated font asset");
+    assert!(!fonts.is_empty(), "browser requires a delegated font asset");
     trust::register(&mut boot).expect("delegated browser TLS roots");
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
@@ -140,6 +142,7 @@ fn main() {
         url,
         hold,
         &mut control,
+        fonts,
     );
     // run retains worker custody until actual Servo/JSEngine/context destruction
     // and join, on both success and controlled UI/queue failures.

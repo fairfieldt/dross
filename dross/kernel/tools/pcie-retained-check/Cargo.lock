@@ -10,6 +10,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-bluetooth"
+version = "0.1.0"
+
+[[package]]
 name = "apple-pinctrl"
 version = "0.1.0"
 dependencies = [
@@ -119,6 +123,7 @@ dependencies = [
 name = "pcid"
 version = "0.1.0"
 dependencies = [
+ "apple-bluetooth",
  "apple-pinctrl",
  "apple-pmgr",
  "apple-smc",

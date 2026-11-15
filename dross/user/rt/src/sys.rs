@@ -131,6 +131,18 @@ pub fn account_child(parent: Handle, limit: u64) -> Result<Handle> {
     syscall(n::ACCOUNT_CHILD, [parent.0 as u64, limit, 0, 0, 0, 0]).map(|h| Handle(h as u32))
 }
 
+/// The account `process` is charged to: with everything below it, the process and all it started (abi PROCESS_ACCOUNT).
+pub fn process_account(process: Handle) -> Result<Handle> {
+    syscall(n::PROCESS_ACCOUNT, [process.0 as u64, 0, 0, 0, 0, 0]).map(|h| Handle(h as u32))
+}
+/// Ends every live process charged to `account` or below it; how many (abi ACCOUNT_TERMINATE).
+pub fn account_terminate(account: Handle, code: i64) -> Result<u64> {
+    syscall(n::ACCOUNT_TERMINATE, [account.0 as u64, code as u64, 0, 0, 0, 0])
+}
+/// How many live processes are charged to `account` or below it (abi ACCOUNT_PROCESSES).
+pub fn account_processes(account: Handle) -> Result<u64> {
+    syscall(n::ACCOUNT_PROCESSES, [account.0 as u64, 0, 0, 0, 0, 0])
+}
 pub fn account_info(account: Handle) -> Result<[u64; 3]> {
     let mut info = [0u64; 3];
     syscall(n::ACCOUNT_INFO, [account.0 as u64, info.as_mut_ptr() as u64, 0, 0, 0, 0])?;
@@ -597,6 +609,13 @@ pub fn system_exit(system: Handle, code: u64) -> ! {
     exit(code as i64)
 }
 
+/// Powers the machine off, once the disks are finished: ACPI S5 on a PC; where the platform has no power-off of its
+/// own (or under the restart qualification build), the same end as `system_exit` with code 0.
+pub fn system_power_off(system: Handle) -> ! {
+    let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 2, 0, 0, 0]);
+    system_exit(system, 0)
+}
+
 /// Deadline `ms` milliseconds from now.
 pub fn after_ms(ms: u64) -> u64 {
     clock().saturating_add(ms.saturating_mul(1_000_000))
@@ -873,15 +892,3 @@ pub fn sio_admac_deny_query(h:Handle,epoch:u64)->Result<dross_abi::sio_admac_den
  syscall(n::SIO_ADMAC_DENY,[h.0 as u64,2,epoch,&mut s as*mut _ as u64,dross_abi::sio_admac_deny::Snapshot::BYTES as u64,0])?;Ok(s)
 }
 
-/// Fixed read-only descriptor discovery through the actual retained Cold5 owner.
-pub fn touch_discover(lease: Handle, output: Handle) -> Result<()> {
-    syscall(n::TOUCH_SESSION, [lease.0 as u64, dross_abi::touch::DISCOVER,
-        output.0 as u64, 0, 0, 0]).map(|_| ())
-}
-
-pub fn touch_configure(lease:Handle,output:Handle)->Result<()>{
-    syscall(n::TOUCH_SESSION,[lease.0 as u64,dross_abi::touch::CONFIGURE,output.0 as u64,0,0,0]).map(|_|())
-}
-pub fn touch_poll(lease:Handle,output:Handle)->Result<()>{
-    syscall(n::TOUCH_SESSION,[lease.0 as u64,dross_abi::touch::POLL,output.0 as u64,0,0,0]).map(|_|())
-}

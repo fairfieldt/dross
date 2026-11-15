@@ -25,7 +25,9 @@ def main():
            '-o', f'UserKnownHostsFile={Path.home() / ".ssh/known_hosts.oscar"}']
     if args.key:
         ssh += ['-i', str(args.key.expanduser()), '-o', 'IdentitiesOnly=yes']
-    remote = f'while :; do /usr/bin/kmsg; sleep {args.interval}; done'
+    # The loop ends when kmsg fails, as it does once this stream's connection is gone: a loop that outlives its
+    # stream reads the whole ring every interval for nobody (five of them cost hallow 8.6% of a core at idle).
+    remote = f'while /usr/bin/kmsg; do sleep {args.interval}; done'
     child = subprocess.Popen(ssh + [f'root@{args.host}', remote], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     signal.signal(signal.SIGTERM, lambda *_: child.terminate())
     last, written, started = -1, 0, time.monotonic()

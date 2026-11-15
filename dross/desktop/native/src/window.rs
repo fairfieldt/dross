@@ -152,10 +152,11 @@ pub fn map_aligned(memory: Handle, offset: u64, bytes: u64, align: u64) -> Resul
 
 /// Maps a surface from the window server, which sizes it for the window.
 fn map_surface(memory: Handle, width: u32, height: u32) -> Result<(u64, u64), Error> {
-    // Pixels rounded to whole pages, or to whole 16 KiB granules for GPU import.
+    // Whole pages, from the pixels' size up to whole 16 KiB granules (what the server gives, for GPU import): a size
+    // past that is a mistake.
     let pixels = width as u64 * height as u64 * 4;
     let mapped = sys::mem_size(memory).and_then(|n| {
-        if n == pixels.next_multiple_of(4096) || n == pixels.next_multiple_of(16384) {
+        if n >= pixels && n <= pixels.next_multiple_of(16384) && n % 4096 == 0 {
             sys::vm_map(memory, 0, n, 0, dross_abi::vm::READ | dross_abi::vm::WRITE).map(|at| (at, n))
         } else {
             Err(Error::InvalidArgs)

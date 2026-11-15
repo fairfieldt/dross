@@ -25,4 +25,6 @@ fn m2_existing_and_native_runtime_numbers_stay_fixed() {
                 sys::AUDIO_CUTOFF, sys::SIO_ADMAC_DENY], [115, 116, 117, 118]);
     assert_eq!([sys::VM_CONTROL, sys::THREAD_STACK_BOUNDS,
                 sys::SPAWN_NATIVE_SUPERVISED], [119, 120, 121]);
+    // Bluetooth's crash release on the Wi-Fi link: 156 collided with PROCESS_ACCOUNT, which the kernel matched first.
+    assert_eq!([sys::PROCESS_ACCOUNT, sys::PCIE_DEPENDENT], [156, 159]);
 }

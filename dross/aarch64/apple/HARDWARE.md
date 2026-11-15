@@ -593,6 +593,21 @@ under the run's primary results.
   playing at volume 100 kept every renewal and raised no amplifier fault.
   Evidence: `audio/quake-daily-b869dfc6/acceptance.json` (run
   `daily-driver/hallow-b869dfc6-test-1/`), `audio/ratematch-native-1/`.
+- [x] apple-audio restarts on a running session. `ship.py --restart apple-audio`
+  replaced the driver twice on one boot: each stop cut AP88, returned the MCA and
+  NCO clocks to their boot state and handed over the DMA domain and buffers. Each
+  new run re-claimed the kernel cutoff and unmuted under the model 3 s later.
+  Earlier attempts stalled CPU 0 reprogramming clocks left running, until the
+  watchdog reset hallow; MCA0 is now powered and read back too. Idle, nothing
+  playing: apple-audio uses 1.3% of a core (it was 15.7%) and the speaker model
+  0.6%. Evidence: `audio/restart-280d-1/`, `audio/restart-280d-2/`.
+- [x] A crashed apple-audio gives the speakers back without a reboot. A shipped
+  build panicked with ADMAC running and no handoff; the kernel stopped all 24
+  ADMAC channels, read every descriptor ring empty and released SIO DART stream
+  2 (before, it stayed reserved until reboot). Init's next start created a new
+  domain 7 ms later, re-claimed the cutoff, renewed and unmuted 3.0 s after it
+  started, as clean restarts do; no DART fault on the boot. Evidence:
+  `audio/sio-reclaim-8eb7016a-1/`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume. The CS42L84 at I2C3
@@ -909,8 +924,8 @@ These items are separate from the active main bring-up checklist above.
 | External displays | USB-C DisplayPort, detection, routing, modes and audio; define the initial monitor/dock combination. |
 | USB3 and hotplug | Port 1 runs at SuperSpeed: apple-usbd reads each port's CD3217 over I2C (plug, orientation, role, DisplayPort pin assignment) and sets the Type-C PHY and DWC3 up for it in Linux's order, with m1n1's calibration tables. The Anker hub's USB 3 side (`2109:0817`) and its card reader enumerate at SuperSpeed beside DisplayPort pin assignment D; the Cruzer is a USB 2 stick. A 64 MB download ran at 42 Mb/s and a 16 MB Cruzer read at 3.7 MB/s (`results/apple-m2/m2-usb3/run-2-usb3`). A cable change removes the devices and rebuilds PHY and controller; that path, an orientation flip and hosting on port 0 have not run on hardware. Port 0 serves only keyboards and mice. |
 | USB-C power and USB4/Thunderbolt | Power negotiation, roles, controllers and tunneled-device isolation need separate work. Preserve the development cable's role during tests. |
-| Bluetooth | Confirm transport/firmware and provide pairing, reconnect and a capability-based service. HID and audio profiles have separate acceptance. |
-| Webcam | Native ISP/firmware and camera service, capture formats and permissions. Pinkerton's C922 observes the screen; it does not exercise hallow's camera. |
+| Bluetooth | Running (results/apple-m2/bluetooth/run-11, run-12): `apple-bluetoothd`, its own process beside the Wi-Fi owner, boots the Hokkaido firmware, brings up HCI 5.3 and serves `bluetooth/control`; one discovery listed 31 LE devices while Wi-Fi joined and fetched over HTTP in the same boot. Part of the standard image with Wi-Fi. Open: no function-level reset (it breaks BAR2), so a restart needs a chip power cycle; no BR/EDR device answered the inquiry; LE pairing and connections are built and VM-tested, not yet tried with a real device; bonds kept in memory only; no HID input yet. |
+| Webcam | Working (`m2/camera`): `apple-isp` boots the ISP firmware, identifies the IMX558, loads its calibration and streams NV12 at 1920x1080, 1280x720 or 640x480 through the camera service, which only programs with `camera` authority reach; the tray shows an icon while it streams. On #280 (e4530a68a) four sessions on one boot each started; 60 frames at 1920x1080 ran at 30.0 frames/s, first frame after 1.31 s, with the ISP power-cycled between sessions (`results/apple-m2/m2-camera/run-280-e4530a68a`). On #280 (65028db45) the driver waits on the ISP's mailbox interrupt (0.43% of a core while streaming, none idle), the service's controls (auto-exposure, low light, the lights' 50/60 Hz) change live without breaking the stream, and the Camera app showed 1280x720 live video at 29.8 frames/s (`results/apple-m2/m2-camera/run-280-65028db45`). Remaining: per-frame metadata, suspend/resume; manual exposure and white-balance values have no known firmware commands. Pinkerton's C922 observes the screen; it does not exercise hallow's camera. |
 | Video codecs | Decoder, encoder and ProRes are separate hardware/API tracks. Encoding is not implied by decoding. |
 | Input refinements | Keyboard backlight, function/media keys, trackpad haptics, gestures, palm rejection and accessibility behavior. |
 | Sensors | Ambient light, lid and other board sensors; inventory each before choosing interfaces. |

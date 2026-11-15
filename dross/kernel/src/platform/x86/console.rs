@@ -76,20 +76,18 @@ pub fn init(fb: &bootinfo::Framebuffer) {
 fn line(w: &mut Serial, args: fmt::Arguments) {
     let us = crate::time::now_ns() / 1000;
     let _ = write!(w, "[{:5}.{:06}] {}\n", us / 1_000_000, us % 1_000_000, args);
-    if let Some(mut r) = RING.try_lock() {
-        r.record(us, args);
-    }
+    crate::log_ring::add(us, args);
 }
 
 /// Queued program lines, which `f` writes in pieces through the writer it is given, all under one hold of the
 /// serial port and screen.
-/// Says false, writing nothing, while another CPU holds the port: a kernel line writes the whole queue before itself,
-/// for as long as the UART takes, and a program's `LOG` spinning here with interrupts off waited that long too, its
-/// CPU's threads with it (results/net-tun-unixd/dns-miss).
-pub fn console(f: &mut dyn FnMut(crate::log_ring::Piece) -> bool) -> bool {
+/// Unless `wait`, says None, writing nothing, while another CPU holds the port: a kernel line writes the whole queue
+/// before itself, for as long as the UART takes, and a program's `LOG` spinning here with interrupts off waited that
+/// long too, its CPU's threads with it (results/net-tun-unixd/dns-miss).
+pub fn console(wait: bool, f: &mut dyn FnMut(crate::log_ring::Piece) -> bool) -> Option<bool> {
     x86_64::instructions::interrupts::without_interrupts(|| {
-        let Some(mut s) = SERIAL.try_lock() else { return false };
-        f(&mut |us, text, start, end| piece(&mut s, us, text, start, end))
+        let mut s = if wait { SERIAL.lock() } else { SERIAL.try_lock()? };
+        Some(f(&mut |us, text, start, end| piece(&mut s, us, text, start, end)))
     })
 }
 
@@ -105,7 +103,6 @@ fn piece(s: &mut Serial, us: u64, text: &str, start: bool, end: bool) {
 }
 
 pub use crate::log_ring::read_record;
-use crate::log_ring::RING;
 
 pub fn print(args: fmt::Arguments) {
     #[cfg(feature = "pm-probe")]

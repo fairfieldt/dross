@@ -14,7 +14,7 @@ spec.loader.exec_module(desktop)
 
 def args(firmware, s3_cycles=None):
     return types.SimpleNamespace(
-        profile='deck', firmware=firmware, check=True, full_check=False, s3_cycles=s3_cycles, display_core=True,
+        profile='deck', firmware=firmware, check=True, s3_cycles=s3_cycles, display_core=True,
         data=False, sd_data=False, wifi_credentials=None, six=False, quake_data=None, proxy=None, webb3_at=None,
         webb3=desktop.WEBB3_SERVER, address=ipaddress.IPv4Interface('192.168.0.206/24'),
         gateway=ipaddress.IPv4Address('192.168.0.1'), source_sha='0' * 40)

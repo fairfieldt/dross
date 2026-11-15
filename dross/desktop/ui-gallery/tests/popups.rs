@@ -1526,7 +1526,8 @@ fn letting_go_where_a_menu_opened_under_the_pointer_chooses_nothing() {
     assert_eq!(drain(&mut ui), []);
     let popup = desktop.borrow().server.popup().expect("open");
     let (px, py, pw, ph) = desktop.borrow().server.window_rect(popup).unwrap();
-    assert_eq!(ph, 300 - POPUP_MARGIN, "cut down");
+    // Cut down to the room above the taskbar (32 high).
+    assert_eq!(ph, 300 - 32 - POPUP_MARGIN, "cut down");
     assert!(Rect::new(px, py, pw, ph).contains(x, y), "over the pointer");
     // A hand isn't perfectly still, either.
     desktop.borrow_mut().seat(Input::Pointer { x: x + 2, y: y + 1, down: true });

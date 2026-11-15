@@ -504,4 +504,21 @@ fn cold_start_preinit_and_scan_run_against_the_model() {
     // Every control buffer was reposted after use.
     assert_eq!(dev.bus.resp_bufs.len(), CTL_BUFFERS);
     assert_eq!(dev.bus.event_bufs.len(), CTL_BUFFERS);
+    // Small frames (ACKs, ping replies) take the small buffers first, so 320 can be in flight before a send
+    // must wait for completions; the small frames' bytes reach the firmware intact.
+    assert_eq!(dev.tx_in_flight(), 0);
+    let mut small = frame[..14 + 60].to_vec();
+    small[30] = 0x77;
+    for _ in 0..TX_SMALL {
+        dev.send(&small).unwrap();
+    }
+    for _ in 0..TX_BUFFERS {
+        dev.send(&frame).unwrap();
+    }
+    assert_eq!(dev.tx_in_flight(), TX_SMALL + TX_BUFFERS);
+    let (used, len) = dev.dma_used();
+    assert!(used <= len, "DMA {used:#x} of {len:#x}");
+    dev.poll().unwrap();
+    assert_eq!(dev.tx_in_flight(), 0);
+    assert!(dev.bus.sent.iter().any(|f| *f == small));
 }

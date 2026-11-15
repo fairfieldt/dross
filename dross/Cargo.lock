@@ -103,6 +103,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-bluetooth"
+version = "0.1.0"
+
+[[package]]
+name = "apple-bluetoothd"
+version = "0.1.0"
+dependencies = [
+ "apple-bluetooth",
+ "bt-host",
+ "dross-abi",
+ "dross-rt",
+ "oscar-bluetooth-control",
+]
+
+[[package]]
 name = "apple-boot-state"
 version = "0.1.0"
 dependencies = [
@@ -124,6 +139,7 @@ dependencies = [
  "apple-rtkit",
  "dross-abi",
  "dross-rt",
+ "oscar-scanout",
  "powerd",
 ]
 
@@ -143,7 +159,6 @@ dependencies = [
  "apple-rtkit",
  "dross-abi",
  "dross-rt",
- "usbd",
 ]
 
 [[package]]
@@ -485,8 +500,6 @@ dependencies = [
  "dma-memory",
  "dross-rt",
  "oscar-ethernet",
- "pmi8998-battery",
- "ufsd",
 ]
 
 [[package]]
@@ -577,6 +590,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "job-test"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -657,6 +678,7 @@ dependencies = [
 name = "oscar-desktop"
 version = "0.1.0"
 dependencies = [
+ "dross-rt",
  "noto-sans-mono-bitmap",
 ]
 
@@ -673,13 +695,26 @@ dependencies = [
 [[package]]
 name = "oscar-ethernet"
 version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
 
 [[package]]
 name = "oscar-ip-link"
 version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
 
 [[package]]
 name = "oscar-location-control"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
+name = "oscar-scanout"
 version = "0.1.0"
 dependencies = [
  "dross-rt",
@@ -696,6 +731,7 @@ dependencies = [
 name = "pcid"
 version = "0.1.0"
 dependencies = [
+ "apple-bluetooth",
  "apple-pinctrl",
  "apple-pmgr",
  "apple-smc",
@@ -732,10 +768,6 @@ version = "0.1.0"
 dependencies = [
  "dross-rt",
 ]
-
-[[package]]
-name = "pmi8998-battery"
-version = "0.1.0"
 
 [[package]]
 name = "pmm"
@@ -846,6 +878,16 @@ version = "0.1.0"
 [[package]]
 name = "qcom-tlmm"
 version = "0.1.0"
+
+[[package]]
+name = "qcom-touchd"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-desktop",
+ "qcom-geni",
+]
 
 [[package]]
 name = "quote"
@@ -1060,8 +1102,10 @@ dependencies = [
 name = "service-check"
 version = "0.1.0"
 dependencies = [
+ "audiod",
  "dross-abi",
  "dross-rt",
+ "oscar-location-control",
  "powerd",
 ]
 
@@ -1249,10 +1293,8 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "virtiod"
 version = "0.1.0"
 dependencies = [
- "deck-input",
  "dross-abi",
  "dross-rt",
- "oscar-desktop",
  "oscar-ethernet",
 ]
 

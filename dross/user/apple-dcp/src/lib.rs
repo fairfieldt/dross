@@ -3,10 +3,10 @@
 //! shared-memory access; nothing here maps memory or touches hardware.
 #![no_std]
 #![forbid(unsafe_code)]
+pub mod brightness;
 pub mod call;
 pub mod dict;
 pub mod iomfb;
-pub mod scanout;
 pub mod timing;
 
 /// Memory the coprocessor also reads and writes. Offsets are bytes from the

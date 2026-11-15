@@ -58,7 +58,7 @@ pub struct ReplyPacket {
     pub result: Result<Reply>,
 }
 
-const DEVICE_BYTES: usize = 64;
+pub(crate) const DEVICE_BYTES: usize = 64;
 const LAST: u32 = s::BLUETOOTH_CONTROL_FORGET;
 
 fn zero(b: &[u8]) -> bool {
@@ -117,7 +117,7 @@ fn decode_id(b: &[u8]) -> Result<DeviceId> {
     encode_id(&id)?;
     Ok(id)
 }
-fn encode_device(d: &Device) -> Result<[u8; DEVICE_BYTES]> {
+pub(crate) fn encode_device(d: &Device) -> Result<[u8; DEVICE_BYTES]> {
     if d.flags & !flag::ALL != 0 || d.class >> 24 != 0 || d.rssi.is_some_and(|r| !(-127..=20).contains(&r)) {
         return Err(Error::Malformed);
     }
@@ -131,7 +131,7 @@ fn encode_device(d: &Device) -> Result<[u8; DEVICE_BYTES]> {
     out[20..20 + d.name.as_str().len()].copy_from_slice(d.name.as_str().as_bytes());
     Ok(out)
 }
-fn decode_device(b: &[u8]) -> Result<Device> {
+pub(crate) fn decode_device(b: &[u8]) -> Result<Device> {
     let len = b[16] as usize;
     if len > MAX_NAME || !zero(&b[17..20]) || !zero(&b[20 + len..]) || b[8] & !flag::ALL != 0 || b[15] != 0 {
         return Err(Error::Malformed);

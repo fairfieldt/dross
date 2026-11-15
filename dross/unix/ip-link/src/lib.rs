@@ -1,6 +1,8 @@
 //! OIPL v1 bounded datagram codec. No allocation or attachments.
 #![no_std]
 pub const MAX_PACKET: usize = 2024;
+/// The longest message, a Coalesced one: what a kernel channel message holds.
+pub const MAX_COALESCED: usize = 65536;
 pub const HEADER: usize = 24;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Info {
@@ -15,6 +17,13 @@ pub enum Message<'a> {
     Packet {
         generation: u64,
         family: u8,
+        bytes: &'a [u8],
+    },
+    /// One TCP packet joined from consecutive segments of `segment` payload bytes each (the last maybe fewer).
+    Coalesced {
+        generation: u64,
+        family: u8,
+        segment: u16,
         bytes: &'a [u8],
     },
     Link {
@@ -53,10 +62,13 @@ impl Info {
     }
 }
 pub fn decode(b: &[u8]) -> Result<Message<'_>, Invalid> {
-    if b.len() < HEADER || b.len() > MAX_PACKET || b[..6] != *b"OIPL\x01\0" {
+    if b.len() < HEADER || b.len() > MAX_COALESCED || b[..6] != *b"OIPL\x01\0" {
         return Err(Invalid);
     }
     let opcode = u16::from_le_bytes([b[6], b[7]]);
+    if opcode != 4 && b.len() > MAX_PACKET {
+        return Err(Invalid);
+    }
     let gen_at = if opcode == 1 { 16 } else { 8 };
     let generation = u64::from_le_bytes(b[gen_at..gen_at + 8].try_into().unwrap());
     if generation == 0 {
@@ -77,6 +89,14 @@ pub fn decode(b: &[u8]) -> Result<Message<'_>, Invalid> {
             family: b[16],
             bytes: &b[24..],
         }),
+        4 if b[17] == 0 && b[20..24] == [0; 4] && b[18..20] != [0; 2] && matches!(b[16], 4 | 6) => {
+            Ok(Message::Coalesced {
+                generation,
+                family: b[16],
+                segment: u16::from_le_bytes([b[18], b[19]]),
+                bytes: &b[24..],
+            })
+        }
         3 if b.len() == HEADER && b[17..24] == [0; 7] => Ok(Message::Link {
             generation,
             up: boolean(b[16])?,
@@ -87,10 +107,11 @@ pub fn decode(b: &[u8]) -> Result<Message<'_>, Invalid> {
 pub fn encode<'a>(m: Message<'_>, out: &'a mut [u8]) -> Result<&'a [u8], Invalid> {
     let len = HEADER
         + match m {
-            Message::Packet { bytes, .. } => bytes.len(),
+            Message::Packet { bytes, .. } | Message::Coalesced { bytes, .. } => bytes.len(),
             _ => 0,
         };
-    if len > MAX_PACKET || len > out.len() {
+    let most = if matches!(m, Message::Coalesced { .. }) { MAX_COALESCED } else { MAX_PACKET };
+    if len > most || len > out.len() {
         return Err(Invalid);
     }
     let b = &mut out[..len];
@@ -113,6 +134,18 @@ pub fn encode<'a>(m: Message<'_>, out: &'a mut [u8]) -> Result<&'a [u8], Invalid
             b[6] = 2;
             b[8..16].copy_from_slice(&generation.to_le_bytes());
             b[16] = family;
+            b[24..].copy_from_slice(bytes);
+        }
+        Message::Coalesced {
+            generation,
+            family,
+            segment,
+            bytes,
+        } => {
+            b[6] = 4;
+            b[8..16].copy_from_slice(&generation.to_le_bytes());
+            b[16] = family;
+            b[18..20].copy_from_slice(&segment.to_le_bytes());
             b[24..].copy_from_slice(bytes);
         }
         Message::Link { generation, up } => {
@@ -147,6 +180,9 @@ impl State {
             (
                 Some(i),
                 Message::Packet {
+                    generation, family, ..
+                }
+                | Message::Coalesced {
                     generation, family, ..
                 },
             ) if generation <= i.generation && i.supports(family) => {
@@ -185,6 +221,19 @@ mod tests {
             assert!(decode(&b).is_err());
         }
         assert!(decode(&[0; MAX_PACKET + 1]).is_err());
+    }
+    #[test]
+    fn coalesced() {
+        let bytes = [0x45u8; 3000];
+        let m = Message::Coalesced { generation: 1, family: 4, segment: 1240, bytes: &bytes };
+        let mut out = [0; MAX_COALESCED];
+        let encoded = encode(m, &mut out).unwrap();
+        assert_eq!(encoded.len(), HEADER + 3000);
+        assert_eq!(decode(encoded), Ok(m));
+        // A plain packet still can't be that long, nor a coalesced one have no segment size.
+        assert!(encode(Message::Packet { generation: 1, family: 4, bytes: &bytes }, &mut out).is_err());
+        assert!(encode(Message::Coalesced { generation: 1, family: 4, segment: 0, bytes: &bytes }, &mut out).is_err());
+        assert!(decode(&[0; MAX_COALESCED + 1]).is_err());
     }
     #[test]
     fn sequencing() {

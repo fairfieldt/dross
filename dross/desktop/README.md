@@ -57,10 +57,10 @@ audio `volume` endpoint. `ship.py --restart oscar-tray` replaces it on a running
 while its service answers, so a machine shows what it has. A press opens that icon's panel above the tray: the Wi-Fi
 list (join with a password, disconnect, forget, radio on and off), the battery's level, the wired address. The window
 server only draws the 16×16 pictures it is sent and reports presses (`TRAY_ICON`, `TRAY_PRESSED` in `native/src/windowd.rs`).
-Icon number 30 is the system volume, where the launcher was given the audio service's control endpoint as `volume`: a
-slider and a mute box, and no icon once that endpoint closes. 36 is the microphone, drawn only while `microphone/state` says a program is capturing (it carries a count,
-never audio; no panel). 34 is kept for the camera while in use. A press on the clock lists the time zones; the one set is shown at once and kept
-as `timezone NAME` in `.oscar/settings` in the user's files, where the tray reads it at the next start. `aarch64/test-virtio.py tray` runs it under HVF with `wifi-fake` and a fake battery.
+Icon number 30 is the system volume, where settingsd holds the audio service's control endpoint: a slider and a mute
+box, set through settingsd, and no icon where it has no volume. 36 is the microphone, drawn only while `microphone/state` says a program is capturing (it carries a count,
+never audio; no panel). 34 is the camera, drawn only while `camera/status` says a program streams (asked once a second; no panel). A press on the clock lists the time zones; the one set is shown at once and kept
+by settingsd (`settingsd/PROTOCOL.md`), as are the volume and whether Wi-Fi is on. `aarch64/test-virtio.py tray` runs it under HVF with `wifi-fake` and a fake battery.
 
 `ui-native/test-qemu.py --desktop-shell` checks held Meta, forward/reverse cycling, release activation and taskbar
 focus using real USB input in an isolated QEMU guest. `OSCAR_UI_QEMU_OUT` can name a short output path on hosts
@@ -161,10 +161,10 @@ native unix-netd ... @netadmin=services
 native oscar-launcher ... @services=services @module/oscar-webb3=module/oscar-webb3 %proxy=127.0.0.1:1055 %webb3=HOST:PORT
 ```
 
-With a `ca` grant, a memory object of PEM certificates, webb3 uses TLS 1.3 and trusts only those. Pass `%epoch=$boot-epoch`
-for checking dates; without it no certificate is accepted. `webb3/ca/roots.pem` has the roots for Let's Encrypt, which
-signs `webb3.tdf.sh`. With `%webb3-at=ADDRESS:PORT` it connects there, for a server whose name leads somewhere this
-machine can't reach, and the server must still prove it is the name in `webb3`. Without a `ca` grant it uses plain HTTP.
+With the CA roots from the resource service (its `resources` reach), webb3 uses TLS 1.3 and trusts only those. Pass
+`%epoch=$boot-epoch` for checking dates; without it no certificate is accepted. The roots are one bundle for every app,
+`resources/ca/roots.pem`. With `%webb3-at=ADDRESS:PORT` it connects there, for a server whose name leads somewhere this
+machine can't reach, and the server must still prove it is the name in `webb3`. Without the roots it uses plain HTTP.
 `%proxy=ADDRESS:PORT` makes its connections through a SOCKS5 proxy, such as `tailscaled`'s, which also resolves the names; a
 server's name then needs the proxy to know it. `%open=NUMBER` opens a task once the list comes. The log has counts and errors, not what tasks say.
 

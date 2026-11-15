@@ -1,0 +1,80 @@
+--- a/src/asahi/vulkan/hk_cmd_buffer.h
++++ b/src/asahi/vulkan/hk_cmd_buffer.h
+@@ -512,6 +512,12 @@
+ 
+    /* Owned large BOs */
+    struct util_dynarray large_bos;
++
++   /* Dross: host memory that recording writes into once the GPU owner is lost
++    * and no BO can be made or mapped (hk_pool_alloc_lost). Never executed.
++    */
++   void *lost_sink;
++   size_t lost_sink_size;
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(hk_cmd_buffer, vk.base, VkCommandBuffer,
+--- a/src/asahi/vulkan/hk_cmd_buffer.c
++++ b/src/asahi/vulkan/hk_cmd_buffer.c
+@@ -79,6 +79,7 @@
+    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
+ 
+    util_dynarray_fini(&cmd->large_bos);
++   free(cmd->lost_sink);
+    hk_free_resettable_cmd_buffer(cmd);
+    vk_command_buffer_finish(&cmd->vk);
+    vk_free(&pool->vk.alloc, cmd);
+@@ -179,6 +180,26 @@
+    return VK_SUCCESS;
+ }
+ 
++/* Dross: once the GPU owner is gone (a restart or a fault), no BO can be made
++ * or mapped, and callers write through what they're given without checking.
++ * The command buffer is put in error, so it never runs, and recording goes on
++ * into host memory instead of through a null pointer, until the application
++ * makes a new device.
++ */
++static struct agx_ptr
++hk_pool_alloc_lost(struct hk_cmd_buffer *cmd, uint32_t size, VkResult result)
++{
++   vk_command_buffer_set_error(&cmd->vk, result);
++   if (cmd->lost_sink_size < size) {
++      void *sink = realloc(cmd->lost_sink, size);
++      if (sink == NULL)
++         return (struct agx_ptr){0};
++      cmd->lost_sink = sink;
++      cmd->lost_sink_size = size;
++   }
++   return (struct agx_ptr){.gpu = 0, .cpu = cmd->lost_sink};
++}
++
+ struct agx_ptr
+ hk_pool_alloc_internal(struct hk_cmd_buffer *cmd, uint32_t size,
+                        uint32_t alignment, bool usc)
+@@ -194,8 +215,12 @@
+       uint32_t flags = usc ? AGX_BO_LOW_VA : 0;
+       struct agx_bo *bo =
+          agx_bo_create(&dev->dev, size, flags, 0, "Large pool allocation");
++      if (unlikely(bo == NULL))
++         return hk_pool_alloc_lost(cmd, size, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ 
+       util_dynarray_append(&cmd->large_bos, bo);
++      if (unlikely(agx_bo_map(bo) == NULL))
++         return hk_pool_alloc_lost(cmd, size, VK_ERROR_DEVICE_LOST);
+       return (struct agx_ptr){
+          .gpu = bo->va->addr,
+          .cpu = agx_bo_map(bo),
+@@ -219,10 +244,10 @@
+ 
+    struct hk_cmd_bo *bo;
+    VkResult result = hk_cmd_buffer_alloc_bo(cmd, usc, &bo);
+-   if (unlikely(result != VK_SUCCESS)) {
+-      vk_command_buffer_set_error(&cmd->vk, result);
+-      return (struct agx_ptr){0};
+-   }
++   if (unlikely(result != VK_SUCCESS))
++      return hk_pool_alloc_lost(cmd, size, result);
++   if (unlikely(bo->map == NULL))
++      return hk_pool_alloc_lost(cmd, size, VK_ERROR_DEVICE_LOST);
+ 
+    /* Pick whichever of the current upload BO and the new BO will have more
+     * room left to be the BO for the next upload.  If our upload size is

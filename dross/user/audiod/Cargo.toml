@@ -8,12 +8,15 @@ description = "Native userspace HDA PCM playback service"
 [features]
 default = []
 native = ["dep:dross-rt", "dross-rt/runtime"]
-# The capture client alone, for a program with its own runtime.
+# The capture and playback clients (and the launcher's audio views) alone, for a program with its own runtime.
 client = ["dep:dross-rt"]
 
 [dependencies]
 dross-abi = { path = "../../abi" }
 dross-rt = { path = "../rt", default-features = false, optional = true }
+
+[dev-dependencies]
+dross-rt = { path = "../rt", default-features = false }
 
 [[bin]]
 name = "audiod"

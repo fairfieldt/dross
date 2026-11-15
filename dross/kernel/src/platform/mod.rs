@@ -69,6 +69,40 @@ pub fn device_translation_invalidate(scope: u64) -> Result<(), dross_abi::Error>
     #[cfg(not(target_arch = "aarch64"))]
     { let _ = scope; Err(dross_abi::Error::NotSupported) }
 }
+/// Just before a CPU halts in the idle loop, for platform CPU performance states: a counter tick by which the CPU
+/// must wake again, if the platform needs one.
+pub fn cpu_idle_enter() -> Option<u64> {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::cpufreq::idle_enter();
+    #[cfg(not(target_arch = "aarch64"))]
+    None
+}
+/// Just after a CPU wakes in the idle loop, before it takes the interrupt that woke it.
+pub fn cpu_idle_exit() {
+    #[cfg(target_arch = "aarch64")]
+    crate::board::cpufreq::idle_exit();
+}
+/// The CPUs that do less work per clock (and use less energy for it), where light threads belong; zero where all CPUs
+/// are alike or the platform doesn't know.
+pub fn cpu_little_mask() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::cpufreq::little_mask();
+    #[cfg(not(target_arch = "aarch64"))]
+    0
+}
+/// From the scheduler's timer interrupt, for platform CPU performance states.
+pub fn cpu_tick() {
+    #[cfg(target_arch = "aarch64")]
+    crate::board::cpufreq::tick();
+}
+/// While a CPU runs a thread: a counter tick by which the timer must interrupt it, for platform CPU performance
+/// states, if the platform needs one.
+pub fn cpu_tick_due() -> Option<u64> {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::cpufreq::tick_due();
+    #[cfg(not(target_arch = "aarch64"))]
+    None
+}
 /// Monotonic counter ticks. Units are converted by `time`, never assumed to be CPU cycles.
 pub fn ticks() -> u64 {
     #[cfg(target_arch = "x86_64")]
@@ -131,6 +165,12 @@ pub(crate) fn audio_cutoff_process_dying(p:&crate::process::Process){
     #[cfg(not(target_arch="aarch64"))] let _=p;
 }
 
+/// A process with no threads left: platform authority it held is released after a proof (DRIVER-RESTART.md section 3).
+pub(crate) fn process_gone(p:&crate::process::Process){
+    #[cfg(target_arch="aarch64")] crate::iommu::process_gone(p);
+    #[cfg(not(target_arch="aarch64"))] let _=p;
+}
+
 /// PCIe has no runtime stop receipt. Death seals the exact epoch and retains.
 pub(crate) fn pcie_dma_process_dying(p:&crate::process::Process){
     #[cfg(target_arch="aarch64")] crate::iommu::pcie_process_dying(p);
@@ -158,6 +198,10 @@ pub(crate) fn sio_admac_deny_process_dying(p:&crate::process::Process){
     #[cfg(not(target_arch="aarch64"))] let _=p;
 }
 
+pub(crate) fn pcie_dependent(p:&alloc::sync::Arc<crate::process::Process>,a:[u64;6])->Result<u64,dross_abi::Error>{
+    #[cfg(target_arch="aarch64")] return crate::board::pcie_dma::dependent(p,a);
+    #[cfg(not(target_arch="aarch64"))] {let _=(p,a);Err(dross_abi::Error::NotSupported)}
+}
 pub(crate) fn pcie_cold_deny_request(p:&alloc::sync::Arc<crate::process::Process>,h:u32,op:u64,epoch:u64,arg:u64,index:u64,floor:u64)->Result<u64,dross_abi::Error>{
     #[cfg(target_arch="aarch64")] return crate::board::pcie_dma::cold_request(p,h,op,epoch,arg,index,floor);
     #[cfg(not(target_arch="aarch64"))] {let _=(p,h,op,epoch,arg,index,floor);Err(dross_abi::Error::NotSupported)}

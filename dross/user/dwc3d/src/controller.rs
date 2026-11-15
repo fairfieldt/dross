@@ -40,6 +40,42 @@ impl Event {
     }
 }
 
+/// Clears Run/Stop and waits for the core to halt, acknowledging events unread because a core won't halt with any pending.
+/// False if it never halted. For a core a previous run of the driver left running, before this run has a controller.
+pub fn halt<B: Bus>(bus: &mut B) -> bool {
+    bus.update(DCTL, DCTL_RUN_STOP | DCTL_ULSTCHNGREQ_MASK, 0);
+    let start = bus.now_us();
+    loop {
+        let count = bus.read(GEVNTCOUNT) & GEVNTCOUNT_MASK;
+        if count != 0 {
+            bus.write(GEVNTCOUNT, count);
+        }
+        if bus.read(DSTS) & DSTS_DEVCTRLHLT != 0 {
+            return true;
+        }
+        if bus.now_us().saturating_sub(start) >= RUN_STOP_US {
+            return false;
+        }
+    }
+}
+
+/// Halts the core, turns its device events off and, once halted, points its event buffer away (GEVNTADR zero, GEVNTSIZ
+/// masked and empty), so it has nowhere to write. False if it never halted. For a core a previous run of the driver left
+/// as it was, before this run asks for the SMMU bank: the kernel passes the bank on only with the core halted, and then
+/// clears the old run's mappings, which a core still writing events would fault on.
+pub fn stop_core<B: Bus>(bus: &mut B) -> bool {
+    let halted = halt(bus);
+    bus.write(DEVTEN, 0);
+    if halted {
+        bus.write(GEVNTADRLO, 0);
+        bus.write(GEVNTADRHI, 0);
+        bus.write(GEVNTSIZ, GEVNTSIZ_INTMASK);
+        let stale = bus.read(GEVNTCOUNT);
+        bus.write(GEVNTCOUNT, stale);
+    }
+    halted
+}
+
 pub struct Controller<B: Bus> {
     bus: B,
     position: usize,
@@ -131,34 +167,12 @@ impl<B: Bus> Controller<B> {
     /// Clears Run/Stop and waits for the core to halt, acknowledging events unread because a core won't halt with any pending.
     /// False if it never halted, which a soft reset may still mend.
     pub fn halt(&mut self) -> bool {
-        self.write_dctl(DCTL_RUN_STOP, 0);
-        let start = self.bus.now_us();
-        loop {
-            let count = self.bus.read(GEVNTCOUNT) & GEVNTCOUNT_MASK;
-            if count != 0 {
-                self.bus.write(GEVNTCOUNT, count);
-            }
-            if self.bus.read(DSTS) & DSTS_DEVCTRLHLT != 0 {
-                return true;
-            }
-            if self.bus.now_us().saturating_sub(start) >= RUN_STOP_US {
-                return false;
-            }
-        }
+        halt(&mut self.bus)
     }
 
     /// Stops the core using the event buffer, so the memory behind it can be given back. False if it wouldn't stop.
     pub fn shut_down(&mut self) -> bool {
-        let halted = self.halt();
-        self.bus.write(DEVTEN, 0);
-        if halted {
-            self.bus.write(GEVNTADRLO, 0);
-            self.bus.write(GEVNTADRHI, 0);
-            self.bus.write(GEVNTSIZ, GEVNTSIZ_INTMASK);
-            let stale = self.bus.read(GEVNTCOUNT);
-            self.bus.write(GEVNTCOUNT, stale);
-        }
-        halted
+        stop_core(&mut self.bus)
     }
 
     fn write_dctl(&mut self, clear: u32, set: u32) {

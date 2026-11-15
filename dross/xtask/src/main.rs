@@ -16,23 +16,30 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   qemu     x86 QEMU: target/esp as DIR/esp. --init-conf FILE (default the kernel's own)
   native-gpu  Isolated native gpud hardware/CPU control image
   indite   Mac Pro desktop, DIR/DROSS.EFI: desktop/tools/build-mac-desktop.py with ARGS (--check: the GPU checks)
-  deck     Steam Deck desktop, DIR/DROSS.EFI: deck/build-desktop.py with ARGS (--check: the GPU checks)
+  deck     Steam Deck desktop, DIR/DROSS.EFI: deck/build-desktop.py with ARGS (--check --quake-data DIR: the GPU
+           checks and Quake's timedemo)
            full named SD: -- --sd-data --boot-return-policy FILE (plus desktop inputs)
-  five     HiFive Unmatched desktop: kernel.Image and desktop.bundle. --quake-data DIR (pak0.pak), --test for the
+  five     HiFive Unmatched desktop: kernel.Image and desktop.bundle. --test for the
            bundle with a seat on the serial console; ARGS go to rv64/build-desktop.py (--six-tools DIR)
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS
-  hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle. --quake-data DIR (pak0.pak); --browser ELF
-           --browser-roots PEM add the Servo browser; ARGS go to aarch64/apple/desktop.py (--address IP/PREFIX
-           --gateway IP, its storage options, --agx for the GPU owner the browser needs, --dcp [SETTINGS] for the
-           internal display service, --mic for the internal microphones' capture service, --mic-check [MS] to
-           also measure them at startup); --gpu-compositor builds oscar-windowd-gpu (desktop/gpu/build-m2.py) and
-           composes on the GPU, through DCP's scanout with --dcp (adds --agx); --gpu-check runs oscar-vkcheck
-           at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake).
-           With the AGX owner, Quake is the native vkQuake on the GPU (desktop/gpu/build-m2.py --quake);
-           --camera for the built-in camera and the Camera program, with --camera-check [SETTINGS] to exercise
-           the service, or --camera-test SETTINGS for a capture by the driver alone
+  phone    OnePlus 6 or 6T touch shell, DIR/image/dross-BOARD.img: phone/shell_image.py with ARGS (--stock DTB
+           --mainline DTB --board-dir DIR; --probe MS for a test image, --bluetooth IMAGE)
+  x86-vm   x86 QEMU desktop (q35, Intel IOMMU, e1000, NVMe, xHCI, HDA): DIR/DROSS.EFI and DIR/data.img, from
+           desktop/tools/build-x86-vm.py; run it with desktop/tools/run-x86-vm.py DIR on an x86_64 host with KVM
+  hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle, always the whole machine and the whole catalog: the
+           AGX owner, the Honeykrisp driver module, the compositor on the GPU and the native vkQuake
+           (desktop/gpu/build-m2.py --quake), Wi-Fi and Bluetooth, speaker audio (its safety model built from the
+           pinned speakersafetyd by toolchain/speaker-safety/build-native.py),
+           the microphones, the camera, the display service, and the Servo browser. --quake-data DIR (pak0.pak). ARGS go to
+           aarch64/apple/desktop.py (--address IP/PREFIX --gateway IP, its storage options, --dcp-settings SETTINGS
+           for the display service, its checks such as --mic-check [MS], --wifi-check, --camera-check); --gpu-check runs
+           oscar-vkcheck at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake);
+           camera checks run through the camera service (--camera-check [SETTINGS])
 
   --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)
+  --browser ELF  the Servo browser every desktop carries (default desktop/browser/target/ARCH/oscar-browser-window,
+                where desktop/browser/tools/build.py --arch ARCH --bin oscar-browser-window leaves it); a desktop
+                fails without it
 
 Every desktop's apps come from desktop/oscar/catalog.toml; desktop/tools/app_catalog.py check fails an image that
 differs from it (desktop/APPS.md).";
@@ -57,8 +64,6 @@ struct Options {
     init_conf: Option<PathBuf>,
     quake_data: Option<PathBuf>,
     browser: Option<PathBuf>,
-    browser_roots: Option<PathBuf>,
-    gpu_compositor: bool,
     gpu_check: bool,
     quake_timedemo: bool,
     test: bool,
@@ -68,7 +73,7 @@ struct Options {
 fn parse(args: &[String]) -> Result<Options> {
     let (Some("image"), Some(platform)) = (args.first().map(String::as_str), args.get(1)) else { return Err(USAGE.into()) };
     let mut o = Options { platform: platform.clone(), out: PathBuf::new(), source: String::new(), init_conf: None,
-                          quake_data: None, browser: None, browser_roots: None, gpu_compositor: false, gpu_check: false, quake_timedemo: false, test: false,
+                          quake_data: None, browser: None, gpu_check: false, quake_timedemo: false, test: false,
                           rest: Vec::new() };
     let mut out = None;
     let mut source = None;
@@ -81,17 +86,13 @@ fn parse(args: &[String]) -> Result<Options> {
             "--init-conf" => o.init_conf = Some(absolute(&value(i)?)?),
             "--quake-data" => o.quake_data = Some(absolute(&value(i)?)?),
             "--browser" => o.browser = Some(absolute(&value(i)?)?),
-            "--browser-roots" => o.browser_roots = Some(absolute(&value(i)?)?),
+            "--speaker-model" => return Err("--speaker-model is gone: hallow builds its speaker model from the tree".into()),
             "--test" => {
                 o.test = true;
                 i += 1;
                 continue;
             }
-            "--gpu-compositor" => {
-                o.gpu_compositor = true;
-                i += 1;
-                continue;
-            }
+            "--gpu-compositor" => return Err("--gpu-compositor is gone: every hallow image composes on the GPU".into()),
             "--gpu-check" => {
                 o.gpu_check = true;
                 i += 1;
@@ -111,6 +112,7 @@ fn parse(args: &[String]) -> Result<Options> {
         i += 2;
     }
     let out = out.ok_or_else(|| format!("--out is required\n\n{USAGE}"))?;
+    local(&out, "--out")?;
     fs::create_dir_all(out.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     o.out = out.parent().map(|p| p.canonicalize()).transpose().map_err(|e| e.to_string())?.unwrap_or_default().join(out.file_name().ok_or("--out needs a name")?);
     if o.out.components().any(|c| c.as_os_str() == "target") {
@@ -127,7 +129,49 @@ fn parse(args: &[String]) -> Result<Options> {
 }
 
 fn absolute(path: &str) -> Result<PathBuf> {
+    local(Path::new(path), path)?;
     Path::new(path).canonicalize().map_err(|e| format!("{path}: {e}"))
+}
+
+/// Builds read their inputs only from the start-up disk. macOS asks the user to approve every program that touches a
+/// removable volume, so an input under /Volumes/ stops a build at a prompt nobody is watching (results/ links into
+/// /Volumes/Green, 2026-11-14). This follows links by reading them and never opens or stats anything under /Volumes/;
+/// desktop/tools/local_inputs.py is the same check for the Python builders.
+fn local(path: &Path, what: &str) -> Result<()> {
+    use std::path::Component;
+    let start = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map_err(|e| e.to_string())?.join(path) };
+    let mut parts: Vec<std::ffi::OsString> =
+        start.components().filter_map(|c| match c { Component::Normal(n) => Some(n.to_owned()), Component::ParentDir => Some("..".into()), _ => None }).collect();
+    parts.reverse();
+    let mut current = PathBuf::from("/");
+    for _ in 0..256 {
+        let Some(part) = parts.pop() else { return Ok(()) };
+        if part == ".." {
+            current.pop();
+            continue;
+        }
+        current.push(&part);
+        if on_volume(&current) {
+            let mut place = current.clone();
+            place.extend(parts.iter().rev());
+            return Err(format!("{what} leads to {}, on an external volume: macOS asks for approval at every access there. \
+                                Copy it to the start-up disk and pass that copy.", place.display()));
+        }
+        if let Ok(target) = fs::read_link(&current) {
+            let target = if target.is_absolute() { target } else { current.parent().unwrap_or(Path::new("/")).join(target) };
+            parts.extend(target.components().filter_map(|c| match c { Component::Normal(n) => Some(n.to_owned()), Component::ParentDir => Some("..".into()), _ => None }).collect::<Vec<_>>().into_iter().rev());
+            current = PathBuf::from("/");
+        }
+    }
+    Err(format!("{what}: too many links to follow; refusing an input that may lead to an external volume"))
+}
+
+/// /Volumes, or its other name through the data volume's firmlink; the start-up disk ignores case.
+fn on_volume(path: &Path) -> bool {
+    let parts: Vec<String> = path.components().skip(1).map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    [&["volumes"][..], &["system", "volumes", "data", "volumes"][..]]
+        .iter()
+        .any(|prefix| parts.len() >= prefix.len() && parts.iter().zip(prefix.iter()).all(|(a, b)| a == b))
 }
 
 /// dross/, where the build steps run.
@@ -194,6 +238,11 @@ impl Build {
 
 fn run(args: &[String]) -> Result<()> {
     let o = parse(args)?;
+    for name in ["MESA", "QUAKE_DATA"] {
+        if let Some(value) = std::env::var_os(name) {
+            local(Path::new(&value), name)?;
+        }
+    }
     if o.out.exists() {
         return Err(format!("{} exists: each build gets a new directory", o.out.display()));
     }
@@ -207,7 +256,9 @@ fn run(args: &[String]) -> Result<()> {
         "deck" => deck(&mut b)?,
         "five" => five(&mut b)?,
         "aarch64" => aarch64(&mut b)?,
+        "x86-vm" => x86_vm(&mut b)?,
         "hallow" => hallow(&mut b)?,
+        "phone" => phone(&mut b)?,
         other => return Err(format!("unknown platform {other}\n\n{USAGE}")),
     };
     // Every image's init.conf (as a file, in a bundle or in the ESP) must fit init's fixed capacities: a channel's
@@ -234,10 +285,10 @@ fn run(args: &[String]) -> Result<()> {
 
 /// Whether this build is a desktop, rather than a GPU check or a benchmark image with no launcher.
 fn desktop_image(o: &Options) -> bool {
-    let checks = ["--check", "--full-check", "--bench", "--s3-cycles"];
+    let checks = ["--check", "--bench", "--s3-cycles"];
     match o.platform.as_str() {
         "indite" | "deck" => !o.rest.iter().any(|a| checks.contains(&a.as_str())),
-        "five" | "aarch64" | "hallow" => true,
+        "five" | "aarch64" | "hallow" | "phone" | "x86-vm" => true,
         _ => false,
     }
 }
@@ -271,6 +322,7 @@ fn qemu(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
 
 fn indite(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let mut args = vec!["desktop/tools/build-mac-desktop.py".to_string(), "--source-sha".into(), b.o.source.clone()];
+    args.extend(browser_args_if_built(b, "x86_64"));
     args.extend(b.o.rest.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     b.run("python3", &args, &[])?;
@@ -283,6 +335,7 @@ fn indite(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
 
 fn deck(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let mut args = vec!["deck/build-desktop.py".to_string(), "--source-sha".into(), b.o.source.clone()];
+    args.extend(browser_args_if_built(b, "x86_64"));
     args.extend(b.o.rest.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     b.run("python3", &args, &[])?;
@@ -302,7 +355,6 @@ fn x86_pi_data(b: &Build, directory: &str) -> Result<()> {
 }
 
 fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
-    let data = b.o.quake_data.clone().ok_or("five needs --quake-data DIR, holding the player's pak0.pak")?;
     // Mesa r600 for RISC-V, built once per tree from pinned sources (desktop/gpu/build-mesa-rv64.sh).
     let mesa = b.root.join("target/mesa-riscv64-install");
     if !mesa.join("usr/lib/libgallium-25.1.9.so").exists() {
@@ -311,8 +363,8 @@ fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     }
     b.run("python3", &["unix/build.py", "--arch", "riscv64"], &[])?;
     b.run("python3", &["linux/python/fetch-alpine.py", "--arch", "riscv64"], &[])?;
-    let (mesa, data, source) = (mesa.display().to_string(), data.display().to_string(), b.o.source.clone());
-    let env = [("MESA", mesa.as_str()), ("QUAKE_DATA", data.as_str()), ("DROSS_SOURCE_SHA", source.as_str()), ("DROSS_BUILD_SHA", source.as_str())];
+    let (mesa, source) = (mesa.display().to_string(), b.o.source.clone());
+    let env = [("MESA", mesa.as_str()), ("DROSS_SOURCE_SHA", source.as_str()), ("DROSS_BUILD_SHA", source.as_str())];
     let mut args = vec!["rv64/build-desktop.py".to_string()];
     if b.o.test {
         args.push("--test".into());
@@ -325,9 +377,33 @@ fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     Ok((json!("five-boot"), vec![image, bundle]))
 }
 
+/// Every image carries the browser (desktop/tools/browser_input.py): --browser ELF, by default where
+/// desktop/browser/tools/build.py --arch ARCH leaves it.
+fn browser_inputs(b: &Build, arch: &str) -> Result<PathBuf> {
+    let browser = b.o.browser.clone()
+        .unwrap_or_else(|| b.root.join(format!("desktop/browser/target/{arch}/oscar-browser-window")));
+    if !browser.is_file() {
+        return Err(format!("every image carries the browser, and there is none at {}: build it with python3 \
+            desktop/browser/tools/build.py --arch {arch} --bin oscar-browser-window --out NEW_DIR (it leaves it there), \
+            or give --browser ELF", browser.display()));
+    }
+    Ok(browser)
+}
+
+fn browser_args(b: &Build, arch: &str) -> Result<Vec<String>> {
+    Ok(vec!["--browser".into(), browser_inputs(b, arch)?.display().to_string()])
+}
+
+/// For a builder that decides itself whether the image carries the apps (an x86 check image doesn't): the browser
+/// where there is one; the builder stops an image that needs it and has none.
+fn browser_args_if_built(b: &Build, arch: &str) -> Vec<String> {
+    browser_args(b, arch).unwrap_or_default()
+}
+
 fn aarch64(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let out = b.o.out.join("image").display().to_string();
     let mut args = vec!["aarch64/build-desktop.py".to_string(), "--out".into(), out, "--source-sha".into(), b.o.source.clone()];
+    args.extend(browser_args(b, "aarch64")?);
     args.extend(b.o.rest.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let source = b.o.source.clone();
@@ -336,10 +412,70 @@ fn aarch64(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     Ok((json!("phone-boot"), ["kernel.Image", "desktop.bundle", "data.img", "manifest.json"].iter().map(|n| image.join(n)).collect()))
 }
 
+/// The OnePlus 6 or 6T touch shell (phone/shell_image.py): its boot image, with the native programs as modules, in
+/// DIR/image. The Unix side comes first (unix/build.py --arch aarch64); ARGS name the board's inputs.
+fn phone(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
+    b.run("python3", &["unix/build.py", "--arch", "aarch64"], &[])?;
+    let image = b.o.out.join("image");
+    let (out, record) = (image.display().to_string(), b.o.out.join("phone.json").display().to_string());
+    let mut args = vec!["phone/shell_image.py".to_string(), "--out".into(), out, "--record".into(), record];
+    args.extend(b.o.rest.iter().cloned());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let source = b.o.source.clone();
+    b.run("python3", &args, &[("DROSS_SOURCE_SHA", &source), ("DROSS_BUILD_SHA", &source)])?;
+    let mut artifacts = Vec::new();
+    for entry in fs::read_dir(&image).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let wanted = (name.starts_with("dross-") && (name.ends_with(".img") || name.ends_with(".dtb")))
+            || ["dross.Image", "native.bundle", "init.conf"].contains(&name);
+        if wanted {
+            artifacts.push(path);
+        }
+    }
+    artifacts.sort();
+    // The phones' boot_a and boot_b are 64 MiB: a bigger image is refused here, not by the bootloader at the flash.
+    // Anything large the shell and the disk don't need belongs on the disk (the catalog's `disk` list, ship.py).
+    for path in artifacts.iter().filter(|p| p.extension().is_some_and(|e| e == "img")) {
+        let bytes = fs::metadata(path).map_err(|e| e.to_string())?.len();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if bytes > BOOT_PARTITION_BYTES {
+            return Err(format!("{name} is {bytes} bytes, {:.1} MiB more than the phone's 64 MiB boot partition holds",
+                               (bytes - BOOT_PARTITION_BYTES) as f64 / MIB));
+        }
+        println!("phone: {name} is {bytes} bytes, {:.1} MiB under the 64 MiB boot partition",
+                 (BOOT_PARTITION_BYTES - bytes) as f64 / MIB);
+    }
+    artifacts.push(b.o.out.join("phone.json"));
+    Ok((json!("phone-boot"), artifacts))
+}
+
+/// A phone's boot_a or boot_b.
+const BOOT_PARTITION_BYTES: u64 = 64 << 20;
+const MIB: f64 = (1 << 20) as f64;
+
+/// The x86 QEMU desktop: the one graph on platforms/x86-vm.toml's devices, software only.
+fn x86_vm(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
+    let (out, source) = (b.o.out.display().to_string(), b.o.source.clone());
+    b.run("python3", &["desktop/tools/build-x86-vm.py", "--out", &out, "--source-sha", &source], &[])?;
+    Ok((json!(null), ["DROSS.EFI", "data.img", "init.conf", "manifest.json"].iter().map(|n| b.o.out.join(n)).collect()))
+}
+
 /// The AArch64 software desktop, then J413's drivers, powerd and network settings (aarch64/apple/desktop.py),
 /// with the trackpad firmware fetched once per tree (aarch64/apple/firmware.py).
 fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let data = b.o.quake_data.clone().ok_or("hallow needs --quake-data DIR, holding the player's pak0.pak")?;
+    for gone in ["--agx", "--wifi", "--mic", "--camera", "--camera-test", "--audio", "--no-bluetooth", "--dcp"] {
+        if b.o.rest.iter().any(|a| a == gone) {
+            return Err(format!("{gone} is gone: every hallow image is the whole machine (desktop.py's --dcp-settings \
+                and the checks remain)"));
+        }
+    }
+    let browser = browser_inputs(b, "aarch64")?;
+    // And the whole machine: the speakers' safety model, from the speakersafetyd commit and file hashes that
+    // toolchain/speaker-safety/upstream.json pins, fetched into this tree's target/ and built here.
+    b.run("python3", &["toolchain/speaker-safety/build-native.py"], &[])?;
+    let speaker_model = b.root.join("toolchain/target/build/aarch64-unknown-dross/release/dross-speaker-model");
     let mesa = b.root.join("target/mesa-aarch64");
     if !mesa.join("usr/lib/libgallium-25.1.9.so").exists() {
         let dest = mesa.display().to_string();
@@ -367,40 +503,26 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let env = [("MESA", mesa.as_str()), ("QUAKE_DATA", data.as_str()), ("DROSS_SOURCE_SHA", source.as_str()), ("DROSS_BUILD_SHA", source.as_str())];
     let mut desktop_args = vec!["aarch64/build-desktop.py".to_string(), "--platform".into(), "hallow".into(), "--out".into(), base.clone(),
                                 "--source-sha".into(), source.clone()];
-    match (&b.o.browser, &b.o.browser_roots) {
-        (Some(browser), Some(roots)) => desktop_args.extend(["--browser".into(), browser.display().to_string(),
-                                                             "--browser-roots".into(), roots.display().to_string()]),
-        (None, None) => {}
-        _ => return Err("--browser and --browser-roots go together".into()),
-    }
-    if b.o.quake_timedemo {
-        desktop_args.push("--quake-timedemo".into());
-    }
+    desktop_args.extend(["--browser".into(), browser.display().to_string()]);
     let desktop_args: Vec<&str> = desktop_args.iter().map(String::as_str).collect();
     b.run("python3", &desktop_args, &env)?;
     let mut args = vec!["aarch64/apple/desktop.py".to_string(), "--inputs".into(), base, "--out".into(), desktop,
-                        "--firmware".into(), "target/apple-m2-firmware/tpmtfw-j413.bin".into()];
-    if b.o.gpu_compositor || b.o.gpu_check || b.o.rest.iter().any(|a| a == "--agx") {
-        // Honeykrisp's driver module, the compositor, its check and the native Quake, built in this checkout; all
-        // need the AGX owner. With it, the launcher's Quake is the native vkQuake on the GPU, not QuakeGL on softpipe.
-        b.run("python3", &["desktop/gpu/build-m2.py", "--quake"], &[])?;
-        let built = b.root.join("toolchain/target/build/aarch64-unknown-dross/release");
-        let module = b.root.join("toolchain/target/modules/aarch64/vulkan-honeykrisp");
-        args.extend(["--vulkan-driver".into(), module.display().to_string()]);
-        if b.o.gpu_compositor {
-            args.extend(["--windowd-gpu".into(), built.join("oscar-windowd-gpu").display().to_string()]);
-        }
-        if b.o.gpu_check {
-            args.extend(["--vkcheck".into(), built.join("oscar-vkcheck").display().to_string()]);
-        }
-        args.extend(["--quake".into(), built.join("oscar-quake").display().to_string()]);
-        if b.o.quake_timedemo {
-            // The native Quake's data is the user's own folder, not the image's autoexec.cfg: the launcher tells it.
-            args.extend(["--quake-demo".into(), "demo1".into()]);
-        }
-        if !b.o.rest.iter().any(|a| a == "--agx") {
-            args.push("--agx".into());
-        }
+                        "--firmware".into(), "target/apple-m2-firmware/tpmtfw-j413.bin".into(),
+                        "--speaker-model".into(), speaker_model.display().to_string()];
+    // Honeykrisp's driver module, the compositor, its check and the native Quake, built in this checkout: every
+    // hallow image runs the GPU, with no option to leave it out, so a test runs on the real configuration.
+    b.run("python3", &["desktop/gpu/build-m2.py", "--quake"], &[])?;
+    let built = b.root.join("toolchain/target/build/aarch64-unknown-dross/release");
+    let module = b.root.join("toolchain/target/modules/aarch64/vulkan-honeykrisp");
+    args.extend(["--vulkan-driver".into(), module.display().to_string()]);
+    args.extend(["--windowd-gpu".into(), built.join("oscar-windowd-gpu").display().to_string()]);
+    if b.o.gpu_check {
+        args.extend(["--vkcheck".into(), built.join("oscar-vkcheck").display().to_string()]);
+    }
+    args.extend(["--quake".into(), built.join("oscar-quake").display().to_string()]);
+    if b.o.quake_timedemo {
+        // The native Quake's data is the user's own folder, not the image's autoexec.cfg: the launcher tells it.
+        args.extend(["--quake-demo".into(), "demo1".into()]);
     }
     args.extend(b.o.rest.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();

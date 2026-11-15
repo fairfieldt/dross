@@ -2692,6 +2692,9 @@ fn popups_stay_on_the_screen_and_beside_their_window() {
     assert!(huge.x as u32 + huge.w <= 800 && huge.y as u32 + huge.h <= 600);
 }
 
+/// The taskbar's height: popups and windows stay above it.
+const TASKBAR: u32 = 32;
+
 #[test]
 fn a_popup_goes_past_its_window_and_shows_what_it_is_given() {
     let mut s = Server::new(1280, 800).unwrap();
@@ -2712,7 +2715,8 @@ fn a_popup_goes_past_its_window_and_shows_what_it_is_given() {
             room_x: -81,
             room_y: -66,
             room_width: 1280 - POPUP_MARGIN,
-            room_height: 800 - POPUP_MARGIN,
+            // Above the taskbar, whose presses are its own.
+            room_height: 800 - TASKBAR - POPUP_MARGIN,
         }
     );
     let popup = out[0].packet.window;
@@ -3048,11 +3052,11 @@ fn a_program_can_not_hold_the_screen_with_a_popup() {
         let placed = out.iter().find(|d| matches!(d.packet.message, Message::PopupPlaced { .. })).unwrap();
         let popup = placed.packet.window;
         let (px, py, w, h) = s.window_rect(popup).unwrap();
-        assert_eq!((w, h), (640 - POPUP_MARGIN, 480 - POPUP_MARGIN));
-        assert!(px >= 0 && py >= 0 && px as u32 + w <= 640 && py as u32 + h <= 480);
+        assert_eq!((w, h), (640 - POPUP_MARGIN, 480 - TASKBAR - POPUP_MARGIN));
+        assert!(px >= 0 && py >= 0 && px as u32 + w <= 640 && py as u32 + h <= 480 - TASKBAR);
         // However it asks, some of the screen is left, and the user's press there ends it.
         let (free_x, free_y) = (if px > 0 { 0 } else { 639 }, 0);
-        let free_y = if py > 0 { free_y } else { 479 };
+        let free_y = if py > 0 { free_y } else { 479 - TASKBAR as i32 };
         let out = s.input(Input::Pointer { x: free_x, y: free_y, down: true });
         assert!(out.iter().any(|d| d.packet.window == popup && d.packet.message == Message::Closed), "{x} {y}");
         s.input(Input::Pointer { x: free_x, y: free_y, down: false });

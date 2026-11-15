@@ -106,4 +106,32 @@ GPU lost and tried for 10 s, as designed:
 - results/apple-m2/m2-gpu/agxd-restart/slot-20261113-1949: five realms with 1143 buffers; at one retirement
   attempt per 10 ms two renderers were not retired within the 4 s deadline. A stop now tries on every pass.
 
-The adopting start has not run yet: no restart has reached it.
+- results/apple-m2/m2-gpu/agxd-restart/slot7-20261114-0317 (6834bded2): every realm retired in 100 ms, but the
+  handoff waited on a finished retirement row (Complete) until the deadline; the settled check now counts only
+  unfinished ones. The compositor kept the desktop by composing on the CPU, 10 s after the loss.
+
+- results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-0502 (c44a89dbc): the first handoff, 5 realms retired and
+  12096 bytes with 166 handles handed over in 170 ms; the next run refused it at FirmwareReady because the adopting
+  preflight required empty TLB-flush slots, which only a fresh boot leaves. It now accepts slots holding a finished
+  cache-flush or unmap request.
+
+- results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-0531 (22d31d371): the stop failed every realm. While another
+  realm's queue teardown held the kernel's unmap slot, windowd's job could not read its own queue (owner reads
+  checked the whole realm); only bindings a pending unmap cuts are refused now (772116d5c).
+- results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1218 (e4530a68a): 4 realms retired in 50 ms (queue teardowns
+  12 and 19 ms, none waiting), 9832 bytes with 125 handles handed over. The next run refused them at table
+  admission: context 0 links a table page the first run allocated, outside the bootloader's grant. An adopting
+  preflight now records such links without following them, and the adopted UAT refuses any that is not a
+  handed-over table page; its publication layout takes the live context 0 and owner roots.
+
+- results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1243 (93e95f472): 3 realms retired, 8240 bytes with 96
+  handles handed over; the adopting preflight and the UAT adoption passed. The graph's adoption then found none
+  of its buffers: they are recorded by canonical GPU address and were looked up by raw address. Both match now.
+
+- results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1301 (65028db45): 3 realms retired, 8240 bytes with 96
+  handles handed over. The next run adopted the UAT, the graph and RTKit, and the firmware answered its
+  UpdateIdleTS (consumed at 4). The owner's counters, read last, failed: their Writer's own header had been
+  appended after the epoch's fields and was read as the first counter. Only the fields after that header are
+  appended now; the stopping run needs this, so it has to be in the image.
+
+The adopting start has run as far as the owner's counters, after the firmware answered the adopted epoch.

@@ -1,9 +1,7 @@
 # Native RV64 desktop
 
-The full builder includes a matching OSCR3 catalog, classic QuakeSpasm and a
-separate hardware-only Quake wgpu GLES session. Software profiles expose ten
-apps; supported hardware profiles expose eleven. Runtime helpers are not extra
-apps. Six has editable source but guest Cargo/rust-analyzer support is deferred;
+The full builder includes a matching OSCR3 catalog. Quake is left out: Cedar
+has no Vulkan driver. Runtime helpers are not extra apps. Six has editable source but guest Cargo/rust-analyzer support is deferred;
 see the separate [Linux tools investigation](TOOLS.md).
 See [current boundaries](../STATUS.md) before treating a dated run as release
 acceptance. Five already has a native FU740 SPI SD block driver and tested

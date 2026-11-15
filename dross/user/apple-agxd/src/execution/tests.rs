@@ -245,12 +245,31 @@ fn only_jobs_of_several_compute_commands_are_exposed_together() {
 }
 
 fn flight(queue: usize, compute: bool) -> InFlight {
+    on(queue, compute, 1)
+}
+fn on(queue: usize, compute: bool, slot: u8) -> InFlight {
     InFlight {
         ticket: queue as u64,
         queue,
         compute,
         deadline: u64::MAX,
+        slot,
     }
+}
+#[test]
+fn an_operation_on_one_vm_waits_only_for_that_vms_jobs_and_holds_back_only_them() {
+    // A faulted realm's queue retirement in VM 3 while VM 1 renders steadily (hallow 9bf999d21: the browser's
+    // Submits failed behind Quake's retirement when every operation waited for, and held back, every job).
+    let rendering = [on(10, false, 1), on(11, true, 1)];
+    assert!(!conflicts(&rendering, Some(3)));
+    assert!(!holds_back(Some(3), 1));
+    // The same VM's jobs still finish first, and its new ones wait.
+    assert!(conflicts(&[on(12, false, 3)], Some(3)));
+    assert!(holds_back(Some(3), 3));
+    // The owner's own mappings, which any job may read, wait for every job and hold back every VM.
+    assert!(conflicts(&rendering, None));
+    assert!(holds_back(None, 1));
+    assert!(!conflicts(&[], None));
 }
 #[test]
 fn jobs_overlap_across_queues_and_only_compute_overlaps_on_one_queue() {

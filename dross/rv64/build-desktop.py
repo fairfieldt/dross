@@ -2,10 +2,9 @@
 """The Unmatched's whole desktop as one bundle: the OpenGL compositor, gpud and Mesa r600, the shell in a terminal with CPython, and the
 launcher with the catalog's apps for `five` (desktop/oscar/catalog.toml). Needs `python3 unix/build.py --arch riscv64` and
 `python3 linux/python/fetch-alpine.py --arch riscv64` first. MESA names `desktop/gpu/build-mesa-rv64.sh`'s install root,
-with its headers, and QUAKE_DATA the directory holding the player's `pak0.pak`. With WEBB3_KEY, a file holding webb3's device key for this
-machine, the client signs in by itself; without it, it asks for a server in Settings. Writes target/rv64-gl/desktop-bundle, which holds that data and any key,
-and with --test what `desktop/quakegl/test-qemu.py` boots, target/rv64-gl/desktop-test-bundle and desktop-board-test-bundle: the same, with a
-seat on the serial console."""
+with its headers. With WEBB3_KEY, a file holding webb3's device key for this machine, the client signs in by itself; without it, it
+asks for a server in Settings. Writes target/rv64-gl/desktop-bundle, which holds any key, and with --test
+target/rv64-gl/desktop-test-bundle (for QEMU) and desktop-board-test-bundle: the same, with a seat on the serial console."""
 import argparse, hashlib, json, os, subprocess, sys, tarfile, tempfile
 from pathlib import Path
 
@@ -18,9 +17,10 @@ OUTPUT = ROOT / 'target/rv64-gl'
 
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
+from local_inputs import refuse_external
 
 
-def root(data):
+def root():
     """Later sources give way to earlier ones. CPython without bytecode, to fit the RAM root's node limit, as cohort.python_root, and
     without its own tests, whose certificates include private keys."""
     path = OUTPUT / 'desktop-root.tar'
@@ -37,8 +37,8 @@ def root(data):
         for name in [*files, *links]:
             keep(name)
         app_catalog.add_tools(tar, 'five', (files, links))
-        # Mesa, what reaches gpud, and the player's data.
-        for local, inside in [(OUTPUT / 'root/usr/lib', 'usr/lib'), (Path(data), 'root/quake/id1')]:
+        # Mesa, and what reaches gpud.
+        for local, inside in [(OUTPUT / 'root/usr/lib', 'usr/lib')]:
             for file in [Path(local), *sorted(Path(local).rglob('*'))]:
                 name = str(Path(inside) / file.relative_to(local))
                 if keep(name):
@@ -62,18 +62,18 @@ def main():
     args = parser.parse_args()
     if args.six_tools and args.nvme_root:
         parser.error('--six-tools uses the RAM root beside the existing NVMe home')
-    mesa, data = os.environ['MESA'], os.environ['QUAKE_DATA']
+    mesa = os.environ['MESA']
+    for what, path in [('MESA', mesa), ('--six-tools', args.six_tools)]:
+        refuse_external(path, what)
     # build-gl.sh takes the loader from its ROOTFS, and the staged root has one.
     environment = dict(os.environ, MESA=mesa, ROOTFS=str(cohort.STAGE / 'rootfs.tar'))
     subprocess.run(['sh', 'rv64/build-gl.sh'], cwd=ROOT, check=True, env=environment)
     cohort.build_desktop()
-    # Every app in the catalog for this platform (desktop/oscar/catalog.toml). The wgpu frontend uses the existing
-    # GLES/r600 runtime on the board.
-    apps = app_catalog.build('five', dict(MUSL=str(OUTPUT / 'root/lib/ld-musl-riscv64.so.1'),
-                                          DROSS_MUSL_LIBC=str(OUTPUT / 'root/lib/ld-musl-riscv64.so.1')))
+    # Every app in the catalog for this platform (desktop/oscar/catalog.toml).
+    apps = app_catalog.build('five')
     modules, _ = cohort.desktop()
     modules = dict(modules, unixd=OUTPUT / 'unixd.elf', gpud=OUTPUT / 'gpud.elf')
-    root_archive = root(data)
+    root_archive = root()
     if args.nvme_root:
         modules.pop('rootfs.tar', None)
         marker = OUTPUT / 'nvme-root'
@@ -82,8 +82,6 @@ def main():
     else:
         modules['rootfs.tar'] = root_archive
     modules['oscar-windowd-gl'] = OUTPUT / 'oscar-windowd-gl'
-    import quake_assets
-    modules['quake-assets'] = quake_assets.build(data, OUTPUT / 'quake-assets.ext4')
     modules.update(apps)
     # Keep the full RAM tools profile within the loader bound. Static program
     # loading uses program headers; module.compact verifies all loaded bytes.
@@ -110,7 +108,6 @@ def main():
         # Each build retains an independent, fully audited composed root.
         profile = Path(tempfile.mkdtemp(prefix='six-tools-', dir=OUTPUT)) / 'profile'
         modules = ram_tools.apply_profile(modules, args.six_tools.resolve(), profile)
-    quake_assets.audit(modules, modules.get('rootfs.tar', root_archive), OUTPUT / 'quake-native-manifest.json')
     pack(OUTPUT / 'desktop-bundle', list(modules.items()), include_entropy=False)
     if (OUTPUT / 'desktop-bundle').stat().st_size > 1024 ** 3:
         raise ValueError('desktop bundle exceeds the 1 GiB run-unmatched loader limit')

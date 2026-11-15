@@ -43,7 +43,9 @@ pub struct Server {
 impl Server {
     /// Registers `location/control` on the broker admin connection `services`.
     pub fn register(services: OwnedHandle) -> Result<Self, Error> {
-        let mut admin = directory::Client::new(services);
+        // Resumed: when init restarts the service, its next run registers again on the same admin view, and the
+        // broker answers only request IDs above those it saw from the last run.
+        let mut admin = directory::Client::resumed(services);
         let (ours, theirs) = Channel::pair().map_err(|_| Error::Unavailable)?;
         admin
             .register(

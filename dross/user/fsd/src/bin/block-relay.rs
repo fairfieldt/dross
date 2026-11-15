@@ -7,7 +7,9 @@
 //! `%mode=fresh` keeps nothing of its own: the next run makes a new window and answers ESTALE to reads, writes and
 //! flushes until the client asks for it with INFO, as a provider that can't hand its window over must. Either way the
 //! window of the provider behind is handed on, as virtiod and usbd send theirs with the first INFO only. `%delay-ms=MS` holds
-//! each write that long first, so a test's restart lands while writes are in flight.
+//! each write that long first, so a test's restart lands while writes are in flight. `%mode=refuse` is apple-ans's
+//! restarted run: from the second run on it answers every request, INFO included, with ESTALE and touches nothing, so
+//! its client's disk stays failed until the machine resets.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -62,14 +64,84 @@ fn forward(up: &mut Upstream, request: &[u8]) -> i64 {
     }
 }
 
+/// Registers `name` (the block protocol) on the broker admin view `services`; the provider end its offers come on.
+fn register(boot: &Bootstrap, name: &str) -> Option<dross_rt::owned::OwnedHandle> {
+    use dross_rt::{deadline::{Deadline, Duration}, owned::OwnedHandle, protocol::{directory, schema}};
+    let services = boot.handle("services")?;
+    // Resumed: a restarted run registers again on the same view (DRIVER-RESTART.md, "Clients reconnect").
+    // SAFETY: init gave this process the handle; nothing else owns it.
+    let mut admin = directory::Client::resumed(unsafe { OwnedHandle::from_raw(services) });
+    let (ours, theirs) = sys::channel_create().ok()?;
+    // SAFETY: just made; this process alone holds it.
+    let theirs = unsafe { OwnedHandle::from_raw(theirs) };
+    match admin.register(name, schema::PROTOCOL_BLOCK, directory::ENDPOINT_RIGHTS, theirs,
+        Deadline::from_now(Duration::from_secs(10))) {
+        Ok(()) => {
+            // The admin view stays open for as long as the registration does.
+            core::mem::forget(admin);
+            // SAFETY: just made; this process alone holds it.
+            Some(unsafe { OwnedHandle::from_raw(ours) })
+        }
+        Err(error) => {
+            println!("block-relay: register {name}: {error:?}");
+            None
+        }
+    }
+}
+
+/// The next client the broker offers, accepted. None if this run is asked to stop first.
+fn accept(provider: &dross_rt::owned::OwnedHandle, run: &Service) -> Option<Handle> {
+    use dross_rt::{deadline::Deadline, owned, protocol::directory};
+    loop {
+        if run.stop_requested() {
+            return None;
+        }
+        match owned::receive(provider.as_handle(), Deadline::from_now(dross_rt::deadline::Duration::from_millis(100))) {
+            Ok(message) => {
+                let Ok(offer) = directory::decode_offer(message) else { continue };
+                if let Ok(reply) = directory::offer_reply(offer.id, 0) {
+                    let _ = owned::try_send(provider.as_handle(), reply);
+                }
+                println!("block-relay: a client connected through the broker");
+                return Some(offer.endpoint.into_raw());
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("block-relay bootstrap");
     let mut run = Service::from(&boot);
-    let (Some(client), Some(up)) = (boot.handle("client"), boot.handle("upstream")) else {
-        println!("block-relay: needs @client and @upstream");
+    // `%register=NAME` serves through the broker instead, on the admin view `@x=services`: the client connects with
+    // its view, and its channel dies with this run, as fsd's on the phone does with its disk's provider.
+    let provider = boot.value("register").and_then(|name| register(&boot, name));
+    if boot.value("register").is_some() && provider.is_none() {
+        return 1;
+    }
+    let (Some(client), Some(up)) = (boot.handle("client").or_else(|| provider.as_ref().and_then(|p| accept(p, &run))),
+        boot.handle("upstream")) else {
+        println!("block-relay: needs @client (or %register and @services) and @upstream");
         return 1;
     };
+    let mut client = client;
     let handover = boot.value("mode") == Some("handover");
+    if boot.value("mode") == Some("refuse") && run.start() > 1 {
+        println!("block-relay: run {} refuses everything", run.start());
+        let Ok(wake) = sys::notify_create() else { return 1 };
+        let _ = sys::channel_bind(client, wake, 1);
+        if let Some(stop) = run.stop_channel() {
+            let _ = sys::channel_bind(stop, wake, 0);
+        }
+        let mut request = [0u8; 16];
+        while !run.stop_requested() {
+            while sys::channel_read(client, &mut request, &mut [], 0).is_ok() {
+                let _ = sys::channel_write(client, &ESTALE.to_le_bytes(), &[]);
+            }
+            let _ = sys::notify_wait(wake, sys::after_ms(100));
+        }
+        return 0;
+    }
     let delay = boot.value_u64("delay-ms").unwrap_or(0);
     // What the last run left, read through Reader (counted and typed where the runtime checks handoffs): whether it
     // handed its own window over, the window of the provider behind, then its own.
@@ -114,11 +186,31 @@ fn main(handle: Handle) -> i32 {
         if run.stop_requested() {
             break;
         }
-        let Ok((length, _)) = sys::channel_read(client, &mut request, &mut [], 0) else {
-            let _ = sys::notify_wait(wake, sys::after_ms(100));
-            continue;
+        let (length, _) = match sys::channel_read(client, &mut request, &mut [], 0) {
+            Ok(read) => read,
+            // A broker client that has gone: the next one connects through the broker, and gets a window first.
+            Err(dross_rt::Error::PeerClosed) if provider.is_some() => {
+                let _ = sys::close(client);
+                let Some(next) = provider.as_ref().and_then(|p| accept(p, &run)) else { break };
+                client = next;
+                let _ = sys::channel_bind(client, wake, 1);
+                informed = false;
+                continue;
+            }
+            Err(_) => {
+                let _ = sys::notify_wait(wake, sys::after_ms(100));
+                continue;
+            }
         };
         let request = &request[..length];
+        // A new run of the client (fsd after a crash): answer RESET after what came before it, and send the window
+        // again with the next INFO.
+        if let Some(nonce) = dross_rt::protocol::block::reset_nonce(request) {
+            informed = false;
+            println!("block-relay: the client started again (RESET); its next INFO gets the window");
+            let _ = sys::channel_write(client, &dross_rt::protocol::block::reset_reply(nonce), &[]);
+            continue;
+        }
         let status = match (request.len(), request.first()) {
             (1, Some(0)) => {
                 let mut reply = [0u8; 20];

@@ -163,6 +163,11 @@ struct Queue {
     phase: u32,
 }
 
+/// The layout `Controller::hand_over` writes, so a run never reads another build's as its own.
+const HANDOVER_VERSION: u64 = 1;
+/// How many words `hand_over` gives: 22 of state and the identity's 68 bytes of text in 9.
+pub const HANDOVER_WORDS: usize = 31;
+
 pub struct Controller<H: Hw> {
     pub hw: H,
     control: Memory,
@@ -218,6 +223,82 @@ impl<H: Hw> Controller<H> {
             apple: false,
             tcb_failures: 0,
         }
+    }
+
+    /// A running controller's state, for a restarted driver to go on with it where this one stopped
+    /// (DRIVER-RESTART.md): queue positions, timing and identity. None unless running, unfaulted and between commands
+    /// (every command here completes before the next is sent). The control and window memory go separately.
+    pub fn hand_over(&self) -> Option<[u64; HANDOVER_WORDS]> {
+        if !self.running || self.faulted || self.stopped.is_some() {
+            return None;
+        }
+        let id = &self.identity;
+        let mut text = [0u8; 72];
+        text[..20].copy_from_slice(&id.serial);
+        text[20..60].copy_from_slice(&id.model);
+        text[60..68].copy_from_slice(&id.firmware);
+        let q = |q: &Queue| [q.entries as u64, q.tail as u64, q.head as u64, q.phase as u64];
+        let (a, o) = (q(&self.admin), q(&self.io));
+        let mut words = [0u64; HANDOVER_WORDS];
+        let head = [HANDOVER_VERSION, self.apple as u64, a[0], a[1], a[2], a[3], o[0], o[1], o[2], o[3],
+                    self.stride as u64, self.ready_ms, self.shutdown_ms, self.next_id as u64,
+                    id.vendor as u64, id.namespace as u64, id.block_bytes as u64, id.blocks, id.volatile_cache as u64,
+                    id.write_protected as u64, id.most_blocks as u64, id.version as u64];
+        words[..head.len()].copy_from_slice(&head);
+        for (word, chunk) in words[head.len()..].iter_mut().zip(text.chunks(8)) {
+            *word = u64::from_le_bytes(chunk.try_into().unwrap());
+        }
+        Some(words)
+    }
+
+    /// The controller an earlier run handed over (`hand_over`), still running: nothing is written to it. None if the
+    /// words are not ones this build wrote, or not for this kind of controller.
+    ///
+    /// # Safety
+    /// As for `new_apple`/`new`, and `control` and `window` are the very memory, at the same bus addresses, the
+    /// earlier run's controller used.
+    pub unsafe fn resume(hw: H, control: Memory, window: Memory, apple: bool, words: &[u64]) -> Option<Self> {
+        // SAFETY: the caller's guarantees.
+        let mut c = unsafe { if apple { Self::new_apple(hw, control, window) } else { Self::new(hw, control, window) } };
+        let mut w = words.iter().copied();
+        let mut next = || w.next();
+        if next()? != HANDOVER_VERSION || (next()? != 0) != apple {
+            return None;
+        }
+        let queue = |q: &mut Queue, next: &mut dyn FnMut() -> Option<u64>| -> Option<()> {
+            q.entries = u32::try_from(next()?).ok()?;
+            q.tail = u32::try_from(next()?).ok()?;
+            q.head = u32::try_from(next()?).ok()?;
+            q.phase = u32::try_from(next()?).ok()?;
+            (q.entries >= 2 && q.tail < q.entries && q.head < q.entries && q.phase <= 1).then_some(())
+        };
+        queue(&mut c.admin, &mut next)?;
+        queue(&mut c.io, &mut next)?;
+        c.stride = usize::try_from(next()?).ok()?;
+        c.ready_ms = next()?;
+        c.shutdown_ms = next()?;
+        c.next_id = u16::try_from(next()?).ok()?;
+        let id = &mut c.identity;
+        id.vendor = u16::try_from(next()?).ok()?;
+        id.namespace = u32::try_from(next()?).ok()?;
+        id.block_bytes = u32::try_from(next()?).ok()?;
+        id.blocks = next()?;
+        id.volatile_cache = next()? != 0;
+        id.write_protected = next()? != 0;
+        id.most_blocks = u32::try_from(next()?).ok()?;
+        id.version = u32::try_from(next()?).ok()?;
+        let mut text = [0u8; 72];
+        for chunk in text.chunks_mut(8) {
+            chunk.copy_from_slice(&next()?.to_le_bytes());
+        }
+        id.serial.copy_from_slice(&text[..20]);
+        id.model.copy_from_slice(&text[20..60]);
+        id.firmware.copy_from_slice(&text[60..68]);
+        if next().is_some() || id.block_bytes == 0 || id.blocks == 0 {
+            return None;
+        }
+        c.running = true;
+        Some(c)
     }
 
     pub fn start(&mut self) -> Result<(), Error> {

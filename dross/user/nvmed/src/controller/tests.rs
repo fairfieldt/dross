@@ -1,7 +1,8 @@
 //! Against a simulated controller, which follows the queues and PRPs through real memory and fails on request: what QEMU
 //! can't be made to do (CFS during a command, a function that goes away, a controller that won't come down).
 use super::*;
-use crate::service::{EINVAL, EIO, EROFS, Reply, Service};
+use crate::service::{EINVAL, EIO, EROFS, View};
+use dross_rt::{Handle, protocol::block::{self as protocol, Server, Window}};
 use core::cell::RefCell;
 use std::alloc::{Layout, alloc_zeroed};
 use std::vec;
@@ -594,11 +595,28 @@ fn request(operation: u8, lba: u64, count: u32) -> Vec<u8> {
     bytes
 }
 
+/// A block server over the controller's own window, as nvmed's is, for run `run`.
+fn server(controller: &Controller<Fake>, run: u64) -> Server {
+    Server::of_run(Window { memory: Handle(0), bytes: window(controller, WINDOW) }, run, false)
+}
+
+/// One request through the server: its status, and INFO's block size and count.
+fn ask(server: &mut Server, controller: &mut Controller<Fake>, view: &mut View, request: &[u8]) -> (i64, Option<(u32, u64)>) {
+    let answer = server.answer(&mut view.on(controller), request);
+    let bytes = answer.bytes();
+    let status = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let info = (bytes.len() == 20)
+        .then(|| (u32::from_le_bytes(bytes[8..12].try_into().unwrap()), u64::from_le_bytes(bytes[12..20].try_into().unwrap())));
+    (status, info)
+}
+
 #[test]
 fn the_block_protocol_checks_before_the_device_sees_anything() {
     let mut controller = running();
-    let mut service = Service { writable: true, range: None, last_error: None };
-    assert_eq!(service.answer(&mut controller, &[0]), Reply::Info { block_bytes: 512, blocks: BLOCKS });
+    let mut server = server(&controller, 1);
+    let mut view = View { writable: true, range: None, last_error: None };
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &request(1, 0, 1)).0, protocol::ESTALE, "before INFO");
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &[0]), (0, Some((512, BLOCKS))));
     for bad in [
         request(1, 0, 0),
         request(1, BLOCKS - 1, 2),
@@ -609,35 +627,79 @@ fn the_block_protocol_checks_before_the_device_sees_anything() {
         vec![1, 2, 3],
         vec![],
     ] {
-        assert_eq!(service.answer(&mut controller, &bad), Reply::Status(EINVAL), "{bad:?}");
+        assert_eq!(ask(&mut server, &mut controller, &mut view, &bad).0, EINVAL, "{bad:?}");
     }
     assert_eq!(controller.hw.0.borrow().io_commands, 0);
-    assert_eq!(service.answer(&mut controller, &request(1, BLOCKS - 1, 1)), Reply::Status(0));
-    assert_eq!(service.answer(&mut controller, &request(2, 0, 2048)), Reply::Status(0));
-    assert_eq!(service.answer(&mut controller, &[3]), Reply::Status(0));
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &request(1, BLOCKS - 1, 1)).0, 0);
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &request(2, 0, 2048)).0, 0);
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &[3]).0, 0);
     assert_eq!(controller.hw.0.borrow().flushes, 1);
     controller.hw.0.borrow_mut().failure = Failure::Status(0, 0x281);
-    assert_eq!(service.answer(&mut controller, &request(1, 0, 1)), Reply::Status(EIO));
-    assert_eq!(service.last_error, Some(Error::Status(0x281)));
-    assert_eq!(service.answer(&mut controller, &request(1, 0, 1)), Reply::Status(0));
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &request(1, 0, 1)).0, EIO);
+    assert_eq!(view.last_error, Some(Error::Status(0x281)));
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &request(1, 0, 1)).0, 0);
+}
+
+#[test]
+fn generation_is_the_runs_and_reset_sends_the_window_again() {
+    let mut controller = running();
+    let mut view = View { writable: false, range: None, last_error: None };
+    let generation = |server: &mut Server, controller: &mut Controller<Fake>, view: &mut View| {
+        let answer = server.answer(&mut view.on(controller), &[protocol::GENERATION]);
+        assert_eq!(answer.bytes()[..8], [0; 8]);
+        u64::from_le_bytes(answer.bytes()[8..16].try_into().unwrap())
+    };
+    let mut first = server(&controller, 1);
+    let mut second = server(&controller, 2);
+    assert_eq!(generation(&mut first, &mut controller, &mut view), 1 << 32 | 1);
+    assert_eq!(generation(&mut second, &mut controller, &mut view), 2 << 32 | 1, "a restarted nvmed is a new provider");
+    assert!(first.answer(&mut view.on(&mut controller), &[0]).window());
+    assert!(!first.answer(&mut view.on(&mut controller), &[0]).window());
+    let answer = first.answer(&mut view.on(&mut controller), &protocol::reset_request(9));
+    assert!(protocol::is_reset_reply(answer.bytes(), 9));
+    assert_eq!(ask(&mut first, &mut controller, &mut view, &request(1, 0, 1)).0, protocol::ESTALE);
+    assert!(first.answer(&mut view.on(&mut controller), &[0]).window(), "the client's new run gets the window");
+    assert_eq!(controller.hw.0.borrow().io_commands, 0);
 }
 
 #[test]
 fn read_only_means_no_write_reaches_the_controller() {
     let mut controller = running();
-    let mut service = Service { writable: false, range: None, last_error: None };
-    assert_eq!(service.answer(&mut controller, &request(1, 0, 8)), Reply::Status(0));
+    let mut server = server(&controller, 1);
+    let mut view = View { writable: false, range: None, last_error: None };
+    ask(&mut server, &mut controller, &mut view, &[0]);
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &request(1, 0, 8)).0, 0);
     let commands = controller.hw.0.borrow().io_commands;
-    assert_eq!(service.answer(&mut controller, &request(2, 0, 8)), Reply::Status(EROFS));
-    assert_eq!(service.answer(&mut controller, &[3]), Reply::Status(0));
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &request(2, 0, 8)).0, EROFS);
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &[3]).0, 0);
     assert_eq!(controller.hw.0.borrow().io_commands, commands);
     assert_eq!(controller.hw.0.borrow().flushes, 0);
     let fake = fake();
     fake.0.borrow_mut().write_protected = true;
     let mut protected = self::controller(fake);
     protected.start().unwrap();
-    let mut service = Service { writable: true, range: None, last_error: None };
-    assert_eq!(service.answer(&mut protected, &request(2, 0, 8)), Reply::Status(EROFS));
+    let mut server = self::server(&protected, 1);
+    let mut view = View { writable: true, range: None, last_error: None };
+    ask(&mut server, &mut protected, &mut view, &[0]);
+    assert_eq!(ask(&mut server, &mut protected, &mut view, &request(2, 0, 8)).0, EROFS);
+}
+
+#[test]
+fn a_client_with_its_own_window_has_its_blocks_copied() {
+    let mut controller = running();
+    let own: &'static mut [u8] = vec![0u8; WINDOW].leak();
+    let ours = own.as_mut_ptr();
+    let mut server = Server::of_run(Window { memory: Handle(0), bytes: own }, 1, true);
+    let mut view = View { writable: true, range: None, last_error: None };
+    // SAFETY: the leaked window, which the server touches only during `answer`.
+    let own = unsafe { core::slice::from_raw_parts_mut(ours, WINDOW) };
+    own[..2 * BLOCK].fill(0xa5);
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &request(2, 10, 2)).0, 0);
+    assert!(controller.hw.0.borrow().disk[10 * BLOCK..12 * BLOCK].iter().all(|&b| b == 0xa5));
+    own.fill(0);
+    window(&controller, WINDOW).fill(0x11);
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &request(1, 10, 1)).0, 0);
+    assert!(own[..BLOCK].iter().all(|&b| b == 0xa5) && own[BLOCK] == 0, "only the blocks asked for");
 }
 
 #[test]
@@ -693,11 +755,12 @@ fn ans2_without_booted_firmware_is_refused() {
 fn a_bound_partition_is_the_whole_device() {
     use crate::partition::Range;
     let mut controller = running();
-    let mut service = Service { writable: true, range: Some(Range { first: 1000, blocks: 2000 }), last_error: None };
-    assert_eq!(service.answer(&mut controller, &[0]), Reply::Info { block_bytes: BLOCK as u32, blocks: 2000 });
+    let mut server = server(&controller, 1);
+    let mut view = View { writable: true, range: Some(Range { first: 1000, blocks: 2000 }), last_error: None };
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &[0]), (0, Some((BLOCK as u32, 2000))));
     let bytes = window(&controller, 2 * BLOCK);
     bytes.fill(0x5a);
-    assert_eq!(service.answer(&mut controller, &request(2, 0, 2)), Reply::Status(0));
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &request(2, 0, 2)).0, 0);
     // It landed at the partition's first block, and nowhere before it.
     {
         let state = controller.hw.0.borrow();
@@ -706,13 +769,14 @@ fn a_bound_partition_is_the_whole_device() {
     }
     let commands = controller.hw.0.borrow().io_commands;
     for (lba, count) in [(1999, 2), (2000, 1), (u64::MAX, 1)] {
-        assert_eq!(service.answer(&mut controller, &request(2, lba, count)), Reply::Status(EINVAL));
-        assert_eq!(service.answer(&mut controller, &request(1, lba, count)), Reply::Status(EINVAL));
+        assert_eq!(ask(&mut server, &mut controller, &mut view, &request(2, lba, count)).0, EINVAL);
+        assert_eq!(ask(&mut server, &mut controller, &mut view, &request(1, lba, count)).0, EINVAL);
     }
     assert_eq!(controller.hw.0.borrow().io_commands, commands);
     // A partition that doesn't fit the namespace serves nothing.
-    service.range = Some(Range { first: BLOCKS - 10, blocks: 20 });
-    assert_eq!(service.answer(&mut controller, &request(1, 0, 1)), Reply::Status(EINVAL));
+    view.range = Some(Range { first: BLOCKS - 10, blocks: 20 });
+    assert_eq!(ask(&mut server, &mut controller, &mut view, &request(1, 0, 1)).0, EINVAL);
+    assert_eq!(controller.hw.0.borrow().io_commands, commands);
 }
 
 #[test]
@@ -729,4 +793,39 @@ fn binding_reads_the_table_through_the_controller() {
     assert_eq!(bind(&mut controller, &partition::guid(MACOS).unwrap()), Err(BindError::Table(partition::Error::WrongType)));
     controller.hw.0.borrow_mut().disk[BLOCK] ^= 1;
     assert_eq!(bind(&mut controller, &partition::guid(DATA).unwrap()), Err(BindError::Table(partition::Error::NoTable)));
+}
+
+#[test]
+fn a_running_ans2_controller_is_handed_over_and_goes_on() {
+    let mut controller = apple_running();
+    // Some commands first, so the queues are mid-way and the phase may have turned.
+    for round in 0..40u64 {
+        fill(&controller, 2 * PAGE, round as u8);
+        controller.write(round * 16, 16).unwrap();
+    }
+    let words = controller.hand_over().expect("a running controller hands over");
+    let Controller { hw, control, window: win, .. } = controller;
+    let admin_before = hw.0.borrow().admin_opcodes.len();
+    // SAFETY: the same memory, still kept for the test's life.
+    let mut next = unsafe { Controller::resume(hw, control, win, true, &words) }.expect("the next run takes it");
+    // Nothing was written to the controller to take it over, and it reads what the earlier run wrote.
+    assert_eq!(next.hw.0.borrow().admin_opcodes.len(), admin_before);
+    for round in 0..40u64 {
+        next.read(round * 16, 16).unwrap();
+        assert!(window(&next, 2 * PAGE).iter().enumerate().all(|(at, &b)| b == (at ^ (at >> 8) ^ (at >> 16)) as u8 ^ round as u8));
+    }
+    assert!(next.stop().clean);
+}
+
+#[test]
+fn a_controller_that_is_not_running_hands_nothing_over() {
+    let controller = controller(fake());
+    assert!(controller.hand_over().is_none());
+    let running = apple_running();
+    let mut words = running.hand_over().unwrap();
+    // Another build's layout, or a different kind of controller, is refused.
+    words[0] += 1;
+    let Controller { hw, control, window: win, .. } = running;
+    // SAFETY: as above.
+    assert!(unsafe { Controller::resume(hw, control, win, true, &words) }.is_none());
 }

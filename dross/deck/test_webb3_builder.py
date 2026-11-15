@@ -17,7 +17,7 @@ def desktop_lines(module, **options):
     fields = dict(profile='deck', address=ipaddress.IPv4Interface('192.168.0.206/24'), gateway=ipaddress.IPv4Address('192.168.0.1'),
                   display_core=False, wifi_credentials=None, sd_data=False, source_sha='a' * 40, check=False, bench=False,
                   s3_cycles=None, webb3=module.WEBB3_SERVER, webb3_at=None, proxy=None, data=True, trashcan=None,
-                  trashcan_in_place=False, full_check=False)
+                  trashcan_in_place=False)
     fields.update(options)
     with patch.object(module, 'native_gpu_grants', return_value='@acpi-vfct=vfct'):
         return module.desktop_conf(types.SimpleNamespace(**fields))

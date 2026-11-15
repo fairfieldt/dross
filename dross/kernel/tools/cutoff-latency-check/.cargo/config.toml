@@ -1,0 +1,4 @@
+# The tests share the model's process-wide DAIF, timer, FIQ source and controller statics: run them on one
+# thread, as check.py does (--test-threads=1). Applies to `cargo test` run in this directory.
+[env]
+RUST_TEST_THREADS = "1"

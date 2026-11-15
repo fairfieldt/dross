@@ -11,7 +11,7 @@ use dross_rt::{
     owned::OwnedHandle,
     println, sys,
 };
-use powerd::{apple::StateSource, events::Input, provider::Provider, service::Service};
+use powerd::{apple::StateSource, events::Input, provider::Provider, service::Service, suspend::Participants as _};
 
 /// Suspend participants: bootstrap channels named `participant/NAME`, in launch order.
 struct Participants(alloc::vec::Vec<Handle>);
@@ -51,14 +51,42 @@ fn main(boot: Handle) -> i32 {
     // With nothing pending, the loop waits here for a message or its next battery query.
     let wake = sys::notify_create().expect("power wake");
     service.set_wake(wake);
+    // The generation clients see on each battery reading: powerd's own, rising across restarts of the SMC owner
+    // (whose sampler counts from 0 again) and of powerd, since clients refuse a reading older than the last.
+    let mut served_generation = 0u64;
+    // The display's turn-off times a previous run had (the settings service sets them), and whether its readings
+    // showed a battery.
+    let mut resumed_times = None;
+    let mut has_battery = None;
     // A previous run's clients: their connections and outstanding requests, so a restart doesn't drop them.
     let mut supervision = supervision;
     if let Some(handoff) = supervision.handoff() {
         let mut r = dross_rt::service::Reader::new(&handoff);
         let words = r.u64().and_then(|n| (0..n * 6).map(|_| r.u64()).collect::<Option<alloc::vec::Vec<u64>>>());
+        // A handoff from a build without it ends here; its clients' watches may then be refused once.
+        if let Some(revision) = r.u64() {
+            service.resume_revision(revision);
+        }
+        if let Some(generation) = r.u64() {
+            served_generation = generation;
+        }
+        use powerd::display_idle::Times;
+        if let (Some(battery), Some(charger), Some(seen)) = (r.u64(), r.u64(), r.u64()) {
+            let word = |w: u64| u32::try_from(w).ok().and_then(Times::from_word);
+            if let (Some(battery), Some(charger)) = (word(battery), word(charger)) {
+                resumed_times = Some(Times { battery, charger });
+            }
+            has_battery = match seen { 1 => Some(false), 2 => Some(true), _ => None };
+        }
         let handles: alloc::vec::Vec<_> = core::iter::from_fn(|| r.handle()).collect();
         match words {
-            Some(words) => println!("powerd: took over {} client connections from the previous run", service.resume(&words, &handles)),
+            Some(words) => match service.resume(&words, &handles) {
+                (taken, None) => println!("powerd: took over {taken} client connections from the previous run"),
+                (taken, Some(error)) => println!(
+                    "powerd: took over {taken} of {} client connections from the previous run; one refused {error:?}",
+                    handles.len()
+                ),
+            },
             None => println!("powerd: the previous run's handoff didn't read; clients reconnect"),
         }
     }
@@ -142,11 +170,25 @@ fn main(boot: Handle) -> i32 {
         b.handles.iter().filter(|(name, _)| name.starts_with("participant/")).map(|(_, h)| *h).collect(),
     );
     let mut suspend = powerd::suspend::Coordinator::new();
+    // The display's idle policy: the window server's input reports (`activity`), and the display owner among the
+    // participants (`participant/display`).
+    let activity = b.handle("activity");
+    let display = b.handles.iter().filter(|(name, _)| name.starts_with("participant/"))
+        .position(|(name, _)| name == "participant/display");
+    let mut display_idle = powerd::display_idle::Policy::new(sys::clock());
+    if let Some(times) = resumed_times {
+        display_idle.set_times(times);
+    }
+    // The settings service's channel for the turn-off times (display_idle::settings): it alone holds the other end.
+    let display_settings = b.handle("display-settings");
+    // After a display request failed: when to try again.
+    let mut display_retry = 0;
     // `%lid-suspend=0`: closing the lid changes nothing (an image whose suspend hasn't been qualified on hardware).
     let lid_suspend = cfg!(feature = "lid-test") || b.value("lid-suspend") != Some("0");
     // A press that resumes is followed by its release, which must not end the session.
     let mut swallow_release = false;
-    for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()) {
+    for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()).chain(activity)
+        .chain(display_settings) {
         sys::channel_bind(channel, wake, 1).expect("event wake");
     }
     if restart.is_some() && retained.is_some() {
@@ -179,7 +221,9 @@ fn main(boot: Handle) -> i32 {
     if let Some(provider) = &provider {
         provider.bind(wake).expect("provider wake");
     }
-    let mut snapshot = None;
+    let mut snapshot: Option<powerd::battery::Snapshot> = None;
+    // The SMC owner's generation of the last reading taken, to tell a new batch from a repeated one.
+    let mut source_generation = None;
     // Charger, charging state and percentage, logged when they change.
     let mut reported = None;
     let mut query_at = 0;
@@ -201,6 +245,12 @@ fn main(boot: Handle) -> i32 {
             for &word in &words[..n * 6] {
                 w.u64(word);
             }
+            w.u64(service.revision());
+            w.u64(served_generation);
+            let times = display_idle.times();
+            use powerd::display_idle::Times;
+            w.u64(Times::word(times.battery) as u64).u64(Times::word(times.charger) as u64);
+            w.u64(match has_battery { None => 0, Some(false) => 1, Some(true) => 2 });
             for &handle in &handles[..n] {
                 w.handle(handle);
             }
@@ -254,12 +304,16 @@ fn main(boot: Handle) -> i32 {
                     Decision::Suspend => {
                         match suspend.suspend(&mut participants, BUDGET_NS) {
                             Ok(()) => println!("powerd: suspended {} participants", participants.0.len()),
-                            Err(i) => println!("powerd: participant {i} refused; suspend aborted and resumed"),
+                            Err(i) => {
+                                println!("powerd: participant {i} refused; suspend aborted and resumed");
+                                display_idle.resumed(sys::clock());
+                            }
                         }
                         continue;
                     }
                     Decision::Resume => {
                         suspend.resume(&mut participants, BUDGET_NS);
+                        display_idle.resumed(sys::clock());
                         swallow_release = event == powerd::platform::Event::PowerButton { pressed: true };
                         println!("powerd: resumed");
                         continue;
@@ -310,6 +364,57 @@ fn main(boot: Handle) -> i32 {
             }
         }
         let now = sys::clock();
+        if let Some(channel) = display_settings {
+            use powerd::display_idle::settings;
+            let mut bytes = [0u8; settings::REQUEST_BYTES + 1];
+            let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+            while let Ok((n, h)) = sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                for handle in &handles[..h] {
+                    let _ = sys::close(*handle);
+                }
+                let status = match settings::Request::decode(&bytes[..n], h) {
+                    Some(settings::Request::Query) => 0,
+                    Some(settings::Request::Set(times)) => {
+                        if times != display_idle.times() {
+                            println!("powerd: display off after {:?} s on battery, {:?} s on the charger", times.battery, times.charger);
+                        }
+                        display_idle.set_times(times);
+                        0
+                    }
+                    None => settings::REFUSED,
+                };
+                let flags = match has_battery {
+                    None if !source.lost() => settings::NOT_KNOWN,
+                    Some(true) => settings::HAS_BATTERY,
+                    _ => 0,
+                };
+                let _ = sys::channel_write(channel, &settings::reply(status, display_idle.times(), flags), &[]);
+            }
+        }
+        if let (Some(index), true) = (display, suspend.state() != powerd::suspend::State::Suspended) {
+            let mut used = false;
+            let mut bytes = [0u8; 5];
+            while let Some(Ok((n, 0))) = activity.map(|channel| sys::channel_read(channel, &mut bytes, &mut [], 0)) {
+                used |= &bytes[..n] == b"used";
+            }
+            let on_battery = snapshot.is_some_and(|s| {
+                s.valid & powerd::battery::ADAPTER_ONLINE != 0 && s.flags & powerd::battery::ADAPTER_ONLINE == 0
+            });
+            let wanted = if used { display_idle.input(now) } else { display_idle.due(now, on_battery) };
+            if let Some(kind) = wanted.filter(|_| used || now >= display_retry) {
+                let request = powerd::participant::Request { kind, epoch: now, deadline: now + 1_000_000_000 };
+                match participants.call(index, request) {
+                    Some(reply) if reply.status == powerd::participant::Status::Done => {
+                        display_idle.done(kind);
+                        println!("powerd: display {kind:?}");
+                    }
+                    reply => {
+                        display_retry = sys::clock() + 5_000_000_000;
+                        println!("powerd: display {kind:?} not done ({:?})", reply.map(|r| r.status));
+                    }
+                }
+            }
+        }
         if !source.lost() {
             match source.poll(now) {
                 Ok(Some(value)) => {
@@ -326,20 +431,29 @@ fn main(boot: Handle) -> i32 {
                             if value.flags & SYSTEM_CHARGING != 0 { "charging" } else { "not charging" },
                         );
                     }
-                    snapshot = Some(value);
+                    // An SMC owner that just restarted answers before it has sampled: keep the last reading, which
+                    // the cache shows as stale once it is older than battery::MAX_AGE_NS (15 s).
+                    if value.valid != 0 {
+                        has_battery = Some(has_battery == Some(true) || value.valid & powerd::battery::CAPACITY != 0);
+                        let mut value = value;
+                        if source_generation != Some(value.generation) {
+                            source_generation = Some(value.generation);
+                            served_generation += 1;
+                        }
+                        value.generation = served_generation;
+                        snapshot = Some(value);
+                    }
                     query_at = sys::after_ms(1000);
                 }
-                Err(_) => snapshot = None,
+                // A request the SMC owner didn't answer (it may be restarting): the next second's tries again.
+                Err(_) => {}
                 Ok(None) => {}
             }
             if !source.lost() && !source.pending() && now >= query_at {
                 match source.begin(now, sys::after_ms(1000)) {
                     Ok(()) => {}
                     Err(Error::ShouldWait) => query_at = sys::after_ms(20),
-                    Err(_) => {
-                        snapshot = None;
-                        query_at = sys::after_ms(1000);
-                    }
+                    Err(_) => query_at = sys::after_ms(1000),
                 }
             }
         }

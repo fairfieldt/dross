@@ -24,7 +24,8 @@ struct Controller {
     mask_set: u64,
     mask_clear: u64,
     sio_fault: Option<SioFaultSource>,
-    pcie_fault:Option<PcieFaultSources>,
+    core_bytes: u64,
+    maximum: u32,
 }
 static CONTROLLER: Once<Controller> = Once::new();
 static BINDINGS:IrqMutex<Table<Arc<Notification>>>=IrqMutex::new(Table::new());
@@ -50,7 +51,7 @@ pub fn init(node: fdt::node::FdtNode<'_, '_>) {
     let sw_set = IRQ_CFG + 4 * maximum as u64;
     let ic = Controller { base, event, sources, sw_clear: sw_set + bitmap_bytes,
         mask_set: sw_set + bitmap_bytes * 2, mask_clear: sw_set + bitmap_bytes * 3,
-        sio_fault: SioFaultSource::new(base, core_bytes, maximum, sources),pcie_fault:PcieFaultSources::new(base,core_bytes,maximum,sources) };
+        sio_fault: SioFaultSource::new(base, core_bytes, maximum, sources),core_bytes,maximum };
     assert!(ic.mask_clear + bitmap_bytes <= core_bytes, "AIC register range");
     BINDINGS.lock().resize(sources as usize);
     for word in 0..sources.div_ceil(32) as u64 {
@@ -123,14 +124,25 @@ impl Drop for Interrupt{fn drop(&mut self){BINDINGS.lock().remove(self.token,ena
 /// Internal preparation only. No public grant/caller, and ACK cannot unmask.
 #[allow(dead_code)]
 pub(crate) fn bind_pcie_masked(scope:&'static Scope,notification:Arc<Notification>,bits:u64)->Result<Interrupt,Error>{
-    let token=BINDINGS.lock().bind(793,notification,bits,Some(Guard::masked_only(scope)),enable)?;
+    let first=crate::iommu::pcie_geometry().ok_or(Error::NotFound)?.msi.0;
+    let token=BINDINGS.lock().bind(first,notification,bits,Some(Guard::masked_only(scope)),enable)?;
     Ok(Interrupt{token})
 }
-const PCIE_SOURCES:[u32;34]={let mut out=[0;34];out[0]=781;out[1]=782;let mut i=2;while i<34{out[i]=791+i as u32;i+=1;}out};
-pub(crate) fn reserve_pcie(scope:&'static Scope)->Result<(),Error>{BINDINGS.lock().reserve(scope,&PCIE_SOURCES,enable)}
-pub(crate) fn poison_pcie(scope:&Scope){let _=BINDINGS.lock().poison(scope,&PCIE_SOURCES,enable);}
-pub(crate) fn arm_pcie_fault(scope:&Scope)->Result<(),Error>{BINDINGS.lock().arm_kernel(scope,782,enable)}
-pub(crate) fn renew_pcie(scope:&Scope)->Result<(),Error>{BINDINGS.lock().renew(scope,&PCIE_SOURCES)}
+/// The PCIe group's sources (port, DART, MSI vectors), from the reserved geometry.
+static PCIE_SOURCES:Once<alloc::vec::Vec<u32>>=Once::new();
+fn pcie_sources()->&'static [u32]{PCIE_SOURCES.get().map_or(&[],|s|s.as_slice())}
+pub(crate) fn reserve_pcie(scope:&'static Scope)->Result<(),Error>{
+    let g=crate::iommu::pcie_geometry().ok_or(Error::NotFound)?;
+    // Built before taking the bindings lock (no allocation with interrupts masked).
+    let sources=PCIE_SOURCES.call_once(||g.sources().collect());
+    BINDINGS.lock().reserve(scope,sources,enable)
+}
+pub(crate) fn poison_pcie(scope:&Scope){let _=BINDINGS.lock().poison(scope,pcie_sources(),enable);}
+pub(crate) fn arm_pcie_fault(scope:&Scope)->Result<(),Error>{
+    let dart=crate::iommu::pcie_geometry().ok_or(Error::NotFound)?.dart_irq;
+    BINDINGS.lock().arm_kernel(scope,dart,enable)
+}
+pub(crate) fn renew_pcie(scope:&Scope)->Result<(),Error>{BINDINGS.lock().renew(scope,pcie_sources())}
 
 pub fn dispatch() {
     for _ in 0..32 {
@@ -227,4 +239,8 @@ pub fn send_ipi(affinity: u32, sgi: u64) {
 }
 
 pub(crate) fn sio_fault_source() -> Option<SioFaultSource> { controller().sio_fault }
-pub(crate) fn pcie_fault_sources()->Option<PcieFaultSources>{controller().pcie_fault}
+/// The reserved PCIe group's sources in HW_STATE, once the group has its geometry from the tree.
+pub(crate) fn pcie_fault_sources()->Option<PcieFaultSources>{
+    let c=controller();let g=crate::iommu::pcie_geometry()?;
+    PcieFaultSources::new(c.base,c.core_bytes,c.maximum,c.sources,g.sources())
+}

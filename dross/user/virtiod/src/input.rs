@@ -1,8 +1,8 @@
 //! Virtio keyboards, mice and tablets, as the desktop's seat.
-use crate::{device::{Device, Dma}, seat::Seat};
+use crate::device::{Device, Dma};
 use alloc::vec::Vec;
 use dross_rt::{Handle, sys};
-use oscar_desktop::protocol::{Input, TouchPoint};
+use dross_rt::seat::{Seat, TouchFrame, TouchPoint};
 use virtiod::{
     keys::{self, Report},
     queue::{Queue, Segment},
@@ -123,7 +123,8 @@ impl Source {
     }
 }
 
-pub fn run(devices: Vec<Device>, channel: Handle, width: u32, height: u32) {
+/// `run` is init's number for this run of virtiod (`service-start`), 1 for a native one.
+pub fn run(devices: Vec<Device>, channel: Handle, run: u64, width: u32, height: u32) {
     let notification = sys::notify_create().expect("input notification");
     let mut sources: Vec<Source> = devices
         .into_iter()
@@ -131,11 +132,11 @@ pub fn run(devices: Vec<Device>, channel: Handle, width: u32, height: u32) {
         .enumerate()
         .map(|(index, device)| Source::new(device, notification, 1 << index, width, height))
         .collect();
-    let mut seat = Seat::new(channel, width, height);
+    let mut seat = Seat::new(channel, "virtiod", run);
     let (mut report, mut last) = (Report::default(), Report::default());
     let mut buttons = 0u8;
     loop {
-        let next = seat.repeat().unwrap_or(u64::MAX);
+        let next = seat.flush().unwrap_or(u64::MAX);
         let _ = sys::notify_wait(notification, next);
         for source in &mut sources {
             source.device.interrupted();
@@ -147,7 +148,7 @@ pub fn run(devices: Vec<Device>, channel: Handle, width: u32, height: u32) {
                             buttons = if value != 0 { buttons | button } else { buttons & !button };
                             source.moved = true;
                         } else if let Some(key) = keys::code(code) {
-                            // A device's own repeats are ignored: the seat has its own timing.
+                            // A device's own repeats are ignored: the window server has its own timing.
                             if value != 2 {
                                 report.set(key, value != 0);
                             }
@@ -187,14 +188,10 @@ pub fn run(devices: Vec<Device>, channel: Handle, width: u32, height: u32) {
                             (value as i64 * (size as i64 - 1) / range.max(1) as i64) as i32
                         };
                         if code == ABS_X {
-                            let x = scale(value, pointer.range.0, width);
-                            source.dx += x - pointer.x;
-                            pointer.x = x;
+                            pointer.x = scale(value, pointer.range.0, width);
                             source.moved = true;
                         } else if code == ABS_Y {
-                            let y = scale(value, pointer.range.1, height);
-                            source.dy += y - pointer.y;
-                            pointer.y = y;
+                            pointer.y = scale(value, pointer.range.1, height);
                             source.moved = true;
                         }
                     }
@@ -212,7 +209,7 @@ pub fn run(devices: Vec<Device>, channel: Handle, width: u32, height: u32) {
                                     }
                                 }
                             }
-                            seat.touch_frame(Input::TouchFrame {
+                            seat.touch_frame(TouchFrame {
                                 device: source.device_id,
                                 time: sys::clock(),
                                 contacts,
@@ -227,7 +224,12 @@ pub fn run(devices: Vec<Device>, channel: Handle, width: u32, height: u32) {
                             last = report;
                         }
                         if core::mem::take(&mut source.moved) {
-                            seat.mouse(buttons, source.dx, source.dy, source.wheel);
+                            // A tablet says where it points, unscaled; a mouse how far it moved.
+                            if source.pointer.range != (0, 0) {
+                                seat.tablet(buttons, source.pointer.x, source.pointer.y, source.wheel);
+                            } else {
+                                seat.mouse(buttons, source.dx, source.dy, source.wheel);
+                            }
                             (source.dx, source.dy, source.wheel) = (0, 0, 0);
                         }
                     }

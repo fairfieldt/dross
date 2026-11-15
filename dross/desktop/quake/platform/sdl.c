@@ -364,14 +364,8 @@ void SDL_Vulkan_GetDrawableSize (SDL_Window *window, int *w, int *h) { oscar_win
 
 SDL_bool SDL_Vulkan_GetInstanceExtensions (SDL_Window *window, unsigned int *count, const char **names)
 {
-#ifdef __dross__
-	/* The native Honeykrisp has no window system, so no VK_KHR_surface: wsi.rs is the whole surface. */
+	/* The driver modules have no window system, so no VK_KHR_surface: wsi.rs is the whole surface. */
 	*count = 0;
-#else
-	*count = 1;
-	if (names)
-		names[0] = "VK_KHR_surface";
-#endif
 	return SDL_TRUE;
 }
 

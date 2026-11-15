@@ -65,6 +65,33 @@ class Test(unittest.TestCase):
         loopback = 'Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll\nlo0 16384 <Link#1> 7 0 8 7 0 8 0\n'
         self.assertEqual(usb_host.counters(loopback, 'lo0')['in_packets'], 7)
 
+    def test_each_phone_has_its_own_address_from_its_serial(self):
+        # The pair descriptors.rs derives and tests for serial 3563e30d.
+        self.assertEqual(usb_host.phone_mac('3563e30d'), '02:ba:00:4d:7b:61')
+        self.assertEqual(usb_host.phone_ip6('3563e30d'), 'fe80::ba:ff:fe4d:7b61')
+        self.assertNotEqual(usb_host.phone_ip6('3563e30d'), usb_host.phone_ip6('26f89353'))
+        self.assertEqual(usb_host.link_local('02:64:72:6f:73:73'), usb_host.FIXED_PHONE_IP6)
+        for other in [None, '', 'not a serial', 'x' * 33]:
+            self.assertIsNone(usb_host.phone_ip6(other), other)
+        # Whichever answers: the phone's own address, else the fixed one of an older image.
+        asked = []
+        own = lambda command, timeout: (asked.append(command[-1]) or (0 if 'fe80::ba:' in command[-1] else 1), '')
+        self.assertEqual(usb_host.phone_address('en9', '3563e30d', own), 'fe80::ba:ff:fe4d:7b61')
+        older = lambda command, timeout: (0 if usb_host.FIXED_PHONE_IP6 in command[-1] else 1, '')
+        self.assertEqual(usb_host.phone_address('en9', '3563e30d', older), usb_host.FIXED_PHONE_IP6)
+        self.assertIsNone(usb_host.phone_address('en9', '3563e30d', lambda command, timeout: (1, '')))
+
+    def test_two_phones_each_get_their_own_address(self):
+        runner, calls = self.fake_runner(address_after=10 ** 9)
+        devices = tree('en9')
+        devices[1]['USB Serial Number'] = '3563e30d'
+        status = usb_host.main(['--out', str(self.out), '--key', '/k', '--hold', '5'], lister=lambda: devices,
+                               runner=runner)
+        self.assertEqual(status, 0)
+        ssh = next(c for c in calls if c[0] == 'ssh')
+        self.assertIn('root@fe80::ba:ff:fe4d:7b61%en9', ssh)
+        self.assertEqual(json.loads(self.out.read_text())['phone_ip6'], 'fe80::ba:ff:fe4d:7b61')
+
     def fake_runner(self, address_after, ssh_ok=True):
         calls = []
 
@@ -91,7 +118,6 @@ class Test(unittest.TestCase):
         record = json.loads(self.out.read_text())
         self.assertEqual(record['interface'], 'en9')
         self.assertIsNone(record['first_inet_s'], 'no IPv4 needed')
-        self.assertTrue(record['ether_matches'])
         self.assertIn('ssh-ok', record['ssh'])
         ssh = next(c for c in calls if c[0] == 'ssh')
         self.assertIn('-6', ssh)
@@ -119,6 +145,70 @@ class Test(unittest.TestCase):
         self.assertNotIn('BatchMode=yes', opened[0], 'interactive')
         self.assertFalse(any(c[0] == 'ssh' for c in calls), 'no scripted session')
         self.assertEqual(json.loads(self.out.read_text())['shell_status'], 0)
+
+    def test_a_device_that_leaves_and_comes_back_is_found_again_and_the_session_tried_again(self):
+        # dwc3d restarted on the phone: the interface goes, the device returns as en10, and a whole session runs then.
+        state = {'gone': False, 'ifconfigs': 0, 'sessions': 0}
+        calls = []
+
+        def runner(command, timeout):
+            calls.append(command)
+            if command[0] == 'ifconfig':
+                state['ifconfigs'] += 1
+                if state['ifconfigs'] == 3:
+                    state['gone'] = True
+                if command[1] == 'en9' and state['gone']:
+                    return 1, 'ifconfig: interface en9 does not exist'
+                return 0, IFCONFIG_UP.replace('en9', command[1])
+            if command[0] == 'netstat':
+                return 0, NETSTAT
+            if command[0] == 'ping6':
+                return 0, '2 packets transmitted, 2 packets received'
+            if command[0] == 'ssh':
+                state['sessions'] += 1
+                if state['sessions'] == 1:
+                    while not state['gone']:
+                        pass
+                    return 255, 'tick 0 12.3\nConnection to fe80::64:72ff:fe6f:7373%en9 closed by remote host.'
+                return 0, 'Linux dross aarch64\ntick 0 1.0\ntick 1 6.0\nssh-ok\n'
+            raise AssertionError(command)
+
+        looks = []
+
+        def lister():
+            looks.append(1)
+            if not state['gone']:
+                return tree('en9')
+            # Off the bus for a few looks, then back with another interface name.
+            return tree()[:1] if len(looks) % 50 < 3 else tree('en10')
+
+        status = usb_host.main(['--out', str(self.out), '--key', '/k', '--hold', '10', '--every', '5'],
+                               lister=lister, runner=runner)
+        self.assertEqual(status, 0)
+        record = json.loads(self.out.read_text())
+        self.assertEqual(record['rejoins'], 1)
+        self.assertIn('ssh-ok', record['ssh'])
+        self.assertIn('rejoined', [e['event'] for e in record['events']])
+        last = [c for c in calls if c[0] == 'ssh'][-1]
+        self.assertIn('root@fe80::64:72ff:fe6f:7373%en10', last)
+
+    def test_rejoin_zero_ends_at_the_first_departure(self):
+        runner, _ = self.fake_runner(address_after=10 ** 9)
+        state = {'n': 0}
+
+        def gone_runner(command, timeout):
+            if command[0] == 'ifconfig':
+                state['n'] += 1
+                if state['n'] > 1:
+                    return 1, 'gone'
+            if command[0] == 'ssh':
+                return 255, 'tick 0\nclosed'
+            return runner(command, timeout)
+
+        status = usb_host.main(['--out', str(self.out), '--key', '/k', '--rejoin', '0', '--for', '5'],
+                               lister=lambda: tree('en9'), runner=gone_runner)
+        self.assertEqual(status, 1)
+        self.assertNotIn('rejoins', json.loads(self.out.read_text()))
 
     def test_a_failing_ioreg_is_one_more_look(self):
         runner, _ = self.fake_runner(address_after=10 ** 9)

@@ -15,9 +15,11 @@ const LEAF_END: u64 = 0xfff << 40;
 mod groups;
 #[path = "dart_fault.rs"]
 mod fault;
+#[path = "dart_admac.rs"]
+mod admac;
 use groups::{Master, Group, GROUPS};
 pub use groups::{register, register_admac, register_asc, register_asc_streams, register_adopted_asc, register_isp};
-pub(crate) use groups::{sio_available, reserve_sio, pcie_available, reserve_pcie,pcie_reserved_exclusive};
+pub(crate) use groups::{sio_available, reserve_sio, pcie_available, reserve_pcie,pcie_reserved_exclusive,pcie_geometry};
 pub fn present() -> bool { pcie::present() || !GROUPS.lock().groups.is_empty() }
 pub fn bdf_kernel_owned(bdf: u16) -> bool { pcie::bdf_kernel_owned(bdf) }
 pub fn kernel_mmio_owned(phys: u64, len: u64) -> bool {
@@ -114,15 +116,17 @@ impl LegacyDomain {
                 Master::Asc { control } => {
                     if io::read32(mem::map_mmio(control, 4)) & (1 << 4) != 0 { return Err(Error::Busy); }
                 }
-                Master::Admac { power } => {
-                    if io::read32(mem::map_mmio(power, 4)) >> 4 & 15 != 0 { return Err(Error::Busy); }
+                Master::Admac { .. } => {
+                    // Unpowered, or powered with every channel stopped and no descriptor left: a crashed run
+                    // leaves it powered, and the domain's release already stopped it.
+                    if !admac_stopped(group.master) { return Err(Error::Busy); }
                 }
                 Master::AdoptedAsc { control, .. } => {
                     if io::read32(mem::map_mmio(control, 4)) & (1 << 4) == 0 { return Err(Error::NotSupported); }
                 }
                 Master::Isp { control, power, .. } => {
                     // isp_sys feeds the coprocessor and its DARTs. m1n1 leaves it off, and so does the last
-                    // owner's release.
+                    // owner's release when it turned the inner domains off.
                     let power = mem::map_mmio(power, 4);
                     let word = io::read32(power);
                     if !pmgr_state(power, 0xf) { return Err(Error::TimedOut); }
@@ -355,10 +359,10 @@ impl LegacyDomain {
     /// trusts show the master stopped, so the group can go to a new owner (DRIVER-RESTART.md §3).
     fn master_stopped(&self) -> bool {
         match self.group.master {
-            // Translation was installed with ADMAC unpowered; released only if its owner left it so. The kernel no
-            // longer powers it off itself: apple-pmgr owns that word, and a next run that found ADMAC unpowered
-            // behind its back would fault on its first register access, resetting the machine with no log.
-            Master::Admac { power } => io::read32(mem::map_mmio(power, 4)) >> 4 & 15 == 0,
+            // Unpowered, or powered with every channel stopped and its rings empty (dart_admac.rs). The kernel
+            // never powers it off: apple-pmgr owns that word, and a next run that found ADMAC unpowered behind
+            // its back would fault on its first register access, resetting the machine with no log.
+            Master::Admac { .. } => admac_stopped(self.group.master),
             // A coprocessor whose CPU no longer runs. One still running stays reserved.
             Master::Asc { control } => io::read32(mem::map_mmio(control, 4)) & (1 << 4) == 0,
             Master::Usb { controller, power, reset } => {
@@ -381,13 +385,16 @@ impl LegacyDomain {
                 true
             }
             // The ISP's coprocessor cannot run without its inner power domains (isp_set0..12), which its owner
-            // turns off when a session ends. Released only if all thirteen read off; the kernel never writes them,
-            // as for ADMAC: an owner that died with them on leaves the group reserved, and the next run's domain
-            // creation fails Busy rather than finding the ISP unpowered behind its back. isp_sys stays as it is:
-            // the kernel raises it again (a no-op) when the next owner takes the group.
-            Master::Isp { sets, .. } => {
+            // turns off when a session ends and then gives the group back. Released when all thirteen read off,
+            // or all read on and the coprocessor's run bit is clear; its registers are read only then, as with a
+            // domain off a read never returns. The kernel never writes these domains. An owner that died with
+            // the coprocessor running leaves the group reserved. With the domains off the release also turns
+            // isp_sys off (see Drop).
+            Master::Isp { control, sets, .. } => {
                 let sets = mem::map_mmio(sets, 0x68);
-                (0..13u64).all(|index| io::read32(sets + index * 8) >> 4 & 15 == 0)
+                let actual = |index: u64| io::read32(sets + index * 8) >> 4 & 15;
+                (0..13u64).all(|index| actual(index) == 0)
+                    || (0..13u64).all(|index| actual(index) == 15) && io::read32(mem::map_mmio(control, 4)) & 0x10 == 0
             }
             // Its firmware keeps running on these tables: never released.
             Master::AdoptedAsc { .. } => false,
@@ -395,14 +402,57 @@ impl LegacyDomain {
     }
 }
 
+/// ADMAC proven stopped (dart_admac.rs): unpowered, or powered with every channel stopped by the kernel and no
+/// descriptor left. Its stop bits and ring resets are the only writes; an engine in a power transition or held
+/// by PMGR is left alone and counts as running.
+fn admac_stopped(master: Master) -> bool {
+    let Master::Admac { power, registers, channels } = master else { return false };
+    let power = mem::map_mmio(power, 4);
+    // Mapping touches no device register.
+    let window = mem::map_mmio(registers, admac::desc_ring(channels));
+    let result = admac::stop(|| io::read32(power), channels, |at| io::read32(window + at), |at, value| io::write32(window + at, value));
+    match result {
+        Some(Ok(admac::Stopped::Quiesced)) => crate::println!("dart: ADMAC was powered: all {channels} channels stopped, rings empty"),
+        Some(Ok(admac::Stopped::Unpowered)) => {}
+        Some(Err(ch)) => crate::println!("dart: ADMAC channel {ch} still holds a descriptor after its stop"),
+        None => crate::println!("dart: ADMAC power {:#x}: neither off nor on, not touched", io::read32(power)),
+    }
+    matches!(result, Some(Ok(_)))
+}
+
 impl Drop for LegacyDomain {
     fn drop(&mut self) {
+        // ADMAC stops while its owner's pages are still mapped: a crashed run leaves it running, and its last
+        // bursts must land in those pages rather than fault the blocked stream, which would keep the group
+        // reserved until reboot. Then 1 ms for bursts already issued.
+        let early = matches!(self.group.master, Master::Admac { .. }) && !self.adopted;
+        let stopped = early.then(|| {
+            let stopped = self.master_stopped();
+            let until = crate::platform::ticks().saturating_add(crate::time::tick_hz() / 1000 + 1);
+            while crate::platform::ticks() < until { core::hint::spin_loop(); }
+            stopped
+        });
         // An adopted stream still serves its coprocessor: keep it translating and keep our pages mapped.
         if !self.adopted { for stream in &self.streams { stream.disable(); let _ = stream.flush(); } }
         let (base, sid) = self.streams.first().map_or((0, 0), |s| (s.base, s.sid));
-        if !self.adopted && !self.group.failed.load(Ordering::Acquire) && self.master_stopped() {
+        if !self.adopted && !self.group.failed.load(Ordering::Acquire) && stopped.unwrap_or_else(|| self.master_stopped()) {
             // Dropping the state frees the tables and unpins every mapping.
             *self.state.get_mut() = State { tables: Vec::new(), mappings: Vec::new(), devices: Vec::new() };
+            // With isp_sys left on, the ISP's inner domains 1 and 2 did not come back after a session and the
+            // firmware did not restart (results/apple-m2/m2-camera/run-277*). With all thirteen off, power-cycle
+            // it as Linux does between sessions. The next take raises it and programs the DARTs afresh.
+            if let Master::Isp { power, sets, .. } = self.group.master {
+                let sets = mem::map_mmio(sets, 0x68);
+                if (0..13u64).all(|index| io::read32(sets + index * 8) >> 4 & 15 == 0) {
+                    // The fault handler reads the DARTs' registers, which do not answer without isp_sys. The
+                    // next take enables the line again.
+                    crate::irq::mask_reserved_dart_irq(self.group.irq);
+                    let power = mem::map_mmio(power, 4);
+                    let word = io::read32(power);
+                    let off = pmgr_state(power, 0);
+                    crate::println!("dart: isp_sys power {word:#x} -> {:#x}{}", io::read32(power), if off { "" } else { ": did not turn off" });
+                }
+            }
             self.group.busy.store(false, Ordering::Release);
             crate::println!("dart: group of stream {sid} at {base:#x} released: its master has stopped");
             return;

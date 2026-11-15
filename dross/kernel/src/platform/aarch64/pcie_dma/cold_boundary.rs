@@ -373,7 +373,8 @@ impl<I: Io> Controller<I> {
         let error = Self::read(s, scope, Register::Dart(0x100))?;
         if error & (1 << 31) != 0 {
             let at = s.last.unwrap();
-            Self::fault(s, 782, at);
+            // Evidence names the DART's interrupt, the source that reports this error.
+            Self::fault(s, crate::iommu::pcie_geometry().map_or(0, |g| g.dart_irq), at);
             return Err(Error::AccessDenied);
         }
         Self::expect(s, scope, Register::Dart(0x80), 0, 1 << 31)?;

@@ -1,11 +1,13 @@
 use crate::{idle, read};
-use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sync::Mutex, sys};
 use oscar_desktop::{
     canvas::{Canvas, Rect},
     protocol::{Fault, Input, Key, KeyState, MAX_CLIPBOARD, MAX_PACKET, MAX_SURFACES, Message, Packet},
+    seat::{KeyRepeat, NotInput, Reset, SeatPointer, SeatWriters},
     server::{Client, Delivery, MAX_WINDOWS, Server, home_apps},
+    settings::{self, Refused, Setting},
     status::{Battery, Cutout, Report, StatusSource, Wifi},
 };
 
@@ -36,11 +38,10 @@ struct Surface {
 impl Surface {
     /// Makes a surface, and returns it with the capability for its client.
     fn new(window: u32, generation: u32, index: u32, width: u32, height: u32) -> Result<(Self, Handle), Error> {
-        // Contiguous memory is aligned to whole 16 KiB granules, so an Apple GPU
-        // can import a surface whose size is a granule multiple instead of
-        // reading pixels back. The size stays page-rounded: existing clients
-        // require exactly that. Fragmented memory falls back to ordinary pages.
-        let size = (width as u64 * height as u64 * 4).next_multiple_of(4096);
+        // Whole 16 KiB granules, which is all an Apple GPU imports (Honeykrisp's host-memory import), so a GPU app
+        // copies its frames into the surface on the GPU. Contiguous memory is granule-aligned; fragmented memory falls
+        // back to ordinary pages, which a GPU can't import. Clients take a surface from the pixels' size up to this.
+        let size = (width as u64 * height as u64 * 4).next_multiple_of(16384);
         let memory = sys::mem_create(size, dross_abi::vm::CONTIGUOUS).or_else(|_| sys::mem_create(size, 0))?;
         let at = match sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ) {
             Ok(at) => at,
@@ -59,11 +60,14 @@ impl Surface {
             at,
             size,
         };
+        // DUPLICATE too: a GPU app imports the surface by sending the GPU owner a duplicate of it
+        // (native-agx's BoImport), which the kernel refuses for a handle without it.
         let client = sys::dup(
             memory,
             dross_abi::rights::READ
                 | dross_abi::rights::WRITE
                 | dross_abi::rights::MAP
+                | dross_abi::rights::DUPLICATE
                 | dross_abi::rights::TRANSFER,
         )?;
         Ok((surface, client))
@@ -500,7 +504,7 @@ pub const LAUNCHER_CLOSE_APPS: &[u8] = b"QUIT";
 pub const LAUNCHER_CLOSE_APP: &[u8] = b"CLOS";
 /// The status tray's channel is the optional bootstrap handle `tray`, which stays open for the whole session: init
 /// runs the tray as a service and gives each of its runs the other end again. The tray sends `TRAY_CLEAR` when it
-/// starts, then `TRAY_ICON`, `TRAY_ZONE` and `TRAY_CONNECT`, and hears `TRAY_PRESSED`.
+/// starts, then `TRAY_ICON` and `TRAY_CONNECT`, and hears `TRAY_PRESSED`.
 /// Takes every icon away: what a new run of the tray sends first, as the last one's are no longer kept up to date.
 pub const TRAY_CLEAR: &[u8] = b"CLER";
 /// Then an icon's number (u32) and its 16 by 16 pixels (u32 each, top row first), or the number alone to take it away.
@@ -509,8 +513,6 @@ pub const TRAY_ICON: &[u8] = b"ICON";
 pub const TRAY_CONNECT: &[u8] = b"CONN";
 /// What the tray's program hears when an icon is pressed: then the icon's number (u32), or `CLOCK_PRESS` for the clock.
 pub const TRAY_PRESSED: &[u8] = b"PRES";
-/// Then the IANA name of the time zone the clock shows from now on, as the desktop's setting says.
-pub const TRAY_ZONE: &[u8] = b"ZONE";
 const TRAY_ICON_BYTES: usize = 8 + 16 * 16 * 4;
 /// What the holder of the optional `screenshot` channel sends for a picture of the screen, and what the answer starts
 /// with: then the width and height (u32 each), with one memory capability holding that many pixels, a u32 each, top row
@@ -526,7 +528,6 @@ pub const SCREENSHOT_OPEN: &[u8] = b"STRT";
 enum TrayRequest {
     Clear,
     Icon(u32, Option<Canvas>),
-    Zone(String),
     Connect,
 }
 /// Anything else is not what the tray's program sends, and ends its channel.
@@ -534,7 +535,6 @@ fn tray_request(bytes: &[u8], handles: usize) -> Option<TrayRequest> {
     match (bytes.len(), handles) {
         (4, 1) if bytes == TRAY_CONNECT => Some(TrayRequest::Connect),
         (4, 0) if bytes == TRAY_CLEAR => Some(TrayRequest::Clear),
-        (5..=68, 0) if bytes[..4] == *TRAY_ZONE => Some(TrayRequest::Zone(String::from(core::str::from_utf8(&bytes[4..]).ok()?))),
         (8 | TRAY_ICON_BYTES, 0) if bytes[..4] == *TRAY_ICON => {
             let id = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
             let icon = if bytes.len() == 8 {
@@ -552,6 +552,22 @@ fn tray_request(bytes: &[u8], handles: usize) -> Option<TrayRequest> {
     }
 }
 const LAUNCHER_BIT: u64 = 62;
+
+/// A setting from settingsd, as the server, key repeat and the pointer take it.
+fn apply(setting: Setting, server: &mut Server, repeat: &mut KeyRepeat, pointer: &mut SeatPointer) {
+    match setting {
+        // Checked already: the name is one this build knows.
+        Setting::TimeZone(name) => {
+            server.set_time_zone(name);
+        }
+        Setting::TwelveHour(on) => server.set_twelve_hour(on),
+        Setting::Layouts(names) => server.set_layouts(names),
+        Setting::RepeatDelayMs(ms) => repeat.set_delay_ms(ms),
+        Setting::RepeatRate(rate) => repeat.set_rate(rate),
+        Setting::PointerSpeed(speed) => pointer.set_speed(speed),
+        Setting::NaturalScroll(on) => pointer.set_natural_scroll(on),
+    }
+}
 const MAX_CONNECTIONS: usize = 32;
 
 /// Adds a client on this channel, unless there are too many, and then closes it.
@@ -582,6 +598,26 @@ fn connect(
         fault: None,
     });
     true
+}
+
+/// Tell the power coordinator of input (the display's idle policy), at most once a second.
+fn report_activity(activity: Option<Handle>, sent: &mut u64) {
+    let Some(channel) = activity else { return };
+    let now = sys::clock();
+    if now.saturating_sub(*sent) >= 1_000_000_000 || *sent == 0 {
+        *sent = now;
+        let _ = sys::channel_write(channel, b"used", &[]);
+    }
+}
+
+/// A touch frame's time from its driver's report (`TouchFrame::time`) to this read of the seat, a log line per
+/// window of frames (oscar_desktop::latency; dross/phone/touch_latency.py reads them).
+fn note_touch(samples: &mut oscar_desktop::latency::Samples, input: &Input) {
+    if let Input::TouchFrame { time, cancel: false, .. } = *input
+        && let Some(s) = samples.add(time, sys::clock())
+    {
+        dross_rt::println!("windowd: touch report-to-seat us p50 {} p95 {} max {} over {} frames", s.p50, s.p95, s.max, s.frames);
+    }
 }
 
 // How many seat messages one loop reads. Enough that a fast mouse can't outrun it.
@@ -670,46 +706,119 @@ impl SeatInput {
     }
 }
 
+/// Says that a seat writer started a run, and what that let go of.
+fn report_reset(reset: Reset) {
+    dross_rt::println!(
+        "windowd: seat writer {:08x} run {}: released {} held",
+        reset.writer,
+        reset.run,
+        reset.released
+    );
+}
+
+/// Why the seat stopped being read.
+enum SeatEnd {
+    /// No writer is left, nor init holding it for the next run: what they held is released, and the server goes on.
+    Closed(usize),
+    /// What isn't input: the seat's owner is broken, and so is this server.
+    Malformed,
+}
+
+/// Reads what's waiting on the seat and hands it on as input, each writer's new run first as releases of what its
+/// earlier runs held. `deadline` as `read` takes it. Ok once nothing is waiting, or after `batch` packets.
+fn read_seat(
+    input: Handle,
+    bytes: &mut [u8],
+    deadline: u64,
+    batch: usize,
+    writers: &mut SeatWriters,
+    pointer: &mut dyn FnMut(Message) -> Result<Option<Input>, NotInput>,
+    deliver: &mut dyn FnMut(Input),
+) -> Result<(), SeatEnd> {
+    for _ in 0..batch {
+        let n = match read(input, bytes, deadline) {
+            Ok(n) => n,
+            Err(e) if idle(e) => return Ok(()),
+            Err(Error::PeerClosed) => {
+                let released = writers.close(|m| {
+                    if let Ok(Some(input)) = pointer(m) {
+                        deliver(input)
+                    }
+                });
+                return Err(SeatEnd::Closed(released));
+            }
+            Err(_) => return Err(SeatEnd::Malformed),
+        };
+        let packet = Packet::decode(&bytes[..n]).map_err(|_| SeatEnd::Malformed)?;
+        let mut malformed = false;
+        let reset = writers.take(packet, |m| match pointer(m) {
+            Ok(Some(input)) => deliver(input),
+            Ok(None) => {}
+            Err(NotInput) => malformed = true,
+        });
+        if let Some(reset) = reset {
+            report_reset(reset);
+        }
+        if malformed {
+            return Err(SeatEnd::Malformed);
+        }
+    }
+    Ok(())
+}
+
 /// Seat input read on its own thread, for a display with a hardware cursor. The
 /// pointer reaches the display without waiting for a frame; everything goes on to
 /// the main loop in order through this queue.
 struct SeatThread {
     queue: Mutex<VecDeque<Input>>,
-    closed: AtomicBool,
+    /// The seat sent what isn't input.
+    failed: AtomicBool,
     cursor: Handle,
     shape: AtomicU32,
-    position: Mutex<(i32, i32)>,
+    /// The pointer's place, and the speed and scroll direction the main loop sets.
+    pointer: Mutex<SeatPointer>,
 }
 impl SeatThread {
     fn start(input: Handle, cursor: Handle, notify: Handle, width: u32, height: u32) -> Arc<Self> {
         let thread = Arc::new(Self {
             queue: Mutex::new(VecDeque::new()),
-            closed: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             cursor,
             shape: AtomicU32::new(0),
-            position: Mutex::new((0, 0)),
+            pointer: Mutex::new(SeatPointer::new(width, height)),
         });
         let seat = thread.clone();
         spawn_thread(Box::new(move || {
             let mut bytes = vec![0; MAX_PACKET];
-            while let Ok(n) = read(input, &mut bytes, dross_rt::FOREVER) {
-                let Ok(Packet {
-                    message: Message::Input(event),
-                    ..
-                }) = Packet::decode(&bytes[..n])
-                else {
-                    break;
-                };
+            let mut writers = SeatWriters::default();
+            let mut deliver = |event: Input| {
                 if let Input::Pointer { x, y, .. } = event {
-                    let position = (x.clamp(0, width as i32 - 1), y.clamp(0, height as i32 - 1));
-                    *seat.position.lock() = position;
-                    seat.move_cursor(position);
+                    seat.move_cursor((x, y));
                 }
                 seat.queue.lock().push_back(event);
                 let _ = sys::notify_signal(notify, 1);
+            };
+            // The pointer starts in the middle, so that a wheel before any move finds the right window.
+            let place = seat.pointer.lock().place();
+            deliver(place);
+            let mut pointer = |m| seat.pointer.lock().input(m);
+            let end = loop {
+                if let Err(end) =
+                    read_seat(input, &mut bytes, dross_rt::FOREVER, 1, &mut writers, &mut pointer, &mut deliver)
+                {
+                    break end;
+                }
+            };
+            match end {
+                SeatEnd::Closed(released) => {
+                    dross_rt::println!("windowd: the seat closed; released {released} held; going on without it");
+                    let _ = sys::close(input);
+                }
+                SeatEnd::Malformed => {
+                    seat.failed.store(true, Ordering::Release);
+                    let _ = sys::notify_signal(notify, 1);
+                }
             }
-            seat.closed.store(true, Ordering::Release);
-            let _ = sys::notify_signal(notify, 1);
         }));
         thread
     }
@@ -720,7 +829,10 @@ impl SeatThread {
     /// The pointer's shape comes from the window server, on the main loop.
     fn set_shape(&self, shape: u32) {
         if self.shape.swap(shape, Ordering::Relaxed) != shape {
-            self.move_cursor(*self.position.lock());
+            let place = self.pointer.lock().place();
+            if let Input::Pointer { x, y, .. } = place {
+                self.move_cursor((x, y));
+            }
         }
     }
 }
@@ -1097,9 +1209,14 @@ fn run_common(
         server.use_hardware_cursor();
         SeatThread::start(input, cursor, notify, logical_width, logical_height)
     });
+    // Without a seat thread the pointer is kept here, in the seat's pixels, as `scale_input` takes them.
+    let mut pointer = SeatPointer::new(width, height);
     if seat_thread.is_none() {
         sys::channel_bind(input, notify, 1).expect("bind seat");
+        // It starts in the middle, so that a wheel before any move finds the right window.
+        let _ = server.input(scale_input(pointer.place(), scale));
     }
+    let mut repeat = KeyRepeat::default();
     let control = b.handle("control").expect("supervisor lifetime channel");
     sys::channel_bind(control, notify, 1 << 63).expect("bind supervisor");
     let mut connections = Vec::new();
@@ -1137,7 +1254,7 @@ fn run_common(
         let _ = sys::channel_write(channel, &surfaces, &[]);
         let _ = sys::channel_write(channel, LAUNCHER_ADJUSTS, &[]);
     }
-    // `timezone`, an IANA name, until the desktop's own setting says another.
+    // `timezone`, an IANA name, until settingsd says another.
     if !server.set_time_zone(b.value("timezone").unwrap_or(oscar_desktop::timezone::DEFAULT)) {
         server.set_time_zone(oscar_desktop::timezone::DEFAULT);
     }
@@ -1145,14 +1262,24 @@ fn run_common(
     if let Some(channel) = screenshot {
         sys::channel_bind(channel, notify, 1 << LAUNCHER_BIT).expect("bind screenshot");
     }
-    // The status tray's channel, for the whole session. The tray is also where the clock's time zone is chosen.
+    // The status tray's channel, for the whole session.
     let tray = b.handle("tray").filter(|channel| sys::channel_bind(*channel, notify, 1 << LAUNCHER_BIT).is_ok());
     server.set_clock_pressable(tray.is_some());
     let mut tray_gone = false;
+    // settingsd's channel. Init holds it open across settingsd's runs; without it the defaults stay.
+    let mut settings = b.handle("settings").filter(|channel| sys::channel_bind(*channel, notify, 1 << LAUNCHER_BIT).is_ok());
+    let mut setting_refused = false;
     let mut next_connection = connections.len() as u32 + 1;
     let mut presented = false;
     let mut bytes = vec![0; MAX_PACKET];
     let mut seat = SeatInput::default();
+    // The seat's writers apart, so that one starting again lets go of what it held (without a seat thread).
+    let mut writers = SeatWriters::default();
+    let mut seat_open = true;
+    // The power coordinator's channel for the display's idle policy: "used" when input arrives, at most once a second.
+    let activity = b.handle("activity");
+    let mut activity_sent = 0u64;
+    let mut touch_latency = oscar_desktop::latency::Samples::default();
     loop {
         match read(control, &mut bytes, 0) {
             Err(e) if idle(e) => {}
@@ -1162,42 +1289,48 @@ fn run_common(
         // Pointer motion between button changes merges into the newest position, so a slow
         // frame can't leave the pointer trailing behind a queue of old reports.
         if let Some(thread) = &seat_thread {
-            if thread.closed.load(Ordering::Acquire) {
+            if thread.failed.load(Ordering::Acquire) {
+                dross_rt::println!("windowd: the seat sent what isn't input; ending");
                 return 1;
             }
             for _ in 0..SEAT_BATCH {
                 let Some(input) = thread.queue.lock().pop_front() else {
                     break;
                 };
-                seat.push(scale_input(input, scale), |input| {
-                    queue(&mut connections, server.input(input))
-                });
+                note_touch(&mut touch_latency, &input);
+                if repeat.observe(&input, sys::clock()) {
+                    seat.push(scale_input(input, scale), |input| {
+                        queue(&mut connections, server.input(input))
+                    });
+                }
+                report_activity(activity, &mut activity_sent);
             }
-        } else {
-            for _ in 0..SEAT_BATCH {
-                match read(input, &mut bytes, 0) {
-                    Ok(n) => match Packet::decode(&bytes[..n]) {
-                        Ok(Packet {
-                            message: Message::Input(input),
-                            ..
-                        }) => {
-                            seat.push(scale_input(input, scale), |input| {
-                                queue(&mut connections, server.input(input))
-                            });
-                        }
-                        _ => {
-                            dross_rt::println!("windowd: the seat sent what isn't input; ending");
-                            return 1;
-                        }
-                    },
-                    Err(e) if idle(e) => break,
-                    Err(error) => {
-                        // Whoever owns the seat owns this server's life: it must hold the channel open.
-                        dross_rt::println!("windowd: seat {error:?}; ending");
-                        return 1;
-                    }
+        } else if seat_open {
+            let mut deliver = |input: Input| {
+                note_touch(&mut touch_latency, &input);
+                if repeat.observe(&input, sys::clock()) {
+                    seat.push(scale_input(input, scale), |input| queue(&mut connections, server.input(input)));
+                }
+                report_activity(activity, &mut activity_sent);
+            };
+            let read = read_seat(input, &mut bytes, 0, SEAT_BATCH, &mut writers, &mut |m| pointer.input(m), &mut deliver);
+            match read {
+                Ok(()) => {}
+                // Init holds the seat open while a writer restarts, so this is the last of them gone.
+                Err(SeatEnd::Closed(released)) => {
+                    dross_rt::println!("windowd: the seat closed; released {released} held; going on without it");
+                    let _ = sys::close(input);
+                    seat_open = false;
+                }
+                Err(SeatEnd::Malformed) => {
+                    dross_rt::println!("windowd: the seat sent what isn't input; ending");
+                    return 1;
                 }
             }
+        }
+        if let Some(input) = repeat.due(sys::clock()) {
+            seat.push(input, |input| queue(&mut connections, server.input(input)));
+            report_activity(activity, &mut activity_sent);
         }
         seat.flush(|input| queue(&mut connections, server.input(input)));
         if let Some(thread) = &seat_thread {
@@ -1294,6 +1427,7 @@ fn run_common(
             for down in [true, false] {
                 queue(&mut connections, server.input(Input::Pointer { x, y, down }));
             }
+            report_activity(activity, &mut activity_sent);
         }
         if let Some((channel, 4)) = asked
             && bytes[..4] == *SCREENSHOT
@@ -1331,10 +1465,6 @@ fn run_common(
                         Some(TrayRequest::Clear) => server.clear_tray(),
                         Some(TrayRequest::Icon(id, icon)) => {
                             let _ = server.set_tray_icon(id, icon);
-                        }
-                        Some(TrayRequest::Zone(name)) => {
-                            // A name this build doesn't know leaves the clock as it was.
-                            let _ = server.set_time_zone(&name);
                         }
                         Some(TrayRequest::Connect) => {
                             let id = next_connection;
@@ -1638,6 +1768,30 @@ fn run_common(
         connections.retain(|c| c.channel.0 != 0);
         status.hear();
         server.poll_status(&mut status);
+        for _ in 0..16 {
+            let Some(channel) = settings else { break };
+            let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+            match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                Ok((n, count)) => {
+                    for handle in &handles[..count] {
+                        let _ = sys::close(*handle);
+                    }
+                    let setting = if count == 0 { settings::parse(&bytes[..n]) } else { Err(Refused::Malformed) };
+                    match (setting, &seat_thread) {
+                        (Ok(setting), Some(thread)) => apply(setting, &mut server, &mut repeat, &mut thread.pointer.lock()),
+                        (Ok(setting), None) => apply(setting, &mut server, &mut repeat, &mut pointer),
+                        // A newer settingsd may know keys this doesn't. None of these values is private.
+                        (Err(refused), _) if !setting_refused => {
+                            setting_refused = true;
+                            dross_rt::println!("windowd: setting ignored: {refused:?}");
+                        }
+                        (Err(_), _) => {}
+                    }
+                }
+                Err(e) if idle(e) => break,
+                Err(_) => settings = None,
+            }
+        }
         let first = server.is_dirty() && !presented;
         if render(&mut server, &mut display).is_err() {
             dross_rt::println!("windowd: a frame failed; ending");
@@ -1651,7 +1805,8 @@ fn run_common(
         queue(&mut connections, done);
         // A deadline also retries backpressure: channel bindings signal readable,
         // not writable. Rendering adapters must bound any GPU waits.
-        match sys::notify_wait(notify, sys::after_ms(16)) {
+        let wake = sys::after_ms(16).min(repeat.deadline().unwrap_or(u64::MAX));
+        match sys::notify_wait(notify, wake) {
             Ok(_) => {}
             Err(e) if idle(e) => {}
             Err(_) => return 1,
@@ -1769,10 +1924,6 @@ mod seat_tests {
         assert!(tray_request(TRAY_PRESSED, 0).is_none());
         assert!(matches!(tray_request(TRAY_CLEAR, 0), Some(TrayRequest::Clear)));
         assert!(tray_request(TRAY_CLEAR, 1).is_none());
-        assert!(matches!(tray_request(b"ZONEEurope/London", 0), Some(TrayRequest::Zone(name)) if name == "Europe/London"));
-        assert!(tray_request(b"ZONE", 0).is_none());
-        assert!(tray_request(b"ZONE\xff", 0).is_none());
-        assert!(tray_request(b"ZONEEurope/London", 1).is_none());
     }
     #[test]
     fn frame_done_waits_for_the_scene_on_a_render_thread_only() {

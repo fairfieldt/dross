@@ -2,7 +2,7 @@
 //!
 //! It takes the controller from the firmware, sets up the command and event rings, enumerates the devices on
 //! the root ports and configures the HID boot interfaces it finds. Given a `seat` channel (init.conf), it sends
-//! keys and pointer moves to the display server as the desktop's input packets (`seat.rs`); otherwise it logs
+//! keys and pointer moves to the display server as the desktop's input packets (`dross_rt::seat`); otherwise it logs
 //! them. A bulk-only mass storage device is served as a block device on `block` (`storage.rs`). Boot-attached
 //! USB 2 and SuperSpeed hubs are traversed and watched: devices come and go on root and hub ports (`hub.rs`,
 //! `Xhci::remove_device`). The Mac Pro 6,1's rear ports are on a Fresco Logic FL1100 xHCI (1b73:1100).
@@ -20,7 +20,7 @@ use dross_rt::{println, sys, Error, Handle};
 use crate::topology::{Path, port_plan};
 use crate::ep0;
 
-use crate::seat;
+use dross_rt::seat;
 #[path = "storage.rs"]
 mod storage;
 #[path = "hub.rs"]
@@ -321,11 +321,21 @@ impl Xhci {
         Some(t)
     }
 
+    /// Acknowledges the interrupter before the event ring is read, as Linux's xhci_irq does: USBSTS.EINT, then
+    /// IMAN.IP. Clearing IP after reading instead lost every event that arrived in between: IP cleared with the event
+    /// unread, and Event Handler Busy, set with IP, stays set until that event is consumed, so no later event raised
+    /// the interrupt either until a timer woke the loop (hallow: an event waiting at every 100 ms timeout).
+    fn acknowledge(&self) {
+        self.opw(USBSTS, 1 << 3);
+        self.m.write32(self.rt + 0x20, 0b11);
+    }
+
     /// The first event `want` accepts, before `end` (other events wait in `pending`).
     fn try_wait_event(&mut self, end: u64, want: impl Fn(&Trb) -> bool) -> Option<Trb> {
         loop {
             // Read the clock first: a pause of this thread must not lose an event that arrived during it.
             let late = sys::clock() > end;
+            self.acknowledge();
             while let Some(t) = self.poll_event() {
                 if want(&t) {
                     return Some(t);
@@ -349,9 +359,8 @@ impl Xhci {
             if late {
                 return None;
             }
-            if self.input_live && let Some(seat) = &mut self.seat {seat.repeat();}
-            // Clear the interrupter's pending bit, then wait for the next MSI (or poll every 10 ms).
-            self.m.write32(self.rt + 0x20, 0b11);
+            if self.input_live && let Some(seat) = &mut self.seat {seat.flush();}
+            // Anything that arrived since the acknowledgement has raised the interrupt again.
             let _ = self.irq.wait(sys::after_ms(10).min(end));
         }
     }
@@ -1142,7 +1151,7 @@ impl Xhci {
                     if let Some(state)=deck_input::Controller::report(&e.buf.slice()[..(got as usize).min(64)]) {
                         if e.controller.is_none(){println!("Deck controller: state reports active");}
                         if e.controller!=Some(state) {
-                            if let Some(s)=&mut self.seat {s.gamepad(state);}
+                            if let Some(s)=&mut self.seat {s.gamepad(state.buttons, state.axes);}
                             e.controller=Some(state);
                         }
                     }
@@ -1493,7 +1502,13 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
         let _ = sys::channel_bind(ch, x.irq.notification, 1 << 62);
     }
     let mut window_shared = shared;
-    x.seat = b.handle("seat").map(|h| seat::Seat::new(h, b.value_u64("width").unwrap_or(1024) as u32, b.value_u64("height").unwrap_or(768) as u32));
+    // One writer per line on the seat: apple-usbd runs a line per port.
+    let program = b.value("program").unwrap_or("usbd");
+    let writer = match b.value_u64("port") {
+        Some(port) => alloc::format!("{program}-port{port}"),
+        None => String::from(program),
+    };
+    x.seat = seat::Seat::from_bootstrap(&b, &writer);
     let ports = (x.m.read32(0x04) >> 24) as usize;
     // Give devices time to connect after the reset.
     let _ = x.irq.wait(sys::after_ms(50));
@@ -1520,7 +1535,6 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
     }
     println!("input ready");
     let mut reported = false;
-    let (mut wakes, mut wakes_since, mut missed) = ((0u32, 0u32, 0u32, 0u32), sys::clock(), ((0u32, 0u32), (0u32, 0u32)));
     loop {
         if let Some(p)=&mut power {
             x.input_live=false;
@@ -1546,6 +1560,7 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             if let Err(e) = x.cable_changed(cable) { println!("USB cable: controller did not restart: {e:?}"); }
             x.report_usage();
         }
+        x.acknowledge();
         while let Some(t) = x.pending.pop_front().or_else(|| x.poll_event()) {
             x.event(&t);
         }
@@ -1564,38 +1579,13 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             network.poll(&x);
             x.network = Some(network);
         }
-        x.m.write32(x.rt + 0x20, 0b11);
-        // A held key repeats on time; otherwise wait for the controller.
-        let next = x.seat.as_mut().and_then(|s| s.repeat());
-        // Measurement for the wired-network stall on hallow: what ends each wait, and whether an event was
-        // already posted when a wait ran out (an interrupt that never woke us).
-        let before = (x.opr(USBSTS), x.m.read32(x.rt + 0x20));
-        // At most 10 ms, as the waits for a command's event: on hallow the controller posts events without raising
-        // its interrupt (IMAN.IP stays clear; clearing USBSTS.EINT or rewriting ERDP with EHB doesn't change that), so
-        // an idle link's next frame waited for this timer. At 100 ms wired idle pings had a 72 ms median and every TCP
-        // connect cost 101 ms; at 10 ms, 2.6 ms and 11 ms (results/apple-m2/m2-usb3/irq-variants-282). Idle, the port
-        // costs 9 ticks of 10 ms a minute instead of 2, about 0.15% of a core (results/apple-m2/20261110-preflight/
-        // power-f26a0071c against power-6352a7600).
-        match x.irq.wait(next.unwrap_or(sys::after_ms(10)).min(sys::after_ms(10))) {
-            Ok(bits) if bits & 1 != 0 => wakes.0 += 1,
-            Ok(_) => wakes.1 += 1,
-            Err(_) => {
-                wakes.2 += 1;
-                if x.events.read32(x.ev_idx * 16 + 12) & 1 == x.ev_cycle {
-                    wakes.3 += 1;
-                    missed = (before, (x.opr(USBSTS), x.m.read32(x.rt + 0x20)));
-                }
-            }
-        }
-        if sys::clock() - wakes_since >= 5_000_000_000 {
-            if wakes.3 != 0 {
-                println!("USB wakes in 5 s: interrupt {} channel {} timeout {}, {} with an event waiting (USBSTS/IMAN before the wait {:#x}/{:#x}, after {:#x}/{:#x})",
-                    wakes.0, wakes.1, wakes.2, wakes.3, missed.0.0, missed.0.1, missed.1.0, missed.1.1);
-            } else {
-                println!("USB wakes in 5 s: interrupt {} channel {} timeout {}", wakes.0, wakes.1, wakes.2);
-            }
-            (wakes, wakes_since) = ((0, 0, 0, 0), sys::clock());
-        }
+        // Input a full channel held back is tried again soon; otherwise wait for the controller.
+        let next = x.seat.as_mut().and_then(|s| s.flush());
+        // The controller's interrupt ends this wait; the timer is only a fallback. Before the interrupter was
+        // acknowledged ahead of reading the ring, every idle wait ran out with an event waiting, and wired idle pings
+        // took 72 ms; after, no wait ran out under the lanes' SSH load and idle pings take 0.54 ms
+        // (results/apple-m2/m2-usb3/irq-order-291).
+        let _ = x.irq.wait(next.unwrap_or(sys::after_ms(100)).min(sys::after_ms(100)));
     }
 }
 
@@ -1614,29 +1604,31 @@ pub struct Attached {pub slot:u8,pub place:Place,pub hub:bool,pub id:u32,pub swi
 pub enum StorageError { NoDevice, InvalidRange, Transport }
 #[cfg(target_arch="riscv64")]
 impl Native {
+    /// The display's size is no longer used: the window server keeps the pointer on the display.
     /// # Safety
     /// Exclusive MMIO, DMA and IRQ ownership remains valid through stop(). The
     /// enable callback must enable only this function's trusted bus mastering.
     pub unsafe fn start(info:dross_rt::pci::Info,m:Mmio,space:DmaSpace,irq:IrqEvent,
-        enable:impl FnOnce(),seat:Option<Handle>,width:u32,height:u32) -> Self {
-        unsafe { Self::start_with_storage(info,m,space,irq,enable,seat,width,height,false) }
+        enable:impl FnOnce(),seat:Option<Handle>,_width:u32,_height:u32) -> Self {
+        unsafe { Self::start_with_storage(info,m,space,irq,enable,seat,false) }
     }
     /// Starts HID and bulk-only storage; the caller explicitly opts into disks.
     /// # Safety
     /// Same ownership and quiescence requirements as start().
     pub unsafe fn start_storage(info:dross_rt::pci::Info,m:Mmio,space:DmaSpace,irq:IrqEvent,
-        enable:impl FnOnce(),seat:Option<Handle>,width:u32,height:u32) -> Self {
-        unsafe {Self::start_with_storage(info,m,space,irq,enable,seat,width,height,true)}
+        enable:impl FnOnce(),seat:Option<Handle>,_width:u32,_height:u32) -> Self {
+        unsafe {Self::start_with_storage(info,m,space,irq,enable,seat,true)}
     }
     /// Starts the same HID engine and optionally enumerates bulk-only disks.
     /// Networking remains disabled. Safety requirements are those of start().
     unsafe fn start_with_storage(info:dross_rt::pci::Info,m:Mmio,space:DmaSpace,irq:IrqEvent,
-        enable:impl FnOnce(),seat:Option<Handle>,width:u32,height:u32,storage:bool) -> Self {
+        enable:impl FnOnce(),seat:Option<Handle>,storage:bool) -> Self {
         let mut x = Xhci::init_host(Some(info),m,||(space,irq),enable);
         x.input_only=true;
         x.storage_enabled=storage;
         x.idle_reports=option_env!("DROSS_RV_USB_IDLE_REPORTS").and_then(|v|v.parse().ok()).unwrap_or(0);
-        x.seat=seat.map(|s|seat::Seat::new(s,width,height));
+        // five's native USB host: one run a boot.
+        x.seat=seat.map(|ch|seat::Seat::new(ch,"usbd",1));
         let _=x.irq.wait(sys::after_ms(50));
         for port in 1..=(x.m.read32(4)>>24) as usize {
             if x.portsc(port)&PORT_CONNECTED !=0 {x.enumerate(port);}
@@ -1645,12 +1637,11 @@ impl Native {
         Self{x}
     }
     pub fn poll(&mut self) {
+        self.x.acknowledge();
         while let Some(t)=self.x.pending.pop_front().or_else(||self.x.poll_event()) {
             self.x.event(&t);
         }
-        if let Some(seat)=&mut self.x.seat {seat.repeat();}
-        self.x.opw(USBSTS,8);
-        self.x.m.write32(self.x.rt+0x20,3);
+        if let Some(seat)=&mut self.x.seat {seat.flush();}
     }
     pub fn wait(&self,deadline:u64) {let _=self.x.irq.wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool) {self.x.seen}

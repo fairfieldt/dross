@@ -28,6 +28,8 @@ struct Server {
     calls: Mutex<Vec<Request>>,
     fail: Mutex<Option<(Op, Error)>>,
     lose: Mutex<Option<Op>>,
+    /// The owner takes this long to answer this op, on the fixture's clock.
+    slow: Mutex<Option<(Op, u64)>>,
     expire_after: Mutex<Option<Op>>,
     block: Mutex<Block>,
     changed: Condvar,
@@ -195,6 +197,12 @@ impl Transport for Owner {
             let mut loss = self.0.lose.lock().unwrap();
             if *loss == Some(op) {
                 loss.take();
+                return Err(Error::NO_DEVICE);
+            }
+        }
+        if let Some((_, ns)) = self.0.slow.lock().unwrap().filter(|(slow, _)| *slow == op) {
+            let now = self.0.clock.fetch_add(ns, Ordering::SeqCst) + ns;
+            if now >= deadline {
                 return Err(Error::NO_DEVICE);
             }
         }
@@ -697,4 +705,43 @@ fn a_lost_anchor_reconnects_through_the_factory_only_when_one_is_given() {
     // Only the anchor reconnects; a lost ordinary file is not a factory.
     assert_eq!(files.lock().unwrap().open(old), Err(Error::NO_DEVICE));
     assert!(matches!(files.lock().unwrap().close(anchor), Err(Error::ACCESS)));
+}
+
+#[test]
+fn a_lost_anchor_reconnects_when_the_driver_only_asks_about_it() {
+    // Device enumeration checks the anchor (validity, stat, ioctls) before any open.
+    let (files, server, anchor) = fixture();
+    let old = files.lock().unwrap().open(anchor).unwrap();
+    *server.fail.lock().unwrap() = Some((Op::GetTime, Error::NO_DEVICE));
+    assert_eq!(call(&files, old, Request::GetTime), Err(Error::NO_DEVICE));
+    assert!(files.lock().unwrap().acquire(anchor).is_err());
+    let restarted = Arc::new(Server::default());
+    let factory = restarted.clone();
+    files.lock().unwrap().set_reconnect(Box::new(move || Connection::admit(Owner(factory.clone()))));
+    files.lock().unwrap().revive(anchor).unwrap();
+    assert!(files.lock().unwrap().acquire(anchor).is_ok());
+    assert_eq!(restarted.count(Op::Hello), 1);
+    // A live anchor is left alone, and a lost ordinary file is not a factory.
+    files.lock().unwrap().revive(anchor).unwrap();
+    files.lock().unwrap().revive(old).unwrap();
+    assert_eq!(restarted.count(Op::Hello), 1);
+    assert!(files.lock().unwrap().acquire(old).is_err());
+    let duplicate = files.lock().unwrap().duplicate(anchor, 0).unwrap();
+    assert!(files.lock().unwrap().acquire(duplicate).is_ok());
+}
+
+#[test]
+fn a_destroy_slower_than_one_rpc_margin_still_closes_inside_the_close_window() {
+    // As at a session end on hallow, where agxd's queue retirement took about 0.9 s of a 1 s close.
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    vm(&files, fd);
+    *server.slow.lock().unwrap() = Some((Op::VmDestroy, 1_500_000_000));
+    close(&files, fd).unwrap();
+    assert!(server.rows.lock().unwrap().is_empty());
+    // An answer later than the whole window is a failed close: custody is retained, not presumed released.
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    vm(&files, fd);
+    *server.slow.lock().unwrap() = Some((Op::VmDestroy, CLOSE_NS + 1));
+    assert_eq!(close(&files, fd), Err(Error::NO_DEVICE));
 }

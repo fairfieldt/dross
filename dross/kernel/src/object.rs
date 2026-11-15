@@ -62,7 +62,10 @@ impl Entry {
             #[cfg(target_arch="aarch64")]
             Object::AdspInitialized(_)|Object::AdspRunning(_)=>rights::READ|rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]
-            Object::RmtfsIssuer(_)|Object::RmtfsBacking(_)=>rights::READ|rights::WRITE|rights::DUPLICATE,
+            Object::RmtfsIssuer(_)=>rights::READ|rights::WRITE|rights::DUPLICATE,
+            // A sealed backing goes from the UFS owner that published it to the modem owner that starts WLFW with it.
+            #[cfg(target_arch = "aarch64")]
+            Object::RmtfsBacking(_)=>rights::READ|rights::WRITE|rights::DUPLICATE|rights::TRANSFER,
             #[cfg(target_arch = "aarch64")]
             Object::PowerLease(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]
@@ -70,6 +73,8 @@ impl Entry {
             Object::Memory(m) if m.is_normal_noncached() => rights::ALL & !rights::EXECUTE
                 & if m.writable() { rights::ALL } else { !rights::WRITE },
             Object::Memory(m) if !m.writable() => rights::ALL & !rights::WRITE,
+            // SIGNAL on an account ends everything charged within it (ACCOUNT_TERMINATE): only PROCESS_ACCOUNT gives it.
+            Object::Account(_) => rights::ALL & !rights::SIGNAL,
             _ => rights::ALL,
         };
         Self::with_rights(object, r)

@@ -923,17 +923,24 @@ fn asking(server: &Server) -> (Net, std::sync::mpsc::Receiver<Answer>) {
 }
 
 #[test]
-fn what_is_asked_at_once_is_asked_at_once() {
-    // The reason there is more than one thread: a start-up asks who is signed in, what
-    // they're subscribed to, and which accounts there are, and none of those three can be
-    // answered out of another. One thread doing them would take three times as long as
-    // the slowest, and would look to the person reading as a slow start.
+fn qoi_is_asked_one_thing_at_a_time() {
+    // What this asserts used to be the opposite: that three start-up questions were asked
+    // with more than one connection open together, on the reasoning that one thread doing
+    // them would take three times as long as the slowest. Measured against qoi that is
+    // not what happens (`results/rag-at-once-ab-20261114`): the server serves one request
+    // at a time, so the requests only slowed each other — 145 ms alone became 919 ms in
+    // flight — and serial was faster end to end in both pairs. So the queue asks one
+    // thing at a time now, and this is the test for that.
     //
-    // What proves it is the server's own count of connections it had open together: a
-    // client that asks one thing at a time can only ever have one. The time the whole
-    // thing takes is not what's asserted — the first connections a macOS process makes
-    // cost the better part of a second, which is a fact about this machine and not about
-    // the queue — so one exchange is asked for first, on its own, to pay for them.
+    // It is not a weaker test for having been inverted: it still asks all three and
+    // requires all three answers, and it requires the server's own count of connections it
+    // had open together to be exactly one. A queue that grew a second worker would fail
+    // it, and so would one that dropped a request.
+    //
+    // The time the whole thing takes is still not asserted — the first connections a macOS
+    // process makes cost the better part of a second, which is a fact about this machine
+    // and not about the queue — so one exchange is asked for first, on its own, to pay for
+    // them.
     let hold = Duration::from_millis(400);
     let server = Server::moving(
         move |asked| match asked.split_whitespace().nth(1).unwrap_or("") {
@@ -959,10 +966,11 @@ fn what_is_asked_at_once_is_asked_at_once() {
         );
     }
     assert_eq!(server.asked().len() - before, 3, "all three were asked");
-    assert!(
-        server.at_once() > 1,
-        "three questions asked at once were asked with {} connection open at a time, \
-         which is what one thread at a time would look like",
+    assert_eq!(
+        server.at_once(),
+        1,
+        "three questions were asked with {} connections open at a time; qoi serves one at \
+         a time, so asking them together only makes each slower",
         server.at_once()
     );
 }

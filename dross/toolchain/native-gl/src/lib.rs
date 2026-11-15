@@ -16,7 +16,7 @@ unsafe extern "C" {
         height: u32,
         error: *mut RawCreationError,
     ) -> *mut c_void;
-    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+    #[cfg(target_os = "dross")]
     fn dross_gl_create_hardware(
         driver: c_int,
         api: c_int,
@@ -32,14 +32,7 @@ unsafe extern "C" {
     fn dross_gl_drain(context: *mut c_void, error: *mut RawDrainError) -> c_int;
     fn dross_gl_destroy_checked(context: *mut c_void, error: *mut RawDrainError) -> c_int;
     fn dross_gl_get_proc_address(name: *const c_char) -> Option<unsafe extern "C" fn()>;
-    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
-    fn dross_gl_set_blob_cache(
-        put: unsafe extern "C" fn(*const c_void, std::ffi::c_long, *const c_void, std::ffi::c_long),
-        get: unsafe extern "C" fn(*const c_void, std::ffi::c_long, *mut c_void, std::ffi::c_long) -> std::ffi::c_long,
-    );
 }
-
-pub mod shader_cache;
 
 #[repr(C)]
 struct RawCreationError {
@@ -106,7 +99,7 @@ impl From<RawDrainError> for DrainError {
 
 /// A driver destructor cannot report failure through Mesa's void ABI. Stop
 /// before it can delete uncertain resources or falsely acknowledge shutdown.
-#[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+#[cfg(target_os = "dross")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn dross_gl_retain_gpu_custody(error: *const RawDrainError) -> ! {
     use std::io::Write;
@@ -128,7 +121,7 @@ pub enum Api {
     Gles { major: u32, minor: u32 },
 }
 
-#[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+#[cfg(target_os = "dross")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Driver {
     ZinkHoneykrisp,
@@ -210,13 +203,13 @@ pub struct Context {
 
 /// Proof that the program's Vulkan driver module admitted its GPU (`dross_native_vulkan::initialize`), not of
 /// current GPU health or completion. Zink renders through that module.
-#[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+#[cfg(target_os = "dross")]
 pub struct Device {
     _private: (),
 }
 
 /// The GPU's token once the program's driver module has admitted it.
-#[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+#[cfg(target_os = "dross")]
 pub fn device() -> Option<&'static Device> {
     static DEVICE: Device = Device { _private: () };
     dross_native_vulkan::require_initialized().ok().map(|()| &DEVICE)
@@ -232,7 +225,7 @@ impl Context {
     /// Create an offscreen context on the explicitly delegated GPU. The token
     /// proves initialization of the shared process-owned transport; it does not
     /// transfer ownership or promise that a disconnected device remains usable.
-    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+    #[cfg(target_os = "dross")]
     pub fn hardware(
         _device: &'static Device,
         driver: Driver,
@@ -268,12 +261,12 @@ impl Context {
         // returns exclusive context ownership and retains no reference to error.
         let raw = NonNull::new(unsafe {
             match driver {
-                #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+                #[cfg(target_os = "dross")]
                 Some(driver) => {
                     dross_gl_create_hardware(driver, kind, major, minor, width, height, &mut error)
                 }
                 None => dross_gl_create_software(kind, major, minor, width, height, &mut error),
-                #[cfg(not(all(target_os = "dross", target_arch = "aarch64")))]
+                #[cfg(not(target_os = "dross"))]
                 Some(_) => unreachable!("hardware constructor requires its compiled backend"),
             }
         })
@@ -347,7 +340,7 @@ impl Drop for Context {
         // SAFETY: !Send/!Sync guarantees destruction on the creating thread.
         let mut error = RawDrainError::default();
         let status = unsafe { dross_gl_destroy_checked(self.raw.as_ptr(), &mut error) };
-        #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+        #[cfg(target_os = "dross")]
         if status < 0 {
             // SAFETY: a failed drain leaves this context and its resources live.
             // The private handler copies the error and never returns/unwinds.

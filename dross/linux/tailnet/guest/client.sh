@@ -44,8 +44,29 @@ if [ -f /etc/tailnet-tun ]; then
     ln -sf /usr/local/bin/netbox /tmp/ping
     LIMIT=30 bounded /tmp/ping -c 20 sbx-peer | sed 's/^/TAILNET-PING /'
     LIMIT=60 bounded curl -sk -o /dev/null -w 'TAILNET-CURL %{http_code} %{size_download} bytes in %{time_total} s\n' https://sbx-peer:8443/big
-    LIMIT=30 bounded iperf3 -4 -c sbx-peer -t 10 | sed 's/^/TAILNET-IPERF-SEND /'
-    LIMIT=30 bounded iperf3 -4 -c sbx-peer -t 10 -R | sed 's/^/TAILNET-IPERF-RECEIVE /'
+    # iperf3 both ways through the tailnet, and over the link itself (the peer's own address, no tailscale) to compare,
+    # each with the CPU time tailscaled, unixd and netd spent on it (clock ticks).
+    ticks() { # NAME: user+system ticks of the processes called NAME
+        t=0
+        for f in /proc/[0-9]*/comm; do
+            read -r n < "$f" 2>/dev/null
+            [ "$n" = "$1" ] || continue
+            read -r l < "${f%comm}stat" 2>/dev/null
+            set -- $1 $l
+            t=$(( t + ${15} + ${16} ))
+        done
+        echo $t
+    }
+    measure() { # LABEL TARGET [-R]
+        label=$1; shift
+        a=$(ticks tailscaled) b=$(ticks unixd) c=$(ticks unix-netd)
+        LIMIT=30 bounded iperf3 -4 -c "$@" -t 10 | sed "s/^/TAILNET-$label /"
+        echo "TAILNET-$label-CPU tailscaled $(( $(ticks tailscaled) - a )) unixd $(( $(ticks unixd) - b )) netd $(( $(ticks unix-netd) - c )) ticks"
+    }
+    measure IPERF-SEND sbx-peer
+    measure IPERF-RECEIVE sbx-peer -R
+    measure LINK-SEND 10.0.2.2
+    measure LINK-RECEIVE 10.0.2.2 -R
 fi
 $TS status --json | grep -E '"(HostName|Relay|CurAddr|RxBytes|TxBytes|LastHandshake)"' | head -14
 $TS status

@@ -267,6 +267,20 @@ fn reply_that_changes_widget_revokes_the_session_and_cancel_reaches_capture() {
                 ..
             })
         )));
+    // A restarted touch driver (qcom-touchd) starts with that cancel; its first contact, even with a slot id the
+    // last run used, comes down anew (the app's pointer goes down again) rather than moving a contact the seat held.
+    let out = s.input(Input::TouchFrame {
+        device: 1,
+        time: 3,
+        count: 1,
+        contacts,
+        cancel: false,
+    });
+    assert!(out.iter().any(|d| d.client == 1
+        && matches!(
+            d.packet.message,
+            Message::Input(Input::Pointer { down: true, .. })
+        )));
 }
 
 #[test]

@@ -200,9 +200,6 @@ fn the_list_of_programs_says_how_to_start_each() {
     assert_eq!(line.name, "webb3");
     let six = oscar_launcher::app_line("six oscar-six native 900x640 source,linux Six").unwrap();
     assert_eq!(six.reach, [oscar_launcher::Reach::Source, oscar_launcher::Reach::Linux]);
-    let quake = oscar_launcher::app_line("quake-wgpu oscar-quake-session native 640x400 assets,datagram Quake wgpu").unwrap();
-    assert!(quake.native);
-    assert_eq!(quake.reach, [oscar_launcher::Reach::Assets, oscar_launcher::Reach::Datagram]);
     // Microphone capture is a reach of its own: network or files never imply it.
     let recorder = oscar_launcher::app_line("recorder oscar-recorder native 400x300 files,microphone Recorder").unwrap();
     assert_eq!(recorder.reach, [oscar_launcher::Reach::Files, oscar_launcher::Reach::Microphone]);
@@ -293,6 +290,13 @@ fn a_shell_program_gets_the_microphone_only_by_a_button() {
     };
     let (mut ui, prompt) = open();
     assert!(ui.find(Role::Label, "A program started from a shell (mic-level) wants to use the microphone.").is_some());
+    {
+        let options = UiOptions { width: 420, height: 120, scale: 1, text: fonts(), intl: Intl::new(&["en"]) };
+        let mut ui = Ui::open(Headless::default(), options).unwrap();
+        assert!(Permission::build(&mut ui, &Reach::Bluetooth, "bluetooth-scan").is_some());
+        ui.frame().unwrap();
+        assert!(ui.find(Role::Label, "A program started from a shell (bluetooth-scan) wants to search for Bluetooth devices.").is_some());
+    }
     // Enter in the window that just appeared grants nothing.
     press(&mut ui, Key::Enter);
     assert_eq!(decide(&mut ui, &prompt), None);

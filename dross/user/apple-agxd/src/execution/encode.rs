@@ -439,7 +439,8 @@ pub(super) fn materialize(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Progr
     ];
     let tvb =
         render::BufferSlot::new(tvb as u32).map_err(|_| Failure::Rejected(Error::InvalidArgs))?;
-    if let Err(failure) = engine.begin(OperationKey::Materialize(Rc::as_ptr(q) as usize)) {
+    let scope = Some(q.borrow().vm.slot());
+    if let Err(failure) = engine.begin(OperationKey::Materialize(Rc::as_ptr(q) as usize), scope) {
         if matches!(failure, Failure::Rejected(_)) {
             for id in reserved {
                 engine.event_slots[id] = false;
@@ -857,7 +858,8 @@ fn one_command(
             )?;
             let va = attachments(vertex)?;
             let fa = attachments(fragment)?;
-            let encoded = render::Job {
+            #[allow(unused_mut)]
+            let mut encoded = render::Job {
                 parameters,
                 vm: protocol(ContextId::new(vm.slot()))?,
                 notifier: data.notifier.region()?,
@@ -903,6 +905,8 @@ fn one_command(
             }
             .encode()
             .map_err(|_| Error::InvalidArgs)?;
+            #[cfg(feature = "inject-fault")]
+            super::inject::render(&parameters, &mut encoded.vertex);
             for (buffer, bytes) in [
                 (v, encoded.vertex.as_slice()),
                 (f, encoded.fragment.as_slice()),
@@ -1074,7 +1078,14 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
     if let Some(error) = engine.failed {
         return Err(Failure::Unknown(error));
     }
-    if !engine.can_publish() {
+    let slot = job.queue.borrow().vm.slot();
+    if !engine.can_publish(slot) {
+        return Ok(Publish::Busy);
+    }
+    // Another realm's teardown can hold the kernel's unmap. Once the job is admitted, its VM use and metadata would
+    // be refused as an unknown failure of every realm (results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1402:
+    // force-closing the browser failed Quake's next Submit); before, it waits as for any busy publish.
+    if !engine.space.borrow().admits_use(job.queue.borrow().vm) {
         return Ok(Publish::Busy);
     }
     if job.phase != JobPhase::Prepared {
@@ -1119,6 +1130,7 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
         vm_use: None,
         owner_use: None,
         retirement: Retirement::new(),
+        faulted: false,
     };
     run.images
         .try_reserve_exact(job.plan.commands().len())
@@ -1126,7 +1138,7 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
     job.ticket = ticket;
     job.phase = JobPhase::Running;
     job.running = Some(run);
-    if let Err(error) = engine.begin_job(ticket, queue, compute) {
+    if let Err(error) = engine.begin_job(ticket, queue, compute, slot) {
         if matches!(error, Failure::Rejected(_)) {
             job.phase = JobPhase::Prepared;
             job.ticket = 0;

@@ -5,8 +5,11 @@ use core::fmt;
 use net_types::ip::Ip;
 use netstack3_datagram::PendingDatagramSocketError;
 use netstack3_udp::UdpPacketMeta;
-pub const MAX_DATAGRAMS: usize = 16;
-pub const MAX_DATAGRAM_BYTES: usize = 32 * 1024;
+/// About what Linux's default receive buffer (212992 bytes) holds of full-sized datagrams. Sixteen dropped 370 of
+/// tailscaled's WireGuard datagrams in a 10 s tailnet iperf3 receive, each one lost to TCP inside the tunnel
+/// (results/net-tailnet-throughput/pipe-diag-1/).
+pub const MAX_DATAGRAMS: usize = 256;
+pub const MAX_DATAGRAM_BYTES: usize = 256 * 1024;
 /// Where an echo reply came from and the local address it was sent to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EchoMeta<I: Ip> {

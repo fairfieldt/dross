@@ -94,7 +94,9 @@ impl Process {
         let idle={let _threads=self.threads.lock();self.dying.store(true,Ordering::Release);self.live.load(Ordering::Acquire)==0};
         crate::platform::audio_cutoff_process_dying(self);
         crate::platform::sio_admac_deny_process_dying(self);
-        crate::platform::pcie_dma_process_dying(self);idle
+        crate::platform::pcie_dma_process_dying(self);
+        if idle{crate::platform::process_gone(self);}
+        idle
     }
     pub fn live_threads(&self) -> u32 {
         self.live.load(Ordering::Acquire)
@@ -113,6 +115,10 @@ impl Process {
     }
 
     fn create(name: &str, account: Arc<crate::account::Account>) -> Result<Arc<Process>, Error> {
+        // A job that was ended takes no new process.
+        if account.closed() {
+            return Err(Error::AccessDenied);
+        }
         let p = Arc::new(Process {
             supervisor: Mutex::new(None),
             service_budget: Mutex::new(None),
@@ -170,7 +176,9 @@ impl Process {
         prepare: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut v = self.threads.lock();
-        if self.dying.load(Ordering::Relaxed) {
+        // Nor a thread in a job that was ended: checked under the lock ACCOUNT_TERMINATE's kill takes, so a process
+        // created before the job closed is either killed with it or never starts.
+        if self.dying.load(Ordering::Relaxed) || self.account.closed() {
             return Err(Error::PeerClosed);
         }
         v.retain(|w| w.strong_count() > 0);
@@ -203,6 +211,7 @@ impl Process {
             crate::platform::audio_cutoff_process_dying(self);
         crate::platform::sio_admac_deny_process_dying(self);
         crate::platform::pcie_dma_process_dying(self);
+            crate::platform::process_gone(self);
             self.release_references();
         }
     }
@@ -274,6 +283,18 @@ impl Process {
         if idle {
             self.release_references();
         }
+        // One that never had a thread has no thread to stop either: it has exited, so a wait on it ends. Its address
+        // space is left as it is: its creator may still be loading it (SPAWN), and AddressSpace's drop clears it once
+        // the last reference goes.
+        if idle && self.pid() == 0 && self.stopping.load(Ordering::Acquire) == 0 {
+            let code = self.code.lock().unwrap_or(0);
+            self.exit.update(|c| {
+                if c.is_none() {
+                    *c = Some(code);
+                    self.signals.set(dross_abi::event::EXITED, dross_abi::event::EXITED);
+                }
+            });
+        }
         // Publication is closed, so the list cannot grow or be compacted. Visit
         // without allocating, and release the process lock before waking a CPU.
         let mut index = 0;
@@ -331,6 +352,19 @@ fn u32_at(b: &[u8], o: usize) -> u32 {
 }
 fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+/// The processes charged to `account` or an account below it that haven't exited, started or not: an
+/// ACCOUNT_TERMINATE's job. NoMemory rather than allocate under the global lock.
+pub fn within_account(account: &crate::account::Account) -> Result<Vec<Arc<Process>>, Error> {
+    let all: Vec<Arc<Process>> = {
+        let all = ALL.lock();
+        let mut out = Vec::new();
+        out.try_reserve(all.len()).map_err(|_| Error::NoMemory)?;
+        out.extend(all.iter().filter_map(Weak::upgrade));
+        out
+    };
+    Ok(all.into_iter().filter(|p| p.exit.with(|code| code.is_none()) && p.account.within(account)).collect())
 }
 
 /// Loads the ELF executable in `image` into a new process, gives it `bootstrap` as handle 1 and starts its

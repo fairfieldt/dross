@@ -24,6 +24,7 @@ from firmware import FIRMWARE_SHA256
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
 import desktop_graph
+from local_inputs import refuse_external
 
 
 def startup(value):
@@ -40,24 +41,28 @@ CAMERA_CALIBRATION = '/usr/lib/dross/firmware/isp-imx558.dat'
 PROTOCOL_VERSION = re.search(r'pub const VERSION: u16 = (\d+);', (ROOT / 'desktop/core/src/protocol.rs').read_text())[1]
 
 
-def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=False, browser=False, browser_url=None,
-                        wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False,
-                        vkcheck=False, observe=0, mic=False, mic_check=None, quake_demo=None, vulkan_driver=False,
-                        wifi_netd='shared', soak_minutes=30, lid_suspend=True, mic_restart=False, camera=False,
-                        camera_test=None, camera_check=None, camera_settings='', boot_update=False, tailscale=False,
-                        writable_root=None, format_replace=None):
-    """This builder's options as hallow's feature groups and values (desktop/oscar/platforms/hallow.toml)."""
+def features_and_values(address, gateway, dns, start, filesystem_uuid=None, browser_url=None,
+                        wifi_check=False, dcp='', screenshot_port=None,
+                        vkcheck=False, observe=0, mic_check=None, quake_demo=None,
+                        wifi_netd='shared', soak_minutes=30, lid_suspend=True, mic_restart=False,
+                        camera_check=None, camera_settings='', boot_update=False, tailscale=False,
+                        writable_root=None, format_replace=None, bluetooth_check=False):
+    """This builder's options as hallow's feature groups and values (desktop/oscar/platforms/hallow.toml). Every image
+    is the whole machine and the whole catalog: the GPU (the AGX owner, its Vulkan driver, the compositor on it), Wi-Fi
+    and Bluetooth, speaker audio, the microphones, the camera and the display service are always on, so a test image is
+    the standard image plus its change. What's left are checks and settings: nothing replaces a standard service."""
     soak = wifi_check == 'soak'
-    separate = wifi and wifi_netd == 'separate'
+    separate = wifi_netd == 'separate'
     chosen = {name for name, on in [
-        ('wifi', wifi), ('wifi-shared', wifi and not separate), ('wifi-separate', separate), ('wifi-check', bool(wifi_check)),
-        ('soak', soak), ('soak-shared', soak and not separate), ('audio', audio), ('mic', mic), ('mic-check', mic_check is not None),
-        ('dcp', dcp is not None), ('dcp-scanout', windowd_gpu and dcp is not None), ('gpu', agx), ('vulkan-driver', vulkan_driver),
-        ('vkcheck', vkcheck), ('gpu-session', windowd_gpu), ('vkcheck-driver', vkcheck and vulkan_driver), ('quake-demo', bool(quake_demo)),
+        ('wifi', True), ('wifi-shared', not separate), ('wifi-separate', separate), ('wifi-check', bool(wifi_check)),
+        ('soak', soak), ('soak-shared', soak and not separate), ('audio', True), ('mic', True), ('mic-check', mic_check is not None),
+        ('dcp', True), ('dcp-scanout', True), ('gpu', True), ('vulkan-driver', True),
+        ('vkcheck', vkcheck), ('gpu-session', True), ('vkcheck-driver', vkcheck), ('quake-demo', bool(quake_demo)),
         ('browser-url', bool(browser_url)), ('browser-start', bool(browser_url) and 'browser' in start.split(',')),
         ('screenshot', bool(screenshot_port)), ('no-lid-suspend', not lid_suspend), ('observe', bool(observe)),
-        ('mic-restart', mic_restart and mic_check is not None), ('camera', camera), ('camera-test', not camera and camera_test is not None),
-        ('camera-check', camera_check is not None), ('boot-update', boot_update), ('tailscale', tailscale)] if on}
+        ('mic-restart', mic_restart and mic_check is not None), ('camera', True),
+        ('camera-check', camera_check is not None), ('boot-update', boot_update), ('tailscale', tailscale),
+        ('bluetooth', True), ('bluetooth-check', bluetooth_check)] if on}
     values = {'ip': address.ip, 'prefix': address.network.prefixlen, 'dns': dns,
               # The data disk by its label, or, for --format-data-disk, partition 2: this one boot makes a new filesystem
               # there (fsd's %format, over the one named by %replace), and fsd's %label would refuse the old one, which
@@ -71,9 +76,9 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=
               # It first measures the microphones itself, then a client does through the service.
               'mic_mode': f' %mode=check %ms={mic_check} %verbose=1'
                           if mic_check is not None else '', 'mic_ms': mic_check,
-              'dcp': dcp or '', 'quake_demo': quake_demo, 'browser_url': browser_url, 'screenshot_port': screenshot_port,
+              'dcp': dcp, 'quake_demo': quake_demo, 'browser_url': browser_url, 'screenshot_port': screenshot_port,
               'observe_ms': observe * 1000, 'root_prefix': PREFIX, 'camera_settings': camera_settings or '',
-              'camera_test': camera_test or '', 'camera_check': camera_check or '',
+              'camera_check': camera_check or '',
               # With writable storage the camera check can save a frame where programs keep their files.
               'camera_files': ',files:files' if writable_root else ''}
     return chosen, values
@@ -85,32 +90,31 @@ def carries(modules, program):
     return program in modules or (pack is not None and program in desktop_graph.unpack(Path(pack).read_bytes()))
 
 
-def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
-                  mic=False, mic_check=None, mic_restart=False, quake=False, quake_demo=None, vulkan_driver=False, wifi_netd='shared', soak_minutes=30,
-                  lid_suspend=True, tailscale=False, camera=False, camera_test=None, camera_check=None, camera_settings='',
-                  boot_update=False, source_sha=None, read_only=False, format_replace=None, chosen_out=None):
+def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, browser_url=None,
+                  wifi_check=False, dcp='', screenshot_port=None, vkcheck=False, observe=0,
+                  mic_check=None, mic_restart=False, quake_demo=None, wifi_netd='shared', soak_minutes=30,
+                  lid_suspend=True, tailscale=False, camera_check=None, camera_settings='',
+                  boot_update=False, source_sha=None, read_only=False, format_replace=None, chosen_out=None,
+                  bluetooth_check=False):
     """Hallow's init.conf: the one desktop graph (desktop/tools/desktop_graph.py) with this machine's devices. `base` is
     the AArch64 build's init.conf, read only for its browser grants and source; the graph is not edited from it. The
     features it chose are added to `chosen_out`, if given."""
-    if (windowd_gpu or vkcheck or quake) and not agx:
-        raise ValueError('--windowd-gpu, --vkcheck and --quake need the AGX owner')
     if writable_root not in (None, desktop_graph.FILES_ROOT):
         raise ValueError(f'the user\'s files are at {desktop_graph.FILES_ROOT} on every data disk')
     launcher = next((line for line in base.splitlines() if line.split()[1:2] == ['oscar-launcher']), '')
-    # The browser's grants name it whether it comes as its own module or in the launcher's programs pack.
-    browser = 'oscar-browser-window' in launcher
-    extra = ' '.join(word for word in launcher.split() if word.startswith(('@module/tls-roots.pem=', '@module/NotoSans-', '%asset-', '%font-')))
-    chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, agx, browser, browser_url, wifi,
-                                         wifi_check, dcp, windowd_gpu, screenshot_port, audio, vkcheck, observe, mic, mic_check,
-                                         quake_demo, vulkan_driver, wifi_netd, soak_minutes, lid_suspend, mic_restart, camera,
-                                         camera_test, camera_check, camera_settings, boot_update, tailscale, writable_root,
-                                         format_replace)
+    # The browser's checked asset grants come from the base's launcher line. Whether the base carries the browser at all
+    # is main's check (carries: its own module or in the launcher's programs pack), not this line's words.
+    extra = ' '.join(word for word in launcher.split() if word.startswith(('%asset-', '%font-')))
+    chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, browser_url,
+                                         wifi_check, dcp, screenshot_port, vkcheck, observe, mic_check,
+                                         quake_demo, wifi_netd, soak_minutes, lid_suspend, mic_restart,
+                                         camera_check, camera_settings, boot_update, tailscale, writable_root,
+                                         format_replace, bluetooth_check)
     if chosen_out is not None:
         chosen_out.update(chosen)
     sha = source_sha or next((line.split('=', 1)[1] for line in base.splitlines() if 'DROSS_SOURCE_SHA=' in line), '0' * 40)
     return desktop_graph.init_conf('hallow', source_sha=sha, features=chosen, packs=True,
-                                   inputs=({'agx'} if agx else set()) | ({'browser'} if browser else set()),
+                                   inputs={'agx', 'browser'},
                                    values=values, start=start, tailscale=tailscale, launcher_extra=extra,
                                    read_only=read_only)
 
@@ -126,52 +130,47 @@ def main():
     parser.add_argument('--filesystem-uuid', type=uuid.UUID, help='pin the data disk to this ext4 UUID as well as its DROSSDATA label')
     parser.add_argument('--writable-files-root', help='existing app directory within the data disk\'s filesystem')
     parser.add_argument('--browser-url', help='page Browser opens instead of a blank one, e.g. when started with --start')
-    parser.add_argument('--agx', action='store_true', help='start the AGX owner; the launcher gets its GPU factory (Browser needs it)')
-    parser.add_argument('--dcp', nargs='?', const='', metavar='SETTINGS',
-                        help='start the internal display service (apple-dcpd); SETTINGS are its %%key=value options, '
+    parser.add_argument('--dcp-settings', default='', metavar='SETTINGS',
+                        help='%%key=value options for the internal display service (apple-dcpd), which every image runs, '
                              'e.g. "%%scanout-ms=5000 %%brightness=300"')
-    parser.add_argument('--windowd-gpu', type=Path, metavar='FILE',
-                        help='compose on the GPU with this oscar-windowd-gpu (desktop/gpu/build-m2.py); needs --agx, '
-                             'and with --dcp it draws into the DCP scanout surface')
+    parser.add_argument('--windowd-gpu', type=Path, metavar='FILE', required=True,
+                        help='the compositor, on the GPU: this oscar-windowd-gpu (desktop/gpu/build-m2.py); it draws into '
+                             'the display service\'s scanout surface')
     parser.add_argument('--observe', type=int, default=0, metavar='SECONDS',
                         help='keep the network and log up this long after the session ends, before the restart')
-    parser.add_argument('--vulkan-driver', type=Path, metavar='FILE',
+    parser.add_argument('--vulkan-driver', type=Path, metavar='FILE', required=True,
                         help='the Vulkan driver module (toolchain/vulkan-module/build.py --family honeykrisp), given to '
-                             'GPU programs with their AGX connections; needs --agx')
+                             'GPU programs with their AGX connections')
     parser.add_argument('--vkcheck', type=Path, metavar='FILE',
-                        help='run this oscar-vkcheck (desktop/gpu/build-m2.py) once the AGX owner starts; needs --agx')
-    parser.add_argument('--quake', type=Path, metavar='FILE',
-                        help='the launcher\'s Quake is this native oscar-quake (desktop/gpu/build-m2.py --quake) on the GPU, '
-                             'with its data in the folder Quake of the user\'s files; needs --agx')
+                        help='run this oscar-vkcheck (desktop/gpu/build-m2.py) once the AGX owner starts')
+    parser.add_argument('--quake', type=Path, metavar='FILE', required=True,
+                        help='the launcher\'s Quake: this native oscar-quake (desktop/gpu/build-m2.py --quake) on the GPU, '
+                             'with its data in the folder Quake of the user\'s files')
     parser.add_argument('--quake-demo', metavar='NAME', help='with --quake: Quake runs timedemo NAME when it starts')
-    parser.add_argument('--camera', action='store_true', help='serve the built-in camera to programs with camera reach')
+    parser.add_argument('--bluetooth-check', action='store_true',
+                        help='log one read of the Bluetooth control service, with a discovery')
+    parser.add_argument('--bluetooth-firmware', type=Path, default=Path('/usr/share/firmware/bluetooth'),
+                        help='directory with the BCM4387 Hokkaido Bluetooth firmware files (macOS keeps them here)')
     parser.add_argument('--camera-settings', default='', metavar='SETTINGS',
-                        help='with --camera: %%key=value options for the driver, e.g. "%%delay-ms=12000"')
+                        help='%%key=value options for the camera driver, e.g. "%%delay-ms=12000"')
     parser.add_argument('--camera-check', nargs='?', const='', metavar='SETTINGS',
-                        help='with --camera: run camera-check against the service; SETTINGS are its %%key=value options, '
+                        help='run camera-check against the camera service; SETTINGS are its %%key=value options, '
                              'e.g. "%%frames=60 %%mode=0"')
-    parser.add_argument('--camera-test', metavar='SETTINGS',
-                        help='instead of --camera: the driver captures by itself, logs frame statistics and exits; '
-                             'SETTINGS are its %%key=value options, e.g. "%%frames=8 %%sessions=2 %%firmware-log=1"')
     parser.add_argument('--camera-daemon', type=Path, default=Path('/usr/sbin/appleh13camerad'),
                         help='macOS camera daemon holding the IMX558 calibration file (macOS keeps it here)')
-    parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
     parser.add_argument('--wifi-netd', choices=['shared', 'separate'], default='shared',
                         help='soak A/B: Wi-Fi as netd link 2 (standard) or in its own netd')
     parser.add_argument('--soak-minutes', type=int, default=30)
     parser.add_argument('--wifi-check', choices=['read', 'cycle', 'power', 'soak'],
-                        help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
+                        help='log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
-    parser.add_argument('--audio', type=Path, metavar='SPEAKER_MODEL',
-                        help='speaker audio: the dross-speaker-model ELF built per toolchain/speaker-safety')
-    parser.add_argument('--mic', action='store_true',
-                        help='start the internal microphones\' owner (apple-aop) and its capture service, for programs '
-                             'whose apps.conf line has microphone reach')
+    parser.add_argument('--speaker-model', type=Path, metavar='FILE', required=True,
+                        help='the speakers\' safety model: the dross-speaker-model ELF built per toolchain/speaker-safety')
     parser.add_argument('--mic-restart-check', action='store_true',
                         help='with --mic-check: also stop the always-on processor cleanly, start it again and measure once more')
     parser.add_argument('--mic-check', nargs='?', const=2000, type=int, metavar='MS',
-                        help='with the microphone service: measure the internal microphones for MS ms (default 2000, at most '
+                        help='measure the internal microphones for MS ms (default 2000, at most '
                              '5000), directly and through the service; logs levels and a spectrum, keeps no audio')
     parser.add_argument('--format-data-disk', type=uuid.UUID, metavar='OLD_UUID',
                         help='this boot makes a new filesystem on the USB data disk with --filesystem-uuid, over the one '
@@ -192,23 +191,30 @@ def main():
                              'line; "open COMMAND" starts a program instead (desktop/native/src/bin/oscar-screenshot.rs)')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
     args = parser.parse_args()
+    for name, value in vars(args).items():
+        if isinstance(value, Path):
+            refuse_external(value, '--' + name.replace('_', '-'))
     inputs, out = args.inputs.resolve(), args.out.resolve()
     if not inputs.is_relative_to(ROOT / 'target') or not out.is_relative_to(ROOT / 'target'):
         parser.error('Inputs and output must be under this checkout\'s target/.')
     if args.browser_url and not re.fullmatch(r'https?://\S{1,2000}', args.browser_url):
         parser.error('--browser-url takes an absolute http(s) URL without spaces')
-    if args.quake_demo and (not args.quake or not re.fullmatch(r'[A-Za-z0-9_]{1,32}', args.quake_demo)):
-        parser.error('--quake-demo takes a demo name and needs --quake')
-    if (args.windowd_gpu or args.vkcheck or args.quake or args.vulkan_driver) and not args.agx:
-        parser.error('--windowd-gpu, --vkcheck, --quake and --vulkan-driver need --agx: they render through the AGX owner.')
-    if (args.windowd_gpu or args.vkcheck or args.quake) and not args.vulkan_driver:
-        parser.error('--windowd-gpu, --vkcheck and --quake need --vulkan-driver: they load the driver the platform grants.')
+    # The whole machine, always: no option leaves a device out. What each needs must be here, or no image.
+    args.wifi = args.bluetooth = args.mic = True
+    args.camera = True
+    args.audio = args.speaker_model
+    args.dcp = args.dcp_settings
+    for what, path in [('the speaker model (--speaker-model)', args.speaker_model), ('Wi-Fi firmware (--wifi-firmware)', args.wifi_firmware),
+                       ('Bluetooth firmware (--bluetooth-firmware)', args.bluetooth_firmware),
+                       ('the camera calibration\'s daemon (--camera-daemon)', args.camera_daemon)]:
+        if not path.exists():
+            parser.error(f'every hallow image has the whole machine, and {what} is not at {path}')
+    if args.quake_demo and not re.fullmatch(r'[A-Za-z0-9_]{1,32}', args.quake_demo):
+        parser.error('--quake-demo takes a demo name')
     if args.mic_restart_check and args.mic_check is None:
         parser.error('--mic-restart-check needs --mic-check')
     if args.mic_check is not None and not 100 <= args.mic_check <= 5000:
         parser.error('--mic-check takes 100 to 5000 ms')
-    if args.camera and args.camera_test is not None or args.camera_check is not None and not args.camera:
-        parser.error('--camera-test replaces --camera; --camera-check needs --camera.')
     if args.gateway not in args.address.network:
         parser.error('Gateway must be on the selected wired subnet.')
     if args.writable_files_root is not None:
@@ -240,7 +246,7 @@ def main():
         if payload[:4] == b'\x7fELF':
             if payload[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', payload, 18)[0] != 183:
                 parser.error(f'{name}: expected AArch64 ELF')
-            # QuakeGL uses the Unix dynamic interpreter and is already stripped; preserve it unchanged.
+            # A Linux program uses the Unix dynamic interpreter and is already stripped; preserve it unchanged.
             if struct.unpack_from('<H', payload, 16)[0] == 2:
                 payload = compact(payload)
         elif name == desktop_graph.PROGRAMS_PACK:
@@ -251,11 +257,14 @@ def main():
         target = directory / name
         target.write_bytes(payload)
         modules[name] = target
+    # Every hallow image carries the whole catalog: a base built without the browser is refused, not shipped short.
+    if not carries(modules, 'oscar-browser-window'):
+        parser.error('The base desktop has no browser: every hallow image carries the whole catalog. Build the base with '
+                     '--browser ELF (cargo xtask image hallow does).')
     native = ROOT / 'target/aarch64-unknown-none/release'
-    services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd'] + (['apple-agxd'] if args.agx else [])
-                + (['apple-pmgr'] if args.wifi or args.audio else []) + (['apple-dcpd'] if args.dcp is not None else [])
-                + (['apple-isp'] if args.camera or args.camera_test is not None else [])
-                + (['apple-ans'] if args.boot_update else []))
+    services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd', 'apple-agxd']
+                # The internal SSD's owner too: every image has the system disk (Wi-Fi's networks, Tailscale's state).
+                + ['apple-pmgr', 'apple-dcpd', 'apple-isp', 'apple-ans'])
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                     '--config', 'profile.release.debug=0', *[a for name in services for a in ('-p', name)]],
                    cwd=ROOT, check=True)
@@ -269,6 +278,13 @@ def main():
         subprocess.run(separate + ['--manifest-path', 'user/apple-audio/tools/cutoff-low-check/native/Cargo.toml',
                                    '--bin', 'apple-audio-cutoff-low-check'], cwd=ROOT, check=True)
         services += ['apple-pcie-link', 'apple-pinctrl', 'apple-audio-cutoff-low-check']
+        if args.bluetooth:
+            subprocess.run(build + ['-p', 'apple-bluetoothd'], cwd=ROOT, check=True)
+            services.append('apple-bluetoothd')
+        if args.bluetooth_check:
+            subprocess.run(build + ['-p', 'oscar-bluetooth-control', '--features', 'native', '--bin', 'bluetooth-control-check'],
+                           cwd=ROOT, check=True)
+            services.append('bluetooth-control-check')
         if args.wifi_check:
             subprocess.run(build + ['-p', 'oscar-wifi-control', '--features', 'native', '--bin', 'wifi-control-check'],
                            cwd=ROOT, check=True)
@@ -282,10 +298,6 @@ def main():
             target = directory / 'tls-download-check'
             target.write_bytes(compact((ROOT / 'desktop/target/aarch64-unknown-none/release/tls-download-check').read_bytes()))
             modules['tls-download-check'] = target
-            # proof.ovh.net's roots (ISRG Root X1/X2).
-            target = directory / 'tls-roots.pem'
-            target.write_bytes((ROOT / 'desktop/webb3/ca/roots.pem').read_bytes())
-            modules['tls-roots.pem'] = target
     if args.audio:
         subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                         '--config', 'profile.release.debug=0', '-p', 'apple-audio', '--features', 'native,feedback-native',
@@ -296,23 +308,30 @@ def main():
                         'profile.release.debug=0', '-p', 'boot-slots', '--features', 'native', '--bin', 'boot-update'],
                        cwd=ROOT, check=True)
         services.append('boot-update')
-    mic = args.mic or args.mic_check is not None
+    mic = True
     # The graph's options, and the features it chooses from them: a system disk keeps Tailscale's state, else the
     # writable data disk must.
     options = dict(address=args.address, gateway=args.gateway, dns=args.dns or args.gateway, start=args.start,
-                   writable_root=args.writable_files_root, filesystem_uuid=args.filesystem_uuid, agx=args.agx,
-                   browser_url=args.browser_url, wifi=args.wifi, wifi_check=args.wifi_check, dcp=args.dcp,
-                   windowd_gpu=bool(args.windowd_gpu), screenshot_port=args.screenshot_port, audio=bool(args.audio),
-                   vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check,
-                   mic_restart=args.mic_restart_check, quake=bool(args.quake), quake_demo=args.quake_demo,
-                   vulkan_driver=bool(args.vulkan_driver), wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
-                   lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale, camera=args.camera,
-                   camera_test=args.camera_test, camera_check=args.camera_check, camera_settings=args.camera_settings,
+                   writable_root=args.writable_files_root, filesystem_uuid=args.filesystem_uuid,
+                   browser_url=args.browser_url, wifi_check=args.wifi_check, dcp=args.dcp,
+                   screenshot_port=args.screenshot_port,
+                   vkcheck=bool(args.vkcheck), observe=args.observe, mic_check=args.mic_check,
+                   mic_restart=args.mic_restart_check, quake_demo=args.quake_demo,
+                   wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
+                   lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale,
+                   camera_check=args.camera_check, camera_settings=args.camera_settings,
                    boot_update=args.boot_update, read_only=args.read_only_disk,
-                   format_replace=str(args.format_data_disk) if args.format_data_disk else None)
+                   format_replace=str(args.format_data_disk) if args.format_data_disk else None,
+                   bluetooth_check=args.bluetooth_check)
     chosen = set()
     base_conf = (inputs / 'init.conf').read_text()
-    configuration(base_conf, chosen_out=chosen, **options)
+    rendered = configuration(base_conf, chosen_out=chosen, **options)
+    # The internal SSD's owner comes with any feature that serves it (system-disk, which wifi and boot-update both
+    # require), not only with --boot-update: an image without it never mounts /system (#279).
+    if any(line.split()[:2] == ['service', 'apple-ans'] for line in rendered.splitlines()) and 'apple-ans' not in services:
+        subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
+                        '--config', 'profile.release.debug=0', '-p', 'apple-ans'], cwd=ROOT, check=True)
+        services.append('apple-ans')
     tailscale_state = desktop_graph.tailscale_state('hallow', chosen)
     if args.tailscale and tailscale_state == desktop_graph.TAILSCALE_STATE and (args.writable_files_root is None or args.read_only_disk):
         parser.error('--tailscale keeps the node\'s identity on the data disk here: add --writable-files-root, or a system disk (--wifi or --boot-update).')
@@ -329,12 +348,10 @@ def main():
         target = directory / 'dross-speaker-model'
         target.write_bytes(compact(args.audio.read_bytes()))
         modules['dross-speaker-model'] = target
-    if args.quake:
-        modules.pop('oscar-quakegl', None)
-        # The catalog's list for an image with the AGX owner: Quake is the native one (desktop/oscar/catalog.toml).
-        listing = out / 'apps.conf'
-        listing.write_bytes(app_catalog.apps_conf('hallow', {'agx'} | ({'browser'} if carries(modules, 'oscar-browser-window') else set())))
-        modules['apps.conf'] = listing
+    # The catalog's list for this image, with the AGX owner: Quake is the native one (desktop/oscar/catalog.toml).
+    listing = out / 'apps.conf'
+    listing.write_bytes(app_catalog.apps_conf('hallow', {'agx', 'browser'}))
+    modules['apps.conf'] = listing
     for option, name in [(args.windowd_gpu, 'oscar-windowd-gpu'), (args.vkcheck, 'oscar-vkcheck'), (args.quake, 'oscar-quake')]:
         if not option:
             continue
@@ -344,13 +361,12 @@ def main():
         target = directory / name
         target.write_bytes(compact(payload))
         modules[name] = target
-    if args.vulkan_driver:
-        payload = args.vulkan_driver.read_bytes()
-        if payload[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<HH', payload, 16) != (3, 183):
-            parser.error('--vulkan-driver: expected an AArch64 driver module (ET_DYN)')
-        target = directory / 'vulkan-honeykrisp'
-        target.write_bytes(payload)
-        modules['vulkan-honeykrisp'] = target
+    payload = args.vulkan_driver.read_bytes()
+    if payload[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<HH', payload, 16) != (3, 183):
+        parser.error('--vulkan-driver: expected an AArch64 driver module (ET_DYN)')
+    target = directory / 'vulkan-honeykrisp'
+    target.write_bytes(payload)
+    modules['vulkan-honeykrisp'] = target
     if args.screenshot_port:
         subprocess.run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'aarch64-unknown-none',
                         '-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-screenshot'], cwd=ROOT, check=True)
@@ -361,6 +377,11 @@ def main():
         sys.path.insert(0, str(ROOT / 'aarch64/apple'))
         from wifi_firmware import module as wifi_module
         wifi_firmware, _ = wifi_module(args.wifi_firmware)
+    bluetooth_record = None
+    if args.bluetooth:
+        sys.path.insert(0, str(ROOT / 'aarch64/apple'))
+        from bluetooth_firmware import module as bluetooth_module
+        bluetooth_firmware, bluetooth_record = bluetooth_module(args.bluetooth_firmware)
     camera_record = None
     if args.camera_check is not None:
         subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '--config', 'profile.release.debug=0',
@@ -368,7 +389,7 @@ def main():
         target = directory / 'camera-check'
         target.write_bytes(compact((native / 'camera-check').read_bytes()))
         modules['camera-check'] = target
-    if args.camera or args.camera_test is not None:
+    if args.camera:
         sys.path.insert(0, str(ROOT / 'aarch64/apple'))
         from camera_calibration import calibration
         camera_calibration, camera_record = calibration(args.camera_daemon)
@@ -381,8 +402,14 @@ def main():
         meter = out / 'mic-level'
         subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/mic-level.c'), '-o', str(meter), '-lm'],
                        env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    if args.bluetooth:
+        # The shell's Bluetooth search: it opens /dev/bluetooth, which asks the user, and prints counts only.
+        scan = out / 'bluetooth-scan'
+        subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/bluetooth-scan.c'), '-o', str(scan)],
+                       env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+        tools['usr/bin/bluetooth-scan'] = scan
     # What this machine is, for ship.py: hallow, with the inputs its image has (the AGX owner gives native Quake).
-    inputs_given = ({'agx'} if args.agx else set()) | ({'browser'} if carries(modules, 'oscar-browser-window') else set())
+    inputs_given = {'agx', 'browser'}
     identity = desktop_graph.record('hallow', inputs_given)
     root = io.BytesIO()
     with tarfile.open(modules['rootfs.tar']) as old, tarfile.open(fileobj=root, mode='w', format=tarfile.USTAR_FORMAT) as new:
@@ -415,6 +442,10 @@ def main():
             entry = tarfile.TarInfo(CAMERA_CALIBRATION[1:])
             entry.mode, entry.size = 0o444, len(camera_calibration)
             archive.addfile(entry, io.BytesIO(camera_calibration))
+        if args.bluetooth:
+            entry = tarfile.TarInfo('usr/lib/dross/firmware/bluetooth-4387.bin')
+            entry.mode, entry.size = 0o444, len(bluetooth_firmware)
+            archive.addfile(entry, io.BytesIO(bluetooth_firmware))
     conf = out / 'init.conf'
     conf.write_text(configuration(base_conf, source_sha=manifest['source_sha'], **options))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
@@ -445,11 +476,12 @@ def main():
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
         'usb_format_replacing': str(args.format_data_disk) if args.format_data_disk else None,
-        'network': str(args.address), 'start': args.start, 'agx': args.agx, 'mic': mic, 'mic_check': args.mic_check, 'browser_url': args.browser_url, 'dcp': args.dcp,
-        'camera': args.camera, 'camera_test': args.camera_test, 'camera_check': args.camera_check,
+        'network': str(args.address), 'start': args.start, 'mic': mic, 'mic_check': args.mic_check, 'browser_url': args.browser_url, 'dcp': args.dcp,
+        'bluetooth_firmware': bluetooth_record,
+        'camera': args.camera, 'camera_check': args.camera_check,
         'camera_calibration': camera_record,
-        'windowd_gpu': hashlib.sha256(args.windowd_gpu.read_bytes()).hexdigest() if args.windowd_gpu else None,
-        'quake': hashlib.sha256(args.quake.read_bytes()).hexdigest() if args.quake else None,
+        'windowd_gpu': hashlib.sha256(args.windowd_gpu.read_bytes()).hexdigest(),
+        'quake': hashlib.sha256(args.quake.read_bytes()).hexdigest(),
         'root_services': root_records,
         'modules': {name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
                     for name, path in modules.items()},

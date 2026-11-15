@@ -154,11 +154,19 @@ def main():
     p.add_argument('--chain-tools', type=Path, required=True, help='the v4 chainloading build in PAYLOAD')
     p.add_argument('--payload', type=Path, required=True)
     p.add_argument('--chained-boot', type=Path, help='a chained boot.bin to RAM-boot as a third case')
+    p.add_argument('--bundle', type=Path, help='the desktop.bundle inside --chained-boot, checked by power_checklist.py '
+                                              '--bundle before anything boots (the reach and silence resets)')
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--cases', default='unclaimed,claimed,chained', help='which cases, in order')
     args = p.parse_args()
     if args.out.exists() or 'results' not in args.out.parts:
         p.error('--out must be a new directory under results/')
+    if args.chained_boot and 'chained' in args.cases.split(','):
+        # Every desktop booted on hallow must carry the safety nets (#2019, 2026-11-14), as run.py checks.
+        if not args.bundle:
+            p.error('--chained-boot needs --bundle, for power_checklist.py')
+        if subprocess.run([sys.executable, HERE / 'power_checklist.py', '--bundle', args.bundle]).returncode != 0:
+            p.error(f'power_checklist.py refuses {args.bundle}')
     proxyclient = args.tools / 'vendor/m1n1/proxyclient'
     sys.path.insert(0, str(proxyclient))
     args.out.mkdir(parents=True)

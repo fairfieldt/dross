@@ -12,6 +12,11 @@ It writes the text to --out, a record (device properties, times, byte count, why
 recorded. Exit status: 0 if any text arrived, 1 if the port opened but sent nothing, 2 if the
 device never appeared, 3 if it appeared without a serial port.
 
+When the device leaves and comes back within --rejoin seconds (dwc3d restarted on the running phone: a stop, a crash
+or a shipped build), the port is opened again and the text goes on in the same file. A restarted dwc3d goes on from
+where its previous run's console had reached after a stop, and from the oldest kernel log record after a crash. Each
+return is in the record as a rejoin; --rejoin 0 ends at the first departure.
+
 A phone in normal use has no end of its own. To restart it from the Mac:
 
     python3 dross/phone/usb_console.py --restart
@@ -53,7 +58,7 @@ RESTART_BOOTLOADER = b'dross: restart bootloader\n'
 # descriptors.rs: PRODUCT_CONSOLE and PRODUCT_CONSOLE_AND_NETWORK. Both have the console at interfaces 0-1.
 PRODUCTS = (0x0002, 0x0003)
 KEPT = ['idVendor', 'idProduct', 'Device Speed', 'USBSpeed', 'locationID', 'USB Product Name', 'USB Vendor Name',
-        'USB Serial Number', 'bcdDevice', 'bDeviceClass', 'kUSBCurrentConfiguration']
+        'USB Serial Number', 'bcdDevice', 'bDeviceClass', 'kUSBCurrentConfiguration', 'sessionID']
 
 
 def ioreg():
@@ -155,6 +160,7 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
     p.add_argument('--wait', type=float, default=180, help='seconds to wait for the device to appear')
     p.add_argument('--read', type=float, default=900, help='at most this many seconds of reading once the port is open')
     p.add_argument('--poll', type=float, default=0.2, help='seconds between looks at the USB tree')
+    p.add_argument('--rejoin', type=float, default=20, help='seconds to wait for a device that left to come back')
     a = p.parse_args(argv)
     if a.restart and a.fastboot:
         p.error('--restart or --fastboot, not both')
@@ -208,6 +214,26 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
     note('opened')
     total, reason = 0, f'read for {a.read:g} s'
     opened = now()
+
+    session = {'id': record['device'].get('sessionID')}
+
+    def rejoin():
+        """The port of the device once it has left the bus and come back, within --rejoin seconds (and --read); None
+        if it does not. Coming back is a new enumeration: the device was seen gone, or macOS lists it under a new
+        sessionID (a restarted dwc3d can be back on the bus between two looks). A port that closed while the device
+        stayed is not a return."""
+        left, gone = now(), False
+        while now() - left < a.rejoin and now() - opened < a.read:
+            devices = listing(lister)
+            found = find(devices, serial=a.serial) if devices is not None else None
+            gone |= devices is not None and found is None
+            renewed = found is not None and session['id'] is not None and found[0].get('sessionID') != session['id']
+            if (gone or renewed) and found and found[1]:
+                session['id'] = found[0].get('sessionID')
+                return found[1][0]
+            sleep(a.poll)
+        return None
+
     with out.open('ab') as text:
         while now() - opened < a.read:
             ready, _, _ = select.select([fd], [], [], 0.2)
@@ -218,13 +244,30 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
             except BlockingIOError:
                 continue
             except OSError as error:
-                if error.errno in (errno.ENXIO, errno.EIO, errno.ENODEV):
-                    reason = 'the device left'
-                    break
-                raise
+                if error.errno not in (errno.ENXIO, errno.EIO, errno.ENODEV):
+                    raise
+                chunk, reason = None, 'the device left'
             if not chunk:
-                reason = 'the port closed'
-                break
+                reason = reason if chunk is None else 'the port closed'
+                if a.rejoin > 0:
+                    note('left', reason=reason)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                back = rejoin() if a.rejoin > 0 else None
+                if back is None:
+                    fd = None
+                    break
+                try:
+                    fd = open_port(back)
+                except OSError as error:
+                    fd, reason = None, f'could not open {back} again: {error}'
+                    break
+                record['rejoins'] = record.get('rejoins', 0) + 1
+                note('rejoined', path=back)
+                reason = f'read for {a.read:g} s'
+                continue
             if total == 0:
                 note('first text')
             total += len(chunk)
@@ -232,10 +275,11 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
             text.flush()
             echo.write(chunk.decode('utf-8', 'replace'))
             echo.flush()
-    try:
-        os.close(fd)
-    except OSError:
-        pass
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     record['bytes'] = total
     note('closed', reason=reason)
     return finish(0 if total else 1, reason)

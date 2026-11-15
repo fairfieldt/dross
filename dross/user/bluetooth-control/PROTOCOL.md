@@ -38,7 +38,8 @@ u8 (LE: 0 public, 1 random, 2 and 3 resolved identities; BR/EDR: 0), transport
 u8 (1 LE, 2 BR/EDR).
 
 **Device**, 64 bytes: DeviceId, flags u8 (1 connectable, 2 input device,
-4 paired, 8 connected), signal i8 dBm (127 when not heard), GAP appearance u16,
+4 paired, 8 connected, 16 reconnects: a paired keyboard or mouse that connects
+again by itself whenever it comes back, until a Disconnect; Connect undoes that), signal i8 dBm (127 when not heard), GAP appearance u16,
 class of device u32 (top byte 0), name length u8, 3 zero bytes, name[44] UTF-8
 (cut at a character boundary, unused bytes zero).
 
@@ -79,7 +80,9 @@ do pairing, connections, power and Forget. The broker offers the service as
 pairs with and connects to nothing; `%mode=counts` where the radio may only
 receive, `counts.rs`: power on, one discovery, power off, the refusals of a
 backend that cannot pair or connect, and counts and signal strength only,
-never an address or a name). `server::answer` is the server's reply to one
+never an address or a name). From a shell, `bluetooth-scan` (`unix/probe/bluetooth-scan.c`) opens
+`/dev/bluetooth`, which asks the user through the launcher, runs one discovery
+and prints counts only. `server::answer` is the server's reply to one
 request, for host tests that go through the codec without a broker.
 
 ```

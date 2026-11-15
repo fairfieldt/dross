@@ -10,7 +10,11 @@ it needs ALSA capture, locked mixer controls, dB conversions and driver watchdog
 interlocks. The reusable model is now independent of those Linux interfaces.
 The existing audio service retains its client contract and hardware ownership.
 
-Prepare the pinned source in this checkout's disposable build directory:
+`cargo xtask image hallow` builds the model for every image with `build-native.py`: it fetches the pinned
+commit into `dross/target/apple-m2/speakersafetyd` once per tree, and the build checks each input file against
+`upstream.json`'s SHA-256. Run it alone to build only the model; it prints the ELF's path.
+
+For the host tests and the CPU qualification, prepare the pinned source in this checkout's disposable build directory:
 
     git clone https://github.com/AsahiLinux/speakersafetyd.git target/apple-m2/audio/reference/speakersafetyd
     git -C target/apple-m2/audio/reference/speakersafetyd checkout --detach a87e6da5627150edd3ac45c622739c5998ebc3a1

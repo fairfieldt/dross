@@ -19,6 +19,8 @@ pub use nv_snapshot::{NvSnapshot, NvStaging, PAYLOAD_BLOCKS};
 pub mod scratch;
 #[path = "userdata_disk.rs"]
 pub mod userdata_disk;
+#[path = "slot_update.rs"]
+pub mod slot_update;
 const UCD: usize = 2048;
 const RESPONSE: usize = 2560;
 const RESPONSE_BYTES: usize = 512;
@@ -41,10 +43,16 @@ pub struct GptReport {
     pub partitions: Vec<Partition>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MetadataLun { Os, Modem, Firmware, Survey(u8) }
+enum MetadataLun { Os, Modem, Firmware, Slots, Survey(u8) }
 impl MetadataLun {
     fn number(self) -> u8 {
-        match self { Self::Os => 0, Self::Modem => 5, Self::Firmware => FIRMWARE_LUN, Self::Survey(lun) => lun }
+        match self {
+            Self::Os => 0,
+            Self::Modem => 5,
+            Self::Firmware => FIRMWARE_LUN,
+            Self::Slots => slot_update::SLOTS_LUN,
+            Self::Survey(lun) => lun,
+        }
     }
 }
 /// The UFS logical units a survey may name. UFS has at most 8 ordinary LUNs; well-known LUNs are not reachable here.
@@ -81,6 +89,8 @@ pub const FIRMWARE_LUN: u8 = crate::safety::MODEM_FIRMWARE_EXCEPTION.0;
 /// Reading the modem's files (about 64 MB, one 4 KiB block per command) is
 /// slower than metadata, and gets its own bound instead of WHOLE_MS.
 const FIRMWARE_MS: u64 = 60_000;
+/// One block of the firmware partition read for ufsd's block/modem client: one command within REQUEST_MS, with room.
+const FIRMWARE_REQUEST_MS: u64 = 2_000;
 /// Separate fixed inventory of the Android-proven modem-state LUN. This does
 /// not expose a partition/data-read interface or change PhoneDisk admission.
 pub struct NvInventory<H: Hardware, C: DmaMemory>(Probe<H, C>);
@@ -201,6 +211,23 @@ impl<H: Hardware, C: DmaMemory> ModemFirmware<H, C> {
     pub fn len(&self) -> u64 {
         self.blocks * self.block_bytes as u64
     }
+    /// The partition's extent on LUN 4, as a read-only view, for the block service ufsd gives the modem's owner.
+    pub fn view(&self) -> crate::safety::View {
+        crate::safety::View { lun: FIRMWARE_LUN, first: self.first, blocks: self.blocks, block_size: self.block_bytes, writable: false }
+    }
+    /// Block `block` of the partition (numbered from its start), for a client that reads it for as long as it likes:
+    /// each read gets its own bound (FIRMWARE_REQUEST_MS) instead of the whole probe's, as `UserdataDisk`'s requests do.
+    /// The read fence and the read-only command set are unchanged.
+    pub fn read_block(&mut self, block: u64) -> Result<Vec<u8>> {
+        if block >= self.blocks {
+            return Err(Error::OutOfRange);
+        }
+        self.probe.deadline = self.probe.hci.deadline(FIRMWARE_REQUEST_MS);
+        self.probe.read_one(self.first + block)
+    }
+    pub fn uncertain(&self) -> bool {
+        self.probe.uncertain()
+    }
     /// Stop the transfer engine, as every probe ends. If it cannot be stopped,
     /// the probe and its DMA memory are kept, never freed under a running list.
     pub fn finish(mut self) -> Result<()> {
@@ -235,6 +262,17 @@ impl<H: Hardware, C: DmaMemory> crate::modem_fat::Bytes for ModemFirmware<H, C> 
         }
         Ok(())
     }
+}
+
+/// A command with no data finished GOOD on `lun`, with nothing else in the response.
+fn completion(r: &[u8; RESPONSE_BYTES], lun: u8) -> Result<()> {
+    if r[0] != upiu::RESPONSE || r[1] != 0 || r[2] != lun || r[3] != 0 || r[6] != 0 || r[10..16].iter().any(|&b| b != 0) {
+        return Err(Error::Malformed);
+    }
+    if r[7] != scsi::GOOD {
+        return Err(Error::Status(r[7]));
+    }
+    Ok(())
 }
 
 pub struct Probe<H: Hardware, C: DmaMemory> {
@@ -424,8 +462,10 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         Ok(response)
     }
     fn query(&mut self, opcode: u8, idn: u8, length: u16) -> Result<[u8; RESPONSE_BYTES]> {
-        // Two fixed read queries only. No arbitrary descriptor/flag/write API.
+        // Fixed read queries only. No arbitrary descriptor/flag/write API. fPowerOnWPEn only for the slot update,
+        // which must know whether a power-on write-protected unit is protected now.
         if !((opcode == upiu::OP_READ_FLAG && idn == upiu::FLAG_DEVICE_INIT && length == 0)
+            || (opcode == upiu::OP_READ_FLAG && idn == upiu::FLAG_POWER_ON_WP && length == 0 && self.lun == MetadataLun::Slots)
             || (opcode == upiu::OP_READ_DESCRIPTOR
                 && idn == upiu::DESCRIPTOR_UNIT
                 && length == 255))
@@ -494,12 +534,77 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
             status => Err(Error::Status(status)),
         }
     }
+    /// One WRITE(10) of `bytes` (one block, at most SMALL_BYTES) to this probe's LUN. No gate: the one caller,
+    /// slot_update, checks the command against its sealed blocks first.
+    fn write_one(&mut self, cdb: &Cdb, bytes: &[u8]) -> Result<()> {
+        if bytes.len() > SMALL_BYTES || cdb[0] != scsi::WRITE_10 {
+            return Err(Error::Refused(Refusal::Gate));
+        }
+        let p = self;
+        p.healthy()?;
+        if p.hci.read(reg::UTRLDBR) != 0 {
+            return p.fail(Error::NotRunning);
+        }
+        let request = upiu::command(0, p.lun.number(), Direction::ToDevice, bytes.len() as u32, cdb);
+        p.control.write(UCD, &request);
+        p.control.flush(UCD, 32);
+        p.control.write(RESPONSE, &[0; RESPONSE_BYTES]);
+        p.control.flush(RESPONSE, RESPONSE_BYTES);
+        // A CPU-owned source: cleaned once, never invalidated as a FromDevice destination would be.
+        p.control.write(SMALL, bytes);
+        p.control.flush(SMALL, SMALL_BYTES);
+        p.control.write(PRDT, &upiu::prd(p.control.device_address() + SMALL as u64, bytes.len() as u32));
+        p.control.flush(PRDT, upiu::PRD_BYTES);
+        p.control.write(
+            0,
+            &upiu::utrd(Direction::ToDevice, p.control.device_address() + UCD as u64, 512, RESPONSE_BYTES, 1024, 1),
+        );
+        p.control.flush(0, 128);
+        p.hci.write(reg::UTRLDBR, 1);
+        let end = p.hci.deadline(REQUEST_MS);
+        let mut complete = false;
+        for _ in 0..1_000_000 {
+            p.healthy()?;
+            if p.hci.read(reg::UTRLDBR) == 0 {
+                complete = true;
+                break;
+            }
+            if p.hci.expired(end) {
+                return p.fail(Error::Timeout);
+            }
+            p.hci.pause()
+        }
+        if !complete {
+            return p.fail(Error::Timeout);
+        }
+        p.control.invalidate(0, 128);
+        p.control.invalidate(RESPONSE, RESPONSE_BYTES);
+        let mut descriptor = [0; 32];
+        p.control.read(0, &mut descriptor);
+        if descriptor[8] & 15 != 0 {
+            return p.fail(Error::Ocs(descriptor[8] & 15));
+        }
+        let mut response = [0; RESPONSE_BYTES];
+        p.control.read(RESPONSE, &mut response);
+        // A CHECK CONDITION (a write-protected unit answers DATA PROTECT) wrote nothing: an error, not uncertainty.
+        if response[0] == upiu::RESPONSE && response[2] == p.lun.number() && response[6] == 0 && response[7] == scsi::CHECK_CONDITION {
+            let segment = u16::from_be_bytes([response[10], response[11]]) as usize;
+            let length = (u16::from_be_bytes([response[32], response[33]]) as usize)
+                .min(segment.saturating_sub(2))
+                .min(RESPONSE_BYTES - 34);
+            return Err(Sense::parse(&response[34..34 + length]).map(Error::Sense).unwrap_or(Error::Status(scsi::CHECK_CONDITION)));
+        }
+        if let Err(e) = completion(&response, p.lun.number()) {
+            return p.fail(e);
+        }
+        Ok(())
+    }
     /// SYNCHRONIZE CACHE(10) of this probe's whole LUN (LBA 0, count 0). No gate: callers check they wrote first.
     fn sync_unit(&mut self) -> Result<()> {
         let cdb = scsi::synchronize_cache();
         let result = self
             .transact(&upiu::command(0, self.lun.number(), Direction::None, 0, &cdb), 0)
-            .and_then(|r| scratch::completion(&r));
+            .and_then(|r| completion(&r, self.lun.number()));
         match result {
             Ok(()) => Ok(()),
             Err(e) => self.fail(e),

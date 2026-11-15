@@ -307,7 +307,8 @@ impl Iomfb {
                 println!("dcp: {what} timed out after {ms} ms");
                 return Err("IOMFB timed out");
             }
-            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(100_000));
+            // The mailbox interrupt wakes this at the reply; polling, it looks every 100 us as before.
+            dcp.idle(deadline.min(sys::clock().saturating_add(crate::BACKSTOP_NS)));
         }
     }
 

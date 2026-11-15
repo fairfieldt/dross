@@ -320,6 +320,7 @@ static void icmp_checks(void){
  }else puts("unix: skip BusyBox ping: no /usr/bin/ping (ship.py --net-tools installs it)");
 }
 #include "tun.c"
+#include "clock.c"
 static void namespace_checks(void) {
  char path[64];int count;
  for(count=0;count<4096;count++){snprintf(path,sizeof(path),"/tmp/entry-%d",count);int fd=open(path,O_CREAT|O_WRONLY,0600);if(fd<0)break;close(fd);}
@@ -449,7 +450,7 @@ int main(int argc,char **argv) {
  #if defined(__x86_64__)
  check("Go's runtime and net package",run("/bin/gocheck 10.0.2.15/24")==0);
 #endif
- flock_checks();network_checks();icmp_checks();tun_checks();namespace_checks();directory_checks();fifo_checks();madvise_checks();usage_checks();
+ flock_checks();network_checks();icmp_checks();tun_checks();clock_checks();namespace_checks();directory_checks();fifo_checks();madvise_checks();usage_checks();
  check("missing executable",run("/does-not-exist")==127);
  // Without staged identities, which a network boot won't carry, they're made here from this boot's entropy.
  int staged=access("/etc/test-hostkey",F_OK)==0;

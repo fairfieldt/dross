@@ -87,6 +87,29 @@ fn m(base: u64, off: u64, mask: u32, v: u32) {
     let old = r(base, off);
     w(base, off, (old & !mask) | (v & mask));
 }
+/// The transport back to the state firmware leaves at boot: the sense and speaker
+/// units off and both channels stopped with their rings dropped (Linux terminate_all),
+/// the sync generators and MCLKs off (mca_fe_disable_clocks), the BE ports disabled,
+/// then the NCO channel off. A stop ends with it; a run without a handoff starts with it.
+fn to_boot_state(admac: u64, mca: u64, nco: u64) {
+    let (fe, sfe) = (mca + sp::cluster(sp::FE), mca + sp::cluster(sense::FE));
+    m(sfe + sense::RXB, sp::SERDES_STATUS, sp::SERDES_EN, 0);
+    w(admac, ad::RX_STOP, ad::start_bit(sense::CHANNEL));
+    m(fe + sp::TXA, sp::SERDES_STATUS, sp::SERDES_EN, 0);
+    w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
+    for ch in [sp::CHANNEL, sense::CHANNEL] {
+        w(admac + ad::chan(ch), ad::CTL, ad::CTL_RST_RINGS);
+        w(admac + ad::chan(ch), ad::CTL, 0);
+    }
+    m(sfe, sp::SYNCGEN_STATUS, 1, 0);
+    m(fe, sp::SYNCGEN_STATUS, 1, 0);
+    m(fe, sp::STATUS, 1, 0);
+    for be in sp::BE {
+        m(mca + sp::cluster(be), sp::PORT_ENABLES, sp::PORT_ENABLE_BITS, 0);
+    }
+    m(nco + sp::NCO_STRIDE * sp::FE as u64, 0, 1 << 31, 0);
+}
+
 fn spin(ns: u64) {
     let until = sys::clock() + ns;
     while sys::clock() < until {
@@ -377,6 +400,7 @@ impl Owner {
         // previous run's stop hands over its SIO DART domain and both buffers, which
         // stay mapped; otherwise this run creates them.
         let adopted = supervisor.handoff().and_then(|h| handover::adopt(&h, tx_bytes, rx_bytes));
+        let handed_over = adopted.is_some();
         let (space, tx, rx) = match adopted {
             Some((space, tx, rx, volume, streams)) => {
                 service.adopt(volume, &streams);
@@ -406,9 +430,42 @@ impl Owner {
         }
         civac(tx.ptr, tx_bytes as u64);
         civac(rx.ptr, rx_bytes as u64);
+        let run = supervisor.start();
+        let step = |what: &str| dross_rt::println!("audio-lease: run {run}: {what}");
         // Power, clocks and controllers while AP88 is low.
+        step("powering the audio domains");
         if let Err(e) = self.power.ensure_on(apple_pmgr::Domain::AudioDma, sys::after_ms(500)) {
             return say(&alloc::format!("AudioDma {e:?}"));
+        }
+        for d in [apple_pmgr::Domain::Mca0, apple_pmgr::Domain::Mca1, apple_pmgr::Domain::Mca2, apple_pmgr::Domain::I2c1, apple_pmgr::Domain::I2c3] {
+            if let Err(e) = self.power.ensure_on(d, sys::after_ms(500)) {
+                return say(&alloc::format!("{d:?} {e:?}"));
+            }
+        }
+        // Read every domain back before a register access: a load from an unpowered
+        // block stalls the CPU (and this owner is on CPU 0) instead of faulting.
+        let mut states = [0u32; 6];
+        for (i, d) in [
+            apple_pmgr::Domain::AudioDma,
+            apple_pmgr::Domain::Mca0,
+            apple_pmgr::Domain::Mca1,
+            apple_pmgr::Domain::Mca2,
+            apple_pmgr::Domain::I2c1,
+            apple_pmgr::Domain::I2c3,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match self.power.read_state(d, sys::after_ms(500)) {
+                Ok(o) if !o.uncertain && (o.raw >> 4) & 15 == 15 => states[i] = o.raw,
+                other => return say(&alloc::format!("{d:?} not on ({other:?}); no register access")),
+            }
+        }
+        step(&alloc::format!("domains on {states:x?}; NCO, MCA and ADMAC next"));
+        if !handed_over {
+            // A crashed run leaves the transport running; the kernel stopped ADMAC
+            // before giving this run the stream. Start from the boot state as after a stop.
+            to_boot_state(admac, mca, nco);
         }
         let n = nco + sp::NCO_STRIDE * sp::FE as u64;
         let (Ok(nominal), Ok(slow)) =
@@ -418,22 +475,21 @@ impl Owner {
         };
         // Start at the nominal rate; the loop below keeps the captures' lag behind
         // their nominal stamps between LATE_LOW_NS and LATE_HIGH_NS.
+        step("NCO rate words");
         for (i, v) in nominal.words().into_iter().enumerate() {
             w(n, 4 + 4 * i as u64, v);
         }
+        step("NCO enable");
         let mut nco_slow = false;
         m(n, 0, 1 << 31, 1 << 31);
-        for d in [apple_pmgr::Domain::Mca1, apple_pmgr::Domain::Mca2, apple_pmgr::Domain::I2c1, apple_pmgr::Domain::I2c3] {
-            if let Err(e) = self.power.ensure_on(d, sys::after_ms(500)) {
-                return say(&alloc::format!("{d:?} {e:?}"));
-            }
-        }
+        step("I2C inspect");
         for c in &mut self.controllers {
             if let Err(e) = c.inspect() {
                 return say(&alloc::format!("I2C inspect {e:?}"));
             }
         }
         // MCA: BE ports, speaker FE1 (TX, clock provider), sense FE2 (RXB, consumer).
+        step("MCA BE ports");
         for be in sp::BE {
             let c = mca + sp::cluster(be);
             w(c, sp::PORT_DATA_SEL, sp::PORT_DATA);
@@ -442,13 +498,16 @@ impl Owner {
         }
         let fe = mca + sp::cluster(sp::FE);
         let tx_unit = fe + sp::TXA;
+        step("MCA speaker FE");
         w(tx_unit, sp::TX_BITSTART, 1);
         let (mask, conf) = sp::tx_serdes_conf();
         m(tx_unit, sp::TX_SERDES_CONF, mask, conf);
         for (i, v) in sp::tx_slot_masks().into_iter().enumerate() {
             w(tx_unit, sp::TX_SERDES_SLOTMASK + 4 * i as u64, v);
         }
+        step("MCA switch");
         w(switch, sp::DMA_ADAPTER.0, sp::DMA_ADAPTER.1);
+        step("MCA speaker FE clock");
         for (off, v) in &sp::FE_CLOCK[1..] {
             w(fe, *off, *v);
         }
@@ -457,6 +516,7 @@ impl Owner {
         m(fe, sp::STATUS, 1, 1);
         let sfe = mca + sp::cluster(sense::FE);
         let rx_unit = sfe + sense::RXB;
+        step("MCA sense FE");
         w(rx_unit, sense::RX_BITSTART, 1);
         let (mask, conf) = sense::rx_serdes_conf();
         m(rx_unit, sense::RX_SERDES_CONF, mask, conf);
@@ -466,6 +526,7 @@ impl Owner {
         w(switch, sense::DMA_ADAPTER.0, sense::DMA_ADAPTER.1);
         w(sfe, sp::SYNCGEN_MCLK_SEL, sense::MCLK_SEL);
         m(sfe, sp::SYNCGEN_STATUS, 1, 1);
+        step("MCA set; ADMAC next");
         // ADMAC: zeros out on 4, sense in on 11.
         w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
         w(admac, ad::RX_STOP, ad::start_bit(sense::CHANNEL));
@@ -488,9 +549,15 @@ impl Owner {
         m(tx_unit, sp::SERDES_STATUS, sp::SERDES_EN | sp::SERDES_RST, sp::SERDES_EN);
         spin(30_000_000);
         let mut tx_reports = 0u64;
-        while let Ok(Some(_)) = out.take() {
-            tx_reports += 1;
-            out.submit(1);
+        // Bounded: four periods were submitted; stale reports would otherwise spin here.
+        while tx_reports < 8 {
+            match out.take() {
+                Ok(Some(_)) => {
+                    tx_reports += 1;
+                    out.submit(1);
+                }
+                _ => break,
+            }
         }
         dross_rt::println!(
             "audio-lease: clocks and zeros running with AP88 low: tx_reports={tx_reports} conf={:#x}/{:#x}",
@@ -797,6 +864,8 @@ impl Owner {
                             dross_rt::println!("audio-lease: renewed {k} deadline=+{}ns", d - observed);
                         }
                         last_deadline = d;
+                        // Past the window's tight first renewal: transfers may now sleep.
+                        SLEEP_POLLS.store(true, core::sync::atomic::Ordering::Relaxed);
                     }
                     Err(e) => {
                         dross_rt::println!("audio-lease: RENEW {k} refused {e:?}");
@@ -901,9 +970,15 @@ impl Owner {
                     renewing = false;
                 }
             }
-            // A period is 85 ms and the deadline follows each capture by 246 ms, so a 1 ms sleep
-            // between polls costs no margin and leaves the CPU idle for a session of hours.
-            sleep(1);
+            // Wake for the next capture's end (its nominal end plus 1 ms; the clock runs at
+            // most a few ms behind), then poll each ms until its report is in. Between, wake
+            // every 5 ms while applications stream (their writes wait for an answer), 20 ms
+            // while not renewing (the 60 ms cut watch) and otherwise not at all: about 12
+            // wakes a second at idle instead of 1000.
+            let due = sense::capture(anchor, k).1 + 1_000_000;
+            let cap = if service.mixer.streams() > 0 { 5 } else if !renewing { 20 } else { 100 };
+            let now = sys::clock();
+            sleep(if due > now { ((due - now) / 1_000_000).clamp(1, cap) } else { 1 });
         }
         match sys::audio_cutoff_query(cutoff, epoch) {
             Ok(s) => dross_rt::println!(
@@ -919,15 +994,8 @@ impl Owner {
             ),
             Err(e) => dross_rt::println!("audio-lease: QUERY {e:?}"),
         }
-        m(rx_unit, sp::SERDES_STATUS, sp::SERDES_EN, 0);
-        w(admac, ad::RX_STOP, ad::start_bit(sense::CHANNEL));
-        m(tx_unit, sp::SERDES_STATUS, sp::SERDES_EN, 0);
-        w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
-        // As Linux's terminate_all: stopped channels also drop their rings.
-        for ch in [sp::CHANNEL, sense::CHANNEL] {
-            w(admac + ad::chan(ch), ad::CTL, ad::CTL_RST_RINGS);
-            w(admac + ad::chan(ch), ad::CTL, 0);
-        }
+        // AP88 is already low.
+        to_boot_state(admac, mca, nco);
         say("transport stopped; buffers and domain retained");
         let _retained = (client, model);
         // A stop hands the applications' streams to the next run. After a protection

@@ -26,6 +26,8 @@ mod retained_topology;
 mod progress;
 #[path = "native_wifi.rs"]
 mod wifi;
+#[path = "native_bluetooth.rs"]
+mod bluetooth;
 #[path = "chip_power.rs"]
 pub(super) mod chip_power;
 
@@ -112,6 +114,8 @@ pub(super) struct Adopted {
     pub saved: link::wifi_handoff::Saved,
     pub domain: OwnedHandle,
     pub memory: OwnedHandle,
+    /// Bluetooth's DMA region, if Bluetooth was running.
+    pub bluetooth: Option<OwnedHandle>,
 }
 fn take(seed: &mut owned::Message, meta: &Bootstrap, name: &str) -> Result<OwnedHandle, Error> {
     let at = meta
@@ -148,7 +152,7 @@ fn seed_roles(meta: &Bootstrap) -> bool {
             matches!(
                 v.0.as_str(),
                 "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store" | "services"
-                    | "power-participant" | "service/stop" | "service/handoff"
+                    | "power-participant" | "bluetooth" | "service/stop" | "service/handoff"
             )
         })
         && ["hardware", "pmgr", "pinctrl", "radio"]
@@ -156,9 +160,10 @@ fn seed_roles(meta: &Bootstrap) -> bool {
             .all(|name| meta.handles.iter().any(|v| v.0 == *name))
 }
 
-/// Whole-BAR windows for the Wi-Fi driver, after the six cold-link pages.
+/// Whole-BAR windows for the Wi-Fi driver, after the six cold-link pages. The kernel derives them from the
+/// device tree's PCIe ranges and the driver maps what it was granted; these are J413's values, the board check.
 const WIFI_WINDOWS: [(&str, u64, u64); 2] = [("bar0rw", 0x6c1000000, 0x10000), ("tcm", 0x6c0000000, 0x1000000)];
-/// The Wi-Fi function's MSI: AIC source of the first PCIe MSI vector.
+/// J413's Wi-Fi MSI, the first vector of the tree's msi-ranges (board check; the driver binds the granted one).
 const WIFI_IRQ: u32 = 793;
 /// Handles in the link capsule: the cold-link pages, the Wi-Fi windows and the Wi-Fi interrupt.
 const LINK_HANDLES: usize = link::WINDOWS.len() + WIFI_WINDOWS.len() + 1;
@@ -344,6 +349,8 @@ pub struct Seed {
     pub ethernet: Option<OwnedHandle>,
     pub store: Option<OwnedHandle>,
     pub services: Option<OwnedHandle>,
+    /// The channel to the Bluetooth process (`apple_bluetooth::owner`).
+    pub bluetooth: Option<OwnedHandle>,
     /// powerd's suspend participant channel (quiesce/resume).
     pub power: Option<OwnedHandle>,
     /// Init's service channels: stop requests, and the previous run's handoff.
@@ -543,7 +550,7 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 5..=13) {
+        if !matches!(seed.handle_count(), 5..=14) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
@@ -587,6 +594,11 @@ impl Seed {
             },
             services: if meta.handle("services").is_some() {
                 Some(take(&mut seed, &meta, "services")?)
+            } else {
+                None
+            },
+            bluetooth: if meta.handle("bluetooth").is_some() {
+                Some(take(&mut seed, &meta, "bluetooth")?)
             } else {
                 None
             },
@@ -659,6 +671,7 @@ pub struct Native<P> {
     adopted: Option<Adopted>,
     wifi_windows: Vec<OwnedHandle>,
     wifi_irq: Option<OwnedHandle>,
+    bluetooth: Option<OwnedHandle>,
     /// Loader MAC and calibration from the device tree, if present.
     wifi_mac: Option<[u8; 6]>,
     wifi_cal: Option<Vec<u8>>,
@@ -679,6 +692,7 @@ impl<P: PinCtrl> Native<P> {
             ethernet,
             store,
             services,
+            bluetooth,
             power,
             service_stop,
             service_handoff,
@@ -715,6 +729,7 @@ impl<P: PinCtrl> Native<P> {
             let wifi_irq = Some(next()?);
             let domain = next()?;
             let memory = next()?;
+            let bluetooth_region = handles.next();
             println!(
                 "apple-pcie-link: run {service_start}: adopting the previous run's link (RID2SID slot {}, chip off {})",
                 saved.state.slot, saved.state.off
@@ -734,12 +749,13 @@ impl<P: PinCtrl> Native<P> {
                 ethernet,
                 store,
                 services,
+                bluetooth,
                 power,
                 service_stop,
                 resumed,
                 wifi_mac: saved.mac,
                 wifi_cal: saved.cal.clone(),
-                adopted: Some(Adopted { saved, domain, memory }),
+                adopted: Some(Adopted { saved, domain, memory, bluetooth: bluetooth_region }),
                 wifi_windows,
                 wifi_irq,
                 trace: Vec::new(),
@@ -821,6 +837,7 @@ impl<P: PinCtrl> Native<P> {
             adopted: None,
             wifi_windows,
             wifi_irq,
+            bluetooth,
             wifi_mac: meta.value("wifi-mac").and_then(unhex).and_then(|v| v.try_into().ok()),
             wifi_cal: meta.value("wifi-cal").and_then(unhex),
             trace: {
@@ -836,6 +853,28 @@ impl<P: PinCtrl> Native<P> {
     pub fn adopted(&self) -> bool { self.adopted.is_some() }
     /// A later run of the service this boot (`service-start` above 1).
     pub fn restarted(&self) -> bool { self.resumed }
+    /// The cold path assigns the root port's windows itself and admits only their reset values (registers.rs
+    /// `identify_inner`: memory 0, prefetch 0x00010001, COMMAND 0). A run before this one set them, and Bluetooth
+    /// widened the memory window (run 280: c300c000), so a restart puts them back first. Returns what it changed.
+    pub fn reset_root_windows(&self) -> Option<[u32; 3]> {
+        let (port, root) = (self.pages[0].view.address(), self.pages[2].view.address());
+        let ready = |o: u64| { let v = io::read32(port + o); v != u32::MAX && v & 1 != 0 };
+        if !(ready(0x800) && ready(0x804) && ready(0x814)) {
+            return None;
+        }
+        let before = [io::read32(root + 4) & 0xffff, io::read32(root + 0x20), io::read32(root + 0x24)];
+        if before[0] != 0 { io::write32(root + 4, 0); }
+        if before[1] != 0 { io::write32(root + 0x20, 0); }
+        if before[2] != 0x0001_0001 { io::write32(root + 0x24, 0x0001_0001); }
+        io::device_fence();
+        Some(before)
+    }
+    /// Where the kernel's DMA group stands (abi pcie_dependent GROUP_STATE); None without a SocDma grant, the
+    /// kernel's error if the query fails (an older kernel, or a wrong syscall number: #283's 156 clash).
+    pub fn dma_group_state(&self) -> Option<Result<u64, Error>> {
+        let authority = self.dma.as_ref()?.authority()?.as_handle().as_raw();
+        Some(sys::raw(number::PCIE_DEPENDENT, [authority.0 as u64, dross_abi::pcie_dependent::GROUP_STATE, 0, 0, 0, 0]))
+    }
     pub fn cold_mode(&self) -> bool { self.mode.cold() }
     pub fn cold_topology_mode(&self)->bool { self.mode.topology() }
     pub fn cold_passive1_mode(&self)->bool { self.mode.passive1() }
@@ -1187,6 +1226,11 @@ mod tests {
                 link::PAGE_BYTES
             ));
         }
+        // The Wi-Fi windows and MSI the kernel derives from the tree, at J413's values (the board check).
+        for (name, base, size) in WIFI_WINDOWS {
+            text.push_str(&format!("@{name}\n{name}-base {base}\n{name}-size {size}\n"));
+        }
+        text.push_str(&format!("@wifi-irq\nwifi-irq {WIFI_IRQ}\n"));
         for (old, wrong) in [
             ("j413-pcie-cold-link-v6", "j413-pcie-cold-link-v5"),
             ("version 6", "version 5"),
@@ -1194,21 +1238,26 @@ mod tests {
             ("apple,j413", "apple,j415"),
             ("radio-power-dtb-binding 0", "radio-power-dtb-binding 2"),
             ("power-domain-bindings 1", "power-domain-bindings 0"),
+            // A tree whose PCIe ranges or msi-ranges differ from J413's is refused, not followed.
+            ("wifi-irq 793", "wifi-irq 794"),
+            ("tcm-base 28991029248", "tcm-base 28974252032"),
+            ("bar0rw-size 65536", "bar0rw-size 32768"),
         ] {
+            assert!(text.contains(old), "{old}");
             let changed = text.replace(old, wrong);
-            assert!(!link_descriptor(&metadata(changed.as_bytes(), 6).unwrap()));
+            assert!(!link_descriptor(&metadata(changed.as_bytes(), LINK_HANDLES).unwrap()));
         }
         let extra = format!("{text}@dart0\ndart0-base 27934064640\ndart0-size 4096\n");
-        assert!(!link_descriptor(&metadata(extra.as_bytes(), 7).unwrap()));
+        assert!(!link_descriptor(&metadata(extra.as_bytes(), LINK_HANDLES + 1).unwrap()));
         for window in link::WINDOWS {
             let changed = text.replace(
                 &format!("{}-size 4096", window.name),
                 &format!("{}-size 8192", window.name),
             );
-            assert!(!link_descriptor(&metadata(changed.as_bytes(), 6).unwrap()));
+            assert!(!link_descriptor(&metadata(changed.as_bytes(), LINK_HANDLES).unwrap()));
         }
-        let meta = metadata(text.as_bytes(), link::WINDOWS.len()).unwrap();
-        assert_eq!(meta.values.len(), 19);
+        let meta = metadata(text.as_bytes(), LINK_HANDLES).unwrap();
+        assert_eq!(meta.values.len(), 19 + 2 * WIFI_WINDOWS.len() + 1);
         assert!(link_descriptor(&meta));
         assert_eq!(meta.value("profile"), Some(link::PROFILE));
         assert_eq!(meta.value_u64("version"), Some(link::VERSION));

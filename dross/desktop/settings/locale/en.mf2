@@ -1,8 +1,77 @@
 title = {{Settings}}
+search_field = {{Search}}
+no_results = {{No results}}
+back = {{Back}}
+advanced = {{Advanced}}
+# Words that find the app itself in its search, showing every page. Not shown.
+match_preferences = {{preferences}}
+match_system_preferences = {{system preferences}}
+
+page_wifi = {{Wi-Fi}}
+page_bluetooth = {{Bluetooth}}
+page_sound = {{Sound}}
+page_display = {{Display}}
+page_keyboard = {{Keyboard}}
+page_pointer = {{Pointer}}
+page_date_time = {{Date & Time}}
+page_permissions = {{Permissions}}
+page_about = {{About}}
+page_all = {{All Settings}}
+
+not_responding = {{{$name} isn't responding.}}
+not_changed = {{Couldn't change {$name}.}}
+
+brightness = {{Brightness}}
+display_off = {{Turn display off}}
+display_off_after = {{Turn display off after}}
+on_battery = {{On battery}}
+on_charger = {{On charger}}
+minutes = .input {$n :number}
+  .match $n
+  one {{{$n} minute}}
+  * {{{$n} minutes}}
+never = {{Never}}
+
+layouts = {{Layouts}}
+layout_us = {{U.S.}}
+layout_us_intl = {{U.S. International}}
+layout_ar = {{Arabic}}
+switch_layout = {{Press {$shortcut} to switch.}}
+space = {{Space}}
+repeat_delay = {{Delay before repeat}}
+repeat_speed = {{Repeat speed}}
+
+pointer_speed = {{Pointer speed}}
+natural_scrolling = {{Natural scrolling}}
+natural_scrolling_detail = {{Content follows your fingers.}}
+
+time_zone = {{Time zone}}
+clock_24 = {{24-hour clock}}
+
+shell_can_use = {{Programs started from a shell can use:}}
+microphone = {{Microphone}}
+remove = {{Remove}}
+nothing_allowed = {{Nothing allowed.}}
+
+version = {{Version}}
+model = {{Model}}
+chip = {{Chip}}
+processors = {{Processors}}
+memory = {{Memory}}
+memory_gb = {{{$n :number} GB}}
+copy = {{Copy}}
+
+# A setting's own name, for a control that edits it.
+key_name = {{{$name}}}
+default_value = {{Default {$value}}}
+reset = {{Reset}}
+reset_all = {{Reset All…}}
+reset_all_title = {{Reset all settings?}}
+reset_all_detail = {{Every setting returns to its default.}}
+
 bluetooth = {{Bluetooth}}
 on = {{On}}
 off = {{Off}}
-unavailable = {{Unavailable}}
 turn_on = {{Turn On}}
 turn_off = {{Turn Off}}
 search = {{Search for Devices}}
@@ -10,3 +79,12 @@ searching = {{Searching}}
 none_found = {{No devices found}}
 search_failed = {{Search failed}}
 unnamed = {{Unnamed device}}
+paired_devices = {{Paired Devices}}
+pair = {{Pair}}
+pairing = {{Pairing}}
+type_passkey = {{Type {$passkey} on the keyboard, then press Return}}
+paired = {{Paired}}
+pairing_failed = {{Pairing failed}}
+connect = {{Connect}}
+disconnect = {{Disconnect}}
+forget = {{Forget}}

@@ -79,7 +79,9 @@ def boot(args, out, name):
 
 def end(out, name, record):
     record[f'{name}_restart'] = restart_dross()
-    record[f'{name}_claimed'] = claim_when_up(args_tools_proxyclient, time.monotonic() + 240)
+    # A session end over a stalled link took more than 4 min in #264: give it the silence reset's 600 s and the
+    # watchdog's 60 s before giving up on the gate.
+    record[f'{name}_claimed'] = claim_when_up(args_tools_proxyclient, time.monotonic() + 720)
 
 
 def wait_result(path, seconds=90):
@@ -97,8 +99,24 @@ def status_line(log):
     return lines[-1] if lines else None
 
 
+def settled(record, name, seconds=240):
+    """The kernel log once both disks' fsds have said what they did, read every 15 s (the wired link is easily
+    overloaded): the data disk's format or mount line, if this image formats it, and init's wait for /system. In #264
+    the data disk took 31 s to format and checks made before that saw nothing."""
+    until = time.monotonic() + seconds
+    while True:
+        log = kmsg()
+        data = not args_data_uuid or any(word in log for word in ("new ext4 filesystem 'DROSSDATA'", 'nothing to format',
+                                                                   'not formatting', 'filesystem UUID mismatch'))
+        system = 'wait sysready' in log
+        if (data and system) or time.monotonic() > until:
+            record[f'{name}_settled'] = data and system
+            return log
+        time.sleep(15)
+
+
 def first_boot(out, record):
-    log = kmsg()
+    log = settled(record, 'boot1')
     (out / 'boot1-kmsg-start.txt').write_text(log)
     record['ans_lines'] = [line for line in log.splitlines() if 'ans: ' in line and 'serves partition' in line]
     record['format_lines'] = [line for line in log.splitlines() if 'format:' in line]
@@ -145,7 +163,7 @@ def first_boot(out, record):
 
 
 def second_boot(out, record):
-    log = kmsg()
+    log = settled(record, 'boot2')
     (out / 'boot2-kmsg.txt').write_text(log)
     record['boot2_format_lines'] = [line for line in log.splitlines() if 'format:' in line]
     record['boot2_system_mounted'] = ssh('test -d /system/wifi', timeout=15).returncode == 0

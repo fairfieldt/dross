@@ -88,6 +88,12 @@ pub struct Preflight {
     pub validated_table_pages: u32,
     pub observed_leaves: u32,
     pub rejected_link: Option<RejectedLink>,
+    /// Adopting only: links from the granted tables to pages outside the grant, which only the handed-over owned
+    /// table pages may be (Uat::adopt checks them against the handoff).
+    pub owned_links: [u64; MAX_OWNED_LINKS],
+    pub owned_link_count: usize,
+    /// Taken by preflight_adopted.
+    adopted: bool,
     // Raw handles intentionally have no cleanup side effect. Dropping a Rust
     // value is never treated as hardware quiescence or permission to reclaim.
     retained: [Option<Mapping>; 4],
@@ -107,6 +113,9 @@ impl Preflight {
             validated_table_pages: 0,
             observed_leaves: 0,
             rejected_link: None,
+            owned_links: [0; MAX_OWNED_LINKS],
+            owned_link_count: 0,
+            adopted: false,
             retained: [None; 4],
             authority: None,
         }
@@ -128,6 +137,9 @@ impl Preflight {
     }
 
     /// The preflight does not transfer ownership of any borrowed table page.
+    /// Adopted (preflight_adopted): the epoch an earlier run published and handed over (RESTART.md), so context 0,
+    /// its active contexts and the owner's upper roots are live; the roots inherited from the bootloader are
+    /// entries 0 and 1, as the first run found them.
     pub(crate) fn publication_layout(&self) -> Result<PublicationLayout, Error> {
         if self.error.is_some()
             || self.stage != Stage::Complete
@@ -137,8 +149,10 @@ impl Preflight {
         {
             return Err(Error::Busy);
         }
-        let snapshot = self.after.ok_or(Error::NotFound)?;
-        if snapshot.context0 != [0, 0]
+        let mut snapshot = self.after.ok_or(Error::NotFound)?;
+        if self.adopted {
+            snapshot.upper_root[2..].fill(0);
+        } else if snapshot.context0 != [0, 0]
             || snapshot.active_contexts != 0
             || snapshot.upper_root[2..].iter().any(|word| *word != 0)
         {
@@ -713,6 +727,19 @@ fn log_snapshot(name: &str, snapshot: Snapshot) {
         snapshot.active_contexts, snapshot.context0, snapshot.upper_root
     );
 }
+/// For a restarted owner: the flush slots an earlier run used keep their last request (a cache flush, state 1,
+/// or an unmap, state 2), since completion is tracked through the firmware's ring rather than by clearing the slot.
+/// The earlier run handed over only with no retirement in progress, so none of them is pending; only a word no
+/// owner writes refuses the epoch.
+fn settled_flush_records(view: View) -> Result<(), Error> {
+    for index in 0..handoff::FLUSH_SLOTS {
+        let offset = handoff::FLUSH_BASE + index * handoff::FLUSH_BYTES;
+        if view.read64(offset as u64)? > 2 {
+            return Err(Error::Busy);
+        }
+    }
+    Ok(())
+}
 fn empty_flush_records(view: View) -> Result<(), Error> {
     for index in 0..handoff::FLUSH_SLOTS {
         let offset = handoff::FLUSH_BASE + index * handoff::FLUSH_BYTES;
@@ -730,7 +757,11 @@ struct TableNode {
     physical: u64,
     level: u8,
 }
-fn validate_tables(view: View, budget: &Budget, report: &mut Preflight) -> Result<(), Error> {
+/// Most links from the granted tables into the owner's own table pages that an adopting start takes.
+pub const MAX_OWNED_LINKS: usize = 16;
+/// `adopt`: an earlier run linked its own table pages into the granted ones, so a link outside the grant is
+/// recorded, not followed, for Uat::adopt to match against the pages handed over. Fresh, any is refused.
+fn validate_tables(view: View, budget: &Budget, report: &mut Preflight, adopt: bool) -> Result<(), Error> {
     let mut nodes = [TableNode {
         physical: 0,
         level: 0,
@@ -786,6 +817,11 @@ fn validate_tables(view: View, budget: &Budget, report: &mut Preflight) -> Resul
             // No allocation exists in this probe. Only the granted pagetables
             // reservation may be followed; TTBS/handoff are not table custody.
             if !view.span.contains_page(child) {
+                if adopt && report.owned_link_count < MAX_OWNED_LINKS {
+                    report.owned_links[report.owned_link_count] = child;
+                    report.owned_link_count += 1;
+                    continue;
+                }
                 report.rejected_link = Some(reject(LinkRejection::OutsideGrant));
                 return Err(Error::AccessDenied);
             }
@@ -851,7 +887,7 @@ fn run(b: &Bootstrap, report: &mut Preflight, adopt: bool) -> Result<(), Error> 
         let budget = Budget::new()?;
         let mut waiting = Budget::new()?;
         let guard = lock(views.handoff, &mut waiting)?;
-        admit_tables(views, &budget, report)?;
+        admit_tables(views, &budget, report, true)?;
         drop(guard);
         report.stage(Stage::Complete);
         return Ok(());
@@ -903,7 +939,7 @@ fn run(b: &Bootstrap, report: &mut Preflight, adopt: bool) -> Result<(), Error> 
     loop {
         let guard = lock(h, &mut budget)?;
         if h.read64(handoff::MAGIC_FW as u64)? == handoff::PPL_MAGIC {
-            admit_tables(views, &budget, report)?;
+            admit_tables(views, &budget, report, false)?;
             drop(guard);
             report.stage(Stage::Complete);
             return Ok(());
@@ -915,14 +951,18 @@ fn run(b: &Bootstrap, report: &mut Preflight, adopt: bool) -> Result<(), Error> 
 
 /// With the handoff lock held and the firmware ready: its tables are validated and must not change meanwhile.
 /// No logging while holding the peer's lock.
-fn admit_tables(views: Views, budget: &Budget, report: &mut Preflight) -> Result<(), Error> {
+fn admit_tables(views: Views, budget: &Budget, report: &mut Preflight, adopt: bool) -> Result<(), Error> {
     let h = views.handoff;
     report.handoff_ready = true;
     report.stage = Stage::FirmwareReady;
     report.after = Some(snapshot(views, true)?);
-    empty_flush_records(h)?;
+    if adopt {
+        settled_flush_records(h)?;
+    } else {
+        empty_flush_records(h)?;
+    }
     report.stage = Stage::TableAdmission;
-    validate_tables(views.tables, budget, report)?;
+    validate_tables(views.tables, budget, report, adopt)?;
     let after = snapshot(views, true)?;
     budget.check()?;
     let earlier = report.after.unwrap();
@@ -952,6 +992,7 @@ pub fn preflight_adopted(b: &Bootstrap) -> Preflight {
 }
 fn checked(b: &Bootstrap, adopt: bool) -> Preflight {
     let mut report = Preflight::new();
+    report.adopted = adopt;
     if let Err(error) = run(b, &mut report, adopt) {
         report.error = Some(error);
     }
@@ -1076,7 +1117,7 @@ mod tests {
         bytes[2 * uat::TABLE_ENTRIES + 7] = 0x240000000 | 3;
         let original = bytes.clone();
         let mut report = Preflight::new();
-        validate_tables(view, &budget(), &mut report).unwrap();
+        validate_tables(view, &budget(), &mut report, false).unwrap();
         assert_eq!(report.validated_table_pages, 3);
         assert_eq!(report.observed_leaves, 1);
         assert_eq!(report.rejected_link, None);
@@ -1090,7 +1131,7 @@ mod tests {
         let original = bytes.clone();
         let mut report = Preflight::new();
         assert_eq!(
-            validate_tables(view, &budget(), &mut report),
+            validate_tables(view, &budget(), &mut report, false),
             Err(Error::AccessDenied)
         );
         let rejected = report.rejected_link.unwrap();
@@ -1107,7 +1148,7 @@ mod tests {
         bytes[0] = view.span.base | 3;
         let mut report = Preflight::new();
         assert_eq!(
-            validate_tables(view, &budget(), &mut report),
+            validate_tables(view, &budget(), &mut report, false),
             Err(Error::InvalidArgs)
         );
         assert_eq!(
@@ -1117,7 +1158,7 @@ mod tests {
         bytes[0] = (1 << 40) | 3;
         report = Preflight::new();
         assert_eq!(
-            validate_tables(view, &budget(), &mut report),
+            validate_tables(view, &budget(), &mut report, false),
             Err(Error::OutOfRange)
         );
         assert_eq!(
@@ -1132,7 +1173,7 @@ mod tests {
         bytes[0] = view.span.base + uat::PAGE_SIZE | 3;
         bytes[1] = bytes[0];
         let mut report = Preflight::new();
-        validate_tables(view, &budget(), &mut report).unwrap();
+        validate_tables(view, &budget(), &mut report, false).unwrap();
         assert_eq!(report.validated_table_pages, 2);
     }
 
@@ -1144,7 +1185,7 @@ mod tests {
         bytes[2 * uat::TABLE_ENTRIES] = 1;
         let mut report = Preflight::new();
         assert_eq!(
-            validate_tables(view, &budget(), &mut report),
+            validate_tables(view, &budget(), &mut report, false),
             Err(Error::NotSupported)
         );
         assert_eq!(

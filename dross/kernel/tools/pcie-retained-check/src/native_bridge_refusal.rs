@@ -69,7 +69,11 @@ mod carrier {
     fn report(_: &str, _: Error, _: crate::trace::Trace) {
         REPORTS.fetch_add(1, Ordering::SeqCst);
     }
-    fn release_line(_: Result<bool, Error>) {}
+    fn release_line(_: Result<owner::Released, Error>) {}
+    fn reset_lines(_: &policy::ResetLog) {}
+    fn signal_dependent() -> bool {
+        false
+    }
     // Both complete bodies come verbatim from pcie_dma/native.rs at build time.
     include!(concat!(env!("OUT_DIR"), "/native-surface.rs"));
     pub fn setup(engine: policy::Engine<Native>) -> &'static owner::Group<Native> {

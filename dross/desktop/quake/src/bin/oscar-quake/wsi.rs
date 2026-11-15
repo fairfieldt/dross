@@ -6,6 +6,10 @@
 //! fence, gives the window server the frame and waits for it to be done with it; the engine waits for neither, so its
 //! next frame overlaps both. A frame that comes while the last is still on its way is dropped, and waits are bounded,
 //! so a stuck window server can't hold the GPU.
+//!
+//! If the GPU device is lost (its owner restarted), acquiring and presenting succeed without the GPU and frames are
+//! dropped, as native.c makes the engine's own submits do, until the engine recreates the device: it destroys this
+//! swapchain, with its thread and its imports of the window's surfaces, and makes a new one on the new device.
 use crate::platform;
 use ash::vk::{self, Handle as _};
 use std::{
@@ -29,8 +33,8 @@ const SURFACE: u64 = 0x05ca_0001;
 const SWAPCHAIN: u64 = 0x05ca_0002;
 
 unsafe extern "system" {
-    /// Natively there's no loader: the granted driver module's, once dross-native-vulkan has loaded and admitted it.
-    #[cfg_attr(target_os = "dross", link_name = "dross_native_vkGetInstanceProcAddr")]
+    /// There's no loader: the granted driver module's, once dross-native-vulkan has loaded and admitted it.
+    #[link_name = "dross_native_vkGetInstanceProcAddr"]
     fn vkGetInstanceProcAddr(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction;
 }
 unsafe extern "C" {
@@ -38,6 +42,20 @@ unsafe extern "C" {
     fn oscar_quake_queue_family() -> c_uint;
     fn oscar_quake_lock_queue();
     fn oscar_quake_unlock_queue();
+    /// native.c's: whether the device is lost, and marking it so.
+    fn oscar_vulkan_device_lost() -> c_int;
+    fn oscar_vulkan_note_lost(call: *const c_char, result: c_int);
+}
+
+fn device_lost() -> bool {
+    // SAFETY: no arguments; native.c reads an atomic.
+    unsafe { oscar_vulkan_device_lost() != 0 }
+}
+
+/// A submit of the swapchain's failed: the device is taken as lost, as native.c takes the engine's.
+fn submit_failed(call: &CStr, result: vk::Result) {
+    // SAFETY: a C string that outlives the call.
+    unsafe { oscar_vulkan_note_lost(call.as_ptr(), result.as_raw()) };
 }
 
 static INSTANCE: Mutex<vk::Instance> = Mutex::new(vk::Instance::null());
@@ -137,7 +155,12 @@ impl Chain {
         bytes: u64,
     ) -> Result<(vk::Buffer, vk::DeviceMemory, Option<Alias>), vk::Result> {
         let device = self.device;
-        let alias = if pointer as u64 % GRANULE == 0 { None } else { Some(Alias::new(pointer, bytes)?) };
+        // Which step refused, for the kernel log: the import has failed on hallow without saying where.
+        let failed = |step: &str, error: vk::Result| {
+            println!("oscar-quake: window Memory import: {step}: {error:?} (surface at {pointer:p}, {bytes} bytes)");
+            error
+        };
+        let alias = if pointer as u64 % GRANULE == 0 { None } else { Some(Alias::new(pointer, bytes).map_err(|e| failed("aligned alias", e))?) };
         let at = alias.as_ref().map_or(pointer, |alias| alias.at as *mut u8);
         let (mut buffer, mut memory) = (vk::Buffer::null(), vk::DeviceMemory::null());
         // SAFETY: valid structures, on this chain's device.
@@ -150,21 +173,27 @@ impl Chain {
                     .usage(vk::BufferUsageFlags::TRANSFER_DST)
                     .sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .push_next(&mut external);
-                (self.f.create_buffer)(device, &create, std::ptr::null(), &mut buffer).result()?;
+                (self.f.create_buffer)(device, &create, std::ptr::null(), &mut buffer).result().map_err(|e| failed("buffer", e))?;
                 let mut needs = vk::MemoryRequirements::default();
                 (self.f.get_buffer_memory_requirements)(device, buffer, &mut needs);
                 let mut host = vk::MemoryHostPointerPropertiesEXT::default();
-                host_properties(device, vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, at.cast(), &mut host).result()?;
-                let kind = self.memory_type(
-                    host.memory_type_bits & needs.memory_type_bits,
-                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                )?;
+                host_properties(device, vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, at.cast(), &mut host)
+                    .result()
+                    .map_err(|e| failed("host pointer properties", e))?;
+                let kind = self
+                    .memory_type(
+                        host.memory_type_bits & needs.memory_type_bits,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+                    .map_err(|e| failed(&format!("memory type (host {:#x}, buffer {:#x}, size {})", host.memory_type_bits, needs.memory_type_bits, needs.size), e))?;
                 let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
                     .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
                     .host_pointer(at.cast());
                 let allocate = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(kind).push_next(&mut import);
-                (self.f.allocate_memory)(device, &allocate, std::ptr::null(), &mut memory).result()?;
-                (self.f.bind_buffer_memory)(device, buffer, memory, 0).result()
+                (self.f.allocate_memory)(device, &allocate, std::ptr::null(), &mut memory)
+                    .result()
+                    .map_err(|e| failed(&format!("allocate at {at:p}"), e))?;
+                (self.f.bind_buffer_memory)(device, buffer, memory, 0).result().map_err(|e| failed("bind", e))
             })()
         };
         match made {
@@ -285,11 +314,12 @@ impl Chain {
                 (self.f.bind_image_memory)(device, image, memory, 0).result()?;
             }
 
-            // A server that gives surfaces back (window-surfaces) gets frames in up to SURFACES of them.
+            // A server that gives surfaces back (window-surfaces) gets frames in up to SURFACES of them. A swapchain
+            // made again (a new mode, a new device) finds those an earlier one asked for.
             if let Some(limit) = platform::window_surfaces() {
                 self.released = true;
                 let wanted = limit.clamp(1, SURFACES);
-                platform::request_surfaces(wanted - 1);
+                platform::request_surfaces(wanted.saturating_sub(platform::surface_count()));
                 let until = Instant::now() + SURFACES_LIMIT;
                 while platform::surface_count() < wanted && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(2));
@@ -461,6 +491,9 @@ struct Timing {
     slow: u32,
     shown: u32,
     dropped: u32,
+    /// Shown frames by how they reached the window: copied on the GPU into its imported surface, or by the CPU.
+    gpu_copied: u32,
+    cpu_copied: u32,
     interval: (Duration, Duration),
     fence: (Duration, Duration, u32),
     server: (Duration, Duration, u32),
@@ -474,7 +507,7 @@ impl Timing {
     const SLOW: Duration = Duration::from_millis(40);
     const SLOW_LINES: u32 = 8;
     const fn new() -> Self {
-        Self { since: None, last: None, frames: 0, intervals: 0, slow: 0, shown: 0, dropped: 0, interval: (Duration::ZERO, Duration::ZERO),
+        Self { since: None, last: None, frames: 0, intervals: 0, slow: 0, shown: 0, dropped: 0, gpu_copied: 0, cpu_copied: 0, interval: (Duration::ZERO, Duration::ZERO),
                fence: (Duration::ZERO, Duration::ZERO, 0), server: (Duration::ZERO, Duration::ZERO, 0) }
     }
     fn add(sum: &mut (Duration, Duration), value: Duration) {
@@ -502,11 +535,13 @@ impl Timing {
                 format!("{:.3}/{:.3}", sum.as_secs_f64() * 1e3 / n.max(1) as f64, max.as_secs_f64() * 1e3)
             };
             println!(
-                "oscar-quake: timing seconds={:.1} frames={} shown={} dropped={} interval_ms={} fence_ms={} server_ms={}",
+                "oscar-quake: timing seconds={:.1} frames={} shown={} dropped={} gpu_copied={} cpu_copied={} interval_ms={} fence_ms={} server_ms={}",
                 (at - since).as_secs_f64(),
                 self.frames,
                 self.shown,
                 self.dropped,
+                self.gpu_copied,
+                self.cpu_copied,
                 ms(self.interval, self.intervals),
                 ms((self.fence.0, self.fence.1), self.fence.2),
                 ms((self.server.0, self.server.1), self.server.2)
@@ -520,8 +555,13 @@ impl Timing {
     fn server_seen(&mut self, value: Duration) {
         Self::wait(&mut self.server, value);
     }
-    fn presented(&mut self, shown: bool) {
-        if shown { self.shown += 1 } else { self.dropped += 1 }
+    /// A frame shown, copied on the GPU (true) or by the CPU (false), or None if it was dropped.
+    fn presented(&mut self, gpu: Option<bool>) {
+        match gpu {
+            Some(true) => (self.shown, self.gpu_copied) = (self.shown + 1, self.gpu_copied + 1),
+            Some(false) => (self.shown, self.cpu_copied) = (self.shown + 1, self.cpu_copied + 1),
+            None => self.dropped += 1,
+        }
     }
 }
 
@@ -652,11 +692,18 @@ impl Alias {
     fn new(pointer: *mut u8, bytes: u64) -> Result<Self, vk::Result> {
         use dross_rt::sys;
         let failed = vk::Result::ERROR_INVALID_EXTERNAL_HANDLE;
-        let (memory, offset, remaining) = sys::vm_memory(pointer as u64).map_err(|_| failed)?;
+        let (memory, offset, remaining) = sys::vm_memory(pointer as u64).map_err(|e| {
+            println!("oscar-quake: aligned alias: vm_memory: {e:?}");
+            failed
+        })?;
         let mapped = if remaining < bytes {
+            println!("oscar-quake: aligned alias: {remaining} bytes mapped from offset {offset}, {bytes} needed");
             Err(failed)
         } else {
-            oscar_desktop_native::window::map_aligned(memory, offset, bytes, GRANULE).map_err(|_| failed)
+            oscar_desktop_native::window::map_aligned(memory, offset, bytes, GRANULE).map_err(|e| {
+                println!("oscar-quake: aligned alias: map_aligned at offset {offset}: {e:?}");
+                failed
+            })
         };
         let _ = sys::close(memory);
         Ok(Self { at: mapped?, bytes })
@@ -697,10 +744,8 @@ pub unsafe extern "system" fn oscar_quake_create_device(
                 names.push(wanted.as_ptr());
             }
         }
-        // The native Honeykrisp has no window system; the swapchain the engine asks for is this file's.
-        if cfg!(target_os = "dross") {
-            names.retain(|&name| !CStr::from_ptr(name).to_bytes().starts_with(b"VK_KHR_swapchain"));
-        }
+        // The driver modules have no window system; the swapchain the engine asks for is this file's.
+        names.retain(|&name| !CStr::from_ptr(name).to_bytes().starts_with(b"VK_KHR_swapchain"));
         info.enabled_extension_count = names.len() as u32;
         info.pp_enabled_extension_names = names.as_ptr();
         real(physical, &info, allocator, device)
@@ -883,16 +928,24 @@ unsafe extern "system" fn acquire(
         chain.next = (chain.next + 1) % IMAGES;
         (chain.f.queue_submit, chain.nothing)
     };
+    // The engine's submits wait for nothing once the device is lost.
+    if device_lost() {
+        return vk::Result::SUCCESS;
+    }
     let semaphores = [semaphore];
     let buffers = [nothing];
     let info = vk::SubmitInfo::default().command_buffers(&buffers).signal_semaphores(&semaphores);
     // SAFETY: the engine's lock on its queue, which is also what it holds around using it.
-    unsafe {
+    let result = unsafe {
         oscar_quake_lock_queue();
         let result = submit(vk::Queue::from_raw(oscar_quake_queue() as u64), 1, &info, vk::Fence::null());
         oscar_quake_unlock_queue();
         result
+    };
+    if result != vk::Result::SUCCESS {
+        submit_failed(c"vkAcquireNextImageKHR", result);
     }
+    vk::Result::SUCCESS
 }
 
 /// The engine holds its queue lock around this. If the window isn't free for this frame the frame is dropped, though
@@ -910,8 +963,12 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
     let mut guard = CHAIN.lock().unwrap();
     let Some(chain) = guard.as_mut() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
     let Some(presenter) = chain.presenter.as_ref() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
+    // A lost device's frame is dropped; the engine recreates the device before its next.
+    if device_lost() {
+        TIMING.lock().unwrap().presented(None);
+        return answer(results, vk::Result::SUCCESS);
+    }
     let slot = presenter.free(chain.released);
-    let free = slot.is_some();
     let buffers = [slot.map_or(chain.nothing, |slot| chain.copies[index][slot])];
     let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
     let submit = vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(&stages).command_buffers(&buffers);
@@ -924,8 +981,17 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
             presenter.pending[slot].store(true, Ordering::Release);
             let _ = presenter.go.send(slot);
         }
-        TIMING.lock().unwrap().presented(free);
+        let gpu = slot.map(|slot| matches!(chain.slots[slot].target, Target::Window(_)));
+        TIMING.lock().unwrap().presented(gpu);
+    } else {
+        submit_failed(c"vkQueuePresentKHR", result);
+        TIMING.lock().unwrap().presented(None);
     }
+    answer(results, vk::Result::SUCCESS)
+}
+
+/// Present's result, in the caller's `pResults` too if it gave one.
+fn answer(results: *mut vk::Result, result: vk::Result) -> vk::Result {
     if !results.is_null() {
         // SAFETY: one result per swapchain.
         unsafe { *results = result };

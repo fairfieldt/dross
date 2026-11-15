@@ -5,4 +5,9 @@ edition = "2024"
 license = "GPL-2.0-only"
 description = "SDM845 TLMM v2 pin table, register encode/decode and refusal rules for the pins Dross uses"
 
+# The kernel's TLMM cascade (dross/kernel/src/platform/aarch64/qcom_tlmm_irq.rs) on a modelled TLMM: tests/cascade.rs.
+[dev-dependencies]
+spin = "0.10"
+real-abi = { package = "dross-abi", path = "../../dross/abi" }
+
 [workspace]

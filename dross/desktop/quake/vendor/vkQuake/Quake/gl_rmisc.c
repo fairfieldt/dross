@@ -649,13 +649,68 @@ void R_InitStagingBuffers (void)
 			Sys_Error ("vkBeginCommandBuffer failed with code %i", (int)err);
 	}
 
-	vertex_allocate_mutex = SDL_CreateMutex ();
-	index_allocate_mutex = SDL_CreateMutex ();
-	uniform_allocate_mutex = SDL_CreateMutex ();
-	storage_allocate_mutex = SDL_CreateMutex ();
-	garbage_mutex = SDL_CreateMutex ();
-	staging_mutex = SDL_CreateMutex ();
-	staging_cond = SDL_CreateCondition ();
+	// oscar: made once; a new GPU device makes the staging buffers again
+	if (!vertex_allocate_mutex)
+	{
+		vertex_allocate_mutex = SDL_CreateMutex ();
+		index_allocate_mutex = SDL_CreateMutex ();
+		uniform_allocate_mutex = SDL_CreateMutex ();
+		storage_allocate_mutex = SDL_CreateMutex ();
+		garbage_mutex = SDL_CreateMutex ();
+		staging_mutex = SDL_CreateMutex ();
+		staging_cond = SDL_CreateCondition ();
+	}
+}
+
+/*
+===============
+R_ReleaseDevice -- oscar: the GPU device is going (lost, or vid_recreate), and every other part has destroyed its
+objects. The dynamic buffers' garbage is destroyed now, on the old device. What R_Init and VID_Init made otherwise (staging,
+dynamic and fan index buffers, descriptor pool and layouts, pipeline layouts, samplers) goes with the device
+(oscar_vulkan_release_device): here the handles the engine checks before making those again are cleared, and the
+counts of live objects, which are then none.
+===============
+*/
+void R_ReleaseDevice (void)
+{
+	for (int i = 0; i < GARBAGE_FRAME_COUNT; ++i)
+		R_CollectDynamicBufferGarbage ();
+
+	// made as needed (ray queries only)
+	memset (dyn_storage_buffers, 0, sizeof (dyn_storage_buffers));
+	memset (&dyn_storage_buffer_memory, 0, sizeof (dyn_storage_buffer_memory));
+	current_dyn_storage_buffer_size = 0;
+
+	current_staging_buffer = 0;
+	num_stagings_in_flight = 0;
+
+	vulkan_globals.point_sampler = VK_NULL_HANDLE;
+	vulkan_globals.linear_sampler = VK_NULL_HANDLE;
+	vulkan_globals.gui_point_sampler = VK_NULL_HANDLE;
+	vulkan_globals.gui_linear_sampler = VK_NULL_HANDLE;
+	vulkan_globals.point_aniso_sampler = VK_NULL_HANDLE;
+	vulkan_globals.linear_aniso_sampler = VK_NULL_HANDLE;
+	vulkan_globals.point_sampler_lod_bias = VK_NULL_HANDLE;
+	vulkan_globals.linear_sampler_lod_bias = VK_NULL_HANDLE;
+	vulkan_globals.point_aniso_sampler_lod_bias = VK_NULL_HANDLE;
+	vulkan_globals.linear_aniso_sampler_lod_bias = VK_NULL_HANDLE;
+	vulkan_globals.gui_sampler_descriptor_sets[0] = VK_NULL_HANDLE;
+	vulkan_globals.gui_sampler_descriptor_sets[1] = VK_NULL_HANDLE;
+	vulkan_globals.warp_render_pass = VK_NULL_HANDLE;
+	vulkan_globals.fan_index_buffer = VK_NULL_HANDLE;
+	vulkan_globals.descriptor_pool = VK_NULL_HANDLE;
+
+	atomic_uint32_t *counts[] = {
+		&num_vulkan_tex_allocations,	 &num_vulkan_bmodel_allocations,	 &num_vulkan_mesh_allocations, &num_vulkan_misc_allocations,
+		&num_vulkan_dynbuf_allocations,	 &num_vulkan_samplers,				 &num_vulkan_combined_image_samplers,
+		&num_vulkan_ubos_dynamic,		 &num_vulkan_ubos,					 &num_vulkan_storage_buffers,
+		&num_vulkan_input_attachments,	 &num_vulkan_storage_images,		 &num_vulkan_sampled_images,
+		&num_acceleration_structures,
+	};
+	for (int i = 0; i < (int)countof (counts); ++i)
+		Atomic_StoreUInt32 (counts[i], 0);
+	Atomic_StoreUInt64 (&total_device_vulkan_allocation_size, 0);
+	Atomic_StoreUInt64 (&total_host_vulkan_allocation_size, 0);
 }
 
 /*
@@ -4912,6 +4967,8 @@ void R_NewMap (void)
 {
 	int i;
 
+	GL_SetMapBuilt (false); // oscar: until the map's GPU data is made
+
 	for (i = 0; i < MAX_LIGHTSTYLES; i++)
 		d_lightstylevalue[i] = 264; // normal light value
 
@@ -4949,6 +5006,7 @@ void R_NewMap (void)
 			Cbuf_AddText ("pointfile leak\n");
 
 	GL_UpdateDescriptorSets ();
+	GL_SetMapBuilt (true); // oscar: a new GPU device makes it again (GL_RebuildMap)
 }
 
 /*

@@ -7,7 +7,7 @@ description = "Type a program's name to start it"
 
 [features]
 # The native program. It holds the program images and hands the window server new connections.
-native = ["dep:dross-rt", "dep:dross-abi", "dross-rt/runtime", "dep:oscar-ui-native", "dep:oscar-text-native", "dep:oscar-desktop-native", "dep:oscar-desktop", "dep:audiod"]
+native = ["dep:dross-rt", "dep:dross-abi", "dross-rt/runtime", "dep:oscar-ui-native", "dep:oscar-text-native", "dep:oscar-desktop-native", "dep:oscar-desktop", "dep:audiod", "audiod/client","dep:oscar-settingsd", "oscar-settingsd/client", "dep:oscar-resources", "oscar-resources/client"]
 
 [dependencies]
 oscar-ui = { path = "../ui" }
@@ -20,6 +20,8 @@ oscar-ui-native = { path = "../ui-native", optional = true }
 oscar-text-native = { path = "../text-native", optional = true }
 oscar-desktop = { path = "../core", optional = true }
 oscar-desktop-native = { path = "../native", optional = true }
+oscar-settingsd = { path = "../settingsd", optional = true }
+oscar-resources = { path = "../resources", optional = true }
 
 [build-dependencies]
 oscar-msgc = { path = "../msgc" }
@@ -27,6 +29,13 @@ oscar-msgc = { path = "../msgc" }
 [[bin]]
 name = "oscar-launcher"
 path = "src/bin/oscar-launcher.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "oscar-jobcheck"
+path = "src/bin/oscar-jobcheck.rs"
 required-features = ["native"]
 test = false
 bench = false

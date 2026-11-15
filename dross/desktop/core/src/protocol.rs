@@ -407,6 +407,17 @@ pub enum Message {
     },
     Focus(bool),
     Input(Input),
+    /// From a seat only: a mouse or trackpad moved this far, in its own counts, with its button as `down` says. The
+    /// window server keeps the pointer's place, scales the motion by the pointer speed and keeps it on the screen.
+    /// Absolute devices, such as a tablet, send `Input::Pointer` instead.
+    SeatMotion { dx: i32, dy: i32, down: bool },
+    /// From a seat only: a wheel turned `delta` notches, as `Input::Wheel` has them. `trackpad` says it was two fingers
+    /// on a trackpad rather than a mouse's wheel. The window server sets the direction.
+    SeatWheel { delta: i32, trackpad: bool },
+    /// From a seat only, first on each run of a writer: the packet's `window` is the writer, its `serial` the run.
+    /// Whatever the writer's earlier runs held (keys, buttons, touches) is released. Every other seat packet carries
+    /// the same writer and run, or zeros from a writer that doesn't say.
+    SeatReset,
     /// The user typed this, in the focused control, replacing any composition. One key can make several scalars.
     Text(String),
     /// The composition is now this.
@@ -817,6 +828,18 @@ impl Packet {
                 put(&mut p, rect.h);
                 43
             }
+            Message::SeatMotion { dx, dy, down } => {
+                put(&mut p, *dx as u32);
+                put(&mut p, *dy as u32);
+                p.push(u8::from(*down));
+                50
+            }
+            Message::SeatWheel { delta, trackpad } => {
+                put(&mut p, *delta as u32);
+                p.push(u8::from(*trackpad));
+                51
+            }
+            Message::SeatReset => 52,
             Message::Input(Input::KeyboardState { modifiers, keys }) => {
                 if keys.iter().any(|k| *k != 0 && !(4..=0xdf).contains(k)) {
                     return Err(Fault::Malformed);
@@ -1162,6 +1185,16 @@ impl Packet {
                     keys: p[1..7].try_into().unwrap(),
                 })
             }
+            (50, 9) => Message::SeatMotion {
+                dx: get(p, 0)? as i32,
+                dy: get(p, 4)? as i32,
+                down: boolean(p[8])?,
+            },
+            (51, 5) => Message::SeatWheel {
+                delta: get(p, 0)? as i32,
+                trackpad: boolean(p[4])?,
+            },
+            (52, 0) => Message::SeatReset,
             (4, 0) => Message::Present,
             (5, 0) => Message::FrameDone,
             (6, 0) => Message::Close,

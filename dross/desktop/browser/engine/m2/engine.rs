@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
-use oscar_browser_shell::chrome::{Action, PageEvent};
+use oscar_browser_shell::chrome::{Action, PageEvent, TabId};
 use servo::{
     DeviceIntPoint, DeviceIntRect, DeviceIntSize, Preferences, RenderingContext, Servo,
     ServoBuilder, ShutdownState,
@@ -70,11 +70,34 @@ impl Worker {
                     snapshots: Vec::new(),
                     command_sequence: 0,
                     timings: Timings::default(),
+                    kept: crate::session::Keeper::default(),
+                    controls: Vec::new(),
+                    next_control: 0,
                 };
                 let result = engine.run(&reader, &waker, &stop);
+                // A GPU lost under the browser (its owner restarted) can't be drained or released, so there is no
+                // tearing down to do: the GPU's owner already let go of all of it. Keep the tabs and exit for the
+                // launcher to start the browser again on a fresh connection (session.rs).
+                if result.is_err() && engine.tabs.gpu_lost() {
+                    let urls = engine.tabs.urls();
+                    crate::session::save(&urls);
+                    println!("browser: GPU lost; keeping {} tabs and exiting to start again", urls.len());
+                    std::process::exit(crate::session::GPU_LOST);
+                }
+                // Closed: nothing to open again.
+                crate::session::clear();
+                if engine.tabs.gpu_lost() {
+                    println!("browser: closed with its GPU lost; nothing to tear down");
+                    std::process::exit(0);
+                }
+                // Each shutdown step is logged, so a close that hangs shows where.
+                let stopping = Instant::now();
+                let step = |what: &str| println!("browser: shutdown {what} ms={}", stopping.elapsed().as_millis());
+                step("engine loop ended");
                 clipboard.shutdown();
                 engine.tabs.shutdown(&engine.state.seat);
                 let contexts = engine.tabs.take_contexts();
+                step("tabs closed");
                 engine.timings.report();
                 drop(engine);
                 servo.start_shutting_down();
@@ -84,8 +107,10 @@ impl Worker {
                     servo.spin_event_loop();
                     waker.0.wait(Duration::from_millis(1));
                 }
+                step("servo shut down");
                 drop(servo);
                 drop(clipboard);
+                step("servo dropped");
                 for context in contexts {
                     assert_eq!(
                         Rc::strong_count(&context),
@@ -95,6 +120,7 @@ impl Worker {
                     context.make_current().expect("final tab context current");
                     drop(context);
                 }
+                step("contexts dropped");
                 // Returning is the real JS engine/context destruction boundary.
                 result
             })?;
@@ -161,17 +187,6 @@ impl Timings {
         for (op, count, total, max) in dross_native_vulkan::driver_call_timings() {
             println!("browser: timing agx={op} count={count} total_ns={total} max_ns={max}");
         }
-        #[cfg(target_os = "dross")]
-        {
-            unsafe extern "C" {
-                fn dross_gl_shader_cache_stats(out: *mut u64);
-            }
-            let mut c = [0u64; 5];
-            // SAFETY: five writable values.
-            unsafe { dross_gl_shader_cache_stats(c.as_mut_ptr()) };
-            println!("browser: timing shader_cache hits={} misses={} stores={} too_large={} failures={}",
-                     c[0], c[1], c[2], c[3], c[4]);
-        }
         println!("browser: timing engine_loops={}", self.loops);
     }
 }
@@ -186,6 +201,11 @@ struct Engine<'a> {
     snapshots: Vec<EngineTab>,
     command_sequence: u64,
     timings: Timings,
+    /// The tabs, kept in the profile as they change, to open again if the browser ends without being closed.
+    kept: crate::session::Keeper,
+    /// The pages' controls the UI shows, by the id it answers with, until it answers or they go.
+    controls: Vec<(u64, TabId, servo::EmbedderControl)>,
+    next_control: u64,
 }
 
 impl Engine<'_> {
@@ -366,6 +386,17 @@ impl Engine<'_> {
             Command::ClipboardReply { id, owner, result } => {
                 self.clipboard.reply(id, owner, result)
             }
+            Command::ControlAnswer { id, answer } => {
+                match self.controls.iter().position(|(open, ..)| *open == id) {
+                    Some(at) => {
+                        let (_, tab, control) = self.controls.remove(at);
+                        println!("browser: control={id} tab={} answered {}", tab.0, crate::controls::kind(&answer));
+                        crate::controls::resolve(control, answer);
+                    }
+                    // It went before the answer came: nothing to give it.
+                    None => handled = false,
+                }
+            }
         }
         self.focus();
         if let Some(tab) = self.tabs.active() {
@@ -393,9 +424,39 @@ impl Engine<'_> {
             }
         }
         for id in self.tabs.closed() {
+            // Its controls go with it: each tells the page it was dismissed as it drops.
+            while let Some(at) = self.controls.iter().position(|(_, tab, _)| *tab == id) {
+                let (control, ..) = self.controls.remove(at);
+                self.events.emit(Event::ControlGone(control)).map_err(str::to_owned)?;
+            }
             self.clipboard.close(id);
             self.tabs.close(id, &self.state.seat);
             self.events.emit(Event::Closed(id)).map_err(str::to_owned)?;
+        }
+        let (new, hidden) = self.tabs.take_controls();
+        for (tab, origin, control) in new {
+            let Some(prompt) = crate::controls::describe(&control) else {
+                continue;
+            };
+            if let crate::controls::Prompt::Files { .. } = prompt {
+                // The browser can reach only its own profile, not the user's files: the page gets no file.
+                println!("browser: tab={} file picker dismissed: no files to choose from", tab.0);
+                crate::controls::resolve(control, crate::controls::Answer::Dismiss);
+                continue;
+            }
+            self.next_control += 1;
+            let id = self.next_control;
+            println!("browser: control={id} tab={} {}", tab.0, crate::controls::name(&prompt));
+            self.controls.push((id, tab, control));
+            self.events
+                .emit(Event::Control { id, tab, origin, prompt })
+                .map_err(str::to_owned)?;
+        }
+        for gone in hidden {
+            if let Some(at) = self.controls.iter().position(|(_, _, control)| control.id() == gone) {
+                let (id, ..) = self.controls.remove(at);
+                self.events.emit(Event::ControlGone(id)).map_err(str::to_owned)?;
+            }
         }
         let navigation_updates = self.tabs.navigation_updates()?;
         let snapshots = self.tabs.metadata();
@@ -540,6 +601,9 @@ impl Engine<'_> {
             self.updates()?;
             self.timings.updates.record(started.elapsed());
             self.paint()?;
+            if self.kept.due() {
+                self.kept.keep(self.tabs.urls());
+            }
             waker.0.wait(Duration::from_millis(8));
         }
     }
