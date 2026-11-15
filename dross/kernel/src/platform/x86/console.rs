@@ -107,6 +107,12 @@ pub use crate::log_ring::read_record;
 pub fn print(args: fmt::Arguments) {
     #[cfg(feature = "pm-probe")]
     crate::pm::probe_log(args);
+    // Behind programs' lines if any wait, rather than writing them all out first (`log_ring::queue_kernel_line`).
+    let us = crate::time::now_ns() / 1000;
+    if crate::log_ring::queue_kernel_line(us, args) {
+        crate::log_ring::add(us, args);
+        return;
+    }
     // Interrupts off while holding the lock, so a handler on this CPU that logs can't deadlock on it.
     x86_64::instructions::interrupts::without_interrupts(|| {
         let mut s = SERIAL.lock();
