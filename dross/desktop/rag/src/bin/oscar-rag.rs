@@ -56,8 +56,10 @@ impl Keeping {
     /// same as none: there is nowhere to keep anything.
     fn open(b: &Bootstrap) -> Self {
         Self {
-            // It connects again through the launcher's files-view when fsd restarts.
-            at: files::Directory::from_bootstrap(b, "files"),
+            at: b.handle("files").and_then(|handle| {
+                // SAFETY: the bootstrap gave this one handle to this program.
+                files::Directory::new(unsafe { OwnedHandle::from_raw(handle) }).ok()
+            }),
         }
     }
 

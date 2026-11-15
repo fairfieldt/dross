@@ -224,9 +224,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                         | (u64::from(m.is_ram()) << 2)
                         // Pager-backed: a fault there is a failed read (SIGBUS); demand-zero memory reads as zeroes.
                         | (u64::from(m.has_pager()) << 1)
-                        | (u64::from(m.is_immutable()) << 3)
-                        // Its pager has gone: stores here reach no file (fsd's run that served it crashed).
-                        | (u64::from(m.pager_gone()) << 4),
+                        | (u64::from(m.is_immutable()) << 3),
                 ),
                 Object::Channel(_) => (2, 0, 0),
                 Object::Notification(_) => (3, 0, 0),

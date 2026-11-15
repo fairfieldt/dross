@@ -364,8 +364,8 @@ fn main(bootstrap: Handle) -> i32 {
         println!("no fonts: pass them to this program as file/NAME");
         return 1;
     }
-    // It connects again through the launcher's files-view when fsd restarts.
-    let mut files = Directory::from_bootstrap(&b, "files");
+    // SAFETY: the launcher gave this one handle to this program.
+    let mut files = b.handle("files").and_then(|handle| Directory::new(unsafe { OwnedHandle::from_raw(handle) }).ok());
     let has_files = files.is_some();
     let tags = preferences(&b);
     let tags: Vec<&str> = tags.iter().map(String::as_str).collect();

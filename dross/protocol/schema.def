@@ -32,9 +32,7 @@ LIMIT NAME_BYTES 64
 LIMIT VALUE_BYTES 1024
 LIMIT BOOTSTRAP_ENTRIES 32
 LIMIT VIEW_NAMES 16
-# Views the broker serves at once: init's seeds, plus each running program's delegated views (settings, location,
-# files), through which it connects again after a provider restarts (DRIVER-RESTART.md, "Clients reconnect").
-LIMIT VIEWS 256
+LIMIT VIEWS 32
 LIMIT CLIENT_PENDING 8
 LIMIT PENDING_SETUPS 32
 LIMIT PENDING_REPLIES 8

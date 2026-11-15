@@ -33,11 +33,6 @@ path = "src/bin/location-check.rs"
 test = false
 bench = false
 [[bin]]
-name = "files-check"
-path = "src/bin/files-check.rs"
-test = false
-bench = false
-[[bin]]
 name = "seat-relay"
 path = "src/bin/seat-relay.rs"
 test = false

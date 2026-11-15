@@ -191,8 +191,8 @@ fn main(bootstrap: Handle) -> i32 {
         return 1;
     }
     let words = oscar_resources::client::bytes(&b, oscar_resources::EN_WORDS).unwrap_or(&[]);
-    // It connects again through the launcher's files-view when fsd restarts.
-    let mut files = Directory::from_bootstrap(&b, "files");
+    // SAFETY: the launcher gave this one handle to this program.
+    let mut files = b.handle("files").and_then(|handle| Directory::new(unsafe { OwnedHandle::from_raw(handle) }).ok());
     let intl = Intl::new(&tags);
     let messages = Intl::new(&tags);
     let title = intl.format(&m::title());

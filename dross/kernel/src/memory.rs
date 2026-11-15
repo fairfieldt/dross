@@ -1525,17 +1525,6 @@ impl Memory {
         }
     }
 
-    /// Whether a pager that filled any of it has gone (the end it read requests on is closed): what is stored here
-    /// now reaches no file. A pager that hands its end on to a new run of itself has not gone.
-    pub fn pager_gone(&self) -> bool {
-        match &self.kind {
-            Kind::Paged(paged) => paged.pager.peer_closed(),
-            Kind::Slice(source, _) => source.pager_gone(),
-            Kind::View(parts) => parts.iter().any(|part| part.pager_gone()),
-            _ => false,
-        }
-    }
-
     /// Frames for a supply of `len` bytes: given back if not used.
     pub fn supply_frames(len: u64) -> Result<SupplyFrames, Error> {
         if len == 0 || len % PAGE != 0 || len > dross_abi::PAGER_CLUSTER {

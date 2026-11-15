@@ -15,7 +15,6 @@
 #include <sys/statvfs.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -137,12 +136,6 @@ static uint64_t now_ns(void) {
 /* The disk can't be written (read-only, or not there): say so once and stay, rather than exit and be started again
  * every few seconds. The kernel log is then not kept on the disk this boot. */
 static void idle(const char *dir, const char *what) {
-    /* The disk's server (fsd) started again without handing this file on: init starts logd again, which opens the
-       file afresh and carries on after the last record it holds. */
-    if (errno == ESTALE) {
-        fprintf(stderr, "logd: %s: %s; starting again\n", what, strerror(errno));
-        exit(1);
-    }
     fprintf(stderr, "logd: %s: %s; the kernel log is not kept on the disk this boot\n", what, strerror(errno));
     fprintf(stderr, "logd: %s stays as it was\n", dir);
     fflush(stderr);

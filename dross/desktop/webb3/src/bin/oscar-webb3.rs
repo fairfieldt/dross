@@ -404,8 +404,8 @@ fn main(bootstrap: Handle) -> i32 {
         app.set_clock(now_ms);
     }
     let _ = ui.set_resizable(oscar_webb3::MIN_WIDTH, oscar_webb3::MIN_HEIGHT);
-    // It connects again through the launcher's files-view when fsd restarts.
-    let mut files = Directory::from_bootstrap(&b, "files");
+    // SAFETY: the launcher gave this one handle to this program.
+    let mut files = b.handle("files").and_then(|files| Directory::new(unsafe { OwnedHandle::from_raw(files) }).ok());
     let servers = server_list(&mut files);
     // Held here, as the last connector to go would close it, and there may be another server to come.
     let network = NativeNetwork::new(b.handle("network"), b.handle("resolver"));

@@ -54,10 +54,6 @@ impl Memory {
     pub fn is_paged(&self) -> bool {
         self.cap.info.flags & 2 != 0
     }
-    /// A pager filled it and has gone (OBJECT_INFO flag bit 4): what is stored in it reaches no file any more.
-    pub fn pager_gone(&self) -> bool {
-        self.cap.info.flags & 16 != 0
-    }
     pub fn file(&self) -> Option<&Arc<crate::linux::unix::mount::OpenFile>> {
         self.file.as_ref()
     }

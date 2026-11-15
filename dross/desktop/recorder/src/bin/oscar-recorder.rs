@@ -132,8 +132,8 @@ fn main(bootstrap: Handle) -> i32 {
         return 1;
     }
     let microphone = b.handle("microphone");
-    // It connects again through the launcher's files-view when fsd restarts.
-    let mut files = Directory::from_bootstrap(&b, "files");
+    // SAFETY: the launcher gave this one handle to this program.
+    let mut files = b.handle("files").and_then(|handle| Directory::new(unsafe { OwnedHandle::from_raw(handle) }).ok());
     let tags = preferences(&b);
     let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
     let intl = Intl::new(&tags);

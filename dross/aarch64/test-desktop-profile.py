@@ -44,7 +44,7 @@ class ProfileTests(unittest.TestCase):
         original = full_configuration()
         config = phone_configuration(original, geometry('portrait'))
         for line in original.splitlines():
-            if line.startswith(('native oscar-session ', 'native oscar-launcher ', 'native fsd ', 'service fsd ')): continue
+            if line.startswith(('native oscar-session ', 'native oscar-launcher ', 'native fsd ')): continue
             self.assertIn(line + '\n', config)
         for token in ['require fsready 60000 7265616479', 'mount root /disk',
                       '@module/oscar-python=module/oscar-python', '@module/oscar-six=module/oscar-six',

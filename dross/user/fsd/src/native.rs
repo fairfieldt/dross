@@ -530,7 +530,6 @@ impl Objects {
                     fd,
                     mapped: None,
                     bit: 1,
-                    flags: if write { 2 } else { 0 },
                 },
                 write,
                 watch,
@@ -753,13 +752,9 @@ impl Objects {
         source: Option<&str>,
         private: &[(&'static str, &str)],
         private_only: bool,
-        resumed: bool,
     ) -> Result<(), String> {
         // SAFETY: the bootstrap's handle, which this program uses only here.
-        let admin = unsafe { OwnedHandle::from_raw(admin) };
-        // A later run of fsd as an init service registers again on the admin channel init kept: the broker replaces
-        // the run before's names, and request numbers must not repeat that run's.
-        let mut admin = if resumed { directory::Client::resumed(admin) } else { directory::Client::new(admin) };
+        let mut admin = directory::Client::new(unsafe { OwnedHandle::from_raw(admin) });
         let root = self.root.clone();
         let programs = programs.map(|programs| ("programs", programs.trim_end_matches('/'), false));
         // Private stores (Wi-Fi's saved networks, Bluetooth's paired devices),
@@ -1172,7 +1167,6 @@ pub fn start(
     private: &[(&'static str, &str)],
     private_only: bool,
     notify: Handle,
-    resumed: bool,
 ) -> Result<Option<Objects>, String> {
     if channel.is_none() && services.is_none() {
         return Ok(None);
@@ -1200,7 +1194,7 @@ pub fn start(
     let mut objects =
         Objects::new(channel, root, writable, notify).map_err(|e| format!("files: {e}"))?;
     if let Some(admin) = services {
-        objects.register(admin, writable, programs, source, private, private_only, resumed)?;
+        objects.register(admin, writable, programs, source, private, private_only)?;
     }
     Ok(Some(objects))
 }

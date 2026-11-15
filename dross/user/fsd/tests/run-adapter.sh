@@ -10,10 +10,6 @@ fsck=${E2FSCK:-$sbin/e2fsck}
 sources=$(find vendor/lwext4/src -name '*.c' ! -name ext4_mbr.c ! -name ext4.c)
 cc -O2 -std=gnu11 -DCONFIG_USE_DEFAULT_CFG=1 -DCONFIG_HAVE_OWN_ERRNO=1 -DCONFIG_DEBUG_PRINTF=0 -DCONFIG_DEBUG_ASSERT=0 -DCONFIG_BLOCK_DEV_CACHE_SIZE=8192 -DCONFIG_MAX_TRUNCATE_SIZE=1048576 -Ivendor/lwext4/include $sources c/adapter.c tests/adapter-test.c -o "$d/adapter-test"
 "$mkfs" -q -F -b 4096 -O ^orphan_file,^metadata_csum_seed "$d/base.img" 64M
-cp "$d/base.img" "$d/open-inode.img"
-"$d/adapter-test" "$d/open-inode.img" open-inode
-"$fsck" -fn "$d/open-inode.img" >/dev/null || { echo "open-inode: e2fsck"; exit 1; }
-rm -f "$d/open-inode.img"
 # Formatting a new dross partition: lwext4's mkfs over stale bytes, as the space freed from an APFS container
 # holds, must give a filesystem e2fsck accepts and fsd can use; existing ext4 and APFS are refused.
 head -c 268435456 /dev/urandom > "$d/format.img"

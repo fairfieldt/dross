@@ -622,8 +622,6 @@ impl Desktop<'_> {
                 }
                 continue;
             }
-            // The service the connection is to, for its view.
-            let mut reached = *service;
             let connection = match broker.connect(service, *protocol, ENDPOINT_RIGHTS, until) {
                 Ok(connection) => {
                     // Where it is, for what it starts on the Linux side, which goes by paths.
@@ -636,7 +634,6 @@ impl Desktop<'_> {
                 }
                 // A boot image from before there was `source`.
                 Err(_) if *service == SOURCE.1 => {
-                    reached = FILES.1;
                     broker.connect(FILES.1, *protocol, ENDPOINT_RIGHTS, until)
                 }
                 Err(error) => Err(error),
@@ -667,22 +664,9 @@ impl Desktop<'_> {
                 }
             };
             boot = boot.handle(name, connection.endpoint.into_raw());
-            // A view of its own for each files reach, through which the app's Directory connects again when fsd
-            // restarts (filesystem::Directory::from_bootstrap; DRIVER-RESTART.md, "Clients reconnect").
-            if *protocol == PROTOCOL_FILES {
-                let rule = directory::Rule { name: String::from(reached), protocol: *protocol, rights: ENDPOINT_RIGHTS };
-                match broker.delegate(&[rule], until).ok().and_then(Client::into_endpoint) {
-                    Some(view) => {
-                        boot = boot.handle(&format!("{name}-view"), view.into_raw());
-                        if reached != *name {
-                            boot = boot.value(&format!("{name}-service"), reached);
-                        }
-                    }
-                    None => println!("launcher: no view of {reached}"),
-                }
-            }
             // A view of its own for location, through which the app connects again when the service restarts
-            // (DRIVER-RESTART.md, "Clients reconnect"; oscar_location_control::client::Client::reconnecting).
+            // (DRIVER-RESTART.md, "Clients reconnect"; oscar_location_control::client::Client::reconnecting). Only
+            // location's for now: the broker serves 32 views in all, and each open window of such an app holds one.
             if *service == LOCATION.1 {
                 let until = Deadline::from_now(Duration::from_secs(5));
                 let rule = broker.list(until).ok().and_then(|rules| rules.into_iter().find(|r| r.name == LOCATION.1));
