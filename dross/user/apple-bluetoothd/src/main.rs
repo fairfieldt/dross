@@ -39,8 +39,6 @@ use oscar_bluetooth_control::{
 dross_rt::main!(main);
 
 const IDENTITY: u32 = 0x5f71_14e4;
-/// The log reader takes a snapshot about every second.
-const STEP_PAUSE_MS: u64 = 2200;
 const WINDOWS: [(&str, u64, u64); 3] =
     [("cfg", 0x690101000, 0x1000), ("bar2", 0x6c2000000, 0x1000000), ("bar0", 0x6c3000000, 0x100000)];
 
@@ -49,12 +47,11 @@ fn info(handle: Handle) -> Result<[u64; 6], Error> {
     sys::raw(number::OBJECT_INFO, [handle.0 as u64, words.as_mut_ptr() as u64, 0, 0, 0, 0])?;
     Ok(words)
 }
-/// Announces a bring-up step and waits long enough for the wired log reader to record it, so a
-/// stall or reset in the step still leaves its name (results/apple-m2/bluetooth/run-3 ended with
-/// nothing after the function reset).
+/// Names a bring-up step in the log before it runs. Bring-up no longer pauses 2.2 s after each name: that
+/// was for finding where a reset struck while the function still reset the machine
+/// (results/apple-m2/bluetooth/run-3), and it added 15 s to every power-on.
 fn step(what: &str) {
     println!("apple-bluetoothd: step {what}");
-    dross_rt::thread::sleep(Duration::from_millis(STEP_PAUSE_MS));
 }
 
 fn send(owner: Handle, operation: u32, argument: u32) -> bool {
@@ -325,9 +322,6 @@ impl Bus for BluetoothBus {
     }
     fn log(&mut self, args: core::fmt::Arguments<'_>) {
         println!("{args}");
-    }
-    fn step(&mut self, what: &str) {
-        step(what);
     }
 }
 

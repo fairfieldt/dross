@@ -120,6 +120,14 @@ const DEVICECONTROL_SZ:usize=0x3c;
 fn main() {
  assert_eq!(core::mem::size_of::<GpuContextData>(),64);
  assert_eq!(core::mem::size_of::<DeviceControlMsg>(),64);
+ // RecoverChannel, as apple-agx queue::recover_channel encodes it: tag 0xf, pipe at 4, queue info at 8, value at 0x10.
+ let recover=DeviceControlMsg::RecoverChannel {pipe_type:2,work_queue:GpuWeakPointer(NonZeroU64::new(0xffffffa000123000).unwrap(),PhantomData),
+  event_value:0x1234,__pad:Pad([0;DEVICECONTROL_SZ-0x10])};
+ let r=unsafe {core::slice::from_raw_parts((&recover as *const DeviceControlMsg).cast::<u8>(),64)};
+ assert_eq!(r[0..4],0xfu32.to_le_bytes());
+ assert_eq!(r[4..8],2u32.to_le_bytes());
+ assert_eq!(r[8..16],0xffffffa000123000u64.to_le_bytes());
+ assert_eq!(r[0x10..0x14],0x1234u32.to_le_bytes());
  for (address,words) in [
   (0xffffffb000008000u64,[0xa1b23412u32,0xc3d4e556,0x78f60708]),
   (0xffffffb001004000,[0x0000ffff,0x00000100,0x02000000]),
