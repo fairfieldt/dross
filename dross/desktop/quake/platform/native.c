@@ -620,6 +620,57 @@ static void **const VK_POINTERS[] = {
 #include "vulkan-functions.h"
 #undef T
 
+/* Where the engine's frame time goes when a frame is slow: its waits for its own GPU work and its submissions, each
+ * logged when it takes SLOW_CALL_MS or more (at most SLOW_CALL_LINES lines in all), to tell GPU-bound stalls from the
+ * engine's own CPU work. */
+#define SLOW_CALL_MS 20.0
+#define SLOW_CALL_LINES 64
+static PFN_vkWaitForFences real_wait_for_fences;
+static PFN_vkQueueSubmit real_queue_submit;
+static PFN_vkDeviceWaitIdle real_device_wait_idle;
+static int slow_call_lines;
+
+static double now_ms (void)
+{
+	struct timespec t;
+	clock_gettime (CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+static void slow_call (const char *name, double started, uint32_t count)
+{
+	double ms = now_ms () - started;
+	if (ms >= SLOW_CALL_MS && slow_call_lines < SLOW_CALL_LINES)
+	{
+		++slow_call_lines;
+		printf ("oscar-quake: slow %s %.1f ms (%u)\n", name, ms, count);
+	}
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL timed_wait_for_fences (VkDevice device, uint32_t count, const VkFence *fences, VkBool32 all, uint64_t timeout)
+{
+	double started = now_ms ();
+	VkResult result = real_wait_for_fences (device, count, fences, all, timeout);
+	slow_call ("vkWaitForFences", started, count);
+	return result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL timed_queue_submit (VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence)
+{
+	double started = now_ms ();
+	VkResult result = real_queue_submit (queue, count, submits, fence);
+	slow_call ("vkQueueSubmit", started, count);
+	return result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL timed_device_wait_idle (VkDevice device)
+{
+	double started = now_ms ();
+	VkResult result = real_device_wait_idle (device);
+	slow_call ("vkDeviceWaitIdle", started, 0);
+	return result;
+}
+
 static void fill (VkInstance instance)
 {
 	for (unsigned i = 0; i < sizeof VK_NAMES / sizeof *VK_NAMES; ++i)
@@ -627,6 +678,15 @@ static void fill (VkInstance instance)
 		PFN_vkVoidFunction f = dross_native_vkGetInstanceProcAddr (instance, VK_NAMES[i]);
 		if (f || instance)
 			*VK_POINTERS[i] = (void *)f;
+	}
+	if (instance && oscar_vk_vkWaitForFences && oscar_vk_vkQueueSubmit && oscar_vk_vkDeviceWaitIdle)
+	{
+		real_wait_for_fences = (PFN_vkWaitForFences)oscar_vk_vkWaitForFences;
+		real_queue_submit = (PFN_vkQueueSubmit)oscar_vk_vkQueueSubmit;
+		real_device_wait_idle = (PFN_vkDeviceWaitIdle)oscar_vk_vkDeviceWaitIdle;
+		oscar_vk_vkWaitForFences = (void *)timed_wait_for_fences;
+		oscar_vk_vkQueueSubmit = (void *)timed_queue_submit;
+		oscar_vk_vkDeviceWaitIdle = (void *)timed_device_wait_idle;
 	}
 }
 
