@@ -10,10 +10,12 @@ The phone runs until it is restarted: no cable, no session and no end. The hardw
 guarded operations keep only their deadlines (build_enchilada.py --normal-use, phone/WATCHDOG.md). Whenever a
 host is plugged in, dwc3d offers it the USB console (the kernel log) and a network (1209:0003), with Dropbear
 behind it on the phone's link-local address: the Unix side of unix/build.py --arch aarch64, which must have been
-run in this checkout. The image's own key for root is --out/phone-client:
+run in this checkout. Root logs in with the key the Mac keeps for that phone, the same for every image
+(~/.config/dross/oneplus-6t/phone-client for the 6T, oneplus-6 for the 6; made the first time, --authorized-key
+for another), and the phone makes its own host key on its first connection and keeps it on its disk:
 
-    python3 dross/phone/usb_host.py --key OUT/phone-client --out NEW.json --shell
-    python3 dross/desktop/tools/ship.py --host 'fe80::64:72ff:fe6f:7373%enN' --key OUT/phone-client PROGRAM
+    python3 dross/phone/usb_host.py --key ~/.config/dross/oneplus-6t/phone-client --out NEW.json --shell
+    python3 dross/desktop/tools/ship.py --host 'fe80::64:72ff:fe6f:7373%enN' --key ~/.config/dross/oneplus-6t/phone-client PROGRAM
 
 To restart it into Android from the Mac: python3 dross/phone/usb_console.py --restart, or `reboot` over SSH. To
 restart it into its fastboot screen: usb_console.py --fastboot, or `reboot bootloader` over SSH. Holding power for
@@ -140,6 +142,19 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+# The key root logs in with on each phone, which the Mac keeps across images.
+KEYS = {'enchilada': Path.home() / '.config/dross/oneplus-6', 'fajita': Path.home() / '.config/dross/oneplus-6t'}
+
+
+def client_key(board):
+    """The public key root logs in with on this phone (KEYS), made with its private half the first time."""
+    key = KEYS[board] / 'phone-client'
+    if not key.exists():
+        key.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', f'dross-{board}-root', '-f', str(key)], check=True)
+    return key.with_suffix('.pub')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--stock', type=Path, required=True, help='stock appended DTB')
@@ -157,6 +172,8 @@ def main():
     p.add_argument('--fresh-disk', action='store_true',
                    help="a test image whose disk starts empty: phone-modemd clears the userdata partition's file system "
                         'at boot and fsd formats it anew; everything on the disk is lost, at every boot of this image')
+    p.add_argument('--authorized-key', type=Path, metavar='PUB',
+                   help="the public key root logs in with (default: the phone's own in ~/.config/dross/oneplus-6{,t})")
     p.add_argument('--probe', type=int, metavar='SESSION_MS',
                    help='a test image: the probe watchdog, a USB session this long (10000..600000), then a reboot')
     a = p.parse_args()
@@ -186,6 +203,7 @@ def main():
     board = enchilada_dtb.board(fdt.parse(inputs['mainline'].read_bytes()))
     if board not in PANEL:
         p.error(f"no touch shell for {board}: the kernel's touch session knows the 6's and 6T's sensors only")
+    inputs['authorized-key'] = (a.authorized_key or client_key(board)).resolve()
     git = lambda *c: subprocess.check_output(['git', *c], cwd=REPO, text=True).strip()
     head, clean = git('rev-parse', 'HEAD'), git('status', '--porcelain') == ''
     out.mkdir(parents=True)
@@ -221,9 +239,9 @@ def main():
         run([*cargo, '-p', 'dross-serviced', '--target-dir', str(user)])
         run([*cargo, '-p', 'tcp6-relay', '--bin', 'tcp6-relay', '--target-dir', str(user)])
         run([*cargo, '-p', 'fsd', '--bin', 'fsd', '--target-dir', str(user)])
-        # BusyBox, Dropbear and this image's own host and client keys.
+        # BusyBox, Dropbear and root's authorized key; the phone makes its host key itself.
         import stage_unix
-        stage_unix.stage(unix, out)
+        stage_unix.stage(unix, out, inputs['authorized-key'])
         run([*cargo, '-p', 'phone-modemd', '--features', 'native', '--bin', 'phone-modemd', '--target-dir', str(user)])
         run([sys.executable, str(REPO / 'driver/wcn3990/tools/pack-board-data.py'), '--source', str(a.board_dir.resolve()),
              '--out', str(out / 'bdwlan.bundle')])

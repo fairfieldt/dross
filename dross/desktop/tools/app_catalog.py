@@ -611,8 +611,8 @@ def ship_problems(modules):
         problems.append('the desktop view has no `programs` rule')
     if not any(w[:2] == ['service', 'oscar-launcher'] and any(x.startswith('%shipped=') for x in w) for w in conf):
         problems.append('the launcher is not a service with a %shipped build')
-    # Dropbear itself, or desktop/oscar/sshd-loop.sh, which starts it whenever the network can take it.
-    if not any(w[0] == 'start' and any('dropbear' in x or 'sshd-loop' in x for x in w[1:4]) for w in conf):
+    # Dropbear, started by a line of its own or run as an init service.
+    if not any(w[0] in ('start', 'service') and any('dropbear' in x for x in w[1:4]) for w in conf):
         problems.append('no SSH (dropbear) for ship.py')
     root = root_files(modules.get('rootfs.tar'))
     if 'etc/dross-platform' not in root:

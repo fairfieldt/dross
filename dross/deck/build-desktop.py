@@ -1028,7 +1028,6 @@ def runtime_root(args, mesa):
                 tar.addfile(info)
             data('etc/dross-platform', desktop_graph.record(args.profile))
             data('usr/bin/open', (ROOT / 'desktop/oscar/open.sh').read_bytes(), 0o755)
-            data('etc/sshd-loop.sh', (ROOT / 'desktop/oscar/sshd-loop.sh').read_bytes(), 0o755)
             data('etc/booted-ok.sh', (ROOT / 'desktop/oscar/booted-ok.sh').read_bytes(), 0o755)
             data('usr/bin/close', (ROOT / 'desktop/oscar/close.sh').read_bytes(), 0o755)
             for name, path in desktop_graph.unix_tools('x86_64', OUT).items():

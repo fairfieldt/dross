@@ -222,7 +222,7 @@ if unix:
     import sys
     sys.path.insert(0, str(root / 'dross/phone'))
     import stage_unix
-    stage_unix.stage(unix, out)
+    stage_unix.stage(unix, out, check_keys=True)
     for name in ['unixd', 'unix-netd']:
         shutil.copyfile(inputs[name], out / name)
     # The console starts first and runs beside the rest; dwc3d signals `usbdone` when it has left the bus, and init
