@@ -1662,6 +1662,90 @@ echo relay-test: copied after the restart
         if result.returncode != 0:
             raise RuntimeError(f'{mode}: e2fsck: ' + result.stdout + result.stderr)
         print(f'ok provider-restart {mode}: read back, e2fsck clean', flush=True)
+    for mode in ('ramdiskd', 'ramdiskd-remount'):
+        ramdisk_restart(work / mode, mode, accel)
+
+
+def ramdisk_restart(run, mode, accel):
+    """ramdiskd as the restarted provider, on the shared block server (dross_rt::protocol::block). It runs as an init
+    service under a writable fsd that formats it, and `initctl restart ramdiskd` lands while a writer appends and syncs.
+    The stopping run hands its disk and window to the next, which serves fsd at once under a new generation. A RAM
+    disk ends with the boot, so the proof is within it: a file stored before the restart and one copied after it read
+    back exactly. `ramdiskd-remount`: block-relay %mode=fresh sits between them, and is restarted after ramdiskd, so
+    fsd gets ESTALE, drops everything it held and mounts again from what ramdiskd's memory holds (replaying the
+    journal): both files and the log must still read back. No host e2fsck: the disk never leaves the guest."""
+    root = run / 'disk-root'
+    (root / 'test').mkdir(parents=True)
+    payload = os.urandom(3 << 20)
+    (root / 'test/payload').write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    (root / 'test/writer.sh').write_text('''mkdir -p /ram/test
+echo ram-test: writing
+while :; do
+  date >> /ram/test/log 2>/dev/null; sync 2>/dev/null
+  sleep 0.05
+done
+''')
+    check = f'''for f in before copy; do
+  test "$(sha256sum /ram/test/$f | cut -d' ' -f1)" = "{digest}" || {{ echo ram-test: $f differs; exit 1; }}
+done
+test -s /ram/test/log || {{ echo ram-test: no log; exit 1; }}
+'''
+    remount = '''/usr/bin/initctl restart block-relay && echo ram-test: relay restarted
+i=0
+until touch /ram/test/probe2 2>/dev/null; do
+  i=$((i + 1)); [ $i -gt 300 ] && { echo ram-test: the disk never came back after the relay; exit 1; }
+  sleep 0.1
+done
+''' + check + 'echo ram-test: read back after the remount\n' if mode == 'ramdiskd-remount' else ''
+    (root / 'test/restart.sh').write_text(f'''mkdir -p /ram/test
+cp /disk/test/payload /ram/test/before && sync
+sleep 3
+/usr/bin/initctl restart ramdiskd && echo ram-test: restarted
+i=0
+until touch /ram/test/probe 2>/dev/null; do
+  i=$((i + 1)); [ $i -gt 300 ] && {{ echo ram-test: the disk never came back; exit 1; }}
+  sleep 0.1
+done
+cp /disk/test/payload /ram/test/copy && sync
+{check}echo ram-test: read back after the restart
+{remount}''')
+    image = run / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(root)], check=True,
+                   stdout=subprocess.DEVNULL)
+    modules = [('ramdiskd', NATIVE / 'ramdiskd')]
+    conf = ('channel disk\nchannel ramblock\nchannel fsready\nchannel ramready\nmount root /disk\nmount ram /ram\n'
+            + VIRTIOD.format(extra='@disk=disk')
+            + 'native fsd @disk=block @root=service @fsready=ready\nrequire fsready 60000 7265616479\n'
+            + 'service ramdiskd @ramblock=disk %megabytes=64\n')
+    ram_fsd = 'native fsd @{}=block @ram=service @ramready=ready %writable=1 %format=1 %uuid=0f5ca7d1-5c00-4d15-8000-72616d646b31\n'
+    if mode == 'ramdiskd-remount':
+        conf = conf.replace('channel ramblock\n', 'channel ramblock\nchannel relayed\n')
+        conf += 'service block-relay @ramblock=upstream @relayed=client %mode=fresh\n' + ram_fsd.format('relayed')
+        modules.append(('block-relay', NATIVE / 'block-relay'))
+    else:
+        conf += ram_fsd.format('ramblock')
+    conf += ('require ramready 60000 7265616479\nstart /bin/busybox sh /disk/test/writer.sh\n'
+             'check /bin/busybox 0 sh /disk/test/restart.sh\nreboot\n')
+    guest = Guest(run, conf, disk=image, accel=accel, modules=modules)
+    try:
+        guest.finish(180)
+    finally:
+        guest.close()
+    shutil.copy(guest.log, run / 'restart.log')
+    output = bytes(guest.output)
+    needed = [b'ram-test: writing', b'ram-test: restarted', b'ramdiskd: run 1 stopped; the disk goes to the next run',
+              b"ramdiskd: run 2, generation 0x200000001, 64 MiB: the last run's disk and window",
+              b'ram-test: read back after the restart']
+    if mode == 'ramdiskd-remount':
+        needed += [b'ram-test: relay restarted', b'window asked for again, mounted again', b'ram-test: read back after the remount']
+    for line in needed:
+        if line not in output:
+            raise RuntimeError(f'{mode}: no {line.decode()!r}; see {run}/restart.log')
+    if b'window asked for again' in output and mode == 'ramdiskd':
+        raise RuntimeError(f'{mode}: fsd mounted again, though ramdiskd handed its window over; see {run}/restart.log')
+    print(f'ok provider-restart {mode}: stored before and after the restart, read back'
+          + (' after a remount from the device' if mode == 'ramdiskd-remount' else ''), flush=True)
 
 
 def failed_mount(work, accel):
