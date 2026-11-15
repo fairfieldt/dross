@@ -1,5 +1,11 @@
 //! Filesystem RPC for userspace fsd. The wire format and writable limits are
 //! documented in user/fsd/README.md. Requests are serialized per mount.
+//!
+//! fsd runs as an init `service`, and init keeps the mount channel open across its runs. A run that stops hands its
+//! open files and mapped memory to the next, so nothing here notices. A run that starts without that handoff (the one
+//! before crashed) writes RESET on the mount channel first: what was kept from the old run is dropped, and BARRIER
+//! tells whether the request outstanding then was answered or lost with the run that read it (EIO). An open file or a
+//! mapping from a run that has gone answers ESTALE.
 use super::*;
 use crate::{
     ipc::{ChannelEnd, Message},
@@ -28,6 +34,33 @@ pub struct Mount {
     asked_native: core::sync::atomic::AtomicBool,
     /// Whether the server has answered. init registers a `mount` line long before its server starts.
     served: core::sync::atomic::AtomicBool,
+    /// BARRIER's numbers, never repeated on this mount.
+    barriers: AtomicU64,
+}
+/// fsd's RESET (user/fsd/src/restart.rs), first on the mount channel from a run that started without the last one's
+/// handoff, and BARRIER's answer: `i64` marker (a reply's status is never positive), `u64`.
+const RESET: i64 = i64::from_le_bytes(*b"fsdreset");
+const BARRIER: i64 = i64::from_le_bytes(*b"barrier!");
+const BARRIER_OP: u32 = 22;
+fn marker(reply: &Message) -> Option<(i64, u64)> {
+    let b = reply.bytes.get(..16).filter(|_| reply.bytes.len() == 16)?;
+    let status = i64::from_le_bytes(b[..8].try_into().unwrap());
+    (status > 0).then(|| (status, u64::from_le_bytes(b[8..].try_into().unwrap())))
+}
+/// A channel's peer gone means the server's run has: the request (and the file it named) is stale.
+fn write_error(error: (dross_abi::Error, Message)) -> Errno {
+    if error.0 == dross_abi::Error::PeerClosed { ESTALE } else { EIO }
+}
+fn read_error(error: crate::ipc::ReadError) -> Errno {
+    match error {
+        crate::ipc::ReadError::PeerClosed => ESTALE,
+        crate::ipc::ReadError::Wait(crate::sched::WaitError::TimedOut) => EAGAIN,
+        _ => EIO,
+    }
+}
+fn status(reply: Message) -> Result<Message, Errno> {
+    let status = reply.bytes.get(..8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).ok_or(EIO)?;
+    if status < 0 { Err(-status) } else { Ok(reply) }
 }
 /// How long a request waits for the first answer from a server. A server that has started has long answered the
 /// question `Mount::new` left it; one that hasn't may not start for minutes, and its caller couldn't even be killed
@@ -41,6 +74,8 @@ struct Contents {
     inode: [AtomicU64; 64],
     /// The server's count of what native programs changed, a page it updates (null until it has been asked for it).
     native: core::sync::atomic::AtomicPtr<AtomicU64>,
+    /// A file's channel was found closed: fsd's run may have gone, and the mount is asked once before more is kept.
+    suspect: core::sync::atomic::AtomicBool,
 }
 impl Contents {
     fn of(&self, inode: u64) -> u64 {
@@ -125,11 +160,18 @@ impl OpenFile {
     pub fn endpoint(&self) -> Arc<ChannelEnd> {
         self.endpoint.clone()
     }
+    /// Whether the run of fsd that opened this still serves it. A stop hands it to the next run; a crash doesn't.
+    pub fn alive(&self) -> bool {
+        self.endpoint.readiness() & 16 == 0
+    }
 
     fn rpc(&self, request: Vec<u8>) -> Result<Message, Errno> {
         let change = !matches!(request.get(..4), Some([1 | 3, 0, 0, 0]));
         let contents = matches!(request.get(..4), Some([2 | 4, 0, 0, 0]));
         let reply = rpc(&self.endpoint, &self.busy, request, Vec::new());
+        if reply.as_ref().err() == Some(&ESTALE) {
+            self.contents.suspect.store(true, Ordering::Release);
+        }
         if change {
             self.changes.fetch_add(1, Ordering::Release);
         }
@@ -309,7 +351,7 @@ impl OpenFile {
             loop {
                 let mut reply = endpoint
                     .read_transaction(dross_abi::MSG_BYTES, 1, u64::MAX)
-                    .map_err(|_| 5)?;
+                    .map_err(read_error)?;
                 let status = reply
                     .bytes
                     .get(..8)
@@ -370,16 +412,8 @@ fn rpc(
         let _guard = Guard(busy);
         endpoint
             .write(Message::new(request, handles))
-            .map_err(|_| 5)?;
-        let reply = endpoint
-            .read_reply(dross_abi::MSG_BYTES, 1, u64::MAX)
-            .map_err(|_| 5)?;
-        let status = reply
-            .bytes
-            .get(..8)
-            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
-            .ok_or(5)?;
-        if status < 0 { Err(-status) } else { Ok(reply) }
+            .map_err(write_error)?;
+        status(endpoint.read_reply(dross_abi::MSG_BYTES, 1, u64::MAX).map_err(read_error)?)
     })
 }
 
@@ -414,11 +448,13 @@ impl Mount {
                 any: AtomicU64::new(0),
                 inode: [const { AtomicU64::new(0) }; 64],
                 native: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+                suspect: core::sync::atomic::AtomicBool::new(false),
             }),
             asked_native: core::sync::atomic::AtomicBool::new(false),
             views: Mutex::new(alloc::collections::BTreeMap::new()),
             mapped_writable: Mutex::new(alloc::collections::BTreeSet::new()),
             served: core::sync::atomic::AtomicBool::new(false),
+            barriers: AtomicU64::new(1),
         });
         // Asked now, whether it writes, so the answer is waiting by the time anything looks. Unasked, requests report
         // the channel's error as they always have.
@@ -440,18 +476,87 @@ impl Mount {
             if self.served.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let reply = match self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, deadline) {
+            let reply = match self.answer(deadline) {
                 Ok(reply) => reply,
-                Err(crate::ipc::ReadError::Wait(_)) => return Err(EAGAIN),
-                Err(_) => return Err(5),
+                Err(EAGAIN) => return Err(EAGAIN),
+                Err(e) => return Err(e),
             };
-            if reply.bytes.get(..8).is_some_and(|b| i64::from_le_bytes(b.try_into().unwrap()) >= 0) {
+            // None: the question went with a run of fsd that had read it; `writable` asks again.
+            if let Some(reply) = reply
+                && reply.bytes.get(..8).is_some_and(|b| i64::from_le_bytes(b.try_into().unwrap()) >= 0)
+            {
                 self.mode
                     .store(if reply.bytes.get(8) == Some(&1) { 2 } else { 1 }, Ordering::Release);
             }
             self.served.store(true, Ordering::Release);
             Ok(())
         })
+    }
+    /// One request on the mount channel and its reply, one at a time.
+    fn call(&self, request: Vec<u8>, handles: Vec<Entry>) -> Result<Message, Errno> {
+        super::vfs::outside_namespace(|| {
+            self.busy
+                .wait_uninterruptible(u64::MAX, |v| (!*v).then(|| *v = true))
+                .map_err(|_| EINTR)?;
+            let _guard = Guard(&self.busy);
+            self.endpoint.write(Message::new(request, handles)).map_err(write_error)?;
+            // Lost with the run of fsd that read it: whether it was done, nobody can say.
+            status(self.answer(u64::MAX)?.ok_or(EIO)?)
+        })
+    }
+    /// The reply to the request outstanding on the mount channel, by `deadline` (EAGAIN), with `busy` held. None if
+    /// it went with a run of fsd that read it and never answered.
+    fn answer(&self, deadline: u64) -> Result<Option<Message>, Errno> {
+        loop {
+            let reply = self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, deadline).map_err(read_error)?;
+            match marker(&reply) {
+                Some((RESET, generation)) => return self.settle(generation),
+                // An earlier BARRIER's answer, after its run went: nothing waits for it.
+                Some(_) => continue,
+                None => return Ok(Some(reply)),
+            }
+        }
+    }
+    /// A run of fsd started without the last one's handoff (RESET, with its generation). Nothing kept from the server
+    /// is trusted again, and BARRIER, answered after everything read before it, shows whether the request outstanding
+    /// has an answer coming: Some if it came, None if it was lost. Another RESET meanwhile starts this again.
+    fn settle(&self, mut generation: u64) -> Result<Option<Message>, Errno> {
+        let mut answer = None;
+        'run: loop {
+            crate::println!("vfs: device {}: fsd run {} started without the last one's handoff; dropping what it served", self.device, generation >> 32);
+            self.forget();
+            let nonce = self.barriers.fetch_add(1, Ordering::Relaxed);
+            let mut request = BARRIER_OP.to_le_bytes().to_vec();
+            request.extend_from_slice(&nonce.to_le_bytes());
+            self.endpoint.write(Message::new(request, Vec::new())).map_err(write_error)?;
+            loop {
+                let reply = self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, u64::MAX).map_err(read_error)?;
+                match marker(&reply) {
+                    Some((RESET, next)) => {
+                        generation = next;
+                        continue 'run;
+                    }
+                    Some((BARRIER, n)) if n == nonce => return Ok(answer),
+                    Some(_) => {}
+                    None => answer = answer.or(Some(reply)),
+                }
+            }
+        }
+    }
+    /// What was kept from a run of fsd that has gone: counts move on, views go, the native count is asked for again
+    /// (the dead run's page stays mapped and counts no more).
+    fn forget(&self) {
+        self.changes.fetch_add(1, Ordering::Release);
+        self.removals.fetch_add(1, Ordering::Release);
+        self.contents.changed(0);
+        self.asked_native.store(false, Ordering::Release);
+        self.views.lock().clear();
+    }
+    /// After a file's channel was found closed: one question on the mount, which finds a RESET if there is one.
+    fn check_run(&self) {
+        if self.contents.suspect.swap(false, Ordering::AcqRel) && self.served.load(Ordering::Acquire) {
+            let _ = self.call(11u32.to_le_bytes().to_vec(), Vec::new());
+        }
     }
     fn ready_soon(&self) -> Result<(), Errno> {
         self.ready(time::now_ns().saturating_add(FIRST_ANSWER_NS))
@@ -465,7 +570,7 @@ impl Mount {
         let contents = matches!(request.get(..4), Some([4 | 5, 0, 0, 0]));
         let removal = matches!(request.get(..4), Some([6 | 7, 0, 0, 0]));
         self.ready_soon()?;
-        let reply = rpc(&self.endpoint, &self.busy, request, Vec::new());
+        let reply = self.call(request, Vec::new());
         if change {
             self.changes.fetch_add(1, Ordering::Release);
         }
@@ -478,6 +583,7 @@ impl Mount {
         reply
     }
     pub fn changes(&self) -> u64 {
+        self.check_run();
         self.ask_native();
         self.changes.load(Ordering::Acquire).wrapping_add(self.contents.native())
     }
@@ -509,12 +615,7 @@ impl Mount {
         let mut req = 14u32.to_le_bytes().to_vec();
         req.extend_from_slice(&(flags & 3).to_le_bytes());
         req.extend_from_slice(path.as_bytes());
-        rpc(
-            &self.endpoint,
-            &self.busy,
-            req,
-            alloc::vec![Entry::new(Object::Channel(b))],
-        )?;
+        self.call(req, alloc::vec![Entry::new(Object::Channel(b))])?;
         Ok(Arc::new(OpenFile {
             endpoint,
             busy: WaitCell::new(false),
@@ -533,16 +634,14 @@ impl Mount {
         write: bool,
         file: &OpenFile,
     ) -> Result<Arc<Memory>, Errno> {
-        let told = if let Some((view, told)) = self.views.lock().get(&inode) {
-            if let Some(m) = view
-                .upgrade()
-                .filter(|m| m.size() >= need && (*told || !write))
-            {
-                return Ok(m);
-            }
-            *told && view.strong_count() != 0
-        } else {
-            false
+        // A view whose run of fsd has gone is not used again: its memory is no longer the file's.
+        let told = match self.views.lock().get(&inode) {
+            Some((view, told)) => match view.upgrade().filter(|m| m.file().is_none_or(|f| f.alive())) {
+                Some(m) if m.size() >= need && (*told || !write) => return Ok(m),
+                Some(_) => *told,
+                None => false,
+            },
+            None => false,
         };
         if write {
             // Before the server may hand out the memory, so a read that races with this sees it or asks the server.
@@ -563,7 +662,7 @@ impl Mount {
         let views = self.views.lock();
         let (view, told) = views.get(&inode)?;
         view.upgrade()
-            .filter(|m| m.size() >= need)
+            .filter(|m| m.size() >= need && m.file().is_none_or(|f| f.alive()))
             .map(|m| (m, *told))
     }
     pub fn info(&self, path: &str) -> Result<Info, Errno> {
@@ -726,12 +825,7 @@ impl Mount {
                 return Ok(());
             }
             let (endpoint, server) = ChannelEnd::try_pair().map_err(|_| 12)?;
-            match rpc(
-                &self.endpoint,
-                &self.busy,
-                21u32.to_le_bytes().to_vec(),
-                alloc::vec![Entry::new(Object::Channel(server))],
-            ) {
+            match self.call(21u32.to_le_bytes().to_vec(), alloc::vec![Entry::new(Object::Channel(server))]) {
                 // As SYNC did, through rpc.
                 Ok(_) => self.changes.fetch_add(1, Ordering::Release),
                 // An fsd from before this request: the sync holds up the mount.
@@ -740,7 +834,7 @@ impl Mount {
             };
             let reply = endpoint
                 .read_transaction(dross_abi::MSG_BYTES, 0, u64::MAX)
-                .map_err(|_| 5)?;
+                .map_err(read_error)?;
             let status = reply
                 .bytes
                 .get(..8)
@@ -761,10 +855,23 @@ impl Mount {
             self.endpoint
                 .write(Message::new(19u32.to_le_bytes().to_vec(), Vec::new()))
                 .map_err(|_| 5)?;
-            let reply = self
-                .endpoint
-                .read_reply(dross_abi::MSG_BYTES, 1, deadline)
-                .map_err(|_| 5)?;
+            // A new run of fsd may have read UNMOUNT, or its predecessor did and went: asked again, the first
+            // answer is one run's, and that run ends having unmounted. A run that unmounts answers no BARRIER.
+            let reply = loop {
+                let reply = self
+                    .endpoint
+                    .read_reply(dross_abi::MSG_BYTES, 1, deadline)
+                    .map_err(|_| 5)?;
+                match marker(&reply) {
+                    Some((RESET, _)) => {
+                        self.endpoint
+                            .write(Message::new(19u32.to_le_bytes().to_vec(), Vec::new()))
+                            .map_err(|_| 5)?;
+                    }
+                    Some(_) => {}
+                    None => break reply,
+                }
+            };
             let status = reply
                 .bytes
                 .get(..8)
@@ -854,12 +961,7 @@ impl Mount {
             let (endpoint, server) = ChannelEnd::try_pair().map_err(|_| 12)?;
             let mut req = 17u32.to_le_bytes().to_vec();
             req.extend_from_slice(path.as_bytes());
-            match rpc(
-                &self.endpoint,
-                &self.busy,
-                req,
-                alloc::vec![Entry::new(Object::Channel(server))],
-            ) {
+            match self.call(req, alloc::vec![Entry::new(Object::Channel(server))]) {
                 Ok(_) => {}
                 // An fsd from before this request: one read, holding up the mount.
                 Err(22) => {
@@ -871,7 +973,7 @@ impl Mount {
             }
             let reply = endpoint
                 .read_transaction(dross_abi::MSG_BYTES, 1, u64::MAX)
-                .map_err(|_| 5)?;
+                .map_err(read_error)?;
             let status = reply
                 .bytes
                 .get(..8)

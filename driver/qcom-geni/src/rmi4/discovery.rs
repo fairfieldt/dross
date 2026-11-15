@@ -137,7 +137,54 @@ pub struct Discovery {
     pub objects: u8,
 }
 
-/// Extract the immutable page0 functions already read by cold5. There is no new
+/// What `identify` read: page 0's first PDT entries (at most four, ending at the
+/// first empty one), F01's device status and its eight-byte product identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub descriptors: [[u8; 6]; 4],
+    pub count: usize,
+    pub status: u8,
+    pub product: [u8; 8],
+}
+
+/// The sensor's identity, read after its reset: page 0 selected, at most four
+/// page-0 PDT entries, F01 status and the R11 product query at QueryBase+11.
+/// Only the page select and read pointers are written; no F01 command, F12
+/// configuration, calibration or firmware action.
+pub fn identify<B: I2c>(bus: &mut B) -> Result<Identity> {
+    bus.write(0x20, &[0xff, 0])?;
+    let mut result = Identity { descriptors: [[0; 6]; 4], count: 0, status: 0, product: [0; 8] };
+    let mut f01 = None;
+    for (i, offset) in [0xe9, 0xe3, 0xdd, 0xd7].into_iter().enumerate() {
+        bus.write_read(0x20, &[offset], &mut result.descriptors[i])?;
+        let d = result.descriptors[i];
+        result.count = i + 1;
+        if d[5] == 0 || d[5] == 0xff {
+            break;
+        }
+        if d[5] == 1 && f01.replace(d).is_some() {
+            return Err(Error::Malformed);
+        }
+    }
+    let d = f01.ok_or(Error::Unsupported)?;
+    let start = d[0].checked_add(11).filter(|&p| p <= 247).ok_or(Error::Malformed)?;
+    if d[3] == 0xff {
+        return Err(Error::Malformed);
+    }
+    let mut status = [0];
+    bus.write_read(0x20, &[d[3]], &mut status)?;
+    result.status = status[0];
+    if result.status & 0x40 != 0 || result.status & 15 > 1 {
+        return Err(Error::DeviceReset);
+    }
+    bus.write_read(0x20, &[start], &mut result.product)?;
+    if result.product.iter().all(|&b| b == 0) || result.product.iter().all(|&b| b == 0xff) {
+        return Err(Error::Malformed);
+    }
+    Ok(result)
+}
+
+/// Extract the immutable page0 functions `identify` read. There is no new
 /// PDT walk, page scan or literal reconstruction of live FIFO/controller state.
 pub fn retained_functions(pdt: &[[u8; 6]], product: &[u8; 8]) -> Result<Functions> {
     if product != b"S3706B\0\0" || pdt.is_empty() || pdt.len() > 4 {

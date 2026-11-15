@@ -146,3 +146,47 @@ fn failure_diagnostics_preserve_only_already_read_metadata_without_extra_wire_io
     assert_eq!(&trace.control8[..4], &[0, 0, 1, 0]);
     assert_eq!(trace.control20_bytes, 0);
 }
+
+/// The identity wire of a freshly reset S3706B: page 0's PDT (F34, F01, F12, end), F01 status 0x81 and its product.
+fn identity_bus() -> (Bus, Rc<RefCell<Wire>>) {
+    let w = Rc::new(RefCell::new(Wire::default()));
+    {
+        let mut v = w.borrow_mut();
+        for (a, b) in [
+            (0xe9, vec![0x23, 0, 0x0c, 0, 0x41, 0x34]),
+            (0xe3, vec![0x2b, 0x22, 0x0d, 6, 1, 1]),
+            (0xdd, vec![0x4a, 0, 0x13, 8, 1, 0x12]),
+            (0xd7, vec![0; 6]),
+            (6, vec![0x81]),
+            (0x36, b"S3706B\0\0".to_vec()),
+        ] {
+            v.packets.insert((a, b.len()), b);
+        }
+    }
+    (Bus(w.clone()), w)
+}
+#[test]
+fn identity_reads_the_pdt_status_and_product_after_selecting_page_zero_only() {
+    let (mut bus, w) = identity_bus();
+    let id = identify(&mut bus).unwrap();
+    assert_eq!((id.count, id.status, &id.product), (4, 0x81, b"S3706B\0\0"));
+    assert_eq!(retained_functions(&id.descriptors[..id.count], &id.product).unwrap().f12.query, 0x4a);
+    assert_eq!(w.borrow().writes, [vec![0xff, 0]]);
+    assert_eq!(w.borrow().reads, [(0xe9, 6), (0xe3, 6), (0xdd, 6), (0xd7, 6), (6, 1), (0x36, 8)]);
+}
+#[test]
+fn identity_refuses_a_missing_f01_a_faulted_status_and_a_blank_product() {
+    let (mut bus, w) = identity_bus();
+    w.borrow_mut().packets.insert((0xe3, 6), vec![0; 6]);
+    assert_eq!(identify(&mut bus), Err(Error::Unsupported));
+    for status in [0x41, 0x86] {
+        let (mut bus, w) = identity_bus();
+        w.borrow_mut().packets.insert((6, 1), vec![status]);
+        assert_eq!(identify(&mut bus), Err(Error::DeviceReset));
+    }
+    for blank in [[0u8; 8], [0xff; 8]] {
+        let (mut bus, w) = identity_bus();
+        w.borrow_mut().packets.insert((0x36, 8), blank.to_vec());
+        assert_eq!(identify(&mut bus), Err(Error::Malformed));
+    }
+}

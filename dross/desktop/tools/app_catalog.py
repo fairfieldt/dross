@@ -591,7 +591,7 @@ def ship_problems(modules):
     launcher as a service a shipped build replaces, SSH, and the root's /oscar and /etc/dross-platform."""
     conf = [line.split() for line in modules.get('init.conf', b'').decode(errors='replace').splitlines() if line.strip()]
     problems = []
-    if not any(w[:2] == ['native', 'fsd'] and any(x.startswith('%programs-root=') for x in w) for w in conf):
+    if not any(w[:2] in (['native', 'fsd'], ['service', 'fsd']) and any(x.startswith('%programs-root=') for x in w) for w in conf):
         problems.append('fsd serves no programs folder (%programs-root)')
     if not any(w[0] == 'broker' and any(x.startswith('%rules/desktop=') and 'programs:' in x for x in w) for w in conf):
         problems.append('the desktop view has no `programs` rule')
