@@ -133,6 +133,11 @@ impl Modem {
         ufsd::rfsa::Inputs::with_firmware(boot, placeholder).is_some()
     }
 
+    /// Whether the modem has been started this boot: TrustZone starts it once, and a later run can't start it again.
+    pub fn started(&self) -> bool {
+        matches!(self.phase, Phase::Starting { .. } | Phase::Up { .. })
+    }
+
     /// One turn of the owner's loop. Returns true while the modem needs serving
     /// often (a session is running or starting).
     pub fn pump(&mut self, now: u64) -> bool {

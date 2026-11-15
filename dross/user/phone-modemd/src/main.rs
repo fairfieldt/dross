@@ -48,6 +48,14 @@ fn main(handle: Handle) -> i32 {
     };
     let mut controller = Controller::new(modem);
     loop {
+        if service.stop_requested() {
+            if controller.backend().started() {
+                // TrustZone started the modem for this process's session, which can't be handed to another run yet:
+                // the modem and location stay down until the phone restarts.
+                println!("modemd: stopping with the modem started; its session can't pass to the next run");
+            }
+            return 0;
+        }
         server.poll(&mut controller);
         let busy = controller.backend().pump(sys::clock());
         // While a session runs or the modem starts, step about every 25 ms; an idle

@@ -68,6 +68,10 @@ def stage(unix, out):
     kmsg = out / 'kmsg'
     subprocess.run([str(HERE.parent / 'unix/cc'), '-O2', '-static', str(HERE.parent / 'unix/probe/kmsg.c'), '-o', str(kmsg)],
                    env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    # init's control for a root shell (unix/probe/initctl.c): ship.py --restart and `initctl restart NAME` need it.
+    initctl = out / 'initctl'
+    subprocess.run([str(HERE.parent / 'unix/cc'), '-O2', '-static', str(HERE.parent / 'unix/probe/initctl.c'), '-o', str(initctl)],
+                   env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     # ufsd's GPT survey of every UFS logical unit, for a root shell (unix/probe/ufs-survey.c).
     survey = out / 'ufs-survey'
     subprocess.run([str(HERE.parent / 'unix/cc'), '-O2', '-static', str(HERE.parent / 'unix/probe/ufs-survey.c'), '-o', str(survey)],
@@ -86,6 +90,7 @@ def stage(unix, out):
             data('usr/sbin/' + binary, (dropbear / binary).read_bytes(), 0o755, elf=True)
         data('usr/bin/kmsg', kmsg.read_bytes(), 0o755, elf=True)
         data('usr/bin/ufs-survey', survey.read_bytes(), 0o755, elf=True)
+        data('usr/bin/initctl', initctl.read_bytes(), 0o755, elf=True)
         data('etc/phone-hostkey', host.read_bytes(), 0o600)
         data('etc/phone-client', client.read_bytes(), 0o600)
         data('root/.ssh/authorized_keys', (out / 'phone-client.pub').read_bytes(), 0o600)
