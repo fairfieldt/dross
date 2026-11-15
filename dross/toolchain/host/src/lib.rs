@@ -24,6 +24,15 @@ pub fn files(
 ) -> Result<dross_rt::protocol::filesystem::Directory, dross_rt::protocol::filesystem::FileError> {
     files::connection(deadline)
 }
+/// Makes a file the system picker gave (an endpoint, PROTOCOL_FILE) readable by path, and writable if `writable`: the
+/// path it returns, `/picked/N/NAME`, opens it, and nothing else of the user's is reachable that way.
+pub fn add_picked(
+    file: dross_rt::owned::OwnedHandle,
+    name: &str,
+    writable: bool,
+) -> Result<alloc::string::String, dross_rt::protocol::filesystem::FileError> {
+    files::add_picked(file, name, writable)
+}
 pub fn has_wall_clock() -> bool {
     BOOT_EPOCH.load(core::sync::atomic::Ordering::Acquire) != 0
 }

@@ -131,6 +131,12 @@ fn main() {
             .expect("open browser window");
     let chrome = oscar_browser_shell::chrome::Chrome::new(text, oscar_intl::Intl::new(&["en"]))
         .expect("browser controls");
+    // The system picker (oscar_file_chooser), where the launcher gives it: a page's file input asks it for a file.
+    let picker = boot.handles.iter().position(|(name, _)| name == oscar_file_chooser::BOOTSTRAP).map(|at| {
+        // SAFETY: removing the received attachment transfers its unique ownership.
+        let channel = unsafe { dross_rt::owned::OwnedHandle::from_raw(boot.handles.swap_remove(at).1) };
+        oscar_file_chooser::client::Picker::new(channel)
+    });
     let result = runtime::run(
         engine::Config {
             options,
@@ -143,6 +149,7 @@ fn main() {
         hold,
         &mut control,
         fonts,
+        picker,
     );
     // run retains worker custody until actual Servo/JSEngine/context destruction
     // and join, on both success and controlled UI/queue failures.

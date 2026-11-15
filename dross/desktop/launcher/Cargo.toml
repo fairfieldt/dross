@@ -7,7 +7,7 @@ description = "Type a program's name to start it"
 
 [features]
 # The native program. It holds the program images and hands the window server new connections.
-native = ["dep:dross-rt", "dep:dross-abi", "dross-rt/runtime", "dep:oscar-ui-native", "dep:oscar-text-native", "dep:oscar-desktop-native", "dep:oscar-desktop", "dep:oscar-settingsd", "oscar-settingsd/client", "dep:oscar-resources", "oscar-resources/client"]
+native = ["dep:dross-rt", "dep:dross-abi", "dross-rt/runtime", "dep:oscar-ui-native", "dep:oscar-text-native", "dep:oscar-desktop-native", "dep:oscar-desktop", "dep:oscar-settingsd", "oscar-settingsd/client", "dep:oscar-resources", "oscar-resources/client", "dep:oscar-file-chooser"]
 
 [dependencies]
 oscar-ui = { path = "../ui" }
@@ -21,6 +21,7 @@ oscar-desktop = { path = "../core", optional = true }
 oscar-desktop-native = { path = "../native", optional = true }
 oscar-settingsd = { path = "../settingsd", optional = true }
 oscar-resources = { path = "../resources", optional = true }
+oscar-file-chooser = { path = "../file-chooser", optional = true }
 
 [build-dependencies]
 oscar-msgc = { path = "../msgc" }
