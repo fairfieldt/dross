@@ -322,7 +322,11 @@ and ramdiskd's own restart, which hands its disk and window over.
 
 A provider implements this once through `dross_rt::protocol::block::Server`: it supplies a `Device` (geometry, blocks
 between the window and the device, flush) and a window, adopted from its last run or new; the server answers every op,
-GENERATION from `Service::generation`, and ESTALE until INFO for a new window. ramdiskd runs on it.
+GENERATION from `Service::generation`, and ESTALE until INFO for a new window. ramdiskd, virtiod, nvmed, apple-ans,
+rv-storage and sdhcid run on it. ufsd answers the same way from its own server (its library is tested without
+dross-rt), and usbd's storage from its driver. A restarted apple-ans serves no disk: INFO and everything but GENERATION
+and RESET answer ESTALE. `test-virtio.py provider-restart virtiod` restarts virtiod itself, as a disks-only `service`
+line, under a writer.
 
 `usbd %block-start=N %block-count=N` delegates only that physical block range.
 Both values are required; count must be nonzero and the range must fit the device.

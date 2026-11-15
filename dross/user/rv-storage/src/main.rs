@@ -29,7 +29,9 @@ fn run(boot: &Bootstrap) -> i32 {
         Err(()) => { println!("rv-storage: invalid write range"); return 1; },
     }
     if let Some(ch) = boot.handle("block") {
-        let mut service = BlockService::new(card, ch, view).expect("block service");
+        let run = dross_rt::service::Service::from(boot).start();
+        let mut service = BlockService::of_run(card, ch, view, run).expect("block service");
+        println!("rv-storage: serving, run {run}, generation {:#x}", service.generation());
         let wake = sys::notify_create().expect("block notification");
         sys::channel_bind(ch, wake, 1).expect("block wake");
         let result = loop {

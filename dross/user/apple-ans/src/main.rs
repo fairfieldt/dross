@@ -12,6 +12,10 @@
 //! dross partition. More clients take numbered keys, each with its own channel and window: `@x=block2
 //! %partition2=GUID %writable2=1`, up to block4; those must name a partition.
 //!
+//! Each client is answered by the shared block server (dross_rt::protocol::block): GENERATION numbered with
+//! Service::generation, RESET (the window goes again with the next INFO), and ESTALE until INFO for a window the
+//! client doesn't hold yet.
+//!
 //! As an init `service` (DRIVER-RESTART.md): a stop flushes every writable client and hands the next run the
 //! coprocessor and controller still running, with everything they and the clients hold: the controller's control and
 //! window memory and queue state, RTKit's session and buffers (still allowed through their SART entries) and each
@@ -19,20 +23,22 @@
 //! coprocessor this driver has slept and halted doesn't start again: #293), so every client keeps the window it has
 //! mapped and its next request is served; GENERATION reports each run's number, so a client that asks sees the new
 //! run. A run started without that handoff (the last run died, or the handoff was refused) serves nothing: it answers
-//! every request with ESTALE and touches no hardware, as a client still holding the dead run's window must not write
+//! GENERATION with its own run's number and RESET as any provider, and everything else, INFO included, with ESTALE, and
+//! touches no hardware, as a client still holding the dead run's window must not write
 //! through it (#252), and the next boot serves again.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use apple_rtkit::{DmaAllocator, Rtkit};
-use dross_abi::{io, rights, vm};
-use dross_rt::{Error, Handle, bootstrap::Bootstrap, pci::DmaBuffer, println, sys};
+use dross_abi::{io, vm};
+use dross_rt::protocol::block::{self, Geometry, Server};
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, pci::DmaBuffer, println, service::Service, sys};
 use nvmed::{
     controller::{APPLE_CONTROL_BYTES, APPLE_REGISTER_BYTES, Controller, Hw, Memory},
     partition,
     sart::{self, Sart},
-    service::{Reply, Service},
+    service::View,
 };
 use sha2::{Digest, Sha256};
 dross_rt::main!(main);
@@ -46,8 +52,6 @@ const POWER_ON: u16 = 0x20;
 const POWER_QUIESCED: u16 = 0x10;
 const POWER_SLEEP: u16 = 0x01;
 const IDLE_MS: u64 = 1_000;
-/// What a restarted run answers: the window and disk the client holds belong to a run that has gone.
-const ESTALE: i64 = -116;
 /// The handoff's layout, so a run never reads another build's as its own.
 const HANDOFF_VERSION: u64 = 2;
 /// RTKit's buffers, as this run allocated or took them: (memory, bus address, bytes). Handed to the next run.
@@ -148,7 +152,7 @@ fn take(reader: &mut dross_rt::service::Reader) -> Option<Taken> {
 /// Hands the running coprocessor and controller to the next run (`take`), touching neither: no shutdown, no sleep. False
 /// if there is nothing to hand over (the controller isn't running, or RTKit has messages queued) or init refused it; the
 /// caller then stops the hardware as at exit, and the next run serves nothing.
-fn hand_over(run: &dross_rt::service::Service, controller: &Controller<Ans>, control: &DmaBuffer, window: &DmaBuffer,
+fn hand_over(run: &Service, controller: &Controller<Ans>, control: &DmaBuffer, window: &DmaBuffer,
              clients: &[(u64, Handle, u64, usize)]) -> bool {
     let Some(words) = controller.hand_over() else { return false };
     let mut writer = dross_rt::service::Writer::default();
@@ -314,7 +318,7 @@ fn check(controller: &mut Controller<Ans>) -> Result<String, String> {
 }
 
 fn run(boot: &Bootstrap) -> (i32, String) {
-    let mut run = dross_rt::service::Service::from(boot);
+    let mut run = Service::from(boot);
     let fail = |what: &str, error: Error| (1, format!("{what}: {error:?}"));
     let (Ok(coprocessor), Ok(nvme), Ok(sart_at)) = (map(boot, "coprocessor"), map(boot, "nvme"), map(boot, "sart")) else {
         return (1, String::from("missing ANS register grants"));
@@ -412,11 +416,9 @@ fn run(boot: &Bootstrap) -> (i32, String) {
             Err(line) => line,
         }
     } else {
-        match bindings(boot, &mut controller, authority, &window, &mut taken_clients, &mut client_memory) {
+        match bindings(boot, &mut controller, authority, &window, &mut taken_clients, &mut client_memory, &run) {
             Ok(mut clients) if !clients.is_empty() => {
-                let data = window.ptr as *mut u8;
-                let generation = run.generation(1);
-                stopping = serve(&mut controller, &mut clients, data, &run, generation);
+                stopping = serve(&mut controller, &mut clients, &run);
                 code = 0;
                 String::from(if stopping { "ans: stop requested" } else { "ans: clients left" })
             }
@@ -457,23 +459,28 @@ fn shut_down(controller: &mut Controller<Ans>, coprocessor: u64) -> (bool, Strin
         stopped.quiescent as u8, controller.tcb_failures, slept.as_ref().map_or_else(|e| e.as_str(), |()| "ok")))
 }
 
-/// One client: its channel, the partition it may reach, and the window it sees. The first client's window is the
-/// controller's own; the others get their own, copied to and from the controller's around each transfer, so no
-/// client can see or change another's data.
+/// One client: its channel, the partition it may reach, and the server that answers it with its window. The first
+/// client's window is the controller's own; the others get their own, copied to and from the controller's around each
+/// transfer (nvmed::service), so no client can see or change another's data.
 struct Client {
     channel: Handle,
-    service: Service,
-    window: Handle,
-    cpu: *mut u8,
-    own: bool,
-    shared: bool,
+    view: View,
+    server: Server,
     gone: bool,
+}
+
+/// `buffer`'s memory as a block window.
+fn window_of(buffer: &DmaBuffer) -> block::Window {
+    // SAFETY: the buffer is mapped and pinned for the program's life; the controller writes it only during a request.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(buffer.ptr as *mut u8, buffer.len) };
+    block::Window { memory: buffer.mem, bytes }
 }
 
 /// The clients named in the bootstrap: `block` with `%partition` and `%writable`, then `block2`..`block4` with numbered
 /// keys, which must name a partition.
 fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handle, window: &DmaBuffer,
-            taken: &mut Vec<(u64, DmaBuffer)>, memory: &mut Vec<(u64, Handle, u64, usize)>) -> Result<Vec<Client>, String> {
+            taken: &mut Vec<(u64, DmaBuffer)>, memory: &mut Vec<(u64, Handle, u64, usize)>, run: &Service)
+    -> Result<Vec<Client>, String> {
     let mut clients = Vec::new();
     for n in 1..=4 {
         let key = |name: &str| if n == 1 { String::from(name) } else { format!("{name}{n}") };
@@ -492,73 +499,31 @@ fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handl
             println!("ans: {} serves partition {} at block {} ({} blocks){}", key("block"), text.unwrap_or(""), range.first,
                 range.blocks, if writable { ", writable" } else { "" });
         }
-        let (mem, cpu, own) = if n == 1 {
-            (window.mem, window.ptr as *mut u8, false)
+        // A restarted run only gets here with the last run's handoff: the controller's window is the one client 1
+        // already holds, and so is any client window handed over.
+        let (window, handed_over) = if n == 1 {
+            (window_of(window), run.start() > 1)
         } else {
             // The last run's window for this client, which it may still have mapped, else a new one.
-            let buffer = match taken.iter().position(|(m, _)| *m == n as u64) {
-                Some(at) => taken.remove(at).1,
-                None => physical(authority, WINDOW).map_err(|error| format!("ans: client window: {error:?}"))?,
+            let (buffer, handed_over) = match taken.iter().position(|(m, _)| *m == n as u64) {
+                Some(at) => (taken.remove(at).1, true),
+                None => (physical(authority, WINDOW).map_err(|error| format!("ans: client window: {error:?}"))?, false),
             };
             memory.push((n as u64, buffer.mem, buffer.iova, buffer.len));
-            (buffer.mem, buffer.ptr as *mut u8, true)
+            (window_of(&buffer), handed_over)
         };
-        let service = Service { writable: writable && range.is_some(), range, last_error: None };
-        clients.push(Client { channel, service, window: mem, cpu, own, shared: false, gone: false });
+        let view = View { writable: writable && range.is_some(), range, last_error: None };
+        let server = Server::new(window, run, handed_over);
+        println!("ans: {} run {}, generation {:#x}{}", key("block"), run.start(), server.generation(),
+            if handed_over { ", window handed over" } else { "" });
+        clients.push(Client { channel, view, server, gone: false });
     }
     Ok(clients)
 }
 
-/// Answers one request from `client`, moving its data between its window and the controller's (`data`).
-fn answer(controller: &mut Controller<Ans>, client: &mut Client, request: &[u8], data: *mut u8, generation: u64)
-    -> Result<(), Error> {
-    let op = request.first().copied().unwrap_or(0xff);
-    // GENERATION: this run's, never one an earlier run reported (Service::generation).
-    if request == [4] {
-        let mut reply = [0u8; 16];
-        reply[8..].copy_from_slice(&generation.to_le_bytes());
-        return sys::channel_write(client.channel, &reply, &[]);
-    }
-    let bytes = if request.len() == 13 {
-        let count = u32::from_le_bytes(request[9..13].try_into().unwrap()) as usize;
-        count.saturating_mul(controller.identity.block_bytes as usize).min(WINDOW)
-    } else {
-        0
-    };
-    if client.own && op == 2 && bytes > 0 {
-        // SAFETY: both windows are WINDOW bytes, mapped for this program's life; requests are served one at a time.
-        unsafe { core::ptr::copy_nonoverlapping(client.cpu, data, bytes) };
-    }
-    let sent = match client.service.answer(controller, request) {
-        Reply::Info { block_bytes, blocks } => {
-            let mut reply = [0u8; 20];
-            reply[8..12].copy_from_slice(&block_bytes.to_le_bytes());
-            reply[12..20].copy_from_slice(&blocks.to_le_bytes());
-            // Every INFO carries the window: a client restarted on an init-retained channel asks again.
-            let window = client.window;
-            sys::dup(window, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER)
-                .and_then(|copy| sys::channel_write(client.channel, &reply, &[copy]).inspect_err(|_| { let _ = sys::close(copy); }))
-                .inspect(|()| client.shared = true)
-        }
-        Reply::Status(status) => {
-            if client.own && op == 1 && status == 0 && bytes > 0 {
-                // SAFETY: as above; the controller has finished writing `data`.
-                unsafe { core::ptr::copy_nonoverlapping(data, client.cpu, bytes) };
-            }
-            sys::channel_write(client.channel, &status.to_le_bytes(), &[])
-        }
-    };
-    if let Some(error) = client.service.last_error.take() {
-        println!("ans: request {op} failed: {error:?}");
-    }
-    sent
-}
-
 /// Answers block requests until every client has gone or init asks this run to stop, as nvmed does for one. A stop
 /// flushes the writable clients first. True if it ended for a stop.
-fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8, run: &dross_rt::service::Service,
-         generation: u64) -> bool {
-    let mut request = [0u8; 16];
+fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], run: &Service) -> bool {
     // The controller's notification, which its interrupts also raise: one wait for clients, init and the hardware.
     let wake = controller.hw.quiet;
     for (index, client) in clients.iter().enumerate() {
@@ -571,22 +536,20 @@ fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8
     }
     loop {
         if run.stop_requested() {
-            let writable = clients.iter().any(|client| client.service.writable);
+            let writable = clients.iter().any(|client| client.view.writable);
             let flushed = if writable { controller.flush() } else { Ok(()) };
             println!("ans: stop requested; flush {}", match flushed { Ok(()) => "ok", Err(_) => "failed" });
             return true;
         }
         let mut busy = false;
         for client in clients.iter_mut().filter(|client| !client.gone) {
-            match sys::channel_read(client.channel, &mut request, &mut [], 0) {
-                Ok((length, _)) => {
-                    busy = true;
-                    if answer(controller, client, &request[..length], data, generation).is_err() {
-                        client.gone = true;
-                    }
-                }
-                Err(Error::TimedOut | Error::ShouldWait) => {}
+            match client.server.answer_next(&mut client.view.on(controller), client.channel) {
+                Ok(true) => busy = true,
+                Ok(false) => {}
                 Err(_) => client.gone = true,
+            }
+            if let Some(error) = client.view.last_error.take() {
+                println!("ans: a request failed: {error:?}");
             }
         }
         if clients.iter().all(|client| client.gone) {
@@ -606,32 +569,55 @@ fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8
     }
 }
 
-/// A restarted run: no hardware, ESTALE to every request, until init asks it to stop.
-fn refuse(boot: &Bootstrap, run: &dross_rt::service::Service) -> (i32, String) {
+/// A restarted run's disk: there is none, and every request that would need one answers ESTALE.
+struct Gone;
+
+impl block::Device for Gone {
+    fn geometry(&mut self) -> Result<Geometry, i64> {
+        Err(block::ESTALE)
+    }
+    // The server refuses these before INFO, which never succeeds.
+    fn read(&mut self, _: u64, _: &mut [u8]) -> i64 {
+        block::ESTALE
+    }
+    fn write(&mut self, _: u64, _: &[u8]) -> i64 {
+        block::ESTALE
+    }
+    fn flush(&mut self) -> i64 {
+        block::ESTALE
+    }
+}
+
+/// A restarted run without a handoff: no hardware, ESTALE to every request but GENERATION and RESET, until init asks it
+/// to stop.
+fn refuse(boot: &Bootstrap, run: &Service) -> (i32, String) {
     println!("ans: run {} serves nothing: the last run handed nothing over, so its clients' windows can't be kept; \
         restart the machine to use the internal SSD again", run.start());
     let Ok(wake) = sys::notify_create() else { return (1, String::from("ans: notification")) };
-    let channels: Vec<Handle> = (1..=4)
-        .filter_map(|n| boot.handle(&if n == 1 { String::from("block") } else { format!("block{n}") }))
-        .collect();
-    for (index, &channel) in channels.iter().enumerate() {
-        let _ = sys::channel_bind(channel, wake, 1 + index as u64);
+    let mut clients = Vec::new();
+    for n in 1..=4 {
+        let Some(channel) = boot.handle(&if n == 1 { String::from("block") } else { format!("block{n}") }) else { continue };
+        // A page no client is ever sent: INFO never succeeds.
+        let window = match block::Window::new(4096) {
+            Ok(window) => window,
+            Err(error) => return (1, format!("ans: window: {error:?}")),
+        };
+        let _ = sys::channel_bind(channel, wake, n);
+        clients.push((channel, Server::new(window, run, false)));
     }
     if let Some(stop) = run.stop_channel() {
         let _ = sys::channel_bind(stop, wake, 0);
     }
-    let mut request = [0u8; 16];
-    let mut refused = 0u64;
+    let mut answered = 0u64;
     while !run.stop_requested() {
-        for &channel in &channels {
-            while let Ok(_) = sys::channel_read(channel, &mut request, &mut [], 0) {
-                refused += 1;
-                let _ = sys::channel_write(channel, &ESTALE.to_le_bytes(), &[]);
+        for (channel, server) in &mut clients {
+            while let Ok(true) = server.answer_next(&mut Gone, *channel) {
+                answered += 1;
             }
         }
         let _ = sys::notify_wait(wake, sys::after_ms(IDLE_MS));
     }
-    (0, format!("ans: run {} stopped; refused {refused} requests", run.start()))
+    (0, format!("ans: run {} stopped; answered {answered} requests without a disk", run.start()))
 }
 
 fn main(handle: Handle) -> i32 {
