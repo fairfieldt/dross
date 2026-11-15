@@ -240,6 +240,11 @@ arch = "aarch64"
 builder = "aarch64/build-desktop.py"
 provides = ["gl", "network", "files", "linux"]
 
+[platforms.x86-vm]
+arch = "x86_64"
+builder = "desktop/tools/build-x86-vm.py"
+provides = ["network", "files", "linux"]
+
 [platforms.hallow]
 arch = "aarch64"
 builder = "aarch64/apple/desktop.py"
@@ -262,11 +267,17 @@ reason = "No Vulkan driver here yet: Cedar (TeraScale 2) has none, and the pinne
 [platforms.aarch64.exceptions.quake]
 reason = "No Vulkan driver here yet: QEMU virt has no GPU, and the pinned AArch64 Mesa has no lavapipe."
 
+[platforms.x86-vm.exceptions.quake]
+reason = "Needs a Vulkan driver: QEMU gives programs no GPU, and the x86 image carries only RADV, for AMD hardware."
+
 # Browser: Servo, built outside the image because the build takes hours.
 [platforms.deck.exceptions.browser]
 reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
 
 [platforms.indite.exceptions.browser]
+reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
+
+[platforms.x86-vm.exceptions.browser]
 reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
 
 [platforms.five.exceptions.browser]

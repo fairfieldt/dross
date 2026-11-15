@@ -68,7 +68,7 @@ class Catalog(unittest.TestCase):
     def test_it_loads_and_validates(self):
         catalog = app_catalog.load()
         self.assertGreaterEqual(len(catalog['apps']), 13)
-        self.assertEqual(set(catalog['platforms']), {'deck', 'indite', 'five', 'aarch64', 'hallow', 'phone'})
+        self.assertEqual(set(catalog['platforms']), {'deck', 'indite', 'five', 'aarch64', 'x86-vm', 'hallow', 'phone'})
 
     def test_every_xtask_desktop_is_a_catalog_platform(self):
         source = (DROSS / 'xtask/src/main.rs').read_text()

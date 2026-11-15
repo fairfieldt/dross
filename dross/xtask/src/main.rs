@@ -22,6 +22,8 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   five     HiFive Unmatched desktop: kernel.Image and desktop.bundle. --test for the
            bundle with a seat on the serial console; ARGS go to rv64/build-desktop.py (--six-tools DIR)
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS
+  x86-vm   x86 QEMU desktop (q35, Intel IOMMU, e1000, NVMe, xHCI, HDA): DIR/DROSS.EFI and DIR/data.img, from
+           desktop/tools/build-x86-vm.py; run it with desktop/tools/run-x86-vm.py DIR on an x86_64 host with KVM
   hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle, always the whole machine and the whole catalog: the
            AGX owner, the Honeykrisp driver module, the compositor on the GPU and the native vkQuake
            (desktop/gpu/build-m2.py --quake), Wi-Fi and Bluetooth, speaker audio (its safety model built from the
@@ -251,6 +253,7 @@ fn run(args: &[String]) -> Result<()> {
         "deck" => deck(&mut b)?,
         "five" => five(&mut b)?,
         "aarch64" => aarch64(&mut b)?,
+        "x86-vm" => x86_vm(&mut b)?,
         "hallow" => hallow(&mut b)?,
         other => return Err(format!("unknown platform {other}\n\n{USAGE}")),
     };
@@ -281,7 +284,7 @@ fn desktop_image(o: &Options) -> bool {
     let checks = ["--check", "--bench", "--s3-cycles"];
     match o.platform.as_str() {
         "indite" | "deck" => !o.rest.iter().any(|a| checks.contains(&a.as_str())),
-        "five" | "aarch64" | "hallow" => true,
+        "five" | "aarch64" | "hallow" | "x86-vm" => true,
         _ => false,
     }
 }
@@ -377,6 +380,13 @@ fn aarch64(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     b.run("python3", &args, &[("DROSS_SOURCE_SHA", &source), ("DROSS_BUILD_SHA", &source)])?;
     let image = b.o.out.join("image");
     Ok((json!("phone-boot"), ["kernel.Image", "desktop.bundle", "data.img", "manifest.json"].iter().map(|n| image.join(n)).collect()))
+}
+
+/// The x86 QEMU desktop: the one graph on platforms/x86-vm.toml's devices, software only.
+fn x86_vm(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
+    let (out, source) = (b.o.out.display().to_string(), b.o.source.clone());
+    b.run("python3", &["desktop/tools/build-x86-vm.py", "--out", &out, "--source-sha", &source], &[])?;
+    Ok((json!(null), ["DROSS.EFI", "data.img", "init.conf", "manifest.json"].iter().map(|n| b.o.out.join(n)).collect()))
 }
 
 /// The AArch64 software desktop, then J413's drivers, powerd and network settings (aarch64/apple/desktop.py),
