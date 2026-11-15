@@ -30,8 +30,8 @@ drivers = [
     # and reads the modem's files for modemd.
     "native phone-modemd {ufs_owner} @modemfiles=modem-files @diskadmin=disk-services @bootgood=bootgood %boot-slot=$qcom-slot{disk_fresh}",
     # The modem: booted on the first location request, served from then on; a stop hands the running modem to
-    # the next run (user/modemd/src/handoff.rs), which can take up to 8 s to settle.
-    "service modemd @locadmin=services @modemfiles=files {modem} %stop-ms=10000",
+    # the next run (user/modemd/src/handoff.rs), after letting a start-up finish (up to 45 s) and the link settle.
+    "service modemd @locadmin=services @modemfiles=files {modem} %stop-ms=60000",
     "native dwc3d @usbdone=done @ethernet=ethernet {usb}",
 ]
 fsd = "%format=1 %uuid=0f5ca7d1-5c00-4d15-8000-70686f6e6521"

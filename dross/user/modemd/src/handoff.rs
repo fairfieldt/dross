@@ -55,7 +55,9 @@ mod native {
 
     /// How long a stop serves the link waiting for it to be between requests.
     const QUIET_LIMIT_NS: u64 = 3_000_000_000;
-    /// How long a stop waits for a start-up or a location session to finish.
+    /// How long a stop waits for a start-up to finish (about 10 s; a run that left mid-boot would lose the modem).
+    const START_LIMIT_NS: u64 = 45_000_000_000;
+    /// How long a stop waits for a location session to close.
     const SETTLE_LIMIT_NS: u64 = 5_000_000_000;
 
     fn item(w: &mut Writer, i: Item) {
@@ -106,13 +108,14 @@ mod native {
     /// `service/stop`: settle, hand the running modem over, exit. Returns the exit code.
     pub fn stop(service: &Service, modem: &mut Modem) -> i32 {
         let began = sys::clock();
-        while modem.starting() && sys::clock() - began < SETTLE_LIMIT_NS {
+        while modem.starting() && sys::clock() - began < START_LIMIT_NS {
             modem.pump(sys::clock());
             thread::sleep(Duration::from_nanos(10_000_000));
         }
         if modem.session_open() {
             let _ = oscar_location_control::service::Backend::stop(modem, sys::clock());
-            while modem.session_open() && sys::clock() - began < SETTLE_LIMIT_NS {
+            let closing = sys::clock();
+            while modem.session_open() && sys::clock() - closing < SETTLE_LIMIT_NS {
                 modem.pump(sys::clock());
                 modem.wait(5_000_000);
             }
