@@ -18,7 +18,8 @@ use ufsd::{
     hci::Hci,
     native::{BlockChannel, Buffer, CpuWindow, Registers},
     phone_block::WINDOW_BYTES,
-    probe::{CONTROL_BYTES, Probe, scratch::ScratchWindow, userdata_disk::UserdataDisk},
+    probe::{CONTROL_BYTES, Probe, scratch::ScratchWindow, slot_update::{SlotUpdate, UpdateError}, userdata_disk::UserdataDisk},
+    slot_mark,
 };
 
 /// The window fsd maps, the same memory for the life of the process, whichever disk value is open on it.
@@ -64,11 +65,30 @@ unsafe impl Send for Ufs {}
 
 pub type Owner = Arc<Mutex<Ufs>>;
 
+/// How long the UFS lease is asked for again while the power coordinator is at another holder's turn.
+const ACQUIRE_MS: u64 = 3000;
+
+/// A power lease, asked for again while another program's acquisition is in flight (Busy, ShouldWait), as dwc3d,
+/// qcom-touchd and btd ask for theirs: the coordinator takes one at a time, and the console's own is often in flight
+/// as this starts. Giving up at the first Busy left the phone without its disk on 4 of 6 boots of the shell with
+/// Bluetooth (results/oneplus-6t/bt-console-20261113).
+fn acquire(power: Handle) -> Result<Handle, dross_rt::Error> {
+    let give_up = sys::after_ms(ACQUIRE_MS);
+    loop {
+        match sys::platform_power_acquire(power) {
+            Err(dross_rt::Error::Busy | dross_rt::Error::ShouldWait) if sys::clock() < give_up => {
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// The UFS lease, kept for the life of the process, and the owner of the domain and controller.
 pub fn take(boot: &Bootstrap) -> Option<(Handle, Owner)> {
     let power = boot.handle("resource/qcom-ufs-power")?;
     let regs = boot.handle("resource/qcom-ufs-regs")?;
-    let lease = sys::platform_power_acquire(power).inspect_err(|e| println!("modemd: UFS power {e:?}")).ok()?;
+    let lease = acquire(power).inspect_err(|e| println!("modemd: UFS power {e:?}")).ok()?;
     let space = ufsd::native::sdm845_dma(boot).inspect_err(|e| println!("modemd: Apps/UFS domain {e:?}")).ok()?;
     let ufs = Ufs { space: ManuallyDrop::new(space), power, regs, disk: None, broken: false, checked: false, fresh: boot.value("disk-fresh") == Some("1") };
     Some((lease, Arc::new(Mutex::new(ufs))))
@@ -175,6 +195,69 @@ impl Ufs {
         }
         Some(disk)
     }
+}
+
+impl Ufs {
+    /// Marks the A/B slot this boot came from (`slot`, as the bootloader put it on the command line) successful in
+    /// LUN 4's GPT, as Android's boot control HAL does once a boot is up, so the bootloader stops counting the slot's
+    /// retries down (ufsd::probe::slot_update: the one bit in both copies, backup first, read back; nothing written
+    /// when it is already set). The disk is flushed and stopped first, and opens again on fsd's next request.
+    fn mark_slot(&mut self, slot: char) {
+        let power = self.power;
+        let regs = self.regs;
+        let Some(space) = self.lend() else {
+            println!("modemd: slot {slot}: UFS can't be used; not marked");
+            return;
+        };
+        let registers = match Registers::sdm845_from(power, regs) {
+            Ok(r) => r,
+            Err(e) => return println!("modemd: slot {slot}: UFS registers {e:?}; not marked"),
+        };
+        let control = match Buffer::new(space, CONTROL_BYTES) {
+            Ok(c) => c,
+            Err(e) => return println!("modemd: slot {slot}: control memory {e:?}; not marked"),
+        };
+        let mut update = match SlotUpdate::attach(Hci::new(registers), control) {
+            Ok(u) => u,
+            Err(e) => {
+                // attach stops the controller's list itself after a refusal; only a failure to attach at all, or a
+                // stop that failed, leaves it unknown.
+                println!("modemd: slot {slot}: LUN 4 refused ({e:?}); not marked");
+                self.broken |= matches!(e, UpdateError::Probe(ufsd::Error::Poisoned | ufsd::Error::Timeout | ufsd::Error::NotRunning));
+                return;
+            }
+        };
+        let result = update.run(slot);
+        let uncertain = update.uncertain();
+        let stopped = update.finish();
+        match &result {
+            Ok(m) if m.written == 0 => println!(
+                "modemd: slot {slot} already marked successful (boot_{slot} attributes {:#018x}, retries left {})",
+                m.after, slot_mark::retries(m.after)
+            ),
+            Ok(m) => println!(
+                "modemd: slot {slot} marked successful: boot_{slot} attributes {:#018x} -> {:#018x}, retries left {}, {} blocks written and read back",
+                m.before, m.after, slot_mark::retries(m.after), m.written
+            ),
+            Err(e) => println!("modemd: slot {slot} not marked: {e:?}"),
+        }
+        if uncertain || stopped.is_err() {
+            println!("modemd: slot {slot}: the controller's state is unknown ({stopped:?}); UFS is not used again");
+            self.broken = true;
+        }
+    }
+}
+
+/// Waits on `channel` (init's `send ... good`, sent once the shell is up and the disk has been checked) and then
+/// marks `slot` successful, once, on a thread of its own.
+pub fn mark_when_good(owner: Owner, channel: Handle, slot: char) -> bool {
+    spawn("slot", move || {
+        let mut word = [0u8; 16];
+        match dross_rt::sys::channel_read(channel, &mut word, &mut [], u64::MAX) {
+            Ok((n, _)) if &word[..n] == b"good" => owner.lock().mark_slot(slot),
+            other => println!("modemd: slot {slot}: no word that the boot is good ({other:?}); not marked"),
+        }
+    })
 }
 
 /// The disk's name on the service broker, and the protocol a client asks for.

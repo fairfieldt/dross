@@ -14,6 +14,7 @@ pub mod qcom;
 pub mod probe;
 pub mod phone_block;
 pub mod safety;
+pub mod slot_mark;
 pub mod scsi;
 pub mod ufs;
 pub mod upiu;

@@ -120,7 +120,7 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Quake wgpu (`oscar-quake-session`) | native | native | native | no | no | no |
 | Browser (`oscar-browser-window`) | no | no | no | with `--browser` | native | no |
 | Tray (`oscar-tray`) | native | native | no | native | native | no |
-| Settings service (`oscar-settingsd`) | native | native | no | native | native | no |
+| Settings service (`oscar-settingsd`) | native | native | no | native | native | native |
 
 ## Before the catalog
 

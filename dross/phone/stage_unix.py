@@ -16,11 +16,18 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'unix'))
 from architecture import ARCHITECTURES  # noqa: E402
+sys.path.insert(0, str(HERE.parent / 'desktop/tools'))
+import desktop_graph  # noqa: E402
 
 SSHD = '''mkdir -p /etc/dropbear
 /usr/sbin/dropbearconvert openssh dropbear /etc/phone-hostkey /etc/dropbear/hostkey >/dev/null 2>&1
 echo "unix: sshd on port 22"
 exec /usr/sbin/dropbear -F -r /etc/dropbear/hostkey -p 22
+'''
+SSHD_LOOP = '''while :; do
+  /usr/sbin/dropbear -F -s -p 22 -r "$1" 2>/dev/null
+  sleep 10
+done
 '''
 # The directories a new disk lacks: programs (`/oscar`, through the link in the root) and people's files.
 DISK = '''mkdir -p /disk/oscar/bin /disk/home && echo "unix: disk ready at /disk"
@@ -90,6 +97,19 @@ def stage(unix, out):
             info.mode = 0o777
             archive.addfile(info)
         data('etc/phone-disk.sh', DISK.encode())
+        # SSH whenever the cable's network is there: Dropbear exits when it can't listen, so try again every 10 s.
+        data('etc/sshd-loop.sh', SSHD_LOOP.encode())
+        # The one desktop graph's root: what this machine is, for tools/ship.py; the shell's `open`; logd, which keeps
+        # the kernel log on the disk.
+        data('etc/dross-platform', desktop_graph.record('phone'))
+        open_script = HERE.parent / 'desktop/oscar/open.sh'
+        info = tarfile.TarInfo('usr/bin/open')
+        info.size, info.mode = open_script.stat().st_size, 0o755
+        archive.addfile(info, io.BytesIO(open_script.read_bytes()))
+        for name, path in desktop_graph.unix_tools('aarch64', out).items():
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = path.stat().st_size, 0o755
+            archive.addfile(info, io.BytesIO(path.read_bytes()))
         data('etc/passwd', b'root:x:0:0:root:/root:/bin/sh\n')
         data('etc/group', b'root:x:0:\n')
         data('etc/shells', b'/bin/sh\n/bin/ash\n')

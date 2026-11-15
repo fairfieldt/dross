@@ -60,8 +60,8 @@ def build():
                     '--features', 'native', '--bin', 'phone-modemd'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release',
                     '--target', 'aarch64-unknown-none', '-p', 'oscar-desktop-native', '-p', 'oscar-launcher',
-                    '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '--features',
-                    'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native,oscar-ui-native/native', '--bins'], cwd=ROOT, check=True)
+                    '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '-p', 'oscar-settingsd', '--features',
+                    'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native,oscar-ui-native/native,oscar-settingsd/native', '--bins'], cwd=ROOT, check=True)
     for name in APPS:
         subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release', *RECIPES[name][0]],
                        cwd=ROOT, env={**os.environ, **BUILD_ENV}, check=True)
@@ -70,39 +70,17 @@ def build():
     subprocess.run(['cargo','build','--manifest-path',str(ROOT/'desktop/Cargo.toml'),'-p','oscar-desktop','--example','home','--release'],cwd=ROOT,check=True)
 
 def configuration(width, height, scale, check=False, cutout=None):
-    # Initial launcher hints; windowd configures the actual mobile content bounds.
-    cw, ch = width // scale - 12, height // scale - 28
+    """The phone's touch session on virt: the one desktop graph (desktop/tools/desktop_graph.py) with the phone's
+    catalog and desktop/oscar/platforms/phone-vm.toml's devices. The check leaves SHIPPED out of the image."""
+    import desktop_graph
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
-    apps = ' '.join([*[f'@module/{name}=module/{name}' for name in APPS if not (check and name == SHIPPED)],
-                     *[f'@module/{name}={handle}' for name, (_, handle) in GRANTS.items()]])
-    # The radio and battery are fixed values here: this machine has neither.
-    status = '%wifi=3 %battery=80' + (f' %cutout={cutout[0]}x{cutout[1]}' if cutout else '')
-    probe=(f'channel inputcheck\nnative oscar-inputcheck @inputcheck=window {fonts}\n' if check else '')
-    return f'''channel seat
-channel launch
-channel keyboard
-channel locadmin
-channel services
-channel disk
-channel fsadmin
-channel fsready
-channel btadmin
-mount root /disk
-broker @locadmin=admin/location @fsadmin=admin/files @btadmin=admin/bluetooth @services=view/desktop %rules/desktop=location/control:location,files:files,programs:files,bluetooth/control:bluetooth
-native phone-modemd @locadmin=services %backend=fake
-native bluetooth-fake @btadmin=services
-native ramdiskd @disk=disk %megabytes=96
-native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %format=1 %uuid={DISK_UUID} %files-root=/home %programs-root=/oscar %epoch=$boot-epoch
-native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
-native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @keyboard=client/keyboard {"@inputcheck=client/inputcheck" if check else ""} %app=none %mobile=1 {status} %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %scale={scale}
-native oscar-keyboard @keyboard=window %width={width // scale} %screen-height={height // scale}
-native oscar-launcher @launch=windowd @services=services {apps} {fonts} %max-width={cw} %max-height={ch} %touch=1
-{probe}wait fsready 20000
-check /bin/busybox 0 sh /etc/phone-disk.sh
-{"start /bin/busybox sh /etc/ship-later.sh" if check else ""}
-sleep 86400000
-reboot
-'''
+    # Initial launcher hints; windowd configures the actual mobile content bounds.
+    values = {'scale': scale, 'cutout': f'%cutout={cutout[0]}x{cutout[1]}' if cutout else '', 'disk_uuid': DISK_UUID,
+              'keyboard_width': width // scale, 'keyboard_height': height // scale,
+              'max_width': width // scale - 12, 'max_height': height // scale - 28, 'fonts': fonts}
+    return desktop_graph.init_conf('phone-vm', catalog='phone', source_sha='0' * 40, fonts=fonts,
+                                   features={'touch', *(['check'] if check else [])}, values=values, start='',
+                                   tailscale=False, without=[SHIPPED] if check else ())
 
 
 def root_archive(work, check):
@@ -515,7 +493,9 @@ def main():
         pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'), ('serviced', NATIVE / 'serviced'),
                       ('phone-modemd', NATIVE / 'phone-modemd'), ('unixd', NATIVE / 'unixd'), ('fsd', NATIVE / 'fsd'),
                       ('ramdiskd', NATIVE / 'ramdiskd'), ('bluetooth-fake', NATIVE / 'bluetooth-fake'), ('rootfs.tar', root_archive(work, args.check)),
-                      *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard',
+                      # The graph's network, which waits for a cable this machine doesn't have.
+                      ('unix-netd', UNIX / 'esp/modules/unix-netd'),
+                      *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', 'oscar-settingsd',
                                                             *[a for a in APPS if not (args.check and a == SHIPPED)]]],
                       *([('oscar-inputcheck',DESKTOP/'oscar-inputcheck')] if args.check else []),
                       *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS],
@@ -551,7 +531,7 @@ def main():
         metadata['sources'] = {name: (ROOT / name).read_text() for name in source_files}
         metadata['boot_sha256'] = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
                                   for path in [ROOT / 'target/dross-aarch64.Image', NATIVE / 'init', NATIVE / 'virtiod',
-                                               *[DESKTOP / name for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', *APPS]]]}
+                                               *[DESKTOP / name for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', 'oscar-settingsd', *APPS]]]}
         (out / 'run.json').write_text(json.dumps(metadata, indent=2) + '\n')
         with (out / 'qemu-stderr.log').open('wb') as errors:
             child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=errors, stderr=subprocess.STDOUT)
