@@ -364,15 +364,15 @@ fn model() {
 }
 
 fn discovery_arguments(p:&Arc<Process>,backing:u32)->[u64;6]{
- let mut t=p.handles.lock();let a=t.insert(Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::WlfwDiscovery,base:1,size:1})),rights::WRITE)).unwrap();let w=t.insert(Entry::with_rights(Object::Memory(Memory::fixture_module(3039232)),rights::READ)).unwrap();[a as u64,w as u64,backing as u64,0,0,0]
+ let mut t=p.handles.lock();let a=t.insert(Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::WlfwDiscovery,base:1,size:1})),rights::WRITE)).unwrap();let w=t.insert(Entry::with_rights(Object::Memory(Memory::fixture_module(3039232)),rights::READ)).unwrap();let b=t.insert(Entry::with_rights(Object::Memory(Memory::fixture_module(19152)),rights::READ)).unwrap();[a as u64,w as u64,backing as u64,b as u64,0,0]
 }
 fn claim_case(p:&Arc<Process>,out:u32,case:&str){
  use crate::board::{qcom_mss_session as mss,qcom_rmtfs::attachment::{self,Claim},qcom_wlfw::Acquisition};
  let backing={let t=p.handles.lock();let Object::RmtfsBacking(b)=&t.get(out).unwrap().object else{panic!()};b.clone()};
  let args=discovery_arguments(p,out);
  if case=="wlfw-boundary"{
-  for i in 3..6{let mut bad=args;bad[i]=1;assert!(matches!(super::wlfw::inputs(p,bad),Err(Error::InvalidArgs)));}
-  for i in 0..3{let mut bad=args;bad[i]=1u64<<40;assert!(matches!(super::wlfw::inputs(p,bad),Err(Error::BadHandle)));}
+  for i in 4..6{let mut bad=args;bad[i]=1;assert!(matches!(super::wlfw::inputs(p,bad),Err(Error::InvalidArgs)));}
+  for i in 0..4{let mut bad=args;bad[i]=1u64<<40;assert!(matches!(super::wlfw::inputs(p,bad),Err(Error::BadHandle)));}
   let mut same=args;same[2]=same[1];assert!(matches!(super::wlfw::inputs(p,same),Err(Error::InvalidArgs)));
   entry_rights(p,args[0]as u32,rights::READ);assert!(super::wlfw::inputs(p,args).is_err());entry_rights(p,args[0]as u32,rights::WRITE);
   entry_rights(p,args[1]as u32,rights::READ|rights::WRITE);assert!(super::wlfw::inputs(p,args).is_err());entry_rights(p,args[1]as u32,rights::READ);

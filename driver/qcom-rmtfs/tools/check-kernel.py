@@ -60,18 +60,21 @@ mod iommu{
  impl Domain{
   pub fn fixture(gpu:bool,busy:bool)->Arc<Self>{Arc::new(Self{group:Group{master:if gpu{Master::Gpu}else{Master::Ufs},scope:UfsScope{controller:0x1d84000,gcc:0x100000,smmu:0x15000000,smmu_size:0x80000,stream:0x100,mask:15,irq:128},words:[busy as u32,0,0,0],failed:false},installed:AtomicBool::new(true)})}
   fn healthy(&self)->Result<(),Error>{if self.group.failed||HEALTH_FAIL.load(Ordering::Acquire){Err(Error::AccessDenied)}else{Ok(())}}
+  // The kernel's Apps/UFS domain answers for its holder (smmu.rs held_by); the fixtures' processes all hold theirs.
+  pub fn held_by(&self,_:&crate::process::Process)->bool{true}
 '''+scope.replace('pub(super)','pub(crate)')+'\n'+domain_verify.replace('pub(super)','pub(crate)')+'''\n }
 }
 mod board{
  pub mod qcom_adsp_prepare{pub struct InitializedSession;}
+ pub mod qcom_adsp_start{pub struct RunningSession;}
  @MSS_MODELS@
  pub mod qcom_power{
   use super::super::*;use alloc::sync::Weak;use crate::process::Process;
   pub type LeaseArc=Arc<Lease>;const UFS:u64=1;struct After{transfer_run:u32,task_run:u32}struct Stop{after:After}impl Stop{fn after(&self)->&After{&self.after}}struct Held(Stop);impl Held{fn receipt(&self)->&Stop{&self.0}}
-  enum Receipt{Ufs(Held),Other}pub struct Lease{owner:Weak<Process>,profile:u64,receipt:Receipt,current:bool}
+  enum Receipt{Ufs(Held),Other}pub struct Lease{owner:spin::Mutex<Weak<Process>>,profile:u64,receipt:Receipt,current:bool}
   struct Owner;impl Owner{fn verify(&self,l:&Lease)->Result<(),Error>{if l.current{Ok(())}else{Err(Error::Busy)}}}
   fn with_existing_owner<T>(f:impl FnOnce(&Owner)->Result<T,Error>)->Result<T,Error>{f(&Owner)}
-  impl Lease{pub fn fixture(p:&Arc<Process>,profile:u64,current:bool)->Arc<Self>{Arc::new(Self{owner:Arc::downgrade(p),profile,receipt:Receipt::Ufs(Held(Stop{after:After{transfer_run:0,task_run:0}})),current})}
+  impl Lease{pub fn fixture(p:&Arc<Process>,profile:u64,current:bool)->Arc<Self>{Arc::new(Self{owner:spin::Mutex::new(Arc::downgrade(p)),profile,receipt:Receipt::Ufs(Held(Stop{after:After{transfer_run:0,task_run:0}})),current})}
 '''+bound+'\n'+verify+'''\n }
  }
  pub mod qcom_watchdog_runtime{
