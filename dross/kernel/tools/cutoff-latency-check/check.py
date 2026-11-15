@@ -36,7 +36,7 @@ def main():
   controls.append({'name':name,'test':test,'sources':{str(p.relative_to(work)):sha(p)for p in directory.rglob('*')if p.is_file()}})
   run(name,['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo',test,'--','--exact','--test-threads=1'],env={'CUTOFF_LATENCY_SOURCES':str(directory)},expect=101,marker='test result: FAILED. 0 passed; 1 failed')
  try:
-  run('host',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','--','--test-threads=1'],marker='53 passed; 0 failed')
+  run('host',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','--','--test-threads=1'],marker='59 passed; 0 failed')
   control('late-publish','platform/aarch64/audio_cutoff/pending.rs','''        self.publish(entry_ns);
         // Store/load handshake with notify_pending after the owner unlocks.
         core::sync::atomic::fence(Ordering::SeqCst);
