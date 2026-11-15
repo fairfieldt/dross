@@ -9,7 +9,7 @@
 //! failure names the step.
 use crate::console::{Console, Restart, Source, kmsg_line};
 use core::sync::atomic::{AtomicBool, Ordering};
-use crate::descriptors::{Class, DEVICE_MAC, Identity, Macs};
+use crate::descriptors::{Class, Identity, Macs};
 use crate::gadget::Driver;
 use crate::oeth::{Channel, ChannelError, Front};
 use crate::qcom::{self, PhyTable};
@@ -308,7 +308,8 @@ fn bring_up(boot: &Bootstrap, identity: Identity, restarted: bool) -> Result<Dri
 pub fn run(boot: &Bootstrap, this: &Run) -> Result<Option<Restart>, Error> {
     let system = boot.handle("resource/system");
     let ethernet = boot.handle("ethernet");
-    let macs = Macs::from_device(DEVICE_MAC).unwrap();
+    // Each phone's own pair of addresses, from its serial number: two phones on one host must differ.
+    let macs = Macs::for_machine(boot.value("usb-serial"));
     let identity = match (system, ethernet) {
         (Some(_), Some(_)) => Identity::console_and_network(macs),
         (Some(_), None) => Identity::console(macs),

@@ -95,7 +95,8 @@ def main(argv=None):
 
         def host():
             found = usb_host.find(usb_host.listing(usb_host.ioreg) or [], a.serial)
-            return f'{usb_host.PHONE_IP6}%{found[1][0]}' if found and found[1] else None
+            address = usb_host.phone_address(found[1][0]) if found and found[1] else None
+            return f'{address}%{found[1][0]}' if address else None
 
         def ssh(command, timeout=120):
             target = host()

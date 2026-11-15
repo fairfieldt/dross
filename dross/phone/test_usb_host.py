@@ -65,6 +65,37 @@ class Test(unittest.TestCase):
         loopback = 'Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll\nlo0 16384 <Link#1> 7 0 8 7 0 8 0\n'
         self.assertEqual(usb_host.counters(loopback, 'lo0')['in_packets'], 7)
 
+    def test_the_phone_address_follows_from_the_interfaces_mac(self):
+        # dwc3d's pair for serial 3563e30d (descriptors.rs: 02 and five bytes of the serial's FNV-1a hash, host 06).
+        h = 0xcbf29ce484222325
+        for b in b'3563e30d':
+            h = ((h ^ b) * 0x100000001b3) & (2 ** 64 - 1)
+        host = '06:' + ':'.join(f'{b:02x}' for b in h.to_bytes(8, 'big')[:5])
+        self.assertEqual(host, '06:ba:00:4d:7b:61', 'the same pair descriptors.rs tests')
+        self.assertEqual(usb_host.phone_mac(host), '02:ba:00:4d:7b:61')
+        self.assertEqual(usb_host.phone_ip6(host), 'fe80::ba:ff:fe4d:7b61')
+        # An image from before: the fixed pair.
+        self.assertEqual(usb_host.phone_ip6('06:64:72:6f:73:73'), 'fe80::64:72ff:fe6f:7373')
+        for other in [None, '', 'f0:18:98:01:02:03', '02:64:72:6f:73:73', 'zz:00:00:00:00:00']:
+            self.assertIsNone(usb_host.phone_ip6(other), other)
+
+    def test_two_phones_each_get_their_own_address(self):
+        runner, calls = self.fake_runner(address_after=10 ** 9)
+
+        def two(command, timeout):
+            if command[0] == 'ifconfig':
+                return 0, IFCONFIG_UP.replace('06:64:72:6f:73:73', '06:ba:00:4d:7b:61')
+            return runner(command, timeout)
+
+        status = usb_host.main(['--out', str(self.out), '--key', '/k', '--hold', '5'], lister=lambda: tree('en9'),
+                               runner=two)
+        self.assertEqual(status, 0)
+        ssh = next(c for c in calls if c[0] == 'ssh')
+        self.assertIn('root@fe80::ba:ff:fe4d:7b61%en9', ssh)
+        record = json.loads(self.out.read_text())
+        self.assertEqual(record['phone_ip6'], 'fe80::ba:ff:fe4d:7b61')
+        self.assertTrue(record['ether_matches'])
+
     def fake_runner(self, address_after, ssh_ok=True):
         calls = []
 

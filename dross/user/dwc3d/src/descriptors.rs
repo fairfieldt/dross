@@ -34,7 +34,13 @@ const STRING_PRODUCT: u8 = 2;
 const STRING_SERIAL: u8 = 3;
 const STRING_MAC: u8 = 4;
 
+/// The device's address when the machine has no usable serial number (`usable_serial`).
 pub const DEVICE_MAC: [u8; 6] = [0x02, 0x64, 0x72, 0x6f, 0x73, 0x73];
+
+/// A serial number a descriptor can carry: 1 to 32 ASCII letters and digits.
+pub fn usable_serial(serial: &str) -> bool {
+    (1..=32).contains(&serial.len()) && serial.bytes().all(|b| b.is_ascii_alphanumeric())
+}
 
 /// The two ends of the cable. They differ, and stay the same across boots: macOS keeps a network service per adapter, so a
 /// new address each boot would lose whatever address the host was given [inference].
@@ -54,6 +60,22 @@ impl Macs {
         let mut host = device;
         host[0] |= 0x04;
         Some(Macs { device, host })
+    }
+    /// Both ends' addresses from the machine's serial number, so two phones on one host have different ones and each
+    /// keeps its own across boots: the device's is 02 and five bytes of the serial's FNV-1a hash, the host's the same with
+    /// 06 (`from_device`). The host finds the phone's link-local address from the host address it is given
+    /// (dross/phone/usb_host.py `phone_ip6`). None for a serial a descriptor can't carry.
+    pub fn from_serial(serial: &str) -> Option<Macs> {
+        if !usable_serial(serial) {
+            return None;
+        }
+        let hash = serial.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
+        let b = hash.to_be_bytes();
+        Macs::from_device([0x02, b[0], b[1], b[2], b[3], b[4]])
+    }
+    /// From the serial number, or the fixed DEVICE_MAC pair without a usable one.
+    pub fn for_machine(serial: Option<&str>) -> Macs {
+        serial.and_then(Macs::from_serial).unwrap_or_else(|| Macs::from_device(DEVICE_MAC).unwrap())
     }
 }
 
@@ -131,9 +153,7 @@ impl Identity {
     /// With the machine's serial number as the serial string, if it is one a descriptor can carry: 1 to 32 ASCII
     /// letters and digits. Anything else leaves the device address there.
     pub fn with_serial(mut self, serial: Option<&str>) -> Identity {
-        self.serial = serial
-            .filter(|s| (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-            .map(String::from);
+        self.serial = serial.filter(|s| usable_serial(s)).map(String::from);
         self
     }
     pub fn product_id(&self) -> u16 {
@@ -297,6 +317,18 @@ mod tests {
         assert!(Macs::from_device([0x00, 1, 2, 3, 4, 5]).is_none());
         assert!(Macs::from_device([0x03, 1, 2, 3, 4, 5]).is_none());
         assert!(Macs::from_device([0x06, 1, 2, 3, 4, 5]).is_none());
+        // Each phone its own pair, the same at every boot, the fixed pair only without a usable serial.
+        let six = Macs::for_machine(Some("3563e30d"));
+        let six_t = Macs::for_machine(Some("26f89353"));
+        assert_ne!(six.device, six_t.device);
+        assert_ne!(six.host, six_t.host);
+        assert_eq!(six, Macs::for_machine(Some("3563e30d")));
+        assert_eq!((six.device[0], six.host[0]), (0x02, 0x06));
+        assert_eq!(six.device[1..], six.host[1..]);
+        assert_eq!(Macs::for_machine(None), Macs::from_device(DEVICE_MAC).unwrap());
+        assert_eq!(Macs::for_machine(Some("not a serial")), Macs::from_device(DEVICE_MAC).unwrap());
+        // dross/phone/test_usb_host.py checks the host side derives the same address.
+        assert_eq!(six.device, [0x02, 0xba, 0x00, 0x4d, 0x7b, 0x61]);
     }
 
     #[test]
