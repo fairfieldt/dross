@@ -100,6 +100,8 @@ struct Retained {
     geometry: model::Geometry,
     state: State,
     released: bool,
+    /// Apps/UFS: the namespace handoff the bank was installed from, which its health checks compare against.
+    clean: Option<Arc<handoff::Clean>>,
 }
 #[derive(Clone, Copy)]
 struct Binding {
@@ -291,11 +293,13 @@ fn usb_quiescent(group: &Group) -> Result<(), Error> {
     Ok(())
 }
 /// Whether a master's bank can pass to another owner once its owner has gone (DRIVER-RESTART.md §3): only a
-/// master with a stop proof the kernel can read (`master_stopped`). The Apps/UFS bank is a one-shot namespace
-/// handoff and Adreno's firmware runs on its tables; they move only with their domain handle (a service handoff).
-/// WLAN and ADSP audio banks belong to the kernel.
+/// master with a stop proof the kernel can read (`master_stopped`). USB (dwc3d) and Apps/UFS (ufsd). The Apps/UFS
+/// bank's one-shot part is the namespace handoff at its first install (`smmu_handoff.rs`); once installed, it is
+/// released and adopted in place like USB's, with the handoff's record kept for its health checks. Adreno's
+/// firmware runs on its tables, so it moves only with its domain handle (a service handoff). WLAN and ADSP audio
+/// banks belong to the kernel.
 fn releasable(master: Master) -> bool {
-    master == Master::Usb
+    matches!(master, Master::Usb | Master::Ufs)
 }
 /// The release proof for a master whose owner has gone, read from registers only the kernel trusts. No owner
 /// check: there is none. USB: powered and clocked as at creation, then the kernel stops the core as the driver's
@@ -305,6 +309,18 @@ fn releasable(master: Master) -> bool {
 /// changes nothing it uses. The tables still map the old owner's memory meanwhile, so events written while it
 /// halts land where it put its event buffer.
 fn master_stopped(group: &Group) -> bool {
+    if group.master == Master::Ufs {
+        // Read only: the kernel writes nothing to the UFS controller. Transfer and task lists stopped and both
+        // doorbells zero (master_quiescent) mean no command can still move data; ufsd's own stop leaves it so.
+        // A list still running keeps the old memory pinned, and the next owner retries.
+        return match master_quiescent(group) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::println!("smmu: Ufs lists or doorbells still running ({e:?}); its memory stays pinned");
+                false
+            }
+        };
+    }
     if group.master != Master::Usb {
         return false;
     }
@@ -352,13 +368,16 @@ fn master_stopped(group: &Group) -> bool {
     true
 }
 /// The bank still holds exactly what `install` wrote: its SMR matches only this master's stream and selects the
-/// bank, CBAR/CBA2R carry its VMID, SCTLR still translates. Reads only.
-fn rows_ours(group: &Group, b: Binding) -> bool {
-    let smr = 1 << 31 | (group.scope.mask << 16) | group.scope.stream;
+/// bank, CBAR/CBA2R carry its VMID, SCTLR still translates. For the Apps/UFS bank, the SMR, CBAR and CBA2R are
+/// those its namespace handoff (`clean`) recorded. Reads only.
+fn rows_ours(group: &Group, b: Binding, clean: Option<&handoff::Clean>) -> bool {
+    // Apps/UFS: the SMR is firmware's, kept exactly as the namespace handoff recorded it.
+    let smr = clean.map_or(1 << 31 | (group.scope.mask << 16) | group.scope.stream, |c| c.expected_smr());
     io::read32(b.base + 0x800 + b.smr as u64 * 4) == smr
         && io::read32(b.base + 0xc00 + b.smr as u64 * 4) == stream_control(group.master, b.bank)
-        && io::read32(b.base + PAGE + b.bank as u64 * 4) == (1 << 16) | (15 << 12) | (3 << 8) | u32::from(b.vmid)
-        && io::read32(b.base + PAGE + 0x800 + b.bank as u64 * 4) == 1
+        && io::read32(b.base + PAGE + b.bank as u64 * 4)
+            == clean.map_or((1 << 16) | (15 << 12) | (3 << 8) | u32::from(b.vmid), |c| c.cbar())
+        && io::read32(b.base + PAGE + 0x800 + b.bank as u64 * 4) == clean.map_or(1, |c| c.cba2r())
         && io::read32(b.cb) & 1 != 0
 }
 /// Releases a retained bank whose owner has gone: the master is proven stopped, the bank is still ours and
@@ -378,7 +397,7 @@ fn release(group: &Group, retained: &mut Retained) -> Result<(), Error> {
         return Err(Error::Busy);
     }
     let b = retained.binding;
-    if !rows_ours(group, b) || io::read32(b.cb + 0x58) & 0xc00001fe != 0 {
+    if !rows_ours(group, b, retained.clean.as_deref()) || io::read32(b.cb + 0x58) & 0xc00001fe != 0 {
         group.failed.store(true, Ordering::Release);
         return Err(Error::AccessDenied);
     }
@@ -410,13 +429,17 @@ fn adopt(group: &Arc<Group>) -> Result<Option<Domain>, Error> {
     let Some(retained) = slot.as_mut() else {
         return Ok(None);
     };
+    if group.master == Master::Ufs {
+        // The caller holds the UFS lease, as for a first install.
+        apps_profile_owner(group)?;
+    }
     if let Err(e) = release(group, retained) {
         crate::println!("smmu: {:?} bank kept from the previous owner: not released ({e:?})", group.master);
         return Err(if e == Error::AccessDenied { e } else { Error::Busy });
     }
     master_quiescent(group)?;
     let b = retained.binding;
-    if !rows_ours(group, b) || io::read32(b.cb + 0x58) & 0xc00001fe != 0 {
+    if !rows_ours(group, b, retained.clean.as_deref()) || io::read32(b.cb + 0x58) & 0xc00001fe != 0 {
         group.failed.store(true, Ordering::Release);
         return Err(Error::AccessDenied);
     }
@@ -440,7 +463,7 @@ fn adopt(group: &Arc<Group>) -> Result<Option<Domain>, Error> {
         binding: b,
         geometry: retained.geometry,
         state: Mutex::new(State { tables: alloc::vec![root], mappings: Vec::new() }),
-        clean: None,
+        clean: retained.clean,
         installed: AtomicBool::new(true),
         trace: Mutex::new(InstallTrace::default()),
     }))
@@ -1525,10 +1548,16 @@ impl Drop for Domain {
     fn drop(&mut self) {
         // A releasable master's installed, unfaulted bank goes back to its group for the next owner, released at once
         // if its master can be shown stopped. CONFIG is free here: every Drop under it follows a failure.
-        if releasable(self.group.master) && self.installed.load(Ordering::Acquire) && !self.group.failed.load(Ordering::Acquire) {
+        // The Apps/UFS bank also needs the namespace handoff it was installed from; without it, it is uncertain.
+        if releasable(self.group.master)
+            && self.installed.load(Ordering::Acquire)
+            && !self.group.failed.load(Ordering::Acquire)
+            && (self.group.master != Master::Ufs || self.clean.is_some())
+        {
             let _configuration = CONFIG.lock();
             let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new() });
-            let mut retained = Retained { binding: self.binding, geometry: self.geometry, state, released: false };
+            let clean = self.clean.clone();
+            let mut retained = Retained { binding: self.binding, geometry: self.geometry, state, released: false, clean };
             let (master, bank) = (self.group.master, self.binding.bank);
             match release(&self.group, &mut retained) {
                 Ok(()) => crate::println!("smmu: {master:?} CB{bank} released: its master has stopped; kept for the next owner"),
