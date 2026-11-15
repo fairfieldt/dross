@@ -98,6 +98,25 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     today: ADMAC is turned off by the kernel and must read off; an ASC's CPU must read stopped (a running one
     stays reserved; the kernel does not halt it); USB is released when unpowered, or once the kernel has
     cleared xHCI Run/Stop and read HCHalted. The streams are disabled first in every case.
+  - *Qualcomm SMMU (phones), retained bank.* An Apps SMMU context is never disabled and an SMR never
+    invalidated: either may fall back to firmware bypass. So `smmu.rs` releases a bank in place instead. When
+    the domain's last handle closes, `release` reads the master's stop proof (`master_stopped`), checks that the
+    bank's SMR, S2CR, CBAR, CBA2R and SCTLR still hold exactly what the kernel wrote and that its FSR is clean,
+    zeroes and cleans every table entry, and invalidates the bank's TLB (TLBIASID and TLBSYNC). Only then does
+    it unpin the old owner's memory and free its tables, keeping the zeroed root because TTBR0 still names it.
+    The bank stays enabled and translating, with every access faulting. `busy` is cleared and the bank waits in
+    the group (`Retained`). The next owner's DMA_DOMAIN_CREATE adopts it (`adopt`): the master must be quiescent
+    and owned as at creation, the rows still ours, then a new root goes into TTBR0 and the TLB is invalidated
+    before the old root is freed. A master that cannot be shown stopped keeps its memory pinned, and the next
+    owner's request retries the release. A fault, changed rows or a TLB sync timeout keep the group reserved
+    until reboot. `releasable(master)` names the masters with a proof. Today that is only USB (dwc3d): it is
+    powered and clocked as at creation, and then the kernel stops the core the way the driver's own stop does
+    (Run/Stop cleared, events acknowledged until DSTS.DEVCTRLHLT within 100 ms, device events off, event buffer
+    pointed away). host tests: driver/adreno630/tests/smmu.rs `usb_bank_*`. To add a master (ufsd's UFS, adrenod's
+    GPU), give it a stop proof in `master_stopped` and add it to `releasable`. Its owner must also be a process
+    the power lease follows (qcom_power.rs passes UFS, USB and BT leases to the next holder of the grant). The
+    Apps/UFS bank is a one-shot namespace handoff (`smmu_handoff.rs`): until it has its own adoption path, it
+    moves only as a handed-over domain (below).
   - *Handed-over domain.* Where the master cannot be stopped (DCP and SMC run iBoot's firmware; AGX's firmware
     epoch), the driver puts its domain handle in its handoff. The domain never closes, nothing is released,
     and the next run maps into it. It must also hand over which device addresses are in use, because the next
@@ -215,6 +234,14 @@ native program and resets the guest through powerd's route and the kernel while 
   file, disconnects, and waits for SSH to come back, which needs netd to re-attach the new link (section 4) and
   the driver to restart within the link's tolerance. A machine with a second link (wired plus Wi-Fi) keeps the
   session.
+  dwc3d is the phones' only way in, so it has a lifeline. A restarted run that cannot bring the link back
+  writes `fail` on `usbdone`, and init restarts the phone, which also brings back the image's own build (a
+  shipped build lives in /tmp). That covers a bank the kernel would not release and a build that never comes up.
+  The same happens when a host had configured the previous run and none configures the new run within 30 s,
+  which covers a build that runs but never enumerates. A first run that fails waits instead of exiting, so a
+  phone whose console failed at boot does not restart in a loop. On the Mac, usb_console.py and usb_host.py wait
+  for the device to come back (`--rejoin`), find its port and interface again, and carry on; ship.py follows the
+  phone to its new interface by USB serial.
 - **Session roots.** init itself, unixd (every Unix process, the root mounts and SSH) and the broker carry the
   restart path and cannot restart through it. fsd and nvmed carry the root filesystem on some machines; until
   fsd can hand over open files, restarting them means remounting.
@@ -294,12 +321,12 @@ as they are.
 
 ### Phones (OnePlus 6/6T, branches oscar/phone-shell, phone/gpu-shell)
 
-The kernel binds every power lease, SMMU domain, modem/WLFW session and ZAP slot to the first process and keeps
-it until reset, with once-per-boot flags (MSS start, WLAN start, RMTFS, UART attach, PAS slot, watchdog
-`*_used`). USB and WLAN SMMU banks depend on phone-modemd's UFS domain, and dwc3d carries the console and SSH.
-Ready now: oscar-phone-status (pmi8998, read-only) and phone-buttonsd once the slider "armed" flag follows its
-owner. Need lease and domain re-binding: ufsd, dwc3d, btd. Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno.
-Owner: #2020.
+Services in normal images: phone-buttonsd, oscar-phone-status, btd (phone/driver-restart), dwc3d
+(phone/driver-restart-2). The UFS, USB and BT power leases and the key sources' "armed" flags follow their
+grant to the next run. The USB SMMU bank is released and adopted as above. Still to do: ufsd taking UFS from
+phone-modemd, with the Apps/UFS domain's handover; qcom-touchd in userland as a service; the probe watchdog's
+once-per-boot flags dropped from normal images; fsd. Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno (adrenod).
+None of this has run on a phone yet. Owner: #2020.
 
 ## Adoption list
 
