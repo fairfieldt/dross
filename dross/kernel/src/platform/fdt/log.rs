@@ -30,7 +30,7 @@ pub fn print(a: fmt::Arguments) {
     // Programs' queued lines come first: they were said before this.
     crate::log_ring::before_kernel_line(&mut |_, text, _, end| piece(screen.as_mut(), text, end));
     let _ = writeln!(Serial { screen: screen.as_mut() }, "{}", a);
-    if let Some(mut ring) = crate::log_ring::RING.try_lock() { ring.record(crate::time::now_ns()/1000,a); }
+    crate::log_ring::add(crate::time::now_ns()/1000,a);
 }
 /// Queued program lines, which `f` writes in pieces through the writer it is given, all under one hold of the
 /// console.
