@@ -1849,6 +1849,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-settingsd"
+version = "0.1.0"
+dependencies = [
+ "audiod",
+ "dross-rt",
+ "oscar-desktop",
+ "oscar-wifi-control",
+]
+
+[[package]]
 name = "oscar-six"
 version = "0.1.0"
 dependencies = [
