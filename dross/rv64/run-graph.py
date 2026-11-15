@@ -57,8 +57,9 @@ def qmp_type(path, text):
                     return reply
         call({'execute': 'qmp_capabilities'})
         for names in keys(text):
-            call({'execute': 'send-key', 'arguments': {'keys': [{'type': 'qcode', 'data': n} for n in names], 'hold-time': 40}})
-            time.sleep(0.15)
+            call({'execute': 'send-key', 'arguments': {'keys': [{'type': 'qcode', 'data': n} for n in names], 'hold-time': 80}})
+            # usbd polls QEMU's controller (no MSI on the ECAM): a slower hand keeps every key.
+            time.sleep(0.35)
 
 
 def command(step, number):
@@ -66,10 +67,10 @@ def command(step, number):
     action, name = step.split(':', 1)
     mark = f'five-vm-step-{number}'
     if action in ('restart', 'kill'):
-        return f'initctl {action} {name} > /dev/console 2>&1; echo {mark} $? > /dev/console\n', f'{mark} 0'
+        return f'initctl {action} {name}; echo {mark} $? > /dev/console\n', f'{mark} 0'
     if action == 'files':
         path = f'/disk/home/{name}'
-        return (f'echo {mark} > {path} && sync && cat {path} > /dev/console\n', mark)
+        return (f'echo {mark} > {path}; sync; cat {path} > /dev/console\n', mark)
     raise SystemExit(f'unknown step {step}')
 
 

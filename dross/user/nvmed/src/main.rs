@@ -181,7 +181,12 @@ fn run(boot: &Bootstrap) -> (i32, String) {
             if id.write_protected { ", write protected" } else { "" },
             if controller.hw.irq.is_some() { "MSI" } else { "polled" },
         );
-        serve(&mut controller, block, wake, window.mem, writable);
+        // init's stop request (a `service` line): leave the loop, and stop the controller below as when the client goes.
+        let supervisor = dross_rt::service::Service::from(boot);
+        if let Some(stop) = supervisor.stop_channel() {
+            let _ = sys::channel_bind(stop, wake, 2);
+        }
+        serve(&mut controller, block, wake, window.mem, writable, &supervisor);
     }
     let stopped = controller.stop();
     println!("nvmed: completion IRQ events {}", controller.hw.irq_events);
@@ -198,7 +203,8 @@ fn run(boot: &Bootstrap) -> (i32, String) {
 }
 
 /// Answers requests until the client goes. A controller that fails meanwhile answers with errors, and shows in the stop.
-fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, window: Handle, writable: bool) {
+fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, window: Handle, writable: bool,
+         supervisor: &dross_rt::service::Service) {
     let mut service = Service { writable, range: None, last_error: None };
     let mut shared = false;
     let mut request = [0u8; 16];
@@ -207,6 +213,10 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
         let length = match sys::channel_read(block, &mut request, &mut [], 0) {
             Ok((length, _)) => length,
             Err(Error::TimedOut | Error::ShouldWait) => {
+                if supervisor.stop_requested() {
+                    println!("nvmed: stop requested");
+                    return;
+                }
                 if !failed && let Err(error) = controller.check() {
                     println!("controller failed: {error:?}");
                     failed = true;
