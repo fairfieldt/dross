@@ -323,10 +323,12 @@ as they are.
 
 Services in normal images: phone-buttonsd, oscar-phone-status, btd (phone/driver-restart), dwc3d
 (phone/driver-restart-2). The UFS, USB and BT power leases and the key sources' "armed" flags follow their
-grant to the next run. The USB SMMU bank is released and adopted as above. Still to do: ufsd taking UFS from
-phone-modemd, with the Apps/UFS domain's handover; qcom-touchd in userland as a service; the probe watchdog's
-once-per-boot flags dropped from normal images; fsd. Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno (adrenod).
-None of this has run on a phone yet. Owner: #2020.
+grant to the next run. The USB SMMU bank is released and adopted as above. Normal-use images carry no probe
+watchdog: the guard's own `*_used` flags apply only to probe images, except the WLAN start's (phone/WATCHDOG.md,
+"Normal use"). The owners' own once-per-boot flags (MSS start, WLAN start, RMTFS, PAS slot) stay: TZ starts that
+hardware once. Still to do: ufsd taking UFS from phone-modemd, with the Apps/UFS domain's handover; qcom-touchd
+in userland as a service; fsd. Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno (adrenod). None of this
+has run on a phone yet. Owner: #2020.
 
 ## Adoption list
 
