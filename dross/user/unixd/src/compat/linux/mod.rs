@@ -501,85 +501,6 @@ fn clone(p: &Arc<Process>, f: &Frame, flags: u64, stack: u64, ptid: u64, ctid: u
     Ok(t.tid as u64)
 }
 
-/// DIAGNOSTIC ONLY (scratch): tailscaled's calls per thread over 300 ms of a busy receive, and the time between them.
-mod diag_trace {
-    use super::*;
-    use core::sync::atomic::{AtomicU64, Ordering};
-    static TS_PID: AtomicU64 = AtomicU64::new(0);
-    static WRITES: AtomicU64 = AtomicU64::new(0);
-    /// 0 waiting, 1 recording, 2 done.
-    static STATE: AtomicU64 = AtomicU64::new(0);
-    static START: AtomicU64 = AtomicU64::new(0);
-    static EVENTS: Mutex<Vec<(u32, u16, u64, u64)>> = Mutex::new(Vec::new());
-    pub fn tracing(p: &Process) -> bool {
-        let pid = p.pid() as u64;
-        let ts = TS_PID.load(Ordering::Relaxed);
-        if ts == 0 && p.linux.is_some() {
-            if unix::state(p).cmdline.lock().starts_with(b"/oscar/bin/tailscaled\0") {
-                TS_PID.store(pid, Ordering::Relaxed);
-                return STATE.load(Ordering::Relaxed) < 2;
-            }
-            return false;
-        }
-        pid == ts && STATE.load(Ordering::Relaxed) < 2
-    }
-    pub fn record(tid: u32, n: u64, start: u64, end: u64, a: [u64; 6]) {
-        match STATE.load(Ordering::Relaxed) {
-            0 => {
-                // A big TUN writev is a receive's GRO'd segments; start once 52000 have gone (mid iperf3 -R).
-                if n == 20 && a[2] >= 2 && WRITES.fetch_add(1, Ordering::Relaxed) == 52000
-                    && STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok()
-                {
-                    START.store(end, Ordering::Relaxed);
-                }
-            }
-            1 => {
-                let mut events = EVENTS.lock();
-                events.push((tid, n as u16, start, end));
-                if end.saturating_sub(START.load(Ordering::Relaxed)) > 300_000_000 || events.len() > 200_000 {
-                    if STATE.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-                        let all = core::mem::take(&mut *events);
-                        drop(events);
-                        report(all);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    fn report(mut all: Vec<(u32, u16, u64, u64)>) {
-        all.sort_by_key(|e| (e.0, e.2));
-        let mut i = 0;
-        crate::println!("unixd: TRACE {} calls over 300 ms", all.len());
-        while i < all.len() {
-            let tid = all[i].0;
-            let mut j = i;
-            while j < all.len() && all[j].0 == tid { j += 1; }
-            let calls = &all[i..j];
-            let inside: u64 = calls.iter().map(|e| e.3 - e.2).sum();
-            let between: u64 = calls.windows(2).map(|w| w[1].2.saturating_sub(w[0].3)).sum();
-            // Time between a call's end and the next start on this thread, by the call it followed.
-            let mut by: Vec<(u16, u64, u64, u64)> = Vec::new(); // n, count, inside, gap after
-            for (k, e) in calls.iter().enumerate() {
-                let gap = calls.get(k + 1).map_or(0, |next| next.2.saturating_sub(e.3));
-                match by.iter_mut().find(|b| b.0 == e.1) {
-                    Some(b) => { b.1 += 1; b.2 += e.3 - e.2; b.3 += gap; }
-                    None => by.push((e.1, 1, e.3 - e.2, gap)),
-                }
-            }
-            by.sort_by_key(|b| core::cmp::Reverse(b.2 + b.3));
-            let mut line = alloc::format!("unixd: TRACE tid {tid}: {} calls, {} us in, {} us between |", calls.len(), inside / 1000, between / 1000);
-            for b in by.iter().take(8) {
-                line.push_str(&alloc::format!(" {}x{} in {} after {}", b.0, b.1, b.2 / 1000, b.3 / 1000));
-            }
-            if calls.len() >= 20 {
-                crate::println!("{line}");
-            }
-            i = j;
-        }
-    }
-}
-
 /// Decode the guest ABI and execute one shared Unix operation.
 pub fn syscall(f: &mut Frame) -> u64 {
     let p = sched::current_process();
@@ -588,15 +509,10 @@ pub fn syscall(f: &mut Frame) -> u64 {
         return (-ENOSYS) as u64;
     };
 
-    let traced = diag_trace::tracing(&p);
-    let started = if traced { time::now_ns() } else { 0 };
     let r = match unix::dispatch(&p, f, n, a) {
         Some(r) => r,
         None => dispatch(&p, f, n, a),
     };
-    if traced {
-        diag_trace::record(sched::current().tid, n, started, time::now_ns(), a);
-    }
 
     if TRACE {
         crate::println!(
