@@ -43,7 +43,6 @@ pub struct Connection {
 #[derive(Clone, Copy, Debug)]
 enum AdapterKind {
     Software,
-    #[cfg(target_arch = "aarch64")]
     ZinkHoneykrisp,
 }
 
@@ -71,7 +70,6 @@ impl Connection {
     pub fn create_adapter(&self) -> Result<Adapter, Error> {
         match self.selected {
             Some(AdapterKind::Software) => self.create_software_adapter(),
-            #[cfg(target_arch = "aarch64")]
             Some(AdapterKind::ZinkHoneykrisp) => self.create_hardware_adapter(),
             None => self.create_hardware_adapter(),
         }
@@ -80,17 +78,12 @@ impl Connection {
     /// Select Zink/Honeykrisp only when compiled and the delegated GPU transport has
     /// already initialized successfully. Software is never an implicit fallback.
     pub fn create_hardware_adapter(&self) -> Result<Adapter, Error> {
-        #[cfg(target_arch = "aarch64")]
         {
             dross_native_gl::device().ok_or(Error::NoAdapterFound)?;
             Ok(Adapter {
                 api: self.api,
                 kind: AdapterKind::ZinkHoneykrisp,
             })
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            Err(Error::NoAdapterFound)
         }
     }
 
@@ -335,7 +328,6 @@ impl Device {
         // independent FBOs, so unbinding one preserves its own dimensions/pixels.
         let native = match self.adapter.kind {
             AdapterKind::Software => NativeContext::software(api, 1, 1),
-            #[cfg(target_arch = "aarch64")]
             AdapterKind::ZinkHoneykrisp => {
                 let device = dross_native_gl::device().ok_or(Error::NoAdapterFound)?;
                 NativeContext::hardware(device, dross_native_gl::Driver::ZinkHoneykrisp, api, 1, 1)

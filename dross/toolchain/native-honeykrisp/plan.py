@@ -38,7 +38,10 @@ def main():
     record = json.loads(record_path.read_text())
     if not record.get('complete') or Path(record['build_root']).resolve()!=root:
         raise ValueError('completed coherent Mesa build required')
-    if not {'gallium-drivers=softpipe,zink','vulkan-drivers=asahi','opengl=true','gles2=enabled'} <= set(record['options']):
+    honeykrisp = record.get('arch','aarch64') == 'aarch64'
+    if not {'gallium-drivers=softpipe,zink','opengl=true','gles2=enabled'} <= set(record['options']):
+        raise ValueError('use one coherent native GL/Zink configuration')
+    if 'vulkan-drivers=asahi' not in record['options'] and (honeykrisp or not args.gl_only):
         raise ValueError('use one coherent native GL/Zink/Honeykrisp configuration')
     if record.get('unprefixed_gpu_os_symbols') != []:
         raise ValueError('qualified private GPU namespace required')

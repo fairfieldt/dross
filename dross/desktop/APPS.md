@@ -116,7 +116,7 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Camera (`oscar-camera-view`) | native | native | native | native | native | native |
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | no |
 | Quake (`oscar-quake`) | native | native | no | no | native | no |
-| Browser (`oscar-browser-window`) | no | no | no | with `--browser` | native | no |
+| Browser (`oscar-browser-window`) | native | native | no | native | native | native |
 | Tray (`oscar-tray`) | native | native | no | native | native | no |
 | Resource service (`oscar-resourced`) | native | native | native | native | native | native |
 | Settings service (`oscar-settingsd`) | native | native | no | native | native | native |

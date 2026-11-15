@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Use the Browser in the AArch64 VM desktop as a person would, across two boots.
 
-Takes a desktop built with `cargo xtask image aarch64 --out DIR -- --browser ELF
---browser-roots PEM` and runs it headless twice on one copy of its data disk.
+Takes a desktop built with `cargo xtask image aarch64 --out DIR` (which carries the
+browser) and runs it headless twice on one copy of its data disk.
 Each boot opens the launcher with Super-Space, starts Browser by name, focuses the
 address bar with Ctrl-L and types a fixture URL served from this host (the guest
 reaches it as 10.0.2.2). The first boot stores a fresh nonce in the page's

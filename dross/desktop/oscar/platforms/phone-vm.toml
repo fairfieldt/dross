@@ -19,8 +19,8 @@ drivers = [
     # As on the phones, an init service; the check restarts it before GPS is used.
     "service phone-modemd @locadmin=services %backend=fake",
     "native bluetooth-fake @btadmin=services",
-    # A disk in memory, which fsd formats.
-    "native ramdiskd @disk=disk %megabytes=96",
+    # A disk in memory, which fsd formats: room for what the phone keeps on its disk (the browser, 97 MiB).
+    "native ramdiskd @disk=disk %megabytes=320",
     "native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride",
 ]
 fsd = "%format=1 %uuid={disk_uuid}"
@@ -34,3 +34,7 @@ channels = ["channel inputcheck"]
 session = "@inputcheck=client/inputcheck"
 after-session = ["native oscar-inputcheck @inputcheck=window {fonts}", "start /bin/busybox sh /etc/ship-later.sh",
                  "check /usr/bin/initctl 0 restart phone-modemd"]
+
+[features.browser]
+# No GPU for programs here: the Servo browser renders on the CPU.
+launcher = "%gpu-software=1"

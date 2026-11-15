@@ -26,15 +26,16 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
            AGX owner, the Honeykrisp driver module, the compositor on the GPU and the native vkQuake
            (desktop/gpu/build-m2.py --quake), Wi-Fi and Bluetooth, speaker audio (its safety model built from the
            pinned speakersafetyd by toolchain/speaker-safety/build-native.py),
-           the microphones, the camera, the display service, and the Servo browser. --quake-data DIR (pak0.pak); --browser ELF
-           (default desktop/browser/target/m2/oscar-browser-window, where desktop/browser/tools/build-m2.py --bin
-           oscar-browser-window leaves it): the build fails without it. ARGS go to
+           the microphones, the camera, the display service, and the Servo browser. --quake-data DIR (pak0.pak). ARGS go to
            aarch64/apple/desktop.py (--address IP/PREFIX --gateway IP, its storage options, --dcp-settings SETTINGS
            for the display service, its checks such as --mic-check [MS], --wifi-check, --camera-check); --gpu-check runs
            oscar-vkcheck at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake);
            camera checks run through the camera service (--camera-check [SETTINGS])
 
   --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)
+  --browser ELF  the Servo browser every desktop carries (default desktop/browser/target/ARCH/oscar-browser-window,
+                where desktop/browser/tools/build.py --arch ARCH --bin oscar-browser-window leaves it); a desktop
+                fails without it
 
 Every desktop's apps come from desktop/oscar/catalog.toml; desktop/tools/app_catalog.py check fails an image that
 differs from it (desktop/APPS.md).";
@@ -315,6 +316,7 @@ fn qemu(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
 
 fn indite(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let mut args = vec!["desktop/tools/build-mac-desktop.py".to_string(), "--source-sha".into(), b.o.source.clone()];
+    args.extend(browser_args_if_built(b, "x86_64"));
     args.extend(b.o.rest.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     b.run("python3", &args, &[])?;
@@ -327,6 +329,7 @@ fn indite(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
 
 fn deck(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let mut args = vec!["deck/build-desktop.py".to_string(), "--source-sha".into(), b.o.source.clone()];
+    args.extend(browser_args_if_built(b, "x86_64"));
     args.extend(b.o.rest.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     b.run("python3", &args, &[])?;
@@ -368,9 +371,33 @@ fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     Ok((json!("five-boot"), vec![image, bundle]))
 }
 
+/// Every image carries the browser (desktop/tools/browser_input.py): --browser ELF, by default where
+/// desktop/browser/tools/build.py --arch ARCH leaves it.
+fn browser_inputs(b: &Build, arch: &str) -> Result<PathBuf> {
+    let browser = b.o.browser.clone()
+        .unwrap_or_else(|| b.root.join(format!("desktop/browser/target/{arch}/oscar-browser-window")));
+    if !browser.is_file() {
+        return Err(format!("every image carries the browser, and there is none at {}: build it with python3 \
+            desktop/browser/tools/build.py --arch {arch} --bin oscar-browser-window --out NEW_DIR (it leaves it there), \
+            or give --browser ELF", browser.display()));
+    }
+    Ok(browser)
+}
+
+fn browser_args(b: &Build, arch: &str) -> Result<Vec<String>> {
+    Ok(vec!["--browser".into(), browser_inputs(b, arch)?.display().to_string()])
+}
+
+/// For a builder that decides itself whether the image carries the apps (an x86 check image doesn't): the browser
+/// where there is one; the builder stops an image that needs it and has none.
+fn browser_args_if_built(b: &Build, arch: &str) -> Vec<String> {
+    browser_args(b, arch).unwrap_or_default()
+}
+
 fn aarch64(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let out = b.o.out.join("image").display().to_string();
     let mut args = vec!["aarch64/build-desktop.py".to_string(), "--out".into(), out, "--source-sha".into(), b.o.source.clone()];
+    args.extend(browser_args(b, "aarch64")?);
     args.extend(b.o.rest.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let source = b.o.source.clone();
@@ -389,13 +416,7 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
                 and the checks remain)"));
         }
     }
-    // Every hallow image carries the whole catalog: the browser too, or no image.
-    let browser = b.o.browser.clone().unwrap_or_else(|| b.root.join("desktop/browser/target/m2/oscar-browser-window"));
-    if !browser.is_file() {
-        return Err(format!("hallow images carry the whole catalog, and there is no browser at {}: build it with \
-            python3 desktop/browser/tools/build-m2.py --bin oscar-browser-window --out NEW_DIR (it leaves it there), \
-            or give --browser ELF", browser.display()));
-    }
+    let browser = browser_inputs(b, "aarch64")?;
     // And the whole machine: the speakers' safety model, from the speakersafetyd commit and file hashes that
     // toolchain/speaker-safety/upstream.json pins, fetched into this tree's target/ and built here.
     b.run("python3", &["toolchain/speaker-safety/build-native.py"], &[])?;
