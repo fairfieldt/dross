@@ -159,6 +159,9 @@ impl Disk {
     /// one, which replaces it, so nothing is ever written from the old run's. The disk must be the same size.
     fn refresh(&mut self) -> Result<(), i64> {
         let _ = self.settle();
+        if !self.resync() {
+            println!("refresh: the disk's provider did not answer RESET; asking for its window as before");
+        }
         let (block_size, blocks, window) = Self::info(self.ch)?;
         if (block_size, blocks) != (self.block_size, self.blocks) {
             if let Some(window) = window {
@@ -402,6 +405,30 @@ impl Disk {
         self.stale |= Self::strays(self.ch);
         if self.stale && flushed.is_ok() { return Err(-ESTALE); }
         flushed
+    }
+    /// Puts this client and the provider's run back in step (dross_rt::protocol::block, RESET): after a provider
+    /// crash, answers to requests the dead run took, the new run's unasked ESTALE and answers to requests it found
+    /// queued can arrive in any order with what comes next, and one taken for another's would map a wrong window
+    /// or none. The provider answers everything before RESET, then RESET with this nonce, and sends its window with
+    /// the next INFO; everything up to that answer is dropped. False if no answer came within 5 s (a provider
+    /// without RESET).
+    fn resync(&mut self) -> bool {
+        use dross_rt::protocol::block::{is_reset_reply, reset_request};
+        self.flushing = false;
+        let nonce = sys::clock() ^ 0x9e37_79b9_7f4a_7c15;
+        if sys::channel_write(self.ch, &reset_request(nonce), &[]).is_err() {
+            return false;
+        }
+        let deadline = sys::after_ms(5_000);
+        let mut reply = [0u8; 32];
+        let mut handles = [Handle(0); 1];
+        while let Ok((n, nh)) = sys::channel_read(self.ch, &mut reply, &mut handles, deadline) {
+            for &handle in &handles[..nh] { let _ = sys::close(handle); }
+            if is_reset_reply(&reply[..n], nonce) {
+                return true;
+            }
+        }
+        false
     }
     /// The provider's answer to the request outstanding: an 8-byte status. Anything else is an answer from a provider
     /// run that has gone, to an INFO or GENERATION asked again (see `strays`): dropped. A longer message must never
