@@ -157,6 +157,106 @@ impl Pointer {
     }
 }
 
+/// One of the MTP's HID interfaces, as its init report described it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Interface {
+    pub name: alloc::string::String,
+    /// The sequence number of the next command to it.
+    pub seq: u8,
+    pub enabled: bool,
+    pub ready: bool,
+    pub descriptor: Vec<u8>,
+    /// The firmware's GPIO id and the SMC pin it pulses.
+    pub gpio: Option<(u8, u8)>,
+}
+
+/// Which handoff layout this build writes and reads.
+pub const HANDOFF: u64 = 1;
+/// The interfaces an MTP may have.
+pub const INTERFACES: usize = 16;
+
+/// What a running MTP session is, beyond its RTKit state: each interface, and where the trackpad firmware's working
+/// storage is. A restarted owner carries on with it (DRIVER-RESTART.md): the coprocessor keeps running, nothing is
+/// sent to it again, and the seat's input goes on through the same channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub interfaces: Vec<Interface>,
+    /// The trackpad firmware upload, which the MTP keeps using: its device address and length.
+    pub firmware: Option<(u64, u64)>,
+}
+
+impl Session {
+    pub fn new() -> Self {
+        Self { interfaces: alloc::vec![Interface::default(); INTERFACES], firmware: None }
+    }
+    /// As the handoff carries it: for each interface its name and descriptor (a u16 length each, then the bytes),
+    /// sequence number, enabled, ready and GPIO; then the firmware upload's address and length, or none.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let field = |out: &mut Vec<u8>, bytes: &[u8]| {
+            out.extend_from_slice(&(bytes.len().min(u16::MAX as usize) as u16).to_le_bytes());
+            out.extend_from_slice(&bytes[..bytes.len().min(u16::MAX as usize)]);
+        };
+        out.push(self.interfaces.len() as u8);
+        for iface in &self.interfaces {
+            field(&mut out, iface.name.as_bytes());
+            field(&mut out, &iface.descriptor);
+            let (has, id, pin) = iface.gpio.map_or((0, 0, 0), |(id, pin)| (1, id, pin));
+            out.extend_from_slice(&[iface.seq, iface.enabled as u8, iface.ready as u8, has, id, pin]);
+        }
+        match self.firmware {
+            Some((iova, len)) => {
+                out.push(1);
+                out.extend_from_slice(&iova.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out
+    }
+    /// None for bytes this build doesn't read.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut at = 0usize;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let part = bytes.get(at..at.checked_add(n)?)?;
+            at += n;
+            Some(part)
+        };
+        if take(1)?[0] as usize != INTERFACES {
+            return None;
+        }
+        let mut interfaces = Vec::with_capacity(INTERFACES);
+        for _ in 0..INTERFACES {
+            let n = u16::from_le_bytes(take(2)?.try_into().ok()?) as usize;
+            let name = alloc::string::String::from(core::str::from_utf8(take(n)?).ok()?);
+            let n = u16::from_le_bytes(take(2)?.try_into().ok()?) as usize;
+            let descriptor = take(n)?.to_vec();
+            let w = take(6)?;
+            if w[1] > 1 || w[2] > 1 || w[3] > 1 {
+                return None;
+            }
+            let gpio = (w[3] == 1).then_some((w[4], w[5]));
+            interfaces.push(Interface { name, seq: w[0], enabled: w[1] == 1, ready: w[2] == 1, descriptor, gpio });
+        }
+        let firmware = match take(1)?[0] {
+            0 => None,
+            1 => Some((u64::from_le_bytes(take(8)?.try_into().ok()?), u64::from_le_bytes(take(8)?.try_into().ok()?))),
+            _ => return None,
+        };
+        (at == bytes.len()).then_some(Self { interfaces, firmware })
+    }
+    /// The interface of this name, enabled.
+    pub fn enabled(&self, name: &str) -> Option<usize> {
+        self.interfaces.iter().position(|iface| iface.enabled && iface.name == name)
+    }
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +333,26 @@ mod tests {
         assert_eq!(pointer.update(&[(2000, 2000)]), (0, 0, 0));
         assert_eq!(pointer.update(&[(2000, 2000), (2200, 2000)]), (0, 0, 0));
         assert_eq!(pointer.update(&[(2000, 1880), (2200, 1880)]), (0, 0, 1));
+    }
+
+    #[test]
+    fn a_session_hands_over_and_reads_back_whole() {
+        let mut session = Session::new();
+        session.interfaces[1] = Interface { name: "keyboard".into(), seq: 3, enabled: true, ready: true, descriptor: alloc::vec![5, 1, 9], gpio: None };
+        session.interfaces[2] = Interface { name: "multi-touch".into(), seq: 255, enabled: true, ready: false, descriptor: alloc::vec![], gpio: Some((7, 8)) };
+        session.firmware = Some((0xffff_ffae_0004_0000, 0x1_2000));
+        let bytes = session.encode();
+        let back = Session::decode(&bytes).unwrap();
+        assert_eq!(back, session);
+        assert_eq!((back.enabled("keyboard"), back.enabled("multi-touch"), back.enabled("stm")), (Some(1), Some(2), None));
+        // Short, long or foreign bytes are refused.
+        assert_eq!(Session::decode(&bytes[..bytes.len() - 1]), None);
+        let mut long = bytes.clone();
+        long.push(0);
+        assert_eq!(Session::decode(&long), None);
+        let mut foreign = bytes.clone();
+        foreign[0] = 8;
+        assert_eq!(Session::decode(&foreign), None);
+        assert_eq!(Session::decode(&Session::new().encode()), Some(Session::new()));
     }
 }
