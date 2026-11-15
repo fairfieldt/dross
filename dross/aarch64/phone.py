@@ -342,13 +342,19 @@ def check(qmp, out, dimensions, child, scale, cutout, panel):
     time.sleep(8.5)
     qmp.screen(out,'gps',dimensions,panel)
     log=(out/'qemu.log').read_text(errors='replace')
-    # Settings, against Bluetooth's fake: on, a search that lists its devices in the window, then off. Its buttons are
-    # under the Bluetooth row, each a finger high.
+    # Settings, against Bluetooth's fake: on, a search that lists its devices in the window, then off. A phone's
+    # window opens on the list of pages, Bluetooth first; its page has the two buttons under its name. Where each is,
+    # from the top of the window's content: desktop/settings/tests/window.rs, the_phone_check_finds_bluetooth_where_it_taps.
     open_from_home('oscar-settings')
-    wait_for(child,out/'qemu.log','settings: window open, bluetooth ready',15)
+    wait_for(child,out/'qemu.log','settings: window open',15)
     time.sleep(.5)
     qmp.screen(out,'settings',dimensions,panel)
-    power_y,search_y=[(home['status']+24+12+44+4+22+48*i)*scale for i in (0,1)]
+    top=home['status']+24
+    qmp.tap(width//2,(top+80)*scale,width,height)
+    wait_for(child,out/'qemu.log','settings: bluetooth page',10)
+    time.sleep(.5)
+    qmp.screen(out,'settings-bluetooth',dimensions,panel)
+    power_y,search_y=[(top+middle)*scale for middle in (154,206)]
     qmp.tap(width//2,search_y,width,height)
     wait_for(child,out/'qemu.log','settings: bluetooth search ended',10)
     time.sleep(.5)

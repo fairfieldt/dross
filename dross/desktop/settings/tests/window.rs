@@ -704,3 +704,20 @@ fn pairing_shows_the_passkey_and_a_paired_device_can_be_connected_and_forgotten(
     settings.show_pairing(&mut ui, Pairing { state: PairingState::Failed, device: Some(keyboard), passkey: None });
     assert!(page_words(&mut ui).contains(&"Pairing failed".to_string()));
 }
+
+/// aarch64/phone.py's check taps Bluetooth by where it is in the 6T's window (348 by 752): the list's first row, then
+/// the page's two buttons. Their middles, from the top of the window's content, are those it uses.
+#[test]
+fn the_phone_check_finds_bluetooth_where_it_taps() {
+    let (mut ui, mut settings) = opened(348, 752, Given { bluetooth: true, settings: true, ..Given::default() });
+    let middle = |rect: oscar_ui::Rect| rect.y + rect.h as i32 / 2;
+    let list = find(&mut ui, Role::Navigation, "Settings");
+    assert_eq!((list.items[0].name.as_str(), middle(list.items[0].rect)), ("Bluetooth", 80));
+    settings.open(&mut ui, Page::Bluetooth);
+    let mut service = Controller::new(Fake::default());
+    let description = describe_bluetooth(&mut service);
+    let on = bluetooth_status(&mut service, Wire::Status);
+    settings.show_bluetooth(&mut ui, Some(description), Some(on), false);
+    assert_eq!(middle(find(&mut ui, Role::Button, "Turn Off").rect), 154);
+    assert_eq!(middle(find(&mut ui, Role::Button, "Search for Devices").rect), 206);
+}
