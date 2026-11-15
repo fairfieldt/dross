@@ -24,7 +24,8 @@
 //!
 //! With `%unix=1` (not passed on) the program is a Unix one, started like a `start` line: its arguments are its
 //! argv, and the line's handles and values its bootstrap. Everything above holds, except that a Unix program
-//! cannot read `service/stop`: a stop ends it once `%stop-ms` has passed, with no handoff.
+//! cannot read `service/stop` or hand anything on: a stop sends it SIGTERM (BusyBox's `kill`, through unixd) and ends
+//! it if it has not gone once `%stop-ms` has passed.
 //!
 //! A root shell's `initctl stop NAME` stops a service the same way and keeps it stopped until `initctl start` or
 //! `initctl restart`; `restart` stops it and starts it at once (control.rs). A handoff given at that stop goes to
@@ -281,12 +282,34 @@ pub struct Unix {
 impl Unix {
     fn spawn(&self, image: Handle, boot: Handle) -> sys::Result<Handle> {
         let argv: Vec<&str> = self.argv.iter().map(String::as_str).collect();
+        self.run(image, &argv, Some(boot))
+    }
+    fn run(&self, image: Handle, argv: &[&str], boot: Option<Handle>) -> sys::Result<Handle> {
         match self.personality {
-            Some(endpoint) => sys::spawn_linux_served(endpoint, image, &argv, &crate::LINUX_ENV, Some(boot), None),
-            None => sys::spawn_linux(image, &argv, &crate::LINUX_ENV, Some(boot)),
+            Some(endpoint) => sys::spawn_linux_served(endpoint, image, argv, &crate::LINUX_ENV, boot, None),
+            None => sys::spawn_linux(image, argv, &crate::LINUX_ENV, boot),
         }
     }
+    /// Asks the run `process` to stop as a Unix program is asked: SIGTERM, which unixd delivers when the root's BusyBox
+    /// `kill` sends it (the Unix process's pid is its dross one). False if it couldn't be sent.
+    fn terminate(&self, system: Option<Handle>, process: Handle) -> bool {
+        let Ok(pid) = sys::process_info(process).map(|info| info.pid) else { return false };
+        let Some(image) = system.and_then(|system| sys::unix_image(system, "/bin/busybox").ok()) else { return false };
+        let pid = alloc::format!("{pid}");
+        let sent = self.run(image, &["kill", "-TERM", &pid], None).map(|kill| {
+            let code = sys::process_wait(kill, sys::after_ms(KILL_MS));
+            if code.is_err() {
+                let _ = sys::process_terminate(kill, -9);
+            }
+            let _ = sys::close(kill);
+            code == Ok(0)
+        });
+        let _ = sys::close(image);
+        sent.unwrap_or(false)
+    }
 }
+/// How long BusyBox's `kill` has to send a Unix service its SIGTERM.
+const KILL_MS: u64 = 2_000;
 
 /// This machine's ELF e_machine.
 #[cfg(target_arch = "aarch64")]
@@ -446,6 +469,12 @@ impl Service {
     /// it if it has not gone within `%stop-ms`. Its exit code, and the handoff.
     fn stop_run(&self, process: Handle, stop: Handle) -> (i64, Option<Handoff>) {
         let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
+        // A Unix program reads no `service/stop`: it gets SIGTERM, as Unix asks a service to stop.
+        if let Some(unix) = &self.unix
+            && !unix.terminate(self.system, process)
+        {
+            println!("service {}: SIGTERM could not be sent", self.name);
+        }
         let deadline = sys::after_ms(self.stop_ms);
         // A program with state to keep answers before it exits; one without just exits.
         let handoff = stopped(stop, deadline);
