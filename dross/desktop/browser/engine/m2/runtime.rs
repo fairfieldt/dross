@@ -99,6 +99,9 @@ struct Ui<'a> {
     timings: Timings,
 }
 
+/// How long a presented frame may go unacknowledged by a window server that is still there.
+const FRAME_DONE_LIMIT: Duration = Duration::from_secs(30);
+
 impl Ui<'_> {
     fn command(&mut self, command: Command) -> Result<()> {
         if self.closing {
@@ -614,9 +617,12 @@ impl Ui<'_> {
             self.apply(effects)?;
             self.timings.chrome_tick.record(now.elapsed());
             self.present(&mut pixels)?;
+            // A window server that is slow is waited for: under QEMU's software compositor on five-vm a frame
+            // takes 3.4 s (results/browser-every-platform/five-vm-4-d661eed3/qemu.log). One that has gone closes
+            // the channel, which ends the browser at once; this bounds only one that is there and never answers.
             if self
                 .pending
-                .is_some_and(|sent| sent.elapsed() >= Duration::from_secs(3))
+                .is_some_and(|sent| sent.elapsed() >= FRAME_DONE_LIMIT)
             {
                 return Err("browser FrameDone timeout".into());
             }
