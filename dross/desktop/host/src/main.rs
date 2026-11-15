@@ -1,9 +1,10 @@
 //! Host seat/display adapter. Protocol serialization is used even in this process, through
 //! `oscar_trash::local`.
-use minifb::{Key as HostKey, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
+use minifb::{Key as HostKey, KeyRepeat as HostRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use oscar_desktop::{
     canvas::Canvas,
     protocol::{Input, KeyState},
+    seat::KeyRepeat,
     server::Server,
     shell::Environment,
 };
@@ -226,8 +227,11 @@ fn main() {
     window.set_target_fps(60);
     let mut last_pointer = (-1, -1, false);
     let started = Instant::now();
+    // Held keys repeat as on Dross: the window server's timer, not the host's.
+    let mut repeat = KeyRepeat::default();
     while window.is_open() && !app.closed {
-        ui.backend_mut().clock = started.elapsed().as_nanos() as u64;
+        let now = started.elapsed().as_nanos() as u64;
+        ui.backend_mut().clock = now;
         ui.backend_mut().server.set_wall_time(std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()));
         // A keyboard report's modifier byte.
@@ -262,17 +266,17 @@ fn main() {
             }
         }
         // Like any seat, this says which keys moved, and the window server's layout says what they mean.
-        let pressed = window.get_keys_pressed(KeyRepeat::No);
-        let held = window.get_keys_pressed(KeyRepeat::Yes);
+        let pressed = window.get_keys_pressed(HostRepeat::No);
         let released = window.get_keys_released();
         let moved = pressed.iter().map(|key| (*key, KeyState::Press))
-            .chain(held.iter().filter(|key| !pressed.contains(key)).map(|key| (*key, KeyState::Repeat)))
             .chain(released.iter().map(|key| (*key, KeyState::Release)));
         for (key, state) in moved {
             if let Some(usage) = usage(key) {
                 inputs.push(Input::SeatKey { usage, state, modifiers });
             }
         }
+        inputs.retain(|input| repeat.observe(input, now));
+        inputs.extend(repeat.due(now));
         for input in inputs {
             ui.backend_mut().input(input).expect("window");
         }
