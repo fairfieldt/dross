@@ -56,7 +56,6 @@ class Entry:
     reach: tuple
     helpers: tuple
     listed: bool = True
-    substitute_for: str | None = None
     folder: str | None = None
 
     def line(self):
@@ -71,7 +70,6 @@ class Platform:
     entries: list
     provides: tuple = ()
     excluded: dict = field(default_factory=dict)
-    substitutes: dict = field(default_factory=dict)
 
     grants: list = field(default_factory=list)
     values: dict = field(default_factory=dict)
@@ -124,7 +122,7 @@ DESKTOP_PARTS = ('tray', 'settingsd')
 
 def validate(catalog):
     problems = []
-    apps, platforms, substitutes = catalog.get('apps', {}), catalog.get('platforms', {}), catalog.get('substitutes', {})
+    apps, platforms = catalog.get('apps', {}), catalog.get('platforms', {})
     programs, grant_files = {}, {}
     for app, spec in apps.items():
         unknown = set(spec) - APP_KEYS
@@ -174,9 +172,6 @@ def validate(catalog):
     for name, reason in catalog.get('transitional', {}).items():
         if (name not in apps and name != 'fonts') or not isinstance(reason, str) or len(reason) < 20:
             problems.append(f'transitional {name}: an app (or fonts) and why')
-    for name, spec in substitutes.items():
-        if name in programs or spec.get('runs') not in ('native', 'linux') or not isinstance(spec.get('size'), str):
-            problems.append(f'substitute {name}: needs runs and size, and must not be a catalog program')
     for name, tool in catalog.get('tools', {}).items():
         if set(tool) - TOOL_KEYS or not (DROSS / tool.get('builder', '')).is_file() or not tool.get('files'):
             problems.append(f'tool {name}: needs a builder that is a file and files; keys are {", ".join(sorted(TOOL_KEYS))}')
@@ -198,10 +193,8 @@ def validate(catalog):
                 problems.append(f'{name}: exception for {app}, which is not in the catalog')
             if not isinstance(exception.get('reason'), str) or len(exception['reason']) < 20:
                 problems.append(f'{name}: exception for {app} needs a reason')
-            if set(exception) - {'reason', 'substitute', 'unless'}:
+            if set(exception) - {'reason', 'unless'}:
                 problems.append(f'{name}: exception for {app} has unknown keys')
-            if exception.get('substitute') and exception['substitute'] not in substitutes:
-                problems.append(f'{name}: substitute {exception["substitute"]} is not in [substitutes]')
         # An app that needs what the platform lacks has to say why it isn't there.
         for app, spec in apps.items():
             runs = spec.get('on', {}).get(platform.get('arch'), {}).get('runs', spec.get('runs'))
@@ -225,26 +218,17 @@ def platform(name, inputs=(), catalog=None):
         exception = spec.get('exceptions', {}).get(app)
         if exception and exception.get('unless') in inputs:
             exception = None
-        if exception and not exception.get('substitute'):
+        if exception:
             result.excluded[app] = exception['reason']
             continue
         override = app_spec.get('on', {}).get(arch, {})
-        if exception:
-            program = exception['substitute']
-            sub = catalog['substitutes'][program]
-            entry = Entry(app, app_spec['name'], program, sub['runs'], sub['size'], tuple(sub.get('reach', [])),
-                          tuple(sub.get('helpers', [])), substitute_for=app_spec['program'])
-            result.substitutes[app] = {'program': program, 'reason': exception['reason']}
-        else:
-            entry = Entry(app, app_spec['name'], app_spec['program'], override.get('runs', app_spec['runs']),
-                          app_spec.get('size', '-'), tuple(override.get('reach', app_spec.get('reach', []))),
-                          tuple(override.get('helpers', app_spec.get('helpers', []))), app_spec.get('listed', True),
-                          folder=app_spec.get('data', {}).get('folder'))
-        result.entries.append(entry)
-        if not exception:
-            for grant_name, grant in app_spec.get('grants', {}).items():
-                result.grants.append(Grant(grant['module'], DROSS / grant['file'], app_spec['program'], grant_name))
-            result.values.update(app_spec.get('values', {}))
+        result.entries.append(Entry(app, app_spec['name'], app_spec['program'], override.get('runs', app_spec['runs']),
+                                    app_spec.get('size', '-'), tuple(override.get('reach', app_spec.get('reach', []))),
+                                    tuple(override.get('helpers', app_spec.get('helpers', []))), app_spec.get('listed', True),
+                                    folder=app_spec.get('data', {}).get('folder')))
+        for grant_name, grant in app_spec.get('grants', {}).items():
+            result.grants.append(Grant(grant['module'], DROSS / grant['file'], app_spec['program'], grant_name))
+        result.values.update(app_spec.get('values', {}))
     return result
 
 
@@ -298,7 +282,7 @@ def record(name, programs, source, protocol, inputs=()):
         raise ValueError('catalog has no program/helper: ' + ', '.join(sorted(missing)))
     text = apps_conf(name, inputs)
     return {'source_sha': source, 'protocol': str(protocol), 'platform': name, 'arch': shipped.arch,
-            'apps': [entry.id for entry in shipped.entries], 'excluded': shipped.excluded, 'substitutes': shipped.substitutes,
+            'apps': [entry.id for entry in shipped.entries], 'excluded': shipped.excluded,
             'catalog_sha256': hashlib.sha256(text).hexdigest(),
             'programs': {n: {'bytes': len(d), 'sha256': hashlib.sha256(d).hexdigest()} for n, d in sorted(programs.items())
                          if n in shipped.programs}}
@@ -692,8 +676,6 @@ def table():
             if entry is None:
                 exception = loaded['platforms'][n]['exceptions'][app]
                 cells.append(f"with `--{exception['unless']}`" if exception.get('unless') else 'no')
-            elif entry.substitute_for:
-                cells.append(f'{entry.program} ({entry.runs})')
             else:
                 cells.append(f'{entry.runs}')
         rows.append(f"| {spec['name']} (`{spec['program']}`) | " + ' | '.join(cells) + ' |')

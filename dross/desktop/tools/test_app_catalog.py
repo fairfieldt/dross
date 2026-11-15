@@ -131,11 +131,9 @@ class Catalog(unittest.TestCase):
         self.assertIn('notepad: only desktop parts are unlisted', app_catalog.validate(c))
 
     def test_quake_is_one_engine(self):
-        # The native vkQuake where the platform has a Vulkan driver; elsewhere left out with its reason, and nothing in
-        # its place.
+        # The native vkQuake where the platform has a Vulkan driver; elsewhere left out with its reason.
         for name in app_catalog.load()['platforms']:
             shipped = app_catalog.platform(name)
-            self.assertEqual(shipped.substitutes, {}, name)
             quake = [entry for entry in shipped.entries if 'quake' in entry.id]
             if 'quake' in shipped.excluded:
                 self.assertEqual(quake, [], name)
@@ -190,7 +188,7 @@ class Validation(unittest.TestCase):
         for change in [lambda c: c['apps']['doom'].update(needs=['smell']),
                        lambda c: c['apps']['doom'].update(reach=['teleport']),
                        lambda c: c['platforms']['deck']['exceptions'].update(nothing={'reason': 'x' * 30}),
-                       lambda c: c['platforms']['five']['exceptions']['quake'].update(substitute='oscar-nothing'),
+                       lambda c: c['platforms']['five']['exceptions']['quake'].update(instead='oscar-quake'),
                        lambda c: c['apps']['doom']['on'] if False else c['apps']['doom'].update(on={'x86_64': {'size': '1x1'}})]:
             self.assertTrue(self.mutate(change))
 

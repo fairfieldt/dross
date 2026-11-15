@@ -35,8 +35,7 @@
 #
 # [platforms.NAME]   one per `cargo xtask image NAME` that has a desktop
 #   provides         the capabilities its image gives programs
-#   exceptions.ID    an app it doesn't ship as the catalog says, and why. `substitute` names what it ships in its
-#                    place until the reason is gone; `unless` names a build input that brings the app in.
+#   exceptions.ID    an app it doesn't ship, and why; `unless` names a build input that brings the app in.
 # Remove an exception as soon as its reason is gone: the check then requires the app.
 
 [apps.terminal]

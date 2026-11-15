@@ -19,8 +19,8 @@ A platform declares the capabilities it gives programs (`provides`): `gpu`, `vul
 `files`, `camera`, `microphone`, `location`, `bluetooth` and `linux` (the Linux compatibility layer with a root). An app lists what it can't run without (`needs`), and what it uses when it's there and
 does without otherwise (`uses`): Quake plays silent without audio, Notepad edits without saving without files. An app
 whose needs a platform lacks, or that a platform doesn't ship for any other reason, has an exception under that platform
-with the reason. Without one, the catalog doesn't load. An exception may name a `substitute` that ships in the app's place
-until the reason is gone. Remove the exception when the reason is gone.
+with the reason. Without one, the catalog doesn't load. Nothing ships in the app's place. Remove the exception when the
+reason is gone.
 
 ## Checking a booted image
 
