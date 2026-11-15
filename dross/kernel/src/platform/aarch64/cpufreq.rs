@@ -57,8 +57,15 @@ struct Cluster {
     chosen: AtomicU32,
     util: AtomicU64,
     evaluated: AtomicU64,
-    /// Each CPU's halted total at this cluster's last evaluation.
+    /// Each CPU's halted total and threads' run time at this cluster's last evaluation.
     last_idle: [AtomicU64; MAX_CPUS],
+    last_run: [AtomicU64; MAX_CPUS],
+    /// Since the last report: busy time by either measure (all CPUs together, at most one CPU's per window), and
+    /// saturated windows of all windows.
+    halt_busy: AtomicU64,
+    run_busy: AtomicU64,
+    saturated: AtomicU32,
+    windows: AtomicU32,
     /// CPU indices in this cluster, and those halted now.
     members: AtomicU64,
     halted: AtomicU64,
@@ -86,6 +93,11 @@ impl Cluster {
             util: AtomicU64::new(SCALE),
             evaluated: AtomicU64::new(0),
             last_idle: [const { AtomicU64::new(0) }; MAX_CPUS],
+            last_run: [const { AtomicU64::new(0) }; MAX_CPUS],
+            halt_busy: AtomicU64::new(0),
+            run_busy: AtomicU64::new(0),
+            saturated: AtomicU32::new(0),
+            windows: AtomicU32::new(0),
             members: AtomicU64::new(0),
             halted: AtomicU64::new(0),
             expected: AtomicU32::new(0),
@@ -151,14 +163,22 @@ impl Cluster {
             return;
         }
         let governed = CLUSTERS.iter().fold(0, |m, c| m | c.members.load(Ordering::Acquire));
-        let mut busy = 0u64;
+        // Two measures of the same thing: time not halted, and the scheduler's run time of threads (what /proc
+        // reports). The larger is the demand.
+        let (mut halt_busy, mut run_busy) = (0u64, 0u64);
         for cpu in (0..MAX_CPUS).filter(|i| governed & (1 << i) != 0) {
             let since = IDLE_SINCE[cpu].load(Ordering::Relaxed);
             let idle = IDLE_TICKS[cpu].load(Ordering::Relaxed) + if since != 0 { now.saturating_sub(since) } else { 0 };
             let delta = idle.saturating_sub(self.last_idle[cpu].swap(idle, Ordering::Relaxed)).min(window);
-            busy += window - delta;
+            halt_busy += window - delta;
+            let ran = crate::sched::busy_ticks(cpu);
+            run_busy += ran.saturating_sub(self.last_run[cpu].swap(ran, Ordering::Relaxed)).min(window);
         }
-        let busy = busy.min(window);
+        let (halt_busy, run_busy) = (halt_busy.min(window), run_busy.min(window));
+        self.halt_busy.fetch_add(halt_busy, Ordering::Relaxed);
+        self.run_busy.fetch_add(run_busy, Ordering::Relaxed);
+        self.windows.fetch_add(1, Ordering::Relaxed);
+        let busy = halt_busy.max(run_busy);
         let count = self.count.load(Ordering::Relaxed);
         let chosen = self.chosen.load(Ordering::Relaxed);
         let (current, top) = (self.mhz(chosen), self.mhz(count - 1));
@@ -175,6 +195,7 @@ impl Cluster {
         self.util.store(util, Ordering::Relaxed);
         let wanted = util * top * 5 / (SCALE * 4);
         let index = if busy * 100 >= window * SATURATED_PERCENT {
+            self.saturated.fetch_add(1, Ordering::Relaxed);
             count - 1
         } else {
             (0..count).find(|&i| self.mhz(i) >= wanted).unwrap_or(count - 1)
@@ -390,12 +411,19 @@ fn report(now: u64) {
         if cluster.lowered.load(Ordering::Acquire) {
             low += now.saturating_sub(cluster.lowered_at.swap(now, Ordering::Relaxed));
         }
-        let mhz = cluster.mhz_ticks.swap(0, Ordering::Relaxed).checked_div(cluster.span.swap(0, Ordering::Relaxed));
+        let span = cluster.span.swap(0, Ordering::Relaxed);
+        let mhz = cluster.mhz_ticks.swap(0, Ordering::Relaxed).checked_div(span);
+        let percent = |busy: u64| (busy * 100).checked_div(span).unwrap_or(0);
+        let (halt, run) = (cluster.halt_busy.swap(0, Ordering::Relaxed), cluster.run_busy.swap(0, Ordering::Relaxed));
+        let (saturated, windows) = (cluster.saturated.swap(0, Ordering::Relaxed), cluster.windows.swap(0, Ordering::Relaxed));
         let transitions = cluster.transitions.swap(0, Ordering::Relaxed);
         crate::log::print(format_args!(
-            "cpufreq: cluster {slot} {} MHz mean while not lowered, lowered {}% of the last 30 s, {transitions} transitions",
+            "cpufreq: cluster {slot} {} MHz mean while not lowered, lowered {}% of the last 30 s, {transitions} transitions; \
+             demand {}% halt / {}% run of one CPU, {saturated} of {windows} windows saturated",
             mhz.unwrap_or(0),
-            (low.min(window) * 100).checked_div(window).unwrap_or(0)
+            (low.min(window) * 100).checked_div(window).unwrap_or(0),
+            percent(halt),
+            percent(run)
         ));
     }
 }
