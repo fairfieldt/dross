@@ -82,6 +82,19 @@ pub fn cpu_idle_exit() {
     #[cfg(target_arch = "aarch64")]
     crate::board::cpufreq::idle_exit();
 }
+/// From the scheduler's timer interrupt, for platform CPU performance states.
+pub fn cpu_tick() {
+    #[cfg(target_arch = "aarch64")]
+    crate::board::cpufreq::tick();
+}
+/// While a CPU runs a thread: a counter tick by which the timer must interrupt it, for platform CPU performance
+/// states, if the platform needs one.
+pub fn cpu_tick_due() -> Option<u64> {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::cpufreq::tick_due();
+    #[cfg(not(target_arch = "aarch64"))]
+    None
+}
 /// Monotonic counter ticks. Units are converted by `time`, never assumed to be CPU cycles.
 pub fn ticks() -> u64 {
     #[cfg(target_arch = "x86_64")]
