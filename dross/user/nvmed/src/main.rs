@@ -1,20 +1,27 @@
 //! nvmed: an NVMe controller for fsd. It owns the first NVMe function that `pci` offers: pcid on x86, with an IOMMU domain
 //! and MSI-X; on RV64 a function broker supplies coherent physical DMA and optional shared MSI-X.
 //! Read-only unless started with `%writable=1`. Nothing starts it on its own: init.conf or a supervisor names it.
+//!
+//! The block channel is the shared block server's (dross_rt::protocol::block): GENERATION numbered with
+//! Service::generation, RESET, and ESTALE until INFO, since each run's window is new DMA memory. As an init `service`,
+//! a stop flushes a writable disk, shuts the controller down and reclaims its memory as at exit; the next run starts
+//! the controller again and its client asks for the new window.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use alloc::{format, string::String};
-use dross_abi::rights;
 use dross_rt::{
     Error, Handle,
     bootstrap::Bootstrap,
     pci::{Device, DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci, bdf_string},
-    println, sys,
+    println,
+    protocol::block::{Server, Window},
+    service::Service,
+    sys,
 };
 use nvmed::{
     controller::{CLASS, CONTROL_BYTES, Controller, Hw, Memory},
-    service::{Reply, Service},
+    service::View,
 };
 dross_rt::main!(main);
 
@@ -181,7 +188,7 @@ fn run(boot: &Bootstrap) -> (i32, String) {
             if id.write_protected { ", write protected" } else { "" },
             if controller.hw.irq.is_some() { "MSI" } else { "polled" },
         );
-        serve(&mut controller, block, wake, window.mem, writable);
+        serve(&mut controller, block, wake, &window, writable, &Service::from(boot));
     }
     let stopped = controller.stop();
     println!("nvmed: completion IRQ events {}", controller.hw.irq_events);
@@ -197,59 +204,39 @@ fn run(boot: &Bootstrap) -> (i32, String) {
     (if stopped.clean && reclaimed { 0 } else { 1 }, line)
 }
 
-/// Answers requests until the client goes. A controller that fails meanwhile answers with errors, and shows in the stop.
-fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, window: Handle, writable: bool) {
-    let mut service = Service { writable, range: None, last_error: None };
-    let mut shared = false;
-    let mut request = [0u8; 16];
+/// Answers requests until the client goes or init asks this run to stop. A controller that fails meanwhile answers with
+/// errors, and shows in the stop.
+fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, window: &DmaBuffer, writable: bool, run: &Service) {
+    let mut view = View { writable, range: None, last_error: None };
+    // SAFETY: the window stays mapped until `reclaim`, after this returns; the controller writes it only during a request.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(window.ptr as *mut u8, window.len) };
+    let mut server = Server::new(Window { memory: window.mem, bytes }, run, false);
+    println!("nvmed: run {}, generation {:#x}", run.start(), server.generation());
+    if let Some(stop) = run.stop_channel() {
+        let _ = sys::channel_bind(stop, wake, 2);
+    }
     let mut failed = false;
     loop {
-        let length = match sys::channel_read(block, &mut request, &mut [], 0) {
-            Ok((length, _)) => length,
-            Err(Error::TimedOut | Error::ShouldWait) => {
+        if run.stop_requested() {
+            let flushed = if writable { controller.flush().is_ok() } else { true };
+            println!("nvmed: stop requested; flush {}", if flushed { "ok" } else { "failed" });
+            return;
+        }
+        match server.answer_next(&mut view.on(controller), block) {
+            Ok(true) => {
+                if let Some(error) = view.last_error.take() {
+                    println!("a request failed: {error:?}");
+                    failed = true;
+                }
+            }
+            Ok(false) => {
                 if !failed && let Err(error) = controller.check() {
                     println!("controller failed: {error:?}");
                     failed = true;
                 }
                 let _ = sys::notify_wait(wake, sys::after_ms(IDLE_MS));
-                continue;
             }
             Err(_) => return,
-        };
-        // A new run of the client (fsd after a crash): what came before this is answered, so answer RESET and send
-        // the window again with the next INFO.
-        if let Some(nonce) = dross_rt::protocol::block::reset_nonce(&request[..length]) {
-            shared = false;
-            if sys::channel_write(block, &dross_rt::protocol::block::reset_reply(nonce), &[]).is_err() {
-                return;
-            }
-            continue;
-        }
-        let sent = match service.answer(controller, &request[..length]) {
-            Reply::Info { block_bytes, blocks } => {
-                let mut reply = [0u8; 20];
-                reply[8..12].copy_from_slice(&block_bytes.to_le_bytes());
-                reply[12..20].copy_from_slice(&blocks.to_le_bytes());
-                if shared {
-                    sys::channel_write(block, &reply, &[])
-                } else {
-                    let copy = sys::dup(window, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER);
-                    copy.and_then(|copy| {
-                        sys::channel_write(block, &reply, &[copy]).inspect_err(|_| {
-                            let _ = sys::close(copy);
-                        })
-                    })
-                    .inspect(|()| shared = true)
-                }
-            }
-            Reply::Status(status) => sys::channel_write(block, &status.to_le_bytes(), &[]),
-        };
-        if let Some(error) = service.last_error.take() {
-            println!("request {} failed: {error:?}", request[0]);
-            failed = true;
-        }
-        if sent.is_err() {
-            return;
         }
     }
 }
