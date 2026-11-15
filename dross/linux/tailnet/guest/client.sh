@@ -39,10 +39,9 @@ if [ -f /etc/tailnet-tun ]; then
         ( n=0; until [ -f /tmp/dns-stop ]; do
             n=$((n + 1)); echo "TAILNET-STRESS burst $n at $(cut -d' ' -f1 /proc/uptime) s"
             for w in 1 2 3 4 5 6 7 8; do
-                yes "TAILNET-STRESS $n.$w console load: the quick brown fox jumps over the lazy dog 0123456789 abcdefghij" | head -c 262144 >&3 &
+                awk -v id=$n.$w 'BEGIN { for (i = 0; i < 2600; i++) print "TAILNET-STRESS " id " " i " console load: the quick brown fox jumps over the lazy dog 0123456789" }' >&3 &
             done
-            wait
-            $TS debug daemon-goroutines 2>&1 | head -c 262144 >&3
+            $TS debug daemon-goroutines >&3 2>&1
             i=0; while [ $i -lt 20 ] && [ ! -f /tmp/dns-stop ]; do sleep 1; i=$((i + 1)); done
         done ) &
         stress=$!
@@ -100,7 +99,8 @@ node > /var/lib/tailscale/test-node
 touch /tmp/dns-stop; sleep 3
 if [ -n "${stress:-}" ]; then
     # The stress ends, the console works off what it queued, and this script's lines go to it.
-    wait $stress; sleep 60
+    i=0; while kill -0 $stress 2>/dev/null && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
+    sleep 60
     exec 1>&3 2>&3; cat /tmp/client.out
 fi
 kill -9 $(cat /run/tailscale/tailscaled.pid)
