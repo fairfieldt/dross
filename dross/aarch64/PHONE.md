@@ -4,7 +4,7 @@ Build the full 6T profile on the Linux build host:
 
 ```sh
 DROSS_SOURCE_SHA=FULL_COMMIT_SHA DROSS_BUILD_SHA=FULL_COMMIT_SHA \
-MESA=/path/to/aarch64-mesa QUAKE_DATA=/path/to/id1 \
+MESA=/path/to/aarch64-mesa \
   python3 dross/aarch64/build-desktop.py --profile 6t --orientation portrait \
   --source-sha FULL_COMMIT_SHA --out /storage/results/6t-FULL_COMMIT_SHA
 ```
@@ -17,8 +17,8 @@ python3 dross/aarch64/phone.py --desktop /path/to/6t-FULL_COMMIT_SHA
 
 This profile includes all ten desktop apps, the system keyboard, Home/search, fonts, dictionary, terminal, game data, trusted TLS and a 4 GiB writable disk. Save in `/disk/home`; Six opens the packaged source in `/disk/home/src`. The source tree is editable. This `--profile 6t` build includes Git and prepares the pinned on-disk Rust/Cargo/analyzer closure, unlike the regular desktop profile; see [tools and execution gates](TOOLS.md). Packaging is not proof of a successful build or language-server diagnostic. Build landscape separately with `--orientation landscape`; rotation is selected at boot. Each run retains separate serial/command evidence. No real Tailscale enrollment is performed by the builder.
 
-This is QEMU virt with CPU-rendered desktop/QuakeSpasm. It omits the
-hardware-only wgpu game. The profile supports ten apps; that is a packaging
+This is QEMU virt with a CPU-rendered desktop. Quake is left out until the VM
+has a Vulkan driver. The profile supports ten apps; that is a packaging
 claim by itself. Source `b5ad7b59` portrait HVF checks drew all ten apps and
 passed a small Cargo build/run, Six build and analyzer error/correction cycle.
 Source `db99fec3` portrait HVF checks

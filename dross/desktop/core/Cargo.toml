@@ -6,3 +6,6 @@ license = "MIT"
 
 [dependencies]
 noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_16", "unicode-basic-latin"] }
+
+[dev-dependencies]
+dross-rt = { path = "../../user/rt", default-features = false }

@@ -16,9 +16,10 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   qemu     x86 QEMU: target/esp as DIR/esp. --init-conf FILE (default the kernel's own)
   native-gpu  Isolated native gpud hardware/CPU control image
   indite   Mac Pro desktop, DIR/DROSS.EFI: desktop/tools/build-mac-desktop.py with ARGS (--check: the GPU checks)
-  deck     Steam Deck desktop, DIR/DROSS.EFI: deck/build-desktop.py with ARGS (--check: the GPU checks)
+  deck     Steam Deck desktop, DIR/DROSS.EFI: deck/build-desktop.py with ARGS (--check --quake-data DIR: the GPU
+           checks and Quake's timedemo)
            full named SD: -- --sd-data --boot-return-policy FILE (plus desktop inputs)
-  five     HiFive Unmatched desktop: kernel.Image and desktop.bundle. --quake-data DIR (pak0.pak), --test for the
+  five     HiFive Unmatched desktop: kernel.Image and desktop.bundle. --test for the
            bundle with a seat on the serial console; ARGS go to rv64/build-desktop.py (--six-tools DIR)
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS
   hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle, always the whole machine and the whole catalog: the
@@ -27,8 +28,7 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
            pinned speakersafetyd by toolchain/speaker-safety/build-native.py),
            the microphones, the camera, the display service, and the Servo browser. --quake-data DIR (pak0.pak); --browser ELF
            (default desktop/browser/target/m2/oscar-browser-window, where desktop/browser/tools/build-m2.py --bin
-           oscar-browser-window leaves it) and
-           --browser-roots PEM (default /etc/ssl/cert.pem): the build fails without them. ARGS go to
+           oscar-browser-window leaves it): the build fails without it. ARGS go to
            aarch64/apple/desktop.py (--address IP/PREFIX --gateway IP, its storage options, --dcp-settings SETTINGS
            for the display service, its checks such as --mic-check [MS], --wifi-check, --camera-check); --gpu-check runs
            oscar-vkcheck at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake);
@@ -59,7 +59,6 @@ struct Options {
     init_conf: Option<PathBuf>,
     quake_data: Option<PathBuf>,
     browser: Option<PathBuf>,
-    browser_roots: Option<PathBuf>,
     gpu_check: bool,
     quake_timedemo: bool,
     test: bool,
@@ -69,7 +68,7 @@ struct Options {
 fn parse(args: &[String]) -> Result<Options> {
     let (Some("image"), Some(platform)) = (args.first().map(String::as_str), args.get(1)) else { return Err(USAGE.into()) };
     let mut o = Options { platform: platform.clone(), out: PathBuf::new(), source: String::new(), init_conf: None,
-                          quake_data: None, browser: None, browser_roots: None, gpu_check: false, quake_timedemo: false, test: false,
+                          quake_data: None, browser: None, gpu_check: false, quake_timedemo: false, test: false,
                           rest: Vec::new() };
     let mut out = None;
     let mut source = None;
@@ -82,7 +81,6 @@ fn parse(args: &[String]) -> Result<Options> {
             "--init-conf" => o.init_conf = Some(absolute(&value(i)?)?),
             "--quake-data" => o.quake_data = Some(absolute(&value(i)?)?),
             "--browser" => o.browser = Some(absolute(&value(i)?)?),
-            "--browser-roots" => o.browser_roots = Some(absolute(&value(i)?)?),
             "--speaker-model" => return Err("--speaker-model is gone: hallow builds its speaker model from the tree".into()),
             "--test" => {
                 o.test = true;
@@ -280,7 +278,7 @@ fn run(args: &[String]) -> Result<()> {
 
 /// Whether this build is a desktop, rather than a GPU check or a benchmark image with no launcher.
 fn desktop_image(o: &Options) -> bool {
-    let checks = ["--check", "--full-check", "--bench", "--s3-cycles"];
+    let checks = ["--check", "--bench", "--s3-cycles"];
     match o.platform.as_str() {
         "indite" | "deck" => !o.rest.iter().any(|a| checks.contains(&a.as_str())),
         "five" | "aarch64" | "hallow" => true,
@@ -348,7 +346,6 @@ fn x86_pi_data(b: &Build, directory: &str) -> Result<()> {
 }
 
 fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
-    let data = b.o.quake_data.clone().ok_or("five needs --quake-data DIR, holding the player's pak0.pak")?;
     // Mesa r600 for RISC-V, built once per tree from pinned sources (desktop/gpu/build-mesa-rv64.sh).
     let mesa = b.root.join("target/mesa-riscv64-install");
     if !mesa.join("usr/lib/libgallium-25.1.9.so").exists() {
@@ -357,8 +354,8 @@ fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     }
     b.run("python3", &["unix/build.py", "--arch", "riscv64"], &[])?;
     b.run("python3", &["linux/python/fetch-alpine.py", "--arch", "riscv64"], &[])?;
-    let (mesa, data, source) = (mesa.display().to_string(), data.display().to_string(), b.o.source.clone());
-    let env = [("MESA", mesa.as_str()), ("QUAKE_DATA", data.as_str()), ("DROSS_SOURCE_SHA", source.as_str()), ("DROSS_BUILD_SHA", source.as_str())];
+    let (mesa, source) = (mesa.display().to_string(), b.o.source.clone());
+    let env = [("MESA", mesa.as_str()), ("DROSS_SOURCE_SHA", source.as_str()), ("DROSS_BUILD_SHA", source.as_str())];
     let mut args = vec!["rv64/build-desktop.py".to_string()];
     if b.o.test {
         args.push("--test".into());
@@ -394,14 +391,10 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     }
     // Every hallow image carries the whole catalog: the browser too, or no image.
     let browser = b.o.browser.clone().unwrap_or_else(|| b.root.join("desktop/browser/target/m2/oscar-browser-window"));
-    let roots = b.o.browser_roots.clone().unwrap_or_else(|| PathBuf::from("/etc/ssl/cert.pem"));
     if !browser.is_file() {
         return Err(format!("hallow images carry the whole catalog, and there is no browser at {}: build it with \
             python3 desktop/browser/tools/build-m2.py --bin oscar-browser-window --out NEW_DIR (it leaves it there), \
             or give --browser ELF", browser.display()));
-    }
-    if !roots.is_file() {
-        return Err(format!("no certificate roots for the browser at {}: give --browser-roots PEM", roots.display()));
     }
     // And the whole machine: the speakers' safety model, from the speakersafetyd commit and file hashes that
     // toolchain/speaker-safety/upstream.json pins, fetched into this tree's target/ and built here.
@@ -434,10 +427,7 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let env = [("MESA", mesa.as_str()), ("QUAKE_DATA", data.as_str()), ("DROSS_SOURCE_SHA", source.as_str()), ("DROSS_BUILD_SHA", source.as_str())];
     let mut desktop_args = vec!["aarch64/build-desktop.py".to_string(), "--platform".into(), "hallow".into(), "--out".into(), base.clone(),
                                 "--source-sha".into(), source.clone()];
-    desktop_args.extend(["--browser".into(), browser.display().to_string(), "--browser-roots".into(), roots.display().to_string()]);
-    if b.o.quake_timedemo {
-        desktop_args.push("--quake-timedemo".into());
-    }
+    desktop_args.extend(["--browser".into(), browser.display().to_string()]);
     let desktop_args: Vec<&str> = desktop_args.iter().map(String::as_str).collect();
     b.run("python3", &desktop_args, &env)?;
     let mut args = vec!["aarch64/apple/desktop.py".to_string(), "--inputs".into(), base, "--out".into(), desktop,

@@ -1,11 +1,11 @@
 //! vm-display: QEMU's `bochs-display` (PCI 1234:1111) as a display driver serving the scanout protocol
-//! (user/apple-dcp/src/scanout.rs), for a VM with no firmware framebuffer: five-vm. The window server acquires the
+//! (SCANOUT, user/scanout), for a VM with no firmware framebuffer: five-vm. The window server acquires the
 //! linear framebuffer in BAR 0 and draws into it, so PRESENT only counts frames. It runs as a `service`: a new run
 //! sets the mode again, and the surface it hands out is the same memory.
 #![no_std]
 #![no_main]
 extern crate alloc;
-use apple_dcp::scanout::{self, Info, Session, Step};
+use oscar_scanout::{self as scanout, Info, Session, Step};
 use dross_abi::rights;
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, pci::Pci, println, sys};
 

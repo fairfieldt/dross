@@ -10,9 +10,7 @@ native = ["dross-rt/runtime"]
 [dependencies]
 dross-abi = { path = "../../abi" }
 dross-rt = { path = "../rt", default-features = false }
-oscar-desktop = { path = "../../desktop/core" }
 oscar-ethernet = { path = "../../unix/ethernet" }
-deck-input = { path = "../deck-input" }
 
 [[bin]]
 name = "virtiod"

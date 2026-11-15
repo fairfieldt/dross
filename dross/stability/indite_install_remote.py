@@ -9,7 +9,7 @@ GRUBENV = Path('/boot/grub/grubenv')
 BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
 FULL_MODULES = {'dross.elf', 'init', 'pcid', 'usbd', 'fsd', 'unixd', 'gpud',
                 'rootfs.tar', 'init.conf', 'apps.conf', 'oscar-windowd-gpu',
-                'oscar-launcher', 'oscar-terminal', 'oscar-six', 'oscar-quake-wgpu'}
+                'oscar-launcher', 'oscar-terminal', 'oscar-six'}
 
 
 def ordinary_image(path, source=None):

@@ -581,7 +581,9 @@ static PORT: Mutex<Option<BtPort>> = Mutex::new(None);
 /// the power registry lock. Two read-only snapshots, compared; then, only for
 /// the measured hand-off (inventory PASS, an idle UART engine, DFS off), the
 /// pins and the engine, and one line. A refusal prints the whole inventory.
-/// Returns the result word.
+/// Returns the result word. The attached port follows the lease: asked again by
+/// the lease's holder (a restarted btd, after the lease passed to it), it
+/// touches nothing and answers as the attach did, unless a line change broke it.
 pub(crate) fn attach(
     process: &alloc::sync::Arc<crate::process::Process>,
     lease: &super::qcom_power::LeaseArc,
@@ -590,7 +592,13 @@ pub(crate) fn attach(
         return Err(Error::NotSupported);
     }
     if ATTACHED.swap(true, Ordering::AcqRel) {
-        return Err(Error::Busy);
+        return super::qcom_power::bt_operation(process, lease, |_| match PORT.lock().as_ref() {
+            Some(port) if !port.broken => {
+                crate::println!("bt-uart: engine 6 stays attached for the lease's holder");
+                Ok(PASS | HANDOFF_OK | ATTACHED_PORT | u64::from(b'c'))
+            }
+            _ => Err(Error::Busy),
+        });
     }
     super::qcom_power::bt_operation(process, lease, |gcc| {
         let (a, b) = snapshot(gcc).and_then(|a| snapshot(gcc).map(|b| (a, b))).map_err(|why| {

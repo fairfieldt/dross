@@ -86,6 +86,8 @@ fn main() {
     println!("HW_CAL_B_BYTES\t{:x}",size_of::<HwDataBG14V13_5>());
     println!("GLOBALS_BYTES\t{:x}",size_of::<GlobalsG14V13_5>());
     println!("GLOBALS_FAULT_CONTROL\t{:x}",offset_of!(GlobalsG14V13_5,fault_control));
+    println!("GLOBALS_PENDING_STAMPS\t{:x}",offset_of!(GlobalsG14V13_5,pending_stamps));
+    println!("GLOBALS_FAULT_INFO\t{:x}",offset_of!(GlobalsG14V13_5,fault_info));
     println!("HW_A_MAX_FREQUENCY_MHZ\t{:x}",offset_of!(HwDataAG14V13_5,max_freq_mhz));
     println!("HW_B_MAX_PSTATE\t{:x}",offset_of!(HwDataBG14V13_5,max_pstate));
     println!("HW_B_FREQUENCIES_MHZ\t{:x}",offset_of!(HwDataBG14V13_5,frequencies));

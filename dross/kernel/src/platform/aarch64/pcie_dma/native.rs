@@ -9,6 +9,7 @@ use super::core::{self as policy, Backend, Engine, Register};
 
 use super::{owner,fault};
 use crate::board::aic_bindings::Scope;
+use crate::board::pcie_inventory::layout::Geometry;
 static IRQ_SCOPE:Scope=Scope::new(policy::SCOPE,1);
 static FAULT:Once<fault::Fault<Views>>=Once::new();
 static COLD:Once<super::cold_boundary::Controller<ColdIo>>=Once::new();
@@ -45,25 +46,31 @@ pub(crate) fn cold_request(p:&Arc<Process>,h:u32,op:u64,epoch:u64,arg:u64,index:
 }
 pub(crate) fn cold_progress(p:&Arc<Process>,h:u32,op:u64,epoch:u64,index:u64,stage:u8,outcome:u16){#[cfg(feature="cold-progress-fixture")]{super::progress_fixture::boundary(p,h,op,epoch,index,stage,outcome);return}if let Some(c)=CONTROL.get(){c.progress_boundary(p,h,op,epoch,index,stage,outcome)}}
 pub(crate) fn cold_handle_closed(p:&Process,h:u32,e:&crate::object::Entry){#[cfg(feature="cold-progress-fixture")]{super::progress_fixture::closed(p,h,e);return}if let Some(c)=CONTROL.get(){c.handle_closed(p,h,e)}}
-pub(super) fn register() {
+/// `inventory`: the tree's PCIe host, checked against J413 by the inventory; reserve_pcie published its geometry.
+pub(super) fn register(inventory:&super::super::pcie_link_inventory::Inventory) {
+    let g=&inventory.geometry;
+    let (bus,bus_bytes)=g.bus_config();
+    let bar0=inventory.windows.iter().find(|w|w.name=="bar0").expect("Wi-Fi BAR0 page").base;
     // Device mapping allocation only. No device read or DART access here.
-    let views=Views{power:mem::map_mmio(0x23b700000,4096),port:mem::map_mmio(0x681000000,4096),
-        root:mem::map_mmio(0x690000000,4096),bus:mem::map_mmio(0x690100000,1<<20),dart:mem::map_mmio(0x681008000,16384)};
-    crate::irq::reserve_pcie(&IRQ_SCOPE).expect("fixed PCIe interrupt reservation");
+    let views=Views{power:mem::map_mmio(g.pmgr,4096),port:mem::map_mmio(g.port,4096),
+        root:mem::map_mmio(g.ecam,4096),bus:mem::map_mmio(bus,bus_bytes),dart:mem::map_mmio(g.dart.0,g.dart.1)};
+    crate::irq::reserve_pcie(&IRQ_SCOPE).expect("PCIe interrupt reservation");
     let fault=FAULT.call_once(||fault::Fault::new(views,&IRQ_SCOPE));
     // Views and source observer only. No new read, store, arming, capability
     // or hardware action. The distinct exact factory admits the cold path.
-    if let Some(sources)=crate::irq::pcie_fault_sources(){COLD.call_once(||super::cold_boundary::Controller::new(ColdIo{views,sources,bar0:mem::map_mmio(0x6c1000000,4096)},&IRQ_SCOPE));}
+    if let Some(sources)=crate::irq::pcie_fault_sources(){COLD.call_once(||super::cold_boundary::Controller::new(ColdIo{views,sources,bar0:mem::map_mmio(bar0,4096)},&IRQ_SCOPE));}
     let group=GROUP.call_once(||owner::Group::with_boundary(Engine::new(Native{views,fault},policy::J413),&BOUNDARY));
     CONTROL.call_once(||super::cold_control::Controller::new(group));
-    for source in [781,782].into_iter().chain(793..825){crate::irq::mask_reserved_dart_irq(source)}
+    for source in g.sources(){crate::irq::mask_reserved_dart_irq(source)}
 }
 pub fn present()->bool{FAULT.get().is_some()}
-pub fn kernel_mmio_owned(pa:u64,len:u64)->bool{present()&&pa<0x68100c000&&pa.saturating_add(len)>0x681008000}
-pub fn bdf_kernel_owned(bdf:u16)->bool{present()&&(0x100..=0x1ff).contains(&bdf)}
-pub fn owns_irq(source:u32)->bool{present()&&(matches!(source,781|782)||(793..825).contains(&source))}
-/// The fault scope of an MSI vector (793..825): a link fault or a lost owner masks the vector for good.
-pub(crate) fn msi_scope(source:u32)->Option<&'static Scope>{(present()&&(793..825).contains(&source)).then_some(&IRQ_SCOPE)}
+/// The reserved host, once the group is present.
+fn geometry()->Option<&'static Geometry>{if present(){crate::iommu::pcie_geometry()}else{None}}
+pub fn kernel_mmio_owned(pa:u64,len:u64)->bool{geometry().is_some_and(|g|g.overlaps_dart(pa,len))}
+pub fn bdf_kernel_owned(bdf:u16)->bool{geometry().is_some_and(|g|g.owns_bdf(bdf))}
+pub fn owns_irq(source:u32)->bool{geometry().is_some_and(|g|g.owns_irq(source))}
+/// The fault scope of an MSI vector (msi-ranges): a link fault or a lost owner masks the vector for good.
+pub(crate) fn msi_scope(source:u32)->Option<&'static Scope>{geometry().is_some_and(|g|g.is_msi(source)).then_some(&IRQ_SCOPE)}
 pub fn process_dying(p:&Process){
     if let Some(g)=GROUP.get(){g.process_dying(p)}
     // A dependent that died before acking: once no thread of it can still touch the BARs, finish the release.

@@ -155,10 +155,13 @@ fn tree(flag: Option<&[u8]>, gpu: bool, wdt: bool, reset: bool) -> Vec<u8> {
     prop(&mut b, "#size-cells", &2u32.to_be_bytes());
     node(&mut b, "chosen");
     if let Some(v) = flag {
-        prop(&mut b, "dross,native-probe-watchdog", v);
-        // An image for normal use asks for the guard without the hardware.
-        if std::env::var("DROSS_WDT_MODEL_CASE").as_deref() == Ok("deadline-guard") {
-            prop(&mut b, "dross,deadline-guard", b"");
+        // An image for normal use asks for the guard without the hardware, and not for a probe.
+        let case = std::env::var("DROSS_WDT_MODEL_CASE");
+        if case.as_deref() != Ok("deadline-guard") {
+            prop(&mut b, "dross,native-probe-watchdog", v);
+        }
+        if matches!(case.as_deref(), Ok("deadline-guard" | "both-modes")) {
+            prop(&mut b, "dross,deadline-guard", v);
         }
     }
     word(&mut b, 2);
@@ -220,6 +223,7 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
             "stopped-counter",
             "stopped-time",
             "deadline-guard",
+            "both-modes",
         ] {
             let result = std::process::Command::new(&binary)
                 .args([
@@ -305,15 +309,19 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
             }
         }
         assert!(time::now_ns() > 300_000_000_000);
-        // The once-per-boot rules stand.
-        // What the modem service does, long after boot and with no session in the image: the storage snapshot,
-        // the modem start and firmware discovery, each once, discovery with its 6 to 10 s window.
-        runtime::borrow_rmtfs_snapshot().unwrap().complete_after_healthy_operation().unwrap();
-        assert!(runtime::borrow_rmtfs_snapshot().is_err());
-        runtime::kernel_feed(time::now_ns());
-        runtime::borrow_mss().unwrap().complete_after_healthy_operation().unwrap();
-        assert!(runtime::borrow_mss().is_err());
-        runtime::kernel_feed(time::now_ns());
+        // No once-per-boot rule of the guard's own: the storage snapshot, the modem start, the ADSP start and
+        // firmware discovery, long after boot and with no session in the image, each admitted again (their owners
+        // refuse a second start of the hardware itself). Discovery keeps its 6 to 10 s window.
+        for _ in 0..2 {
+            runtime::borrow_rmtfs_snapshot().unwrap().complete_after_healthy_operation().unwrap();
+            runtime::kernel_feed(time::now_ns());
+            runtime::borrow_mss().unwrap().complete_after_healthy_operation().unwrap();
+            runtime::kernel_feed(time::now_ns());
+            runtime::borrow_adsp_lifecycle().unwrap().complete_after_healthy_operation().unwrap();
+            runtime::kernel_feed(time::now_ns());
+        }
+        // The WLAN start window needs a discovery first.
+        assert!(runtime::borrow_wlan_start().is_err());
         let mut discovery = runtime::borrow_wlfw_discovery().unwrap();
         let now = time::now_ns();
         assert!(discovery.deadline() >= now + 5_900_000_000 && discovery.deadline() <= now + 10_000_000_000);
@@ -322,7 +330,13 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
             runtime::kernel_feed(time::now_ns());
         }
         discovery.complete_after_healthy_operation().unwrap();
-        assert!(runtime::borrow_wlfw_discovery().is_err());
+        runtime::kernel_feed(time::now_ns());
+        runtime::borrow_wlfw_discovery().unwrap().complete_after_healthy_operation().unwrap();
+        runtime::kernel_feed(time::now_ns());
+        // The WLAN start keeps its rule: once, before it touches anything.
+        runtime::borrow_wlan_start().unwrap().complete_after_healthy_operation().unwrap();
+        runtime::kernel_feed(time::now_ns());
+        assert!(runtime::borrow_wlan_start().is_err());
         for _ in 0..2_000 {
             runtime::kernel_feed(time::now_ns());
             runtime::borrow_modem_service().unwrap().complete_after_healthy_operation().unwrap();

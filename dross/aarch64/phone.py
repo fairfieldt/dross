@@ -60,8 +60,9 @@ def build():
                     '--features', 'native', '--bin', 'phone-modemd'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release',
                     '--target', 'aarch64-unknown-none', '-p', 'oscar-desktop-native', '-p', 'oscar-launcher',
-                    '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '-p', 'oscar-settingsd', '--features',
-                    'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native,oscar-ui-native/native,oscar-settingsd/native', '--bins'], cwd=ROOT, check=True)
+                    '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '-p', 'oscar-settingsd', '-p', 'oscar-resources', '--features',
+                    'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native,oscar-ui-native/native,oscar-settingsd/native,'
+                    'oscar-resources/native', '--bins'], cwd=ROOT, check=True)
     for name in APPS:
         subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release', *RECIPES[name][0]],
                        cwd=ROOT, env={**os.environ, **BUILD_ENV}, check=True)
@@ -79,8 +80,17 @@ def configuration(width, height, scale, check=False, cutout=None):
               'keyboard_width': width // scale, 'keyboard_height': height // scale,
               'max_width': width // scale - 12, 'max_height': height // scale - 28, 'fonts': fonts}
     return desktop_graph.init_conf('phone-vm', catalog='phone', source_sha='0' * 40, fonts=fonts,
+                                   resources='@module/resources.pack=pack',
                                    features={'touch', *(['check'] if check else [])}, values=values, start='',
                                    tailscale=False, without=[SHIPPED] if check else ())
+
+
+def resources_pack(work):
+    """The resource service's pack (desktop_graph.resources_pack), a module, as the phones carry it."""
+    import desktop_graph
+    path = work / 'resources.pack'
+    path.write_bytes(desktop_graph.resources_pack())
+    return path
 
 
 def root_archive(work, check):
@@ -496,9 +506,9 @@ def main():
                       # The graph's network, which waits for a cable this machine doesn't have.
                       ('unix-netd', UNIX / 'esp/modules/unix-netd'),
                       *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', 'oscar-settingsd',
-                                                            *[a for a in APPS if not (args.check and a == SHIPPED)]]],
+                                                            'oscar-resourced', *[a for a in APPS if not (args.check and a == SHIPPED)]]],
                       *([('oscar-inputcheck',DESKTOP/'oscar-inputcheck')] if args.check else []),
-                      *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS],
+                      *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS], ('resources.pack', resources_pack(work)),
                       *[(name, path) for name, (path, _) in GRANTS.items()], ('init.conf', work / 'init.conf')],
              # The phones boot their bundle deflated (phone/build_enchilada.py), so their emulation does too.
              compress=args.device != 'deck')
@@ -527,7 +537,7 @@ def main():
                         'desktop/core/src/input.rs','desktop/core/src/server_input.rs','desktop/core/src/server_home.rs','desktop/core/src/status.rs','desktop/core/src/protocol.rs',
                         'desktop/keyboard/src/lib.rs','desktop/keyboard/src/bin/oscar-keyboard.rs',
                         'desktop/ui/src/ui.rs','desktop/ui/src/widgets/text_area_input.rs',
-                        'desktop/ui-native/src/bin/oscar-inputcheck.rs','user/virtiod/src/input.rs','user/usbd/src/seat.rs']
+                        'desktop/ui-native/src/bin/oscar-inputcheck.rs','user/virtiod/src/input.rs','user/rt/src/seat.rs']
         metadata['sources'] = {name: (ROOT / name).read_text() for name in source_files}
         metadata['boot_sha256'] = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
                                   for path in [ROOT / 'target/dross-aarch64.Image', NATIVE / 'init', NATIVE / 'virtiod',

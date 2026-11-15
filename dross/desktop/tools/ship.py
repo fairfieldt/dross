@@ -109,18 +109,22 @@ use_architecture('x86_64')
 # Every image's fonts (desktop_graph.fonts_pack).
 FONTS = [*sorted((desktop / 'fonts').glob('*.ttf')), *sorted((desktop / 'fonts').glob('*.otf')),
          desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf', desktop / 'fonts/cjk/NotoSansCJKsc-Regular.otf']
-DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': desktop / 'webb3/ca/roots.pem',
-        'lichess-ca.pem': desktop / 'lichess/ca/roots.pem',
-        'lichess-pieces-attribution.md': desktop / 'lichess/assets/cburnett/ATTRIBUTION.md',
+DATA = {'lichess-pieces-attribution.md': desktop / 'lichess/assets/cburnett/ATTRIBUTION.md',
         'lichess-pieces-license.txt': desktop / 'lichess/assets/cburnett/LICENSE.txt'}
 # Native services init runs from `service` lines (DRIVER-RESTART.md), when cargo's defaults (`-p NAME --bin NAME`
-# in dross/) don't build them: the manifest and extra arguments.
+# in dross/) don't build them: the manifest, extra arguments and, if not NAME, the package and the binary.
 SERVICES = {
     'virtiod': (dross / 'Cargo.toml', ('--features', 'native')),
     'apple-pinctrl': (dross / 'user/apple-pinctrl/Cargo.toml', ('--features', 'native')),
     'apple-audio': (dross / 'Cargo.toml', ('--features', 'native,feedback-native')),
     'oscar-tray': (desktop / 'Cargo.toml', ('--features', 'native')),
     'oscar-settingsd': (desktop / 'Cargo.toml', ('--features', 'native')),
+    # The phones' key worker, battery reader and Bluetooth owner (desktop/oscar/platforms/phone.toml).
+    'phone-buttonsd': (dross / 'phone/buttonsd/Cargo.toml', ()),
+    'oscar-phone-status': (desktop / 'Cargo.toml', (), 'oscar-touch-seat'),
+    'btd': (dross / 'phone/btcheck/Cargo.toml', (), 'phone-btcheck', 'phone-btd'),
+    # The phones' USB console and network: restarting it drops the session that asked, and it comes back.
+    'dwc3d': (dross / 'Cargo.toml', ('--features', 'native')),
 }
 # What `uname -m` says, to the target a native service builds for.
 TRIPLES = {'aarch64': 'aarch64-unknown-none', 'x86_64': 'x86_64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
@@ -257,10 +261,10 @@ def built_service(name, machine):
     triple = TRIPLES.get(machine)
     if not triple:
         sys.exit(f'no native target for {machine}')
-    manifest, extra = SERVICES.get(name, (dross / 'Cargo.toml', ()))
+    manifest, extra, package, binary = (*SERVICES.get(name, (dross / 'Cargo.toml', ())), name, name)[:4]
     subprocess.run(['cargo', 'build', '--manifest-path', str(manifest), '--release', '--target', triple,
-                    '--config', 'profile.release.debug=0', '-p', name, '--bin', name, *extra], cwd=dross, check=True)
-    path = manifest.parent / 'target' / triple / 'release' / name
+                    '--config', 'profile.release.debug=0', '-p', package, '--bin', binary, *extra], cwd=dross, check=True)
+    path = manifest.parent / 'target' / triple / 'release' / binary
     if machine == 'x86_64':
         # x86 programs ship stripped, as built() does; compact() is for the RV64 and AArch64 loaders.
         sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
@@ -310,9 +314,32 @@ def reopen(host, program):
     return True
 
 
+def cable_follower(host):
+    """For a phone reached over its USB cable (`fe80::...%enN`): a function giving the host as it is now. A restarted
+    dwc3d takes the device off the bus, and macOS may give it another interface when it comes back. The phone is told
+    apart by its USB serial string (dross/phone/usb_host.py). Any other host stays as it is."""
+    match = re.fullmatch(r'(fe80:[0-9a-f:]+)%(en\d+)', host)
+    if not match:
+        return lambda: host
+    sys.path.insert(0, str(dross / 'phone'))
+    import usb_host
+
+    def devices():
+        return [d for d in usb_host.listing(usb_host.ioreg) or []
+                if d.get('idVendor') == usb_host.VENDOR and d.get('idProduct') == usb_host.PRODUCT]
+    serial = next((d.get('USB Serial Number') for d in devices() if match[2] in usb_host.bsd_names(d)), None)
+
+    def now():
+        found = usb_host.find(devices(), serial)
+        return f'{match[1]}%{found[1][0]}' if found and found[1] else host
+    return now
+
+
 def restart_service(host, name, file):
     """Ships a new build of an init service and waits for init to stop the running one and start it."""
     machine = remote(host, 'uname -m', capture_output=True, text=True).stdout.strip()
+    # Before the restart, while the phone is still on the bus under the interface named.
+    follow = cable_follower(host)
     content = file.read_bytes() if file else built_service(name, machine)
     if content[:4] != b'\x7fELF':
         sys.exit(f'{name}: not an ELF')
@@ -338,6 +365,10 @@ def restart_service(host, name, file):
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         time.sleep(2)
+        now = follow()
+        if now != host:
+            print(f'{name}: the phone is back at {now}')
+            host = now
         shipped = [run for run, new in service_starts(host, name) or [] if new and run > before]
         if shipped:
             print(f'{name} restarted: run {max(shipped)}.')

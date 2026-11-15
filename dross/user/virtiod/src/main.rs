@@ -9,8 +9,6 @@ mod device;
 mod gpu;
 mod input;
 mod net;
-#[path = "../../usbd/src/seat.rs"]
-mod seat;
 use alloc::vec::Vec;
 use device::Device;
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys, thread};

@@ -2,7 +2,7 @@
 //!
 //! It takes the controller from the firmware, sets up the command and event rings, enumerates the devices on
 //! the root ports and configures the HID boot interfaces it finds. Given a `seat` channel (init.conf), it sends
-//! keys and pointer moves to the display server as the desktop's input packets (`seat.rs`); otherwise it logs
+//! keys and pointer moves to the display server as the desktop's input packets (`dross_rt::seat`); otherwise it logs
 //! them. A bulk-only mass storage device is served as a block device on `block` (`storage.rs`). Boot-attached
 //! USB 2 and SuperSpeed hubs are traversed and watched: devices come and go on root and hub ports (`hub.rs`,
 //! `Xhci::remove_device`). The Mac Pro 6,1's rear ports are on a Fresco Logic FL1100 xHCI (1b73:1100).
@@ -20,7 +20,7 @@ use dross_rt::{println, sys, Error, Handle};
 use crate::topology::{Path, port_plan};
 use crate::ep0;
 
-use crate::seat;
+use dross_rt::seat;
 #[path = "storage.rs"]
 mod storage;
 #[path = "hub.rs"]
@@ -1166,7 +1166,7 @@ impl Xhci {
                     if let Some(state)=deck_input::Controller::report(&e.buf.slice()[..(got as usize).min(64)]) {
                         if e.controller.is_none(){println!("Deck controller: state reports active");}
                         if e.controller!=Some(state) {
-                            if let Some(s)=&mut self.seat {s.gamepad(state);}
+                            if let Some(s)=&mut self.seat {s.gamepad(state.buttons, state.axes);}
                             e.controller=Some(state);
                         }
                     }

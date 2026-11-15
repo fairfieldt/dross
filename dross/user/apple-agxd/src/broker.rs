@@ -409,6 +409,13 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
         });
         Ok((realm, client))
     }
+    /// A GPU fault ended this realm's work and the firmware recovered: the realm goes as a lost connection does,
+    /// and is retired once quiescent; every other realm carries on.
+    pub fn lose_faulted(&mut self, realm: RealmId) {
+        #[cfg(not(test))]
+        dross_rt::println!("agx broker: realm={} lost to a GPU fault", realm.raw());
+        self.lose(realm, -5);
+    }
     #[track_caller]
     fn lose(&mut self, realm: RealmId, errno: Errno) {
         let Some(index) = self.index(realm) else {

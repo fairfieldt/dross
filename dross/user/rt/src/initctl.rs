@@ -50,6 +50,9 @@ pub enum Op {
     Restart = 3,
     Start = 4,
     Reset = 5,
+    /// A service's run ends at once, with no stop request, as if it had crashed; init starts it again as after a
+    /// crash. Any other program ends as with Stop. For testing that a crash restart is safe (DRIVER-RESTART.md).
+    Kill = 6,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -71,6 +74,7 @@ impl Request {
             3 => Op::Restart,
             4 => Op::Start,
             5 => Op::Reset,
+            6 => Op::Kill,
             _ => return None,
         };
         let flags = word(8);
@@ -82,7 +86,7 @@ impl Request {
         if field[length..].iter().any(|&b| b != 0) || !field[..length].iter().all(|b| b.is_ascii_graphic()) {
             return None;
         }
-        let named = matches!(op, Op::Stop | Op::Restart | Op::Start);
+        let named = matches!(op, Op::Stop | Op::Restart | Op::Start | Op::Kill);
         if named != (length != 0) {
             return None;
         }
@@ -146,7 +150,7 @@ mod tests {
         let stop = Request::decode(&request(2, 0, b"apple-smc")).unwrap();
         assert_eq!((stop.op, stop.name.as_str(), stop.power_off), (Op::Stop, "apple-smc", false));
         assert!(Request::decode(&request(5, 1, b"")).unwrap().power_off);
-        // A name is required for stop, restart and start, and refused for list and reset.
+        // A name is required for stop, restart, start and kill, and refused for list and reset.
         assert_eq!(Request::decode(&request(3, 0, b"")), None);
         assert_eq!(Request::decode(&request(1, 0, b"x")), None);
         // Flags only on reset, and only bit 0.
@@ -154,6 +158,8 @@ mod tests {
         assert_eq!(Request::decode(&request(5, 2, b"")), None);
         // Unknown op, wrong size, wrong magic, bytes after the name, a name with a space.
         assert_eq!(Request::decode(&request(6, 0, b"")), None);
+        assert_eq!(Request::decode(&request(6, 0, b"dwc3d")).map(|r| r.op), Some(Op::Kill));
+        assert_eq!(Request::decode(&request(7, 0, b"dwc3d")), None);
         assert_eq!(Request::decode(&request(1, 0, b"")[..63]), None);
         let mut magic = request(1, 0, b"");
         magic[0] = b'X';

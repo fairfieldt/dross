@@ -8,17 +8,13 @@ matching-cohort validation.
 ## Desktop source
 
 OSCR version 3 connects the server, clients, Linux adapters and trusted system
-keyboard. Rebuild them together. The shared catalog has eleven entries on
-supported hardware profiles: Scrawl, Notepad, Six, Terminal, Oscar, webb3,
-Python, Every Control, Doom, Quake (classic) and Quake wgpu. Software/ARM
-profiles expose ten, retaining classic Quake and omitting hardware-only wgpu.
-Session helpers and the terminal stream client are not additional catalog apps.
-
-Quake wgpu has local original-engine simulation, New game, Resume, Console and
-Quit. It has no save/load menu or audio. Classic Quake retains its existing
-engine/UI; packaged game paths run silently. Vulkan/native Memory import and
-GLES/readback have different runtime requirements. See the
-[game guide](desktop/quake-wgpu/README.md).
+keyboard. Rebuild them together. The shared catalog
+([desktop/APPS.md](desktop/APPS.md)) includes Scrawl, Notepad, Six, Terminal,
+Oscar, webb3, Python, Every Control, Doom and Quake. Quake is vkQuake, a native
+program on the platform's Vulkan driver module; platforms without one (QEMU
+virt, the Unmatched's Cedar) leave it out. Session helpers and the terminal
+stream client are not additional catalog apps. See the
+[game guide](desktop/quake/README.md).
 
 File and network broker grants create fresh connections for repeated launches.
 Full images carry editable source and writable file roots; persistent data is

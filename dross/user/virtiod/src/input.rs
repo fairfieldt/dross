@@ -1,8 +1,8 @@
 //! Virtio keyboards, mice and tablets, as the desktop's seat.
-use crate::{device::{Device, Dma}, seat::Seat};
+use crate::device::{Device, Dma};
 use alloc::vec::Vec;
 use dross_rt::{Handle, sys};
-use oscar_desktop::protocol::{Input, TouchPoint};
+use dross_rt::seat::{Seat, TouchFrame, TouchPoint};
 use virtiod::{
     keys::{self, Report},
     queue::{Queue, Segment},
@@ -208,7 +208,7 @@ pub fn run(devices: Vec<Device>, channel: Handle, width: u32, height: u32) {
                                     }
                                 }
                             }
-                            seat.touch_frame(Input::TouchFrame {
+                            seat.touch_frame(TouchFrame {
                                 device: source.device_id,
                                 time: sys::clock(),
                                 contacts,

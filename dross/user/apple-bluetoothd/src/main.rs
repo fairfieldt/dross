@@ -522,7 +522,7 @@ fn session(
 
 /// The desktop's seat, which a paired keyboard's and mouse's reports go to as a USB one's do.
 struct Seat {
-    seat: Option<usbd::seat::Seat>,
+    seat: Option<dross_rt::seat::Seat>,
     /// The keyboard's last report, against which the next one's changes are found.
     keyboard: [u8; 8],
     /// When a packet the seat couldn't take is tried again.
@@ -670,7 +670,7 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
     let mut controller: Option<Controller<HostBackend<RingLink>>> = None;
     // SAFETY: the bootstrap's handle, used only by the store.
     let mut seat = Seat {
-        seat: b.handle("seat").map(usbd::seat::Seat::new),
+        seat: b.handle("seat").map(dross_rt::seat::Seat::new),
         keyboard: [0; 8],
         next: None,
     };

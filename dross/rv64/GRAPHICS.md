@@ -183,11 +183,10 @@ in [VALIDATION.md](VALIDATION.md) and `results/rv64/cedar-20261105/` outside Git
 The CPU compositor path supports staged damaged-region GPU DMA uploads to
 scanout. The separate OpenGL compositor renders with Mesa r600 through Cedar's
 classic Radeon gpud/preload path; it is not the Tahiti/Van Gogh Vulkan backend.
-Classic QuakeSpasm and the wgpu GLES frontend render on Cedar, then explicitly
-read pixels back for native-window presentation. There is no Cedar Vulkan
-backend or zero-copy game scanout claim. See [desktop](DESKTOP.md),
-[wgpu Cedar checks](../desktop/wgpu/CEDAR.md) and
-[Quake](../desktop/quakegl/README.md) for exact source/evidence and limits.
+wgpu's GLES backend renders on Cedar, then explicitly reads pixels back for
+native-window presentation. There is no Cedar Vulkan driver, so the desktop has
+no Quake here. See [desktop](DESKTOP.md) and
+[wgpu Cedar checks](../desktop/wgpu/CEDAR.md) for exact source/evidence and limits.
 
 Shared-window damage volume, CPU painting, GPU composition, readback and
 notification delays are different costs. Historical latency/slow-frame traces

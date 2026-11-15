@@ -188,13 +188,19 @@ The recorded disassembly and original-word checks are in
 
 Everything above is the probe rule, for finite test images: the hardware watchdog is armed and only the operation in
 flight pets, so a boot that stops making progress ends in the bite. An image someone uses is not a probe.
-`build_enchilada.py --probe-watchdog --normal-use` adds `/chosen dross,deadline-guard`, and then:
+`build_enchilada.py --normal-use` adds `/chosen dross,deadline-guard` instead of the probe request
+(`dross,native-probe-watchdog`; the kernel refuses a tree with both), and then:
 
 - The hardware watchdog is read once, must be off as the bootloader leaves it, and is never written. Nothing in the
   kernel can reset the phone on a timer.
 - The guard is the same state machine (`qcom_watchdog_runtime::Core`) over a counter of its own on the boot clock
-  (`Count::Deadline`). Every guarded operation keeps its budget, its deadline checks and its once-per-boot rule: power
-  acquisition, the storage snapshot, the modem start, firmware discovery, modem serve steps, touch, the key step, USB.
+  (`Count::Deadline`). Every guarded operation keeps its budget and its deadline checks: power acquisition, the
+  storage snapshot, the modem start, firmware discovery, modem serve steps, touch, the key step, USB.
+- The guard's own once-per-boot rules are the probe's and do not apply: it admits the modem start, the ADSP start, the
+  storage snapshot and firmware discovery again. What is started once is refused a second time by its owner
+  (qcom_mss_session, qcom_adsp_prepare, qcom_rmtfs, qcom_wlfw), because TZ authenticates that hardware once and its
+  driver restarts by handing the running session over (DRIVER-RESTART.md, section 7). The WLAN start window keeps its
+  rule: it is the refusal that comes before that start touches anything.
 - No operation pets and none needs a session: modem serve steps and USB session steps are admitted for as long as the
   phone is up. The kernel renews the counter from its timer interrupt (`kernel_feed`), no sooner than 2 s after the last
   renewal, and the scheduler keeps a timer deadline for it, so a budget is always measured against at least 12 s.

@@ -56,7 +56,7 @@ def configuration(base,fonts,apps):
     fonts=' '.join('@/usr/share/fonts/'+name+'=file/'+name for name in fonts)
     lines.extend([
         'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %offset=$display-offset %format=$display-format %scale=2',
-        f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {grants} {fonts} @module/en-words.txt=grant/oscar-scrawl/file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca @module/lichess-ca=grant/oscar-lichess/ca %start=notepad %source-path=/disk/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe @powermenu=power-menu',
+        f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {grants} {fonts} %start=notepad %source-path=/disk/home %epoch=$boot-epoch %iwad=/disk/home/Doom/freedoom1.wad %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe @powermenu=power-menu',
         # SSH after the desktop: the wait is bounded and non-fatal without Ethernet. The
         # host key is created on first use (-R) under /etc/dropbear, which points at the
         # external disk outside the Files root, so it persists across boots and updates.
@@ -91,9 +91,8 @@ def main():
     paths.update({name:desktop/name for name in ('oscar-session','oscar-windowd','oscar-launcher','oscar-notepad','oscar-scrawl','oscar-six','oscar-controls','oscar-webb3','oscar-lichess','oscar-chat-gui','oscar-terminal')})
     paths.update({name:hosted/name for name in ('oscar-term','six-run','oscar-doom')})
     paths.update({'oscar-python':ROOT/'dross/target/micropython/cargo/aarch64-unknown-none/release/oscar-python',
-                  'oscar-quakegl':ROOT/'dross/desktop/target/quakegl-musl-aarch64/bin/oscar-quakegl',
                   'unix-netd':ROOT/'dross/unix/target/aarch64/native/aarch64-unknown-none/release/unix-netd'})
-    hosted_names={'oscar-term','six-run','oscar-doom','oscar-quakegl'}
+    hosted_names={'oscar-term','six-run','oscar-doom'}
     modules={}
     builds={}
     for name,path in paths.items():

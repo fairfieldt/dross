@@ -25,14 +25,16 @@ def main():
         subprocess.run(command, cwd=ROOT, check=True)
 
     run('sh', 'aarch64/build.sh', 'rv-smoke')
-    run('cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '-p', 'init')
-    packages = [('oscar-desktop-native', 'native'), ('oscar-launcher', 'native'),
+    run('cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '-p', 'init', '-p', 'dross-serviced')
+    packages = [('oscar-desktop-native', 'native'), ('oscar-launcher', 'native'), ('oscar-resources', 'native'),
                 ('oscar-notepad', 'app'), ('oscar-scrawl', 'app'), ('oscar-ui-native', 'native')]
     for package, feature in packages:
         run('cargo', 'build', '--locked', '--release', '--manifest-path', 'desktop/Cargo.toml',
             '--target', 'aarch64-unknown-none', '-p', package, '--features', feature, '--bins')
-    programs = ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-notepad', 'oscar-scrawl', 'oscar-controls']
-    modules = [('init', ROOT / 'target/aarch64-unknown-none/release/init')]
+    programs = ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-resourced', 'oscar-notepad', 'oscar-scrawl',
+                'oscar-controls']
+    modules = [('init', ROOT / 'target/aarch64-unknown-none/release/init'),
+               ('serviced', ROOT / 'target/aarch64-unknown-none/release/serviced')]
     modules += [(name, ROOT / 'desktop/target/aarch64-unknown-none/release' / name) for name in programs]
     images = []
     for name, path in modules:
@@ -46,14 +48,23 @@ def main():
     modules = images
     fonts = sorted([*(ROOT / 'desktop/fonts').glob('*.ttf'), *(ROOT / 'desktop/fonts').glob('*.otf')])
     modules += [(font.name, font) for font in fonts]
-    modules += [('en-words.txt', ROOT / 'desktop/scrawl/data/en-words.txt')]
+    # The resource service's files besides the fonts (desktop_graph.resources_pack): the CA roots and the word list.
+    sys.path.insert(0, str(ROOT / 'desktop/tools'))
+    import desktop_graph
+    (out / 'resources.pack').write_bytes(desktop_graph.resources_pack())
+    modules += [('resources.pack', out / 'resources.pack')]
     grants = ' '.join(f'@module/{name}=module/{name}' for name in ('oscar-notepad', 'oscar-scrawl', 'oscar-controls'))
     font_args = ' '.join(f'@module/{font.name}=file/{font.name}' for font in fonts)
     # Native apps and immutable modules need no Unix personality or mass-storage driver for initial display bring-up.
+    # The apps' fonts and word list come from the resource service, through the launcher's view of it.
     configuration = f'''channel seat
 channel launch
+channel services
+channel resourcesadmin
+broker @services=view/desktop %rules/desktop=desktop/resources:resources @resourcesadmin=admin/resources
+service oscar-resourced @resourcesadmin=admin @module/resources.pack=pack {font_args}
 native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %offset=$display-offset %format=$display-format %scale=2
-native oscar-launcher @launch=windowd {grants} {font_args} @module/en-words.txt=grant/oscar-scrawl/file/en-words.txt %start=notepad %epoch=$boot-epoch
+native oscar-launcher @launch=windowd @services=services {grants} {font_args} %start=notepad %epoch=$boot-epoch
 sleep 604800000
 reboot
 '''
