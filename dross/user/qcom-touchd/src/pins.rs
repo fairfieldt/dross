@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The sensor's five TLMM pins, one page each (pinctrl-sdm845-v2 PINGROUP: CTL at 0, IO at 4, INTR_CFG at 8).
 //! CTL: pull bits 1:0 (3 = pull-up), function bits 5:2, drive bits 8:6 (2 mA per step from 2 mA), output enable bit 9.
-//! IO: bit 0 the input level, bit 1 the output latch.
+//! IO: bit 0 the input level, bit 1 the output latch. INTR_CFG: interrupt on bit 0, polarity 1, detection 3:2, raw
+//! status 4, target 7:5, direct connection 8.
 
 /// The pins in the order the driver indexes them, by TLMM number.
 pub const NUMBERS: [u8; 5] = [49, 50, 88, 99, 125];
@@ -19,6 +20,11 @@ pub const CTL: u32 = 0;
 pub const IO: u32 = 4;
 pub const INTR_CFG: u32 = 8;
 const OUTPUT_ENABLE: u32 = 1 << 9;
+/// INTR_CFG: the interrupt on, raw status, direct connection; TARGET_APPS in bits 7:5.
+const INTERRUPT: u32 = 1;
+const RAW_STATUS: u32 = 1 << 4;
+const DIRECT_CONNECT: u32 = 1 << 8;
+const TARGET_APPS: u32 = 3;
 const FUNCTION: u32 = 0xf << 2;
 /// Bus pins: function 1, 2 mA, no pull (the board's `qupv3_se12_i2c_active`).
 const BUS: u32 = 1 << 2;
@@ -66,12 +72,14 @@ fn output(board: &mut impl Board, pin: usize, high: bool) -> Result {
 
 /// Before the supplies: the bus pins on I2C12 and the sensor held in reset with its IO supply off.
 ///
-/// Refuses, before writing, any pin with its TLMM interrupt or direct connection enabled (INTR_CFG bits 0 and 8: the
-/// summary interrupt is phone-buttonsd's), a bus pin driven as an output, or a sensor pin given to another function.
+/// Refuses, before writing, a pin with its TLMM direct connection on (INTR_CFG bit 8), any pin but attention with its
+/// interrupt on (bit 0), a bus pin driven as an output, or a sensor pin given to another function. The attention
+/// pin's interrupt is this driver's (the kernel turns it off when a run's handle closes); one left on is turned off.
 /// The state a previous run leaves passes, whether it stopped or died.
 pub fn hold(board: &mut impl Board) -> Result {
     for pin in 0..NUMBERS.len() {
-        if board.read(pin, INTR_CFG) & 0x101 != 0 {
+        let cfg = board.read(pin, INTR_CFG);
+        if cfg & DIRECT_CONNECT != 0 || pin != ATTENTION && cfg & INTERRUPT != 0 {
             return Err(refused(board, pin, INTR_CFG));
         }
         let ctl = board.read(pin, CTL);
@@ -80,11 +88,36 @@ pub fn hold(board: &mut impl Board) -> Result {
             return Err(refused(board, pin, CTL));
         }
     }
+    attention_off(board)?;
     for pin in [SCL, SDA] {
         control(board, pin, 0x1ff, BUS)?;
     }
     output(board, RESET, false)?;
     output(board, VIO, false)
+}
+
+fn attention_off(board: &mut impl Board) -> Result {
+    let cfg = board.read(ATTENTION, INTR_CFG);
+    if cfg & INTERRUPT != 0 {
+        board.write(ATTENTION, INTR_CFG, cfg & !INTERRUPT);
+        if board.read(ATTENTION, INTR_CFG) & INTERRUPT != 0 {
+            return Err(refused(board, ATTENTION, INTR_CFG));
+        }
+    }
+    Ok(())
+}
+
+/// The attention line's trigger, as R11 msm_gpio_irq_set_type sets IRQ_TYPE_LEVEL_LOW: detection level (bits 3:2 = 0),
+/// polarity low (bit 1 clear), raw status on (bit 4), routed to the application processor (bits 7:5 = 3). The
+/// interrupt stays off: the kernel turns it on when the driver binds `resource/qcom-touch-irq`.
+pub fn arm_attention(board: &mut impl Board) -> Result {
+    let cfg = board.read(ATTENTION, INTR_CFG);
+    let level_low = (cfg & !(INTERRUPT | 1 << 1 | 3 << 2 | 7 << 5)) | RAW_STATUS | TARGET_APPS << 5;
+    board.write(ATTENTION, INTR_CFG, level_low);
+    if board.read(ATTENTION, INTR_CFG) != level_low {
+        return Err(refused(board, ATTENTION, INTR_CFG));
+    }
+    Ok(())
 }
 
 /// After the supplies (power profile 4 held): 10 ms, VIO on, 10 ms, reset high 10 ms, low 10 ms, high; then the active
@@ -123,6 +156,7 @@ pub fn release(board: &mut impl Board) -> Result {
 /// A stopping run's sensor: held in reset with its IO supply off, so it neither asserts attention nor answers on the
 /// bus until the next run's `release`. The supplies stay with the power lease, which passes to the next run.
 pub fn quiesce(board: &mut impl Board) -> Result {
+    attention_off(board)?;
     output(board, RESET, false)?;
     output(board, VIO, false)
 }

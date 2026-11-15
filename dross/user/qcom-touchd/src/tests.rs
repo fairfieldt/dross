@@ -94,7 +94,7 @@ fn the_cold_sequence_holds_reset_before_power_then_pulses_it_as_r11_does() {
 
 #[test]
 fn hold_refuses_a_pin_another_owner_set_up_before_writing_anything() {
-    for (pin, offset, value) in [(4, pins::INTR_CFG, 1), (3, pins::INTR_CFG, 0x100), (0, pins::CTL, 0x200), (2, pins::CTL, 4)]
+    for (pin, offset, value) in [(3, pins::INTR_CFG, 1), (4, pins::INTR_CFG, 0x100), (3, pins::INTR_CFG, 0x100), (0, pins::CTL, 0x200), (2, pins::CTL, 4)]
     {
         let mut t = Tlmm::boot();
         t.regs[pin][offset as usize / 4] = value;
@@ -624,4 +624,20 @@ fn a_run_that_died_mid_transfer_leaves_an_engine_the_next_run_recovers() {
     geni.0.borrow_mut().sensor = Sensor(fresh);
     sensor::start(&mut controller, clock()).unwrap();
     let _ = &mut io;
+}
+
+#[test]
+fn the_attention_trigger_is_level_low_to_the_apps_processor_and_left_off() {
+    let mut t = Tlmm::boot();
+    // A run that died left the attention interrupt on (the kernel turns it off at the last close; this is the fallback).
+    t.regs[pins::ATTENTION][2] = 1 | 3 << 5 | 1 << 4;
+    pins::hold(&mut t).unwrap();
+    assert_eq!(t.regs[pins::ATTENTION][2] & 1, 0);
+    pins::release(&mut t).unwrap();
+    // Edge-both bits from someone else's setup are replaced, not kept.
+    t.regs[pins::ATTENTION][2] = 3 << 2 | 1 << 1;
+    pins::arm_attention(&mut t).unwrap();
+    assert_eq!(t.regs[pins::ATTENTION][2], 3 << 5 | 1 << 4);
+    pins::quiesce(&mut t).unwrap();
+    assert_eq!(t.regs[pins::ATTENTION][2] & 1, 0);
 }

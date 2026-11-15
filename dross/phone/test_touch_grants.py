@@ -43,7 +43,7 @@ def published():
     names.add('resource/' + se)
     values = {f'{se}-base', f'{se}-size'}
     names.update(f'resource/{n}' for n in re.findall(r'@resource/([a-z0-9-]+)\\n', block))
-    values.update(re.findall(r'\\n([a-z0-9-]+) \{IRQ\}', block))
+    values.update(re.findall(r'\\n([a-z0-9-]+) \{[A-Z_]+\}', block))
     if '@hardware/qcom-tlmm-gpio{pin}' in block:
         names.update(f'hardware/qcom-tlmm-gpio{p}' for p in pins)
     return names, values, pins

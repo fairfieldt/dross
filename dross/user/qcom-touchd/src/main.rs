@@ -3,12 +3,15 @@
 //!
 //! Bootstrap: `resource/qcom-touch-power` (power profile 4: the QUP clocks, BOB and LDO28), `resource/qcom-touch-se`
 //! with `se-base` and `se-size` (I2C12's registers, mapped only while the lease is held), `resource/qcom-touch-irq`
-//! with `irq` (its interrupt, INTID 389), `hardware/qcom-tlmm-gpio{49,50,88,99,125}` (the pins, read and write), and
-//! `seat`, the window server's input channel, which init keeps open across runs.
+//! with `irq` (the attention pin's interrupt, from the kernel's TLMM cascade), `hardware/qcom-tlmm-gpio{49,50,88,99,
+//! 125}` (the pins, read and write), and `seat`, the window server's input channel, which init keeps open across runs.
 //!
 //! Each run: a cancel to the seat (contacts a previous run left down are dropped), the sensor held in reset, the power
 //! lease (taken over from a previous run if there was one), the engine recovered from whatever the last run left, the
-//! reset pulse, identity, discovery and configuration, then a poll every 12.5 ms. On init's stop request it quiesces
+//! reset pulse, identity, discovery and configuration, then it sleeps until the sensor's attention interrupt and reads
+//! one report per interrupt (a wait with no interrupt reads once a second, so a lost one can't stall touch). Each
+//! frame's time is its report's. It logs its wake-to-seat time (interrupt delivered to frame written) a line per 256 frames
+//! (oscar_desktop::latency; dross/phone/touch_latency.py). On init's stop request it quiesces
 //! the engine (no interrupts) and the sensor (held in reset, IO supply off), cancels contacts still down, releases its
 //! interrupt and exits; a crash leaves the same to the next run, which starts from reset either way.
 //! A sensor this driver does not know (another product or layout) is reported once and the run idles until stopped,
@@ -23,7 +26,10 @@ use qcom_geni::i2c::{self, Controller};
 use qcom_touchd::{pins, seat, sensor};
 dross_rt::main!(main);
 
-const POLL_NS: u64 = 12_500_000;
+/// The longest wait without an interrupt before reading the sensor anyway.
+const IDLE_CHECK_NS: u64 = 1_000_000_000;
+const ATTENTION_BIT: u64 = 1;
+const STOP_BIT: u64 = 2;
 /// How long the window server gets to take a frame before it is kept for the next send.
 const SEND_MS: u64 = 500;
 /// How long a run waits for the power lease: another acquisition in flight, or the previous run still exiting.
@@ -40,12 +46,11 @@ enum Fault {
     Seat,
 }
 
-/// I2C12's register window, mapped; and its interrupt, if bound, to wait on between status reads.
+/// I2C12's register window, mapped.
 #[derive(Clone, Copy)]
 struct Mmio {
     base: u64,
     size: u32,
-    irq: Option<(Handle, Handle)>,
 }
 impl qcom_geni::Registers for Mmio {
     fn read32(&self, offset: u32) -> qcom_geni::Result<u32> {
@@ -68,17 +73,9 @@ impl qcom_geni::Registers for Mmio {
     fn now_us(&self) -> u64 {
         sys::clock() / 1000
     }
-    /// Between status reads of a transfer: until the engine interrupts, at most 1 ms (the transfer's own deadline
-    /// is the bound that matters), or a yield without the interrupt.
+    /// Between status reads of a transfer (a few milliseconds at 400 kHz, bounded by the transfer's deadline).
     fn pause(&mut self) {
-        match self.irq {
-            Some((notify, interrupt)) => {
-                if sys::notify_wait(notify, sys::clock() + 1_000_000).is_ok_and(|bits| bits & 1 != 0) {
-                    let _ = sys::irq_ack(interrupt);
-                }
-            }
-            None => sys::yield_now(),
-        }
+        sys::yield_now()
     }
 }
 
@@ -161,21 +158,13 @@ fn run(boot: &Bootstrap, service: &Service, seat_channel: Handle, out: &mut seat
     println!("qcom-touchd: power held");
     let window = sys::mem_physical(se, se_base, se_size).map_err(|e| Fault::Sys("map I2C12", e))?;
     let at = sys::vm_map(window, 0, se_size, 0, vm::READ | vm::WRITE).map_err(|e| Fault::Sys("map I2C12", e))?;
-    let mut mmio = Mmio { base: at, size: se_size as u32, irq: None };
-    // The interrupt is a convenience: without it the transfers poll, as the kernel's session did.
+    let mut mmio = Mmio { base: at, size: se_size as u32 };
+    let attention = (
+        boot.handle("resource/qcom-touch-irq").ok_or(Fault::Grant("resource/qcom-touch-irq"))?,
+        boot.value_u64("irq").and_then(|v| u32::try_from(v).ok()).ok_or(Fault::Grant("irq"))?,
+    );
     let mut bound = None;
-    if let (Some(resource), Some(source)) = (boot.handle("resource/qcom-touch-irq"), boot.value_u64("irq")) {
-        let notify = sys::notify_create().map_err(|e| Fault::Sys("notification", e))?;
-        match sys::irq_bind(resource, source as u32, notify, 1, 0) {
-            Ok(interrupt) => {
-                mmio.irq = Some((notify, interrupt));
-                bound = Some(interrupt);
-            }
-            Err(e) => println!("qcom-touchd: interrupt {source} not bound ({e:?}); polling the engine"),
-        }
-    }
-
-    let result = session(service, seat_channel, out, &mut board, &mut mmio);
+    let result = session(service, seat_channel, out, &mut board, &mut mmio, attention, &mut bound);
     // Whatever happened: no interrupts from the engine, the sensor in reset, the interrupt given back. The lease and
     // its power stay for the next run (they pass to it with the grant).
     let quiet = i2c::quiesce(&mut mmio);
@@ -199,6 +188,8 @@ fn session(
     out: &mut seat::Seat,
     board: &mut Pins,
     mmio: &mut Mmio,
+    (resource, source): (Handle, u32),
+    bound: &mut Option<Handle>,
 ) -> Result<End, Fault> {
     i2c::reset_engine(mmio).map_err(|e| Fault::Bus("engine reset", e))?;
     i2c::select_fifo_mode(mmio).map_err(|e| Fault::Bus("engine FIFO mode", e))?;
@@ -219,36 +210,66 @@ fn session(
             return Err(Fault::Seat);
         }
     }
-    let tick = sys::notify_create().map_err(|e| Fault::Sys("notification", e))?;
+    // The attention line, level low: set its trigger, then bind it (the kernel turns it on).
+    pins::arm_attention(board).map_err(Fault::Pin)?;
+    let wake = sys::notify_create().map_err(|e| Fault::Sys("notification", e))?;
+    let interrupt = sys::irq_bind(resource, source, wake, ATTENTION_BIT, 0).map_err(|e| Fault::Sys("attention interrupt", e))?;
+    *bound = Some(interrupt);
     if let Some(stop) = service.stop_channel() {
-        sys::channel_bind(stop, tick, 1).map_err(|e| Fault::Sys("stop channel", e))?;
+        sys::channel_bind(stop, wake, STOP_BIT).map_err(|e| Fault::Sys("stop channel", e))?;
     }
     let mut touched = false;
-    let mut next = sys::clock();
+    let mut latency = oscar_desktop::latency::Samples::default();
+    let (mut wakes, mut checks) = (0u64, 0u64);
     loop {
         if service.stop_requested() {
+            if let Some(s) = latency.take() {
+                log_latency(s, wakes, checks);
+            }
             return Ok(End::Stopped);
         }
-        next = next.saturating_add(POLL_NS).max(sys::clock());
-        let _ = sys::notify_wait(tick, next);
-        if service.stop_requested() {
-            return Ok(End::Stopped);
+        let bits = sys::notify_wait(wake, sys::clock().saturating_add(IDLE_CHECK_NS)).unwrap_or(0);
+        let woke = sys::clock();
+        if bits & STOP_BIT != 0 || service.stop_requested() {
+            continue;
         }
+        if bits & ATTENTION_BIT != 0 {
+            wakes += 1;
+        } else {
+            checks += 1;
+        }
+        // Reading the report clears the sensor's interrupt status, so its attention line goes high again.
         let report = sensor.poll(&mut controller).map_err(|e| Fault::Bus("poll", e))?;
-        let sent = match seat::frame(&report, sys::clock()) {
+        let reported = sys::clock();
+        let sent = match seat::frame(&report, reported) {
             Some(frame) => {
                 if !touched && matches!(frame, Input::TouchFrame { count, .. } if count > 0) {
                     touched = true;
                     println!("qcom-touchd: first contact this run");
                 }
-                out.offer(frame, |input| write(seat_channel, input))
+                let sent = out.offer(frame, |input| write(seat_channel, input));
+                if sent == seat::Sent::Taken && bits & ATTENTION_BIT != 0 {
+                    if let Some(s) = latency.add(woke, sys::clock()) {
+                        log_latency(s, wakes, checks);
+                    }
+                }
+                sent
             }
             None => out.flush(|input| write(seat_channel, input)),
         };
         if sent == seat::Sent::Closed {
             return Err(Fault::Seat);
         }
+        // Clears the pin's status and turns it on again: a line still low fires again at once.
+        sys::irq_ack(interrupt).map_err(|e| Fault::Sys("attention ack", e))?;
     }
+}
+
+fn log_latency(s: oscar_desktop::latency::Summary, wakes: u64, checks: u64) {
+    println!(
+        "qcom-touchd: wake-to-seat us p50 {} p95 {} max {} over {} frames ({wakes} interrupts, {checks} idle checks)",
+        s.p50, s.p95, s.max, s.frames
+    );
 }
 
 fn main(handle: Handle) -> i32 {
