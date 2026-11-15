@@ -7,7 +7,9 @@ gpud on the Mac Pro and Deck.
 
 Today Turnip links the owner itself (`toolchain/native-turnip/src/owner.rs`): one program starts the GMU, runs the
 signed PAS13 ZAP, loads the SQE, and is then the only program that can use the GPU, under a finite image's
-watchdog. adrenod takes that owner code as it is and serves it.
+watchdog. adrenod takes that owner code as it is and serves it. It replaces the single-program route on
+phone/gpu-shell (d7865a44, which grants the GPU's raw resources to oscar-session and adds per-board
+`--gpu`/`--cpu` switches): nothing builds on that branch.
 
 ## The seam
 
@@ -62,13 +64,35 @@ through slumber and reset, starts it again, and admits new connections. Programs
   full-screen client (the 1080×2280 image and linear copy take 19.9 MB). A window server and an app together need
   more; the pool and aperture grow before a second GPU client runs.
 
+## ZAP once per boot
+
+The kernel lets the signed PAS13 ZAP shader be authenticated once per boot (`qcom_pas.rs`: `Busy` after it).
+adrenod needs no second one: as Linux's a6xx driver does, a GPU that comes back after a GMU reset, a recovery or a
+restart re-enters secure mode with the SCM call that resumes the already-loaded ZAP (`SCM_GPU_ZAP_SHADER_RESUME`).
+The kernel gains that one operation, allowed only once the ZAP is authenticated; the once-per-boot rule stays.
+
 ## Restarting
 
 AGENTS.md requires a service to restart on a running phone. The GPU power profile doesn't pass to a new process the
 way UFS, USB and Bluetooth leases do, so a restart is a handoff: the old adrenod refuses new work, finishes the
 submission in hand (none is ever queued), tells every connection the device is lost, halts the CP and puts the GMU
-to slumber, then passes its grants and power lease to the new process through init's restart path. The new one
-starts the GMU from the beginning. Clients reconnect through their factory.
+to slumber, then passes its grants and power lease to the new process through init's restart path
+(phone/driver-restart df27a0bb's service mechanism; the kernel deliberately doesn't pass the GPU's lease on by
+itself the way it does UFS, USB and Bluetooth). The new one starts the GMU from the beginning and resumes the ZAP.
+Clients reconnect through their factory.
+
+## The GPU's power in the kernel
+
+`qcom_gpu_power.rs` (syscall 152) keeps the GX rail and the GPU clock controller's start-up in the kernel, as a
+fixed profile: no syscall takes an address, rate or voltage. Part of that is mechanism and belongs there: the APSS
+RSC has one owner, the kernel, so every RPMh vote goes through it. The rest is the A630's own sequence (GPUCC
+writes, holding a fresh GMU) and is device policy; it can move to adrenod with a GPUCC grant once adrenod runs,
+leaving the kernel the vote for a leased cmd-db resource. Not a blocker for adrenod.
+
+## One build for every GPU
+
+With `vulkan-turnip`, the Cargo feature `turnip` (`toolchain/native-vulkan`, `desktop/gpu`) goes: phones load the
+module they are granted, like the M2 and the Mac Pro, and the GPU route is the running system's, not the build's.
 
 ## Steps
 
@@ -78,5 +102,6 @@ starts the GMU from the beginning. Clients reconnect through their factory.
    `toolchain/vulkan-module`; the module check and a Vulkan instance in the VM against the fake backend.
 3. adrenod on the real owner, in #2057's phone image (apps/one-graph-phone), the window server as its first
    client; on the 6T in #2020's slots. Then the aperture and pool.
-4. The restart handoff.
-5. A page table per connection.
+4. The restart handoff and the ZAP resume.
+5. Remove the `turnip` feature and native-turnip's in-process route.
+6. A page table per connection; the A630 power sequence out of the kernel.
