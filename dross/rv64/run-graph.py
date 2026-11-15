@@ -29,7 +29,7 @@ REQUIRED = ['functions on pci-ecam', 'vm-display: ', 'windowd: display ', 'scano
 
 # QEMU key names for what the steps type.
 KEYS = {' ': ['spc'], '-': ['minus'], '/': ['slash'], '.': ['dot'], '>': ['shift', 'dot'], '&': ['shift', '7'],
-        '=': ['equal'], '$': ['shift', '4'], '\n': ['ret'], '_': ['shift', 'minus'], ';': ['semicolon'], '|': ['shift', 'backslash']}
+        '=': ['equal'], '$': ['shift', '4'], '\n': ['ret'], '_': ['shift', 'minus'], ';': ['semicolon'], '|': ['shift', 'backslash'], '?': ['shift', 'slash']}
 
 
 def keys(text):
