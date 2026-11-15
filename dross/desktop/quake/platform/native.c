@@ -620,6 +620,8 @@ static void **const VK_POINTERS[] = {
 #include "vulkan-functions.h"
 #undef T
 
+static void wrap (VkInstance instance);
+
 static void fill (VkInstance instance)
 {
 	for (unsigned i = 0; i < sizeof VK_NAMES / sizeof *VK_NAMES; ++i)
@@ -628,6 +630,580 @@ static void fill (VkInstance instance)
 		if (f || instance)
 			*VK_POINTERS[i] = (void *)f;
 	}
+	wrap (instance);
+}
+
+/* ---- Surviving a lost device ----
+ *
+ * The GPU's owner can restart or fault (apple-agxd on hallow). The driver's files for the instance then reach the new
+ * owner, but everything of the old VkDevice fails: it is lost, and a new vkCreateDevice works. Here the engine's calls
+ * are wrapped so that it gets through the frame in which that shows, and its objects are recorded so that the old
+ * device's can all be released; the engine recreates its own at its next frame (gl_vidsdl.c, VID_RecreateDevice).
+ *
+ * - The calls that report a lost device (submits, waits, maps, allocations, query results, command buffer
+ *   recording) set the lost flag on VK_ERROR_DEVICE_LOST, and on any other failure that a wait for idle confirms. From
+ *   then on submits and waits do nothing and succeed, query results are not ready, and memory that can't be allocated
+ *   or mapped stands in host memory, so that loading carries on until the engine recreates the device.
+ * - Every object the engine creates on the device is recorded with its creation order; destroying one forgets it.
+ *   Descriptor sets and command buffers go with their pools. oscar_vulkan_release_device destroys what is left of
+ *   the old device's in reverse creation order (destroying is allowed on a lost device), unmapping memory first, then
+ *   the device: the driver's mappings of a lost device's memory are released only so.
+ *
+ * Objects that wsi.rs makes for the swapchain are its own: it destroys them with the swapchain. */
+
+enum
+{
+	OBJECT_MEMORY,
+	OBJECT_BUFFER,
+	OBJECT_BUFFER_VIEW,
+	OBJECT_IMAGE,
+	OBJECT_IMAGE_VIEW,
+	OBJECT_SAMPLER,
+	OBJECT_SHADER_MODULE,
+	OBJECT_RENDER_PASS,
+	OBJECT_FRAMEBUFFER,
+	OBJECT_PIPELINE,
+	OBJECT_PIPELINE_LAYOUT,
+	OBJECT_DESCRIPTOR_SET_LAYOUT,
+	OBJECT_DESCRIPTOR_POOL,
+	OBJECT_QUERY_POOL,
+	OBJECT_FENCE,
+	OBJECT_SEMAPHORE,
+	OBJECT_COMMAND_POOL,
+};
+
+typedef struct
+{
+	uint64_t handle; /* 0 is an empty slot, FORGOTTEN a removed one */
+	uint64_t order;
+	uint64_t size; /* memory: what was allocated */
+	void	*host; /* memory: host memory standing in for a mapping, or for the whole allocation */
+	uint8_t	 type;
+	uint8_t	 mapped;   /* memory: the driver has it mapped */
+	uint8_t	 stand_in; /* memory: not the driver's at all */
+} object_t;
+
+#define FORGOTTEN ((uint64_t)1)
+/* Stand-in memory handles: never a driver's, whose handles are aligned pointers. */
+#define STAND_IN_TAG ((uint64_t)5)
+
+static struct
+{
+	pthread_mutex_t lock;
+	object_t	   *slots;
+	size_t			capacity, live, used; /* used counts forgotten slots too */
+	uint64_t		order, stand_ins;
+} objects = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static int device_lost;
+
+#define REAL(T)                                                                                                         \
+	T (vkAllocateMemory)                                                                                                \
+	T (vkBeginCommandBuffer)                                                                                            \
+	T (vkBindBufferMemory)                                                                                              \
+	T (vkBindImageMemory)                                                                                               \
+	T (vkCreateBuffer)                                                                                                  \
+	T (vkCreateBufferView)                                                                                              \
+	T (vkCreateCommandPool)                                                                                             \
+	T (vkCreateComputePipelines)                                                                                        \
+	T (vkCreateDescriptorPool)                                                                                          \
+	T (vkCreateDescriptorSetLayout)                                                                                     \
+	T (vkCreateFence)                                                                                                   \
+	T (vkCreateFramebuffer)                                                                                             \
+	T (vkCreateGraphicsPipelines)                                                                                       \
+	T (vkCreateImage)                                                                                                   \
+	T (vkCreateImageView)                                                                                               \
+	T (vkCreatePipelineLayout)                                                                                          \
+	T (vkCreateQueryPool)                                                                                               \
+	T (vkCreateRenderPass)                                                                                              \
+	T (vkCreateSampler)                                                                                                 \
+	T (vkCreateSemaphore)                                                                                               \
+	T (vkCreateShaderModule)                                                                                            \
+	T (vkDestroyBuffer)                                                                                                 \
+	T (vkDestroyFramebuffer)                                                                                            \
+	T (vkDestroyImage)                                                                                                  \
+	T (vkDestroyImageView)                                                                                              \
+	T (vkDestroyPipeline)                                                                                               \
+	T (vkDestroyRenderPass)                                                                                             \
+	T (vkDestroySampler)                                                                                                \
+	T (vkDestroySemaphore)                                                                                              \
+	T (vkDestroyShaderModule)                                                                                           \
+	T (vkDeviceWaitIdle)                                                                                                \
+	T (vkEndCommandBuffer)                                                                                              \
+	T (vkFlushMappedMemoryRanges)                                                                                       \
+	T (vkFreeMemory)                                                                                                    \
+	T (vkGetQueryPoolResults)                                                                                           \
+	T (vkInvalidateMappedMemoryRanges)                                                                                  \
+	T (vkMapMemory)                                                                                                     \
+	T (vkQueueSubmit)                                                                                                   \
+	T (vkResetFences)                                                                                                   \
+	T (vkUnmapMemory)                                                                                                   \
+	T (vkWaitForFences)
+/* What the engine never destroys itself, and the device. */
+#define EXTRA(T)                                                                                                        \
+	T (vkDestroyBufferView)                                                                                             \
+	T (vkDestroyCommandPool)                                                                                            \
+	T (vkDestroyDescriptorPool)                                                                                         \
+	T (vkDestroyDescriptorSetLayout)                                                                                    \
+	T (vkDestroyDevice)                                                                                                 \
+	T (vkDestroyFence)                                                                                                  \
+	T (vkDestroyPipelineLayout)                                                                                         \
+	T (vkDestroyQueryPool)
+
+#define FIELD(name) PFN_##name name;
+static struct
+{
+	REAL (FIELD)
+} real;
+static struct
+{
+	EXTRA (FIELD)
+} extra;
+#undef FIELD
+
+int oscar_vulkan_device_lost (void)
+{
+	return __atomic_load_n (&device_lost, __ATOMIC_ACQUIRE);
+}
+
+void oscar_vulkan_note_lost (const char *call, int result)
+{
+	if (!__atomic_exchange_n (&device_lost, 1, __ATOMIC_ACQ_REL))
+	{
+		printf ("oscar-quake: GPU device lost (%s returned %d)\n", call, result);
+		fflush (stdout);
+	}
+}
+
+extern void oscar_quake_lock_queue (void);
+extern void oscar_quake_unlock_queue (void);
+
+/* A call failed: whether it is because the device is lost. VK_ERROR_DEVICE_LOST says so; the driver may answer other
+ * calls on a lost device with any error, which a wait for idle then confirms. */
+static int lost_by (VkDevice device, const char *call, VkResult result)
+{
+	if (oscar_vulkan_device_lost ())
+		return 1;
+	if (result != VK_ERROR_DEVICE_LOST && device && real.vkDeviceWaitIdle)
+	{
+		oscar_quake_lock_queue ();
+		const VkResult idle = real.vkDeviceWaitIdle (device);
+		oscar_quake_unlock_queue ();
+		if (idle == VK_SUCCESS)
+			return 0;
+	}
+	oscar_vulkan_note_lost (call, result);
+	return 1;
+}
+
+static size_t slot_of (uint64_t handle, size_t capacity)
+{
+	uint64_t h = handle * 0x9E3779B97F4A7C15ull;
+	return (size_t)(h ^ (h >> 29)) & (capacity - 1);
+}
+
+/* With objects.lock held. */
+static object_t *find (uint8_t type, uint64_t handle)
+{
+	if (!objects.capacity)
+		return NULL;
+	for (size_t i = slot_of (handle, objects.capacity);; i = (i + 1) & (objects.capacity - 1))
+	{
+		object_t *o = &objects.slots[i];
+		if (!o->handle)
+			return NULL;
+		if (o->handle == handle && o->type == type)
+			return o;
+	}
+}
+
+/* With objects.lock held. */
+static int grow (void)
+{
+	if ((objects.used + 1) * 2 <= objects.capacity)
+		return 1;
+	size_t	  capacity = objects.capacity ? objects.capacity : 1024;
+	while ((objects.live + 1) * 2 > capacity / 2)
+		capacity *= 2;
+	object_t *slots = calloc (capacity, sizeof *slots);
+	if (!slots)
+		return 0;
+	for (size_t i = 0; i < objects.capacity; ++i)
+	{
+		const object_t *o = &objects.slots[i];
+		if (o->handle && o->handle != FORGOTTEN)
+		{
+			size_t j = slot_of (o->handle, capacity);
+			while (slots[j].handle)
+				j = (j + 1) & (capacity - 1);
+			slots[j] = *o;
+		}
+	}
+	free (objects.slots);
+	objects.slots = slots;
+	objects.capacity = capacity;
+	objects.used = objects.live;
+	return 1;
+}
+
+static void record (uint8_t type, uint64_t handle, uint64_t size, int stand_in)
+{
+	if (!handle)
+		return;
+	pthread_mutex_lock (&objects.lock);
+	if (!find (type, handle) && grow ())
+	{
+		size_t i = slot_of (handle, objects.capacity);
+		while (objects.slots[i].handle && objects.slots[i].handle != FORGOTTEN)
+			i = (i + 1) & (objects.capacity - 1);
+		if (!objects.slots[i].handle)
+			++objects.used;
+		objects.slots[i] = (object_t){.handle = handle, .order = ++objects.order, .size = size, .type = type, .stand_in = (uint8_t)stand_in};
+		++objects.live;
+	}
+	pthread_mutex_unlock (&objects.lock);
+}
+
+/* Forgets an object and returns what was known of it (a handle of 0 if nothing). */
+static object_t forget (uint8_t type, uint64_t handle)
+{
+	object_t known = {0};
+	if (!handle)
+		return known;
+	pthread_mutex_lock (&objects.lock);
+	object_t *o = find (type, handle);
+	if (o)
+	{
+		known = *o;
+		*o = (object_t){.handle = FORGOTTEN};
+		--objects.live;
+	}
+	pthread_mutex_unlock (&objects.lock);
+	return known;
+}
+
+#define HANDLE(h) ((uint64_t)(uintptr_t)(h))
+
+/* Creating and destroying the objects that have nothing else to them. */
+#define OBJECT(Name, Info, Handle, TYPE)                                                                                                   \
+	static VKAPI_ATTR VkResult VKAPI_CALL wrapped_vkCreate##Name (VkDevice device, const Info *info, const VkAllocationCallbacks *allocator, \
+																 Handle *out)                                                               \
+	{                                                                                                                                      \
+		const VkResult result = real.vkCreate##Name (device, info, allocator, out);                                                        \
+		if (result == VK_SUCCESS)                                                                                                          \
+			record (TYPE, HANDLE (*out), 0, 0);                                                                                            \
+		else                                                                                                                               \
+			lost_by (device, "vkCreate" #Name, result);                                                                                    \
+		return result;                                                                                                                     \
+	}
+#define DESTROYED(Name, Handle, TYPE)                                                                                                \
+	static VKAPI_ATTR void VKAPI_CALL wrapped_vkDestroy##Name (VkDevice device, Handle handle, const VkAllocationCallbacks *allocator) \
+	{                                                                                                                                \
+		forget (TYPE, HANDLE (handle));                                                                                              \
+		real.vkDestroy##Name (device, handle, allocator);                                                                            \
+	}
+OBJECT (Buffer, VkBufferCreateInfo, VkBuffer, OBJECT_BUFFER)
+OBJECT (BufferView, VkBufferViewCreateInfo, VkBufferView, OBJECT_BUFFER_VIEW)
+OBJECT (CommandPool, VkCommandPoolCreateInfo, VkCommandPool, OBJECT_COMMAND_POOL)
+OBJECT (DescriptorPool, VkDescriptorPoolCreateInfo, VkDescriptorPool, OBJECT_DESCRIPTOR_POOL)
+OBJECT (DescriptorSetLayout, VkDescriptorSetLayoutCreateInfo, VkDescriptorSetLayout, OBJECT_DESCRIPTOR_SET_LAYOUT)
+OBJECT (Fence, VkFenceCreateInfo, VkFence, OBJECT_FENCE)
+OBJECT (Framebuffer, VkFramebufferCreateInfo, VkFramebuffer, OBJECT_FRAMEBUFFER)
+OBJECT (Image, VkImageCreateInfo, VkImage, OBJECT_IMAGE)
+OBJECT (ImageView, VkImageViewCreateInfo, VkImageView, OBJECT_IMAGE_VIEW)
+OBJECT (PipelineLayout, VkPipelineLayoutCreateInfo, VkPipelineLayout, OBJECT_PIPELINE_LAYOUT)
+OBJECT (QueryPool, VkQueryPoolCreateInfo, VkQueryPool, OBJECT_QUERY_POOL)
+OBJECT (RenderPass, VkRenderPassCreateInfo, VkRenderPass, OBJECT_RENDER_PASS)
+OBJECT (Sampler, VkSamplerCreateInfo, VkSampler, OBJECT_SAMPLER)
+OBJECT (Semaphore, VkSemaphoreCreateInfo, VkSemaphore, OBJECT_SEMAPHORE)
+OBJECT (ShaderModule, VkShaderModuleCreateInfo, VkShaderModule, OBJECT_SHADER_MODULE)
+DESTROYED (Buffer, VkBuffer, OBJECT_BUFFER)
+DESTROYED (Framebuffer, VkFramebuffer, OBJECT_FRAMEBUFFER)
+DESTROYED (Image, VkImage, OBJECT_IMAGE)
+DESTROYED (ImageView, VkImageView, OBJECT_IMAGE_VIEW)
+DESTROYED (Pipeline, VkPipeline, OBJECT_PIPELINE)
+DESTROYED (RenderPass, VkRenderPass, OBJECT_RENDER_PASS)
+DESTROYED (Sampler, VkSampler, OBJECT_SAMPLER)
+DESTROYED (Semaphore, VkSemaphore, OBJECT_SEMAPHORE)
+DESTROYED (ShaderModule, VkShaderModule, OBJECT_SHADER_MODULE)
+#undef OBJECT
+#undef DESTROYED
+
+#define PIPELINES(Kind)                                                                                                           \
+	static VKAPI_ATTR VkResult VKAPI_CALL wrapped_vkCreate##Kind##Pipelines (                                                     \
+		VkDevice device, VkPipelineCache cache, uint32_t count, const Vk##Kind##PipelineCreateInfo *infos,                       \
+		const VkAllocationCallbacks *allocator, VkPipeline *out)                                                                  \
+	{                                                                                                                             \
+		const VkResult result = real.vkCreate##Kind##Pipelines (device, cache, count, infos, allocator, out);                    \
+		for (uint32_t i = 0; i < count; ++i)                                                                                      \
+			record (OBJECT_PIPELINE, HANDLE (out[i]), 0, 0);                                                                      \
+		if (result != VK_SUCCESS)                                                                                                 \
+			lost_by (device, "vkCreate" #Kind "Pipelines", result);                                                               \
+		return result;                                                                                                            \
+	}
+PIPELINES (Graphics)
+PIPELINES (Compute)
+#undef PIPELINES
+
+/* Memory that the driver couldn't give or map once the device is lost: host memory, so that loading carries on. */
+static VKAPI_ATTR VkResult VKAPI_CALL
+wrapped_vkAllocateMemory (VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *allocator, VkDeviceMemory *out)
+{
+	VkResult result = oscar_vulkan_device_lost () ? VK_ERROR_DEVICE_LOST : real.vkAllocateMemory (device, info, allocator, out);
+	if (result == VK_SUCCESS)
+	{
+		record (OBJECT_MEMORY, HANDLE (*out), info->allocationSize, 0);
+		return result;
+	}
+	if (!lost_by (device, "vkAllocateMemory", result))
+		return result;
+	pthread_mutex_lock (&objects.lock);
+	const uint64_t handle = (++objects.stand_ins << 4) | STAND_IN_TAG;
+	pthread_mutex_unlock (&objects.lock);
+	*out = (VkDeviceMemory)(uintptr_t)handle;
+	record (OBJECT_MEMORY, handle, info->allocationSize, 1);
+	return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL wrapped_vkFreeMemory (VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks *allocator)
+{
+	const object_t known = forget (OBJECT_MEMORY, HANDLE (memory));
+	free (known.host);
+	if (!known.stand_in)
+		real.vkFreeMemory (device, memory, allocator);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+wrapped_vkMapMemory (VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void **out)
+{
+	pthread_mutex_lock (&objects.lock);
+	object_t *o = find (OBJECT_MEMORY, HANDLE (memory));
+	const int stand_in = o && (o->stand_in || o->host);
+	pthread_mutex_unlock (&objects.lock);
+	VkResult result = VK_ERROR_DEVICE_LOST;
+	if (!stand_in && !oscar_vulkan_device_lost ())
+	{
+		result = real.vkMapMemory (device, memory, offset, size, flags, out);
+		if (result == VK_SUCCESS || !lost_by (device, "vkMapMemory", result))
+		{
+			pthread_mutex_lock (&objects.lock);
+			if (result == VK_SUCCESS && (o = find (OBJECT_MEMORY, HANDLE (memory))))
+				o->mapped = 1;
+			pthread_mutex_unlock (&objects.lock);
+			return result;
+		}
+	}
+	pthread_mutex_lock (&objects.lock);
+	o = find (OBJECT_MEMORY, HANDLE (memory));
+	if (o && !o->host)
+		o->host = calloc (1, o->size ? o->size : 1);
+	*out = o && o->host ? (char *)o->host + offset : NULL;
+	pthread_mutex_unlock (&objects.lock);
+	return *out ? VK_SUCCESS : result;
+}
+
+static VKAPI_ATTR void VKAPI_CALL wrapped_vkUnmapMemory (VkDevice device, VkDeviceMemory memory)
+{
+	pthread_mutex_lock (&objects.lock);
+	object_t *o = find (OBJECT_MEMORY, HANDLE (memory));
+	const int mapped = !o || o->mapped;
+	if (o)
+		o->mapped = 0;
+	pthread_mutex_unlock (&objects.lock);
+	if (mapped)
+		real.vkUnmapMemory (device, memory);
+}
+
+static int stand_in_memory (VkDeviceMemory memory)
+{
+	return (HANDLE (memory) & 0xF) == STAND_IN_TAG;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL wrapped_vkBindBufferMemory (VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
+{
+	if (stand_in_memory (memory))
+		return VK_SUCCESS;
+	const VkResult result = real.vkBindBufferMemory (device, buffer, memory, offset);
+	return result != VK_SUCCESS && lost_by (device, "vkBindBufferMemory", result) ? VK_SUCCESS : result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL wrapped_vkBindImageMemory (VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize offset)
+{
+	if (stand_in_memory (memory))
+		return VK_SUCCESS;
+	const VkResult result = real.vkBindImageMemory (device, image, memory, offset);
+	return result != VK_SUCCESS && lost_by (device, "vkBindImageMemory", result) ? VK_SUCCESS : result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL wrapped_vkFlushMappedMemoryRanges (VkDevice device, uint32_t count, const VkMappedMemoryRange *ranges)
+{
+	return oscar_vulkan_device_lost () ? VK_SUCCESS : real.vkFlushMappedMemoryRanges (device, count, ranges);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL wrapped_vkInvalidateMappedMemoryRanges (VkDevice device, uint32_t count, const VkMappedMemoryRange *ranges)
+{
+	return oscar_vulkan_device_lost () ? VK_SUCCESS : real.vkInvalidateMappedMemoryRanges (device, count, ranges);
+}
+
+/* Once the device is lost nothing reaches it: submits do nothing, waits are over at once. */
+static VKAPI_ATTR VkResult VKAPI_CALL wrapped_vkQueueSubmit (VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence)
+{
+	if (oscar_vulkan_device_lost ())
+		return VK_SUCCESS;
+	const VkResult result = real.vkQueueSubmit (queue, count, submits, fence);
+	if (result != VK_SUCCESS)
+		oscar_vulkan_note_lost ("vkQueueSubmit", result);
+	return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+wrapped_vkWaitForFences (VkDevice device, uint32_t count, const VkFence *fences, VkBool32 all, uint64_t timeout)
+{
+	if (oscar_vulkan_device_lost ())
+		return VK_SUCCESS;
+	const VkResult result = real.vkWaitForFences (device, count, fences, all, timeout);
+	if (result != VK_SUCCESS && result != VK_TIMEOUT)
+	{
+		oscar_vulkan_note_lost ("vkWaitForFences", result);
+		return VK_SUCCESS;
+	}
+	return result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL wrapped_vkDeviceWaitIdle (VkDevice device)
+{
+	if (oscar_vulkan_device_lost ())
+		return VK_SUCCESS;
+	const VkResult result = real.vkDeviceWaitIdle (device);
+	if (result != VK_SUCCESS)
+		oscar_vulkan_note_lost ("vkDeviceWaitIdle", result);
+	return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL wrapped_vkResetFences (VkDevice device, uint32_t count, const VkFence *fences)
+{
+	if (oscar_vulkan_device_lost ())
+		return VK_SUCCESS;
+	const VkResult result = real.vkResetFences (device, count, fences);
+	return result != VK_SUCCESS && lost_by (device, "vkResetFences", result) ? VK_SUCCESS : result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL wrapped_vkGetQueryPoolResults (
+	VkDevice device, VkQueryPool pool, uint32_t first, uint32_t count, size_t size, void *data, VkDeviceSize stride, VkQueryResultFlags flags)
+{
+	if (oscar_vulkan_device_lost ())
+		return VK_NOT_READY;
+	const VkResult result = real.vkGetQueryPoolResults (device, pool, first, count, size, data, stride, flags);
+	if (result == VK_ERROR_DEVICE_LOST)
+	{
+		oscar_vulkan_note_lost ("vkGetQueryPoolResults", result);
+		return VK_NOT_READY;
+	}
+	return result;
+}
+
+/* Recording goes on in a lost device's command buffers, which are never submitted. */
+static VKAPI_ATTR VkResult VKAPI_CALL wrapped_vkBeginCommandBuffer (VkCommandBuffer commands, const VkCommandBufferBeginInfo *info)
+{
+	const VkResult result = real.vkBeginCommandBuffer (commands, info);
+	if (result != VK_SUCCESS && (oscar_vulkan_device_lost () || result == VK_ERROR_DEVICE_LOST))
+	{
+		oscar_vulkan_note_lost ("vkBeginCommandBuffer", result);
+		return VK_SUCCESS;
+	}
+	return result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL wrapped_vkEndCommandBuffer (VkCommandBuffer commands)
+{
+	const VkResult result = real.vkEndCommandBuffer (commands);
+	if (result != VK_SUCCESS && (oscar_vulkan_device_lost () || result == VK_ERROR_DEVICE_LOST))
+	{
+		oscar_vulkan_note_lost ("vkEndCommandBuffer", result);
+		return VK_SUCCESS;
+	}
+	return result;
+}
+
+static int later_first (const void *a, const void *b)
+{
+	const uint64_t x = ((const object_t *)a)->order, y = ((const object_t *)b)->order;
+	return x < y ? 1 : x > y ? -1 : 0;
+}
+
+/* Destroys every object of the device that is left, newest first, then the device; the device is no longer lost.
+ * Returns how many objects that was. The engine has stopped using the device, and destroyed what it could itself. */
+unsigned oscar_vulkan_release_device (void *handle)
+{
+	VkDevice device = (VkDevice)handle;
+	if (!oscar_vulkan_device_lost () && real.vkDeviceWaitIdle)
+		real.vkDeviceWaitIdle (device);
+
+	pthread_mutex_lock (&objects.lock);
+	object_t *slots = objects.slots;
+	size_t	  capacity = objects.capacity, count = 0;
+	objects.slots = NULL;
+	objects.capacity = objects.live = objects.used = 0;
+	pthread_mutex_unlock (&objects.lock);
+	for (size_t i = 0; i < capacity; ++i)
+		if (slots[i].handle && slots[i].handle != FORGOTTEN)
+			slots[count++] = slots[i];
+	qsort (slots, count, sizeof *slots, later_first);
+
+	for (size_t i = 0; i < count; ++i)
+	{
+		const object_t *o = &slots[i];
+		const uint64_t	h = o->handle;
+		switch (o->type)
+		{
+		case OBJECT_MEMORY:
+			free (o->host);
+			if (o->stand_in)
+				break;
+			if (o->mapped)
+				real.vkUnmapMemory (device, (VkDeviceMemory)(uintptr_t)h);
+			real.vkFreeMemory (device, (VkDeviceMemory)(uintptr_t)h, NULL);
+			break;
+#define DESTROY(TYPE, table, Name, Handle)                     \
+	case TYPE:                                                 \
+		table.vkDestroy##Name (device, (Handle)(uintptr_t)h, NULL); \
+		break;
+			DESTROY (OBJECT_BUFFER, real, Buffer, VkBuffer)
+			DESTROY (OBJECT_BUFFER_VIEW, extra, BufferView, VkBufferView)
+			DESTROY (OBJECT_IMAGE, real, Image, VkImage)
+			DESTROY (OBJECT_IMAGE_VIEW, real, ImageView, VkImageView)
+			DESTROY (OBJECT_SAMPLER, real, Sampler, VkSampler)
+			DESTROY (OBJECT_SHADER_MODULE, real, ShaderModule, VkShaderModule)
+			DESTROY (OBJECT_RENDER_PASS, real, RenderPass, VkRenderPass)
+			DESTROY (OBJECT_FRAMEBUFFER, real, Framebuffer, VkFramebuffer)
+			DESTROY (OBJECT_PIPELINE, real, Pipeline, VkPipeline)
+			DESTROY (OBJECT_PIPELINE_LAYOUT, extra, PipelineLayout, VkPipelineLayout)
+			DESTROY (OBJECT_DESCRIPTOR_SET_LAYOUT, extra, DescriptorSetLayout, VkDescriptorSetLayout)
+			DESTROY (OBJECT_DESCRIPTOR_POOL, extra, DescriptorPool, VkDescriptorPool)
+			DESTROY (OBJECT_QUERY_POOL, extra, QueryPool, VkQueryPool)
+			DESTROY (OBJECT_FENCE, extra, Fence, VkFence)
+			DESTROY (OBJECT_SEMAPHORE, real, Semaphore, VkSemaphore)
+			DESTROY (OBJECT_COMMAND_POOL, extra, CommandPool, VkCommandPool)
+#undef DESTROY
+		}
+	}
+	free (slots);
+	extra.vkDestroyDevice (device, NULL);
+	__atomic_store_n (&device_lost, 0, __ATOMIC_RELEASE);
+	return (unsigned)count;
+}
+
+static void wrap (VkInstance instance)
+{
+#define WRAP(name)                               \
+	real.name = (PFN_##name)oscar_vk_##name;     \
+	if (real.name)                               \
+		oscar_vk_##name = (void *)wrapped_##name;
+	REAL (WRAP)
+#undef WRAP
+#define LOAD(name) extra.name = (PFN_##name)dross_native_vkGetInstanceProcAddr (instance, #name);
+	EXTRA (LOAD)
+#undef LOAD
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties (const char *layer, uint32_t *count, VkExtensionProperties *out)
