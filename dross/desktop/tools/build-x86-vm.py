@@ -65,8 +65,8 @@ def root_archive(path, tailnet):
         link('oscar', '/disk' + desktop_graph.PROGRAMS_ROOT)
         link('var/lib/tailscale', desktop_graph.tailscale_state(PLATFORM))
         data('etc/dross-platform', desktop_graph.record(PLATFORM))
-        for source, name in [('open.sh', 'usr/bin/open'), ('sshd-loop.sh', 'etc/sshd-loop.sh'),
-                             ('booted-ok.sh', 'etc/booted-ok.sh'), ('close.sh', 'usr/bin/close')]:
+        for source, name in [('open.sh', 'usr/bin/open'), ('booted-ok.sh', 'etc/booted-ok.sh'),
+                             ('close.sh', 'usr/bin/close')]:
             data(name, (ROOT / 'desktop/oscar' / source).read_bytes(), 0o755)
         for name, binary in desktop_graph.unix_tools('x86_64', WORK).items():
             data(name, binary.read_bytes(), 0o755)
