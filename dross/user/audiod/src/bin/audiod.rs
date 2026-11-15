@@ -43,6 +43,13 @@ fn run(boot: Handle) -> sys::Result<()> {
             }
             Err(Error::PeerClosed) => {
                 hda.shutdown()?;
+                // A service with no client left waits for init's stop: exiting would only start it again, at once.
+                if let Some(stop) = supervisor.stop_channel() {
+                    while !supervisor.stop_requested() {
+                        if sys::channel_read(stop, &mut [], &mut [], 0) == Err(Error::PeerClosed) { break; }
+                        let _ = sys::notify_wait(wake, dross_rt::FOREVER);
+                    }
+                }
                 return Ok(());
             }
             Err(e) => return Err(e),

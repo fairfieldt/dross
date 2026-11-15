@@ -337,7 +337,7 @@ def audio(work, iommu):
     script = 'sleep 5\n' + RESTART.format(name='audiod', tag='audio-test', after='sleep 8', after_kill='') + \
         '/usr/bin/initctl list\n'
     conf = ('channel audio\nservice audiod @audio=service\n'
-            'native-check audio-restart-client 0 @audio=audio %seconds=40 %tail=40\n'
+            'native-check audio-restart-client 0 @audio=audio %seconds=40 %tail=10\n'
             'sleep 2000\nreboot\n')
     # The script starts first, in the early pass, so it runs beside the client.
     conf = 'start /bin/busybox sh /test/audio.sh\n' + conf

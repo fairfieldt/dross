@@ -1910,7 +1910,7 @@ echo relay-test: copied after the restart
         if result.returncode != 0:
             raise RuntimeError(f'{mode}: e2fsck: ' + result.stdout + result.stderr)
         print(f'ok provider-restart {mode}: read back, e2fsck clean', flush=True)
-    for mode in ('ramdiskd', 'ramdiskd-remount'):
+    for mode in ('ramdiskd', 'ramdiskd-remount', 'ramdiskd-crash'):
         ramdisk_restart(work / mode, mode, accel)
 
 
@@ -1921,7 +1921,10 @@ def ramdisk_restart(run, mode, accel):
     disk ends with the boot, so the proof is within it: a file stored before the restart and one copied after it read
     back exactly. `ramdiskd-remount`: block-relay %mode=fresh sits between them, and is restarted after ramdiskd, so
     fsd gets ESTALE, drops everything it held and mounts again from what ramdiskd's memory holds (replaying the
-    journal): both files and the log must still read back. No host e2fsck: the disk never leaves the guest."""
+    journal): both files and the log must still read back. `ramdiskd-crash`: `initctl kill ramdiskd` under the writer, so
+    the next run has nothing handed over and an empty disk; fsd must not send the dead run's lost writes to it (as it
+    would to the same disk), but find the disk changed and mount again, or refuse it. No host e2fsck: the disk never
+    leaves the guest."""
     root = run / 'disk-root'
     (root / 'test').mkdir(parents=True)
     payload = os.urandom(3 << 20)
@@ -1946,7 +1949,14 @@ until touch /ram/test/probe2 2>/dev/null; do
   sleep 0.1
 done
 ''' + check + 'echo ram-test: read back after the remount\n' if mode == 'ramdiskd-remount' else ''
-    (root / 'test/restart.sh').write_text(f'''mkdir -p /ram/test
+    crash = '''mkdir -p /ram/test
+cp /disk/test/payload /ram/test/before && sync
+sleep 3
+/usr/bin/initctl kill ramdiskd && echo ram-test: killed
+sleep 8
+touch /ram/test/probe 2>/dev/null && echo ram-test: the empty disk took a write || echo ram-test: the empty disk refused
+'''
+    (root / 'test/restart.sh').write_text(crash if mode == 'ramdiskd-crash' else f'''mkdir -p /ram/test
 cp /disk/test/payload /ram/test/before && sync
 sleep 3
 /usr/bin/initctl restart ramdiskd && echo ram-test: restarted
@@ -1982,6 +1992,17 @@ cp /disk/test/payload /ram/test/copy && sync
         guest.close()
     shutil.copy(guest.log, run / 'restart.log')
     output = bytes(guest.output)
+    if mode == 'ramdiskd-crash':
+        for line in [b'ram-test: writing', b'ram-test: killed', b'ramdiskd: run 2', b'a new disk and window']:
+            if line not in output:
+                raise RuntimeError(f'{mode}: no {line.decode()!r}; see {run}/restart.log')
+        if b'what its last run lost is sent again' in output:
+            raise RuntimeError(f'{mode}: fsd sent the dead run\'s writes to the new, empty disk; see {run}/restart.log')
+        if b'mount failed' not in output and b'refuses a new window' not in output and b'the empty disk refused' not in output:
+            raise RuntimeError(f'{mode}: fsd neither mounted again nor refused the new disk; see {run}/restart.log')
+        print(f'ok provider-restart {mode}: the killed RAM disk came back empty, and fsd did not write the lost data to it',
+              flush=True)
+        return
     needed = [b'ram-test: writing', b'ram-test: restarted', b'ramdiskd: run 1 stopped; the disk goes to the next run',
               b"ramdiskd: run 2, generation 0x200000001, 64 MiB: the last run's disk and window",
               b'ram-test: read back after the restart']

@@ -52,6 +52,10 @@ struct Disk {
     /// A flush the provider's dead run lost: `recover` sends it again.
     reflush: bool,
     recovering: bool,
+    /// What fsd last read or wrote of the superblock: its UUID, last write time and state. `recover` compares the
+    /// disk's with it, so a provider whose medium did not survive (a RAM disk crashed, a stick or card swapped) gets a
+    /// new mount, not a write meant for another disk.
+    superblock: Option<[u8; 22]>,
     /// The channel to the provider has gone (a broker connection dies with the provider's run).
     lost: bool,
     cache: cache::Cache,
@@ -171,6 +175,7 @@ impl Disk {
             disk_generation: None,
             reflush: false,
             recovering: false,
+            superblock: None,
             lost: false,
             cache: cache::Cache::new(),
             flushing: false,
@@ -379,6 +384,15 @@ impl Disk {
 static DISK: AtomicPtr<Disk> = AtomicPtr::new(core::ptr::null_mut());
 /// A provider's answer to a request made with the window or disk of a run of it that has gone.
 const ESTALE: i64 = -116;
+
+/// An ext4 superblock's UUID, last write time and state: what tells one filesystem, and one moment of it, from another.
+fn superblock_fields(sb: &[u8]) -> [u8; 22] {
+    let mut fields = [0u8; 22];
+    fields[..16].copy_from_slice(&sb[104..120]);
+    fields[16..20].copy_from_slice(&sb[48..52]);
+    fields[20..].copy_from_slice(&sb[58..60]);
+    fields
+}
 impl Disk {
     /// How many times this disk has come up, for a server that can lose it and get it back.
     fn generation(&mut self) -> Option<u64> {
@@ -430,6 +444,16 @@ impl Disk {
             let now = self.generation().map(|g| g as u32);
             before.is_some() && now == before
         };
+        // GENERATION's disk part restarts in a run with nothing handed over, so it can't say the medium survived: the
+        // superblock must still be the one this mount knows.
+        if same {
+            let mut sb = [0u8; 1024];
+            let held = self.superblock;
+            same = self.read_disk(self.start + 1024, &mut sb).is_ok() && held == Some(superblock_fields(&sb));
+            if !same {
+                println!("the disk's provider restarted with a different disk (its superblock is not this mount's)");
+            }
+        }
         if same && core::mem::take(&mut self.reflush) {
             match self.command(3, 0, 0) {
                 Ok(()) => self.flushed = self.flushes,
@@ -601,10 +625,15 @@ impl Disk {
         }
         self.cached = None;
         let block = lba + self.start / size;
-        if !write && self.read_cached(block, buf, len).is_ok() {
-            return Ok(());
+        let result = if !write && self.read_cached(block, buf, len).is_ok() { Ok(()) } else { self.uncached(write, block, buf, len) };
+        // The superblock (bytes 1024-2047 of the filesystem) as the disk now holds it.
+        let first = lba * size;
+        if result.is_ok() && first <= 1024 && end >= 2048 {
+            // SAFETY: lwext4's buffer of `len` bytes covers the superblock.
+            let sb = unsafe { core::slice::from_raw_parts(buf.add((1024 - first) as usize), 1024) };
+            self.superblock = Some(superblock_fields(sb));
         }
-        self.uncached(write, block, buf, len)
+        result
     }
     /// A read through the cache, in whole chunks. An error may be from a part nobody asked for.
     fn read_cached(&mut self, mut block: u64, buf: *mut u8, len: usize) -> Result<(), i64> {
