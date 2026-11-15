@@ -72,8 +72,6 @@ GLES uses the public wgpu device request without that extension. Software
 renderers are rejected. `output::Output` supplies a BGRA render target, padded
 GPU transfer, optional native destination and explicit CPU readback. Existing
 application targets can use `encode_from_texture` directly.
-The [Quake port](../quake-wgpu/README.md) exercises this API with Richter's
-world renderer, native input, and a separate original-engine local server.
 
 ## Presentation boundary
 

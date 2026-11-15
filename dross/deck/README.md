@@ -3,8 +3,8 @@
 ## Current build and acceptance scope
 
 Use the [full image builder](#build-the-desktop-image) from a clean source pin.
-The full builder uses OSCR3, a trusted system keyboard/mobile shell and
-separate classic/wgpu Quake entries. All services, shim, clients and catalog must
+The full builder uses OSCR3, a trusted system keyboard/mobile shell and the
+catalog's apps, Quake among them. All services, shim, clients and catalog must
 match. See [current boundaries](../STATUS.md); earlier physical checks below do
 not establish current full-app, physical touch or cursor acceptance.
 
@@ -542,9 +542,9 @@ does not write USB, change boot entries or boot a machine.
 
 The full image runs the offscreen checks, starts the watchdog feeder and opens
 BusyBox in the landscape desktop. Super-Space opens the exact hardware catalog:
-Scrawl, Notepad, Six, Terminal, Oscar, webb3, Python, Every Control, Doom,
-Quake (classic) and Quake wgpu. The wgpu graphics helper uses Vulkan bus04.
-Windowd and each graphics helper receive separate native gpud connections. The
+Scrawl, Notepad, Six, Terminal, Oscar, webb3, Python, Every Control, Doom and
+Quake. Quake is a native program on the RADV driver module, on Vulkan bus04.
+Windowd and each GPU program receive separate native gpud connections. The
 trusted keyboard is packaged with OSCR3/mobile
 wiring; QEMU touch tests do not establish physical touch usability. Every program
 comes from this build. Fonts, spelling data, the Webb3 CA

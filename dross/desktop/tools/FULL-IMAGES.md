@@ -54,8 +54,7 @@ is available for manual startup with persistent `/data/var/lib/tailscale`, but
 no enrollment or auth key is included. Real server authentication, DNS and
 physical GPU/input checks remain separate acceptance gates.
 
-The hardware catalog now contains eleven apps, including separate classic and
-wgpu Quake entries. Software profiles expose ten. OSCR3 server, keyboard and
+The image carries the catalog's apps for its platform ([APPS.md](../APPS.md)). OSCR3 server, keyboard and
 all clients must match. A build/audit is not a physical all-app pass; consult
 [STATUS.md](../../STATUS.md) before reusing an older acceptance cohort.
 
