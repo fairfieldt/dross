@@ -1,0 +1,25 @@
+[package]
+name = "oscar-settingsd"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "The keeper of the desktop's settings, and its protocol and client"
+
+[features]
+# The client, for native programs.
+client = ["dep:dross-rt"]
+# The service itself, run by init.
+native = ["client", "dross-rt/runtime", "dep:audiod", "dep:oscar-wifi-control", "oscar-wifi-control/native"]
+
+[dependencies]
+oscar-desktop = { path = "../core" }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+audiod = { path = "../../user/audiod", optional = true }
+oscar-wifi-control = { path = "../../user/wifi-control", optional = true }
+
+[[bin]]
+name = "oscar-settingsd"
+path = "src/bin/oscar-settingsd.rs"
+required-features = ["native"]
+test = false
+bench = false

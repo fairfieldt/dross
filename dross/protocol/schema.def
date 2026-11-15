@@ -171,3 +171,5 @@ ORDINAL FILE SHARED_REGION 9
 ORDINAL FILE RELEASE_SHARED 10
 # Remove a directory and everything below it in one request.
 ORDINAL FILES REMOVE_TREE 9
+# The desktop's settings (desktop/settingsd/PROTOCOL.md): its own framing, so no ordinals here.
+PROTOCOL SETTINGS 0x54544553 1

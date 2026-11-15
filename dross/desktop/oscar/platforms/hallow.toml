@@ -65,6 +65,8 @@ fsd = "{data_disk}"
 netd = "%ip={ip} %prefix={prefix}{via} %dns-server={dns}"
 late = ["check /usr/bin/kmsg 0 /tmp/boot.log"]
 session = "%offset=$display-offset %scale=2"
+# Settings' About page names the machine.
+launcher = "%board=$apple-smc-board %chip=$apple-smc-chip"
 # No software GL: every hallow image runs the GPU (the graph's [gpu]), and its programs draw through the AGX owner.
 launcher = "@powermenu=power-menu %LD_LIBRARY_PATH=/usr/lib:/lib"
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
@@ -87,6 +89,9 @@ services = ["service apple-pcie-link %mode=wifi @hardware/apple-pcie-link=hardwa
 # power:power: the Wi-Fi owner reads the adapter state, power save off on AC and on on battery.
 broker = "@wifistore=view/wifi %rules/wifi=wifi:files,power:power @wifiadmin=admin/wifi @wifiui=view/wifiui %rules/wifiui=wifi/control:wifi"
 tray = "@wifiui=wifi"
+# Settings (the `wifi` reach) and settingsd, which keeps the radio's on or off across restarts.
+rules = "wifi/control:wifi"
+settingsd-rules = "wifi/control:wifi"
 add = { apple-pmgr = "@pmgrwifi=wifi", apple-smc = "@smcradio=radio %radio-profile=$apple-smc-radio-profile", powerd = "@wifisuspend=participant/wifi" }
 
 # Bluetooth, the same chip's second PCIe function, in its own process so that a fault there cannot stop Wi-Fi.
@@ -132,14 +137,14 @@ services = ["native tls-download-check @soaknet=network @soakresolver=resolver @
 netd = "@soaknet=native/network @soakresolver=native/resolver"
 
 # Speakers: apple-audio owns the amplifiers, MCA/ADMAC and the AP88 lease; the pinned Asahi thermal model runs as
-# its own process. Applications get streams from the launcher's factory; the tray gets the volume control.
+# its own process. Applications get streams from the launcher's factory; settingsd holds the volume control.
 [features.audio]
 requires = ["pmgr"]
 channels = ["channel pmgraudio", "channel speakermodel", "channel audiofactory", "channel audiocontrol"]
 drivers = ["service dross-speaker-model @speakermodel=feedback",
            "service apple-audio @hardware/apple-audio=hardware @pmgraudio=power @hardware/apple-audio-muted-init=cutoff @hardware/apple-audio-playback=playback @hardware/apple-audio-jack=jack @speakermodel=model @audiofactory=factory @audiocontrol=control %cpu=0"]
 launcher = "@audiofactory=audio"
-tray = "@audiocontrol=volume"
+settingsd = "@audiocontrol=volume"
 add = { apple-pmgr = "@pmgraudio=audio" }
 
 # The microphones: apple-aop, the sole AOP owner, registers `microphone` (capture) and `microphone/state`.
@@ -172,10 +177,13 @@ late = ["check /bin/busybox 0 sleep 16", "check /bin/busybox 0 mkdir -p /tmp/ser
 [features.dcp]
 # The display goes black with its backlight off, after Wi-Fi; it comes back first. With no input for a while it dims
 # and then goes off the same way (powerd's display_idle): the window server reports input on `activity`.
-channels = ["channel dcpsuspend", "channel activity"]
-add = { powerd = "@dcpsuspend=participant/display @activity=activity" }
+# settingsd sets the brightness on `dcpsettings` (apple_dcp::brightness) and the turn-off times on `powerdisplay`
+# (powerd::display_idle::settings); no other program holds an end of either.
+channels = ["channel dcpsuspend", "channel activity", "channel dcpsettings", "channel powerdisplay"]
+add = { powerd = "@dcpsuspend=participant/display @activity=activity @powerdisplay=display-settings" }
 session = "@activity=activity"
-late = ["service apple-dcpd @resource/apple-dcp-asc=asc %asc-base=$apple-dcp-asc-base %asc-size=$apple-dcp-asc-size @resource/apple-dcp-mailbox=mailbox %mailbox-base=$apple-dcp-mailbox-base %mailbox-size=$apple-dcp-mailbox-size @resource/apple-dcp-dma=dma %device=$apple-dcp-dma %iova=$apple-dcp-iova @resource/apple-dcp-display-dma=display-dma %display-device=$apple-dcp-display-dma @resource/apple-dcp-piodma-dma=piodma-dma %piodma-device=$apple-dcp-piodma-dma %boot-surface=$apple-dcp-boot-surface %display-width=$display-width %display-height=$display-height %display-stride=$display-stride %display-format=$display-format %disp-0-base=$apple-dcp-disp-0-base %disp-0-size=$apple-dcp-disp-0-size %disp-0-iova=$apple-dcp-disp-0-iova %disp-1-base=$apple-dcp-disp-1-base %disp-1-size=$apple-dcp-disp-1-size %disp-1-iova=$apple-dcp-disp-1-iova %disp-2-base=$apple-dcp-disp-2-base %disp-2-size=$apple-dcp-disp-2-size %disp-2-iova=$apple-dcp-disp-2-iova %disp-3-base=$apple-dcp-disp-3-base %disp-3-size=$apple-dcp-disp-3-size %disp-3-iova=$apple-dcp-disp-3-iova %disp-4-base=$apple-dcp-disp-4-base %disp-4-size=$apple-dcp-disp-4-size %disp-4-iova=$apple-dcp-disp-4-iova {dcp} @dcpsuspend=power-participant"]
+settingsd = "@dcpsettings=display-brightness @powerdisplay=power-display"
+late = ["service apple-dcpd @resource/apple-dcp-asc=asc %asc-base=$apple-dcp-asc-base %asc-size=$apple-dcp-asc-size @resource/apple-dcp-mailbox=mailbox %mailbox-base=$apple-dcp-mailbox-base %mailbox-size=$apple-dcp-mailbox-size @resource/apple-dcp-dma=dma %device=$apple-dcp-dma %iova=$apple-dcp-iova @resource/apple-dcp-display-dma=display-dma %display-device=$apple-dcp-display-dma @resource/apple-dcp-piodma-dma=piodma-dma %piodma-device=$apple-dcp-piodma-dma %boot-surface=$apple-dcp-boot-surface %display-width=$display-width %display-height=$display-height %display-stride=$display-stride %display-format=$display-format %disp-0-base=$apple-dcp-disp-0-base %disp-0-size=$apple-dcp-disp-0-size %disp-0-iova=$apple-dcp-disp-0-iova %disp-1-base=$apple-dcp-disp-1-base %disp-1-size=$apple-dcp-disp-1-size %disp-1-iova=$apple-dcp-disp-1-iova %disp-2-base=$apple-dcp-disp-2-base %disp-2-size=$apple-dcp-disp-2-size %disp-2-iova=$apple-dcp-disp-2-iova %disp-3-base=$apple-dcp-disp-3-base %disp-3-size=$apple-dcp-disp-3-size %disp-3-iova=$apple-dcp-disp-3-iova %disp-4-base=$apple-dcp-disp-4-base %disp-4-size=$apple-dcp-disp-4-size %disp-4-iova=$apple-dcp-disp-4-iova {dcp} @dcpsuspend=power-participant @dcpsettings=settings"]
 
 # The GPU compositor draws into DCP's surface; the session waits until DCP serves it.
 [features.dcp-scanout]
@@ -204,6 +212,8 @@ late = ["service apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple
 [features.system-disk]
 # tailscaled's node keys too (/var/lib/tailscale leads here), so the tailnet needs no data disk.
 tailscale-state = "/system/tailscale"
+# settingsd's `settings` store too, so preferences need no data disk.
+settings-store = "system"
 channels = ["channel sysdisk", "channel sysfiles", "channel sysready", "channel sysadmin", "mount sysroot /system"]
 broker = "@sysadmin=admin/system"
 drivers = [
@@ -213,7 +223,7 @@ drivers = [
 # unserved mount held up init's own file lookups for 150 s in #264). Only the bounded wait comes later, before the
 # services that read it (the Wi-Fi owner's saved networks).
 disks = [
-    "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready @sysadmin=services %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %private-only=1 %wifi-root=/wifi %bluetooth-root=/bluetooth %epoch=$boot-epoch",
+    "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready @sysadmin=services %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %private-only=1 %wifi-root=/wifi %bluetooth-root=/bluetooth %settings-root=/settings %epoch=$boot-epoch",
 ]
 services = ["wait sysready 60000"]
 

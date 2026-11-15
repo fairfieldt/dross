@@ -635,9 +635,11 @@ def tray(work, accel):
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0))
         port = probe.getsockname()[1]
-    # A disk for the desktop's settings, with the home directory fsd serves as the user's files.
+    # A disk for the desktop's settings, with the home directory fsd serves as the user's files. The time zone the tray
+    # kept there before settingsd is imported once, into settingsd's private store beside it.
     home = work / 'disk-root'
-    (home / 'home').mkdir(parents=True)
+    (home / 'home/.oscar').mkdir(parents=True)
+    (home / 'home/.oscar/settings').write_text('timezone Europe/Paris\n')
     # And, for the last session, a build of the tray to put where init looks for a shipped service while the desktop
     # runs, then `initctl restart`, as `desktop/tools/ship.py --restart oscar-tray` does on a real machine
     # (user/init/src/service.rs).
@@ -657,29 +659,34 @@ def tray(work, accel):
                                        # shipped file goes.
                                        'sleep 20\nrm /tmp/services/oscar-tray\ncp /disk/staged/tray-power-fake /tmp/services/tray-power-fake.new\n'
                                        'mv /tmp/services/tray-power-fake.new /tmp/services/tray-power-fake\necho ship: battery service in place\n'
-                                       '/usr/bin/initctl restart tray-power-fake\n')
+                                       '/usr/bin/initctl restart tray-power-fake\n'
+                                       # And settingsd: it reads its store and gives every value again; the tray reconnects.
+                                       'sleep 25\n/usr/bin/initctl restart oscar-settingsd\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '160', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel wifiadmin\nchannel poweradmin\nchannel netadmin\n'
             'channel ethernet\nchannel netready\nchannel shot\nchannel shotnet\nchannel disk\nchannel fsadmin\nmount root /disk\n'
             'channel audiocontrol\nchannel micadmin\nchannel tray\nchannel trayview\nchannel camadmin\nchannel camview\n'
+            'channel settings\nchannel settingsadmin\nchannel settingsview\n'
             'broker @wifiadmin=admin/wifi @poweradmin=admin/power @netadmin=admin/net @fsadmin=admin/files @micadmin=admin/microphone '
             '@services=view/desktop %rules/desktop=net/connect:network,files:files '
-            '@trayview=view/tray %rules/tray=wifi/control:wifi,power:power,net/connect:network,files:files,microphone/state:microphone,camera/status:camera '
+            '@trayview=view/tray %rules/tray=wifi/control:wifi,power:power,net/connect:network,files:files,microphone/state:microphone,camera/status:camera,desktop/settings:settings '
+            '@settingsadmin=admin/settings @settingsview=view/settingsd %rules/settingsd=settings:files,files:files,wifi/control:wifi '
             '@camadmin=admin/camera @camview=view/check %rules/check=camera:camera,camera/status:camera\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display @ethernet=ethernet %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
-            + 'native fsd @disk=block @root=service @fsadmin=services %writable=1 %files-root=/home\n'
+            + 'native fsd @disk=block @root=service @fsadmin=services %writable=1 %files-root=/home %settings-root=/settings\n'
             'native wifi-fake @wifiadmin=services\n'
             'service tray-power-fake @poweradmin=services %percent=82 %charging=1\n'
             'native tray-volume-fake @audiocontrol=control\n'
             'native tray-mic-fake @micadmin=services MICROPHONE\n'
             'native camera-fake @camadmin=services\n'
             'native unix-netd @ethernet=ethernet @netadmin=services @netready=ready @shotnet=native/listen %dhcp=1\n'
-            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @tray=tray @shot=screenshot %app=none {session}\n'
+            'service oscar-settingsd @settings=window @settingsadmin=admin @settingsview=services @audiocontrol=volume\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @tray=tray @settings=settings @shot=screenshot %app=none {session}\n'
             'native oscar-screenshot @shot=windowd @shotnet=network %port=5999\n'
             f'native oscar-launcher @launch=windowd @services=services {fonts}\n'
-            f'service oscar-tray @tray=tray @trayview=services @audiocontrol=volume {fonts}\n'
+            f'service oscar-tray @tray=tray @trayview=services {fonts}\n'
             'CAMERA'
             'SHIP'
             'sleep 3000000\nreboot\n')
@@ -687,7 +694,8 @@ def tray(work, accel):
                # Where netstack3/build-netd.py --arch aarch64 leaves it.
                ('unix-netd', UNIX / 'native/aarch64-unknown-none/release/unix-netd'),
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-tray',
-                                                     'tray-power-fake', 'tray-volume-fake', 'tray-mic-fake', 'oscar-screenshot']],
+                                                     'tray-power-fake', 'tray-volume-fake', 'tray-mic-fake', 'oscar-screenshot',
+                                                     'oscar-settingsd']],
                ('camera-fake', NATIVE / 'camera-fake'), ('camera-check', NATIVE / 'camera-check'),
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
     def boot(microphone='', ship='', camera=''):
@@ -729,7 +737,8 @@ def tray(work, accel):
             time.sleep(.08)
     WIRED, WIFI, VOLUME, BATTERY = [(14 + 22 * index, 784) for index in range(4)]
     try:
-        for marker in [b'tray: started', b'tray: wifi Some(Idle)', b'tray: volume Some(Volume { level: 50, muted: false })',
+        for marker in [b'settingsd: imported the user\'s earlier settings', b'settingsd: timezone Europe/Paris', b'settingsd: serving',
+                       b'tray: started', b'tray: settings', b'tray: wifi Some(Idle)', b'tray: volume Some(Volume { level: 50, muted: false })',
                        b'tray: battery Some(Battery { percent: 82, power: Charging })', b'tray: wired Some(Wired { up: true']:
             guest.wait_for(marker, 90)
         idle = settle('the icons')
@@ -864,7 +873,7 @@ def tray(work, accel):
         shot('clock-in-kolkata')
         if clock(kolkata) == clock(closed):
             raise RuntimeError('the clock did not change with its time zone')
-        if b'tray: time zone Asia/Kolkata, until restart' in guest.output:
+        if b'tray: time zone Asia/Kolkata refused' in guest.output or b'settingsd: the store didn\'t take a change' in guest.output:
             raise RuntimeError('the time zone was not saved')
         print('ok the clock: a press lists the time zones, and the one set shows at once', flush=True)
         guest.close()
@@ -874,9 +883,14 @@ def tray(work, accel):
         # A program streams from the camera from the start, for about 20 s; later something captures from a microphone.
         guest = boot(' %start-ms=45000 %for-ms=8000', camera='native camera-check @camview=view %frames=600\n')
         # Every icon is up before this session's pictures: the wired one waits for its address.
-        for marker in [b'tray: time zone Asia/Kolkata', b'tray: wired Some(Wired { up: true', b'tray: volume Some', b'tray: battery Some',
-                       b'tray: camera in use']:
+        # settingsd gives the next session what was set in this one, from its store: the zone, the volume and mute, and
+        # Wi-Fi off. The old file isn't imported again.
+        for marker in [b'settingsd: store read', b'settingsd: timezone Asia/Kolkata', b'settingsd: volume 60', b'settingsd: mute 1',
+                       b'settingsd: wifi 0', b'tray: wired Some(Wired { up: true', b'tray: volume Some(Volume { level: 60, muted: true })',
+                       b'tray: battery Some', b'tray: wifi Some(Off)', b'tray: camera in use']:
             guest.wait_for(marker, 90)
+        if b'settingsd: imported' in guest.output:
+            raise RuntimeError('the old settings file was imported a second time')
         streaming = settle('the camera indicator')
         shot('camera-in-use')
         print('ok the time zone is kept for the next session', flush=True)
@@ -950,6 +964,29 @@ def tray(work, accel):
         if icon(settle('after the battery service restarted'), 3) != icon(held, 3):
             raise RuntimeError('the battery icon is not as it was after its service restarted')
         print('ok the battery service restarts under the tray: its icon stays, and the tray reconnects', flush=True)
+        # settingsd restarts: it reads its store, gives the session its values again, and the tray connects again.
+        before = len(guest.output)
+        for marker in [b'service oscar-settingsd: restarting for initctl', b'settingsd: serving, run 2']:
+            guest.wait_for(marker, 90)
+        deadline = time.monotonic() + 30
+        while b'tray: settings' not in guest.output[before:]:
+            guest.check()
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'the tray did not reconnect to the restarted settingsd; see {guest.log}')
+            time.sleep(.2)
+        if b'settingsd: timezone Asia/Kolkata' not in guest.output[before:]:
+            raise RuntimeError('the restarted settingsd did not give the session its time zone again')
+        while b'tray: volume Some(Volume { level: 60, muted: true })' not in guest.output[before:]:
+            guest.check()
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'the tray did not get the volume from the restarted settingsd; see {guest.log}')
+            time.sleep(.2)
+        ready = settle('before the volume panel')
+        click(qmp_path, *VOLUME)
+        settle('the volume panel after settingsd restarted', ready)
+        keys(['left'])
+        guest.wait_for(b'tray-volume-fake: level 55, muted', 20)
+        print('ok settingsd restarts: its values hold, and the tray reconnects and sets the volume through it', flush=True)
     finally:
         guest.close()
         shutil.copy(guest.log, work / 'serial.log')
@@ -1062,8 +1099,10 @@ def recorder(work, accel):
 def shell_mic(work, accel):
     """A program started from a shell asks for the microphone (unix/probe/mic-level.c opens /dev/microphone): the
     launcher asks the user, and the program gets the microphone only by a yes. Four runs against the fake
-    microphone: Escape refuses; Allow Once gives levels; Always Allow gives levels and is remembered in the user's
-    files; the fourth run is not asked. Needs what `recorder` needs, without the Recorder."""
+    microphone: Escape refuses; Allow Once gives levels; Always Allow gives levels and is remembered by settingsd;
+    the fourth run is not asked. Then the `settings` command (unix/probe/settings.c, /dev/settings): asked once and
+    allowed always, it lists the keys, then sets one without asking, and a value out of range is refused. Needs what
+    `recorder` needs, without the Recorder, and oscar-settingsd."""
     socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
     socket_path.unlink(missing_ok=True)
     session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
@@ -1074,34 +1113,47 @@ def shell_mic(work, accel):
     subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/mic-level.c'), '-o', str(tool), '-lm'],
                    env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     tool.chmod(0o755)
+    # In a folder of its own: /settings at the disk's root is settingsd's store.
+    (home / 'bin').mkdir()
+    command = home / 'bin/settings'
+    subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/settings.c'), '-o', str(command)],
+                   env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    command.chmod(0o755)
+    settings_runs = ['/disk/bin/settings', '/disk/bin/settings clock 12', '/disk/bin/settings key-repeat-delay 5']
     (home / 'run.sh').write_text(''.join(
         f'echo shellmic: asking {n}\n/disk/mic-level 1 > /disk/out{n} 2>&1\necho shellmic: {n} exit=$?\nsync\n'
-        for n in range(1, 5)) + 'echo shellmic: all written\n')
+        for n in range(1, 5)) + ''.join(
+        f'echo shellmic: asking {n}\n{line} > /disk/out{n} 2>&1\necho shellmic: {n} exit=$?\nsync\n'
+        for n, line in enumerate(settings_runs, 5)) + 'echo shellmic: all written\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\n'
-            'mount root /disk\n'
+            'channel settings\nchannel settingsadmin\nchannel settingsview\nmount root /disk\n'
             'broker @micadmin=admin/microphone @fsadmin=admin/files @services=view/desktop '
-            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files\n'
+            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files,desktop/settings:settings '
+            '@settingsadmin=admin/settings @settingsview=view/settingsd %rules/settingsd=settings:files,files:files\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
-            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home\n'
+            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home %settings-root=/settings\n'
             'require fsready 60000 7265616479\n'
             'native mic-fake @micadmin=services\n'
-            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
+            'service oscar-settingsd @settings=window @settingsadmin=admin @settingsview=services\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @settings=settings %app=none {session}\n'
             # The launcher takes the shell's requests: unixd holds the other end of `unix-grants`.
             f'native oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants {fonts}\n'
             'start /bin/busybox sh /disk/run.sh\n'
             'sleep 3000000\nreboot\n')
     modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'),
-               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher']],
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-settingsd']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
     guest = Guest(work, conf, accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
                   arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
                              '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
     # What the user does at each prompt, and what the launcher then logs.
     answers = [(['esc'], b'asked for microphone: Deny'), (['tab', 'tab', 'spc'], b'asked for microphone: Once'),
-               (['tab', 'tab', 'tab', 'spc'], b'asked for microphone: Always'), ([], b'has microphone by the standing grant')]
+               (['tab', 'tab', 'tab', 'spc'], b'asked for microphone: Always'), ([], b'has microphone by the standing grant'),
+               (['tab', 'tab', 'tab', 'spc'], b'asked for settings: Always'), ([], b'has settings by the standing grant'),
+               ([], b'has settings by the standing grant')]
     try:
         guest.wait_for(b'mic-fake: serving microphone and microphone/state', 90)
         for run, (keys, logged) in enumerate(answers, 1):
@@ -1113,7 +1165,7 @@ def shell_mic(work, accel):
                     monitor_command(socket_path, f'sendkey {key}')
                     time.sleep(.3)
             guest.wait_for(logged, 30)
-            guest.wait_for(f'shellmic: {run} exit={0 if run > 1 else 1}'.encode(), 30)
+            guest.wait_for(f'shellmic: {run} exit={1 if run in (1, 7) else 0}'.encode(), 30)
             print(f'ok run {run}: {logged.decode()}', flush=True)
         guest.wait_for(b'shellmic: all written', 30)
         time.sleep(1)
@@ -1134,9 +1186,17 @@ def shell_mic(work, accel):
         # The fake's triangle wave peaks at a tenth of full scale: -20.0 dBFS, and -24.8 dBFS RMS.
         if '48000 frames at 48000 Hz, 3 microphones' not in text or text.count('rms -24.8 dBFS, peak -20.0 dBFS') != 3:
             raise RuntimeError(f'run {run} measured: {text!r}')
-    if cat('/home/.oscar/permissions') != 'shell microphone allow\n':
-        raise RuntimeError(f'the standing grant file holds: {cat("/home/.oscar/permissions")!r}')
-    print('ok levels of the fake tone in runs 2 to 4; the standing grant is in the user\'s files', flush=True)
+    if cat('/settings/permissions') != 'shell microphone allow\nshell settings allow\n':
+        raise RuntimeError(f'settingsd\'s permissions hold: {cat("/settings/permissions")!r}')
+    print('ok levels of the fake tone in runs 2 to 4; the standing grants are in settingsd\'s store', flush=True)
+    listed, changed, refused = cat('/out5'), cat('/out6'), cat('/out7')
+    if not re.search(r'^clock +24$', listed, re.M) or not re.search(r'^timezone +America/Los_Angeles$', listed, re.M):
+        raise RuntimeError(f'settings listed: {listed!r}')
+    if changed != '12\n' or 'clock 12\n' not in cat('/settings/settings'):
+        raise RuntimeError(f'settings clock 12 said {changed!r}; the store holds {cat("/settings/settings")!r}')
+    if 'not a value key-repeat-delay can have' not in refused or 'key-repeat-delay' in cat('/settings/settings'):
+        raise RuntimeError(f'settings key-repeat-delay 5 said {refused!r}')
+    print('ok the settings command: asked once, it lists the keys, sets one and refuses a value out of range', flush=True)
 
 
 def shell_open(work, accel):

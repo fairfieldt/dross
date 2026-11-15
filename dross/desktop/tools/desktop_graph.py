@@ -32,7 +32,7 @@ READY = 'wait fsready 60000'
 # A launcher stop waits up to 20 s for a Quake session's supervisor; init gives it this long.
 LAUNCHER_STOP_MS = 25000
 # Words a platform or feature group may add to the graph's lines, and its own lines by where they go.
-WORDS = ('broker', 'rules', 'tray-rules', 'fsd', 'netd', 'session', 'launcher', 'tray')
+WORDS = ('broker', 'rules', 'tray-rules', 'settingsd-rules', 'fsd', 'netd', 'session', 'launcher', 'tray', 'settingsd')
 # drivers: before the disk and network; disks: right after the data disk's fsd, before SSH, for another disk's server
 # (one that serves a Unix mount must run before anything can touch that mount: a lookup there would wait on it, and
 # init's own file lookups with it); services: once the disk has been waited for, before the network is;
@@ -41,7 +41,10 @@ WORDS = ('broker', 'rules', 'tray-rules', 'fsd', 'netd', 'session', 'launcher', 
 LINES = ('channels', 'drivers', 'disks', 'services', 'late', 'after-session', 'end')
 # `requires` enables other groups with this one; `add.PROGRAM` appends words to the line that starts PROGRAM.
 # `tailscale-state`: where tailscaled keeps the node's keys, if not the data disk (TAILSCALE_STATE).
-KEYS = set(WORDS) | set(LINES) | {'requires', 'add', 'tailscale-state'}
+# `settings-store`: a system disk's fsd keeps settingsd's private `settings` store, so the data disk's doesn't.
+KEYS = set(WORDS) | set(LINES) | {'requires', 'add', 'tailscale-state', 'settings-store'}
+# settingsd's private store on the data disk, beside the user's files and hidden from them, where no system disk keeps it.
+SETTINGS_ROOT = '/settings'
 TAILSCALE_STATE = '/disk/.tailscale'
 # The graph's own features, which a platform describes rather than spells out:
 #   gpu: the platform's GPU driver, and a connection to it for the launcher;
@@ -293,10 +296,11 @@ def joined(*parts):
 
 def unix_tools(arch, out):
     """The desktop's own Linux programs every image's root carries, built for `arch`: {path in the root: file}. logd
-    keeps the kernel log on the disk; initctl is init's control from a root shell (/dev/initctl)."""
+    keeps the kernel log on the disk; initctl is init's control from a root shell (/dev/initctl); settings reads and
+    changes the desktop's settings (/dev/settings)."""
     root = app_catalog.DESKTOP.parent
     tools = {}
-    for tool in ['logd', 'initctl']:
+    for tool in ['logd', 'initctl', 'settings']:
         target = Path(out) / tool
         subprocess.run([str(root / 'unix/cc'), '-O2', '-static', str(root / f'unix/probe/{tool}.c'), '-o', str(target)],
                        env=dict(os.environ, DROSS_LINUX_ARCH=arch), check=True)
@@ -337,8 +341,12 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
     # The programs come in the launcher's pack (launcher_packs), unless a builder gives them one by one.
     apps = joined('@module/apps.conf=apps', PACK_WORDS if packs else
                   ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
-    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network,net/resolve:resolver').replace(' ', ',')
-    tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network').replace(' ', ',')
+    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network,net/resolve:resolver,desktop/settings:settings').replace(' ', ',')
+    tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network,desktop/settings:settings').replace(' ', ',')
+    # settingsd's own view: its private store, the user's files (for the one-time import) and the owners it reaches
+    # through the broker.
+    settingsd_rules = joined(words(selected, 'settingsd-rules', values), 'settings:files,files:files').replace(' ', ',')
+    settings_root = '' if any('settings-store' in group for group in selected) else f'%settings-root={SETTINGS_ROOT}'
     # `read_only`: the image mounts the data disk read-only and writes nothing to it: no logd, no folders made, no
     # Tailscale state, and fsd makes no links (desktop/APPS.md). For a disk that must not change until it's understood.
     writable = ' %writable=1' if data.get('writable', True) and not read_only else ''
@@ -347,13 +355,16 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
     tailscale = tailscale and (bool(writable) or state != TAILSCALE_STATE)
     key_kind, key_path = data.get('ssh-hostkey', 'openssh:/etc/test-hostkey').split(':', 1)
     conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel fsready', 'channel netready',
-            'channel netadmin', 'channel tray', 'channel trayview', *lines(selected, 'channels', values),
+            'channel netadmin', 'channel tray', 'channel trayview', 'channel settings', 'channel settingsadmin',
+            'channel settingsview', *lines(selected, 'channels', values),
             'mount root /disk', 'netservice netservice',
             joined('broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop', f'%rules/desktop={rules}',
-                   f'@trayview=view/tray %rules/tray={tray_rules}', words(selected, 'broker', values)),
+                   f'@trayview=view/tray %rules/tray={tray_rules}', '@settingsadmin=admin/settings',
+                   f'@settingsview=view/settingsd %rules/settingsd={settingsd_rules}', words(selected, 'broker', values)),
             *lines(selected, 'drivers', values),
             overriding(joined('native fsd @disk=block @root=service @fsadmin=services @fsready=ready',
                               f'%files-root={files} %source-root={files} %programs-root={programs} %epoch=$boot-epoch',
+                              settings_root,
                               # A read-only disk gets no links made (fsd still serves a root an existing link leads to).
                               ' '.join(w for w in words(selected, 'fsd', values).split()
                                        if not (read_only and w.startswith('%link=')))) + writable),
@@ -381,8 +392,12 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
         conf += ['start /bin/busybox sh /etc/tailscale.sh']
     conf += lines(selected, 'late', values)
     conf += [
+        # The one keeper of the desktop's settings (desktop/settings/DESIGN.md 7). Before the session, which takes the
+        # other end of `settings`; a shipped build replaces it on the running machine.
+        joined(f'service oscar-settingsd %shipped=/oscar/bin/{version}/oscar-settingsd', image_time,
+               '@settings=window @settingsadmin=admin @settingsview=services', words(selected, 'settingsd', values)),
         joined('native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher',
-               '@tray=tray %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format',
+               '@tray=tray @settings=settings %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format',
                words(selected, 'session', values)),
         # A build shipped to /oscar/bin/VERSION/oscar-launcher replaces this one on the running machine.
         overriding(joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,
@@ -391,7 +406,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
                '@launch=windowd @services=services @unix-grants=shell-grants', apps, fonts,
                shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
                # No proxy: apps name hosts, tailnet ones among them, through netd's resolver, and reach them over tailscale0.
-               f'%start={start}', f'%source-path=/disk{files}',
+               f'%start={start}', f'%source-path=/disk{files}', f'%image-commit={source_sha[:12]}',
                '%epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake', words(selected, 'launcher', values),
                launcher_extra)),
         joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray', image_time, '@tray=tray @trayview=services', fonts,

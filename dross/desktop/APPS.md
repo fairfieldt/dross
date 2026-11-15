@@ -74,6 +74,7 @@ Every data disk has the same folders at its root, which the Linux side sees at `
 | `log/` | The kernel log of this boot and the three before it (`unix/probe/logd.c`) |
 | `.tailscale/` | tailscaled's state |
 | `wifi/` | The saved Wi-Fi network, hidden from Linux programs (fsd's `%wifi-root`) |
+| `settings/` | The desktop's settings, settingsd's private store, hidden from Linux programs (fsd's `%settings-root`); hallow keeps it on its system disk instead |
 
 A disk laid out before this keeps its folders where they are, because older images it can still boot (an installed
 system, a rollback slot) read them there. fsd's `%link=NEW:OLD,...` makes each shared name a link to the old folder,
@@ -119,6 +120,7 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Quake wgpu (`oscar-quake-session`) | native | native | native | no | no | no |
 | Browser (`oscar-browser-window`) | no | no | no | with `--browser` | native | no |
 | Tray (`oscar-tray`) | native | native | no | native | native | no |
+| Settings service (`oscar-settingsd`) | native | native | no | native | native | no |
 
 ## Before the catalog
 
