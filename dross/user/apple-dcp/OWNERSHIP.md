@@ -103,7 +103,9 @@ Do not copy PCI/GIC setup into Apple: it uses platform resources/AIC and DART.
    presentation, with explicit version/length, enumerated operation rights,
    one owner/generation and bounds checked against captured capabilities.
    Add it only with a real shell/power consumer and rights/version/lifetime
-   tests. Scale is logical geometry coordinated with compositor allocations;
+   tests. apple-dcpd's brightness endpoint (src/brightness.rs) is the first: init
+   grants its channel to settingsd alone, with versioned fixed-length
+   requests, no handles, and 1..=100 checked before any swap. Scale is logical geometry coordinated with compositor allocations;
    it is not an arbitrary physical timing change. Brightness requires panel
    range/status and the exact versioned method; blank requires a confirmed
    panel/display state transition, not a black buffer or backlight write.

@@ -521,7 +521,7 @@ fn session(
             send(owner, owner::WANTED, on as u32);
         }
         let quick = served != 0 || controller.backend().busy();
-        // A held key repeats every 33 ms: wake often enough for it.
+        // Input a full channel held back is tried again soon.
         dross_rt::thread::sleep(Duration::from_millis(if quick { 2 } else if seat.pending() { 5 } else { 20 }));
     }
 }
@@ -531,7 +531,7 @@ struct Seat {
     seat: Option<usbd::seat::Seat>,
     /// The keyboard's last report, against which the next one's changes are found.
     keyboard: [u8; 8],
-    /// When a held key repeats next, or a packet the seat couldn't take is tried again.
+    /// When a packet the seat couldn't take is tried again.
     next: Option<u64>,
 }
 impl Seat {
@@ -547,7 +547,7 @@ impl Seat {
             }
         }
         if !input.is_empty() || self.next.is_some_and(|at| sys::clock() >= at) {
-            self.next = seat.repeat();
+            self.next = seat.flush();
         }
     }
     fn pending(&self) -> bool {
@@ -676,9 +676,7 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
     let mut controller: Option<Controller<HostBackend<RingLink>>> = None;
     // SAFETY: the bootstrap's handle, used only by the store.
     let mut seat = Seat {
-        seat: b.handle("seat").map(|h| {
-            usbd::seat::Seat::new(h, b.value_u64("width").unwrap_or(1) as u32, b.value_u64("height").unwrap_or(1) as u32)
-        }),
+        seat: b.handle("seat").map(usbd::seat::Seat::new),
         keyboard: [0; 8],
         next: None,
     };

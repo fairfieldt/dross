@@ -1,0 +1,16 @@
+[package]
+name = "oscar-panels"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "The Wi-Fi, time zone and volume panels, shared by the tray and Settings"
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-desktop = { path = "../core" }
+oscar-wifi-control = { path = "../../user/wifi-control" }
+audiod = { path = "../../user/audiod" }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }

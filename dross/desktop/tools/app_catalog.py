@@ -25,7 +25,8 @@ DROSS = DESKTOP.parent
 CATALOG = DESKTOP / 'oscar/catalog.toml'
 ARCHES = ('x86_64', 'aarch64', 'riscv64')
 # `folder` is the app's own data folder, written `folder:NAME` with NAME its data folder (a launcher from task #2056).
-REACH = ('files', 'source', 'assets', 'network', 'datagram', 'gpu', 'linux', 'audio', 'location', 'microphone', 'camera', 'bluetooth', 'folder')
+REACH = ('files', 'source', 'assets', 'network', 'datagram', 'gpu', 'linux', 'audio', 'location', 'microphone', 'camera', 'bluetooth', 'wifi',
+         'settings', 'folder')
 # Build inputs app data can come from: the player's own Quake id1 directory.
 DATA_INPUTS = ('quake-data',)
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'bluetooth', 'linux', 'touch')
@@ -117,6 +118,10 @@ def load(path=CATALOG):
     return catalog
 
 
+# The desktop's own parts, which init runs as services and the launcher doesn't list.
+DESKTOP_PARTS = ('tray', 'settingsd')
+
+
 def validate(catalog):
     problems = []
     apps, platforms, substitutes = catalog.get('apps', {}), catalog.get('platforms', {}), catalog.get('substitutes', {})
@@ -164,7 +169,7 @@ def validate(catalog):
                 problems.append(f'{app}: folder is its data folder, and goes without files')
         if spec.get('grants') and app not in catalog.get('transitional', {}):
             problems.append(f'{app}: boot-image Memory grants are transitional; record why under [transitional]')
-        if not spec.get('listed', True) and app != 'tray':
+        if not spec.get('listed', True) and app not in DESKTOP_PARTS:
             problems.append(f'{app}: only desktop parts are unlisted')
     for name, reason in catalog.get('transitional', {}).items():
         if (name not in apps and name != 'fonts') or not isinstance(reason, str) or len(reason) < 20:
@@ -353,6 +358,7 @@ NATIVE_CARGO = {
     'oscar-controls': ['-p', 'oscar-ui-native', '--features', 'native', '--bin', 'oscar-controls'],
     'oscar-terminal': ['-p', 'oscar-trash', '--features', 'app', '--bin', 'oscar-terminal'],
     'oscar-tray': ['-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray'],
+    'oscar-settingsd': ['-p', 'oscar-settingsd', '--features', 'native', '--bin', 'oscar-settingsd'],
     'oscar-native-supervisor': ['-p', 'oscar-native-supervisor', '--features', 'native', '--bin', 'oscar-native-supervisor'],
     'oscar-gps': ['-p', 'oscar-gps', '--features', 'app', '--bin', 'oscar-gps'],
     'oscar-camera-view': ['-p', 'oscar-camera-view', '--features', 'app', '--bin', 'oscar-camera-view'],

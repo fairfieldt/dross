@@ -349,7 +349,7 @@ impl Xhci {
             if late {
                 return None;
             }
-            if self.input_live && let Some(seat) = &mut self.seat {seat.repeat();}
+            if self.input_live && let Some(seat) = &mut self.seat {seat.flush();}
             // Clear the interrupter's pending bit, then wait for the next MSI (or poll every 10 ms).
             self.m.write32(self.rt + 0x20, 0b11);
             let _ = self.irq.wait(sys::after_ms(10).min(end));
@@ -1493,7 +1493,7 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
         let _ = sys::channel_bind(ch, x.irq.notification, 1 << 62);
     }
     let mut window_shared = shared;
-    x.seat = b.handle("seat").map(|h| seat::Seat::new(h, b.value_u64("width").unwrap_or(1024) as u32, b.value_u64("height").unwrap_or(768) as u32));
+    x.seat = b.handle("seat").map(seat::Seat::new);
     let ports = (x.m.read32(0x04) >> 24) as usize;
     // Give devices time to connect after the reset.
     let _ = x.irq.wait(sys::after_ms(50));
@@ -1565,8 +1565,8 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             x.network = Some(network);
         }
         x.m.write32(x.rt + 0x20, 0b11);
-        // A held key repeats on time; otherwise wait for the controller.
-        let next = x.seat.as_mut().and_then(|s| s.repeat());
+        // Input a full channel held back is tried again soon; otherwise wait for the controller.
+        let next = x.seat.as_mut().and_then(|s| s.flush());
         // Measurement for the wired-network stall on hallow: what ends each wait, and whether an event was
         // already posted when a wait ran out (an interrupt that never woke us).
         let before = (x.opr(USBSTS), x.m.read32(x.rt + 0x20));
@@ -1612,29 +1612,30 @@ pub struct Attached {pub slot:u8,pub place:Place,pub hub:bool,pub id:u32,pub swi
 pub enum StorageError { NoDevice, InvalidRange, Transport }
 #[cfg(target_arch="riscv64")]
 impl Native {
+    /// The display's size is no longer used: the window server keeps the pointer on the display.
     /// # Safety
     /// Exclusive MMIO, DMA and IRQ ownership remains valid through stop(). The
     /// enable callback must enable only this function's trusted bus mastering.
     pub unsafe fn start(info:dross_rt::pci::Info,m:Mmio,space:DmaSpace,irq:IrqEvent,
-        enable:impl FnOnce(),seat:Option<Handle>,width:u32,height:u32) -> Self {
-        unsafe { Self::start_with_storage(info,m,space,irq,enable,seat,width,height,false) }
+        enable:impl FnOnce(),seat:Option<Handle>,_width:u32,_height:u32) -> Self {
+        unsafe { Self::start_with_storage(info,m,space,irq,enable,seat,false) }
     }
     /// Starts HID and bulk-only storage; the caller explicitly opts into disks.
     /// # Safety
     /// Same ownership and quiescence requirements as start().
     pub unsafe fn start_storage(info:dross_rt::pci::Info,m:Mmio,space:DmaSpace,irq:IrqEvent,
-        enable:impl FnOnce(),seat:Option<Handle>,width:u32,height:u32) -> Self {
-        unsafe {Self::start_with_storage(info,m,space,irq,enable,seat,width,height,true)}
+        enable:impl FnOnce(),seat:Option<Handle>,_width:u32,_height:u32) -> Self {
+        unsafe {Self::start_with_storage(info,m,space,irq,enable,seat,true)}
     }
     /// Starts the same HID engine and optionally enumerates bulk-only disks.
     /// Networking remains disabled. Safety requirements are those of start().
     unsafe fn start_with_storage(info:dross_rt::pci::Info,m:Mmio,space:DmaSpace,irq:IrqEvent,
-        enable:impl FnOnce(),seat:Option<Handle>,width:u32,height:u32,storage:bool) -> Self {
+        enable:impl FnOnce(),seat:Option<Handle>,storage:bool) -> Self {
         let mut x = Xhci::init_host(Some(info),m,||(space,irq),enable);
         x.input_only=true;
         x.storage_enabled=storage;
         x.idle_reports=option_env!("DROSS_RV_USB_IDLE_REPORTS").and_then(|v|v.parse().ok()).unwrap_or(0);
-        x.seat=seat.map(|s|seat::Seat::new(s,width,height));
+        x.seat=seat.map(seat::Seat::new);
         let _=x.irq.wait(sys::after_ms(50));
         for port in 1..=(x.m.read32(4)>>24) as usize {
             if x.portsc(port)&PORT_CONNECTED !=0 {x.enumerate(port);}
@@ -1646,7 +1647,7 @@ impl Native {
         while let Some(t)=self.x.pending.pop_front().or_else(||self.x.poll_event()) {
             self.x.event(&t);
         }
-        if let Some(seat)=&mut self.x.seat {seat.repeat();}
+        if let Some(seat)=&mut self.x.seat {seat.flush();}
         self.x.opw(USBSTS,8);
         self.x.m.write32(self.x.rt+0x20,3);
     }

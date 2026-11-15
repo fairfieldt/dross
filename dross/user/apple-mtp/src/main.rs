@@ -134,7 +134,7 @@ impl Mtp {
                 if let Some((buttons, contacts)) = trackpad(frame.payload) {
                     let (dx, dy, wheel) = self.pointer.update(&contacts);
                     if let Some(seat) = self.seat.as_mut() {
-                        seat.mouse(buttons, dx, dy, wheel);
+                        seat.trackpad(buttons, dx, dy, wheel);
                     }
                 }
             }
@@ -258,7 +258,7 @@ impl Mtp {
             let (iface, payload) = self.pending.remove(0);
             self.send(iface, &payload);
         }
-        self.seat.as_mut().and_then(|seat| seat.repeat())
+        self.seat.as_mut().and_then(|seat| seat.flush())
     }
 }
 /// The FIFO interrupt signals bit 1 of the owner's notification; the mailbox interrupt bit 2.
@@ -295,13 +295,7 @@ fn main(boot: Handle) -> i32 {
     .unwrap();
     write32(irq_regs, 0);
     write32(irq_regs + 4, 12);
-    let seat = b.handle("seat").map(|h| {
-        usbd::seat::Seat::new(
-            h,
-            b.value_u64("width").unwrap() as u32,
-            b.value_u64("height").unwrap() as u32,
-        )
-    });
+    let seat = b.handle("seat").map(usbd::seat::Seat::new);
     let rt = Rtkit::new(mailbox, Some(space), sram);
     let firmware = b.handle("firmware").map(|h| {
         let size = sys::mem_size(h).unwrap();

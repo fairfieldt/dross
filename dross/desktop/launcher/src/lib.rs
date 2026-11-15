@@ -55,11 +55,15 @@ pub enum Reach {
     Camera,
     /// The Bluetooth service's control, as `bluetooth`: power, and a search whose devices it shows only on screen.
     Bluetooth,
+    /// The Wi-Fi service's control, as `wifi`: the radio, the networks in range and saved, joining one.
+    Wifi,
+    /// The desktop's settings (settingsd), as `settings`: read and change them, and the permission lines.
+    Settings,
 }
 
 /// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
 /// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `audio`, `microphone`, `location`, `camera`, `bluetooth`,
-/// `folder:NAME`, any together, or `-` for nothing. `folder:NAME` is one folder at the root of the user's files, made if missing,
+/// `wifi`, `settings`, `folder:NAME`, any together, or `-` for nothing. `folder:NAME` is one folder at the root of the user's files, made if missing,
 /// passed alone as `files`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
@@ -111,6 +115,8 @@ fn reach(word: &str) -> Option<(Vec<Reach>, Option<String>)> {
             "location" => Reach::Location,
             "camera" => Reach::Camera,
             "bluetooth" => Reach::Bluetooth,
+            "wifi" => Reach::Wifi,
+            "settings" => Reach::Settings,
             _ => return None,
         };
         if reach.contains(&one) {
@@ -154,6 +160,7 @@ impl Permission {
         let message = match reach {
             Reach::Microphone => m::permission_microphone(command),
             Reach::Bluetooth => m::permission_bluetooth(command),
+            Reach::Settings => m::permission_settings(command),
             _ => return None,
         };
         let root = ui.root();
