@@ -262,6 +262,11 @@ arch = "aarch64"
 builder = "aarch64/build-desktop.py"
 provides = ["gl", "network", "files", "linux"]
 
+[platforms.x86-vm]
+arch = "x86_64"
+builder = "desktop/tools/build-x86-vm.py"
+provides = ["network", "files", "linux"]
+
 [platforms.hallow]
 arch = "aarch64"
 builder = "aarch64/apple/desktop.py"
@@ -286,9 +291,15 @@ reason = "No Vulkan here yet: Cedar (TeraScale 2) has no Vulkan driver, and the 
 substitute = "oscar-quakegl"
 reason = "No Vulkan here yet: the pinned AArch64 Mesa is built without LLVM, so it has no lavapipe. QuakeSpasm runs on softpipe OpenGL instead."
 
+[platforms.x86-vm.exceptions.quake]
+reason = "Needs a Vulkan driver: QEMU gives programs no GPU, and the x86 image carries only RADV, for AMD hardware."
+
 # Quake wgpu: a second Quake renderer, through wgpu.
 [platforms.aarch64.exceptions.quake-wgpu]
 reason = "Needs a hardware GPU: QEMU virt and the OnePlus 6T desktop have none for programs."
+
+[platforms.x86-vm.exceptions.quake-wgpu]
+reason = "Needs a hardware GPU: QEMU gives programs none."
 
 [platforms.hallow.exceptions.quake-wgpu]
 reason = "Its AGX path is built only for the native-GPU regression image (aarch64/apple/prepare-desktop-regression.py), not the desktop."
@@ -298,6 +309,9 @@ reason = "Its AGX path is built only for the native-GPU regression image (aarch6
 reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
 
 [platforms.indite.exceptions.browser]
+reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
+
+[platforms.x86-vm.exceptions.browser]
 reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
 
 [platforms.five.exceptions.browser]
