@@ -2260,13 +2260,37 @@ fn audit_address_reuse() {
             AUTO_BASE
         );
         space.unmap(AUTO_BASE, 2 * PAGE).unwrap();
-        space.reserve(USER_TOP - PAGE, PAGE, false).unwrap();
+        // Everything a process may have: around USER_HOLE where there is one, which a reservation can't take.
+        let (hole, hole_end) = dross_abi::layout::USER_HOLE;
+        if hole == hole_end {
+            space.reserve(USER_TOP - PAGE, PAGE, false).unwrap();
+        } else {
+            assert_eq!(space.reserve(USER_TOP - PAGE, PAGE, false), Err(Error::OutOfRange));
+            space.reserve(hole - PAGE, PAGE, false).unwrap();
+            space.reserve(USER_TOP - hole_end, hole_end, false).unwrap();
+        }
         let before = space.inner.lock().next;
         assert!(matches!(
             space.map(memory, 0, PAGE, 0, vm::READ),
             Err(Error::OutOfRange)
         ));
         assert_eq!(space.inner.lock().next, before);
+    }
+    let (hole, hole_end) = dross_abi::layout::USER_HOLE;
+    if hole != hole_end {
+        // The kernel's part of the user half (RV64's image identity mapping): placement steps over it, and a mapping
+        // asked for there is refused.
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let memory = Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
+        space.inner.lock().next = hole - PAGE;
+        let placed = space.map(memory.clone(), 0, 2 * PAGE, 0, vm::READ).unwrap();
+        assert!(placed >= hole_end, "placement inside the kernel's range: {placed:#x}");
+        assert_eq!(space.map(memory.clone(), 0, PAGE, hole, vm::READ), Err(Error::OutOfRange));
+        assert_eq!(space.map(memory.clone(), 0, 2 * PAGE, hole - PAGE, vm::READ), Err(Error::OutOfRange));
+        space.unmap(placed, 2 * PAGE).unwrap();
+        let high = space.map(memory, 0, PAGE, USER_TOP - PAGE, vm::READ).unwrap();
+        assert_eq!(high, USER_TOP - PAGE);
+        space.unmap(high, PAGE).unwrap();
     }
     assert_eq!(account.stats()[0], 0);
     crate::println!(
