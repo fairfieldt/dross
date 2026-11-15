@@ -92,6 +92,8 @@ pub mod io{
 }
 pub mod platform{
  // The tree's interrupt as qcom_touch_power reads it (devices.rs), without the GIC trigger write.
+ // The touch attention pin's source number (qcom_tlmm_irq.rs); the cascade itself has its own test (driver/qcom-tlmm).
+ pub mod qcom_tlmm_irq{pub const PIN_SOURCE_BASE:u32=0x1_0000;}
  pub mod devices{pub fn interrupt_of(n:&fdt::node::FdtNode<'_,'_>)->Option<u32>{let c=n.property("interrupts")?.value;let w=|at:usize|Some(u32::from_be_bytes(c.get(at..at+4)?.try_into().ok()?));if w(0)?!=0{return None}w(4)?.checked_add(32)}}
  pub mod qcom_watchdog_runtime{
   use crate::Error;pub struct Guard;
