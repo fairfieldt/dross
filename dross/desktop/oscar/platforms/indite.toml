@@ -34,3 +34,11 @@ launcher = "%LD_LIBRARY_PATH=/usr/lib:/lib %LD_PRELOAD=/usr/lib/libgpud_drm.so %
 channels = ["channel gpu0-trash", "channel gpu1-trash"]
 late = ["{trashcan}"]
 launcher = "%server={ip}:8000"
+
+# --browser-url: the page Browser opens instead of a blank one.
+[features.browser-url]
+launcher = "%browser-url={browser_url}"
+
+# --start browser with --browser-url: the page waits for the network.
+[features.browser-start]
+late = ["check /bin/busybox 0 sleep 10"]
