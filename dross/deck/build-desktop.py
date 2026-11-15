@@ -753,6 +753,16 @@ def deck_conf(args):
     return conf
 
 
+def power_off_ending(args, conf):
+    """With --power-off, a run's `reboot` verdict line becomes `poweroff`: the same observation sleep follows, then init's
+    end powers the machine off (no powerd here: the kernel's ACPI S5)."""
+    if not getattr(args, 'power_off', False):
+        return conf
+    if 'reboot' not in conf:
+        sys.exit('--power-off needs an image that ends its run (--check)')
+    return ['poweroff' if line == 'reboot' else line for line in conf]
+
+
 def stage(args, mesa, target):
     binaries = target / 'x86_64-unknown-none/release'
     desktop = ROOT / 'desktop'
@@ -797,12 +807,7 @@ def stage(args, mesa, target):
         files['rtw8822c_fw.bin'] = (args.firmware / 'rtw8822c_fw.bin').read_bytes()
         files['wifi.credentials'] = args.wifi_credentials.read_bytes()
     files['rootfs.tar'] = runtime_root(args, mesa)
-    conf = desktop_conf(args) if is_desktop(args) else grant_vulkan_driver(deck_conf(args))
-    if getattr(args, 'power_off', False):
-        # The verdict line, then the same observation sleep; init's end then powers off (no powerd: the kernel's S5).
-        if 'reboot' not in conf:
-            sys.exit('--power-off needs an image that ends its run (--check)')
-        conf = ['poweroff' if line == 'reboot' else line for line in conf]
+    conf = power_off_ending(args, desktop_conf(args) if is_desktop(args) else grant_vulkan_driver(deck_conf(args)))
     files['vulkan-radv'] = (ROOT / 'toolchain/target/modules/x86_64/vulkan-radv').read_bytes()
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
                   'watchdog.seconds': b'120\n'})
@@ -921,7 +926,7 @@ def stage_mac(args, mesa, target):
             conf.append('check busybox 0 sh /usr/share/dross/trashcan-check.sh')
         # `reboot` first: init reports the checks' verdict there, and reboots after the window.
         conf += ['reboot', f'sleep {check_observation_ms(args)}']
-    conf = desktop_conf(args) if is_desktop(args) else grant_vulkan_driver(conf)
+    conf = power_off_ending(args, desktop_conf(args) if is_desktop(args) else grant_vulkan_driver(conf))
     files['vulkan-radv'] = (ROOT / 'toolchain/target/modules/x86_64/vulkan-radv').read_bytes()
     if args.check and not bench:
         files['oscar-vkcheck-native'] = (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/oscar-vkcheck').read_bytes()
