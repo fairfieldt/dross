@@ -156,7 +156,8 @@ mod tests {
                 .len(),
             30
         );
-        assert!(description(&parent(100), text.as_bytes(), 30).is_err());
+        // Bounded by init's own handles and the platform's together.
+        assert!(description(&parent(MAX_LOCAL_HANDLES - 29), text.as_bytes(), 30).is_err());
         // More grants than one message holds are fine (they come in several); the description must name them all.
         assert!(description(&parent(0), text.as_bytes(), 65).is_err(), "30 named, 65 counted");
         let mut big = String::from("apple-platform-version 1\n");
