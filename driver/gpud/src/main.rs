@@ -6,6 +6,7 @@
 
 #[cfg(any(target_os = "linux", target_os = "dross"))]
 mod cedar;
+mod cedar_pcid;
 #[cfg(target_os="dross")]
 extern crate dross_c_runtime as libc;
 mod dma_smoke;

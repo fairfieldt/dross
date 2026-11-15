@@ -622,6 +622,67 @@ fn serve_present(device: Arc<Device>, channel: Handle, staging_gpu: u64, staging
     }
 }
 
+/// SCANOUT for the window server: ACQUIRE hands over the staging surface, PRESENT copies all of it to the scanned-out
+/// surface on the DMA ring and answers when the copy is done, RELEASE ends the lease.
+#[allow(clippy::too_many_arguments)]
+fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_gpu: u64, staging_bytes: u64, scanout_gpu: u64,
+                 width: u32, height: u32, pitch: u32) {
+    use oscar_scanout::{self as scanout, Info, Session, Step};
+    let mut session = Session::default();
+    let mut bytes = [0u8; 8];
+    loop {
+        let Ok((n, nh)) = sys::channel_read(channel, &mut bytes, &mut [], dross_rt::FOREVER) else { return };
+        let Some(request) = (nh == 0).then(|| scanout::decode(&bytes[..n])).flatten() else {
+            if sys::channel_write(channel, &scanout::status_reply(scanout::EINVAL), &[]).is_err() { return }
+            continue;
+        };
+        let sent = match session.step(request) {
+            Step::Refuse(status) if request == scanout::Request::Present =>
+                sys::channel_write(channel, &scanout::present_reply(status, session.frame()), &[]),
+            Step::Refuse(status) => sys::channel_write(channel, &scanout::status_reply(status), &[]),
+            Step::Acquire => match sys::dup(staging, dross_abi::rights::READ | dross_abi::rights::WRITE | dross_abi::rights::MAP | dross_abi::rights::TRANSFER) {
+                Ok(surface) => {
+                    session.acquired();
+                    let info = Info { width, height, pitch, frame: session.frame(), bytes: staging_bytes };
+                    sys::channel_write(channel, &scanout::acquire_reply(&info), &[surface])
+                }
+                Err(_) => sys::channel_write(channel, &scanout::status_reply(scanout::EIO), &[]),
+            },
+            Step::Present => {
+                let pages = (staging_bytes >> 12) as u32;
+                let mut status = 0;
+                let mut last = None;
+                let mut page = 0;
+                while page < pages && status == 0 {
+                    let count = (pages - page).min(256);
+                    let offset = page as u64 * 4096;
+                    if device.stalled.load(Ordering::Acquire) {
+                        status = -libc::ECANCELED;
+                        break;
+                    }
+                    match device.engine.lock().unwrap().dma_submit(staging_gpu + offset, scanout_gpu + offset, count) {
+                        Ok(seq) => {
+                            device.submitted.lock().unwrap()[DMA] = seq;
+                            last = Some(seq);
+                        }
+                        Err(error) => status = error.0,
+                    }
+                    page += count;
+                }
+                if let (0, Some(seq)) = (status, last) {
+                    let gfx = device.completed(GFX);
+                    if let Err(errno) = device.wait_out([gfx, seq]) { status = -errno; }
+                }
+                let result = session.presented(status == 0);
+                sys::channel_write(channel, &scanout::present_reply(result.err().unwrap_or(0), session.frame()), &[])
+            }
+            Step::Release => sys::channel_write(channel, &scanout::status_reply(session.released(true)), &[]),
+            Step::Released => sys::channel_write(channel, &scanout::status_reply(0), &[]),
+        };
+        if sent.is_err() { return }
+    }
+}
+
 /// Point CRTC0 at a surface and wait for the vblank that latches it. Each flip
 /// is one register write; the wait sleeps, within two frames at any mode here.
 fn flip(device: &Device, address: u64) -> i32 {
@@ -653,16 +714,32 @@ pub fn run() -> Result<()> {
     let boot = gpud_platform::dross::bootstrap().context("native Cedar bootstrap")?;
     let handle = |name: &str| boot.handle(name).with_context(|| format!("bootstrap handle {name}"));
     let value = |name: &str| boot.value_u64(name).with_context(|| format!("bootstrap value {name}"));
-    let mmio = map(handle("mmio")?, value("mmio-bytes")?)?;
-    let vram_cpu = value("vram-cpu")?;
-    let vram_visible = value("vram-visible")?;
-    let vram_gpu = value("vram-gpu")?;
-    let vram_bytes = value("vram-bytes")?;
-    let vram_resource = handle("vram-resource")?;
-    let interrupt = handle("interrupt")?;
-    let dma_authority = handle("dma")?;
-    let scanout_offset = value("scanout-offset")?;
-    let scanout_bytes = value("scanout-bytes")?;
+    // As a service line, with a pcid connection, this process brings the card up itself (five's graph); otherwise a
+    // display supervisor (rv-desktop) did, and hands over what it made.
+    #[cfg(target_os = "dross")]
+    let pcid = boot.handle("pci").is_some();
+    #[cfg(not(target_os = "dross"))]
+    let pcid = false;
+    let grant = if pcid {
+        #[cfg(target_os = "dross")]
+        { crate::cedar_pcid::bring_up(&boot)? }
+        #[cfg(not(target_os = "dross"))]
+        unreachable!()
+    } else {
+        crate::cedar_pcid::Grant {
+            mmio: map(handle("mmio")?, value("mmio-bytes")?)?,
+            vram_cpu: value("vram-cpu")?, vram_visible: value("vram-visible")?, vram_gpu: value("vram-gpu")?,
+            vram_bytes: value("vram-bytes")?, vram_resource: handle("vram-resource")?, interrupt: handle("interrupt")?,
+            dma_authority: handle("dma")?, scanout_offset: value("scanout-offset")?, scanout_bytes: value("scanout-bytes")?,
+            staging_bytes: value("staging-bytes")?, width: value("width")? as u32, height: value("height")? as u32,
+            pitch: (value("width")? as u32 + 63) & !63, sclk_khz: value("sclk-khz")? as u32,
+            scanout_token: value("scanout-token")?,
+        }
+    };
+    let mmio = grant.mmio;
+    let (vram_cpu, vram_visible, vram_gpu, vram_bytes) = (grant.vram_cpu, grant.vram_visible, grant.vram_gpu, grant.vram_bytes);
+    let (vram_resource, interrupt, dma_authority) = (grant.vram_resource, grant.interrupt, grant.dma_authority);
+    let (scanout_offset, scanout_bytes) = (grant.scanout_offset, grant.scanout_bytes);
     let reserved = scanout_offset + 2 * scanout_bytes;
     let window = |offset: u64, len: u64| -> Result<u64> {
         let memory = sys::mem_physical(vram_resource, vram_cpu + offset, len).map_err(|e| anyhow!("VRAM capability: {e:?}"))?;
@@ -741,7 +818,7 @@ pub fn run() -> Result<()> {
     });
     let mut gtt = Ranges::new(0, GART_PAGES as u64);
     // Staging pixels and the command stream pool are pinned for the process's life.
-    let staging_bytes = value("staging-bytes")?;
+    let staging_bytes = grant.staging_bytes;
     let (staging, staging_bus) = sys::dma_buffer_create(dma_authority, staging_bytes).map_err(|e| anyhow!("staging: {e:?}"))?;
     let staging_page = gtt.take(staging_bytes >> 12, 1).context("GTT space for staging")? as u32;
     let (ib_pool, ib_bus) = sys::dma_buffer_create(dma_authority, IB_POOL_BYTES).map_err(|e| anyhow!("IB pool: {e:?}"))?;
@@ -780,8 +857,8 @@ pub fn run() -> Result<()> {
         info,
         submitted: Mutex::new([0; 2]),
         stalled: AtomicBool::new(false),
-        sclk_khz: value("sclk-khz")? as u32,
-        scanout_token: value("scanout-token")?,
+        sclk_khz: grant.sclk_khz,
+        scanout_token: grant.scanout_token,
         scanout_offsets: [scanout_offset, scanout_offset + scanout_bytes],
         scanout_bytes,
     });
@@ -808,16 +885,24 @@ pub fn run() -> Result<()> {
         });
     }
     // Tell the supervisor the driver is up and give it the staging RAM for the compositor.
-    let control = handle("control")?;
-    let staging_share = sys::dup(staging, dross_abi::rights::READ | dross_abi::rights::WRITE | dross_abi::rights::MAP | dross_abi::rights::TRANSFER | dross_abi::rights::DUPLICATE)
-        .map_err(|e| anyhow!("staging handle: {e:?}"))?;
-    sys::channel_write(control, &0i64.to_le_bytes(), &[staging_share]).map_err(|e| anyhow!("ready message: {e:?}"))?;
+    if let Some(control) = boot.handle("control") {
+        let staging_share = sys::dup(staging, dross_abi::rights::READ | dross_abi::rights::WRITE | dross_abi::rights::MAP | dross_abi::rights::TRANSFER | dross_abi::rights::DUPLICATE)
+            .map_err(|e| anyhow!("staging handle: {e:?}"))?;
+        sys::channel_write(control, &0i64.to_le_bytes(), &[staging_share]).map_err(|e| anyhow!("ready message: {e:?}"))?;
+    }
+    let scanout_gpu = vram_gpu + scanout_offset;
+    let staging_gpu = gtt_gpu + ((staging_page as u64) << 12);
+    let (width, height) = (grant.width, grant.height);
     if let Some(present) = boot.handle("present") {
         let device = device.clone();
-        let scanout_gpu = vram_gpu + scanout_offset;
-        let staging_gpu = gtt_gpu + ((staging_page as u64) << 12);
-        let (width, height) = (value("width")? as u32, value("height")? as u32);
         std::thread::spawn(move || serve_present(device, present, staging_gpu, staging_bytes, scanout_gpu, width, height));
+    }
+    // The window server's scanout (SCANOUT): the staging RAM is its surface, and each PRESENT copies it to the
+    // scanned-out VRAM.
+    if let Some(scanout) = boot.handle("scanout") {
+        let device = device.clone();
+        let pitch = grant.pitch;
+        std::thread::spawn(move || serve_scanout(device, scanout, staging, staging_gpu, staging_bytes, scanout_gpu, width, height, pitch));
     }
     let clients = boot.handles.iter().filter(|(name, _)| name == "client").map(|(_, h)| *h).collect();
     let spawn = Spawn::new(move |connection, spawn| {

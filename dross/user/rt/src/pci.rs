@@ -267,6 +267,20 @@ impl Device {
         self.config_write(4, 2, cmd | 0x6)
     }
 
+    /// The expansion ROM as memory (pcid's BAR 6, on a board where pcid places it), whose decoding the driver turns
+    /// on with bit 0 of config 0x30.
+    pub fn rom(&self) -> sys::Result<Handle> {
+        let (_, hs) = self.pci.call(Request { op: op::MAP_BAR, bdf: self.info.bdf as u32, a: 6, ..Default::default() }, &[])?;
+        hs.first().copied().ok_or(Error::InvalidArgs)
+    }
+
+    /// BAR `n` as a physical-memory grant of its own (MAP_BAR with b = 1), from which the driver makes memory for
+    /// parts of it with `mem_physical`.
+    pub fn bar_grant(&self, n: usize) -> sys::Result<Handle> {
+        let (_, hs) = self.pci.call(Request { op: op::MAP_BAR, bdf: self.info.bdf as u32, a: n as u64, b: 1, c: 0 }, &[])?;
+        hs.first().copied().ok_or(Error::InvalidArgs)
+    }
+
     pub fn map_bar(&self, n: usize) -> sys::Result<Mmio> {
         let bar = self.info.bars.get(n).copied().ok_or(Error::InvalidArgs)?;
         let (_, hs) = self.pci.call(Request { op: op::MAP_BAR, bdf: self.info.bdf as u32, a: n as u64, ..Default::default() }, &[])?;
