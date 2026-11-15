@@ -2083,6 +2083,33 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
             return Err(());
         }
     }
+    // `%check=1`: a read-only walk of the whole filesystem before it is mounted (ext4-check): superblock, group
+    // descriptors, bitmaps against what the inodes use, and the directory tree. It writes nothing and only reports;
+    // the mount goes on as it would without it.
+    if b.value("check") == Some("1") {
+        struct Partition<'a>(&'a mut Disk);
+        impl ext4_check::Device for Partition<'_> {
+            fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<(), i64> {
+                if at.checked_add(buf.len() as u64).is_none_or(|end| end > self.0.len) {
+                    return Err(-22);
+                }
+                let start = self.0.start;
+                self.0.read_disk(start + at, buf)
+            }
+        }
+        let started = sys::clock();
+        let report = ext4_check::check(&mut Partition(&mut disk));
+        println!("check: {} in {} ms: {} groups, {} blocks of {}, {} used, {} inodes ({} directories, {} files){}",
+            if report.clean() { "clean" } else { "PROBLEMS" }, (sys::clock() - started) / 1_000_000, report.groups,
+            report.blocks, report.block_size, report.blocks_used, report.inodes_used, report.directories, report.files,
+            if report.needs_recovery { "; the journal needs replaying, so the bitmaps may lag it" } else { "" });
+        for problem in &report.problems {
+            println!("check: {problem}");
+        }
+        if report.count as usize > report.problems.len() {
+            println!("check: and {} more", report.count as usize - report.problems.len());
+        }
+    }
     // What a refused mount needs to be explained: needs_recovery is incompat bit 2; a valid, unmounted state is 1.
     let mut superblock = [0u8; 1024];
     if disk.start.checked_add(1024).is_some_and(|at| disk.read_disk(at, &mut superblock).is_ok()) {

@@ -127,7 +127,8 @@ def formatted(work, accel):
     fsd = f'native fsd @disk=block @root=service @fsready=ready %uuid={uuid}'
     boots = [
         ('format', ' %writable=1 %format=1', ['mkdir /disk/formatted', 'cp /etc/os-release /disk/formatted/os-release']),
-        ('read-only', '', ['test -f /disk/formatted/os-release', 'cmp /etc/os-release /disk/formatted/os-release']),
+        # With the read-only walk: a disk fsd formatted and wrote must check clean.
+        ('read-only', ' %check=1', ['test -f /disk/formatted/os-release', 'cmp /etc/os-release /disk/formatted/os-release']),
         ('format-again', ' %writable=1 %format=1', ['cmp /etc/os-release /disk/formatted/os-release']),
     ]
     for phase, options, commands in boots:
@@ -140,6 +141,8 @@ def formatted(work, accel):
             guest.close()
         shutil.copy(guest.log, work / f'{phase}.log')
         clean(image, f'format {phase}')
+        if phase == 'read-only' and b'check: clean' not in guest.output:
+            raise RuntimeError(f'read-only: fsd\'s check of the disk it formatted is not clean; see {work / (phase + ".log")}')
         made = b'format: new ext4 filesystem' in guest.output
         if made != (phase == 'format'):
             raise RuntimeError(f'{phase}: format ran {made}; see {work / (phase + ".log")}')
@@ -197,6 +200,38 @@ def relabelled(work, accel):
     if result.returncode != 0 or f'Filesystem UUID:          {new}' not in header or 'Filesystem volume name:   DROSSDATA' not in header:
         raise RuntimeError('relabel: e2fsck, label or UUID\n' + result.stdout + header)
     print('ok relabel: the new filesystem is clean, DROSSDATA, with its own UUID', flush=True)
+
+
+def disk_check(work, accel):
+    """fsd's %check=1 on the disks the other tests make: a clean one passes (the disk fsd formats and writes, and one
+    mkroot.py made, with its files), and one with a block freed under a file and a link count changed is caught, in
+    the guest, before the mount."""
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    start = 'channel disk\n' + DISK_READY + 'mount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    image = disk(work)
+    def boot(name, expect):
+        guest = Guest(work, start + served('native fsd @disk=block @root=service %check=1') + 'reboot\n',
+                      disk=image, accel=accel)
+        try:
+            guest.finish(180)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{name}.log')
+        lines = [l for l in guest.output.decode(errors='replace').splitlines() if 'check:' in l]
+        if not any(expect in l for l in lines):
+            raise RuntimeError(f'{name}: no {expect!r} in ' + repr(lines[:6]))
+        print(f'ok disk-check {name}: ' + lines[0].split('check: ', 1)[1], flush=True)
+        return lines
+    boot('clean', 'check: clean')
+    big = next(f for f in (work / 'disk-root/test').iterdir() if f.is_file() and f.stat().st_size > 65536).name
+    out = subprocess.run([str(sbin / 'debugfs'), '-R', f'bmap /test/{big} 0', str(image)], capture_output=True, text=True)
+    subprocess.run([str(sbin / 'debugfs'), '-w', '-R', f'freeb {out.stdout.strip()}', str(image)], check=True, capture_output=True)
+    subprocess.run([str(sbin / 'debugfs'), '-w', '-R', 'sif /test links_count 7', str(image)], check=True, capture_output=True)
+    lines = boot('damaged', 'check: PROBLEMS')
+    for wanted in ('in use but marked free', '7 links'):
+        if not any(wanted in l for l in lines):
+            raise RuntimeError(f'damaged: no {wanted!r} in ' + repr(lines))
+    print('ok disk-check: the damage was caught in the guest', flush=True)
 
 
 def network(work, accel):
@@ -2292,7 +2327,7 @@ def main():
                 work = args.keep / name
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
-            {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
+            {'block': block, 'format': formatted, 'disk-check': disk_check, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
              'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
              'seat-restart': seat_restart}[name](work, args.accel)
