@@ -7,6 +7,7 @@ userspace GPU, Thunderbolt and Ethernet drivers.
 
 - [Kernel, interfaces, build and hardware instructions](dross/README.md)
 - [Oscar desktop](dross/desktop/README.md)
+- [WebKit port plan](dross/desktop/webkit/PLAN.md)
 - [Current source and acceptance boundaries](dross/STATUS.md)
 - [Full Mac/Deck images](dross/desktop/tools/FULL-IMAGES.md)
 - [RV64 desktop](dross/rv64/DESKTOP.md)
