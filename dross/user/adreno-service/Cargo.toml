@@ -1,0 +1,9 @@
+[package]
+name = "adreno-service"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "adrenod's renderer protocol and its per-connection rules (../adrenod/DESIGN.md)"
+
+# Standalone, like apple-agx-service: adrenod, the vulkan-turnip module and host tests share it.
+[workspace]
