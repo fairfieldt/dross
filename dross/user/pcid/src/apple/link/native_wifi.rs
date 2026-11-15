@@ -16,10 +16,13 @@ pub(super) struct Window {
     _resource: OwnedHandle,
 }
 impl Window {
-    pub(super) fn map(resource: OwnedHandle, base: u64, size: u64) -> Result<Self, Error> {
+    /// Maps a granted physical window at its own base and size (the kernel took them from the device
+    /// tree); `need` is the least this driver uses.
+    pub(super) fn map(resource: OwnedHandle, need: u64) -> Result<Self, Error> {
         let r = info(resource.as_handle().as_raw())?;
-        if r[0] != 8 || r[2] != size || r[5] != base {
-            println!("apple-pcie-link: Wi-Fi window {base:#x} rejected kind={} size={} base={:#x}", r[0], r[2], r[5]);
+        let (base, size) = (r[5], r[2]);
+        if r[0] != 8 || r[3] != 2 || size < need {
+            println!("apple-pcie-link: Wi-Fi window {base:#x} rejected kind={} type={} size={size:#x}", r[0], r[3]);
             return Err(Error::AccessDenied);
         }
         let raw = sys::mem_physical(resource.as_handle().as_raw(), base, size)?;
@@ -230,8 +233,9 @@ impl<P: PinCtrl> Native<P> {
         if windows.len() != 2 {
             return Err(Error::NotFound);
         }
-        let tcm = Window::map(windows.pop().unwrap(), 0x6c0000000, 0x1000000)?;
-        let regs = Window::map(windows.pop().unwrap(), 0x6c1000000, 0x10000)?;
+        // Granted in capsule order: BAR0's registers, then BAR2 (the TCM).
+        let tcm = Window::map(windows.pop().unwrap(), 0x1000000)?;
+        let regs = Window::map(windows.pop().unwrap(), 0x10000)?;
         let port = self.pages[0].view.address();
         let root = self.pages[2].view.address();
         let wifi = self.pages[3].view.address();

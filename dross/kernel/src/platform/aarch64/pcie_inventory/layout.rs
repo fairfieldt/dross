@@ -30,11 +30,29 @@ pub struct Window {
     pub name: &'static str,
     pub base: u64,
 }
+/// One `ranges` entry: PCI bus addresses `bus..bus + size` reach the CPU at `cpu`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciRange {
+    pub bus: u64,
+    pub cpu: u64,
+    pub size: u64,
+}
+impl PciRange {
+    /// The CPU address of `size` bytes at `offset` into the range, if they fit.
+    pub fn cpu_at(&self, offset: u64, size: u64) -> Option<u64> {
+        (offset.checked_add(size)? <= self.size).then_some(self.cpu + offset)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub windows: [Window; 4],
     pub power_domain_count: u8,
     pub pwren_binding: bool,
+    /// The host bridge's 32-bit memory range, from `ranges` (endpoint BARs live here).
+    pub memory: PciRange,
+    /// The first AIC source of `msi-ranges` and how many follow.
+    pub msi_first: u32,
+    pub msi_count: u32,
 }
 fn compatible(node: &FdtNode<'_, '_>, name: &str) -> bool {
     node.compatible()
@@ -254,6 +272,16 @@ pub fn inspect(tree: &Fdt<'_>) -> Result<Layout, Error> {
     {
         return Err(Error::Ranges);
     }
+    // The values below are read from the tree, which the checks above pin to J413 (the board check); every grant
+    // and driver value derives from them, not from separate literals.
+    let cells64 = |b: &[u8], at: usize| Some((word(b, at)? as u64) << 32 | word(b, at + 4)? as u64);
+    let memory = PciRange {
+        bus: cells64(ranges, 8 * 4).ok_or(Error::Ranges)?,
+        cpu: cells64(ranges, 10 * 4).ok_or(Error::Ranges)?,
+        size: cells64(ranges, 12 * 4).ok_or(Error::Ranges)?,
+    };
+    let msi = host.property("msi-ranges").ok_or(Error::Msi)?.value;
+    let (msi_first, msi_count) = (word(msi, 2 * 4).ok_or(Error::Msi)?, word(msi, 4 * 4).ok_or(Error::Msi)?);
     Ok(Layout {
         windows: [
             Window {
@@ -275,5 +303,8 @@ pub fn inspect(tree: &Fdt<'_>) -> Result<Layout, Error> {
         ],
         power_domain_count: (power.len() / 4) as u8,
         pwren_binding,
+        memory,
+        msi_first,
+        msi_count,
     })
 }
