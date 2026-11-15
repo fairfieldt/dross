@@ -112,7 +112,8 @@ def sources(root, out):
                         HERE / 'patches/mesa-26.1.6-asahi-host-tools.patch',
                         HERE / 'patches/mesa-26.1.6-asahi-native.patch',
                         HERE / 'patches/mesa-26.1.6-asahi-host-memory.patch',
-                        HERE / 'patches/mesa-26.1.6-asahi-batch.patch']
+                        HERE / 'patches/mesa-26.1.6-asahi-batch.patch',
+                        HERE / 'patches/mesa-26.1.6-asahi-lost-device.patch']
         identity = {'name': name, 'url': url, 'sha256': expected,
                     'patches': {str(p.relative_to(SDK)): sha(p) for p in patches}}
         directory = root / 'source' / name
