@@ -116,3 +116,12 @@ class TouchGrants(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Keys(unittest.TestCase):
+    def test_the_key_worker_gets_every_pmic_and_pin_grant(self):
+        # A name `KEYS` once meant something else in shell_image.py, and the key worker got none of these.
+        for name, text in configurations():
+            buttons = line(text, 'service phone-buttonsd ') if 'service phone-buttonsd ' in text else line(text, 'native phone-buttonsd ')
+            for grant in shell_image.KEYS:
+                self.assertIn(f'@{grant}={grant}', buttons.split(), name)
