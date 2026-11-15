@@ -132,7 +132,10 @@ class Machine:
         self.log.write_bytes(b'')
         if iommu == 'amd':
             cpu = 'EPYC,+x2apic,-fxsr-opt,-misalignsse,-osvw,-topoext,-nrip-save,-xsavec'
-            unit = ['-device', 'AMDVI-PCI,id=amdvi,addr=10.0', '-device', 'amd-iommu,intremap=on,dma-remap=on,pci-id=amdvi']
+            # dma-remap (QEMU 11) remaps for assigned devices too; QEMU 10 translates emulated devices without it.
+            help = subprocess.run(['qemu-system-x86_64', '-device', 'amd-iommu,help'], capture_output=True, text=True).stdout
+            remap = ',dma-remap=on' if 'dma-remap' in help else ''
+            unit = ['-device', 'AMDVI-PCI,id=amdvi,addr=10.0', '-device', f'amd-iommu,intremap=on{remap},pci-id=amdvi']
         else:
             cpu = 'IvyBridge,+x2apic'
             unit = ['-device', 'intel-iommu,intremap=on']
@@ -207,7 +210,7 @@ wget -q -O - http://{address}:{port}/small | grep -q small && echo nic-test: a n
     conf = ('channel ethernet\nchannel netready\nnetservice net\n'
             'service unix-nic @ethernet=ethernet\n'
             'native unix-netd @ethernet=ethernet @net=service @netready=ready\n'
-            'wait netready 60000\ncheck /bin/busybox 0 sh /test/nic.sh\nreboot\n')
+            'wait netready 60000\ncheck /bin/busybox 0 sh /test/nic.sh\nsleep 2000\nreboot\n')
     machine = Machine(work, conf, ['-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0'], iommu,
                       {'unix-nic': UNIX_NATIVE / 'unix-nic', 'unix-netd': UNIX_NATIVE / 'unix-netd'},
                       {'test/nic.sh': script.encode()})
@@ -240,8 +243,9 @@ while :; do
 done
 ''')
     back = '''i=0
-until touch /disk/test/probe 2>/dev/null; do
-  i=$((i + 1)); [ $i -gt 300 ] && { echo disk-test: the disk never came back; exit 1; }
+until touch /disk/test/probe 2>/tmp/touch.err; do
+  i=$((i + 1)); [ $i -eq 1 ] && echo "disk-test: waiting for the disk: $(cat /tmp/touch.err)"
+  [ $i -gt 300 ] && { echo disk-test: the disk never came back; ls -l /disk/test; exit 1; }
   sleep 0.1
 done
 '''
@@ -267,7 +271,7 @@ done
     head = 'channel disk\nchannel fsready\nmount root /disk\n'
     fs = 'native fsd @disk=block @root=service @fsready=ready %writable=1\nwait fsready 60000\n'
     conf = (head + f'service {provider}\n' + fs + 'start /bin/busybox sh /disk/test/writer.sh\n'
-            'check /bin/busybox 0 sh /disk/test/restart.sh\nreboot\n')
+            'check /bin/busybox 0 sh /disk/test/restart.sh\nsleep 2000\nreboot\n')
     machine = Machine(work / 'restart', conf, devices, iommu, modules, usb=case == 'usb')
     try:
         machine.finish(240)
@@ -280,7 +284,7 @@ done
     released(text, name, 2)
     print(f'ok {case} ({iommu}): fsd wrote through a restart and a crash of {name}; pcid released it both times',
           flush=True)
-    plain = head + f'native {provider}\n' + fs + 'check /bin/busybox 0 sh /disk/test/read.sh\nreboot\n'
+    plain = head + f'native {provider}\n' + fs + 'check /bin/busybox 0 sh /disk/test/read.sh\nsleep 2000\nreboot\n'
     machine = Machine(work / 'read', plain, devices, iommu, modules, usb=case == 'usb')
     try:
         machine.finish(180)
@@ -298,7 +302,7 @@ def audio(work, iommu):
         '/usr/bin/initctl list\n'
     conf = ('channel audio\nservice audiod @audio=service\n'
             'native-check audio-restart-client 0 @audio=audio %seconds=40 %tail=40\n'
-            'reboot\n')
+            'sleep 2000\nreboot\n')
     # The script starts first, in the early pass, so it runs beside the client.
     conf = 'start /bin/busybox sh /test/audio.sh\n' + conf
     machine = Machine(work, conf, ['-audiodev', 'none,id=audio', '-device', 'intel-hda,id=hda',

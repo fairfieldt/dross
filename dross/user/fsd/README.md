@@ -318,6 +318,13 @@ which carries the new window. fsd, on a new generation after an error or on ESTA
 (keeping its window if nothing does), drops what it read and mounts again; it never writes from a window the provider
 has replaced. aarch64/test-virtio.py `provider-restart` runs both kinds of restart under a writer (user/fsd/src/bin/block-relay.rs).
 
+A run that starts after a crash, with no handoff, can't know whether its last run took a request and never answered
+it; the client, on a channel init holds open, would wait for that answer for good. So such a run sends one ESTALE
+first, unasked. A client waiting for an answer takes it as its answer; one that wasn't waiting finds it, with any
+ESTALE answers to requests the dead run left queued, as messages waiting before its next request, which a client takes
+and drops (fsd `strays`), marking the disk stale. A client asking INFO or GENERATION skips 8-byte ESTALE answers that
+arrive late. nvmed and usbd do this on x86 (user/service-check/test-x86-vm.py kills each under a writer).
+
 `usbd %block-start=N %block-count=N` delegates only that physical block range.
 Both values are required; count must be nonzero and the range must fit the device.
 INFO reports the view size, READ/WRITE validate against it and then translate LBAs;

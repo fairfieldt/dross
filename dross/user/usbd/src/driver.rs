@@ -1510,6 +1510,9 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
     let mut block = b.handle("block");
     if let Some(ch) = block {
         let _ = sys::channel_bind(ch, x.irq.notification, 1 << 62);
+        // The last run may have taken a request and never answered it (a crash): ESTALE unasked, so a client waiting
+        // for that answer goes on. One that wasn't waiting takes it as a stray before its next request (fsd `strays`).
+        if x.storage_stale { let _ = sys::channel_write(ch, &storage::ESTALE.to_le_bytes(), &[]); }
     }
     let mut window_shared = shared;
     // Under a `service` line on PCI (x86), init's stop request: the controller is halted and reset, and the run

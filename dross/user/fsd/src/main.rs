@@ -96,10 +96,15 @@ impl Disk {
         let mut reply = [0u8; 20];
         let mut hs = [Handle(0); 1];
         let mut tries = 0;
+        Self::strays(ch);
         let (n, nh, status) = loop {
             sys::channel_write(ch, &[0], &[]).map_err(|_| -5)?;
-            let (n, nh) =
-                sys::channel_read(ch, &mut reply, &mut hs, dross_rt::FOREVER).map_err(|_| -5)?;
+            let (n, nh) = loop {
+                let (n, nh) = sys::channel_read(ch, &mut reply, &mut hs, dross_rt::FOREVER).map_err(|_| -5)?;
+                // A provider never answers INFO with ESTALE: this is a late answer to a request of the last run's
+                // (see `strays`).
+                if !(n == 8 && nh == 0 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == ESTALE) { break (n, nh); }
+            };
             let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
             tries += 1;
             if status != -19 || tries == 50 {
@@ -348,11 +353,15 @@ impl Disk {
             return None;
         }
         let mut reply = [0u8; 16];
-        let (n, _) = match sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER) {
-            Ok(read) => read,
-            Err(error) => {
-                self.lost |= gone(error);
-                return None;
+        let (n, _) = loop {
+            match sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER) {
+                // A late status from a request of a provider run that has gone (see `strays`).
+                Ok((8, 0)) => self.stale |= i64::from_le_bytes(reply[..8].try_into().unwrap()) == ESTALE,
+                Ok(read) => break read,
+                Err(error) => {
+                    self.lost |= gone(error);
+                    return None;
+                }
             }
         };
         (n == 16 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0)
@@ -368,14 +377,34 @@ impl Disk {
     }
     /// Waits for the outstanding flush, if there is one. A failure is latched by the file system, as a flush that was
     /// waited for is.
+    /// Then takes any strays (`strays`): a disk found stale fails with ESTALE, and the caller's error path asks the
+    /// provider's new run for its window (`refresh`).
     fn settle(&mut self) -> Result<(), i64> {
-        if !self.flushing {
-            return Ok(());
+        let flushed = if self.flushing {
+            let mut reply = [0u8; 8];
+            let read = sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER);
+            self.flushing = false;
+            self.flush_done(matches!(read, Ok((8, _))), reply)
+        } else {
+            Ok(())
+        };
+        self.stale |= Self::strays(self.ch);
+        if self.stale && flushed.is_ok() { return Err(-ESTALE); }
+        flushed
+    }
+    /// Messages waiting when no request is outstanding are strays: a provider run that started after a crash
+    /// (`service` lines, DRIVER-RESTART.md) sends ESTALE unasked, because its last run may have taken a request and
+    /// never answered it, and the client would wait for good; it also answers ESTALE to any request the last run left
+    /// queued. All of them are taken here; true if one was ESTALE.
+    fn strays(ch: Handle) -> bool {
+        let mut stale = false;
+        let mut reply = [0u8; 32];
+        let mut handles = [Handle(0); 1];
+        while let Ok((n, nh)) = sys::channel_read(ch, &mut reply, &mut handles, 0) {
+            for &handle in &handles[..nh] { let _ = sys::close(handle); }
+            stale |= n == 8 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == ESTALE;
         }
-        let mut reply = [0u8; 8];
-        let read = sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER);
-        self.flushing = false;
-        self.flush_done(matches!(read, Ok((8, _))), reply)
+        stale
     }
     /// The outstanding flush, if it has finished. True if it just did.
     fn poll_flush(&mut self) -> bool {

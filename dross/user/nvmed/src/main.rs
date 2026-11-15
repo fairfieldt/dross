@@ -211,6 +211,11 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
     // channel"). GENERATION is numbered above every earlier run's.
     let mut stale = run.start() > 1;
     let generation = run.generation(1);
+    // The last run may have taken a request and never answered it (a crash): ESTALE unasked, so a client waiting for
+    // that answer goes on. A client that wasn't waiting takes it as a stray before its next request (fsd `strays`).
+    if stale && sys::channel_write(block, &ESTALE.to_le_bytes(), &[]).is_err() {
+        return;
+    }
     let mut request = [0u8; 16];
     let mut failed = false;
     loop {
