@@ -145,7 +145,7 @@ def main():
                                                                       for h in (record['first_sha256'], record['second_sha256']))
         log = streamed().splitlines()[before:]
         record['ans_lines'] = [l for l in log if 'apple-ans' in l or 'ans:' in l or 'fsd:' in l][:40]
-        record['took_over'] = any('took over the controller' in l for l in log)
+        record['took_over'] = any('took over the running controller' in l for l in log)
         record['refused'] = any('serves nothing' in l for l in log)
         record['boot1_restart'] = restart_dross(target='root@' + host)
         record['boot1_claimed'] = claim_when_up(proxyclient, time.monotonic() + 720)
