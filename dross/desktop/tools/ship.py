@@ -165,7 +165,11 @@ def remote(host, command, **kwargs):
 
 def built(name, build, directory, *, env=None):
     """The program's bytes, stripped, as the launcher reads all of them at each start."""
-    if isinstance(build, Path):
+    if isinstance(build, app_catalog.Recipe):
+        # A catalog recipe (app_catalog.SCRIPT_BUILT): its script, with its environment, from dross/.
+        subprocess.run(build.command, cwd=dross, check=True, stdout=subprocess.DEVNULL,
+                       env={**(os.environ if env is None else env), **build.environment})
+    elif isinstance(build, Path):
         subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], check=True, stdout=subprocess.DEVNULL, env=env)
     elif build and isinstance(build[0], Path):
         # A build script and its arguments.
@@ -233,16 +237,69 @@ def put(host, path, content, keep=False, mode=None, record=False):
 
 def ship_missing(host):
     """What the machine's platform keeps on its disk rather than in its image (the catalog's `disk`), where it isn't
-    there already with the same bytes: a fresh install's last step, safe to run again."""
+    there already with the same bytes: a fresh install's last step, safe to run again. The programs first, then a Linux
+    root kept there (ship_linux_root), whose apps' data comes from their builds (Freedoom's with Doom's)."""
     folder = f'/oscar/bin/{protocol_version()}'
-    programs = sorted(app_catalog.platform(PLATFORM, WITH).disk_programs)
+    shipped = app_catalog.platform(PLATFORM, WITH)
+    programs = sorted(shipped.disk_programs)
     for program in programs:
         content = built(program, *{**CORE, **PROGRAMS}[program])
         if put(host, f'{folder}/{program}', content, keep=True, record=True):
             print(f'{program} shipped, {len(content)} bytes.')
         else:
             print(f'{program} is there already.')
-    print(f'{PLATFORM} has what its image keeps on the disk' + ('.' if programs else ': nothing.'))
+    if shipped.linux_on_disk:
+        ship_linux_root(host)
+    print(f'{PLATFORM} has what its image keeps on the disk' + ('.' if programs or shipped.linux_on_disk else ': nothing.'))
+
+
+def ship_linux_root(host):
+    """The platform's Linux root (desktop_graph.linux_root) into desktop_graph.LINUX_ROOT_DIR on the machine's data
+    disk: each file whose bytes differ from what is there, with every directory and link, in one tar stream; the files
+    are checked there by hash and synced, and nothing there is removed. Then the machine links it in and copies its
+    apps' data into the user's files (desktop/oscar/linux-root.sh), as it does at each boot."""
+    import desktop_graph
+    archive = desktop_graph.linux_root_archive(PLATFORM, dross / f'target/linux-root/{PLATFORM}')
+    top = desktop_graph.LINUX_ROOT_DIR
+    with tarfile.open(archive) as tar:
+        members = list(tar)
+        if any(m.islnk() or not (m.isfile() or m.isdir() or m.issym()) for m in members):
+            sys.exit(f'{archive}: only files, directories and symbolic links can be shipped')
+        sums = {m.name: hashlib.sha256(tar.extractfile(m).read()).hexdigest() for m in members if m.isfile()}
+    # What the machine has: sha256sum's `HASH  PATH` for each file of the root that is there.
+    there = remote(host, f'mkdir -p {top} && cd {top} && while IFS= read -r path; do sha256sum "$path" 2>/dev/null; done; true',
+                   input='\n'.join(sums) + '\n', capture_output=True, text=True).stdout
+    present = {line.split(None, 1)[1]: line.split(None, 1)[0] for line in there.splitlines() if '  ' in line}
+    differing = {path for path, digest in sums.items() if present.get(path) != digest}
+    if differing:
+        receiver = subprocess.Popen(ssh_command(host, f'tar -xf - -C {top}'), stdin=subprocess.PIPE)
+        sent = 0
+        with tarfile.open(archive) as tar, tarfile.open(fileobj=receiver.stdin, mode='w|', format=tarfile.PAX_FORMAT) as out:
+            for member in tar:
+                if member.isfile() and member.name not in differing:
+                    continue
+                member.uid, member.gid, member.uname, member.gname = 0, 0, 'root', 'root'
+                member.pax_headers = {}
+                if member.isfile():
+                    sent += member.size
+                    out.addfile(member, tar.extractfile(member))
+                else:
+                    out.addfile(member)
+        receiver.stdin.close()
+        if receiver.wait() != 0:
+            sys.exit(f'{host} refused part of the Linux root; run --missing again')
+        there = remote(host, f'cd {top} && while IFS= read -r path; do sha256sum "$path"; done && sync',
+                       input='\n'.join(sorted(differing)) + '\n', capture_output=True, text=True).stdout
+        arrived = {line.split(None, 1)[1]: line.split(None, 1)[0] for line in there.splitlines() if '  ' in line}
+        wrong = sorted(path for path in differing if arrived.get(path) != sums[path])
+        if wrong:
+            sys.exit(f'{len(wrong)} files of the Linux root differ on {host}, the first {top}/{wrong[0]}; run --missing again')
+        print(f'Linux root: {len(differing)} of {len(sums)} files shipped to {top}, {sent >> 20} MiB, checked.')
+    else:
+        print(f'Linux root: all {len(sums)} files are there already.')
+    linked = remote(host, f'test ! -f /{desktop_graph.LINUX_ROOT_SCRIPT} || sh /{desktop_graph.LINUX_ROOT_SCRIPT} {top} '
+                          f'/{desktop_graph.USER_DATA} /disk{desktop_graph.FILES_ROOT}', capture_output=True, text=True).stdout
+    print(linked.strip() or f'{host} has no /{desktop_graph.LINUX_ROOT_SCRIPT}: the root is linked in at its next boot')
 
 
 def user_files(host):

@@ -162,8 +162,12 @@ class Catalog(unittest.TestCase):
 
     def test_phone_keeps_the_browser_on_its_disk(self):
         phone = app_catalog.platform('phone')
-        # The browser and the helper only it uses; its image lists the browser but carries neither.
-        self.assertEqual(phone.disk_programs, {'oscar-browser-window', 'oscar-native-supervisor'})
+        # The browser and the helper only it uses, Python and its terminal, and with the Linux root on the disk every
+        # Linux program; its image lists the apps but carries none of them.
+        self.assertEqual(phone.disk_programs, {'oscar-browser-window', 'oscar-native-supervisor', 'oscar-python',
+                                               'oscar-terminal', 'oscar-term', 'oscar-doom', 'six-run'})
+        self.assertTrue(phone.linux_on_disk)
+        self.assertIn('oscar-six', app_catalog.image_apps('phone')[1])
         listed, carried = app_catalog.image_apps('phone')
         self.assertIn('oscar-browser-window', listed)
         self.assertFalse(phone.disk_programs & set(carried))
@@ -185,7 +189,12 @@ class Validation(unittest.TestCase):
 
     def test_disk_names_shipped_apps(self):
         self.assertTrue(self.mutate(lambda c: c['platforms']['phone'].update(disk=['nothing'])))
-        self.assertTrue(self.mutate(lambda c: c['platforms']['phone'].update(disk=['doom'])))
+        self.assertTrue(self.mutate(lambda c: c['platforms']['phone'].update(disk=['quake'])))
+        # The Linux root goes on the disk only where Linux programs run.
+        self.assertTrue(self.mutate(lambda c: c['platforms']['hallow'].update(provides=['files'], disk=['linux-root'],
+                                                                               exceptions={})))
+        self.assertTrue(any('does not provide linux' in p for p in self.mutate(
+            lambda c: c['platforms']['phone'].update(provides=['files', 'touch']))))
 
     def test_valid(self):
         self.assertEqual(self.mutate(lambda c: None), [])
@@ -233,7 +242,10 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
         self.assertIn('oscar-gps', table)
         self.assertIn('--bin', table['oscar-webb3'][0])
         self.assertIn('aarch64-unknown-none', table['oscar-webb3'][0])
-        self.assertIn('oscar-python', unbuilt)
+        # Scripts that build from this tree alone run as their recipes, for the phone's disk.
+        self.assertEqual(table['oscar-python'][0].command[-2:], ['user/python/build.py', 'aarch64'])
+        self.assertEqual(table['oscar-doom'][0].environment, {'DROSS_LINUX_ARCH': 'aarch64'})
+        self.assertEqual(set(unbuilt), {'oscar-browser-window'})
         # Native Quake, one binary per architecture: ship.py runs its build script told the architecture.
         self.assertEqual(table['oscar-quake'][0][1:], ('--arch', 'aarch64'))
         x86, _ = app_catalog.ship_programs('x86_64')
@@ -244,14 +256,14 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
         listed, recipes, grants, environment = ship.image_apps('aarch64')
         self.assertEqual(listed, [e.program for e in app_catalog.platform('phone').entries if e.listed])
         self.assertIn('oscar-gps', listed)
-        self.assertNotIn('six-run', recipes)  # Six's Linux helper: the phone has no Linux root
+        self.assertNotIn('six-run', recipes)  # Six's Linux helper: on the phone's disk, with its Linux root
         self.assertEqual(grants['apps.conf'][1], 'apps')
         self.assertEqual(grants['apps.conf'][0].read_bytes(), app_catalog.apps_conf('phone'))
         self.assertIn('CC_aarch64_unknown_none', environment)
 
     def test_linux_apps_need_linux(self):
         catalog = copy.deepcopy(app_catalog.load())
-        del catalog['platforms']['phone']['exceptions']['doom']
+        catalog['platforms']['aarch64']['provides'].remove('linux')
         self.assertTrue(any('doom needs linux' in p for p in app_catalog.validate(catalog)))
 
     def test_ship_table_builds_before_it_takes(self):
@@ -408,7 +420,8 @@ class Ship(unittest.TestCase):
     def test_a_linux_root_carries_the_catalogs_tools(self):
         self.assertIn('usr/bin/curl', app_catalog.tool_places('deck'))
         self.assertEqual(app_catalog.tool_places('aarch64')['usr/bin/ping'], 'netbox')
-        self.assertEqual(app_catalog.tool_places('phone'), {})
+        # The phone's root is on its disk, with the tools: its image's root needn't carry them.
+        self.assertIn('usr/bin/curl', app_catalog.tool_places('phone'))
         modules = image('aarch64')
         modules['rootfs.tar'] = root(['oscar', 'etc/dross-platform'])
         self.assertIn('the root lacks the tool /usr/bin/curl', app_catalog.check('aarch64', modules))

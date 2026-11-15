@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 
@@ -39,10 +40,10 @@ APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('aarch64')
 # which is an input (browser_input.py).
 SESSION = ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', 'oscar-settingsd', 'oscar-resourced']
 CARGO_APPS = [name for name in RECIPES if name not in SESSION]
-# What the phone keeps on its disk rather than in its image (the catalog's `disk`): the browser and its supervisor. The
-# check puts them there once the machine is up, as ship.py --missing does on a phone; otherwise the bundle carries them.
+# What the phone keeps on its disk rather than in its image (the catalog's `disk`): the browser and its supervisor,
+# Python, and its Linux root with the Linux programs. Once the machine is up, tools/ship.py --missing puts them there
+# over SSH, as a phone's install does after its first boot.
 DISK = sorted(ship.app_catalog.platform('phone').disk_programs)
-DISK_CARGO = {name: ship.tables('aarch64')[0][name] for name in DISK if name not in ship.BUILT_OUTSIDE}
 # The check leaves this program out of the boot image and ships it to the running machine's disk instead, the way
 # tools/ship.py does over SSH: the launcher must find it there and Home must show it.
 SHIPPED = 'oscar-controls'
@@ -72,7 +73,7 @@ def build():
                     '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '-p', 'oscar-settingsd', '-p', 'oscar-resources', '--features',
                     'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native,oscar-ui-native/native,oscar-settingsd/native,'
                     'oscar-resources/native', '--bins'], cwd=ROOT, check=True)
-    for name, (recipe, _) in [*[(n, RECIPES[n]) for n in CARGO_APPS], *DISK_CARGO.items()]:
+    for name, (recipe, _) in [(n, RECIPES[n]) for n in CARGO_APPS]:
         subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release', *recipe],
                        cwd=ROOT, env={**os.environ, **BUILD_ENV}, check=True)
 
@@ -104,15 +105,10 @@ def resources_pack(work):
     return path
 
 
-def disk_program(name, browser):
-    return Path(browser).read_bytes() if name == 'oscar-browser-window' else ship.built(name, None, DESKTOP)
-
-
 def root_archive(work, check, browser):
     """The Unix root: BusyBox and the disk's script from phone/stage_unix.py, as a phone image has them. For the
     check, also the programs to ship and a script that installs them once the machine is up, as tools/ship.py's `put`
-    does: written beside its name, synced, then moved into place. SHIPPED goes as `ship.py PROGRAM` sends it, then
-    DISK as `ship.py --missing` does, skipping what is there already."""
+    does: written beside its name, synced, then moved into place, as `ship.py PROGRAM` sends it."""
     sys.path.insert(0, str(ROOT / 'phone'))
     import stage_unix
     import tarfile, io
@@ -130,20 +126,65 @@ def root_archive(work, check, browser):
                   f'sync && {{ ! test -e {path} || ln -f {path} {path}.prev; }} && mv {new} {path} && sync && '
                   f'echo "ship: installed {SHIPPED}"\n')
         files = [(f'ship/{SHIPPED}', program, 0o644)]
-        for name in DISK:
-            content = disk_program(name, browser)
-            digest = hashlib.sha256(content).hexdigest()
-            path, new = f'{folder}/{name}', f'{folder}/.{name}.new'
-            script += (f'if [ "$(sha256sum {path} 2>/dev/null | cut -d" " -f1)" = {digest} ]; then echo "ship: {name} is there already"; '
-                       f'else cat /ship/{name} > {new} && [ "$(sha256sum {new} | cut -d" " -f1)" = {digest} ] && sync && '
-                       f'mv {new} {path} && sync && echo "ship: installed {name}"; fi\n')
-            files.append((f'ship/{name}', content, 0o644))
         with tarfile.open(archive_path, 'a', format=tarfile.USTAR_FORMAT) as archive:
             for name, content, mode in [*files, ('etc/ship-later.sh', script.encode(), 0o644)]:
                 info = tarfile.TarInfo(name)
                 info.size, info.mode = len(content), mode
                 archive.addfile(info, io.BytesIO(content))
     return archive_path
+
+
+class Shipping(threading.Thread):
+    """tools/ship.py --missing against the running machine, over SSH on its forwarded port, as a phone's install runs it
+    after the first boot from flash: once, which puts what the phone keeps on its disk there, then again, which must
+    find all of it there already. Their output is ship-missing.log and ship-missing-again.log."""
+
+    def __init__(self, port, key, out):
+        super().__init__(daemon=True)
+        self.port, self.key, self.out = port, Path(key), out
+        self.error, self.logs = None, []
+
+    def ssh(self, command, timeout=60):
+        return subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new',
+                               '-o', f'UserKnownHostsFile={self.key.with_name(self.key.name + ".known_hosts")}',
+                               '-o', 'IdentitiesOnly=yes', '-i', str(self.key), '-p', str(self.port), 'root@127.0.0.1', command],
+                              capture_output=True, text=True, timeout=timeout)
+
+    def run(self):
+        try:
+            deadline = time.monotonic() + 180
+            while self.ssh('true').returncode != 0:
+                if time.monotonic() > deadline:
+                    raise RuntimeError('no SSH on the forwarded port within 180 s')
+                time.sleep(3)
+            for name in ['ship-missing.log', 'ship-missing-again.log']:
+                with (self.out / name).open('w') as log:
+                    done = subprocess.run([sys.executable, str(ROOT / 'desktop/tools/ship.py'), '--host', '127.0.0.1',
+                                           '--port', str(self.port), '--key', str(self.key), '--missing'],
+                                          cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, timeout=3600)
+                if done.returncode:
+                    raise RuntimeError(f'ship.py --missing failed; see {self.out / name}')
+                self.logs.append((self.out / name).read_text())
+        except Exception as error:  # noqa: BLE001 - reported by the check that joins this thread
+            self.error = error
+
+    def finished(self, timeout):
+        self.join(timeout)
+        if self.is_alive():
+            raise RuntimeError(f'ship.py --missing did not finish in {timeout} s; see {self.out}/ship-missing.log')
+        if self.error:
+            raise self.error
+        return self.logs
+
+
+# QEMU's key names for what the checks type into a terminal (the US layout the keyboard device reports).
+KEYS = {' ': 'spc', '/': 'slash', '.': 'dot', '-': 'minus', '_': 'shift-minus', '>': 'shift-dot', '(': 'shift-9',
+        ')': 'shift-0', '"': 'shift-apostrophe', ',': 'comma', '=': 'equal', '\n': 'ret'}
+
+
+def typed(qmp, text):
+    for c in text:
+        qmp.key(KEYS.get(c, c.lower() if c.isalnum() and not c.isupper() else f'shift-{c.lower()}'))
 
 
 class Qmp:
@@ -256,7 +297,7 @@ def wait_for(child, log, marker, timeout):
         time.sleep(.1)
 
 
-def check(qmp, out, dimensions, child, scale, cutout, panel):
+def check(qmp, out, dimensions, child, scale, cutout, panel, shipping):
     width,height=dimensions
     lw,lh=width//scale,height//scale
     cw,ch=[-(-n//scale) for n in cutout] if cutout else (0,0)
@@ -346,6 +387,16 @@ def check(qmp, out, dimensions, child, scale, cutout, panel):
         for _ in range(page):
             qmp.tap(*middle(home['forward']),width,height);time.sleep(.2)
         qmp.tap(*middle(home['cells'][slot]),width,height)
+    # What the phone keeps on its disk is there by now, put there by ship.py --missing over SSH: every program once, and
+    # the Linux root, linked in; the second run found all of it there.
+    first,again=shipping.finished(1800)
+    for name in DISK:
+        if f'{name} shipped' not in first or f'{name} is there already' not in again:
+            raise RuntimeError(f'ship.py --missing did not put {name} on the disk once; see {out}')
+    if not re.search(r'Linux root: \d+ of \d+ files shipped',first) or not re.search(r'linux-root: [1-9]\d* links',first):
+        raise RuntimeError(f'ship.py --missing did not put the Linux root on the disk and link it in; see {out}')
+    if not re.search(r'Linux root: all \d+ files are there already',again) or 'linux-root: 0 links' not in again:
+        raise RuntimeError(f'a second ship.py --missing changed the Linux root; see {out}')
     # The program left out of the image is on the disk by now, shipped while the machine ran, and Home has heard.
     wait_for(child,out/'qemu.log',f'ship: installed {SHIPPED}',40)
     log=(out/'qemu.log').read_text(errors='replace')
@@ -402,21 +453,47 @@ def check(qmp, out, dimensions, child, scale, cutout, panel):
     qmp.screen(out,'settings-off',dimensions,panel)
     # The browser and its supervisor, put on the disk once the machine was up (ship.py --missing), open from Home on
     # the CPU (the phone has no GPU for programs) to a blank page.
-    for name in DISK:
-        wait_for(child,out/'qemu.log',f'ship: installed {name}',60)
-    time.sleep(5)
     open_from_home('oscar-browser-window')
     wait_for(child,out/'qemu.log','launcher: started oscar-browser-window supervised',20)
     wait_for(child,out/'qemu.log','browser: load=Complete',60)
     time.sleep(2)
     qmp.screen(out,'browser',dimensions,panel)
+    # The Linux side, from the root on the disk: Terminal runs the root's curl, and its output reaches the user's files.
+    open_from_home('oscar-term')
+    wait_for(child,out/'qemu.log','launcher: started oscar-term from disk',20)
+    time.sleep(3)
+    typed(qmp,'curl --version >/disk/home/terminal.txt\n')
+    time.sleep(3)
+    qmp.screen(out,'terminal',dimensions,panel)
+    said=shipping.ssh('cat /disk/home/terminal.txt').stdout
+    if not said.startswith('curl '):
+        raise RuntimeError(f'Terminal did not run the Linux root\'s curl: {said!r}')
+    # Python, which saves through the file service into the user's files.
+    open_from_home('oscar-python')
+    wait_for(child,out/'qemu.log','launcher: started oscar-python from disk',20)
+    time.sleep(3)
+    typed(qmp,'import oscar\n')
+    time.sleep(1)
+    typed(qmp,'oscar.write("python.txt", "from python")\n')
+    time.sleep(3)
+    qmp.screen(out,'python',dimensions,panel)
+    said=shipping.ssh('cat /disk/home/python.txt').stdout
+    if said!='from python':
+        raise RuntimeError(f'Python did not save into the user\'s files: {said!r}')
+    # Doom, with the IWAD the Linux root's apps' data put into the user's Doom folder.
+    open_from_home('oscar-doom')
+    wait_for(child,out/'qemu.log','Doom: framebuffer',30)
+    time.sleep(3)
+    qmp.screen(out,'doom',dimensions,panel)
     log=(out/'qemu.log').read_text(errors='replace')
     if 'Fake Keyboard' in log:
         raise RuntimeError('a device found by the search reached the log')
     if 'panicked' in log:
         raise RuntimeError('a program panicked')
-    if log.count('launcher: started oscar-controls')!=1 or log.count('launcher: started ')!=5:
+    if log.count('launcher: started oscar-controls')!=1 or log.count('launcher: started ')!=8:
         raise RuntimeError('Home started the wrong program, or one twice')
+    if re.search(r'launcher: oscar-(term|python|doom) \(pid \d+\) ended',log):
+        raise RuntimeError('a program from the disk ended while it was open')
 
 
 def restart_keeps_the_disk(out, accel):
@@ -547,14 +624,15 @@ def main():
                       # The graph's network, which waits for a cable this machine doesn't have.
                       ('unix-netd', UNIX / 'esp/modules/unix-netd'),
                       *[(name, DESKTOP / name) for name in [*SESSION, *[a for a in CARGO_APPS if not (args.check and a == SHIPPED)]]],
-                      *([] if args.check else [(name, args.browser if name == 'oscar-browser-window' else DESKTOP / name)
-                                               for name in DISK]),
                       *([('oscar-inputcheck',DESKTOP/'oscar-inputcheck')] if args.check else []),
                       *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS], ('resources.pack', resources_pack(work)),
                       *[(name, path) for name, (path, _) in GRANTS.items()], ('init.conf', work / 'init.conf')],
              # The phones boot their bundle deflated (phone/build_enchilada.py), so their emulation does too.
              compress=args.device != 'deck')
         qmp_path = Path(sockets) / 'qmp'
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
         display = 'none' if args.check else ('cocoa,zoom-to-fit=on' if platform.system() == 'Darwin' else 'gtk,zoom-to-fit=on')
         command = ['qemu-system-aarch64', '-name', f'Oscar {args.device}', '-machine', 'virt,gic-version=3',
                    '-accel', args.accel+(',thread=multi' if args.accel=='tcg' else ''), '-cpu', 'max' if args.accel == 'tcg' else 'host', '-smp', '4', '-m', '3G',
@@ -563,7 +641,11 @@ def main():
                    '-device', f'virtio-gpu-device,xres={width},yres={height}',
                    '-device', 'virtio-keyboard-device', '-device', 'virtio-tablet-device', '-device', 'virtio-multitouch-device',
                    '-audiodev','none,id=audio0','-display', display, '-serial', f'file:{out}/qemu.log', '-monitor', 'none',
-                   '-qmp', f'unix:{qmp_path},server=on,wait=off', '-nic', 'none', '-no-reboot']
+                   '-qmp', f'unix:{qmp_path},server=on,wait=off', '-nic', 'none',
+                   # A network as a phone's USB cable gives one, with its SSH on a local port: ship.py --missing reaches
+                   # the machine there.
+                   '-netdev', f'user,id=net,hostfwd=tcp:127.0.0.1:{port}-:22', '-device', 'virtio-net-device,netdev=net',
+                   '-no-reboot']
         metadata = {'device': args.device, 'orientation': args.orientation, 'physical': dimensions,
                     'logical': [width // scale, height // scale], 'scale': scale, 'command': command,
                     'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip(),
@@ -593,19 +675,21 @@ def main():
                 wait_for(child, out / 'qemu.log', f'virtiod: display {width}x{height}', 60)
                 wait_for(child, out / 'qemu.log', f'windowd: {width // scale}x{height // scale} scale {scale}', 60)
                 # In the check, what is shipped once the machine is up isn't there yet.
-                wait_for(child, out / 'qemu.log', f'launcher: {len([a for a in APPS if not (args.check and (a == SHIPPED or a in DISK))])} programs', 60)
+                wait_for(child, out / 'qemu.log', f'launcher: {len([a for a in APPS if not ((args.check and a == SHIPPED) or a in DISK)])} programs', 60)
                 qmp = Qmp(qmp_path)
+                shipping = Shipping(port, work / 'phone-client', out)
+                shipping.start()
                 if args.check:
-                    check(qmp, out, dimensions, child,scale,cutout,panel)
+                    check(qmp, out, dimensions, child,scale,cutout,panel,shipping)
                     qmp.close(); qmp = None
                     child.terminate(); child.wait(timeout=10)
                     restart_keeps_the_disk(out, args.accel)
-                    (out / 'PASS').write_text('native scanout, virtual UTF-8 typing, multi-touch Shift, focus revocation, secret input, hide/reopen, Home icons/running/search, app activation, a program shipped to the disk, Settings over Bluetooth, the browser from Home, a restart that leaves the disk clean and keeps it\n')
+                    (out / 'PASS').write_text('native scanout, virtual UTF-8 typing, multi-touch Shift, focus revocation, secret input, hide/reopen, Home icons/running/search, app activation, a program shipped to the disk, ship.py --missing twice (the browser, Python and the Linux root with its programs), Settings over Bluetooth, the browser from Home, Terminal running the root curl, Python saving a file, Doom with the IWAD from the root data, a restart that leaves the disk clean and keeps it\n')
                     print(f'PASS {args.orientation}: {width}x{height}, scale {scale}; {out}', flush=True)
                 else:
                     time.sleep(1)
                     qmp.screen(out, 'desktop', dimensions, panel)
-                    print(f'{args.device} {width}x{height}, scale {scale}. Pull down on Home or press Cmd-Space to search. Close QEMU to stop. Evidence: {out}', flush=True)
+                    print(f'{args.device} {width}x{height}, scale {scale}. Pull down on Home or press Cmd-Space to search. ship.py --missing puts what the phone keeps on its disk there (log: {out}/ship-missing.log). Close QEMU to stop. Evidence: {out}', flush=True)
                     child.wait()
                     if child.returncode != 0:
                         raise RuntimeError(f'QEMU exited {child.returncode}; see {out}')
