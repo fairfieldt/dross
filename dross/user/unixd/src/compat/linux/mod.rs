@@ -506,11 +506,10 @@ mod diag_trace {
     use super::*;
     use core::sync::atomic::{AtomicU64, Ordering};
     static TS_PID: AtomicU64 = AtomicU64::new(0);
-    /// For a receive (TUN writev of joined segments) and a send (TUN read of joined segments): how many seen, the
-    /// state (0 waiting, 1 recording, 2 done), and when recording began.
-    static COUNT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    static STATE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    static START: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    /// 0 waiting, 1 recording, 2 done.
+    static STATE: AtomicU64 = AtomicU64::new(0);
+    static START: AtomicU64 = AtomicU64::new(0);
     static EVENTS: Mutex<Vec<(u32, u16, u64, u64)>> = Mutex::new(Vec::new());
     pub fn tracing(p: &Process) -> bool {
         let pid = p.pid() as u64;
@@ -518,49 +517,40 @@ mod diag_trace {
         if ts == 0 && p.linux.is_some() {
             if unix::state(p).cmdline.lock().starts_with(b"/oscar/bin/tailscaled\0") {
                 TS_PID.store(pid, Ordering::Relaxed);
-                return true;
+                return STATE.load(Ordering::Relaxed) < 2;
             }
             return false;
         }
-        pid == ts && (STATE[0].load(Ordering::Relaxed) < 2 || STATE[1].load(Ordering::Relaxed) < 2)
+        pid == ts && STATE.load(Ordering::Relaxed) < 2
     }
-    pub fn record(tid: u32, n: u64, start: u64, end: u64, a: [u64; 6], r: &R) {
-        let joined = matches!(r, Ok(v) if *v > 8192);
-        let kind = match n {
-            20 if a[2] >= 2 => Some(0),
-            0 if joined => Some(1),
-            _ => None,
-        };
-        // One recording at a time: the second waits for the first to finish.
-        let busy = |k: usize| STATE[1 - k].load(Ordering::Relaxed) == 1;
-        if let Some(k) = kind {
-            let threshold = if k == 0 { 20000 } else { 3000 };
-            if STATE[k].load(Ordering::Relaxed) == 0 && !busy(k) && COUNT[k].fetch_add(1, Ordering::Relaxed) >= threshold
-                && STATE[k].compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok()
-            {
-                START[k].store(end, Ordering::Relaxed);
-                return;
-            }
-        }
-        for k in 0..2 {
-            if STATE[k].load(Ordering::Relaxed) != 1 {
-                continue;
-            }
-            let mut events = EVENTS.lock();
-            events.push((tid, n as u16, start, end));
-            if end.saturating_sub(START[k].load(Ordering::Relaxed)) > 300_000_000 || events.len() > 200_000 {
-                if STATE[k].compare_exchange(1, 2, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-                    let all = core::mem::take(&mut *events);
-                    drop(events);
-                    report(if k == 0 { "receive" } else { "send" }, all);
+    pub fn record(tid: u32, n: u64, start: u64, end: u64, a: [u64; 6]) {
+        match STATE.load(Ordering::Relaxed) {
+            0 => {
+                // A big TUN writev is a receive's GRO'd segments; start once 52000 have gone (mid iperf3 -R).
+                if n == 20 && a[2] >= 2 && WRITES.fetch_add(1, Ordering::Relaxed) == 52000
+                    && STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+                {
+                    START.store(end, Ordering::Relaxed);
                 }
             }
+            1 => {
+                let mut events = EVENTS.lock();
+                events.push((tid, n as u16, start, end));
+                if end.saturating_sub(START.load(Ordering::Relaxed)) > 300_000_000 || events.len() > 200_000 {
+                    if STATE.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                        let all = core::mem::take(&mut *events);
+                        drop(events);
+                        report(all);
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    fn report(what: &str, mut all: Vec<(u32, u16, u64, u64)>) {
+    fn report(mut all: Vec<(u32, u16, u64, u64)>) {
         all.sort_by_key(|e| (e.0, e.2));
         let mut i = 0;
-        crate::println!("unixd: TRACE {what}: {} calls over 300 ms", all.len());
+        crate::println!("unixd: TRACE {} calls over 300 ms", all.len());
         while i < all.len() {
             let tid = all[i].0;
             let mut j = i;
@@ -568,6 +558,7 @@ mod diag_trace {
             let calls = &all[i..j];
             let inside: u64 = calls.iter().map(|e| e.3 - e.2).sum();
             let between: u64 = calls.windows(2).map(|w| w[1].2.saturating_sub(w[0].3)).sum();
+            // Time between a call's end and the next start on this thread, by the call it followed.
             let mut by: Vec<(u16, u64, u64, u64)> = Vec::new(); // n, count, inside, gap after
             for (k, e) in calls.iter().enumerate() {
                 let gap = calls.get(k + 1).map_or(0, |next| next.2.saturating_sub(e.3));
@@ -577,8 +568,8 @@ mod diag_trace {
                 }
             }
             by.sort_by_key(|b| core::cmp::Reverse(b.2 + b.3));
-            let mut line = alloc::format!("unixd: TRACE {what} tid {tid}: {} calls, {} us in, {} us between |", calls.len(), inside / 1000, between / 1000);
-            for b in by.iter().take(10) {
+            let mut line = alloc::format!("unixd: TRACE tid {tid}: {} calls, {} us in, {} us between |", calls.len(), inside / 1000, between / 1000);
+            for b in by.iter().take(8) {
                 line.push_str(&alloc::format!(" {}x{} in {} after {}", b.0, b.1, b.2 / 1000, b.3 / 1000));
             }
             if calls.len() >= 20 {
@@ -604,7 +595,7 @@ pub fn syscall(f: &mut Frame) -> u64 {
         None => dispatch(&p, f, n, a),
     };
     if traced {
-        diag_trace::record(sched::current().tid, n, started, time::now_ns(), a, &r);
+        diag_trace::record(sched::current().tid, n, started, time::now_ns(), a);
     }
 
     if TRACE {
