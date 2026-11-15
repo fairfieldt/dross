@@ -22,6 +22,10 @@ A driver or service that must be replaceable runs from an init `service` line (u
   original. A move-only grant (`@!NAME=`) cannot belong to a service; init refuses the line.
 - When the process exits, for any reason, init starts it again with the same grants; a run that ends within
   five seconds of starting waits five seconds first.
+- A service is named after its program, or `%service=NAME` (not passed on) where one program runs on several
+  lines (apple-usbd's PD watcher and two ports). initctl and the log use that name; the shipped build stays the
+  program's, and `initctl restart PROGRAM` restarts every line running it. init_conf_check refuses two service
+  lines with one name.
 - A new build at `/tmp/services/NAME` (or `%shipped=PATH`) replaces the running one at `initctl restart NAME`,
   which `ship.py --restart` runs after writing the file: init asks the program to stop and starts the file. Init
   looks at the shipped path only when it starts a run, so an idle machine has no timer for it; it tells builds
@@ -55,6 +59,14 @@ The driver side is `dross_rt::service::Service` (user/rt/src/service.rs).
   init passes exactly that message to the next run on `service/handoff` (`Service::handoff()`). Handles in a
   handoff keep their objects alive across the gap: a DMA domain handle keeps the domain and every page it maps
   pinned, so the device can keep using them.
+- **A handoff is whole or nothing.** `Service::stopped` refuses (AccessDenied, with a log line) if any handle
+  cannot be transferred, and sends nothing; the run then exits and the next starts cold. Build handoffs with
+  `service::Writer::default()`: its header counts the handles and each handle's object kind and rights are
+  recorded beside it. `Reader` refuses the whole handoff if the count differs, and any handle whose kind or
+  rights differ from the record (`handle_of(kind, rights)` also checks what the caller expects), so a missing
+  handle can never shift the next one into its place. A handoff that arrived in part is dropped. A handoff
+  without the header (an older build's, or a `Writer` made by hand) is read as written, unchecked; a driver
+  should use `Writer::default()`.
 - A handoff may carry up to 16384 handles (CHANNEL_DEPTH x MSG_HANDLES). Beyond one message's 64,
   `Service::stopped` sends them on a channel of their own and `Service::handoff` gathers them back; init passes
   the first message on unchanged.
@@ -115,18 +127,44 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
 
 ### 4. Clients reconnect
 
+- **A run is never mistaken for the last one.** Init numbers a service's runs from 1 (`service-start`) and never
+  reuses a number within a boot. Anything a provider hands its clients with a generation or epoch (a disk, a DMA
+  or shared-memory window, a session) carries one made with `Service::generation(local)`, the run number above
+  the provider's own count, so a restarted provider can never repeat a number its client already holds. A client
+  that sees the generation change remounts or maps again and drops what it cached; it never keeps using a window
+  from the old run. A provider that hands its window over to the next run (as apple-usbd's disk window now is)
+  still reports the new run's generation. This is the gap that wrote zeros to hallow's data disk in run 252: a
+  restarted apple-usbd counted its disk generation from 1 again, so fsd kept writing into the dead run's window.
+
 - **Channels init wired** (`@x=channel`) stay open across a restart, because init holds the original end. The
   peer sees no disconnect. Protocols must therefore let a new run reset its peer: the provider sends a reset
   (its `service-start` or an equivalent) first on each start, and the client drops state tied to the old run
   (in-flight requests, cached objects). #2046's tray does this ("clear" on each start).
 - **Broker connections.** A provider re-registers its names on each start through
   `directory::Client::resumed` on the admin view init kept; the broker replaces the old registration. Client
-  channels that came from an offer die with the old provider: the client sees `PeerClosed` and must connect
-  again through its view, with bounded retries, and redo its session setup. Today no client does: fsd on a dead
-  block channel, netd on a dead link, Mesa's gpud_drm, windowd's present, touch-seat's keys and oscar-gps all
-  treat it as fatal. Each client of a restartable provider needs that reconnect.
-- **netd's links** must re-attach a new OETH channel from a restarted NIC driver (unix/ethernet/PROTOCOL.md
-  already says the supervisor gives a fresh capability).
+  channels that came from an offer die with the old provider: the client sees `PeerClosed` and connects again
+  through its view with `dross_rt::reconnect::Provider` (user/rt/src/reconnect.rs). It retries only the broker's
+  UNAVAILABLE and a full view, within a bound (15 s by default), and says whether the connection reached a new run
+  (the broker's `instance` changed), so the client redoes its session setup and drops what it held. It never
+  resends a request whose outcome it didn't learn, unless the request is safe to repeat against a new run.
+  - fsd's disk through the broker (the phone's `block/userdata`) connects again, asks the new run for its window
+    and mounts afresh (aarch64/test-virtio.py `provider-restart`, mode `broker`).
+  - `location/control`: oscar-gps uses `oscar_location_control::client::Client::reconnecting` on a view the
+    launcher gives it as `location-view` (test-virtio `location-restart`: a status every 100 ms across a restart
+    of phone-modemd's fake backend, none failed). The broker serves 32 views in all (`schema::MAX_VIEWS`), so the
+    launcher gives an app a view only for a reach whose client reconnects: location so far.
+- **Init-wired clients** need no reconnect, only the new run's first message:
+  - netd: a restarted NIC driver sends its Info first, and netd takes the same MAC and MTU as the same link again
+    (test-virtio `network-restart`: 16 MiB over one TCP connection across a restart of the link's provider, and
+    hallow's Wi-Fi owner on #283).
+  - fsd on apple-usbd, apple-ans or virtiod: a new generation, or ESTALE (test-virtio `provider-restart`).
+  - touch-seat's keys: a new run's first record (sequence 1 under a new epoch) starts the keys over, releasing what
+    the old run held (phone/buttonsbridge tests). phone-buttonsd is still a `native` line.
+  - windowd's scanout on hallow: apple-dcpd hands its session over, so windowd sees no change (hallow, 2026-11-13).
+- **Not yet:** gpud is not a `service` on the Mac Pro, the Deck or the Unmatched, so Mesa's gpud_drm and the
+  Unmatched's Cedar `present` channel can't outlive it. When it can restart, the client can't replay Mesa's
+  objects: it must report the device lost (VK_ERROR_DEVICE_LOST) and let the app make them again, as native-agx
+  does through its factory.
 
 ### 5. Developer entry point: `ship.py --restart NAME`
 
@@ -185,6 +223,20 @@ native program and resets the guest through powerd's route and the kernel while 
 - **Firmware one-shots with no stop.** The phones' modem and Wi-Fi (TZ-authenticated, cannot be stopped), the
   Adreno ZAP, acpid's `_INI`/`_REG`, and the Deck's PSP: these restart only by handing the running session over
   (section 2), never by starting the hardware twice.
+
+## Status on hardware
+
+hallow, integration ab8ab407 (2026-11-14, `initctl list` and the kernel log, run 251):
+- Started as `service` lines: apple-watchdog, apple-smc, powerd, apple-pmgr, apple-pinctrl, dross-speaker-model,
+  apple-audio, logd, apple-pcie-link (Wi-Fi), apple-aop, apple-agxd, apple-dcpd, apple-isp, apple-ans,
+  camera-check, oscar-launcher, oscar-tray, boot-update. Still `native`: apple-usbd (waits for `%service=`
+  lines), apple-mtp, fsd, unix-netd, oscar-session.
+- Every capsule was replayable: no "cannot duplicate" line at boot.
+- Proven on hardware: apple-dcpd handing its session to a shipped build three times (results/driver-restart/
+  hallow-dcpd-1); logd keeping the previous boots (kernel.1.log held the last boot from record 0 to its end);
+  the batched PCIe DMA checks (Wi-Fi's DMA CREATE 64 ms to 14 ms).
+- Not yet proven on hardware: a crash restart with no handoff of a DMA master (the PCIe view's release is
+  #2023's next test), `initctl reset` through the real SMC, pcid's release between runs (x86).
 
 ## The audit
 

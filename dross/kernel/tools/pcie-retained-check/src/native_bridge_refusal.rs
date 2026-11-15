@@ -19,6 +19,9 @@ pub(crate) mod irq {
         ARMS.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+    pub fn renew_pcie(_: &crate::board::aic_bindings::Scope) -> Result<(), Error> {
+        Err(Error::NotSupported)
+    }
 }
 pub(crate) mod time {
     pub fn now_ns() -> u64 {
@@ -42,6 +45,9 @@ mod carrier {
             QUALIFIES.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+        fn reopen(&self) -> bool {
+            false
+        }
     }
     static FAULT: Once<LegacyFaultStub> = Once::new();
     struct ColdStub;
@@ -62,6 +68,11 @@ mod carrier {
     static GROUP: Once<owner::Group<Native>> = Once::new();
     fn report(_: &str, _: Error, _: crate::trace::Trace) {
         REPORTS.fetch_add(1, Ordering::SeqCst);
+    }
+    fn release_line(_: Result<owner::Released, Error>) {}
+    fn reset_lines(_: &policy::ResetLog) {}
+    fn signal_dependent() -> bool {
+        false
     }
     // Both complete bodies come verbatim from pcie_dma/native.rs at build time.
     include!(concat!(env!("OUT_DIR"), "/native-surface.rs"));

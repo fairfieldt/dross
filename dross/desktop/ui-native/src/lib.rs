@@ -154,6 +154,8 @@ impl Backend for WindowBackend {
                 Ok(Some(WindowEvent::PopupDismissed)) => {
                     return Ok(Some(BackendEvent::PopupDismissed));
                 }
+                // The size it was given is the window's from the start, and a lowered minimum needs nothing.
+                Ok(Some(WindowEvent::Adjusted { .. })) => {}
                 Err(Error::ShouldWait | Error::TimedOut) => return Ok(None),
                 Err(Error::PeerClosed) => return Err(BackendError::Disconnected),
                 Err(_) => return Err(BackendError::Protocol),

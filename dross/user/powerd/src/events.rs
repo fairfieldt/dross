@@ -125,6 +125,9 @@ pub struct Cache {
     terminal: Option<Availability>,
     last_now: Option<u64>,
     failed: Option<Fault>,
+    /// The last revision a previous run of powerd published: this run's first is above it, so a client's watch
+    /// handed over with its connection (after_revision) is never ahead of the events it waits for.
+    floor: u64,
 }
 impl Default for Cache {
     fn default() -> Self {
@@ -139,6 +142,17 @@ impl Cache {
             terminal: None,
             last_now: None,
             failed: None,
+            floor: 0,
+        }
+    }
+    /// The newest revision published so far (0 before the first), for a restart handoff.
+    pub fn revision(&self) -> u64 {
+        self.current.map_or(self.floor, |e| e.revision)
+    }
+    /// Continues a previous run's numbering: the next event is above `revision`.
+    pub fn resume_from(&mut self, revision: u64) {
+        if self.current.is_none() {
+            self.floor = revision;
         }
     }
     pub fn invalid_source(&self) -> bool {
@@ -208,7 +222,7 @@ impl Cache {
                 return Ok(current);
             }
         }
-        let revision = match self.current.map_or(Some(1), |e| e.revision.checked_add(1)) {
+        let revision = match self.current.map_or(self.floor.checked_add(1), |e| e.revision.checked_add(1)) {
             Some(revision) => revision,
             None => {
                 self.failed = Some(Fault::Exhausted);
@@ -239,6 +253,17 @@ mod tests {
             finished_ns: now,
             ..Snapshot::default()
         }
+    }
+    #[test]
+    fn a_restarted_run_numbers_its_events_above_the_previous_runs() {
+        let mut cache = Cache::new();
+        assert_eq!(cache.revision(), 0);
+        cache.resume_from(41);
+        assert_eq!(cache.revision(), 41);
+        let first = cache.update(Input::Snapshot(sample(1, 3, true)), 3).unwrap();
+        assert_eq!(first.revision, 42);
+        cache.resume_from(7);
+        assert_eq!(cache.update(Input::Snapshot(sample(2, 4, false)), 4).unwrap().revision, 43);
     }
     #[test]
     fn repeated_queries_do_not_refresh_or_emit_and_real_batches_coalesce() {

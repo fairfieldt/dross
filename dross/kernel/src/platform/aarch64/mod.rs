@@ -3,6 +3,7 @@ mod board;
 mod devices;
 mod map;
 mod watchdog;
+pub(crate) mod cpufreq;
 #[cfg(feature = "apple-restart-qualification")]
 mod restart_qualification;
 mod qcom;
@@ -30,6 +31,7 @@ pub(crate) fn adsp_inventory_mmio_owned(base: u64, bytes: u64) -> bool {
     qcom_adsp_inventory::kernel_mmio_owned(base, bytes)
 }
 pub(crate) mod qcom_pmic;
+mod qcom_custody;
 mod qcom_mss_staging;
 mod qcom_mss_session;
 pub(crate) use qcom_mss_session::wlfw as qcom_wlfw;
@@ -61,6 +63,7 @@ mod audio_jack;
 mod aop;
 pub(crate) mod audio_cutoff;
 mod pinctrl;
+mod typec;
 mod pcie_link_inventory;
 mod pcie_link;
 pub(crate) mod pcie_dma;

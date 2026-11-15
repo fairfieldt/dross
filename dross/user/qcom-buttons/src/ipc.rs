@@ -205,6 +205,20 @@ impl Receiver {
         }
     }
 
+    /// Whether `bytes` is the first record of a new run of the worker: sequence 1 under an epoch other than the one
+    /// this receiver has (a restarted worker takes a new epoch from its start time). Only after a first record.
+    pub fn restarts(&self, bytes: &[u8]) -> bool {
+        self.last != 0 && Record::decode(bytes).is_ok_and(|r| r.sequence == 1 && r.epoch != self.epoch)
+    }
+
+    /// A new run of the worker: what the old one held is released (as `abandon` gives it), and the next record must be
+    /// the new run's first. The slider state stays until the new run's seed replaces it.
+    pub fn restart(&mut self) -> Output {
+        let released = self.abandon();
+        *self = Self { slider: self.slider, ..Self::default() };
+        released
+    }
+
     /// The last slider state accepted.
     pub fn slider(&self) -> Option<SliderState> {
         self.slider

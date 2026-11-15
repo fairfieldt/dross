@@ -21,6 +21,7 @@ from fetch_git import fetch as fetch_git
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
 import desktop_graph
+from local_inputs import refuse_external
 # rv64 is on sys.path for the shared bundle packer, but has a different
 # fetch_tools module. Bind this profile to its own pinned architecture even if
 # another builder has already imported the unqualified module name.
@@ -45,10 +46,17 @@ def main():
     args = parser.parse_args()
     if bool(args.browser) != bool(args.browser_roots):
         parser.error('--browser and --browser-roots go together')
+    # Every hallow image carries the whole catalog: its base is never built without the browser.
+    if args.platform == 'hallow' and not args.browser:
+        parser.error('a hallow base carries the whole catalog: give --browser ELF (desktop/browser/tools/build-m2.py '
+                     '--bin oscar-browser-window) and --browser-roots PEM')
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
         parser.error('--source-sha must be a full lowercase Git SHA')
     if not os.environ.get('MESA') or not os.environ.get('QUAKE_DATA'):
         parser.error('set MESA to the AArch64 Mesa install and QUAKE_DATA to the folder containing pak0.pak')
+    for what, path in [('MESA', os.environ['MESA']), ('QUAKE_DATA', os.environ['QUAKE_DATA']), ('--browser', args.browser),
+                       ('--browser-roots', args.browser_roots)]:
+        refuse_external(path, what)
     mesa = Path(os.environ['MESA']).resolve()
     quake = Path(os.environ['QUAKE_DATA']).resolve()
     for path in [mesa / 'usr/include/EGL/egl.h', mesa / 'usr/lib/libEGL.so.1', quake / 'pak0.pak']:
@@ -92,15 +100,14 @@ def main():
     run(['sh', 'desktop/fonts/fetch.sh'])
     native = ROOT / 'target/aarch64-unknown-none/release'
     desktop = ROOT / 'desktop/target/aarch64-unknown-none/release'
-    fonts, font_args = desktop_graph.fonts()
     browser_assets = ({'tls-roots.pem': args.browser_roots, 'NotoSans-Regular.ttf': ROOT / 'desktop/fonts/NotoSans-Regular.ttf',
                        'NotoSans-Bold.ttf': ROOT / 'desktop/fonts/NotoSans-Bold.ttf'} if args.browser else {})
     browser = desktop_graph.browser_words({n: p.read_bytes() for n, p in browser_assets.items()}) if args.browser else ''
     # The one desktop graph, with this platform's devices (desktop/oscar/platforms/aarch64.toml).
     inputs = {'browser'} if args.browser else set()
-    conf = desktop_graph.init_conf('aarch64', source_sha=args.source_sha, fonts=font_args, inputs=inputs,
+    conf = desktop_graph.init_conf('aarch64', source_sha=args.source_sha, inputs=inputs,
                                    features={'browser'} if args.browser else set(), launcher_extra=browser.strip(),
-                                   catalog=args.platform)
+                                   catalog=args.platform, packs=True)
     if display:
         conf = phone_configuration(conf, display)
         conf = conf.replace('require fsready 60000 7265616479\n',
@@ -150,18 +157,25 @@ def main():
         archive.addfile(entry, io.BytesIO(identity))
         # The shell's `open APP`: the user's session starts it (desktop/oscar/open.sh, unixd's /dev/open/APP).
         archive.add(ROOT / 'desktop/oscar/open.sh', arcname='usr/bin/open')
+        # SSH whenever the network can take it, started before the disk is waited for (desktop_graph).
+        archive.add(ROOT / 'desktop/oscar/sshd-loop.sh', arcname='etc/sshd-loop.sh')
+        archive.add(ROOT / 'desktop/oscar/booted-ok.sh', arcname='etc/booted-ok.sh')
+        archive.add(ROOT / 'desktop/oscar/close.sh', arcname='usr/bin/close')
         for name, path in desktop_graph.unix_tools('aarch64', out).items():
             archive.add(path, arcname=name)
         state = tarfile.TarInfo('var/lib/tailscale')
         state.type = tarfile.SYMTYPE
-        state.linkname = '/disk/.tailscale'
+        state.linkname = desktop_graph.tailscale_state(args.platform)
         state.mode = 0o777
         archive.addfile(state)
         for name in ['freedoom1.wad', 'COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
             archive.add(ROOT / 'desktop/target/freedoom' / name,
                         arcname=name if name.endswith('.wad') else 'usr/share/licenses/freedoom/' + name)
-        for font in fonts:
-            archive.add(font, arcname='usr/share/fonts/' + font.name)
+        # The fonts, once: one pack the launcher and the tray are given.
+        fonts = desktop_graph.fonts_pack()
+        entry = tarfile.TarInfo(desktop_graph.FONTS_PACK)
+        entry.mode, entry.size = 0o644, len(fonts)
+        archive.addfile(entry, io.BytesIO(fonts))
         archive.add(mesa / 'usr/lib', arcname='usr/lib',
                     filter=lambda member: None if git_manifest and member.name in git_manifest['files'] and not member.isdir() else member)
         if git_archive:
@@ -193,6 +207,12 @@ def main():
     modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'), ('apps.conf', apps_conf)]
     modules += sorted(shipped.grant_files.items())
     modules += [(name, Path(path).resolve()) for name, path in browser_assets.items()]
+    # The launcher's programs as one pack (desktop_graph.launcher_packs), in place of a module each.
+    packed = desktop_graph.launcher_packs(args.platform, dict(modules), inputs)
+    name = desktop_graph.PROGRAMS_PACK
+    (out / name).write_bytes(packed[name])
+    packed[name] = out / name
+    modules = list(packed.items())
     pack(out / 'desktop.bundle', modules)
     shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')
     disk = out / 'data.img'

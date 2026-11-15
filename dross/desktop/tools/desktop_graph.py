@@ -13,7 +13,9 @@ The Linux side sees the data disk at /disk, so the user's files are /disk/home a
 from pathlib import Path
 import hashlib
 import json
+import time
 import os
+import re
 import subprocess
 import tomllib
 
@@ -24,16 +26,26 @@ PLATFORMS = app_catalog.DESKTOP / 'oscar/platforms'
 FILES_ROOT, PROGRAMS_ROOT = '/home', '/oscar'
 # The kernel log of this boot and the three before it (unix/probe/logd.c), on the data disk.
 LOG_ROOT = '/log'
-READY = 'require fsready 60000 7265616479'
+# The data disk is waited for, not required: a failed disk leaves the machine up and reachable over SSH, with the
+# error in the log, rather than stopping the boot (and resetting) with nothing to read.
+READY = 'wait fsready 60000'
 # A launcher stop waits up to 20 s for a Quake session's supervisor; init gives it this long.
 LAUNCHER_STOP_MS = 25000
 # Words a platform or feature group may add to the graph's lines, and its own lines by where they go.
-WORDS = ('broker', 'rules', 'tray-rules', 'fsd', 'netd', 'session', 'launcher', 'tray')
-# drivers: before the disk and network; services: once the disk is ready, before the network is waited for;
-# late: after SSH, before the session; after-session; end: how the session ends.
-LINES = ('channels', 'drivers', 'services', 'late', 'after-session', 'end')
+WORDS = ('broker', 'rules', 'tray-rules', 'settingsd-rules', 'fsd', 'netd', 'session', 'launcher', 'tray', 'settingsd')
+# drivers: before the disk and network; disks: right after the data disk's fsd, before SSH, for another disk's server
+# (one that serves a Unix mount must run before anything can touch that mount: a lookup there would wait on it, and
+# init's own file lookups with it); services: once the disk has been waited for, before the network is;
+# late: after the network wait, before the session; after-session; end: how the session ends. SSH starts before the
+# disk is waited for, and neither the disk nor the network stops the boot.
+LINES = ('channels', 'drivers', 'disks', 'services', 'late', 'after-session', 'end')
 # `requires` enables other groups with this one; `add.PROGRAM` appends words to the line that starts PROGRAM.
-KEYS = set(WORDS) | set(LINES) | {'requires', 'add'}
+# `tailscale-state`: where tailscaled keeps the node's keys, if not the data disk (TAILSCALE_STATE).
+# `settings-store`: a system disk's fsd keeps settingsd's private `settings` store, so the data disk's doesn't.
+KEYS = set(WORDS) | set(LINES) | {'requires', 'add', 'tailscale-state', 'settings-store'}
+# settingsd's private store on the data disk, beside the user's files and hidden from them, where no system disk keeps it.
+SETTINGS_ROOT = '/settings'
+TAILSCALE_STATE = '/disk/.tailscale'
 # The graph's own features, which a platform describes rather than spells out:
 #   gpu: the platform's GPU driver, and a connection to it for the launcher;
 #   gpu-session: the session composes on the GPU (oscar-windowd-gpu), with a connection of its own;
@@ -46,11 +58,83 @@ GRAPH_FEATURES = {'gpu', 'gpu-session', 'vulkan-driver', 'touch'}
 GPU_KEYS = {'driver', 'driver-slot', 'channels', 'client', 'channel', 'serve', 'vulkan-driver', 'session', 'launcher'}
 
 
-def fonts():
-    """The fonts every image carries, and the launcher's and tray's grants for them (file/NAME from /usr/share/fonts)."""
-    directory = app_catalog.DESKTOP / 'fonts'
-    found = sorted(directory.glob('*.ttf')) + sorted(directory.glob('*.otf')) + sorted((directory / 'cjk').glob('*.otf'))
-    return found, ' '.join(f'@/usr/share/fonts/{p.name}=file/{p.name}' for p in found)
+# Packs (desktop/core pack): the image's catalog programs as one boot module, and its fonts as one file in its root, so
+# a bootstrap message carries one handle for each however many there are. The fonts pack is the only copy of the fonts
+# an image carries; the launcher and the tray are given it.
+PROGRAMS_PACK = 'launcher-programs.pack'
+PACK_WORDS = f'@module/{PROGRAMS_PACK}=programs-pack'
+FONTS_PACK = 'usr/share/fonts/fonts.pack'
+FONTS_GRANT = f'@/{FONTS_PACK}=fonts-pack'
+
+
+def pack(files):
+    """{name: bytes} as one pack: DROSSPK1, a u32 count, then each name's u32 length, the name, and its u64 offset and
+    size; the files follow, in order."""
+    table = sum(20 + len(name.encode()) for name in files)
+    header, data, offset = bytearray(b'DROSSPK1' + len(files).to_bytes(4, 'little')), bytearray(), 12 + table
+    for name, content in files.items():
+        encoded = name.encode()
+        header += len(encoded).to_bytes(4, 'little') + encoded + offset.to_bytes(8, 'little') + len(content).to_bytes(8, 'little')
+        offset += len(content)
+        data += content
+    return bytes(header + data)
+
+
+def unpack(blob):
+    """A pack's {name: bytes}."""
+    if blob[:8] != b'DROSSPK1':
+        raise ValueError('not a launcher pack')
+    count, at, files = int.from_bytes(blob[8:12], 'little'), 12, {}
+    for _ in range(count):
+        length = int.from_bytes(blob[at:at + 4], 'little')
+        name = blob[at + 4:at + 4 + length].decode()
+        offset = int.from_bytes(blob[at + 4 + length:at + 12 + length], 'little')
+        size = int.from_bytes(blob[at + 12 + length:at + 20 + length], 'little')
+        files[name] = blob[offset:offset + size]
+        at += 20 + length
+    return files
+
+
+def packed_program(data):
+    """A program as a launcher pack carries it: an executable stripped of symbols and debug sections, and a static
+    AArch64 or RISC-V one also cut to the bytes it loads (rv64/module.py compact), as its own module would be. Anything
+    else goes as it is."""
+    import sys
+    sys.path.insert(0, str(app_catalog.DROSS / 'rv64'))
+    import ship
+    from module import compact
+    data = bytes(data)
+    if len(data) < 64 or data[:4] != b'\x7fELF':
+        return data
+    data = ship.stripped(data)
+    try:
+        return compact(data)
+    except ValueError:
+        return data
+
+
+def launcher_packs(name, modules, inputs=(), catalog=None):
+    """An image's modules with the launcher's programs pack: every catalog program it lists for `name` (and its helpers)
+    moved from its own module into launcher-programs.pack. `modules` maps a module name to its bytes or a path; a pack
+    already there is folded in first, so a builder adding programs repacks."""
+    def content(value):
+        return value if isinstance(value, (bytes, bytearray)) else Path(value).read_bytes()
+    modules = dict(modules)
+    programs = unpack(content(modules.pop(PROGRAMS_PACK))) if PROGRAMS_PACK in modules else {}
+    shipped = app_catalog.platform(catalog or name, inputs)
+    unlisted = {e.program for e in shipped.entries if not e.listed}
+    for program in sorted(shipped.programs - unlisted):
+        if program in modules:
+            programs[program] = content(modules.pop(program))
+    # The pack goes through the boot loader with the rest of the bundle, so it holds only what each program loads.
+    modules[PROGRAMS_PACK] = pack({name: packed_program(data) for name, data in sorted(programs.items())})
+    return modules
+
+
+def fonts_pack():
+    """Every font an image carries (ship.FONTS) as one pack, for FONTS_PACK in its root."""
+    import ship
+    return pack({path.name: path.read_bytes() for path in ship.FONTS})
 
 
 # What the browser is given besides its program: read-only assets the launcher hands it, checked against their lengths
@@ -76,7 +160,7 @@ def platform_data(name):
     if not path.is_file():
         raise ValueError(f'{name}: no desktop/oscar/platforms/{name}.toml')
     data = tomllib.loads(path.read_text())
-    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey', 'disk', 'network-optional', 'disk-optional'}
+    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey', 'boot-staging', 'disk', 'network-optional'}
     unknown |= {f'gpu.{key}' for key in set(data.get('gpu', {})) - GPU_KEYS}
     for group in [data.get('base', {}), *data.get('features', {}).values()]:
         unknown |= set(group) - KEYS
@@ -90,7 +174,6 @@ def touch_group(data):
     touch = data.get('touch', {})
     return {'channels': ['channel keyboard'],
             'session': joined('@keyboard=client/keyboard %mobile=1', touch.get('session', '')),
-            'launcher': joined('%touch=1', touch.get('launcher', '')),
             'after-session': [joined('native oscar-keyboard @keyboard=window', touch.get('keyboard', ''))]}
 
 
@@ -137,6 +220,13 @@ def groups(data, features, values=None):
             + [group for name, group in available.items() if name in enabled])
 
 
+def tailscale_state(name, features=()):
+    """Where /var/lib/tailscale leads on the platform with these features: a system disk's folder if one of its groups
+    names one (`tailscale-state`), so the tailnet needs no data disk, else the data disk's .tailscale."""
+    return next((group['tailscale-state'] for group in reversed(groups(platform_data(name), features))
+                 if 'tailscale-state' in group), TAILSCALE_STATE)
+
+
 def program(line):
     """The program a line starts, by name: `native /usr/lib/dross/modules/apple-smc ...` is apple-smc."""
     words = line.split()
@@ -179,16 +269,38 @@ def overriding(line):
     return ' '.join(w for i, w in enumerate(words) if not (w.startswith('%') and '=' in w and keys[w.split('=', 1)[0]] != i))
 
 
+def senders(conf):
+    """`channel NAME +K` in a feature: K more senders on the platform's `channel NAME N` (init hands a channel's
+    sender ends out first and its receiver last, so the count must match the lines that send on it)."""
+    extra = {}
+    for line in conf:
+        found = re.fullmatch(r'channel (\S+) \+(\d+)', line)
+        if found:
+            extra[found[1]] = extra.get(found[1], 0) + int(found[2])
+    out = []
+    for line in conf:
+        if re.fullmatch(r'channel \S+ \+\d+', line):
+            continue
+        found = re.fullmatch(r'channel (\S+)(?: (\d+))?', line)
+        if found and found[1] in extra:
+            line = f'channel {found[1]} {int(found[2] or 1) + extra.pop(found[1])}'
+        out.append(line)
+    if extra:
+        raise ValueError(f'more senders for channels the platform has no line for: {sorted(extra)}')
+    return out
+
+
 def joined(*parts):
     return ' '.join(part for part in parts if part)
 
 
 def unix_tools(arch, out):
     """The desktop's own Linux programs every image's root carries, built for `arch`: {path in the root: file}. logd
-    keeps the kernel log on the disk; initctl is init's control from a root shell (/dev/initctl)."""
+    keeps the kernel log on the disk; initctl is init's control from a root shell (/dev/initctl); settings reads and
+    changes the desktop's settings (/dev/settings)."""
     root = app_catalog.DESKTOP.parent
     tools = {}
-    for tool in ['logd', 'initctl']:
+    for tool in ['logd', 'initctl', 'settings']:
         target = Path(out) / tool
         subprocess.run([str(root / 'unix/cc'), '-O2', '-static', str(root / f'unix/probe/{tool}.c'), '-o', str(target)],
                        env=dict(os.environ, DROSS_LINUX_ARCH=arch), check=True)
@@ -196,12 +308,10 @@ def unix_tools(arch, out):
     return tools
 
 
-def source_time(sha):
-    """The commit time (seconds) of the image's source, which init and the launcher compare with a shipped build's
-    (ship.py's NAME.source): a shipped build older than the image is retired. None where git can't tell."""
-    result = subprocess.run(['git', 'show', '-s', '--format=%ct', sha], cwd=app_catalog.DESKTOP.parent,
-                            capture_output=True, text=True)
-    return int(result.stdout) if result.returncode == 0 and result.stdout.strip().isdigit() else None
+def build_time():
+    """When the image is built (seconds), which init and the launcher compare with when a build was shipped
+    (ship.py's NAME.source): a build shipped before this image was built gives way to the image's own."""
+    return int(time.time())
 
 
 def record(name, inputs=(), features=(), data=None):
@@ -211,9 +321,9 @@ def record(name, inputs=(), features=(), data=None):
                         'files': '/disk' + files, 'programs': '/disk' + programs}, indent=2) + '\n').encode()
 
 
-def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, start='terminal', tailscale=True,
-              launcher_extra='', catalog=None, grant_prefix='@module/', without=()):
-    """The platform's init.conf. `fonts` are the launcher's and tray's font grants; `values` fill {NAME} in the
+def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), values=None, start='terminal', tailscale=True,
+              launcher_extra='', catalog=None, grant_prefix='@module/', read_only=False, packs=False, without=()):
+    """The platform's init.conf. `fonts` are the launcher's and tray's font grants (the root's fonts pack); `values` fill {NAME} in the
     platform's lines (an address, say); `launcher_extra` is what the image adds for build inputs (the browser's
     checked assets)."""
     data = platform_data(name)
@@ -224,65 +334,89 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     shipped = app_catalog.platform(catalog or name, inputs)
     files, programs = FILES_ROOT, PROGRAMS_ROOT
     version = app_catalog.protocol_version()
-    tray = 'oscar-tray' in shipped.programs
-    # A shipped launcher, tray, program or app list older than this image's source gives way to the image's own.
-    when = source_time(source_sha)
+    # A launcher, tray, program or app list shipped before this image was built gives way to the image's own.
+    when = build_time()
     image_time = f'%image-time={when}' if when else ''
     # `without`: programs left out of the image, so the launcher finds them only where they are shipped (a check).
     unlisted = {e.program for e in shipped.entries if not e.listed} | set(without)
-    apps = joined('@module/apps.conf=apps', ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
-    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network').replace(' ', ',')
-    tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network').replace(' ', ',')
-    writable = ' %writable=1' if data.get('writable', True) else ''
+    # The tray, where the catalog ships it (a phone's status bar is its own).
+    tray = 'oscar-tray' in shipped.programs
+    # The programs come in the launcher's pack (launcher_packs), unless a builder gives them one by one.
+    apps = joined('@module/apps.conf=apps', PACK_WORDS if packs else
+                  ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
+    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network,net/resolve:resolver,desktop/settings:settings').replace(' ', ',')
+    tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network,desktop/settings:settings').replace(' ', ',')
+    # settingsd's own view: its private store, the user's files (for the one-time import) and the owners it reaches
+    # through the broker.
+    settingsd_rules = joined(words(selected, 'settingsd-rules', values), 'settings:files,files:files').replace(' ', ',')
+    settings_root = '' if any('settings-store' in group for group in selected) else f'%settings-root={SETTINGS_ROOT}'
+    # `read_only`: the image mounts the data disk read-only and writes nothing to it: no logd, no folders made, no
+    # Tailscale state, and fsd makes no links (desktop/APPS.md). For a disk that must not change until it's understood.
+    writable = ' %writable=1' if data.get('writable', True) and not read_only else ''
+    # Tailscale's state is on the data disk, which must then be writable, or on a system disk of the platform's own.
+    state = next((group['tailscale-state'] for group in reversed(selected) if 'tailscale-state' in group), TAILSCALE_STATE)
+    tailscale = tailscale and (bool(writable) or state != TAILSCALE_STATE)
     key_kind, key_path = data.get('ssh-hostkey', 'openssh:/etc/test-hostkey').split(':', 1)
     conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel fsready', 'channel netready',
-            'channel netadmin', *(['channel tray', 'channel trayview'] if tray else []), *lines(selected, 'channels', values),
+            'channel netadmin', *(['channel tray', 'channel trayview'] if tray else []), 'channel settings', 'channel settingsadmin',
+            'channel settingsview', *lines(selected, 'channels', values),
             'mount root /disk', 'netservice netservice',
             joined('broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop', f'%rules/desktop={rules}',
-                   f'@trayview=view/tray %rules/tray={tray_rules}' if tray else '', words(selected, 'broker', values)),
+                   f'@trayview=view/tray %rules/tray={tray_rules}' if tray else '', '@settingsadmin=admin/settings',
+                   f'@settingsview=view/settingsd %rules/settingsd={settingsd_rules}', words(selected, 'broker', values)),
             *lines(selected, 'drivers', values),
             # The disk's blocks: a block device's channel (`disk`), or a service a platform's storage owner registers.
             overriding(joined('native fsd', data.get('disk', '@disk=block'), '@root=service @fsadmin=services @fsready=ready',
                               f'%files-root={files} %source-root={files} %programs-root={programs} %epoch=$boot-epoch',
-                              words(selected, 'fsd', values)) + writable),
+                              settings_root,
+                              # A read-only disk gets no links made (fsd still serves a root an existing link leads to).
+                              ' '.join(w for w in words(selected, 'fsd', values).split()
+                                       if not (read_only and w.startswith('%link=')))) + writable),
+            *lines(selected, 'disks', values),
             joined('native unix-netd @ethernet=ethernet @netservice=service @netadmin=services @netready=ready',
                    words(selected, 'netd', values)),
-            # A machine that must stay reachable through a disk fault (a phone) goes on without it.
-            'wait fsready 60000' if data.get('disk-optional') else READY,
+            # SSH first, on every image: a root shell needs no data disk, so a disk that fails is one command to look
+            # at. The root's host key is an OpenSSH one (`ssh-hostkey = "openssh:PATH"`, the default) converted for
+            # Dropbear, or Dropbear's own; desktop/oscar/sshd-loop.sh starts it whenever the network can take it.
+            *([f'check /usr/sbin/dropbearconvert 0 openssh dropbear {key_path} /tmp/hostkey'] if key_kind == 'openssh' else []),
+            f'start /bin/busybox sh /etc/sshd-loop.sh {"/tmp/hostkey" if key_kind == "openssh" else key_path}',
+            READY,
             # The folder ship.py writes programs and the app list to; the launcher's shipped build is read from it.
-            f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}',
+            *([f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}'] if writable else []),
             # The kernel log kept on the data disk across resets; init restarts it (a Unix program as a service).
             *([f'service /usr/bin/logd %unix=1 /disk{LOG_ROOT}'] if writable else []),
             *lines(selected, 'services', values),
-            # A machine with no cable most of the time (a phone) doesn't wait for a network at all.
-            *([] if data.get('network-optional') else ['require netready 30000 7265616479']),
-            # SSH on port 22 on every address, for tools/ship.py and a shell, with the root's host key: an OpenSSH one
-            # (`ssh-hostkey = "openssh:PATH"`, the default) converted for Dropbear, or Dropbear's own.
-            *([f'check /usr/sbin/dropbearconvert 0 openssh dropbear {key_path} /tmp/hostkey'] if key_kind == 'openssh' else []),
-            # Where the network may come later (a cable plugged in), a loop starts Dropbear whenever it can listen.
-            (f'start /bin/busybox sh /etc/sshd-loop.sh {"/tmp/hostkey" if key_kind == "openssh" else key_path}'
-             if data.get('network-optional') else
-             f'start /usr/sbin/dropbear -F -s -p 22 -r {"/tmp/hostkey" if key_kind == "openssh" else key_path}')]
+            # What follows may want the network; without one it goes on, and says so. A machine with no cable most
+            # of the time (a phone) doesn't wait for one at all.
+            *([] if data.get('network-optional') else ['wait netready 30000'])]
     if tailscale:
-        conf += ['check /bin/busybox 0 mkdir -p /disk/.tailscale', 'check /bin/busybox 0 chmod 700 /disk/.tailscale',
-                 'start /bin/busybox sh /etc/tailscale.sh']
+        # After the services, a system disk's `wait sysready` among them. tailscale.sh makes a system disk's folder
+        # itself, waiting for the disk; the data disk's is made here.
+        if state == TAILSCALE_STATE:
+            conf += [f'check /bin/busybox 0 mkdir -p {state}', f'check /bin/busybox 0 chmod 700 {state}']
+        conf += ['start /bin/busybox sh /etc/tailscale.sh']
     conf += lines(selected, 'late', values)
     conf += [
+        # The one keeper of the desktop's settings (desktop/settings/DESIGN.md 7). Before the session, which takes the
+        # other end of `settings`; a shipped build replaces it on the running machine.
+        joined(f'service oscar-settingsd %shipped=/oscar/bin/{version}/oscar-settingsd', image_time,
+               '@settings=window @settingsadmin=admin @settingsview=services', words(selected, 'settingsd', values)),
         joined('native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher',
-               '@tray=tray' if tray else '', '%app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format',
+               '@tray=tray' if tray else '', '@settings=settings %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format',
                words(selected, 'session', values)),
         # A build shipped to /oscar/bin/VERSION/oscar-launcher replaces this one on the running machine.
         overriding(joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,
                # A shell's `open NAME`, and a Linux program that opens /dev/microphone, ask the session here; init
                # gives unixd the other end.
-               '@launch=windowd @services=services @unix-grants=shell-grants', apps, fonts, shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
-               f'%start={start}' if start else '', '%proxy=127.0.0.1:1055' if tailscale else '', f'%source-path=/disk{files}',
+               '@launch=windowd @services=services @unix-grants=shell-grants', apps, fonts,
+               shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
+               # No proxy: apps name hosts, tailnet ones among them, through netd's resolver, and reach them over tailscale0.
+               f'%start={start}' if start else '', f'%source-path=/disk{files}', f'%image-commit={source_sha[:12]}',
                '%epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake', words(selected, 'launcher', values),
                launcher_extra)),
-        # The tray, where the catalog ships it (a phone's status bar is its own).
         *([joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray', image_time, '@tray=tray @trayview=services', fonts,
-                  words(selected, 'tray', values))] if tray else []),
+               words(selected, 'tray', values))] if tray else []),
         *lines(selected, 'after-session', values),
         f'check /bin/busybox 0 echo DROSS_SOURCE_SHA={source_sha}', 'check /bin/busybox 0 uname -m',
         *lines(selected, 'end', values)]
-    return '\n'.join(added(conf, selected, values)) + '\n'
+    return '\n'.join(added(senders(conf), selected, values)) + '\n'

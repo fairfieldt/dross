@@ -37,6 +37,7 @@ pub(super) struct Desktop {
     pub seconds: Option<u64>,
     /// Where the clock is read. None shows UTC.
     pub zone: Option<crate::timezone::Zone>,
+    pub twelve_hour: bool,
     pub icons: Vec<(Client, AppIcon)>,
     /// Status icons by number, in that order from the left. Only what a machine has is here.
     pub tray: Vec<(u32, alloc::sync::Arc<Canvas>)>,
@@ -107,8 +108,12 @@ fn switch_layout(bounds: Rect, count: usize) -> SwitchLayout {
         cell_width: (width - 16) / columns as u32,
     }
 }
-fn task_rect(bounds: Rect, tray: u32, index: usize, count: usize) -> Rect {
-    let available = bounds.w.saturating_sub(tray + CLOCK_W + 12);
+/// The taskbar clock's width, which a 12-hour clock's longer text needs more of.
+fn clock_width(twelve_hour: bool) -> u32 {
+    CLOCK_W.max(crate::status::clock_chars(twelve_hour) * crate::canvas::char_w() as u32 + 14)
+}
+fn task_rect(bounds: Rect, tray: u32, clock: u32, index: usize, count: usize) -> Rect {
+    let available = bounds.w.saturating_sub(tray + clock + 12);
     let width = (available / count.max(1) as u32).min(168);
     Rect::new(
         (tray + 6 + width * index as u32) as i32,
@@ -215,6 +220,17 @@ impl Server {
         self.desktop.zone = Some(zone);
         self.set_wall_time(self.desktop.seconds);
         true
+    }
+    /// A 12-hour clock (`1:05 PM`) rather than a 24-hour one (`13:05`), on the taskbar and the status bar.
+    pub fn set_twelve_hour(&mut self, twelve_hour: bool) {
+        if self.desktop.twelve_hour != twelve_hour {
+            self.desktop.twelve_hour = twelve_hour;
+            self.text_seat.shell.twelve_hour = twelve_hour;
+            self.damage_desktop();
+            if self.text_seat.mobile {
+                self.add_damage(self.status_layout().bar);
+            }
+        }
     }
     /// Seconds on the OS wall clock, in UTC. None means the platform has no valid wall clock.
     pub fn set_wall_time(&mut self, seconds: Option<u64>) {
@@ -345,7 +361,8 @@ impl Server {
                 self.down = down;
                 return true;
             }
-            if self.desktop.clock_pressable && x >= bounds.w as i32 - CLOCK_W as i32 - 4 {
+            let clock = clock_width(self.desktop.twelve_hour);
+            if self.desktop.clock_pressable && x >= bounds.w as i32 - clock as i32 - 4 {
                 if self.desktop.tray_pressed.len() < MAX_TRAY_ICONS {
                     self.desktop.tray_pressed.push(CLOCK_PRESS);
                     self.desktop.tray_anchor = x;
@@ -358,7 +375,7 @@ impl Server {
             let id = entries
                 .iter()
                 .enumerate()
-                .find(|(i, _)| task_rect(bounds, tray, *i, entries.len()).contains(x, y))
+                .find(|(i, _)| task_rect(bounds, tray, clock, *i, entries.len()).contains(x, y))
                 .map(|(_, w)| w.id);
             if let Some(id) = id {
                 self.activate_window(id, out);
@@ -394,7 +411,7 @@ pub(super) fn paint(
         }
         let active_owner = active.map(|w| w.owner);
         for (i, w) in entries.iter().enumerate() {
-            let r = task_rect(bounds, tray, i, entries.len());
+            let r = task_rect(bounds, tray, clock_width(desktop.twelve_hour), i, entries.len());
             let active = Some(w.owner) == active_owner;
             bevel(
                 c,
@@ -415,18 +432,11 @@ pub(super) fn paint(
                 );
             }
         }
-        let clock = Rect::new(bounds.w as i32 - CLOCK_W as i32 - 4, bar.y + 5, CLOCK_W, 24);
+        let width = clock_width(desktop.twelve_hour);
+        let clock = Rect::new(bounds.w as i32 - width as i32 - 4, bar.y + 5, width, 24);
         bevel(c, clock, Theme::FACE, true);
-        let time = desktop
-            .minute
-            .map(|m| alloc::format!("{:02}:{:02}", m / 60 % 24, m % 60));
-        c.text(
-            clock.x + 7,
-            clock.y + 4,
-            time.as_deref().unwrap_or("--:--"),
-            Theme::INK,
-            clock,
-        );
+        let time = crate::status::clock_text(desktop.minute, desktop.twelve_hour);
+        c.text(clock.x + 7, clock.y + 4, &time, Theme::INK, clock);
     }
     if desktop.switcher.is_empty() {
         return;

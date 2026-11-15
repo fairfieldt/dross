@@ -26,6 +26,8 @@ shut-down = {{Shut Down}}
 
 permission-title = {{Permission}}
 permission-microphone = {{A program started from a shell ({$command}) wants to use the microphone.}}
+permission-bluetooth = {{A program started from a shell ({$command}) wants to search for Bluetooth devices.}}
+permission-settings = {{A program started from a shell ({$command}) wants to change your settings.}}
 allow-once = {{Allow Once}}
 allow-always = {{Always Allow}}
 dont-allow = {{Don't Allow}}

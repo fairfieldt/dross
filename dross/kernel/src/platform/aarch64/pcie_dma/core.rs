@@ -76,6 +76,9 @@ pub trait Backend {
     fn cold_topology(&mut self,_context:&ColdContext,_not_before:u64)->Result<(super::cold_boundary::TopologyEvidence,u64),Error>{Err(Error::NotSupported)}
     fn cold_passive1(&mut self,_context:&ColdContext,_not_before:u64)->Result<(super::cold_boundary::PassiveEvidence,u64),Error>{Err(Error::NotSupported)}
     fn cold_blocked(&self)->bool{self.externally_blocked()}
+    /// A proven release's stores (`Engine::release`): root-port COMMAND, the port's MSI and RID2SID registers and
+    /// the owned SID's DART controls, after the owner is gone and its stream is blocked.
+    fn released_store(&mut self,_register:Register,_value:u32)->Result<(),Error>{Err(Error::NotSupported)}
     fn metadata(&mut self, bytes: u64) -> Result<Self::Charge, Error>;
     fn table(&mut self, index: usize, ceiling: u64) -> Result<Self::Table, Error>;
     fn table_index(table: &Self::Table) -> usize;
@@ -290,11 +293,28 @@ impl<B: Backend> Drop for State<B> {
         }
     }
 }
-pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, state: Option<State<B>>, trace:Trace, cold: Option<(u64,u64)>, cold_after:Option<Snapshot>, cold_topology:Option<super::cold_boundary::TopologyEvidence>, cold_passive1:Option<super::cold_boundary::PassiveEvidence> }
+/// The release's endpoint-reset steps (`Engine::reset_endpoint`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResetStep { #[default] Before, SecondaryBusReset, PortInReset, After }
+/// Per step: LTSSM control, link status, PORT_INTSTAT and PORT_PERST_OFF, as read then.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResetLog { pub steps: [(ResetStep, [u32; 4]); 4], pub count: usize }
+impl ResetLog {
+    fn sample<B: Backend>(&mut self, r: &mut Released<'_, B>, step: ResetStep) -> Result<(), Error> {
+        let mut words = [0; 4];
+        for (word, offset) in words.iter_mut().zip([LTSSM, LINK_STATUS, PORT_EVENTS, PORT_PERST]) { *word = r.read(Register::Port(offset))?; }
+        if self.count < self.steps.len() { self.steps[self.count] = (step, words); self.count += 1; }
+        Ok(())
+    }
+}
+/// `generation`: the lease epoch the next claim must carry; a proven release moves it on. `stopped`: a release has
+/// done its first half (`release_stop`) and waits to finish.
+pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, generation: u64, stopped: bool, reset_log: ResetLog, state: Option<State<B>>, trace:Trace, cold: Option<(u64,u64)>, cold_after:Option<Snapshot>, cold_topology:Option<super::cold_boundary::TopologyEvidence>, cold_passive1:Option<super::cold_boundary::PassiveEvidence> }
 impl<B: Backend> Engine<B> {
-    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, state: None, trace:Trace::new(), cold:None, cold_after:None, cold_topology:None, cold_passive1:None } }
+    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, generation: 1, stopped: false, reset_log: ResetLog { steps: [(ResetStep::Before, [0; 4]); 4], count: 0 }, state: None, trace:Trace::new(), cold:None, cold_after:None, cold_topology:None, cold_passive1:None } }
     pub fn diagnostic(&self)->Trace{self.trace}
     pub fn phase(&self) -> Phase { self.phase }
+    pub fn generation(&self) -> u64 { self.generation }
     pub fn counts(&self) -> (usize, usize, u64) { self.state.as_ref().map_or((0, 0, 0), |s| (s.tables.len(), s.mappings.len(), s.bytes)) }
     fn authorize(&self, lease: &Lease) -> Result<(), Error> {
         if !lease.live() || self.owner != lease.owner || self.epoch != lease.epoch { Err(Error::AccessDenied) } else { Ok(()) }
@@ -302,7 +322,7 @@ impl<B: Backend> Engine<B> {
     pub fn claim(&mut self, lease: &Lease) -> Result<(), Error> {
         self.trace.begin(Stage::Claim);
         if self.phase!=Phase::Fresh{self.trace.fail(Rule::Phase,None,Phase::Fresh as u64,u64::MAX,self.phase as u64,true);return Err(Error::Busy)}
-        if lease.owner == 0 || lease.epoch != 1 || !lease.live() { return Err(Error::AccessDenied); }
+        if lease.owner == 0 || lease.epoch != self.generation || !lease.live() { return Err(Error::AccessDenied); }
         self.owner = lease.owner; self.epoch = lease.epoch; self.phase = Phase::Preparing;
         let result = self.claim_inner(lease);
         if result.is_err() || !lease.live() {
@@ -415,12 +435,233 @@ impl<B: Backend> Engine<B> {
         if !self.state.as_ref().is_some_and(|s| s.published) || self.backend.externally_blocked() { return; }
         // No translation flush, endpoint/host command, IRQ ACK or reclamation.
         // If power/clock is uncertain, keep all custody without speculative I/O.
+        // Blocking is safe whatever the endpoint did, so these stores check only power and clocks, as the fault
+        // boundary's block does (fault.rs): the owner may have left bus mastering on, which the full check refuses.
+        let trace = &mut self.trace;
         let _ = (|| {
-            let mut a = Access::new(&mut self.backend, lease, true,&mut self.trace)?;
-            a.write_dart(0xc20, 1)?;
-            a.write_dart(0x1000, 0)?;
+            let mut r = Released::new(&mut self.backend)?;
+            trace.attempted();
+            r.block_store(0xc20, 1)?;
+            trace.attempted();
+            r.block_store(0x1000, 0)?;
             Ok::<(), Error>(())
         })();
+    }
+    /// Proven release (DRIVER-RESTART.md section 3), for a sealed map-capable owner whose View is gone. It reads
+    /// only the PCIe power, clock and port registers the kernel trusts, never the endpoint (it may be unpowered):
+    /// 1. the owned stream reads blocked (the seal's DART stores took effect);
+    /// 2. bus mastering stops at the root port: COMMAND back to its boot value 0, read back, which is what the next
+    ///    owner's cold path admits before it sizes the BARs (run 280 refused 2, the claim-time value).
+    ///    A bridge without BME forwards no request from bus 1 upstream, so no DMA or MSI reaches the DART;
+    /// 3. the SID is flushed, then its TTBR and TCR return to the boot values, flushed again;
+    /// 4. the endpoint is reset, so a chip that kept its old ring addresses cannot resume DMA when the next owner
+    ///    turns bus mastering back on, whatever that owner does. A link that goes down resets every function on it
+    ///    (PCIe DL_Down). Stopping training alone does not take a trained link down on this controller
+    ///    (results/apple-m2/wifi-pcie/restart-tests/run-277-slot), and neither way below is proven here yet, so
+    ///    each step is logged (`ResetLog`): (a) a secondary bus reset from the root port (Bridge Control bit 6, held
+    ///    2 ms), proven by the port's link-down event within 50 ms; else (b) the root port itself held in reset
+    ///    (PORT_PERST_OFF cleared and read back), proven by a link-down event or the link-status bit clearing
+    ///    within 50 ms (the register taking the write is not the chip's reset), then out of reset with its bus
+    ///    numbers and windows restored, since that reset clears them (run 22). Training is then stopped so the link
+    ///    stays down for the next owner's cold path. Neither proven: kept sealed;
+    /// 5. the port's MSI and RID2SID registers return to the claim's baseline, read back;
+    /// 6. only then are the tables, maps and metadata freed and the phase made Fresh for the next generation.
+    /// Any failure keeps the seal and everything it retains, as before.
+    pub fn release(&mut self, lease: &Lease) -> Result<(), Error> {
+        self.release_stop(lease)?;
+        self.release_finish(lease)
+    }
+    /// Steps 1-3: DMA stopped at the bridge and the DART back at its boot values. The link and its config space
+    /// still answer, so a function owned by another process (Bluetooth, owner.rs `release`) can stop touching its
+    /// BARs before `release_finish` takes the link down.
+    pub fn release_stop(&mut self, lease: &Lease) -> Result<(), Error> {
+        self.releasable(lease)?;
+        if self.stopped { return Err(Error::InvalidArgs); }
+        self.generation.checked_add(1).ok_or(Error::NoResources)?;
+        let mut r = Released::new(&mut self.backend)?;
+        if r.read(Register::Dart(0x1000))? != 0 || r.read(Register::Dart(0xc00))? & 1 != 0 { return Err(Error::Busy); }
+        r.store(Register::Config(0, 4), 0)?;
+        if r.read(Register::Config(0, 4))? & 0xffff != 0 { return Err(Error::Busy); }
+        r.flush()?;
+        r.store(Register::Dart(0x1400), 0)?;
+        r.store(Register::Dart(0x1000), 1)?;
+        r.flush()?;
+        if r.read(Register::Dart(0x1400))? != 0 || r.read(Register::Dart(0x1000))? != 1 || r.read(Register::Dart(0xc00))? & 1 != 0 { return Err(Error::Busy); }
+        self.stopped = true;
+        Ok(())
+    }
+    /// Steps 4-6, after `release_stop`.
+    pub fn release_finish(&mut self, lease: &Lease) -> Result<(), Error> {
+        self.releasable(lease)?;
+        if !self.stopped { return Err(Error::InvalidArgs); }
+        let routes = self.state.as_ref().and_then(|s| s.baseline.as_ref()).ok_or(Error::NotFound)?.routes;
+        // Fails before anything is torn down if no generation is left.
+        let next = self.generation.checked_add(1).ok_or(Error::NoResources)?;
+        let mut r = Released::new(&mut self.backend)?;
+        let mut log = ResetLog::default();
+        let reset = Self::reset_endpoint(&mut r, &mut log);
+        self.reset_log = log;
+        reset?;
+        for offset in [0x124, 0x128, 0x168] {
+            if r.read(Register::Port(offset))? != 0 { r.store(Register::Port(offset), 0)?; }
+            if r.read(Register::Port(offset))? != 0 { return Err(Error::Busy); }
+        }
+        for (i, &route) in routes.iter().enumerate() {
+            let at = Register::Port(0x828 + i as u16 * 4);
+            if r.read(at)? != route { r.store(at, route)?; }
+            if r.read(at)? != route { return Err(Error::Busy); }
+        }
+        // Nothing can reach these tables now: free them, the maps' memory and the metadata charge.
+        let mut state = self.state.take().unwrap();
+        state.published = false;
+        drop(state);
+        self.phase = Phase::Fresh; self.owner = 0; self.epoch = 0; self.generation = next; self.stopped = false;
+        Ok(())
+    }
+    /// Step 4 (see `release`). Ok once one of the two resets is proven.
+    fn reset_endpoint(r: &mut Released<'_, B>, log: &mut ResetLog) -> Result<(), Error> {
+        let root = [r.read(Register::Config(0, 0x18))?, r.read(Register::Config(0, 0x20))?, r.read(Register::Config(0, 0x24))?];
+        log.sample(r, ResetStep::Before)?;
+        r.store(Register::Port(PORT_EVENTS), LINK_DOWN)?;
+        let bridge = r.read(Register::Config(0, BRIDGE))?;
+        r.store(Register::Config(0, BRIDGE), bridge | SECONDARY_RESET)?;
+        r.hold(RESET_HOLD_NS)?;
+        r.store(Register::Config(0, BRIDGE), bridge & !SECONDARY_RESET)?;
+        let mut proven = r.wait(Register::Port(PORT_EVENTS), LINK_DOWN, LINK_DOWN_NS)?;
+        log.sample(r, ResetStep::SecondaryBusReset)?;
+        if !proven {
+            // The root port in reset: its own power and clock checks only, since PORT_PERST_OFF and STATUS read
+            // reset while it lasts.
+            r.port_reset = true;
+            let result = (|| {
+                r.store(Register::Port(PORT_PERST), 0)?;
+                let held = r.read(Register::Port(PORT_PERST))? & 1 == 0;
+                r.hold(RESET_HOLD_NS)?;
+                // The register taking the write is not the chip's reset: the link must be seen to go, as a
+                // link-down event or the link-status bit clear, within 50 ms.
+                let gone = r.until(LINK_DOWN_NS, |r| Ok(r.read(Register::Port(PORT_EVENTS))? & LINK_DOWN != 0
+                    || r.read(Register::Port(LINK_STATUS))? & 1 == 0))?;
+                let still = r.read(Register::Port(PORT_PERST))? & 1 == 0;
+                log.sample(r, ResetStep::PortInReset)?;
+                r.store(Register::Port(PORT_PERST), 1)?;
+                r.hold(RESET_HOLD_NS)?;
+                Ok::<bool, Error>(held && still && gone)
+            })();
+            r.port_reset = false;
+            proven = result?;
+            for (offset, value) in [0x18u16, 0x20, 0x24].into_iter().zip(root) {
+                r.store(Register::Config(0, offset), value)?;
+                if r.read(Register::Config(0, offset))? != value { return Err(Error::Busy); }
+            }
+            r.store(Register::Config(0, 4), 0)?;
+            if r.read(Register::Config(0, 4))? & 0xffff != 0 { return Err(Error::Busy); }
+        }
+        r.store(Register::Port(LTSSM), 0)?;
+        r.store(Register::Port(PORT_EVENTS), LINK_DOWN)?;
+        log.sample(r, ResetStep::After)?;
+        if proven { Ok(()) } else { Err(Error::TimedOut) }
+    }
+    /// What the last release's endpoint reset saw, step by step.
+    pub fn reset_log(&self) -> ResetLog { self.reset_log }
+    fn releasable(&self, lease: &Lease) -> Result<(), Error> {
+        if self.owner != lease.owner || self.epoch != lease.epoch || self.phase != Phase::Sealed || self.cold.is_some() || lease.live() {
+            return Err(Error::AccessDenied);
+        }
+        self.state.as_ref().filter(|s| s.published).map(|_| ()).ok_or(Error::NotFound)
+    }
+}
+
+/// Port LTSSM control (bit 0 runs link training), PORT_INTSTAT and its write-one-to-clear link-down event.
+const LTSSM: u16 = 0x80;
+const PORT_EVENTS: u16 = 0x100;
+const LINK_DOWN: u32 = 1 << 14;
+/// How long the release waits for the link-down event after the secondary bus reset.
+const LINK_DOWN_NS: u64 = 50_000_000;
+/// The root port's Interrupt Line/Pin and Bridge Control dword, and Bridge Control's Secondary Bus Reset bit in it.
+const BRIDGE: u16 = 0x3c;
+const SECONDARY_RESET: u32 = 1 << 22;
+/// LINKSTS: bit 0 reads 1 while the link is up (it can stay 1 after a power-off, so 0 is evidence and 1 is not).
+const LINK_STATUS: u16 = 0x208;
+/// PORT_PERST_OFF: bit 0 holds the root port out of reset.
+const PORT_PERST: u16 = 0x814;
+/// How long each reset is held (PCIe asks for at least 1 ms).
+const RESET_HOLD_NS: u64 = 2_000_000;
+/// The release's register access: before and after every read or store, PCIe power on, clocks running, port
+/// out of reset; nothing about the link or the endpoint. One fixed 2 s budget.
+/// `port_reset`: the root port is held in reset, so PORT_PERST_OFF and STATUS are not checked.
+struct Released<'a, B> { io: &'a mut B, last: u64, until: u64, port_reset: bool }
+impl<'a, B: Backend> Released<'a, B> {
+    fn new(io: &'a mut B) -> Result<Self, Error> {
+        let now = io.now();
+        Ok(Self { io, last: now, until: now.checked_add(LIMIT_NS).ok_or(Error::TimedOut)?, port_reset: false })
+    }
+    fn guard(&mut self) -> Result<[u32; 7], Error> {
+        let now = self.io.now();
+        if now < self.last || now >= self.until { return Err(Error::TimedOut); }
+        self.last = now;
+        let mut words = [0; 7];
+        for (i, offset) in POWER.into_iter().enumerate() {
+            words[i] = self.io.read(Register::Power(offset))?;
+            if words[i] & 255 != 255 || words[i] & ((1 << 31) | (1 << 28) | (1 << 11) | (1 << 10)) != 0 { return Err(Error::Busy); }
+        }
+        for (i, offset) in [0x800, 0x804, 0x814].into_iter().enumerate() {
+            words[4 + i] = self.io.read(Register::Port(offset))?;
+            let checked = i == 0 || !self.port_reset;
+            if words[4 + i] == u32::MAX || (checked && words[4 + i] & 1 == 0) { return Err(Error::Busy); }
+            // In the port's reset these change by design: not part of the before/after comparison.
+            if !checked { words[4 + i] = 0; }
+        }
+        Ok(words)
+    }
+    fn read(&mut self, r: Register) -> Result<u32, Error> {
+        let before = self.guard()?;
+        let value = self.io.read(r)?;
+        if self.guard()? != before { return Err(Error::Busy); }
+        Ok(value)
+    }
+    fn store(&mut self, r: Register, value: u32) -> Result<(), Error> {
+        let before = self.guard()?;
+        self.io.barrier();
+        self.io.released_store(r, value)?;
+        if self.guard()? != before { return Err(Error::Busy); }
+        Ok(())
+    }
+    /// The seal's stream block, through the ordinary DART store.
+    fn block_store(&mut self, offset: u16, value: u32) -> Result<(), Error> {
+        let before = self.guard()?;
+        self.io.barrier();
+        self.io.store(Register::Dart(offset), value)?;
+        if self.guard()? != before { return Err(Error::Busy); }
+        Ok(())
+    }
+    /// Spin `ns` on the clock alone, no register access.
+    fn hold(&mut self, ns: u64) -> Result<(), Error> {
+        let until = self.io.now().saturating_add(ns);
+        while self.io.now() < until {}
+        if self.io.now() >= self.until { return Err(Error::TimedOut); }
+        Ok(())
+    }
+    /// Whether `seen` holds within `ns`.
+    fn until(&mut self, ns: u64, mut seen: impl FnMut(&mut Self) -> Result<bool, Error>) -> Result<bool, Error> {
+        let until = self.io.now().saturating_add(ns);
+        loop {
+            if seen(self)? { return Ok(true); }
+            if self.io.now() >= until { return Ok(false); }
+        }
+    }
+    /// Whether `bits` read set in `r` within `ns`.
+    fn wait(&mut self, r: Register, bits: u32, ns: u64) -> Result<bool, Error> {
+        let until = self.io.now().saturating_add(ns);
+        loop {
+            if self.read(r)? & bits == bits { return Ok(true); }
+            if self.io.now() >= until { return Ok(false); }
+        }
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        self.store(Register::Dart(0x80), 0x100)?;
+        while self.read(Register::Dart(0x80))? & (1 << 31) != 0 {}
+        self.io.barrier();
+        Ok(())
     }
 }
 

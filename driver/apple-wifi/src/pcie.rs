@@ -158,12 +158,26 @@ const RING_MAX: [u16; 5] = [64, 2048, 64, 1024, 2048];
 const RING_ITEM_V7: [u16; 5] = [40, 32, 24, 24, 40];
 const RING_ITEM_PRE_V7: [u16; 5] = [40, 32, 24, 16, 32];
 /// The receive post ring is created at full depth, but only this many receive
-/// buffers are kept posted.
-const RX_BUFFERS: usize = 64;
+/// buffers are kept posted (the firmware takes up to 575). With 64, a 15 s iperf3
+/// download held all of them (rx_batch_max 64/64): 164 Mb/s, 615 retransmits, pings
+/// 83/936 ms. With 256: 691 Mb/s, 5 retransmits, 9.6/20.8 ms (hallow #285 with
+/// #2045, results/net-perf-2045/wifi-rx-ab). 192 starved again. With 64 transmit
+/// buffers this nearly fills the 1 MB DMA region (0xee440).
+pub const RX_BUFFERS: usize = 256;
 const RX_BUFFER_BYTES: usize = 2048;
+/// Received frames held for the service loop between drains (256 with 64 buffers, as before).
+const RX_QUEUE: usize = 4 * RX_BUFFERS;
 const CTL_BUFFERS: usize = 8;
 const TX_BUFFERS: usize = 64;
 const TX_BUFFER_BYTES: usize = 2048;
+/// Small transmit buffers, after the full-size ones in the packet ID space: under a download nearly everything
+/// hallow sends is a TCP ACK, ping reply or DNS query, and with 64 full-size buffers all 64 sat in flight while
+/// netd's frames were dropped (tx_dropped 297164 in 30 s on #285). Those frames are 66-98 bytes; 256 of these
+/// fit in what 256 receive buffers leave of the 1 MB DMA region, with room for the flow ring the first send
+/// allocates.
+const TX_SMALL: usize = 256;
+const TX_SMALL_BYTES: usize = 128;
+const TX_SLOTS: usize = TX_BUFFERS + TX_SMALL;
 const FLOW_ITEMS: u16 = 512;
 const FLOW_ITEM_BYTES: u16 = 48;
 const CTL_BUFFER_BYTES: usize = 8192;
@@ -245,8 +259,15 @@ pub struct Device<B: Bus> {
     flow: Option<Ring>,
     flow_created: Option<i16>,
     tx_bufs: usize,
-    tx_busy: [bool; TX_BUFFERS],
+    tx_small: usize,
+    tx_busy: [bool; TX_SLOTS],
     pub tx_status_errors: u32,
+    /// Receive completions handled in one `poll`, at most, since the owner last reset it: near RX_BUFFERS the
+    /// firmware held every posted buffer and was dropping frames before the host took them.
+    pub rx_batch_max: usize,
+    /// Received frames this side threw away: the queue to the service loop was full, or the length did not fit.
+    pub rx_host_dropped: u64,
+    rx_this_poll: usize,
     pub mac: [u8; 6],
 }
 
@@ -516,6 +537,7 @@ pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Devi
     let rx_bufs = dma.alloc(RX_BUFFERS * RX_BUFFER_BYTES, 4096)?;
     let ioctl_buf = dma.alloc(4096, 4096)?;
     let tx_bufs = dma.alloc(TX_BUFFERS * TX_BUFFER_BYTES, 4096)?;
+    let tx_small = dma.alloc(TX_SMALL * TX_SMALL_BYTES, 4096)?;
     let mut device = Device {
         bus,
         dma,
@@ -546,8 +568,12 @@ pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Devi
         flow: None,
         flow_created: None,
         tx_bufs,
-        tx_busy: [false; TX_BUFFERS],
+        tx_small,
+        tx_busy: [false; TX_SLOTS],
         tx_status_errors: 0,
+        rx_batch_max: 0,
+        rx_host_dropped: 0,
+        rx_this_poll: 0,
         mac: fw.mac,
     };
     device.init_shared()?;
@@ -797,6 +823,7 @@ impl<B: Bus> Device<B> {
     /// Drain all completion rings once. Returns the number of items handled.
     pub fn poll(&mut self) -> Result<usize> {
         let mut handled = 0;
+        self.rx_this_poll = 0;
         for id in 2..5 {
             loop {
                 let (w_addr, r, depth, size, base) = {
@@ -819,6 +846,7 @@ impl<B: Bus> Device<B> {
         if handled != 0 {
             self.bus.dma_release();
         }
+        self.rx_batch_max = self.rx_batch_max.max(self.rx_this_poll);
         Ok(handled)
     }
 
@@ -864,7 +892,7 @@ impl<B: Bus> Device<B> {
             0x10 => {
                 // TX_STATUS: request ID is the TX packet ID plus one.
                 let index = request.wrapping_sub(1) as usize;
-                if index >= TX_BUFFERS || !self.tx_busy[index] {
+                if index >= TX_SLOTS || !self.tx_busy[index] {
                     log!(self.bus, "wifi: tx status for unknown packet {request}");
                     return Err(Error::Malformed);
                 }
@@ -884,9 +912,12 @@ impl<B: Bus> Device<B> {
                 }
                 let at = self.rx_bufs + index * RX_BUFFER_BYTES;
                 let start = if offset != 0 { offset } else { self.rx_dataoffset as usize };
-                if start + len <= RX_BUFFER_BYTES && self.rx_frames.len() < 256 {
+                self.rx_this_poll += 1;
+                if start + len <= RX_BUFFER_BYTES && self.rx_frames.len() < RX_QUEUE {
                     let frame = self.dma.read(at + start, len);
                     self.rx_frames.push(frame);
+                } else {
+                    self.rx_host_dropped += 1;
                 }
                 self.post_rx(index)?;
             }
@@ -1171,14 +1202,24 @@ impl<B: Bus> Device<B> {
             da.copy_from_slice(&frame[..6]);
             self.create_flow(da)?;
         }
-        let index = match self.tx_busy.iter().position(|b| !b) {
+        // A frame that fits takes a small buffer first; a full-size one only a full-size buffer.
+        let small = frame.len() <= TX_SMALL_BYTES;
+        let free = |busy: &[bool; TX_SLOTS]| {
+            let big = || busy[..TX_BUFFERS].iter().position(|b| !b);
+            if small { busy[TX_BUFFERS..].iter().position(|b| !b).map(|i| TX_BUFFERS + i).or_else(big) } else { big() }
+        };
+        let index = match free(&self.tx_busy) {
             Some(i) => i,
             None => {
                 self.poll()?;
-                self.tx_busy.iter().position(|b| !b).ok_or(Error::Busy)?
+                free(&self.tx_busy).ok_or(Error::Busy)?
             }
         };
-        let at = self.tx_bufs + index * TX_BUFFER_BYTES;
+        let at = if index < TX_BUFFERS {
+            self.tx_bufs + index * TX_BUFFER_BYTES
+        } else {
+            self.tx_small + (index - TX_BUFFERS) * TX_SMALL_BYTES
+        };
         self.dma.write(at, frame);
         let mut item = [0u8; 48];
         item[0] = 0x0f; // MSGBUF_TYPE_TX_POST

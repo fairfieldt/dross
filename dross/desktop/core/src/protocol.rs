@@ -21,6 +21,8 @@ pub const MAX_PREEDIT_SEGMENTS: usize = 32;
 /// The most rectangles a present can name: as many as the toolkit and the window server each keep before they merge
 /// them. A client with more merges them or names none, and more than this on the wire is `Fault::Malformed`.
 pub const MAX_PRESENT_DAMAGE: usize = 8;
+/// Surfaces a shared window may have, its first included (`AddSurface`).
+pub const MAX_SURFACES: u32 = 3;
 /// A rectangle of a present on the wire: x and y as `i32`, then width and height as `u32`.
 const PRESENT_RECT: usize = 16;
 
@@ -33,6 +35,18 @@ pub enum Fault {
     Limit = 4,
     Geometry = 5,
     Unknown = 6,
+}
+
+/// `Understands` bit: the client reads `Adjusted`.
+pub const UNDERSTANDS_ADJUSTED: u32 = 1;
+
+/// What the server changed in a client's request to fit the screen (`Message::Adjusted`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Adjustment {
+    /// The window's size, from `Create` or `CreateShared`: it's the one in the reply.
+    Size = 1,
+    /// The smallest size the user may make the window, from `SetResizable`.
+    Minimum = 2,
 }
 
 /// What a client can ask the pointer to look like over its window. The server draws it.
@@ -339,6 +353,40 @@ pub enum Message {
     PresentConfigured {
         generation: u32,
     },
+    /// Asks for another surface the size of the window's, so the client can draw into one while the server holds
+    /// another, as a swapchain does. The server answers `SurfaceAdded`, or `Error` past `MAX_SURFACES` per window.
+    AddSurface,
+    /// Exactly one mapped-memory capability, a surface like the window's, accompanies it. The window's first surface
+    /// (from `CreatedShared` or `Configure`) is index 0. A `Configure` ends every surface but its own; add them again.
+    SurfaceAdded {
+        index: u32,
+    },
+    /// `PresentShared` for the surface numbered `index`. The client doesn't write it again until `SurfaceReleased`;
+    /// `FrameDone` still follows the frame that shows it, for pacing, but the next frame may go into a released surface.
+    PresentSurface {
+        index: u32,
+        damage: Vec<Rect>,
+    },
+    /// Window 0, before `CreateShared`: what of the newer replies this client reads (`UNDERSTANDS_*` bits; the server
+    /// ignores the rest). Sent only to a server that has said it takes it (launcher value `window-adjusted`): an older
+    /// server ends a client that sends a message it doesn't know.
+    Understands {
+        features: u32,
+    },
+    /// The server changed what the client asked for, rather than refusing it: a window larger than the screen allows
+    /// (or smaller than a window may be) is made to fit, and a minimum larger than the window becomes the window's
+    /// size. After `Created`/`CreatedShared`, or in answer to `SetResizable`, and only to a client that `Understands`
+    /// it; another learns its size from the reply alone.
+    Adjusted {
+        what: Adjustment,
+        width: u32,
+        height: u32,
+    },
+    /// The server reads that surface no longer: the client may draw into it. Only a surface presented with
+    /// `PresentSurface` is released this way, and the window's current content never is.
+    SurfaceReleased {
+        index: u32,
+    },
     /// This is what the user copied: `len` bytes of UTF-8 in the one memory capability with it.
     ClipboardOffer {
         len: u32,
@@ -359,6 +407,13 @@ pub enum Message {
     },
     Focus(bool),
     Input(Input),
+    /// From a seat only: a mouse or trackpad moved this far, in its own counts, with its button as `down` says. The
+    /// window server keeps the pointer's place, scales the motion by the pointer speed and keeps it on the screen.
+    /// Absolute devices, such as a tablet, send `Input::Pointer` instead.
+    SeatMotion { dx: i32, dy: i32, down: bool },
+    /// From a seat only: a wheel turned `delta` notches, as `Input::Wheel` has them. `trackpad` says it was two fingers
+    /// on a trackpad rather than a mouse's wheel. The window server sets the direction.
+    SeatWheel { delta: i32, trackpad: bool },
     /// The user typed this, in the focused control, replacing any composition. One key can make several scalars.
     Text(String),
     /// The composition is now this.
@@ -612,6 +667,38 @@ impl Packet {
                 put(&mut p, *generation);
                 20
             }
+            Message::AddSurface => 44,
+            Message::SurfaceAdded { index } => {
+                put(&mut p, *index);
+                45
+            }
+            Message::PresentSurface { index, damage } => {
+                if damage.len() > MAX_PRESENT_DAMAGE || *index >= MAX_SURFACES {
+                    return Err(Fault::Malformed);
+                }
+                put(&mut p, *index);
+                for rect in damage {
+                    put(&mut p, rect.x as u32);
+                    put(&mut p, rect.y as u32);
+                    put(&mut p, rect.w);
+                    put(&mut p, rect.h);
+                }
+                46
+            }
+            Message::SurfaceReleased { index } => {
+                put(&mut p, *index);
+                47
+            }
+            Message::Understands { features } => {
+                put(&mut p, *features);
+                49
+            }
+            Message::Adjusted { what, width, height } => {
+                put(&mut p, *what as u32);
+                put(&mut p, *width);
+                put(&mut p, *height);
+                48
+            }
             Message::Input(Input::Wheel { x, y, delta }) => {
                 put(&mut p, *x as u32);
                 put(&mut p, *y as u32);
@@ -736,6 +823,17 @@ impl Packet {
                 put(&mut p, rect.w);
                 put(&mut p, rect.h);
                 43
+            }
+            Message::SeatMotion { dx, dy, down } => {
+                put(&mut p, *dx as u32);
+                put(&mut p, *dy as u32);
+                p.push(u8::from(*down));
+                50
+            }
+            Message::SeatWheel { delta, trackpad } => {
+                put(&mut p, *delta as u32);
+                p.push(u8::from(*trackpad));
+                51
             }
             Message::Input(Input::KeyboardState { modifiers, keys }) => {
                 if keys.iter().any(|k| *k != 0 && !(4..=0xdf).contains(k)) {
@@ -954,6 +1052,30 @@ impl Packet {
             (20, 4) => Message::PresentConfigured {
                 generation: get(p, 0)?,
             },
+            (44, 0) => Message::AddSurface,
+            (45, 4) => Message::SurfaceAdded { index: get(p, 0)? },
+            (46, n) if n >= 4 && (n - 4) % PRESENT_RECT == 0 && (n - 4) / PRESENT_RECT <= MAX_PRESENT_DAMAGE => {
+                let index = get(p, 0)?;
+                if index >= MAX_SURFACES {
+                    return Err(Fault::Malformed);
+                }
+                let mut damage = Vec::with_capacity((n - 4) / PRESENT_RECT);
+                for rect in p[4..].as_chunks::<PRESENT_RECT>().0 {
+                    damage.push(Rect::new(get(rect, 0)? as i32, get(rect, 4)? as i32, get(rect, 8)?, get(rect, 12)?));
+                }
+                Message::PresentSurface { index, damage }
+            }
+            (47, 4) => Message::SurfaceReleased { index: get(p, 0)? },
+            (49, 4) => Message::Understands { features: get(p, 0)? },
+            (48, 12) => Message::Adjusted {
+                what: match get(p, 0)? {
+                    1 => Adjustment::Size,
+                    2 => Adjustment::Minimum,
+                    _ => return Err(Fault::Malformed),
+                },
+                width: get(p, 4)?,
+                height: get(p, 8)?,
+            },
             (21, 12) => Message::Input(Input::Wheel {
                 x: get(p, 0)? as i32,
                 y: get(p, 4)? as i32,
@@ -1058,6 +1180,15 @@ impl Packet {
                     keys: p[1..7].try_into().unwrap(),
                 })
             }
+            (50, 9) => Message::SeatMotion {
+                dx: get(p, 0)? as i32,
+                dy: get(p, 4)? as i32,
+                down: boolean(p[8])?,
+            },
+            (51, 5) => Message::SeatWheel {
+                delta: get(p, 0)? as i32,
+                trackpad: boolean(p[4])?,
+            },
             (4, 0) => Message::Present,
             (5, 0) => Message::FrameDone,
             (6, 0) => Message::Close,

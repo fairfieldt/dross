@@ -1,0 +1,19 @@
+[package]
+name = "apple-bluetoothd"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "Bluetooth on the Apple BCM4387: the function's driver process, the shared host and the control service"
+
+[[bin]]
+name = "apple-bluetoothd"
+test = false
+bench = false
+
+[dependencies]
+dross-rt = { path = "../rt" }
+dross-abi = { path = "../../abi" }
+apple-bluetooth = { path = "../../../driver/apple-bluetooth" }
+bt-host = { path = "../../../driver/bt-host" }
+oscar-bluetooth-control = { path = "../bluetooth-control" }
+usbd = { path = "../usbd" }

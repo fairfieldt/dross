@@ -45,13 +45,22 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
     if path == "/dev/microphone" {
         return fs::granted(p, "microphone", flags);
     }
+    if path == "/dev/bluetooth" {
+        return fs::granted(p, "bluetooth", flags);
+    }
+    if path == "/dev/settings" {
+        return fs::granted(p, "settings", flags);
+    }
     // init's control, for root only: the open file is a connection to init's control thread.
     if path == "/dev/initctl" {
         return fs::initctl(p, flags);
     }
-    // The shell's `open NAME`: the user's session starts the app.
+    // The shell's `open NAME` and `close NAME`: the user's session starts the app, or closes it.
     if let Some(app) = path.strip_prefix("/dev/open/") {
-        return fs::opened(p, app, flags);
+        return fs::opened(p, app, flags, false);
+    }
+    if let Some(app) = path.strip_prefix("/dev/close/") {
+        return fs::opened(p, app, flags, true);
     }
     if matches!(
         path.as_str(),
@@ -72,15 +81,17 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
         }
         // A name ending in a slash names a directory, which this doesn't make.
         Err(ENOENT) if flags & 0x40 != 0 && path.ends_with('/') => return Err(EISDIR),
-        Err(ENOENT) if flags & 0x40 != 0 => {
-            let node = vfs::create(
-                p,
-                &path,
-                vfs::REG | (mode & 0o777 & !state(p).mask.load(Ordering::Relaxed)),
-                Vec::new(),
-            )?;
-            (vfs::normalize(&path), node)
-        }
+        Err(ENOENT) if flags & 0x40 != 0 => match vfs::create(
+            p,
+            &path,
+            vfs::REG | (mode & 0o777 & !state(p).mask.load(Ordering::Relaxed)),
+            Vec::new(),
+        ) {
+            Ok(node) => (vfs::normalize(&path), node),
+            // Made by another program while a file server was asked, as the namespace is free then: open that one.
+            Err(EEXIST) if flags & 0x80 == 0 => vfs::lookup_as(p, &path, flags & 0x20000 == 0)?,
+            Err(e) => return Err(e),
+        },
         Err(e) => return Err(e),
     };
     let directory = node.attr.lock().mode & 0o170000 == vfs::DIR;

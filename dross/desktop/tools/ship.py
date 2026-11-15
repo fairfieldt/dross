@@ -106,19 +106,25 @@ def image_apps(arch):
     return listed, {n: programs[n] for n in carried}, grants, environment
 
 use_architecture('x86_64')
+# Every image's fonts (desktop_graph.fonts_pack).
 FONTS = [*sorted((desktop / 'fonts').glob('*.ttf')), *sorted((desktop / 'fonts').glob('*.otf')),
-         desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf']
+         desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf', desktop / 'fonts/cjk/NotoSansCJKsc-Regular.otf']
 DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': desktop / 'webb3/ca/roots.pem',
         'lichess-ca.pem': desktop / 'lichess/ca/roots.pem',
         'lichess-pieces-attribution.md': desktop / 'lichess/assets/cburnett/ATTRIBUTION.md',
         'lichess-pieces-license.txt': desktop / 'lichess/assets/cburnett/LICENSE.txt'}
 # Native services init runs from `service` lines (DRIVER-RESTART.md), when cargo's defaults (`-p NAME --bin NAME`
-# in dross/) don't build them: the manifest and extra arguments.
+# in dross/) don't build them: the manifest, extra arguments and, if not NAME, the package and the binary.
 SERVICES = {
     'virtiod': (dross / 'Cargo.toml', ('--features', 'native')),
     'apple-pinctrl': (dross / 'user/apple-pinctrl/Cargo.toml', ('--features', 'native')),
     'apple-audio': (dross / 'Cargo.toml', ('--features', 'native,feedback-native')),
     'oscar-tray': (desktop / 'Cargo.toml', ('--features', 'native')),
+    'oscar-settingsd': (desktop / 'Cargo.toml', ('--features', 'native')),
+    # The phones' key worker, battery reader and Bluetooth owner (desktop/oscar/platforms/phone.toml).
+    'phone-buttonsd': (dross / 'phone/buttonsd/Cargo.toml', ()),
+    'oscar-phone-status': (desktop / 'Cargo.toml', (), 'oscar-touch-seat'),
+    'btd': (dross / 'phone/btcheck/Cargo.toml', (), 'phone-btcheck', 'phone-btd'),
 }
 # What `uname -m` says, to the target a native service builds for.
 TRIPLES = {'aarch64': 'aarch64-unknown-none', 'x86_64': 'x86_64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
@@ -165,20 +171,27 @@ def built(name, build, directory, *, env=None):
                        env={**(os.environ if env is None else env), **{key: value for key, value in MUSL_ENV.items()
                                                                         if key.startswith(('CC_', 'AR_')) or build[-1].endswith('musl')}},
                        check=True, stderr=subprocess.DEVNULL)
+    return stripped((directory / name).read_bytes(), env=env)
+
+
+def stripped(data, *, env=None):
+    """An executable without its symbols and debug sections (llvm-objcopy --strip-all), for any architecture."""
     sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True, env=env).strip())
     objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
-    with tempfile.NamedTemporaryFile() as stripped:
-        subprocess.run([objcopy, '--strip-all', directory / name, stripped.name], check=True)
-        return Path(stripped.name).read_bytes()
+    with tempfile.TemporaryDirectory() as scratch:
+        given, out = Path(scratch) / 'given', Path(scratch) / 'out'
+        given.write_bytes(data)
+        subprocess.run([objcopy, '--strip-all', given, out], check=True)
+        return out.read_bytes()
 
 
 def source_record():
-    """What a shipped program or app list was built from, written beside it as NAME.source: the commit and its time
-    (seconds). A newer image runs its own copy instead (init's and the launcher's %image-time, desktop/APPS.md)."""
+    """Beside each shipped program and app list, as NAME.source: the commit it was built from, and when it was shipped
+    (seconds). An image built after that runs its own copy instead (init's and the launcher's %image-time,
+    desktop/APPS.md); a build shipped after the image was built runs, whatever commit it came from."""
     sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=dross, text=True).strip()
-    time_ = subprocess.check_output(['git', 'show', '-s', '--format=%ct', 'HEAD'], cwd=dross, text=True).strip()
     dirty = subprocess.run(['git', 'diff', '--quiet', 'HEAD'], cwd=dross).returncode != 0
-    return f'{sha}{"-dirty" if dirty else ""} {time_}\n'.encode()
+    return f'{sha}{"-dirty" if dirty else ""} {int(time.time())}\n'.encode()
 
 
 def put(host, path, content, keep=False, mode=None, record=False):
@@ -215,12 +228,12 @@ def put(host, path, content, keep=False, mode=None, record=False):
 
 
 def user_files(host):
-    """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`.
-    /disk/home on every data disk; /disk/dross-m2/home on a hallow disk that hasn't booted an image that moves it."""
-    for path in ['/disk/home', '/disk/dross-m2/home']:
-        if subprocess.run(ssh_command(host, f'test -d {path}')).returncode == 0:
-            return path
-    sys.exit(f'{host}: no user files at /disk/home or /disk/dross-m2/home')
+    """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`,
+    /disk/home on every data disk."""
+    path = '/disk/home'
+    if subprocess.run(ssh_command(host, f'test -d {path}')).returncode == 0:
+        return path
+    sys.exit(f'{host}: no user files at {path}')
 
 
 def ship_data(host, app, directory):
@@ -248,10 +261,10 @@ def built_service(name, machine):
     triple = TRIPLES.get(machine)
     if not triple:
         sys.exit(f'no native target for {machine}')
-    manifest, extra = SERVICES.get(name, (dross / 'Cargo.toml', ()))
+    manifest, extra, package, binary = (*SERVICES.get(name, (dross / 'Cargo.toml', ())), name, name)[:4]
     subprocess.run(['cargo', 'build', '--manifest-path', str(manifest), '--release', '--target', triple,
-                    '--config', 'profile.release.debug=0', '-p', name, '--bin', name, *extra], cwd=dross, check=True)
-    path = manifest.parent / 'target' / triple / 'release' / name
+                    '--config', 'profile.release.debug=0', '-p', package, '--bin', binary, *extra], cwd=dross, check=True)
+    path = manifest.parent / 'target' / triple / 'release' / binary
     if machine == 'x86_64':
         # x86 programs ship stripped, as built() does; compact() is for the RV64 and AArch64 loaders.
         sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
@@ -275,7 +288,7 @@ def service_starts(host, name):
 
 
 # The desktop's own services, which init runs from a shipped build in /oscar/bin/VERSION (the one desktop graph).
-SHIPPED_SERVICES = ('oscar-launcher', 'oscar-tray')
+SHIPPED_SERVICES = ('oscar-launcher', 'oscar-tray', 'oscar-settingsd')
 
 
 def restart_shipped(host, name):
@@ -287,6 +300,18 @@ def restart_shipped(host, name):
         remote(host, f'/usr/bin/initctl restart {name}', capture_output=True, text=True, timeout=90)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         print(f'{name}: initctl did not answer ({type(error).__name__}); it starts from the shipped build at the next boot')
+
+
+def reopen(host, program):
+    """An app shipped while it is open runs the new build only once opened again: closes it (it can save first, as at
+    its close button) and opens it again. Nothing if it wasn't open, or the machine has no `close`."""
+    if remote(host, 'test -x /usr/bin/close && echo yes || true', capture_output=True, text=True).stdout.strip() != 'yes':
+        return False
+    closed = subprocess.run(ssh_command(host, f'/usr/bin/close {program}'), capture_output=True, text=True, timeout=90)
+    if closed.returncode != 0:
+        return False
+    remote(host, f'/usr/bin/open {program}', capture_output=True, text=True, timeout=90)
+    return True
 
 
 def restart_service(host, name, file):
@@ -303,10 +328,17 @@ def restart_service(host, name, file):
     print(f'{name} shipped, {len(content)} bytes; asking init to restart it.')
     # init looks at the shipped file when it starts a run. A driver that carries the link drops this session while
     # it restarts, so the answer may never come back: keep asking the log until the session is back.
+    # initctl answers once every service running it (several, with %service= names) has started again.
     try:
-        remote(host, f'/usr/bin/initctl restart {name}', capture_output=True, text=True, timeout=90)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-        print(f'{name}: initctl did not answer ({type(error).__name__}); watching the log')
+        answer = remote(host, f'/usr/bin/initctl restart {name}', capture_output=True, text=True, timeout=90)
+        print(f'{name} restarted ({answer.stdout.strip() or "done"}).')
+        return
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 255:
+            sys.exit(f'{name}: initctl refused the restart: {(error.stdout or "").strip()} {(error.stderr or "").strip()}')
+        print(f'{name}: the session dropped during the restart; watching the log')
+    except subprocess.TimeoutExpired:
+        print(f'{name}: initctl did not answer in 90 s; watching the log')
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         time.sleep(2)
@@ -476,7 +508,9 @@ def ship_net_tools(host):
 def main():
     global PLATFORM
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
+    # Every architecture's programs: the machine, and so its table, is only known once it answers.
+    names = {name for arch in sorted(set(ARCHITECTURES.values())) for table in tables(arch)[:2] for name in table}
+    parser.add_argument('program', nargs='?', choices=sorted(names))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
     parser.add_argument('--port', type=int, help='the SSH port, where it isn\'t 22 (a VM: aarch64/run-desktop.py --ssh PORT)')
     parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers "
@@ -576,6 +610,9 @@ def main():
     else:
         content = built(args.program, *{**CORE, **PROGRAMS}[args.program])
         put(args.host, path, content, keep=True, record=True)
+        if args.program not in SHIPPED_SERVICES and args.program not in CORE and not args.program.startswith('vulkan-') \
+                and reopen(args.host, args.program):
+            after = 'It was open: closed and opened again with this build.'
         print(f'{args.program} shipped, {len(content)} bytes. {after}')
     if args.program in SHIPPED_SERVICES:
         restart_shipped(args.host, args.program)

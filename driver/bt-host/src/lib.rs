@@ -20,11 +20,14 @@ extern crate alloc;
 
 pub mod addr;
 pub mod att;
+pub mod crypto;
 pub mod discovery;
 pub mod hci;
+pub mod hid;
 pub mod host;
 pub mod l2cap;
 mod scan;
+pub mod smp;
 mod siphash;
 
 pub use addr::{Address, AddressKind, Peer};

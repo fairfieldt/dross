@@ -5,6 +5,27 @@ static POWER_REQUEST: AtomicU32 = AtomicU32::new(0);
 pub fn initialize_power(channel: dross_rt::Handle) {
     assert_eq!(POWER_REQUEST.swap(channel.0, Ordering::AcqRel), 0);
 }
+/// Traffic from another machine: a connection a Linux program accepted (an SSH login), or bytes it read from one.
+/// powerd passes it to the watchdog, so a test session nobody can reach, or nobody has reached for 10 minutes,
+/// resets itself to the gate. The first is said at once, later ones at most once a minute; powerd sends no reply.
+static LAST_HERE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub fn remote_traffic() {
+    let now = dross_rt::sys::clock().max(1);
+    let last = LAST_HERE.load(Ordering::Acquire);
+    if last != 0 && now.saturating_sub(last) < 60_000_000_000 {
+        return;
+    }
+    if LAST_HERE.compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    let channel = POWER_REQUEST.load(Ordering::Acquire);
+    if channel != 0 {
+        if last == 0 {
+            crate::println!("unixd: remote login reported to powerd");
+        }
+        let _ = dross_rt::sys::channel_write(dross_rt::Handle(channel), b"here", &[]);
+    }
+}
 /// Asks powerd to end the session with a restart or power-off, as the launcher's menu does. On `ok`, init stops
 /// the applications, unmounts through this service (on another worker) and the platform resets; this call never
 /// returns. Without an answer within 2 s, the caller falls back to ending the run here.
@@ -73,7 +94,7 @@ const OPEN_MS: u64 = 60_000;
 
 /// Asks the user's session to start an app (`open APP`, desktop/oscar/open.sh): the launcher's answer, 0 if it started.
 /// None: no session to ask. `Error::TimedOut`: no answer within OPEN_MS. One open at a time; a second waits its turn.
-pub fn request_open(app: &str, command: &str, pid: u32) -> Option<i32> {
+pub fn request_open(kind: dross_rt::shell_grant::Kind, app: &str, argument: &str, command: &str, pid: u32) -> Option<i32> {
     use dross_rt::{shell_grant, sys};
     let channel = dross_rt::Handle(GRANT_REQUEST.load(Ordering::Acquire));
     if channel.0 == 0 {
@@ -81,7 +102,7 @@ pub fn request_open(app: &str, command: &str, pid: u32) -> Option<i32> {
     }
     let _turn = GRANT_TURN.lock();
     let id = GRANT_ID.fetch_add(1, Ordering::Relaxed);
-    let request = shell_grant::Request { kind: shell_grant::Kind::Open, id, pid, reach: app.into(), command: command.into() };
+    let request = shell_grant::Request { kind, id, pid, reach: app.into(), command: command.into(), argument: argument.into() };
     sys::channel_write(channel, &request.encode(), &[]).ok()?;
     let until = sys::after_ms(OPEN_MS);
     loop {
@@ -110,7 +131,7 @@ pub fn request_grant(reach: &str, command: &str, pid: u32) -> Option<dross_rt::H
     }
     let _turn = GRANT_TURN.try_lock()?;
     let id = GRANT_ID.fetch_add(1, Ordering::Relaxed);
-    let request = shell_grant::Request { kind: shell_grant::Kind::Grant, id, pid, reach: reach.into(), command: command.into() };
+    let request = shell_grant::Request { kind: shell_grant::Kind::Grant, id, pid, reach: reach.into(), command: command.into(), argument: alloc::string::String::new() };
     sys::channel_write(channel, &request.encode(), &[]).ok()?;
     let until = sys::after_ms(shell_grant::ANSWER_MS);
     loop {

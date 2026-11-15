@@ -1,21 +1,25 @@
-//! The exchange with qoi: one request at a time, on a thread of its own (2.4).
+//! The exchange with qoi, on threads of its own (2.4).
 //!
 //! [`Client`] carries out one [`request::Request`] and answers with a [`request::Answer`].
-//! It knows nothing about windows or listings. [`Net`] runs it on a thread with the
-//! queue's rules: in order, one at a time, a picture behind anything else, and only one
-//! groups, listing or thread waiting at once.
+//! It knows nothing about windows or listings. [`Net`] runs a few of them, each with its
+//! own [`Client`], over one [`Desk`]: the queue's rules are the same for all of them —
+//! in order, one per pane, a picture behind anything else — and what a thread holds is a
+//! connection nobody else is using.
 //!
-//! Nothing here retries, and nothing here is interrupted. A reply the user stopped
-//! waiting for still comes back with the generation it was asked for, and the model drops
-//! it (2.4).
+//! Nothing here is interrupted, and nothing here asks again for something qoi was seen to
+//! receive (2.4). A reply the user stopped waiting for still comes back with the
+//! generation it was asked for, and the model drops it.
 
 use crate::{
     api::{self, Write},
     request::{self, Answer, Failure, Request},
 };
-use alloc::{boxed::Box, collections::VecDeque, format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{
+    boxed::Box, collections::VecDeque, format, string::String, string::ToString, sync::Arc, vec,
+    vec::Vec,
+};
 use core::time::Duration;
-use oscar_http::{Connector, Error};
+use oscar_http::{Connector, Error, Phases, pool::Pool};
 
 /// A JSON reply no bigger than this (2.4). A page of posts is a few hundred KiB;
 /// anything near a megabyte more than that isn't the answer.
@@ -196,9 +200,9 @@ pub fn failed(why: &Error) -> Failure {
         Error::Protocol("body too long") => Failure::TooBig,
         // A body that ended before its length, or a head that never came: the peer
         // stopped answering, which is the connection dropping (1.11).
-        Error::Protocol("short HTTP body" | "short HTTP chunk" | "no response from the server") => {
-            Failure::Unreachable
-        }
+        Error::Protocol("short HTTP body" | "short HTTP chunk") => Failure::Unreachable,
+        // The connection ended before an answer: the same thing from the other side.
+        Error::Closed => Failure::Unreachable,
         // The head wasn't HTTP at all.
         Error::Protocol(_) => Failure::Unreadable,
         // Nothing here asks without waiting; if it ever does, it's a dropped connection.
@@ -213,10 +217,34 @@ fn timed_out(why: &str) -> bool {
     words.contains("timed out") || words.contains("timeout") || words.contains("would block")
 }
 
-/// One line for the log: what was asked, what came back, how much, how long (2.4).
-/// Never a title, a name, a body or the query of an address — none of those are here.
-pub fn said(request: &Request, status: u16, bytes: usize, millis: u64) -> String {
-    format!("rag: {} {status} {bytes}B {millis}ms", kind(request))
+/// What one exchange took, in whole milliseconds, in the same parts for every kind of
+/// request. `connect` is zero when the connection was one already had, which is the one
+/// number that says whether keeping them is working; `waiting` is the server thinking,
+/// and `body` is the wire. Together they say where the time went without being argued
+/// about (2.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cost {
+    pub connect: u64,
+    pub waiting: u64,
+    pub body: u64,
+    pub reused: bool,
+}
+
+/// One line for the log: what was asked, what came back, how much, how long, and where
+/// that long went (2.4). Never a title, a name, a body or the query of an address —
+/// none of those are here.
+pub fn said(request: &Request, status: u16, bytes: usize, millis: u64, cost: Cost) -> String {
+    let Cost {
+        connect,
+        waiting,
+        body,
+        reused,
+    } = cost;
+    let held = if reused { "kept" } else { "new" };
+    format!(
+        "rag: {} {status} {bytes}B {millis}ms {held} connect {connect}ms wait {waiting}ms body {body}ms",
+        kind(request)
+    )
 }
 /// The line for a request that never got a status.
 pub fn said_failed(request: &Request, why: &Failure, millis: u64) -> String {
@@ -267,11 +295,14 @@ pub fn tag(why: &Failure) -> &'static str {
     }
 }
 
-/// Carries requests out over `connector`, always to one address.
+/// Carries requests out over connections that are kept to one address, so that the
+/// second request to a server isn't a second TCP handshake and a second TLS handshake.
+///
+/// It never asks again for something a server was seen to receive. A connection that had
+/// been kept and has since been closed is not that: nobody read the request, so sending
+/// it again on a fresh connection is asking once.
 pub struct Client<C: Connector> {
-    connector: C,
-    /// `HOST:PORT`: what the `Host` header says, and what is connected to.
-    address: String,
+    pool: Pool<C>,
     /// How long to wait for each part of an exchange (2.4). A test asks for a short one.
     pub timeouts: oscar_http::Timeouts,
     /// Nanoseconds on a clock that only goes forward, for the log's milliseconds.
@@ -283,8 +314,7 @@ pub struct Client<C: Connector> {
 impl<C: Connector> Client<C> {
     pub fn new(connector: C, address: String) -> Self {
         Self {
-            connector,
-            address,
+            pool: Pool::new(connector, address, platform::clock),
             timeouts: oscar_http::Timeouts {
                 connect: CONNECT,
                 read: ANSWER,
@@ -295,21 +325,38 @@ impl<C: Connector> Client<C> {
         }
     }
     pub fn address(&self) -> &str {
-        &self.address
+        self.pool.address()
+    }
+    /// Another thread's own way of asking the same place, with connections of its own.
+    /// What is kept is what that thread finished cleanly; nothing is handed over, which
+    /// is what keeps one slow answer from holding up another (`pool::Pool::share`).
+    pub fn share(&self) -> Self
+    where
+        C: Clone,
+    {
+        Self {
+            pool: self.pool.share(),
+            timeouts: self.timeouts,
+            clock: self.clock,
+            log: self.log,
+        }
     }
     /// Where to ask next. An address that doesn't answer is found out by the Server
     /// dialog, which then sets this (1.11).
     pub fn set_address(&mut self, address: String) {
-        self.address = address;
+        self.pool.set_address(address);
     }
     /// One request, start to finish. This waits for the network, so it belongs on the
-    /// network thread and nowhere else. It never retries (2.4).
+    /// network thread and nowhere else. It never asks a server twice for what it was
+    /// seen to receive (2.4); a connection that had gone quiet in the meantime is not
+    /// that, and is asked again on a fresh one.
     pub fn ask(&mut self, job: &Job) -> Answer {
         let began = (self.clock)();
-        // What came back on the wire, for the log line (2.4). A request that never got
-        // an answer has none to say.
+        // What came back on the wire, and what each part of it cost, for the log line
+        // (2.4). A request that never got an answer has neither to say.
         let mut read = 0;
-        let answer = self.once(&job.request, &mut read);
+        let mut cost = Cost::default();
+        let answer = self.once(&job.request, &mut read, &mut cost);
         let millis = ((self.clock)().saturating_sub(began)) / 1_000_000;
         if let Some(log) = self.log {
             match &answer {
@@ -320,19 +367,28 @@ impl<C: Connector> Client<C> {
                         (Some(status), _) => (status, read),
                         (None, _) => (0, 0),
                     };
-                    log(&said(&job.request, status, bytes, millis));
+                    log(&said(&job.request, status, bytes, millis, cost));
                 }
             }
         }
         answer
     }
 
-    fn once(&mut self, request: &Request, read: &mut usize) -> Answer {
+    fn once(&mut self, request: &Request, read: &mut usize, cost: &mut Cost) -> Answer {
+        // Out of time is said by the clock, not by the peer's words for it: a host's TCP
+        // and dross's describe the same wait in different sentences.
+        fn late(why: &Error, began: u64, now: u64, allowed: Duration) -> Failure {
+            if now.saturating_sub(began) >= allowed.as_nanos() as u64 {
+                Failure::TimedOut
+            } else {
+                failed(why)
+            }
+        }
         // A request whose names aren't names was never going to be understood (2.2).
         let Some(exchange) = request.exchange() else {
             return Answer::Failed(Failure::Unreadable);
         };
-        if self.address.is_empty() {
+        if self.pool.address().is_empty() {
             return Answer::Failed(Failure::NoServer);
         }
         let mut headers: Vec<(&str, &str)> = vec![("Accept", exchange.accept)];
@@ -348,33 +404,44 @@ impl<C: Connector> Client<C> {
             headers: &headers,
             body: exchange.body.as_deref().map(str::as_bytes),
         };
-        let began = (self.clock)();
-        let sending = oscar_http::send(&mut self.connector, &self.address, &wire, self.timeouts);
-        // Out of time is said by the clock, not by the peer's words for it: a host's TCP
-        // and dross's describe the same wait in different sentences.
-        let late = |why: &Error| {
-            if (self.clock)().saturating_sub(began) >= self.timeouts.read.as_nanos() as u64 {
-                Failure::TimedOut
-            } else {
-                failed(why)
-            }
+        let now = self.clock;
+        let allowed = self.timeouts.read;
+        let began = now();
+        let sending = self.pool.send(&wire, self.timeouts);
+        let exchange = match sending {
+            Ok(exchange) => exchange,
+            Err(why) => return Answer::Failed(late(&why, began, now(), allowed)),
         };
-        let mut response = match sending {
-            Ok(response) => response,
-            Err(why) => return Answer::Failed(late(&why)),
+        let Phases {
+            connect,
+            waiting,
+            reused,
+        } = exchange.phases;
+        *cost = Cost {
+            connect: connect / 1_000_000,
+            waiting: waiting / 1_000_000,
+            body: 0,
+            reused,
         };
+        let mut response = exchange.response;
         let status = response.status();
         let limit = if lane(request) == Lane::Picture {
             MAX_PICTURE
         } else {
             MAX_JSON
         };
-        match response.read_to_end(limit) {
+        let body_began = now();
+        let body = response.read_to_end(limit);
+        cost.body = now().saturating_sub(body_began) / 1_000_000;
+        // The connection goes back for the next request when the answer ended where its
+        // length said it would, and is closed otherwise.
+        self.pool.return_response(response);
+        match body {
             Ok(bytes) => {
                 *read = bytes.len();
                 interpret(request, status, &bytes)
             }
-            Err(why) => Answer::Failed(late(&why)),
+            Err(why) => Answer::Failed(late(&why, began, now(), allowed)),
         }
     }
 }
@@ -388,19 +455,31 @@ fn request_status(answer: &Answer) -> Option<u16> {
     }
 }
 
-/// The thread, and the way to it. Dropping the last of these ends it.
+/// How many things are asked of qoi at once.
 ///
-/// The UI sends a [`Job`]; the thread carries them out one at a time and calls `tell`
-/// with each [`request::Reply`], which wakes the window (2.4).
-pub struct Net {
-    inbox: platform::Sender<Inbox>,
-    ringer: platform::Ringer,
-}
+/// One. Asking three at a time was measured against qoi twice, on hallow over Wi-Fi, in
+/// opposite orders (`results/rag-at-once-ab-20261114`): serial was 1.9 s faster on one
+/// link and 0.17 s faster on another, and never slower. The reason is in the per-request
+/// phases rather than the totals — the same `listing` that took 145 ms on its own took
+/// 919 ms while `me` was in flight beside it, and `me` went from 242 ms to 1093 ms.
+/// qoi is HTTP/1.0 and serves one request at a time, so two requests in flight do not
+/// get two answers sooner; they only make each other look slow while the wall clock
+/// stands still. One thread asking one thing at a time is what the server can actually
+/// do, and nothing is lost by pretending otherwise.
+///
+/// This is about qoi, not about the pool or the link: connection reuse is unaffected, and
+/// the pool still keeps its one connection warm, which is the part that did help
+/// (`results/http-keepalive-20261113`). If qoi ever serves requests concurrently, this
+/// constant is the thing to revisit, and the measurement to revisit it with is there.
+const AT_ONCE: usize = 1;
 
-enum Inbox {
-    Job(Job),
-    Address(String),
-    Stop,
+/// The threads that ask, and the way to them. Dropping the last of these ends them.
+///
+/// The UI sends a [`Job`]; [`AT_ONCE`] threads carry them out — one exchange each at a
+/// time, over one [`Desk`] — and call `tell` with each [`request::Reply`], which wakes
+/// the window (2.4).
+pub struct Net {
+    desk: Arc<Desk>,
 }
 
 impl Net {
@@ -413,64 +492,123 @@ impl Net {
         C::Stream: Send,
     {
         let tell: Arc<dyn Fn(request::Reply) + Send + Sync> = Arc::new(tell);
-        let (reactor, ringer) = platform::Reactor::new().expect("a way to be woken");
-        let (inbox, messages) = platform::channel::<Inbox>();
-        platform::spawn(move || run(client, reactor, messages, &*tell));
-        Self { inbox, ringer }
+        let desk = Arc::new(Desk::new(client.address().to_string()));
+        // The client asked for here is the pattern: each thread works from a copy of its
+        // own, because what it holds is a connection and those aren't shared.
+        for _ in 0..AT_ONCE {
+            let worker = client.share();
+            let desk = Arc::clone(&desk);
+            let tell = Arc::clone(&tell);
+            platform::spawn(move || run(worker, desk, tell));
+        }
+        Self { desk }
     }
     /// Asks for one thing. The answer comes back through `tell`, whenever it comes.
     pub fn ask(&self, job: Job) {
-        let _ = self.inbox.send(Inbox::Job(job));
-        self.ringer.ring();
+        self.desk.push(job);
     }
     /// Where to ask from now on. What is already on its way keeps its old address.
     pub fn set_address(&self, address: String) {
-        let _ = self.inbox.send(Inbox::Address(address));
-        self.ringer.ring();
+        self.desk.set_address(address);
     }
 }
 impl Drop for Net {
     fn drop(&mut self) {
-        let _ = self.inbox.send(Inbox::Stop);
-        self.ringer.ring();
+        self.desk.stop();
     }
 }
 
-/// The thread's whole life: take what's asked, do one thing, say what came of it.
-fn run<C>(
-    mut client: Client<C>,
-    mut reactor: platform::Reactor,
-    messages: platform::Receiver<Inbox>,
-    tell: &(dyn Fn(request::Reply) + Send + Sync),
-) where
-    C: Connector + Clone + Send + 'static,
-{
-    let mut queue = Queue::new();
-    let mut ids = 0;
-    let mut ready = Vec::new();
-    loop {
-        for message in messages.try_iter() {
-            match message {
-                Inbox::Job(mut job) => {
-                    // The window numbers its own asks; a job that came without a number
-                    // gets one here, so that every reply says what it answers.
-                    if job.id == 0 {
-                        ids += 1;
-                        job.id = ids;
-                    }
-                    queue.push(job);
-                }
-                Inbox::Address(address) => client.set_address(address),
-                Inbox::Stop => return,
-            }
+/// What the threads share: what is left to do, and where to ask.
+///
+/// The queue lives here rather than in one thread because its rules are the same for all
+/// of them — one per pane, a newer one replacing an older, a picture behind everything
+/// (2.4) — and because two threads with queues of their own would each happily take the
+/// same listing. The lock is held only while the queue is being changed, never while a
+/// request is on the wire: that is what lets one slow answer leave the others alone.
+struct Desk {
+    gate: platform::Mutex<Waiting>,
+    /// What a thread waits on when there is nothing to do.
+    more: platform::Condvar,
+}
+
+/// The queue, and the two things every thread has to agree about.
+struct Waiting {
+    queue: Queue,
+    /// `HOST:PORT`, as the last change said. Read before each exchange, so that a change
+    /// lands on the next request and never interrupts one on its way (2.4).
+    address: String,
+    /// The number the next thing asked for gets. Every reply has to say what it answers.
+    ids: u64,
+    /// Asked to stop, which is heard after whatever is on its way has come back.
+    stopped: bool,
+}
+
+impl Desk {
+    fn new(address: String) -> Self {
+        Self {
+            gate: platform::Mutex::new(Waiting {
+                queue: Queue::new(),
+                address,
+                ids: 0,
+                stopped: false,
+            }),
+            more: platform::Condvar::new(),
         }
-        let Some(job) = queue.take() else {
-            // Nothing to do: wait to be asked, and notice nothing else. There is no
-            // timer here — nothing this thread does is on one.
-            ready.clear();
-            let _ = reactor.wait(u64::MAX, &mut ready);
-            continue;
-        };
+    }
+    /// Adds one thing to do, and wakes whoever was waiting for something to do.
+    fn push(&self, mut job: Job) {
+        {
+            let mut waiting = self.gate.lock();
+            // The window numbers its own asks; a job that came without a number gets one
+            // here, so that every reply says what it answers.
+            if job.id == 0 {
+                waiting.ids += 1;
+                job.id = waiting.ids;
+            }
+            waiting.queue.push(job);
+        }
+        self.more.notify_all();
+    }
+    /// Where to ask from now on.
+    fn set_address(&self, address: String) {
+        self.gate.lock().address = address;
+    }
+    fn address(&self) -> String {
+        self.gate.lock().address.clone()
+    }
+    fn stop(&self) {
+        {
+            self.gate.lock().stopped = true;
+        }
+        self.more.notify_all();
+    }
+    /// The next thing to do, waiting for one. Nothing is only nothing when the desk has
+    /// been asked to stop: that is the end of a thread's life.
+    fn take(&self) -> Option<Job> {
+        let mut found = None;
+        platform::wait_for(&self.gate, &self.more, |waiting| {
+            found = if waiting.stopped {
+                None
+            } else {
+                waiting.queue.take()
+            };
+            found.is_some() || waiting.stopped
+        });
+        found
+    }
+}
+
+/// One thread's whole life: take what's asked, do one exchange, say what came of it, and
+/// go back for more. Nothing here is interrupted, and nothing here is asked twice.
+fn run<C>(mut client: Client<C>, desk: Arc<Desk>, tell: Arc<dyn Fn(request::Reply) + Send + Sync>)
+where
+    C: Connector + Send + 'static,
+{
+    while let Some(job) = desk.take() {
+        let address = desk.address();
+        if address != client.address() {
+            client.set_address(address);
+        }
         let answer = client.ask(&job);
         (tell)(request::Reply {
             id: job.id,
@@ -483,7 +621,34 @@ fn run<C>(
 /// Threads, queues and being woken: the host's for tests, dross's for the program.
 #[cfg(feature = "std")]
 mod platform {
-    pub use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::ops::{Deref, DerefMut};
+    pub use std::sync::Condvar;
+
+    /// The host's lock, with the panic-carrying `Result` its `lock` answers with taken
+    /// out. A lock that was held when something panicked is holding a value that is
+    /// still there, and there is nowhere to take a panic in this program: the thread
+    /// that hit it would have ended anyway.
+    pub struct Mutex<T>(std::sync::Mutex<T>);
+    pub struct Guard<'a, T>(std::sync::MutexGuard<'a, T>);
+    impl<T> Mutex<T> {
+        pub fn new(value: T) -> Self {
+            Self(std::sync::Mutex::new(value))
+        }
+        pub fn lock(&self) -> Guard<'_, T> {
+            Guard(self.0.lock().unwrap_or_else(|gone| gone.into_inner()))
+        }
+    }
+    impl<T> Deref for Guard<'_, T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.0
+        }
+    }
+    impl<T> DerefMut for Guard<'_, T> {
+        fn deref_mut(&mut self) -> &mut T {
+            &mut self.0
+        }
+    }
 
     /// Nanoseconds since some point before this was called. The log's milliseconds only;
     /// nothing here is on a timer.
@@ -493,27 +658,13 @@ mod platform {
         START.get_or_init(Instant::now).elapsed().as_nanos() as u64
     }
 
-    #[derive(Clone)]
-    pub struct Ringer(Sender<()>);
-    impl Ringer {
-        pub fn ring(&self) {
-            let _ = self.0.send(());
-        }
-    }
-
-    /// The host can't wait on a socket and a queue together, so this waits on the queue
-    /// alone: the thread only ever waits to be asked.
-    pub struct Reactor(Receiver<()>);
-    impl Reactor {
-        pub fn new() -> Result<(Self, Ringer), String> {
-            let (ringer, rings) = channel();
-            Ok((Self(rings), Ringer(ringer)))
-        }
-        pub fn wait(&mut self, _: u64, _: &mut Vec<u64>) -> Result<(), String> {
-            self.0
-                .recv()
-                .map(|_| ())
-                .map_err(|_| String::from("no one left to ask"))
+    /// Waits on `more` until `ready` says there is something, holding `gate` throughout
+    /// except while parked. Both platforms say a wait can end with nothing having
+    /// changed, so the answer is looked for in a loop and never assumed.
+    pub fn wait_for<T>(gate: &Mutex<T>, more: &Condvar, mut ready: impl FnMut(&mut T) -> bool) {
+        let mut held = gate.lock();
+        while !ready(&mut held) {
+            held = Guard(more.wait(held.0).unwrap_or_else(|gone| gone.into_inner()));
         }
     }
 
@@ -524,73 +675,24 @@ mod platform {
 
 #[cfg(not(feature = "std"))]
 mod platform {
-    use alloc::{format, string::String, sync::Arc, vec::Vec};
-    use core::sync::atomic::{AtomicBool, Ordering};
-    pub use dross_rt::sync::{Receiver, Sender, channel};
+    // Oscar's lock answers with its guard directly, which is the shape the shared code
+    // above is written against; the host's needs the wrapper two functions up.
+    pub use dross_rt::sync::{Condvar, Mutex};
     use dross_rt::{
-        Error,
-        deadline::Deadline,
-        events::{Events, Poster},
         sys,
         thread::{Options, spawn_with},
     };
 
     /// Parsing one answer recurses a little.
     const STACK: u64 = 2 << 20;
-    /// The one event a ringer can have waiting, with room to spare.
-    const CAPACITY: usize = 4;
-    const RUNG: u64 = 0;
 
-    struct Bell {
-        poster: Poster,
-        rung: AtomicBool,
-    }
-
-    #[derive(Clone)]
-    pub struct Ringer(Arc<Bell>);
-    impl Ringer {
-        pub fn ring(&self) {
-            if !self.0.rung.swap(true, Ordering::AcqRel) && self.0.poster.post(RUNG, 0).is_err() {
-                self.0.rung.store(false, Ordering::Release);
-            }
-        }
-    }
-
-    pub struct Reactor {
-        events: Events,
-        bell: Arc<Bell>,
-    }
-    impl Reactor {
-        pub fn new() -> Result<(Self, Ringer), String> {
-            let events = Events::new(CAPACITY).map_err(|e| format!("{e:?}"))?;
-            let poster = events.poster().map_err(|e| format!("{e:?}"))?;
-            let bell = Arc::new(Bell {
-                poster,
-                rung: AtomicBool::new(false),
-            });
-            Ok((
-                Self {
-                    events,
-                    bell: bell.clone(),
-                },
-                Ringer(bell),
-            ))
-        }
-        pub fn wait(&mut self, until: u64, ready: &mut Vec<u64>) -> Result<(), String> {
-            match self.events.wait(Deadline::at_monotonic_ns(until)) {
-                Ok(taken) => {
-                    for event in taken {
-                        if event.key == RUNG {
-                            self.bell.rung.store(false, Ordering::Release);
-                        }
-                        ready.push(event.key);
-                    }
-                    Ok(())
-                }
-                // Woken for nothing: the queue is looked at again, which is what it means.
-                Err(Error::TimedOut) => Ok(()),
-                Err(why) => Err(format!("{why:?}")),
-            }
+    /// Waits on `more` until `ready` says there is something, holding `gate` throughout
+    /// except while parked. A wait can end with nothing changed, so this checks in a loop
+    /// — which is what the wait is documented to need.
+    pub fn wait_for<T>(gate: &Mutex<T>, more: &Condvar, mut ready: impl FnMut(&mut T) -> bool) {
+        let mut held = gate.lock();
+        while !ready(&mut held) {
+            held = more.wait(held);
         }
     }
 

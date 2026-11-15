@@ -17,6 +17,7 @@ from build import ROOT, package, run, boot_return_policy
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
 import desktop_graph
+from local_inputs import refuse_external
 import package_apps
 import x86_tools
 import pi_runtime
@@ -481,6 +482,11 @@ def main(profile="deck"):
     parser.add_argument('--trashcan-in-place', action='store_true',
                         help='Mac Pro: start the verified server and models already installed on the data volume')
     args = parser.parse_args()
+    for name, value in vars(args).items():
+        if isinstance(value, Path):
+            refuse_external(value, '--' + name.replace('_', '-'))
+    for name in ('MESA', 'QUAKE_DATA'):
+        refuse_external(os.environ.get(name), name)
     args.profile = profile
     args.full_check = args.check and (args.data or args.sd_data) and args.quake_data is not None
     if args.s3_cycles is not None and (profile != 'deck' or not args.check or not args.display_core
@@ -673,9 +679,9 @@ def desktop_conf(args):
         features |= {'trashcan'} if trashcan else set()
     launcher = ' '.join(word for word in [f'%webb3-at={args.webb3_at}' if getattr(args, 'webb3_at', None) else '',
                                           f'%proxy={args.proxy}' if getattr(args, 'proxy', None) else ''] if word)
-    conf = desktop_graph.init_conf(args.profile, source_sha=args.source_sha, fonts=package_apps.font_grants(),
+    conf = desktop_graph.init_conf(args.profile, source_sha=args.source_sha,
                                    features=features, values=values, launcher_extra=launcher,
-                                   grant_prefix='@/usr/share/dross/apps/')
+                                   grant_prefix='@/usr/share/dross/apps/', packs=True)
     return conf.splitlines()
 
 
@@ -794,6 +800,9 @@ def stage(args, mesa, target):
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
                   'watchdog.seconds': b'120\n'})
     files.update(boot_modules(args))
+    if is_desktop(args):
+        # The launcher's programs as one pack (desktop_graph.launcher_packs), in place of a module each.
+        files = desktop_graph.launcher_packs(args.profile, files)
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     check_init_conf(files['init.conf'])
     shutil.copy2(ROOT / 'target/deck-mesa/manifest.json', OUT / 'mesa-manifest.json')
@@ -913,6 +922,9 @@ def stage_mac(args, mesa, target):
     if args.check:
         files['entropy.seed'] = os.urandom(32)
     files.update(boot_modules(args))
+    if is_desktop(args):
+        # The launcher's programs as one pack (desktop_graph.launcher_packs), in place of a module each.
+        files = desktop_graph.launcher_packs(args.profile, files)
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     check_init_conf(files['init.conf'])
     shutil.copy2(ROOT / 'target/deck-mesa/manifest.json', OUT / 'mesa-manifest.json')
@@ -993,7 +1005,7 @@ def runtime_root(args, mesa):
             # The source a check image reports, which the hardware runner requires (stability/deck_run.py).
             data('etc/dross-build.json', (json.dumps({'source_sha': args.source_sha, 'profile': args.profile, 'check': True}) + '\n').encode())
         if not args.check or args.full_check:
-            package_apps.add_root_assets(tar)
+            package_apps.add_root_assets(tar, packed_fonts=is_desktop(args))
             record = json.loads((OUT / 'apps-manifest.json').read_text())
             if args.pi is not None:
                 record['pi_runtime'] = args.pi.record
@@ -1016,6 +1028,9 @@ def runtime_root(args, mesa):
                 tar.addfile(info)
             data('etc/dross-platform', desktop_graph.record(args.profile))
             data('usr/bin/open', (ROOT / 'desktop/oscar/open.sh').read_bytes(), 0o755)
+            data('etc/sshd-loop.sh', (ROOT / 'desktop/oscar/sshd-loop.sh').read_bytes(), 0o755)
+            data('etc/booted-ok.sh', (ROOT / 'desktop/oscar/booted-ok.sh').read_bytes(), 0o755)
+            data('usr/bin/close', (ROOT / 'desktop/oscar/close.sh').read_bytes(), 0o755)
             for name, path in desktop_graph.unix_tools('x86_64', OUT).items():
                 data(name, path.read_bytes(), 0o755)
         if getattr(args, 'six', False):

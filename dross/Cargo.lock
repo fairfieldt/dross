@@ -103,6 +103,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-bluetooth"
+version = "0.1.0"
+
+[[package]]
+name = "apple-bluetoothd"
+version = "0.1.0"
+dependencies = [
+ "apple-bluetooth",
+ "bt-host",
+ "dross-abi",
+ "dross-rt",
+ "oscar-bluetooth-control",
+ "usbd",
+]
+
+[[package]]
 name = "apple-boot-state"
 version = "0.1.0"
 dependencies = [
@@ -577,6 +593,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "job-test"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -696,6 +720,7 @@ dependencies = [
 name = "pcid"
 version = "0.1.0"
 dependencies = [
+ "apple-bluetooth",
  "apple-pinctrl",
  "apple-pmgr",
  "apple-smc",
@@ -1062,6 +1087,7 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "oscar-location-control",
  "powerd",
 ]
 

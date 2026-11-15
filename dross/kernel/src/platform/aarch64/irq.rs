@@ -170,6 +170,9 @@ pub(crate) fn arm_pcie_fault(scope:&crate::board::aic_bindings::Scope)->Result<(
     if !APPLE.load(Ordering::Acquire){return Err(Error::NotSupported)}aic::arm_pcie_fault(scope)
 }
 
+pub(crate) fn renew_pcie(scope:&crate::board::aic_bindings::Scope)->Result<(),Error>{
+    if !APPLE.load(Ordering::Acquire){return Err(Error::NotSupported)}aic::renew_pcie(scope)
+}
 pub(crate) fn reserve_pcie(scope:&'static crate::board::aic_bindings::Scope)->Result<(),Error>{
     if !APPLE.load(Ordering::Acquire){return Err(Error::NotSupported)}aic::reserve_pcie(scope)
 }

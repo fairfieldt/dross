@@ -22,9 +22,18 @@ pub struct Mount {
     /// Goes up after anything that may have changed the filesystem. All changes pass through here: what was looked up
     /// since is still true, and needn't wait behind a program's large read to be asked again.
     changes: Arc<AtomicU64>,
+    /// Goes up after a name goes, by removing or renaming: a listing asked for meanwhile may name what is gone.
+    removals: AtomicU64,
     contents: Arc<Contents>,
     asked_native: core::sync::atomic::AtomicBool,
+    /// Whether the server has answered. init registers a `mount` line long before its server starts.
+    served: core::sync::atomic::AtomicBool,
 }
+/// How long a request waits for the first answer from a server. A server that has started has long answered the
+/// question `Mount::new` left it; one that hasn't may not start for minutes, and its caller couldn't even be killed
+/// while it waits (`rpc` reads the reply uninterruptibly). Anything looking at the mount point, as `ls /` does, gets
+/// EAGAIN until then.
+const FIRST_ANSWER_NS: u64 = 50_000_000;
 /// Goes up after anything that may have changed a file's bytes: its inode's count (some share one), or for a change
 /// that doesn't say which, all of them.
 struct Contents {
@@ -281,61 +290,63 @@ impl OpenFile {
     /// This file's memory, of at least `need` bytes. Reading a large file takes as long as the disk does, so the reply
     /// comes on a channel of its own, which stays open as long as anything uses the memory.
     fn map(&self, need: u64, write: bool) -> Result<Arc<Memory>, Errno> {
-        let (endpoint, server) = ChannelEnd::try_pair().map_err(|_| 12)?;
-        let mut req = 9u32.to_le_bytes().to_vec();
-        req.extend_from_slice(&(write as u32).to_le_bytes());
-        req.extend_from_slice(&need.to_le_bytes());
-        rpc(
-            &self.endpoint,
-            &self.busy,
-            req,
-            alloc::vec![Entry::new(Object::Channel(server))],
-        )?;
-        self.changes.fetch_add(1, Ordering::Release);
-        if write {
-            self.contents.changed(self.inode.load(Ordering::Acquire));
-        }
-        let mut parts = Vec::new();
-        loop {
-            let mut reply = endpoint
-                .read_transaction(dross_abi::MSG_BYTES, 1, u64::MAX)
-                .map_err(|_| 5)?;
-            let status = reply
-                .bytes
-                .get(..8)
-                .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
-                .ok_or(5)?;
-            if status < 0 {
-                return Err(-status);
+        super::vfs::outside_namespace(|| {
+            let (endpoint, server) = ChannelEnd::try_pair().map_err(|_| 12)?;
+            let mut req = 9u32.to_le_bytes().to_vec();
+            req.extend_from_slice(&(write as u32).to_le_bytes());
+            req.extend_from_slice(&need.to_le_bytes());
+            rpc(
+                &self.endpoint,
+                &self.busy,
+                req,
+                alloc::vec![Entry::new(Object::Channel(server))],
+            )?;
+            self.changes.fetch_add(1, Ordering::Release);
+            if write {
+                self.contents.changed(self.inode.load(Ordering::Acquire));
             }
-            let count = reply
-                .bytes
-                .get(8..12)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-                .ok_or(5)? as usize;
-            let entry = reply.handles.pop().ok_or(5)?;
-            let Object::Memory(part) = entry.object else {
-                return Err(5);
-            };
-            parts.try_reserve(1).map_err(|_| ENOMEM)?;
-            parts.push(part);
-            if parts.len() >= count {
-                break;
+            let mut parts = Vec::new();
+            loop {
+                let mut reply = endpoint
+                    .read_transaction(dross_abi::MSG_BYTES, 1, u64::MAX)
+                    .map_err(|_| 5)?;
+                let status = reply
+                    .bytes
+                    .get(..8)
+                    .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+                    .ok_or(5)?;
+                if status < 0 {
+                    return Err(-status);
+                }
+                let count = reply
+                    .bytes
+                    .get(8..12)
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    .ok_or(5)? as usize;
+                let entry = reply.handles.pop().ok_or(5)?;
+                let Object::Memory(part) = entry.object else {
+                    return Err(5);
+                };
+                parts.try_reserve(1).map_err(|_| ENOMEM)?;
+                parts.push(part);
+                if parts.len() >= count {
+                    break;
+                }
             }
-        }
-        let memory = Memory::file_view(
-            parts,
-            Arc::new(OpenFile {
-                endpoint,
-                busy: WaitCell::new(false),
-                changes: self.changes.clone(),
-                contents: self.contents.clone(),
-                inode: AtomicU64::new(0),
-                ahead: Mutex::new(ReadAhead::default()),
-            }),
-        )
-        .map_err(|_| ENOMEM)?;
-        Ok(Arc::new(memory))
+            let memory = Memory::file_view(
+                parts,
+                Arc::new(OpenFile {
+                    endpoint,
+                    busy: WaitCell::new(false),
+                    changes: self.changes.clone(),
+                    contents: self.contents.clone(),
+                    inode: AtomicU64::new(0),
+                    ahead: Mutex::new(ReadAhead::default()),
+                }),
+            )
+            .map_err(|_| ENOMEM)?;
+            Ok(Arc::new(memory))
+        })
     }
 }
 // The server must not keep a way to change it.
@@ -353,21 +364,23 @@ fn rpc(
     request: Vec<u8>,
     handles: Vec<Entry>,
 ) -> Result<Message, Errno> {
-    busy.wait_uninterruptible(u64::MAX, |v| (!*v).then(|| *v = true))
-        .map_err(|_| EINTR)?;
-    let _guard = Guard(busy);
-    endpoint
-        .write(Message::new(request, handles))
-        .map_err(|_| 5)?;
-    let reply = endpoint
-        .read_reply(dross_abi::MSG_BYTES, 1, u64::MAX)
-        .map_err(|_| 5)?;
-    let status = reply
-        .bytes
-        .get(..8)
-        .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
-        .ok_or(5)?;
-    if status < 0 { Err(-status) } else { Ok(reply) }
+    super::vfs::outside_namespace(|| {
+        busy.wait_uninterruptible(u64::MAX, |v| (!*v).then(|| *v = true))
+            .map_err(|_| EINTR)?;
+        let _guard = Guard(busy);
+        endpoint
+            .write(Message::new(request, handles))
+            .map_err(|_| 5)?;
+        let reply = endpoint
+            .read_reply(dross_abi::MSG_BYTES, 1, u64::MAX)
+            .map_err(|_| 5)?;
+        let status = reply
+            .bytes
+            .get(..8)
+            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+            .ok_or(5)?;
+        if status < 0 { Err(-status) } else { Ok(reply) }
+    })
 }
 
 pub struct Listed {
@@ -390,12 +403,13 @@ impl Drop for Guard<'_> {
 
 impl Mount {
     pub fn new(endpoint: Arc<ChannelEnd>) -> Arc<Mount> {
-        Arc::new(Mount {
+        let mount = Arc::new(Mount {
             device: NEXT_DEVICE.fetch_add(1, Ordering::Relaxed),
             endpoint,
             busy: WaitCell::new(false),
             mode: core::sync::atomic::AtomicU8::new(0),
             changes: Arc::new(AtomicU64::new(0)),
+            removals: AtomicU64::new(0),
             contents: Arc::new(Contents {
                 any: AtomicU64::new(0),
                 inode: [const { AtomicU64::new(0) }; 64],
@@ -404,18 +418,59 @@ impl Mount {
             asked_native: core::sync::atomic::AtomicBool::new(false),
             views: Mutex::new(alloc::collections::BTreeMap::new()),
             mapped_writable: Mutex::new(alloc::collections::BTreeSet::new()),
+            served: core::sync::atomic::AtomicBool::new(false),
+        });
+        // Asked now, whether it writes, so the answer is waiting by the time anything looks. Unasked, requests report
+        // the channel's error as they always have.
+        if mount.endpoint.write(Message::new(11u32.to_le_bytes().to_vec(), Vec::new())).is_err() {
+            mount.served.store(true, Ordering::Release);
+        }
+        mount
+    }
+    /// Whether the server has answered by `deadline` (EAGAIN if not: it may not have started).
+    pub fn ready(&self, deadline: u64) -> Result<(), Errno> {
+        if self.served.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        super::vfs::outside_namespace(|| {
+            self.busy
+                .wait_uninterruptible(deadline, |v| (!*v).then(|| *v = true))
+                .map_err(|_| EAGAIN)?;
+            let _guard = Guard(&self.busy);
+            if self.served.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let reply = match self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, deadline) {
+                Ok(reply) => reply,
+                Err(crate::ipc::ReadError::Wait(_)) => return Err(EAGAIN),
+                Err(_) => return Err(5),
+            };
+            if reply.bytes.get(..8).is_some_and(|b| i64::from_le_bytes(b.try_into().unwrap()) >= 0) {
+                self.mode
+                    .store(if reply.bytes.get(8) == Some(&1) { 2 } else { 1 }, Ordering::Release);
+            }
+            self.served.store(true, Ordering::Release);
+            Ok(())
         })
     }
+    fn ready_soon(&self) -> Result<(), Errno> {
+        self.ready(time::now_ns().saturating_add(FIRST_ANSWER_NS))
+    }
 
-    /// One request and its reply; one at a time per mount.
+    /// One request and its reply; one at a time per mount, and never holding the namespace.
     fn rpc(&self, request: Vec<u8>) -> Result<Message, Errno> {
         // What only asks: listing, reading, a file's details and the filesystem's, and whether it can write.
         let change = !matches!(request.get(..4), Some([1 | 2 | 10 | 11 | 15 | 18, 0, 0, 0]));
         // A file's bytes, by its path.
         let contents = matches!(request.get(..4), Some([4 | 5, 0, 0, 0]));
+        let removal = matches!(request.get(..4), Some([6 | 7, 0, 0, 0]));
+        self.ready_soon()?;
         let reply = rpc(&self.endpoint, &self.busy, request, Vec::new());
         if change {
             self.changes.fetch_add(1, Ordering::Release);
+        }
+        if removal {
+            self.removals.fetch_add(1, Ordering::Release);
         }
         if contents {
             self.contents.changed(0);
@@ -426,13 +481,17 @@ impl Mount {
         self.ask_native();
         self.changes.load(Ordering::Acquire).wrapping_add(self.contents.native())
     }
+    pub fn removals(&self) -> u64 {
+        self.removals.load(Ordering::Acquire)
+    }
     /// What native programs have changed so far.
     pub fn native_changes(&self) -> u64 {
         self.contents.native()
     }
     /// Once, the first time anything is about to be kept: a server without the page has no native programs to count.
     fn ask_native(&self) {
-        if self.asked_native.swap(true, Ordering::AcqRel) {
+        // Not yet, without waiting: what is kept before the first answer is asked about again.
+        if !self.served.load(Ordering::Acquire) || self.asked_native.swap(true, Ordering::AcqRel) {
             return;
         }
         let Ok(reply) = self.rpc(20u32.to_le_bytes().to_vec()) else { return };
@@ -444,6 +503,7 @@ impl Mount {
         }
     }
     pub fn open_file(&self, path: &str, flags: u32) -> Result<Arc<OpenFile>, Errno> {
+        self.ready_soon()?;
         self.ask_native();
         let (endpoint, b) = ChannelEnd::try_pair().map_err(|_| 12)?;
         let mut req = 14u32.to_le_bytes().to_vec();
@@ -660,48 +720,58 @@ impl Mount {
     }
     /// The answer comes on a channel of its own, so lookups on this mount go on while the disk flushes.
     pub fn sync(&self) -> Result<(), Errno> {
-        let (endpoint, server) = ChannelEnd::try_pair().map_err(|_| 12)?;
-        match rpc(
-            &self.endpoint,
-            &self.busy,
-            21u32.to_le_bytes().to_vec(),
-            alloc::vec![Entry::new(Object::Channel(server))],
-        ) {
-            // As SYNC did, through rpc.
-            Ok(_) => self.changes.fetch_add(1, Ordering::Release),
-            // An fsd from before this request: the sync holds up the mount.
-            Err(22) => return self.rpc(9u32.to_le_bytes().to_vec()).map(|_| ()),
-            Err(e) => return Err(e),
-        };
-        let reply = endpoint
-            .read_transaction(dross_abi::MSG_BYTES, 0, u64::MAX)
-            .map_err(|_| 5)?;
-        let status = reply
-            .bytes
-            .get(..8)
-            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
-            .ok_or(5)?;
-        if status < 0 { Err(-status) } else { Ok(()) }
+        super::vfs::outside_namespace(|| {
+            // Nothing has been written through a server that hasn't answered.
+            if !self.served.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let (endpoint, server) = ChannelEnd::try_pair().map_err(|_| 12)?;
+            match rpc(
+                &self.endpoint,
+                &self.busy,
+                21u32.to_le_bytes().to_vec(),
+                alloc::vec![Entry::new(Object::Channel(server))],
+            ) {
+                // As SYNC did, through rpc.
+                Ok(_) => self.changes.fetch_add(1, Ordering::Release),
+                // An fsd from before this request: the sync holds up the mount.
+                Err(22) => return self.rpc(9u32.to_le_bytes().to_vec()).map(|_| ()),
+                Err(e) => return Err(e),
+            };
+            let reply = endpoint
+                .read_transaction(dross_abi::MSG_BYTES, 0, u64::MAX)
+                .map_err(|_| 5)?;
+            let status = reply
+                .bytes
+                .get(..8)
+                .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+                .ok_or(5)?;
+            if status < 0 { Err(-status) } else { Ok(()) }
+        })
     }
     /// Asks the server to finish and mark its disk clean, by `deadline` (TSC). It serves nothing afterwards.
     pub fn unmount(&self, deadline: u64) -> Result<(), Errno> {
-        self.busy
-            .wait_uninterruptible(deadline, |v| (!*v).then(|| *v = true))
-            .map_err(|_| ETIMEDOUT)?;
-        let _guard = Guard(&self.busy);
-        self.endpoint
-            .write(Message::new(19u32.to_le_bytes().to_vec(), Vec::new()))
-            .map_err(|_| 5)?;
-        let reply = self
-            .endpoint
-            .read_reply(dross_abi::MSG_BYTES, 1, deadline)
-            .map_err(|_| 5)?;
-        let status = reply
-            .bytes
-            .get(..8)
-            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
-            .ok_or(5)?;
-        if status < 0 { Err(-status) } else { Ok(()) }
+        super::vfs::outside_namespace(|| {
+            // One that hasn't started needn't hold up the reset for the whole of `deadline`.
+            self.ready(deadline.min(time::now_ns().saturating_add(FIRST_ANSWER_NS)))?;
+            self.busy
+                .wait_uninterruptible(deadline, |v| (!*v).then(|| *v = true))
+                .map_err(|_| ETIMEDOUT)?;
+            let _guard = Guard(&self.busy);
+            self.endpoint
+                .write(Message::new(19u32.to_le_bytes().to_vec(), Vec::new()))
+                .map_err(|_| 5)?;
+            let reply = self
+                .endpoint
+                .read_reply(dross_abi::MSG_BYTES, 1, deadline)
+                .map_err(|_| 5)?;
+            let status = reply
+                .bytes
+                .get(..8)
+                .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+                .ok_or(5)?;
+            if status < 0 { Err(-status) } else { Ok(()) }
+        })
     }
     /// Blocks, free blocks, inodes, free inodes, block size.
     pub fn statfs(&self) -> Result<[u64; 5], Errno> {
@@ -779,36 +849,39 @@ impl Mount {
     /// The file at `path`, whole, read-only. Reading a large file takes as long as the disk does, so the reply comes
     /// on a channel of its own and the mount serves other requests meanwhile.
     pub fn open(&self, path: &str) -> Result<Arc<Memory>, Errno> {
-        let (endpoint, server) = ChannelEnd::try_pair().map_err(|_| 12)?;
-        let mut req = 17u32.to_le_bytes().to_vec();
-        req.extend_from_slice(path.as_bytes());
-        match rpc(
-            &self.endpoint,
-            &self.busy,
-            req,
-            alloc::vec![Entry::new(Object::Channel(server))],
-        ) {
-            Ok(_) => {}
-            // An fsd from before this request: one read, holding up the mount.
-            Err(22) => {
-                let mut req = 2u32.to_le_bytes().to_vec();
-                req.extend_from_slice(path.as_bytes());
-                return memory_reply(self.rpc(req)?);
+        super::vfs::outside_namespace(|| {
+            self.ready_soon()?;
+            let (endpoint, server) = ChannelEnd::try_pair().map_err(|_| 12)?;
+            let mut req = 17u32.to_le_bytes().to_vec();
+            req.extend_from_slice(path.as_bytes());
+            match rpc(
+                &self.endpoint,
+                &self.busy,
+                req,
+                alloc::vec![Entry::new(Object::Channel(server))],
+            ) {
+                Ok(_) => {}
+                // An fsd from before this request: one read, holding up the mount.
+                Err(22) => {
+                    let mut req = 2u32.to_le_bytes().to_vec();
+                    req.extend_from_slice(path.as_bytes());
+                    return memory_reply(self.rpc(req)?);
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
-        }
-        let reply = endpoint
-            .read_transaction(dross_abi::MSG_BYTES, 1, u64::MAX)
-            .map_err(|_| 5)?;
-        let status = reply
-            .bytes
-            .get(..8)
-            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
-            .ok_or(5)?;
-        if status < 0 {
-            Err(-status)
-        } else {
-            memory_reply(reply)
-        }
+            let reply = endpoint
+                .read_transaction(dross_abi::MSG_BYTES, 1, u64::MAX)
+                .map_err(|_| 5)?;
+            let status = reply
+                .bytes
+                .get(..8)
+                .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+                .ok_or(5)?;
+            if status < 0 {
+                Err(-status)
+            } else {
+                memory_reply(reply)
+            }
+        })
     }
 }

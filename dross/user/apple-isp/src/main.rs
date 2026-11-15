@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! apple-isp: the M2 Air's built-in camera, behind its ISP coprocessor.
 //!
-//! iBoot loads the ISP firmware and m1n1 reserves its heap; the kernel maps both in the ISP's DARTs when this
-//! program takes the DMA group, and raises isp_sys. The camera is off until a client starts it. A session
-//! raises the ISP's own power domains, boots the firmware through its three GPIO handshakes, answers its
-//! memory requests, configures the sensor and exchanges frame buffers. Ending a session stops the sensor
-//! channel, suspends the firmware, stops the coprocessor and turns the ISP's power domains off; the frame
-//! buffers a client was given are unmapped from the device, so nothing writes them afterwards.
+//! iBoot loads the ISP firmware and m1n1 reserves its heap. The camera is off until a client starts it. A
+//! session takes the DMA group (the kernel raises isp_sys and maps the firmware in the ISP's DARTs), raises
+//! the ISP's own power domains, boots the firmware through its three GPIO handshakes, answers its memory
+//! requests, configures the sensor and exchanges frame buffers. Ending a session stops the sensor channel,
+//! suspends the firmware, stops the coprocessor, turns the domains off and gives the group back, so the kernel
+//! turns isp_sys off: like Linux, every session starts from a power-cycled ISP. The frame buffers a client was
+//! given are unmapped from the device, so nothing writes them afterwards.
 //! Sequence and layouts follow Asahi Linux's apple-isp driver (asahi-wip, copyright 2023 Eileen Yoon and The
 //! Asahi Linux Contributors) and m1n1 cf37927d proxyclient/m1n1/fw/isp.
 //!
@@ -29,14 +30,17 @@ mod driver {
     use alloc::{format, string::String, vec::Vec};
     use apple_isp::{IMX558, SETFILE_BYTES, engine::{Block, Engine, Hw, Memory}, statistics};
     use dross_abi::{dma, io, rights, vm};
-    use dross_rt::{Error, Handle, bootstrap::Bootstrap, owned::OwnedHandle, pci::DmaSpace, println, sys};
+    use dross_rt::{Error, Handle, bootstrap::Bootstrap, owned::OwnedHandle, pci::{DmaSpace, IrqEvent}, println, sys};
     use oscar_camera::{FrameInfo, Mode, server::{Backend, Server}};
 
     const DEBUG_PAGE: u64 = 0x101_0000;
+    /// The service loop's notification bits: a client or init, and the ISP's mailbox.
+    const EVENT_CLIENT: u64 = 1;
+    const EVENT_ISP: u64 = 2;
     const CONTROL_PAGE: u64 = 0x140_0000;
     /// Frame buffers are mapped for the device at fixed addresses above everything the bump allocator
     /// hands out, so each session can map fresh memory there and unmap it when it ends.
-    const FRAME_IOVA: u64 = 0x0800_0000;
+    const FRAME_IOVA: u64 = 0x8000_0000;
     const FRAME_SLOT: u64 = 0x0040_0000;
 
     /// One session's frame buffer: fresh memory, mapped for the device only while the session lasts.
@@ -51,8 +55,11 @@ mod driver {
     struct Machine {
         /// Where each `Block` is mapped, in the enum's order.
         blocks: [u64; 7],
-        space: DmaSpace,
-        /// The group's domain, known from its first allocation.
+        /// What taking the DMA group needs: the kernel's grant, the device and the firmware heap's top.
+        group: (Handle, u64, u64),
+        /// Taken for a session only.
+        space: Option<DmaSpace>,
+        /// The group's domain while it is taken.
         domain: Handle,
         pause: Handle,
         frames: Vec<FrameMemory>,
@@ -75,10 +82,27 @@ mod driver {
         fn log(&mut self, line: &str) {
             println!("isp: {line}");
         }
+        fn open(&mut self) -> Result<(), String> {
+            if self.space.is_some() { return Err(String::from("DMA group already taken")); }
+            let (authority, device, heap_top) = self.group;
+            let mut space = DmaSpace::platform_at(authority, device, 16384, heap_top).map_err(|error| format!("DMA group: {error:?}"))?;
+            space.set_group(1);
+            self.domain = space.domain();
+            self.space = Some(space);
+            Ok(())
+        }
+        fn close(&mut self) -> bool {
+            let Some(mut space) = self.space.take() else { return true };
+            // SAFETY: the engine calls this with the coprocessor stopped and its domains off; it forgets every buffer.
+            let freed = unsafe { space.free_group(1) }.is_ok();
+            let closed = sys::close(space.domain()).is_ok();
+            self.domain = Handle(0);
+            freed && closed
+        }
         fn allocate(&mut self, bytes: usize) -> Result<Memory, String> {
-            let buffer = self.space.alloc(bytes).map_err(|e| format!("DMA buffer of {bytes:#x} bytes: {e:?}"))?;
+            let space = self.space.as_mut().ok_or("no DMA group")?;
+            let buffer = space.alloc(bytes).map_err(|e| format!("DMA buffer of {bytes:#x} bytes: {e:?}"))?;
             if buffer.iova + buffer.len as u64 > FRAME_IOVA { return Err(String::from("firmware memory reached the frame buffers")); }
-            self.domain = buffer.domain;
             Ok(Memory { iova: buffer.iova, at: buffer.ptr, len: buffer.len })
         }
         fn map_frames(&mut self, bytes: usize, count: usize) -> Result<Vec<Memory>, String> {
@@ -217,10 +241,10 @@ mod driver {
         if calibration.is_none() { println!("isp: no calibration file; the sensor runs uncalibrated"); }
         let platform = boot.value_u64("platform").unwrap_or(0) as u32;
         let firmware_log = boot.value("firmware-log") == Some("1");
-        // Nothing touches the ISP until a session is wanted: taking the DART group raises isp_sys, maps the
-        // firmware and makes the ISP's registers reachable. A machine that never uses the camera never powers it.
+        // Nothing touches the ISP until a session is wanted: a session takes the DART group, which raises
+        // isp_sys, maps the firmware and makes the ISP's registers reachable. A machine that never uses the
+        // camera never powers it.
         let mut open = move || -> Result<Camera, String> {
-            let space = DmaSpace::platform_at(authority, device, 16384, heap_top).map_err(|error| format!("DMA group: {error:?}"))?;
             let mapped = (map(boot, "coproc", 0, 0x4000), map(boot, "coproc", DEBUG_PAGE, 0x1000), map(boot, "coproc", CONTROL_PAGE, 0x1000),
                 map(boot, "words", 0, 0x4000), map(boot, "power", 0, 0x1000));
             let (Ok(low), Ok(debug), Ok(control), Ok(page), Ok(power)) = mapped else { return Err(String::from("missing register grants")) };
@@ -229,8 +253,8 @@ mod driver {
             };
             let pause = sys::notify_create().map_err(|error| format!("notification: {error:?}"))?;
             // In `Block`'s order: Low, Debug, Control, Mbox, Gpio, Mbox2, Power.
-            let machine = Machine { blocks: [low, debug, control, page + mbox, page + gpio, page + mbox2, power], space,
-                domain: Handle(0), pause, frames: Vec::new() };
+            let machine = Machine { blocks: [low, debug, control, page + mbox, page + gpio, page + mbox2, power],
+                group: (authority, device, heap_top), space: None, domain: Handle(0), pause, frames: Vec::new() };
             let mut engine = Engine::new(machine, heap_top, platform, calibration.take());
             engine.firmware_log = firmware_log;
             Ok(Camera(engine))
@@ -260,12 +284,25 @@ mod driver {
         };
         println!("isp: camera service ready; the ISP stays unpowered until a client starts the camera");
         let service = dross_rt::service::Service::from(boot);
-        let pause = sys::notify_create().expect("notification");
-        let mut lazy = Lazy { camera: None, open: &mut open };
+        // One notification for everything this loop waits on: a client's request or offer, init's stop, and the ISP's
+        // mailbox interrupt. Without the interrupt (an older graph) it polls the firmware every millisecond.
+        let events = sys::notify_create().expect("notification");
+        if let Err(error) = server.bind(events, EVENT_CLIENT) {
+            return (1, format!("isp: could not watch the camera service: {error:?}"));
+        }
+        if let Some(stop) = service.stop_channel() { let _ = sys::channel_bind(stop, events, EVENT_CLIENT); }
+        let irq = match (boot.handle("irq"), boot.value_u64("irq")) {
+            (Some(resource), Some(source)) => match IrqEvent::wired(resource, source as u32, events, EVENT_ISP, 0) {
+                Ok(irq) => Some(irq),
+                Err(error) => return (1, format!("isp: the ISP's interrupt: {error:?}")),
+            },
+            _ => None,
+        };
+        let mut lazy = Lazy { camera: None, open: &mut open, controls: apple_isp::Controls::default() };
         loop {
             if service.stop_requested() {
                 // init is replacing this program (DRIVER-RESTART.md): leave the camera off and exit, with no handoff.
-                // The kernel proves the ISP's power domains off and releases its DART group when this process has gone.
+                // Stopping the session gives the DART group back; the kernel turns isp_sys off.
                 if let Some(camera) = lazy.camera.as_mut().filter(|c| c.0.streaming.is_some()) { camera.stop(); }
                 return (0, String::from("isp: stopping as asked"));
             }
@@ -279,8 +316,21 @@ mod driver {
                     camera.stop();
                     server.stopped();
                 }
+                // A frame the pump just finished goes to a waiting client now, not at the next wake.
+                server.poll(&mut lazy);
             }
-            let _ = sys::notify_wait(pause, sys::after_ms(if streaming { 1 } else { 20 }));
+            let streaming = lazy.camera.as_ref().is_some_and(|c| c.0.streaming.is_some());
+            // With the interrupt, wake for a message, a client's FRAME wait running out, or at most every 100 ms
+            // while streaming in case the firmware has gone quiet.
+            let deadline = match (&irq, streaming) {
+                (None, true) => sys::after_ms(1),
+                (Some(_), true) => server.deadline().unwrap_or(u64::MAX).min(sys::after_ms(100)),
+                (_, false) => server.deadline().unwrap_or(u64::MAX).min(sys::after_ms(1_000)),
+            };
+            let _ = match &irq {
+                Some(irq) => irq.wait(deadline),
+                None => sys::notify_wait(events, deadline),
+            };
         }
     }
 
@@ -288,6 +338,15 @@ mod driver {
     struct Lazy<'a> {
         camera: Option<Camera>,
         open: &'a mut dyn FnMut() -> Result<Camera, String>,
+        /// Kept here until the hardware is first opened.
+        controls: apple_isp::Controls,
+    }
+
+    fn to_service(c: apple_isp::Controls) -> oscar_camera::Controls {
+        oscar_camera::Controls { auto_exposure: c.auto_exposure, low_light: c.low_light, flicker_hz: c.flicker_hz }
+    }
+    fn from_service(c: oscar_camera::Controls) -> apple_isp::Controls {
+        apple_isp::Controls { auto_exposure: c.auto_exposure, low_light: c.low_light, flicker_hz: c.flicker_hz }
     }
     impl Backend for Lazy<'_> {
         fn modes(&self) -> Vec<Mode> {
@@ -296,7 +355,10 @@ mod driver {
         fn start(&mut self, mode: usize) -> oscar_camera::Result<Vec<Handle>> {
             if self.camera.is_none() {
                 match (self.open)() {
-                    Ok(camera) => self.camera = Some(camera),
+                    Ok(mut camera) => {
+                        camera.0.controls = self.controls;
+                        self.camera = Some(camera);
+                    }
                     Err(line) => {
                         println!("isp: the camera could not be opened: {line}");
                         return Err(oscar_camera::Error::Unavailable);
@@ -313,6 +375,25 @@ mod driver {
         }
         fn stop(&mut self) {
             if let Some(camera) = &mut self.camera { camera.stop(); }
+        }
+        fn controls(&self) -> oscar_camera::Controls {
+            to_service(self.controls)
+        }
+        fn set_controls(&mut self, controls: oscar_camera::Controls) -> oscar_camera::Result<oscar_camera::Controls> {
+            let wanted = from_service(controls);
+            if let Some(camera) = &mut self.camera {
+                if let Err(line) = camera.0.set_controls(wanted) {
+                    // A session keeps what it had; the next one starts with the change.
+                    println!("isp: controls: {line}");
+                    camera.0.controls = wanted;
+                    self.controls = wanted;
+                    return Err(oscar_camera::Error::Unavailable);
+                }
+            }
+            self.controls = wanted;
+            println!("isp: controls: auto-exposure {}, low light {}, flicker {} Hz", wanted.auto_exposure, wanted.low_light,
+                wanted.flicker_hz);
+            Ok(controls)
         }
     }
 

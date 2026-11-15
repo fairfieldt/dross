@@ -63,6 +63,27 @@ fn factory(boot: &mut Bootstrap) -> Result<Channel, Error> {
     Native::adopt(handle).map_err(|_| Error::AccessDenied)
 }
 
+/// Like `park`, after a start that cannot serve, answering each CONNECT on the factory at once with ENODEV instead
+/// of never: a program asking for a renderer then falls back without waiting out its 10 s deadline (#2028 on
+/// 93e95f472: the launcher's `open browser` hung 10 s on a parked agxd).
+fn park_refusing<T>(event: Handle, factory: Option<Handle>, custody: &T) -> ! {
+    if let Some(channel) = factory {
+        let mut bytes = [0u8; 64];
+        let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+        while let Ok((_, count)) =
+            sys::channel_read(channel, &mut bytes, &mut handles, dross_rt::FOREVER)
+        {
+            core::hint::black_box(custody);
+            for handle in &handles[..count] {
+                let _ = sys::close(*handle);
+            }
+            let mut reply = [0u8; 8];
+            reply[..4].copy_from_slice(&(-19i32).to_le_bytes());
+            let _ = sys::channel_write(channel, &reply, &[]);
+        }
+    }
+    park(event, custody)
+}
 fn park<T>(event: Handle, custody: &T) -> ! {
     loop {
         core::hint::black_box(custody);
@@ -87,7 +108,11 @@ fn run(
         .and_then(|(resource, source)| sys::irq_bind(resource, source, event, MAILBOX_BIT, 0).ok());
     println!(
         "agx service: completion wakeups {}",
-        if irq.is_some() { "by mailbox interrupt" } else { "by polling" }
+        if irq.is_some() {
+            "by mailbox interrupt"
+        } else {
+            "by polling"
+        }
     );
     let mut fired = false;
     let mut broker = Broker::new(hardware, Native { event }).map_err(|_| Error::NoMemory)?;
@@ -106,9 +131,12 @@ fn run(
     let mut stopping: Option<u64> = None;
     let mut waiting_for: Option<&'static str> = None;
     loop {
-        if terminal.as_mut().is_some_and(|control|control.step(&mut broker)) {
+        if terminal
+            .as_mut()
+            .is_some_and(|control| control.step(&mut broker))
+        {
             sys::log("agx: terminal admission sealed; all custody retained; no stop proof");
-            park(event,&(&broker,&terminal));
+            park(event, &(&broker, &terminal));
         }
         let now = sys::clock();
         if let Err(error) = broker.backend_mut().owner_step(now) {
@@ -120,6 +148,9 @@ fn run(
                 broker.backend_mut().diagnostics()
             );
             park(event, &broker);
+        }
+        while let Some(realm) = broker.backend_mut().take_faulted() {
+            broker.lose_faulted(realm);
         }
         broker.step(now);
         if fired {
@@ -145,7 +176,15 @@ fn run(
             *entry = Some(status);
         }
         previous = current;
-        if now >= next_retirement {
+        // Each retirement attempt advances one firmware round trip. During a stop every pass tries, so the realms of
+        // a busy desktop retire within its deadline (results/apple-m2/m2-gpu/agxd-restart/slot-20261113-1949: five
+        // realms, 1143 buffers, two not retired in 4 s at one attempt per 10 ms).
+        // Each retirement attempt advances one firmware round trip, and a retiring realm holds the one exclusive
+        // operation, so other realms' calls wait behind it and fail after DRAIN_NS. While a realm awaits
+        // retirement every pass tries: at one attempt per 10 ms, Quake's realm took 4.8 s and the browser's and
+        // another realm's Submits failed (results/apple-m2/servo-network/hallow-9bf999d21-browser-cache).
+        let retiring = broker.peers().any(|peer| peer.state == State::Quarantined);
+        if stopping.is_some() || retiring || now >= next_retirement {
             next_retirement = now.saturating_add(10_000_000);
             let mut candidates = [None; crate::service::MAX_CONNECTIONS];
             for (entry, peer) in candidates.iter_mut().zip(broker.peers()) {
@@ -190,7 +229,10 @@ fn run(
             println!("agx service: broker timing {:?}", broker.timings());
         }
         if stopping.is_none() && service.stop_requested() {
-            println!("agx service: stop requested; retiring {} realms", broker.peers_left());
+            println!(
+                "agx service: stop requested; retiring {} realms",
+                broker.peers_left()
+            );
             broker.stop();
             stopping = Some(now.saturating_add(STOP_NS));
         }
@@ -209,7 +251,8 @@ fn run(
                         println!("agx service: stop: no handoff in time: {why}");
                         return Err(Error::TimedOut);
                     }
-                    let bits = sys::notify_wait(event, sys::clock().saturating_add(IRQ_BUSY_NS)).unwrap_or(0);
+                    let bits = sys::notify_wait(event, sys::clock().saturating_add(IRQ_BUSY_NS))
+                        .unwrap_or(0);
                     fired |= bits & MAILBOX_BIT != 0;
                     continue;
                 }
@@ -226,7 +269,10 @@ fn run(
                     Err(_) => {}
                 }
             } else if now >= deadline {
-                println!("agx service: stop: {} realms not retired in time; no handoff", broker.peers_left());
+                println!(
+                    "agx service: stop: {} realms not retired in time; no handoff",
+                    broker.peers_left()
+                );
                 return Err(Error::TimedOut);
             }
         }
@@ -240,6 +286,11 @@ fn run(
             || broker.has_pending_work()
             || broker.peers().any(|peer| peer.state == State::Quarantined);
         let wait = match (irq.is_some(), busy) {
+            // Not every round trip of a retirement is known to raise the mailbox interrupt: poll as a polling build would.
+            // So too for an ordinary close's teardown: its TLB flushes don't, and at one 1 ms wait per round trip the
+            // browser's QueueDestroy took 532 ms over 176 passes and failed at DRAIN_NS, where a realm's retirement
+            // of 277 buffers took 70 ms (results/apple-m2/servo-network/hallow-592f73b3b-slot, 213.5-214.5 s).
+            _ if retiring || broker.backend_mut().tearing_down() => BUSY_POLL_NS,
             (true, true) => IRQ_BUSY_NS,
             (true, false) => IRQ_IDLE_NS,
             (false, true) => BUSY_POLL_NS,
@@ -257,11 +308,17 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
     let handoff = service.handoff();
     let mut from = handoff.as_ref().map(Reader::new);
     let terminal = crate::terminal_owner::Endpoint::from_boot(boot)?;
-    let endpoint = factory(boot)?;
-    let mailbox = boot
-        .handle("mailbox-irq")
-        .zip(boot.value_u64("mailbox-irq").and_then(|n| u32::try_from(n).ok()));
-    let report = if from.is_some() { owner::preflight_adopted(boot) } else { owner::preflight(boot) };
+    // Kept here, not moved into the start: a run that cannot serve still answers the factory (park_refusing).
+    let mut endpoint = Some(factory(boot)?);
+    let mailbox = boot.handle("mailbox-irq").zip(
+        boot.value_u64("mailbox-irq")
+            .and_then(|n| u32::try_from(n).ok()),
+    );
+    let report = if from.is_some() {
+        owner::preflight_adopted(boot)
+    } else {
+        owner::preflight(boot)
+    };
     let mut epoch = report.error.is_none().then(|| match from.as_mut() {
         Some(from) => firmware::adopt(boot, &report, from),
         None => firmware::probe(boot, &report),
@@ -277,7 +334,14 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
                     }
                     println!("agx service: resumed the epoch an earlier run handed over");
                 }
-                run(hardware, endpoint, event, terminal, mailbox, &service)
+                run(
+                    hardware,
+                    endpoint.take().ok_or(Error::NotFound)?,
+                    event,
+                    terminal,
+                    mailbox,
+                    &service,
+                )
             })
         })
     } else {
@@ -286,21 +350,38 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
     // Stopped with every client retired: the epoch, then the owner's part, go to the next run.
     if let (Ok(owner), Some(epoch)) = (&result, epoch.as_ref()) {
         let mut out = Writer::default();
+        // Every Writer's bytes start with its header (the typed marker and its handle count); only the owner's
+        // fields after it join the epoch's, so the next run reads them where they follow (slot-20261114-1301: the
+        // appended header was read as the owner's first field and the adoption ended with InvalidArgs).
+        let header = Writer::default().bytes.len();
         let sent = epoch.hand_over(&mut out).and_then(|()| {
-            out.bytes.extend_from_slice(&owner.bytes);
+            if !owner.handles.is_empty() || owner.bytes.len() < header {
+                return Err(Error::InvalidArgs);
+            }
+            out.bytes.extend_from_slice(&owner.bytes[header..]);
             service.stopped(&out.bytes, &out.handles)
         });
         match sent {
             Ok(()) => {
-                println!("agx service: stopped; epoch handed over, {} bytes, {} handles", out.bytes.len(), out.handles.len());
+                println!(
+                    "agx service: stopped; epoch handed over, {} bytes, {} handles",
+                    out.bytes.len(),
+                    out.handles.len()
+                );
                 return Ok(());
             }
             Err(error) => println!("agx service: stopped but not handed over: {error:?}"),
         }
     }
     if report.asc_may_be_running {
-        println!("agx service: startup {:?}; retaining firmware and live views until reset", result.as_ref().map(|_| ()));
-        park(event, &(report, epoch));
+        println!(
+            "agx service: startup {:?}; retaining firmware and live views until reset",
+            result.as_ref().map(|_| ())
+        );
+        let factory = endpoint
+            .as_ref()
+            .map(|channel| channel.as_handle().as_raw());
+        park_refusing(event, factory, &(report, epoch, endpoint));
     }
     result.map(|_| ())
 }

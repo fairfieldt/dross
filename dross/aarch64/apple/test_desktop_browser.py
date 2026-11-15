@@ -38,7 +38,7 @@ def line(text, prefix):
 
 class Browser(unittest.TestCase):
     def test_agx_owner_and_grant(self):
-        text = configure(agx=True, browser_url='https://example.com/')
+        text = configure(browser_url='https://example.com/')
         launcher = line(text, 'service oscar-launcher ')
         self.assertIn(' @+agx=gpu', launcher)
         self.assertIn(' %browser-url=https://example.com/', launcher)
@@ -55,13 +55,13 @@ class Browser(unittest.TestCase):
         netd = line(configure(), 'native unix-netd ')
         self.assertEqual(netd.count('%dns-server='), 1)
         self.assertIn('%dns-server=192.168.0.1', netd)
-        self.assertIn('@resolver=native/resolver', netd)
+        # The browser asks netd's net/resolve through the launcher, as every app does: no resolver of its own.
+        self.assertNotIn('@resolver=native/resolver', netd)
+        self.assertNotIn('grant/oscar-browser-window/resolver', line(configure(), 'service oscar-launcher '))
 
-    def test_without_agx_the_launcher_has_no_gpu(self):
+    def test_the_browser_draws_on_the_gpu(self):
         text = configure()
-        self.assertNotIn('sleep 10', text)
-        self.assertNotIn('apple-agxd', text)
-        self.assertNotIn('@+agx=gpu', text)
+        self.assertIn('@+agx=gpu', line(text, 'service oscar-launcher '))
         self.assertNotIn('gpu-software', text)
 
 

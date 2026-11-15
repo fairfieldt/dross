@@ -19,6 +19,10 @@ impl owner::Boundary for Boundary{
  fn closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.owner_lost()}}
  fn faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.event(source,now)}}
  fn qualified(&self)->Result<(),Error>{FAULT.get().ok_or(Error::NotFound)?.qualify()?;crate::irq::arm_pcie_fault(&IRQ_SCOPE)}
+ fn released(&self)->bool{FAULT.get().is_some_and(|f|f.reopen())&&crate::irq::renew_pcie(&IRQ_SCOPE).is_ok()}
+ fn release_report(&self,result:Result<owner::Released,Error>){release_line(result)}
+ fn reset_report(&self,log:&policy::ResetLog){reset_lines(log)}
+ fn dependent_signal(&self)->bool{signal_dependent()}
  fn cold_passive_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.passive_word(index)}
  fn cold_topology_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.topology_word(index)}
  fn cold_evidence(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.cached_fault_word(index)}
@@ -60,7 +64,52 @@ pub fn bdf_kernel_owned(bdf:u16)->bool{present()&&(0x100..=0x1ff).contains(&bdf)
 pub fn owns_irq(source:u32)->bool{present()&&(matches!(source,781|782)||(793..825).contains(&source))}
 /// The fault scope of an MSI vector (793..825): a link fault or a lost owner masks the vector for good.
 pub(crate) fn msi_scope(source:u32)->Option<&'static Scope>{(present()&&(793..825).contains(&source)).then_some(&IRQ_SCOPE)}
-pub fn process_dying(p:&Process){if let Some(g)=GROUP.get(){g.process_dying(p)}}
+pub fn process_dying(p:&Process){
+    if let Some(g)=GROUP.get(){g.process_dying(p)}
+    // A dependent that died before acking: once no thread of it can still touch the BARs, finish the release.
+    let gone={let d=DEPENDENT.lock();d.as_ref().is_some_and(|d|core::ptr::eq(d.process.as_ptr(),p))&&p.live_threads()==0};
+    if gone{*DEPENDENT.lock()=None;if let Some(g)=GROUP.get(){if g.release_pending(){let _=g.finish_release();}}}
+}
+/// The function another process owns on this link (abi pcie_dependent): its process and what to signal.
+struct Dependent{process:alloc::sync::Weak<Process>,notification:Arc<crate::ipc::Notification>,bits:u64}
+static DEPENDENT:spin::Mutex<Option<Dependent>>=spin::Mutex::new(None);
+fn signal_dependent()->bool{
+    let d=DEPENDENT.lock();
+    match d.as_ref(){
+        Some(d) if d.process.upgrade().is_some_and(|p|!p.is_dying()||p.live_threads()>0)=>{d.notification.signal(d.bits);true}
+        _=>false,
+    }
+}
+/// PCIE_DEPENDENT (abi pcie_dependent).
+pub(crate) fn dependent(p:&Arc<Process>,a:[u64;6])->Result<u64,Error>{
+    use dross_abi::{pcie_dependent as op, rights};
+    use crate::object::get_obj;
+    if a[4]!=0||a[5]!=0{return Err(Error::InvalidArgs)}
+    if a[1]==op::GROUP_STATE{
+        if a[2]!=0||a[3]!=0{return Err(Error::InvalidArgs)}
+        let dma=get_obj!(p.handles.lock(),a[0] as u32,Resource,rights::READ)?;
+        dma.check(crate::resource::Kind::SocDma,policy::SCOPE,1)?;
+        return Ok(GROUP.get().ok_or(Error::NotFound)?.state());
+    }
+    let config=get_obj!(p.handles.lock(),a[0] as u32,Resource,rights::WRITE)?;
+    config.check(crate::resource::Kind::Physical,op::CONFIG_BASE,op::CONFIG_BYTES)?;
+    match a[1]{
+        op::REGISTER=>{
+            if a[3]==0{return Err(Error::InvalidArgs)}
+            let notification=get_obj!(p.handles.lock(),a[2] as u32,Notification,rights::SIGNAL)?;
+            let mut d=DEPENDENT.lock();
+            if d.as_ref().is_some_and(|d|d.process.upgrade().is_some_and(|q|!q.is_dying()&&!Arc::ptr_eq(&q,p))){return Err(Error::Busy)}
+            *d=Some(Dependent{process:Arc::downgrade(p),notification,bits:a[3]});
+            Ok(0)
+        }
+        op::QUIESCED=>{
+            if a[2]!=0||a[3]!=0{return Err(Error::InvalidArgs)}
+            if !DEPENDENT.lock().as_ref().is_some_and(|d|core::ptr::eq(d.process.as_ptr(),Arc::as_ptr(p))){return Err(Error::AccessDenied)}
+            GROUP.get().ok_or(Error::NotFound)?.finish_release().map(|()|0)
+        }
+        _=>Err(Error::InvalidArgs),
+    }
+}
 pub fn handle_fault(source:u32)->bool{
     if !owns_irq(source){return false}
     if let Some(g)=GROUP.get(){g.fault_source(source)}else{owner::Boundary::faulted(&BOUNDARY,source)}true // AIC already masked; no ACK/unmask.
@@ -136,6 +185,20 @@ impl Backend for Native {
         let Register::Dart(o @ (0x80|0xc00|0xc20|0x1000|0x1400))=r else{return Err(Error::AccessDenied)};
         self.fault.commit(o,value)
     }
+    fn released_store(&mut self,r:Register,value:u32)->Result<(),Error>{
+        let address=match r{
+            Register::Config(0,4)=>self.views.root+4,
+            Register::Port(o @ (0x124|0x128|0x168))=>self.views.port+o as u64,
+            Register::Port(0x80) if value==0=>self.views.port+0x80,
+            Register::Config(0,o @ (0x18|0x20|0x24|0x3c))=>self.views.root+o as u64,
+            Register::Port(0x814) if value<=1=>self.views.port+0x814,
+            Register::Port(0x100) if value==1<<14=>self.views.port+0x100,
+            Register::Port(o) if (0x828..0x928).contains(&o)&&o%4==0=>self.views.port+o as u64,
+            Register::Dart(o @ (0x80|0x1000|0x1400))=>self.views.dart+o as u64,
+            _=>return Err(Error::AccessDenied),
+        };
+        self.fault.released_store(||{io::device_fence();io::write32(address,value);io::device_fence();Ok(())})
+    }
     fn metadata(&mut self,bytes:u64)->Result<account::Charge,Error>{account::current().reserve(bytes)}
     fn cold_prepare(&mut self,c:&policy::ColdContext,not_before:u64)->Result<u64,Error>{super::cold_native::prepare(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
     fn cold_store(&mut self,c:&policy::ColdContext,r:Register,v:u32,not_before:u64)->Result<u64,Error>{super::cold_native::commit(COLD.get().ok_or(Error::NotSupported)?,c,r,v,not_before)}
@@ -157,6 +220,18 @@ impl Backend for Native {
     fn contiguous(m:&Arc<Memory>,offset:u64,length:u64)->Option<u64>{m.owned_contiguous_dma_range(offset,length)}
 }
 
+/// The endpoint reset's steps: LTSSM control, link status, PORT_INTSTAT, PORT_PERST_OFF.
+fn reset_lines(log:&policy::ResetLog){
+    for (step,w) in &log.steps[..log.count]{crate::println!("pcie-dma: reset {step:?}: ltssm={:#x} link={:#x} events={:#x} perst_off={:#x}",w[0],w[1],w[2],w[3]);}
+}
+/// One line per owner whose View closed (owner.rs `release`).
+fn release_line(result:Result<owner::Released,Error>){match result{
+    Ok(owner::Released::Waiting)=>crate::println!("pcie-dma: owner gone; bus mastering off at the root port, DART reset; waiting for the dependent function to stop before the link goes down"),
+    Ok(owner::Released::Done)=>crate::println!("pcie-dma: owner gone; bus mastering off at the root port, endpoint reset (secondary bus reset, link-down event seen), tables freed, group released for the next owner"),
+    Err(Error::TimedOut)=>crate::println!("pcie-dma: owner gone; kept sealed until reset: neither the secondary bus reset nor the port reset was proven"),
+    Err(Error::NoResources)=>crate::println!("pcie-dma: owner gone; kept sealed: no owner generations left this boot, a reboot frees the group"),
+    Err(error)=>crate::println!("pcie-dma: owner gone; kept sealed until reset ({error:?})"),
+}}
 /// Native callers invoke this after owner::Group's Engine guard is gone. IRQ
 /// fault/death paths never call it. One bounded line; no register reread/dump.
 fn report(operation:&str,error:Error,t:super::trace::Trace){

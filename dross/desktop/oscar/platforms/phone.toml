@@ -9,8 +9,6 @@ disk = "@diskview=disk-view %block-service=block/userdata"
 # The network is the USB cable's, there only while a host is plugged in: the shell doesn't wait for it, and SSH starts
 # whenever it can listen.
 network-optional = true
-# A disk fault leaves the shell and dwc3d's console up rather than stopping the boot: the phone must stay reachable.
-disk-optional = true
 
 # The panel is tall and scaled 3x: the keyboard and the launcher's windows fit what is left beside the cutout.
 [touch]
@@ -39,19 +37,22 @@ late = ["native tcp6-relay @tcp6=network %port=22"]
 after-session = [
     # The sensor after the screen is up, as the window check ordered them.
     "native qcom-touchd @frames=frames @resource/qcom-touch-cold-power=resource/qcom-touch-cold-power %session-ms={session_ms}",
-    # The kernel, or a probe's USB session, keeps the boot alive: the key worker takes no watchdog steps.
-    "native phone-buttonsd @keys=keys {keys} %session-ms={session_ms} %guard-steps=0",
+    # The kernel, or a probe's USB session, keeps the boot alive: the key worker takes no watchdog steps. It and
+    # the battery reader are init services (DRIVER-RESTART.md): ship.py --restart NAME replaces either on the
+    # running phone, and init starts either again if it exits.
+    "service phone-buttonsd @keys=keys {keys} %session-ms={session_ms} %guard-steps=0",
     "native oscar-touch-seat @frames=frames @keys=keys @seat=seat",
-    "native oscar-phone-status @status=status {battery}",
+    "service oscar-phone-status @status=status {battery}",
     # The boot is good: the shell is up and the disk has been waited for (not SSH or the network, which may never
     # come). phone-modemd then marks the slot successful, so the bootloader stops counting its retries down.
     "send bootgood good",
 ]
 end = ["{end}"]
 
-# Bluetooth's owner (phone/btcheck/src/btd.rs): off until something asks for power.
+# Bluetooth's owner (phone/btcheck/src/btd.rs): off until something asks for power. An init service, like the
+# key worker.
 [features.bluetooth]
 channels = ["channel btadmin", "channel btdone"]
 broker = "@btadmin=admin/bluetooth"
 rules = "bluetooth/control:bluetooth"
-drivers = ["native btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes={bt_patch_bytes} %bt-nvm-bytes={bt_nvm_bytes} %session-ms={session_ms}"]
+drivers = ["service btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes={bt_patch_bytes} %bt-nvm-bytes={bt_nvm_bytes} %session-ms={session_ms}"]

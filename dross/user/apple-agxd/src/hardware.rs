@@ -94,6 +94,8 @@ pub(crate) struct Hardware<'a> {
     next: u64,
     generation: u32,
     failed: Option<Error>,
+    /// Realms whose job a GPU fault ended; the service loses each (owner_service).
+    faulted: Vec<RealmId>,
     timings: diagnostics::Observer,
 }
 #[derive(Clone, Copy, Debug)]
@@ -223,8 +225,18 @@ impl<'a> Hardware<'a> {
             next: 1,
             generation: 1,
             failed: None,
+            faulted: Vec::new(),
             timings: diagnostics::Observer::default(),
         })
+    }
+    /// A close or an exclusive operation (a queue's or an unmap's teardown) is under way: each of its firmware round
+    /// trips is a pass, and not all of them raise the mailbox interrupt.
+    pub(crate) fn tearing_down(&self) -> bool {
+        !self.closes.is_empty() || self.engine.operating()
+    }
+    /// A realm whose job a GPU fault ended, for the service to lose.
+    pub(crate) fn take_faulted(&mut self) -> Option<RealmId> {
+        self.faulted.pop()
     }
     /// The owner's counters and the engine's slots for the next run (RESTART.md). Only when idle.
     /// What keeps the owner and its epoch from going to the next run now, for the log; None when they can.
@@ -242,14 +254,21 @@ impl<'a> Hardware<'a> {
         }
     }
     pub(crate) fn hand_over(&self, out: &mut dross_rt::service::Writer) -> Result<(), Error> {
-        if self.failed.is_some() || !self.submissions.is_empty() || !self.changes.is_empty() || !self.closes.is_empty() {
+        if self.failed.is_some()
+            || !self.submissions.is_empty()
+            || !self.changes.is_empty()
+            || !self.closes.is_empty()
+        {
             return Err(Error::Busy);
         }
         out.u64(self.next).u64(self.generation.into());
         self.engine.hand_over(out)
     }
     pub(crate) fn resume(&mut self, from: &mut dross_rt::service::Reader) -> Result<(), Error> {
-        let (next, generation) = (from.u64().ok_or(Error::InvalidArgs)?, from.u64().ok_or(Error::InvalidArgs)?);
+        let (next, generation) = (
+            from.u64().ok_or(Error::InvalidArgs)?,
+            from.u64().ok_or(Error::InvalidArgs)?,
+        );
         self.next = next;
         self.generation = u32::try_from(generation).map_err(|_| Error::InvalidArgs)?;
         self.engine.resume(from)
@@ -333,6 +352,19 @@ impl<'a> Hardware<'a> {
         *record.state.borrow_mut() = State::Released;
         self.records.retain(|old| !Rc::ptr_eq(old, record));
         Ok(())
+    }
+    /// Fails the whole owner, saying where: every realm loses the GPU, so the first line must name the site.
+    #[track_caller]
+    fn fail(&mut self, error: Error) {
+        if self.failed.is_none() {
+            let site = core::panic::Location::caller();
+            println!(
+                "agx hardware: first unknown error={error:?} site={}:{}",
+                site.file(),
+                site.line()
+            );
+        }
+        self.failed = Some(error);
     }
     #[track_caller]
     fn failure(&mut self, failure: execution::Failure) -> (Error, bool) {

@@ -419,7 +419,10 @@ impl Clients {
             }), "a VM is not retired"),
             (self.backings.iter().all(|backing| backing.released && !backing.uncertain), "a backing is not released"),
             (self.bindings.iter().all(|binding| binding.runs.is_empty() && !binding.uncertain), "a binding is mapped"),
-            (self.retirements.iter().all(Option::is_none), "a retirement is in progress"),
+            // A finished retirement stays in its row as Complete; only an unfinished one holds the ledger
+            // (LedgerCounts::pending_retirements counts the same way).
+            (self.retirements.iter().flatten().all(|ticket| ticket.phase == RetirePhase::Complete),
+             "a retirement is in progress"),
             (self.owner_uses.is_empty(), "an owner use is open"),
             (self.timestamp_unmap.is_none() && !self.timestamp_quarantined, "the timestamp unmap is pending"),
             (self.kernel_unmap.is_none() && !self.kernel_quarantined, "the kernel unmap is pending"),
@@ -687,6 +690,36 @@ impl Clients {
             Realm::Kernel => (),
         }
         Ok(())
+    }
+    /// Whether the owner may touch the binding at `row` through its CPU view. A pending unmap excludes only the
+    /// bindings it cuts: the kernel realm's one unmap at a time is often another realm's queue teardown, while every
+    /// running job reads its own queue's stamps and pointers. Refusing those failed every realm on hallow
+    /// (results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-0531: a stop retiring Quake's queue while windowd's job
+    /// finished). A quarantined realm, or a VM no longer published, still refuses everything.
+    fn binding_available(&self, realm: Realm, row: usize) -> Result<(), Error> {
+        let pending = match realm {
+            Realm::Vm(id) => {
+                let vm = self.vm(id)?;
+                if !matches!(vm.phase, VmPhase::Prepared | VmPhase::Published) {
+                    return Err(Error::Busy);
+                }
+                vm.unmap
+            }
+            Realm::Timestamp if self.timestamp_quarantined => return Err(Error::Busy),
+            Realm::Timestamp => self.timestamp_unmap,
+            Realm::Kernel if self.kernel_quarantined => return Err(Error::Busy),
+            Realm::Kernel => self.kernel_unmap,
+        };
+        let Some(id) = pending else {
+            return Ok(());
+        };
+        let cut = self
+            .retirements
+            .iter()
+            .flatten()
+            .find(|retirement| retirement.id == id)
+            .is_none_or(|retirement| retirement.cuts.iter().any(|cut| cut.binding == row));
+        if cut { Err(Error::Busy) } else { Ok(()) }
     }
     fn idle(&self, realm: Realm) -> Result<(), Error> {
         match realm {
@@ -1587,6 +1620,15 @@ impl Uat {
             bytes,
         })
     }
+    /// Whether a job on VM `id` may start now, as far as pending unmaps go: false while the kernel's, the
+    /// timestamp's or this VM's own unmap is under way, which `begin_use` and the job's metadata would refuse
+    /// once the job is admitted. A quarantined unmap is not waited for: it never ends, and `begin_use` reports it.
+    pub(crate) fn admits_use(&self, id: VmId) -> bool {
+        let pending = |unmap: &Option<UnmapId>, quarantined: bool| unmap.is_some() && !quarantined;
+        !(pending(&self.clients.kernel_unmap, self.clients.kernel_quarantined)
+            || pending(&self.clients.timestamp_unmap, self.clients.timestamp_quarantined)
+            || self.clients.vm(id).is_ok_and(|vm| vm.unmap.is_some()))
+    }
     pub(crate) fn begin_use(&mut self, id: VmId) -> Result<UseLease, Error> {
         self.healthy()?;
         self.clients.realm_available(Realm::Vm(id))?;
@@ -1838,12 +1880,13 @@ impl Uat {
         {
             return Err(Error::AccessDenied);
         }
-        let binding = self
+        let row = self
             .clients
             .bindings
             .iter()
-            .find(|mapping| mapping.id == buffer.mapping)
+            .position(|mapping| mapping.id == buffer.mapping)
             .ok_or(Error::NotFound)?;
+        let binding = &self.clients.bindings[row];
         let mapped: u64 = binding.runs.iter().map(|run| run.bytes).sum();
         if binding.backing != buffer.backing
             || binding.uncertain
@@ -1855,7 +1898,7 @@ impl Uat {
         {
             return Err(Error::AccessDenied);
         }
-        self.clients.realm_available(binding.realm)?;
+        self.clients.binding_available(binding.realm, row)?;
         buffer.cpu.checked_add(offset).ok_or(Error::OutOfRange)
     }
     pub(crate) fn write_owner(
@@ -2135,7 +2178,29 @@ impl Uat {
             total.checked_add(run.bytes).ok_or(Error::OutOfRange)
         })?;
         let realm = binding.realm;
+        // Each realm has one unmap at a time. Since jobs and other realms' operations overlap, a finished job's
+        // metadata and another realm's queue teardown can both want the kernel's; the later one waits for it
+        // (results/apple-m2/session/run-277-c44a89db/kmsg-follow-boot2.log: closing Quake failed windowd's
+        // realm this way). A quarantined unmap never ends, so it stays an error.
+        let held = match realm {
+            Realm::Kernel => self.clients.kernel_unmap.is_some() && !self.clients.kernel_quarantined,
+            Realm::Timestamp => {
+                self.clients.timestamp_unmap.is_some() && !self.clients.timestamp_quarantined
+            }
+            Realm::Vm(_) => false,
+        };
+        if held {
+            return Err(Error::ShouldWait);
+        }
         self.prepare_client_unmap(realm, first, bytes)
+    }
+    /// The context slot of the client VM an unmap is in, or None for the owner's own mappings.
+    pub(crate) fn unmap_scope(&self, id: UnmapId) -> Result<Option<u8>, Error> {
+        let index = self.retirement_index(id)?;
+        match self.clients.retirements[index].as_ref().ok_or(Error::NotFound)?.realm {
+            Realm::Vm(vm) => Ok(Some(vm.slot())),
+            Realm::Kernel | Realm::Timestamp => Ok(None),
+        }
     }
     fn retirement_index(&self, id: UnmapId) -> Result<usize, Error> {
         self.clients

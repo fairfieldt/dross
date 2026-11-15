@@ -80,11 +80,22 @@ fn batch(image: Handle, account: Handle, seed: u64) {
     assert_eq!(sys::account_info(account).unwrap()[0], 0);
 }
 
+/// Readings 10 ms apart that must agree before one is taken. Beside the log reader, a reading can settle inside one
+/// of its short waits, which hold a small kernel object (heap_used 64 bytes off the baseline, results/
+/// soak-log-reader/baa89b863 run 5); each epoch therefore waits for the exact values. A long baseline settle does
+/// not help: those waits come every few tens of milliseconds (results/soak-log-reader/1e8b37a08, runs 22 and 26).
+const SETTLED: u32 = 3;
+
 fn sample(system: Handle, timer: Handle) -> SystemMemoryInfo {
+    sample_for(system, timer, SETTLED)
+}
+
+fn sample_for(system: Handle, timer: Handle, settled: u32) -> SystemMemoryInfo {
     // Require repeated identical readings, with no pending heap reclamation.
     // This gives outstanding cross-CPU cleanup a chance to finish without
     // assigning a residual-byte tolerance to the global result.
-    let deadline = sys::after_ms(2000);
+    // Room for a few windows: one interrupted by another program's activity starts again.
+    let deadline = sys::after_ms(2000 + settled as u64 * 40);
     let mut previous = sys::system_memory_info(system).unwrap();
     let mut stable = 0;
     while sys::clock() < deadline {
@@ -94,7 +105,7 @@ fn sample(system: Handle, timer: Handle) -> SystemMemoryInfo {
         sys::channel_collect(system).unwrap();
         let now = sys::system_memory_info(system).unwrap();
         if now == previous && !now.reclaim_pending { stable += 1; } else { stable = 0; }
-        if stable == 3 { return now; }
+        if stable == settled { return now; }
         previous = now;
     }
     panic!("global memory did not settle: {previous:?}");
@@ -122,7 +133,13 @@ pub fn run(boot: &Bootstrap) -> i32 {
         epoch += 1;
         println!("stability: epoch={} seed={} begin", epoch, 2 * epoch * 16);
         for i in 0..16 { batch(image, account, 2 * (epoch * 16 + i)); }
-        let now = sample(system, timer);
+        // The same exact values must come back. Another program's transient use can make one settled reading
+        // differ, so keep sampling for up to 3 s; a leak stays and still fails.
+        let exact = |now: &SystemMemoryInfo| now.physical_free + now.heap_committed == baseline.physical_free + baseline.heap_committed
+            && now.stack_tables == baseline.stack_tables && now.heap_used == baseline.heap_used;
+        let until = sys::after_ms(3000);
+        let mut now = sample(system, timer);
+        while !exact(&now) && sys::clock() < until { now = sample(system, timer); }
         report(epoch, now);
         // All physical backing, including stack table frames, must return. The heap may give back an emptied
         // segment, or take one, as long-lived allocations settle into different segments; its footprint

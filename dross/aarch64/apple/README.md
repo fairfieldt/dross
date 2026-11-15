@@ -34,7 +34,7 @@ that the test directory was gone. The writable app profile pins filesystem UUID
 `5427c868-97ce-40d8-8ada-0cab94b35735`; native app capabilities are confined to the
 new `/home` directory. Existing Deck files remain in place. A 64 KiB
 persistence fixture passed an independent boot/readback with its exact SHA-256,
-then its temporary file and directory were removed. USB3/ATC takeover and hub hotplug remain open.
+then its temporary file and directory were removed. Port 1 now runs at SuperSpeed; replugging and port 0 are untested (see the hardware checklist).
 
 MTP negotiates RTKit and reports keyboard, STM and multi-touch ready. J413
 trackpad firmware is extracted locally from Apple's 13.5 restore archive and
@@ -486,7 +486,7 @@ found a 128 GB Cruzer, an 8.6 GB `DROSSBOOT` EFI partition and a 119.4 GB Linux
 partition. Identify it afresh before any future write; preserve the Deck files
 and user data. A read-only mount attempt over SSH failed; `diskutil verifyVolume`
 reported a macOS Files and Folders sandbox restriction. The later native read-only mount and directory listing succeeded; no repair
-or formatting was performed. USB3/ATC takeover and hub hotplug remain open.
+or formatting was performed. Port 1 now runs at SuperSpeed; replugging and port 0 are untested (see the hardware checklist).
 
 The C922 on pinkerton provides physical-screen evidence:
 

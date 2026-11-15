@@ -57,10 +57,10 @@ audio `volume` endpoint. `ship.py --restart oscar-tray` replaces it on a running
 while its service answers, so a machine shows what it has. A press opens that icon's panel above the tray: the Wi-Fi
 list (join with a password, disconnect, forget, radio on and off), the battery's level, the wired address. The window
 server only draws the 16×16 pictures it is sent and reports presses (`TRAY_ICON`, `TRAY_PRESSED` in `native/src/windowd.rs`).
-Icon number 30 is the system volume, where the launcher was given the audio service's control endpoint as `volume`: a
-slider and a mute box, and no icon once that endpoint closes. 36 is the microphone, drawn only while `microphone/state` says a program is capturing (it carries a count,
-never audio; no panel). 34 is kept for the camera while in use. A press on the clock lists the time zones; the one set is shown at once and kept
-as `timezone NAME` in `.oscar/settings` in the user's files, where the tray reads it at the next start. `aarch64/test-virtio.py tray` runs it under HVF with `wifi-fake` and a fake battery.
+Icon number 30 is the system volume, where settingsd holds the audio service's control endpoint: a slider and a mute
+box, set through settingsd, and no icon where it has no volume. 36 is the microphone, drawn only while `microphone/state` says a program is capturing (it carries a count,
+never audio; no panel). 34 is the camera, drawn only while `camera/status` says a program streams (asked once a second; no panel). A press on the clock lists the time zones; the one set is shown at once and kept
+by settingsd (`settingsd/PROTOCOL.md`), as are the volume and whether Wi-Fi is on. `aarch64/test-virtio.py tray` runs it under HVF with `wifi-fake` and a fake battery.
 
 `ui-native/test-qemu.py --desktop-shell` checks held Meta, forward/reverse cycling, release activation and taskbar
 focus using real USB input in an isolated QEMU guest. `OSCAR_UI_QEMU_OUT` can name a short output path on hosts

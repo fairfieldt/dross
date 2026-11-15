@@ -314,17 +314,26 @@ fn a_child_opens_centered_over_its_parent_and_on_the_screen() {
     let large = child(&mut s, 1, page, 3, true, 1500, 900);
     let (lx, ly, lw, lh) = s.window_rect(large).unwrap();
     assert!(lx >= 0 && ly >= 0 && lx + lw as i32 <= 1920 && ly + lh as i32 <= 1080);
-    // One that wouldn't fit at all is made to, as other windows aren't.
+    // One that wouldn't fit at all is made to, and told what it got if it reads that.
+    let understands = Packet::new(1, 0, Message::Understands { features: UNDERSTANDS_ADJUSTED });
+    assert!(s.request(4, understands.clone()).is_empty());
     let huge = s.request(4, Packet::new(1, 0, Message::Create { width: 3000, height: 2000, title: "Big".into() }));
-    assert_eq!(huge[0].packet.message, Message::Error(Fault::Geometry));
+    assert_eq!(huge[0].packet.message, Message::Created { width: 1914, height: 1053 });
+    assert_eq!(huge[1].packet.message, Message::Adjusted { what: Adjustment::Size, width: 1914, height: 1053 });
+    // One that doesn't say so (an app from before) learns its size from the reply alone.
+    let quiet = s.request(14, Packet::new(1, 0, Message::Create { width: 3000, height: 2000, title: "Big".into() }));
+    assert_eq!(quiet[0].packet.message, Message::Created { width: 1914, height: 1053 });
+    assert!(!quiet.iter().any(|d| matches!(d.packet.message, Message::Adjusted { .. })));
     assert!(s.open_child(1, page, 5, true, true));
     let fitted = s.request(5, Packet::new(1, 0, Message::CreateShared { width: 3000, height: 2000, title: "Big".into() }));
     assert_eq!(fitted[0].packet.message, Message::CreatedShared { width: 1914, height: 1021 });
     assert_eq!(s.window_rect(fitted[0].packet.window).unwrap(), (0, 0, 1920, 1048));
-    // Too small is still too small.
+    // Too small is made a window's smallest.
     assert!(s.open_child(1, page, 6, true, true));
+    assert!(s.request(6, understands).is_empty());
     let small = s.request(6, Packet::new(1, 0, Message::Create { width: 40, height: 40, title: "Small".into() }));
-    assert_eq!(small[0].packet.message, Message::Error(Fault::Geometry));
+    assert_eq!(small[0].packet.message, Message::Created { width: 120, height: 80 });
+    assert_eq!(small[1].packet.message, Message::Adjusted { what: Adjustment::Size, width: 120, height: 80 });
 }
 
 #[test]
@@ -1613,10 +1622,16 @@ fn only_a_window_that_says_so_can_be_resized() {
     assert!(configures(&pointer(&mut s, RIGHT + 50, BOTTOM + 50, true)).is_empty());
     pointer(&mut s, RIGHT + 50, BOTTOM + 50, false);
 
-    // Nor can a client make its own window bigger, or ask for an impossible minimum.
+    // Nor can a client make its own window bigger: an impossible minimum is made possible, and the client told.
     let mut s = Server::new(1280, 800).unwrap();
     let id = shared_window(&mut s, 7, 400, 300);
-    for (min_width, min_height) in [(100, 150), (200, 50), (500, 150), (200, 400)] {
+    // Silently, to a client that doesn't read Adjusted.
+    let quiet = Message::SetResizable { min_width: 500, min_height: 400 };
+    assert!(s.request(7, Packet::new(2, id, quiet)).is_empty());
+    assert!(s.request(7, Packet::new(2, 0, Message::Understands { features: UNDERSTANDS_ADJUSTED })).is_empty());
+    for ((min_width, min_height), made) in
+        [((100, 150), (120, 150)), ((200, 50), (200, 80)), ((500, 150), (400, 150)), ((200, 400), (200, 300))]
+    {
         let replies = s.request(
             7,
             Packet::new(
@@ -1628,8 +1643,14 @@ fn only_a_window_that_says_so_can_be_resized() {
                 },
             ),
         );
-        assert_eq!(replies[0].packet.message, Message::Error(Fault::Geometry));
+        assert_eq!(
+            replies[0].packet.message,
+            Message::Adjusted { what: Adjustment::Minimum, width: made.0, height: made.1 }
+        );
     }
+    // A minimum that fits is taken as it is, without a reply.
+    let fits = Message::SetResizable { min_width: 200, min_height: 150 };
+    assert!(s.request(7, Packet::new(2, id, fits)).is_empty());
     // Another client's window, and a window whose client uploads its frames, are refused.
     let setting = Message::SetResizable {
         min_width: 200,
@@ -2671,6 +2692,9 @@ fn popups_stay_on_the_screen_and_beside_their_window() {
     assert!(huge.x as u32 + huge.w <= 800 && huge.y as u32 + huge.h <= 600);
 }
 
+/// The taskbar's height: popups and windows stay above it.
+const TASKBAR: u32 = 32;
+
 #[test]
 fn a_popup_goes_past_its_window_and_shows_what_it_is_given() {
     let mut s = Server::new(1280, 800).unwrap();
@@ -2691,7 +2715,8 @@ fn a_popup_goes_past_its_window_and_shows_what_it_is_given() {
             room_x: -81,
             room_y: -66,
             room_width: 1280 - POPUP_MARGIN,
-            room_height: 800 - POPUP_MARGIN,
+            // Above the taskbar, whose presses are its own.
+            room_height: 800 - TASKBAR - POPUP_MARGIN,
         }
     );
     let popup = out[0].packet.window;
@@ -3027,11 +3052,11 @@ fn a_program_can_not_hold_the_screen_with_a_popup() {
         let placed = out.iter().find(|d| matches!(d.packet.message, Message::PopupPlaced { .. })).unwrap();
         let popup = placed.packet.window;
         let (px, py, w, h) = s.window_rect(popup).unwrap();
-        assert_eq!((w, h), (640 - POPUP_MARGIN, 480 - POPUP_MARGIN));
-        assert!(px >= 0 && py >= 0 && px as u32 + w <= 640 && py as u32 + h <= 480);
+        assert_eq!((w, h), (640 - POPUP_MARGIN, 480 - TASKBAR - POPUP_MARGIN));
+        assert!(px >= 0 && py >= 0 && px as u32 + w <= 640 && py as u32 + h <= 480 - TASKBAR);
         // However it asks, some of the screen is left, and the user's press there ends it.
         let (free_x, free_y) = (if px > 0 { 0 } else { 639 }, 0);
-        let free_y = if py > 0 { free_y } else { 479 };
+        let free_y = if py > 0 { free_y } else { 479 - TASKBAR as i32 };
         let out = s.input(Input::Pointer { x: free_x, y: free_y, down: true });
         assert!(out.iter().any(|d| d.packet.window == popup && d.packet.message == Message::Closed), "{x} {y}");
         s.input(Input::Pointer { x: free_x, y: free_y, down: false });

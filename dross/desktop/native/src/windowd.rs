@@ -1,11 +1,13 @@
 use crate::{idle, read};
-use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sync::Mutex, sys};
 use oscar_desktop::{
     canvas::{Canvas, Rect},
-    protocol::{Fault, Input, Key, KeyState, MAX_CLIPBOARD, MAX_PACKET, Message, Packet},
+    protocol::{Fault, Input, Key, KeyState, MAX_CLIPBOARD, MAX_PACKET, MAX_SURFACES, Message, Packet},
+    seat::{KeyRepeat, NotInput, SeatPointer},
     server::{Client, Delivery, MAX_WINDOWS, Server, home_apps},
+    settings::{self, Refused, Setting},
     status::{Battery, Cutout, Report, StatusSource, Wifi},
 };
 
@@ -24,18 +26,22 @@ struct Surface {
     window: u32,
     /// Which `Configure` it was made for; the first is 0.
     generation: u32,
+    /// Which of the window's surfaces this is: 0 for the one `CreatedShared` or `Configure` brought, then those
+    /// `AddSurface` added.
+    index: u32,
+    width: u32,
+    height: u32,
     memory: Handle,
     at: u64,
     size: u64,
 }
 impl Surface {
     /// Makes a surface, and returns it with the capability for its client.
-    fn new(window: u32, generation: u32, width: u32, height: u32) -> Result<(Self, Handle), Error> {
-        // Contiguous memory is aligned to whole 16 KiB granules, so an Apple GPU
-        // can import a surface whose size is a granule multiple instead of
-        // reading pixels back. The size stays page-rounded: existing clients
-        // require exactly that. Fragmented memory falls back to ordinary pages.
-        let size = (width as u64 * height as u64 * 4).next_multiple_of(4096);
+    fn new(window: u32, generation: u32, index: u32, width: u32, height: u32) -> Result<(Self, Handle), Error> {
+        // Whole 16 KiB granules, which is all an Apple GPU imports (Honeykrisp's host-memory import), so a GPU app
+        // copies its frames into the surface on the GPU. Contiguous memory is granule-aligned; fragmented memory falls
+        // back to ordinary pages, which a GPU can't import. Clients take a surface from the pixels' size up to this.
+        let size = (width as u64 * height as u64 * 4).next_multiple_of(16384);
         let memory = sys::mem_create(size, dross_abi::vm::CONTIGUOUS).or_else(|_| sys::mem_create(size, 0))?;
         let at = match sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ) {
             Ok(at) => at,
@@ -47,15 +53,21 @@ impl Surface {
         let surface = Self {
             window,
             generation,
+            index,
+            width,
+            height,
             memory,
             at,
             size,
         };
+        // DUPLICATE too: a GPU app imports the surface by sending the GPU owner a duplicate of it
+        // (native-agx's BoImport), which the kernel refuses for a handle without it.
         let client = sys::dup(
             memory,
             dross_abi::rights::READ
                 | dross_abi::rights::WRITE
                 | dross_abi::rights::MAP
+                | dross_abi::rights::DUPLICATE
                 | dross_abi::rights::TRANSFER,
         )?;
         Ok((surface, client))
@@ -267,17 +279,24 @@ fn queue_with(
             && pending_room_with(c, send, delivery_kind(&delivery.packet.message))
         {
             let shape = match delivery.packet.message {
-                Message::CreatedShared { width, height } => Some((0, width, height)),
+                Message::CreatedShared { width, height } => Some((0, 0, width, height)),
                 Message::Configure {
                     generation,
                     width,
                     height,
-                } => Some((generation, width, height)),
+                } => Some((generation, 0, width, height)),
+                // Like the window's newest first surface.
+                Message::SurfaceAdded { index } => c
+                    .surfaces
+                    .iter()
+                    .filter(|s| s.window == delivery.packet.window && s.index == 0)
+                    .max_by_key(|s| s.generation)
+                    .map(|s| (s.generation, index, s.width, s.height)),
                 _ => None,
             };
             let memory = match shape {
-                Some((generation, width, height)) => {
-                    match Surface::new(delivery.packet.window, generation, width, height) {
+                Some((generation, index, width, height)) => {
+                    match Surface::new(delivery.packet.window, generation, index, width, height) {
                         Ok((surface, client)) => {
                             c.surfaces.push(surface);
                             Some(client)
@@ -430,6 +449,13 @@ pub const LAUNCHER_ACTIVATE: &[u8] = b"ACTV";
 pub const LAUNCHER_APPS: &[u8] = b"APPS";
 /// What it hears, with a command from that list, when the program is tapped on Home.
 pub const LAUNCHER_OPEN: &[u8] = b"OPEN";
+/// What it hears once, as this server starts: then how many surfaces a shared window may have (u32), which it passes
+/// on to the programs it starts as `window-surfaces`, so they ask for more (`AddSurface`) only of a server that has
+/// them. A server before this sends nothing, and a launcher before this leaves it unread.
+pub const LAUNCHER_SURFACES: &[u8] = b"SURF";
+/// Also heard once at start: this server takes `Understands`, and tells a client that sends it what it adjusted
+/// (`Adjusted`); others' windows are made to fit silently. The launcher passes it on as `window-adjusted`.
+pub const LAUNCHER_ADJUSTS: &[u8] = b"ADJU";
 
 /// The wall clock from the boot's epoch, and a radio and battery that are fixed or come from a status service.
 struct BootStatus {
@@ -473,9 +499,12 @@ impl StatusSource for BootStatus {
 }
 /// Requests normal application close while the window server keeps serving frames.
 pub const LAUNCHER_CLOSE_APPS: &[u8] = b"QUIT";
+/// What a launcher sends, with an app's name, to close that app's windows as their close buttons do; the answer is
+/// `CLOS` and 1 if it had a window, 0 if not.
+pub const LAUNCHER_CLOSE_APP: &[u8] = b"CLOS";
 /// The status tray's channel is the optional bootstrap handle `tray`, which stays open for the whole session: init
 /// runs the tray as a service and gives each of its runs the other end again. The tray sends `TRAY_CLEAR` when it
-/// starts, then `TRAY_ICON`, `TRAY_ZONE` and `TRAY_CONNECT`, and hears `TRAY_PRESSED`.
+/// starts, then `TRAY_ICON` and `TRAY_CONNECT`, and hears `TRAY_PRESSED`.
 /// Takes every icon away: what a new run of the tray sends first, as the last one's are no longer kept up to date.
 pub const TRAY_CLEAR: &[u8] = b"CLER";
 /// Then an icon's number (u32) and its 16 by 16 pixels (u32 each, top row first), or the number alone to take it away.
@@ -484,8 +513,6 @@ pub const TRAY_ICON: &[u8] = b"ICON";
 pub const TRAY_CONNECT: &[u8] = b"CONN";
 /// What the tray's program hears when an icon is pressed: then the icon's number (u32), or `CLOCK_PRESS` for the clock.
 pub const TRAY_PRESSED: &[u8] = b"PRES";
-/// Then the IANA name of the time zone the clock shows from now on, as the desktop's setting says.
-pub const TRAY_ZONE: &[u8] = b"ZONE";
 const TRAY_ICON_BYTES: usize = 8 + 16 * 16 * 4;
 /// What the holder of the optional `screenshot` channel sends for a picture of the screen, and what the answer starts
 /// with: then the width and height (u32 each), with one memory capability holding that many pixels, a u32 each, top row
@@ -501,7 +528,6 @@ pub const SCREENSHOT_OPEN: &[u8] = b"STRT";
 enum TrayRequest {
     Clear,
     Icon(u32, Option<Canvas>),
-    Zone(String),
     Connect,
 }
 /// Anything else is not what the tray's program sends, and ends its channel.
@@ -509,7 +535,6 @@ fn tray_request(bytes: &[u8], handles: usize) -> Option<TrayRequest> {
     match (bytes.len(), handles) {
         (4, 1) if bytes == TRAY_CONNECT => Some(TrayRequest::Connect),
         (4, 0) if bytes == TRAY_CLEAR => Some(TrayRequest::Clear),
-        (5..=68, 0) if bytes[..4] == *TRAY_ZONE => Some(TrayRequest::Zone(String::from(core::str::from_utf8(&bytes[4..]).ok()?))),
         (8 | TRAY_ICON_BYTES, 0) if bytes[..4] == *TRAY_ICON => {
             let id = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
             let icon = if bytes.len() == 8 {
@@ -527,6 +552,22 @@ fn tray_request(bytes: &[u8], handles: usize) -> Option<TrayRequest> {
     }
 }
 const LAUNCHER_BIT: u64 = 62;
+
+/// A setting from settingsd, as the server, key repeat and the pointer take it.
+fn apply(setting: Setting, server: &mut Server, repeat: &mut KeyRepeat, pointer: &mut SeatPointer) {
+    match setting {
+        // Checked already: the name is one this build knows.
+        Setting::TimeZone(name) => {
+            server.set_time_zone(name);
+        }
+        Setting::TwelveHour(on) => server.set_twelve_hour(on),
+        Setting::Layouts(names) => server.set_layouts(names),
+        Setting::RepeatDelayMs(ms) => repeat.set_delay_ms(ms),
+        Setting::RepeatRate(rate) => repeat.set_rate(rate),
+        Setting::PointerSpeed(speed) => pointer.set_speed(speed),
+        Setting::NaturalScroll(on) => pointer.set_natural_scroll(on),
+    }
+}
 const MAX_CONNECTIONS: usize = 32;
 
 /// Adds a client on this channel, unless there are too many, and then closes it.
@@ -557,6 +598,16 @@ fn connect(
         fault: None,
     });
     true
+}
+
+/// Tell the power coordinator of input (the display's idle policy), at most once a second.
+fn report_activity(activity: Option<Handle>, sent: &mut u64) {
+    let Some(channel) = activity else { return };
+    let now = sys::clock();
+    if now.saturating_sub(*sent) >= 1_000_000_000 || *sent == 0 {
+        *sent = now;
+        let _ = sys::channel_write(channel, b"used", &[]);
+    }
 }
 
 // How many seat messages one loop reads. Enough that a fast mouse can't outrun it.
@@ -653,7 +704,8 @@ struct SeatThread {
     closed: AtomicBool,
     cursor: Handle,
     shape: AtomicU32,
-    position: Mutex<(i32, i32)>,
+    /// The pointer's place, and the speed and scroll direction the main loop sets.
+    pointer: Mutex<SeatPointer>,
 }
 impl SeatThread {
     fn start(input: Handle, cursor: Handle, notify: Handle, width: u32, height: u32) -> Arc<Self> {
@@ -662,26 +714,25 @@ impl SeatThread {
             closed: AtomicBool::new(false),
             cursor,
             shape: AtomicU32::new(0),
-            position: Mutex::new((0, 0)),
+            pointer: Mutex::new(SeatPointer::new(width, height)),
         });
         let seat = thread.clone();
         spawn_thread(Box::new(move || {
             let mut bytes = vec![0; MAX_PACKET];
-            while let Ok(n) = read(input, &mut bytes, dross_rt::FOREVER) {
-                let Ok(Packet {
-                    message: Message::Input(event),
-                    ..
-                }) = Packet::decode(&bytes[..n])
-                else {
-                    break;
-                };
-                if let Input::Pointer { x, y, .. } = event {
-                    let position = (x.clamp(0, width as i32 - 1), y.clamp(0, height as i32 - 1));
-                    *seat.position.lock() = position;
-                    seat.move_cursor(position);
+            // The pointer starts in the middle, so that a wheel before any move finds the right window.
+            let mut event = Some(seat.pointer.lock().place());
+            loop {
+                if let Some(event) = event {
+                    if let Input::Pointer { x, y, .. } = event {
+                        seat.move_cursor((x, y));
+                    }
+                    seat.queue.lock().push_back(event);
+                    let _ = sys::notify_signal(notify, 1);
                 }
-                seat.queue.lock().push_back(event);
-                let _ = sys::notify_signal(notify, 1);
+                let Ok(n) = read(input, &mut bytes, dross_rt::FOREVER) else { break };
+                let Ok(packet) = Packet::decode(&bytes[..n]) else { break };
+                let Ok(next) = seat.pointer.lock().input(packet.message) else { break };
+                event = next;
             }
             seat.closed.store(true, Ordering::Release);
             let _ = sys::notify_signal(notify, 1);
@@ -695,7 +746,10 @@ impl SeatThread {
     /// The pointer's shape comes from the window server, on the main loop.
     fn set_shape(&self, shape: u32) {
         if self.shape.swap(shape, Ordering::Relaxed) != shape {
-            self.move_cursor(*self.position.lock());
+            let place = self.pointer.lock().place();
+            if let Input::Pointer { x, y, .. } = place {
+                self.move_cursor((x, y));
+            }
         }
     }
 }
@@ -1072,9 +1126,14 @@ fn run_common(
         server.use_hardware_cursor();
         SeatThread::start(input, cursor, notify, logical_width, logical_height)
     });
+    // Without a seat thread the pointer is kept here, in the seat's pixels, as `scale_input` takes them.
+    let mut pointer = SeatPointer::new(width, height);
     if seat_thread.is_none() {
         sys::channel_bind(input, notify, 1).expect("bind seat");
+        // It starts in the middle, so that a wheel before any move finds the right window.
+        let _ = server.input(scale_input(pointer.place(), scale));
     }
+    let mut repeat = KeyRepeat::default();
     let control = b.handle("control").expect("supervisor lifetime channel");
     sys::channel_bind(control, notify, 1 << 63).expect("bind supervisor");
     let mut connections = Vec::new();
@@ -1107,8 +1166,12 @@ fn run_common(
     if let Some(channel) = launcher {
         sys::channel_bind(channel, notify, 1 << LAUNCHER_BIT).expect("bind launcher");
         server.set_launcher();
+        let mut surfaces = LAUNCHER_SURFACES.to_vec();
+        surfaces.extend_from_slice(&MAX_SURFACES.to_le_bytes());
+        let _ = sys::channel_write(channel, &surfaces, &[]);
+        let _ = sys::channel_write(channel, LAUNCHER_ADJUSTS, &[]);
     }
-    // `timezone`, an IANA name, until the desktop's own setting says another.
+    // `timezone`, an IANA name, until settingsd says another.
     if !server.set_time_zone(b.value("timezone").unwrap_or(oscar_desktop::timezone::DEFAULT)) {
         server.set_time_zone(oscar_desktop::timezone::DEFAULT);
     }
@@ -1116,14 +1179,20 @@ fn run_common(
     if let Some(channel) = screenshot {
         sys::channel_bind(channel, notify, 1 << LAUNCHER_BIT).expect("bind screenshot");
     }
-    // The status tray's channel, for the whole session. The tray is also where the clock's time zone is chosen.
+    // The status tray's channel, for the whole session.
     let tray = b.handle("tray").filter(|channel| sys::channel_bind(*channel, notify, 1 << LAUNCHER_BIT).is_ok());
     server.set_clock_pressable(tray.is_some());
     let mut tray_gone = false;
+    // settingsd's channel. Init holds it open across settingsd's runs; without it the defaults stay.
+    let mut settings = b.handle("settings").filter(|channel| sys::channel_bind(*channel, notify, 1 << LAUNCHER_BIT).is_ok());
+    let mut setting_refused = false;
     let mut next_connection = connections.len() as u32 + 1;
     let mut presented = false;
     let mut bytes = vec![0; MAX_PACKET];
     let mut seat = SeatInput::default();
+    // The power coordinator's channel for the display's idle policy: "used" when input arrives, at most once a second.
+    let activity = b.handle("activity");
+    let mut activity_sent = 0u64;
     loop {
         match read(control, &mut bytes, 0) {
             Err(e) if idle(e) => {}
@@ -1140,23 +1209,26 @@ fn run_common(
                 let Some(input) = thread.queue.lock().pop_front() else {
                     break;
                 };
-                seat.push(scale_input(input, scale), |input| {
-                    queue(&mut connections, server.input(input))
-                });
+                if repeat.observe(&input, sys::clock()) {
+                    seat.push(scale_input(input, scale), |input| {
+                        queue(&mut connections, server.input(input))
+                    });
+                }
+                report_activity(activity, &mut activity_sent);
             }
         } else {
             for _ in 0..SEAT_BATCH {
                 match read(input, &mut bytes, 0) {
-                    Ok(n) => match Packet::decode(&bytes[..n]) {
-                        Ok(Packet {
-                            message: Message::Input(input),
-                            ..
-                        }) => {
-                            seat.push(scale_input(input, scale), |input| {
-                                queue(&mut connections, server.input(input))
-                            });
+                    Ok(n) => match Packet::decode(&bytes[..n]).map_err(|_| NotInput).and_then(|p| pointer.input(p.message)) {
+                        Ok(input) => {
+                            if let Some(input) = input.filter(|input| repeat.observe(input, sys::clock())) {
+                                seat.push(scale_input(input, scale), |input| {
+                                    queue(&mut connections, server.input(input))
+                                });
+                            }
+                            report_activity(activity, &mut activity_sent);
                         }
-                        _ => {
+                        Err(NotInput) => {
                             dross_rt::println!("windowd: the seat sent what isn't input; ending");
                             return 1;
                         }
@@ -1169,6 +1241,10 @@ fn run_common(
                     }
                 }
             }
+        }
+        if let Some(input) = repeat.due(sys::clock()) {
+            seat.push(input, |input| queue(&mut connections, server.input(input)));
+            report_activity(activity, &mut activity_sent);
         }
         seat.flush(|input| queue(&mut connections, server.input(input)));
         if let Some(thread) = &seat_thread {
@@ -1189,6 +1265,15 @@ fn run_common(
                 match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
                     Ok((4, 0)) if bytes[..4] == *LAUNCHER_CLOSE_APPS => {
                         queue(&mut connections, server.request_close_apps());
+                    }
+                    Ok((n, 0)) if n > 4 && bytes[..4] == *LAUNCHER_CLOSE_APP => {
+                        let name = core::str::from_utf8(&bytes[4..n]).unwrap_or("");
+                        let result = server.close_app(name);
+                        let found = result.is_some();
+                        if let Some(out) = result {
+                            queue(&mut connections, out);
+                        }
+                        let _ = sys::channel_write(channel, &[b'C', b'L', b'O', b'S', u8::from(found)], &[]);
                     }
                     Ok((n, 0)) if n >= 4 && bytes[..4] == *LAUNCHER_APPS => {
                         server.set_home_apps(home_apps(core::str::from_utf8(&bytes[4..n]).unwrap_or("")));
@@ -1256,6 +1341,7 @@ fn run_common(
             for down in [true, false] {
                 queue(&mut connections, server.input(Input::Pointer { x, y, down }));
             }
+            report_activity(activity, &mut activity_sent);
         }
         if let Some((channel, 4)) = asked
             && bytes[..4] == *SCREENSHOT
@@ -1293,10 +1379,6 @@ fn run_common(
                         Some(TrayRequest::Clear) => server.clear_tray(),
                         Some(TrayRequest::Icon(id, icon)) => {
                             let _ = server.set_tray_icon(id, icon);
-                        }
-                        Some(TrayRequest::Zone(name)) => {
-                            // A name this build doesn't know leaves the clock as it was.
-                            let _ = server.set_time_zone(&name);
                         }
                         Some(TrayRequest::Connect) => {
                             let id = next_connection;
@@ -1392,6 +1474,45 @@ fn run_common(
                                         Err(e) => failed(p.serial, p.window, e),
                                     }
                                 }
+                                Message::AddSurface => {
+                                    // The next index of the window's newest generation, up to MAX_SURFACES; the
+                                    // surface itself is made as the answer is queued (queue_with), before the next
+                                    // message is read.
+                                    let newest = surfaces.iter().filter(|s| s.window == p.window).map(|s| s.generation).max();
+                                    let count = newest.map_or(0, |g| surfaces.iter().filter(|s| s.window == p.window && s.generation == g).count() as u32);
+                                    match newest {
+                                        Some(_) if count < MAX_SURFACES => vec![Delivery {
+                                            client: id,
+                                            packet: Packet::new(p.serial, p.window, Message::SurfaceAdded { index: count }),
+                                        }],
+                                        Some(_) => failed(p.serial, p.window, Fault::Geometry),
+                                        None => failed(p.serial, p.window, Fault::Ownership),
+                                    }
+                                }
+                                Message::PresentSurface { index, damage } => {
+                                    // As PresentShared, from that surface of the oldest generation; then, as the copy
+                                    // is done, the surface is the client's again.
+                                    let oldest = surfaces.iter().filter(|s| s.window == p.window).map(|s| s.generation).min();
+                                    let result = surfaces
+                                        .iter()
+                                        .find(|s| s.window == p.window && Some(s.generation) == oldest && s.index == index)
+                                        .ok_or(Fault::Ownership)
+                                        .and_then(|surface| {
+                                            server.present_damage(id, p.window, p.serial, &damage, |at, pixels| {
+                                                surface.read(at, pixels)
+                                            })
+                                        });
+                                    match result {
+                                        Ok(d) => vec![
+                                            Delivery {
+                                                client: id,
+                                                packet: Packet::new(p.serial, p.window, Message::SurfaceReleased { index }),
+                                            },
+                                            d,
+                                        ],
+                                        Err(e) => failed(p.serial, p.window, e),
+                                    }
+                                }
                                 Message::PresentConfigured { generation } => {
                                     let result = surfaces
                                         .iter()
@@ -1429,7 +1550,7 @@ fn run_common(
                                         let Message::PopupPlaced { width, height, .. } = out[placed].packet.message else {
                                             unreachable!()
                                         };
-                                        match Surface::new(popup, 0, width, height) {
+                                        match Surface::new(popup, 0, 0, width, height) {
                                             Ok((surface, memory)) => {
                                                 connections[i].surfaces.push(surface);
                                                 let packet = out.remove(placed).packet;
@@ -1561,6 +1682,30 @@ fn run_common(
         connections.retain(|c| c.channel.0 != 0);
         status.hear();
         server.poll_status(&mut status);
+        for _ in 0..16 {
+            let Some(channel) = settings else { break };
+            let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+            match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                Ok((n, count)) => {
+                    for handle in &handles[..count] {
+                        let _ = sys::close(*handle);
+                    }
+                    let setting = if count == 0 { settings::parse(&bytes[..n]) } else { Err(Refused::Malformed) };
+                    match (setting, &seat_thread) {
+                        (Ok(setting), Some(thread)) => apply(setting, &mut server, &mut repeat, &mut thread.pointer.lock()),
+                        (Ok(setting), None) => apply(setting, &mut server, &mut repeat, &mut pointer),
+                        // A newer settingsd may know keys this doesn't. None of these values is private.
+                        (Err(refused), _) if !setting_refused => {
+                            setting_refused = true;
+                            dross_rt::println!("windowd: setting ignored: {refused:?}");
+                        }
+                        (Err(_), _) => {}
+                    }
+                }
+                Err(e) if idle(e) => break,
+                Err(_) => settings = None,
+            }
+        }
         let first = server.is_dirty() && !presented;
         if render(&mut server, &mut display).is_err() {
             dross_rt::println!("windowd: a frame failed; ending");
@@ -1574,7 +1719,8 @@ fn run_common(
         queue(&mut connections, done);
         // A deadline also retries backpressure: channel bindings signal readable,
         // not writable. Rendering adapters must bound any GPU waits.
-        match sys::notify_wait(notify, sys::after_ms(16)) {
+        let wake = sys::after_ms(16).min(repeat.deadline().unwrap_or(u64::MAX));
+        match sys::notify_wait(notify, wake) {
             Ok(_) => {}
             Err(e) if idle(e) => {}
             Err(_) => return 1,
@@ -1692,10 +1838,6 @@ mod seat_tests {
         assert!(tray_request(TRAY_PRESSED, 0).is_none());
         assert!(matches!(tray_request(TRAY_CLEAR, 0), Some(TrayRequest::Clear)));
         assert!(tray_request(TRAY_CLEAR, 1).is_none());
-        assert!(matches!(tray_request(b"ZONEEurope/London", 0), Some(TrayRequest::Zone(name)) if name == "Europe/London"));
-        assert!(tray_request(b"ZONE", 0).is_none());
-        assert!(tray_request(b"ZONE\xff", 0).is_none());
-        assert!(tray_request(b"ZONEEurope/London", 1).is_none());
     }
     #[test]
     fn frame_done_waits_for_the_scene_on_a_render_thread_only() {
@@ -1762,6 +1904,9 @@ mod seat_tests {
         let surface = core::mem::ManuallyDrop::new(Surface {
             window: 1,
             generation: 0,
+            index: 0,
+            width: 8,
+            height: 1,
             memory: Handle(0),
             at: client.as_ptr() as u64,
             size: 32,

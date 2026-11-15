@@ -47,11 +47,23 @@ pub struct Owner {
     session: Session,
     service: dross_rt::service::Service,
 }
-/// A restart's handoff (DRIVER-RESTART.md): magic, whether this owner held the
-/// reset asserted, the session's last request ID; and the MMIO resource, since
-/// the capsule is read once.
+/// A restart's handoff (DRIVER-RESTART.md), typed (`service::Writer`): magic, whether this owner held the
+/// reset asserted, the session's last request ID; and the MMIO resource, since the capsule is read once.
 const HANDOFF: &[u8; 8] = b"PINCTRL1";
+/// OBJECT_INFO's kind for a Resource.
+const RESOURCE: u64 = 8;
 fn adopt(handoff: &dross_rt::service::Handoff) -> Option<(bool, u64, Handle)> {
+    let mut r = dross_rt::service::Reader::new(handoff);
+    let typed = (|| {
+        if r.bytes()? != HANDOFF { return None; }
+        let (asserted, last_id) = (r.u64()?, r.u64()?);
+        let resource = r.handle_of(RESOURCE, dross_abi::rights::READ | dross_abi::rights::WRITE)?;
+        (asserted <= 1 && r.done()).then_some((asserted == 1, last_id, resource))
+    })();
+    typed.or_else(|| adopt_untyped(handoff))
+}
+/// A run built before typed handoffs wrote the fields raw.
+fn adopt_untyped(handoff: &dross_rt::service::Handoff) -> Option<(bool, u64, Handle)> {
     let b = &handoff.bytes;
     if b.len() != 24 || &b[..8] != HANDOFF || b[8] > 1 || b[9..16] != [0; 7] || handoff.handles.len() != 1 {
         return None;
@@ -141,11 +153,9 @@ impl Owner {
         loop {
             if self.service.stop_requested() {
                 // Nothing to quiesce: the pin keeps its level. Hand over who asserted it.
-                let mut b = [0u8; 24];
-                b[..8].copy_from_slice(HANDOFF);
-                b[8] = self.engine.owner_asserted() as u8;
-                b[16..].copy_from_slice(&self.session.last_id().to_le_bytes());
-                if let Err(e) = self.service.stopped(&b, &[self.resource]) {
+                let mut w = dross_rt::service::Writer::default();
+                w.bytes(HANDOFF).u64(self.engine.owner_asserted() as u64).u64(self.session.last_id()).handle(self.resource);
+                if let Err(e) = self.service.stopped(&w.bytes, &w.handles) {
                     dross_rt::println!("pinctrl: handoff refused {e:?}; exiting without one");
                 }
                 sys::exit(0);

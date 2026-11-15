@@ -170,6 +170,23 @@ fn parent(p: &Process) -> u32 {
         0
     }
 }
+/// Not a Linux file: each system call number unixd has served and how often ("NR COUNT"), then how often it asked the
+/// kernel for a native descriptor's state. Two reads apart show what keeps unixd busy.
+fn served_text() -> String {
+    use core::fmt::Write;
+    let mut out = String::new();
+    for (nr, count) in super::super::SERVED.iter().enumerate() {
+        let count = count.load(Ordering::Relaxed);
+        if count != 0 {
+            let _ = writeln!(out, "{nr} {count}");
+        }
+    }
+    let _ = writeln!(out, "native-queries {}", crate::events::NATIVE_QUERIES.load(Ordering::Relaxed));
+    let _ = writeln!(out, "native-queries-monitor {}", crate::events::MONITOR_QUERIES.load(Ordering::Relaxed));
+    let _ = writeln!(out, "native-queries-poll {}", crate::events::POLL_QUERIES.load(Ordering::Relaxed));
+    let _ = writeln!(out, "native-monitor-wakes {}", crate::events::MONITOR_WAKES.load(Ordering::Relaxed));
+    out
+}
 fn stat_text(p: &Process) -> String {
     let (vsize, rss) = p.aspace.sizes();
     let (group, session) = if is_linux(p) {
@@ -212,7 +229,7 @@ fn status_text(p: &Process) -> String {
         (0, 0)
     };
     alloc::format!(
-        "Name:\t{}\nState:\t{letter} ({word})\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
+        "Name:\t{}\nState:\t{letter} ({word})\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n{}",
         comm(p),
         p.pid(),
         p.pid(),
@@ -220,6 +237,12 @@ fn status_text(p: &Process) -> String {
         vsize / 1024,
         rss / 1024,
         p.live_threads(),
+        // Not a Linux field: the system calls unixd has served for this program (unixd's time goes to them).
+        if is_linux(p) {
+            alloc::format!("Syscalls:\t{}\n", state(p).syscalls.load(Ordering::Relaxed))
+        } else {
+            String::new()
+        },
     )
 }
 fn meminfo_text() -> String {
@@ -346,6 +369,7 @@ pub fn lookup(me: &Process, path: &str) -> Option<(String, Arc<Node>)> {
             }
             "meminfo" => return shown(file(meminfo_text())),
             "stat" => return shown(file(stat_all_text())),
+            "syscalls" => return shown(file(served_text())),
             "uptime" => {
                 let up = time::now_ns();
                 return shown(file(alloc::format!(

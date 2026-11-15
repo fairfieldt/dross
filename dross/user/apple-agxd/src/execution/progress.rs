@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 use super::*;
 use crate::uat::UnmapProgress;
-use apple_agx::{event::Event, mailbox};
+use apple_agx::{bootstrap as wire, event::Event, mailbox};
 
 fn doorbell(engine: &Engine<'_>, message: mailbox::Message) {
     engine.kit.send(message.endpoint(), message.word());
@@ -29,6 +29,29 @@ fn pump(engine: &mut Engine<'_>) -> Result<[Option<Event>; 32], Error> {
 /// for its job, anything else fails. Growth needs a running job.
 fn drain(engine: &mut Engine<'_>) -> Result<(), Error> {
     for event in pump(engine)?.into_iter().flatten() {
+        // A fault, timeout or channel error ends the work on some event slots; the firmware recovers and only
+        // those slots' realms go (Aurora gpu.rs handle_fault, handle_timeout, handle_channel_error).
+        match event {
+            Event::ChannelError {
+                error,
+                pipe,
+                slot,
+                value,
+            } => {
+                dross_rt::println!(
+                    "agx execution: channel error {error:?} on {pipe:?} slot {} at {:#x}",
+                    slot.number(),
+                    value.raw()
+                );
+                fault_slot(engine, slot.number(), value.raw(), Some(pipe));
+                continue;
+            }
+            Event::Fault { .. } | Event::Timeout { .. } => {
+                halted(engine, &event)?;
+                continue;
+            }
+            _ => {}
+        }
         if let Some(error) = event_error(event) {
             return Err(error);
         }
@@ -59,6 +82,166 @@ fn drain(engine: &mut Engine<'_>) -> Result<(), Error> {
     }
     Ok(())
 }
+fn fault_slot(engine: &mut Engine<'_>, slot: u32, value: u32, channel: Option<QueueKind>) {
+    if engine.faults.iter().any(|f| f.slot == slot) || engine.faults.try_reserve(1).is_err() {
+        return;
+    }
+    engine.faults.push(SlotFault {
+        slot,
+        value,
+        channel,
+        token: None,
+        since: dross_rt::sys::clock(),
+    });
+}
+/// The firmware stopped on a fault or timeout: every stamp it was waiting on is failed and cleared, and it is to
+/// be resumed (Aurora gpu.rs mark_pending_events, recover). Its fault record names the queue it blamed.
+fn halted(engine: &mut Engine<'_>, event: &Event) -> Result<(), Error> {
+    let globals = engine.graph.globals();
+    let mut memory = engine.space.borrow_mut();
+    let mut info = [0u32; wire::FAULT_INFO_BYTES / 4];
+    for (n, word) in info.iter_mut().enumerate() {
+        *word = memory.read32(globals, (wire::GLOBALS_FAULT_INFO + n * 4) as u64)?;
+    }
+    let mut failed = Vec::new();
+    for n in 0..wire::PENDING_STAMPS {
+        let at = (wire::GLOBALS_PENDING_STAMPS + n * 8) as u64;
+        let stamp = memory.read32(globals, at)?;
+        if let Some(slot) = wire::pending_stamp_slot(stamp) {
+            let value = memory.read32(globals, at + 4)?;
+            failed.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            failed.push((slot, value));
+            memory.write32(globals, at, 0)?;
+            memory.write32(globals, at + 4, 0)?;
+        }
+    }
+    memory.publish_buffer(
+        globals,
+        wire::GLOBALS_PENDING_STAMPS as u64,
+        (wire::PENDING_STAMPS * 8) as u64,
+    )?;
+    drop(memory);
+    dross_rt::println!(
+        "agx execution: firmware halted on {event:?}; fault info {info:x?}; pending stamps (slot, value) {failed:x?}"
+    );
+    for (slot, value) in failed {
+        fault_slot(engine, slot, value, None);
+    }
+    if engine.halt.is_none() {
+        engine.halt = Some(dross_rt::sys::clock().saturating_add(HALT_NS));
+    }
+    Ok(())
+}
+/// Resume a halted firmware once it says it has halted (Aurora gpu.rs recover); drop faults no job claimed.
+fn recover(engine: &mut Engine<'_>, now: u64) -> Result<(), Error> {
+    if let Some(deadline) = engine.halt {
+        let status = engine.graph.firmware_status();
+        let mut memory = engine.space.borrow_mut();
+        if memory.read32(status, wire::FW_STATUS_HALTED as u64)? != 0 {
+            memory.write32(status, wire::FW_STATUS_HALTED as u64, 0)?;
+            memory.write32(status, wire::FW_STATUS_RESUME as u64, 1)?;
+            memory.publish_buffer(status, wire::FW_STATUS_HALTED as u64, 0x14)?;
+            drop(memory);
+            engine.halt = None;
+            dross_rt::println!("agx execution: firmware resumed after its halt");
+        } else if now >= deadline {
+            dross_rt::println!(
+                "agx execution: firmware did not halt after a fault; cannot recover"
+            );
+            return Err(Error::TimedOut);
+        }
+    }
+    let before = engine.faults.len();
+    engine
+        .faults
+        .retain(|f| f.token.is_some() || now.saturating_sub(f.since) < FAULT_CLAIM_NS);
+    if engine.faults.len() != before {
+        dross_rt::println!(
+            "agx execution: {} faulted slots had no job",
+            before - engine.faults.len()
+        );
+    }
+    Ok(())
+}
+/// Whether this job's work was ended by a fault, and then whether its recovery is done: Some(false) to wait,
+/// Some(true) once nothing of it runs and its ring entries are given back.
+fn faulted(engine: &mut Engine<'_>, job: &mut Job) -> Result<Option<bool>, Error> {
+    let found = {
+        let q = job.queue.borrow();
+        let data = q.memory.as_ref().ok_or(Error::Busy)?;
+        engine
+            .faults
+            .iter()
+            .position(|f| data.pipes.iter().any(|p| p.slot.number() == f.slot))
+            .map(|index| {
+                let pipe = data
+                    .pipes
+                    .iter()
+                    .position(|p| p.slot.number() == engine.faults[index].slot)
+                    .unwrap();
+                (index, pipe, data.pipes[pipe].info, data.pipes[pipe].kind)
+            })
+    };
+    let Some((index, pipe, info, kind)) = found else {
+        return Ok(None);
+    };
+    if engine.halt.is_some() {
+        return Ok(Some(false));
+    }
+    if engine.faults[index].channel.is_some() {
+        match engine.faults[index].token {
+            None => {
+                let token = {
+                    let mut memory = engine.space.borrow_mut();
+                    engine.graph.queue_channel_recovery(
+                        &mut memory,
+                        kind,
+                        info.region()?,
+                        engine.faults[index].value,
+                    )?
+                };
+                engine.faults[index].token = Some(token);
+                doorbell(engine, mailbox::device_control());
+                doorbell(engine, mailbox::kick_firmware());
+                dross_rt::println!(
+                    "agx execution: recovering {kind:?} channel of job {}",
+                    job.ticket
+                );
+                return Ok(Some(false));
+            }
+            Some(token) => {
+                if !engine
+                    .graph
+                    .device_control_consumed(&engine.space.borrow(), token)?
+                {
+                    return Ok(Some(false));
+                }
+            }
+        }
+    }
+    // Nothing of the job runs any more: give back its exposed ring entries, as completion would.
+    let run = job.running.as_ref().ok_or(Error::Busy)?;
+    let (first, last) = if run.batched {
+        (0, run.next)
+    } else {
+        (run.next, run.next)
+    };
+    if run.next < run.images.len() {
+        for index in first..=last {
+            job.running.as_mut().unwrap().next = index;
+            detach_image(engine, job)?;
+        }
+    }
+    let run = job.running.as_mut().unwrap();
+    run.next = run.images.len();
+    run.faulted = true;
+    engine.faults.swap_remove(index);
+    dross_rt::println!(
+        "agx execution: job {} ended by a fault on pipe {pipe}",
+        job.ticket
+    );
+    Ok(Some(true))
+}
 pub(super) fn owner_step(engine: &mut Engine<'_>, now: u64) -> Result<(), Failure> {
     if let Some(error) = engine.failed {
         return Err(Failure::Unknown(error));
@@ -71,7 +254,8 @@ pub(super) fn owner_step(engine: &mut Engine<'_>, now: u64) -> Result<(), Failur
     {
         return Err(engine.unknown(Error::TimedOut));
     }
-    drain(engine).map_err(|error| engine.unknown(error))
+    drain(engine).map_err(|error| engine.unknown(error))?;
+    recover(engine, now).map_err(|error| engine.unknown(error))
 }
 fn control_events(engine: &mut Engine<'_>) -> Result<(), Error> {
     drain(engine)?;
@@ -281,14 +465,23 @@ fn retire_buffers(
     if state.index == buffers.len() {
         return Ok(Progress::Complete);
     }
+    state.passes = state.passes.saturating_add(1);
     let buffer = buffers[state.index];
     let id = match state.current {
         Some(id) => id,
         None => {
-            let id = engine
+            let id = match engine
                 .space
                 .borrow_mut()
-                .begin_owner_unmap(buffer.mapping())?;
+                .begin_owner_unmap(buffer.mapping())
+            {
+                Ok(id) => id,
+                Err(Error::ShouldWait) => {
+                    state.waits = state.waits.saturating_add(1);
+                    return Ok(Progress::Pending);
+                }
+                Err(error) => return Err(error),
+            };
             state.current = Some(id);
             id
         }
@@ -309,7 +502,10 @@ fn retire_buffers(
                 Progress::Pending
             })
         }
-        Err(Error::ShouldWait) => Ok(Progress::Pending),
+        Err(Error::ShouldWait) => {
+            state.waits = state.waits.saturating_add(1);
+            Ok(Progress::Pending)
+        }
         Err(error) => {
             let _ = engine.space.borrow_mut().quarantine_unmap(id, error);
             Err(error)
@@ -327,18 +523,31 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
     {
         return Err(Failure::Rejected(Error::AccessDenied));
     }
+    // Which step failed: an unknown error fails every realm, so its line must say where it came from.
+    let mut step = "deadline";
     let result = (|| {
         engine
             .job_deadline(job.ticket)
             .map_err(|failure| match failure {
                 Failure::Rejected(e) | Failure::Unknown(e) => e,
             })?;
+        step = "events";
         job_events(engine, job)?;
+        step = "fault";
+        let ended = match faulted(engine, job)? {
+            Some(false) => return Ok(None),
+            Some(true) => true,
+            None => job.running.as_ref().is_some_and(|run| run.faulted),
+        };
         if job.phase == JobPhase::Running {
-            if !image_completed(engine, job)? {
+            step = "image-completed";
+            if !ended && !image_completed(engine, job)? {
                 return Ok(None);
             }
-            if job.running.as_ref().unwrap().batched {
+            step = "detach";
+            if ended {
+                // Its ring entries were given back when its fault was recovered.
+            } else if job.running.as_ref().unwrap().batched {
                 // The last image's exact stamp and read pointer cover every
                 // earlier one on the same pipe: detach them all, in order.
                 let last = job.running.as_ref().unwrap().next;
@@ -355,12 +564,14 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
             }
             let run = job.running.as_mut().unwrap();
             if run.next < run.images.len() {
+                step = "start-image";
                 encode::start_image(engine, job)?;
                 return Ok(None);
             }
             // Every command has an actual event/exact stamp and consumed ring
             // proof. Only now end GPU uses to permit metadata retirement. The
             // service Job, all unretired pins, operation and vote stay retained.
+            step = "end-uses";
             {
                 let mut memory = engine.space.borrow_mut();
                 if let Some(lease) = run.owner_use.take() {
@@ -373,6 +584,7 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
             job.phase = JobPhase::Retiring;
             // Completion is proven and every use has ended: idle metadata
             // returns to the queue's pool without a firmware TLB flush.
+            step = "recycle";
             let mut q = job.queue.borrow_mut();
             let data = q.memory.as_mut().ok_or(Error::Busy)?;
             job.running
@@ -381,6 +593,7 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
                 .metadata
                 .recycle(&mut data.spare);
         }
+        step = "retire-buffers";
         let run = job.running.as_mut().unwrap();
         match retire_buffers(engine, &mut run.retirement, &run.metadata.buffers)? {
             Progress::Pending => Ok(None),
@@ -395,9 +608,17 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
             Ok(JobProgress::Complete(CompletionProof {
                 queue: job.queue.clone(),
                 ticket: job.ticket,
+                faulted: job.running.as_ref().is_some_and(|run| run.faulted),
             }))
         }
         Err(error) => {
+            if engine.failed.is_none() {
+                dross_rt::println!(
+                    "agx execution: job {} on VM {} failed at {step}: {error:?}",
+                    job.ticket,
+                    job.queue.borrow().vm.slot()
+                );
+            }
             job.phase = JobPhase::Unknown;
             Err(engine.unknown(error))
         }
@@ -422,7 +643,9 @@ pub(super) fn retire_queue(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Prog
             return Ok(Progress::Pending);
         }
     }
-    if engine.active.is_none() && !engine.jobs.is_empty() {
+    // Only jobs on this queue's VM need to finish first; other VMs' work goes on.
+    let scope = Some(q.borrow().vm.slot());
+    if engine.active.is_none() && conflicts(&engine.jobs, scope) {
         return Ok(Progress::Pending);
     }
     if engine.active.is_none() {
@@ -434,10 +657,11 @@ pub(super) fn retire_queue(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Prog
                 return Ok(Progress::Complete);
             }
         }
-        engine.begin(key)?;
+        engine.begin(key, scope)?;
         q.borrow_mut().retirement = Some(QueueRetirement {
             invalidation: None,
             retirement: Retirement::new(),
+            started: dross_rt::sys::clock(),
         });
     }
     let result = (|| {
@@ -495,6 +719,18 @@ pub(super) fn retire_queue(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Prog
             engine.finish()?;
             let mut q = q.borrow_mut();
             let data = q.memory.take().unwrap();
+            if let Some(state) = &q.retirement {
+                // One line per queue destroyed: how long its teardown held the operation, and how often its
+                // unmaps waited for other realms' GPU work (QueueDestroy took 590 ms on hallow and failed
+                // with the deferred-call limit: results/apple-m2/servo-network/hallow-c44a89dbc-slot).
+                dross_rt::println!(
+                    "agx execution: queue retired in {} us: {} buffers, {} passes, {} waiting",
+                    dross_rt::sys::clock().saturating_sub(state.started) / 1000,
+                    data.buffers.len(),
+                    state.retirement.passes,
+                    state.retirement.waits
+                );
+            }
             for p in data.pipes {
                 engine.event_slots[p.slot.number() as usize] = false;
             }
@@ -516,11 +752,17 @@ pub(super) fn retire_unmap(engine: &mut Engine<'_>, id: UnmapId) -> Result<Progr
             return Ok(Progress::Pending);
         }
     }
-    if engine.active.is_none() && !engine.jobs.is_empty() {
+    // An unmap in a client VM waits only for that VM's jobs; one of the owner's own mappings waits for all.
+    let scope = engine
+        .space
+        .borrow()
+        .unmap_scope(id)
+        .map_err(Failure::Rejected)?;
+    if engine.active.is_none() && conflicts(&engine.jobs, scope) {
         return Ok(Progress::Pending);
     }
     if engine.active.is_none() {
-        engine.begin(key)?;
+        engine.begin(key, scope)?;
     }
     let result = (|| {
         engine.deadline().map_err(|failure| match failure {

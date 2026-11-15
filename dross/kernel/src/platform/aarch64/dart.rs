@@ -82,7 +82,7 @@ struct Mapping { memory: Arc<Memory>, iova: u64, len: u64 }
 /// `devices` are register windows the kernel itself maps for the coprocessor: never user-mappable or unmappable.
 struct State { tables: Vec<Table>, mappings: Vec<Mapping>, devices: Vec<(u64, u64)> }
 // A dead driver cannot prove its bus master quiescent. Keep backing and table frames until reboot, after blocking its streams.
-static QUARANTINE: Mutex<Vec<(Arc<Group>, State)>> = Mutex::new(Vec::new());
+static QUARANTINE: Mutex<Vec<State>> = Mutex::new(Vec::new());
 /// `window` bounds device addresses. An adopted domain shares a running
 /// coprocessor's root table: it never rewrites stream configuration, adds
 /// second-level tables only in empty root slots and never disables the stream.
@@ -94,7 +94,6 @@ impl LegacyDomain {
 
     pub fn new_platform(device: u64) -> Result<Self, Error> {
         let group = groups::lookup(device)?;
-        late_release(&group);
         group.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).map_err(|_| Error::Busy)?;
         let (adopted, window) = match group.master {
             Master::AdoptedAsc { window, .. } => (true, window),
@@ -104,7 +103,7 @@ impl LegacyDomain {
         // All checks and allocation precede hardware mutation. Never replace a running master's translations.
         let prepare = || -> Result<(Vec<Stream>, Table), Error> {
             match group.master {
-                Master::Usb { controller, power } => {
+                Master::Usb { controller, power, .. } => {
                     let power = mem::map_mmio(power, 4);
                     if io::read32(power) >> 4 & 15 != 15 { return Err(Error::NotSupported); }
                     let usb = mem::map_mmio(controller, 0x10000);
@@ -123,7 +122,7 @@ impl LegacyDomain {
                 }
                 Master::Isp { control, power, .. } => {
                     // isp_sys feeds the coprocessor and its DARTs. m1n1 leaves it off, and so does the last
-                    // owner's release.
+                    // owner's release when it turned the inner domains off.
                     let power = mem::map_mmio(power, 4);
                     let word = io::read32(power);
                     if !pmgr_state(power, 0xf) { return Err(Error::TimedOut); }
@@ -157,6 +156,21 @@ impl LegacyDomain {
                     if io::read32(base + 0xc00) & !own != 0 { return Err(Error::Busy); }
                 }
                 streams.push(Stream { base, sid });
+            }
+            if isp {
+                // The ISP's engines use several streams of each of its DARTs, all in the firmware's one address space:
+                // its firmware faulted with "no TTBR" on stream 15 of the second DART when only stream 0 was given the
+                // table (results/apple-m2/m2-camera/run-270-first-start-2). Give every stream of the three the table.
+                let bases: Vec<u64> = streams.iter().map(|s| s.base).collect();
+                for base in bases {
+                    let count = (io::read32(base + 12) & 0x1ff).min(32);
+                    for sid in 0..count {
+                        if !streams.iter().any(|s| s.base == base && s.sid == sid) {
+                            streams.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                            streams.push(Stream { base, sid });
+                        }
+                    }
+                }
             }
             if !adopted { return Ok((streams, Table::new(usize::MAX)?)); }
             let [stream] = streams[..] else { return Err(Error::NotSupported); };
@@ -341,13 +355,18 @@ impl LegacyDomain {
     /// trusts show the master stopped, so the group can go to a new owner (DRIVER-RESTART.md §3).
     fn master_stopped(&self) -> bool {
         match self.group.master {
-            // Translation was installed with ADMAC unpowered; the kernel turns it off again.
-            Master::Admac { power } => pmgr_state(mem::map_mmio(power, 4), 0),
+            // Translation was installed with ADMAC unpowered; released only if its owner left it so. The kernel no
+            // longer powers it off itself: apple-pmgr owns that word, and a next run that found ADMAC unpowered
+            // behind its back would fault on its first register access, resetting the machine with no log.
+            Master::Admac { power } => io::read32(mem::map_mmio(power, 4)) >> 4 & 15 == 0,
             // A coprocessor whose CPU no longer runs. One still running stays reserved.
             Master::Asc { control } => io::read32(mem::map_mmio(control, 4)) & (1 << 4) == 0,
-            Master::Usb { controller, power } => {
+            Master::Usb { controller, power, reset } => {
                 // Unpowered, its registers must not be read, and it cannot master the bus.
                 if io::read32(mem::map_mmio(power, 4)) >> 4 & 15 == 0 { return true; }
+                // Held in reset by its PHY, as an owner leaves it before a restart: it cannot master the bus, and
+                // its registers don't answer. The next owner releases the reset before creating its domain.
+                if reset.is_some_and(|reset| io::read32(mem::map_mmio(reset, 4)) & 1 == 0) { return true; }
                 let usb = mem::map_mmio(controller, 0x10000);
                 let cap = io::read32(usb) & 0xff;
                 if !(0x20..=0x100).contains(&cap) { return false; }
@@ -361,37 +380,22 @@ impl LegacyDomain {
                 }
                 true
             }
-            // The ISP's coprocessor cannot run without its inner power domains: the kernel turns them off,
-            // highest first, and each reading off is the proof. Then isp_sys, so the next owner starts from
-            // the state m1n1 left.
-            Master::Isp { power, sets, .. } => {
+            // The ISP's coprocessor cannot run without its inner power domains (isp_set0..12), which its owner
+            // turns off when a session ends and then gives the group back. Released when all thirteen read off,
+            // or all read on and the coprocessor's run bit is clear; its registers are read only then, as with a
+            // domain off a read never returns. The kernel never writes these domains. An owner that died with
+            // the coprocessor running leaves the group reserved. With the domains off the release also turns
+            // isp_sys off (see Drop).
+            Master::Isp { control, sets, .. } => {
                 let sets = mem::map_mmio(sets, 0x68);
-                (0..13u64).rev().fold(true, |off, index| pmgr_state(sets + index * 8, 0) && off)
-                    && pmgr_state(mem::map_mmio(power, 4), 0)
+                let actual = |index: u64| io::read32(sets + index * 8) >> 4 & 15;
+                (0..13u64).all(|index| actual(index) == 0)
+                    || (0..13u64).all(|index| actual(index) == 15) && io::read32(mem::map_mmio(control, 4)) & 0x10 == 0
             }
             // Its firmware keeps running on these tables: never released.
             Master::AdoptedAsc { .. } => false,
         }
     }
-}
-
-/// A coprocessor's group that stayed reserved because its owner died with the CPU running. Its streams were
-/// disabled then, so it has not been able to reach memory since. Once the CPU reads stopped (the next owner
-/// halts it through its own register window before asking for a domain), the group is released as a clean
-/// stop would have released it. Only for a plain ASC: the other masters' proofs need the kernel to act.
-fn late_release(group: &Arc<Group>) {
-    let Master::Asc { control } = group.master else { return };
-    let mut held = QUARANTINE.lock();
-    if !held.iter().any(|(other, _)| Arc::ptr_eq(other, group)) || group.failed.load(Ordering::Acquire) {
-        return;
-    }
-    if io::read32(mem::map_mmio(control, 4)) & (1 << 4) != 0 {
-        return;
-    }
-    // Dropping the state frees the tables and unpins every mapping.
-    held.retain(|(other, _)| !Arc::ptr_eq(other, group));
-    group.busy.store(false, Ordering::Release);
-    crate::println!("dart: a reserved group released: its coprocessor has been halted");
 }
 
 impl Drop for LegacyDomain {
@@ -402,6 +406,21 @@ impl Drop for LegacyDomain {
         if !self.adopted && !self.group.failed.load(Ordering::Acquire) && self.master_stopped() {
             // Dropping the state frees the tables and unpins every mapping.
             *self.state.get_mut() = State { tables: Vec::new(), mappings: Vec::new(), devices: Vec::new() };
+            // With isp_sys left on, the ISP's inner domains 1 and 2 did not come back after a session and the
+            // firmware did not restart (results/apple-m2/m2-camera/run-277*). With all thirteen off, power-cycle
+            // it as Linux does between sessions. The next take raises it and programs the DARTs afresh.
+            if let Master::Isp { power, sets, .. } = self.group.master {
+                let sets = mem::map_mmio(sets, 0x68);
+                if (0..13u64).all(|index| io::read32(sets + index * 8) >> 4 & 15 == 0) {
+                    // The fault handler reads the DARTs' registers, which do not answer without isp_sys. The
+                    // next take enables the line again.
+                    crate::irq::mask_reserved_dart_irq(self.group.irq);
+                    let power = mem::map_mmio(power, 4);
+                    let word = io::read32(power);
+                    let off = pmgr_state(power, 0);
+                    crate::println!("dart: isp_sys power {word:#x} -> {:#x}{}", io::read32(power), if off { "" } else { ": did not turn off" });
+                }
+            }
             self.group.busy.store(false, Ordering::Release);
             crate::println!("dart: group of stream {sid} at {base:#x} released: its master has stopped");
             return;
@@ -410,7 +429,7 @@ impl Drop for LegacyDomain {
             crate::println!("dart: group of stream {sid} at {base:#x} stays reserved until reboot: its master may still run");
         }
         let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new(), devices: Vec::new() });
-        QUARANTINE.lock().push((self.group.clone(), state));
+        QUARANTINE.lock().push(state);
         // Keep the group reserved: its master may still write, so reboot is the teardown boundary.
     }
 }
@@ -485,7 +504,9 @@ pub fn handle_fault(source: u32) -> bool {
             // ISP starved the machine (results/apple-m2/m2-camera/run-1).
             let (error, address) = fault::block(sid, |at| io::read32(base + at), |at, value| io::write32(base + at, value));
             if first {
-                crate::println!("dart: blocked faulting group at {base:#x}, stream {sid}, error {error:#x}, IOVA {address:#x}");
+                // The stream that faulted is in the error word (bits 27:20); `sid` is the group's registered one.
+                crate::println!("dart: blocked faulting group at {base:#x}, stream {sid} (faulting stream {}), error {error:#x}, IOVA {address:#x}",
+                    error >> 20 & 0xff);
             }
         }
     }

@@ -16,6 +16,8 @@ from elf import check
 from evidence import snapshot
 HERE = Path(__file__).resolve().parent
 DROSS = HERE.parent
+sys.path.insert(0, str(DROSS / 'desktop/tools'))
+from local_inputs import refuse_external
 p = argparse.ArgumentParser()
 p.add_argument('--out', type=Path, required=True)
 p.add_argument('--data', type=Path, required=True, help='Private directory containing id1/pak0.pak')
@@ -27,6 +29,9 @@ p.add_argument('--launcher', action='store_true', help='Exercise the packaged la
 p.add_argument('--server', type=Path, default=DROSS/'desktop/quake-wgpu/server/target/musl-x86_64/bin/oscar-quakeserver')
 p.add_argument('--netd', type=Path, help='An explicitly retained Netstack3 image; otherwise build it from this checkout')
 a = p.parse_args()
+for name, value in vars(a).items():
+    if isinstance(value, Path):
+        refuse_external(value, '--' + name.replace('_', '-'))
 a.game = a.game.resolve(); a.service = a.service.resolve(); a.data = a.data.resolve()
 a.server = a.server.resolve()
 a.out = a.out.resolve(); a.out.mkdir(parents=True, exist_ok=True)

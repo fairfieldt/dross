@@ -53,6 +53,8 @@ pub(crate) struct Observer {
     next_report_ns: u64,
     slow_reports: u8,
     failure_reports: u8,
+    /// Calls and total time per site, in the diagnostics lines: where the owner's CPU goes.
+    sites: [(&'static str, u64, u64); 12],
 }
 impl Observer {
     pub fn observe(
@@ -73,6 +75,15 @@ impl Observer {
                 0
             }
         };
+        if let Some(entry) = self
+            .sites
+            .iter_mut()
+            .find(|entry| entry.0 == site || entry.0.is_empty())
+        {
+            entry.0 = site;
+            entry.1 = entry.1.saturating_add(1);
+            entry.2 = entry.2.saturating_add(elapsed_ns);
+        }
         let record = Record {
             site,
             realm,

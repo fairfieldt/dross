@@ -58,8 +58,9 @@ sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import ship  # noqa: E402
 APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('aarch64')
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
+# oscar-settingsd keeps the window server's settings (time zone, clock, layouts, key repeat, pointer), as on every desktop.
 CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-phone-status', 'oscar-keyboard',
-        'oscar-launcher']
+        'oscar-launcher', 'oscar-settingsd']
 DESKTOP = [*CORE, *APPS]
 # As phone/buttonscheck/grants.json gives them to buttonsd's self test.
 KEYS = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read', 'hardware/qcom-tlmm-gpio24',
@@ -225,7 +226,8 @@ def main():
         desktop = out / 'cargo-desktop'
         run([*cargo, '--manifest-path', 'desktop/Cargo.toml', '--target-dir', str(desktop),
              '-p', 'oscar-desktop-native', '-p', 'oscar-touch-seat', '-p', 'oscar-launcher', '-p', 'oscar-keyboard',
-             '--features', 'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native',
+             '-p', 'oscar-settingsd',
+             '--features', 'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native,oscar-settingsd/native',
              *[x for name in CORE for x in ('--bin', name)]])
         # Each program as the table builds it for any machine.
         for name in APPS:

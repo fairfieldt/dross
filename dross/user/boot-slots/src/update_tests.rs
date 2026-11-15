@@ -1,0 +1,183 @@
+//! boot-update's apply mode end to end, against a FAT partition in memory and a staging folder in a map: what
+//! ship.py --boot stages, what boot-update installs, and how the next starts settle a trial.
+use super::tests::{contents, formatted, image, sha};
+use super::update::{PENDING, RESULT, STAGED, Staging, Start, apply};
+use super::*;
+use std::collections::BTreeMap;
+use std::string::String as StdString;
+use std::vec::Vec as StdVec;
+
+#[derive(Default)]
+struct Folder {
+    files: BTreeMap<StdString, StdVec<u8>>,
+}
+
+impl Folder {
+    /// What ship_boot.py does: the image, then the pending line.
+    fn stage(&mut self, image: &[u8], trial: bool) {
+        self.files.insert(STAGED.into(), image.to_vec());
+        let line = format!("{}{}\n", hex(&sha(image)), if trial { " trial" } else { "" });
+        self.files.insert(PENDING.into(), line.into_bytes());
+    }
+    fn result(&self) -> StdString {
+        StdString::from_utf8(self.files.get(RESULT).cloned().unwrap_or_default()).unwrap()
+    }
+}
+
+impl Staging for Folder {
+    fn read_small(&mut self, path: &str, limit: usize) -> Outcome<Option<Vec<u8>>> {
+        Ok(self.files.get(path).map(|data| data[..data.len().min(limit)].to_vec()))
+    }
+    fn size(&mut self, path: &str) -> Outcome<u64> {
+        self.files.get(path).map(|data| data.len() as u64).ok_or_else(|| format!("{path}: NotFound"))
+    }
+    fn read_at(&mut self, path: &str, at: u64, buf: &mut [u8]) -> Outcome<usize> {
+        let data = self.files.get(path).ok_or_else(|| format!("{path}: NotFound"))?;
+        let at = (at as usize).min(data.len());
+        // Short reads, as fsd gives them, so the copy loop is exercised.
+        let n = buf.len().min(data.len() - at).min(100_000);
+        buf[..n].copy_from_slice(&data[at..at + n]);
+        Ok(n)
+    }
+    fn write(&mut self, path: &str, text: &str) -> Outcome<()> {
+        self.files.insert(path.into(), text.as_bytes().to_vec());
+        Ok(())
+    }
+    fn remove(&mut self, path: &str) {
+        self.files.remove(path);
+    }
+    fn sync(&mut self) {}
+}
+
+struct Boot {
+    slot: Option<&'static str>,
+    booted: bool,
+    confirmed: bool,
+    lines: StdVec<StdString>,
+}
+
+impl Boot {
+    fn new(slot: Option<&'static str>, booted: bool) -> Boot {
+        Boot { slot, booted, confirmed: false, lines: StdVec::new() }
+    }
+}
+
+impl Start for Boot {
+    fn slot(&self) -> Option<&str> {
+        self.slot
+    }
+    fn booted(&mut self) -> bool {
+        self.booted
+    }
+    fn confirmed(&mut self) {
+        self.confirmed = true;
+    }
+    fn log(&mut self, line: &str) {
+        self.lines.push(line.into());
+    }
+}
+
+fn run(fs: &FileSystem<Disk<super::tests::Ram>>, boot: &mut Boot, folder: &mut Folder) -> Outcome<Status> {
+    apply(fs, boot, Ok(folder))
+}
+
+#[test]
+fn a_staged_image_installs_and_the_staging_is_cleared() {
+    let fs = open(formatted(70000)).unwrap();
+    let mut folder = Folder::default();
+    let first = image(2_000_000, 1);
+    folder.stage(&first, false);
+    let status = run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).unwrap();
+    assert_eq!((status.boot, status.trial), (Some(first.len() as u64), false));
+    assert_eq!(contents(&fs, BOOT), first);
+    assert!(folder.result().starts_with("installed "), "{}", folder.result());
+    assert!(!folder.files.contains_key(PENDING) && !folder.files.contains_key(STAGED));
+    // The next start has nothing pending and writes nothing to the slots.
+    let mut boot = Boot::new(Some("boot"), true);
+    assert_eq!(run(&fs, &mut boot, &mut folder).unwrap().boot, Some(first.len() as u64));
+    assert!(boot.lines.iter().any(|line| line.contains("nothing pending")));
+}
+
+#[test]
+fn a_trial_is_confirmed_on_booted_ok_and_the_watchdog_told() {
+    let fs = open(formatted(70000)).unwrap();
+    let mut folder = Folder::default();
+    let (old, new) = (image(2_000_000, 2), image(2_400_000, 3));
+    folder.stage(&old, false);
+    run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).unwrap();
+    folder.stage(&new, true);
+    assert!(run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).unwrap().trial);
+    // Stage 1 loads the trial; init reports booted OK.
+    let mut boot = Boot::new(Some("trial"), true);
+    let status = run(&fs, &mut boot, &mut folder).unwrap();
+    assert!(!status.trial && boot.confirmed);
+    assert_eq!(contents(&fs, BOOT), new);
+    assert_eq!(contents(&fs, PREVIOUS), old);
+    assert!(folder.result().starts_with("confirmed"), "{}", folder.result());
+}
+
+#[test]
+fn a_trial_without_booted_ok_is_left_for_the_watchdog_then_put_back() {
+    let fs = open(formatted(70000)).unwrap();
+    let mut folder = Folder::default();
+    let (old, bad) = (image(2_000_000, 4), image(1_800_000, 5));
+    folder.stage(&old, false);
+    run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).unwrap();
+    folder.stage(&bad, true);
+    run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).unwrap();
+    // The trial start never reports booted OK: nothing is confirmed, the watchdog is not told.
+    let mut boot = Boot::new(Some("trial"), false);
+    assert!(run(&fs, &mut boot, &mut folder).unwrap().trial);
+    assert!(!boot.confirmed);
+    assert!(folder.result().starts_with("trial not confirmed"), "{}", folder.result());
+    // The watchdog resets; stage 1 sees the trial marker and loads previous.bin: the slots go back.
+    let status = run(&fs, &mut Boot::new(Some("previous"), true), &mut folder).unwrap();
+    assert_eq!((status.trial, status.boot), (false, Some(old.len() as u64)));
+    assert_eq!(contents(&fs, BOOT), old);
+    assert_eq!(contents(&fs, FAILED), bad);
+    assert!(folder.result().starts_with("trial failed"), "{}", folder.result());
+}
+
+#[test]
+fn without_staging_files_a_trial_still_settles() {
+    let fs = open(formatted(70000)).unwrap();
+    let mut folder = Folder::default();
+    let (old, new) = (image(2_000_000, 6), image(2_100_000, 7));
+    folder.stage(&old, false);
+    run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).unwrap();
+    folder.stage(&new, true);
+    run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).unwrap();
+    // The staging disk is gone on the trial start (the Cruzer in #259): the trial is confirmed anyway.
+    let mut boot = Boot::new(Some("trial"), true);
+    let status = apply(&fs, &mut boot, Err(String::from("files service: NotFound"))).unwrap();
+    assert!(!status.trial && boot.confirmed);
+    assert_eq!(contents(&fs, BOOT), new);
+    assert!(boot.lines.iter().any(|line| line.contains("no staging files")));
+}
+
+#[test]
+fn a_staged_image_that_doesnt_match_its_hash_changes_nothing() {
+    let fs = open(formatted(70000)).unwrap();
+    let mut folder = Folder::default();
+    let good = image(2_000_000, 8);
+    folder.stage(&good, false);
+    run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).unwrap();
+    let other = image(2_000_000, 9);
+    folder.stage(&other, false);
+    // Damaged in transit: the pending line names the image ship.py meant, the bytes are different.
+    folder.files.get_mut(STAGED).unwrap()[12345] ^= 1;
+    assert!(run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).is_err());
+    assert_eq!(contents(&fs, BOOT), good);
+    assert!(folder.result().starts_with("failed "), "{}", folder.result());
+    // The request was taken, so it isn't retried at every start.
+    assert!(!folder.files.contains_key(PENDING) && !folder.files.contains_key(STAGED));
+}
+
+#[test]
+fn a_pending_line_without_a_hash_is_refused() {
+    let fs = open(formatted(70000)).unwrap();
+    let mut folder = Folder::default();
+    folder.files.insert(PENDING.into(), b"not-a-hash\n".to_vec());
+    assert!(run(&fs, &mut Boot::new(Some("boot"), true), &mut folder).is_err());
+    assert_eq!(status(&fs).boot, None);
+}

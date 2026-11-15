@@ -6,6 +6,7 @@ pub mod apple;
 pub mod battery;
 pub mod client;
 pub mod coordinator;
+pub mod display_idle;
 pub mod events;
 pub mod lid;
 pub mod participant;

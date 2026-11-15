@@ -39,6 +39,10 @@ fn main(bootstrap: Handle) -> i32 {
     if let Some(power) = b.handle("power") {
         wb = wb.handle("power", power);
     }
+    // The power coordinator's channel for the display's idle policy: the window server reports input on it.
+    if let Some(activity) = b.handle("activity") {
+        wb = wb.handle("activity", activity);
+    }
     // The status tray's channel, whose other end init gives each run of the tray (windowd.rs, TRAY_CLEAR).
     if let Some(tray) = b.handle("tray") {
         wb = wb.handle("tray", tray);
@@ -50,6 +54,10 @@ fn main(bootstrap: Handle) -> i32 {
     // A platform's status service, for the touch shell's status bar.
     if let Some(status) = b.handle("status") {
         wb = wb.handle("status", status);
+    }
+    // settingsd's channel, which says the user's settings for the window server (windowd.rs, `settings`).
+    if let Some(settings) = b.handle("settings") {
+        wb = wb.handle("settings", settings);
     }
     // More applications' window connections (`client/NAME`, e.g. the chat window, a Linux program init starts).
     for (n, h) in &b.handles {

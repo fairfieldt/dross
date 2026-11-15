@@ -30,13 +30,15 @@ pub fn print(a: fmt::Arguments) {
     // Programs' queued lines come first: they were said before this.
     crate::log_ring::before_kernel_line(&mut |_, text, _, end| piece(screen.as_mut(), text, end));
     let _ = writeln!(Serial { screen: screen.as_mut() }, "{}", a);
-    if let Some(mut ring) = crate::log_ring::RING.try_lock() { ring.record(crate::time::now_ns()/1000,a); }
+    crate::log_ring::add(crate::time::now_ns()/1000,a);
 }
 /// Queued program lines, which `f` writes in pieces through the writer it is given, all under one hold of the
 /// console.
-pub fn console(f: &mut dyn FnMut(crate::log_ring::Piece) -> bool) -> bool {
-    let mut screen = SCREEN.lock();
-    f(&mut |_, text, _, end| piece(screen.as_mut(), text, end))
+/// Unless `wait`, says None, writing nothing, while another CPU holds the console, rather than waiting out its writing
+/// (see the x86 console's).
+pub fn console(wait: bool, f: &mut dyn FnMut(crate::log_ring::Piece) -> bool) -> Option<bool> {
+    let mut screen = if wait { SCREEN.lock() } else { SCREEN.try_lock()? };
+    Some(f(&mut |_, text, _, end| piece(screen.as_mut(), text, end)))
 }
 /// A piece of a line already in the ring, to the serial port and screen only. (The serial log carries no time stamp
 /// here.)

@@ -188,6 +188,33 @@ mod target {
             engine.cold_custody().wifi();
         }
     }
+    fn wait_for_released_group<P: PinCtrl>(hardware: &Native<P>) {
+        use dross_abi::pcie_dependent as s;
+        let mut waited = 0u64;
+        loop {
+            match hardware.dma_group_state() {
+                Some(Err(error)) => {
+                    // Not silently: on #283 a syscall-number clash made every query fail and the wait never ran.
+                    println!("apple-pcie-link: restart without handoff: DMA group state unavailable ({error:?}); not waiting for the release");
+                    return;
+                }
+                None | Some(Ok(s::GROUP_FREE)) => {
+                    if waited > 0 {
+                        println!("apple-pcie-link: restart without handoff: DMA group released after {waited} ms");
+                    }
+                    return;
+                }
+                Some(Ok(state)) => {
+                    if waited == 5_000 {
+                        println!("apple-pcie-link: restart without handoff: DMA group not released (state {state}); the link stays untouched");
+                    }
+                    let pause = if waited < 5_000 { 20 } else { 10_000 };
+                    dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(pause));
+                    waited += pause;
+                }
+            }
+        }
+    }
     pub fn run(boot: Handle) -> Result<i32, dross_rt::Error> {
         let mut seed = Seed::receive(boot)?;
         let owned = seed.pinctrl.take().ok_or(dross_rt::Error::BadHandle)?;
@@ -203,6 +230,26 @@ mod target {
             // The cold path ran in an earlier run this boot; the link is kept and the chip is off.
             hardware.wifi();
             return Ok(0);
+        }
+        if hardware.restarted() && hardware.mode() == apple::link::cold_deny::Mode::Wifi {
+            // A later run with no handoff: the run before ended without one (a crash or a failed start). Its DMA
+            // group's release may still be running in the dead run's teardown, or waiting for Bluetooth, and it ends
+            // by taking the link down: touch nothing until the kernel reports the group free (run 274 reset hallow
+            // when both happened at once). Sealed, or never free: Wi-Fi stays off without touching the hardware.
+            wait_for_released_group(&hardware);
+            // The chip may still be powered and linked; power it off as radio-off does, so the cold path starts from
+            // a cold link.
+            let off_by = sys::clock().checked_add(MAX_RUN_NS).ok_or(dross_rt::Error::InvalidArgs)?;
+            match Engine::new(&mut hardware).power_off(off_by) {
+                Ok(()) => println!("apple-pcie-link: restart without handoff: chip powered off before the cold path"),
+                Err(failure) => println!("apple-pcie-link: restart without handoff: power-off failed {failure:?}; trying the cold path"),
+            }
+            if let Some([command, memory, prefetch]) = hardware.reset_root_windows() {
+                if [command, memory, prefetch] != [0, 0, 0x0001_0001] {
+                    println!("apple-pcie-link: restart without handoff: root COMMAND {command:#x}, windows {memory:#x}/{prefetch:#x} back to the cold path's 0, 0/0x10001");
+                }
+            }
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(100));
         }
         let mut engine = Engine::new(hardware);
         if !engine.custody().start_progress_observer()? {

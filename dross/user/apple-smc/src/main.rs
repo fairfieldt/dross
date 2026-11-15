@@ -186,9 +186,10 @@ impl Smc {
         self.command(u32::from_be_bytes(key), 0x11, 4)
             .expect("SMC GPIO write rejected");
     }
-    fn temperature_key(&mut self, index: u32) -> Option<[u8; 4]> {
+    /// The key at `index` if it is a 4-byte float whose name starts with `T` (a temperature) or `P` (a power rail).
+    fn float_key(&mut self, index: u32) -> Option<[u8; 4]> {
         let key = ((self.command(index, 0x12, 0).ok()? >> 32) as u32).to_le_bytes();
-        if key[0] != b'T' || !key.iter().all(u8::is_ascii_graphic) {
+        if !matches!(key[0], b'T' | b'P') || !key.iter().all(u8::is_ascii_graphic) {
             return None;
         }
         self.command(u32::from_be_bytes(key), 0x13, 0).ok()?;
@@ -415,7 +416,7 @@ fn hand_over(service: &dross_rt::service::Service, smc: &Smc, sram: u64, sram_ba
         println!("SMC: stopping without a handoff (owner-allocated buffers)");
         return 0;
     };
-    let mut w = dross_rt::service::Writer { bytes: Vec::new(), handles: Vec::new() };
+    let mut w = dross_rt::service::Writer::default();
     w.u64(smc.shared - sram + sram_base).u64(smc.id as u64).u64(words.len() as u64);
     for word in words {
         w.u64(word);
@@ -506,6 +507,11 @@ fn main(boot: Handle) -> i32 {
         .unwrap_or(0);
     let mut index = 0;
     let mut temperatures = Vec::new();
+    // Power rails (`P` keys, watts): every one read once a minute and logged, to show where idle power goes.
+    let mut rails: Vec<[u8; 4]> = Vec::new();
+    let mut rail_values: Vec<f32> = Vec::new();
+    let mut rail_index = 0;
+    let mut rails_at = 0;
     let mut sample_at = 0;
     let mut temperature_index = 0;
     let mut hottest: Option<([u8; 4], f32)> = None;
@@ -673,10 +679,42 @@ fn main(boot: Handle) -> i32 {
         }
         // One enumeration step between client requests keeps reset latency bounded during input startup.
         if index < count {
-            if let Some(key) = smc.temperature_key(index) {
-                temperatures.push(key);
+            match smc.float_key(index) {
+                Some(key) if key[0] == b'T' => temperatures.push(key),
+                Some(key) => rails.push(key),
+                None => {}
             }
             index += 1;
+            if index == count {
+                println!("SMC: {} power rail keys", rails.len());
+            }
+        } else if !rails.is_empty() && sys::clock() >= rails_at {
+            // One rail per turn, like the temperatures; the line goes out once every rail is read.
+            let value = smc.read32(rails[rail_index]).map(f32::from_bits).filter(|w| w.is_finite()).unwrap_or(f32::NAN);
+            rail_values.push(value);
+            rail_index += 1;
+            if rail_index == rails.len() {
+                // Lines of a dozen or so rails, short enough for the kernel log.
+                let mut line = alloc::string::String::from("SMC: rails W");
+                for (key, value) in rails.iter().zip(&rail_values) {
+                    if value.abs() >= 0.005 {
+                        let _ = core::fmt::Write::write_fmt(
+                            &mut line,
+                            format_args!(" {}={value:.3}", core::str::from_utf8(key).unwrap()),
+                        );
+                    }
+                    if line.len() > 160 {
+                        println!("{line}");
+                        line = alloc::string::String::from("SMC: rails W");
+                    }
+                }
+                if line.len() > "SMC: rails W".len() {
+                    println!("{line}");
+                }
+                rail_index = 0;
+                rail_values.clear();
+                rails_at = sys::after_ms(60_000);
+            }
         } else if !temperatures.is_empty() && sys::clock() >= sample_at {
             // One sensor per turn also bounds telemetry/reset latency after
             // discovery, instead of monopolizing SMC for the entire scan.

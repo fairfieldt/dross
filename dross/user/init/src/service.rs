@@ -16,8 +16,8 @@
 //! its reader consumes: init reads it once and gives each start a new channel holding the same bytes and
 //! duplicates of its handles, so the program reads it as before.
 //!
-//! With `%image-time=SECONDS` (passed on: the launcher reads it too), a shipped file is used only if what it was
-//! built from is no older than the image: tools/ship.py writes `PATH.source` beside it, the commit and its time. A
+//! With `%image-time=SECONDS` (passed on: the launcher reads it too), a shipped file is used only if it was shipped
+//! after the image was built: tools/ship.py writes `PATH.source` beside it, the commit and when it was shipped. A
 //! shipped file with an older record, or none, is retired: the built-in runs, and the log says so once. Shipping a
 //! newer build brings it back.
 //!
@@ -59,8 +59,17 @@ pub fn halt(name: &str) -> Option<(Handle, Handle)> {
     RUNS.with(|runs| runs.iter().position(|(run, ..)| run == name).map(|at| { let (_, process, stop) = runs.remove(at); (process, stop) }))
 }
 
+/// The disks are being finished for the machine's end: no service is started again, so none (logd, say) restarts
+/// into a disk that is going away.
+static ALL_HALTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Ends every service's restarts. Runs already going go on until the machine resets.
+pub fn halt_all() {
+    ALL_HALTED.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
 fn halted(name: &str) -> bool {
-    HALTED.with(|halted| halted.iter().any(|halted| halted == name))
+    ALL_HALTED.load(core::sync::atomic::Ordering::Relaxed) || HALTED.with(|halted| halted.iter().any(|halted| halted == name))
 }
 
 /// Where a service is, for `initctl list`.
@@ -88,6 +97,8 @@ pub enum Order {
 #[derive(Clone)]
 pub struct Status {
     pub name: String,
+    /// The program it runs; several services may share one.
+    pub program: String,
     pub state: State,
     pub starts: u64,
     /// The current run is a shipped build.
@@ -230,7 +241,10 @@ impl Capsule {
 }
 
 pub struct Service {
+    /// The service's name: `%service=NAME`, or the program's.
     pub name: String,
+    /// The program's name, the basename of the line's first word.
+    pub program: String,
     /// The program in the boot image, if there is one.
     pub built_in: Option<Handle>,
     pub shipped: Option<String>,
@@ -331,7 +345,7 @@ impl Service {
         self.built_in?;
         match source_record(self.system, path) {
             None => Some(String::from("no record of what it was built from")),
-            Some((sha, time)) if time < image => Some(format!("built from {sha}, older than this image")),
+            Some((sha, time)) if time < image => Some(format!("from {sha}, shipped before this image was built")),
             Some(_) => None,
         }
     }
@@ -400,7 +414,7 @@ impl Service {
         for (key, value) in &self.values {
             boot = boot.value(key, value);
         }
-        if !self.values.iter().any(|(key, _)| key == "program") { boot = boot.value("program", &self.name); }
+        if !self.values.iter().any(|(key, _)| key == "program") { boot = boot.value("program", &self.program); }
         let process = boot.value("service-start", &format!("{start}")).send().and_then(|channel| {
             match &self.unix {
                 Some(unix) => unix.spawn(image, channel),
@@ -589,7 +603,7 @@ pub fn start(service: Service) -> Option<usize> {
     let pause = sys::notify_create().expect("service pause");
     let queue = sys::event_queue_create(4).ok();
     let id = TABLE.with(|table| {
-        table.push(Status { name: name.clone(), state: State::Waiting, starts: 0, shipped: false, pid: 0, last: None, held: false,
+        table.push(Status { name: name.clone(), program: service.program.clone(), state: State::Waiting, starts: 0, shipped: false, pid: 0, last: None, held: false,
             stop_ms: service.stop_ms, order: Order::None, pause, queue });
         table.len() - 1
     });

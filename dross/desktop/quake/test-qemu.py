@@ -120,6 +120,9 @@ def build():
     modules.append(('oscar-quake', desktop / 'target/quake-musl/bin/oscar-quake'))
     modules += [(n, desktop / 'fonts' / n) for n in FONTS]
     data = os.environ.get('QUAKE_DATA')
+    sys.path.insert(0, str(desktop / 'tools'))
+    from local_inputs import refuse_external
+    refuse_external(data, 'QUAKE_DATA')
     if data:
         (out / 'real-data').touch()
     else:

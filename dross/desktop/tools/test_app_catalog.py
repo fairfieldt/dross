@@ -119,7 +119,16 @@ class Catalog(unittest.TestCase):
                 self.assertIn(row[2], ('native', 'linux'))
                 self.assertRegex(row[3], r'^\d+x\d+$')
                 self.assertTrue(row[4] == '-' or {w.split(':')[0] for w in row[4].split(',')} <= set(app_catalog.REACH), row)
-            self.assertNotIn(' oscar-tray ', app_catalog.apps_conf(name).decode())
+            for part in ('oscar-tray', 'oscar-settingsd'):
+                self.assertNotIn(f' {part} ', app_catalog.apps_conf(name).decode())
+
+    def test_settings_reaches_wifi_and_settingsd_and_only_desktop_parts_are_unlisted(self):
+        catalog = app_catalog.load()
+        self.assertEqual(catalog['apps']['settings']['reach'], ['bluetooth', 'wifi', 'settings'])
+        self.assertIs(catalog['apps']['settingsd']['listed'], False)
+        c = copy.deepcopy(catalog)
+        c['apps']['notepad']['listed'] = False
+        self.assertIn('notepad: only desktop parts are unlisted', app_catalog.validate(c))
 
     def test_quake_is_one_engine_with_recorded_stand_ins(self):
         for name in app_catalog.load()['platforms']:
@@ -134,22 +143,23 @@ class Catalog(unittest.TestCase):
     def test_apps_md_shows_the_catalog(self):
         self.assertIn(app_catalog.table(), (DROSS / 'desktop/APPS.md').read_text())
 
-    def test_hallow_quake_is_native_with_the_agx_owner(self):
-        line = [r for r in app_catalog.entries(app_catalog.apps_conf('hallow', {'agx'})) if r[0] == 'quake']
+    def test_every_hallow_image_has_the_native_quake_and_the_browser(self):
+        # No build input turns them on or off: every hallow image runs the GPU and carries the whole catalog.
+        line = [r for r in app_catalog.entries(app_catalog.apps_conf('hallow')) if r[0] == 'quake']
         self.assertEqual(line, [['quake', 'oscar-quake', 'native', '960x600', 'gpu,audio,folder:Quake', 'Quake']])
-        shipped = app_catalog.platform('hallow', {'agx'})
-        self.assertIn('oscar-quake', shipped.programs)
+        shipped = app_catalog.platform('hallow')
+        self.assertLessEqual({'oscar-quake', 'oscar-browser-window'}, shipped.programs)
         self.assertNotIn('oscar-quakegl', shipped.programs)
-        modules = image('hallow', {'agx'})
-        modules['apple-agxd'] = b'\x7fELF'
+        self.assertEqual(shipped.excluded.keys(), {'quake-wgpu'})
+        modules = image('hallow', ())
         self.assertEqual(app_catalog.check('hallow', modules), [])
-        # With the AGX owner, QuakeGL is no longer allowed in its place.
-        modules['apps.conf'] = app_catalog.apps_conf('hallow')
-        self.assertTrue(app_catalog.check('hallow', modules))
+        # An image without the browser fails the check, rather than ship an app fewer.
+        del modules['oscar-browser-window']
+        self.assertIn('missing program oscar-browser-window', app_catalog.check('hallow', modules))
 
-    def test_browser_ships_with_its_input(self):
-        self.assertNotIn('browser', [e.id for e in app_catalog.platform('hallow').entries])
-        self.assertIn('browser', [e.id for e in app_catalog.platform('hallow', {'browser'}).entries])
+    def test_browser_ships_with_its_input_elsewhere(self):
+        self.assertNotIn('browser', [e.id for e in app_catalog.platform('aarch64').entries])
+        self.assertIn('browser', [e.id for e in app_catalog.platform('aarch64', {'browser'}).entries])
         self.assertNotIn('browser', [e.id for e in app_catalog.platform('deck', {'browser'}).entries])
 
 
@@ -460,6 +470,26 @@ class ImageCheck(unittest.TestCase):
                 files.append((name, Path(directory) / name))
             pack(Path(directory) / 'desktop.bundle', files, include_entropy=False)
             self.assertEqual(app_catalog.check('five', app_catalog.image_entries(directory)), [])
+
+
+class Packs(unittest.TestCase):
+    def test_pack_programs_are_stripped_and_cut_to_what_they_load(self):
+        import desktop_graph
+        built = DROSS / 'desktop/target/aarch64-unknown-none/release/oscar-notepad'
+        if not built.exists():
+            self.skipTest('needs an AArch64 build of oscar-notepad')
+        data = built.read_bytes()
+        packed = desktop_graph.packed_program(data)
+        self.assertLess(len(packed), len(data))
+        self.assertEqual(packed[:4], b'\x7fELF')
+        # No section headers left: compact clears e_shoff and the section counts.
+        self.assertEqual(packed[40:48], b'\0' * 8)
+        self.assertEqual(desktop_graph.packed_program(packed), packed)
+
+    def test_what_is_not_a_program_goes_as_it_is(self):
+        import desktop_graph
+        for data in [b'\x7fELF', b'# apps.conf\n', bytes(100)]:
+            self.assertEqual(desktop_graph.packed_program(data), data)
 
 
 if __name__ == '__main__':

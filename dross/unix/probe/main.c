@@ -222,6 +222,7 @@ static void splice_checks(void){
  check("splice refuses with EINVAL, which Go falls back on",s>=0&&pipe(p)==0&&splice(s,0,p[1],0,4096,SPLICE_F_NONBLOCK)==-1&&errno==EINVAL);
  close(s);close(p[0]);close(p[1]);
 }
+#include "tcp-info.c"
 static void network_checks(void) {
  netlink_checks();many_messages_checks();splice_checks();
  struct sockaddr_in address = {.sin_family=AF_INET, .sin_port=htons(2345), .sin_addr={.s_addr=htonl(INADDR_ANY)}};
@@ -244,7 +245,7 @@ static void network_checks(void) {
   struct iovec iov[3]={{0,0},{buf,2},{buf+2,2}};struct msghdr msg={.msg_iov=iov,.msg_iovlen=3};
   good=a>=0&&write(c,"ping",4)==4&&recvmsg(a,&msg,0)==4&&!memcmp(buf,"ping",4)&&write(a,"pong",4)==4&&read(c,buf,4)==4&&!memcmp(buf,"pong",4);
   (void)one;check("TCP over loopback",good);if(a>=0)close(a);close(c);close(l);}
- socket_timeout_checks();
+ socket_timeout_checks();tcp_info_checks();
  pid_t child=fork();if(!child){setgid(1000);setuid(1000);int fd=socket(AF_INET,SOCK_STREAM,0);address.sin_port=htons(22);_exit(fd>=0&&bind(fd,(struct sockaddr*)&address,sizeof(address))==-1&&errno==EACCES?0:1);}int status=0;waitpid(child,&status,0);
  check("privileged port permission",WIFEXITED(status)&&WEXITSTATUS(status)==0);
 }
@@ -319,6 +320,7 @@ static void icmp_checks(void){
  }else puts("unix: skip BusyBox ping: no /usr/bin/ping (ship.py --net-tools installs it)");
 }
 #include "tun.c"
+#include "clock.c"
 static void namespace_checks(void) {
  char path[64];int count;
  for(count=0;count<4096;count++){snprintf(path,sizeof(path),"/tmp/entry-%d",count);int fd=open(path,O_CREAT|O_WRONLY,0600);if(fd<0)break;close(fd);}
@@ -448,7 +450,7 @@ int main(int argc,char **argv) {
  #if defined(__x86_64__)
  check("Go's runtime and net package",run("/bin/gocheck 10.0.2.15/24")==0);
 #endif
- flock_checks();network_checks();icmp_checks();tun_checks();namespace_checks();directory_checks();fifo_checks();madvise_checks();usage_checks();
+ flock_checks();network_checks();icmp_checks();tun_checks();clock_checks();namespace_checks();directory_checks();fifo_checks();madvise_checks();usage_checks();
  check("missing executable",run("/does-not-exist")==127);
  // Without staged identities, which a network boot won't carry, they're made here from this boot's entropy.
  int staged=access("/etc/test-hostkey",F_OK)==0;

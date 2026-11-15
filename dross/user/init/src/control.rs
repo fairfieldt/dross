@@ -116,9 +116,16 @@ fn connection(channel: Handle, pid: u32, system: Handle) {
             // Restart and start pick a service over a one-shot program of the same name; with no such service,
             // the program is found and refused as not a service.
             let services = matches!(op, Op::Restart | Op::Start);
-            let status = match find(&request.name, services).or_else(|e| if services && e == STATUS_NOT_FOUND { find(&request.name, false) } else { Err(e) }) {
-                Ok(number) => act(number, op),
-                Err(status) => status,
+            // A program run by several services (`%service=NAME` lines) stops, starts or restarts on all of
+            // them, in line order, when named by its program; the first failure is reported.
+            let shared = by_program(&request.name);
+            let status = if find(&request.name, true) == Err(STATUS_NOT_FOUND) && !shared.is_empty() {
+                shared.into_iter().map(|number| act(number, op)).find(|&status| status != 0).unwrap_or(0)
+            } else {
+                match find(&request.name, services).or_else(|e| if services && e == STATUS_NOT_FOUND { find(&request.name, false) } else { Err(e) }) {
+                    Ok(number) => act(number, op),
+                    Err(status) => status,
+                }
             };
             println!("initctl: {op:?} {}: {}", request.name, describe(status));
             reply(&Record::done(status));
@@ -189,6 +196,14 @@ fn list() -> Vec<Record> {
 }
 
 /// The program `name` names: its number in the list, or the one program with that name.
+/// The services that run program `name` under other names (`%service=NAME`), by number.
+fn by_program(name: &str) -> Vec<usize> {
+    ENTRIES.with(|entries| entries.iter().enumerate().filter_map(|(number, entry)| match entry {
+        Entry::Service(id) => service::status(*id).filter(|s| s.program == name && s.name != name).map(|_| number),
+        Entry::Program { .. } => None,
+    }).collect())
+}
+
 /// The program numbered or named `name`. `services`: only services count, as only they start again, so a
 /// one-shot program of the same name doesn't make the name ambiguous.
 fn find(name: &str, services: bool) -> Result<usize, i32> {

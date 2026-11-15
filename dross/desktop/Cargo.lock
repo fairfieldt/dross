@@ -1670,6 +1670,7 @@ dependencies = [
  "oscar-desktop-native",
  "oscar-intl",
  "oscar-msgc",
+ "oscar-settingsd",
  "oscar-text",
  "oscar-text-native",
  "oscar-ui",
@@ -1734,6 +1735,18 @@ dependencies = [
  "oscar-text-native",
  "oscar-ui",
  "oscar-ui-native",
+]
+
+[[package]]
+name = "oscar-panels"
+version = "0.1.0"
+dependencies = [
+ "audiod",
+ "oscar-desktop",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-ui",
+ "oscar-wifi-control",
 ]
 
 [[package]]
@@ -1828,12 +1841,26 @@ version = "0.1.0"
 dependencies = [
  "dross-rt",
  "oscar-bluetooth-control",
+ "oscar-desktop",
  "oscar-intl",
  "oscar-msgc",
+ "oscar-panels",
+ "oscar-settingsd",
  "oscar-text",
  "oscar-text-native",
  "oscar-ui",
  "oscar-ui-native",
+ "oscar-wifi-control",
+]
+
+[[package]]
+name = "oscar-settingsd"
+version = "0.1.0"
+dependencies = [
+ "audiod",
+ "dross-rt",
+ "oscar-desktop",
+ "oscar-wifi-control",
 ]
 
 [[package]]
@@ -1889,6 +1916,7 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "oscar-desktop",
  "oscar-text",
 ]
 
@@ -1941,9 +1969,12 @@ dependencies = [
  "audiod",
  "dross-abi",
  "dross-rt",
+ "oscar-camera",
  "oscar-desktop",
  "oscar-intl",
  "oscar-msgc",
+ "oscar-panels",
+ "oscar-settingsd",
  "oscar-text",
  "oscar-text-native",
  "oscar-ui",

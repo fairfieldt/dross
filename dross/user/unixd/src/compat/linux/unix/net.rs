@@ -62,6 +62,37 @@ fn tcp_option(level: u64, name: u64, datagram: bool) -> Option<u32> {
         _ => None,
     }
 }
+/// Linux's `struct tcp_info` through `tcpi_snd_wnd` (include/uapi/linux/tcp.h), as kernels before `tcpi_rcv_wnd`
+/// returned it. Programs pass their own size and read what was filled.
+const TCP_INFO_BYTES: usize = 232;
+/// Netd's TCP info record (ONET opcode 18) as `struct tcp_info`: zero, then what the record has. `tcpi_retransmits`
+/// stays 0: Linux counts unrecovered timeouts of the current segment there, which netd doesn't report; the total is
+/// `tcpi_total_retrans`. Counters wrap at 32 bits, as Linux's do.
+fn linux_tcp_info(record: &[u8]) -> Option<[u8; TCP_INFO_BYTES]> {
+    if record.len() < 56 {
+        return None;
+    }
+    let u32_at = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+    let u64_at = |at: usize| u64::from_le_bytes(record[at..at + 8].try_into().unwrap());
+    let mut info = [0; TCP_INFO_BYTES];
+    info[0] = record[0]; // tcpi_state
+    info[1] = record[1]; // tcpi_ca_state
+    for (offset, value) in [
+        (8, u32_at(4)),           // tcpi_rto
+        (16, u32_at(16)),         // tcpi_snd_mss
+        (20, u32_at(20)),         // tcpi_rcv_mss
+        (68, u32_at(8)),          // tcpi_rtt
+        (72, u32_at(12)),         // tcpi_rttvar
+        (76, u32_at(28)),         // tcpi_snd_ssthresh
+        (80, u32_at(24)),         // tcpi_snd_cwnd
+        (100, u64_at(32) as u32), // tcpi_total_retrans
+        (136, u64_at(40) as u32), // tcpi_segs_out
+        (140, u64_at(48) as u32), // tcpi_segs_in
+    ] {
+        info[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    Some(info)
+}
 /// Which Linux socket: AF_INET stream or datagram, or ICMP echo as a ping socket (SOCK_DGRAM, IPPROTO_ICMP) or a raw
 /// one (SOCK_RAW, IPPROTO_ICMP). Both ICMP kinds are netd echo sockets; a raw one gets its identifier from the first
 /// request the program sends, and its replies with an IPv4 header in front.
@@ -116,6 +147,8 @@ pub struct Socket {
     datagram: bool,
     /// A connected datagram socket's peer, which the kernel keeps.
     peer: Mutex<Option<Vec<u8>>>,
+    /// Accepted from another machine: bytes read from or sent to it are remote traffic (qemu::remote_traffic).
+    remote: AtomicBool,
     /// A raw socket's bound address, which netd hears with the first request's identifier; `bound` once it has.
     raw_local: Mutex<Option<Vec<u8>>>,
     bound: AtomicBool,
@@ -140,6 +173,7 @@ impl Socket {
             kind,
             datagram: kind != Kind::Tcp,
             peer: Mutex::new(None),
+            remote: AtomicBool::new(false),
             raw_local: Mutex::new(None),
             bound: AtomicBool::new(false),
         }
@@ -215,7 +249,7 @@ impl Socket {
         // What would let this go on: netd sets it before it answers, so "try again" and the bit agree.
         let wanted = match op {
             4 => SOCKET_READABLE | SOCKET_ERROR,
-            5 | 13 | 17 => SOCKET_READABLE | SOCKET_ERROR | SOCKET_HANGUP,
+            5 | 13 | 17 | 20 => SOCKET_READABLE | SOCKET_ERROR | SOCKET_HANGUP,
             _ => SOCKET_WRITABLE | SOCKET_ERROR | SOCKET_HANGUP,
         };
         loop {
@@ -342,10 +376,11 @@ impl Socket {
         }
         let mut request = (len.min(60 * 1024) as u32).to_le_bytes().to_vec();
         request.extend_from_slice(&u32::from(peek).to_le_bytes());
-        Ok(self
-            .retry(5, &request, nonblocking, &self.read_timeout)?
-            .bytes[8..]
-            .to_vec())
+        let data = self.retry(5, &request, nonblocking, &self.read_timeout)?.bytes[8..].to_vec();
+        if !data.is_empty() && self.remote.load(Ordering::Relaxed) {
+            crate::qemu::remote_traffic();
+        }
+        Ok(data)
     }
     pub fn write(&self, bytes: &[u8], nonblocking: bool) -> Result<usize, Errno> {
         if self.datagram {
@@ -358,7 +393,12 @@ impl Socket {
             nonblocking,
             &self.write_timeout,
         )?;
-        Ok(u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as usize)
+        let written = u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as usize;
+        // Sent and accepted by the network service: on a dead link its buffers fill and this stops.
+        if written != 0 && self.remote.load(Ordering::Relaxed) {
+            crate::qemu::remote_traffic();
+        }
+        Ok(written)
     }
     fn timeout_option(&self, level: u64, name: u64) -> Option<&AtomicU64> {
         match (level, name) {
@@ -425,6 +465,18 @@ fn address(p: &Process, ptr: u64, len: u64) -> Result<Vec<u8>, Errno> {
         return Err(EAFNOSUPPORT);
     }
     Ok(bytes)
+}
+/// A peer address (sockaddr_in or sockaddr_in6) that isn't this machine's loopback.
+fn remote_peer(address: &[u8]) -> bool {
+    match address.get(..2).map(|f| u16::from_le_bytes([f[0], f[1]])) {
+        Some(2) => address.get(4).is_some_and(|&first| first != 127),
+        Some(10) => address.get(8..24).is_some_and(|ip| {
+            let loopback = ip[..15].iter().all(|&b| b == 0) && ip[15] == 1;
+            let mapped_loopback = ip[..10].iter().all(|&b| b == 0) && ip[10..12] == [0xff, 0xff] && ip[12] == 127;
+            !loopback && !mapped_loopback
+        }),
+        _ => false,
+    }
 }
 pub(super) fn address_out(p: &Process, ptr: u64, len: u64, bytes: &[u8]) -> R {
     if ptr != 0 {
@@ -517,11 +569,16 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             }
             let reply = socket.retry(4, &[], nb, &socket.read_timeout)?;
             address_out(p, a[1], a[2], &reply.bytes[8..])?;
+            let remote = remote_peer(&reply.bytes[8..]);
+            if remote {
+                crate::qemu::remote_traffic();
+            }
             let endpoint = match reply.handles.into_iter().next().map(|e| e.object) {
                 Some(Object::Channel(ch)) => ch,
                 _ => return Err(5),
             };
             let accepted = Arc::new(Socket::with_endpoint(endpoint, Kind::Tcp));
+            accepted.remote.store(remote, Ordering::Relaxed);
             linux(p).files.insert(
                 super::super::fs::File::new(
                     super::super::fs::Kind::Net(accepted),
@@ -664,6 +721,19 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     timeout.load(Ordering::Relaxed),
                 );
             }
+            if (a[1], a[2]) == (6, 11) && socket.kind == Kind::Tcp {
+                // TCP_INFO: as Linux, a negative length is EINVAL, a short one gets the start of the struct.
+                let len = read_u32(p, a[4])? as i32;
+                if len < 0 {
+                    return Err(EINVAL);
+                }
+                let reply = socket.rpc(18, &[])?;
+                let info = linux_tcp_info(&reply.bytes[8..]).ok_or(EIO)?;
+                let len = (len as usize).min(info.len());
+                write_u32(p, a[4], len as u32)?;
+                write_user(p, a[3], &info[..len])?;
+                return Ok(0);
+            }
             let value: u32 = if a[1] == 1 && a[2] == 4 {
                 let reply = socket.rpc(11, &[])?;
                 u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as u32
@@ -714,6 +784,18 @@ fn many(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
     const MSG_WAITFORONE: u64 = 0x10000;
     const UIO_MAXIOV: u64 = 1024;
     let stride = super::super::abi::MSGHDR_BYTES as u64 + 8;
+    // An unconnected UDP socket's messages go to netd in one request each way (ONET 19 and 20), not one apiece.
+    let socket = get(p, a[0])?;
+    if socket.kind == Kind::Udp && socket.peer.lock().is_none() && a[3] & 2 == 0 {
+        let nonblocking = linux(p).files.get(a[0] as i32)?.nonblocking() || a[3] & MSG_DONTWAIT != 0;
+        if n == 307 {
+            return send_many(p, &socket, a[1], a[2].min(UIO_MAXIOV), stride, nonblocking);
+        }
+        // Linux's blocking recvmmsg waits for all of them unless MSG_WAITFORONE; that one stays below.
+        if a[4] == 0 && (nonblocking || a[3] & MSG_WAITFORONE != 0) {
+            return receive_many(p, &socket, a[1], a[2].min(UIO_MAXIOV), stride, nonblocking);
+        }
+    }
     let (each, deadline) = if n == 299 {
         let timeout = (a[4] != 0).then(|| read_timespec(p, a[4])).transpose()?;
         (47, timeout.map(|ns| time::now_ns().saturating_add(ns)))
@@ -737,8 +819,146 @@ fn many(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
     Ok(done)
 }
 
+/// The most one ONET 19 request carries: netd's channel takes 64 KiB a message.
+const MANY_BYTES: usize = 60 * 1024;
+
+/// sendmmsg on an unconnected UDP socket: as many of the messages as fit in one ONET 19 request, which netd sends in
+/// turn. How many went, as sendmmsg says it.
+fn send_many(p: &Process, socket: &Socket, vec: u64, count: u64, stride: u64, nonblocking: bool) -> R {
+    let mut request = Vec::new();
+    request.extend_from_slice(&0u32.to_le_bytes());
+    let mut taken = 0u32;
+    for i in 0..count {
+        let bytes = read_user(p, vec + i * stride, super::super::abi::MSGHDR_BYTES as u64)?;
+        let header = super::super::abi::MessageHeader::decode(&bytes).ok_or(EINVAL)?;
+        if header.name == 0 {
+            // Unconnected: there is nowhere to send it.
+            if taken == 0 {
+                return Err(89);
+            }
+            break;
+        }
+        let mut to = address(p, header.name, header.name_len as u64)?;
+        if to[4..8] == [0; 4] {
+            to[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        }
+        let data = gather_at_most(p, &read_iov(p, header.iov, header.iov_len)?, MANY_BYTES as u64)?;
+        if taken > 0 && request.len() + 20 + data.len() > MANY_BYTES {
+            break;
+        }
+        request.extend_from_slice(&to);
+        request.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        request.extend_from_slice(&data);
+        taken += 1;
+    }
+    request[..4].copy_from_slice(&taken.to_le_bytes());
+    let reply = socket.retry(19, &request, nonblocking, &socket.write_timeout)?;
+    let sent = u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()).min(u64::from(taken));
+    // Each sent message's length, as sendmsg would have said it.
+    let mut rest = &request[4..];
+    for i in 0..sent {
+        let length = u32::from_le_bytes(rest[16..20].try_into().unwrap());
+        write_u32(p, vec + i * stride + super::super::abi::MSGHDR_BYTES as u64, length)?;
+        rest = &rest[20 + length as usize..];
+    }
+    Ok(sent)
+}
+
+/// recvmmsg on an unconnected UDP socket with no timeout: what netd has queued, up to `count`, in one ONET 20 request,
+/// waiting for the first unless nonblocking. Each message gets its sender and its bytes, cut to its buffers (MSG_TRUNC).
+fn receive_many(p: &Process, socket: &Socket, vec: u64, count: u64, stride: u64, nonblocking: bool) -> R {
+    let mut headers = Vec::new();
+    let mut each = 0;
+    for i in 0..count.min(64) {
+        let bytes = read_user(p, vec + i * stride, super::super::abi::MSGHDR_BYTES as u64)?;
+        let header = super::super::abi::MessageHeader::decode(&bytes).ok_or(EINVAL)?;
+        let iov = read_iov(p, header.iov, header.iov_len)?;
+        let capacity = iov.iter().try_fold(0u64, |sum, &(_, len)| sum.checked_add(len)).ok_or(EINVAL)?;
+        each = each.max(capacity);
+        headers.push((header, iov, capacity));
+    }
+    if headers.is_empty() {
+        return Ok(0);
+    }
+    let mut request = (headers.len() as u32).to_le_bytes().to_vec();
+    request.extend_from_slice(&(each.min(MANY_BYTES as u64) as u32).to_le_bytes());
+    let reply = socket.retry(20, &request, nonblocking, &socket.read_timeout)?;
+    let got = u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()).min(headers.len() as u64);
+    let mut rest = reply.bytes.get(8..).ok_or(5i64)?;
+    for (i, (header, iov, capacity)) in headers.iter().take(got as usize).enumerate() {
+        let message = vec + i as u64 * stride;
+        let from = rest.get(..16).ok_or(5i64)?;
+        let copied = u32::from_le_bytes(rest.get(16..20).ok_or(5i64)?.try_into().unwrap()) as usize;
+        let whole = u32::from_le_bytes(rest.get(20..24).ok_or(5i64)?.try_into().unwrap()) as u64;
+        let data = rest.get(24..24 + copied).ok_or(5i64)?;
+        address_out(p, header.name, message + 8, from)?;
+        write_user(p, message + 40, &0u64.to_le_bytes())?;
+        let taken = scatter(p, iov, &data[..data.len().min(*capacity as usize)])?;
+        write_user(p, message + 48, &(if whole > taken as u64 { 0x20u32 } else { 0 }).to_le_bytes())?;
+        write_u32(p, message + super::super::abi::MSGHDR_BYTES as u64, taken as u32)?;
+        rest = &rest[24 + copied..];
+    }
+    Ok(got)
+}
+
 impl Drop for Socket {
     fn drop(&mut self) {
         crate::ipc::request_collection();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record as netd's opcode 18 sends it (ONET.md).
+    fn record() -> [u8; 56] {
+        let mut b = [0; 56];
+        b[0] = 1;
+        b[1] = 3;
+        for (at, value) in [(4, 204_000u32), (8, 1_500), (12, 750), (16, 1448), (20, 536), (24, 10), (28, 0x7fff_ffff)] {
+            b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (at, value) in [(32, 7u64), (40, (1 << 32) + 5), (48, 9)] {
+            b[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        b
+    }
+    fn u32_at(info: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(info[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn tcp_info_fields_land_at_linux_offsets() {
+        let info = linux_tcp_info(&record()).unwrap();
+        assert_eq!((info[0], info[1], info[2]), (1, 3, 0));
+        let expected = [
+            (8, 204_000),
+            (16, 1448),
+            (20, 536),
+            (68, 1_500),
+            (72, 750),
+            (76, 0x7fff_ffff),
+            (80, 10),
+            (100, 7),
+            (136, 5),
+            (140, 9),
+        ];
+        for (at, value) in expected {
+            assert_eq!(u32_at(&info, at), value, "offset {at}");
+        }
+        // Everything else is zero.
+        let mut rest = info;
+        rest[..2].fill(0);
+        for (at, _) in expected {
+            rest[at..at + 4].fill(0);
+        }
+        assert!(rest.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn tcp_info_needs_a_whole_record() {
+        assert!(linux_tcp_info(&record()[..55]).is_none());
+        assert!(linux_tcp_info(&[]).is_none());
     }
 }

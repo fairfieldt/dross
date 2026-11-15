@@ -621,6 +621,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::EVENT_QUEUE_CREATE
         | sys::ACCOUNT_CREATE
         | sys::ACCOUNT_CHILD
+        | sys::PROCESS_ACCOUNT
         | sys::MEM_CREATE
         | sys::MEM_CREATE_IN
         | sys::MEM_PHYSICAL
@@ -784,7 +785,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     entry,
                     Entry::new(Object::Process(p.clone())),
                     Entry::new(Object::Thread(sched::current())),
-                    Entry::new(Object::Account(p.account.clone()))
+                    // The adapter funds the caller's work from it and keeps a copy (unixd duplicates it); never ends a job with it.
+                    Entry::with_rights(Object::Account(p.account.clone()), rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE)
                 ],
             )?;
             let status = crate::supervisor::adapter_status(&reply)?;
@@ -1967,7 +1969,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             if a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
                 let authority=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::WRITE)?;
-                crate::board::qcom_pmic::control(&authority,a[1],a[2],a[3])
+                crate::board::qcom_pmic::control(&authority,&p,a[1],a[2],a[3])
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
@@ -2243,6 +2245,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             Ok(reply.epoch)
         },
         sys::PCIE_COLD_DENY => pcie_cold_deny(&p,a),
+        sys::PCIE_DEPENDENT => crate::platform::pcie_dependent(&p,a),
         sys::DMA_DOMAIN_CREATE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             #[cfg(target_arch = "aarch64")]

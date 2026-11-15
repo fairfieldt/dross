@@ -32,14 +32,15 @@ use dross_rt::{
     shell_grant,
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
-        directory::{Client, ENDPOINT_RIGHTS},
+        directory::{self, Client, ENDPOINT_RIGHTS},
         schema::{PROTOCOL_BLUETOOTH_CONTROL, PROTOCOL_CAMERA, PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
     },
     sys,
 };
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
-    LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+    LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APP, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+    LAUNCHER_ADJUSTS, LAUNCHER_SURFACES,
 };
 use oscar_intl::Intl;
 use oscar_launcher::{Decision, HEIGHT, Launcher, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, Permission, Program, Reach, WIDTH, app_line, m};
@@ -67,11 +68,13 @@ fn reach_service(reach: &Reach) -> Option<(&'static str, &'static str, u32)> {
         Reach::Microphone => Some(MICROPHONE),
         Reach::Location => Some(LOCATION),
         Reach::Bluetooth => Some(BLUETOOTH),
+        Reach::Wifi => Some(WIFI),
+        Reach::Settings => Some(SETTINGS),
         Reach::Linux | Reach::Gpu | Reach::Audio => None,
     }
 }
 /// What a program started from a shell may ask the user for.
-const SHELL_REACHES: &[Reach] = &[Reach::Microphone];
+const SHELL_REACHES: &[Reach] = &[Reach::Microphone, Reach::Bluetooth, Reach::Settings];
 
 /// What it takes to start one program.
 struct Entry {
@@ -91,8 +94,12 @@ struct Entry {
     folder: Option<&'static str>,
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
+/// Name lookup, which network reach brings with it (netd's `net/resolve`).
+const RESOLVE: (&str, &str, u32) = ("resolver", "net/resolve", dross_rt::protocol::schema::PROTOCOL_RESOLVER);
 const LOCATION: (&str, &str, u32) = ("location", "location/control", PROTOCOL_LOCATION_CONTROL);
 const BLUETOOTH: (&str, &str, u32) = ("bluetooth", "bluetooth/control", PROTOCOL_BLUETOOTH_CONTROL);
+const WIFI: (&str, &str, u32) = ("wifi", "wifi/control", dross_rt::protocol::schema::PROTOCOL_WIFI_CONTROL);
+const SETTINGS: (&str, &str, u32) = ("settings", "desktop/settings", dross_rt::protocol::schema::PROTOCOL_SETTINGS);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
 const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
 const ASSETS: (&str, &str, u32) = ("files", "assets", PROTOCOL_FILES);
@@ -122,8 +129,8 @@ const ENTRIES: &[Entry] = &[
     },
     Entry {
         command: "settings", module: "module/oscar-settings", name: m::settings,
-        size: (340, 420), environment: Environment::Native, gpu: false,
-        services: &[BLUETOOTH], helper: None, audio: false,
+        size: (720, 480), environment: Environment::Native, gpu: false,
+        services: &[BLUETOOTH, WIFI, SETTINGS], helper: None, audio: false,
         folder: None,
     },
     Entry {
@@ -387,6 +394,11 @@ struct Desktop<'a> {
     pending_open: Vec<String>,
     /// The list Home was last told, so that it hears only of a change.
     published: Vec<u8>,
+    /// How many surfaces the window server gives a shared window, as it said (LAUNCHER_SURFACES); programs get it as
+    /// `window-surfaces`. None from a server that doesn't say.
+    window_surfaces: Option<u32>,
+    /// The window server tells a client that asks what it adjusted (LAUNCHER_ADJUSTS); programs get `window-adjusted`.
+    window_adjusts: bool,
     stopping: bool,
     b: &'a Bootstrap,
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
@@ -398,6 +410,15 @@ struct Desktop<'a> {
     tags: Vec<String>,
     available: Vec<App>,
     running: Vec<Handle>,
+    /// Which program each running process is (a duplicate of its handle), for a shell's `close NAME`.
+    named: Vec<(Handle, String)>,
+    /// Each started process's job: the account it is charged to, which everything it starts is charged below
+    /// (sys::process_account). Ending the job ends the app with all it started, so nothing is left running untracked.
+    jobs: Vec<Job>,
+    /// What the shell's `open NAME ARGUMENT` gives the app it starts: the browser's start page.
+    open_argument: Option<String>,
+    /// The image's programs, as one pack: each copied into a memory of its own the first time it starts.
+    pack: ProgramPack,
     managed: Vec<(Handle, Handle)>,
     graphics_owned: Vec<Handle>,
     checked_exits: CheckedExits,
@@ -409,6 +430,8 @@ struct Desktop<'a> {
     service: dross_rt::service::Service,
     /// Shipped files retired because this image is newer than what they were built from, logged once each.
     retired: Vec<String>,
+    /// What the last shipped program read from disk was: its record and size, for the `started` line.
+    shipped_source: Option<String>,
 }
 impl Desktop<'_> {
     /// A fresh playback stream from the audio service's factory, or none: the
@@ -460,7 +483,9 @@ impl Desktop<'_> {
             let _ = sys::channel_write(*control, b"stop", &[]);
         }
         let until = sys::after_ms(5_000);
-        let mut clean = self.checked_exits.clean();
+        // Whether every program has stopped is checked against the jobs, after the waits below: what an app that
+        // ended with a failure earlier left running was ended with it then (end_jobs).
+        let mut clean = true;
         for process in &self.running {
             println!(
                 "launcher: stop owned child {:?}",
@@ -510,6 +535,10 @@ impl Desktop<'_> {
             }
         }
         self.running = retained;
+        // Nothing any app started may outlive the session's programs.
+        if !self.end_jobs(true) {
+            clean = false;
+        }
         clean
     }
     /// Initial content bounds supplied by the shell on a small display, in compositor coordinates.
@@ -547,6 +576,16 @@ impl Desktop<'_> {
         };
         for (name, service, protocol) in &entry.services {
             let until = Deadline::from_now(Duration::from_secs(35));
+            // settingsd restarts under the programs that change settings: they get a view of it alone, through which
+            // they connect again, as the tray does through its own.
+            if *service == SETTINGS.1 {
+                let rule = directory::Rule { name: String::from(SETTINGS.1), protocol: *protocol, rights: ENDPOINT_RIGHTS };
+                match broker.delegate(&[rule], until).ok().and_then(Client::into_endpoint) {
+                    Some(view) => boot = boot.handle(name, view.into_raw()),
+                    None => println!("launcher: no view of {service}"),
+                }
+                continue;
+            }
             let connection = match broker.connect(service, *protocol, ENDPOINT_RIGHTS, until) {
                 Ok(connection) => {
                     // Where it is, for what it starts on the Linux side, which goes by paths.
@@ -571,7 +610,9 @@ impl Desktop<'_> {
                     if (*protocol == PROTOCOL_FILES && *service != ASSETS.1)
                         || *service == NETWORK.1
                         || *service == LOCATION.1
-                        || *service == BLUETOOTH.1 =>
+                        || *service == BLUETOOTH.1
+                        || *service == WIFI.1
+                        || *service == SETTINGS.1 =>
                 {
                     println!("launcher: {service}: {error:?}");
                     continue;
@@ -587,13 +628,38 @@ impl Desktop<'_> {
                 }
             };
             boot = boot.handle(name, connection.endpoint.into_raw());
+            // A view of its own for location, through which the app connects again when the service restarts
+            // (DRIVER-RESTART.md, "Clients reconnect"; oscar_location_control::client::Client::reconnecting). Only
+            // location's for now: the broker serves 32 views in all, and each open window of such an app holds one.
+            if *service == LOCATION.1 {
+                let until = Deadline::from_now(Duration::from_secs(5));
+                let rule = broker.list(until).ok().and_then(|rules| rules.into_iter().find(|r| r.name == LOCATION.1));
+                match rule.map(|rule| broker.delegate(&[rule], until)) {
+                    Some(Ok(view)) => {
+                        if let Some(view) = view.into_endpoint() {
+                            boot = boot.handle("location-view", view.into_raw());
+                        }
+                    }
+                    Some(Err(error)) => println!("launcher: a view for {service}: {error:?}"),
+                    None => println!("launcher: no rule for {service} to give a view of"),
+                }
+            }
+            // Network reach carries name lookup too: a resolver of its own from netd's `net/resolve`, beside
+            // `network`, so no app needs its own DNS or proxy settings. A netd without it leaves the app as before.
+            if *service == NETWORK.1 && !self.b.handles.iter().any(|(n, _)| n == &format!("grant/{}/resolver", entry.program)) {
+                match broker.connect(RESOLVE.1, RESOLVE.2, ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(5))) {
+                    Ok(resolver) => boot = boot.handle(RESOLVE.0, resolver.endpoint.into_raw()),
+                    Err(error) => println!("launcher: {}: {error:?}", RESOLVE.1),
+                }
+            }
         }
         Ok(boot)
     }
 
     /// The shipped version of a program, as memory, if there is one. Anything wrong with it leaves the built-in one.
     fn shipped(&mut self, program: &str) -> Option<Handle> {
-        let own = self.b.handle(&format!("module/{program}")).is_some();
+        let own = self.has_module(program);
+        self.shipped_source = None;
         let bytes = self.current_shipped(&format!("bin/{VERSION}/{program}"), own)?;
         let size = (bytes.len() as u64).next_multiple_of(4096);
         let memory = sys::mem_create(size, 0).ok()?;
@@ -632,22 +698,41 @@ impl Desktop<'_> {
         Ok(dross_rt::protocol::gpu::driver(b)?.map(|h| unsafe { OwnedHandle::from_raw(h) }))
     }
 
+    /// Whether the image has program `name`, given alone or in its pack.
+    fn has_module(&self, name: &str) -> bool {
+        self.b.handle(&format!("module/{name}")).is_some() || self.pack.has(name)
+    }
+    /// The image's own program `name`: given alone, or copied out of its pack the first time it starts.
+    fn module(&mut self, name: &str) -> Option<Handle> {
+        self.b.handle(&format!("module/{name}")).or_else(|| self.pack.module(name))
+    }
+
     /// A shipped file, unless this image has its own copy (`own`) and is newer than what the file was built from: the
-    /// image's `%image-time` against the commit time in the file's `NAME.source` (tools/ship.py). A file with no
+    /// image's `%image-time` (when it was built) against when the file was shipped, in its `NAME.source` (tools/ship.py). A file with no
     /// record, or an older one, is retired, and the log says so once.
     fn current_shipped(&mut self, path: &str, own: bool) -> Option<Vec<u8>> {
         let bytes = self.read_shipped(path)?;
-        let Some(image) = self.b.value("image-time").and_then(|time| time.parse::<u64>().ok()).filter(|_| own) else {
-            return Some(bytes);
-        };
         let record = self.read_shipped(&format!("{path}.source")).and_then(|bytes| String::from_utf8(bytes).ok()).and_then(|text| {
             let (sha, time) = text.trim().split_once(' ')?;
             Some((String::from(sha), time.parse::<u64>().ok()?))
         });
+        // What the log says it ran: the record ship.py wrote beside it, and the size of the bytes that ran, as the two
+        // could disagree.
+        let source = match &record {
+            Some((sha, time)) => format!("{sha}, shipped at {time}, {} bytes", bytes.len()),
+            None => format!("no record, {} bytes", bytes.len()),
+        };
+        let Some(image) = self.b.value("image-time").and_then(|time| time.parse::<u64>().ok()).filter(|_| own) else {
+            self.shipped_source = Some(source);
+            return Some(bytes);
+        };
         let why = match record {
             None => String::from("no record of what it was built from"),
-            Some((sha, time)) if time < image => format!("built from {sha}, older than this image"),
-            Some(_) => return Some(bytes),
+            Some((sha, time)) if time < image => format!("from {sha}, shipped before this image was built"),
+            Some(_) => {
+                self.shipped_source = Some(source);
+                return Some(bytes);
+            }
         };
         if !self.retired.iter().any(|retired| retired == path) {
             println!("launcher: the shipped {path} ({why}) is retired; using the image's");
@@ -688,7 +773,7 @@ impl Desktop<'_> {
         programs
             .iter()
             .map(|program| {
-                self.b.handle(&format!("module/{program}")).is_some()
+                self.has_module(program)
                     || shipped.as_mut().is_some_and(|directory| {
                         directory.open(&format!("bin/{VERSION}/{program}"), open_flags::READ, until()).is_ok()
                     })
@@ -752,13 +837,15 @@ impl Desktop<'_> {
         let b = self.b;
         let programs: Vec<String> = ENTRIES.iter().map(|e| String::from(e.module.trim_start_matches("module/"))).collect();
         let present = self.present(&programs);
+        // The browser's supervisor, given alone or in the image's program pack.
+        let supervisor = self.has_module("oscar-native-supervisor");
         self.available = ENTRIES
             .iter()
             .zip(present)
             .filter(|(_, here)| *here)
             .map(|(e, _)| e)
             // The browser renders through a gpu grant, or on the CPU where that is configured.
-            .filter(|e| e.command != "browser" || b.handle("module/oscar-native-supervisor").is_some()
+            .filter(|e| e.command != "browser" || supervisor
                 && (b.handle("gpu").is_some() || b.value("gpu-software") == Some("1")))
             .filter(|e| {
                 e.command != "quake-wgpu"
@@ -770,7 +857,59 @@ impl Desktop<'_> {
             .collect();
     }
 
+    /// Starts an app, and notes which program its processes are.
     fn start(&mut self, entry: &App) -> Result<(), Error> {
+        let before = self.running.len();
+        let result = self.start_app(entry);
+        for process in self.running[before.min(self.running.len())..].to_vec() {
+            if let Ok(copy) = sys::dup(process, rights::ALL) {
+                self.named.push((copy, entry.program.clone()));
+            }
+            match (sys::dup(process, rights::ALL), sys::process_account(process)) {
+                (Ok(leader), Ok(account)) => self.jobs.push(Job { leader, account, program: entry.program.clone() }),
+                (leader, account) => {
+                    println!("launcher: {} has no job to end it by: {:?}", entry.program, account.as_ref().err());
+                    for handle in [leader.ok(), account.ok()].into_iter().flatten() {
+                        let _ = sys::close(handle);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// Ends what is left of each job whose first process has ended (or of every job, with `all`), waits for it, and
+    /// lets go of the empty ones. False if a job still has a process running.
+    fn end_jobs(&mut self, all: bool) -> bool {
+        let mut ended = true;
+        for job in core::mem::take(&mut self.jobs) {
+            let leader_gone = sys::process_wait(job.leader, 0).is_ok();
+            if !leader_gone && !all {
+                self.jobs.push(job);
+                continue;
+            }
+            let left = sys::account_processes(job.account).unwrap_or(0);
+            if left != 0 {
+                let what = if leader_gone { "ended" } else { "is stopping" };
+                println!("launcher: {} {what}, leaving {left} of its processes running; ending them", job.program);
+                let _ = sys::account_terminate(job.account, -9);
+                let until = sys::after_ms(2000);
+                while sys::account_processes(job.account).unwrap_or(0) != 0 && sys::clock() < until {
+                    dross_rt::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if sys::account_processes(job.account).unwrap_or(0) != 0 {
+                println!("launcher: {} still has processes running after they were ended", job.program);
+                ended = false;
+                self.jobs.push(job);
+            } else {
+                let _ = sys::close(job.leader);
+                let _ = sys::close(job.account);
+            }
+        }
+        ended
+    }
+    fn start_app(&mut self, entry: &App) -> Result<(), Error> {
         // The browser is a supervised local-page application. Its fixed route
         // deliberately bypasses generic file/grant/argument inheritance.
         if entry.program == "oscar-browser-window" &&
@@ -802,7 +941,8 @@ impl Desktop<'_> {
             }
             if reply[4] != 0 {
                 println!("launcher: activated {}", entry.program);
-                return Ok(());
+                // Its window came forward, but a page to open in it can't be given to a browser that is running.
+                return if self.open_argument.is_some() { Err(Error::Busy) } else { Ok(()) };
             }
             break;
         }
@@ -828,6 +968,12 @@ impl Desktop<'_> {
             .value("height", &format!("{height}"));
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
+        }
+        if let Some(count) = self.window_surfaces {
+            boot = boot.value("window-surfaces", &format!("{count}"));
+        }
+        if self.window_adjusts {
+            boot = boot.value("window-adjusted", "1");
         }
         if entry.audio {
             if let Some(stream) = self.audio_stream() {
@@ -856,6 +1002,12 @@ impl Desktop<'_> {
             "VK_DRIVER_FILES",
             "EGL_PLATFORM",
             "DRI_PRIME",
+            // What Settings' About page shows: the image's build time and commit, and the machine's model and chip
+            // where the platform reports them.
+            "image-time",
+            "image-commit",
+            "board",
+            "chip",
         ] {
             if let Some(value) = self.b.value(name).filter(|_| graphics.inherits(name)) {
                 boot = boot.value(name, value);
@@ -903,7 +1055,7 @@ impl Desktop<'_> {
         // A helper's image goes with it, which it starts by itself and can read but not change.
         if let Some(helper) = entry.helper {
             let shipped_helper = self.shipped(helper);
-            let image = shipped_helper.or(self.b.handle(&format!("module/{helper}")));
+            let image = shipped_helper.or_else(|| self.module(helper));
             if let Some(image) = image {
                 boot = boot.handle(
                     "helper",
@@ -930,7 +1082,7 @@ impl Desktop<'_> {
             for (name, program) in helpers {
                 let shipped = self.shipped(program);
                 let image = shipped
-                    .or(self.b.handle(&format!("module/{program}")))
+                    .or_else(|| self.module(program))
                     .ok_or(Error::InvalidArgs)?;
                 boot = boot.handle(
                     name,
@@ -943,18 +1095,19 @@ impl Desktop<'_> {
         }
         let program = entry.program.as_str();
         let shipped = self.shipped(program);
+        let source = self.shipped_source.take();
         let image = shipped
-            .or(self.b.handle(&format!("module/{program}")))
+            .or_else(|| self.module(program))
             .ok_or(Error::InvalidArgs)?;
         let started = self.run(entry, boot, image, program, graphics);
         if let Some(memory) = shipped {
             let _ = sys::close(memory);
         }
         if started.is_ok() {
-            println!(
-                "launcher: started {program}{}",
-                if shipped.is_some() { " from disk" } else { "" }
-            );
+            match source.filter(|_| shipped.is_some()) {
+                Some(source) => println!("launcher: started {program} from disk ({source})"),
+                None => println!("launcher: started {program}"),
+            }
         }
         started
     }
@@ -1024,19 +1177,21 @@ impl Desktop<'_> {
         let fixture = match b.value("browser-page") {
             None => false, Some("fixture") => true, _ => return Err(Error::InvalidArgs),
         };
-        // An explicit start page; the browser parses it again and refuses what it can't load.
-        let url = b.value("browser-url");
+        // An explicit start page, from the shell's `open browser URL` or the image; the browser parses it again and
+        // refuses what it can't load.
+        let opened = self.open_argument.clone();
+        let url = opened.as_deref().or(b.value("browser-url"));
         if url.is_some_and(|url| fixture || !browser_url(url)) {
             return Err(Error::InvalidArgs);
         }
         // CPU rendering only where the desktop configures it; a missing renderer is never a fallback.
         let software = b.value("gpu-software") == Some("1");
-        let supervisor = b.handle("module/oscar-native-supervisor").ok_or(Error::NotFound)?;
+        let supervisor = self.module("oscar-native-supervisor").ok_or(Error::NotFound)?;
         // A shipped browser takes the place of the built-in one, as for the other programs.
         let shipped: Option<OwnedHandle> = self.shipped("oscar-browser-window").map(|memory| unsafe { OwnedHandle::from_raw(memory) });
         let image = match &shipped {
             Some(memory) => memory.as_handle().as_raw(),
-            None => b.handle("module/oscar-browser-window").ok_or(Error::NotFound)?,
+            None => self.module("oscar-browser-window").ok_or(Error::NotFound)?,
         };
         let mut owners: Vec<OwnedHandle> = Vec::new();
         let mut boot = Builder::default().value("child-name", "oscar-browser-window")
@@ -1081,23 +1236,39 @@ impl Desktop<'_> {
         }
         let child = sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?;
         owners.push(unsafe { OwnedHandle::from_raw(child) });boot = boot.handle("child", child);
-        if !software {
+        // The GPU when the service gives a renderer; otherwise the CPU, so the browser still opens when the GPU is
+        // down or lost (the page renders more slowly, nothing else changes).
+        let renderer = if software {
+            None
+        } else {
             if b.handles.iter().filter(|(name,_)| name == "gpu").count() != 1 {
                 return Err(Error::NoResources);
             }
-            let raw = dross_rt::protocol::gpu::connect(b.handle("gpu").unwrap())?;
-            // The common CONNECT returns a renderer Channel, never a factory.
-            let original = unsafe { OwnedHandle::from_raw(raw) };
-            sys::channel_progress(raw)?;
-            let grant = original.try_duplicate(rights::READ | rights::WRITE | rights::WAIT |
-                rights::DUPLICATE | rights::TRANSFER)?;
-            drop(original);boot = boot.handle("gpu", grant.as_handle().as_raw());owners.push(grant);
-            // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
-            if let Some(driver) = self.vulkan_driver()? {
-                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
-                owners.push(driver);
+            match dross_rt::protocol::gpu::connect(b.handle("gpu").unwrap()).and_then(|raw| {
+                // The common CONNECT returns a renderer Channel, never a factory.
+                let original = unsafe { OwnedHandle::from_raw(raw) };
+                sys::channel_progress(raw)?;
+                original.try_duplicate(rights::READ | rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER)
+            }) {
+                Ok(grant) => Some(grant),
+                Err(error) => {
+                    println!("launcher: browser has no GPU ({error:?}); rendering on the CPU");
+                    None
+                }
             }
-        } else { boot = boot.value("arg", "--software"); }
+        };
+        match renderer {
+            Some(grant) => {
+                boot = boot.handle("gpu", grant.as_handle().as_raw());
+                owners.push(grant);
+                // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
+                if let Some(driver) = self.vulkan_driver()? {
+                    boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+                    owners.push(driver);
+                }
+            }
+            None => boot = boot.value("arg", "--software"),
+        }
         if fixture { boot = boot.value("arg", "--window-fixture"); }
         if let Some(url) = url { boot = boot.value("arg", &format!("--url={url}")); }
         // Each start gets a fresh connect-only factory from the broker. Without one the browser
@@ -1118,12 +1289,21 @@ impl Desktop<'_> {
             boot = boot.handle("files", profile.as_handle().as_raw());
             owners.push(profile);
         }
-        // Name lookup: a resolver channel serves one client, so only the first start gets it.
+        // Name lookup: a resolver of its own from netd's `net/resolve`, as every app with network reach gets. A test
+        // packet that grants one instead (toolchain/servo-runtime) gives it to the first start only.
         if let Some(at) = self.grants.iter().position(|(name, _)| name == "grant/oscar-browser-window/resolver") {
             let (_, resolver) = self.grants.remove(at);
             println!("launcher: browser resolver granted");
             boot = boot.handle("resolver", resolver);
             owners.push(unsafe { OwnedHandle::from_raw(resolver) });
+        } else if let Some(broker) = self.services.as_mut() {
+            match broker.connect(RESOLVE.1, RESOLVE.2, ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(5))) {
+                Ok(resolver) => {
+                    boot = boot.handle(RESOLVE.0, resolver.endpoint.as_handle().as_raw());
+                    owners.push(resolver.endpoint);
+                }
+                Err(error) => println!("launcher: browser {}: {error:?}", RESOLVE.1),
+            }
         }
         let (ours, theirs) = sys::channel_create()?;
         owners.push(unsafe { OwnedHandle::from_raw(ours) });
@@ -1289,9 +1469,115 @@ impl Desktop<'_> {
 
     /// Lets go of programs that have ended.
     fn reap(&mut self) {
+        // A program that ends with a failure says so, by name: a GPU owner's or a supervised app's also keeps this
+        // launcher from claiming a clean stop at the session's end (stop_children).
+        let names: Vec<(u64, String)> = self.named.iter()
+            .filter_map(|(process, name)| Some((sys::process_info(*process).ok()?.pid, name.clone()))).collect();
         reap_children(&mut self.running, &mut self.graphics_owned, &mut self.managed,
-            &mut self.checked_exits, |process| sys::process_wait(process, 0).ok(),
+            &mut self.checked_exits, |process| {
+                let status = sys::process_wait(process, 0).ok()?;
+                if status != 0 {
+                    let pid = sys::process_info(process).map(|info| info.pid).unwrap_or(0);
+                    let name = names.iter().find(|(p, _)| *p == pid).map_or("a program", |(_, name)| name.as_str());
+                    println!("launcher: {name} (pid {pid}) ended with status {status}");
+                }
+                Some(status)
+            },
             |handle| { let _ = sys::close(handle); });
+        // An app whose first process has ended is over: anything it started that is still running ends with it.
+        self.end_jobs(false);
+        self.named.retain(|(process, _)| {
+            let gone = sys::process_wait(*process, 0).is_ok();
+            if gone {
+                let _ = sys::close(*process);
+            }
+            !gone
+        });
+    }
+
+    /// Ends an app's process and everything it started (its job: a supervised app with its supervisor), and
+    /// waits briefly for it to go.
+    fn end_job(&self, process: Handle) {
+        let pid = sys::process_info(process).map(|info| info.pid).ok();
+        match self.jobs.iter().find(|job| sys::process_info(job.leader).map(|info| info.pid).ok() == pid) {
+            Some(job) => { let _ = sys::account_terminate(job.account, -9); }
+            None => { let _ = sys::process_terminate(process, -9); }
+        }
+        let _ = sys::process_wait(process, sys::after_ms(2000));
+    }
+
+    /// A shell's `close NAME`: the app's windows are asked to close, as their close buttons do, and its processes are
+    /// waited for; one still running after CLOSE_MS is ended. NotFound if the app isn't running.
+    fn close_from_shell(&mut self, request: &shell_grant::Request) -> i32 {
+        const CLOSE_MS: u64 = 10_000;
+        // Past the supervisor's own stop deadline (oscar_native_supervisor::STOP_MS, 15 s).
+        const SUPERVISED_CLOSE_MS: u64 = 20_000;
+        self.reap();
+        let program = self.available.iter().find(|e| e.command == request.reach || e.program == request.reach)
+            .map(|e| e.program.clone()).unwrap_or_else(|| request.reach.clone());
+        let processes: Vec<Handle> = self.named.iter().filter(|(_, name)| *name == program).map(|(p, _)| *p).collect();
+        // `close -f APP`: end it at once, with no close request and no wait (an app that won't close, or a test
+        // that needs it gone mid-frame).
+        let force = match request.argument.as_str() {
+            "" => false,
+            "force" => true,
+            _ => return Error::InvalidArgs as i32,
+        };
+        if force {
+            if processes.is_empty() {
+                println!("launcher: close -f {} from a shell (pid {}): not running", request.reach, request.pid);
+                return Error::NotFound as i32;
+            }
+            println!("launcher: close -f {program} from a shell (pid {}): ending it now", request.pid);
+            for process in processes {
+                self.end_job(process);
+            }
+            self.reap();
+            println!("launcher: ended {program}");
+            return 0;
+        }
+        let mut asked = LAUNCHER_CLOSE_APP.to_vec();
+        asked.extend_from_slice(program.as_bytes());
+        let mut windows = false;
+        if sys::channel_write(self.windowd, &asked, &[]).is_ok() {
+            let until = sys::after_ms(2000);
+            let mut reply = [0; 256];
+            while let Ok((n, 0)) = sys::channel_read(self.windowd, &mut reply, &mut [], until) {
+                if self.heard(&reply[..n]) {
+                    continue;
+                }
+                windows = n == 5 && reply[..4] == *LAUNCHER_CLOSE_APP && reply[4] != 0;
+                break;
+            }
+        }
+        if !windows && processes.is_empty() {
+            println!("launcher: close {} from a shell (pid {}): not running", request.reach, request.pid);
+            return Error::NotFound as i32;
+        }
+        println!("launcher: close {program} from a shell (pid {})", request.pid);
+        // A supervised app (the browser) is stopped by its supervisor, which ends the app itself if it won't stop
+        // in time; ending only the supervisor would leave the app and its window behind.
+        // `named` holds copies of the process handles, so match the managed ones by process id.
+        let pid = |process: Handle| sys::process_info(process).ok().map(|info| info.pid);
+        let pids: Vec<u64> = processes.iter().filter_map(|process| pid(*process)).collect();
+        let mut supervised = false;
+        for (process, control) in &self.managed {
+            if pid(*process).is_some_and(|id| pids.contains(&id)) {
+                supervised = true;
+                let _ = sys::channel_write(*control, b"stop", &[]);
+            }
+        }
+        let until = sys::after_ms(if supervised { SUPERVISED_CLOSE_MS } else { CLOSE_MS });
+        for process in processes {
+            if sys::process_wait(process, until).is_err() {
+                // The whole job, so that an app its supervisor started doesn't outlive it.
+                println!("launcher: {program} did not close in time; ending it and all it started");
+                self.end_job(process);
+            }
+        }
+        self.reap();
+        println!("launcher: closed {program}");
+        0
     }
 
     fn programs(&self) -> Vec<Program> {
@@ -1319,8 +1605,8 @@ impl Desktop<'_> {
                 let _ = sys::close(*handle);
             }
             let Some(request) = shell_grant::Request::decode(&bytes[..length]) else { continue };
-            if request.kind == shell_grant::Kind::Open {
-                let status = self.open_from_shell(&request);
+            if request.kind == shell_grant::Kind::Open || request.kind == shell_grant::Kind::Close {
+                let status = if request.kind == shell_grant::Kind::Open { self.open_from_shell(&request) } else { self.close_from_shell(&request) };
                 if sys::channel_write(channel, &shell_grant::open_reply(request.id, status), &[]).is_err() {
                     return;
                 }
@@ -1351,7 +1637,17 @@ impl Desktop<'_> {
             return Error::NotFound as i32;
         };
         println!("launcher: open {} from a shell (pid {})", entry.command, request.pid);
-        match self.start(&entry) {
+        // Only the browser takes an argument, a page to start at; anything else given one doesn't start.
+        if !request.argument.is_empty() {
+            if entry.program != "oscar-browser-window" || !browser_url(&request.argument) {
+                println!("launcher: {} takes no such argument", entry.command);
+                return Error::InvalidArgs as i32;
+            }
+            self.open_argument = Some(request.argument.clone());
+        }
+        let started = self.start(&entry);
+        self.open_argument = None;
+        match started {
             Ok(()) => 0,
             Err(error) => {
                 println!("launcher: {} didn't start: {error:?}", entry.command);
@@ -1377,28 +1673,20 @@ impl Desktop<'_> {
         let until = Deadline::from_now(Duration::from_secs(10));
         self.services.as_mut()?.connect(service, protocol, ENDPOINT_RIGHTS, until).ok().map(|connection| connection.endpoint)
     }
-    fn settings_files(&mut self) -> Option<Directory> {
+    /// settingsd, which keeps the standing grants with the desktop's other settings.
+    fn settings(&mut self) -> Option<oscar_settingsd::client::Client> {
         let until = Deadline::from_now(Duration::from_secs(5));
-        let connection = self.services.as_mut()?.connect(FILES.1, PROTOCOL_FILES, ENDPOINT_RIGHTS, until).ok()?;
-        Directory::new(connection.endpoint).ok()
+        let connection = self.services.as_mut()?.connect(SETTINGS.1, SETTINGS.2, ENDPOINT_RIGHTS, until).ok()?;
+        Some(oscar_settingsd::client::Client::new(connection.endpoint))
     }
-    /// The user's standing grants file, if there is one.
+    /// The user's standing grants, a line each.
     fn permissions(&mut self) -> Option<String> {
-        let until = || Deadline::from_now(Duration::from_secs(5));
-        let mut files = self.settings_files()?;
-        let bytes = files.open(shell_grant::standing::PATH, open_flags::READ, until()).and_then(|mut file| file.read_to_end(shell_grant::standing::MAX_BYTES, until())).ok()?;
-        String::from_utf8(bytes).ok()
+        let lines = self.settings()?.grants(Deadline::from_now(Duration::from_secs(5))).ok()?;
+        Some(lines.join("\n"))
     }
     fn remember(&mut self, reach: &str) {
-        let until = || Deadline::from_now(Duration::from_secs(5));
-        let text = shell_grant::standing::allow(&self.permissions().unwrap_or_default(), reach);
-        let saved = self.settings_files().is_some_and(|mut files| {
-            let _ = files.create_directory(shell_grant::standing::DIRECTORY, until());
-            files
-                .open(shell_grant::standing::PATH, open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE, until())
-                .and_then(|mut file| file.write_all(0, text.as_bytes(), until()).and_then(|()| file.sync(until())))
-                .is_ok()
-        });
+        let line = format!("shell {reach} allow");
+        let saved = self.settings().is_some_and(|mut settings| settings.grant(&line, Deadline::from_now(Duration::from_secs(5))).is_ok());
         if !saved {
             println!("launcher: the standing grant for {reach} wasn't saved; it will be asked again");
         }
@@ -1487,6 +1775,12 @@ impl Desktop<'_> {
     fn heard(&mut self, message: &[u8]) -> bool {
         if message == LAUNCHER_HOT_KEY {
             self.pending_hot_key = true;
+        } else if let Some(count) = message.strip_prefix(LAUNCHER_SURFACES)
+            && let Ok(count) = <[u8; 4]>::try_from(count)
+        {
+            self.window_surfaces = Some(u32::from_le_bytes(count));
+        } else if message == LAUNCHER_ADJUSTS {
+            self.window_adjusts = true;
         } else if let Some(command) = message.strip_prefix(LAUNCHER_OPEN)
             && let Ok(command) = core::str::from_utf8(command)
         {
@@ -1532,6 +1826,13 @@ impl Desktop<'_> {
     }
 }
 
+/// A started process and the account it is charged to: its job (see the launcher's `jobs`).
+struct Job {
+    leader: Handle,
+    account: Handle,
+    program: String,
+}
+
 /// What a program that draws with Mesa needs, as the session gives its GPU window server.
 fn graphics_environment(b: &Bootstrap) -> Vec<String> {
     let mut environment: Vec<String> = [
@@ -1557,10 +1858,80 @@ fn browser_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+/// The image's fonts, given as one pack in its root (`fonts-pack`) so the bootstrap message carries one handle for all of them:
+/// each becomes a memory of its own, `file/NAME`, as if given one by one. Every app is given every font.
+fn unpack_fonts(b: &mut Bootstrap) {
+    let Some(pack) = ProgramPack::open(b, "fonts-pack") else { return };
+    for at in 0..pack.index.len() {
+        let name = format!("file/{}", pack.index[at].0);
+        if let Some(memory) = pack.copy(at) {
+            b.handles.push((name, memory));
+        }
+    }
+    println!("launcher: {} files from fonts-pack", pack.index.len());
+}
+
+/// A pack the image gives the launcher (desktop_graph.launcher_packs), mapped for the launcher's life: its files by name,
+/// and a memory of its own for each one asked for, made once.
+struct ProgramPack {
+    at: u64,
+    index: Vec<(String, usize, usize)>,
+    made: Vec<(String, Handle)>,
+}
+impl ProgramPack {
+    fn open(b: &Bootstrap, role: &str) -> Option<Self> {
+        let pack = b.handle(role)?;
+        let size = sys::mem_size(pack).ok()?;
+        let at = sys::vm_map(pack, 0, size, 0, dross_abi::vm::READ).ok()?;
+        // SAFETY: mapped just now for `size` bytes, read-only, and kept mapped for the launcher's life.
+        let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) };
+        let Some(files) = oscar_desktop::pack::unpack(bytes) else {
+            println!("launcher: {role} is not a pack");
+            let _ = sys::vm_unmap(at, size);
+            return None;
+        };
+        let index = files.iter().map(|(name, data)| (String::from(*name), data.as_ptr() as usize - at as usize, data.len())).collect();
+        Some(Self { at, index, made: Vec::new() })
+    }
+    fn empty() -> Self {
+        Self { at: 0, index: Vec::new(), made: Vec::new() }
+    }
+    fn has(&self, name: &str) -> bool {
+        self.index.iter().any(|(n, ..)| n == name)
+    }
+    /// A new memory holding file `at`.
+    fn copy(&self, at: usize) -> Option<Handle> {
+        let (_, offset, length) = &self.index[at];
+        let size = (*length as u64).next_multiple_of(4096).max(4096);
+        let memory = sys::mem_create(size, 0).ok()?;
+        let Ok(to) = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) else {
+            let _ = sys::close(memory);
+            return None;
+        };
+        // SAFETY: the pack stays mapped at `self.at` and holds `length` bytes at `offset`; the new mapping holds `size`.
+        unsafe { core::ptr::copy_nonoverlapping((self.at as usize + offset) as *const u8, to as *mut u8, *length) };
+        let _ = sys::vm_unmap(to, size);
+        Some(memory)
+    }
+    /// The memory for program `name`, made the first time it is asked for.
+    fn module(&mut self, name: &str) -> Option<Handle> {
+        if let Some((_, memory)) = self.made.iter().find(|(n, _)| n == name) {
+            return Some(*memory);
+        }
+        let at = self.index.iter().position(|(n, ..)| n == name)?;
+        let memory = self.copy(at)?;
+        self.made.push((String::from(name), memory));
+        Some(memory)
+    }
+}
+
 dross_rt::main!(main);
 fn main(bootstrap: Handle) -> i32 {
-    let b = Bootstrap::read(bootstrap).expect("bootstrap");
+    let mut b = Bootstrap::read(bootstrap).expect("bootstrap");
     let _ = sys::close(bootstrap);
+    unpack_fonts(&mut b);
+    let pack = ProgramPack::open(&b, "programs-pack").unwrap_or_else(ProgramPack::empty);
+    println!("launcher: {} programs in programs-pack", pack.index.len());
     let windowd = b.handle("windowd").expect("window server channel");
     let notify = sys::notify_create().expect("notification");
     sys::channel_bind(windowd, notify, 1 << WINDOW_SERVER_BIT).expect("bind window server");
@@ -1584,6 +1955,8 @@ fn main(bootstrap: Handle) -> i32 {
         pending_hot_key: false,
         pending_open: Vec::new(),
         published: Vec::new(),
+        window_surfaces: None,
+        window_adjusts: false,
         stopping: false,
         b: &b,
         grants,
@@ -1598,6 +1971,10 @@ fn main(bootstrap: Handle) -> i32 {
         tags,
         available: Vec::new(),
         running: Vec::new(),
+        named: Vec::new(),
+        jobs: Vec::new(),
+        open_argument: None,
+        pack,
         managed: Vec::new(),
         graphics_owned: Vec::new(),
         checked_exits: CheckedExits::default(),
@@ -1605,6 +1982,7 @@ fn main(bootstrap: Handle) -> i32 {
         hidden: String::new(),
         service: dross_rt::service::Service::from(&b),
         retired: Vec::new(),
+        shipped_source: None,
     };
     desktop.refresh();
     desktop.publish();

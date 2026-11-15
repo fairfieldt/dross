@@ -179,6 +179,18 @@ pub mod afk {
             }
             Ok(Self { offset, block, size })
         }
+        /// The layout, for an owner's restart handoff, and back: `shared` is the endpoint's buffer.
+        pub fn words(&self) -> [u64; 3] {
+            [self.offset as u64, self.block as u64, self.size as u64]
+        }
+        pub fn from_words(shared: &Shared, words: [u64; 3]) -> Result<Self, Error> {
+            let [offset, block, size] = words.map(|word| word as usize);
+            let fits = offset.checked_add(block.checked_mul(3).ok_or(Error::Bounds)?).and_then(|base| base.checked_add(size));
+            if block < QUEUE_HEADER || !block.is_power_of_two() || size < QUEUE_HEADER || size % block != 0 || fits.is_none_or(|end| end > shared.len()) {
+                return Err(Error::Bounds);
+            }
+            Ok(Self { offset, block, size })
+        }
         fn base(&self) -> usize {
             self.offset + self.block * 3
         }

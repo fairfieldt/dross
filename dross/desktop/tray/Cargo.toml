@@ -7,16 +7,19 @@ description = "The taskbar's status icons: Wi-Fi, battery and wired network, and
 
 [features]
 # The native program. The launcher starts it and hands the window server its private channel.
-native = ["dep:dross-abi", "dross-rt/runtime", "dep:oscar-ui-native", "dep:oscar-text-native"]
+native = ["dep:dross-abi", "dross-rt/runtime", "dep:oscar-ui-native", "dep:oscar-text-native", "dep:oscar-settingsd", "oscar-settingsd/client"]
 
 [dependencies]
 oscar-ui = { path = "../ui" }
 oscar-intl = { path = "../intl" }
 oscar-text = { path = "../text" }
 oscar-desktop = { path = "../core" }
+oscar-panels = { path = "../panels" }
+oscar-settingsd = { path = "../settingsd", optional = true }
 oscar-wifi-control = { path = "../../user/wifi-control" }
 powerd = { path = "../../user/powerd", default-features = false }
 audiod = { path = "../../user/audiod" }
+oscar-camera = { path = "../../user/camera" }
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi", optional = true }
 oscar-ui-native = { path = "../ui-native", optional = true }

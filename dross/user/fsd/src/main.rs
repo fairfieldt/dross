@@ -40,6 +40,10 @@ struct Disk {
     start: u64,
     len: u64,
     failed: bool,
+    /// The provider answered ESTALE: the window and disk this holds belong to a run of it that has gone.
+    stale: bool,
+    /// The channel to the provider has gone (a broker connection dies with the provider's run).
+    lost: bool,
     cache: cache::Cache,
     /// A flush is outstanding: the next command waits for it, and meanwhile fsd serves what needs no disk.
     flushing: bool,
@@ -52,11 +56,45 @@ struct Disk {
     commanded: u64,
 }
 
+/// What a refused mount needs to be explained, read only: the primary superblock and the first backups (4 KiB
+/// blocks: at blocks 32768, 98304, 163840 and 229376), their key fields and their bytes, and the first group
+/// descriptor block. Nothing is written.
+fn dump_superblocks(disk: &mut Disk) {
+    let le16 = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let le32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let hex = |b: &[u8]| b.iter().map(|x| alloc::format!("{x:02x}")).collect::<alloc::string::String>();
+    println!("dump: partition starts at byte {}, {} bytes long, device blocks of {}", disk.start, disk.len, disk.block_size);
+    for (name, offset) in [("primary", 1024u64), ("backup 32768", 32768 * 4096), ("backup 98304", 98304 * 4096),
+                           ("backup 163840", 163840 * 4096), ("backup 229376", 229376 * 4096)] {
+        let mut sb = [0u8; 1024];
+        match disk.start.checked_add(offset).map(|at| disk.read_disk(at, &mut sb)) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => { println!("dump: {name} at +{offset}: read error {e}"); continue; }
+            None => { println!("dump: {name} at +{offset}: past the device"); continue; }
+        }
+        println!("dump: {name} at +{offset}: magic {:#06x} uuid {} state {:#x} errors {:#x} log_block {} blocks {} \
+            free {} inodes {} mounts {} block_group {} compat {:#x} incompat {:#x} ro_compat {:#x} last_orphan {} \
+            journal_inode {} zero_bytes {}", le16(&sb, 56), hex(&sb[104..120]), le16(&sb, 58), le16(&sb, 60),
+            le32(&sb, 24), le32(&sb, 4), le32(&sb, 12), le32(&sb, 0), le16(&sb, 52), le16(&sb, 90), le32(&sb, 92),
+            le32(&sb, 96), le32(&sb, 100), le32(&sb, 232), le32(&sb, 224), sb.iter().filter(|&&x| x == 0).count());
+        for (row, chunk) in sb.chunks(64).enumerate() {
+            println!("dump: {name} {:04x}: {}", row * 64, hex(chunk));
+        }
+    }
+    let mut gd = [0u8; 256];
+    match disk.start.checked_add(4096).map(|at| disk.read_disk(at, &mut gd)) {
+        Some(Ok(())) => for (row, chunk) in gd.chunks(64).enumerate() { println!("dump: group descriptors {:04x}: {}", row * 64, hex(chunk)); },
+        _ => println!("dump: group descriptors: read error"),
+    }
+}
+
 impl Disk {
-    fn open(ch: Handle) -> Result<Disk, i64> {
+    /// INFO: the block size and count, and the provider's window, mapped, if it sent one: a provider sends its window
+    /// only to a client that doesn't hold it yet, so none means the one already held is still its window. The USB
+    /// driver may still be looking for the disk (no device: -19), so this asks again for 10 s.
+    fn info(ch: Handle) -> Result<(u64, u64, Option<&'static mut [u8]>), i64> {
         let mut reply = [0u8; 20];
         let mut hs = [Handle(0); 1];
-        // The USB driver may still be looking for the disk (no device: -19): ask again for 10 s.
         let mut tries = 0;
         let (n, nh, status) = loop {
             sys::channel_write(ch, &[0], &[]).map_err(|_| -5)?;
@@ -69,15 +107,22 @@ impl Disk {
             }
             let _ = sys::notify_wait(sys::notify_create().map_err(|_| -5)?, sys::after_ms(200));
         };
-        if status < 0 || n < 20 || nh != 1 {
+        if status < 0 || n < 20 || nh > 1 {
             return Err(if status < 0 { status } else { -5 });
         }
         let block_size = u32::from_le_bytes(reply[8..12].try_into().unwrap()) as u64;
         let blocks = u64::from_le_bytes(reply[12..20].try_into().unwrap());
+        if nh == 0 {
+            return Ok((block_size, blocks, None));
+        }
         let size = sys::mem_size(hs[0]).map_err(|_| -5)?;
         let at = sys::vm_map(hs[0], 0, size, 0, vm::READ | vm::WRITE).map_err(|_| -12)?;
-        // SAFETY: a mapping of the device's window that stays for the life of the program.
-        let window = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, size as usize) };
+        // SAFETY: a mapping of the device's window, unmapped only by `refresh`, which drops every use of it first.
+        Ok((block_size, blocks, Some(unsafe { core::slice::from_raw_parts_mut(at as *mut u8, size as usize) })))
+    }
+    fn open(ch: Handle) -> Result<Disk, i64> {
+        let (block_size, blocks, window) = Self::info(ch)?;
+        let window = window.ok_or(-5)?;
         Ok(Disk {
             ch,
             window,
@@ -87,6 +132,8 @@ impl Disk {
             start: 0,
             len: block_size.checked_mul(blocks).ok_or(-22)?,
             failed: false,
+            stale: false,
+            lost: false,
             cache: cache::Cache::new(),
             flushing: false,
             flushes: 0,
@@ -95,7 +142,28 @@ impl Disk {
             commanded: 0,
         })
     }
-
+    /// A new run of the provider (its generation changed, or it answered ESTALE): ask it for its window again and use
+    /// only what it says, dropping everything read before (DRIVER-RESTART.md, "Clients reconnect"). A provider that
+    /// handed its window over to the new run sends none, and the window held stays; one that couldn't sends a new
+    /// one, which replaces it, so nothing is ever written from the old run's. The disk must be the same size.
+    fn refresh(&mut self) -> Result<(), i64> {
+        let _ = self.settle();
+        let (block_size, blocks, window) = Self::info(self.ch)?;
+        if (block_size, blocks) != (self.block_size, self.blocks) {
+            if let Some(window) = window {
+                let _ = sys::vm_unmap(window.as_ptr() as u64, window.len() as u64);
+            }
+            return Err(-19);
+        }
+        if let Some(window) = window {
+            let old = core::mem::replace(&mut self.window, window);
+            let _ = sys::vm_unmap(old.as_ptr() as u64, old.len() as u64);
+        }
+        self.cached = None;
+        self.cache = cache::Cache::new();
+        self.stale = false;
+        Ok(())
+    }
     /// Bytes from the disk (not the partition) at `at`.
     fn read_disk(&mut self, mut at: u64, mut dst: &mut [u8]) -> Result<(), i64> {
         let per_window = self.window.len() as u64 / self.block_size;
@@ -123,6 +191,7 @@ impl Disk {
                         .map_err(|_| -5)?;
                     let status = i64::from_le_bytes(reply);
                     if status < 0 {
+                        self.stale |= status == ESTALE;
                         return Err(status);
                     }
                     self.cached = Some((lba, count));
@@ -139,7 +208,89 @@ impl Disk {
     }
 
     /// Picks the partition: number `want` (from 1), else the first Linux filesystem; the whole disk without GPT.
-    fn partition(&mut self, want: Option<u64>) -> Result<(), i64> {
+    /// `%label=NAME`: the one partition of Linux filesystem type whose ext4 volume name is NAME (the whole disk if it
+    /// has no GPT). None or more than one is refused. `want` and `want_guid`, if given, must match it too. Every
+    /// candidate is logged, and why the one taken was taken.
+    fn by_label(&mut self, label: &str, want: Option<u64>, want_guid: Option<&str>) -> Result<(), i64> {
+        let named = |disk: &mut Disk, start: u64| -> Option<(alloc::string::String, [u8; 16])> {
+            let mut sb = [0u8; 1024];
+            disk.read_disk(start.checked_add(1024)?, &mut sb).ok()?;
+            if sb[56..58] != [0x53, 0xef] {
+                return None;
+            }
+            let name = &sb[120..136];
+            let end = name.iter().position(|&b| b == 0).unwrap_or(16);
+            Some((alloc::string::String::from_utf8_lossy(&name[..end]).into_owned(), sb[104..120].try_into().unwrap()))
+        };
+        let hex = |b: &[u8]| b.iter().map(|x| alloc::format!("{x:02x}")).collect::<alloc::string::String>();
+        let mut header = alloc::vec![0u8; 92];
+        self.read_disk(self.block_size, &mut header)?;
+        if &header[..8] != b"EFI PART" {
+            return match named(self, 0) {
+                Some((name, uuid)) if name == label && want.is_none() => {
+                    println!("disk: no GPT; the whole disk is ext4 '{name}' {}: taken by %label", hex(&uuid));
+                    Ok(())
+                }
+                found => {
+                    println!("disk: no GPT, and the whole disk is {}: not %label={label}",
+                        found.map_or(alloc::string::String::from("not ext4"), |(name, _)| alloc::format!("ext4 '{name}'")));
+                    Err(-2)
+                }
+            };
+        }
+        let entries = u64::from_le_bytes(header[72..80].try_into().unwrap());
+        let count = u32::from_le_bytes(header[80..84].try_into().unwrap()) as u64;
+        let size = u32::from_le_bytes(header[84..88].try_into().unwrap()) as u64;
+        if !(128..=4096).contains(&size) || !size.is_multiple_of(128) {
+            return Err(-22);
+        }
+        let entries_at = entries.checked_mul(self.block_size).ok_or(-22)?;
+        let mut e = alloc::vec![0u8; size as usize];
+        let mut chosen = alloc::vec::Vec::new();
+        for i in 0..count.min(128) {
+            self.read_disk(entries_at.checked_add(i * size).ok_or(-22)?, &mut e)?;
+            if e[..16].iter().all(|&b| b == 0) {
+                continue;
+            }
+            let (first, last) = (u64::from_le_bytes(e[32..40].try_into().unwrap()), u64::from_le_bytes(e[40..48].try_into().unwrap()));
+            let unique = guid_text(&e[16..32]);
+            if e[..16] != LINUX_FS || first > last || last >= self.blocks {
+                println!("disk: partition {} (type {}, GUID {unique}): not a Linux filesystem partition", i + 1, guid_text(&e[..16]));
+                continue;
+            }
+            let start = first.checked_mul(self.block_size).ok_or(-22)?;
+            let found = named(self, start);
+            let wanted = found.as_ref().is_some_and(|(name, _)| name == label)
+                && want.is_none_or(|n| n == i + 1)
+                && want_guid.is_none_or(|guid| guid.eq_ignore_ascii_case(&unique));
+            println!("disk: partition {} (GUID {unique}, {} MiB): {}{}", i + 1, (last - first + 1) * self.block_size >> 20,
+                found.as_ref().map_or(alloc::string::String::from("not ext4"), |(name, uuid)| alloc::format!("ext4 '{name}' {}", hex(uuid))),
+                if wanted { ", matches" } else { "" });
+            if wanted {
+                chosen.push((i + 1, start, (last - first + 1).checked_mul(self.block_size).ok_or(-22)?));
+            }
+        }
+        match chosen[..] {
+            [(n, start, len)] => {
+                self.start = start;
+                self.len = len;
+                println!("disk: partition {n} taken: the one Linux filesystem partition labelled {label}{}{}",
+                    want.map_or(alloc::string::String::new(), |n| alloc::format!(", partition {n} as pinned")),
+                    want_guid.map_or(alloc::string::String::new(), |g| alloc::format!(", GUID {g} as pinned")));
+                Ok(())
+            }
+            [] => {
+                println!("disk: no Linux filesystem partition labelled {label} (with the pins given): refused");
+                Err(-2)
+            }
+            _ => {
+                println!("disk: {} partitions labelled {label}: refused, as which is meant can't be told", chosen.len());
+                Err(-17)
+            }
+        }
+    }
+    /// `want_guid` (the entry's unique GUID, as GPT tools print it) must match the chosen entry, if given.
+    fn partition(&mut self, want: Option<u64>, want_guid: Option<&str>) -> Result<(), i64> {
         let mut header = alloc::vec![0u8; 92];
         self.read_disk(self.block_size, &mut header)?;
         if &header[..8] != b"EFI PART" {
@@ -171,7 +322,12 @@ impl Disk {
                 }
                 self.start = first.checked_mul(self.block_size).ok_or(-22)?;
                 self.len = (last - first + 1).checked_mul(self.block_size).ok_or(-22)?;
-                println!("partition {}: {} MiB", i + 1, self.len >> 20);
+                let (kind, unique) = (guid_text(&e[..16]), guid_text(&e[16..32]));
+                println!("partition {}: {} MiB, type {kind}, GUID {unique}", i + 1, self.len >> 20);
+                if want_guid.is_some_and(|want| !want.eq_ignore_ascii_case(&unique)) {
+                    println!("partition {}: not the partition %partition-guid names", i + 1);
+                    return Err(-2);
+                }
                 return Ok(());
             }
         }
@@ -180,13 +336,25 @@ impl Disk {
 }
 
 static DISK: AtomicPtr<Disk> = AtomicPtr::new(core::ptr::null_mut());
+/// A provider's answer to a request made with the window or disk of a run of it that has gone.
+const ESTALE: i64 = -116;
 impl Disk {
     /// How many times this disk has come up, for a server that can lose it and get it back.
     fn generation(&mut self) -> Option<u64> {
         let _ = self.settle();
-        sys::channel_write(self.ch, &[4], &[]).ok()?;
+        let gone = |e: dross_rt::Error| dross_rt::reconnect::lost(e);
+        if let Err(error) = sys::channel_write(self.ch, &[4], &[]) {
+            self.lost |= gone(error);
+            return None;
+        }
         let mut reply = [0u8; 16];
-        let (n, _) = sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER).ok()?;
+        let (n, _) = match sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER) {
+            Ok(read) => read,
+            Err(error) => {
+                self.lost |= gone(error);
+                return None;
+            }
+        };
         (n == 16 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0)
             .then(|| u64::from_le_bytes(reply[8..].try_into().unwrap()))
     }
@@ -226,6 +394,7 @@ impl Disk {
     fn flush_done(&mut self, framed: bool, reply: [u8; 8]) -> Result<(), i64> {
         self.flush_ended = sys::clock();
         let status = if framed { i64::from_le_bytes(reply) } else { -5 };
+        self.stale |= status == ESTALE;
         if status < 0 {
             unsafe { lwext4::oscar_flush_failed(-status as i32) };
             return Err(-status);
@@ -249,6 +418,7 @@ impl Disk {
             return Err(5);
         }
         let e = i64::from_le_bytes(reply);
+        self.stale |= e == ESTALE;
         if e < 0 { Err(-e) } else { Ok(()) }
     }
     fn blocks(
@@ -429,6 +599,12 @@ unsafe extern "C" fn fsd_integrity(file: *const core::ffi::c_char, line: u32) {
     println!("metadata checksum failed at {}:{}", file, line);
 }
 /// A filesystem UUID in its text form, as the superblock stores it.
+/// A GPT GUID as tools print it: the first three fields little-endian.
+fn guid_text(b: &[u8]) -> alloc::string::String {
+    alloc::format!("{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15])
+}
+
 fn parse_uuid(text: &str) -> Option<[u8; 16]> {
     let digits: Vec<u8> = text.bytes().filter(|b| *b != b'-').collect();
     if digits.len() != 32 {
@@ -1506,35 +1682,38 @@ fn close_client(client: Client, mapped: &mut [Mapped]) -> i64 {
 }
 /// The block device through the broker: `disk-view` is a view whose rules name `%block-service`. The provider gives
 /// every connection a fresh channel, so an fsd started again finds the disk again. It may still be registering when
-/// this starts, so the connection is tried for a few seconds.
-fn connect_block(b: &Bootstrap) -> Option<Handle> {
-    use dross_rt::deadline::{Deadline, Duration};
+/// this starts, so the connection is tried for a few seconds. The view is kept: when the provider restarts, the
+/// channel dies with its run, and fsd connects again through it (DRIVER-RESTART.md, "Clients reconnect").
+fn connect_block(b: &Bootstrap) -> Option<(Handle, dross_rt::reconnect::Provider)> {
+    use dross_rt::deadline::Duration;
     use dross_rt::owned::OwnedHandle;
     use dross_rt::protocol::{directory, schema};
+    use dross_rt::reconnect::{Policy, Provider};
     let (view, name) = (b.handle("disk-view")?, b.value("block-service")?);
+    // Resumed: an fsd restarted as a service uses the view an earlier run did.
     // SAFETY: the bootstrap handed this process the handle; nothing else owns it.
-    let mut directory = directory::Client::new(unsafe { OwnedHandle::from_raw(view) });
-    let give_up = sys::after_ms(10_000);
-    loop {
-        match directory.connect(name, schema::PROTOCOL_BLOCK, directory::ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(3))) {
-            Ok(connection) => {
-                println!("disk: connected to {name}");
-                // The view stays open: this process may want to connect again.
-                core::mem::forget(directory);
-                return Some(connection.endpoint.into_raw());
-            }
-            Err(e) if sys::clock() >= give_up => {
-                println!("disk: {name}: {e:?}");
-                return None;
-            }
-            Err(_) => dross_rt::thread::sleep(Duration::from_millis(200)),
+    let view = directory::Client::resumed(unsafe { OwnedHandle::from_raw(view) });
+    let policy = Policy { total: Duration::from_secs(10), ..Policy::default() };
+    let mut provider = Provider::new(view, name, schema::PROTOCOL_BLOCK, directory::ENDPOINT_RIGHTS, policy);
+    match provider.connect() {
+        Ok(reached) => {
+            println!("disk: connected to {name}");
+            Some((reached.endpoint.into_raw(), provider))
+        }
+        Err(e) => {
+            println!("disk: {name}: {e:?}");
+            None
         }
     }
 }
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
     // At least one way in: the kernel's mount, `service`, or `files` or the broker's `services` for native programs.
-    let (Some(block), service, files) = (b.handle("block").or_else(|| connect_block(&b)), b.handle("service"), b.handle("files")) else {
+    let (block, mut provider) = match b.handle("block") {
+        Some(block) => (Some(block), None),
+        None => connect_block(&b).map_or((None, None), |(block, provider)| (Some(block), Some(provider))),
+    };
+    let (Some(block), service, files) = (block, b.handle("service"), b.handle("files")) else {
         return 1;
     };
     if service.is_none() && files.is_none() && b.handle("services").is_none() {
@@ -1547,7 +1726,11 @@ fn main(boot: Handle) -> i32 {
             return 1;
         }
     };
-    if let Err(e) = disk.partition(b.value_u64("partition")) {
+    let chosen = match b.value("label") {
+        Some(label) => disk.by_label(label, b.value_u64("partition"), b.value("partition-guid")),
+        None => disk.partition(b.value_u64("partition"), b.value("partition-guid")),
+    };
+    if let Err(e) = chosen {
         println!("partition: {e}");
         return 1;
     }
@@ -1555,13 +1738,56 @@ fn main(boot: Handle) -> i32 {
         return 1;
     }
     // `%format=1` makes a new filesystem on a writable device that has none, with the expected `%uuid`; a device
-    // with any filesystem on it is refused by oscar_format itself.
+    // with any filesystem on it is refused by oscar_format itself. `%replace=UUID` formats over the one ext4
+    // filesystem with that UUID (in the primary superblock, or the first backup if the primary is damaged), and over
+    // nothing else: for a data disk its owner has given up, said in the log before anything is written.
+    let replace = b.value("replace").and_then(parse_uuid);
     if b.value("format") == Some("1") {
         let mut superblock = [0u8; 1024];
         if disk.start.checked_add(1024).is_none_or(|at| disk.read_disk(at, &mut superblock).is_err()) {
             return 1;
         }
-        if superblock[56..58] != [0x53, 0xef] {
+        let ext4 = |sb: &[u8]| sb[56..58] == [0x53, 0xef];
+        let hex = |b: &[u8]| b.iter().map(|x| alloc::format!("{x:02x}")).collect::<alloc::string::String>();
+        // Already the filesystem this would make: a later boot of the same image formats nothing.
+        let made = b.value("uuid").and_then(parse_uuid).is_some_and(|uuid| ext4(&superblock) && superblock[104..120] == uuid);
+        if made {
+            println!("format: the device already holds the filesystem %uuid names; nothing to format");
+        } else if let Some(replace) = replace {
+            // 4 KiB blocks: group 1's backup at block 32768.
+            let mut backup = [0u8; 1024];
+            let backup_at = disk.start + 32768 * 4096 + 0;
+            let backup_ok = backup_at + 1024 <= disk.start + disk.len && disk.read_disk(backup_at, &mut backup).is_ok();
+            let primary = ext4(&superblock).then(|| superblock[104..120].to_vec());
+            let second = (backup_ok && ext4(&backup)).then(|| backup[104..120].to_vec());
+            println!("format: %replace={}: primary superblock {}, backup at block 32768 {}", hex(&replace),
+                primary.as_ref().map_or(alloc::format!("not ext4 (magic {:#06x})", u16::from_le_bytes([superblock[56], superblock[57]])),
+                    |uuid| alloc::format!("ext4 {}", hex(uuid))),
+                second.as_ref().map_or(alloc::string::String::from("not ext4"), |uuid| alloc::format!("ext4 {}", hex(uuid))));
+            if primary.as_deref().or(second.as_deref()) != Some(&replace[..]) {
+                println!("format: that is not the filesystem %replace names; not formatting");
+                return 1;
+            }
+        }
+        if made {
+        } else if ext4(&superblock) && replace.is_none() {
+            println!("format: the device already holds ext4; not formatting");
+        } else {
+            // What the device holds before anything is written, for the log: oscar_format refuses these same
+            // signatures, so a write only ever follows a line saying there were none.
+            let mut head = [0u8; 4096];
+            if disk.read_disk(disk.start, &mut head).is_err() {
+                return 1;
+            }
+            let found = if &head[32..36] == b"NXSB" || &head[32..36] == b"APSB" {
+                "an APFS signature"
+            } else if head[1024] == b'H' && (head[1025] == b'+' || head[1025] == b'X') {
+                "an HFS+ signature"
+            } else {
+                "no ext4, APFS or HFS+ signature"
+            };
+            println!("format: device of {} blocks of {} bytes; its first 4 KiB hold {found} ({} of 4096 bytes nonzero)",
+                disk.len / disk.block_size as u64, disk.block_size, head.iter().filter(|&&byte| byte != 0).count());
             let Some(uuid) = b.value("uuid").and_then(parse_uuid) else {
                 println!("format: needs %uuid");
                 return 1;
@@ -1570,13 +1796,20 @@ fn main(boot: Handle) -> i32 {
                 println!("format: needs %writable=1");
                 return 1;
             }
-            let label = b"dross-data\0";
+            // DROSSDATA, so `%label=DROSSDATA` finds a data disk fsd made; the internal system disk names its own.
+            let mut label = alloc::vec::Vec::from(b.value("format-label").unwrap_or("DROSSDATA").as_bytes());
+            label.truncate(15);
+            label.push(0);
             let (block_size, blocks) = (disk.block_size, disk.len / disk.block_size as u64);
             DISK.store(&mut disk as *mut Disk, Ordering::Relaxed);
-            let result = check(unsafe { lwext4::oscar_format(block_size as u32, blocks, label.as_ptr().cast(), uuid.as_ptr()) });
+            let result = check(unsafe {
+                lwext4::oscar_format(block_size as u32, blocks, label.as_ptr().cast(), uuid.as_ptr(), replace.is_some() as i32)
+            });
             DISK.store(core::ptr::null_mut(), Ordering::Relaxed);
             match result {
-                Ok(()) => println!("format: new ext4 filesystem 'dross-data' on {} blocks", blocks),
+                Ok(()) => println!("format: new ext4 filesystem '{}' {} on {} blocks{}",
+                    alloc::string::String::from_utf8_lossy(&label[..label.len() - 1]), hex(&uuid), blocks,
+                    if replace.is_some() { ", replacing the one %replace named" } else { "" }),
                 Err(e) => {
                     println!("format: {e}");
                     return 1;
@@ -1596,6 +1829,7 @@ fn main(boot: Handle) -> i32 {
             || superblock[104..120] != uuid
         {
             println!("filesystem UUID mismatch");
+            dump_superblocks(&mut disk);
             return 1;
         }
     }
@@ -1612,6 +1846,7 @@ fn main(boot: Handle) -> i32 {
     // Read-only remains the default. Writable mounts must be requested explicitly.
     let readonly = b.value("writable") != Some("1");
     let mut generation = disk.generation();
+    let mut refresh_refused = false;
     let disk = Box::into_raw(Box::new(disk));
     DISK.store(disk, Ordering::Relaxed);
     if let Err(e) =
@@ -1637,9 +1872,13 @@ fn main(boot: Handle) -> i32 {
         link_layout(links, readonly);
     }
     let root = |name: &str| b.value(name).map(resolved_root);
-    let (files_root, programs_root, source_root, assets_root, wifi_root) =
-        (root("files-root"), root("programs-root"), root("source-root"), root("assets-root"), root("wifi-root"));
-    let mut native = match native::start(files, b.handle("services"), files_root.as_deref().unwrap_or("/"), programs_root.as_deref(), source_root.as_deref(), assets_root.as_deref(), b.value("assets-only") == Some("1"), !readonly, wifi_root.as_deref(), ready) {
+    let (files_root, programs_root, source_root, assets_root) =
+        (root("files-root"), root("programs-root"), root("source-root"), root("assets-root"));
+    // Private stores, each its owner's alone: Wi-Fi's saved networks, Bluetooth's paired devices and settingsd's settings.
+    let private: Vec<(&'static str, String)> =
+        [("wifi", "wifi-root"), ("bluetooth", "bluetooth-root"), ("settings", "settings-root")].into_iter().filter_map(|(service, value)| Some((service, root(value)?))).collect();
+    let private: Vec<(&'static str, &str)> = private.iter().map(|(service, path)| (*service, path.as_str())).collect();
+    let mut native = match native::start(files, b.handle("services"), files_root.as_deref().unwrap_or("/"), programs_root.as_deref(), source_root.as_deref(), assets_root.as_deref(), b.value("assets-only") == Some("1"), !readonly, &private, b.value("private-only") == Some("1"), ready) {
         Ok(native) => native,
         Err(e) => {
             println!("{e}");
@@ -2010,19 +2249,58 @@ fn main(boot: Handle) -> i32 {
                 (false, true) => checkpoint_at,
                 (true, true) => commit_at.min(checkpoint_at),
             };
-            // After an error, watch for the disk having left and come back: the error then needs no reboot.
-            let failing = generation.is_some() && unsafe { lwext4::oscar_error() } != 0;
+            // After an error, watch for the disk having left and come back, or for a new run of its provider (a new
+            // generation, or ESTALE): fsd then maps the provider's window again and mounts afresh, with no reboot.
+            // ESTALE alone is enough: a file-data read that gets it sets no ext4 error (adapter.c dev_read), and with
+            // the metadata cached nothing else would (hallow, usb-crash-274).
+            // SAFETY: as in fsd_blocks, this thread is the disk's one user.
+            let failing = unsafe { (*disk).stale }
+                || (unsafe { lwext4::oscar_error() } != 0 && (generation.is_some() || provider.is_some()));
             if failing {
-                // SAFETY: as in fsd_blocks, this thread is the disk's one user.
+                // SAFETY: as above.
                 let disk = unsafe { &mut *disk };
                 let _ = disk.settle();
-                if let Some(now) = disk.generation().filter(|&now| Some(now) != generation) {
-                    generation = Some(now);
-                    disk.failed = false;
-                    disk.cached = None;
-                    match check(unsafe { lwext4::oscar_remount(block_size as u32, blocks, readonly as i32) }) {
-                        Ok(()) => println!("the disk came back: mounted again"),
-                        Err(e) => println!("the disk came back: mount failed: {e}"),
+                let mut now = disk.generation();
+                // A broker connection that died with its provider's run: connect again through the view, then ask the
+                // new run for its window and mount afresh as for any new run.
+                if disk.lost && let Some(provider) = provider.as_mut() {
+                    match provider.connect() {
+                        Ok(reached) => {
+                            let _ = sys::close(disk.ch);
+                            disk.ch = reached.endpoint.into_raw();
+                            disk.lost = false;
+                            disk.flushing = false;
+                            disk.stale = true;
+                            let _ = sys::channel_bind(disk.ch, ready, 1);
+                            println!("the disk's provider restarted: connected again (instance {})", reached.instance);
+                            now = disk.generation();
+                        }
+                        Err(e) => {
+                            println!("the disk's provider is gone and didn't come back ({e:?}): staying failed");
+                            disk.lost = false;
+                        }
+                    }
+                }
+                if disk.stale || (now.is_some() && now != generation) {
+                    match disk.refresh() {
+                        Ok(()) => {
+                            generation = disk.generation();
+                            disk.failed = false;
+                            refresh_refused = false;
+                            match check(unsafe { lwext4::oscar_remount(block_size as u32, blocks, readonly as i32) }) {
+                                Ok(()) => println!("the disk came back (generation {generation:?}): window asked for again, mounted again"),
+                                Err(e) => println!("the disk came back (generation {generation:?}): mount failed: {e}"),
+                            }
+                        }
+                        Err(e) => {
+                            if !refresh_refused {
+                                println!("the disk's provider changed and refuses a new window ({e}): staying failed");
+                                refresh_refused = true;
+                            }
+                            // Ask again only when the provider says something new.
+                            disk.stale = false;
+                            generation = now.or(generation);
+                        }
                     }
                 }
             }
