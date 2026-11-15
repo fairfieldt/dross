@@ -6,11 +6,12 @@
 //!   LUN 5's NV snapshot sealed as RMTFS backing, which this process must publish since it holds the UFS lease and
 //!   domain, sent to phone-modemd to start the modem with,
 //! - `storage/survey`, every LUN's GPT as text, for the `ufs-survey` tool,
-//!
-//! and marks the boot slot successful once init says the boot is good (`@bootgood`, `%boot-slot`).
+//! - `storage/boot-slot`, the one write outside `userdata`: boot_<slot>'s successful bit on LUN 4
+//!   (probe::slot_update), for the slot the bootloader booted (`%boot-slot`) and no other. The boot-slots service
+//!   asks for it once init says the boot is good.
 //!
 //! ```text
-//! service ufsd @storage-admin=ADMIN @bootgood=bootgood %boot-slot=$qcom-slot
+//! service ufsd @storage-admin=ADMIN %boot-slot=$qcom-slot
 //!   @resource/qcom-ufs-power=... @resource/qcom-ufs-regs=... @resource/qcom-ufs-dma=... %qcom-ufs-dma-group=...
 //!   %qcom-ufs-dma-granule=4096 @resource/qcom-rmtfs-publisher=... %qcom-rmtfs-publisher-schema=1
 //!   %qcom-rmtfs-snapshot-bytes=6422528
@@ -48,6 +49,7 @@ use dross_rt::{
 pub const USERDATA: &str = "block/userdata";
 pub const MODEM: &str = "block/modem";
 pub const SURVEY: &str = "storage/survey";
+pub const BOOT_SLOT: &str = "storage/boot-slot";
 /// `storage/survey` replies: a chunk of the report, then the end with its status (0 complete, 1 partial, -5 UFS
 /// unusable).
 pub const SURVEY_TEXT: u8 = b'T';
@@ -292,33 +294,48 @@ fn serve_survey(owner: &Lock, channel: Handle) {
     }
 }
 
-/// Waits on `channel` (init's `send bootgood good`, once the shell is up and the disk has been waited for) and marks
-/// `slot` successful, as Android's boot control HAL does, so the bootloader stops counting its retries down.
-fn mark_when_good(owner: Lock, channel: Handle, slot: char) {
-    spawn("slot", move || {
-        let mut word = [0u8; 16];
-        match sys::channel_read(channel, &mut word, &mut [], u64::MAX) {
-            Ok((n, _)) if &word[..n] == b"good" => {}
-            other => return println!("ufsd: slot {slot}: no word that the boot is good ({other:?}); not marked"),
+/// `storage/boot-slot`: one byte, the slot to mark successful, which must be `slot`, the one the bootloader booted.
+/// The reply is the status (0, -1 for another slot, -5 when UFS can't be used, -22 when slot_update refused), then
+/// boot_<slot>'s attributes before and after and the blocks written, as u64s. Marking a marked slot writes nothing.
+fn serve_boot_slot(owner: &Lock, slot: Option<char>, channel: Handle) {
+    let mut request = [0u8; 16];
+    while let Ok((n, _)) = sys::channel_read(channel, &mut request, &mut [], dross_rt::FOREVER) {
+        let asked = (n == 1).then(|| request[0] as char);
+        let mut reply = [0u8; 32];
+        let status: i64 = match (asked, slot) {
+            (Some(asked), Some(slot)) if asked == slot => match owner.lock().0.mark_slot(slot) {
+                None => {
+                    println!("ufsd: slot {slot}: UFS can't be used; not marked");
+                    -5
+                }
+                Some(Ok(m)) => {
+                    if m.written == 0 {
+                        println!("ufsd: slot {slot} already marked successful (boot_{slot} attributes {:#018x}, retries left {})",
+                            m.after, crate::slot_mark::retries(m.after));
+                    } else {
+                        println!("ufsd: slot {slot} marked successful: boot_{slot} attributes {:#018x} -> {:#018x}, retries left {}, {} blocks written and read back",
+                            m.before, m.after, crate::slot_mark::retries(m.after), m.written);
+                    }
+                    reply[8..16].copy_from_slice(&m.before.to_le_bytes());
+                    reply[16..24].copy_from_slice(&m.after.to_le_bytes());
+                    reply[24..32].copy_from_slice(&(m.written as u64).to_le_bytes());
+                    0
+                }
+                Some(Err(e)) => {
+                    println!("ufsd: slot {slot} not marked: {e:?}");
+                    -22
+                }
+            },
+            (asked, slot) => {
+                println!("ufsd: slot {asked:?} asked to be marked; this boot's is {slot:?}; refused");
+                -1
+            }
+        };
+        reply[..8].copy_from_slice(&status.to_le_bytes());
+        if sys::channel_write(channel, &reply, &[]).is_err() {
+            return;
         }
-        let marked = owner.lock().0.mark_slot(slot);
-        match marked {
-            None => println!("ufsd: slot {slot}: UFS can't be used; not marked"),
-            Some(Ok(m)) if m.written == 0 => println!(
-                "ufsd: slot {slot} already marked successful (boot_{slot} attributes {:#018x}, retries left {})",
-                m.after,
-                crate::slot_mark::retries(m.after)
-            ),
-            Some(Ok(m)) => println!(
-                "ufsd: slot {slot} marked successful: boot_{slot} attributes {:#018x} -> {:#018x}, retries left {}, {} blocks written and read back",
-                m.before,
-                m.after,
-                crate::slot_mark::retries(m.after),
-                m.written
-            ),
-            Some(Err(e)) => println!("ufsd: slot {slot} not marked: {e:?}"),
-        }
-    })
+    }
 }
 
 pub fn run(boot: Bootstrap) -> i32 {
@@ -379,15 +396,20 @@ pub fn run(boot: Bootstrap) -> i32 {
         let owner = owner.clone();
         provide(SURVEY, provider, move |channel| serve_survey(&owner, channel));
     }
+    let slot = match boot.value("boot-slot") {
+        Some("a") => Some('a'),
+        Some("b") => Some('b'),
+        other => {
+            println!("ufsd: boot slot {other:?} unknown; no slot will be marked successful");
+            None
+        }
+    };
+    if let Some(provider) = register(&mut directory, BOOT_SLOT, schema::PROTOCOL_BOOT_SLOT) {
+        let owner = owner.clone();
+        provide(BOOT_SLOT, provider, move |channel| serve_boot_slot(&owner, slot, channel));
+    }
     // The admin connection stays open for as long as the services exist.
     core::mem::forget(directory);
-
-    match (boot.handle("bootgood"), boot.value("boot-slot")) {
-        (Some(channel), Some("a")) => mark_when_good(owner.clone(), channel, 'a'),
-        (Some(channel), Some("b")) => mark_when_good(owner.clone(), channel, 'b'),
-        (Some(_), slot) => println!("ufsd: boot slot {slot:?} unknown; it won't be marked successful"),
-        (None, _) => {}
-    }
 
     // Until init asks this run to stop. A `native` line is never asked: it serves until the device restarts.
     let mut word = [0u8; 8];

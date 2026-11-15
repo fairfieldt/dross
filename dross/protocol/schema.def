@@ -156,6 +156,11 @@ ORDINAL BLOCK INFO 0
 ORDINAL BLOCK READ 1
 ORDINAL BLOCK WRITE 2
 ORDINAL BLOCK FLUSH 3
+# ufsd's GPT survey on the phones (user/ufsd/src/phone.rs): every LUN's GPT as text, read-only; its own framing.
+PROTOCOL STORAGE_SURVEY 0x59565253 1
+# ufsd's boot slot mark (user/ufsd/src/phone.rs): the booted slot's successful bit, asked for by boot-slots; its own
+# framing.
+PROTOCOL BOOT_SLOT 0x544f4c53 1
 # Shared power policy; platform backends retain raw hardware ownership.
 PROTOCOL POWER 0x5257504f 1
 ORDINAL POWER DESCRIBE 0
