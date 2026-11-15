@@ -205,6 +205,11 @@ impl Receiver {
         }
     }
 
+    /// The epoch of the worker run being received, once its first record has been accepted.
+    pub fn epoch(&self) -> Option<u64> {
+        (self.last != 0).then_some(self.epoch)
+    }
+
     /// The last slider state accepted.
     pub fn slider(&self) -> Option<SliderState> {
         self.slider

@@ -20,7 +20,10 @@ UART_SEND/RECV stay inside one FIFO per call; and
 that a transmit that never finishes is cancelled by UART_SEND's flush, after
 which the 2400 line and the power-off byte still go; and that an acquisition whose guard
 borrow meets another guarded operation in flight is refused ShouldWait with no write and no
-quarantine, and succeeds when asked again (bt-guard-busy). The native AOP mapping boundary is
+quarantine, and succeeds when asked again (bt-guard-busy). A USB or Bluetooth lease whose holder has
+stopped passes, with no write, to the next process presenting the grant, and the attached Bluetooth port with it;
+a live holder's lease never does, nor a stopped modem holder's (usb-restart, bt-restart, mss-holder-stopped).
+The native AOP mapping boundary is
 redirected to this instrumented address map; no host physical mapping exists.
 No hardware power authority is published and no physical operation occurs.
 """
@@ -33,7 +36,7 @@ shim=out.parent/(out.name+'-platform');(shim/'src').mkdir(parents=True,exist_ok=
 (shim/'Cargo.toml').write_text('[package]\nname="power-platform-shim"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nreal-platform={package="qcom-platform",path='+json.dumps(str(root/'dross/user/qcom-platform'))+'}\n')
 (shim/'src/lib.rs').write_text('#![no_std]\npub use real_platform::*;\n#[path='+json.dumps(str(root/'dross/user/qcom-platform/src/mss.rs'))+'] pub mod mss;\n')
 (out/'Cargo.toml').write_text('[package]\nname="kernel-power-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="=0.1.5"\nreal-abi={package="dross-abi",path='+json.dumps(str(root/'dross/abi'))+'}\nqcom-mss={path='+json.dumps(str(root/'driver/qcom-mss'))+'}\nqcom-audio={path='+json.dumps(str(root/'driver/qcom-audio'))+'}\nqcom-geni={path='+json.dumps(str(root/'driver/qcom-geni'))+'}\nqcom-platform={package="power-platform-shim",path='+json.dumps(str(shim))+'}\n[lib]\npath="lib.rs"\n')
-for name in ['qcom_power','qcom_mss_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_usb_power','qcom_bt_uart']:
+for name in ['qcom_power','qcom_custody','qcom_mss_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_usb_power','qcom_bt_uart']:
  path=a.power_source if name=='qcom_power' else platform/(name+'.rs')
  s=path.read_text()
  if name=='qcom_aop':
@@ -50,11 +53,11 @@ pub use real_abi::{Error,touch};
 use std::{collections::BTreeMap,sync::{Mutex,OnceLock}};
 #[macro_export]macro_rules! println{($($a:tt)*)=>{std::println!($($a)*)}}
 pub mod memory{use super::*;pub struct Memory(pub Vec<u8>);impl Memory{pub fn size(&self)->u64{self.0.len()as u64}pub fn read(&self,o:u64,b:&mut[u8])->Result<(),Error>{b.copy_from_slice(&self.0[o as usize..o as usize+b.len()]);Ok(())}}}
-pub mod process{pub struct Process;}
+pub mod process{pub struct Process;impl Process{pub fn is_dying(&self)->bool{crate::model().lock().unwrap().dying.contains(&(self as *const Process as usize))}}}
 pub mod resource{#[derive(PartialEq)]pub enum Kind{PlatformPower,Other}pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
 pub mod time{pub fn now_ns()->u64{crate::model().lock().unwrap().time+=1000;crate::model().lock().unwrap().time}pub fn delay_us(us:u64){crate::model().lock().unwrap().time+=us*1000;}}
 pub mod mem{pub fn map_mmio(base:u64,_:u64)->u64{base}pub fn overlaps_ram(_:u64,_:u64)->bool{false}pub fn allocator_overlaps_releasable(_:u64,_:u64)->Result<bool,crate::Error>{Ok(false)}}
-#[derive(Default)]struct Model{words:BTreeMap<u64,u32>,writes:Vec<(u64,u32)>,reads:Vec<u64>,time:u64,fail_arc:bool,rx_stuck:bool}
+#[derive(Default)]struct Model{words:BTreeMap<u64,u32>,writes:Vec<(u64,u32)>,reads:Vec<u64>,time:u64,fail_arc:bool,rx_stuck:bool,dying:Vec<usize>}
 static MODEL:OnceLock<Mutex<Model>>=OnceLock::new();fn model()->&'static Mutex<Model>{MODEL.get_or_init(||Mutex::new(Model::default()))}
 pub mod io{
  pub fn read32(a:u64)->u32{let mut m=crate::model().lock().unwrap();m.reads.push(a);*m.words.get(&a).unwrap_or(&0)}
@@ -135,7 +138,7 @@ proof=(root/'dross/kernel/src/arch/aarch64/paging_mss.rs').read_text().split('//
 proof='use crate::Error;\n'+proof[proof.index('#[derive'):]
 (out/'reservations.rs').write_text(proof)
 source=source.replace('pub mod platform{','pub mod paging{pub mod mss{include!("reservations.rs");}}\npub mod platform{')
-for n in ['qcom_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_mss_power','qcom_usb_power','qcom_bt_uart']:source+='#[path='+json.dumps(str(out/(n+'.rs')))+'] pub mod '+n+';\n'
+for n in ['qcom_power','qcom_custody','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_mss_power','qcom_usb_power','qcom_bt_uart']:source+='#[path='+json.dumps(str(out/(n+'.rs')))+'] pub mod '+n+';\n'
 source+=r'''
 #[cfg(test)]mod tests{
  use crate::*;use alloc::sync::Arc;use super::qcom_power as p;use resource::{Kind,Resource};
@@ -145,6 +148,8 @@ source+=r'''
   for(i,name)in names.iter().enumerate(){let at=144+i*24;b[at..at+name.len()].copy_from_slice(name.as_bytes());b[at+16..at+20].copy_from_slice(&(0x30010+i as u32*16).to_le_bytes());b[at+20..at+22].copy_from_slice(&8u16.to_le_bytes());b[at+22..at+24].copy_from_slice(&(i as u16*8).to_le_bytes());b[aux+i*8..aux+i*8+8].copy_from_slice(&[0,0,48,0,128,0,0,1]);}b
  }
  fn hardware(){let mut m=model().lock().unwrap();m.words.extend([(0x179e0000,0x10100),(0x179e000c,0x80008104),(0x179e0d18,1),(0x179e0d18+672,1)]);let up=0xffff;for(o,v)in[(0,0x4d41494c),(4,1),(8,0),(12,up),(16,0xffff0000),(20,0xffff0000),(24,0xffff0000),(28,128),(32,0x200),(36,0xffff0000),(40,0xffff0000),(44,0xffff0000),(48,0xffff0000),(52,128),(56,0x100)]{m.words.insert(0xc300000+o,v);}}
+ /// The process's last thread is leaving: a service run that exited or crashed.
+ fn stop(process:&Arc<process::Process>){model().lock().unwrap().dying.push(Arc::as_ptr(process) as usize);}
  static DROPS:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
  struct Guard{deadline:u64}impl Drop for Guard{fn drop(&mut self){DROPS.fetch_add(1,core::sync::atomic::Ordering::AcqRel);}}
  unsafe impl p::OperationGuard for Guard{
@@ -359,7 +364,22 @@ fn adsp_database()->Vec<u8> {
    assert_eq!(m.writes[writes..].iter().filter(|w|w.0==0x898630).map(|w|w.1).collect::<Vec<_>>(),[0x0800_0080]);}
   assert!(read_running());
   bt_writes_allowed(writes);
-  assert_eq!(bt::attach(&process,&lease),Err(Error::Busy));
+  // Asked again, the attached port answers as attached and touches nothing; only for the lease's holder.
+  let attached=u64::from(b'c')|bt::HANDOFF_OK|bt::PASS|bt::ATTACHED_PORT;
+  let at=model().lock().unwrap().writes.len();model().lock().unwrap().reads.clear();
+  assert_eq!(bt::attach(&process,&lease),Ok(attached));assert_eq!(bt::attach(&other,&lease),Err(Error::AccessDenied));
+  assert_eq!(model().lock().unwrap().writes.len(),at);assert!(!engine_read(&model().lock().unwrap()));
+  if case=="bt-restart"{
+   // btd stops; its next run presents the grant and gets the same lease and the attached port, with no write.
+   stop(&process);
+   let next=p::acquire(&other,&authority).unwrap();let again=next.lease();next.complete_after_install().unwrap();
+   assert!(Arc::ptr_eq(&again,&lease));assert_eq!(model().lock().unwrap().writes.len(),at);
+   assert_eq!(bt::attach(&other,&again),Ok(attached));assert_eq!(model().lock().unwrap().writes.len(),at);
+   assert!(!engine_read(&model().lock().unwrap()));
+   assert_eq!(bt::line(&process,&lease,2),Err(Error::AccessDenied));
+   let third=Arc::new(process::Process);assert!(matches!(p::acquire(&third,&authority),Err(Error::Busy)));
+   assert_eq!(bt::line(&other,&again,2),Ok(2));return;
+  }
   assert_eq!(bt::line(&other,&lease,2),Err(Error::AccessDenied));
   assert_eq!(bt::line(&process,&lease,4),Err(Error::InvalidArgs));
   // 115200 with flow control: the 7.3728 MHz row, then divider 2.
@@ -507,6 +527,17 @@ fn adsp_database()->Vec<u8> {
   let count=writes.len();let again=p::acquire(&process,&authority).unwrap();again.complete_after_install().unwrap();
   assert_eq!(model().lock().unwrap().writes.len(),count,"a second acquire by the holder writes nothing");
   assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));
+  if case=="usb-restart"{
+   // dwc3d stops; its next run presents the grant: the same lease, the power as it was, no write.
+   stop(&process);
+   let next=p::acquire(&other,&authority).unwrap();let again=next.lease();next.complete_after_install().unwrap();
+   assert!(Arc::ptr_eq(&again,&lease));assert_eq!(model().lock().unwrap().writes.len(),count,"a lease taken over writes nothing");
+   p::require_usb_owner(&other).unwrap();assert!(p::require_usb_owner(&process).is_err());
+   assert!(p::authorize_mmio(&other,0x0a600000,0xd000,true).is_ok());assert!(p::authorize_mmio(&process,0x0a600000,0x1000,false).is_err());
+   // A third process is refused while the new holder runs.
+   let third=Arc::new(process::Process);assert!(matches!(p::acquire(&third,&authority),Err(Error::Busy)));
+   assert!(p::require_usb_owner(&third).is_err());
+  }
   drop(lease);
  }
  #[test]fn actual_typed_mss_lease_owner_publication_and_stage_boundaries(){
@@ -535,6 +566,11 @@ fn adsp_database()->Vec<u8> {
   acquire.complete_after_install().unwrap();lease.verify_mss_owner(&process).unwrap();assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),1);
   let writes=model().lock().unwrap().writes.len();let duplicate=p::acquire(&process,&authority).unwrap();duplicate.complete_after_install().unwrap();assert_eq!(model().lock().unwrap().writes.len(),writes);
   assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));assert_eq!(model().lock().unwrap().writes.len(),writes);
+  if case=="mss-holder-stopped"{
+   // The modem's lease never follows the grant: TZ started the modem for its holder, so only a handoff passes it.
+   stop(&process);assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));assert_eq!(model().lock().unwrap().writes.len(),writes);
+   assert!(p::require_mss_owner(&other).is_err());return;
+  }
   p::mss_resources(&process,&lease).unwrap();p::mss_proxy_clocks(&process,&lease).unwrap();p::mss_reset_clocks(&process,&lease).unwrap();
   unsafe{p::mss_reset_completed(&process,&lease)}.unwrap();p::mss_active_clocks(&process,&lease).unwrap();unsafe{p::mss_transfer_proxy(&process,&lease)}.unwrap();
   // No trusted reset-receipt replay; failure quarantines this actual owner.
@@ -550,13 +586,13 @@ with (out/'qcom_power.rs').open('a')as f:f.write('''\n#[cfg(test)] pub(crate) fn
 command=['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'target')]
 subprocess.run(command,check=True)
 import os
-for case in ['partial-power','abandon','guard-fail','adsp','adsp-partial-power','adsp-abandon','adsp-guard-fail','adsp-coexist','adsp-coexist-link-fail','usb']:
+for case in ['partial-power','abandon','guard-fail','mss-holder-stopped','adsp','adsp-partial-power','adsp-abandon','adsp-guard-fail','adsp-coexist','adsp-coexist-link-fail','usb','usb-restart']:
  print('Scenario:',case,flush=True)
  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
 if a.overlay_dtb:
  (out/'current.dtb').write_bytes(a.overlay_dtb.read_bytes())
  # The Bluetooth cases need the overlaid tree; without --overlay-dtb they do not run.
- for case in ['bt','bt-clock-off','bt-stopped','bt-wifi','bt-rx-stuck','bt-guard-busy']:
+ for case in ['bt','bt-clock-off','bt-stopped','bt-wifi','bt-rx-stuck','bt-guard-busy','bt-restart']:
   print('Scenario:',case,flush=True)
   subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
  print('Scenario: usb-overlay',flush=True)

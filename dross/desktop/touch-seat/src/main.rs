@@ -5,6 +5,8 @@
 //! session's input channel.
 //! When a worker ends or sends something wrong, its contacts are cancelled, never lifted, or its keys released,
 //! and the session goes on without it. This stays, holding the seat: the window server ends when its seat closes.
+//! The key worker is an init service: its channel stays open across its restarts, and a new run's first record
+//! starts it again here (phone_buttons_bridge).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -14,7 +16,7 @@ extern crate alloc;
 mod touch;
 use dross_rt::{Error, FOREVER, Handle, bootstrap::Bootstrap, println, sys};
 use oscar_desktop::protocol::{Input, Message, Packet};
-use phone_buttons_bridge::{Pumped, pump};
+use phone_buttons_bridge::{PumpError, Pumped, pump};
 dross_rt::main!(main);
 
 /// How long the window server gets to take an input before its worker is given up.
@@ -75,7 +77,7 @@ fn main(bootstrap: Handle) -> i32 {
     });
     let mut keys = boot.handle("keys").map(|keys| {
         sys::channel_bind(keys, notify, KEYS_BIT).expect("bind key worker");
-        (keys, phone_buttons_bridge::Bridge::default(), false)
+        (keys, phone_buttons_bridge::Bridge::default(), false, 0u64)
     });
     println!("touch-seat: ready, touch {} keys {}", touch.is_some() as u8, keys.is_some() as u8);
     loop {
@@ -93,36 +95,47 @@ fn main(bootstrap: Handle) -> i32 {
                 touch = None;
             }
         }
-        if let Some((channel, bridge, pressed)) = &mut keys {
+        if let Some((channel, bridge, pressed, runs)) = &mut keys {
             let channel = *channel;
-            let pumped = pump(
-                bridge,
-                |bytes| {
-                    let mut handles = [Handle(0); 1];
-                    match sys::channel_read(channel, bytes, &mut handles, 0) {
-                        Ok(read) => Ok(Some(read)),
-                        Err(Error::ShouldWait | Error::TimedOut) => Ok(None),
-                        Err(error) => Err(error),
-                    }
-                },
-                |input| {
-                    if !*pressed {
-                        *pressed = true;
-                        println!("touch-seat: first key reached the seat");
-                    }
-                    send(seat, input)
-                },
-            );
-            match pumped {
-                Ok(Pumped::Idle) => {}
-                Ok(Pumped::Ended) => {
-                    println!("touch-seat: key worker ended; keys are off");
-                    keys = None;
+            // A worker that ended may already have its next run's records queued behind its last: drain to idle.
+            let off = loop {
+                let pumped = pump(
+                    bridge,
+                    |bytes| {
+                        let mut handles = [Handle(0); 1];
+                        match sys::channel_read(channel, bytes, &mut handles, 0) {
+                            Ok(read) => Ok(Some(read)),
+                            Err(Error::ShouldWait | Error::TimedOut) => Ok(None),
+                            Err(error) => Err(error),
+                        }
+                    },
+                    |input| {
+                        if !*pressed {
+                            *pressed = true;
+                            println!("touch-seat: first key reached the seat");
+                        }
+                        send(seat, input)
+                    },
+                );
+                if bridge.runs() > (*runs).max(1) {
+                    println!("touch-seat: key worker started again (run {})", bridge.runs());
+                    // So the new run's first key is said too.
+                    *pressed = false;
                 }
-                Err(error) => {
-                    println!("touch-seat: keys {error:?}; held keys released, keys are off");
-                    keys = None;
+                *runs = bridge.runs();
+                match pumped {
+                    Ok(Pumped::Idle) => break false,
+                    // Its next run, if init starts one, seeds the same channel.
+                    Ok(Pumped::Ended) => println!("touch-seat: key worker ended; held keys released"),
+                    Err(PumpError::Worker(fault)) => println!("touch-seat: key worker sent {fault:?}; held keys released"),
+                    Err(error) => {
+                        println!("touch-seat: keys {error:?}; held keys released, keys are off");
+                        break true;
+                    }
                 }
+            };
+            if off {
+                keys = None;
             }
         }
         // With no worker left there is nothing to wake for; the seat is still held.

@@ -114,13 +114,17 @@ DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': de
         'lichess-pieces-attribution.md': desktop / 'lichess/assets/cburnett/ATTRIBUTION.md',
         'lichess-pieces-license.txt': desktop / 'lichess/assets/cburnett/LICENSE.txt'}
 # Native services init runs from `service` lines (DRIVER-RESTART.md), when cargo's defaults (`-p NAME --bin NAME`
-# in dross/) don't build them: the manifest and extra arguments.
+# in dross/) don't build them: the manifest, extra arguments and, if not NAME, the package and the binary.
 SERVICES = {
     'virtiod': (dross / 'Cargo.toml', ('--features', 'native')),
     'apple-pinctrl': (dross / 'user/apple-pinctrl/Cargo.toml', ('--features', 'native')),
     'apple-audio': (dross / 'Cargo.toml', ('--features', 'native,feedback-native')),
     'oscar-tray': (desktop / 'Cargo.toml', ('--features', 'native')),
     'oscar-settingsd': (desktop / 'Cargo.toml', ('--features', 'native')),
+    # The phones' key worker, battery reader and Bluetooth owner (desktop/oscar/platforms/phone.toml).
+    'phone-buttonsd': (dross / 'phone/buttonsd/Cargo.toml', ()),
+    'oscar-phone-status': (desktop / 'Cargo.toml', (), 'oscar-touch-seat'),
+    'btd': (dross / 'phone/btcheck/Cargo.toml', (), 'phone-btcheck', 'phone-btd'),
 }
 # What `uname -m` says, to the target a native service builds for.
 TRIPLES = {'aarch64': 'aarch64-unknown-none', 'x86_64': 'x86_64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
@@ -257,10 +261,10 @@ def built_service(name, machine):
     triple = TRIPLES.get(machine)
     if not triple:
         sys.exit(f'no native target for {machine}')
-    manifest, extra = SERVICES.get(name, (dross / 'Cargo.toml', ()))
+    manifest, extra, package, binary = (*SERVICES.get(name, (dross / 'Cargo.toml', ())), name, name)[:4]
     subprocess.run(['cargo', 'build', '--manifest-path', str(manifest), '--release', '--target', triple,
-                    '--config', 'profile.release.debug=0', '-p', name, '--bin', name, *extra], cwd=dross, check=True)
-    path = manifest.parent / 'target' / triple / 'release' / name
+                    '--config', 'profile.release.debug=0', '-p', package, '--bin', binary, *extra], cwd=dross, check=True)
+    path = manifest.parent / 'target' / triple / 'release' / binary
     if machine == 'x86_64':
         # x86 programs ship stripped, as built() does; compact() is for the RV64 and AArch64 loaders.
         sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
