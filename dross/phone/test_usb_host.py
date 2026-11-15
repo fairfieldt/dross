@@ -120,6 +120,70 @@ class Test(unittest.TestCase):
         self.assertFalse(any(c[0] == 'ssh' for c in calls), 'no scripted session')
         self.assertEqual(json.loads(self.out.read_text())['shell_status'], 0)
 
+    def test_a_device_that_leaves_and_comes_back_is_found_again_and_the_session_tried_again(self):
+        # dwc3d restarted on the phone: the interface goes, the device returns as en10, and a whole session runs then.
+        state = {'gone': False, 'ifconfigs': 0, 'sessions': 0}
+        calls = []
+
+        def runner(command, timeout):
+            calls.append(command)
+            if command[0] == 'ifconfig':
+                state['ifconfigs'] += 1
+                if state['ifconfigs'] == 3:
+                    state['gone'] = True
+                if command[1] == 'en9' and state['gone']:
+                    return 1, 'ifconfig: interface en9 does not exist'
+                return 0, IFCONFIG_UP.replace('en9', command[1])
+            if command[0] == 'netstat':
+                return 0, NETSTAT
+            if command[0] == 'ping6':
+                return 0, '2 packets transmitted, 2 packets received'
+            if command[0] == 'ssh':
+                state['sessions'] += 1
+                if state['sessions'] == 1:
+                    while not state['gone']:
+                        pass
+                    return 255, 'tick 0 12.3\nConnection to fe80::64:72ff:fe6f:7373%en9 closed by remote host.'
+                return 0, 'Linux dross aarch64\ntick 0 1.0\ntick 1 6.0\nssh-ok\n'
+            raise AssertionError(command)
+
+        looks = []
+
+        def lister():
+            looks.append(1)
+            if not state['gone']:
+                return tree('en9')
+            # Off the bus for a few looks, then back with another interface name.
+            return tree()[:1] if len(looks) % 50 < 3 else tree('en10')
+
+        status = usb_host.main(['--out', str(self.out), '--key', '/k', '--hold', '10', '--every', '5'],
+                               lister=lister, runner=runner)
+        self.assertEqual(status, 0)
+        record = json.loads(self.out.read_text())
+        self.assertEqual(record['rejoins'], 1)
+        self.assertIn('ssh-ok', record['ssh'])
+        self.assertIn('rejoined', [e['event'] for e in record['events']])
+        last = [c for c in calls if c[0] == 'ssh'][-1]
+        self.assertIn('root@fe80::64:72ff:fe6f:7373%en10', last)
+
+    def test_rejoin_zero_ends_at_the_first_departure(self):
+        runner, _ = self.fake_runner(address_after=10 ** 9)
+        state = {'n': 0}
+
+        def gone_runner(command, timeout):
+            if command[0] == 'ifconfig':
+                state['n'] += 1
+                if state['n'] > 1:
+                    return 1, 'gone'
+            if command[0] == 'ssh':
+                return 255, 'tick 0\nclosed'
+            return runner(command, timeout)
+
+        status = usb_host.main(['--out', str(self.out), '--key', '/k', '--rejoin', '0', '--for', '5'],
+                               lister=lambda: tree('en9'), runner=gone_runner)
+        self.assertEqual(status, 1)
+        self.assertNotIn('rejoins', json.loads(self.out.read_text()))
+
     def test_a_failing_ioreg_is_one_more_look(self):
         runner, _ = self.fake_runner(address_after=10 ** 9)
         calls = []

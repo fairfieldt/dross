@@ -38,6 +38,7 @@ use dma_memory::DmaMemory;
 use dross_rt::abi::vm;
 use dross_rt::bootstrap::Bootstrap;
 use dross_rt::pci::{DmaBuffer, DmaSpace};
+use dross_rt::service::{Reader, Service, Writer};
 use dross_rt::{Handle, io, println, sys};
 
 const CHANNEL_BIT: u64 = 1;
@@ -234,6 +235,50 @@ fn required(boot: &Bootstrap, name: &'static str) -> Result<Handle, Error> {
 
 /// How long the USB bank waits for the Apps/UFS domain another process installs (`%ufs-domain=OWNER`).
 const UFS_DOMAIN_WAIT_MS: u64 = 5_000;
+/// How long a restarted run asks for the bank its previous run had: the kernel gives it back once the old process is
+/// gone and the core is shown halted (smmu.rs `release`).
+const BANK_BACK_MS: u64 = 10_000;
+/// How long a restarted run gives a host that was there before to configure it again before it calls the run failed.
+const HOST_BACK_MS: u64 = 30_000;
+
+/// This run as an init service (DRIVER-RESTART.md). A stop request takes the device off the bus and hands the next run
+/// where the console's log had reached and whether a host had configured the device; the kernel releases the USB bank
+/// when this process is gone, and the next run takes the same bank again.
+pub struct Run {
+    service: Service,
+    /// Started again by init in this boot, after a stop, a crash or a shipped build.
+    pub restarted: bool,
+    /// The previous run's handoff: the next kernel log record for the console, and whether a host had configured it.
+    cursor: u64,
+    host_before: bool,
+}
+
+impl Run {
+    pub fn from(boot: &Bootstrap) -> Run {
+        let mut service = Service::from(boot);
+        let restarted = service.supervised() && service.start() > 1;
+        let (mut cursor, mut host_before) = (0, false);
+        if let Some(handoff) = service.handoff() {
+            let mut reader = Reader::new(&handoff);
+            if let (Some(at), Some(host)) = (reader.u64(), reader.u64()) {
+                (cursor, host_before) = (at, host == 1);
+            }
+        }
+        if restarted {
+            println!("usb: run {}; console from log record {cursor}, host before {}", service.start(), host_before as u8);
+        }
+        Run { service, restarted, cursor, host_before }
+    }
+    pub fn stop_requested(&self) -> bool {
+        self.service.stop_requested()
+    }
+}
+
+/// Set once a run has stopped because init asked: it then says nothing on `done`.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+pub fn stopped_for_init() -> bool {
+    STOPPED.load(Ordering::Acquire)
+}
 
 /// Takes the UFS lease and installs the Apps/UFS domain, dropping the lease after as the console always has; the
 /// domain stays for this process's life.
@@ -251,9 +296,24 @@ fn install_ufs_domain(power: Handle, dma: Handle, group: u64) -> Result<(), Erro
 /// `%ufs-domain=OWNER` another process (phone-modemd in the shell) installs that domain: wait for it, at most
 /// UFS_DOMAIN_WAIT_MS, then install it here with this process's own UFS grants, so the console never depends on
 /// the owner starting. The owner then finds the UFS lease or domain taken and goes without storage.
-fn usb_bank(boot: &Bootstrap, dma: Handle, group: u64) -> Result<DmaSpace, Error> {
+fn usb_bank(boot: &Bootstrap, dma: Handle, group: u64, restarted: bool) -> Result<DmaSpace, Error> {
     let bank = || DmaSpace::platform(dma, group, 4096);
     let first = bank();
+    if restarted {
+        // The Apps/UFS domain was there for the first run. Busy until the kernel has the previous run's bank back.
+        let started = milliseconds();
+        let mut result = first;
+        while let Err(dross_rt::Error::Busy) = result {
+            if milliseconds() - started >= BANK_BACK_MS {
+                break;
+            }
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(50));
+            result = bank();
+        }
+        return result
+            .inspect(|_| println!("usb: SMMU bank back after {} ms", milliseconds() - started))
+            .map_err(|_| Error::Power("USB SMMU bank"));
+    }
     let (Some(owner), Err(dross_rt::Error::Busy)) = (boot.value("ufs-domain"), &first) else {
         return first.map_err(|_| Error::Power("USB SMMU bank"));
     };
@@ -283,7 +343,7 @@ fn usb_bank(boot: &Bootstrap, dma: Handle, group: u64) -> Result<DmaSpace, Error
 }
 
 /// Everything up to Run/Stop: leases, SMMU bank, memory, wrapper, attach and PHY.
-fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDma>, Option<Ufs>), Error> {
+fn bring_up(boot: &Bootstrap, identity: Identity, restarted: bool) -> Result<(Driver<Region, NcDma>, Option<Ufs>), Error> {
     let table = step(
         "PHY sequence",
         boot.value("qcom-usb-phy-seq").and_then(PhyTable::parse).ok_or(Error::Power("qcom-usb-phy-seq")),
@@ -319,7 +379,12 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDm
     // The kernel installs the bank only for a halted core; say what it will find.
     let (id, dsts) = (core.read(crate::regs::GSNPSID), core.read(crate::regs::DSTS));
     println!("usb: core id={id:08x} dsts={dsts:08x}; SMMU bank");
-    let mut space = step("USB SMMU bank", usb_bank(boot, usb_dma, group))?;
+    if restarted && dsts & crate::regs::DSTS_DEVCTRLHLT == 0 {
+        // A previous run that crashed left it running and the kernel could not halt it in its 100 ms: try for 2 s.
+        let halted = crate::controller::halt(&mut core);
+        println!("usb: core left running; halted={} dsts={:08x}", halted as u8, core.read(crate::regs::DSTS));
+    }
+    let mut space = step("USB SMMU bank", usb_bank(boot, usb_dma, group, restarted))?;
     let buffer = step("DMA memory", space.alloc_noncached(layout::BYTES).map_err(|_| Error::Power("DMA memory")))?;
     // The space keeps the domain; the controller's memory lives as long as this process.
     core::mem::forget(space);
@@ -660,7 +725,7 @@ fn adsp_start(boot: &Bootstrap, started: u64, then: After) {
 /// The console when given `resource/system`, the network when given an `ethernet` channel, both in one composite device
 /// when given both.
 /// Ok with the restart the host asked for, if it asked for one.
-pub fn run(boot: &Bootstrap) -> Result<Option<Restart>, Error> {
+pub fn run(boot: &Bootstrap, this: &Run) -> Result<Option<Restart>, Error> {
     let system = boot.handle("resource/system");
     let ethernet = boot.handle("ethernet");
     let macs = Macs::from_device(DEVICE_MAC).unwrap();
@@ -680,10 +745,10 @@ pub fn run(boot: &Bootstrap) -> Result<Option<Restart>, Error> {
     // Until the kernel has taken a first session step, the boot's own 13 s is all there is.
     let mut until = requested.map(|ms| ms.min(UNTIL_MS_MAX));
     println!("usb: console={} network={} until {:?} ms", system.is_some() as u8, ethernet.is_some() as u8, until);
-    let (mut driver, mut ufs) = bring_up(boot, identity)?;
+    let (mut driver, mut ufs) = bring_up(boot, identity, this.restarted)?;
     let mut side_checked = ufs.is_none();
     // Records are lines of at most 4096 bytes and a header; LOG_READ refuses a record too long for the buffer.
-    let mut log = system.map(|system| KernelLog { system, cursor: 0, record: alloc::vec![0; 16 << 10] });
+    let mut log = system.map(|system| KernelLog { system, cursor: this.cursor, record: alloc::vec![0; 16 << 10] });
     let mut console = Console::new();
     let wake = sys::notify_create().map_err(|_| Error::Power("notification"))?;
     step("run", driver.start())?;
@@ -704,9 +769,20 @@ pub fn run(boot: &Bootstrap) -> Result<Option<Restart>, Error> {
     let mut restarts = 0;
     // The battery side check while it runs: one step each pass of the loop.
     let mut battery: Option<BatteryCheck> = None;
+    let mut stopping = false;
     let result = loop {
         if until.is_some_and(|until| milliseconds() >= until) {
             break Ok(());
+        }
+        if this.stop_requested() {
+            stopping = true;
+            break Ok(());
+        }
+        // The lifeline: a run that replaced one a host had configured, and that no host configures again, has failed,
+        // and init restarts the phone (main.rs), which brings back the image's own build.
+        if this.restarted && this.host_before && !configured && milliseconds() - started >= HOST_BACK_MS {
+            println!("usb: no host configured this run in {} s, though one had the previous run", HOST_BACK_MS / 1000);
+            break Err(Error::Run);
         }
         // A phone in normal use restarts when the host on the cable asks: the console closes as at a deadline, and
         // init, which waits on `done`, restarts the machine.
@@ -797,6 +873,10 @@ pub fn run(boot: &Bootstrap) -> Result<Option<Restart>, Error> {
     };
     // The domain outlives this process's DMA: never close it here (the USB bank's space is kept the same way).
     core::mem::forget(ufs);
+    if stopping {
+        stop_for_init(this, &mut driver, &mut console, log.as_mut(), wake, configured);
+        return Ok(None);
+    }
     let net = driver.counters_of(Class::Ecm).unwrap_or_default();
     let net_line = alloc::format!(
         "frames from the host {} ({} bad), to the host {} ({} lost)",
@@ -848,6 +928,33 @@ pub fn run(boot: &Bootstrap) -> Result<Option<Restart>, Error> {
         Ok(()) => Err(Error::Run),
         Err(error) => Err(error),
     }
+}
+
+/// Init asked this run to stop: the host reads what is queued, the device leaves the bus and the core halts with its
+/// event buffer pointed away, then the next run gets the log position and whether a host was here. A core that won't
+/// halt is left as it is; the kernel then keeps the bank and its memory until the core halts.
+fn stop_for_init(
+    this: &Run,
+    driver: &mut Driver<Region, NcDma>,
+    console: &mut Console,
+    log: Option<&mut KernelLog>,
+    wake: Handle,
+    configured: bool,
+) {
+    println!("usb: stopping for init; leaving the bus");
+    let mut cursor = 0;
+    if let Some(log) = log {
+        drain(driver, console, log, wake);
+        cursor = log.cursor;
+    }
+    let halted = driver.stop();
+    println!("usb: off the bus for the next run, halted={}", halted as u8);
+    let mut handoff = Writer::default();
+    handoff.u64(cursor).u64(configured as u64);
+    if let Err(error) = this.service.stopped(&handoff.bytes, &handoff.handles) {
+        println!("usb: no handoff ({error:?}); the next run starts its console from the oldest record");
+    }
+    STOPPED.store(true, Ordering::Release);
 }
 
 /// `usb-stay`: the console has no deadline, so its end is the host's restart request and nothing else.
