@@ -211,7 +211,7 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
     // SAFETY: the window stays mapped until `reclaim`, after this returns; the controller writes it only during a request.
     let bytes = unsafe { core::slice::from_raw_parts_mut(window.ptr as *mut u8, window.len) };
     let mut server = Server::new(Window { memory: window.mem, bytes }, run, false);
-    println!("nvmed: run {}, generation {:#x}", run.start(), server.generation());
+    println!("run {}, generation {:#x}", run.start(), server.generation());
     if let Some(stop) = run.stop_channel() {
         let _ = sys::channel_bind(stop, wake, 2);
     }
@@ -219,7 +219,7 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
     loop {
         if run.stop_requested() {
             let flushed = if writable { controller.flush().is_ok() } else { true };
-            println!("nvmed: stop requested; flush {}", if flushed { "ok" } else { "failed" });
+            println!("stop requested; flush {}", if flushed { "ok" } else { "failed" });
             return;
         }
         match server.answer_next(&mut view.on(controller), block) {
