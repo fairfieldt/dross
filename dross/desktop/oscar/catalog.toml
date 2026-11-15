@@ -275,10 +275,6 @@ reason = "Needs a Vulkan driver: QEMU gives programs no GPU, and the x86 image c
 [platforms.x86-vm.exceptions.browser]
 reason = "desktop/tools/build-x86-vm.py takes no browser input yet."
 
-# Browser: Servo, one program per architecture, built outside the image (desktop/tools/browser_input.py).
-[platforms.five.exceptions.browser]
-reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build.py --arch)."
-
 [platforms.phone.exceptions.quake]
 reason = "Needs a Vulkan driver module, and the phone's Turnip is still linked into programs rather than a module."
 
