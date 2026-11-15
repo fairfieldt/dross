@@ -81,31 +81,26 @@ fn recv_fd(sock: i32) -> Option<OwnedFd> {
     }
 }
 
-fn main() {
-    if account_budget::run(&std::env::args().collect::<Vec<_>>()) { return; }
-    let mut t = Tally(0, 0);
-    memory_rights::check();
-    t.check("native memory rights through Linux adapters", true, "mapping ceilings, descriptor rights, private copies".into());
-    let args: Vec<String> = std::env::args().collect();
-    t.check("args and environment", args.get(1).map(String::as_str) == Some("--check") && std::env::var("DROSS_BOOTSTRAP").as_deref() == Ok("1"), format!("{args:?}"));
-
-    // A partial Linux unmap must release unused backing, while surviving pages retain data.
+/// A partial unmap releases the backing of the pages it removes, and the rest keep their data. The detail gives the
+/// account's charge at each step relative to the start, so a failure shows which step stopped short and by how much.
+fn partial_unmap() -> (bool, String) {
     let charged = || dross_rt::sys::account_info(dross_rt::Handle(0)).unwrap()[0];
     // The kernel frees unmapped frames through deferred retirement, so on several CPUs the charge can trail an
     // munmap for a moment (1 run in 20-30 of native-soak-log-reader-smp4, results/soak-log-reader): wait up to 2 s
-    // for each exact value. A frame that is never released still fails.
+    // for each exact value, and keep the last reading. A frame that is never released still fails.
     let settles = |ok: &dyn Fn(u64) -> bool| {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            if ok(charged()) { return true; }
-            if std::time::Instant::now() >= until { return false; }
+            let c = charged();
+            if ok(c) { return (true, c); }
+            if std::time::Instant::now() >= until { return (false, c); }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     };
     let baseline = charged();
+    let size = 16 * 4096;
     // SAFETY: checked anonymous mapping, then disjoint page-aligned unmaps.
-    let reclaimed = unsafe {
-        let size = 16 * 4096;
+    unsafe {
         let p = libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
         assert_ne!(p, libc::MAP_FAILED);
@@ -115,15 +110,31 @@ fn main() {
         for page in (0..size).step_by(4096) { first.add(page).write_volatile(1); }
         first.write_volatile(17); last.write_volatile(93);
         let slack = 4 * 4096 + 3 * 4096;
-        let allocated = settles(&|c| c >= baseline + size as u64 && c <= baseline + size as u64 + slack);
+        let (allocated, touched) = settles(&|c| c >= baseline + size as u64 && c <= baseline + size as u64 + slack);
         assert_eq!(libc::munmap(first.add(4096).cast(), size - 8192), 0);
-        let partial = settles(&|c| c >= baseline + 8192 && c <= baseline + 8192 + slack)
-            && first.read_volatile() == 17 && last.read_volatile() == 93;
+        let (released, partial) = settles(&|c| c >= baseline + 8192 && c <= baseline + 8192 + slack);
+        let kept = first.read_volatile() == 17 && last.read_volatile() == 93;
         assert_eq!(libc::munmap(first.cast(), 4096), 0);
         assert_eq!(libc::munmap(last.cast(), 4096), 0);
-        allocated && partial && settles(&|c| c == baseline)
-    };
-    t.check("partial unmap releases backing", reclaimed, String::new());
+        let (returned, end) = settles(&|c| c == baseline);
+        let delta = |c: u64| c as i64 - baseline as i64;
+        (allocated && released && kept && returned,
+         format!("from {baseline}: touched {:+}, partial {:+}, unmapped {:+}{}", delta(touched), delta(partial), delta(end),
+             if kept { "" } else { ", surviving pages lost their data" }))
+    }
+}
+
+fn main() {
+    if account_budget::run(&std::env::args().collect::<Vec<_>>()) { return; }
+    let mut t = Tally(0, 0);
+    memory_rights::check();
+    t.check("native memory rights through Linux adapters", true, "mapping ceilings, descriptor rights, private copies".into());
+    let args: Vec<String> = std::env::args().collect();
+    t.check("args and environment", args.get(1).map(String::as_str) == Some("--check") && std::env::var("DROSS_BOOTSTRAP").as_deref() == Ok("1"), format!("{args:?}"));
+
+    // A partial Linux unmap must release unused backing, while surviving pages retain data.
+    let (reclaimed, detail) = partial_unmap();
+    t.check("partial unmap releases backing", reclaimed, detail);
     let (lazy, detail) = demand_zero::check();
     t.check("anonymous memory is demand-zero", lazy, detail);
     let (limited, detail) = mapping_limit::check();
