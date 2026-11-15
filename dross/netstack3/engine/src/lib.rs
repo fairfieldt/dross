@@ -787,6 +787,10 @@ impl Engine {
     /// 3: probe count, 4: disable Nagle, 5: IPv4 type of service.
     pub fn tcp_option(&mut self, id: SocketId, option: u32) -> Result<u32, Error> {
         let core = self.sockets[self.index(id)?].core.clone();
+        // 6: SO_REUSEADDR, the socket's sharing rather than one of its options.
+        if option == 6 {
+            return Ok(u32::from(tcp!(self, &core, reuseaddr())));
+        }
         tcp!(
             self,
             &core,
@@ -802,6 +806,15 @@ impl Engine {
         )
     }
     pub fn set_tcp_option(&mut self, id: SocketId, option: u32, value: u32) -> Result<(), Error> {
+        // 6: SO_REUSEADDR. A listener may then take a port that connections it or an earlier listener accepted still
+        // use, as Dropbear's does when it starts again under its open sessions.
+        if option == 6 {
+            let core = self.sockets[self.index(id)?].core.clone();
+            return tcp!(self, &core, set_reuseaddr(value != 0)).map_err(|error| match error {
+                netstack3_core::tcp::SetReuseAddrError::AddrInUse => Error::AddressInUse,
+                netstack3_core::tcp::SetReuseAddrError::NotSupported => Error::WrongState,
+            });
+        }
         match option {
             0 | 4 => {}
             1 | 2 if (1..=32767).contains(&value) => {}

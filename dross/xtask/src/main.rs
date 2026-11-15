@@ -404,9 +404,25 @@ fn phone(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
         }
     }
     artifacts.sort();
+    // The phones' boot_a and boot_b are 64 MiB: a bigger image is refused here, not by the bootloader at the flash.
+    // Anything large the shell and the disk don't need belongs on the disk (the catalog's `disk` list, ship.py).
+    for path in artifacts.iter().filter(|p| p.extension().is_some_and(|e| e == "img")) {
+        let bytes = fs::metadata(path).map_err(|e| e.to_string())?.len();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if bytes > BOOT_PARTITION_BYTES {
+            return Err(format!("{name} is {bytes} bytes, {:.1} MiB more than the phone's 64 MiB boot partition holds",
+                               (bytes - BOOT_PARTITION_BYTES) as f64 / MIB));
+        }
+        println!("phone: {name} is {bytes} bytes, {:.1} MiB under the 64 MiB boot partition",
+                 (BOOT_PARTITION_BYTES - bytes) as f64 / MIB);
+    }
     artifacts.push(b.o.out.join("phone.json"));
     Ok((json!("phone-boot"), artifacts))
 }
+
+/// A phone's boot_a or boot_b.
+const BOOT_PARTITION_BYTES: u64 = 64 << 20;
+const MIB: f64 = (1 << 20) as f64;
 
 /// The AArch64 software desktop, then J413's drivers, powerd and network settings (aarch64/apple/desktop.py),
 /// with the trackpad firmware fetched once per tree (aarch64/apple/firmware.py).
