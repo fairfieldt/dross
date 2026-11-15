@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Boots rv64/build-graph.py's five-vm image under QEMU virt (TCG: run it on an x86_64 host, never the Mac) and checks
-the serial log: init's lines, pcid's functions, the drivers' services, the data disk and the session. With
---restart NAME..., restarts each named service over init's control once the session is up, and checks it comes back.
+the serial log: init's lines, pcid's functions, the drivers' services, the data disk and the session. Each --step
+ACTION:NAME then runs once the session is up, typed into the terminal the launcher opened (QEMU's USB keyboard,
+through usbd and the window server): `restart:NAME` (initctl restart: a stop request, then a new run), `kill:NAME`
+(initctl kill: ended as a crash would) and `files:NAME` (a file written to the data disk and read back). A restart or
+kill passes when init logs the service's next start and the step's own check line reaches the console.
 --screenshot FILE keeps a PPM of the display at the end (QEMU's screendump over QMP).
 
 The data disk is a copy of the image's data.img, so a run starts from the same disk; --keep-disk uses the image's own."""
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import selectors
 import shutil
@@ -21,6 +25,52 @@ ROOT = Path(__file__).resolve().parents[1]
 # What every five-vm boot must print: pcid on the ECAM, the display and disk drivers as services, the disk mounted, the
 # session on the scanout.
 REQUIRED = ['functions on pci-ecam', 'vm-display: ', 'windowd: display ', 'scanout', 'xhci ']
+
+
+# QEMU key names for what the steps type.
+KEYS = {' ': ['spc'], '-': ['minus'], '/': ['slash'], '.': ['dot'], '>': ['shift', 'dot'], '&': ['shift', '7'],
+        '=': ['equal'], '$': ['shift', '4'], '\n': ['ret'], '_': ['shift', 'minus'], ';': ['semicolon'], '|': ['shift', 'backslash']}
+
+
+def keys(text):
+    for c in text:
+        if c.isalpha() and c.islower() or c.isdigit():
+            yield [c]
+        elif c.isalpha():
+            yield ['shift', c.lower()]
+        else:
+            yield KEYS[c]
+
+
+def qmp_type(path, text):
+    """Types `text` on QEMU's USB keyboard, a key at a time."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(30)
+        s.connect(str(path))
+        reader = s.makefile('rb')
+        reader.readline()
+        def call(message):
+            s.sendall(json.dumps(message).encode() + b'\n')
+            while True:
+                reply = json.loads(reader.readline())
+                if 'return' in reply or 'error' in reply:
+                    return reply
+        call({'execute': 'qmp_capabilities'})
+        for names in keys(text):
+            call({'execute': 'send-key', 'arguments': {'keys': [{'type': 'qcode', 'data': n} for n in names], 'hold-time': 40}})
+            time.sleep(0.15)
+
+
+def command(step, number):
+    """What a step types, and the console line that says it ran."""
+    action, name = step.split(':', 1)
+    mark = f'five-vm-step-{number}'
+    if action in ('restart', 'kill'):
+        return f'initctl {action} {name} > /dev/console 2>&1; echo {mark} $? > /dev/console\n', f'{mark} 0'
+    if action == 'files':
+        path = f'/disk/home/{name}'
+        return (f'echo {mark} > {path} && sync && cat {path} > /dev/console\n', mark)
+    raise SystemExit(f'unknown step {step}')
 
 
 def qmp(path, command, **arguments):
@@ -48,7 +98,7 @@ def main():
     parser.add_argument('--require', action='append', default=[], help='another line the log must contain')
     parser.add_argument('--until', default='DROSS_SOURCE_SHA=', help='stop once the log has this, and everything required')
     parser.add_argument('--settle', type=int, default=20, help='seconds to keep running after --until')
-    parser.add_argument('--restart', nargs='*', default=[], help='services to restart over /dev/initctl once up')
+    parser.add_argument('--step', action='append', default=[], help='restart:NAME, kill:NAME or files:NAME, in order')
     parser.add_argument('--screenshot', type=Path)
     parser.add_argument('--keep-disk', action='store_true')
     a = parser.parse_args()
@@ -67,7 +117,8 @@ def main():
            '-drive', f'file={disk},if=none,format=raw,id=data', '-device', 'nvme,serial=five-vm,drive=data',
            '-device', 'qemu-xhci', '-device', 'usb-kbd', '-device', 'usb-mouse']
     required = REQUIRED + a.require
-    restarts = list(a.restart)
+    steps = list(enumerate(a.step))
+    passed, waiting = [], None
     print(' '.join(cmd), flush=True)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child, \
             a.log.open('wb') as log:
@@ -80,12 +131,18 @@ def main():
                 now = time.monotonic()
                 if now >= deadline:
                     raise SystemExit(f'FAIL: timed out after {a.timeout} s; see {a.log}')
-                if settled and now >= settled:
-                    if restarts:
-                        name = restarts.pop(0)
-                        child.stdin.write(f'initctl restart {name}\r'.encode())
-                        child.stdin.flush()
-                        settled = now + a.settle
+                if waiting and waiting[1].encode() in output[waiting[2]:]:
+                    passed.append(waiting[0])
+                    print(f'STEP PASS: {waiting[0]}', flush=True)
+                    waiting, settled = None, now + a.settle
+                if waiting and now >= waiting[3]:
+                    raise SystemExit(f'FAIL: step {waiting[0]} gave no {waiting[1]!r}; see {a.log}')
+                if settled and now >= settled and not waiting:
+                    if steps:
+                        number, step = steps.pop(0)
+                        text, mark = command(step, number)
+                        waiting = (step, mark, len(output), now + 120)
+                        qmp_type(monitor, text)
                         continue
                     break
                 if not selector.select(.2):
@@ -113,6 +170,10 @@ def main():
     text = output.decode(errors='replace')
     missing = [r for r in required if r not in text]
     failures = [f for f in ['panic on cpu', 'panicked at', 'halted (failure)', 'boot failure'] if f in text]
+    for step in a.step:
+        action, name = step.split(':', 1)
+        if action in ('restart', 'kill') and len(re.findall(rf'service {re.escape(name)}: start \d+'.encode(), output)) < 2:
+            failures.append(f'{step}: no second start')
     if missing or failures:
         raise SystemExit(f'FAIL: missing {missing}, failures {failures}; see {a.log}')
     print(f'PASS: five-vm; {a.log}')

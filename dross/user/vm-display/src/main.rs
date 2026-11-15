@@ -26,7 +26,7 @@ const LINEAR: u16 = 0x40;
 
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("vm-display bootstrap");
-    let service = dross_rt::service::Service::from(&b);
+    let mut service = dross_rt::service::Service::from(&b);
     let width = b.value_u64("width").unwrap_or(1280) as u32;
     let height = b.value_u64("height").unwrap_or(800) as u32;
     let pci = Pci::with_timeout(b.handle("pci").expect("pcid connection"), 2000);
@@ -57,13 +57,23 @@ fn main(boot: Handle) -> i32 {
     if let Some(stop) = service.stop_channel() {
         sys::channel_bind(stop, notify, 2).unwrap();
     }
-    let mut session = Session::default();
+    // A run init stopped hands the window server's lease to the next, which carries on with it.
+    let mut session = match service.handoff() {
+        Some(handoff) if handoff.bytes.len() == 5 => {
+            let frame = u32::from_le_bytes(handoff.bytes[1..5].try_into().unwrap());
+            println!("vm-display: resumed the scanout lease, held {}, frame {frame}", handoff.bytes[0]);
+            Session::resumed(handoff.bytes[0] != 0, frame)
+        }
+        _ => Session::default(),
+    };
     let info = |frame| Info { width, height, pitch: width, frame, bytes };
     let mut request = [0u8; 8];
     loop {
         let bits = sys::notify_wait(notify, dross_rt::FOREVER).unwrap_or(0);
         if bits & 2 != 0 && service.stop_requested() {
-            println!("vm-display: stopping");
+            let mut state = [session.held() as u8, 0, 0, 0, 0];
+            state[1..].copy_from_slice(&session.frame().to_le_bytes());
+            println!("vm-display: stopping, handing over the lease: {:?}", service.stopped(&state, &[]));
             return 0;
         }
         loop {
