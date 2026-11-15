@@ -1178,15 +1178,18 @@ impl Desktop<'_> {
             ("font/noto-sans", "font-bytes/noto-sans", "font-sha256/noto-sans", "fonts/NotoSans-Regular.ttf"),
             ("font/noto-sans-bold", "font-bytes/noto-sans-bold", "font-sha256/noto-sans-bold", "fonts/NotoSans-Bold.ttf"),
         ] {
-            if b.handles.iter().filter(|(n,_)| n==role).count()>1 ||
-                b.values.iter().filter(|(n,_)| n==length).count()!=1 ||
-                b.values.iter().filter(|(n,_)| n==digest).count()!=1 {
+            let handles = b.handles.iter().filter(|(n,_)| n==role).count();
+            let lengths = b.values.iter().filter(|(n,_)| n==length).count();
+            let digests = b.values.iter().filter(|(n,_)| n==digest).count();
+            if handles > 1 || lengths != 1 || digests != 1 {
+                println!("launcher: browser {role}: {handles} grants, {lengths} {length}, {digests} {digest}; one each needed");
                 return Err(Error::InvalidArgs);
             }
             let bytes = b.value(length).ok_or(Error::InvalidArgs)?;
             let hash = b.value(digest).ok_or(Error::InvalidArgs)?;
             if bytes.parse::<u64>().ok().is_none_or(|n| n == 0 || n > 1<<20) ||
                 hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+                println!("launcher: browser {role}: {length}={bytes} {digest}={hash} aren't a length and a SHA-256");
                 return Err(Error::InvalidArgs);
             }
             let fetched = match b.handle(role) {
