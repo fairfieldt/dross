@@ -260,7 +260,7 @@ def main():
     # Every hallow image carries the whole catalog: a base built without the browser is refused, not shipped short.
     if not carries(modules, 'oscar-browser-window'):
         parser.error('The base desktop has no browser: every hallow image carries the whole catalog. Build the base with '
-                     '--browser ELF --browser-roots PEM (cargo xtask image hallow does).')
+                     '--browser ELF (cargo xtask image hallow does).')
     native = ROOT / 'target/aarch64-unknown-none/release'
     services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd', 'apple-agxd']
                 # The internal SSD's owner too: every image has the system disk (Wi-Fi's networks, Tailscale's state).

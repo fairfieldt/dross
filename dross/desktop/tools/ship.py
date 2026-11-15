@@ -41,11 +41,9 @@ def tables(arch):
     environment = {**app_catalog.linux_environment(arch), **app_catalog.native_environment(arch)}
     programs, unbuilt = app_catalog.ship_programs(arch)
     DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE)
-    # Servo is built by browser/tools/build-m2.py (with its Mesa provider), which leaves the latest here; the catalog
-    # ships it where an image is given it (desktop/APPS.md).
-    if arch == 'aarch64':
-        programs['oscar-browser-window'] = (None, desktop / 'browser/target/m2')
-        unbuilt.pop('oscar-browser-window', None)
+    # Servo is built by browser/tools/build.py --arch ARCH (with its Mesa provider), which leaves the latest here.
+    programs['oscar-browser-window'] = (None, desktop / f'browser/target/{arch}')
+    unbuilt.pop('oscar-browser-window', None)
     # The machine's Vulkan driver module (toolchain/driver-module): the launcher gives a shipped one to each GPU
     # program it starts from then on, in place of the one in the image.
     modules = dross / f'toolchain/target/modules/{arch}'
@@ -85,14 +83,19 @@ def native_programs(arch):
             if name not in unbuilt and isinstance(recipe[0], tuple) and app_catalog.NATIVE_TARGET[arch] in recipe[0]}
 
 
+# Programs an image builder takes as an input rather than building with cargo: the browser (desktop/tools/browser_input.py).
+BUILT_OUTSIDE = {'oscar-browser-window'}
+
+
 def image_apps(arch):
     """For a boot image of a machine with no root to ship to yet (the phones, the catalog's `phone` platform): the
     programs the launcher lists, in its order, their build recipes, the files the launcher grants them as
-    {module: (file, grant)}, and the build environment. The image carries the catalog's apps.conf for `phone` too."""
+    {module: (file, grant)}, and the build environment. The image carries the catalog's apps.conf for `phone` too.
+    The recipes leave out BUILT_OUTSIDE, which the builder takes as inputs."""
     name = next(n for n, spec in app_catalog.load()['platforms'].items() if spec.get('image') and spec['arch'] == arch)
     listed, carried = app_catalog.image_apps(name)
     programs = native_programs(arch)
-    missing = set(carried) - programs.keys()
+    missing = set(carried) - programs.keys() - BUILT_OUTSIDE
     if missing:
         raise ValueError(f'{name} carries what cargo can\'t build here: {", ".join(sorted(missing))}')
     shipped = app_catalog.platform(name)
@@ -103,7 +106,7 @@ def image_apps(arch):
     listing.write_bytes(app_catalog.apps_conf(name))
     grants['apps.conf'] = (listing, 'apps')
     environment = {key: value for key, value in tables(arch)[2].items() if key.startswith(('CC_', 'AR_'))}
-    return listed, {n: programs[n] for n in carried}, grants, environment
+    return listed, {n: programs[n] for n in carried if n not in BUILT_OUTSIDE}, grants, environment
 
 use_architecture('x86_64')
 # Every image's fonts (desktop_graph.fonts_pack).
@@ -223,6 +226,20 @@ def put(host, path, content, keep=False, mode=None, record=False):
     # The record goes first: init and the launcher judge a new file by the record beside it.
     remote(host, f'{chmod}sync && {keeping}' + (f'mv {path}.source.new {path}.source && ' if record else '') + f'mv {new} {path} && sync')
     return True
+
+
+def ship_missing(host):
+    """What the machine's platform keeps on its disk rather than in its image (the catalog's `disk`), where it isn't
+    there already with the same bytes: a fresh install's last step, safe to run again."""
+    folder = f'/oscar/bin/{protocol_version()}'
+    programs = sorted(app_catalog.platform(PLATFORM, WITH).disk_programs)
+    for program in programs:
+        content = built(program, *{**CORE, **PROGRAMS}[program])
+        if put(host, f'{folder}/{program}', content, keep=True, record=True):
+            print(f'{program} shipped, {len(content)} bytes.')
+        else:
+            print(f'{program} is there already.')
+    print(f'{PLATFORM} has what its image keeps on the disk' + ('.' if programs else ': nothing.'))
 
 
 def user_files(host):
@@ -529,6 +546,9 @@ def main():
     what.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
                       'and wait for init to restart it with its device grants (DRIVER-RESTART.md)')
     parser.add_argument('--file', type=Path, help='with --restart: ship this native ELF instead of building one')
+    what.add_argument('--missing', action='store_true',
+                      help="what the machine's platform keeps on its disk rather than in its image (the catalog's `disk`, "
+                           "such as the phone's browser), where it isn't yet: an install runs this after the first boot")
     what.add_argument('--data', nargs=2, metavar=('APP', 'DIRECTORY'),
                       help="an app's data into its folder of the user's files, as the catalog places it: --data quake "
                            "DIR puts DIR's pak0.pak at Quake/id1/pak0.pak, beside what's already there")
@@ -542,8 +562,9 @@ def main():
         known_hosts[0] = args.key.resolve().with_name(args.key.name + '.known_hosts')
     if args.port:
         ssh_options.extend(['-p', str(args.port)])
-    if not (args.program or args.apps or args.system or args.tools or args.net_tools or args.restart or args.data):
-        parser.error('name a program, or use --apps, --system, --tools, --net-tools, --restart or --data')
+    if not (args.program or args.apps or args.system or args.tools or args.net_tools or args.restart or args.data
+            or args.missing):
+        parser.error('name a program, or use --apps, --system, --tools, --net-tools, --restart, --data or --missing')
     # The same address may be the machine's Linux.
     running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
     if 'dross' not in running:
@@ -584,6 +605,11 @@ def main():
         return
     if args.data:
         ship_data(args.host, *args.data)
+        return
+    if args.missing:
+        if not record.strip() and not args.platform:
+            sys.exit(f'{args.host} doesn\'t say its platform (/etc/dross-platform): give --platform')
+        ship_missing(args.host)
         return
     if args.apps:
         reboot = ship_launcher_for_apps(args.host)

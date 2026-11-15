@@ -33,7 +33,16 @@ DEVICES = {'6t': {'size': (1080, 2340), 'scale': 3, 'cutout': (150, 96), 'corner
 # network start without one.
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import ship  # noqa: E402
+import browser_input  # noqa: E402
 APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('aarch64')
+# What cargo builds besides the session's own programs: the listed apps and their helpers, but not the browser,
+# which is an input (browser_input.py).
+SESSION = ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', 'oscar-settingsd', 'oscar-resourced']
+CARGO_APPS = [name for name in RECIPES if name not in SESSION]
+# What the phone keeps on its disk rather than in its image (the catalog's `disk`): the browser and its supervisor. The
+# check puts them there once the machine is up, as ship.py --missing does on a phone; otherwise the bundle carries them.
+DISK = sorted(ship.app_catalog.platform('phone').disk_programs)
+DISK_CARGO = {name: ship.tables('aarch64')[0][name] for name in DISK if name not in ship.BUILT_OUTSIDE}
 # The check leaves this program out of the boot image and ships it to the running machine's disk instead, the way
 # tools/ship.py does over SSH: the launcher must find it there and Home must show it.
 SHIPPED = 'oscar-controls'
@@ -63,16 +72,17 @@ def build():
                     '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '-p', 'oscar-settingsd', '-p', 'oscar-resources', '--features',
                     'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native,oscar-ui-native/native,oscar-settingsd/native,'
                     'oscar-resources/native', '--bins'], cwd=ROOT, check=True)
-    for name in APPS:
-        subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release', *RECIPES[name][0]],
+    for name, (recipe, _) in [*[(n, RECIPES[n]) for n in CARGO_APPS], *DISK_CARGO.items()]:
+        subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release', *recipe],
                        cwd=ROOT, env={**os.environ, **BUILD_ENV}, check=True)
 
     subprocess.run(['cargo','build','--manifest-path',str(ROOT/'desktop/Cargo.toml'),'-p','oscar-keyboard','--example','layout','--release'],cwd=ROOT,check=True)
     subprocess.run(['cargo','build','--manifest-path',str(ROOT/'desktop/Cargo.toml'),'-p','oscar-desktop','--example','home','--release'],cwd=ROOT,check=True)
 
-def configuration(width, height, scale, check=False, cutout=None):
+def configuration(width, height, scale, check=False, cutout=None, browser=''):
     """The phone's touch session on virt: the one desktop graph (desktop/tools/desktop_graph.py) with the phone's
-    catalog and desktop/oscar/platforms/phone-vm.toml's devices. The check leaves SHIPPED out of the image."""
+    catalog and desktop/oscar/platforms/phone-vm.toml's devices. The check leaves SHIPPED out of the image. `browser`
+    is the launcher's words for the browser's assets (browser_input.launcher_words)."""
     import desktop_graph
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     # Initial launcher hints; windowd configures the actual mobile content bounds.
@@ -81,7 +91,8 @@ def configuration(width, height, scale, check=False, cutout=None):
               'max_width': width // scale - 12, 'max_height': height // scale - 28, 'fonts': fonts}
     return desktop_graph.init_conf('phone-vm', catalog='phone', source_sha='0' * 40, fonts=fonts,
                                    resources='@module/resources.pack=pack',
-                                   features={'touch', *(['check'] if check else [])}, values=values, start='',
+                                   features={'touch', 'browser', *(['check'] if check else [])}, values=values, start='',
+                                   launcher_extra=browser,
                                    tailscale=False, without=[SHIPPED] if check else ())
 
 
@@ -93,10 +104,15 @@ def resources_pack(work):
     return path
 
 
-def root_archive(work, check):
+def disk_program(name, browser):
+    return Path(browser).read_bytes() if name == 'oscar-browser-window' else ship.built(name, None, DESKTOP)
+
+
+def root_archive(work, check, browser):
     """The Unix root: BusyBox and the disk's script from phone/stage_unix.py, as a phone image has them. For the
-    check, also the program to ship and a script that installs it once the machine is up, as tools/ship.py's `put`
-    does: written beside its name, synced, then moved into place."""
+    check, also the programs to ship and a script that installs them once the machine is up, as tools/ship.py's `put`
+    does: written beside its name, synced, then moved into place. SHIPPED goes as `ship.py PROGRAM` sends it, then
+    DISK as `ship.py --missing` does, skipping what is there already."""
     sys.path.insert(0, str(ROOT / 'phone'))
     import stage_unix
     import tarfile, io
@@ -113,8 +129,17 @@ def root_archive(work, check):
                   f'echo "ship: arrived $(sha256sum {new})"\n'
                   f'sync && {{ ! test -e {path} || ln -f {path} {path}.prev; }} && mv {new} {path} && sync && '
                   f'echo "ship: installed {SHIPPED}"\n')
+        files = [(f'ship/{SHIPPED}', program, 0o644)]
+        for name in DISK:
+            content = disk_program(name, browser)
+            digest = hashlib.sha256(content).hexdigest()
+            path, new = f'{folder}/{name}', f'{folder}/.{name}.new'
+            script += (f'if [ "$(sha256sum {path} 2>/dev/null | cut -d" " -f1)" = {digest} ]; then echo "ship: {name} is there already"; '
+                       f'else cat /ship/{name} > {new} && [ "$(sha256sum {new} | cut -d" " -f1)" = {digest} ] && sync && '
+                       f'mv {new} {path} && sync && echo "ship: installed {name}"; fi\n')
+            files.append((f'ship/{name}', content, 0o644))
         with tarfile.open(archive_path, 'a', format=tarfile.USTAR_FORMAT) as archive:
-            for name, content, mode in [(f'ship/{SHIPPED}', program, 0o644), ('etc/ship-later.sh', script.encode(), 0o644)]:
+            for name, content, mode in [*files, ('etc/ship-later.sh', script.encode(), 0o644)]:
                 info = tarfile.TarInfo(name)
                 info.size, info.mode = len(content), mode
                 archive.addfile(info, io.BytesIO(content))
@@ -373,10 +398,22 @@ def check(qmp, out, dimensions, child, scale, cutout, panel):
     wait_for(child,out/'qemu.log','settings: bluetooth off',10)
     time.sleep(1)
     qmp.screen(out,'settings-off',dimensions,panel)
+    # The browser and its supervisor, put on the disk once the machine was up (ship.py --missing), open from Home on
+    # the CPU (the phone has no GPU for programs) to a blank page.
+    for name in DISK:
+        wait_for(child,out/'qemu.log',f'ship: installed {name}',60)
+    time.sleep(5)
+    open_from_home('oscar-browser-window')
+    wait_for(child,out/'qemu.log','launcher: started oscar-browser-window supervised',20)
+    wait_for(child,out/'qemu.log','browser: load=Complete',60)
+    time.sleep(2)
+    qmp.screen(out,'browser',dimensions,panel)
     log=(out/'qemu.log').read_text(errors='replace')
     if 'Fake Keyboard' in log:
         raise RuntimeError('a device found by the search reached the log')
-    if log.count('launcher: started oscar-controls')!=1 or log.count('launcher: started ')!=4:
+    if 'panicked' in log:
+        raise RuntimeError('a program panicked')
+    if log.count('launcher: started oscar-controls')!=1 or log.count('launcher: started ')!=5:
         raise RuntimeError('Home started the wrong program, or one twice')
 
 
@@ -464,6 +501,7 @@ def main():
     parser.add_argument('--accel', choices=['hvf', 'kvm', 'tcg'],
                         default='hvf' if platform.system() == 'Darwin' else ('kvm' if platform.machine() in ['aarch64', 'arm64'] else 'tcg'))
     parser.add_argument('--out', type=Path, help='directory for screenshots, logs and run metadata (default: results/phone-TIMESTAMP)')
+    browser_input.add_arguments(parser, 'aarch64')
     args = parser.parse_args()
     if args.desktop:
         if args.check or args.out or args.device != '6t' or args.accel == 'tcg':
@@ -474,6 +512,7 @@ def main():
         if args.orientation and manifest['geometry']['orientation'] != args.orientation:
             parser.error('orientation does not match the built desktop')
         return subprocess.run([sys.executable, str(ROOT / 'aarch64/run-desktop.py'), str(args.desktop)], check=True).returncode
+    browser_input.resolve(parser, args, 'aarch64')
     device=DEVICES[args.device]
     args.orientation=args.orientation or ('landscape' if args.device=='deck' else 'portrait')
     dimensions=device['size']
@@ -494,7 +533,7 @@ def main():
     target.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='run-', dir=target) as directory, tempfile.TemporaryDirectory(prefix='dross-phone-') as sockets:
         work = Path(directory)
-        conf = configuration(width, height,scale,args.check,cutout)
+        conf = configuration(width, height,scale,args.check,cutout,browser_input.launcher_words())
         (work / 'init.conf').write_text(conf)
         (out / 'init.conf').write_text(conf)
         bundle = work / 'modules'
@@ -502,11 +541,12 @@ def main():
             parser.error('the Unix side is not built in this checkout: run python3 dross/unix/build.py --arch aarch64')
         pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'), ('serviced', NATIVE / 'serviced'),
                       ('phone-modemd', NATIVE / 'phone-modemd'), ('unixd', NATIVE / 'unixd'), ('fsd', NATIVE / 'fsd'),
-                      ('ramdiskd', NATIVE / 'ramdiskd'), ('bluetooth-fake', NATIVE / 'bluetooth-fake'), ('rootfs.tar', root_archive(work, args.check)),
+                      ('ramdiskd', NATIVE / 'ramdiskd'), ('bluetooth-fake', NATIVE / 'bluetooth-fake'), ('rootfs.tar', root_archive(work, args.check, args.browser)),
                       # The graph's network, which waits for a cable this machine doesn't have.
                       ('unix-netd', UNIX / 'esp/modules/unix-netd'),
-                      *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', 'oscar-settingsd',
-                                                            'oscar-resourced', *[a for a in APPS if not (args.check and a == SHIPPED)]]],
+                      *[(name, DESKTOP / name) for name in [*SESSION, *[a for a in CARGO_APPS if not (args.check and a == SHIPPED)]]],
+                      *([] if args.check else [(name, args.browser if name == 'oscar-browser-window' else DESKTOP / name)
+                                               for name in DISK]),
                       *([('oscar-inputcheck',DESKTOP/'oscar-inputcheck')] if args.check else []),
                       *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS], ('resources.pack', resources_pack(work)),
                       *[(name, path) for name, (path, _) in GRANTS.items()], ('init.conf', work / 'init.conf')],
@@ -515,7 +555,7 @@ def main():
         qmp_path = Path(sockets) / 'qmp'
         display = 'none' if args.check else ('cocoa,zoom-to-fit=on' if platform.system() == 'Darwin' else 'gtk,zoom-to-fit=on')
         command = ['qemu-system-aarch64', '-name', f'Oscar {args.device}', '-machine', 'virt,gic-version=3',
-                   '-accel', args.accel+(',thread=multi' if args.accel=='tcg' else ''), '-cpu', 'max' if args.accel == 'tcg' else 'host', '-smp', '4', '-m', '2G',
+                   '-accel', args.accel+(',thread=multi' if args.accel=='tcg' else ''), '-cpu', 'max' if args.accel == 'tcg' else 'host', '-smp', '4', '-m', '3G',
                    '-global', 'virtio-mmio.force-legacy=false', '-kernel', str(ROOT / 'target/dross-aarch64.Image'),
                    '-initrd', str(bundle), '-append', f'dross.display={width}x{height}',
                    '-device', f'virtio-gpu-device,xres={width},yres={height}',
@@ -539,9 +579,10 @@ def main():
                         'desktop/ui/src/ui.rs','desktop/ui/src/widgets/text_area_input.rs',
                         'desktop/ui-native/src/bin/oscar-inputcheck.rs','user/virtiod/src/input.rs','user/usbd/src/seat.rs']
         metadata['sources'] = {name: (ROOT / name).read_text() for name in source_files}
-        metadata['boot_sha256'] = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
+        metadata['boot_sha256'] = {str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path): hashlib.sha256(path.read_bytes()).hexdigest()
                                   for path in [ROOT / 'target/dross-aarch64.Image', NATIVE / 'init', NATIVE / 'virtiod',
-                                               *[DESKTOP / name for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', 'oscar-settingsd', *APPS]]]}
+                                               *[DESKTOP / name for name in [*SESSION, *CARGO_APPS]],
+                                               args.browser]}
         (out / 'run.json').write_text(json.dumps(metadata, indent=2) + '\n')
         with (out / 'qemu-stderr.log').open('wb') as errors:
             child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=errors, stderr=subprocess.STDOUT)
@@ -549,14 +590,15 @@ def main():
             try:
                 wait_for(child, out / 'qemu.log', f'virtiod: display {width}x{height}', 60)
                 wait_for(child, out / 'qemu.log', f'windowd: {width // scale}x{height // scale} scale {scale}', 60)
-                wait_for(child, out / 'qemu.log', f'launcher: {len(APPS) - (1 if args.check else 0)} programs', 60)
+                # In the check, what is shipped once the machine is up isn't there yet.
+                wait_for(child, out / 'qemu.log', f'launcher: {len([a for a in APPS if not (args.check and (a == SHIPPED or a in DISK))])} programs', 60)
                 qmp = Qmp(qmp_path)
                 if args.check:
                     check(qmp, out, dimensions, child,scale,cutout,panel)
                     qmp.close(); qmp = None
                     child.terminate(); child.wait(timeout=10)
                     restart_keeps_the_disk(out, args.accel)
-                    (out / 'PASS').write_text('native scanout, virtual UTF-8 typing, multi-touch Shift, focus revocation, secret input, hide/reopen, Home icons/running/search, app activation, a program shipped to the disk, Settings over Bluetooth, a restart that leaves the disk clean and keeps it\n')
+                    (out / 'PASS').write_text('native scanout, virtual UTF-8 typing, multi-touch Shift, focus revocation, secret input, hide/reopen, Home icons/running/search, app activation, a program shipped to the disk, Settings over Bluetooth, the browser from Home, a restart that leaves the disk clean and keeps it\n')
                     print(f'PASS {args.orientation}: {width}x{height}, scale {scale}; {out}', flush=True)
                 else:
                     time.sleep(1)

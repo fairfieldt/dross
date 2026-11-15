@@ -160,10 +160,21 @@ class Catalog(unittest.TestCase):
         del modules['oscar-browser-window']
         self.assertIn('missing program oscar-browser-window', app_catalog.check('hallow', modules))
 
-    def test_browser_ships_with_its_input_elsewhere(self):
-        self.assertNotIn('browser', [e.id for e in app_catalog.platform('aarch64').entries])
-        self.assertIn('browser', [e.id for e in app_catalog.platform('aarch64', {'browser'}).entries])
-        self.assertNotIn('browser', [e.id for e in app_catalog.platform('deck', {'browser'}).entries])
+    def test_phone_keeps_the_browser_on_its_disk(self):
+        phone = app_catalog.platform('phone')
+        # The browser and the helper only it uses; its image lists the browser but carries neither.
+        self.assertEqual(phone.disk_programs, {'oscar-browser-window', 'oscar-native-supervisor'})
+        listed, carried = app_catalog.image_apps('phone')
+        self.assertIn('oscar-browser-window', listed)
+        self.assertFalse(phone.disk_programs & set(carried))
+        self.assertEqual(app_catalog.platform('hallow').disk_programs, set())
+
+    def test_browser_is_no_build_option(self):
+        # Every image builder takes the browser as a required input (browser_input.py); no input brings it in.
+        for name in ['aarch64', 'hallow', 'phone']:
+            self.assertIn('browser', [e.id for e in app_catalog.platform(name).entries])
+        for spec in app_catalog.load()['platforms'].values():
+            self.assertNotIn('unless', spec.get('exceptions', {}).get('browser', {}))
 
 
 class Validation(unittest.TestCase):
@@ -171,6 +182,10 @@ class Validation(unittest.TestCase):
         catalog = copy.deepcopy(app_catalog.load())
         change(catalog)
         return app_catalog.validate(catalog)
+
+    def test_disk_names_shipped_apps(self):
+        self.assertTrue(self.mutate(lambda c: c['platforms']['phone'].update(disk=['nothing'])))
+        self.assertTrue(self.mutate(lambda c: c['platforms']['phone'].update(disk=['doom'])))
 
     def test_valid(self):
         self.assertEqual(self.mutate(lambda c: None), [])
@@ -188,7 +203,7 @@ class Validation(unittest.TestCase):
     def test_unknown_names(self):
         for change in [lambda c: c['apps']['doom'].update(needs=['smell']),
                        lambda c: c['apps']['doom'].update(reach=['teleport']),
-                       lambda c: c['platforms']['deck']['exceptions'].update(nothing={'reason': 'x' * 30}),
+                       lambda c: c['platforms']['deck'].setdefault('exceptions', {}).update(nothing={'reason': 'x' * 30}),
                        lambda c: c['platforms']['five']['exceptions']['quake'].update(instead='oscar-quake'),
                        lambda c: c['apps']['doom']['on'] if False else c['apps']['doom'].update(on={'x86_64': {'size': '1x1'}})]:
             self.assertTrue(self.mutate(change))
@@ -249,7 +264,7 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
         import ship
         # Besides the apps, the machine's Vulkan driver module (toolchain/driver-module).
         apps = {name for name in ship.PROGRAMS if not name.startswith('vulkan-')}
-        self.assertEqual(apps, app_catalog.platform('indite').programs - {'oscar-browser-window'})
+        self.assertEqual(apps, app_catalog.platform('indite').programs)
 
 
 # What may still read data outside the file service. Remove a name when its app moves; never add one.

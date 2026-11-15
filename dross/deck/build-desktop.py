@@ -16,6 +16,7 @@ from build import ROOT, package, run, boot_return_policy
 
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
+import browser_input
 import desktop_graph
 from local_inputs import refuse_external
 import package_apps
@@ -482,7 +483,11 @@ def main(profile="deck"):
                         'for the data tree')
     parser.add_argument('--trashcan-in-place', action='store_true',
                         help='Mac Pro: start the verified server and models already installed on the data volume')
+    browser_input.add_arguments(parser, 'x86_64')
     args = parser.parse_args()
+    if not args.check or (args.check and (args.data or args.sd_data) and args.quake_data is not None):
+        # An image with the desktop's apps carries the browser.
+        browser_input.resolve(parser, args, 'x86_64')
     for name, value in vars(args).items():
         if isinstance(value, Path):
             refuse_external(value, '--' + name.replace('_', '-'))
@@ -621,7 +626,7 @@ def main(profile="deck"):
             run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-keyboard',
                  '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
         args.programs = package_apps.build(OUT, source_sha=args.source_sha, platform=profile,
-                                          musl_libc=mesa / 'lib/ld-musl-x86_64.so.1')
+                                          musl_libc=mesa / 'lib/ld-musl-x86_64.so.1', browser=args.browser)
         package_apps.data_tree(OUT, quake=args.quake_data,
                                source=args.source_tree or ROOT.parent, tools=args.six,
                                musl_libc=mesa / 'lib/ld-musl-x86_64.so.1', pi=args.pi, platform=profile)
@@ -678,7 +683,8 @@ def desktop_conf(args):
                                              '@gpu0-trash=gpu @gpu1-trash=gpu', args.address.ip) if trashcan else '')
         features |= {'trashcan'} if trashcan else set()
     launcher = ' '.join(word for word in [f'%webb3-at={args.webb3_at}' if getattr(args, 'webb3_at', None) else '',
-                                          f'%proxy={args.proxy}' if getattr(args, 'proxy', None) else ''] if word)
+                                          f'%proxy={args.proxy}' if getattr(args, 'proxy', None) else '',
+                                          browser_input.launcher_words()] if word)
     conf = desktop_graph.init_conf(args.profile, source_sha=args.source_sha,
                                    features=features, values=values, launcher_extra=launcher,
                                    grant_prefix='@/usr/share/dross/apps/', packs=True)

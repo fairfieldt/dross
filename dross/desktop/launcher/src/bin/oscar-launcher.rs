@@ -798,10 +798,11 @@ impl Desktop<'_> {
         let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
         let intl = Intl::new(&tags);
         let b = self.b;
-        let programs: Vec<String> = ENTRIES.iter().map(|e| String::from(e.module.trim_start_matches("module/"))).collect();
-        let present = self.present(&programs);
-        // The browser's supervisor, given alone or in the image's program pack.
-        let supervisor = self.has_module("oscar-native-supervisor");
+        let mut programs: Vec<String> = ENTRIES.iter().map(|e| String::from(e.module.trim_start_matches("module/"))).collect();
+        // The browser's supervisor, given alone, in the image's program pack, or shipped beside the browser.
+        programs.push(String::from("oscar-native-supervisor"));
+        let mut present = self.present(&programs);
+        let supervisor = present.pop().unwrap_or(false);
         self.available = ENTRIES
             .iter()
             .zip(present)
@@ -1113,8 +1114,14 @@ impl Desktop<'_> {
         }
         // CPU rendering only where the desktop configures it; a missing renderer is never a fallback.
         let software = b.value("gpu-software") == Some("1");
-        let supervisor = self.module("oscar-native-supervisor").ok_or(Error::NotFound)?;
-        // A shipped browser takes the place of the built-in one, as for the other programs.
+        // A shipped browser and supervisor take the place of the built-in ones, as for the other programs. A platform
+        // that keeps the browser on its disk (the catalog's `disk`) has only the shipped ones.
+        let shipped_supervisor: Option<OwnedHandle> =
+            self.shipped("oscar-native-supervisor").map(|memory| unsafe { OwnedHandle::from_raw(memory) });
+        let supervisor = match &shipped_supervisor {
+            Some(memory) => memory.as_handle().as_raw(),
+            None => self.module("oscar-native-supervisor").ok_or(Error::NotFound)?,
+        };
         let shipped: Option<OwnedHandle> = self.shipped("oscar-browser-window").map(|memory| unsafe { OwnedHandle::from_raw(memory) });
         let image = match &shipped {
             Some(memory) => memory.as_handle().as_raw(),

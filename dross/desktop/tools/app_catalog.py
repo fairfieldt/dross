@@ -32,7 +32,7 @@ DATA_INPUTS = ('quake-data',)
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'bluetooth', 'linux', 'touch')
 NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
 LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl'}
-PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'image', 'exceptions', 'ship-exception'}
+PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'image', 'exceptions', 'ship-exception', 'disk'}
 TOOL_KEYS = {'builder', 'out', 'files', 'links'}
 APP_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'helpers', 'needs', 'uses', 'data', 'grants', 'values', 'listed', 'on'}
 HEADER = ('# What the launcher can start: COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...\n'
@@ -73,6 +73,15 @@ class Platform:
 
     grants: list = field(default_factory=list)
     values: dict = field(default_factory=dict)
+    disk: tuple = ()
+
+    @property
+    def disk_programs(self):
+        """The programs of the apps it keeps on its disk rather than in its image (`disk`): the image lists them, and
+        ship.py --missing puts them there."""
+        kept = {name for entry in self.entries if entry.id not in self.disk for name in (entry.program, *entry.helpers)}
+        return {name for entry in self.entries if entry.id in self.disk
+                for name in (entry.program, *entry.helpers)} & self.programs - kept
 
     @property
     def programs(self):
@@ -188,6 +197,9 @@ def validate(catalog):
         if set(platform.get('when', {})) - set(platform.get('provides', [])) or set(platform) - PLATFORM_KEYS:
             problems.append(f'{name}: `when` names capabilities it provides, and keys are {", ".join(sorted(PLATFORM_KEYS))}')
         exceptions = platform.get('exceptions', {})
+        for app in platform.get('disk', []):
+            if app not in apps or app in exceptions:
+                problems.append(f'{name}: disk names {app}, which it does not ship')
         for app, exception in exceptions.items():
             if app not in apps:
                 problems.append(f'{name}: exception for {app}, which is not in the catalog')
@@ -213,7 +225,7 @@ def platform(name, inputs=(), catalog=None):
     if spec is None:
         raise ValueError(f'{name} is not a platform in {CATALOG.name}: {", ".join(catalog["platforms"])}')
     arch = spec['arch']
-    result = Platform(name, arch, [], tuple(spec.get('provides', [])))
+    result = Platform(name, arch, [], tuple(spec.get('provides', [])), disk=tuple(spec.get('disk', [])))
     for app, app_spec in catalog['apps'].items():
         exception = spec.get('exceptions', {}).get(app)
         if exception and exception.get('unless') in inputs:
@@ -485,9 +497,9 @@ def ship_programs(arch='x86_64'):
 
 def image_apps(name):
     """For an image a builder outside `cargo xtask image` makes (`image` in the catalog, the phones): the listed apps'
-    programs in the launcher's order, and every program it carries."""
+    programs in the launcher's order, and every program it carries: not those it keeps on its disk."""
     shipped = platform(name)
-    return [e.program for e in shipped.entries if e.listed], sorted(shipped.programs)
+    return [e.program for e in shipped.entries if e.listed], sorted(shipped.programs - shipped.disk_programs)
 
 
 # Reading images.
@@ -638,7 +650,7 @@ def check(name, modules):
     for line in launcher_lines(modules):
         if '=apps' not in line.split() and not any(word.endswith('=apps') for word in line.split()):
             problems.append('the launcher is not given apps.conf as `apps`')
-    for program in sorted(shipped.programs):
+    for program in sorted(shipped.programs - shipped.disk_programs):
         if program not in modules:
             problems.append(f'missing program {program}')
     root = None

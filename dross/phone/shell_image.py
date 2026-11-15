@@ -30,7 +30,8 @@ bus, and a reboot at the end of the session.
 
 Home lists the native programs of the one program table (desktop/tools/ship.py), the same as any other
 machine's: until the phone has a root to ship programs to, the image carries them. Those that want a disk or a
-network start without one. The clock
+network start without one. The browser is the exception (the catalog's `disk`): too big for the boot partition with
+the rest, it goes on the disk with ship.py --missing, and Home lists it from then on (the image carries its assets). The clock
 is the image's build time plus the time since boot, in UTC. Wi-Fi is left out of the status bar: nothing
 reads it yet. The battery is left out too whenever a sample fails a read or a check.
 """
@@ -56,7 +57,12 @@ PANEL = {'enchilada': {'size': (1080, 2280), 'cutout': (330, 126)},
 SCALE = 3
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import ship  # noqa: E402
+import browser_input  # noqa: E402
 APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('aarch64')
+# What cargo builds: the apps' programs and helpers the image carries. The browser and its supervisor are too big for
+# the 64 MiB boot partition with the rest (the catalog's `disk`): the image lists the browser and carries its assets,
+# and ship.py --missing, run by the install after the first boot from flash, puts the programs on the disk.
+CARGO_APPS = list(RECIPES)
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
 # oscar-settingsd keeps the window server's settings (time zone, clock, layouts, key repeat, pointer), as on every desktop;
 # oscar-resourced serves the apps' fonts, CA roots and word list.
@@ -64,7 +70,7 @@ CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-phone-statu
         'oscar-launcher', 'oscar-settingsd', 'oscar-resourced']
 # The resource service's pack (desktop_graph.resources_pack), a module: the phones have no root to keep it in.
 RESOURCES = 'resources.pack'
-DESKTOP = [*CORE, *APPS]
+DESKTOP = [*CORE, *[name for name in CARGO_APPS if name not in CORE]]
 # As phone/buttonscheck/grants.json gives them to buttonsd's self test.
 KEYS = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read', 'hardware/qcom-tlmm-gpio24',
         'hardware/qcom-tlmm-gpio52', 'hardware/qcom-tlmm-gpio124', 'hardware/qcom-tlmm-gpio126',
@@ -107,9 +113,10 @@ DISK_UUID = '0f5ca7d1-5c00-4d15-8000-70686f6e6521'
 TAIL_MS = 11_000
 
 
-def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha=None):
+def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha=None, browser=''):
     """init.conf for normal use, or with `probe_ms` for a test session that long under the probe watchdog: the one
-    desktop graph (desktop/tools/desktop_graph.py) with the phone's devices (desktop/oscar/platforms/phone.toml)."""
+    desktop graph (desktop/tools/desktop_graph.py) with the phone's devices (desktop/oscar/platforms/phone.toml).
+    `browser` is the launcher's words for the browser's assets (browser_input.launcher_words)."""
     import desktop_graph
     width, height = PANEL[board]['size']
     cutout = PANEL[board]['cutout']
@@ -132,8 +139,8 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
     # Nothing is routed beyond the cable, so no Tailscale; Home opens on its own, so no %start.
     return desktop_graph.init_conf('phone', source_sha=source_sha or '0' * 40, fonts=fonts,
                                    resources=f'@module/{RESOURCES}=pack',
-                                   features={'bluetooth'} if bluetooth else set(), values=values, start='',
-                                   tailscale=False)
+                                   features={'browser', *(['bluetooth'] if bluetooth else [])}, values=values, start='',
+                                   tailscale=False, launcher_extra=browser)
 
 
 def sha(path):
@@ -159,12 +166,15 @@ def main():
                         'at boot and fsd formats it anew; everything on the disk is lost, at every boot of this image')
     p.add_argument('--probe', type=int, metavar='SESSION_MS',
                    help='a test image: the probe watchdog, a USB session this long (10000..600000), then a reboot')
+    browser_input.add_arguments(p, 'aarch64')
     a = p.parse_args()
-    global APPS, DESKTOP, GRANTS
+    browser_input.resolve(p, a, 'aarch64', program=False)
+    global APPS, DESKTOP, GRANTS, CARGO_APPS
     if unknown := set(a.without) - set(APPS):
         p.error(f'--without: not in the image: {sorted(unknown)}')
     APPS = [name for name in APPS if name not in a.without]
-    DESKTOP = [*CORE, *APPS]
+    CARGO_APPS = [name for name in CARGO_APPS if name not in a.without]
+    DESKTOP = [*CORE, *[name for name in CARGO_APPS if name not in CORE]]
     GRANTS = {name: grant for name, grant in GRANTS.items()
               if not any(grant[1].startswith(f'grant/{left}/') for left in a.without)}
     if a.probe is not None and not 10_000 <= a.probe <= 600_000:
@@ -202,7 +212,8 @@ def main():
                 subprocess.run(['mcopy', '-i', str(source), '::' + path, str(out / name)], check=True)
             if (out / name).stat().st_size != length or sha(out / name) != digest:
                 p.error(f'{path} in {a.bluetooth} is not the pinned file')
-    (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth), a.fresh_disk, a.source_sha if hasattr(a, 'source_sha') else None))
+    (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth), a.fresh_disk, a.source_sha if hasattr(a, 'source_sha') else None,
+                                                  browser_input.launcher_words()))
     commands = []
     env = dict(os.environ, CARGO_NET_OFFLINE='true')
     began = time.time_ns()
@@ -237,7 +248,7 @@ def main():
              'oscar-resources/native',
              *[x for name in CORE for x in ('--bin', name)]])
         # Each program as the table builds it for any machine.
-        for name in APPS:
+        for name in CARGO_APPS:
             run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', 'desktop/Cargo.toml',
                  '--target-dir', str(desktop), *RECIPES[name][0]], **BUILD_ENV)
         run([*cargo, '--manifest-path', 'phone/buttonsd/Cargo.toml', '--target-dir', str(out / 'cargo-buttonsd')])
@@ -312,6 +323,8 @@ def main():
     record.write_text(json.dumps(result, indent=1) + '\n')
     print(json.dumps({'image': str(image), 'bytes': image.stat().st_size, 'sha256': sha(image),
                       'record': str(record), 'clean': result['worktree_clean']}, indent=1))
+    print(f'once the phone is up, put what it keeps on its disk (the browser) there: python3 dross/desktop/tools/ship.py '
+          f"--host 'fe80::64:72ff:fe6f:7373%enN' --key {out / 'phone-client'} --missing")
     print('no phone commands were run')
 
 
