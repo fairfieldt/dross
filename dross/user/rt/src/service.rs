@@ -31,6 +31,11 @@ pub const STOPPED: &[u8; 7] = b"stopped";
 /// Init passes the message on as it is.
 const SPLIT: &[u8; 8] = b"handoff+";
 
+/// `Service::generation` for run `start` (from 1).
+pub const fn generation(start: u64, local: u32) -> u64 {
+    start << 32 | local as u64
+}
+
 /// This run of a service, if the program was started as one.
 pub struct Service {
     stop: Option<Handle>,
@@ -66,7 +71,7 @@ impl Service {
     /// state from the dead run (#2050's disk window, run 252). A client must treat any change as a new provider:
     /// remount, map again, drop what it cached.
     pub fn generation(&self, local: u32) -> u64 {
-        self.start << 32 | local as u64
+        generation(self.start, local)
     }
     /// The stop channel, to wait on alongside other work.
     pub fn stop_channel(&self) -> Option<Handle> {

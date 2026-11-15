@@ -307,6 +307,7 @@ change the window while a command is outstanding. Integers are little-endian.
 | WRITE (2) | same as READ | `i64 status`; blocks come from window offset zero |
 | FLUSH (3) | `u8 op` | `i64 status`; preceding writes reached stable storage |
 | GENERATION (4) | `u8 op` | `i64 status, u64 count`; changes when a disk that left is back. Optional |
+| RESET (5) | `u8 op, u64 nonce` | `i64 "blkreset"`, `u64 nonce`, after the answers to everything sent before it; the next INFO carries the window again |
 
 A negative status is an errno. READ/WRITE reject empty, oversized or out-of-range
 requests. INFO gives READ, WRITE, MAP and TRANSFER rights on the window.
@@ -316,7 +317,12 @@ handed its window over to the new run, it serves the client at once and sends no
 couldn't, its new window is new memory: it answers READ, WRITE and FLUSH with ESTALE (-116) until the client's INFO,
 which carries the new window. fsd, on a new generation after an error or on ESTALE, asks with INFO, maps what comes
 (keeping its window if nothing does), drops what it read and mounts again; it never writes from a window the provider
-has replaced. aarch64/test-virtio.py `provider-restart` runs both kinds of restart under a writer (user/fsd/src/bin/block-relay.rs).
+has replaced. aarch64/test-virtio.py `provider-restart` runs both kinds of restart under a writer (user/fsd/src/bin/block-relay.rs),
+and ramdiskd's own restart, which hands its disk and window over.
+
+A provider implements this once through `dross_rt::protocol::block::Server`: it supplies a `Device` (geometry, blocks
+between the window and the device, flush) and a window, adopted from its last run or new; the server answers every op,
+GENERATION from `Service::generation`, and ESTALE until INFO for a new window. ramdiskd runs on it.
 
 `usbd %block-start=N %block-count=N` delegates only that physical block range.
 Both values are required; count must be nonzero and the range must fit the device.
