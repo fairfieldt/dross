@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The window server's exclusive scanout channel, as gpud serves it on the
-//! D700 (driver/gpud/src/display.rs) and Oscar's `native::scanout` client
-//! speaks it: acquire hands over one shared surface, present shows it, release
-//! puts the firmware's surface back. Requests are 8 bytes: an op and an argument.
+//! SCANOUT (`protocol/schema.def`): the window server's exclusive scanout
+//! channel, as gpud serves it on the D700 (driver/gpud/src/display.rs),
+//! apple-dcpd on the M2, and Oscar's `native::scanout` client speaks it:
+//! acquire hands over one shared surface, present shows it, release puts the
+//! firmware's surface back. Requests are 8 bytes: an op and an argument.
 //! Replies start with an i64 status (zero, or a negative errno).
+#![no_std]
+use dross_rt::protocol::schema;
 
-pub const ACQUIRE: u32 = 0;
-pub const PRESENT: u32 = 1;
-pub const RELEASE: u32 = 2;
+pub const ACQUIRE: u32 = schema::SCANOUT_ACQUIRE;
+pub const PRESENT: u32 = schema::SCANOUT_PRESENT;
+pub const RELEASE: u32 = schema::SCANOUT_RELEASE;
 /// On the separate read-only view channel only: the shown surface, read-only.
-pub const VIEW: u32 = 3;
+pub const VIEW: u32 = schema::SCANOUT_VIEW;
 /// Acquire's argument when any output will do.
 pub const ANY: u32 = u32::MAX;
 
@@ -169,6 +172,11 @@ mod tests {
         out[..4].copy_from_slice(&op.to_le_bytes());
         out[4..].copy_from_slice(&argument.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn ops_are_the_wire_values() {
+        assert_eq!((ACQUIRE, PRESENT, RELEASE, VIEW), (0, 1, 2, 3));
     }
 
     #[test]
