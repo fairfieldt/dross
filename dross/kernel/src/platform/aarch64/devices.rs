@@ -388,11 +388,12 @@ fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     text.push_str(&registers);
 }
 
-const ANS_GRANTS: usize = 4;
+const ANS_GRANTS: usize = 6;
 
 /// The internal SSD's ANS2 controller: its coprocessor with mailbox, SART and NVMe registers, and trusted physical DMA.
 /// ANS2 has no DART: the NVMMU takes physical addresses from the driver's TCBs, so the driver is trusted with DMA.
-/// Interrupts are not granted; the driver polls.
+/// Its two interrupts, where the tree names them: the NVMe controller's (completions) and the mailbox's recv-not-empty
+/// (RTKit's messages), so the driver sleeps instead of polling.
 fn ans_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
     let Some(node) = fdt.all_nodes().find(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8112-nvme-ans2"))
         && n.property("status").and_then(|p| p.as_str()).is_none_or(|s| s == "okay" || s == "ok")) else { return; };
@@ -401,7 +402,8 @@ fn ans_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     let mut registers = node.reg().expect("ANS registers");
     let nvme = registers.next().map(|r| (r.starting_address as u64, r.size.unwrap_or(0) as u64)).expect("ANS NVMe registers");
     let asc = registers.next().map(|r| (r.starting_address as u64, r.size.unwrap_or(0) as u64)).expect("ANS coprocessor registers");
-    let (Some(mailbox), Some(sart)) = (phandle("mboxes").as_ref().and_then(first), phandle("apple,sart").as_ref().and_then(first)) else { return; };
+    let mailbox_node = phandle("mboxes");
+    let (Some(mailbox), Some(sart)) = (mailbox_node.as_ref().and_then(first), phandle("apple,sart").as_ref().and_then(first)) else { return; };
     // The mailbox follows the coprocessor's CPU registers in one window, as on every M1-M3 ANS2.
     assert!(mailbox.0 > asc.0 && mailbox.0 - asc.0 <= 0x10000, "ANS mailbox outside the coprocessor window");
     let coprocessor = (asc.0, mailbox.0 + mailbox.1 - asc.0);
@@ -413,6 +415,15 @@ fn ans_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     }
     text.push_str(&format!("@resource/apple-ans-dma\napple-ans-mailbox-offset {}\n", mailbox.0 - asc.0));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource::root(Kind::PhysicalDma, 1)))));
+    // As the MTP's: trees without interrupt-names list an ASC mailbox's four in the binding's order.
+    let mailbox_irq = mailbox_node.as_ref().and_then(|m| interrupt_named(m, "recv-not-empty").or_else(|| {
+        (m.property("interrupts").map(|p| p.value.len()) == Some(48)).then(|| interrupt_at(m, 3)).flatten()
+    }));
+    for (name, irq) in [("irq", interrupt_of(&node)), ("mailbox-irq", mailbox_irq)] {
+        let Some(irq) = irq else { continue };
+        text.push_str(&format!("@resource/apple-ans-{name}\napple-ans-{name} {irq}\n"));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: irq as u64, size: 1 }))));
+    }
     WIDE_DMA.store(true, Ordering::Release);
     COHERENT_DMA.store(true, Ordering::Release);
 }

@@ -168,10 +168,37 @@ fn hand_over(run: &dross_rt::service::Service, control: &DmaBuffer, window: &Dma
     }
 }
 
+/// Bits on `quiet`: the client channels are 1 + their index, init's stop 0 (serve), and these two interrupts.
+const NVME_BIT: u64 = 1 << 40;
+const MAILBOX_BIT: u64 = 1 << 41;
+
 struct Ans {
     nvme: u64,
     rt: Rtkit,
+    /// The one notification this program sleeps on: clients, init's stop, and the interrupts below.
     quiet: Handle,
+    /// The NVMe controller's interrupt (completions), if the kernel granted it.
+    nvme_irq: Option<Handle>,
+    /// The mailbox's recv-not-empty: RTKit has a message. Level, masked by the kernel when it fires; acknowledged
+    /// once a pass has drained the inbox, so a message that came meanwhile fires it again.
+    mailbox_irq: Option<Handle>,
+}
+
+impl Ans {
+    /// RTKit's messages, then the mailbox interrupt acknowledged if one fired.
+    fn drain(&mut self, bits: u64) {
+        self.rt.work();
+        if bits & MAILBOX_BIT != 0 && let Some(irq) = self.mailbox_irq {
+            let _ = sys::irq_ack(irq);
+        }
+    }
+}
+
+/// An interrupt the kernel granted (`@NAME`, `%NAME` its source), bound to `quiet` as `bit`.
+fn bind(boot: &Bootstrap, name: &str, quiet: Handle, bit: u64) -> Option<Handle> {
+    let resource = boot.handle(name)?;
+    let source = u32::try_from(boot.value_u64(name)?).ok()?;
+    sys::irq_bind(resource, source, quiet, bit, 0).ok()
 }
 
 impl Hw for Ans {
@@ -190,14 +217,24 @@ impl Hw for Ans {
     fn pause(&mut self, waited_ms: u64, _until_ms: u64) {
         // The coprocessor logs while it works; m1n1 drains its mailbox in every wait.
         self.rt.work();
-        if waited_ms < 2 {
-            sys::yield_now();
-        } else {
-            let _ = sys::notify_wait(self.quiet, sys::after_ms(1));
+        match self.nvme_irq {
+            // A completion raises it; acknowledged before sleeping, as the controller has read the queue. A lost
+            // interrupt costs 10 ms rather than the command.
+            Some(irq) => {
+                let _ = sys::irq_ack(irq);
+                let bits = sys::notify_wait(self.quiet, sys::after_ms(10)).unwrap_or(0);
+                if bits & MAILBOX_BIT != 0 {
+                    self.drain(bits);
+                }
+            }
+            None if waited_ms < 2 => sys::yield_now(),
+            None => {
+                let _ = sys::notify_wait(self.quiet, sys::after_ms(1));
+            }
         }
     }
     fn interrupts(&self) -> bool {
-        false
+        self.nvme_irq.is_some()
     }
     fn stop_bus_master(&mut self) -> bool {
         // No bus master to turn off: the controller's disable is what stops command DMA.
@@ -323,7 +360,11 @@ fn run(boot: &Bootstrap) -> (i32, String) {
     let mut client_memory: Vec<(u64, Handle, u64, usize)> = Vec::new();
     let memory = |buffer: &DmaBuffer| Memory { cpu: buffer.ptr as *mut u8, bus: buffer.iova, bytes: buffer.len };
     // SAFETY: both buffers stay mapped and pinned for the program's life; nothing else writes `control`.
-    let mut controller = unsafe { Controller::new_apple(Ans { nvme, rt, quiet }, memory(&control), memory(&window)) };
+    let nvme_irq = bind(boot, "irq", quiet, NVME_BIT);
+    let mailbox_irq = bind(boot, "mailbox-irq", quiet, MAILBOX_BIT);
+    println!("ans: completions {}, RTKit messages {}", if nvme_irq.is_some() { "by interrupt" } else { "polled" },
+        if mailbox_irq.is_some() { "by interrupt" } else { "polled" });
+    let mut controller = unsafe { Controller::new_apple(Ans { nvme, rt, quiet, nvme_irq, mailbox_irq }, memory(&control), memory(&window)) };
     let started = controller.start();
     let mut code = 1;
     let mut stopping = false;
@@ -478,7 +519,8 @@ fn answer(controller: &mut Controller<Ans>, client: &mut Client, request: &[u8],
 fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8, run: &dross_rt::service::Service,
          generation: u64) -> bool {
     let mut request = [0u8; 16];
-    let Ok(wake) = sys::notify_create() else { return false };
+    // The controller's notification, which its interrupts also raise: one wait for clients, init and the hardware.
+    let wake = controller.hw.quiet;
     for (index, client) in clients.iter().enumerate() {
         if sys::channel_bind(client.channel, wake, 1 + index as u64).is_err() {
             return false;
@@ -511,11 +553,15 @@ fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8
             return false;
         }
         if !busy {
-            controller.hw.rt.work();
+            controller.hw.drain(0);
             if let Err(error) = controller.check() {
                 println!("ans: controller failed: {error:?}");
             }
-            let _ = sys::notify_wait(wake, sys::after_ms(IDLE_MS));
+            // With the mailbox interrupt, RTKit's messages wake this; IDLE_MS is only the controller check's backstop.
+            let bits = sys::notify_wait(wake, sys::after_ms(IDLE_MS)).unwrap_or(0);
+            if bits & MAILBOX_BIT != 0 {
+                controller.hw.drain(bits);
+            }
         }
     }
 }
