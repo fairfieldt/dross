@@ -36,6 +36,12 @@ pub const fn generation(start: u64, local: u32) -> u64 {
     start << 32 | local as u64
 }
 
+/// Whether a stop request waits on `stop`, taking it if so. Never waits. Any four-byte message without handles, as
+/// the first services (apple-isp) accepted it. For a program that passes init's request on to its own threads.
+pub fn stop_message(stop: Handle) -> bool {
+    matches!(sys::channel_read(stop, &mut [0u8; 8], &mut [], 0), Ok((4, 0)))
+}
+
 /// This run of a service, if the program was started as one.
 pub struct Service {
     stop: Option<Handle>,
@@ -79,8 +85,7 @@ impl Service {
     }
     /// True once init has asked this run to stop. Never waits.
     pub fn stop_requested(&self) -> bool {
-        // Any four-byte message without handles, as the first services (apple-isp) accepted it.
-        self.stop.is_some_and(|stop| matches!(sys::channel_read(stop, &mut [0u8; 8], &mut [], 0), Ok((4, 0))))
+        self.stop.is_some_and(stop_message)
     }
     /// The previous run's handoff, if it left one. Taken once. A handoff with more handles than one message
     /// carries comes back whole; if some of them did not arrive, it holds those that did.

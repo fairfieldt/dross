@@ -322,7 +322,11 @@ and ramdiskd's own restart, which hands its disk and window over.
 
 A provider implements this once through `dross_rt::protocol::block::Server`: it supplies a `Device` (geometry, blocks
 between the window and the device, flush) and a window, adopted from its last run or new; the server answers every op,
-GENERATION from `Service::generation`, and ESTALE until INFO for a new window. ramdiskd runs on it.
+GENERATION from `Service::generation`, and ESTALE until INFO for a new window. ramdiskd, virtiod, nvmed, apple-ans,
+rv-storage and sdhcid run on it. ufsd answers the same way from its own server (its library is tested without
+dross-rt), and usbd's storage from its driver. A restarted apple-ans serves no disk: INFO and everything but GENERATION
+and RESET answer ESTALE. `test-virtio.py provider-restart virtiod` restarts virtiod itself, as a disks-only `service`
+line, under a writer.
 
 A run that starts after a crash, with no handoff, can't know whether its last run took a request and never answered
 it; the client, on a channel init holds open, would wait for that answer for good. So such a run sends one ESTALE

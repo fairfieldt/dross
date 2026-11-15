@@ -138,7 +138,9 @@ fn main(boot: Handle) -> i32 {
         if view.writable { "writable" } else { "read-only" }
     );
     let mut channel = BlockChannel::new(channel, window_handle);
-    Server::new().run(&mut disk, &mut channel);
+    let mut server = Server::of_run(dross_rt::service::Service::from(&b).start());
+    println!("ufsd: generation {:#x}", server.generation());
+    server.run(&mut disk, &mut channel);
     // The client has gone, after flushing what it cares about. A controller that won't stop keeps its memory.
     if let Err(error) = disk.stop() {
         println!("ufsd: controller did not stop: {error:?}");

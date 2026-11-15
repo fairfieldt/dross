@@ -1,6 +1,7 @@
 //! FU740 QSPI2 (non-flash SPI) and the existing fsd block-channel contract.
-use crate::{block::{self, Device, View, WINDOW}, sd::{self, Bus}};
-use dross_abi::{rights, vm};
+use crate::{block::{Device, View, Viewed, WINDOW}, sd::{self, Bus}};
+use dross_abi::vm;
+use dross_rt::protocol::block::{Server, Window};
 use dross_rt::{bootstrap::Bootstrap, sys, Error, Handle};
 
 const SAVED: [usize; 10] = [0, 4, 0x10, 0x14, 0x18, 0x28, 0x2c, 0x40, 0x50, 0x54];
@@ -160,61 +161,52 @@ impl Drop for Spi {
     }
 }
 
-/// One capability block client with a CPU-only shared buffer. No controller can
-/// access this window; unlike USB's BOT window, it is never a DMA allocation.
+/// One capability block client with a CPU-only shared buffer, answered by the
+/// shared block server (GENERATION, RESET, ESTALE until INFO). No controller
+/// can access this window; unlike USB's BOT window, it is never a DMA allocation.
 pub struct BlockService<D: Device> {
     pub device: D,
     channel: Handle,
-    memory: Handle,
-    base: u64,
-    shared: bool,
+    server: Server,
     view: View,
 }
 impl<D: Device> BlockService<D> {
+    /// For the first run of the program (`Service::start` 1).
     pub fn new(device: D, channel: Handle, view: Option<(u64, u64)>) -> core::result::Result<Self, Error> {
+        Self::of_run(device, channel, view, 1)
+    }
+    /// For run `run` of the program, which numbers GENERATION (Service::generation).
+    pub fn of_run(device: D, channel: Handle, view: Option<(u64, u64)>, run: u64) -> core::result::Result<Self, Error> {
         let view = View::new(device.blocks(), view).ok_or(Error::InvalidArgs)?;
-        let memory = sys::mem_create(WINDOW as u64, 0)?;
-        let base = match sys::vm_map(memory, 0, WINDOW as u64, 0, vm::READ | vm::WRITE) {
-            Ok(base) => base,
-            Err(e) => { let _ = sys::close(memory); return Err(e); }
-        };
-        Ok(Self { device, channel, memory, base, shared: false, view })
+        let server = Server::of_run(Window::new(WINDOW)?, run, false);
+        // After a crash: ESTALE unasked, for a client waiting on an answer the dead run never sent.
+        let _ = server.announce(channel);
+        Ok(Self { device, channel, server, view })
+    }
+    /// What GENERATION answers.
+    pub fn generation(&self) -> u64 {
+        self.server.generation()
     }
     /// Unmaps the window and returns the device, unstopped.
     pub fn into_device(self) -> D {
         let this = core::mem::ManuallyDrop::new(self);
-        let _ = sys::vm_unmap(this.base, WINDOW as u64);
-        let _ = sys::close(this.memory);
+        this.release();
         // Each field is read once and `this` never drops.
         unsafe { core::ptr::read(&this.device) }
     }
+    fn release(&self) {
+        let window = self.server.window();
+        let _ = sys::vm_unmap(window.bytes.as_ptr() as u64, window.bytes.len() as u64);
+        let _ = sys::close(window.memory);
+    }
     /// Process at most one request; false means no pending request.
     pub fn poll(&mut self) -> core::result::Result<bool, Error> {
-        let mut req = [0u8; 16];
-        let (n, _) = match sys::channel_read(self.channel, &mut req, &mut [], 0) {
-            Ok(v) => v,
-            Err(Error::ShouldWait | Error::TimedOut) => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        if n == 1 && req[0] == 0 {
-            let reply = block::info(self.view);
-            if self.shared { sys::channel_write(self.channel, &reply, &[])?; }
-            else {
-                let h = sys::dup(self.memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER)?;
-                if let Err(e) = sys::channel_write(self.channel, &reply, &[h]) { let _ = sys::close(h); return Err(e); }
-                self.shared = true;
-            }
-            return Ok(true);
-        }
-        let window = unsafe { core::slice::from_raw_parts_mut(self.base as *mut u8, WINDOW) };
-        let status = block::request(&mut self.device, self.view, window, &req[..n]);
-        sys::channel_write(self.channel, &status.to_le_bytes(), &[])?;
-        Ok(true)
+        let view = self.view;
+        self.server.answer_next(&mut Viewed { device: &mut self.device, view }, self.channel)
     }
 }
 impl<D: Device> Drop for BlockService<D> {
     fn drop(&mut self) {
-        let _ = sys::vm_unmap(self.base, WINDOW as u64);
-        let _ = sys::close(self.memory);
+        self.release();
     }
 }

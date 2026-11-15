@@ -48,6 +48,8 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
     };
     let bytes = mapped(disk_memory)?;
     let mut server = Server::new(window, service, handed_over);
+    // After a crash: ESTALE unasked, for a client waiting on an answer the dead run never sent.
+    server.announce(channel)?;
     println!("ramdiskd: run {}, generation {:#x}, {} MiB: {}", service.start(), server.generation(), bytes.len() >> 20,
         if handed_over { "the last run's disk and window" } else { "a new disk and window" });
     let size = bytes.len() as u64;

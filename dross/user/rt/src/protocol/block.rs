@@ -13,6 +13,14 @@
 //! finishes writes already issued), then answers RESET with `RESET_REPLY` and the nonce, and takes the client as new:
 //! its next INFO carries the window again. The client discards every reply until that one, and touches the window only
 //! after it.
+//!
+//! A provider's run that starts after a crash (a `service` run after the first, with no handoff) can't know whether
+//! the dead run took a request and never answered it; the client, on a channel init holds open, would wait for that
+//! answer for good. So such a run first writes one ESTALE unasked (`Server::announce`). An ESTALE nobody asked for
+//! means a run of the provider has gone: a client blocked on a lost request takes it as that request's answer, and an
+//! idle one finds it as the answer to its next request. Either way the client then resynchronises with RESET (its
+//! answers up to RESET_REPLY are dropped, the dead run's late ones and the new run's ESTALEs among them) and asks INFO
+//! for the new window (fsd `Disk::refresh`).
 use crate::{Handle, service::Service, sys};
 use dross_abi::{Error, FOREVER, rights, vm};
 
@@ -134,6 +142,8 @@ pub struct Server {
     informed: bool,
     run: u64,
     disk: u32,
+    /// This run started after a crash with a fresh window: `announce` owes the client one ESTALE.
+    owed: bool,
 }
 
 impl Server {
@@ -142,8 +152,18 @@ impl Server {
     pub fn new(window: Window, run: &Service, handed_over: bool) -> Self {
         Self::of_run(window, run.start(), handed_over)
     }
-    fn of_run(window: Window, run: u64, handed_over: bool) -> Self {
-        Self { window, informed: handed_over, run, disk: 1 }
+    /// As `new`, for run `run` (`Service::start`) of a provider that holds the number rather than the `Service`.
+    pub fn of_run(window: Window, run: u64, handed_over: bool) -> Self {
+        Self { window, informed: handed_over, run, disk: 1, owed: run > 1 && !handed_over }
+    }
+    /// Call once, right after making the server and before the first read: on a run that started after a crash with
+    /// a fresh window it writes one ESTALE unasked (see the module's doc), so a client waiting for an answer the dead
+    /// run never sent goes on. Otherwise nothing.
+    pub fn announce(&self, channel: Handle) -> Result<(), Error> {
+        if !self.owed {
+            return Ok(());
+        }
+        sys::channel_write(channel, &ESTALE.to_le_bytes(), &[])
     }
     /// What GENERATION answers: this run's (`Service::generation`), so a client never mistakes it for the last run.
     pub fn generation(&self) -> u64 {
@@ -199,44 +219,63 @@ impl Server {
             _ => Answer::status(EINVAL),
         }
     }
+    /// Sends `answer` on `channel`, with a duplicate of the window if it carries one.
+    pub fn send(&self, channel: Handle, answer: Answer) -> Result<(), Error> {
+        if !answer.window() {
+            return sys::channel_write(channel, answer.bytes(), &[]);
+        }
+        let theirs = sys::dup(self.window.memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER)?;
+        sys::channel_write(channel, answer.bytes(), &[theirs]).inspect_err(|_| {
+            let _ = sys::close(theirs);
+        })
+    }
+    /// Answers the next request waiting on `channel`. Ok(false) if none is waiting; an error if the channel failed. For
+    /// a provider with a loop of its own: several clients, or idle work between requests.
+    pub fn answer_next<D: Device>(&mut self, device: &mut D, channel: Handle) -> Result<bool, Error> {
+        let mut request = [0u8; 16];
+        let length = match sys::channel_read(channel, &mut request, &mut [], 0) {
+            Ok((length, _)) => length,
+            Err(Error::ShouldWait | Error::TimedOut) => return Ok(false),
+            // Too long for any request, or with handles: read it whole and refuse it, so it can't block the channel.
+            Err(Error::BufferTooSmall) => {
+                let mut bytes = alloc::vec![0u8; dross_abi::MSG_BYTES];
+                let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+                let (_, got) = sys::channel_read(channel, &mut bytes, &mut handles, 0)?;
+                handles[..got].iter().for_each(|&h| { let _ = sys::close(h); });
+                sys::channel_write(channel, Answer::status(EINVAL).bytes(), &[])?;
+                return Ok(true);
+            }
+            Err(error) => return Err(error),
+        };
+        let answer = self.answer(device, &request[..length]);
+        self.send(channel, answer)?;
+        Ok(true)
+    }
     /// Answers the client on `channel` until init asks this run to stop (Ok: the caller quiesces its device, hands over
     /// what it keeps, and exits) or the channel fails. A request left unread at the stop stays queued for the next run.
     pub fn serve<D: Device>(&mut self, device: &mut D, channel: Handle, run: &Service) -> Result<(), Error> {
+        self.serve_until(device, channel, run.stop_channel())
+    }
+    /// As `serve`, stopping at a message on `stop` as `Service::stop_requested` does: for a provider whose run serves
+    /// several disks from threads of their own, which it stops itself when init asks.
+    pub fn serve_until<D: Device>(&mut self, device: &mut D, channel: Handle, stop: Option<Handle>) -> Result<(), Error> {
         let wake = sys::notify_create()?;
-        sys::channel_bind(channel, wake, 1)?;
-        if let Some(stop) = run.stop_channel() {
-            sys::channel_bind(stop, wake, 2)?;
-        }
-        let mut request = [0u8; 16];
-        loop {
-            if run.stop_requested() {
-                return Ok(());
+        let result = (|| {
+            sys::channel_bind(channel, wake, 1)?;
+            if let Some(stop) = stop {
+                sys::channel_bind(stop, wake, 2)?;
             }
-            let length = match sys::channel_read(channel, &mut request, &mut [], 0) {
-                Ok((length, _)) => length,
-                Err(Error::ShouldWait | Error::TimedOut) => {
+            loop {
+                if stop.is_some_and(crate::service::stop_message) {
+                    return Ok(());
+                }
+                if !self.answer_next(device, channel)? {
                     sys::notify_wait(wake, FOREVER)?;
-                    continue;
                 }
-                // Too long for any request, or with handles: read it whole and refuse it, so it can't block the channel.
-                Err(Error::BufferTooSmall) => {
-                    let mut bytes = alloc::vec![0u8; dross_abi::MSG_BYTES];
-                    let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
-                    let (_, got) = sys::channel_read(channel, &mut bytes, &mut handles, 0)?;
-                    handles[..got].iter().for_each(|&h| { let _ = sys::close(h); });
-                    sys::channel_write(channel, Answer::status(EINVAL).bytes(), &[])?;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let answer = self.answer(device, &request[..length]);
-            if answer.window() {
-                let theirs = sys::dup(self.window.memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER)?;
-                sys::channel_write(channel, answer.bytes(), &[theirs])?;
-            } else {
-                sys::channel_write(channel, answer.bytes(), &[])?;
             }
-        }
+        })();
+        let _ = sys::close(wake);
+        result
     }
 }
 

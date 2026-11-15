@@ -8,7 +8,10 @@ use dross_rt::{
     owned::{self, OwnedHandle},
 };
 const COLLECTIONS: [&str; 2] = ["hardware/apple-platform", "hardware/qcom-platform"];
-const MAX_LOCAL_HANDLES: usize = 128;
+/// A bound on init's own handles: the boot bundle's (one message) and the platform's grants, which follow the platform's
+/// devices and arrive in as many messages as they need (kernel devices::collection). Hallow's collection reached 59 of
+/// the 64 one message holds; this leaves room for every platform's manifest to grow.
+const MAX_LOCAL_HANDLES: usize = 1024;
 
 fn name(value: &str) -> bool {
     !value.is_empty()
@@ -17,10 +20,14 @@ fn name(value: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'-' | b'_' | b'.'))
 }
+/// How many grants a collection's description names (its `@NAME` lines).
+fn names(bytes: &[u8]) -> Result<usize, Error> {
+    let text = core::str::from_utf8(bytes).map_err(|_| Error::InvalidArgs)?;
+    Ok(text.lines().filter(|line| line.starts_with('@')).count())
+}
 fn description(parent: &Bootstrap, bytes: &[u8], count: usize) -> Result<Bootstrap, Error> {
     let text = core::str::from_utf8(bytes).map_err(|_| Error::InvalidArgs)?;
-    if count > dross_rt::abi::MSG_HANDLES
-        || parent
+    if parent
             .handles
             .len()
             .checked_add(count)
@@ -87,11 +94,28 @@ pub fn expand(parent: &mut Bootstrap) -> Result<(), Error> {
     // SAFETY: init owns the uniquely transferred bootstrap slot and removes its
     // raw alias before wrapping. Message owns every child on validation failure.
     let collection: OwnedHandle = unsafe { OwnedHandle::from_raw(raw) };
-    let mut message = owned::receive(
-        collection.as_handle(),
-        Deadline::from_now(Duration::from_secs(2)),
-    )?;
-    let parsed = description(parent, message.bytes(), message.handle_count())?;
+    let deadline = Deadline::from_now(Duration::from_secs(2));
+    let mut message = owned::receive(collection.as_handle(), deadline)?;
+    let named = names(message.bytes())?;
+    let parsed = description(parent, message.bytes(), named)?;
+    // The first message's grants, then the rest from the messages after it, until the description's count.
+    let mut grants: Vec<OwnedHandle> = Vec::new();
+    grants.try_reserve(named).map_err(|_| Error::NoMemory)?;
+    for index in 0..message.handle_count() {
+        grants.push(message.take_handle(index).ok_or(Error::InvalidArgs)?);
+    }
+    while grants.len() < named {
+        let mut more = owned::receive(collection.as_handle(), deadline)?;
+        if !more.bytes().is_empty() || more.handle_count() == 0 || grants.len() + more.handle_count() > named {
+            return Err(Error::InvalidArgs);
+        }
+        for index in 0..more.handle_count() {
+            grants.push(more.take_handle(index).ok_or(Error::InvalidArgs)?);
+        }
+    }
+    if grants.len() != named {
+        return Err(Error::InvalidArgs);
+    }
     parent
         .handles
         .try_reserve(parsed.handles.len())
@@ -101,8 +125,7 @@ pub fn expand(parent: &mut Bootstrap) -> Result<(), Error> {
         .try_reserve(parsed.values.len())
         .map_err(|_| Error::NoMemory)?;
     // All shape/collision checks and fallible reservations precede transfers.
-    for (index, (name, _)) in parsed.handles.into_iter().enumerate() {
-        let handle = message.take_handle(index).ok_or(Error::InvalidArgs)?;
+    for ((name, _), handle) in parsed.handles.into_iter().zip(grants) {
         parent.handles.push((name, handle.into_raw()));
     }
     parent.values.extend(parsed.values);
@@ -134,7 +157,15 @@ mod tests {
             30
         );
         assert!(description(&parent(100), text.as_bytes(), 30).is_err());
-        assert!(description(&parent(0), text.as_bytes(), 65).is_err());
+        // More grants than one message holds are fine (they come in several); the description must name them all.
+        assert!(description(&parent(0), text.as_bytes(), 65).is_err(), "30 named, 65 counted");
+        let mut big = String::from("apple-platform-version 1\n");
+        for i in 0..100 {
+            big.push_str(&alloc::format!("@resource/test-{i}\n"));
+        }
+        assert_eq!(names(big.as_bytes()).unwrap(), 100);
+        assert_eq!(description(&parent(47), big.as_bytes(), 100).unwrap().handles.len(), 100);
+        assert!(description(&parent(MAX_LOCAL_HANDLES - 99), big.as_bytes(), 100).is_err());
     }
     #[test]
     fn qualcomm_collection_is_bounded_and_cannot_mix_versions() {

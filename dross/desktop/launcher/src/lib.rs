@@ -44,7 +44,8 @@ pub enum Reach {
     Gpu,
     /// It may start Linux programs of its own, through a helper the launcher gives it.
     Linux,
-    /// Its own playback stream from the shared audio service, passed as `audio`.
+    /// Its own playback stream from the shared audio service, passed as `audio`, and its own view of the service's
+    /// factory as `audio-view`, through which it opens another when the service restarts (audiod::playback).
     Audio,
     /// The location service's control, as `location`: start, stop and state of the receiver, never a position.
     Location,

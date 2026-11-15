@@ -1523,7 +1523,13 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
     if stop_here && let Some(stop) = supervisor.stop_channel() {
         let _ = sys::channel_bind(stop, x.irq.notification, STOP_EVENT);
     }
-    x.seat = b.handle("seat").map(seat::Seat::new);
+    // One writer per line on the seat: apple-usbd runs a line per port.
+    let program = b.value("program").unwrap_or("usbd");
+    let writer = match b.value_u64("port") {
+        Some(port) => alloc::format!("{program}-port{port}"),
+        None => String::from(program),
+    };
+    x.seat = seat::Seat::from_bootstrap(&b, &writer);
     let ports = (x.m.read32(0x04) >> 24) as usize;
     // Give devices time to connect after the reset.
     let _ = x.irq.wait(sys::after_ms(50));
@@ -1647,7 +1653,8 @@ impl Native {
         x.input_only=true;
         x.storage_enabled=storage;
         x.idle_reports=option_env!("DROSS_RV_USB_IDLE_REPORTS").and_then(|v|v.parse().ok()).unwrap_or(0);
-        x.seat=seat.map(seat::Seat::new);
+        // five's native USB host: one run a boot.
+        x.seat=seat.map(|ch|seat::Seat::new(ch,"usbd",1));
         let _=x.irq.wait(sys::after_ms(50));
         for port in 1..=(x.m.read32(4)>>24) as usize {
             if x.portsc(port)&PORT_CONNECTED !=0 {x.enumerate(port);}

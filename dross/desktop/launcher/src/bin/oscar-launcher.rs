@@ -412,27 +412,40 @@ struct Desktop<'a> {
     retired: Vec<String>,
     /// What the last shipped program read from disk was: its record and size, for the `started` line.
     shipped_source: Option<String>,
+    /// The audio service's factory, served to each program with the `audio` reach as a view of its own.
+    audio_views: Option<audiod::playback::Views>,
 }
 impl Desktop<'_> {
-    /// A fresh playback stream from the audio service's factory, or none: the
-    /// program then runs silent. Bounded by the request's own deadline.
-    fn audio_stream(&self) -> Option<Handle> {
+    /// A program's view of the audio service's factory, through which it opens a new stream after the service
+    /// restarts (its stream dies with the service's run; audiod::playback), and a first stream opened through it,
+    /// or none: the program then opens one itself, or runs silent. Bounded by the request's own deadline.
+    fn audio(&self) -> Option<(Handle, Option<Handle>)> {
         use audiod::stream::{self as st, Request};
-        let factory = self.b.handle("audio")?;
+        let view = match self.audio_views.as_ref()?.view() {
+            Ok(view) => view,
+            Err(error) => {
+                println!("launcher: no audio view: {error:?}");
+                return None;
+            }
+        };
         let deadline = sys::clock() + 1_000_000_000;
         let request = Request { op: st::STREAM_OPEN, id: 1, deadline, value: 0, flag: 0 };
-        sys::channel_write(factory, &request.encode(), &[]).ok()?;
+        if sys::channel_write(view, &request.encode(), &[]).is_err() {
+            return Some((view, None));
+        }
         let mut bytes = [0u8; st::MESSAGE_BYTES];
         let mut handles = [Handle(0); 1];
-        let (n, count) = sys::channel_read(factory, &mut bytes, &mut handles, deadline).ok()?;
-        let status = i32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        let Ok((n, count)) = sys::channel_read(view, &mut bytes, &mut handles, deadline + 250_000_000) else {
+            return Some((view, None));
+        };
+        let status = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
         if n != st::MESSAGE_BYTES || count != 1 || status != 0 {
             if count == 1 {
                 let _ = sys::close(handles[0]);
             }
-            return None;
+            return Some((view, None));
         }
-        Some(handles[0])
+        Some((view, Some(handles[0])))
     }
     fn stop_requested(&mut self) -> bool {
         // Init's `service` line: a shipped launcher is replacing this one (dross_rt::service).
@@ -938,10 +951,13 @@ impl Desktop<'_> {
         if self.window_adjusts {
             boot = boot.value("window-adjusted", "1");
         }
-        if entry.audio {
-            if let Some(stream) = self.audio_stream() {
+        if entry.audio
+            && let Some((view, stream)) = self.audio()
+        {
+            if let Some(stream) = stream {
                 boot = boot.handle("audio", stream);
             }
+            boot = boot.handle("audio-view", view);
         }
         for name in [
             "server",
@@ -1896,6 +1912,9 @@ fn main(bootstrap: Handle) -> i32 {
         service: dross_rt::service::Service::from(&b),
         retired: Vec::new(),
         shipped_source: None,
+        audio_views: b.handle("audio").and_then(|factory| {
+            audiod::playback::Views::start(factory).inspect_err(|error| println!("launcher: no audio views: {error:?}")).ok()
+        }),
     };
     desktop.refresh();
     desktop.publish();

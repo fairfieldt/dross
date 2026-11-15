@@ -1130,7 +1130,7 @@ mod safety {
     fn no_protocol_request_can_write_outside_the_view() {
         let rig = Rig::phone();
         let mut disk = open(&rig, &userdata(true));
-        let mut server = Server::new();
+        let mut server = informed(&mut disk);
         let before = all_data(&rig);
         let mut model = before[&0].clone();
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -1249,6 +1249,13 @@ mod safety {
     }
 }
 
+/// A block server whose client has asked INFO and holds the window.
+fn informed<D: crate::block::BlockDevice>(disk: &mut D) -> Server {
+    let mut server = Server::new();
+    assert!(server.serve(disk, &[0u8; REQUEST_BYTES], 1).window());
+    server
+}
+
 mod protocol {
     use super::*;
 
@@ -1310,7 +1317,7 @@ mod protocol {
     fn writes_and_reads_are_numbered_from_the_views_start() {
         let rig = Rig::phone();
         let mut disk = open(&rig, &userdata(true));
-        let mut server = Server::new();
+        let mut server = informed(&mut disk);
         let data = pattern(3, 4 * BLOCK);
         rig.window.write(0, &data);
         let mut request = [0; REQUEST_BYTES];
@@ -1330,7 +1337,7 @@ mod protocol {
     fn flush_is_what_makes_writes_stable() {
         let rig = Rig::phone();
         let mut disk = open(&rig, &userdata(true));
-        let mut server = Server::new();
+        let mut server = informed(&mut disk);
         let at = (USERDATA as usize + 2) * BLOCK;
         let stable = |rig: &Rig| rig.fake.borrow().luns[&0].stable[at];
         let was = stable(&rig);
@@ -1350,7 +1357,7 @@ mod protocol {
     fn a_flush_that_fails_says_so() {
         let rig = Rig::phone();
         let mut disk = open(&rig, &userdata(true));
-        let mut server = Server::new();
+        let mut server = informed(&mut disk);
         rig.fake.borrow_mut().inject(Match::Scsi(scsi::SYNCHRONIZE_CACHE_10), Fault::Check(Some((3, 0x0c, 0))));
         let mut request = [0; REQUEST_BYTES];
         request[0] = 3;
@@ -1360,9 +1367,10 @@ mod protocol {
     #[test]
     fn errors_map_to_errnos() {
         let rig = Rig::phone();
-        let replies = run(
+        let mut replies = run(
             &rig,
             vec![
+                vec![0],
                 rw(1, USERDATA_BLOCKS, 1),
                 rw(1, 0, 0),
                 rw(1, 0, (WINDOW_BYTES / BLOCK) as u32 + 1),
@@ -1377,6 +1385,7 @@ mod protocol {
             ],
             false,
         );
+        replies.remove(0);
         let statuses: Vec<i64> = replies.iter().map(|(reply, _)| status(reply)).collect();
         assert_eq!(statuses, [-22, -22, -22, -30, -22, -22, -22, -22, -22, -22, -22]);
         assert!(replies.iter().all(|(reply, window)| reply.len() == 8 && !window));
@@ -1386,7 +1395,7 @@ mod protocol {
     fn device_errors_are_eio_and_the_next_request_still_runs() {
         let rig = Rig::phone();
         let mut disk = open(&rig, &userdata(true));
-        let mut server = Server::new();
+        let mut server = informed(&mut disk);
         let mut request = [0; REQUEST_BYTES];
         request[..13].copy_from_slice(&rw(1, 0, 1));
         rig.fake.borrow_mut().inject(Match::Scsi(scsi::READ_10), Fault::Check(Some((3, 0x11, 0))));
@@ -1400,7 +1409,7 @@ mod protocol {
     fn after_poison_every_request_fails_and_none_reaches_the_controller() {
         let rig = Rig::phone();
         let mut disk = open(&rig, &userdata(true));
-        let mut server = Server::new();
+        let mut server = informed(&mut disk);
         rig.window.write(0, &[1; BLOCK]);
         let mut request = [0; REQUEST_BYTES];
         request[..13].copy_from_slice(&rw(2, 0, 1));
@@ -1421,6 +1430,23 @@ mod protocol {
         request[..13].copy_from_slice(&rw(1, USERDATA_BLOCKS, 1));
         assert_eq!(status(server.serve(&mut disk, &request, 13).as_bytes()), -22);
         assert_eq!(disk.stop(), Ok(()));
+    }
+
+    #[test]
+    fn generation_is_the_runs_and_a_new_window_is_stale_until_info() {
+        let rig = Rig::phone();
+        let mut reset = vec![5];
+        reset.extend_from_slice(&0x1234u64.to_le_bytes());
+        let replies = run(&rig, vec![vec![4], rw(1, 0, 1), vec![3], vec![0], rw(1, 0, 1), reset, rw(1, 0, 1), vec![0]], false);
+        assert_eq!(replies[0], ([0u64.to_le_bytes(), (1u64 << 32 | 1).to_le_bytes()].concat(), false));
+        assert_eq!(status(&replies[1].0), -116, "the client doesn't hold this run's window yet");
+        assert_eq!(status(&replies[2].0), -116);
+        assert!(replies[3].1, "INFO carries the window");
+        assert_eq!(status(&replies[4].0), 0);
+        assert_eq!(replies[5], ([*b"blkreset", 0x1234u64.to_le_bytes()].concat(), false));
+        assert_eq!(status(&replies[6].0), -116, "the client's new run hasn't asked INFO");
+        assert!(replies[7].1, "and gets the window again when it does");
+        assert_eq!(Server::of_run(3).generation(), 3 << 32 | 1, "a restarted ufsd is a new provider");
     }
 
     #[test]

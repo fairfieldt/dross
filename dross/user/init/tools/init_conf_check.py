@@ -92,6 +92,11 @@ def move_only_grants(kernel=None):
             entry = _call_argument(text, push + len('handles.push'))
             if entry.lstrip().startswith('Entry::new('):
                 continue
+            # A platform's grant collection (devices::collection): its channel with READ, WAIT and TRANSFER, no
+            # DUPLICATE, sent in as many messages as its grants need.
+            if re.match(r'\s*(super::devices::)?collection\(', entry):
+                found[match.group(1)] = f'{source.relative_to(kernel.parent.parent) if kernel.parent.parent in source.parents else source}'
+                continue
             if not entry.lstrip().startswith('Entry::with_rights('):
                 raise ValueError(f'{source}: cannot read the rights of grant {match.group(1)}')
             rights = _top_level_split(_call_argument(entry, entry.index('(')))[-1]
