@@ -159,6 +159,8 @@ pub const BLOCK_INFO: u32 = 0;
 pub const BLOCK_READ: u32 = 1;
 pub const BLOCK_WRITE: u32 = 2;
 pub const BLOCK_FLUSH: u32 = 3;
+/// ufsd's GPT survey (user/ufsd/src/phone.rs): every LUN's GPT as text, read-only.
+pub const PROTOCOL_STORAGE_SURVEY: u32 = 0x59565253;
 pub const PROTOCOL_POWER: u32 = 0x5257504f;
 pub const MAJOR_POWER: u16 = 1;
 pub const POWER_DESCRIBE: u32 = 0;
