@@ -51,8 +51,8 @@ python3 dross/user/init/tools/platform-check/check.py --build \
 ```
 
 It also checks a collection with more grants than one message carries: 100 grants as a description with 64 and a
-continuation message with 36 (kernel `devices.rs` `collection`, `platform-handles N`), and one promising 100 that
-delivers 64, which init refuses with every attachment closed.
+continuation message with 36 (kernel `devices.rs` `collection`; init counts the description's `@NAME` lines), and one
+naming 100 that delivers 64, which init refuses with every attachment closed.
 
 With `--base`, the qualifier imports hash-verified existing kernel/base-init artifacts from
 the same checkout, and builds only new init and the tool. It does not rebuild
