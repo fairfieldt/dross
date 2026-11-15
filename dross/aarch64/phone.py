@@ -22,7 +22,7 @@ from pack import pack
 
 NATIVE = ROOT / 'target/aarch64-unknown-none/release'
 DESKTOP = ROOT / 'desktop/target/aarch64-unknown-none/release'
-FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
+FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf', 'NotoSans-Bold.ttf']  # Bold: the browser's chrome
 # Portrait panel pixels. A cutout is the camera's WIDTHxHEIGHT at the top edge, centered; corners are the panel's
 # corner radius. Both are estimates from the phones' published dimensions until they're measured on the panels.
 DEVICES = {'6t': {'size': (1080, 2340), 'scale': 3, 'cutout': (150, 96), 'corner': 100},

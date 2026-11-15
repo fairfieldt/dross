@@ -63,7 +63,7 @@ APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('aarch64')
 # the 64 MiB boot partition with the rest (the catalog's `disk`): the image lists the browser and carries its assets,
 # and ship.py --missing, run by the install after the first boot from flash, puts the programs on the disk.
 CARGO_APPS = list(RECIPES)
-FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
+FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf', 'NotoSans-Bold.ttf']  # Bold: the browser's chrome
 # oscar-settingsd keeps the window server's settings (time zone, clock, layouts, key repeat, pointer), as on every desktop;
 # oscar-resourced serves the apps' fonts, CA roots and word list.
 CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-phone-status', 'oscar-keyboard',
