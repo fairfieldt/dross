@@ -159,7 +159,7 @@ const RING_ITEM_V7: [u16; 5] = [40, 32, 24, 24, 40];
 const RING_ITEM_PRE_V7: [u16; 5] = [40, 32, 24, 16, 32];
 /// The receive post ring is created at full depth, but only this many receive
 /// buffers are kept posted.
-const RX_BUFFERS: usize = 64;
+pub const RX_BUFFERS: usize = 64;
 const RX_BUFFER_BYTES: usize = 2048;
 const CTL_BUFFERS: usize = 8;
 const TX_BUFFERS: usize = 64;
@@ -247,6 +247,12 @@ pub struct Device<B: Bus> {
     tx_bufs: usize,
     tx_busy: [bool; TX_BUFFERS],
     pub tx_status_errors: u32,
+    /// Receive completions handled in one `poll`, at most, since the owner last reset it: near RX_BUFFERS the
+    /// firmware held every posted buffer and was dropping frames before the host took them.
+    pub rx_batch_max: usize,
+    /// Received frames this side threw away: the queue to the service loop was full, or the length did not fit.
+    pub rx_host_dropped: u64,
+    rx_this_poll: usize,
     pub mac: [u8; 6],
 }
 
@@ -548,6 +554,9 @@ pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Devi
         tx_bufs,
         tx_busy: [false; TX_BUFFERS],
         tx_status_errors: 0,
+        rx_batch_max: 0,
+        rx_host_dropped: 0,
+        rx_this_poll: 0,
         mac: fw.mac,
     };
     device.init_shared()?;
@@ -797,6 +806,7 @@ impl<B: Bus> Device<B> {
     /// Drain all completion rings once. Returns the number of items handled.
     pub fn poll(&mut self) -> Result<usize> {
         let mut handled = 0;
+        self.rx_this_poll = 0;
         for id in 2..5 {
             loop {
                 let (w_addr, r, depth, size, base) = {
@@ -819,6 +829,7 @@ impl<B: Bus> Device<B> {
         if handled != 0 {
             self.bus.dma_release();
         }
+        self.rx_batch_max = self.rx_batch_max.max(self.rx_this_poll);
         Ok(handled)
     }
 
@@ -884,9 +895,12 @@ impl<B: Bus> Device<B> {
                 }
                 let at = self.rx_bufs + index * RX_BUFFER_BYTES;
                 let start = if offset != 0 { offset } else { self.rx_dataoffset as usize };
+                self.rx_this_poll += 1;
                 if start + len <= RX_BUFFER_BYTES && self.rx_frames.len() < 256 {
                     let frame = self.dma.read(at + start, len);
                     self.rx_frames.push(frame);
+                } else {
+                    self.rx_host_dropped += 1;
                 }
                 self.post_rx(index)?;
             }
