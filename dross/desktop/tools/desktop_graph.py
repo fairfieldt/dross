@@ -296,10 +296,11 @@ def joined(*parts):
 
 def unix_tools(arch, out):
     """The desktop's own Linux programs every image's root carries, built for `arch`: {path in the root: file}. logd
-    keeps the kernel log on the disk; initctl is init's control from a root shell (/dev/initctl)."""
+    keeps the kernel log on the disk; initctl is init's control from a root shell (/dev/initctl); settings reads and
+    changes the desktop's settings (/dev/settings)."""
     root = app_catalog.DESKTOP.parent
     tools = {}
-    for tool in ['logd', 'initctl']:
+    for tool in ['logd', 'initctl', 'settings']:
         target = Path(out) / tool
         subprocess.run([str(root / 'unix/cc'), '-O2', '-static', str(root / f'unix/probe/{tool}.c'), '-o', str(target)],
                        env=dict(os.environ, DROSS_LINUX_ARCH=arch), check=True)
