@@ -61,6 +61,39 @@ pub unsafe trait OperationGuard: Send {
     fn complete_after_healthy_publication(&mut self) -> Result<(), Error>;
 }
 pub type OperationGuardProvider = fn(u64) -> Result<Box<dyn OperationGuard>, Error>;
+/// Profiles acquired under a `DeadlineGuard` rather than a borrow of the probe watchdog.
+const UNGUARDED: [u64; 1] = [TOUCH];
+/// How long an unguarded acquisition may take: the votes, their acknowledgements and the clock checks.
+const UNGUARDED_BUDGET_NS: u64 = 5_000_000_000;
+/// A fixed deadline from the boot clock, checked at each step like a watchdog borrow's, with nothing to pet or return.
+struct DeadlineGuard {
+    deadline: u64,
+}
+impl DeadlineGuard {
+    fn new() -> Result<Self, Error> {
+        let deadline = crate::time::now_ns().checked_add(UNGUARDED_BUDGET_NS).ok_or(Error::OutOfRange)?;
+        Ok(Self { deadline })
+    }
+}
+// SAFETY: a plain deadline over the boot clock; it arms nothing, so completion and drop have nothing to retain.
+unsafe impl OperationGuard for DeadlineGuard {
+    fn deadline(&self) -> u64 {
+        self.deadline
+    }
+    fn verify_deadline(&self, now: u64, deadline: u64) -> Result<(), Error> {
+        let actual = crate::time::now_ns();
+        if now > actual || deadline > self.deadline {
+            return Err(Error::InvalidArgs);
+        }
+        if actual >= self.deadline {
+            return Err(Error::TimedOut);
+        }
+        Ok(())
+    }
+    fn complete_after_healthy_publication(&mut self) -> Result<(), Error> {
+        self.verify_deadline(crate::time::now_ns(), self.deadline)
+    }
+}
 static GUARD_PROVIDER: Mutex<Option<OperationGuardProvider>> = Mutex::new(None);
 /// # Safety
 /// Install only after measured reset-route acceptance. Provider errors must retain any uncertain armed custody.
@@ -812,13 +845,20 @@ pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisiti
         }
         _ => {}
     }
-    let Some(provider) = *GUARD_PROVIDER.lock() else {
-        unsafe {
-            ticket.cancel_before_guard_arm();
-        }
-        return Err(Error::NotSupported);
+    // Touch's acquisition is bounded by its own deadline, not the probe watchdog: it works in an image without the
+    // guard and never waits on the shared guard window (DRIVER-RESTART.md; design: no guard in normal images).
+    let guard = if UNGUARDED.contains(&authority.base) {
+        DeadlineGuard::new().map(|guard| Box::new(guard) as Box<dyn OperationGuard>)
+    } else {
+        let Some(provider) = *GUARD_PROVIDER.lock() else {
+            unsafe {
+                ticket.cancel_before_guard_arm();
+            }
+            return Err(Error::NotSupported);
+        };
+        provider(authority.base)
     };
-    let guard = match provider(authority.base) {
+    let guard = match guard {
         Ok(guard) => guard,
         // Another guarded operation is in flight (a USB session step, another acquisition). The borrow took
         // nothing and no hardware was touched, so ask again, as USB session steps do.

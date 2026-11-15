@@ -26,7 +26,8 @@ a live holder's lease never does, nor a stopped modem holder's (usb-restart, bt-
 The touch cases (overlaid tree) check that profile 4 sends the QUP votes and then BOB and LDO28, writes only GPLL0's and
 the three QUP1/SE12 GCC votes besides RPMh, refuses with no write when SE12's DFS bank 0 is not the crystal
 (touch-not-cxo), that I2C12's registers map only for the lease's holder, and that the lease passes to the next run
-once its holder has stopped, with no write (touch-restart).
+once its holder has stopped, with no write (touch-restart). Touch takes no watchdog borrow: the model's provider
+refuses profile 4, and touch-no-guard installs none.
 The native AOP mapping boundary is
 redirected to this instrumented address map; no host physical mapping exists.
 No hardware power authority is published and no physical operation occurs.
@@ -137,7 +138,7 @@ source+=r'''
  }
  /// bt-guard-busy: the first borrow meets another guarded operation in flight (a USB session step, a touch poll).
  static BUSY_ONCE:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(true);
- fn provider(profile:u64)->Result<Box<dyn p::OperationGuard>,Error>{if std::env::var("MSS_CASE").as_deref()==Ok("bt-guard-busy")&&BUSY_ONCE.swap(false,core::sync::atomic::Ordering::AcqRel){return Err(Error::Busy)}if profile!=p::MSS&&profile!=p::ADSP&&profile!=p::USB&&profile!=p::BT&&profile!=p::TOUCH{return Err(Error::NotSupported)}let deadline=crate::time::now_ns().checked_add(5_000_000_000).ok_or(Error::OutOfRange)?;Ok(Box::new(Guard{deadline}))}
+ fn provider(profile:u64)->Result<Box<dyn p::OperationGuard>,Error>{if std::env::var("MSS_CASE").as_deref()==Ok("bt-guard-busy")&&BUSY_ONCE.swap(false,core::sync::atomic::Ordering::AcqRel){return Err(Error::Busy)}if profile!=p::MSS&&profile!=p::ADSP&&profile!=p::USB&&profile!=p::BT{return Err(Error::NotSupported)}let deadline=crate::time::now_ns().checked_add(5_000_000_000).ok_or(Error::OutOfRange)?;Ok(Box::new(Guard{deadline}))}
 fn adsp_database()->Vec<u8> {
     let cx:&[u8]=&[0,0,16,0,48,0,64,0,128,0,192,0,0,1,128,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
     let xo:&[u8]=&[0,0,32,0,80,0,128,0];
@@ -551,7 +552,9 @@ fn adsp_database()->Vec<u8> {
   for(base,bytes)in[(0xa90000,0x4000),(0x3931000,0x1000),(0x3963000,0x1000),(0x357d000,0x1000)]{assert!(!p::kernel_mmio_owned(base,bytes));}
   assert!(model().lock().unwrap().writes.is_empty());hardware();
   if case=="touch-not-cxo"{model().lock().unwrap().words.insert(0x1184d8+0x1c,1<<8);}
-  unsafe{p::install_operation_guard_provider(provider)}.unwrap();
+  // Touch never borrows the probe watchdog (the model's provider refuses profile 4): touch-no-guard runs with no
+  // provider installed at all, as a normal image without the guard does.
+  if case!="touch-no-guard"{unsafe{p::install_operation_guard_provider(provider)}.unwrap();}
   // No lease, no mapping of the engine, read or write: its clocks may be off.
   assert!(p::authorize_mmio(&process,0xa90000,0x4000,false).is_err());
   if case=="touch-not-cxo"{assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());return;}
@@ -639,7 +642,7 @@ for case in ['partial-power','abandon','guard-fail','mss-holder-stopped','adsp',
 if a.overlay_dtb:
  (out/'current.dtb').write_bytes(a.overlay_dtb.read_bytes())
  # The Bluetooth cases need the overlaid tree; without --overlay-dtb they do not run.
- for case in ['bt','bt-clock-off','bt-stopped','bt-wifi','bt-rx-stuck','bt-guard-busy','bt-restart','touch','touch-not-cxo','touch-restart']:
+ for case in ['bt','bt-clock-off','bt-stopped','bt-wifi','bt-rx-stuck','bt-guard-busy','bt-restart','touch','touch-not-cxo','touch-restart','touch-no-guard']:
   print('Scenario:',case,flush=True)
   subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
  print('Scenario: usb-overlay',flush=True)
