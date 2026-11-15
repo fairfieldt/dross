@@ -2,8 +2,11 @@
 //! SDM845 TLMM, `qcom,sdm845-pinctrl-v2` layout (the OnePlus R11 kernel's `pinctrl-sdm845-v2.c`, SHA256
 //! `c3fcc8d84c04a00c67e8c4ed6284275f0750824df1c0e9d680c5aa608fa6b324`, and `pinctrl-msm.c` register fields).
 //! A pin page is `base + tile + 0x1000 * pin`. Only pins with a row in `TABLE` can be addressed; the secure
-//! world's pins and the touch owner's pins can never be rows. Register access stays with the caller.
+//! world's pins and the touch owner's pins can never be rows. Register access stays with the caller: a pin's owner
+//! maps its page (the kernel grants each listed pin's page whole) and runs `arm`, `service` and `disarm` on it.
 #![no_std]
+#[cfg(test)]
+extern crate std;
 #[cfg(test)]
 mod tests;
 
@@ -167,4 +170,83 @@ pub fn may_take_over(ctl: u32, cfg: u32) -> Result<(), Refusal> {
 /// Level of a pin from its `IO` word (bit 0 is the input level).
 pub const fn level(io: u32) -> bool {
     io & 1 != 0
+}
+
+/// One pin's page registers (`CTL`, `IO`, `INTR_CFG`, `INTR_STATUS`), as the holder of its page grant maps them.
+pub trait PinPage {
+    fn read(&mut self, register: u64) -> u32;
+    fn write(&mut self, register: u64, value: u32);
+}
+
+/// Why a pin's interrupt could not be armed or disarmed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PinError {
+    /// An output, direct connect, or an interrupt someone else configured: not ours to take.
+    InUse,
+    /// The configuration did not read back; the interrupt was left off.
+    Readback,
+}
+
+/// How `arm` found the pin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Armed {
+    /// Its interrupt was off.
+    Fresh,
+    /// It was armed exactly as `arm` leaves it, which only an earlier run of the page's holder can have done (a
+    /// restarted owner): that interrupt was turned off and its latch cleared first.
+    Again,
+}
+
+/// Whether `cfg` is the configuration `arm` leaves: both edges, routed to the application processor, enabled, no
+/// direct connect.
+pub const fn is_armed_config(cfg: u32) -> bool {
+    cfg & (1 << 8) == 0 && cfg == enabled(both_edge_config(cfg))
+}
+
+/// Interrupt off, then the latched status cleared (`msm_gpio_irq_mask` and an ack). Checks the enable bit reads clear.
+pub fn disarm(page: &mut impl PinPage) -> Result<(), PinError> {
+    let cfg = page.read(INTR_CFG);
+    page.write(INTR_CFG, disabled(cfg));
+    let status = page.read(INTR_STATUS);
+    page.write(INTR_STATUS, status & !1);
+    if page.read(INTR_CFG) & 1 != 0 {
+        return Err(PinError::Readback);
+    }
+    Ok(())
+}
+
+/// Both-edge interrupt on: `msm_gpio_irq_set_type` with the interrupt still off, the status cleared, then enabled and
+/// read back. A pin left armed by an earlier run of the owner is disarmed first; any other enabled interrupt, an
+/// output or a direct-connect pin is refused with nothing written.
+pub fn arm(page: &mut impl PinPage) -> Result<Armed, PinError> {
+    let ctl = page.read(CTL);
+    let mut cfg = page.read(INTR_CFG);
+    let mut how = Armed::Fresh;
+    if !Ctl::decode(ctl).output_enable && is_armed_config(cfg) {
+        disarm(page)?;
+        cfg = page.read(INTR_CFG);
+        how = Armed::Again;
+    }
+    may_take_over(ctl, cfg).map_err(|_| PinError::InUse)?;
+    let configured = both_edge_config(cfg);
+    page.write(INTR_CFG, configured);
+    let status = page.read(INTR_STATUS);
+    page.write(INTR_STATUS, status & !1);
+    let on = enabled(configured);
+    page.write(INTR_CFG, on);
+    if page.read(INTR_CFG) != on {
+        page.write(INTR_CFG, disabled(cfg));
+        return Err(PinError::Readback);
+    }
+    Ok(how)
+}
+
+/// One summary interrupt's work for this pin: true when its status was set, which is then cleared.
+pub fn service(page: &mut impl PinPage) -> bool {
+    let status = page.read(INTR_STATUS);
+    if status & 1 == 0 {
+        return false;
+    }
+    page.write(INTR_STATUS, status & !1);
+    true
 }

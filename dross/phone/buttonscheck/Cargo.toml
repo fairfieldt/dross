@@ -9,6 +9,7 @@ license = "GPL-2.0-only"
 [dependencies]
 dross-rt = { path = "../../user/rt" }
 qcom-buttons = { path = "../../user/qcom-buttons" }
+qcom-tlmm = { path = "../../../driver/qcom-tlmm" }
 
 [profile.release]
 panic = "abort"

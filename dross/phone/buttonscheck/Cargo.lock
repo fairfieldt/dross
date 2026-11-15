@@ -38,10 +38,15 @@ version = "0.1.0"
 dependencies = [
  "dross-rt",
  "qcom-buttons",
+ "qcom-tlmm",
 ]
 
 [[package]]
 name = "qcom-buttons"
+version = "0.1.0"
+
+[[package]]
+name = "qcom-tlmm"
 version = "0.1.0"
 
 [[package]]

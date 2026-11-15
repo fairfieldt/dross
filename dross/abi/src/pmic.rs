@@ -23,7 +23,7 @@ pub const KEY_WAIT_STEP: u64 = 4;
 /// Every operation is a named, bounded action; there is no register or value operand beyond the small ones below.
 pub mod control {
     /// Profile 1: the key interrupt sources. Source numbers: 0 power key (PON), 1 volume down (PM8998 GPIO5),
-    /// 2 volume up (GPIO6), 3..=6 TLMM pins 24, 52, 124, 126 (slider bottom, middle, hall sensor, slider top).
+    /// 2 volume up (GPIO6). The slider and hall pins are their page holder's (`qcom_tlmm::arm`), not the kernel's.
     pub const PROFILE_KEYS_IRQ: u64 = 1;
     /// Profile 2: the vibration motor.
     pub const PROFILE_VIBRA: u64 = 2;
@@ -31,12 +31,12 @@ pub mod control {
     pub const IRQ_ARM: u64 = 0;
     /// (source) -> 0. Interrupt off and anything latched cleared.
     pub const IRQ_DISARM: u64 = 1;
-    /// (0 PMIC arbiter | 1 TLMM summary) -> edges serviced in bits 0..15; bit 31 set when the interrupt had no
-    /// explanation among the armed sources (the caller must then leave the GIC line masked).
+    /// (0: the PMIC arbiter) -> edges serviced in bits 0..15; bit 31 set when the interrupt had no explanation among
+    /// the armed sources (the caller must then leave the GIC line masked).
     pub const IRQ_SERVICE: u64 = 2;
     /// (source) -> edges counted since arming.
     pub const IRQ_COUNT: u64 = 3;
-    /// (0 | 1) -> unexplained interrupts of that controller since boot.
+    /// (0) -> unexplained PMIC arbiter interrupts since boot.
     pub const IRQ_STRAY: u64 = 4;
     /// (sample byte 1..=0x28, milliseconds 1..=200) -> status | enable << 8 | play << 16 read after the stop, and the
     /// same three read right after the start in bits 24..47.

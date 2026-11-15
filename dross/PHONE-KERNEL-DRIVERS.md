@@ -139,7 +139,7 @@ detection.
 | Step | State |
 |---|---|
 | 0. Homes | Done |
-| 1. Slider pins | Not started |
+| 1. Slider pins | Built and host-tested; needs a phone run |
 | 2. PMIC keys and vibration | Not started |
 | 3. Bluetooth UART | Not started |
 | 4. ADSP and speaker | Planned |

@@ -4,7 +4,7 @@
 //! on the first call (after the finite probe watchdog is armed) and answers `PMIC` read calls against fixed ranges.
 //! `PMIC_CONTROL` calls (key interrupts, vibration) additionally map the 4 KiB write-channel page of each
 //! channel a profile needs and the EE 0 accumulated-status page; every write still goes through the crate's
-//! per-profile write list, with read-back. Key pins on the TLMM are handled here with the qcom-tlmm table.
+//! per-profile write list, with read-back. TLMM pins are not handled here: their owners map their pages.
 //! Sources: driver/qcom-spmi/PROVENANCE.md; node /soc/qcom,spmi@c440000 in
 //! results/oneplus-6/port-20261111/wifi/rfsa-inputs/stock-input.dtb.
 use alloc::boxed::Box;
@@ -242,8 +242,7 @@ pub(crate) fn kernel_mmio_owned(base: u64, bytes: u64) -> bool {
 
 // ------------------------------------------------------------------------------------------------ PMIC_CONTROL
 
-const SOURCES: usize = 7;
-const PINS: [u8; 4] = [24, 52, 124, 126];
+const SOURCES: usize = 3;
 /// Spacing required between two vibration pulses.
 const VIBRA_GAP_NS: u64 = 500_000_000;
 
@@ -251,12 +250,11 @@ struct Control {
     mapped: bool,
     armed: [bool; SOURCES],
     counts: [u32; SOURCES],
-    stray: [u32; 2],
-    pins: [u64; 4],
+    stray: u32,
     last_pulse_end: u64,
 }
 static CONTROL: Mutex<Control> =
-    Mutex::new(Control { mapped: false, armed: [false; SOURCES], counts: [0; SOURCES], stray: [0; 2], pins: [0; 4], last_pulse_end: 0 });
+    Mutex::new(Control { mapped: false, armed: [false; SOURCES], counts: [0; SOURCES], stray: 0, last_pulse_end: 0 });
 
 pub(crate) fn control_admitted() -> bool {
     SERVICE.lock().state != State::Absent
@@ -281,8 +279,8 @@ fn ctl_failure(e: controls::CtlError) -> Error {
     }
 }
 
-/// Map what controls need once: the write-channel page of every channel the two profiles use (never more), the
-/// accumulated-status page of EE 0, and the four slider and hall pin pages.
+/// Map what controls need once: the write-channel page of every channel the two profiles use (never more) and the
+/// accumulated-status page of EE 0.
 fn map_control(service: &mut Service, control: &mut Control) -> Result<(), Error> {
     if control.mapped {
         return Ok(());
@@ -297,50 +295,7 @@ fn map_control(service: &mut Service, control: &mut Control) -> Result<(), Error
     for apid in apids {
         mmio.map(SDM845.chnls + qcom_spmi::CHNL_APID_STRIDE * apid as u64, 0x1000);
     }
-    for (slot, pin) in control.pins.iter_mut().zip(PINS) {
-        let page = qcom_tlmm::address(pin, qcom_tlmm::CTL).map_err(|_| Error::AccessDenied)?;
-        *slot = crate::mem::map_mmio(page, 0x1000);
-    }
     control.mapped = true;
-    Ok(())
-}
-
-fn tlmm_read(control: &Control, i: usize, register: u64) -> u32 {
-    io::device_fence();
-    let v = io::read32(control.pins[i] + register);
-    io::device_fence();
-    v
-}
-fn tlmm_write(control: &Control, i: usize, register: u64, value: u32) {
-    io::write32(control.pins[i] + register, value);
-    io::device_fence();
-}
-
-fn tlmm_arm(control: &mut Control, i: usize) -> Result<(), Error> {
-    let ctl = tlmm_read(control, i, qcom_tlmm::CTL);
-    let cfg = tlmm_read(control, i, qcom_tlmm::INTR_CFG);
-    qcom_tlmm::may_take_over(ctl, cfg).map_err(|_| Error::Busy)?;
-    // `msm_gpio_irq_set_type` for both edges with the interrupt still off, then clear the status, then enable.
-    let configured = qcom_tlmm::both_edge_config(cfg);
-    tlmm_write(control, i, qcom_tlmm::INTR_CFG, configured);
-    let status = tlmm_read(control, i, qcom_tlmm::INTR_STATUS);
-    tlmm_write(control, i, qcom_tlmm::INTR_STATUS, status & !1);
-    let enabled = qcom_tlmm::enabled(configured);
-    tlmm_write(control, i, qcom_tlmm::INTR_CFG, enabled);
-    if tlmm_read(control, i, qcom_tlmm::INTR_CFG) != enabled {
-        tlmm_write(control, i, qcom_tlmm::INTR_CFG, qcom_tlmm::disabled(cfg));
-        return Err(Error::Busy);
-    }
-    Ok(())
-}
-fn tlmm_disarm(control: &mut Control, i: usize) -> Result<(), Error> {
-    let cfg = tlmm_read(control, i, qcom_tlmm::INTR_CFG);
-    tlmm_write(control, i, qcom_tlmm::INTR_CFG, qcom_tlmm::disabled(cfg));
-    let status = tlmm_read(control, i, qcom_tlmm::INTR_STATUS);
-    tlmm_write(control, i, qcom_tlmm::INTR_STATUS, status & !1);
-    if tlmm_read(control, i, qcom_tlmm::INTR_CFG) & 1 != 0 {
-        return Err(Error::Busy);
-    }
     Ok(())
 }
 
@@ -348,32 +303,12 @@ fn service_pmic(arbiter: &mut Arbiter<Mmio>, control: &mut Control) -> u64 {
     let mut counts = controls::IrqCounts { edges: [control.counts[0], control.counts[1], control.counts[2]], stray: 0, last_stray: 0 };
     let armed = [control.armed[0], control.armed[1], control.armed[2]];
     let r = controls::irq_service(arbiter, armed, &mut counts);
-    control.counts[..3].copy_from_slice(&counts.edges);
-    control.stray[0] += counts.stray;
+    control.counts.copy_from_slice(&counts.edges);
+    control.stray += counts.stray;
     if counts.stray != 0 {
         crate::println!("qcom-pmic: stray spmi interrupt, channel {} (65535 = nothing pending)", counts.last_stray);
     }
     r.edges as u64 | if r.stray { 1 << 31 } else { 0 }
-}
-
-fn service_tlmm(control: &mut Control) -> u64 {
-    let mut serviced = 0u32;
-    for i in 0..4 {
-        if !control.armed[3 + i] {
-            continue;
-        }
-        let status = tlmm_read(control, i, qcom_tlmm::INTR_STATUS);
-        if status & 1 != 0 {
-            control.counts[3 + i] = control.counts[3 + i].wrapping_add(1);
-            serviced += 1;
-            tlmm_write(control, i, qcom_tlmm::INTR_STATUS, status & !1);
-        }
-    }
-    let stray = serviced == 0;
-    if stray {
-        control.stray[1] += 1;
-    }
-    serviced as u64 | if stray { 1 << 31 } else { 0 }
 }
 
 /// Sets the restart reason the bootloader reads (PON `SOFT_RB_SPARE`), for `SYSTEM_RESET`. Logs what the register
@@ -410,11 +345,7 @@ pub(crate) fn control(authority: &Resource, op: u64, a: u64, b: u64) -> Result<u
             if i >= SOURCES || b != 0 || control.armed[i] {
                 return Err(if i >= SOURCES || b != 0 { Error::InvalidArgs } else { Error::Busy });
             }
-            if i < 3 {
-                controls::irq_arm(arbiter, i).map_err(ctl_failure)?;
-            } else {
-                tlmm_arm(&mut control, i - 3)?;
-            }
+            controls::irq_arm(arbiter, i).map_err(ctl_failure)?;
             control.armed[i] = true;
             Ok(0)
         }
@@ -427,22 +358,17 @@ pub(crate) fn control(authority: &Resource, op: u64, a: u64, b: u64) -> Result<u
                 return Ok(0);
             }
             control.armed[i] = false;
-            if i < 3 {
-                controls::irq_disarm(arbiter, i).map_err(ctl_failure)?;
-            } else {
-                tlmm_disarm(&mut control, i - 3)?;
-            }
+            controls::irq_disarm(arbiter, i).map_err(ctl_failure)?;
             Ok(0)
         }
         (c::PROFILE_KEYS_IRQ, c::IRQ_SERVICE) => match a {
             0 => Ok(service_pmic(arbiter, &mut control)),
-            1 => Ok(service_tlmm(&mut control)),
             _ => Err(Error::InvalidArgs),
         },
         (c::PROFILE_KEYS_IRQ, c::IRQ_COUNT) => {
             control.counts.get(a as usize).map(|&n| n as u64).ok_or(Error::InvalidArgs)
         }
-        (c::PROFILE_KEYS_IRQ, c::IRQ_STRAY) => control.stray.get(a as usize).map(|&n| n as u64).ok_or(Error::InvalidArgs),
+        (c::PROFILE_KEYS_IRQ, c::IRQ_STRAY) => if a == 0 { Ok(control.stray as u64) } else { Err(Error::InvalidArgs) },
         (c::PROFILE_VIBRA, c::VIBRA_PULSE) => {
             if a > 0xff || b == 0 || b > controls::HAP_MAX_MS as u64 {
                 return Err(Error::InvalidArgs);

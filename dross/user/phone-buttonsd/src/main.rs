@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! `buttonsd`: the phone's key worker (plan dross/phone/plans/buttons-stage7.md). It polls the power key (PON `0x0810`) and
 //! volume keys (PM8998 GPIO5 and GPIO6) every 10 ms and watches the alert slider through its TLMM pin interrupts (SPI 240,
-//! pins 24, 52 and 126), and sends `qcom_buttons::ipc` records. Reads only: no PMIC or pin write except the kernel's named
-//! interrupt arming of the three slider pins. The logic is `qcom_buttons::worker` and is host-tested; this file is the
-//! hardware and the channel.
+//! pins 24, 52 and 126), and sends `qcom_buttons::ipc` records. PMIC reads only. The slider pins' pages are its own (the
+//! kernel grants each page whole): it arms, services and disarms their interrupts itself with `qcom_tlmm`, and a
+//! restarted buttonsd takes back the pins its predecessor left armed. The logic is `qcom_buttons::worker` and
+//! `qcom_tlmm` and is host-tested; this file is the hardware and the channel.
 //!
 //! With a `keys` channel handle it is the worker of a supervisor that owns the desktop seat: records go to that channel
 //! and nothing is printed per event. Without one (`mode selftest`) it is its own supervisor: each record goes through
@@ -17,7 +18,7 @@
 #![no_std]
 #![no_main]
 use core::fmt::Write;
-use dross_rt::{Error, Handle, abi::{pmic, pmic::control as ctl, vm}, bootstrap::Bootstrap, sys};
+use dross_rt::{Error, Handle, abi::{io, pmic, vm}, bootstrap::Bootstrap, sys};
 use qcom_buttons::{
     Edge, Key, Raw,
     ipc::{Output, Payload, Receiver, Record, SliderState},
@@ -45,8 +46,8 @@ fn line(args: core::fmt::Arguments<'_>) {
 macro_rules! out { ($($a:tt)*) => { line(format_args!($($a)*)) }; }
 
 const PINS: [u64; 4] = [24, 52, 124, 126];
-/// Kernel interrupt source numbers of the slider pins (`pmic::control::PROFILE_KEYS_IRQ`): TLMM 24, 52, 126.
-const SLIDER_SOURCES: [u64; 3] = [3, 4, 6];
+/// Indices in `PINS` of the slider pins, whose interrupts are armed: TLMM 24, 52, 126.
+const SLIDER: [usize; 3] = [0, 1, 3];
 const POLL_MS: u64 = 10;
 const STEP_EVERY_MS: u32 = 100;
 
@@ -80,39 +81,60 @@ impl Hw {
     }
 }
 
+/// A mapped pin page.
+struct Pin(u64);
+impl qcom_tlmm::PinPage for Pin {
+    fn read(&mut self, register: u64) -> u32 {
+        io::device_fence();
+        // SAFETY: a device mapping of the whole page, kept until exit; the registers are 32-bit words inside it.
+        let value = unsafe { core::ptr::read_volatile((self.0 + register) as *const u32) };
+        io::device_fence();
+        value
+    }
+    fn write(&mut self, register: u64, value: u32) {
+        // SAFETY: as in `read`.
+        unsafe { core::ptr::write_volatile((self.0 + register) as *mut u32, value) };
+        io::device_fence();
+    }
+}
+
 /// Slider interrupt custody: one notification bound to the TLMM summary interrupt and the three slider pins armed.
 struct Irq {
-    control: Handle,
+    pins: [Pin; 3],
     notify: Handle,
     bound: Handle,
     wakes: u32,
     masked: bool,
 }
-fn irq_setup(boot: &Bootstrap) -> Option<Irq> {
-    let control = boot.handle("resource/qcom-keys-irq-control")?;
+fn irq_setup(boot: &Bootstrap, pages: &[u64; 4]) -> Option<Irq> {
     let tlmm = boot.handle("resource/qcom-tlmm-irq")?;
     let notify = sys::notify_create().ok()?;
     let bound = sys::irq_bind(tlmm, 240, notify, 1, 0).map_err(|e| out!("buttonsd: ERR bind 240 {e:?}")).ok()?;
-    for (done, src) in SLIDER_SOURCES.into_iter().enumerate() {
-        if let Err(e) = sys::pmic_control(control, ctl::IRQ_ARM, src, 0) {
-            out!("buttonsd: ERR arm source {src} {e:?}");
-            for undo in SLIDER_SOURCES.into_iter().take(done) {
-                let _ = sys::pmic_control(control, ctl::IRQ_DISARM, undo, 0);
+    let mut pins = SLIDER.map(|i| Pin(pages[i]));
+    for done in 0..pins.len() {
+        match qcom_tlmm::arm(&mut pins[done]) {
+            Ok(qcom_tlmm::Armed::Fresh) => {}
+            Ok(qcom_tlmm::Armed::Again) => out!("buttonsd: gpio{} taken back from an earlier run", PINS[SLIDER[done]]),
+            Err(e) => {
+                out!("buttonsd: ERR arm gpio{} {e:?}", PINS[SLIDER[done]]);
+                for undo in pins.iter_mut().take(done) {
+                    let _ = qcom_tlmm::disarm(undo);
+                }
+                let _ = sys::close(bound);
+                return None;
             }
-            let _ = sys::close(bound);
-            return None;
         }
     }
-    Some(Irq { control, notify, bound, wakes: 0, masked: false })
+    Some(Irq { pins, notify, bound, wakes: 0, masked: false })
 }
 impl Irq {
-    /// Wait up to the poll interval; an edge ends the wait early and is serviced (counted and cleared by the kernel).
+    /// Wait up to the poll interval; an edge ends the wait early and is serviced (its pin's status cleared).
     fn pause(&mut self, end: u64) {
         match sys::notify_wait(self.notify, end) {
             Ok(bits) if bits & 1 != 0 => {
                 self.wakes += 1;
-                let r = sys::pmic_control(self.control, ctl::IRQ_SERVICE, 1, 0).unwrap_or(1 << 31);
-                if r & (1 << 31) != 0 {
+                let serviced = self.pins.iter_mut().fold(0, |n, pin| n + qcom_tlmm::service(pin) as u32);
+                if serviced == 0 {
                     // Unexplained: leave the line masked and keep polling, as the plan says.
                     self.masked = true;
                 } else {
@@ -127,9 +149,9 @@ impl Irq {
             }
         }
     }
-    fn finish(self) -> (u32, bool) {
-        for src in SLIDER_SOURCES {
-            let _ = sys::pmic_control(self.control, ctl::IRQ_DISARM, src, 0);
+    fn finish(mut self) -> (u32, bool) {
+        for pin in self.pins.iter_mut() {
+            let _ = qcom_tlmm::disarm(pin);
         }
         let _ = sys::close(self.bound);
         (self.wakes, self.masked)
@@ -222,7 +244,7 @@ fn run(handle: Handle) -> i32 {
             name[n] = b'0' + d as u8;
             n += 1;
         }
-        match boot.handle(core::str::from_utf8(&name[..n]).unwrap_or("")).map(|h| sys::vm_map(h, 0, 4096, 0, vm::READ)) {
+        match boot.handle(core::str::from_utf8(&name[..n]).unwrap_or("")).map(|h| sys::vm_map(h, 0, 4096, 0, vm::READ | vm::WRITE)) {
             Some(Ok(at)) => pages[i] = at,
             _ => {
                 out!("buttonsd: gpio{pin} page unavailable");
@@ -232,7 +254,7 @@ fn run(handle: Handle) -> i32 {
         }
     }
     let mut hw = Hw { pon, keys, pages, failed: false };
-    let mut irq = irq_setup(&boot);
+    let mut irq = irq_setup(&boot, &pages);
     out!("buttonsd: {} session {session_ms} ms, slider interrupts {}", if selftest { "selftest" } else { "worker" },
         if irq.is_some() { "armed" } else { "off (polling)" });
     let start = sys::clock();
