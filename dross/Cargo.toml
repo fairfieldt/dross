@@ -11,3 +11,7 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 debug = "line-tables-only"
+
+# sha2 hits an LLVM error ("Do not know how to split the result of this operator") unoptimized with the kernel code model.
+[profile.dev.package.sha2]
+opt-level = 1
