@@ -530,6 +530,7 @@ impl Objects {
                     fd,
                     mapped: None,
                     bit: 1,
+                    flags: if write { 2 } else { 0 },
                 },
                 write,
                 watch,
@@ -755,9 +756,13 @@ impl Objects {
         assets_only: bool,
         private: &[(&'static str, &str)],
         private_only: bool,
+        resumed: bool,
     ) -> Result<(), String> {
         // SAFETY: the bootstrap's handle, which this program uses only here.
-        let mut admin = directory::Client::new(unsafe { OwnedHandle::from_raw(admin) });
+        let admin = unsafe { OwnedHandle::from_raw(admin) };
+        // A later run of fsd as an init service registers again on the admin channel init kept: the broker replaces
+        // the run before's names, and request numbers must not repeat that run's.
+        let mut admin = if resumed { directory::Client::resumed(admin) } else { directory::Client::new(admin) };
         let root = self.root.clone();
         let programs = programs.map(|programs| ("programs", programs.trim_end_matches('/'), false));
         let assets = assets.map(|assets| ("assets", assets.trim_end_matches('/'), false));
@@ -1174,6 +1179,7 @@ pub fn start(
     private: &[(&'static str, &str)],
     private_only: bool,
     notify: Handle,
+    resumed: bool,
 ) -> Result<Option<Objects>, String> {
     if channel.is_none() && services.is_none() {
         return Ok(None);
@@ -1204,7 +1210,7 @@ pub fn start(
         if assets_only && assets.is_none() {
             return Err(String::from("assets-only requires assets-root"));
         }
-        objects.register(admin, writable, programs, source, assets, assets_only, private, private_only)?;
+        objects.register(admin, writable, programs, source, assets, assets_only, private, private_only, resumed)?;
     }
     Ok(Some(objects))
 }
