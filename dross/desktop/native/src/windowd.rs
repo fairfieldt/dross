@@ -586,6 +586,16 @@ fn connect(
     true
 }
 
+/// Tell the power coordinator of input (the display's idle policy), at most once a second.
+fn report_activity(activity: Option<Handle>, sent: &mut u64) {
+    let Some(channel) = activity else { return };
+    let now = sys::clock();
+    if now.saturating_sub(*sent) >= 1_000_000_000 || *sent == 0 {
+        *sent = now;
+        let _ = sys::channel_write(channel, b"used", &[]);
+    }
+}
+
 // How many seat messages one loop reads. Enough that a fast mouse can't outrun it.
 const SEAT_BATCH: usize = 256;
 
@@ -1155,6 +1165,9 @@ fn run_common(
     let mut presented = false;
     let mut bytes = vec![0; MAX_PACKET];
     let mut seat = SeatInput::default();
+    // The power coordinator's channel for the display's idle policy: "used" when input arrives, at most once a second.
+    let activity = b.handle("activity");
+    let mut activity_sent = 0u64;
     loop {
         match read(control, &mut bytes, 0) {
             Err(e) if idle(e) => {}
@@ -1174,6 +1187,7 @@ fn run_common(
                 seat.push(scale_input(input, scale), |input| {
                     queue(&mut connections, server.input(input))
                 });
+                report_activity(activity, &mut activity_sent);
             }
         } else {
             for _ in 0..SEAT_BATCH {
@@ -1186,6 +1200,7 @@ fn run_common(
                             seat.push(scale_input(input, scale), |input| {
                                 queue(&mut connections, server.input(input))
                             });
+                            report_activity(activity, &mut activity_sent);
                         }
                         _ => {
                             dross_rt::println!("windowd: the seat sent what isn't input; ending");

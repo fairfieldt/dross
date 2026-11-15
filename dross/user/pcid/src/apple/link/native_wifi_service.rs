@@ -411,6 +411,8 @@ fn participate<B: Bus>(
                 *suspended = false;
                 Status::Done
             }
+            // Only the display dims.
+            Kind::Dim => Status::Done,
         };
         println!("apple-pcie-link: Wi-Fi power {:?} epoch {} -> {status:?}", request.kind, request.epoch);
         let _ = sys::channel_write(channel, &Reply { status, epoch: request.epoch }.encode(), &[]);

@@ -5,7 +5,10 @@
 //! A refusal or a missed deadline aborts the suspend, and every participant
 //! that acknowledged a quiesce then gets a resume, even if the machine never slept.
 //!
-//! Requests are 32 bytes: magic `PMQ1` (quiesce) or `PMR1` (resume), 4 zero
+//! The display owner also takes a dim (`PMD1`) from the display's idle policy (`display_idle`), which a resume undoes;
+//! the policy sends it, a quiesce and a resume to the display alone.
+//!
+//! Requests are 32 bytes: magic `PMQ1` (quiesce), `PMR1` (resume) or `PMD1` (dim), 4 zero
 //! bytes, nonzero u64 epoch, u64 absolute monotonic deadline (ns), 8 zero bytes.
 //! Replies are 32 bytes: magic `PMA1`, i32 status, the request's epoch, 16 zero
 //! bytes. Little-endian, no attachments.
@@ -17,12 +20,14 @@ pub const MAX_NS: u64 = 5_000_000_000;
 pub enum Kind {
     Quiesce,
     Resume,
+    Dim,
 }
 impl Kind {
     const fn magic(self) -> [u8; 4] {
         match self {
             Self::Quiesce => *b"PMQ1",
             Self::Resume => *b"PMR1",
+            Self::Dim => *b"PMD1",
         }
     }
 }
@@ -45,7 +50,7 @@ impl Request {
         if attachments != 0 || b.len() != BYTES || b[4..8] != [0; 4] || b[24..] != [0; 8] {
             return None;
         }
-        let kind = [Kind::Quiesce, Kind::Resume].into_iter().find(|k| b[..4] == k.magic())?;
+        let kind = [Kind::Quiesce, Kind::Resume, Kind::Dim].into_iter().find(|k| b[..4] == k.magic())?;
         let epoch = u64::from_le_bytes(b[8..16].try_into().ok()?);
         let deadline = u64::from_le_bytes(b[16..24].try_into().ok()?);
         (epoch != 0 && deadline > now && deadline - now <= MAX_NS).then_some(Self { kind, epoch, deadline })
@@ -94,7 +99,7 @@ mod tests {
     const R: Request = Request { kind: Kind::Quiesce, epoch: 7, deadline: 1_000 };
     #[test]
     fn requests_round_trip_and_reject_the_rest() {
-        for kind in [Kind::Quiesce, Kind::Resume] {
+        for kind in [Kind::Quiesce, Kind::Resume, Kind::Dim] {
             let r = Request { kind, ..R };
             assert_eq!(Request::decode(&r.encode(), 0, 10), Some(r));
         }
