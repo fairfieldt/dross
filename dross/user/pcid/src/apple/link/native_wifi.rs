@@ -9,11 +9,6 @@ mod service;
 /// DMA region for rings and buffers, mapped at this device address.
 const DMA_IOVA: u64 = 0x100000;
 const DMA_BYTES: u64 = 1 << 20;
-/// Start chip operations no earlier than this uptime, so a wired log reader can
-/// attach first and a stall still leaves a trail.
-const START_NS: u64 = 12_000_000_000;
-/// Pause after announcing each early step (see `Bus::step`).
-const STEP_PAUSE_MS: u64 = 1000;
 
 pub(super) struct Window {
     view: Mapping,
@@ -21,10 +16,13 @@ pub(super) struct Window {
     _resource: OwnedHandle,
 }
 impl Window {
-    pub(super) fn map(resource: OwnedHandle, base: u64, size: u64) -> Result<Self, Error> {
+    /// Maps a granted physical window at its own base and size (the kernel took them from the device
+    /// tree); `need` is the least this driver uses.
+    pub(super) fn map(resource: OwnedHandle, need: u64) -> Result<Self, Error> {
         let r = info(resource.as_handle().as_raw())?;
-        if r[0] != 8 || r[2] != size || r[5] != base {
-            println!("apple-pcie-link: Wi-Fi window {base:#x} rejected kind={} size={} base={:#x}", r[0], r[2], r[5]);
+        let (base, size) = (r[5], r[2]);
+        if r[0] != 8 || r[3] != 2 || size < need {
+            println!("apple-pcie-link: Wi-Fi window {base:#x} rejected kind={} type={} size={size:#x}", r[0], r[3]);
             return Err(Error::AccessDenied);
         }
         let raw = sys::mem_physical(resource.as_handle().as_raw(), base, size)?;
@@ -85,8 +83,6 @@ struct WifiBus<'a> {
     config: u64,
     /// The root port's registers, for its MSI doorbell; None leaves MSI off.
     msi_port: Option<u64>,
-    /// First bring-up only: pause at each step so the log reader keeps up.
-    pause: bool,
     regs: &'a Window,
     tcm: &'a Window,
 }
@@ -172,9 +168,6 @@ impl Bus for WifiBus<'_> {
     }
     fn step(&mut self, what: &str) {
         println!("wifi: step {what}");
-        if self.pause {
-            dross_rt::thread::sleep(Duration::from_millis(STEP_PAUSE_MS));
-        }
     }
 }
 
@@ -205,11 +198,6 @@ impl<P: PinCtrl> Native<P> {
             }))
             .map_err(|_| Error::InvalidArgs)?;
             sys::channel_write(channel.as_handle().as_raw(), &info, &[])?;
-        }
-        let now = sys::clock();
-        if now < START_NS {
-            println!("apple-pcie-link: Wi-Fi waiting {} ms for the log reader", (START_NS - now) / 1_000_000);
-            dross_rt::thread::sleep_until(Deadline::at_monotonic_ns(START_NS));
         }
         let parts = [1, 2, 3, 4, 5, 6].map(|k| module.part(k));
         let [Some(code), Some(nvram), Some(clm), txcap, calibration, mac] = parts else {
@@ -245,8 +233,9 @@ impl<P: PinCtrl> Native<P> {
         if windows.len() != 2 {
             return Err(Error::NotFound);
         }
-        let tcm = Window::map(windows.pop().unwrap(), 0x6c0000000, 0x1000000)?;
-        let regs = Window::map(windows.pop().unwrap(), 0x6c1000000, 0x10000)?;
+        // Granted in capsule order: BAR0's registers, then BAR2 (the TCM).
+        let tcm = Window::map(windows.pop().unwrap(), 0x1000000)?;
+        let regs = Window::map(windows.pop().unwrap(), 0x10000)?;
         let port = self.pages[0].view.address();
         let root = self.pages[2].view.address();
         let wifi = self.pages[3].view.address();
@@ -340,7 +329,7 @@ impl<P: PinCtrl> Native<P> {
                 }
             }
         } else {
-            let bus = WifiBus { config: wifi, msi_port, pause: true, regs: &regs, tcm: &tcm };
+            let bus = WifiBus { config: wifi, msi_port, regs: &regs, tcm: &tcm };
             // SAFETY: `view` and `memory` stay alive below, and the device sees
             // the region at DMA_IOVA through the retained DART domain.
             let dma = unsafe { pcie::Dma::new(view.address() as usize, DMA_IOVA, DMA_BYTES as usize) };
@@ -579,7 +568,6 @@ impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
         let bus = WifiBus {
             config: self.config,
             msi_port: self.msi.then_some(self.port),
-            pause: false,
             regs: self.regs,
             tcm: self.tcm,
         };

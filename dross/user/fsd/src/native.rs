@@ -755,15 +755,12 @@ impl Objects {
     /// Registers with the broker on `admin`: each client it sends gets a directory of its own.
     /// `programs` is a directory that clients of `programs` can read, which `files` needn't reach. `source` is one that clients of
     /// `source` can read and write, for a code editor; on a disk without it, they get what `files` reaches.
-    /// `assets` is a separate read-only directory of application data.
     fn register(
         &mut self,
         admin: Handle,
         writable: bool,
         programs: Option<&str>,
         source: Option<&str>,
-        assets: Option<&str>,
-        assets_only: bool,
         private: &[(&'static str, &str)],
         private_only: bool,
     ) -> Result<(), String> {
@@ -771,7 +768,6 @@ impl Objects {
         let mut admin = directory::Client::new(unsafe { OwnedHandle::from_raw(admin) });
         let root = self.root.clone();
         let programs = programs.map(|programs| ("programs", programs.trim_end_matches('/'), false));
-        let assets = assets.map(|assets| ("assets", assets.trim_end_matches('/'), false));
         // Private stores (Wi-Fi's saved networks, Bluetooth's paired devices),
         // outside the Files root; only their owner's broker rules name them. A
         // writable disk gets each created (0700); on a read-only disk an absent
@@ -812,11 +808,10 @@ impl Objects {
             ("files-read", root.as_str(), false),
         ]
         .into_iter()
-        .filter(|_| !assets_only && !private_only)
-        .chain(programs.filter(|_| !assets_only && !private_only))
-        .chain(source.filter(|_| !assets_only && !private_only))
-        .chain(private.into_iter().filter(|_| !assets_only))
-        .chain(assets.filter(|_| !private_only))
+        .filter(|_| !private_only)
+        .chain(programs.filter(|_| !private_only))
+        .chain(source.filter(|_| !private_only))
+        .chain(private)
         {
             let (ours, theirs) = Channel::pair().map_err(|e| format!("services: {e:?}"))?;
             let ours = ours.into_untyped();
@@ -1179,8 +1174,6 @@ pub fn start(
     root: &str,
     programs: Option<&str>,
     source: Option<&str>,
-    assets: Option<&str>,
-    assets_only: bool,
     writable: bool,
     private: &[(&'static str, &str)],
     private_only: bool,
@@ -1212,10 +1205,7 @@ pub fn start(
     let mut objects =
         Objects::new(channel, root, writable, notify).map_err(|e| format!("files: {e}"))?;
     if let Some(admin) = services {
-        if assets_only && assets.is_none() {
-            return Err(String::from("assets-only requires assets-root"));
-        }
-        objects.register(admin, writable, programs, source, assets, assets_only, private, private_only)?;
+        objects.register(admin, writable, programs, source, private, private_only)?;
     }
     Ok(Some(objects))
 }

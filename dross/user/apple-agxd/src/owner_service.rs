@@ -70,7 +70,9 @@ fn park_refusing<T>(event: Handle, factory: Option<Handle>, custody: &T) -> ! {
     if let Some(channel) = factory {
         let mut bytes = [0u8; 64];
         let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
-        while let Ok((_, count)) = sys::channel_read(channel, &mut bytes, &mut handles, dross_rt::FOREVER) {
+        while let Ok((_, count)) =
+            sys::channel_read(channel, &mut bytes, &mut handles, dross_rt::FOREVER)
+        {
             core::hint::black_box(custody);
             for handle in &handles[..count] {
                 let _ = sys::close(*handle);
@@ -106,7 +108,11 @@ fn run(
         .and_then(|(resource, source)| sys::irq_bind(resource, source, event, MAILBOX_BIT, 0).ok());
     println!(
         "agx service: completion wakeups {}",
-        if irq.is_some() { "by mailbox interrupt" } else { "by polling" }
+        if irq.is_some() {
+            "by mailbox interrupt"
+        } else {
+            "by polling"
+        }
     );
     let mut fired = false;
     let mut broker = Broker::new(hardware, Native { event }).map_err(|_| Error::NoMemory)?;
@@ -125,9 +131,12 @@ fn run(
     let mut stopping: Option<u64> = None;
     let mut waiting_for: Option<&'static str> = None;
     loop {
-        if terminal.as_mut().is_some_and(|control|control.step(&mut broker)) {
+        if terminal
+            .as_mut()
+            .is_some_and(|control| control.step(&mut broker))
+        {
             sys::log("agx: terminal admission sealed; all custody retained; no stop proof");
-            park(event,&(&broker,&terminal));
+            park(event, &(&broker, &terminal));
         }
         let now = sys::clock();
         if let Err(error) = broker.backend_mut().owner_step(now) {
@@ -139,6 +148,9 @@ fn run(
                 broker.backend_mut().diagnostics()
             );
             park(event, &broker);
+        }
+        while let Some(realm) = broker.backend_mut().take_faulted() {
+            broker.lose_faulted(realm);
         }
         broker.step(now);
         if fired {
@@ -217,7 +229,10 @@ fn run(
             println!("agx service: broker timing {:?}", broker.timings());
         }
         if stopping.is_none() && service.stop_requested() {
-            println!("agx service: stop requested; retiring {} realms", broker.peers_left());
+            println!(
+                "agx service: stop requested; retiring {} realms",
+                broker.peers_left()
+            );
             broker.stop();
             stopping = Some(now.saturating_add(STOP_NS));
         }
@@ -236,7 +251,8 @@ fn run(
                         println!("agx service: stop: no handoff in time: {why}");
                         return Err(Error::TimedOut);
                     }
-                    let bits = sys::notify_wait(event, sys::clock().saturating_add(IRQ_BUSY_NS)).unwrap_or(0);
+                    let bits = sys::notify_wait(event, sys::clock().saturating_add(IRQ_BUSY_NS))
+                        .unwrap_or(0);
                     fired |= bits & MAILBOX_BIT != 0;
                     continue;
                 }
@@ -253,7 +269,10 @@ fn run(
                     Err(_) => {}
                 }
             } else if now >= deadline {
-                println!("agx service: stop: {} realms not retired in time; no handoff", broker.peers_left());
+                println!(
+                    "agx service: stop: {} realms not retired in time; no handoff",
+                    broker.peers_left()
+                );
                 return Err(Error::TimedOut);
             }
         }
@@ -291,10 +310,15 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
     let terminal = crate::terminal_owner::Endpoint::from_boot(boot)?;
     // Kept here, not moved into the start: a run that cannot serve still answers the factory (park_refusing).
     let mut endpoint = Some(factory(boot)?);
-    let mailbox = boot
-        .handle("mailbox-irq")
-        .zip(boot.value_u64("mailbox-irq").and_then(|n| u32::try_from(n).ok()));
-    let report = if from.is_some() { owner::preflight_adopted(boot) } else { owner::preflight(boot) };
+    let mailbox = boot.handle("mailbox-irq").zip(
+        boot.value_u64("mailbox-irq")
+            .and_then(|n| u32::try_from(n).ok()),
+    );
+    let report = if from.is_some() {
+        owner::preflight_adopted(boot)
+    } else {
+        owner::preflight(boot)
+    };
     let mut epoch = report.error.is_none().then(|| match from.as_mut() {
         Some(from) => firmware::adopt(boot, &report, from),
         None => firmware::probe(boot, &report),
@@ -310,7 +334,14 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
                     }
                     println!("agx service: resumed the epoch an earlier run handed over");
                 }
-                run(hardware, endpoint.take().ok_or(Error::NotFound)?, event, terminal, mailbox, &service)
+                run(
+                    hardware,
+                    endpoint.take().ok_or(Error::NotFound)?,
+                    event,
+                    terminal,
+                    mailbox,
+                    &service,
+                )
             })
         })
     } else {
@@ -332,15 +363,24 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
         });
         match sent {
             Ok(()) => {
-                println!("agx service: stopped; epoch handed over, {} bytes, {} handles", out.bytes.len(), out.handles.len());
+                println!(
+                    "agx service: stopped; epoch handed over, {} bytes, {} handles",
+                    out.bytes.len(),
+                    out.handles.len()
+                );
                 return Ok(());
             }
             Err(error) => println!("agx service: stopped but not handed over: {error:?}"),
         }
     }
     if report.asc_may_be_running {
-        println!("agx service: startup {:?}; retaining firmware and live views until reset", result.as_ref().map(|_| ()));
-        let factory = endpoint.as_ref().map(|channel| channel.as_handle().as_raw());
+        println!(
+            "agx service: startup {:?}; retaining firmware and live views until reset",
+            result.as_ref().map(|_| ())
+        );
+        let factory = endpoint
+            .as_ref()
+            .map(|channel| channel.as_handle().as_raw());
         park_refusing(event, factory, &(report, epoch, endpoint));
     }
     result.map(|_| ())

@@ -4,10 +4,12 @@
 Inputs come from `unix/build.py --arch aarch64` (the pinned BusyBox and Dropbear, both static). The host and
 client keys are made fresh in --out for each image: the phone's check runs `dbclient` to 127.0.0.1, and with
 the USB network the Mac logs in as root with that image's client key (usb_host.py --key). Dropbear listens on
-port 22 of every address the phone has. Prints the archive it wrote.
+port 22 of every address the phone has. /usr/bin/kmsg prints the kernel log, so a host can read it over SSH (ship.py
+--restart waits there for init to start a shipped service). Prints the archive it wrote.
 """
 import argparse
 import io
+import os
 import subprocess
 import sys
 import tarfile
@@ -63,6 +65,9 @@ def stage(unix, out):
     busybox = unix / 'src/busybox-1.37.0'
     dropbear = unix / 'src/dropbear-2026.94'
     host, client = keys(out)
+    kmsg = out / 'kmsg'
+    subprocess.run([str(HERE.parent / 'unix/cc'), '-O2', '-static', str(HERE.parent / 'unix/probe/kmsg.c'), '-o', str(kmsg)],
+                   env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     archive_path = out / 'rootfs.tar'
     with tarfile.open(archive_path, 'w', format=tarfile.USTAR_FORMAT) as archive:
         def data(name, content, mode=0o644, elf=False):
@@ -75,6 +80,7 @@ def stage(unix, out):
         data('bin/busybox', (busybox / 'busybox_unstripped').read_bytes(), 0o755, elf=True)
         for binary in ['dropbear', 'dropbearkey', 'dropbearconvert', 'dbclient']:
             data('usr/sbin/' + binary, (dropbear / binary).read_bytes(), 0o755, elf=True)
+        data('usr/bin/kmsg', kmsg.read_bytes(), 0o755, elf=True)
         data('etc/phone-hostkey', host.read_bytes(), 0o600)
         data('etc/phone-client', client.read_bytes(), 0o600)
         data('root/.ssh/authorized_keys', (out / 'phone-client.pub').read_bytes(), 0o600)

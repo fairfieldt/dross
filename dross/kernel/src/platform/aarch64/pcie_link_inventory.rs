@@ -17,11 +17,26 @@ pub struct Window {
     pub base: u64,
     pub writable: bool,
 }
+/// Where the link owner places the BCM4387's BARs in the host bridge's memory range (bus offsets, as pcid's
+/// cold path assigns them; registers.rs), and their sizes (the chip's, which the cold path's sizing audit checks).
+pub const WIFI_BAR2: (u64, u64) = (0, 0x1000000);
+pub const WIFI_BAR0: (u64, u64) = (0x1000000, 0x10000);
+pub const BT_BAR2: (u64, u64) = (0x2000000, 0x1000000);
+pub const BT_BAR0: (u64, u64) = (0x3000000, 0x100000);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inventory {
     pub windows: [Window; 6],
     pub power_domain_count: u8,
     pub pwren_binding: bool,
+    pub memory: layout::PciRange,
+    /// The Wi-Fi function's MSI: the first vector of the tree's msi-ranges.
+    pub wifi_msi: u32,
+}
+impl Inventory {
+    /// The CPU window of a BAR placed at (bus offset, size) in the memory range.
+    pub fn bar(&self, (offset, size): (u64, u64)) -> Option<(u64, u64)> {
+        Some((self.memory.cpu_at(offset, size)?, size))
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -29,6 +44,7 @@ pub enum Error {
     RcExtent,
     PhyGeometry,
     DartBinding,
+    Msi,
 }
 
 pub fn inspect(tree: &fdt::Fdt<'_>) -> Result<Inventory, Error> {
@@ -68,6 +84,10 @@ pub fn inspect(tree: &fdt::Fdt<'_>) -> Result<Inventory, Error> {
     {
         return Err(Error::DartBinding);
     }
+    let bar0 = old.memory.cpu_at(WIFI_BAR0.0, PAGE).ok_or(Error::RcExtent)?;
+    if old.msi_count == 0 {
+        return Err(Error::Msi);
+    }
     let phy_end = PHY0_BASE.checked_add(PAGE).ok_or(Error::PhyGeometry)?;
     let rc_end = RC_BASE.checked_add(RC_BYTES).ok_or(Error::RcExtent)?;
     if PHY0_BASE % PAGE != 0 || PHY0_BASE < RC_BASE || phy_end > rc_end {
@@ -100,15 +120,17 @@ pub fn inspect(tree: &fdt::Fdt<'_>) -> Result<Inventory, Error> {
                 base: layout::BT_PAGE,
                 writable: false,
             },
-            // Same strict DT ranges admission: bus c1000000 -> CPU6c1000000.
+            // BAR0's first page through the tree's memory range (bus c1000000 -> CPU 6c1000000 on J413).
             // Only the first ChipCommon register page, never BAR2 or DMA.
             Window {
                 name: "bar0",
-                base: 0x6c1000000,
+                base: bar0,
                 writable: false,
             },
         ],
         power_domain_count: old.power_domain_count,
         pwren_binding: old.pwren_binding,
+        memory: old.memory,
+        wifi_msi: old.msi_first,
     })
 }

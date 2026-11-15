@@ -19,7 +19,7 @@ def desktop_lines(module, **options):
     fields = dict(profile='deck', address=ipaddress.IPv4Interface('192.168.0.206/24'), gateway=ipaddress.IPv4Address('192.168.0.1'),
                   display_core=False, wifi_credentials=None, sd_data=False, source_sha='a' * 40, check=False, bench=False,
                   s3_cycles=None, webb3=module.WEBB3_SERVER, webb3_at=None, proxy=None, data=True, trashcan=None,
-                  trashcan_in_place=False, full_check=False)
+                  trashcan_in_place=False)
     fields.update(options)
     with patch.object(module, 'native_gpu_grants', return_value='@acpi-vfct=vfct'):
         return module.desktop_conf(types.SimpleNamespace(**fields))
@@ -33,11 +33,10 @@ class NativeGraphicsBuilder(unittest.TestCase):
     def test_existing_model_server_preserves_check_and_platform_admission(self):
         def args(**overrides):
             return types.SimpleNamespace(**dict(profile='indite', data=True, check=False,
-                full_check=False, trashcan=None, trashcan_in_place=False) | overrides)
+                trashcan=None, trashcan_in_place=False) | overrides)
         self.assertFalse(builder.mac_trashcan_enabled(args()))
         self.assertTrue(builder.mac_trashcan_enabled(args(trashcan_in_place=True)))
         self.assertTrue(builder.mac_trashcan_enabled(args(check=True)))
-        self.assertFalse(builder.mac_trashcan_enabled(args(check=True, full_check=True)))
         for overrides in [dict(profile='deck'), dict(data=False), dict(check=True),
                           dict(trashcan=Path('/input'))]:
             with self.assertRaises(ValueError):
@@ -86,27 +85,6 @@ class NativeGraphicsBuilder(unittest.TestCase):
             for index, name in enumerate(builder.FW_NAMES):
                 self.assertIn(f'@/lib/firmware/amdgpu/vangogh_{name}.bin=firmware/amdgpu/vangogh_{name}.bin', grants)
                 self.assertIn(f'%firmware-size/amdgpu/vangogh_{name}.bin={index+1}', grants)
-
-    def test_full_check_uses_real_launcher_apps_and_private_gpu_connections(self):
-        args = types.SimpleNamespace(full_check=True)
-        lines = builder.full_check_lines(args, '%gpu-bus=4 %width=1280 %height=800', 'gpu-check')
-        text = '\n'.join(lines)
-        self.assertIn('native oscar-session ', text)
-        self.assertIn('native-check dross-quake-launcher-fixture 0 ', text)
-        self.assertIn('@gpu-check-windowd=gpu', text)
-        self.assertIn('@gpu-check-launcher=gpu', text)
-        self.assertIn('@module/oscar-quake-wgpu=module/oscar-quake-wgpu', text)
-        self.assertNotIn('oscar-wgpu-service', text)
-        self.assertIn('%quake=/disk/quake', text)
-        self.assertIn('channel launch', builder.full_check_channels(args))
-        self.assertEqual(len(builder.full_check_channels(args)), 4)
-        self.assertNotIn('channel launch', builder.full_check_channels(types.SimpleNamespace(full_check=True, profile='indite')))
-        self.assertIn('%rules/check-first=assets:files,net/datagram:network', builder.full_check_views(args))
-        self.assertEqual(builder.full_check_lines(types.SimpleNamespace(full_check=False), '', ''), [])
-        mac = builder.full_check_lines(types.SimpleNamespace(full_check=True, profile='indite'), '', 'gpu1-check')
-        self.assertNotIn('require fsready', '\n'.join(mac))
-        self.assertIn('@+seat=input', builder.session_check_line('', '', True))
-        self.assertIn('@seat=input', builder.session_check_line('', '', False))
 
 if __name__ == '__main__':
     unittest.main()

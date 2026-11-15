@@ -7,6 +7,7 @@ than fail.
 
 This document is the one contract for that, the audit of every driver against it (2026-11-13, integration
 branch `webb3/8feddf3cda` plus the lane and phone branches named below), and who converts what.
+ARCHITECTURE.md places it in the platform contract (§2.6) and plans the conversions per platform (§5).
 
 ## The contract
 
@@ -142,12 +143,29 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
   (in-flight requests, cached objects). #2046's tray does this ("clear" on each start).
 - **Broker connections.** A provider re-registers its names on each start through
   `directory::Client::resumed` on the admin view init kept; the broker replaces the old registration. Client
-  channels that came from an offer die with the old provider: the client sees `PeerClosed` and must connect
-  again through its view, with bounded retries, and redo its session setup. Today no client does: fsd on a dead
-  block channel, netd on a dead link, Mesa's gpud_drm, windowd's present, touch-seat's keys and oscar-gps all
-  treat it as fatal. Each client of a restartable provider needs that reconnect.
-- **netd's links** must re-attach a new OETH channel from a restarted NIC driver (unix/ethernet/PROTOCOL.md
-  already says the supervisor gives a fresh capability).
+  channels that came from an offer die with the old provider: the client sees `PeerClosed` and connects again
+  through its view with `dross_rt::reconnect::Provider` (user/rt/src/reconnect.rs). It retries only the broker's
+  UNAVAILABLE and a full view, within a bound (15 s by default), and says whether the connection reached a new run
+  (the broker's `instance` changed), so the client redoes its session setup and drops what it held. It never
+  resends a request whose outcome it didn't learn, unless the request is safe to repeat against a new run.
+  - fsd's disk through the broker (the phone's `block/userdata`) connects again, asks the new run for its window
+    and mounts afresh (aarch64/test-virtio.py `provider-restart`, mode `broker`).
+  - `location/control`: oscar-gps uses `oscar_location_control::client::Client::reconnecting` on a view the
+    launcher gives it as `location-view` (test-virtio `location-restart`: a status every 100 ms across a restart
+    of phone-modemd's fake backend, none failed). The broker serves 32 views in all (`schema::MAX_VIEWS`), so the
+    launcher gives an app a view only for a reach whose client reconnects: location so far.
+- **Init-wired clients** need no reconnect, only the new run's first message:
+  - netd: a restarted NIC driver sends its Info first, and netd takes the same MAC and MTU as the same link again
+    (test-virtio `network-restart`: 16 MiB over one TCP connection across a restart of the link's provider, and
+    hallow's Wi-Fi owner on #283).
+  - fsd on apple-usbd, apple-ans or virtiod: a new generation, or ESTALE (test-virtio `provider-restart`).
+  - touch-seat's keys: a new run's first record (sequence 1 under a new epoch) starts the keys over, releasing what
+    the old run held (phone/buttonsbridge tests). phone-buttonsd is still a `native` line.
+  - windowd's scanout on hallow: apple-dcpd hands its session over, so windowd sees no change (hallow, 2026-11-13).
+- **Not yet:** gpud is not a `service` on the Mac Pro, the Deck or the Unmatched, so Mesa's gpud_drm and the
+  Unmatched's Cedar `present` channel can't outlive it. When it can restart, the client can't replay Mesa's
+  objects: it must report the device lost (VK_ERROR_DEVICE_LOST) and let the app make them again, as native-agx
+  does through its factory.
 
 ### 5. Developer entry point: `ship.py --restart NAME`
 

@@ -19,7 +19,6 @@ DROSS = HERE.parent
 REPO = DROSS.parent
 p = argparse.ArgumentParser()
 p.add_argument('--out', type=Path, required=True)
-p.add_argument('--quake', action='store_true', help='Also compile native wgpu Quake, including its shaders')
 p.add_argument('--seconds', type=int, default=1800)
 p.add_argument('--reuse-disk', type=Path, help='Continue a previous disposable fixture disk')
 a = p.parse_args()
@@ -47,7 +46,7 @@ run(['cargo','build','--locked','--manifest-path',manifest,'--release','--target
      '-p','six-run','--features','app','--bin','six-run','--target-dir',vm/'cargo'],env=env,name='build-helper')
 run(['cargo','build','--locked','-p','fsd','--release','--target','x86_64-unknown-none','--target-dir',vm/'cargo'],name='build-filesystem')
 # Cargo vendor was prepared with the kernel, desktop and std window manifests.
-vendor = DROSS / ('target/native-quake-vendor' if a.quake else 'target/native-guest-vendor')
+vendor = DROSS / 'target/native-guest-vendor'
 if not vendor.is_dir():
     raise SystemExit('Vendor the dross, desktop and toolchain/window workspaces first')
 source_tar = vm / 'source.tar'
@@ -120,18 +119,6 @@ scrawl oscar-scrawl native 800x600 files Scrawl
 six oscar-six native 900x640 source,linux Six
 APPS
 '''.replace('VERSION',version).replace('SDKKEY',sdk_key)
-if a.quake:
-    script = script.replace('cargo build --offline --locked --release --manifest-path desktop/Cargo.toml', 'glslc --version\ncargo build --offline --locked --release --manifest-path desktop/quake-wgpu/Cargo.toml --target /sdk/x86_64-unknown-dross.json -Zjson-target-spec --bin oscar-quake-wgpu\ncp "$CARGO_TARGET_DIR/x86_64-unknown-dross/release/oscar-quake-wgpu" /oscar/bin/' + version + '/oscar-quake-wgpu\ncargo build --offline --locked --release --manifest-path desktop/Cargo.toml')
-if a.quake:
-    extra = '''cargo build --offline --locked --release --manifest-path desktop/Cargo.toml --target x86_64-unknown-none -p oscar-chat --no-default-features --features gui --bin oscar-chat-gui
-cargo build --offline --locked --release --manifest-path desktop/Cargo.toml --target x86_64-unknown-none -p oscar-webb3 --no-default-features --features app --bin oscar-webb3
-cargo build --offline --locked --release --manifest-path desktop/Cargo.toml --target x86_64-unknown-none -p oscar-ui-native --features native --bin oscar-controls
-cargo build --offline --locked --release --manifest-path desktop/Cargo.toml --target x86_64-unknown-none -p oscar-quake-session --features native --bin oscar-quake-session
-for program in oscar-chat-gui oscar-webb3 oscar-controls oscar-quake-session; do
- cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/$program" /oscar/bin/VERSION/$program
-done
-'''.replace('VERSION',version)
-    script = script.replace("cat > /oscar/apps.conf", extra+"cat > /oscar/apps.conf")
 (root/'work/native-build-body.sh').write_text(script)
 (root/'work/native-apps.sh').write_text('#!/bin/sh\nsh /work/native-build-body.sh 2>&1 | tee /work/build.log\n')
 (root/'sdk/cc-native').write_text('''#!/bin/sh
@@ -175,9 +162,8 @@ if a.reuse_disk:
         for operation in [f'rm /work/{name}',f'write {root}/work/{name} /work/{name}']:
             run(['/usr/sbin/debugfs','-w','-R',operation,disk],name='reset-script-'+name+('-remove' if operation.startswith('rm ') else '-write'))
 if not a.reuse_disk:
-    extras = [HERE/'target/fixture-packages.tar'] if a.quake else []
-    run(['python3',DROSS/'linux/mkroot.py',disk,'12288' if a.quake else '6144',tools/'alpine-minirootfs-3.24.3-x86_64.tar.gz',
-         tools/'rust.tar',tools/'alpine-cc.tar',*extras,source_tar,root],name='make-disk')
+    run(['python3',DROSS/'linux/mkroot.py',disk,'6144',tools/'alpine-minirootfs-3.24.3-x86_64.tar.gz',
+         tools/'rust.tar',tools/'alpine-cc.tar',source_tar,root],name='make-disk')
 conf = a.out/'init.conf'
 conf.write_text(f'''channel seat
 channel launch
@@ -269,7 +255,7 @@ verified = subprocess.run(['/usr/sbin/e2fsck','-fn',str(disk)],capture_output=Tr
 assert verified.returncode == 0
 built = a.out/'built'; built.mkdir(exist_ok=True)
 record['native_images'] = {}
-for name in ['native-counter','oscar-notepad','oscar-scrawl','oscar-six','oscar-terminal','trash'] + (['oscar-quake-wgpu','oscar-chat-gui','oscar-webb3','oscar-controls','oscar-quake-session'] if a.quake else []):
+for name in ['native-counter','oscar-notepad','oscar-scrawl','oscar-six','oscar-terminal','trash']:
     image = built/name
     run(['/usr/sbin/debugfs','-R',f'dump /oscar/bin/{version}/{name} {image}',disk],name='dump-'+name)
     record['native_images'][name] = {**check(image,'x86_64'),'sha256':hashlib.sha256(image.read_bytes()).hexdigest()}
@@ -278,4 +264,4 @@ for guest, local in [('work/build.log','guest-build.log'),('src/dross/toolchain/
 edited = (a.out/'edited-main.rs').read_text()
 assert 'Mutex::new(40)' in edited and 'Label::plain("40")' in edited
 (a.out/'run.json').write_text(json.dumps(record,indent=2)+'\n')
-print(('Native Quake compiled in guest; ' if a.quake else '') + 'PASS: Six edited source; unixd tools built native apps; the native counter changed from 0 to 40 and then 41')
+print('PASS: Six edited source; unixd tools built native apps; the native counter changed from 0 to 40 and then 41')

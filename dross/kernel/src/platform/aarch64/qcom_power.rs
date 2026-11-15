@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! One kernel-owned APSS RSC and actual process/epoch-bound platform power leases.
 //! No user process owns shared writable GCC/RSC/GPUCC. ACK owners and uncertain custody live until reset.
+//! A UFS, USB or Bluetooth lease follows its grant (DRIVER-RESTART.md): once its holder has stopped, the next process
+//! to present the same profile's authority holds it, with the power as it was. Device quiescence is proven where DMA
+//! is admitted (smmu.rs installs a bank only for a stopped master), not here.
 use crate::{
     memory::Memory,
     process::Process,
@@ -24,6 +27,7 @@ use qcom_platform::{
     ufs_handoff::{Controller, Stopped, Stopper},
 };
 use spin::Mutex;
+use super::qcom_custody::{Claim, Holder, claim};
 
 pub const UFS: u64 = 1;
 pub const GPU: u64 = 2;
@@ -309,9 +313,24 @@ enum Receipt {
     Usb(Held<super::qcom_usb_power::UsbHeld>),
     Bt(Held<super::qcom_bt_uart::BtHeld>),
 }
+/// Profiles whose lease passes to the next holder of the grant once its holder has stopped: their drivers restart as
+/// init services. The modem, the ADSP and the GPU keep sessions TZ started for their holder and pass only by a
+/// handoff of that session; touch keeps its own session's deadlines.
+const FOLLOWS_GRANT: [u64; 3] = [UFS, USB, BT];
+
+/// A process holding kernel authority, weakly: it is gone once its last thread is leaving.
+impl Holder for Weak<Process> {
+    fn same(&self, other: &Self) -> bool {
+        Weak::ptr_eq(self, other)
+    }
+    fn gone(&self) -> bool {
+        self.upgrade().is_none_or(|process| process.is_dying())
+    }
+}
+
 pub struct Lease {
     ready: common::publication::Publication,
-    owner: Weak<Process>,
+    owner: Mutex<Weak<Process>>,
     epoch: u64,
     profile: u64,
     receipt: Receipt,
@@ -327,12 +346,27 @@ impl Lease {
     fn bound(&self, process: &Arc<Process>) -> Result<(), Error> {
         if self
             .owner
+            .lock()
             .upgrade()
             .is_none_or(|owner| !Arc::ptr_eq(&owner, process))
         {
             return Err(Error::AccessDenied);
         }
         Ok(())
+    }
+    /// The caller presented this lease's authority: it holds the lease already, or takes it over from a holder that
+    /// has stopped if the profile follows its grant. Busy otherwise.
+    fn take_over(&self, process: &Arc<Process>) -> Result<(), Error> {
+        let mut owner = self.owner.lock();
+        match claim(Some(&*owner), &Arc::downgrade(process)) {
+            Claim::Own => Ok(()),
+            Claim::TakeOver if FOLLOWS_GRANT.contains(&self.profile) => {
+                *owner = Arc::downgrade(process);
+                crate::println!("qcom-power: profile{} lease passes to a new holder; power stays as it was", self.profile);
+                Ok(())
+            }
+            _ => Err(Error::Busy),
+        }
     }
     pub fn verify_gpu_owner(&self, process: &Arc<Process>) -> Result<(), Error> {
         self.bound(process)?;
@@ -523,9 +557,7 @@ impl Owner {
         let index = Self::index(profile)?;
         if let Some(lease) = &self.leases[index] {
             if lease.profile!=profile{return Err(Error::WrongType)}
-            if lease.bound(process).is_err() {
-                return Err(Error::Busy);
-            }
+            lease.take_over(process)?;
             self.verify(lease)?;
             return Ok(lease.clone());
         }
@@ -649,7 +681,7 @@ impl Owner {
         };
         let lease = Arc::new(Lease {
             ready: common::publication::Publication::new(),
-            owner: Arc::downgrade(process),
+            owner: Mutex::new(Arc::downgrade(process)),
             epoch: self.coordinator.epoch(),
             profile,
             receipt,
@@ -750,9 +782,7 @@ fn existing(process: &Arc<Process>, profile: u64) -> Result<Option<LeaseArc>, Er
         return Ok(None);
     };
     if lease.profile!=profile{return Err(Error::WrongType)}
-    if lease.bound(process).is_err() {
-        return Err(Error::Busy);
-    }
+    lease.take_over(process)?;
     owner.verify(lease)?;
     Ok(Some(lease.clone()))
 }

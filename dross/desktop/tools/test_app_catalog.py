@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -73,7 +74,7 @@ class Catalog(unittest.TestCase):
         source = (DROSS / 'xtask/src/main.rs').read_text()
         body = source[source.index('fn desktop_image'):]
         body = body[:body.index('\n}\n')]
-        named = set(re.findall(r'"([a-z0-9-]+)"', body.split('match o.platform')[1])) - {'--check', '--full-check', '--bench', '--s3-cycles'}
+        named = set(re.findall(r'"([a-z0-9-]+)"', body.split('match o.platform')[1])) - {'--check', '--bench', '--s3-cycles'}
         platforms = app_catalog.load()['platforms']
         self.assertEqual(named, {name for name, spec in platforms.items() if not spec.get('image')})
         for name, spec in platforms.items():
@@ -124,21 +125,24 @@ class Catalog(unittest.TestCase):
 
     def test_settings_reaches_wifi_and_settingsd_and_only_desktop_parts_are_unlisted(self):
         catalog = app_catalog.load()
-        self.assertEqual(catalog['apps']['settings']['reach'], ['bluetooth', 'wifi', 'settings'])
+        self.assertEqual(catalog['apps']['settings']['reach'], ['bluetooth', 'wifi', 'settings', 'resources'])
         self.assertIs(catalog['apps']['settingsd']['listed'], False)
         c = copy.deepcopy(catalog)
         c['apps']['notepad']['listed'] = False
         self.assertIn('notepad: only desktop parts are unlisted', app_catalog.validate(c))
 
-    def test_quake_is_one_engine_with_recorded_stand_ins(self):
+    def test_quake_is_one_engine(self):
+        # The native vkQuake where the platform has a Vulkan driver; elsewhere left out with its reason.
         for name in app_catalog.load()['platforms']:
             shipped = app_catalog.platform(name)
-            quake = next((entry for entry in shipped.entries if entry.id == 'quake'), None)
-            if quake is None:
-                self.assertIn('quake', shipped.excluded)
-            elif quake.program != 'oscar-quake':
-                self.assertEqual(quake.substitute_for, 'oscar-quake')
-                self.assertIn('quake', shipped.substitutes)
+            quake = [entry for entry in shipped.entries if 'quake' in entry.id]
+            if 'quake' in shipped.excluded:
+                self.assertEqual(quake, [], name)
+            else:
+                self.assertEqual([(e.id, e.program, e.runs) for e in quake], [('quake', 'oscar-quake', 'native')], name)
+        for name in ['aarch64', 'five']:
+            self.assertTrue(app_catalog.platform(name).excluded['quake'].startswith('No Vulkan driver here yet'), name)
+            self.assertNotIn('quake ', app_catalog.apps_conf(name).decode())
 
     def test_apps_md_shows_the_catalog(self):
         self.assertIn(app_catalog.table(), (DROSS / 'desktop/APPS.md').read_text())
@@ -149,8 +153,7 @@ class Catalog(unittest.TestCase):
         self.assertEqual(line, [['quake', 'oscar-quake', 'native', '960x600', 'gpu,audio,folder:Quake', 'Quake']])
         shipped = app_catalog.platform('hallow')
         self.assertLessEqual({'oscar-quake', 'oscar-browser-window'}, shipped.programs)
-        self.assertNotIn('oscar-quakegl', shipped.programs)
-        self.assertEqual(shipped.excluded.keys(), {'quake-wgpu'})
+        self.assertEqual(shipped.excluded, {})
         modules = image('hallow', ())
         self.assertEqual(app_catalog.check('hallow', modules), [])
         # An image without the browser fails the check, rather than ship an app fewer.
@@ -186,7 +189,7 @@ class Validation(unittest.TestCase):
         for change in [lambda c: c['apps']['doom'].update(needs=['smell']),
                        lambda c: c['apps']['doom'].update(reach=['teleport']),
                        lambda c: c['platforms']['deck']['exceptions'].update(nothing={'reason': 'x' * 30}),
-                       lambda c: c['platforms']['five']['exceptions']['quake'].update(substitute='oscar-nothing'),
+                       lambda c: c['platforms']['five']['exceptions']['quake'].update(instead='oscar-quake'),
                        lambda c: c['apps']['doom']['on'] if False else c['apps']['doom'].update(on={'x86_64': {'size': '1x1'}})]:
             self.assertTrue(self.mutate(change))
 
@@ -220,7 +223,6 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
         self.assertEqual(table['oscar-quake'][0][1:], ('--arch', 'aarch64'))
         x86, _ = app_catalog.ship_programs('x86_64')
         self.assertEqual(x86['oscar-quake'][0][1:], ('--arch', 'x86_64'))
-        self.assertNotIn('oscar-quakegl', x86)
 
     def test_phone_images_carry_native_apps_and_the_list(self):
         import ship
@@ -240,7 +242,6 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
     def test_ship_table_builds_before_it_takes(self):
         import ship
         names = list(ship.PROGRAMS)
-        self.assertLess(names.index('oscar-quake-wgpu'), names.index('oscar-quake-session'))
         built = [n for n, (recipe, _) in ship.PROGRAMS.items() if recipe is not None]
         self.assertEqual(names[:len(built)], built)
 
@@ -252,8 +253,9 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
 
 
 # What may still read data outside the file service. Remove a name when its app moves; never add one.
-# Rag came in with its CA roots granted as webb3's are, and goes with them.
-TRANSITIONAL = {'scrawl', 'webb3', 'lichess', 'rag', 'browser', 'doom', 'quake', 'quake-wgpu', 'fonts'}
+# Scrawl's word list, the CA roots and the fonts, the browser's among them, went to the resource service (oscar-resourced);
+# Quake wgpu went with the one Quake.
+TRANSITIONAL = {'doom', 'quake'}
 
 
 class Data(unittest.TestCase):
@@ -262,7 +264,7 @@ class Data(unittest.TestCase):
 
     def test_memory_grants_must_be_transitional(self):
         catalog = copy.deepcopy(app_catalog.load())
-        catalog['apps']['notepad']['grants'] = {'x': {'module': 'webb3-ca', 'file': 'desktop/webb3/ca/roots.pem'}}
+        catalog['apps']['notepad']['grants'] = {'x': {'module': 'notepad-x', 'file': 'desktop/resources/ca/roots.pem'}}
         self.assertTrue(any('transitional' in p for p in app_catalog.validate(catalog)))
 
     def test_data_goes_to_the_apps_folder(self):
@@ -273,14 +275,19 @@ class Data(unittest.TestCase):
             files = Path(directory) / 'home'
             catalog = copy.deepcopy(app_catalog.load())
             catalog['apps']['doom']['data']['from'] = 'desktop/tools/app_catalog.py'
-            written = app_catalog.install_data('aarch64', files, {'quake-data': quake}, catalog)
+            written = app_catalog.install_data('hallow', files, {'quake-data': quake}, catalog)
             self.assertEqual((files / 'Quake/id1/pak0.pak').read_bytes(), b'PACK')
             self.assertIn('Quake/id1/pak0.pak', written)
             self.assertTrue((files / 'Doom/freedoom1.wad').is_file())
             # Without the player's data, Quake's folder is left for them to fill.
             other = Path(directory) / 'other'
-            app_catalog.install_data('aarch64', other, {}, catalog)
+            app_catalog.install_data('hallow', other, {}, catalog)
             self.assertFalse((other / 'Quake').exists())
+            # A platform that leaves Quake out gets none of its data.
+            vm = Path(directory) / 'vm'
+            app_catalog.install_data('aarch64', vm, {'quake-data': quake}, catalog)
+            self.assertFalse((vm / 'Quake').exists())
+            self.assertTrue((vm / 'Doom/freedoom1.wad').is_file())
 
     def test_folder_reach_names_the_data_folder(self):
         catalog = copy.deepcopy(app_catalog.load())
@@ -297,32 +304,44 @@ class Data(unittest.TestCase):
         self.assertTrue(any('data is' in p for p in app_catalog.validate(catalog)))
 
 
+def granting():
+    """The catalog with a grant, as an app still reading boot-image Memory would have one: webb3's `ca`."""
+    catalog = copy.deepcopy(app_catalog.load())
+    catalog['apps']['webb3']['grants'] = {'ca': {'module': 'webb3-ca', 'file': 'desktop/resources/ca/roots.pem'}}
+    catalog['transitional']['webb3'] = 'a test'
+    return mock.patch.object(app_catalog, 'load', lambda path=app_catalog.CATALOG: catalog)
+
+
 class Grants(unittest.TestCase):
+    def test_no_app_reads_boot_image_memory(self):
+        self.assertEqual(app_catalog.load_grant_files(), {})
+
     def test_grants_follow_the_apps(self):
-        aarch64 = app_catalog.platform('aarch64')
-        self.assertIn('@module/webb3-ca=grant/oscar-webb3/ca', aarch64.launcher_grants())
-        self.assertIn('@module/en-words.txt=grant/oscar-scrawl/file/en-words.txt', aarch64.launcher_grants())
-        self.assertIn('@/usr/share/dross/apps/lichess-ca=grant/oscar-lichess/ca',
-                      app_catalog.platform('deck').launcher_grants('@/usr/share/dross/apps/'))
-        self.assertIn(b'grant webb3-ca grant/oscar-webb3/ca\n', app_catalog.platform('five').launcher_conf())
+        with granting():
+            self.assertIn('@module/webb3-ca=grant/oscar-webb3/ca', app_catalog.platform('aarch64').launcher_grants())
+            self.assertIn('@/usr/share/dross/apps/webb3-ca=grant/oscar-webb3/ca',
+                          app_catalog.platform('deck').launcher_grants('@/usr/share/dross/apps/'))
+            self.assertIn(b'grant webb3-ca grant/oscar-webb3/ca\n', app_catalog.platform('five').launcher_conf())
 
     def test_missing_grant_file(self):
-        modules = image('aarch64')
-        del modules['webb3-ca']
-        self.assertIn("missing oscar-webb3's grant ca (webb3-ca)", app_catalog.check('aarch64', modules))
+        with granting():
+            modules = image('aarch64')
+            del modules['webb3-ca']
+            self.assertIn("missing oscar-webb3's grant ca (webb3-ca)", app_catalog.check('aarch64', modules))
 
     def test_grant_from_the_root(self):
-        modules = image('deck')
-        data = modules.pop('lichess-ca')
-        root = io.BytesIO()
-        with tarfile.open(fileobj=root, mode='w') as tar, tarfile.open(fileobj=io.BytesIO(modules['rootfs.tar'])) as base:
-            for member in base:
-                tar.addfile(member, base.extractfile(member) if member.isfile() else None)
-            info = tarfile.TarInfo('usr/share/dross/apps/lichess-ca')
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-        modules['rootfs.tar'] = root.getvalue()
-        self.assertEqual(app_catalog.check('deck', modules), [])
+        with granting():
+            modules = image('deck')
+            data = modules.pop('webb3-ca')
+            root = io.BytesIO()
+            with tarfile.open(fileobj=root, mode='w') as tar, tarfile.open(fileobj=io.BytesIO(modules['rootfs.tar'])) as base:
+                for member in base:
+                    tar.addfile(member, base.extractfile(member) if member.isfile() else None)
+                info = tarfile.TarInfo('usr/share/dross/apps/webb3-ca')
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+            modules['rootfs.tar'] = root.getvalue()
+            self.assertEqual(app_catalog.check('deck', modules), [])
 
 
 class Ship(unittest.TestCase):
@@ -410,13 +429,12 @@ class LogCheck(unittest.TestCase):
         self.assertTrue(app_catalog.check_log('aarch64', 'launcher: lists terminal notepad\n'))
         self.assertTrue(app_catalog.check_log('aarch64', 'no launcher here\n'))
 
-    def test_gpu_apps_hidden_without_a_gpu(self):
+    def test_the_last_list_counts(self):
         rows = [row[0] for row in app_catalog.entries(app_catalog.apps_conf('deck'))]
-        shown = ' '.join(r for r in rows if r != 'quake-wgpu')
-        self.assertEqual(app_catalog.check_log('deck', f'launcher: lists {shown}\nlauncher: hides quake-wgpu (no GPU)\n'), [])
-        self.assertTrue(app_catalog.check_log('deck', f'launcher: lists {shown}\n'))
+        shown = ' '.join(rows)
         no_doom = ' '.join(r for r in rows if r != 'doom')
-        self.assertTrue(app_catalog.check_log('deck', f'launcher: lists {no_doom}\nlauncher: hides doom (no GPU)\n'))
+        self.assertEqual(app_catalog.check_log('deck', f'launcher: lists {no_doom}\nlauncher: lists {shown}\n'), [])
+        self.assertTrue(app_catalog.check_log('deck', f'launcher: lists {shown}\nlauncher: lists {no_doom}\n'))
 
 
 class ImageCheck(unittest.TestCase):
@@ -444,8 +462,8 @@ class ImageCheck(unittest.TestCase):
 
     def test_app_the_platform_leaves_out(self):
         modules = image('aarch64')
-        modules['oscar-quake-session'] = b'\x7fELF'
-        self.assertIn('carries oscar-quake-session, which the catalog leaves out of aarch64', app_catalog.check('aarch64', modules))
+        modules['oscar-quake'] = b'\x7fELF'
+        self.assertIn('carries oscar-quake, which the catalog leaves out of aarch64', app_catalog.check('aarch64', modules))
 
     def test_launcher_must_use_the_list(self):
         modules = image('hallow', launcher='native oscar-launcher @launch=windowd')

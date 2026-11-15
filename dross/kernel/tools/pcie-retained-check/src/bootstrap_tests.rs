@@ -78,3 +78,18 @@ fn property(bytes:&[u8],path:&str,key:&str,value:&[u8])->Vec<u8>{
  let b=dtb();let t=fdt::Fdt::new(&b).unwrap();let i=crate::board::pcie_link_inventory::inspect(&t).unwrap();assert_eq!(crate::board::pcie_link_inventory::PROFILE,"j413-pcie-cold-link-v6");assert_eq!(crate::board::pcie_link_inventory::VERSION,6);
  assert_eq!(i.windows.map(|w|(w.name,w.base,w.writable)),[("port",0x681000000,true),("phy",0x680084000,true),("root",0x690000000,true),("wifi",0x690100000,true),("bluetooth",0x690101000,false),("bar0",0x6c1000000,false)]);
 }
+#[test]fn wifi_and_bluetooth_windows_and_msi_come_from_the_tree(){
+ // The pinned J413 tree: ranges map bus c0000000 to CPU 6c0000000 (1 GiB); msi-ranges start at AIC 793 (32).
+ let b=dtb();let t=fdt::Fdt::new(&b).unwrap();let i=crate::board::pcie_link_inventory::inspect(&t).unwrap();
+ use crate::board::pcie_link_inventory as inv;
+ assert_eq!((i.memory.bus,i.memory.cpu,i.memory.size),(0xc0000000,0x6c0000000,0x40000000));
+ assert_eq!(i.wifi_msi,793);
+ // The same windows as the literals they replace.
+ assert_eq!(i.bar(inv::WIFI_BAR2),Some((0x6c0000000,0x1000000)));
+ assert_eq!(i.bar(inv::WIFI_BAR0),Some((0x6c1000000,0x10000)));
+ assert_eq!(i.bar(inv::BT_BAR2),Some((0x6c2000000,0x1000000)));
+ assert_eq!(i.bar(inv::BT_BAR0),Some((0x6c3000000,0x100000)));
+ assert_eq!(i.windows.iter().find(|w|w.name=="bar0").map(|w|w.base),Some(0x6c1000000));
+ // A BAR that would leave the range is refused, not wrapped.
+ assert_eq!(i.bar((0x40000000-0x1000,0x2000)),None);
+}

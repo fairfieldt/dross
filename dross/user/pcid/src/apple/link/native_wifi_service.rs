@@ -235,11 +235,19 @@ impl Wake {
     pub fn new(resource: Option<&OwnedHandle>, oeth: Option<&OwnedHandle>, power: Option<&OwnedHandle>) -> Self {
         let mut wake = Self { events: None, notification: None, irq: None, interrupts: 0 };
         let Some(resource) = resource else { return wake };
+        // The granted interrupt resource carries the MSI's AIC source (the kernel took it from msi-ranges).
+        let msi = match info(resource.as_handle().as_raw()) {
+            Ok(r) if r[0] == 8 && r[3] == 4 && r[2] == 1 && r[5] <= u32::MAX as u64 => r[5] as u32,
+            r => {
+                println!("apple-pcie-link: Wi-Fi interrupt grant not usable ({r:?}); polling");
+                return wake;
+            }
+        };
         let bound = (|| -> sys::Result<()> {
             let mut events = dross_rt::events::Events::new(4)?;
             // SAFETY: a new notification this owner keeps.
             let notification = unsafe { OwnedHandle::from_raw(sys::notify_create()?) };
-            let irq = sys::irq_bind(resource.as_handle().as_raw(), super::WIFI_IRQ, notification.as_handle().as_raw(), 1, 0)?;
+            let irq = sys::irq_bind(resource.as_handle().as_raw(), msi, notification.as_handle().as_raw(), 1, 0)?;
             // SAFETY: the binding just returned.
             wake.irq = Some(unsafe { OwnedHandle::from_raw(irq) });
             events.watch(notification.as_handle(), dross_abi::event::PENDING, 1)?;
@@ -254,7 +262,7 @@ impl Wake {
             Ok(())
         })();
         match bound {
-            Ok(()) => println!("apple-pcie-link: Wi-Fi interrupt bound (AIC {})", super::WIFI_IRQ),
+            Ok(()) => println!("apple-pcie-link: Wi-Fi interrupt bound (AIC {msi})"),
             Err(e) => {
                 println!("apple-pcie-link: Wi-Fi interrupt not bound: {e:?}; polling");
                 wake.irq = None;

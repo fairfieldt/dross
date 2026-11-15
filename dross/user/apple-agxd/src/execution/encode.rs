@@ -858,7 +858,8 @@ fn one_command(
             )?;
             let va = attachments(vertex)?;
             let fa = attachments(fragment)?;
-            let encoded = render::Job {
+            #[allow(unused_mut)]
+            let mut encoded = render::Job {
                 parameters,
                 vm: protocol(ContextId::new(vm.slot()))?,
                 notifier: data.notifier.region()?,
@@ -904,6 +905,8 @@ fn one_command(
             }
             .encode()
             .map_err(|_| Error::InvalidArgs)?;
+            #[cfg(feature = "inject-fault")]
+            super::inject::render(&parameters, &mut encoded.vertex);
             for (buffer, bytes) in [
                 (v, encoded.vertex.as_slice()),
                 (f, encoded.fragment.as_slice()),
@@ -1127,6 +1130,7 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
         vm_use: None,
         owner_use: None,
         retirement: Retirement::new(),
+        faulted: false,
     };
     run.images
         .try_reserve_exact(job.plan.commands().len())

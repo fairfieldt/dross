@@ -29,7 +29,7 @@
 //! ```
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use oscar_desktop::protocol::{Input, KeyState};
 use qcom_buttons::ipc::{BYTES, Fault, Output, Receiver, SliderState};
 
@@ -47,19 +47,33 @@ pub struct Bridge {
 impl Bridge {
     /// One message from the worker's channel: its bytes and the handles it carried (none are allowed).
     /// Returns the seat inputs to send, in order. After an error the worker is finished and `abandon` gives the releases.
+    ///
+    /// A new run of the worker (init restarted it; its first record, under a new epoch) starts over, whether the last
+    /// run ended, failed or is still open: what the last run held is released first (DRIVER-RESTART.md, "Clients
+    /// reconnect"; the channel is init's and stays open).
     pub fn accept(&mut self, bytes: &[u8], handles: usize) -> Result<Vec<Input>, Fault> {
+        let mut inputs = Vec::new();
+        if handles == 0 && self.receiver.restarts(bytes) {
+            if let Output::Terminal { release, count } = self.receiver.restart() {
+                if !self.finished {
+                    inputs.extend(release[..count].iter().map(|&u| seat_key(u, false)));
+                }
+            }
+            self.finished = false;
+        }
         if self.finished {
             return Err(Fault::Closed);
         }
         match self.receiver.accept(bytes, handles) {
-            Ok(Output::Key { usage, pressed }) => Ok(vec![seat_key(usage, pressed)]),
-            Ok(Output::Slider(_)) => Ok(Vec::new()),
+            Ok(Output::Key { usage, pressed }) => inputs.push(seat_key(usage, pressed)),
+            Ok(Output::Slider(_)) => {}
             Ok(Output::Terminal { release, count }) => {
                 self.finished = true;
-                Ok(release[..count].iter().map(|&u| seat_key(u, false)).collect())
+                inputs.extend(release[..count].iter().map(|&u| seat_key(u, false)));
             }
-            Err(f) => Err(f),
+            Err(f) => return Err(f),
         }
+        Ok(inputs)
     }
 
     /// The worker ended without a terminal record, or sent something the receiver refused: release what it held.
