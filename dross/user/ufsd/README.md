@@ -32,6 +32,35 @@ native ufsd @disk=block %lun=0 %partition=userdata %writable=1
 native fsd @disk=block @root=service %writable=1
 ```
 
+## The phones' storage service
+
+On the OnePlus 6 and 6T, ufsd is the one owner of UFS: an init `service` line with `@storage-admin` (src/phone.rs, on
+`service.rs`). It takes the UFS lease and installs the Apps/UFS domain before anything else (dwc3d's USB bank goes
+beside that domain), then registers on the broker:
+
+| Name | Protocol | What |
+| --- | --- | --- |
+| `block/userdata` | block | LUN 0's `userdata` partition whole, read-write, for fsd (`UserdataDisk`) |
+| `block/modem` | block | `modem_<active slot>` on LUN 4, read-only (`ModemFirmware`), for phone-modemd; its `NV_BACKING` request (5) answers with LUN 5's NV snapshot sealed as RMTFS backing, which only the UFS lease and domain holder may publish |
+| `storage/survey` | survey | every LUN's GPT as text (`gpt_survey.rs`), read-only |
+
+and marks the boot slot successful once init sends `good` on `@bootgood` (`slot_update.rs`, the only GPT writer: the
+one attribute bit of `boot_<slot>` on LUN 4, backup copy first, read back). One probe is attached at a time, each with
+its own fence; switching flushes the disk and stops its list first. The block protocol adds GENERATION (4): the run's
+generation, so fsd tells a new run from the last.
+
+On init's stop the disk is flushed, the transfer and task lists stopped and both doorbells clear; requests then get
+ESTALE and the process exits with no handoff. The next run takes the lease and the domain again: the kernel gives the
+domain to the next UFS lease holder only after reading the controller in that state, and removes every mapping of the
+run before (DRIVER-RESTART.md). fsd, whose channel closes, connects again through its view, maps the new window and
+remounts; phone-modemd's client (`client.rs`) connects again if a read meets a restart.
+
+Host tests: `service_tests.rs`, on a fake shaped as the 6T's LUN 0 and LUN 4: the two views take turns inside their
+fences, a disk is flushed before LUN 4 is touched and when its client goes, a client connecting again gets the window
+and the same disk, a stop leaves the controller idle and answers ESTALE, a new run reads what the last wrote under a
+new generation, the slot is marked with the disk flushed first (and its refusals write nothing), the survey writes
+nothing, and a hung request breaks the owner so that nothing more is sent.
+
 ## What keeps firmware out of reach
 
 A wrong write can destroy `persist` or boot firmware, and they sit behind the same controller. So `safety.rs` is stricter than

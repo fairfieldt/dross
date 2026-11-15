@@ -89,6 +89,8 @@ pub const FIRMWARE_LUN: u8 = crate::safety::MODEM_FIRMWARE_EXCEPTION.0;
 /// Reading the modem's files (about 64 MB, one 4 KiB block per command) is
 /// slower than metadata, and gets its own bound instead of WHOLE_MS.
 const FIRMWARE_MS: u64 = 60_000;
+/// One block of the firmware partition read for ufsd's block/modem client: one command within REQUEST_MS, with room.
+const FIRMWARE_REQUEST_MS: u64 = 2_000;
 /// Separate fixed inventory of the Android-proven modem-state LUN. This does
 /// not expose a partition/data-read interface or change PhoneDisk admission.
 pub struct NvInventory<H: Hardware, C: DmaMemory>(Probe<H, C>);
@@ -208,6 +210,23 @@ impl<H: Hardware, C: DmaMemory> ModemFirmware<H, C> {
     /// The partition's length in bytes.
     pub fn len(&self) -> u64 {
         self.blocks * self.block_bytes as u64
+    }
+    /// The partition's extent on LUN 4, as a read-only view, for the block service ufsd gives the modem's owner.
+    pub fn view(&self) -> crate::safety::View {
+        crate::safety::View { lun: FIRMWARE_LUN, first: self.first, blocks: self.blocks, block_size: self.block_bytes, writable: false }
+    }
+    /// Block `block` of the partition (numbered from its start), for a client that reads it for as long as it likes:
+    /// each read gets its own bound (FIRMWARE_REQUEST_MS) instead of the whole probe's, as `UserdataDisk`'s requests do.
+    /// The read fence and the read-only command set are unchanged.
+    pub fn read_block(&mut self, block: u64) -> Result<Vec<u8>> {
+        if block >= self.blocks {
+            return Err(Error::OutOfRange);
+        }
+        self.probe.deadline = self.probe.hci.deadline(FIRMWARE_REQUEST_MS);
+        self.probe.read_one(self.first + block)
+    }
+    pub fn uncertain(&self) -> bool {
+        self.probe.uncertain()
     }
     /// Stop the transfer engine, as every probe ends. If it cannot be stopped,
     /// the probe and its DMA memory are kept, never freed under a running list.

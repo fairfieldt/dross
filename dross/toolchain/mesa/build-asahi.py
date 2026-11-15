@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Build the CPU-only AArch64 Honeykrisp closure with private host shader tools.
+"""Build the CPU-only native Mesa base for an architecture: libdrm and the C++ runtime, and on AArch64 the
+Honeykrisp closure with its private host shader tools. mesa/zink/build.py builds GL on top of it.
 
 This does not initialize a GPU, prepare the Rust SDK, or provide an AGX service.
 The runtime archive must come from a separately serialized native SDK build.
@@ -196,6 +197,8 @@ def main():
     parser.add_argument('--runtime-archive', type=Path,
                         help='Existing AArch64 native C runtime; never builds or prepares the SDK')
     parser.add_argument('--host-tools-only', action='store_true')
+    parser.add_argument('--arch', choices=['aarch64', 'x86_64', 'riscv64'], default='aarch64',
+                        help='Honeykrisp and its shader tools are AArch64 only; other architectures get the base')
     parser.add_argument('--jobs', type=int, default=4)
     args = parser.parse_args()
     root, out = args.build_root.resolve(), args.out.resolve()
@@ -205,7 +208,10 @@ def main():
         parser.error('target builds require --runtime-archive from a completed native SDK build')
     out.mkdir(parents=True, exist_ok=False)
     root.mkdir(parents=True, exist_ok=True)
-    record = {'mode': 'host-tools' if args.host_tools_only else 'target',
+    if args.host_tools_only and args.arch != 'aarch64':
+        parser.error('the host shader tools are for Honeykrisp, on AArch64')
+    asahi = args.arch == 'aarch64'
+    record = {'mode': 'host-tools' if args.host_tools_only else 'target', 'arch': args.arch,
               'build_root': str(root),
               'hardware_operations': 0, 'sdk_preparation': False}
     try:
@@ -217,26 +223,28 @@ def main():
         meson = venv / 'bin/meson'
         env = host_environment(root)
         host = root / 'host-build'
-        options = [*BASE_OPTIONS, 'vulkan-drivers=[]', 'tools=asahi',
-                   'mesa-clc=enabled', 'precomp-compiler=enabled',
-                   'llvm=enabled', 'shared-llvm=enabled', 'static-libclc=all']
-        host_identity = {'source': record['sources'][0], 'options': options,
-                         'dependencies': host_dependencies(env)}
-        record['host_dependencies'] = host_identity['dependencies']
-        invalidate(host, host_identity)
-        configure(out, 'host-configure', meson, host, root / 'source/mesa-26.1.6', options, env)
-        targets = ['src/compiler/clc/mesa_clc', 'src/compiler/spirv/vtn_bindgen2',
-                   'src/asahi/clc/asahi_clc']
-        run(out, 'host-build', ['ninja', '-j', args.jobs, '-C', host, *targets], env=env)
         bins = root / 'host-tools/bin'
         bins.mkdir(parents=True, exist_ok=True)
         record['host_tools'] = {}
-        for target in targets:
-            path = host / target
-            link = bins / path.name
-            link.unlink(missing_ok=True)
-            link.symlink_to(path)
-            record['host_tools'][path.name] = {'sha256': sha(path), 'path': str(path)}
+        record['host_dependencies'] = {'files': {}}
+        if asahi:
+            options = [*BASE_OPTIONS, 'vulkan-drivers=[]', 'tools=asahi',
+                       'mesa-clc=enabled', 'precomp-compiler=enabled',
+                       'llvm=enabled', 'shared-llvm=enabled', 'static-libclc=all']
+            host_identity = {'source': record['sources'][0], 'options': options,
+                             'dependencies': host_dependencies(env)}
+            record['host_dependencies'] = host_identity['dependencies']
+            invalidate(host, host_identity)
+            configure(out, 'host-configure', meson, host, root / 'source/mesa-26.1.6', options, env)
+            targets = ['src/compiler/clc/mesa_clc', 'src/compiler/spirv/vtn_bindgen2',
+                       'src/asahi/clc/asahi_clc']
+            run(out, 'host-build', ['ninja', '-j', args.jobs, '-C', host, *targets], env=env)
+            for target in targets:
+                path = host / target
+                link = bins / path.name
+                link.unlink(missing_ok=True)
+                link.symlink_to(path)
+                record['host_tools'][path.name] = {'sha256': sha(path), 'path': str(path)}
         if args.host_tools_only:
             return
 
@@ -247,7 +255,7 @@ def main():
         mapping = SDK / 'native-gpu/symbols.map'
         read_map(mapping)
         compiler = HERE / 'compiler.py'
-        command = [str(compiler), '--dross-arch=aarch64',
+        command = [str(compiler), f'--dross-arch={args.arch}',
                    '--dross-runtime-archive=' + str(runtime),
                    '--dross-gpu-namespace=' + str(mapping),
                    '--dross-gpu-objcopy=' + str(objcopy)]
@@ -267,8 +275,8 @@ strip = ['{objcopy}']
 pkg-config = ['pkg-config']
 [host_machine]
 system = 'dross'
-cpu_family = 'aarch64'
-cpu = 'aarch64'
+cpu_family = '{args.arch}'
+cpu = '{args.arch}'
 endian = 'little'
 [properties]
 needs_exe_wrapper = true
@@ -293,8 +301,16 @@ default_library = 'static'
         run(out, 'drm-install', [meson, 'install', '-C', drm, '--destdir', root / 'stage'], env=env)
         cxx = root / 'cxx'
         # Honeykrisp goes into a driver module, so its C++ runtime is position-independent.
-        run(out, 'cxx-build', [sys.executable, HERE / 'build-cxx.py', '--arch', 'aarch64', '--pic', '--out-dir', cxx],
+        run(out, 'cxx-build', [sys.executable, HERE / 'build-cxx.py', '--arch', args.arch, '--pic', '--out-dir', cxx],
             env=env)
+        record['drm_libraries'] = {str(path.relative_to(root)): archive_identity(path, root)
+                                   for path in sorted((root / 'stage/usr/lib').glob('*.a'))}
+        record['cxx_archive'] = archive_identity(cxx / 'libnativecxx.a', root)
+        if not asahi:
+            # The base for mesa/zink/build.py: no Vulkan driver of its own here (the program's module has it).
+            record['libraries'] = {}
+            record['unprefixed_gpu_os_symbols'] = []
+            return
         options = [*BASE_OPTIONS, 'vulkan-drivers=asahi', 'tools=[]', 'llvm=disabled',
                    'mesa-clc=system', 'precomp-compiler=system']
         build_identity = {**compiler_identity, 'source': record['sources'][0],
@@ -321,9 +337,6 @@ default_library = 'static'
         record['native_build_identity'] = identity
         record['libraries'] = {target: archive_identity(build / target, root)
                                for target in targets}
-        record['drm_libraries'] = {str(path.relative_to(root)): archive_identity(path, root)
-                                   for path in sorted((root / 'stage/usr/lib').glob('*.a'))}
-        record['cxx_archive'] = archive_identity(cxx / 'libnativecxx.a', root)
         nm = objcopy.with_name('llvm-nm')
         symbols = subprocess.check_output([str(nm), '--format=posix',
                                            *[str(build / target) for target in targets]], text=True)

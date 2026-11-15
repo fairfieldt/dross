@@ -2,10 +2,12 @@
 //! server, for the touch shell's status bar, as `oscar_desktop::status::Report` lines. Reads only.
 //! Bootstrap: `status`, the window server's status channel; `resource/qcom-pmic-{revid,charger,fg}-read`.
 //! A sample that fails a read or a check is reported as unknown, and the bar leaves the battery out.
+//! It runs as an init service (dross/DRIVER-RESTART.md): it holds no device state, so it exits when init asks it to
+//! stop, and each run starts by telling the window server the battery again.
 #![no_std]
 #![no_main]
 extern crate alloc;
-use dross_rt::{Error, Handle, bootstrap::Bootstrap, println, sys};
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, println, service::Service, sys};
 use pmi8998_battery::status::{Battery, Poller};
 dross_rt::main!(main);
 
@@ -29,6 +31,7 @@ impl pmi8998_battery::Reader for Pmic {
 fn main(bootstrap: Handle) -> i32 {
     let boot = Bootstrap::read(bootstrap).expect("bootstrap");
     let _ = sys::close(bootstrap);
+    let service = Service::from(&boot);
     let Some(status) = boot.handle("status") else {
         println!("phone-status: no status channel");
         return 1;
@@ -58,6 +61,15 @@ fn main(bootstrap: Handle) -> i32 {
             println!("phone-status: {line}");
             told = Some(answer);
         }
-        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(LOOK_MS));
+        // Init's stop request is four bytes on the stop channel; a run started without one just sleeps.
+        let asked = service.stop_channel().map(|stop| sys::channel_read(stop, &mut [0u8; 8], &mut [], sys::after_ms(LOOK_MS)));
+        match asked {
+            Some(Ok((4, 0))) => {
+                println!("phone-status: stopping");
+                return 0;
+            }
+            Some(Err(Error::TimedOut | Error::ShouldWait)) => {}
+            _ => dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(LOOK_MS)),
+        }
     }
 }

@@ -15,6 +15,9 @@ client = ["dep:dross-rt"]
 dross-abi = { path = "../../abi" }
 dross-rt = { path = "../rt", default-features = false, optional = true }
 
+[dev-dependencies]
+dross-rt = { path = "../rt", default-features = false }
+
 [[bin]]
 name = "audiod"
 path = "src/bin/audiod.rs"

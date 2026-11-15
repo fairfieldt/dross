@@ -127,10 +127,12 @@ channels = ["channel wificheck"]
 broker = "@wificheck=view/wificheck %rules/wificheck=wifi/control:wifi"
 services = ["native wifi-control-check @wificheck=view %mode={wifi_check}{soak_minutes}"]
 
-# Back-to-back 100 MiB HTTPS downloads over Wi-Fi, one summary a minute.
+# Back-to-back 100 MiB HTTPS downloads over Wi-Fi, one summary a minute, trusting the CA roots every app does (the
+# resource service's).
 [features.soak]
-channels = ["channel soaknet", "channel soakresolver"]
-services = ["native tls-download-check @soaknet=network @soakresolver=resolver @module/tls-roots.pem=ca %epoch=$boot-epoch %host=proof.ovh.net %path=/files/100Mb.dat %bytes=104857600 %rounds=0 %start=60"]
+channels = ["channel soaknet", "channel soakresolver", "channel soakresources"]
+broker = "@soakresources=view/soakresources %rules/soakresources=desktop/resources:resources"
+services = ["native tls-download-check @soaknet=network @soakresolver=resolver @soakresources=resources %epoch=$boot-epoch %host=proof.ovh.net %path=/files/100Mb.dat %bytes=104857600 %rounds=0 %start=60"]
 
 [features.soak-shared]
 netd = "@soaknet=native/network @soakresolver=native/resolver"
@@ -216,7 +218,7 @@ settings-store = "system"
 channels = ["channel sysdisk", "channel sysfiles", "channel sysready", "channel sysadmin", "mount sysroot /system"]
 broker = "@sysadmin=admin/system"
 drivers = [
-    "service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @sysdisk=block %partition=25F00017-230B-4A7B-8726-AF814DDFAA01 %writable=1",
+    "service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @resource/apple-ans-irq=irq %irq=$apple-ans-irq @resource/apple-ans-mailbox-irq=mailbox-irq %mailbox-irq=$apple-ans-mailbox-irq @sysdisk=block %partition=25F00017-230B-4A7B-8726-AF814DDFAA01 %writable=1",
 ]
 # Right after the data disk's fsd, before SSH: /system is served before anything can touch it (a lookup into an
 # unserved mount held up init's own file lookups for 150 s in #264). Only the bounded wait comes later, before the

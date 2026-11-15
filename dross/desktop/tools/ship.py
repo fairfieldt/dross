@@ -3,7 +3,8 @@
 
 The machine's architecture chooses the build: the same program table for x86_64 and AArch64 machines. A phone is reached
 at its USB network's IPv6 link-local address, with the Mac's interface after a percent sign, as --host or OSCAR_HOST:
-fe80::64:72ff:fe6f:7373%en7 (dross/phone/usb_host.py names the interface)."""
+fe80::...%en7. Each phone has its own address, derived from its serial number; dross/phone/usb_host.py `phone_address`
+gives it from the interface's MAC."""
 import argparse, hashlib, io, json, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 
@@ -20,6 +21,8 @@ PLATFORM = 'indite'
 # owner, so their Quake is the native one.
 INPUTS = {'hallow': {'agx'}}
 WITH = set()
+# The browser ELF to ship (--browser), in place of the one desktop/browser/tools/build.py left in this tree.
+BROWSER = None
 # What a build needs in its environment for the architecture: the musl linker, and Zig for C in native programs.
 MUSL_ENV = {}
 # Program: what builds it and where it lands, for every app and helper the catalog (desktop/oscar/catalog.toml) ships
@@ -41,11 +44,9 @@ def tables(arch):
     environment = {**app_catalog.linux_environment(arch), **app_catalog.native_environment(arch)}
     programs, unbuilt = app_catalog.ship_programs(arch)
     DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE)
-    # Servo is built by browser/tools/build-m2.py (with its Mesa provider), which leaves the latest here; the catalog
-    # ships it where an image is given it (desktop/APPS.md).
-    if arch == 'aarch64':
-        programs['oscar-browser-window'] = (None, desktop / 'browser/target/m2')
-        unbuilt.pop('oscar-browser-window', None)
+    # Servo is built by browser/tools/build.py --arch ARCH (with its Mesa provider), which leaves the latest here.
+    programs['oscar-browser-window'] = (None, desktop / f'browser/target/{arch}')
+    unbuilt.pop('oscar-browser-window', None)
     # The machine's Vulkan driver module (toolchain/driver-module): the launcher gives a shipped one to each GPU
     # program it starts from then on, in place of the one in the image.
     modules = dross / f'toolchain/target/modules/{arch}'
@@ -85,14 +86,19 @@ def native_programs(arch):
             if name not in unbuilt and isinstance(recipe[0], tuple) and app_catalog.NATIVE_TARGET[arch] in recipe[0]}
 
 
-def image_apps(arch):
-    """For a boot image of a machine with no root to ship to yet (the phones, the catalog's `phone` platform): the
-    programs the launcher lists, in its order, their build recipes, the files the launcher grants them as
-    {module: (file, grant)}, and the build environment. The image carries the catalog's apps.conf for `phone` too."""
-    name = next(n for n, spec in app_catalog.load()['platforms'].items() if spec.get('image') and spec['arch'] == arch)
+# Programs an image builder takes as an input rather than building with cargo: the browser (desktop/tools/browser_input.py).
+BUILT_OUTSIDE = {'oscar-browser-window'}
+
+
+def image_apps(name):
+    """For a boot image that carries its programs as modules, with no root to ship them to yet (the catalog's `phone`
+    platform: the phones and their QEMU twin): the programs the launcher lists, in its order, their build recipes, the
+    files the launcher grants them as {module: (file, grant)}, and the build environment. The image carries the
+    catalog's apps.conf for `name` too. The recipes leave out BUILT_OUTSIDE, which the builder takes as inputs."""
+    arch = app_catalog.load()['platforms'][name]['arch']
     listed, carried = app_catalog.image_apps(name)
     programs = native_programs(arch)
-    missing = set(carried) - programs.keys()
+    missing = set(carried) - programs.keys() - BUILT_OUTSIDE
     if missing:
         raise ValueError(f'{name} carries what cargo can\'t build here: {", ".join(sorted(missing))}')
     shipped = app_catalog.platform(name)
@@ -103,24 +109,29 @@ def image_apps(arch):
     listing.write_bytes(app_catalog.apps_conf(name))
     grants['apps.conf'] = (listing, 'apps')
     environment = {key: value for key, value in tables(arch)[2].items() if key.startswith(('CC_', 'AR_'))}
-    return listed, {n: programs[n] for n in carried}, grants, environment
+    return listed, {n: programs[n] for n in carried if n not in BUILT_OUTSIDE}, grants, environment
 
 use_architecture('x86_64')
 # Every image's fonts (desktop_graph.fonts_pack).
 FONTS = [*sorted((desktop / 'fonts').glob('*.ttf')), *sorted((desktop / 'fonts').glob('*.otf')),
          desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf', desktop / 'fonts/cjk/NotoSansCJKsc-Regular.otf']
-DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': desktop / 'webb3/ca/roots.pem',
-        'lichess-ca.pem': desktop / 'lichess/ca/roots.pem',
-        'lichess-pieces-attribution.md': desktop / 'lichess/assets/cburnett/ATTRIBUTION.md',
+DATA = {'lichess-pieces-attribution.md': desktop / 'lichess/assets/cburnett/ATTRIBUTION.md',
         'lichess-pieces-license.txt': desktop / 'lichess/assets/cburnett/LICENSE.txt'}
 # Native services init runs from `service` lines (DRIVER-RESTART.md), when cargo's defaults (`-p NAME --bin NAME`
-# in dross/) don't build them: the manifest and extra arguments.
+# in dross/) don't build them: the manifest, extra arguments and, if not NAME, the package and the binary.
 SERVICES = {
     'virtiod': (dross / 'Cargo.toml', ('--features', 'native')),
     'apple-pinctrl': (dross / 'user/apple-pinctrl/Cargo.toml', ('--features', 'native')),
     'apple-audio': (dross / 'Cargo.toml', ('--features', 'native,feedback-native')),
     'oscar-tray': (desktop / 'Cargo.toml', ('--features', 'native')),
     'oscar-settingsd': (desktop / 'Cargo.toml', ('--features', 'native')),
+    # The phones' touchscreen driver, key worker, battery reader and Bluetooth owner (desktop/oscar/platforms/phone.toml).
+    'qcom-touchd': (dross / 'Cargo.toml', ('--features', 'native')),
+    'phone-buttonsd': (dross / 'phone/buttonsd/Cargo.toml', ()),
+    'oscar-phone-status': (desktop / 'Cargo.toml', (), 'oscar-touch-seat'),
+    'btd': (dross / 'phone/btcheck/Cargo.toml', (), 'phone-btcheck', 'phone-btd'),
+    # The phones' USB console and network: restarting it drops the session that asked, and it comes back.
+    'dwc3d': (dross / 'Cargo.toml', ('--features', 'native')),
 }
 # What `uname -m` says, to the target a native service builds for.
 TRIPLES = {'aarch64': 'aarch64-unknown-none', 'x86_64': 'x86_64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
@@ -157,7 +168,13 @@ def remote(host, command, **kwargs):
 
 def built(name, build, directory, *, env=None):
     """The program's bytes, stripped, as the launcher reads all of them at each start."""
-    if isinstance(build, Path):
+    if name == 'oscar-browser-window' and BROWSER is not None:
+        return stripped(BROWSER.read_bytes(), env=env)
+    if isinstance(build, app_catalog.Recipe):
+        # A catalog recipe (app_catalog.SCRIPT_BUILT): its script, with its environment, from dross/.
+        subprocess.run(build.command, cwd=dross, check=True, stdout=subprocess.DEVNULL,
+                       env={**(os.environ if env is None else env), **build.environment})
+    elif isinstance(build, Path):
         subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], check=True, stdout=subprocess.DEVNULL, env=env)
     elif build and isinstance(build[0], Path):
         # A build script and its arguments.
@@ -223,6 +240,73 @@ def put(host, path, content, keep=False, mode=None, record=False):
     return True
 
 
+def ship_missing(host):
+    """What the machine's platform keeps on its disk rather than in its image (the catalog's `disk`), where it isn't
+    there already with the same bytes: a fresh install's last step, safe to run again. The programs first, then a Linux
+    root kept there (ship_linux_root), whose apps' data comes from their builds (Freedoom's with Doom's)."""
+    folder = f'/oscar/bin/{protocol_version()}'
+    shipped = app_catalog.platform(PLATFORM, WITH)
+    programs = sorted(shipped.disk_programs)
+    for program in programs:
+        content = built(program, *{**CORE, **PROGRAMS}[program])
+        if put(host, f'{folder}/{program}', content, keep=True, record=True):
+            print(f'{program} shipped, {len(content)} bytes.')
+        else:
+            print(f'{program} is there already.')
+    if shipped.linux_on_disk:
+        ship_linux_root(host)
+    print(f'{PLATFORM} has what its image keeps on the disk' + ('.' if programs or shipped.linux_on_disk else ': nothing.'))
+
+
+def ship_linux_root(host):
+    """The platform's Linux root (desktop_graph.linux_root) into desktop_graph.LINUX_ROOT_DIR on the machine's data
+    disk: each file whose bytes differ from what is there, with every directory and link, in one tar stream; the files
+    are checked there by hash and synced, and nothing there is removed. Then the machine links it in and copies its
+    apps' data into the user's files (desktop/oscar/linux-root.sh), as it does at each boot."""
+    import desktop_graph
+    archive = desktop_graph.linux_root_archive(PLATFORM, dross / f'target/linux-root/{PLATFORM}')
+    top = desktop_graph.LINUX_ROOT_DIR
+    with tarfile.open(archive) as tar:
+        members = list(tar)
+        if any(m.islnk() or not (m.isfile() or m.isdir() or m.issym()) for m in members):
+            sys.exit(f'{archive}: only files, directories and symbolic links can be shipped')
+        sums = {m.name: hashlib.sha256(tar.extractfile(m).read()).hexdigest() for m in members if m.isfile()}
+    # What the machine has: sha256sum's `HASH  PATH` for each file of the root that is there.
+    there = remote(host, f'mkdir -p {top} && cd {top} && while IFS= read -r path; do sha256sum "$path" 2>/dev/null; done; true',
+                   input='\n'.join(sums) + '\n', capture_output=True, text=True).stdout
+    present = {line.split(None, 1)[1]: line.split(None, 1)[0] for line in there.splitlines() if '  ' in line}
+    differing = {path for path, digest in sums.items() if present.get(path) != digest}
+    if differing:
+        receiver = subprocess.Popen(ssh_command(host, f'tar -xf - -C {top}'), stdin=subprocess.PIPE)
+        sent = 0
+        with tarfile.open(archive) as tar, tarfile.open(fileobj=receiver.stdin, mode='w|', format=tarfile.PAX_FORMAT) as out:
+            for member in tar:
+                if member.isfile() and member.name not in differing:
+                    continue
+                member.uid, member.gid, member.uname, member.gname = 0, 0, 'root', 'root'
+                member.pax_headers = {}
+                if member.isfile():
+                    sent += member.size
+                    out.addfile(member, tar.extractfile(member))
+                else:
+                    out.addfile(member)
+        receiver.stdin.close()
+        if receiver.wait() != 0:
+            sys.exit(f'{host} refused part of the Linux root; run --missing again')
+        there = remote(host, f'cd {top} && while IFS= read -r path; do sha256sum "$path"; done && sync',
+                       input='\n'.join(sorted(differing)) + '\n', capture_output=True, text=True).stdout
+        arrived = {line.split(None, 1)[1]: line.split(None, 1)[0] for line in there.splitlines() if '  ' in line}
+        wrong = sorted(path for path in differing if arrived.get(path) != sums[path])
+        if wrong:
+            sys.exit(f'{len(wrong)} files of the Linux root differ on {host}, the first {top}/{wrong[0]}; run --missing again')
+        print(f'Linux root: {len(differing)} of {len(sums)} files shipped to {top}, {sent >> 20} MiB, checked.')
+    else:
+        print(f'Linux root: all {len(sums)} files are there already.')
+    linked = remote(host, f'test ! -f /{desktop_graph.LINUX_ROOT_SCRIPT} || sh /{desktop_graph.LINUX_ROOT_SCRIPT} {top} '
+                          f'/{desktop_graph.USER_DATA} /disk{desktop_graph.FILES_ROOT}', capture_output=True, text=True).stdout
+    print(linked.strip() or f'{host} has no /{desktop_graph.LINUX_ROOT_SCRIPT}: the root is linked in at its next boot')
+
+
 def user_files(host):
     """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`,
     /disk/home on every data disk."""
@@ -257,10 +341,10 @@ def built_service(name, machine):
     triple = TRIPLES.get(machine)
     if not triple:
         sys.exit(f'no native target for {machine}')
-    manifest, extra = SERVICES.get(name, (dross / 'Cargo.toml', ()))
+    manifest, extra, package, binary = (*SERVICES.get(name, (dross / 'Cargo.toml', ())), name, name)[:4]
     subprocess.run(['cargo', 'build', '--manifest-path', str(manifest), '--release', '--target', triple,
-                    '--config', 'profile.release.debug=0', '-p', name, '--bin', name, *extra], cwd=dross, check=True)
-    path = manifest.parent / 'target' / triple / 'release' / name
+                    '--config', 'profile.release.debug=0', '-p', package, '--bin', binary, *extra], cwd=dross, check=True)
+    path = manifest.parent / 'target' / triple / 'release' / binary
     if machine == 'x86_64':
         # x86 programs ship stripped, as built() does; compact() is for the RV64 and AArch64 loaders.
         sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
@@ -310,9 +394,32 @@ def reopen(host, program):
     return True
 
 
+def cable_follower(host):
+    """For a phone reached over its USB cable (`fe80::...%enN`): a function giving the host as it is now. A restarted
+    dwc3d takes the device off the bus, and macOS may give it another interface when it comes back. The phone is told
+    apart by its USB serial string (dross/phone/usb_host.py). Any other host stays as it is."""
+    match = re.fullmatch(r'(fe80:[0-9a-f:]+)%(en\d+)', host)
+    if not match:
+        return lambda: host
+    sys.path.insert(0, str(dross / 'phone'))
+    import usb_host
+
+    def devices():
+        return [d for d in usb_host.listing(usb_host.ioreg) or []
+                if d.get('idVendor') == usb_host.VENDOR and d.get('idProduct') == usb_host.PRODUCT]
+    serial = next((d.get('USB Serial Number') for d in devices() if match[2] in usb_host.bsd_names(d)), None)
+
+    def now():
+        found = usb_host.find(devices(), serial)
+        return f'{match[1]}%{found[1][0]}' if found and found[1] else host
+    return now
+
+
 def restart_service(host, name, file):
     """Ships a new build of an init service and waits for init to stop the running one and start it."""
     machine = remote(host, 'uname -m', capture_output=True, text=True).stdout.strip()
+    # Before the restart, while the phone is still on the bus under the interface named.
+    follow = cable_follower(host)
     content = file.read_bytes() if file else built_service(name, machine)
     if content[:4] != b'\x7fELF':
         sys.exit(f'{name}: not an ELF')
@@ -338,6 +445,10 @@ def restart_service(host, name, file):
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         time.sleep(2)
+        now = follow()
+        if now != host:
+            print(f'{name}: the phone is back at {now}')
+            host = now
         shipped = [run for run, new in service_starts(host, name) or [] if new and run > before]
         if shipped:
             print(f'{name} restarted: run {max(shipped)}.')
@@ -510,7 +621,7 @@ def main():
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
     parser.add_argument('--port', type=int, help='the SSH port, where it isn\'t 22 (a VM: aarch64/run-desktop.py --ssh PORT)')
     parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers "
-                        "(a phone image's own: its phone-client file)")
+                        "(a phone's: ~/.config/dross/oneplus-6{,t}/phone-client)")
     what = parser.add_mutually_exclusive_group()
     what.add_argument('--rollback', action='store_true', help='back to the version before')
     what.add_argument('--remove', action='store_true', help='back to the one built into the image, if any')
@@ -527,10 +638,21 @@ def main():
     what.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
                       'and wait for init to restart it with its device grants (DRIVER-RESTART.md)')
     parser.add_argument('--file', type=Path, help='with --restart: ship this native ELF instead of building one')
+    parser.add_argument('--browser', type=Path,
+                        help='the browser ELF to ship, by name or with --missing (default the one '
+                             'desktop/browser/tools/build.py --arch ARCH left in this tree)')
+    what.add_argument('--missing', action='store_true',
+                      help="what the machine's platform keeps on its disk rather than in its image (the catalog's `disk`, "
+                           "such as the phone's browser), where it isn't yet: an install runs this after the first boot")
     what.add_argument('--data', nargs=2, metavar=('APP', 'DIRECTORY'),
                       help="an app's data into its folder of the user's files, as the catalog places it: --data quake "
                            "DIR puts DIR's pak0.pak at Quake/id1/pak0.pak, beside what's already there")
     args = parser.parse_args()
+    global BROWSER
+    if args.browser:
+        if not args.browser.is_file():
+            parser.error(f'--browser: no file at {args.browser}')
+        BROWSER = args.browser.resolve()
     if args.platform:
         app_catalog.platform(args.platform)
     if not args.host:
@@ -540,8 +662,9 @@ def main():
         known_hosts[0] = args.key.resolve().with_name(args.key.name + '.known_hosts')
     if args.port:
         ssh_options.extend(['-p', str(args.port)])
-    if not (args.program or args.apps or args.system or args.tools or args.net_tools or args.restart or args.data):
-        parser.error('name a program, or use --apps, --system, --tools, --net-tools, --restart or --data')
+    if not (args.program or args.apps or args.system or args.tools or args.net_tools or args.restart or args.data
+            or args.missing):
+        parser.error('name a program, or use --apps, --system, --tools, --net-tools, --restart, --data or --missing')
     # The same address may be the machine's Linux.
     running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
     if 'dross' not in running:
@@ -582,6 +705,11 @@ def main():
         return
     if args.data:
         ship_data(args.host, *args.data)
+        return
+    if args.missing:
+        if not record.strip() and not args.platform:
+            sys.exit(f'{args.host} doesn\'t say its platform (/etc/dross-platform): give --platform')
+        ship_missing(args.host)
         return
     if args.apps:
         reboot = ship_launcher_for_apps(args.host)

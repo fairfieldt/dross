@@ -14,7 +14,7 @@ fn main(handle: Handle) -> i32 {
                 "native-supervisor: child exit={} faults={} failure={:?}",
                 exit.child_status, exit.faults, exit.failure
             );
-            i32::from(!exit.clean())
+            exit.status()
         }
         Err(error) => {
             println!("native-supervisor: launch failed {error:?}");

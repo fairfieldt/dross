@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-#![cfg_attr(target_os = "none", no_std)]
+// no_std on the host too, like pcid's own apple-pcie-link binary, so the test
+// build's native.rs `use super::*` reaches dross_rt's println! without
+// colliding with std's prelude macro.
+#![no_std]
 #![cfg_attr(target_os = "none", no_main)]
 extern crate alloc;
+#[cfg(not(target_os = "none"))]
+extern crate std;
+#[cfg(not(target_os = "none"))]
+use std::{eprintln, println};
 #[cfg(not(target_os = "none"))]
 #[path = "../../../src/apple/link/ticket40_prefix.rs"]
 mod ticket40;

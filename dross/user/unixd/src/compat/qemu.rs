@@ -75,6 +75,28 @@ pub fn initctl_connect(pid: u32) -> Option<dross_rt::Handle> {
     }
     Some(ours)
 }
+/// A broker view whose rules name the storage services a root shell may use (ufsd's `storage/survey`).
+static STORAGE_VIEW: AtomicU32 = AtomicU32::new(0);
+pub fn initialize_storage(view: dross_rt::Handle) {
+    assert_eq!(STORAGE_VIEW.swap(view.0, Ordering::AcqRel), 0);
+}
+/// A new connection to the storage service `name` speaking `protocol`, through init's view for unixd. One request at
+/// a time: the view is shared by every opener.
+pub fn storage_connect(name: &str, protocol: u32) -> Option<dross_rt::Handle> {
+    use dross_rt::{deadline::{Deadline, Duration}, owned::OwnedHandle, protocol::directory};
+    static TURN: spin::Mutex<()> = spin::Mutex::new(());
+    let view = dross_rt::Handle(STORAGE_VIEW.load(Ordering::Acquire));
+    if view.0 == 0 {
+        return None;
+    }
+    let _turn = TURN.lock();
+    // SAFETY: unixd holds the view for its life; the client is forgotten below so the view stays open. Request IDs
+    // start from the clock, past every earlier opener's.
+    let mut client = directory::Client::resumed(unsafe { OwnedHandle::from_raw(view) });
+    let connected = client.connect(name, protocol, directory::ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(3)));
+    core::mem::forget(client);
+    connected.ok().map(|c| c.endpoint.into_raw())
+}
 /// The user's session, for a program that opens a reach's device node (dross_rt::shell_grant).
 static GRANT_REQUEST: AtomicU32 = AtomicU32::new(0);
 static GRANT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);

@@ -113,8 +113,8 @@ fn connection(channel: Handle, pid: u32, system: Handle) {
         }
         op => {
             println!("initctl: {op:?} {} requested by pid {pid}", request.name);
-            // Restart and start pick a service over a one-shot program of the same name; with no such service,
-            // the program is found and refused as not a service.
+            // Restart, start and kill pick a service over a one-shot program of the same name; with no such
+            // service, the program is found (and refused as not a service, but for kill, which ends it).
             let services = matches!(op, Op::Restart | Op::Start | Op::Kill);
             // A program run by several services (`%service=NAME` lines) stops, starts or restarts on all of
             // them, in line order, when named by its program; the first failure is reported.
@@ -234,7 +234,7 @@ fn act(number: usize, op: Op) -> i32 {
     match target {
         None => STATUS_NOT_FOUND,
         Some(Target::Program(process)) => {
-            if op != Op::Stop {
+            if !matches!(op, Op::Stop | Op::Kill) {
                 return STATUS_NOT_SERVICE;
             }
             // Not a service: ended, and not started again.

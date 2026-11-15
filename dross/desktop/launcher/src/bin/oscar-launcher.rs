@@ -1,8 +1,8 @@
 //! oscar-launcher: the program that holds the desktop's program images. The window server tells it when
 //! the hot key is pressed; it opens its window, and starts what's chosen on a new connection it hands the
 //! window server. Bootstrap: `windowd`, the private channel; `module/NAME`, images of the programs that
-//! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `quake` for where Quake's data is and
-//! the environment Mesa needs for it, `server` for the chat, `webb3` for the webb3 client, `start`, a command to start
+//! can be started; `fonts-pack` or `file/NAME`, the fonts it draws with; values `iwad` for Doom, `server` for the chat,
+//! `webb3` for the webb3 client, `start`, a command to start
 //! at once, `touch`, 1 where fingers are the only pointer, and `locale`. `gpu`: gpud channels, from each of which a Linux program it starts gets a connection of
 //! its own. Native GPU entries explicitly request `gpu` in their catalog reach.
 //! The window server hears the list of programs as `APPS`, for the touch shell's Home, and says `OPEN` with a command tapped there.
@@ -21,7 +21,7 @@
 extern crate alloc;
 #[path = "../../../native/src/session_spawn_native.rs"]
 mod spawn;
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use dross_abi::rights;
 use dross_rt::{
     Error, Handle,
@@ -46,7 +46,7 @@ use oscar_intl::Intl;
 use oscar_launcher::{Decision, HEIGHT, Launcher, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, Permission, Program, Reach, WIDTH, app_line, m};
 use oscar_launcher::routing::{ARCHITECTURE, CheckedExits, Graphics, reap_children};
 use oscar_text::TextSystem;
-use oscar_text_native::map_font;
+use oscar_text_native::{map_font, packed_fonts};
 use oscar_ui::{BackendError, Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
@@ -61,15 +61,14 @@ fn reach_service(reach: &Reach) -> Option<(&'static str, &'static str, u32)> {
     match reach {
         Reach::Files => Some(FILES),
         Reach::Source => Some(SOURCE),
-        Reach::Assets => Some(ASSETS),
         Reach::Network => Some(NETWORK),
-        Reach::Datagram => Some(DATAGRAM),
         Reach::Camera => Some(CAMERA),
         Reach::Microphone => Some(MICROPHONE),
         Reach::Location => Some(LOCATION),
         Reach::Bluetooth => Some(BLUETOOTH),
         Reach::Wifi => Some(WIFI),
         Reach::Settings => Some(SETTINGS),
+        Reach::Resources => Some(RESOURCES),
         Reach::Linux | Reach::Gpu | Reach::Audio => None,
     }
 }
@@ -100,10 +99,10 @@ const LOCATION: (&str, &str, u32) = ("location", "location/control", PROTOCOL_LO
 const BLUETOOTH: (&str, &str, u32) = ("bluetooth", "bluetooth/control", PROTOCOL_BLUETOOTH_CONTROL);
 const WIFI: (&str, &str, u32) = ("wifi", "wifi/control", dross_rt::protocol::schema::PROTOCOL_WIFI_CONTROL);
 const SETTINGS: (&str, &str, u32) = ("settings", "desktop/settings", dross_rt::protocol::schema::PROTOCOL_SETTINGS);
+/// The shared read-only files: fonts, CA roots, word lists (oscar-resourced).
+const RESOURCES: (&str, &str, u32) = (oscar_resources::client::BOOTSTRAP, oscar_resources::SERVICE, dross_rt::protocol::schema::PROTOCOL_RESOURCES);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
 const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
-const ASSETS: (&str, &str, u32) = ("files", "assets", PROTOCOL_FILES);
-const DATAGRAM: (&str, &str, u32) = ("network", "net/datagram", PROTOCOL_NETWORK);
 const MICROPHONE: (&str, &str, u32) = ("microphone", "microphone", dross_rt::protocol::schema::PROTOCOL_MICROPHONE);
 /// Only a program whose entry names this can turn the camera on.
 const CAMERA: (&str, &str, u32) = ("camera", "camera", PROTOCOL_CAMERA);
@@ -124,13 +123,13 @@ const ENTRIES: &[Entry] = &[
     Entry {
         command: "gps", module: "module/oscar-gps", name: m::gps,
         size: (340, 300), environment: Environment::Native, gpu: false,
-        services: &[LOCATION], helper: None, audio: false,
+        services: &[LOCATION, RESOURCES], helper: None, audio: false,
         folder: None,
     },
     Entry {
         command: "settings", module: "module/oscar-settings", name: m::settings,
         size: (720, 480), environment: Environment::Native, gpu: false,
-        services: &[BLUETOOTH, WIFI, SETTINGS], helper: None, audio: false,
+        services: &[BLUETOOTH, WIFI, SETTINGS, RESOURCES], helper: None, audio: false,
         folder: None,
     },
     Entry {
@@ -140,7 +139,7 @@ const ENTRIES: &[Entry] = &[
         size: (760, 500),
         environment: Environment::Linux,
         gpu: false,
-        services: &[],
+        services: &[RESOURCES],
         helper: None,
         audio: false,
         folder: None,
@@ -152,7 +151,7 @@ const ENTRIES: &[Entry] = &[
         size: (560, 420),
         environment: Environment::Native,
         gpu: false,
-        services: &[FILES],
+        services: &[FILES, RESOURCES],
         helper: None,
         audio: false,
         folder: None,
@@ -164,7 +163,7 @@ const ENTRIES: &[Entry] = &[
         size: (320, 132),
         environment: Environment::Native,
         gpu: false,
-        services: &[FILES, MICROPHONE],
+        services: &[FILES, MICROPHONE, RESOURCES],
         helper: None,
         audio: false,
         folder: None,
@@ -176,7 +175,7 @@ const ENTRIES: &[Entry] = &[
         size: (900, 640),
         environment: Environment::Native,
         gpu: false,
-        services: &[SOURCE],
+        services: &[SOURCE, RESOURCES],
         helper: Some("six-run"),
         audio: false,
         folder: None,
@@ -188,7 +187,7 @@ const ENTRIES: &[Entry] = &[
         size: (800, 600),
         environment: Environment::Native,
         gpu: false,
-        services: &[FILES],
+        services: &[FILES, RESOURCES],
         helper: None,
         audio: false,
         folder: None,
@@ -200,7 +199,7 @@ const ENTRIES: &[Entry] = &[
         size: (520, 400),
         environment: Environment::Native,
         gpu: false,
-        services: &[NETWORK],
+        services: &[NETWORK, RESOURCES],
         helper: None,
         audio: false,
         folder: None,
@@ -232,39 +231,13 @@ const ENTRIES: &[Entry] = &[
         folder: Some("Quake"),
     },
     Entry {
-        command: "quake-wgpu",
-        module: "module/oscar-quake-session",
-        name: m::quake_wgpu,
-        size: (640, 400),
-        environment: Environment::Native,
-        gpu: true,
-        services: &[ASSETS, DATAGRAM],
-        helper: None,
-        audio: false,
-        folder: None,
-    },
-    // QuakeSpasm, where the GPU has OpenGL and no Vulkan. It reads back each frame, so a small window shows many more of them:
-    // desktop/quakegl/README.md.
-    Entry {
-        command: "quake",
-        module: "module/oscar-quakegl",
-        name: m::quake,
-        size: (640, 400),
-        environment: Environment::Linux,
-        gpu: false,
-        services: &[],
-        helper: None,
-        audio: true,
-        folder: None,
-    },
-    Entry {
         command: "lichess",
         module: "module/oscar-lichess",
         name: m::lichess,
         size: (720, 800),
         environment: Environment::Native,
         gpu: false,
-        services: &[NETWORK],
+        services: &[NETWORK, RESOURCES],
         helper: None,
         audio: false,
         folder: None,
@@ -276,12 +249,12 @@ const ENTRIES: &[Entry] = &[
         size: (800, 640),
         environment: Environment::Native,
         gpu: false,
-        services: &[FILES, NETWORK],
+        services: &[FILES, NETWORK, RESOURCES],
         helper: None,
         audio: false,
         folder: None,
     },
-    // Rag, the reader for the qoi Reddit service: `rag` names the server, `ca` its roots, `proxy` the tailnet.
+    // Rag, the reader for the qoi Reddit service: `rag` names the server.
     Entry {
         command: "rag",
         module: "module/oscar-rag",
@@ -289,7 +262,7 @@ const ENTRIES: &[Entry] = &[
         size: (960, 680),
         environment: Environment::Native,
         gpu: false,
-        services: &[FILES, NETWORK],
+        services: &[FILES, NETWORK, RESOURCES],
         helper: None,
         audio: false,
         folder: None,
@@ -301,7 +274,7 @@ const ENTRIES: &[Entry] = &[
         size: (640, 400),
         environment: Environment::Native,
         gpu: false,
-        services: &[FILES],
+        services: &[FILES, RESOURCES],
         helper: None,
         audio: false,
         folder: None,
@@ -313,7 +286,7 @@ const ENTRIES: &[Entry] = &[
         size: (640, 520),
         environment: Environment::Native,
         gpu: false,
-        services: &[],
+        services: &[RESOURCES],
         helper: None,
         audio: false,
         folder: None,
@@ -325,12 +298,16 @@ const ENTRIES: &[Entry] = &[
         size: (640, 400),
         environment: Environment::Native,
         gpu: false,
-        services: &[CAMERA],
+        services: &[CAMERA, RESOURCES],
         helper: None,
         audio: false,
         folder: None,
     },
 ];
+/// The status a supervised app's supervisor ends with when the app lost its GPU or died of a fault
+/// (oscar_native_supervisor::START_AGAIN): the launcher starts the app again, and it opens what it kept.
+const START_AGAIN: i64 = 75;
+
 /// A program that can be started, from either list.
 #[derive(Clone)]
 struct App {
@@ -405,6 +382,8 @@ struct Desktop<'a> {
     /// A channel serves one client, so it goes to the first; `services` is what gives every start its own.
     grants: Vec<(String, Handle)>,
     services: Option<Client>,
+    /// The resource service, for the browser's assets: made from a view of it the first time they're needed.
+    resources: Option<oscar_resources::client::Resources>,
     windowd: Handle,
     font_bytes: Vec<&'static [u8]>,
     tags: Vec<String>,
@@ -417,6 +396,8 @@ struct Desktop<'a> {
     jobs: Vec<Job>,
     /// What the shell's `open NAME ARGUMENT` gives the app it starts: the browser's start page.
     open_argument: Option<String>,
+    /// When (sys::clock) the browser was last started again after it lost its GPU, if it was.
+    browser_gpu_restart: Option<u64>,
     /// The image's programs, as one pack: each copied into a memory of its own the first time it starts.
     pack: ProgramPack,
     managed: Vec<(Handle, Handle)>,
@@ -425,7 +406,6 @@ struct Desktop<'a> {
     /// The commands last logged as listed, so a change in the list shows in the log once.
     listed: String,
     /// What the list has that this machine can't run, by command.
-    hidden: String,
     /// This run, when init runs the launcher as a service a shipped build replaces.
     service: dross_rt::service::Service,
     /// Shipped files retired because this image is newer than what they were built from, logged once each.
@@ -476,7 +456,7 @@ impl Desktop<'_> {
         // A graphics owner needs its ordinary close event while windowd can
         // still acknowledge its last frame. A process wait proves it finished.
         let _ = sys::channel_write(self.windowd, LAUNCHER_CLOSE_APPS, &[]);
-        // A Quake session owns a GPU renderer and CPU server. Ask its
+        // A supervised app (the browser) owns processes of its own. Ask its
         // supervisor to close/reap them; never kill that ownership boundary.
         let managed_until = sys::after_ms(20_000);
         for (_, control) in &self.managed {
@@ -576,11 +556,10 @@ impl Desktop<'_> {
         };
         for (name, service, protocol) in &entry.services {
             let until = Deadline::from_now(Duration::from_secs(35));
-            // settingsd restarts under the programs that change settings: they get a view of it alone, through which
-            // they connect again, as the tray does through its own.
-            if *service == SETTINGS.1 {
-                let rule = directory::Rule { name: String::from(SETTINGS.1), protocol: *protocol, rights: ENDPOINT_RIGHTS };
-                match broker.delegate(&[rule], until).ok().and_then(Client::into_endpoint) {
+            // settingsd and resourced restart under the programs that use them: those get a view of the one service
+            // alone, through which they connect again, as the tray does through its own.
+            if *service == SETTINGS.1 || *service == RESOURCES.1 {
+                match view(broker, service, *protocol, until) {
                     Some(view) => boot = boot.handle(name, view.into_raw()),
                     None => println!("launcher: no view of {service}"),
                 }
@@ -607,7 +586,7 @@ impl Desktop<'_> {
                 // No disk here yet: these programs run without files, and can't save. A machine with no network or
                 // no receiver is the same: the program starts, finds its service missing and says so itself.
                 Err(error)
-                    if (*protocol == PROTOCOL_FILES && *service != ASSETS.1)
+                    if *protocol == PROTOCOL_FILES
                         || *service == NETWORK.1
                         || *service == LOCATION.1
                         || *service == BLUETOOTH.1
@@ -788,9 +767,6 @@ impl Desktop<'_> {
         let listed = self.available.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
         if listed != self.listed {
             println!("launcher: lists {listed}");
-            if !self.hidden.is_empty() {
-                println!("launcher: hides {} (no GPU)", self.hidden);
-            }
             self.listed = listed;
         }
     }
@@ -818,27 +794,24 @@ impl Desktop<'_> {
                 .map(|text| String::from(text.trim_end_matches('\0')))
         });
         if let Some(text) = shipped.or_else(bundled) {
-            // Quake wgpu needs a GPU; without one it isn't listed, and the log says so.
-            let gpu = self.b.value("gpu-hardware") == Some("1") || self.b.value("gpu-software") == Some("1");
-            let (listed, hidden): (Vec<App>, Vec<App>) = text
-                .lines()
-                .filter_map(app_line)
-                .map(App::from_line)
-                .partition(|e| e.command != "quake-wgpu" || gpu);
+            let listed: Vec<App> = text.lines().filter_map(app_line).map(App::from_line).collect();
             // Of the list, only the programs that are here to start: an image from the boot, or one shipped to the disk.
             let programs: Vec<String> = listed.iter().map(|app| app.program.clone()).collect();
             let present = self.present(&programs);
             self.available = listed.into_iter().zip(present).filter(|(_, here)| *here).map(|(app, _)| app).collect();
-            self.hidden = hidden.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
             return;
         }
         let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
         let intl = Intl::new(&tags);
         let b = self.b;
-        let programs: Vec<String> = ENTRIES.iter().map(|e| String::from(e.module.trim_start_matches("module/"))).collect();
-        let present = self.present(&programs);
-        // The browser's supervisor, given alone or in the image's program pack.
-        let supervisor = self.has_module("oscar-native-supervisor");
+        let mut programs: Vec<String> = ENTRIES.iter().map(|e| String::from(e.module.trim_start_matches("module/"))).collect();
+        // Python's terminal and the browser's supervisor, each given alone, in the image's program pack, or shipped
+        // beside its app.
+        programs.push(String::from(TERMINAL.trim_start_matches("module/")));
+        programs.push(String::from("oscar-native-supervisor"));
+        let mut present = self.present(&programs);
+        let supervisor = present.pop().unwrap_or(false);
+        let terminal = present.pop().unwrap_or(false);
         self.available = ENTRIES
             .iter()
             .zip(present)
@@ -847,12 +820,7 @@ impl Desktop<'_> {
             // The browser renders through a gpu grant, or on the CPU where that is configured.
             .filter(|e| e.command != "browser" || supervisor
                 && (b.handle("gpu").is_some() || b.value("gpu-software") == Some("1")))
-            .filter(|e| {
-                e.command != "quake-wgpu"
-                    || b.value("gpu-hardware") == Some("1")
-                    || b.value("gpu-software") == Some("1")
-            })
-            .filter(|e| e.command != "python" || b.handle(TERMINAL).is_some())
+            .filter(|e| e.command != "python" || terminal)
             .map(|e| App::from_entry(e, &intl))
             .collect();
     }
@@ -917,12 +885,7 @@ impl Desktop<'_> {
              !entry.services.is_empty() || entry.helper.is_some()) {
             return Err(Error::AccessDenied);
         }
-        let graphics = Graphics::for_app(
-            ARCHITECTURE,
-            entry.environment == Environment::Native,
-            entry.gpu,
-            entry.program == "oscar-quake-session",
-        );
+        let graphics = Graphics::for_app(ARCHITECTURE, entry.environment == Environment::Native, entry.gpu);
         let mut request = LAUNCHER_ACTIVATE.to_vec();
         request.extend_from_slice(entry.program.as_bytes());
         sys::channel_write(self.windowd, &request, &[])?;
@@ -991,7 +954,6 @@ impl Desktop<'_> {
             "epoch",
             "boot-epoch",
             "open",
-            "quake",
             "map",
             "gpu-backend",
             "gpu-bus",
@@ -1026,14 +988,6 @@ impl Desktop<'_> {
                 boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.into_raw());
             }
         }
-        for (name, handle) in &self.b.handles {
-            if name.starts_with("file/") {
-                boot = boot.handle(
-                    name,
-                    sys::dup(*handle, rights::READ | rights::MAP | rights::TRANSFER)?,
-                );
-            }
-        }
         let granted = format!("grant/{}/", entry.program);
         let mut used = Vec::new();
         for (at, (name, handle)) in self.grants.iter().enumerate() {
@@ -1064,33 +1018,6 @@ impl Desktop<'_> {
             }
             if let Some(memory) = shipped_helper {
                 let _ = sys::close(memory);
-            }
-        }
-        if entry.command == "quake-wgpu" {
-            let helpers = vec![
-                ("server-image", "oscar-quakeserver"),
-                ("client-image", "oscar-quake-wgpu"),
-            ];
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            let helpers = {
-                let mut helpers = helpers;
-                if entry.environment == Environment::Native {
-                    helpers.push(("graphics-image", "oscar-wgpu-service"));
-                }
-                helpers
-            };
-            for (name, program) in helpers {
-                let shipped = self.shipped(program);
-                let image = shipped
-                    .or_else(|| self.module(program))
-                    .ok_or(Error::InvalidArgs)?;
-                boot = boot.handle(
-                    name,
-                    sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?,
-                );
-                if let Some(h) = shipped {
-                    let _ = sys::close(h);
-                }
             }
         }
         let program = entry.program.as_str();
@@ -1172,6 +1099,16 @@ impl Desktop<'_> {
         }
     }
 
+    /// File `name` from the resource service, as a read-only memory.
+    fn resource(&mut self, name: &str) -> Option<OwnedHandle> {
+        if self.resources.is_none() {
+            let view = view(self.services.as_mut()?, RESOURCES.1, RESOURCES.2, Deadline::from_now(Duration::from_secs(10)))?;
+            self.resources = Some(oscar_resources::client::Resources::from_view(view));
+        }
+        // SAFETY: a memory handle the service gave this launcher alone.
+        self.resources.as_mut()?.memory(name).map(|(memory, _)| unsafe { OwnedHandle::from_raw(memory) })
+    }
+
     fn start_browser(&mut self) -> Result<(), Error> {
         let b = self.b;
         let fixture = match b.value("browser-page") {
@@ -1186,8 +1123,14 @@ impl Desktop<'_> {
         }
         // CPU rendering only where the desktop configures it; a missing renderer is never a fallback.
         let software = b.value("gpu-software") == Some("1");
-        let supervisor = self.module("oscar-native-supervisor").ok_or(Error::NotFound)?;
-        // A shipped browser takes the place of the built-in one, as for the other programs.
+        // A shipped browser and supervisor take the place of the built-in ones, as for the other programs. A platform
+        // that keeps the browser on its disk (the catalog's `disk`) has only the shipped ones.
+        let shipped_supervisor: Option<OwnedHandle> =
+            self.shipped("oscar-native-supervisor").map(|memory| unsafe { OwnedHandle::from_raw(memory) });
+        let supervisor = match &shipped_supervisor {
+            Some(memory) => memory.as_handle().as_raw(),
+            None => self.module("oscar-native-supervisor").ok_or(Error::NotFound)?,
+        };
         let shipped: Option<OwnedHandle> = self.shipped("oscar-browser-window").map(|memory| unsafe { OwnedHandle::from_raw(memory) });
         let image = match &shipped {
             Some(memory) => memory.as_handle().as_raw(),
@@ -1197,12 +1140,13 @@ impl Desktop<'_> {
         let mut boot = Builder::default().value("child-name", "oscar-browser-window")
             .value("run-ms", if fixture { "45000" } else { "0" })
             .value("boot-epoch", b.value("boot-epoch").ok_or(Error::InvalidArgs)?);
-        for (role, length, digest) in [
-            ("asset/tls-roots", "asset-bytes/tls-roots", "asset-sha256/tls-roots"),
-            ("font/noto-sans", "font-bytes/noto-sans", "font-sha256/noto-sans"),
-            ("font/noto-sans-bold", "font-bytes/noto-sans-bold", "font-sha256/noto-sans-bold"),
+        // Each from the resource service, or, from an image before it, the launcher's own grant of it.
+        for (role, length, digest, resource) in [
+            ("asset/tls-roots", "asset-bytes/tls-roots", "asset-sha256/tls-roots", oscar_resources::CA_ROOTS),
+            ("font/noto-sans", "font-bytes/noto-sans", "font-sha256/noto-sans", "fonts/NotoSans-Regular.ttf"),
+            ("font/noto-sans-bold", "font-bytes/noto-sans-bold", "font-sha256/noto-sans-bold", "fonts/NotoSans-Bold.ttf"),
         ] {
-            if b.handles.iter().filter(|(n,_)| n==role).count()!=1 ||
+            if b.handles.iter().filter(|(n,_)| n==role).count()>1 ||
                 b.values.iter().filter(|(n,_)| n==length).count()!=1 ||
                 b.values.iter().filter(|(n,_)| n==digest).count()!=1 {
                 return Err(Error::InvalidArgs);
@@ -1213,7 +1157,11 @@ impl Desktop<'_> {
                 hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
                 return Err(Error::InvalidArgs);
             }
-            let memory = b.handle(role).ok_or(Error::NotFound)?;
+            let fetched = match b.handle(role) {
+                Some(_) => None,
+                None => Some(self.resource(resource).ok_or(Error::NotFound)?),
+            };
+            let memory = fetched.as_ref().map_or_else(|| b.handle(role).ok_or(Error::NotFound), |m| Ok(m.as_handle().as_raw()))?;
             if sys::mem_size(memory)? < bytes.parse::<u64>().unwrap().next_multiple_of(4096) {
                 return Err(Error::OutOfRange);
             }
@@ -1334,13 +1282,18 @@ impl Desktop<'_> {
         if entry.command == "python" {
             let shipped = self.shipped("oscar-terminal");
             let terminal = shipped
-                .or(self.b.handle(TERMINAL))
+                .or_else(|| self.module("oscar-terminal"))
                 .ok_or(Error::InvalidArgs)?;
             let (stream, console) = sys::channel_create()?;
-            let window = boot
-                .handle("terminal", stream)
-                .value("title", &entry.name)
-                .send()?;
+            let mut boot = boot.handle("terminal", stream).value("title", &entry.name);
+            // The terminal draws the program's text, with the fonts the program's reach gives.
+            if entry.services.contains(&RESOURCES)
+                && let Some(broker) = &mut self.services
+                && let Some(view) = view(broker, RESOURCES.1, RESOURCES.2, Deadline::from_now(Duration::from_secs(35)))
+            {
+                boot = boot.handle(RESOURCES.0, view.into_raw());
+            }
+            let window = boot.send()?;
             let started = sys::spawn(terminal, "oscar-terminal", Some(window), u64::MAX);
             if let Some(memory) = shipped {
                 let _ = sys::close(memory);
@@ -1359,7 +1312,7 @@ impl Desktop<'_> {
         // no protocol annotation is treated as a kernel Channel type check.
         let mut renderer = Vec::new();
         if graphics.native_agx {
-            renderer.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
+            renderer.try_reserve_exact(4).map_err(|_| Error::NoMemory)?;
             let factory = self.b.handle("gpu").ok_or(Error::NoResources)?;
             let raw = dross_rt::protocol::gpu::connect(factory)?;
             // SAFETY: CONNECT returns one new owned slot. Keep it untyped until
@@ -1367,6 +1320,15 @@ impl Desktop<'_> {
             let owner: OwnedHandle = unsafe { OwnedHandle::from_raw(raw) };
             boot = boot.handle("gpu", owner.as_handle().as_raw());
             renderer.push(owner);
+            // The factory too, as windowd gets it from the session: the program's driver module holds it and connects
+            // again when apple-agxd restarts (native-agx hold_factory, Files::revive), so the program sees a lost device
+            // it can make again rather than a GPU gone for good (ARCHITECTURE.md §2.5, GPU).
+            if let Ok(copy) = sys::dup(factory, rights::ALL) {
+                // SAFETY: a new slot this process owns until the bootstrap moves it.
+                let copy = unsafe { OwnedHandle::from_raw(copy) };
+                boot = boot.handle(dross_rt::protocol::gpu::FACTORY, copy.as_handle().as_raw());
+                renderer.push(copy);
+            }
             // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
             if let Some(driver) = self.vulkan_driver()? {
                 boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
@@ -1383,31 +1345,14 @@ impl Desktop<'_> {
                 let _ = directory.into_raw();
             }
         }
-        let managed = if entry.command == "quake-wgpu" {
-            let (ours, theirs) = sys::channel_create()?;
-            boot = boot.handle("session-control", theirs);
-            Some(ours)
-        } else {
-            None
-        };
         if entry.environment == Environment::Native {
             let started = if graphics.native_agx {
                 spawn::native(image, program, boot, renderer)
             } else {
                 bootstrap::spawn(image, program, boot, u64::MAX)
             };
-            let process = match started {
-                Ok(process) => process,
-                Err(error) => {
-                    if let Some(control) = managed {
-                        let _ = sys::close(control);
-                    }
-                    return Err(error);
-                }
-            };
-            if let Some(control) = managed {
-                self.managed.push((process, control));
-            } else if graphics.checked_close {
+            let process = started?;
+            if graphics.checked_close {
                 // A native renderer must receive ordinary CloseRequested and
                 // prove a normal exit before the compositor may be stopped.
                 self.graphics_owned.push(process);
@@ -1415,54 +1360,19 @@ impl Desktop<'_> {
             self.running.push(process);
             return Ok(());
         }
-        let boot = match boot.send() {
-            Ok(h) => h,
-            Err(e) => {
-                if let Some(h) = managed {
-                    let _ = sys::close(h);
-                }
-                return Err(e);
-            }
-        };
+        let boot = boot.send()?;
         let iwad = self.b.value("iwad").unwrap_or("/freedoom1.wad");
         let doom = ["oscar-doom", "-iwad", iwad, "-warp", "1", "1", "-nosound"];
-        let quake = [
-            "oscar-quake",
-            "-basedir",
-            self.b.value("quake").unwrap_or("/root/quake"),
-        ];
         let plain = [program];
-        let argv: &[&str] = match entry.command.as_str() {
-            "doom" => &doom,
-            "quake" => &quake,
-            _ => &plain,
-        };
-        let mut environment = vec![String::from("HOME=/root")];
-        if entry.command == "quake" {
-            environment.extend(graphics_environment(self.b));
-        } else if entry.command == "quake-wgpu" {
-            // The CPU session supervisor forwards the renderer values in its
-            // bootstrap, but must not preload the GPU shim into itself/server.
-            environment.push(String::from("DROSS_BOOTSTRAP=1"));
-            if let Some(path) = self.b.value("LD_LIBRARY_PATH") {
-                environment.push(format!("LD_LIBRARY_PATH={path}"));
-            }
-        }
-        let environment: Vec<&str> = environment.iter().map(String::as_str).collect();
+        let argv: &[&str] = if entry.command == "doom" { &doom } else { &plain };
+        let environment = ["HOME=/root"];
         let process = match sys::spawn_linux(image, argv, &environment, Some(boot)) {
             Ok(p) => p,
             Err(e) => {
                 let _ = sys::close(boot);
-                if let Some(h) = managed {
-                    let _ = sys::close(h);
-                }
                 return Err(e);
             }
         };
-        if let Some(control) = managed {
-            self.managed.push((process, control));
-        }
-        if entry.command == "quake" { self.graphics_owned.push(process); }
         self.running.push(process);
         Ok(())
     }
@@ -1473,6 +1383,7 @@ impl Desktop<'_> {
         // launcher from claiming a clean stop at the session's end (stop_children).
         let names: Vec<(u64, String)> = self.named.iter()
             .filter_map(|(process, name)| Some((sys::process_info(*process).ok()?.pid, name.clone()))).collect();
+        let mut gpu_lost = false;
         reap_children(&mut self.running, &mut self.graphics_owned, &mut self.managed,
             &mut self.checked_exits, |process| {
                 let status = sys::process_wait(process, 0).ok()?;
@@ -1480,12 +1391,17 @@ impl Desktop<'_> {
                     let pid = sys::process_info(process).map(|info| info.pid).unwrap_or(0);
                     let name = names.iter().find(|(p, _)| *p == pid).map_or("a program", |(_, name)| name.as_str());
                     println!("launcher: {name} (pid {pid}) ended with status {status}");
+                    // Its supervisor says it lost its GPU or died of a fault (oscar_native_supervisor::START_AGAIN).
+                    gpu_lost |= name == "oscar-browser-window" && status == START_AGAIN;
                 }
                 Some(status)
             },
             |handle| { let _ = sys::close(handle); });
         // An app whose first process has ended is over: anything it started that is still running ends with it.
         self.end_jobs(false);
+        if gpu_lost {
+            self.restart_browser();
+        }
         self.named.retain(|(process, _)| {
             let gone = sys::process_wait(*process, 0).is_ok();
             if gone {
@@ -1493,6 +1409,26 @@ impl Desktop<'_> {
             }
             !gone
         });
+    }
+
+    /// Starts the browser again after it lost its GPU (its owner restarted or failed) or died of a fault: on a fresh
+    /// connection from the GPU's factory, it opens the tabs it kept. Not twice within 10 s, so a GPU that keeps failing
+    /// doesn't keep it starting; the next open does.
+    fn restart_browser(&mut self) {
+        let now = sys::clock();
+        if self.browser_gpu_restart.is_some_and(|then| now.saturating_sub(then) < 10_000_000_000) {
+            println!("launcher: the browser ended again within 10 s; not starting it again");
+            return;
+        }
+        self.browser_gpu_restart = Some(now);
+        let Some(entry) = self.available.iter().find(|app| app.command == "browser").cloned() else {
+            return;
+        };
+        self.open_argument = None;
+        println!("launcher: the browser lost its GPU or failed; starting it again");
+        if let Err(error) = self.start(&entry) {
+            println!("launcher: the browser didn't start again: {error:?}");
+        }
     }
 
     /// Ends an app's process and everything it started (its job: a supervised app with its supervisor), and
@@ -1833,23 +1769,6 @@ struct Job {
     program: String,
 }
 
-/// What a program that draws with Mesa needs, as the session gives its GPU window server.
-fn graphics_environment(b: &Bootstrap) -> Vec<String> {
-    let mut environment: Vec<String> = [
-        "LD_LIBRARY_PATH",
-        "LD_PRELOAD",
-        "VK_DRIVER_FILES",
-        "EGL_PLATFORM",
-        "LIBGL_ALWAYS_SOFTWARE",
-        "GALLIUM_DRIVER",
-    ]
-    .iter()
-    .filter_map(|key| b.value(key).map(|value| format!("{key}={value}")))
-    .collect();
-    environment.push(String::from("DROSS_BOOTSTRAP=1"));
-    environment
-}
-
 /// A start page the browser may be given: an absolute http(s) URL of bounded length, as one word.
 fn browser_url(url: &str) -> bool {
     url.len() <= 2048
@@ -1858,17 +1777,10 @@ fn browser_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// The image's fonts, given as one pack in its root (`fonts-pack`) so the bootstrap message carries one handle for all of them:
-/// each becomes a memory of its own, `file/NAME`, as if given one by one. Every app is given every font.
-fn unpack_fonts(b: &mut Bootstrap) {
-    let Some(pack) = ProgramPack::open(b, "fonts-pack") else { return };
-    for at in 0..pack.index.len() {
-        let name = format!("file/{}", pack.index[at].0);
-        if let Some(memory) = pack.copy(at) {
-            b.handles.push((name, memory));
-        }
-    }
-    println!("launcher: {} files from fonts-pack", pack.index.len());
+/// A view of `service` alone, for a program to connect through again when the service has restarted.
+fn view(broker: &mut Client, service: &str, protocol: u32, until: Deadline) -> Option<OwnedHandle> {
+    let rule = directory::Rule { name: String::from(service), protocol, rights: ENDPOINT_RIGHTS };
+    broker.delegate(&[rule], until).ok().and_then(Client::into_endpoint)
 }
 
 /// A pack the image gives the launcher (desktop_graph.launcher_packs), mapped for the launcher's life: its files by name,
@@ -1927,9 +1839,8 @@ impl ProgramPack {
 
 dross_rt::main!(main);
 fn main(bootstrap: Handle) -> i32 {
-    let mut b = Bootstrap::read(bootstrap).expect("bootstrap");
+    let b = Bootstrap::read(bootstrap).expect("bootstrap");
     let _ = sys::close(bootstrap);
-    unpack_fonts(&mut b);
     let pack = ProgramPack::open(&b, "programs-pack").unwrap_or_else(ProgramPack::empty);
     println!("launcher: {} programs in programs-pack", pack.index.len());
     let windowd = b.handle("windowd").expect("window server channel");
@@ -1938,7 +1849,8 @@ fn main(bootstrap: Handle) -> i32 {
     if let Some(control) = b.handle("control") {
         sys::channel_bind(control, notify, 1 << CONTROL_BIT).expect("bind session control");
     }
-    let mut font_bytes = vec![];
+    // Its own fonts: the image's fonts pack, or each font as `file/NAME`. Apps get theirs from the resource service.
+    let mut font_bytes: Vec<&'static [u8]> = packed_fonts(&b).into_iter().map(|(_, font)| font).collect();
     for (name, handle) in &b.handles {
         if name.starts_with("file/") {
             font_bytes.push(map_font(*handle).expect("font"));
@@ -1966,6 +1878,7 @@ fn main(bootstrap: Handle) -> i32 {
             let endpoint = unsafe { OwnedHandle::from_raw(h) };
             if dross_rt::service::Service::from(&b).supervised() { Client::resumed(endpoint) } else { Client::new(endpoint) }
         }),
+        resources: None,
         windowd,
         font_bytes,
         tags,
@@ -1974,12 +1887,12 @@ fn main(bootstrap: Handle) -> i32 {
         named: Vec::new(),
         jobs: Vec::new(),
         open_argument: None,
+        browser_gpu_restart: None,
         pack,
         managed: Vec::new(),
         graphics_owned: Vec::new(),
         checked_exits: CheckedExits::default(),
         listed: String::new(),
-        hidden: String::new(),
         service: dross_rt::service::Service::from(&b),
         retired: Vec::new(),
         shipped_source: None,

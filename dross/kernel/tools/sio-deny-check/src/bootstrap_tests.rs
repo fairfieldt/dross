@@ -122,7 +122,10 @@ fn emit(bytes: &[u8]) -> (String, Vec<crate::object::Entry>) {
 }
 #[test]
 fn actual_bootstrap_rejects_coupled_bindings_then_emits_one_narrow_deny_resource() {
-    let original = std::fs::read(std::env::var("SIO_DENY_DTB").unwrap()).unwrap();
+    // The pinned J413 tree (sha256 b1ad35f2...): SIO_DENY_DTB as check.py passes it, else the checked-in fixture.
+    let path = std::env::var("SIO_DENY_DTB")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../pcie-retained-check/fixtures/t8112-j413.dtb").into());
+    let original = std::fs::read(&path).unwrap_or_else(|e| panic!("bootstrap DTB fixture {path}: {e}"));
     let t = fdt::Fdt::new(&original).unwrap();
     // Ordinary legacy USB and MTP grants remain usable with both reservations.
     let (usb_text, usb_grants)=crate::legacy_devices::usb(&t);
@@ -139,13 +142,13 @@ fn actual_bootstrap_rejects_coupled_bindings_then_emits_one_narrow_deny_resource
     for (base,sid,irq) in pcie_conflicts {
         let n=crate::dart_groups::GROUPS.lock().groups.len();
         crate::dart_groups::register_asc(0,(base,sid),irq).unwrap();
-        assert!(!crate::dart_groups::pcie_available());assert!(!crate::dart_groups::reserve_pcie());
+        assert!(!crate::dart_groups::pcie_available(&crate::j413_pcie()));assert!(!crate::dart_groups::reserve_pcie(&crate::j413_pcie()));
         crate::dart_groups::GROUPS.lock().groups.truncate(n);
     }
-    assert!(crate::dart_groups::reserve_pcie());
+    assert!(crate::dart_groups::reserve_pcie(&crate::j413_pcie()));
     for (base,sid,irq) in pcie_conflicts {
         assert!(crate::dart_groups::register_asc(0,(base,sid),irq).is_err());
-        assert!(crate::dart_groups::register(0,0,[(base,sid),(0x400000000,0)],irq).is_err());
+        assert!(crate::dart_groups::register(0,0,None,[(base,sid),(0x400000000,0)],irq).is_err());
     }
     // Actual mtp_resources -> register_asc path, with the exact reviewed DT mutation.
     let sio=t.find_node("/soc/iommu@235004000").unwrap();
@@ -323,7 +326,7 @@ fn actual_bootstrap_rejects_coupled_bindings_then_emits_one_narrow_deny_resource
     assert!(crate::legacy_devices::mtp(&changed).1.is_empty(),"later MTP registration must not escape reservation");
     for (base,sid,irq) in [(0x235004000,2,769),(0x235004000,15,111),(0x235003000,0,111),(0x235007000,0,111),(0x200000000,0,769),(0x200000000,0,760)] {
         assert_eq!(crate::dart_groups::register_asc(0,(base,sid),irq),Err(crate::Error::AccessDenied));
-        assert!(crate::dart_groups::register(0,0,[(base,sid),(0x300000000,0)],irq).is_err());
+        assert!(crate::dart_groups::register(0,0,None,[(base,sid),(0x300000000,0)],irq).is_err());
     }
     assert_eq!(crate::dart_groups::GROUPS.lock().groups.len(),count);
     assert!(!crate::legacy_devices::mtp(&t).1.is_empty());

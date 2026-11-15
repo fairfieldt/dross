@@ -16,7 +16,7 @@ use wlan::{prepare_wlan, wlan_namespace_unchanged, wlan_only_own_rows_changed};
 #[cfg(test)]
 use crate::smmu_test_io as io;
 use crate::{account, mem, memory::Memory};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{sync::{Arc, Weak}, vec::Vec};
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -277,6 +277,69 @@ fn usb_quiescent(group: &Group) -> Result<(), Error> {
     }
     Ok(())
 }
+/// Groups whose installed domain the kernel keeps for the boot and passes from one holder to the next (DRIVER-RESTART.md
+/// section 3), because an Apps SMMU context is never disabled nor an SMR invalidated (either may fall back to firmware
+/// bypass), so a dropped one could not be installed again. Each has a quiescence proof the next holder's request reads
+/// (`master_quiescent`): the Apps/UFS controller's lists stopped and doorbells zero; the USB core powered and halted, read
+/// for a caller holding the USB lease. To add a master (adrenod's GPU), give it such a proof and name it here.
+fn kept(master: Master) -> bool {
+    matches!(master, Master::Ufs | Master::Usb)
+}
+/// The release proof read with no holder to ask (`Domain::holder_gone`). Apps/UFS: powered, and its transfer and task
+/// lists stopped with both doorbells zero. USB: powered and clocked as at creation, then the kernel stops the core as the
+/// driver's own stop does (dwc3d `stop_core`, Linux `dwc3_gadget_run_stop`): Run/Stop cleared, events acknowledged until
+/// DSTS.DEVCTRLHLT, at most 100 ms as dart.rs gives xHCI, then device events off and the event buffer pointed away. The
+/// old holder's tables still map its memory meanwhile, so events written while the core halts land where it put them.
+fn master_stopped(group: &Group) -> bool {
+    match group.master {
+        Master::Ufs => power_ready(group).is_ok() && {
+            let base = mem::map_mmio(group.scope.controller, 4096);
+            [0x58, 0x60, 0x78, 0x80].iter().all(|o| io::read32(base + o) == 0)
+        },
+        Master::Usb => {
+            let gcc = group.scope.gcc;
+            if power_ready(group).is_err()
+                || mapped_read(gcc + 0xf008) & (1 << 16) == 0
+                || mapped_read(gcc + 0x7d038) & (1 << 31) == 0
+                || !branch_on(gcc + 0xf00c)
+                || !branch_on(gcc + 0x502c)
+                || !branch_on(gcc + 0x8201c)
+            {
+                return false;
+            }
+            let core = mem::map_mmio(group.scope.controller + 0xc000, PAGE);
+            let (dctl, devten, dsts, count) = (core + 0x704, core + 0x708, core + 0x70c, core + 0x40c);
+            io::write32(dctl, io::read32(dctl) & !(1 << 31 | 0xf << 5));
+            let start = crate::platform::ticks();
+            let bound = (crate::time::tick_hz() / 10).max(1);
+            let halted = loop {
+                let pending = io::read32(count) & 0xfffc;
+                if pending != 0 {
+                    io::write32(count, pending);
+                }
+                if io::read32(dsts) & (1 << 22) != 0 {
+                    break true;
+                }
+                if crate::platform::ticks().wrapping_sub(start) >= bound {
+                    break false;
+                }
+                core::hint::spin_loop();
+            };
+            io::write32(devten, 0);
+            if !halted {
+                crate::println!("smmu: Usb core did not halt in 100 ms (DSTS={:08x})", io::read32(dsts));
+                return false;
+            }
+            io::write32(core + 0x400, 0);
+            io::write32(core + 0x404, 0);
+            io::write32(core + 0x408, 1 << 31);
+            let stale = io::read32(count);
+            io::write32(count, stale);
+            true
+        }
+        _ => false,
+    }
+}
 fn master_quiescent(group: &Group) -> Result<(), Error> {
     power_ready(group)?;
     if group.master == Master::Usb {
@@ -425,8 +488,114 @@ pub struct Domain {
     clean: Option<Arc<handoff::Clean>>,
     installed: AtomicBool,
     trace: Mutex<InstallTrace>,
+    /// A kept domain's holder (Apps/UFS and USB, `kept`): the process using the domain now (DRIVER-RESTART.md
+    /// section 3). The kernel keeps such a domain for the boot (iommu.rs `platform_for`), and it passes to the next
+    /// holder of the master's power lease once this one has stopped (`take_over`). None until the syscall records
+    /// the creator.
+    holder: Mutex<Option<Weak<crate::process::Process>>>,
 }
 impl Domain {
+    /// Whether this domain outlives its holder (`kept`).
+    pub fn is_kept(&self) -> bool {
+        kept(self.group.master)
+    }
+    /// Whether group `index`'s domain is kept, by the caller that keeps it.
+    pub fn is_kept_group(index: u64) -> bool {
+        GROUPS.lock().get(index as usize).is_some_and(|g| kept(g.master))
+    }
+    /// Records the process that created a kept domain as its holder.
+    pub fn hold(&self, p: &Arc<crate::process::Process>) {
+        if self.is_kept() {
+            *self.holder.lock() = Some(Arc::downgrade(p));
+        }
+    }
+    /// Whether `p` may map into or unmap from this domain: any holder of the handle for the other banks, only the
+    /// recorded holder for a kept domain.
+    pub fn held_by(&self, p: &crate::process::Process) -> bool {
+        if !self.is_kept() {
+            return true;
+        }
+        self.holder.lock().as_ref().is_some_and(|h| core::ptr::eq(h.as_ptr(), p))
+    }
+    /// A kept domain passes to `p`, the next holder of its master's power lease, once its holder has stopped
+    /// (DRIVER-RESTART.md section 3, "Proven release"). The kernel reads the master quiescent first (`master_quiescent`):
+    /// then no transfer can still move data, so every mapping the old holder left is cleared, the bank's TLB entries
+    /// flushed and its pages let go. The bank stays installed exactly as it was: SCTLR, the SMR, S2CR and GR1 are not
+    /// touched, so the banks beside the Apps/UFS one keep their aperture. A live holder keeps the domain (Busy); a master
+    /// that may still be moving data keeps everything pinned.
+    pub fn take_over(&self, p: &Arc<crate::process::Process>) -> Result<usize, Error> {
+        use crate::board::qcom_custody::{Claim, claim};
+        if !self.is_kept() {
+            return Err(Error::Busy);
+        }
+        let mut holder = self.holder.lock();
+        match claim(holder.as_ref(), &Arc::downgrade(p)) {
+            Claim::TakeOver | Claim::Free => {}
+            Claim::Own | Claim::Held => return Err(Error::Busy),
+        }
+        if !self.installed.load(Ordering::Acquire) {
+            return Err(Error::AccessDenied);
+        }
+        self.healthy()?;
+        if let Err(e) = master_quiescent(&self.group) {
+            crate::println!("smmu: {:?} domain kept from a new holder ({e:?}): its master may still move data; its memory stays pinned", self.group.master);
+            return Err(e);
+        }
+        let cleared = self.clear_mappings()?;
+        *holder = Some(Arc::downgrade(p));
+        crate::println!("smmu: {:?} domain CB{} passes to a new holder; {cleared} mappings of the last cleared", self.group.master, self.binding.bank);
+        Ok(cleared)
+    }
+    /// Zeroes every leaf the holder mapped, cleans the tables, flushes the bank's own TLB and lets the pages go. The
+    /// caller has shown the master quiescent. A failure here marks the group failed: its memory stays pinned.
+    fn clear_mappings(&self) -> Result<usize, Error> {
+        let mut state = self.state.lock();
+        for mapping in &state.mappings {
+            for address in (mapping.iova..mapping.iova + mapping.len).step_by(4096) {
+                let table = state.table(3, address >> 21).ok_or(Error::NotFound)?;
+                unsafe {
+                    table.entry(((address >> 12) & 511) as usize).write_volatile(0);
+                }
+            }
+        }
+        if let Err(e) = state.clean().and_then(|_| self.flush_owned()).and_then(|_| self.healthy()) {
+            self.group.failed.store(true, Ordering::Release);
+            return Err(e);
+        }
+        let cleared = state.mappings.len();
+        state.mappings.clear();
+        Ok(cleared)
+    }
+    /// The holder `p` has no threads left (DRIVER-RESTART.md section 3: authority is released on its last close,
+    /// after a proof). If the kernel can show the master stopped with no holder to ask (`master_stopped`), the old
+    /// holder's mappings are cleared and the domain waits, holderless, for the next holder of the master's lease.
+    /// Otherwise everything stays pinned, and the next holder's request retries with its own proof (`take_over`).
+    pub fn holder_gone(&self, p: &crate::process::Process) {
+        if !self.is_kept() {
+            return;
+        }
+        let mut holder = self.holder.lock();
+        if !holder.as_ref().is_some_and(|h| core::ptr::eq(h.as_ptr(), p)) {
+            return;
+        }
+        let master = self.group.master;
+        if !self.installed.load(Ordering::Acquire) || self.group.failed.load(Ordering::Acquire) {
+            crate::println!("smmu: {master:?} domain stays pinned until reboot: it failed");
+            return;
+        }
+        let _configuration = CONFIG.lock();
+        if self.healthy().is_err() || !master_stopped(&self.group) {
+            crate::println!("smmu: {master:?} domain kept with its memory: its master was not shown stopped; the next holder retries");
+            return;
+        }
+        match self.clear_mappings() {
+            Ok(cleared) => {
+                *holder = None;
+                crate::println!("smmu: {master:?} domain CB{} released: its holder has gone and its master has stopped; {cleared} mappings cleared", self.binding.bank);
+            }
+            Err(e) => crate::println!("smmu: {master:?} domain stays pinned until reboot: clearing failed ({e:?})"),
+        }
+    }
     /// Fixed actual group metadata only; creates no new mapping/ownership claim.
     pub(super) fn rmtfs_source_scope(&self)->Result<(),Error>{
         if self.group.master!=Master::Ufs||self.group.scope!=(UfsScope{controller:0x1d84000,gcc:0x100000,smmu:0x15000000,smmu_size:0x80000,stream:0x100,mask:15,irq:128}){return Err(Error::WrongType)}
@@ -491,6 +660,7 @@ impl Domain {
             clean,
             installed: AtomicBool::new(false),
             trace: Mutex::new(InstallTrace::default()),
+            holder: Mutex::new(None),
         };
         // Publish the exact binding before enabling its IRQ. From this point,
         // every failure pins tables and reserves this group until reboot.

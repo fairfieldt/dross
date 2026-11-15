@@ -21,6 +21,8 @@ impl<H:Host> Service<H>{
    };
    for h in &handles[..nh]{let _=sys::close(*h);}
    if nh!=0{sys::channel_write(self.channel,&(-22i64).to_le_bytes(),&[])?;continue;}
+   // A new run of the client (fsd after a crash): answer RESET after what came before it, and send the window again.
+   if let Some(nonce)=dross_rt::protocol::block::reset_nonce(&req[..n]){self.shared=false;sys::channel_write(self.channel,&dross_rt::protocol::block::reset_reply(nonce),&[])?;continue;}
    if self.faulted{sys::channel_write(self.channel,&(-5i64).to_le_bytes(),&[])?;continue;}
    if n==1 && req[0]==0{
     let reply=block::info(self.view);

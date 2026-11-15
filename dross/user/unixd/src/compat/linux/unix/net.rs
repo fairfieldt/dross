@@ -59,6 +59,7 @@ fn tcp_option(level: u64, name: u64, datagram: bool) -> Option<u32> {
         (6, 6) => Some(3), // TCP_KEEPCNT
         (6, 1) => Some(4), // TCP_NODELAY
         (0, 1) => Some(5), // IP_TOS
+        (1, 2) => Some(6), // SO_REUSEADDR: a listener can take a port its earlier run's connections still use
         _ => None,
     }
 }

@@ -25,14 +25,17 @@ DROSS = DESKTOP.parent
 CATALOG = DESKTOP / 'oscar/catalog.toml'
 ARCHES = ('x86_64', 'aarch64', 'riscv64')
 # `folder` is the app's own data folder, written `folder:NAME` with NAME its data folder (a launcher from task #2056).
-REACH = ('files', 'source', 'assets', 'network', 'datagram', 'gpu', 'linux', 'audio', 'location', 'microphone', 'camera', 'bluetooth', 'wifi',
-         'settings', 'folder')
+REACH = ('files', 'source', 'network', 'gpu', 'linux', 'audio', 'location', 'microphone', 'camera', 'bluetooth', 'wifi',
+         'settings', 'resources', 'folder')
 # Build inputs app data can come from: the player's own Quake id1 directory.
 DATA_INPUTS = ('quake-data',)
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'bluetooth', 'linux', 'touch')
 NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
 LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl'}
-PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'image', 'exceptions', 'ship-exception'}
+# The one `disk` entry that is not an app: the platform's Linux root (desktop_graph.linux_root) goes on its data disk at
+# /disk/linux, with every Linux program it ships, rather than in its image.
+LINUX_ROOT = 'linux-root'
+PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'exceptions', 'ship-exception', 'disk'}
 TOOL_KEYS = {'builder', 'out', 'files', 'links'}
 APP_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'helpers', 'needs', 'uses', 'data', 'grants', 'values', 'listed', 'on'}
 HEADER = ('# What the launcher can start: COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...\n'
@@ -56,7 +59,6 @@ class Entry:
     reach: tuple
     helpers: tuple
     listed: bool = True
-    substitute_for: str | None = None
     folder: str | None = None
 
     def line(self):
@@ -71,10 +73,27 @@ class Platform:
     entries: list
     provides: tuple = ()
     excluded: dict = field(default_factory=dict)
-    substitutes: dict = field(default_factory=dict)
 
     grants: list = field(default_factory=list)
     values: dict = field(default_factory=dict)
+    disk: tuple = ()
+
+    @property
+    def linux_on_disk(self):
+        """Whether its Linux root is on its data disk (`disk` names LINUX_ROOT) rather than in its image."""
+        return LINUX_ROOT in self.disk
+
+    @property
+    def disk_programs(self):
+        """The programs it keeps on its disk rather than in its image (`disk`): those of the apps it names there, and,
+        where its Linux root is on the disk, every Linux program, which runs only with that root. The image lists the
+        apps, and ship.py --missing puts the programs there."""
+        on_disk = lambda entry, name: entry.id in self.disk or (self.linux_on_disk and (
+            (name == entry.program and entry.runs == 'linux') or name in LINUX_CARGO))
+        names = {name for entry in self.entries for name in (entry.program, *entry.helpers)}
+        kept = {name for entry in self.entries for name in (entry.program, *entry.helpers) if not on_disk(entry, name)}
+        return {name for entry in self.entries for name in (entry.program, *entry.helpers)
+                if on_disk(entry, name)} & self.programs & names - kept
 
     @property
     def programs(self):
@@ -119,12 +138,12 @@ def load(path=CATALOG):
 
 
 # The desktop's own parts, which init runs as services and the launcher doesn't list.
-DESKTOP_PARTS = ('tray', 'settingsd')
+DESKTOP_PARTS = ('tray', 'settingsd', 'resources')
 
 
 def validate(catalog):
     problems = []
-    apps, platforms, substitutes = catalog.get('apps', {}), catalog.get('platforms', {}), catalog.get('substitutes', {})
+    apps, platforms = catalog.get('apps', {}), catalog.get('platforms', {})
     programs, grant_files = {}, {}
     for app, spec in apps.items():
         unknown = set(spec) - APP_KEYS
@@ -174,9 +193,6 @@ def validate(catalog):
     for name, reason in catalog.get('transitional', {}).items():
         if (name not in apps and name != 'fonts') or not isinstance(reason, str) or len(reason) < 20:
             problems.append(f'transitional {name}: an app (or fonts) and why')
-    for name, spec in substitutes.items():
-        if name in programs or spec.get('runs') not in ('native', 'linux') or not isinstance(spec.get('size'), str):
-            problems.append(f'substitute {name}: needs runs and size, and must not be a catalog program')
     for name, tool in catalog.get('tools', {}).items():
         if set(tool) - TOOL_KEYS or not (DROSS / tool.get('builder', '')).is_file() or not tool.get('files'):
             problems.append(f'tool {name}: needs a builder that is a file and files; keys are {", ".join(sorted(TOOL_KEYS))}')
@@ -193,15 +209,19 @@ def validate(catalog):
         if set(platform.get('when', {})) - set(platform.get('provides', [])) or set(platform) - PLATFORM_KEYS:
             problems.append(f'{name}: `when` names capabilities it provides, and keys are {", ".join(sorted(PLATFORM_KEYS))}')
         exceptions = platform.get('exceptions', {})
+        for app in platform.get('disk', []):
+            if app == LINUX_ROOT:
+                if 'linux' not in platform.get('provides', []):
+                    problems.append(f'{name}: disk names {LINUX_ROOT}, and it does not provide linux')
+            elif app not in apps or app in exceptions:
+                problems.append(f'{name}: disk names {app}, which it does not ship')
         for app, exception in exceptions.items():
             if app not in apps:
                 problems.append(f'{name}: exception for {app}, which is not in the catalog')
             if not isinstance(exception.get('reason'), str) or len(exception['reason']) < 20:
                 problems.append(f'{name}: exception for {app} needs a reason')
-            if set(exception) - {'reason', 'substitute', 'unless'}:
+            if set(exception) - {'reason', 'unless'}:
                 problems.append(f'{name}: exception for {app} has unknown keys')
-            if exception.get('substitute') and exception['substitute'] not in substitutes:
-                problems.append(f'{name}: substitute {exception["substitute"]} is not in [substitutes]')
         # An app that needs what the platform lacks has to say why it isn't there.
         for app, spec in apps.items():
             runs = spec.get('on', {}).get(platform.get('arch'), {}).get('runs', spec.get('runs'))
@@ -220,37 +240,46 @@ def platform(name, inputs=(), catalog=None):
     if spec is None:
         raise ValueError(f'{name} is not a platform in {CATALOG.name}: {", ".join(catalog["platforms"])}')
     arch = spec['arch']
-    result = Platform(name, arch, [], tuple(spec.get('provides', [])))
+    result = Platform(name, arch, [], tuple(spec.get('provides', [])), disk=tuple(spec.get('disk', [])))
     for app, app_spec in catalog['apps'].items():
         exception = spec.get('exceptions', {}).get(app)
         if exception and exception.get('unless') in inputs:
             exception = None
-        if exception and not exception.get('substitute'):
+        if exception:
             result.excluded[app] = exception['reason']
             continue
         override = app_spec.get('on', {}).get(arch, {})
-        if exception:
-            program = exception['substitute']
-            sub = catalog['substitutes'][program]
-            entry = Entry(app, app_spec['name'], program, sub['runs'], sub['size'], tuple(sub.get('reach', [])),
-                          tuple(sub.get('helpers', [])), substitute_for=app_spec['program'])
-            result.substitutes[app] = {'program': program, 'reason': exception['reason']}
-        else:
-            entry = Entry(app, app_spec['name'], app_spec['program'], override.get('runs', app_spec['runs']),
-                          app_spec.get('size', '-'), tuple(override.get('reach', app_spec.get('reach', []))),
-                          tuple(override.get('helpers', app_spec.get('helpers', []))), app_spec.get('listed', True),
-                          folder=app_spec.get('data', {}).get('folder'))
-        result.entries.append(entry)
-        if not exception:
-            for grant_name, grant in app_spec.get('grants', {}).items():
-                result.grants.append(Grant(grant['module'], DROSS / grant['file'], app_spec['program'], grant_name))
-            result.values.update(app_spec.get('values', {}))
+        result.entries.append(Entry(app, app_spec['name'], app_spec['program'], override.get('runs', app_spec['runs']),
+                                    app_spec.get('size', '-'), tuple(override.get('reach', app_spec.get('reach', []))),
+                                    tuple(override.get('helpers', app_spec.get('helpers', []))), app_spec.get('listed', True),
+                                    folder=app_spec.get('data', {}).get('folder')))
+        for grant_name, grant in app_spec.get('grants', {}).items():
+            result.grants.append(Grant(grant['module'], DROSS / grant['file'], app_spec['program'], grant_name))
+        result.values.update(app_spec.get('values', {}))
     return result
 
 
 def load_grant_files():
     """{module: source file} of every app's grants, on any platform."""
     return {grant['module']: DROSS / grant['file'] for spec in load()['apps'].values() for grant in spec.get('grants', {}).values()}
+
+
+def tree_data(name, catalog=None):
+    """{path in the user's files: file in this tree} of the data every app `name` ships takes from the tree (not from a
+    build input such as the player's own Quake data): what an image carries to put into a data disk that lacks it."""
+    catalog = catalog or load()
+    found = {}
+    for entry in platform(name, catalog=catalog).entries:
+        data = catalog['apps'][entry.id].get('data')
+        if not data or data['from'] in DATA_INPUTS:
+            continue
+        source = DROSS / data['from']
+        target = Path(data['folder']) / data['into']
+        if source.is_dir():
+            found.update({str(target / p.relative_to(source)): p for p in sorted(source.rglob('*')) if p.is_file()})
+        else:
+            found[str(target)] = source
+    return found
 
 
 def install_data(name, files, inputs, catalog=None):
@@ -298,7 +327,7 @@ def record(name, programs, source, protocol, inputs=()):
         raise ValueError('catalog has no program/helper: ' + ', '.join(sorted(missing)))
     text = apps_conf(name, inputs)
     return {'source_sha': source, 'protocol': str(protocol), 'platform': name, 'arch': shipped.arch,
-            'apps': [entry.id for entry in shipped.entries], 'excluded': shipped.excluded, 'substitutes': shipped.substitutes,
+            'apps': [entry.id for entry in shipped.entries], 'excluded': shipped.excluded,
             'catalog_sha256': hashlib.sha256(text).hexdigest(),
             'programs': {n: {'bytes': len(d), 'sha256': hashlib.sha256(d).hexdigest()} for n, d in sorted(programs.items())
                          if n in shipped.programs}}
@@ -310,16 +339,14 @@ ARCH_PLATFORM = {'x86_64': 'deck', 'riscv64': 'five', 'aarch64': 'aarch64'}
 
 def catalog(arch='x86_64', *, native_gpu=False):
     """The launcher list for `arch`'s reference platform. With native_gpu (AArch64 only), the native-GPU regression
-    image's list: Quake wgpu on the AGX and its wgpudraw check program."""
+    image's list: with its wgpudraw check program on the AGX."""
     if native_gpu and arch != 'aarch64':
         raise ValueError('native GPU catalog requires aarch64')
     if arch not in ARCH_PLATFORM:
         raise ValueError('unsupported desktop architecture')
     text = apps_conf(ARCH_PLATFORM[arch]).decode()
     if native_gpu:
-        wgpu = load()['apps']['quake-wgpu']
-        text += (f"quake-wgpu {wgpu['program']} native {wgpu['size']} {','.join(wgpu['reach'] + ['gpu'])} {wgpu['name']}\n"
-                 'wgpudraw oscar-wgpudraw native 480x320 gpu 3D\n')
+        text += 'wgpudraw oscar-wgpudraw native 480x320 gpu 3D\n'
     return text.encode()
 
 
@@ -332,12 +359,13 @@ def manifest(programs, source, protocol, arch='x86_64', *, native_gpu=False):
     required = {row[1] for row in rows}
     for row in rows:
         required.update(helpers.get(row[1], ()))
-        if row[0] == 'quake-wgpu':
-            required.update(load()['apps']['quake-wgpu']['helpers'])
     missing = required - programs.keys()
     if missing:
         raise ValueError('catalog has no program/helper: ' + ', '.join(sorted(missing)))
-    hardware = {row[1] for row in rows if row[0] == 'quake-wgpu' or 'gpu' in row[4].split(',')}
+    # Hardware-only: it asks for the GPU and has no way without one. An app whose catalog `uses` names the GPU (the
+    # browser renders on the CPU) runs either way.
+    with_cpu_path = {spec['program'] for spec in load()['apps'].values() if 'gpu' in spec.get('uses', {})}
+    hardware = {row[1] for row in rows if 'gpu' in row[4].split(',') and row[1] not in with_cpu_path}
     apps = {row[1] for row in rows}
     return {'source_sha': source, 'protocol': str(protocol), 'arch': arch, 'apps': sorted(apps),
             'hardware_only_apps': sorted(hardware), 'software_apps': sorted(apps - hardware),
@@ -359,6 +387,7 @@ NATIVE_CARGO = {
     'oscar-terminal': ['-p', 'oscar-trash', '--features', 'app', '--bin', 'oscar-terminal'],
     'oscar-tray': ['-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray'],
     'oscar-settingsd': ['-p', 'oscar-settingsd', '--features', 'native', '--bin', 'oscar-settingsd'],
+    'oscar-resourced': ['-p', 'oscar-resources', '--features', 'native', '--bin', 'oscar-resourced'],
     'oscar-native-supervisor': ['-p', 'oscar-native-supervisor', '--features', 'native', '--bin', 'oscar-native-supervisor'],
     'oscar-gps': ['-p', 'oscar-gps', '--features', 'app', '--bin', 'oscar-gps'],
     'oscar-camera-view': ['-p', 'oscar-camera-view', '--features', 'app', '--bin', 'oscar-camera-view'],
@@ -424,17 +453,6 @@ def recipe(program, arch):
         # Native on every architecture; it loads the platform's driver module, so it needs no Mesa build.
         return Recipe([sys.executable, 'desktop/quake/build-native.py', '--arch', arch], {},
                       DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/oscar-quake')
-    if program == 'oscar-quakegl' and arch != 'x86_64':
-        # Needs MESA and MUSL from the platform builder.
-        directory = 'quakegl-musl' if arch == 'riscv64' else 'quakegl-musl-aarch64'
-        return Recipe(['sh', 'desktop/quakegl/build-musl.sh'], {'DROSS_LINUX_ARCH': arch},
-                      DESKTOP / 'target' / directory / 'bin/oscar-quakegl')
-    if program in ('oscar-quake-session', 'oscar-quake-wgpu', 'oscar-wgpu-service'):
-        return Recipe([sys.executable, 'desktop/quake-wgpu/build-native.py', '--arch', arch], {},
-                      DESKTOP / f'quake-wgpu/target/native-{arch}/bin' / program)
-    if program == 'oscar-quakeserver':
-        return Recipe(['sh', 'desktop/quake-wgpu/server/build-musl.sh', arch], {},
-                      DESKTOP / f'quake-wgpu/server/target/musl-{arch}/bin/oscar-quakeserver')
     if program == 'oscar-browser-window':
         return None
     raise ValueError(f'no recipe builds {program} for {arch}')
@@ -442,7 +460,7 @@ def recipe(program, arch):
 
 def build(name, environment=None, inputs=None, run=subprocess.run):
     """Builds every program platform `name` ships; returns {program: path}. `inputs` maps a program supplied from
-    outside (the browser) to its file; `environment` is added to each step's (MESA and MUSL for QuakeSpasm)."""
+    outside (the browser) to its file; `environment` is added to each step's."""
     inputs = inputs or {}
     shipped = platform(name, {'browser'} if 'oscar-browser-window' in inputs else ())
     done, paths = set(), {}
@@ -459,6 +477,10 @@ def build(name, environment=None, inputs=None, run=subprocess.run):
             done.add(key)
         paths[program] = step.output
     return paths
+
+
+# Programs a build script makes from this tree alone, for any architecture: ship.py runs their recipes as they are.
+SCRIPT_BUILT = ('oscar-doom', 'oscar-python')
 
 
 def ship_programs(arch='x86_64'):
@@ -480,35 +502,38 @@ def ship_programs(arch='x86_64'):
             arguments = tuple(command[command.index('--release') + 1:])
             arguments = arguments[2:] + arguments[:2]  # ship.py's order: package first, then --target
             table[program] = (arguments, step.output.parent)
-        elif (command[0] == sys.executable and '--arch' in command
-              and program not in ('oscar-quake-session', 'oscar-wgpu-service')):
+        elif command[0] == sys.executable and '--arch' in command:
             # A script told its architecture (desktop/quake/build-native.py): ship.py runs it with its arguments.
             table[program] = ((DROSS / command[1], *command[2:]), step.output.parent)
+        elif arch != 'x86_64' and program in SCRIPT_BUILT:
+            # The recipe itself, which ship.py runs as it is.
+            table[program] = (step, step.output.parent)
         elif arch != 'x86_64':
             script = command[1] if command[0] in ('sh', sys.executable) else command[0]
             unbuilt[program] = f'built by {script} in the {arch} image builder; ship.py runs build scripts for x86_64 only'
-        elif program in ('oscar-quake-session', 'oscar-wgpu-service') or program == 'oscar-doom':
+        elif program == 'oscar-doom':
             table[program] = (None, step.output.parent)
         else:
             script = command[1] if command[0] in ('sh', sys.executable) else command[0]
             table[program] = (DROSS / script, step.output.parent)
-    # Built by another step: after the programs whose scripts make them (oscar-quake-session after oscar-quake-wgpu).
+    # Built by another step: after the programs whose scripts make them.
     return dict(sorted(table.items(), key=lambda item: item[1][0] is None)), unbuilt
 
 
 def image_apps(name):
     """For an image a builder outside `cargo xtask image` makes (`image` in the catalog, the phones): the listed apps'
-    programs in the launcher's order, and every program it carries."""
+    programs in the launcher's order, and every program it carries: not those it keeps on its disk."""
     shipped = platform(name)
-    return [e.program for e in shipped.entries if e.listed], sorted(shipped.programs)
+    return [e.program for e in shipped.entries if e.listed], sorted(shipped.programs - shipped.disk_programs)
 
 
 # Reading images.
 
 def bundle_entries(path):
-    """{name: bytes} from a DROSSRV1 bundle (rv64/pack.py), or from the DROSSBND bundle inside an x86 DROSS.EFI."""
+    """{name: bytes} from a DROSSRV1 bundle (rv64/pack.py), deflated (DROSSRZ1, the phones') or not, or from the
+    DROSSBND bundle inside an x86 DROSS.EFI."""
     data = Path(path).read_bytes()
-    if data[:8] == b'DROSSRV1':
+    if data[:8] in (b'DROSSRV1', b'DROSSRZ1'):
         sys.path.insert(0, str(DROSS / 'rv64'))
         from pack import unpack
         return unpack(data)
@@ -531,10 +556,10 @@ def bundle_entries(path):
 
 def image_entries(directory):
     directory = Path(directory)
-    for name in ['desktop.bundle', 'image/desktop.bundle', 'DROSS.EFI']:
+    for name in ['desktop.bundle', 'image/desktop.bundle', 'DROSS.EFI', 'image/native.bundle']:
         if (directory / name).is_file():
             return bundle_entries(directory / name)
-    raise ValueError(f'{directory}: no desktop.bundle or DROSS.EFI')
+    raise ValueError(f'{directory}: no desktop.bundle, DROSS.EFI or native.bundle')
 
 
 def tools(name, catalog=None):
@@ -610,8 +635,8 @@ def ship_problems(modules):
         problems.append('the desktop view has no `programs` rule')
     if not any(w[:2] == ['service', 'oscar-launcher'] and any(x.startswith('%shipped=') for x in w) for w in conf):
         problems.append('the launcher is not a service with a %shipped build')
-    # Dropbear itself, or desktop/oscar/sshd-loop.sh, which starts it whenever the network can take it.
-    if not any(w[0] == 'start' and any('dropbear' in x or 'sshd-loop' in x for x in w[1:4]) for w in conf):
+    # Dropbear, started by a line of its own or run as an init service.
+    if not any(w[0] in ('start', 'service') and any('dropbear' in x for x in w[1:4]) for w in conf):
         problems.append('no SSH (dropbear) for ship.py')
     root = root_files(modules.get('rootfs.tar'))
     if 'etc/dross-platform' not in root:
@@ -651,7 +676,7 @@ def check(name, modules):
     for line in launcher_lines(modules):
         if '=apps' not in line.split() and not any(word.endswith('=apps') for word in line.split()):
             problems.append('the launcher is not given apps.conf as `apps`')
-    for program in sorted(shipped.programs):
+    for program in sorted(shipped.programs - shipped.disk_programs):
         if program not in modules:
             problems.append(f'missing program {program}')
     root = None
@@ -664,7 +689,8 @@ def check(name, modules):
             problems.append(f'missing {grant.program}\'s grant {grant.name} ({grant.module})')
     if not load()['platforms'][name].get('ship-exception'):
         problems += ship_problems(modules)
-    places = tool_places(name)
+    # A root on the data disk (`disk` names LINUX_ROOT) has the tools there, not in the image's.
+    places = {} if shipped.linux_on_disk else tool_places(name)
     if places and modules.get('rootfs.tar'):
         with tarfile.open(fileobj=io.BytesIO(modules['rootfs.tar'])) as archive:
             members = {m.name.removeprefix('./'): m for m in archive}
@@ -690,15 +716,9 @@ def check_log(name, text, inputs=()):
         return ['the log has no `launcher: lists` line']
     want = [row[0] for row in entries(apps_conf(name, inputs))]
     have = lists[-1].split()
-    # A machine without a GPU (a VM of a GPU platform) leaves out what needs one, and logs it.
-    hidden = re.findall(r'launcher: hides ([^\r\n(]*) \(no GPU\)', text)
-    hidden = hidden[-1].split() if hidden else []
-    apps = load()['apps']
-    problems = [f'the launcher hid {app}, which runs without a GPU' for app in hidden if 'gpu' not in apps.get(app, {}).get('needs', [])]
-    shown = [app for app in want if app not in hidden]
-    if have != shown:
-        problems.append(f'the launcher listed {" ".join(have)}; the catalog has {" ".join(want)}')
-    return problems
+    if have != want:
+        return [f'the launcher listed {" ".join(have)}; the catalog has {" ".join(want)}']
+    return []
 
 
 def table():
@@ -714,8 +734,6 @@ def table():
             if entry is None:
                 exception = loaded['platforms'][n]['exceptions'][app]
                 cells.append(f"with `--{exception['unless']}`" if exception.get('unless') else 'no')
-            elif entry.substitute_for:
-                cells.append(f'{entry.program} ({entry.runs})')
             else:
                 cells.append(f'{entry.runs}')
         rows.append(f"| {spec['name']} (`{spec['program']}`) | " + ' | '.join(cells) + ' |')

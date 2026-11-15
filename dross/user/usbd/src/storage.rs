@@ -475,6 +475,13 @@ impl Xhci {
             Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => return Ok(()),
             Err(e) => return Err(e),
         };
+        // A new run of the client (fsd after a crash): what was queued before this has been answered in order, so
+        // answer RESET, and send the window again with its next INFO.
+        if let Some(nonce) = dross_rt::protocol::block::reset_nonce(&req[..n]) {
+            *shared = false;
+            println!("disk: the client started again (RESET); its next INFO gets the window");
+            return sys::channel_write(ch, &dross_rt::protocol::block::reset_reply(nonce), &[]);
+        }
         let Some(mut s) = self.storage.take() else {
             return sys::channel_write(ch, &(-19i64).to_le_bytes(), &[]);
         };

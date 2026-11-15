@@ -9,6 +9,8 @@ if [ "$program" = virtio ]; then
         -p service-check --bin eth-relay
     cargo build --release --target aarch64-unknown-none --config profile.release.debug=0 \
         -p virtiod --features native --bin virtiod
+    cargo build --release --target aarch64-unknown-none --config profile.release.debug=0 \
+        -p ramdiskd --features native --bin ramdiskd
     cargo build --manifest-path desktop/Cargo.toml --release --target aarch64-unknown-none --config profile.release.debug=0 \
         -p oscar-desktop-native --features native --bins
     cargo build --manifest-path desktop/Cargo.toml --release --target aarch64-unknown-none --config profile.release.debug=0 \

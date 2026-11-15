@@ -500,3 +500,56 @@ fn bounded_packet_reads_drain_multiple_fifo_windows_without_setup_or_retry() {
         .contains(o))
     );
 }
+
+#[test]
+fn a_dead_owners_active_command_is_aborted_and_its_leftovers_drained() {
+    let hardware = Rc::new(RefCell::new(Hardware::ready()));
+    {
+        let mut h = hardware.borrow_mut();
+        h.registers.insert(reg::STATUS, 1);
+        h.registers.insert(reg::IRQ_STATUS, 1 << 26);
+        h.rx.extend([1, 2]);
+        h.registers.insert(reg::RX_STATUS, 2);
+    }
+    // The model leaves RX_STATUS as written; the drain reads both words and the check sees it cleared.
+    struct Draining(Io);
+    impl Registers for Draining {
+        fn read32(&self, o: u32) -> Result<u32> {
+            if o == reg::RX_STATUS {
+                return Ok(self.0.0.borrow().rx.len() as u32);
+            }
+            self.0.read32(o)
+        }
+        fn write32(&mut self, o: u32, v: u32) -> Result<()> {
+            self.0.write32(o, v)
+        }
+        fn now_us(&self) -> u64 {
+            self.0.now_us()
+        }
+        fn pause(&mut self) {
+            self.0.pause()
+        }
+    }
+    let mut io = Draining(Io(hardware.clone()));
+    i2c::reset_engine(&mut io).unwrap();
+    let h = hardware.borrow();
+    assert!(h.writes.contains(&(reg::COMMAND_CTRL, 2)));
+    assert!(h.rx.is_empty());
+    assert_eq!(h.registers[&reg::IRQ_STATUS], 0);
+    drop(h);
+    hardware.borrow_mut().registers.insert(reg::RX_STATUS, 0);
+    Controller::attach_powered(Io(hardware.clone()), 19_200_000).unwrap();
+}
+#[test]
+fn an_idle_engine_is_only_cleared_and_a_stuck_one_times_out() {
+    let hardware = Rc::new(RefCell::new(Hardware::ready()));
+    i2c::reset_engine(&mut Io(hardware.clone())).unwrap();
+    assert!(!hardware.borrow().writes.iter().any(|(o, _)| *o == reg::COMMAND_CTRL));
+    let hardware = Rc::new(RefCell::new(Hardware { abort_ack: false, ..Hardware::ready() }));
+    hardware.borrow_mut().registers.insert(reg::STATUS, 1);
+    assert_eq!(i2c::reset_engine(&mut Io(hardware.clone())).unwrap_err(), Error::Timeout);
+    let hardware = Rc::new(RefCell::new(Hardware::ready()));
+    hardware.borrow_mut().registers.insert(reg::FW_REVISION, 2 << 8);
+    assert_eq!(i2c::reset_engine(&mut Io(hardware.clone())).unwrap_err(), Error::Unsupported);
+    assert!(hardware.borrow().writes.is_empty());
+}

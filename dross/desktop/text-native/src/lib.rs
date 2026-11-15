@@ -29,10 +29,17 @@ pub fn packed_fonts(bootstrap: &Bootstrap) -> Vec<(&'static str, &'static [u8])>
     oscar_desktop::pack::unpack(bytes).unwrap_or_default()
 }
 
-/// Registers every font the bootstrap carries: each `file/NAME` that holds one, and those in its
-/// `fonts-pack`. Returns the names of those that hold no font or can't be mapped.
+/// Registers every font the program has: those of the resource service, through its `resources` view (an app's
+/// reach), or, for a program started without one, each `file/NAME` that holds a font and those in its `fonts-pack`.
+/// Returns the names of those that hold no font or can't be mapped.
 pub fn register_fonts(system: &mut TextSystem, bootstrap: &Bootstrap) -> Vec<String> {
     let mut rejected = Vec::new();
+    for name in oscar_resources::client::list(bootstrap, FONTS) {
+        match oscar_resources::client::bytes(bootstrap, &name) {
+            Some(bytes) if !system.register(bytes).is_empty() => {}
+            _ => rejected.push(String::from(&name[FONTS.len()..])),
+        }
+    }
     for (name, bytes) in packed_fonts(bootstrap) {
         if system.register(bytes).is_empty() {
             rejected.push(String::from(name));
@@ -49,3 +56,6 @@ pub fn register_fonts(system: &mut TextSystem, bootstrap: &Bootstrap) -> Vec<Str
     }
     rejected
 }
+
+/// Where the resource service keeps the fonts.
+pub const FONTS: &str = "fonts/";

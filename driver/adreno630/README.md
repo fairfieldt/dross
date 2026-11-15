@@ -119,7 +119,10 @@ whole-boot guard; uncertainty never uses Drop cleanup or a retry. The fixed
 `dross,native-probe-watchdog` plus validated board/reset descriptors, actual
 reset preparation, exclusive watchdog ownership and fresh counter progress.
 Absent this admission the power/PAS providers remain unavailable. This finite
-bring-up mode has no pet/disarm controls and is not a long-lived runtime mode.
+bring-up mode has no pet/disarm controls and is not a long-lived runtime mode;
+normal-use images ask for `dross,deadline-guard` instead, which keeps the
+deadlines on a kernel-renewed counter and leaves the watchdog off
+(dross/phone/WATCHDOG.md, "Normal use"). The PAS slot is one-shot in both.
 
 `tools/check-addresses.py --out TASK_TARGET --dtb STOCK_DTB` compiles the
 pinned Linux and matching OnePlus R11 register accessors with address recorders.

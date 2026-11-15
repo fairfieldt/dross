@@ -30,8 +30,6 @@ def main():
     run('hosted',['cargo','build','--manifest-path','dross/desktop/Cargo.toml','--locked','--release','--target','aarch64-unknown-linux-musl','-p','oscar-term','-p','six-run','--features','oscar-term/app,six-run/app','--bins'],hosted)
     run('python',[sys.executable,'dross/user/python/build.py','aarch64'],{'CARGO_BUILD_JOBS':'4'})
     run('doom',['sh','dross/desktop/doom/build-musl.sh'],dict(CARGO_TARGET_DIR=str(ROOT/'target/independent-hosted'),DROSS_LINUX_ARCH='aarch64'))
-    run('mesa-headers',[sys.executable,'dross/aarch64/apple/prepare_independent_mesa.py'])
-    run('quake',['sh','dross/desktop/quakegl/build-musl.sh'],dict(MESA=str(ROOT/'dross/target/independent-mesa'),MUSL=str(ROOT/'dross/target/independent-mesa/lib/ld-musl-aarch64.so.1'),DROSS_LINUX_ARCH='aarch64'))
     run('netd',[sys.executable,'dross/netstack3/build-netd.py','--arch','aarch64'])
     run('state-host',['cargo','test','--manifest-path','dross/Cargo.toml','-p','dross-rt','--no-default-features','boot_state','--lib'],cargo)
     run('cpu',[sys.executable,'dross/stability/check_independent_cpu.py','--expected-branch',a.expected_branch,'--work','target/independent-cpu-final','--evidence',str(evidence/'cpu')])

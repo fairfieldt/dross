@@ -14,7 +14,7 @@ serve = "@gpu-{client}=client"
 client = "@gpu-{client}=gpu"
 vulkan-driver = "vulkan-radv"
 session = "@scanout=scanout %gpu-bus=6"
-launcher = "%gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6"
+launcher = "%gpu-backend=vulkan %gpu-bus=6"
 
 [base]
 channels = ["channel seat", "channel ethernet", "channel disk"]
@@ -23,14 +23,22 @@ drivers = ["start ethd serve 0000:0c:00.0 @ethernet=ethernet",
 session = "%offset=0"
 services = ["check busybox 0 cat /etc/dross-build.json"]
 netd = "%ip={ip} %prefix={prefix} %gateway={gateway}"
-# The volume keeps the source tree and QuakeSpasm's data at its root; Tailscale's state was in var/lib/tailscale.
-fsd = "%source-root=/src %assets-root=/quake %link=/.tailscale:/var/lib/tailscale"
+# The volume keeps the source tree at its root; Tailscale's state was in var/lib/tailscale.
+fsd = "%source-root=/src %link=/.tailscale:/var/lib/tailscale"
 # gpud brings the second GPU's display up before the session takes it.
 late = ["sleep 3000"]
-launcher = "%LD_LIBRARY_PATH=/usr/lib:/lib %LD_PRELOAD=/usr/lib/libgpud_drm.so %VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json %source-path=/disk/src %quake=/disk/quake %webb3={webb3}"
+launcher = "%LD_LIBRARY_PATH=/usr/lib:/lib %LD_PRELOAD=/usr/lib/libgpud_drm.so %VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json %source-path=/disk/src %webb3={webb3}"
 
 # trashcan on the second GPU's compute, answering on the network ({trashcan}: its line).
 [features.trashcan]
 channels = ["channel gpu0-trash", "channel gpu1-trash"]
 late = ["{trashcan}"]
 launcher = "%server={ip}:8000"
+
+# --browser-url: the page Browser opens instead of a blank one.
+[features.browser-url]
+launcher = "%browser-url={browser_url}"
+
+# --start browser with --browser-url: the page waits for the network.
+[features.browser-start]
+late = ["check /bin/busybox 0 sleep 10"]

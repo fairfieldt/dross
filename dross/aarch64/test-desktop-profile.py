@@ -49,8 +49,7 @@ class ProfileTests(unittest.TestCase):
         for token in ['require fsready 60000 7265616479', 'mount root /disk',
                       '@module/oscar-python=module/oscar-python', '@module/oscar-six=module/oscar-six',
                       '%files-root=/home', '%source-root=/home/src', '%source-path=/disk/home/src',
-                      '@module/en-words.txt=grant/oscar-scrawl/file/en-words.txt',
-                      '@module/webb3-ca=grant/oscar-webb3/ca', '%epoch=$boot-epoch',
+                      '%epoch=$boot-epoch',
                       '/disk/.tailscale', '%mobile=1', '%start=notepad', '%cutout=150x96', '%touch=1']:
             self.assertIn(token, config)
         self.assertNotIn('%cutout', phone_configuration(original, geometry('landscape')))

@@ -19,21 +19,18 @@ A platform declares the capabilities it gives programs (`provides`): `gpu`, `vul
 `files`, `camera`, `microphone`, `location`, `bluetooth` and `linux` (the Linux compatibility layer with a root). An app lists what it can't run without (`needs`), and what it uses when it's there and
 does without otherwise (`uses`): Quake plays silent without audio, Notepad edits without saving without files. An app
 whose needs a platform lacks, or that a platform doesn't ship for any other reason, has an exception under that platform
-with the reason. Without one, the catalog doesn't load. An exception may name a `substitute` that ships in the app's place
-until the reason is gone. Remove the exception when the reason is gone.
+with the reason. Without one, the catalog doesn't load. Nothing ships in the app's place. Remove the exception when the
+reason is gone.
 
 ## Checking a booted image
 
-The launcher logs the list it loads (`launcher: lists ...`), and what it leaves out for want of a GPU (`launcher: hides
-quake-wgpu (no GPU)`). `tools/app_catalog.py check-log PLATFORM LOG` compares that with the catalog; it accepts a hidden
-app only if the app needs a GPU.
+The launcher logs the list it loads (`launcher: lists ...`). `tools/app_catalog.py check-log PLATFORM LOG` compares that
+with the catalog.
 
 - AArch64, under HVF on an ARM Mac: `aarch64/run-desktop.py --headless DIR/image`, then `check-log aarch64` on its
   `serial.log`.
 - x86, under KVM: `desktop/ui-native/test-qemu.py --catalog DIR deck` (or `indite`) boots a `cargo xtask image` output's
   own launcher, list and programs on the CPU window server and runs the check.
-- x86 QEMU, under KVM: `desktop/tools/run-x86-vm.py DIR` boots a `cargo xtask image x86-vm` output and runs the
-  check on its serial log.
 - RISC-V, under QEMU on voyage (never TCG on a Mac): build with `cargo xtask image five --test`, boot
   `target/rv64-gl/desktop-test-bundle` with the image's `kernel.Image`, then `check-log five`.
 
@@ -54,16 +51,16 @@ The data goes in the same way everywhere:
 
 A launcher entry reaches its folder as `folder:NAME` (task #2056's launcher): that folder alone, created if missing.
 
+Files every app shares read-only come from the resource service, `oscar-resourced`, which init runs on every platform:
+the fonts, the one bundle of CA roots (`resources/ca/roots.pem`, Mozilla's, refreshed with `resources/ca/update.py`) and
+Scrawl's word list. An app reaches it as `resources`; each file is one read-only memory, so every app maps the same
+pages. A restarted service is found again through the app's view of it.
+
 These still read data another way, under `[transitional]` in the catalog. The list may only shrink:
 
 | What | How it reads data now |
 | --- | --- |
-| Quake wgpu | The `assets` service, from a separate root (x86 `/quake`, the Unmatched's quake-assets disk) |
-| Doom | The IWAD at `/freedoom1.wad` in the Linux root |
-| Scrawl | Its word list as boot-image Memory |
-| webb3, Lichess, Rag | Their CA roots as boot-image Memory |
-| Browser | Its CA roots and fonts as checked boot-image Memory |
-| Every app | The system fonts, from the launcher as boot-image Memory |
+| Doom on five | The IWAD at `/freedoom1.wad` in the Linux root, until five runs the desktop graph |
 
 ## The data disk
 
@@ -96,14 +93,15 @@ after the image was built runs, whatever commit it came from. Nothing is deleted
 ## What each platform ships
 
 From `tools/app_catalog.py table`. The platforms are `cargo xtask image`'s: `deck` (Steam Deck), `indite` (Mac Pro
-6,1), `five` (HiFive Unmatched), `aarch64` (QEMU virt and the OnePlus 6T), `x86-vm` (x86 QEMU, with no GPU for
-programs), `hallow` (M2 MacBook Air); and `phone`, the OnePlus touch shell (`phone/shell_image.py`, `aarch64/phone.py`), which carries native programs only until the phone has
-a root to ship to. A cell says how the
-app runs there: as a Dross program (`native`) or a Linux program (`linux`).
+6,1), `five` (HiFive Unmatched), `aarch64` (QEMU virt and the OnePlus 6T), `x86-vm`
+(x86 QEMU, with no GPU for programs), `hallow` (M2 MacBook Air); and `phone`, the
+OnePlus touch shell (`phone/shell_image.py`, `aarch64/phone.py`), whose image carries native programs only: its Linux
+root and Linux programs, the browser and Python are on its disk (the catalog's `disk`, put there by `tools/ship.py
+--missing`). A cell says how the app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 
 | App | deck | indite | five | aarch64 | x86-vm | hallow | phone |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Terminal (`oscar-term`) | linux | linux | linux | linux | linux | linux | no |
+| Terminal (`oscar-term`) | linux | linux | linux | linux | linux | linux | linux |
 | Notepad (`oscar-notepad`) | native | native | native | native | native | native | native |
 | Scrawl (`oscar-scrawl`) | native | native | native | native | native | native | native |
 | Recorder (`oscar-recorder`) | native | native | native | native | native | native | native |
@@ -112,16 +110,16 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Lichess (`oscar-lichess`) | native | native | native | native | native | native | native |
 | webb3 (`oscar-webb3`) | native | native | native | native | native | native | native |
 | Rag (`oscar-rag`) | native | native | native | native | native | native | native |
-| Python (`oscar-python`) | native | native | native | native | native | native | no |
+| Python (`oscar-python`) | native | native | native | native | native | native | native |
 | Every Control (`oscar-controls`) | native | native | native | native | native | native | native |
 | GPS (`oscar-gps`) | native | native | native | native | native | native | native |
 | Settings (`oscar-settings`) | native | native | native | native | native | native | native |
 | Camera (`oscar-camera-view`) | native | native | native | native | native | native | native |
-| Doom (`oscar-doom`) | linux | linux | linux | linux | linux | linux | no |
-| Quake (`oscar-quake`) | native | native | oscar-quakegl (linux) | oscar-quakegl (linux) | no | native | no |
-| Quake wgpu (`oscar-quake-session`) | native | native | native | no | no | no | no |
-| Browser (`oscar-browser-window`) | no | no | no | with `--browser` | no | native | no |
+| Doom (`oscar-doom`) | linux | linux | linux | linux | linux | linux | linux |
+| Quake (`oscar-quake`) | native | native | no | no | no | native | no |
+| Browser (`oscar-browser-window`) | native | native | no | native | no | native | native |
 | Tray (`oscar-tray`) | native | native | no | native | native | native | no |
+| Resource service (`oscar-resourced`) | native | native | native | native | native | native | native |
 | Settings service (`oscar-settingsd`) | native | native | no | native | native | native | native |
 
 ## Before the catalog
@@ -136,7 +134,6 @@ What each image shipped at da36fa3e, the integration head this replaced. Each bu
 | Terminal, Doom | Linux | Linux | Linux | Linux |
 | Notepad, Scrawl, Six, Oscar, Lichess, webb3, Python, Every Control | native | native | native | native |
 | Quake | vkQuake (`oscar-quake`), Linux, RADV through gpud, no audio | QuakeSpasm (`oscar-quakegl`), Linux, r600 OpenGL | QuakeSpasm, softpipe | QuakeSpasm, softpipe, audio with `--audio` |
-| Quake wgpu | native, gpud Vulkan | native, GLES through oscar-wgpu-service | absent | absent (only in the native-GPU regression image) |
 | Browser | absent | absent | with `--browser`, on the CPU | with `--browser`, on the AGX with `--agx` |
 | Rag | absent | absent | absent | absent |
 | Tray | yes | absent | yes | yes |
@@ -144,4 +141,5 @@ What each image shipped at da36fa3e, the integration head this replaced. Each bu
 The catalog keeps what each platform could run and records why for everything else. Two things changed for the user:
 the M2 and AArch64 launchers now list from the catalog rather than the launcher's built-in list (the same apps; webb3's
 window is 960x680 as elsewhere, and Oscar's command is `oscar-chat` as elsewhere), and Quake is named "Quake" everywhere,
-with an audio stream where the platform has audio.
+with an audio stream where the platform has audio. QuakeSpasm and a second, wgpu Quake have since been retired: vkQuake is
+the one Quake.

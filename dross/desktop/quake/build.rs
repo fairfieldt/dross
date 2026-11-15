@@ -175,15 +175,13 @@ fn main() {
     println!("cargo:rerun-if-changed=platform");
     println!("cargo:rerun-if-changed={ROOT}");
     println!("cargo:rerun-if-env-changed=OSCAR_VULKAN_HEADERS");
-    println!("cargo:rerun-if-env-changed=OSCAR_VULKAN_LIBRARY");
     if env::var_os("CARGO_FEATURE_ENGINE").is_none() {
         return;
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    // Native: the native C runtime, and the Vulkan driver module the platform grants (dross-native-vulkan), no loader.
-    let native = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("dross");
-    let headers = env::var("OSCAR_VULKAN_HEADERS").expect("Build this with build-musl.sh or desktop/gpu/build-m2.py --quake");
-    let vulkan = (!native).then(|| env::var("OSCAR_VULKAN_LIBRARY").expect("Build this with build-musl.sh"));
+    // The native C runtime, and the Vulkan driver module the platform grants (dross-native-vulkan), no loader.
+    assert_eq!(env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("dross"), "the engine is a native program: build it with build-native.py");
+    let headers = env::var("OSCAR_VULKAN_HEADERS").expect("Build this with build-native.py");
 
     let shaders_out = out.join("shaders");
     fs::create_dir_all(&shaders_out).unwrap();
@@ -219,10 +217,8 @@ fn main() {
         .flag("-fno-common")
         .flag("-fno-omit-frame-pointer")
         .flag("-fno-sanitize=undefined");
-    if native {
-        native_compiler(&mut build, &out);
-        build.flag("-include").flag("platform/native.h").file("platform/native.c");
-    }
+    native_compiler(&mut build, &out);
+    build.flag("-include").flag("platform/native.h").file("platform/native.c");
     for source in SOURCES {
         build.file(format!("{quake}/{source}.c"));
     }
@@ -231,9 +227,6 @@ fn main() {
         build.file(code);
     }
     build.compile("vkquake");
-    if let Some(vulkan) = vulkan {
-        println!("cargo:rustc-link-arg-bins={vulkan}");
-    }
 }
 
 /// C for the native target goes through the SDK's compiler (toolchain/mesa/compiler.py): musl's headers for types,

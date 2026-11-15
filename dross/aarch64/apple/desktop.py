@@ -104,7 +104,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     launcher = next((line for line in base.splitlines() if line.split()[1:2] == ['oscar-launcher']), '')
     # The browser's checked asset grants come from the base's launcher line. Whether the base carries the browser at all
     # is main's check (carries: its own module or in the launcher's programs pack), not this line's words.
-    extra = ' '.join(word for word in launcher.split() if word.startswith(('@module/tls-roots.pem=', '@module/NotoSans-', '%asset-', '%font-')))
+    extra = ' '.join(word for word in launcher.split() if word.startswith(('%asset-', '%font-')))
     chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, browser_url,
                                          wifi_check, dcp, screenshot_port, vkcheck, observe, mic_check,
                                          quake_demo, wifi_netd, soak_minutes, lid_suspend, mic_restart,
@@ -246,7 +246,7 @@ def main():
         if payload[:4] == b'\x7fELF':
             if payload[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', payload, 18)[0] != 183:
                 parser.error(f'{name}: expected AArch64 ELF')
-            # QuakeGL uses the Unix dynamic interpreter and is already stripped; preserve it unchanged.
+            # A Linux program uses the Unix dynamic interpreter and is already stripped; preserve it unchanged.
             if struct.unpack_from('<H', payload, 16)[0] == 2:
                 payload = compact(payload)
         elif name == desktop_graph.PROGRAMS_PACK:
@@ -260,7 +260,7 @@ def main():
     # Every hallow image carries the whole catalog: a base built without the browser is refused, not shipped short.
     if not carries(modules, 'oscar-browser-window'):
         parser.error('The base desktop has no browser: every hallow image carries the whole catalog. Build the base with '
-                     '--browser ELF --browser-roots PEM (cargo xtask image hallow does).')
+                     '--browser ELF (cargo xtask image hallow does).')
     native = ROOT / 'target/aarch64-unknown-none/release'
     services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd', 'apple-agxd']
                 # The internal SSD's owner too: every image has the system disk (Wi-Fi's networks, Tailscale's state).
@@ -298,10 +298,6 @@ def main():
             target = directory / 'tls-download-check'
             target.write_bytes(compact((ROOT / 'desktop/target/aarch64-unknown-none/release/tls-download-check').read_bytes()))
             modules['tls-download-check'] = target
-            # proof.ovh.net's roots (ISRG Root X1/X2).
-            target = directory / 'tls-roots.pem'
-            target.write_bytes((ROOT / 'desktop/webb3/ca/roots.pem').read_bytes())
-            modules['tls-roots.pem'] = target
     if args.audio:
         subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                         '--config', 'profile.release.debug=0', '-p', 'apple-audio', '--features', 'native,feedback-native',
@@ -352,7 +348,6 @@ def main():
         target = directory / 'dross-speaker-model'
         target.write_bytes(compact(args.audio.read_bytes()))
         modules['dross-speaker-model'] = target
-    modules.pop('oscar-quakegl', None)
     # The catalog's list for this image, with the AGX owner: Quake is the native one (desktop/oscar/catalog.toml).
     listing = out / 'apps.conf'
     listing.write_bytes(app_catalog.apps_conf('hallow', {'agx', 'browser'}))
