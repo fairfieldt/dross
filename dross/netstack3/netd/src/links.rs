@@ -9,7 +9,7 @@ use dross_rt::{
     owned::{self, OwnedHandle},
     sys,
 };
-use oscar_ip_link::{MAX_PACKET, Message, State, decode, encode};
+use oscar_ip_link::{MAX_COALESCED, MAX_PACKET, Message, State, decode, encode};
 use oscar_netstack3_engine::{Error as NetError, Family, IpEndpoint, LinkAddress, Output};
 
 const MAX_CONFIGS: usize = 8;
@@ -45,6 +45,8 @@ pub struct Tun {
     tx: VecDeque<(u8, Vec<u8>)>,
     pub dropped: u64,
     wait: Option<crate::wait::Registration>,
+    /// Where messages from the driver are read: one may be a Coalesced packet of up to 64 KiB.
+    rx: Vec<u8>,
 }
 pub struct Config {
     endpoint: OwnedHandle,
@@ -129,6 +131,12 @@ pub fn admit_tun(d: &mut Daemon, mut m: Message0) -> Result<(), Error> {
         let _ = answer(-EEXIST);
         return Ok(());
     }
+    let mut buffer = Vec::new();
+    if buffer.try_reserve_exact(MAX_COALESCED).is_err() {
+        let _ = answer(-12);
+        return Ok(());
+    }
+    buffer.resize(MAX_COALESCED, 0);
     let slot = match d.engine.tun_add(mtu) {
         Ok(slot) => slot,
         Err(e) => {
@@ -151,6 +159,7 @@ pub fn admit_tun(d: &mut Daemon, mut m: Message0) -> Result<(), Error> {
         tx: VecDeque::new(),
         dropped: 0,
         wait: None,
+        rx: buffer,
     });
     Ok(())
 }
@@ -172,11 +181,16 @@ impl Tun {
     }
     /// Reads what the driver sent and sends what the stack has for it. Err ends the link.
     fn service(&mut self, engine: &mut oscar_netstack3_engine::Engine) -> Result<bool, Error> {
+        let mut rx = core::mem::take(&mut self.rx);
+        let result = self.service_with(engine, &mut rx);
+        self.rx = rx;
+        result
+    }
+    fn service_with(&mut self, engine: &mut oscar_netstack3_engine::Engine, bytes: &mut [u8]) -> Result<bool, Error> {
         let mut more = false;
-        let mut bytes = [0u8; MAX_PACKET];
         for i in 0..QUEUE {
             let mut handles = [Handle(0); 4];
-            match sys::channel_read(self.channel.as_handle().as_raw(), &mut bytes, &mut handles, 0) {
+            match sys::channel_read(self.channel.as_handle().as_raw(), bytes, &mut handles, 0) {
                 Ok((n, nh)) => {
                     for h in &handles[..nh] {
                         let _ = sys::close(*h);
@@ -202,6 +216,12 @@ impl Tun {
                             Message::Packet { family, bytes, .. } => {
                                 let family = if family == 4 { Family::Ipv4 } else { Family::Ipv6 };
                                 if engine.tun_receive(self.slot, family, bytes).is_err() {
+                                    self.dropped += 1;
+                                }
+                            }
+                            Message::Coalesced { family, segment, bytes, .. } => {
+                                let family = if family == 4 { Family::Ipv4 } else { Family::Ipv6 };
+                                if engine.tun_receive_coalesced(self.slot, family, bytes, segment).is_err() {
                                     self.dropped += 1;
                                 }
                             }

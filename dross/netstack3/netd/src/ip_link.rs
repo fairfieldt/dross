@@ -59,7 +59,8 @@ impl IpLink {
                                     self.dropped_rx = self.dropped_rx.saturating_add(1);
                                 }
                             }
-                            Message::Info(_) => return Err(Error::InvalidArgs),
+                            // Only a TUN driver joins segments; a modem's link doesn't.
+                            Message::Info(_) | Message::Coalesced { .. } => return Err(Error::InvalidArgs),
                         }
                     }
                     self.dropped_rx = self.dropped_rx.saturating_add(self.state.dropped);
