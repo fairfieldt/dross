@@ -794,3 +794,38 @@ fn binding_reads_the_table_through_the_controller() {
     controller.hw.0.borrow_mut().disk[BLOCK] ^= 1;
     assert_eq!(bind(&mut controller, &partition::guid(DATA).unwrap()), Err(BindError::Table(partition::Error::NoTable)));
 }
+
+#[test]
+fn a_running_ans2_controller_is_handed_over_and_goes_on() {
+    let mut controller = apple_running();
+    // Some commands first, so the queues are mid-way and the phase may have turned.
+    for round in 0..40u64 {
+        fill(&controller, 2 * PAGE, round as u8);
+        controller.write(round * 16, 16).unwrap();
+    }
+    let words = controller.hand_over().expect("a running controller hands over");
+    let Controller { hw, control, window: win, .. } = controller;
+    let admin_before = hw.0.borrow().admin_opcodes.len();
+    // SAFETY: the same memory, still kept for the test's life.
+    let mut next = unsafe { Controller::resume(hw, control, win, true, &words) }.expect("the next run takes it");
+    // Nothing was written to the controller to take it over, and it reads what the earlier run wrote.
+    assert_eq!(next.hw.0.borrow().admin_opcodes.len(), admin_before);
+    for round in 0..40u64 {
+        next.read(round * 16, 16).unwrap();
+        assert!(window(&next, 2 * PAGE).iter().enumerate().all(|(at, &b)| b == (at ^ (at >> 8) ^ (at >> 16)) as u8 ^ round as u8));
+    }
+    assert!(next.stop().clean);
+}
+
+#[test]
+fn a_controller_that_is_not_running_hands_nothing_over() {
+    let controller = controller(fake());
+    assert!(controller.hand_over().is_none());
+    let running = apple_running();
+    let mut words = running.hand_over().unwrap();
+    // Another build's layout, or a different kind of controller, is refused.
+    words[0] += 1;
+    let Controller { hw, control, window: win, .. } = running;
+    // SAFETY: as above.
+    assert!(unsafe { Controller::resume(hw, control, win, true, &words) }.is_none());
+}
