@@ -246,6 +246,7 @@ fn read_discovery(path: Option<&Path>) -> Result<Option<Vec<u8>>> {
     { Ok(path.map(std::fs::read).transpose()?) }
 }
 
+#[cfg(any(target_os = "linux", target_os = "dross"))]
 fn run_init(address: &str, firmware_dir: &str, discovery: Option<&Path>) -> Result<()> {
     use std::sync::Arc;
     use std::time::{Duration, Instant};

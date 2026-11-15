@@ -7,7 +7,10 @@ interface an IPv4 address, which nothing waits for.
 
 Needs no administrator rights and changes no settings. Run it before the boot, beside usb_console.py:
 
-    python3 dross/phone/usb_host.py --key target/IMAGE/phone-client --out results/.../usb/network-N.json
+    python3 dross/phone/usb_host.py --key ~/.config/dross/oneplus-6t/phone-client --out results/.../usb/network-N.json
+
+The key is the one the Mac keeps for that phone (~/.config/dross/oneplus-6 for the 6), or a loopback check image's
+own (its --out/phone-client).
 
 With --shell (a dev session image) it prints the ssh command and opens an interactive shell on the phone instead of
 the scripted session; the shell ends when you leave it or when the phone's session ends.
@@ -32,9 +35,39 @@ from pathlib import Path
 VENDOR = 0x1209
 PRODUCT = 0x0003
 PHONE_IP = '169.254.64.2'
-# EUI-64 of the phone's 02:64:72:6f:73:73 (descriptors.rs DEVICE_MAC), as netd forms its link-local address.
-PHONE_IP6 = 'fe80::64:72ff:fe6f:7373'
-HOST_MAC = '06:64:72:6f:73:73'
+
+
+def phone_mac(host_mac):
+    """The phone's own MAC from the one the Mac's interface was given: dwc3d sets the host's to the phone's with bit 0x04
+    of the first byte added (descriptors.rs `Macs`), and derives both from the phone's serial number, so each phone has
+    its own. None for an address that isn't such a pair's host side."""
+    try:
+        octets = [int(part, 16) for part in host_mac.split(':')]
+    except (AttributeError, ValueError):
+        return None
+    if len(octets) != 6 or octets[0] & 0x07 != 0x06:
+        return None
+    octets[0] &= ~0x04
+    return ':'.join(f'{b:02x}' for b in octets)
+
+
+def link_local(mac):
+    """The IPv6 link-local address netd forms from a MAC (EUI-64, the universal/local bit flipped)."""
+    b = [int(part, 16) for part in mac.split(':')]
+    words = [(b[0] ^ 0x02) << 8 | b[1], b[2] << 8 | 0xff, 0xfe << 8 | b[3], b[4] << 8 | b[5]]
+    return 'fe80::' + ':'.join(f'{w:x}' for w in words)
+
+
+def phone_ip6(host_mac):
+    """The phone's link-local address behind the interface whose MAC is `host_mac`, or None."""
+    mac = phone_mac(host_mac)
+    return link_local(mac) if mac else None
+
+
+def phone_address(name, runner=None):
+    """The phone's link-local address behind interface `name`, from the interface's own MAC (`ifconfig`), or None."""
+    status, text = (runner or run)(['ifconfig', name], 5)
+    return phone_ip6(interface_state(text)['ether']) if status == 0 else None
 KEPT = ['idVendor', 'idProduct', 'Device Speed', 'locationID', 'USB Product Name', 'USB Serial Number']
 
 
@@ -115,7 +148,7 @@ def ssh_command(key, target, name, *extra):
 def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sleep, shell=subprocess.call):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', type=Path, required=True, help='new JSON record')
-    p.add_argument('--key', type=Path, required=True, help="the image's phone-client key")
+    p.add_argument('--key', type=Path, required=True, help="root's key: ~/.config/dross/oneplus-6{,t}/phone-client, or a check image's own")
     p.add_argument('--wait', type=float, default=180, help='seconds to wait for the device')
     p.add_argument('--hold', type=float, default=60, help='seconds to keep the ssh session open')
     p.add_argument('--every', type=float, default=5, help='seconds between commands in the session')
@@ -133,7 +166,7 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         p.error(f'{out} exists; give a new name')
     began = now()
     stamp = lambda: round(now() - began, 3)
-    record = {'vendor': f'{VENDOR:04x}', 'product': f'{PRODUCT:04x}', 'phone_ip': PHONE_IP, 'phone_ip6': PHONE_IP6,
+    record = {'vendor': f'{VENDOR:04x}', 'product': f'{PRODUCT:04x}', 'phone_ip': PHONE_IP,
               'started_unix': time.time(), 'events': []}
     lock = threading.Lock()
 
@@ -217,13 +250,17 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         # If netd's address isn't the EUI-64 one, all-nodes still finds it: any reply from an address that isn't ours.
         tries = 0
         while not gone.is_set() and now() < link['until']:
-            target = PHONE_IP6 if tries % 2 == 0 else 'ff02::1'
+            # The phone's address follows from the interface's MAC; if that can't be read yet, all-nodes finds it.
+            expected = phone_address(link['name'], runner)
+            if expected:
+                record['phone_ip6'] = expected
+            target = expected if tries % 2 == 0 and expected else 'ff02::1'
             tries += 1
             status, text = runner(['ping6', '-c', '2', f'{target}%{link["name"]}'], 5)
             others = set(re.findall(r'bytes from (fe80::[0-9a-f:]+)', text)) - own
-            if status == 0 and (target == PHONE_IP6 or others):
+            if status == 0 and (target == expected or others):
                 results['ping6'] = text
-                phone = PHONE_IP6 if target == PHONE_IP6 else sorted(others)[0]
+                phone = expected if target == expected else sorted(others)[0]
                 note('ping6 replied', target=target, phone=phone)
                 results['phone'] = phone
                 if not a.shell:
@@ -300,14 +337,14 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         for worker in workers:
             worker.join(timeout=10)
         record.update(first_active_s=first['active'], first_inet_s=first['inet'], traffic=traffic, ping6=results['ping6'],
-                      shell_status=status, ether_matches=record.get('ether') == HOST_MAC)
+                      shell_status=status, ether_matches=phone_mac(record.get('ether')) is not None)
         return finish(0, f'interactive shell ended with status {status}')
     gone.set()
     for worker in workers + session:
         worker.join(timeout=a.hold + 40)
     record.update(first_active_s=first['active'], first_inet_s=first['inet'], traffic=traffic,
                   ping6=results['ping6'], ssh=results['ssh'], ssh_partial=results['ssh_partial'],
-                  ether_matches=record.get('ether') == HOST_MAC)
+                  ether_matches=phone_mac(record.get('ether')) is not None)
     if results['ssh']:
         return finish(0, f'ssh session of {a.hold:g} s ran on the phone')
     if results['ping6']:

@@ -70,8 +70,9 @@ def in_order(text, markers):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--image', type=Path, required=True, help="the running image's directory: its phone-client key "
-                   'and NAME.elf builds')
+    p.add_argument('--image', type=Path, required=True, help="the running image's directory: its NAME.elf builds")
+    p.add_argument('--key', type=Path, default=Path.home() / '.config/dross/oneplus-6t/phone-client',
+                   help="root's key on the phone (default the 6T's; ~/.config/dross/oneplus-6/phone-client for the 6)")
     p.add_argument('--serial', help='the phone, by its USB serial string (with two phones attached)')
     p.add_argument('--out', type=Path, required=True, help='new directory for the record and the console text')
     p.add_argument('--only', choices=['services', 'dwc3d'], help='only these steps')
@@ -79,7 +80,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    key = (a.image / 'phone-client').resolve()
+    key = a.key.expanduser().resolve()
     console_log = out / 'console.log'
     # The stream, from before the first step to the end; only this child is ever stopped.
     console = subprocess.Popen([sys.executable, str(CONSOLE), '--out', str(console_log), '--rejoin', '120', '--read', '3600',
@@ -94,7 +95,8 @@ def main(argv=None):
 
         def host():
             found = usb_host.find(usb_host.listing(usb_host.ioreg) or [], a.serial)
-            return f'{usb_host.PHONE_IP6}%{found[1][0]}' if found and found[1] else None
+            address = usb_host.phone_address(found[1][0]) if found and found[1] else None
+            return f'{address}%{found[1][0]}' if address else None
 
         def ssh(command, timeout=120):
             target = host()

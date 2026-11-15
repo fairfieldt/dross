@@ -610,6 +610,16 @@ fn report_activity(activity: Option<Handle>, sent: &mut u64) {
     }
 }
 
+/// A touch frame's time from its driver's report (`TouchFrame::time`) to this read of the seat, a log line per
+/// window of frames (oscar_desktop::latency; dross/phone/touch_latency.py reads them).
+fn note_touch(samples: &mut oscar_desktop::latency::Samples, input: &Input) {
+    if let Input::TouchFrame { time, cancel: false, .. } = *input
+        && let Some(s) = samples.add(time, sys::clock())
+    {
+        dross_rt::println!("windowd: touch report-to-seat us p50 {} p95 {} max {} over {} frames", s.p50, s.p95, s.max, s.frames);
+    }
+}
+
 // How many seat messages one loop reads. Enough that a fast mouse can't outrun it.
 const SEAT_BATCH: usize = 256;
 
@@ -1225,6 +1235,7 @@ fn run_common(
     // The power coordinator's channel for the display's idle policy: "used" when input arrives, at most once a second.
     let activity = b.handle("activity");
     let mut activity_sent = 0u64;
+    let mut touch_latency = oscar_desktop::latency::Samples::default();
     loop {
         match read(control, &mut bytes, 0) {
             Err(e) if idle(e) => {}
@@ -1241,6 +1252,7 @@ fn run_common(
                 let Some(input) = thread.queue.lock().pop_front() else {
                     break;
                 };
+                note_touch(&mut touch_latency, &input);
                 if repeat.observe(&input, sys::clock()) {
                     seat.push(scale_input(input, scale), |input| {
                         queue(&mut connections, server.input(input))
@@ -1253,6 +1265,9 @@ fn run_common(
                 match read(input, &mut bytes, 0) {
                     Ok(n) => match Packet::decode(&bytes[..n]).map_err(|_| NotInput).and_then(|p| pointer.input(p.message)) {
                         Ok(input) => {
+                            if let Some(input) = &input {
+                                note_touch(&mut touch_latency, input);
+                            }
                             if let Some(input) = input.filter(|input| repeat.observe(input, sys::clock())) {
                                 seat.push(scale_input(input, scale), |input| {
                                     queue(&mut connections, server.input(input))

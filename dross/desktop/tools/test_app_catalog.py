@@ -76,10 +76,7 @@ class Catalog(unittest.TestCase):
         body = body[:body.index('\n}\n')]
         named = set(re.findall(r'"([a-z0-9-]+)"', body.split('match o.platform')[1])) - {'--check', '--bench', '--s3-cycles'}
         platforms = app_catalog.load()['platforms']
-        self.assertEqual(named, {name for name, spec in platforms.items() if not spec.get('image')})
-        for name, spec in platforms.items():
-            if spec.get('image'):
-                self.assertTrue((DROSS / spec['builder']).is_file())
+        self.assertEqual(named, set(platforms))
 
     def test_every_platform_ships_every_app_or_says_why(self):
         catalog = app_catalog.load()
@@ -160,10 +157,25 @@ class Catalog(unittest.TestCase):
         del modules['oscar-browser-window']
         self.assertIn('missing program oscar-browser-window', app_catalog.check('hallow', modules))
 
-    def test_browser_ships_with_its_input_elsewhere(self):
-        self.assertNotIn('browser', [e.id for e in app_catalog.platform('aarch64').entries])
-        self.assertIn('browser', [e.id for e in app_catalog.platform('aarch64', {'browser'}).entries])
-        self.assertNotIn('browser', [e.id for e in app_catalog.platform('deck', {'browser'}).entries])
+    def test_phone_keeps_the_browser_on_its_disk(self):
+        phone = app_catalog.platform('phone')
+        # The browser and the helper only it uses, Python and its terminal, and with the Linux root on the disk every
+        # Linux program; its image lists the apps but carries none of them.
+        self.assertEqual(phone.disk_programs, {'oscar-browser-window', 'oscar-native-supervisor', 'oscar-python',
+                                               'oscar-terminal', 'oscar-term', 'oscar-doom', 'six-run'})
+        self.assertTrue(phone.linux_on_disk)
+        self.assertIn('oscar-six', app_catalog.image_apps('phone')[1])
+        listed, carried = app_catalog.image_apps('phone')
+        self.assertIn('oscar-browser-window', listed)
+        self.assertFalse(phone.disk_programs & set(carried))
+        self.assertEqual(app_catalog.platform('hallow').disk_programs, set())
+
+    def test_browser_is_no_build_option(self):
+        # Every image builder takes the browser as a required input (browser_input.py); no input brings it in.
+        for name in ['aarch64', 'hallow', 'phone']:
+            self.assertIn('browser', [e.id for e in app_catalog.platform(name).entries])
+        for spec in app_catalog.load()['platforms'].values():
+            self.assertNotIn('unless', spec.get('exceptions', {}).get('browser', {}))
 
 
 class Validation(unittest.TestCase):
@@ -171,6 +183,15 @@ class Validation(unittest.TestCase):
         catalog = copy.deepcopy(app_catalog.load())
         change(catalog)
         return app_catalog.validate(catalog)
+
+    def test_disk_names_shipped_apps(self):
+        self.assertTrue(self.mutate(lambda c: c['platforms']['phone'].update(disk=['nothing'])))
+        self.assertTrue(self.mutate(lambda c: c['platforms']['phone'].update(disk=['quake'])))
+        # The Linux root goes on the disk only where Linux programs run.
+        self.assertTrue(self.mutate(lambda c: c['platforms']['hallow'].update(provides=['files'], disk=['linux-root'],
+                                                                               exceptions={})))
+        self.assertTrue(any('does not provide linux' in p for p in self.mutate(
+            lambda c: c['platforms']['phone'].update(provides=['files', 'touch']))))
 
     def test_valid(self):
         self.assertEqual(self.mutate(lambda c: None), [])
@@ -188,7 +209,7 @@ class Validation(unittest.TestCase):
     def test_unknown_names(self):
         for change in [lambda c: c['apps']['doom'].update(needs=['smell']),
                        lambda c: c['apps']['doom'].update(reach=['teleport']),
-                       lambda c: c['platforms']['deck']['exceptions'].update(nothing={'reason': 'x' * 30}),
+                       lambda c: c['platforms']['deck'].setdefault('exceptions', {}).update(nothing={'reason': 'x' * 30}),
                        lambda c: c['platforms']['five']['exceptions']['quake'].update(instead='oscar-quake'),
                        lambda c: c['apps']['doom']['on'] if False else c['apps']['doom'].update(on={'x86_64': {'size': '1x1'}})]:
             self.assertTrue(self.mutate(change))
@@ -218,7 +239,10 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
         self.assertIn('oscar-gps', table)
         self.assertIn('--bin', table['oscar-webb3'][0])
         self.assertIn('aarch64-unknown-none', table['oscar-webb3'][0])
-        self.assertIn('oscar-python', unbuilt)
+        # Scripts that build from this tree alone run as their recipes, for the phone's disk.
+        self.assertEqual(table['oscar-python'][0].command[-2:], ['user/python/build.py', 'aarch64'])
+        self.assertEqual(table['oscar-doom'][0].environment, {'DROSS_LINUX_ARCH': 'aarch64'})
+        self.assertEqual(set(unbuilt), {'oscar-browser-window'})
         # Native Quake, one binary per architecture: ship.py runs its build script told the architecture.
         self.assertEqual(table['oscar-quake'][0][1:], ('--arch', 'aarch64'))
         x86, _ = app_catalog.ship_programs('x86_64')
@@ -226,17 +250,17 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
 
     def test_phone_images_carry_native_apps_and_the_list(self):
         import ship
-        listed, recipes, grants, environment = ship.image_apps('aarch64')
+        listed, recipes, grants, environment = ship.image_apps('phone')
         self.assertEqual(listed, [e.program for e in app_catalog.platform('phone').entries if e.listed])
         self.assertIn('oscar-gps', listed)
-        self.assertNotIn('six-run', recipes)  # Six's Linux helper: the phone has no Linux root
+        self.assertNotIn('six-run', recipes)  # Six's Linux helper: on the phone's disk, with its Linux root
         self.assertEqual(grants['apps.conf'][1], 'apps')
         self.assertEqual(grants['apps.conf'][0].read_bytes(), app_catalog.apps_conf('phone'))
         self.assertIn('CC_aarch64_unknown_none', environment)
 
     def test_linux_apps_need_linux(self):
         catalog = copy.deepcopy(app_catalog.load())
-        del catalog['platforms']['phone']['exceptions']['doom']
+        catalog['platforms']['aarch64']['provides'].remove('linux')
         self.assertTrue(any('doom needs linux' in p for p in app_catalog.validate(catalog)))
 
     def test_ship_table_builds_before_it_takes(self):
@@ -249,7 +273,7 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
         import ship
         # Besides the apps, the machine's Vulkan driver module (toolchain/driver-module).
         apps = {name for name in ship.PROGRAMS if not name.startswith('vulkan-')}
-        self.assertEqual(apps, app_catalog.platform('indite').programs - {'oscar-browser-window'})
+        self.assertEqual(apps, app_catalog.platform('indite').programs)
 
 
 # What may still read data outside the file service. Remove a name when its app moves; never add one.
@@ -393,7 +417,8 @@ class Ship(unittest.TestCase):
     def test_a_linux_root_carries_the_catalogs_tools(self):
         self.assertIn('usr/bin/curl', app_catalog.tool_places('deck'))
         self.assertEqual(app_catalog.tool_places('aarch64')['usr/bin/ping'], 'netbox')
-        self.assertEqual(app_catalog.tool_places('phone'), {})
+        # The phone's root is on its disk, with the tools: its image's root needn't carry them.
+        self.assertIn('usr/bin/curl', app_catalog.tool_places('phone'))
         modules = image('aarch64')
         modules['rootfs.tar'] = root(['oscar', 'etc/dross-platform'])
         self.assertIn('the root lacks the tool /usr/bin/curl', app_catalog.check('aarch64', modules))

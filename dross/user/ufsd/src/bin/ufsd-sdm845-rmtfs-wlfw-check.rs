@@ -21,7 +21,7 @@ fn main(handle: Handle) -> i32 {
         Ok(v) => v,
         Err(_) => return 1,
     };
-    let (Some(inputs), Some(power)) = (Inputs::from_boot(&boot), boot.handle("resource/qcom-ufs-power")) else {
+    let (Some(inputs), Some(grant), Some(power)) = (Inputs::from_boot(&boot), rfsa::publisher(&boot), boot.handle("resource/qcom-ufs-power")) else {
         return 1;
     };
     let staging = match NvStaging::allocate_native() {
@@ -40,7 +40,7 @@ fn main(handle: Handle) -> i32 {
         Ok(v) => v,
         Err(_) => return 1,
     };
-    let Some(started) = rfsa::start(&inputs, staging, lease, registers, &mut space, retain_until_reset) else {
+    let Some(started) = rfsa::start(&inputs, grant, staging, lease, registers, &mut space, retain_until_reset) else {
         return 1;
     };
     // An image made by tools/wifi-key-image.py carries the network key module.

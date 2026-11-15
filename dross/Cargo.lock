@@ -500,8 +500,6 @@ dependencies = [
  "dma-memory",
  "dross-rt",
  "oscar-ethernet",
- "pmi8998-battery",
- "ufsd",
 ]
 
 [[package]]
@@ -772,10 +770,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pmi8998-battery"
-version = "0.1.0"
-
-[[package]]
 name = "pmm"
 version = "0.1.0"
 
@@ -884,6 +878,16 @@ version = "0.1.0"
 [[package]]
 name = "qcom-tlmm"
 version = "0.1.0"
+
+[[package]]
+name = "qcom-touchd"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-desktop",
+ "qcom-geni",
+]
 
 [[package]]
 name = "quote"

@@ -8,6 +8,7 @@
 //!
 //! PCI uses QEMU's UFS model. On SDM845, powered MMIO and scoped SMMU grants
 //! select inherited takeover only; no failed takeover falls back to a PHY reset.
+//! With `storage-admin` it is the phones' storage service instead (src/phone.rs).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -79,6 +80,11 @@ fn sdm845_controller(boot: &Bootstrap) -> Result<(Driver, Handle), StartError> {
 
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("ufsd bootstrap");
+    // The phones' storage service (src/phone.rs): the broker names it serves instead of one partition on `block`.
+    #[cfg(target_arch = "aarch64")]
+    if b.handle("storage-admin").is_some() {
+        return ufsd::phone::run(b);
+    }
     let selection = match Selection::from_values(
         b.value("lun"),
         b.value("partition"),

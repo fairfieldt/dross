@@ -16,7 +16,7 @@ from pack import pack
 import stage_unix
 U = D / 'unix/target/aarch64'
 N = Path(sys.argv[2])
-stage_unix.stage(U, work)
+stage_unix.stage(U, work, check_keys=True)
 conf = '''channel netready
 channel tcp6
 channel tcp6c

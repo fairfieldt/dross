@@ -33,12 +33,6 @@ fn main(boot: Handle) -> i32 {
         }
         told = sys::channel_write(done, said, &[]).is_ok();
     }
-    if dwc3d::native::retain_until_reset() {
-        println!("dwc3d: retaining the UFS check's DMA ownership until reset");
-        loop {
-            sys::yield_now()
-        }
-    }
     // In normal use a run that has told init to restart the phone waits for it here, so init does not start another
     // run meanwhile. A first run that failed leaves the phone running without a console, as before init restarted the
     // driver: it waits here too rather than exiting, so init does not start it again and again. A stop or a shipped

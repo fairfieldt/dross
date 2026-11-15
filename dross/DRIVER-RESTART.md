@@ -324,13 +324,19 @@ as they are.
 ### Phones (OnePlus 6/6T, branches oscar/phone-shell, phone/gpu-shell)
 
 Services in normal images: phone-buttonsd, oscar-phone-status, btd (phone/driver-restart), dwc3d
-(phone/driver-restart-2). The UFS, USB and BT power leases and the key sources' "armed" flags follow their
-grant to the next run. The Apps/UFS and USB SMMU domains pass to the next holder as above. Normal-use images carry no probe
-watchdog: the guard's own `*_used` flags apply only to probe images, except the WLAN start's (phone/WATCHDOG.md,
-"Normal use"). The owners' own once-per-boot flags (MSS start, WLAN start, RMTFS, PAS slot) stay: TZ starts that
-hardware once. Still to do: ufsd taking UFS from phone-modemd, with the Apps/UFS domain's handover; qcom-touchd
-in userland as a service; fsd. Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno (adrenod). None of this
-has run on a phone yet. Owner: #2020.
+(phone/driver-restart-2), qcom-touchd (phone/touchd-userland). The UFS, USB, BT and touch power leases and the key
+sources' "armed" flags follow their grant to the next run. The Apps/UFS and USB SMMU domains pass to the next holder
+as above. qcom-touchd: the kernel grants power profile 4 (clocks and rails only), I2C12's registers, the touch
+interrupt (pin 125 through the kernel's TLMM cascade) and the five touch pins; each run starts the sensor from reset
+and writes the seat itself, sending a cancel first (driver/qcom-geni/COLD-PROBE.md). Normal-use images carry no
+probe watchdog: the guard's own `*_used` flags apply only to probe images, except the WLAN start's
+(phone/WATCHDOG.md, "Normal use"). The owners' own once-per-boot flags (MSS start, WLAN start, RMTFS, PAS slot)
+stay: TZ starts that hardware once. ufsd (phone/ufsd) is the one owner of UFS, a service: on stop it flushes the disk
+and leaves both lists stopped and both doorbells clear, and the next run takes the Apps/UFS domain. fsd connects
+again through the broker and remounts; phone-modemd reads the modem partition through it and connects again if it
+restarts mid-read; boot-slots asks it to mark the booted slot. Still to do: leases that follow the handle and no
+guard in normal images (Phase 4.1). Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno (adrenod).
+None of this has run on a phone yet. Owner: #2020.
 
 ## Adoption list
 
