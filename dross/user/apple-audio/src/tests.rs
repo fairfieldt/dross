@@ -666,3 +666,13 @@ fn tip_sense_setup_disconnects_bias_first_and_touches_only_tip_fields() {
         [(0x18, 0x12, 0xf3), (0x14, 0x77, 0x02), (0x14, 0x73, 0xc0), (0x12, 0x83, 0x40 | 0x80 | 0x08 | 0x03), (0x18, 0x02, 0x09)]
     );
 }
+
+/// The kernel's hardware capsule states the clocks this driver runs the buses at, and `from_bootstrap`
+/// refuses one that differs: a change on one side alone leaves the speakers off (hallow, e4045c80e).
+#[test]
+fn the_kernel_capsule_states_these_bus_clocks() {
+    let kernel = include_str!("../../../kernel/src/platform/aarch64/audio.rs");
+    for (name, hz) in [("ref-clock-hz", crate::REF_CLOCK_HZ), ("bus-clock-hz", crate::BUS_CLOCK_HZ)] {
+        assert!(kernel.contains(&std::format!("\\n{name} {hz}\\n")), "kernel capsule {name} is not {hz}");
+    }
+}
