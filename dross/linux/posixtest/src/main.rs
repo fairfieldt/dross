@@ -97,7 +97,20 @@ fn partial_unmap() -> (bool, String) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     };
-    let baseline = charged();
+    // The checks before this one free memory that is still being retired when it starts, so a baseline read at once
+    // can include it, and the charge then ends below the baseline for good (12 of 1200 rounds on voyage). That memory
+    // is gone within about 1.2 ms, at the first sleep, in all of 600 rounds: take the baseline once the charge has
+    // held for 20 ms (results/soak-log-reader/partial-unmap-2034).
+    let baseline = {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let (mut last, mut since) = (charged(), std::time::Instant::now());
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let c = charged();
+            if c != last { (last, since) = (c, std::time::Instant::now()); }
+            if since.elapsed() >= std::time::Duration::from_millis(20) || std::time::Instant::now() >= until { break last; }
+        }
+    };
     let size = 16 * 4096;
     // SAFETY: checked anonymous mapping, then disjoint page-aligned unmaps.
     unsafe {
