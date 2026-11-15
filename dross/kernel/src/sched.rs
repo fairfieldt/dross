@@ -1115,7 +1115,12 @@ pub fn idle() -> ! {
         for due in [collection, partial].into_iter().flatten() {
             crate::platform::timer::arm_by(crate::time::ticks_at_ns(due));
         }
+        // A cluster performance state may drop after its CPUs stay halted for a while: wake to do it.
+        if let Some(due) = crate::platform::cpu_idle_enter() {
+            crate::platform::timer::arm_by(due);
+        }
         arch::idle_wait();
+        crate::platform::cpu_idle_exit();
         HALTED.fetch_and(!bit, Ordering::AcqRel);
     }
 }
