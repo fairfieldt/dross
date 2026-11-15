@@ -30,7 +30,7 @@ def launcher(module, **options):
 class SixBuilderTests(unittest.TestCase):
     def test_fsd_and_the_launcher_name_one_place(self):
         lines = desktop_lines(desktop, six=True)
-        fsd = next(line for line in lines if line.startswith('native fsd'))
+        fsd = next(line for line in lines if line.startswith(('native fsd', 'service fsd')))
         self.assertIn('channel services', lines)
         self.assertIn('@root=service', fsd.split())
         self.assertIn('%files-root=/home', fsd.split())
