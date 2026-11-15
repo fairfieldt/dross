@@ -7,3 +7,7 @@ invalid-address = {{Enter a valid address.}}
 tabs = {{Tabs}}
 close-tab = {{Close tab}}
 done = {{Done}}
+ok = {{OK}}
+cancel = {{Cancel}}
+color = {{Color (#rrggbb)}}
+page-says = {{{$origin} says:}}

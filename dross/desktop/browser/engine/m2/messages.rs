@@ -63,6 +63,11 @@ pub enum Command {
         owner: Owner,
         result: Result<String, &'static str>,
     },
+    /// The user's answer to a page's control (controls.rs), by the id its Event::Control gave.
+    ControlAnswer {
+        id: u64,
+        answer: crate::controls::Answer,
+    },
 }
 
 impl Command {
@@ -87,6 +92,14 @@ impl Command {
                 Self::ClipboardReply {
                     result: Ok(text), ..
                 } => text.capacity(),
+                Self::ControlAnswer {
+                    answer: crate::controls::Answer::Confirm(Some(text)),
+                    ..
+                } => text.capacity(),
+                Self::ControlAnswer {
+                    answer: crate::controls::Answer::Select(chosen),
+                    ..
+                } => chosen.capacity() * std::mem::size_of::<usize>(),
                 _ => 0,
             }
     }
@@ -200,6 +213,16 @@ pub fn merge_metadata(local: &mut [EngineTab], remote: Vec<EngineTab>) {
 }
 
 pub enum Event {
+    /// A control a page asks the user to answer (controls.rs): the UI shows it, saying which page asks, and answers
+    /// with Command::ControlAnswer and this id.
+    Control {
+        id: u64,
+        tab: TabId,
+        origin: String,
+        prompt: crate::controls::Prompt,
+    },
+    /// The page withdrew the control, or its tab went: the UI closes it.
+    ControlGone(u64),
     Metadata(Vec<EngineTab>),
     NavigationStatus {
         sequence: u64,
