@@ -7,7 +7,6 @@
 //! this process serves its file requests in short steps until the device
 //! restarts, whether or not a location session runs.
 use crate::loc::{Loc, Port};
-use crate::storage::Owner;
 use dross_rt::{
     Error, Handle,
     bootstrap::Bootstrap,
@@ -28,7 +27,7 @@ const PORT_LIMIT_NS: u64 = 10_000_000_000;
 const STACK_BYTES: u64 = 1 << 20;
 
 /// Keeps a failed start-up's thread, and everything it may have left the
-/// modem or UFS owning, until the device restarts.
+/// modem owning, until the device restarts.
 fn retain() -> ! {
     println!("modemd: start-up failed; its memory is kept until restart");
     loop {
@@ -36,56 +35,58 @@ fn retain() -> ! {
     }
 }
 
-/// Firmware (the boot modules if the image has them, else read and sealed from
-/// the active slot's modem partition), then the NV snapshot, modem start and
-/// WLFW discovery as the Wi-Fi gate runs them (ufsd::rfsa). Returns the WLFW
-/// session; what keeps it alive is never released.
+/// Firmware (the boot modules if the image has them, else read through ufsd's `block/modem` from the active slot's
+/// modem partition and sealed here), then the NV snapshot ufsd seals as RMTFS backing, then modem start and WLFW
+/// discovery as the Wi-Fi gate runs them (ufsd::rfsa). Returns the WLFW session; what keeps it alive is never
+/// released.
 fn bring_up(grants: Grants) -> Option<Handle> {
-    let Grants { boot, lease, owner } = grants;
-    // The controller and domain, lent by the disk (flushed and stopped first) for as long as start-up uses UFS.
-    let mut ufs = owner.lock();
-    let Some(space) = ufs.lend() else {
-        println!("modemd: UFS can't be lent to the modem");
-        return None;
-    };
-    start(boot, lease, space)
-}
-
-fn start(boot: Bootstrap, lease: Handle, space: &mut dross_rt::pci::DmaSpace) -> Option<Handle> {
     use ufsd::{
+        client::BlockClient,
         modem_load,
-        native::Registers,
-        probe::NvStaging,
         rfsa::{self, Firmware, Inputs},
     };
-    // Staging is private CPU memory and must exist before any UFS DMA.
-    let staging = NvStaging::allocate_native().ok()?;
+    let Grants { boot, storage } = grants;
     let firmware = match Firmware::from_boot(&boot) {
         Some(firmware) => firmware,
-        None => match modem_load::load(boot.handle("resource/qcom-mss-start")?, Registers::sdm845(&boot).ok()?, space) {
-            Ok(firmware) => firmware,
-            Err(e) => {
-                println!("modemd: firmware from the modem partition: {e}");
-                return None;
+        None => {
+            let partition = BlockClient::connect(storage, MODEM_PARTITION)
+                .inspect_err(|e| println!("modemd: {MODEM_PARTITION}: {e:?}"))
+                .ok()?;
+            let size = partition.len();
+            match modem_load::load(boot.handle("resource/qcom-mss-start")?, partition, size) {
+                Ok(firmware) => firmware,
+                Err(e) => {
+                    println!("modemd: firmware from the modem partition: {e}");
+                    return None;
+                }
             }
-        },
+        }
     };
     let inputs = Inputs::with_firmware(&boot, firmware)?;
-    let registers = Registers::sdm845(&boot).ok()?;
-    let started = rfsa::start(&inputs, staging, lease, registers, space, retain)?;
+    // RMTFS allows one attempt per boot, and the backing comes from the UFS owner.
+    let backing = BlockClient::connect(storage, MODEM_PARTITION).ok()?.nv_backing();
+    let backing = match backing {
+        Ok(backing) => backing,
+        Err(status) => {
+            println!("modemd: no RMTFS backing from ufsd ({status})");
+            return None;
+        }
+    };
+    let started = rfsa::start_with_backing(&inputs, backing, retain)?;
     let session = started.session;
-    // The MSS lease and the sealed backing live as long as the modem, as the domain (crate::storage) does.
+    // The MSS lease and the sealed backing live as long as the modem.
     core::mem::forget(started);
     Some(session)
 }
 
-/// The modem's grants, with the UFS lease and the owner of the Apps/UFS domain
-/// and controller (crate::storage), both taken when the process starts. The
-/// modem sends no UFS command until a client starts a session.
+/// ufsd's read-only view of the active slot's modem partition.
+const MODEM_PARTITION: &str = "block/modem";
+
+/// The modem's grants, and `storage`, the broker view that reaches ufsd's `block/modem`. Nothing is asked of ufsd
+/// until a client starts a session.
 struct Grants {
     boot: Bootstrap,
-    lease: Handle,
-    owner: Owner,
+    storage: Handle,
 }
 
 enum Phase {
@@ -109,27 +110,27 @@ pub struct Modem {
 }
 
 impl Modem {
-    /// `boot` holds the grants `ufsd::rfsa::Inputs` needs; `ufs` is the UFS lease and storage's owner.
-    pub fn new(boot: Bootstrap, ufs: Option<(Handle, Owner)>) -> Self {
-        Self { phase: Phase::Down(Self::grants(boot, ufs)), wanted: None, loc: None, closing: None, reads: 0 }
+    /// `boot` holds the grants `ufsd::rfsa::Inputs` needs and the `modem-storage` view.
+    pub fn new(boot: Bootstrap) -> Self {
+        Self { phase: Phase::Down(Self::grants(boot)), wanted: None, loc: None, closing: None, reads: 0 }
     }
 
-    fn grants(boot: Bootstrap, ufs: Option<(Handle, Owner)>) -> Option<Grants> {
+    fn grants(boot: Bootstrap) -> Option<Grants> {
         if !Self::ready(&boot) {
             println!("modemd: modem grants or board data missing; location unavailable");
             return None;
         }
-        let Some((lease, owner)) = ufs else {
-            println!("modemd: no UFS; location unavailable");
+        let Some(storage) = boot.handle("modem-storage") else {
+            println!("modemd: no view of ufsd's block/modem; location unavailable");
             return None;
         };
-        Some(Grants { boot, lease, owner })
+        Some(Grants { boot, storage })
     }
 
     /// The grants are here; the firmware comes from the boot image or the modem partition.
     fn ready(boot: &Bootstrap) -> bool {
         let placeholder = ufsd::rfsa::Firmware { mba: Handle(0), bundle: Handle(0), wlan: Handle(0) };
-        ufsd::rfsa::Inputs::with_firmware(boot, placeholder).is_some() && boot.handle("resource/qcom-ufs-power").is_some()
+        ufsd::rfsa::Inputs::with_firmware(boot, placeholder).is_some()
     }
 
     /// One turn of the owner's loop. Returns true while the modem needs serving
