@@ -1,6 +1,6 @@
 //! audio-check: a program with the `audio` reach that plays a 1 kHz tone for `SECONDS` through the shared playback
 //! client (audiod::playback), as an app does, for VM tests of a stream across its provider's restart
-//! (aarch64/test-virtio.py `audio-restart`). The launcher starts it and gives it `audio` and `audio-view`. It writes
+//! (aarch64/test-virtio.py `audio-restart`). The launcher starts it and gives it `audio-view`. It writes
 //! 10 ms at a time on the clock, and says how many frames were queued and dropped, how many gaps it came through,
 //! and whether any write failed.
 #![no_std]
@@ -24,7 +24,7 @@ fn main(boot: Handle) -> i32 {
         println!("audio-check: no audio given");
         return 1;
     };
-    println!("audio-check: audio {}, audio-view {}", b.handle("audio").is_some(), b.handle("audio-view").is_some());
+    println!("audio-check: audio-view {}", b.handle("audio-view").is_some());
     // 1 kHz at 48 kHz is 48 frames a cycle: ten whole cycles a chunk.
     let mut pcm = [0u8; CHUNK * 4];
     for (i, frame) in pcm.chunks_exact_mut(4).enumerate() {

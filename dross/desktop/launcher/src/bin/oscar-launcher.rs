@@ -87,7 +87,7 @@ struct Entry {
     services: &'static [(&'static str, &'static str, u32)],
     /// The Linux helper it starts programs through, by the module it's in.
     helper: Option<&'static str>,
-    /// It gets its own playback stream, when the launcher has the audio service.
+    /// It gets a view of the playback service (`audio-view`), when the launcher's view has the service.
     audio: bool,
     /// Its folder at the root of the user's files, passed alone as `files` (`folder:NAME` in apps.conf).
     folder: Option<&'static str>,
@@ -99,6 +99,8 @@ const LOCATION: (&str, &str, u32) = ("location", "location/control", PROTOCOL_LO
 const BLUETOOTH: (&str, &str, u32) = ("bluetooth", "bluetooth/control", PROTOCOL_BLUETOOTH_CONTROL);
 const WIFI: (&str, &str, u32) = ("wifi", "wifi/control", dross_rt::protocol::schema::PROTOCOL_WIFI_CONTROL);
 const SETTINGS: (&str, &str, u32) = ("settings", "desktop/settings", dross_rt::protocol::schema::PROTOCOL_SETTINGS);
+/// The playback service (audiod::factory), as a view: `audio-view`.
+const AUDIO: (&str, &str, u32) = ("audio-view", "audio", dross_rt::protocol::schema::PROTOCOL_AUDIO);
 /// The shared read-only files: fonts, CA roots, word lists (oscar-resourced).
 const RESOURCES: (&str, &str, u32) = (oscar_resources::client::BOOTSTRAP, oscar_resources::SERVICE, dross_rt::protocol::schema::PROTOCOL_RESOURCES);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
@@ -108,6 +110,8 @@ const MICROPHONE: (&str, &str, u32) = ("microphone", "microphone", dross_rt::pro
 const CAMERA: (&str, &str, u32) = ("camera", "camera", PROTOCOL_CAMERA);
 /// The largest program it reads from the disk.
 const MAX_PROGRAM: usize = 256 << 20;
+/// The layout of the programs one run hands the next (`Desktop::hand_over`), so a run never reads another build's.
+const LAUNCHER_HANDOFF: u64 = 1;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Environment {
     Linux,
@@ -377,6 +381,9 @@ struct Desktop<'a> {
     /// The window server tells a client that asks what it adjusted (LAUNCHER_ADJUSTS); programs get `window-adjusted`.
     window_adjusts: bool,
     stopping: bool,
+    /// Init asked this run to stop with a next run to follow (a restart, a shipped build): the programs go on, handed
+    /// to that run (`hand_over`), rather than being ended.
+    restarting: bool,
     b: &'a Bootstrap,
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
     /// A channel serves one client, so it goes to the first; `services` is what gives every start its own.
@@ -412,55 +419,92 @@ struct Desktop<'a> {
     retired: Vec<String>,
     /// What the last shipped program read from disk was: its record and size, for the `started` line.
     shipped_source: Option<String>,
-    /// The audio service's factory, served to each program with the `audio` reach as a view of its own.
-    audio_views: Option<audiod::playback::Views>,
 }
 impl Desktop<'_> {
-    /// A program's view of the audio service's factory, through which it opens a new stream after the service
-    /// restarts (its stream dies with the service's run; audiod::playback), and a first stream opened through it,
-    /// or none: the program then opens one itself, or runs silent. Bounded by the request's own deadline.
-    fn audio(&self) -> Option<(Handle, Option<Handle>)> {
-        use audiod::stream::{self as st, Request};
-        let view = match self.audio_views.as_ref()?.view() {
-            Ok(view) => view,
-            Err(error) => {
-                println!("launcher: no audio view: {error:?}");
-                return None;
-            }
-        };
-        let deadline = sys::clock() + 1_000_000_000;
-        let request = Request { op: st::STREAM_OPEN, id: 1, deadline, value: 0, flag: 0 };
-        if sys::channel_write(view, &request.encode(), &[]).is_err() {
-            return Some((view, None));
-        }
-        let mut bytes = [0u8; st::MESSAGE_BYTES];
-        let mut handles = [Handle(0); 1];
-        let Ok((n, count)) = sys::channel_read(view, &mut bytes, &mut handles, deadline + 250_000_000) else {
-            return Some((view, None));
-        };
-        let status = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        if n != st::MESSAGE_BYTES || count != 1 || status != 0 {
-            if count == 1 {
-                let _ = sys::close(handles[0]);
-            }
-            return Some((view, None));
-        }
-        Some((view, Some(handles[0])))
-    }
     fn stop_requested(&mut self) -> bool {
-        // Init's `service` line: a shipped launcher is replacing this one (dross_rt::service).
-        if self.service.stop_requested() {
-            self.stopping = true;
+        // Init's `service` line: a shipped launcher is replacing this one (dross_rt::service), or, with HALT, the
+        // session is ending.
+        match self.service.stop_kind() {
+            Some(dross_rt::service::Stop::Next) => (self.stopping, self.restarting) = (true, true),
+            Some(dross_rt::service::Stop::Halt) => (self.stopping, self.restarting) = (true, false),
+            None => {}
         }
         if let Some(control) = self.b.handle("control") {
             let mut bytes = [0; 16];
             match sys::channel_read(control, &mut bytes, &mut [], 0) {
-                Ok((4, 0)) if &bytes[..4] == b"stop" => self.stopping = true,
-                Err(Error::PeerClosed) => self.stopping = true,
+                Ok((4, 0)) if &bytes[..4] == b"stop" => (self.stopping, self.restarting) = (true, false),
+                Err(Error::PeerClosed) => (self.stopping, self.restarting) = (true, false),
                 _ => {}
             }
         }
         self.stopping
+    }
+
+    /// For a restart: every running program, with what this run knows of it, goes to the next run, which ends them at
+    /// the session's end; none is stopped. Their windows are windowd's, their services their own connections and
+    /// views, so they go on as they were. False if init refused the handoff (the caller then ends them).
+    fn hand_over(&mut self) -> bool {
+        let mut w = dross_rt::service::Writer::default();
+        w.u64(LAUNCHER_HANDOFF).u64(self.running.len() as u64);
+        let pid = |process: Handle| sys::process_info(process).map(|info| info.pid).ok();
+        for &process in &self.running {
+            let control = self.managed.iter().find(|(p, _)| *p == process).map(|(_, control)| *control);
+            let name = self.named.iter().find(|(copy, _)| pid(*copy) == pid(process)).map_or("", |(_, name)| name.as_str());
+            w.handle(process).u64(self.graphics_owned.contains(&process) as u64).u64(control.is_some() as u64);
+            if let Some(control) = control {
+                w.handle(control);
+            }
+            w.bytes(name.as_bytes());
+        }
+        if let Err(error) = self.service.stopped(&w.bytes, &w.handles) {
+            println!("launcher: the programs could not be handed to the next run ({error:?}); ending them");
+            return false;
+        }
+        // The handles went with the handoff; what this run kept besides (names, jobs) is its own to close.
+        println!("launcher: {} programs handed to the next run", self.running.len());
+        self.running.clear();
+        self.managed.clear();
+        self.graphics_owned.clear();
+        for (copy, _) in core::mem::take(&mut self.named) {
+            let _ = sys::close(copy);
+        }
+        for job in core::mem::take(&mut self.jobs) {
+            let _ = sys::close(job.leader);
+            let _ = sys::close(job.account);
+        }
+        true
+    }
+
+    /// The programs the last run handed over (`hand_over`), taken on as if this run had started them.
+    fn take_over(&mut self) {
+        let Some(handoff) = self.service.handoff() else { return };
+        let mut r = dross_rt::service::Reader::new(&handoff);
+        if r.u64() != Some(LAUNCHER_HANDOFF) {
+            println!("launcher: the last run's handoff is not one this build reads; its programs go on untracked");
+            return;
+        }
+        let count = r.u64().unwrap_or(0);
+        let mut taken = 0;
+        for _ in 0..count {
+            let (Some(process), Some(graphics), Some(managed)) = (r.handle(), r.u64(), r.u64()) else { break };
+            let control = if managed != 0 { r.handle() } else { None };
+            let name = r.bytes().and_then(|b| core::str::from_utf8(b).ok()).map(String::from).unwrap_or_default();
+            self.running.push(process);
+            if graphics != 0 {
+                self.graphics_owned.push(process);
+            }
+            if let Some(control) = control {
+                self.managed.push((process, control));
+            }
+            if let Ok(copy) = sys::dup(process, rights::ALL) {
+                self.named.push((copy, name.clone()));
+            }
+            if let (Ok(leader), Ok(account)) = (sys::dup(process, rights::ALL), sys::process_account(process)) {
+                self.jobs.push(Job { leader, account, program: name });
+            }
+            taken += 1;
+        }
+        println!("launcher: run {} took over {taken} programs from the last run", self.service.start());
     }
 
     /// These are owned process capabilities, including Python's interpreter
@@ -951,13 +995,13 @@ impl Desktop<'_> {
         if self.window_adjusts {
             boot = boot.value("window-adjusted", "1");
         }
-        if entry.audio
-            && let Some((view, stream)) = self.audio()
-        {
-            if let Some(stream) = stream {
-                boot = boot.handle("audio", stream);
+        // A view of the audio service alone, through which the program connects for its streams, and again after the
+        // service restarts (audiod::playback). The broker holds it, so it outlives this launcher's run too.
+        if entry.audio {
+            match self.services.as_mut().and_then(|broker| view(broker, AUDIO.1, AUDIO.2, Deadline::from_now(Duration::from_secs(5)))) {
+                Some(view) => boot = boot.handle(AUDIO.0, view.into_raw()),
+                None => println!("launcher: no view of {}: the program runs silent", AUDIO.1),
             }
-            boot = boot.handle("audio-view", view);
         }
         for name in [
             "server",
@@ -1910,12 +1954,11 @@ fn main(bootstrap: Handle) -> i32 {
         checked_exits: CheckedExits::default(),
         listed: String::new(),
         service: dross_rt::service::Service::from(&b),
+        restarting: false,
         retired: Vec::new(),
         shipped_source: None,
-        audio_views: b.handle("audio").and_then(|factory| {
-            audiod::playback::Views::start(factory).inspect_err(|error| println!("launcher: no audio views: {error:?}")).ok()
-        }),
     };
+    desktop.take_over();
     desktop.refresh();
     desktop.publish();
     println!("launcher: {} programs", desktop.available.len());
@@ -1965,6 +2008,9 @@ fn main(bootstrap: Handle) -> i32 {
             }
         }
     };
+    if desktop.restarting && desktop.hand_over() {
+        return exit;
+    }
     if !desktop.stop_children() {
         return 1;
     }

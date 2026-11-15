@@ -73,19 +73,20 @@ class Mic(unittest.TestCase):
         self.assertIn('@micdenied=view/micdenied %rules/micdenied=files:files,net/connect:network', broker)
 
     def test_speakers_wifi_and_microphones_together_keep_every_rule_and_owner(self):
-        # The daily-driver image has all three. Power, Wi-Fi and the microphone each edit the broker line;
-        # speaker audio reaches the launcher and the tray by their own channels and leaves the broker alone.
+        # The daily-driver image has all three. Power, Wi-Fi, the microphone and the speakers each edit the broker
+        # line: apple-audio registers `audio`, which apps reach through views the launcher has the broker make.
         text = configure()
         [broker] = [l for l in text.splitlines() if l.startswith('broker ')]
         rules = next(w for w in broker.split() if w.startswith('%rules/desktop=')).split('=', 1)[1].split(',')
-        for rule in ['microphone:microphone', 'microphone/state:microphone', 'power:power', 'files:files']:
+        for rule in ['microphone:microphone', 'microphone/state:microphone', 'power:power', 'files:files', 'audio:audio']:
             self.assertEqual(rules.count(rule), 1, rule)
-        for word in ['@poweradmin=admin/power', '@micadmin=admin/microphone', '@wifiadmin=admin/wifi']:
+        for word in ['@poweradmin=admin/power', '@micadmin=admin/microphone', '@wifiadmin=admin/wifi', '@audioadmin=admin/audio']:
             self.assertEqual(broker.split().count(word), 1, word)
         for owner in ['service apple-aop ', 'service apple-audio ', 'service dross-speaker-model ', 'service apple-pcie-link ']:
             self.assertEqual(text.count(owner), 1, owner)
         launcher = next(l for l in text.splitlines() if l.startswith('service oscar-launcher '))
-        self.assertIn(' @audiofactory=audio', launcher)
+        self.assertNotIn('@audiofactory', launcher)
+        self.assertIn(' @audioadmin=services ', next(l for l in text.splitlines() if l.startswith('service apple-audio ')))
         self.assertNotIn('@audiocontrol', launcher)
         tray = next(l for l in text.splitlines() if l.startswith('service oscar-tray '))
         self.assertIn(' @wifiui=wifi', tray)

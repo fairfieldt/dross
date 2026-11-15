@@ -1614,7 +1614,6 @@ dependencies = [
 name = "oscar-launcher"
 version = "0.1.0"
 dependencies = [
- "audiod",
  "dross-abi",
  "dross-rt",
  "oscar-desktop",

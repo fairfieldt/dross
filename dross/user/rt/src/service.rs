@@ -24,6 +24,18 @@ const HEADER: usize = TYPED.len() + 8;
 
 /// What init writes on `service/stop`.
 pub const STOP: &[u8; 4] = b"stop";
+/// What init writes there instead when no run will follow (the session is ending): a program that would hand what it
+/// runs to its next run ends it instead. Four bytes too, so a program that tells no difference reads it as STOP.
+pub const HALT: &[u8; 4] = b"halt";
+
+/// What init asked, when it asked this run to stop (`Service::stop_kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// A next run may follow (a restart, a new build): what the program hands over goes to it.
+    Next,
+    /// None follows: the session is ending.
+    Halt,
+}
 /// What a stopping program writes first in its answer; the handoff's bytes follow.
 pub const STOPPED: &[u8; 7] = b"stopped";
 /// After STOPPED, marks a handoff with more handles than one message carries: a count of them follows, then the
@@ -86,6 +98,16 @@ impl Service {
     /// True once init has asked this run to stop. Never waits.
     pub fn stop_requested(&self) -> bool {
         self.stop.is_some_and(stop_message)
+    }
+    /// As `stop_requested`, telling a stop a next run may follow from a halt. Never waits.
+    pub fn stop_kind(&self) -> Option<Stop> {
+        let stop = self.stop?;
+        let mut bytes = [0u8; 8];
+        match sys::channel_read(stop, &mut bytes, &mut [], 0) {
+            Ok((4, 0)) if &bytes[..4] == HALT => Some(Stop::Halt),
+            Ok((4, 0)) => Some(Stop::Next),
+            _ => None,
+        }
     }
     /// The previous run's handoff, if it left one. Taken once. A handoff with more handles than one message
     /// carries comes back whole; if some of them did not arrive, it holds those that did.

@@ -177,15 +177,16 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     launcher gives it as `location-view` (test-virtio `location-restart`: a status every 100 ms across a restart
     of phone-modemd's fake backend, none failed). The broker serves 32 views in all (`schema::MAX_VIEWS`), so the
     launcher gives an app a view only for a reach whose client reconnects: location so far.
-- **Audio streams** are made by the provider's run and die with it, though the factory is init-wired. The client
-  (`audiod::playback::Playback`) drops a stream that closed (PeerClosed) or that a new run refuses (NotFound), and
-  opens another through its opener: an init-wired `factory`, or the `audio-view` the launcher gives each program with
-  the `audio` reach (the launcher serves its own wired factory to these views on a thread, STREAM_OPEN only). It
-  retries within `reconnect::Policy`'s bound, at most one open (1 s) per write, and returns the frames written
-  meanwhile as dropped: the program hears a gap, not an error. oscar-quake uses it. Test-virtio `audio-restart`: two
-  `initctl restart`s of audio-fake under a streaming app, one closing its streams and one handing them to a run
-  that refuses them. A launcher restart ends its views: a program then keeps its stream, but not past the
-  provider's next restart.
+- **Audio streams** are made by the provider's run and die with it. The provider registers `audio` on the broker
+  (`audiod::factory`), and the launcher has the broker make each program with the `audio` reach an `audio-view`, a
+  view of that service alone; the program connects through it, and each connection is a factory of its own
+  (STREAM_OPEN). The client (`audiod::playback::Playback`) drops a stream that closed (PeerClosed) or that a new run
+  refuses (NotFound) and opens another on its factory, connecting through the view again when the factory's run has
+  gone too (the broker answers UNAVAILABLE until the next run registers). It retries within `reconnect::Policy`'s
+  bound, at most one open (1 s) per write, and returns the frames written meanwhile as dropped: the program hears a
+  gap, not an error. The view is the broker's, so it outlives the launcher's runs as well. oscar-quake uses it.
+  Test-virtio `audio-restart`: two `initctl restart`s of audio-fake under a streaming app, one closing its streams
+  and one handing them to a run that refuses them, with a launcher restart between them.
 - **Init-wired clients** need no reconnect, only the new run's first message:
   - netd: a restarted NIC driver sends its Info first, and netd takes the same MAC and MTU as the same link again
     (test-virtio `network-restart`: 16 MiB over one TCP connection across a restart of the link's provider, and
