@@ -17,8 +17,8 @@ struct Fake {
     given: Vec<(&'static str, String)>,
 }
 impl Owners for Fake {
-    fn present(&self, owner: Owner) -> bool {
-        self.present.contains(&owner)
+    fn present(&self, key: &Key) -> bool {
+        self.present.contains(&key.owner)
     }
     fn apply(&mut self, key: &'static Key, values: &Keeper) -> bool {
         if self.refuse.contains(&key.name) {

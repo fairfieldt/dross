@@ -9,8 +9,9 @@ use alloc::{string::String, vec::Vec};
 
 /// Who a key's value goes to, as the program reaches them.
 pub trait Owners {
-    /// Whether the owner is on this machine. A key whose owner isn't is not described, read or set.
-    fn present(&self, owner: Owner) -> bool;
+    /// Whether the key's owner is on this machine and the key means something here (no battery: no battery time).
+    /// A key that isn't is not described, read or set.
+    fn present(&self, key: &Key) -> bool;
     /// Gives the owner a key's value, as `values` has it now. False if the owner refused or didn't answer.
     fn apply(&mut self, key: &'static Key, values: &Keeper) -> bool;
 }
@@ -82,7 +83,7 @@ impl<O: Owners> Service<O> {
     }
 
     fn key(&self, name: &str) -> Option<&'static Key> {
-        keys::find(name.trim()).filter(|key| self.owners.present(key.owner) && !self.keeper.value(key).is_empty())
+        keys::find(name.trim()).filter(|key| self.owners.present(key) && !self.keeper.value(key).is_empty())
     }
 
     /// The keys on this machine.
