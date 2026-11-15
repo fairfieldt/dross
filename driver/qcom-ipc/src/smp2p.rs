@@ -1,6 +1,29 @@
 //! SMP2P v1 modem edge: bounded snapshots and fresh-epoch event qualification.
 //! Linux v6.12 smp2p.c and sdm845.dtsi. No allocation, mapping or IPC writes.
-use crate::{Error, Result, startup::Event};
+//! The item numbers and IPC bit are the modem's; the ADSP's edge (5.5) takes its own.
+
+/// What can go wrong reading or publishing an SMP2P item. `qcom_mss::Error` takes these as they are.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Range,
+    Format,
+    Epoch,
+    State,
+    Uncertain,
+}
+pub type Result<T> = core::result::Result<T, Error>;
+
+/// What a remote processor reports: its SMP2P bits (fatal, ready, handover, stop and shutdown
+/// acknowledgements) and its watchdog interrupt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    Ready,
+    Handover,
+    Fatal,
+    Watchdog,
+    StopAck,
+    ShutdownAck,
+}
 pub const INBOUND_ITEM: u16 = 435;
 pub const OUTBOUND_ITEM: u16 = 428;
 pub const ITEM_BYTES: usize = 340;

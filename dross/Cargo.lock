@@ -830,6 +830,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "qcom-ipc"
+version = "0.1.0"
+
+[[package]]
 name = "qcom-loc"
 version = "0.1.0"
 dependencies = [
@@ -844,6 +848,7 @@ version = "0.1.0"
 name = "qcom-mss"
 version = "0.1.0"
 dependencies = [
+ "qcom-ipc",
  "qcom-mdt",
  "sha2",
 ]
@@ -1286,6 +1291,7 @@ checksum = "442887c63f2c839b346c192d047a7c87e73d0689c9157b00b53dcc27dd5ea793"
 name = "wcn3990"
 version = "0.1.0"
 dependencies = [
+ "qcom-ipc",
  "sha2",
 ]
 

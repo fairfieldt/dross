@@ -68,15 +68,7 @@ pub trait Backend {
     }
     fn quarantine(&mut self) {}
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Event {
-    Ready,
-    Handover,
-    Fatal,
-    Watchdog,
-    StopAck,
-    ShutdownAck,
-}
+pub use qcom_ipc::smp2p::Event;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
     Fresh,

@@ -177,7 +177,7 @@ impl Session {
                 epoch,
             )
         }?;
-        view.snapshot()
+        Ok(view.snapshot()?)
     }
     /// The modem's crash text: SMEM item 421, which Linux qcom_q6v5 prints after
     /// the fatal SMP2P bit, from the global partition or else the APPS-MSS pair.

@@ -1,9 +1,6 @@
 //! Bounded scoped SMP2P payload access. Kernel retains allocator/lock metadata;
 //! a driver receives only exact local428 WRITE or remote435 READ payload scope.
-use crate::{
-    Error, Result,
-    smp2p::{ITEM_BYTES, Snapshot, outbound_image},
-};
+use crate::smp2p::{Error, ITEM_BYTES, Result, Snapshot, outbound_image};
 use core::{marker::PhantomData, ptr::NonNull};
 struct View<'a> {
     base: NonNull<u32>,

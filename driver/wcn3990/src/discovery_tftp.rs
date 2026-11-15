@@ -194,6 +194,10 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
     pub fn receive_port(&mut self, port: u32) -> Result<Option<Vec<u8>>> {
         Ok(self.protocol.router.receive(port)?.map(|(_, body)| body))
     }
+    /// Give up a held port and what is queued for it.
+    pub fn close_port(&mut self, port: u32) -> Result<()> {
+        self.protocol.router.close(port)
+    }
     /// Indications dropped from a held port's full queue.
     pub fn port_dropped(&self, port: u32) -> u64 {
         self.protocol.router.port(port).map_or(0, |p| p.dropped_indications)
@@ -901,5 +905,27 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             }
         }
         result
+    }
+}
+
+/// The modem service's QRTR endpoint serves clients' ports from this link's router.
+impl<S: ImmutableSource, F: Services> qcom_ipc::client::Ports for FirmwareDiscovery<S, F> {
+    fn open(&mut self, service: u32) -> Result<u32> {
+        self.open_port(service)
+    }
+    fn version(&self, service: u32) -> Option<u32> {
+        self.protocol.router.find(service).map(|a| u32::from(a.version()))
+    }
+    fn send(&mut self, port: u32, body: &[u8]) -> Result<()> {
+        self.send_port(port, body)
+    }
+    fn receive(&mut self, port: u32) -> Result<Option<Vec<u8>>> {
+        self.receive_port(port)
+    }
+    fn close(&mut self, port: u32) -> Result<()> {
+        self.close_port(port)
+    }
+    fn bound(&self, port: u32) -> bool {
+        self.protocol.router.port(port).is_some_and(|p| p.peer.is_some())
     }
 }
