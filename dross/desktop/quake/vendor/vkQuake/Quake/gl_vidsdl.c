@@ -3235,20 +3235,36 @@ static void VID_RecreateDevice (void)
 	vid_recreate_requested = false;
 	vid_recreating = true;
 	const double start = Sys_DoubleTime ();
+	double		 mark = start;
+	// Where a recreation's time goes: each step of 20 ms or more gets a line.
+#define RECREATE_STEP(name) \
+	do \
+	{ \
+		const double now = Sys_DoubleTime (); \
+		if (now - mark >= 0.02) \
+			printf ("oscar-quake: recreate step %s %.0f ms\n", name, (now - mark) * 1000.0); \
+		mark = now; \
+	} while (0)
 
 	// The old device: nothing is rendering, and on a lost device waits are over at once.
 	GL_SynchronizeEndRenderingTask ();
 	GL_WaitForDeviceIdle ();
 	GL_DestroyRenderResources ();
+	RECREATE_STEP ("wait and render resources");
 	const qboolean map = GL_ReleaseMapDevice ();
+	RECREATE_STEP ("map release");
 	GLMesh_ReleaseDevice ();
+	RECREATE_STEP ("mesh release");
 	TexMgr_ReleaseDevice ();
+	RECREATE_STEP ("texture release");
 	PScript_ReleaseDevice ();
 	R_ReleaseDevice ();
 	GL_ReleaseCommandBuffers ();
+	RECREATE_STEP ("renderer release");
 	palette_colors_buffer = palette_octree_buffer = VK_NULL_HANDLE;
 	palette_buffer_view = VK_NULL_HANDLE;
 	const unsigned released = oscar_vulkan_release_device (vulkan_globals.device);
+	RECREATE_STEP ("object release and device destroy");
 	vulkan_globals.device = VK_NULL_HANDLE;
 	vulkan_globals.queue = VK_NULL_HANDLE;
 	vulkan_globals.device_idle = true;
@@ -3268,14 +3284,19 @@ static void VID_RecreateDevice (void)
 	R_AllocateLightmapComputeBuffers ();
 	R_InitParticleIndexBuffer ();
 	R_CreateWarpRenderPass ();
+	RECREATE_STEP ("new device setup");
 	TexMgr_RecreateTextures ();
+	RECREATE_STEP ("textures");
 	GLMesh_RecreateDevice ();
+	RECREATE_STEP ("meshes");
 	if (map)
 		GL_RebuildMap ();
+	RECREATE_STEP ("map rebuild");
 	GL_WaitForDeviceIdle ();
 
 	vid_recreating = false;
 	printf ("oscar-quake: GPU device recreated (%u objects released) in %.0f ms\n", released, (Sys_DoubleTime () - start) * 1000.0);
+#undef RECREATE_STEP
 }
 
 qboolean GL_BeginRendering (qboolean use_tasks, task_handle_t *begin_rendering_task, int *width, int *height)
