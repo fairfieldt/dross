@@ -4,6 +4,10 @@
 //! reports BUSY (bit 31) during a transition. The device tree's cpu nodes name each cluster's register block
 //! (`performance-domains`) and its states (`operating-points-v2`: `opp-level`, `opp-hz`; Asahi's t8112 tables).
 //!
+//! No cluster goes above the state m1n1 left it at (E 7 of 7, P 6 of 14 on hallow): with the P cluster held at its top
+//! state, hallow's wired network stopped answering, even when idle (results/apple-m2/20261110-preflight/
+//! power-idle-ab/headless-*). The states above wait until that is understood.
+//!
 //! Every WINDOW a cluster's utilisation is its busiest CPU's busy share, scaled by the cluster's frequency over its
 //! top frequency (so it measures work, not time). It rises at once and decays over about TAU. The cluster runs at the
 //! lowest state with 25% headroom over it: schedutil's `1.25 * util * max`. A cluster whose CPUs have all been halted
@@ -220,13 +224,14 @@ pub fn init(fdt: &fdt::Fdt<'_>) {
                     cluster.levels[i].store(level, Ordering::Relaxed);
                     cluster.mhz[i].store(mhz, Ordering::Relaxed);
                 }
-                let chosen = states.iter().position(|s| s.0 == start).unwrap_or(n - 1);
-                cluster.chosen.store(chosen as u32, Ordering::Relaxed);
-                cluster.count.store(n as u32, Ordering::Relaxed);
+                // The top usable state is m1n1's (see above); a start state not in the table leaves the whole table.
+                let top = states.iter().position(|s| s.0 == start).unwrap_or(n - 1);
+                cluster.chosen.store(top as u32, Ordering::Relaxed);
+                cluster.count.store(top as u32 + 1, Ordering::Relaxed);
                 cluster.base.store(base, Ordering::Relaxed);
                 crate::log::print(format_args!(
-                    "cpufreq: cluster {slot} states {}-{}, {}-{} MHz, starts at {start}",
-                    states[0].0, states[n - 1].0, states[0].1, states[n - 1].1
+                    "cpufreq: cluster {slot} states {}-{} of {}, {}-{} MHz, starts at {start}",
+                    states[0].0, states[top].0, states[n - 1].0, states[0].1, states[top].1
                 ));
                 slot
             }
