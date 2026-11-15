@@ -3,7 +3,8 @@
 
 The machine's architecture chooses the build: the same program table for x86_64 and AArch64 machines. A phone is reached
 at its USB network's IPv6 link-local address, with the Mac's interface after a percent sign, as --host or OSCAR_HOST:
-fe80::64:72ff:fe6f:7373%en7 (dross/phone/usb_host.py names the interface)."""
+fe80::...%en7. Each phone has its own address, derived from its serial number; dross/phone/usb_host.py `phone_address`
+gives it (or an older image's fixed one) for an interface and a USB serial."""
 import argparse, hashlib, io, json, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 

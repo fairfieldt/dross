@@ -155,12 +155,12 @@ def sha(path):
 
 
 # The key root logs in with on each phone, which the Mac keeps across images.
-KEYS = {'enchilada': Path.home() / '.config/dross/oneplus-6', 'fajita': Path.home() / '.config/dross/oneplus-6t'}
+CLIENT_KEYS = {'enchilada': Path.home() / '.config/dross/oneplus-6', 'fajita': Path.home() / '.config/dross/oneplus-6t'}
 
 
 def client_key(board):
-    """The public key root logs in with on this phone (KEYS), made with its private half the first time."""
-    key = KEYS[board] / 'phone-client'
+    """The public key root logs in with on this phone (CLIENT_KEYS), made with its private half the first time."""
+    key = CLIENT_KEYS[board] / 'phone-client'
     if not key.exists():
         key.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', f'dross-{board}-root', '-f', str(key)], check=True)

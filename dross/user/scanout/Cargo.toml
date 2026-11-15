@@ -1,0 +1,9 @@
+[package]
+name = "oscar-scanout"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "The window server's exclusive scanout channel (SCANOUT): codec and one-owner session"
+
+[dependencies]
+dross-rt = { path = "../rt", default-features = false }

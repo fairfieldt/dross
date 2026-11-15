@@ -5,9 +5,9 @@
 // Off Linux only the chip logic and its tests build.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+mod arp;
 mod hw;
 mod netlog;
-mod oeth;
 mod nic;
 mod phy;
 mod regs;
@@ -214,7 +214,7 @@ mod linux {
     type NetlogTo = (std::net::Ipv4Addr, String, std::net::Ipv4Addr, u16);
 
     fn serve(address: &str, netlog: Option<NetlogTo>) -> Result<()> {
-        use crate::oeth::{self, Message};
+        use oscar_ethernet::{self as oeth, Info, Link, Packet};
         use dross_rt::sys;
         use std::collections::VecDeque;
         use std::io::Read;
@@ -230,7 +230,8 @@ mod linux {
         sys::channel_bind(eth, n, 1).map_err(os)?;
         let n_fd = sys::handle_fd(n).map_err(os)?;
         let send = |m: &[u8]| sys::channel_write(eth, m, &[]);
-        send(&oeth::info(&mac, 1500, link.up, link.speed)).map_err(os)?;
+        let info = Info { mac, mtu: 1500, link: Link { up: link.up, mbps: link.speed } };
+        send(&oeth::encode(Packet::Info(info)).map_err(|_| anyhow::anyhow!("OETH info"))?).map_err(os)?;
 
         // The kernel log, if asked for, read by a thread as in `netlog`.
         let log = match netlog {
@@ -282,7 +283,7 @@ mod linux {
             loop {
                 match sys::channel_read(eth, &mut buf, &mut hs, 0) {
                     Ok((len, _)) => {
-                        if let Some(Message::Frame(f)) = oeth::parse(&buf[..len]) {
+                        if let Ok(Packet::Frame(f)) = oeth::decode(&buf[..len]) {
                             to_wire.push_back(f.to_vec());
                         }
                     }
@@ -321,11 +322,16 @@ mod linux {
             }
             // From the wire.
             let serviced = nic.service(&mut |f: &[u8]| {
+                // A runt OETH can't carry is dropped here rather than refused by the stack.
+                let Ok(m) = oeth::encode(Packet::Frame(&f[..f.len().min(oeth::MAX_FRAME)])) else {
+                    dropped += 1;
+                    return;
+                };
                 if to_stack.len() >= 1024 {
                     to_stack.pop_front();
                     dropped += 1;
                 }
-                to_stack.push_back(oeth::frame(&f[..f.len().min(oeth::MAX_FRAME)]));
+                to_stack.push_back(m);
             })?;
             while let Some(m) = to_stack.front() {
                 match send(m) {
@@ -349,7 +355,9 @@ mod linux {
             if let Some(l) = now_link.filter(|l| l.up != link.up || l.speed != link.speed) {
                 link = l;
                 eprintln!("serve: link {link}");
-                let _ = send(&oeth::link(link.up, link.speed));
+                if let Ok(m) = oeth::encode(Packet::Link(Link { up: link.up, mbps: link.speed })) {
+                    let _ = send(&m);
+                }
             }
         }
         eprintln!("serve: {up} frames to the stack, {down} to the wire, {dropped} dropped");
@@ -358,25 +366,28 @@ mod linux {
     }
 
     fn oeth_arp(ip: std::net::Ipv4Addr, target: std::net::Ipv4Addr) -> Result<()> {
-        use crate::oeth::{self, Message};
+        use crate::arp;
+        use oscar_ethernet::{self as oeth, Info, Link, Packet};
         use dross_rt::sys;
         let eth = ethernet_channel()?;
         let mut buf = vec![0u8; 2048];
         let mut hs = [dross_rt::Handle(0); 1];
         let deadline = |ms: u64| sys::clock() + ms * 1_000_000;
         let (len, _) = sys::channel_read(eth, &mut buf, &mut hs, deadline(20_000)).map_err(os)?;
-        let Some(Message::Info { mac, mtu, link, mbps }) = oeth::parse(&buf[..len]) else {
+        let Ok(Packet::Info(Info { mac, mtu, link: Link { up: link, mbps } })) = oeth::decode(&buf[..len]) else {
             bail!("the driver's first message is not Info")
         };
         println!("oeth: driver {} mtu {mtu} link {link} {mbps} Mb/s", fmt_mac(&mac));
         let t0 = Instant::now();
         for attempt in 0..5 {
-            sys::channel_write(eth, &oeth::frame(&oeth::arp_request(&mac, ip.octets(), target.octets())), &[]).map_err(os)?;
+            let request = arp::arp_request(&mac, ip.octets(), target.octets());
+            let request = oeth::encode(Packet::Frame(&request)).map_err(|_| anyhow::anyhow!("OETH frame"))?;
+            sys::channel_write(eth, &request, &[]).map_err(os)?;
             let until = deadline(1000);
             while sys::clock() < until {
                 let Ok((len, _)) = sys::channel_read(eth, &mut buf, &mut hs, until) else { break };
-                if let Some(Message::Frame(f)) = oeth::parse(&buf[..len]) {
-                    if let Some(who) = oeth::arp_reply_from(f, target.octets()) {
+                if let Ok(Packet::Frame(f)) = oeth::decode(&buf[..len]) {
+                    if let Some(who) = arp::arp_reply_from(f, target.octets()) {
                         println!("oeth: {target} is at {} (attempt {}, {:.2} ms)", fmt_mac(&who), attempt + 1, t0.elapsed().as_secs_f64() * 1e3);
                         return Ok(());
                     }

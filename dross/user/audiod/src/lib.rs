@@ -7,6 +7,8 @@ pub mod hdmi;
 pub mod pcm;
 pub mod protection;
 pub mod capture;
+#[cfg(any(feature = "client", feature = "native", test))]
+pub mod playback;
 pub mod stream;
 
 pub const RATE: u32 = 48_000;

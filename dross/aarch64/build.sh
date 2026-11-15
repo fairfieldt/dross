@@ -6,9 +6,11 @@ program=${1:-rv-smoke}
 if [ "$program" = virtio ]; then
     cargo build --release --target aarch64-unknown-none --config profile.release.debug=0 \
         -p init -p dross-unixd -p fsd --bin init --bin unixd --bin fsd --bin block-relay \
-        -p service-check --bin eth-relay --bin files-check
+        -p service-check --bin eth-relay --bin seat-relay --bin files-check
     cargo build --release --target aarch64-unknown-none --config profile.release.debug=0 \
         -p virtiod --features native --bin virtiod
+    cargo build --release --target aarch64-unknown-none --config profile.release.debug=0 \
+        -p ramdiskd --features native --bin ramdiskd
     cargo build --manifest-path desktop/Cargo.toml --release --target aarch64-unknown-none --config profile.release.debug=0 \
         -p oscar-desktop-native --features native --bins
     cargo build --manifest-path desktop/Cargo.toml --release --target aarch64-unknown-none --config profile.release.debug=0 \

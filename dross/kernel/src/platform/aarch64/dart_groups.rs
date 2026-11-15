@@ -13,7 +13,8 @@ pub(super) enum Master {
     /// `reset`: the Type-C PHY's PIPEHANDLER_AON_GEN, whose bit 0 releases the controller's reset, where it has one.
     Usb { controller: u64, power: u64, reset: Option<u64> },
     Asc { control: u64 },
-    Admac { power: u64 },
+    /// `registers`: its window, `channels` of them (the device tree's dma-channels).
+    Admac { power: u64, registers: u64, channels: u32 },
     /// A coprocessor iBoot left running on its own tables. The domain keeps
     /// those tables and maps only inside `window`, in second-level slots it adds.
     AdoptedAsc { control: u64, window: (u64, u64) },
@@ -100,10 +101,10 @@ pub fn register_adopted_asc(control: u64, stream: (u64, u32), irq: u32, window: 
     devices: Vec<(u64, u64, u64)>) -> Result<u64, Error> {
     register_group_with(Master::AdoptedAsc { control, window }, alloc::vec![stream], irq, devices)
 }
-/// ADMAC on the SIO DART. `power` is the sio_adma PMGR word: translation is
-/// installed only while ADMAC is unpowered, so no inherited channel is running.
-pub fn register_admac(power: u64, stream: (u64, u32), irq: u32) -> Result<u64, Error> {
-    register_group(Master::Admac { power }, alloc::vec![stream], irq)
+/// ADMAC on the SIO DART. `power` is the sio_adma PMGR word, `registers` ADMAC's window: translation is
+/// installed only while ADMAC is unpowered or proven stopped (dart_admac.rs), so no inherited channel is running.
+pub fn register_admac(power: u64, registers: u64, channels: u32, stream: (u64, u32), irq: u32) -> Result<u64, Error> {
+    register_group(Master::Admac { power, registers, channels }, alloc::vec![stream], irq)
 }
 /// The camera ISP's three DARTs as one group on one table. `firmware`: the loaded
 /// firmware's segments and heap (physical, length, device address), mapped when a driver takes the group.

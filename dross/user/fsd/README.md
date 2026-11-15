@@ -366,7 +366,16 @@ handed its window over to the new run, it serves the client at once and sends no
 couldn't, its new window is new memory: it answers READ, WRITE and FLUSH with ESTALE (-116) until the client's INFO,
 which carries the new window. fsd, on a new generation after an error or on ESTALE, asks with INFO, maps what comes
 (keeping its window if nothing does), drops what it read and mounts again; it never writes from a window the provider
-has replaced. aarch64/test-virtio.py `provider-restart` runs both kinds of restart under a writer (user/fsd/src/bin/block-relay.rs).
+has replaced. aarch64/test-virtio.py `provider-restart` runs both kinds of restart under a writer (user/fsd/src/bin/block-relay.rs),
+and ramdiskd's own restart, which hands its disk and window over.
+
+A provider implements this once through `dross_rt::protocol::block::Server`: it supplies a `Device` (geometry, blocks
+between the window and the device, flush) and a window, adopted from its last run or new; the server answers every op,
+GENERATION from `Service::generation`, and ESTALE until INFO for a new window. ramdiskd, virtiod, nvmed, apple-ans,
+rv-storage and sdhcid run on it. ufsd answers the same way from its own server (its library is tested without
+dross-rt), and usbd's storage from its driver. A restarted apple-ans serves no disk: INFO and everything but GENERATION
+and RESET answer ESTALE. `test-virtio.py provider-restart virtiod` restarts virtiod itself, as a disks-only `service`
+line, under a writer.
 
 `usbd %block-start=N %block-count=N` delegates only that physical block range.
 Both values are required; count must be nonzero and the range must fit the device.

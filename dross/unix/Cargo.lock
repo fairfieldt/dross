@@ -41,10 +41,16 @@ dependencies = [
 [[package]]
 name = "oscar-ethernet"
 version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
 
 [[package]]
 name = "oscar-ip-link"
 version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
 
 [[package]]
 name = "oscar-native-run"

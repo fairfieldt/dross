@@ -414,6 +414,10 @@ pub enum Message {
     /// From a seat only: a wheel turned `delta` notches, as `Input::Wheel` has them. `trackpad` says it was two fingers
     /// on a trackpad rather than a mouse's wheel. The window server sets the direction.
     SeatWheel { delta: i32, trackpad: bool },
+    /// From a seat only, first on each run of a writer: the packet's `window` is the writer, its `serial` the run.
+    /// Whatever the writer's earlier runs held (keys, buttons, touches) is released. Every other seat packet carries
+    /// the same writer and run, or zeros from a writer that doesn't say.
+    SeatReset,
     /// The user typed this, in the focused control, replacing any composition. One key can make several scalars.
     Text(String),
     /// The composition is now this.
@@ -835,6 +839,7 @@ impl Packet {
                 p.push(u8::from(*trackpad));
                 51
             }
+            Message::SeatReset => 52,
             Message::Input(Input::KeyboardState { modifiers, keys }) => {
                 if keys.iter().any(|k| *k != 0 && !(4..=0xdf).contains(k)) {
                     return Err(Fault::Malformed);
@@ -1189,6 +1194,7 @@ impl Packet {
                 delta: get(p, 0)? as i32,
                 trackpad: boolean(p[4])?,
             },
+            (52, 0) => Message::SeatReset,
             (4, 0) => Message::Present,
             (5, 0) => Message::FrameDone,
             (6, 0) => Message::Close,

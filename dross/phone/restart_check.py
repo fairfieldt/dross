@@ -44,13 +44,15 @@ EXPECT = {
                       'serving bluetooth/control'],
     ('dwc3d', 'restart'): ['service dwc3d: restarting for initctl', 'usb: stopping for init; leaving the bus',
                            'usb: off the bus for the next run, halted=1', 'service dwc3d: stopped with a handoff',
-                           'smmu: Usb CB', 'released', 'service dwc3d: start {n}', 'usb: run {n}; console from log record',
-                           'smmu: Usb CB', 'taken over from the previous owner', 'usb: SMMU bank back after',
+                           'smmu: Usb domain CB', 'released: its holder has gone and its master has stopped',
+                           'service dwc3d: start {n}', 'usb: run {n}; console from log record',
+                           'smmu: Usb domain CB', 'passes to a new holder', 'usb: SMMU bank back after',
                            'usb: configured'],
-    ('dwc3d', 'kill'): ['service dwc3d: ended for initctl with no stop request, as a crash', 'released',
-                        'service dwc3d: start {n}', 'taken over from the previous owner', 'usb: configured'],
+    ('dwc3d', 'kill'): ['service dwc3d: ended for initctl with no stop request, as a crash',
+                        'released: its holder has gone and its master has stopped', 'service dwc3d: start {n}',
+                        'passes to a new holder', 'usb: configured'],
     ('dwc3d', 'ship'): ['service dwc3d: restarting for initctl', 'usb: off the bus for the next run, halted=1',
-                        'service dwc3d: start {n}, shipped', 'taken over from the previous owner', 'usb: configured'],
+                        'service dwc3d: start {n}, shipped', 'passes to a new holder', 'usb: configured'],
 }
 for name in SERVICES:
     EXPECT[(name, 'kill')] = [f'service {name}: ended for initctl with no stop request, as a crash',
@@ -95,7 +97,8 @@ def main(argv=None):
 
         def host():
             found = usb_host.find(usb_host.listing(usb_host.ioreg) or [], a.serial)
-            return f'{usb_host.PHONE_IP6}%{found[1][0]}' if found and found[1] else None
+            address = usb_host.phone_address(found[1][0], found[0].get('USB Serial Number')) if found and found[1] else None
+            return f'{address}%{found[1][0]}' if address else None
 
         def ssh(command, timeout=120):
             target = host()
@@ -106,6 +109,13 @@ def main(argv=None):
             return result.returncode, result.stdout + result.stderr
 
         def starts(name):
+            """How many runs the service has had: init's own count (`initctl list`), else the console's lines, which
+            start where this reader joined."""
+            status, listed = ssh('/usr/bin/initctl list', timeout=30)
+            for line in (listed or '').splitlines() if status == 0 else []:
+                fields = line.split()
+                if len(fields) >= 7 and fields[1] == 'service' and fields[6] == name and fields[4].isdigit():
+                    return int(fields[4])
             text = console_log.read_text(errors='replace')
             runs = [int(n) for n in re.findall(rf'service {re.escape(name)}: start (\d+)', text)]
             return max(runs, default=1)
@@ -115,6 +125,9 @@ def main(argv=None):
             n = starts(name) + 1
             began = time.monotonic()
             if how == 'ship':
+                # A build already shipped this boot (an earlier check) would be the same file: ship.py would see
+                # nothing to do. Take it away first; init leaves the running program alone when its file goes.
+                ssh(f'rm -f /tmp/services/{name}', timeout=30)
                 command = [sys.executable, str(SHIP), '--host', host() or '', '--key', str(key), '--restart', name,
                            '--file', str(a.image / f'{name}.elf')]
                 done = subprocess.run(command, capture_output=True, text=True, timeout=300)

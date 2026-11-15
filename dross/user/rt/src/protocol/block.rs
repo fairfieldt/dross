@@ -1,16 +1,35 @@
-//! The block channel (user/fsd/README.md, "Block channel"): RESET, which a client's new run sends first on a channel
-//! that an earlier run of it used (DRIVER-RESTART.md, "Clients reconnect").
+//! The block channel (user/fsd/README.md, "Block channel") and the one server every block provider runs on it.
 //!
-//! An init-wired block channel (`@disk=block`) outlives its client: when fsd crashes, requests it sent may still be
-//! queued, or answered with replies it never read, and the provider gave its window only once. A new run sends RESET
-//! with a nonce before anything else. The provider answers, in order, everything queued before it (as a disk finishes
-//! writes already issued), then answers RESET with `RESET_REPLY` and the nonce, and takes the client as new: its next
-//! INFO carries the window again. The client discards every reply until that one, and touches the window only after it.
+//! `Server` implements the protocol once: the shared window, INFO (with the window to a client that doesn't hold it),
+//! READ, WRITE, FLUSH, GENERATION numbered with `Service::generation`, RESET, and ESTALE for a client that hasn't asked
+//! INFO since this run made a new window. The provider implements `Device` (geometry, and blocks moved between the
+//! window and the device) and decides whether a new run takes its window over from the last one (`Window::adopt`,
+//! `Server::new(.., true)`: the client is served at once) or makes a fresh one (`Window::new`, `false`).
+//!
+//! RESET is what a client's new run sends first on a channel an earlier run of it used (DRIVER-RESTART.md, "Clients
+//! reconnect"). An init-wired block channel (`@disk=block`) outlives its client: when fsd crashes, requests it sent may
+//! still be queued, or answered with replies it never read, and the provider gave its window only once. A new run sends
+//! RESET with a nonce before anything else. The provider answers, in order, everything queued before it (as a disk
+//! finishes writes already issued), then answers RESET with `RESET_REPLY` and the nonce, and takes the client as new:
+//! its next INFO carries the window again. The client discards every reply until that one, and touches the window only
+//! after it.
+use crate::{Handle, service::Service, sys};
+use dross_abi::{Error, FOREVER, rights, vm};
 
+pub const INFO: u8 = 0;
+pub const READ: u8 = 1;
+pub const WRITE: u8 = 2;
+pub const FLUSH: u8 = 3;
+pub const GENERATION: u8 = 4;
 /// RESET's op: `u8 5, u64 nonce`.
 pub const RESET: u8 = 5;
 /// The first word of RESET's reply, `i64 RESET_REPLY, u64 nonce`: no status a provider sends looks like it.
 pub const RESET_REPLY: i64 = i64::from_le_bytes(*b"blkreset");
+/// The window providers share with their client: at most this much moves in one READ or WRITE.
+pub const WINDOW: usize = 1 << 20;
+/// The answer to a request made with the window of a run of the provider that has gone.
+pub const ESTALE: i64 = -116;
+pub const EINVAL: i64 = -22;
 
 pub fn reset_request(nonce: u64) -> [u8; 9] {
     let mut out = [0u8; 9];
@@ -36,9 +55,260 @@ pub fn is_reset_reply(reply: &[u8], nonce: u64) -> bool {
     reply == reset_reply(nonce)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Geometry {
+    pub block_size: u32,
+    pub blocks: u64,
+}
+
+/// The device behind a `Server`. Requests reach it checked: a nonzero number of whole blocks, within the disk and the
+/// window. A provider whose device reads and writes the window by DMA ignores the slice and uses its own address of it.
+pub trait Device {
+    /// The disk's block size and count, or a negative errno while there is none (-19 while a USB disk is found).
+    fn geometry(&mut self) -> Result<Geometry, i64>;
+    /// Blocks from `lba` into `window`, which is exactly their length. 0 or a negative errno.
+    fn read(&mut self, lba: u64, window: &mut [u8]) -> i64;
+    /// Blocks from `window` to `lba`.
+    fn write(&mut self, lba: u64, window: &[u8]) -> i64;
+    /// Everything written before reaches stable storage.
+    fn flush(&mut self) -> i64;
+}
+
+/// The shared window: its memory (whose duplicate the client maps) and this program's mapping of it.
+pub struct Window {
+    pub memory: Handle,
+    pub bytes: &'static mut [u8],
+}
+
+impl Window {
+    /// New memory, which no client holds yet.
+    pub fn new(size: usize) -> Result<Self, Error> {
+        let memory = sys::mem_create(size as u64, 0)?;
+        Self::adopt(memory).inspect_err(|_| {
+            let _ = sys::close(memory);
+        })
+    }
+    /// A window the last run handed over (or one a DMA provider made), mapped whole.
+    pub fn adopt(memory: Handle) -> Result<Self, Error> {
+        let size = sys::mem_size(memory)?;
+        let at = sys::vm_map(memory, 0, size, 0, vm::READ | vm::WRITE)?;
+        // SAFETY: a mapping kept for the life of the program. The client's mapping writes it only between its request
+        // and the reply, while this program doesn't touch it.
+        Ok(Self { memory, bytes: unsafe { core::slice::from_raw_parts_mut(at as *mut u8, size as usize) } })
+    }
+}
+
+/// A reply to send: bytes, and whether the window goes with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Answer {
+    bytes: [u8; 20],
+    length: usize,
+    window: bool,
+}
+
+impl Answer {
+    fn status(status: i64) -> Self {
+        let mut bytes = [0u8; 20];
+        bytes[..8].copy_from_slice(&status.to_le_bytes());
+        Self { bytes, length: 8, window: false }
+    }
+    fn words(status: i64, value: u64) -> Self {
+        let mut answer = Self::status(status);
+        answer.bytes[8..16].copy_from_slice(&value.to_le_bytes());
+        answer.length = 16;
+        answer
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+    /// The window goes with this reply.
+    pub fn window(&self) -> bool {
+        self.window
+    }
+}
+
+/// One provider run's side of the block channel.
+pub struct Server {
+    window: Window,
+    /// The client holds this window: it got it from INFO, or from the last run, which handed it over.
+    informed: bool,
+    run: u64,
+    disk: u32,
+}
+
+impl Server {
+    /// `handed_over`: the window is the one the last run of this provider gave its client, so the client is served at
+    /// once. Otherwise READ, WRITE and FLUSH answer ESTALE until the client asks INFO, which carries the window.
+    pub fn new(window: Window, run: &Service, handed_over: bool) -> Self {
+        Self::of_run(window, run.start(), handed_over)
+    }
+    /// As `new`, for run `run` (`Service::start`) of a provider that holds the number rather than the `Service`.
+    pub fn of_run(window: Window, run: u64, handed_over: bool) -> Self {
+        Self { window, informed: handed_over, run, disk: 1 }
+    }
+    /// What GENERATION answers: this run's (`Service::generation`), so a client never mistakes it for the last run.
+    pub fn generation(&self) -> u64 {
+        crate::service::generation(self.run, self.disk)
+    }
+    /// The disk left and is back: the client must drop what it read.
+    pub fn disk_changed(&mut self) {
+        self.disk += 1;
+    }
+    pub fn window(&self) -> &Window {
+        &self.window
+    }
+    /// The answer to one request. Never touches the window or the device for a malformed or stale request.
+    pub fn answer<D: Device>(&mut self, device: &mut D, request: &[u8]) -> Answer {
+        if let Some(nonce) = reset_nonce(request) {
+            // Everything sent before this has been answered: the client starts again, and its INFO gets the window.
+            self.informed = false;
+            return Answer::words(RESET_REPLY, nonce);
+        }
+        match request {
+            [INFO] => match device.geometry() {
+                Ok(Geometry { block_size, blocks }) => {
+                    let mut answer = Answer::status(0);
+                    answer.bytes[8..12].copy_from_slice(&block_size.to_le_bytes());
+                    answer.bytes[12..20].copy_from_slice(&blocks.to_le_bytes());
+                    answer.length = 20;
+                    answer.window = !self.informed;
+                    self.informed = true;
+                    answer
+                }
+                Err(status) => Answer::status(status),
+            },
+            [GENERATION] => Answer::words(0, self.generation()),
+            _ if !self.informed => Answer::status(ESTALE),
+            [FLUSH] => Answer::status(device.flush()),
+            [op @ (READ | WRITE), rest @ ..] if rest.len() == 12 => {
+                let geometry = match device.geometry() {
+                    Ok(geometry) => geometry,
+                    Err(status) => return Answer::status(status),
+                };
+                let lba = u64::from_le_bytes(rest[..8].try_into().unwrap());
+                let count = u32::from_le_bytes(rest[8..].try_into().unwrap()) as u64;
+                let bytes = count.checked_mul(geometry.block_size as u64);
+                if count == 0
+                    || bytes.is_none_or(|bytes| bytes > self.window.bytes.len() as u64)
+                    || lba.checked_add(count).is_none_or(|end| end > geometry.blocks)
+                {
+                    return Answer::status(EINVAL);
+                }
+                let window = &mut self.window.bytes[..bytes.unwrap() as usize];
+                Answer::status(if *op == READ { device.read(lba, window) } else { device.write(lba, window) })
+            }
+            _ => Answer::status(EINVAL),
+        }
+    }
+    /// Sends `answer` on `channel`, with a duplicate of the window if it carries one.
+    pub fn send(&self, channel: Handle, answer: Answer) -> Result<(), Error> {
+        if !answer.window() {
+            return sys::channel_write(channel, answer.bytes(), &[]);
+        }
+        let theirs = sys::dup(self.window.memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER)?;
+        sys::channel_write(channel, answer.bytes(), &[theirs]).inspect_err(|_| {
+            let _ = sys::close(theirs);
+        })
+    }
+    /// Answers the next request waiting on `channel`. Ok(false) if none is waiting; an error if the channel failed. For
+    /// a provider with a loop of its own: several clients, or idle work between requests.
+    pub fn answer_next<D: Device>(&mut self, device: &mut D, channel: Handle) -> Result<bool, Error> {
+        let mut request = [0u8; 16];
+        let length = match sys::channel_read(channel, &mut request, &mut [], 0) {
+            Ok((length, _)) => length,
+            Err(Error::ShouldWait | Error::TimedOut) => return Ok(false),
+            // Too long for any request, or with handles: read it whole and refuse it, so it can't block the channel.
+            Err(Error::BufferTooSmall) => {
+                let mut bytes = alloc::vec![0u8; dross_abi::MSG_BYTES];
+                let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+                let (_, got) = sys::channel_read(channel, &mut bytes, &mut handles, 0)?;
+                handles[..got].iter().for_each(|&h| { let _ = sys::close(h); });
+                sys::channel_write(channel, Answer::status(EINVAL).bytes(), &[])?;
+                return Ok(true);
+            }
+            Err(error) => return Err(error),
+        };
+        let answer = self.answer(device, &request[..length]);
+        self.send(channel, answer)?;
+        Ok(true)
+    }
+    /// Answers the client on `channel` until init asks this run to stop (Ok: the caller quiesces its device, hands over
+    /// what it keeps, and exits) or the channel fails. A request left unread at the stop stays queued for the next run.
+    pub fn serve<D: Device>(&mut self, device: &mut D, channel: Handle, run: &Service) -> Result<(), Error> {
+        self.serve_until(device, channel, run.stop_channel())
+    }
+    /// As `serve`, stopping at a message on `stop` as `Service::stop_requested` does: for a provider whose run serves
+    /// several disks from threads of their own, which it stops itself when init asks.
+    pub fn serve_until<D: Device>(&mut self, device: &mut D, channel: Handle, stop: Option<Handle>) -> Result<(), Error> {
+        let wake = sys::notify_create()?;
+        let result = (|| {
+            sys::channel_bind(channel, wake, 1)?;
+            if let Some(stop) = stop {
+                sys::channel_bind(stop, wake, 2)?;
+            }
+            loop {
+                if stop.is_some_and(crate::service::stop_message) {
+                    return Ok(());
+                }
+                if !self.answer_next(device, channel)? {
+                    sys::notify_wait(wake, FOREVER)?;
+                }
+            }
+        })();
+        let _ = sys::close(wake);
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{boxed::Box, vec, vec::Vec};
+
+    struct Ram {
+        disk: Vec<u8>,
+        present: bool,
+        flushes: u32,
+    }
+    impl Device for Ram {
+        fn geometry(&mut self) -> Result<Geometry, i64> {
+            if self.present { Ok(Geometry { block_size: 512, blocks: (self.disk.len() / 512) as u64 }) } else { Err(-19) }
+        }
+        fn read(&mut self, lba: u64, window: &mut [u8]) -> i64 {
+            let at = lba as usize * 512;
+            window.copy_from_slice(&self.disk[at..at + window.len()]);
+            0
+        }
+        fn write(&mut self, lba: u64, window: &[u8]) -> i64 {
+            let at = lba as usize * 512;
+            self.disk[at..at + window.len()].copy_from_slice(window);
+            0
+        }
+        fn flush(&mut self) -> i64 {
+            self.flushes += 1;
+            0
+        }
+    }
+    fn ram(blocks: usize) -> Ram {
+        Ram { disk: vec![0; blocks * 512], present: true, flushes: 0 }
+    }
+    fn window(size: usize) -> Window {
+        Window { memory: Handle(0), bytes: Box::leak(vec![0u8; size].into_boxed_slice()) }
+    }
+    fn io(op: u8, lba: u64, count: u32) -> Vec<u8> {
+        let mut bytes = vec![op];
+        bytes.extend_from_slice(&lba.to_le_bytes());
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes
+    }
+    fn status(answer: Answer) -> i64 {
+        i64::from_le_bytes(answer.bytes()[..8].try_into().unwrap())
+    }
+    fn info(answer: Answer) -> (u32, u64, bool) {
+        let b = answer.bytes();
+        assert_eq!((b.len(), status(answer)), (20, 0));
+        (u32::from_le_bytes(b[8..12].try_into().unwrap()), u64::from_le_bytes(b[12..20].try_into().unwrap()), answer.window())
+    }
 
     #[test]
     fn reset_round_trips_and_no_ordinary_reply_passes_for_it() {
@@ -52,5 +322,130 @@ mod tests {
         generation[8..].copy_from_slice(&7u64.to_le_bytes());
         assert!(!is_reset_reply(&generation, 7));
         assert!(!is_reset_reply(&(-22i64).to_le_bytes(), 7));
+    }
+
+    #[test]
+    fn the_window_goes_with_the_first_info_and_what_is_written_reads_back() {
+        let mut disk = ram(64);
+        let mut server = Server::of_run(window(WINDOW), 1, false);
+        assert_eq!(info(server.answer(&mut disk, &[INFO])), (512, 64, true));
+        assert_eq!(info(server.answer(&mut disk, &[INFO])), (512, 64, false), "sent once");
+        for (i, byte) in server.window.bytes[..1024].iter_mut().enumerate() {
+            *byte = i as u8 ^ 0x5a;
+        }
+        let written = server.window.bytes[..1024].to_vec();
+        assert_eq!(status(server.answer(&mut disk, &io(WRITE, 3, 2))), 0);
+        assert_eq!(disk.disk[3 * 512..5 * 512], written[..]);
+        assert!(disk.disk[..3 * 512].iter().chain(&disk.disk[5 * 512..]).all(|b| *b == 0));
+        server.window.bytes.fill(0xff);
+        assert_eq!(status(server.answer(&mut disk, &io(READ, 3, 2))), 0);
+        assert_eq!(server.window.bytes[..1024], written[..]);
+        assert_eq!(server.window.bytes[1024], 0xff, "only what was asked for");
+        assert_eq!(status(server.answer(&mut disk, &[FLUSH])), 0);
+        assert_eq!(disk.flushes, 1);
+    }
+
+    #[test]
+    fn bad_requests_are_refused_and_touch_nothing() {
+        let mut disk = ram(64);
+        disk.disk.fill(7);
+        let mut server = Server::of_run(window(WINDOW), 1, true);
+        server.window.bytes.fill(9);
+        for bad in [
+            io(READ, 64, 1),
+            io(WRITE, 63, 2),
+            io(READ, 0, 0),
+            io(WRITE, u64::MAX, 2),
+            io(READ, 0, (WINDOW / 512 + 1) as u32),
+            io(READ, 0, u32::MAX),
+            vec![READ],
+            vec![FLUSH, 0],
+            vec![INFO, 0],
+            vec![RESET, 0],
+            vec![9],
+            vec![],
+        ] {
+            assert_eq!(status(server.answer(&mut disk, &bad)), EINVAL, "{bad:?}");
+        }
+        assert!(disk.disk.iter().all(|b| *b == 7) && server.window.bytes.iter().all(|b| *b == 9));
+        assert_eq!(disk.flushes, 0);
+        assert_eq!(status(server.answer(&mut disk, &io(WRITE, 63, 1))), 0, "the last block is reachable");
+    }
+
+    #[test]
+    fn a_fresh_window_is_stale_until_info_and_a_handed_over_one_is_not() {
+        let mut disk = ram(64);
+        disk.disk[512..1024].fill(3);
+        // A run that made a new window: the client's is the last run's, so nothing moves through it.
+        let mut fresh = Server::of_run(window(WINDOW), 2, false);
+        fresh.window.bytes.fill(1);
+        for request in [io(READ, 1, 1), io(WRITE, 1, 1), vec![FLUSH]] {
+            assert_eq!(status(fresh.answer(&mut disk, &request)), ESTALE);
+        }
+        assert!(disk.disk[512..1024].iter().all(|b| *b == 3) && disk.flushes == 0);
+        // Until INFO, everything but INFO, GENERATION and RESET is stale, malformed or not.
+        assert_eq!(status(fresh.answer(&mut disk, &[9])), ESTALE);
+        assert_eq!(fresh.answer(&mut disk, &[GENERATION]).bytes().len(), 16);
+        assert!(info(fresh.answer(&mut disk, &[INFO])).2, "INFO carries the new window");
+        assert_eq!(status(fresh.answer(&mut disk, &io(READ, 1, 1))), 0);
+        assert!(fresh.window.bytes[..512].iter().all(|b| *b == 3));
+        // A run that took the last run's window over serves at once and sends no window.
+        let mut kept = Server::of_run(window(WINDOW), 2, true);
+        assert_eq!(status(kept.answer(&mut disk, &io(READ, 1, 1))), 0);
+        assert!(!info(kept.answer(&mut disk, &[INFO])).2);
+    }
+
+    #[test]
+    fn generation_is_the_runs_and_changes_with_the_disk() {
+        let mut disk = ram(8);
+        let generation = |server: &mut Server, disk: &mut Ram| {
+            let answer = server.answer(disk, &[GENERATION]);
+            assert_eq!(status(answer), 0);
+            u64::from_le_bytes(answer.bytes()[8..16].try_into().unwrap())
+        };
+        let mut first = Server::of_run(window(4096), 1, false);
+        let mut second = Server::of_run(window(4096), 2, true);
+        let one = generation(&mut first, &mut disk);
+        assert_eq!(one, crate::service::generation(1, 1));
+        let two = generation(&mut second, &mut disk);
+        assert_eq!(two, 2 << 32 | 1);
+        assert_ne!(one, two);
+        second.disk_changed();
+        assert_eq!(generation(&mut second, &mut disk), 2 << 32 | 2);
+        // Within a run, a provider's own count can never reach the next run's numbers.
+        assert!(generation(&mut second, &mut disk) > two && generation(&mut second, &mut disk) < 3 << 32);
+    }
+
+    #[test]
+    fn reset_answers_with_the_nonce_and_the_next_info_carries_the_window_again() {
+        let mut disk = ram(8);
+        let mut server = Server::of_run(window(4096), 1, false);
+        assert!(info(server.answer(&mut disk, &[INFO])).2);
+        let answer = server.answer(&mut disk, &reset_request(0xfeed));
+        assert!(is_reset_reply(answer.bytes(), 0xfeed) && !answer.window());
+        assert_eq!(status(server.answer(&mut disk, &io(READ, 0, 1))), ESTALE, "the new client run hasn't asked INFO");
+        assert!(info(server.answer(&mut disk, &[INFO])).2);
+        assert_eq!(status(server.answer(&mut disk, &io(READ, 0, 1))), 0);
+    }
+
+    #[test]
+    fn without_a_disk_info_and_transfers_say_so_and_the_window_waits() {
+        let mut disk = ram(8);
+        disk.present = false;
+        let mut server = Server::of_run(window(4096), 1, false);
+        let answer = server.answer(&mut disk, &[INFO]);
+        assert_eq!((status(answer), answer.bytes().len(), answer.window()), (-19, 8, false));
+        disk.present = true;
+        assert!(info(server.answer(&mut disk, &[INFO])).2, "the window goes with the first INFO that succeeds");
+        disk.present = false;
+        assert_eq!(status(server.answer(&mut disk, &io(READ, 0, 1))), -19);
+    }
+
+    #[test]
+    fn a_window_smaller_than_a_request_refuses_it() {
+        let mut disk = ram(64);
+        let mut server = Server::of_run(window(4096), 1, true);
+        assert_eq!(status(server.answer(&mut disk, &io(READ, 0, 8))), 0);
+        assert_eq!(status(server.answer(&mut disk, &io(READ, 0, 9))), EINVAL);
     }
 }

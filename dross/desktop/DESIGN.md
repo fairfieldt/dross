@@ -142,8 +142,13 @@ It transfers display/input capabilities to windowd, the other endpoint to the
 application, and waits for the application. Closing the lifetime channel shuts
 down windowd and returns its display mapping to the kernel. A closed application
 channel removes all its windows and recovers focus. A malformed client is
-disconnected. A malformed or closed trusted input channel ends the server; clients
-observe peer closure and exit. There is no automatic restart policy yet.
+disconnected. A malformed trusted input channel ends the server; clients
+observe peer closure and exit. The seat has several writers, each stamping its
+packets with its id and run (SEAT in protocol/schema.def), and each run sends
+`SeatReset` first: windowd then releases the keys, buttons and touches that
+writer's earlier runs held, and goes on. Init holds the seat open while a writer
+restarts; once the seat closes for good, windowd releases what every writer held
+and goes on without input.
 
 For a custom supervisor, windowd accepts `@display`, `@input`, `@control` and up to
 16 distinct `@client/NAME` endpoints plus the display values above. Its `control`
