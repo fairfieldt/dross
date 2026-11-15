@@ -116,13 +116,13 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
     if probe_ms is None:
         # 0 is no end, to both workers. init has nothing more to do but wait (ten years) for the console to say
         # the host asked for a restart, which is the only thing dwc3d says in normal use.
-        usb, session_ms = '%usb-stay=1', 0
+        usb, session_ms, usb_line = '%usb-stay=1', 0, 'service'
         end = ['wait usbdone 315360000000', 'sleep 300', 'reboot']
     else:
         until = probe_ms + TAIL_MS
-        usb, session_ms = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms
+        usb, session_ms, usb_line = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms, 'native'
         end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot']
-    values = {'modem': ' '.join(MODEM), 'disk_fresh': ' %disk-fresh=1' if fresh_disk else '', 'usb': ' '.join(USB) + ' ' + usb,
+    values = {'modem': ' '.join(MODEM), 'disk_fresh': ' %disk-fresh=1' if fresh_disk else '', 'usb': ' '.join(USB) + ' ' + usb, 'usb_line': usb_line,
               'session_ms': session_ms, 'keys': ' '.join(f'@{name}={name}' for name in KEYS),
               'battery': ' '.join(f'@{name}={name}' for name in BATTERY), 'end': end,
               'cutout': f'{cutout[0]}x{cutout[1]}', 'keyboard_width': width // SCALE, 'keyboard_height': height // SCALE,
@@ -262,8 +262,8 @@ def main():
                    *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
         run([sys.executable, 'phone/build_enchilada.py', '--stock-dtb', str(inputs['stock']),
              '--mainline-dtb', str(inputs['mainline']), '--out', str(out), '--config', str(out / 'input.conf'),
-             *[x for m in modules for x in ('--module', m)], '--probe-watchdog',
-             *(['--normal-use'] if a.probe is None else ['--usb-session-ms', str(a.probe)])],
+             *[x for m in modules for x in ('--module', m)],
+             *(['--normal-use'] if a.probe is None else ['--probe-watchdog', '--usb-session-ms', str(a.probe)])],
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',

@@ -143,7 +143,7 @@ pub(super) fn inventory_if_requested(fdt: &fdt::Fdt<'_>) {
         n.property("dross,recovery-inventory").is_some_and(|p| p.value.is_empty())) {
         return;
     }
-    if fdt.find_node("/chosen").is_some_and(|n|n.property("dross,native-probe-watchdog").is_some()){
+    if fdt.find_node("/chosen").is_some_and(|n|n.property("dross,native-probe-watchdog").is_some()||n.property("dross,deadline-guard").is_some()){
         crate::println!("qcom-recovery: conflicting finite watchdog mode");return;
     }
     // A boot-image request cannot expand either the function IDs or IO address.
