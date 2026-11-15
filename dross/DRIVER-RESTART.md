@@ -94,9 +94,10 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     master has stopped, using registers only the kernel trusts, then disables the streams, frees the tables and
     pinned pages and clears `busy`. The proof for the ISP is its power domains reading off (#2052, 68bff254);
     for a plain ASC coprocessor, its CPU run bit clear after the kernel halts it; for USB, the controller halted
-    and powered as at creation; for ADMAC, its power off. If the proof fails, the group stays reserved and the
+    and powered as at creation; for ADMAC, its power off or, powered, every channel stopped by the kernel with an empty descriptor ring. If the proof fails, the group stays reserved and the
     kernel says so: no driver ever gets a group whose master might still write. In dart.rs (`master_stopped`)
-    today: ADMAC is turned off by the kernel and must read off; an ASC's CPU must read stopped (a running one
+    today: ADMAC must read off, or on, in which case the kernel stops every channel and resets its rings while
+    the old pages are still mapped, then reads each descriptor ring empty (`dart_admac.rs`); an ASC's CPU must read stopped (a running one
     stays reserved; the kernel does not halt it); USB is released when unpowered, or once the kernel has
     cleared xHCI Run/Stop and read HCHalted. The streams are disabled first in every case.
   - *Qualcomm SMMU (phones), kept domain.* An Apps SMMU context is never disabled and an SMR never invalidated:
@@ -264,8 +265,9 @@ hallow, integration ab8ab407 (2026-11-14, `initctl list` and the kernel log, run
 - Proven on hardware: apple-dcpd handing its session to a shipped build three times (results/driver-restart/
   hallow-dcpd-1); logd keeping the previous boots (kernel.1.log held the last boot from record 0 to its end);
   the batched PCIe DMA checks (Wi-Fi's DMA CREATE 64 ms to 14 ms).
-- Not yet proven on hardware: a crash restart with no handoff of a DMA master (the PCIe view's release is
-  #2023's next test), `initctl reset` through the real SMC, pcid's release between runs (x86).
+- Proven on hardware: a crash restart with no handoff of a DMA master, apple-audio's ADMAC: the next start took
+  SIO DART stream 2 back and served (results/apple-m2/20261110-preflight/audio/sio-reclaim-8eb7016a-1).
+- Not yet proven on hardware: the PCIe view's release after a crash (#2023's next test), `initctl reset` through the real SMC, pcid's release between runs (x86).
 
 ## The audit
 
@@ -287,7 +289,7 @@ its own `service`.
 | apple-smc | mailbox, SRAM, SPMI windows | iBoot's running SMC, endpoint 0x20 | powerd, apple-mtp, Wi-Fi radio rail | re-waking a started endpoint never run; critical path for restart and power | #2025 |
 | apple-usbd | USB MMIO, IRQ, USB DART group | xHCI rings | **SSH link**, `/disk`, USB input | group stays busy; carries the link | #2050 |
 | apple-mtp (keyboard, trackpad) | ASC, mailbox, FIFO, DART, IRQ | coprocessor started by us, HID firmware | seat | "no retained-session contract"; group stays busy | #2034 after the reference |
-| apple-audio (speakers) | `hardware/apple-audio`, `@!apple-audio-playback` | amplifiers, MCA/ADMAC rings | audio leases | cutoff claim once per boot; move-only grant | #2024 |
+| apple-audio (speakers) | `hardware/apple-audio`, duplicable `hardware/apple-audio-playback` | amplifiers, MCA/ADMAC rings | audio leases | restarts with a handoff; after a crash the kernel stops ADMAC and the next run takes the stream back (hallow, 8eb7016a) | #2024 |
 | apple-pmgr | PMGR capsule | hardware power states only | pinctrl, audio, Wi-Fi | kernel binds the PMGR page to one process | #2025 |
 | apple-pinctrl | pinctrl capsule (GPIO166) | one pin | Wi-Fi reset | capsule exported once | #2023 |
 | apple-watchdog | watchdog MMIO | session deadline | none | 60 s deadline | #2025 |
