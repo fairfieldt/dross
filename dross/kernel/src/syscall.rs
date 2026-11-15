@@ -17,6 +17,8 @@ use crate::{mem, println, time};
 
 mod task;
 mod mss;
+#[cfg(target_arch = "aarch64")]
+mod secure_firmware;
 mod wlfw;
 #[cfg(target_arch="aarch64")]mod rmtfs;
 mod touch;
@@ -652,6 +654,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::RMTFS_PUBLISHER_BIND | sys::RMTFS_BACKING_SEAL | sys::ADSP_PREPARE | sys::ADSP_START
         | sys::MEM_SEAL_FIRMWARE => 1,
         sys::DMA_BUFFER if matches!(a[1], dma::physical::ALLOCATE | dma::private::ALLOCATE_16K) => 1,
+        #[cfg(target_arch = "aarch64")]
+        sys::SECURE_FIRMWARE | sys::QCOM_IPC => secure_firmware::outputs(n, a[1]),
         _ => 0,
     };
     let mut incoming = IncomingHandles::new(p.clone(), outputs)?;
@@ -2171,6 +2175,18 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]
             {let _=inputs;Err(Error::NotSupported)}
+        },
+        sys::SECURE_FIRMWARE => {
+            #[cfg(target_arch="aarch64")]
+            { secure_firmware::secure_firmware(&p, &mut incoming, a) }
+            #[cfg(not(target_arch="aarch64"))]
+            { Err(Error::NotSupported) }
+        },
+        sys::QCOM_IPC => {
+            #[cfg(target_arch="aarch64")]
+            { secure_firmware::qcom_ipc(&p, &mut incoming, a) }
+            #[cfg(not(target_arch="aarch64"))]
+            { Err(Error::NotSupported) }
         },
         sys::MSS_START => {
             #[cfg(target_arch="aarch64")]

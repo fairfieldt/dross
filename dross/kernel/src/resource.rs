@@ -64,6 +64,10 @@ pub enum Kind {
     PmicRead,
     /// A named PMIC control profile (base = profile number, size 1); see `dross_abi::pmic::control`.
     PmicControl,
+    /// A remote processor's SecureFirmware session (base = `dross_abi::secure_firmware::MSS`, size 1): opens one.
+    SecureFirmware,
+    /// The SoC-global parts of Qualcomm IPC for one remote (base = its SMEM host, size 1): the doorbell, SMEM items.
+    QcomIpc,
     /// Reset, power off, ending a QEMU run.
     System,
 }
@@ -85,7 +89,8 @@ impl Resource {
 
     pub fn sub(&self, base: u64, size: u64) -> Result<Resource, Error> {
         if matches!(self.kind,Kind::AudioCutoff|Kind::SioAdmacDeny|Kind::PcieColdDeny
-            |Kind::RmtfsPublisher|Kind::AdspPrepare|Kind::AdspStart|Kind::PmicControl) { return Err(Error::AccessDenied); }
+            |Kind::RmtfsPublisher|Kind::AdspPrepare|Kind::AdspStart|Kind::PmicControl
+            |Kind::SecureFirmware|Kind::QcomIpc) { return Err(Error::AccessDenied); }
         if size == 0 || !self.covers(base, size) {
             return Err(Error::OutOfRange);
         }

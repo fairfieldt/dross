@@ -842,6 +842,14 @@ impl Memory {
         Ok(Memory { paged:false,depth:0,_metadata:None,_lease:None,size:bytes,
             kind:Kind::FirmwareNoncached(physical),writable:false,_charge:None,retirement:None })
     }
+    /// As `firmware_noncached`, writable when asked: SMEM's pair partition, which its service writes.
+    /// # Safety
+    /// As `firmware_noncached`.
+    pub unsafe fn firmware_noncached_with(physical: u64, bytes: u64, writable: bool) -> Result<Memory, Error> {
+        let mut memory = unsafe { Self::firmware_noncached(physical, bytes) }?;
+        memory.writable = writable;
+        Ok(memory)
+    }
     pub fn anonymous(size: u64, contiguous: bool, below_4g: bool) -> Result<Memory, Error> {
         Self::anonymous_in(size, contiguous, below_4g, crate::account::current())
     }

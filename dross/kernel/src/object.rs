@@ -34,6 +34,8 @@ pub enum Object {
     PowerLease(Arc<crate::board::qcom_power::Lease>),
     #[cfg(target_arch = "aarch64")]
     WlfwSession(Arc<crate::board::qcom_wlfw::Session>),
+    #[cfg(target_arch = "aarch64")]
+    SecureFirmware(Arc<crate::board::qcom_secure_firmware::Session>),
     #[cfg(target_arch="aarch64")]
     RmtfsIssuer(Arc<crate::board::qcom_rmtfs::Issuer>),
     #[cfg(target_arch="aarch64")]
@@ -67,6 +69,9 @@ impl Entry {
             Object::PowerLease(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]
             Object::WlfwSession(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
+            // A service hands its session to its next run.
+            #[cfg(target_arch = "aarch64")]
+            Object::SecureFirmware(_) => rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER,
             Object::Memory(m) if m.is_normal_noncached() => rights::ALL & !rights::EXECUTE
                 & if m.writable() { rights::ALL } else { !rights::WRITE },
             Object::Memory(m) if !m.writable() => rights::ALL & !rights::WRITE,

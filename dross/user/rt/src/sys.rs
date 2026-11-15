@@ -490,6 +490,15 @@ pub fn pmic(authority: Handle, op: u64, a: u64, b: u64) -> Result<u64> {
     syscall(n::PMIC, [authority.0 as u64, op, a, b, 0, 0])
 }
 /// One named PMIC or pin control operation (`dross_abi::pmic::control`) on a `PmicControl` resource.
+/// One `SECURE_FIRMWARE` operation (`dross_abi::secure_firmware`) on a SecureFirmware resource (OPEN) or a session.
+/// Operations that hand out a handle return it as the value.
+pub fn secure_firmware(handle: Handle, op: u64, a: u64, b: u64, c: u64, d: u64) -> Result<u64> {
+    syscall(n::SECURE_FIRMWARE, [handle.0 as u64, op, a, b, c, d])
+}
+/// One `QCOM_IPC` operation (`dross_abi::secure_firmware::ipc`) on a QcomIpc resource.
+pub fn qcom_ipc(authority: Handle, op: u64, a: u64) -> Result<u64> {
+    syscall(n::QCOM_IPC, [authority.0 as u64, op, a, 0, 0, 0])
+}
 pub fn pmic_control(authority: Handle, op: u64, a: u64, b: u64) -> Result<u64> {
     syscall(n::PMIC_CONTROL, [authority.0 as u64, op, a, b, 0, 0])
 }

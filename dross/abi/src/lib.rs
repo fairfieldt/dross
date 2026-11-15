@@ -15,6 +15,7 @@ pub mod pcie_cold_deny;
 pub mod pcie_dependent;
 pub mod touch;
 pub mod pmic;
+pub mod secure_firmware;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
@@ -177,6 +178,12 @@ pub mod sys {
     /// (exact PmicControl resource WRITE, operation, a, b, 0, 0) -> value; operations in `pmic::control`.
     /// Named PMIC and pin control (key interrupts, vibration); no register address or value operand.
     pub const PMIC_CONTROL: u64 = 146;
+    /// (SecureFirmware resource or session, operation, a, b, c, d) -> value; operations in `secure_firmware`.
+    /// A remote processor's TrustZone assignments, clocks and reset, for the service that boots and serves it.
+    pub const SECURE_FIRMWARE: u64 = 160;
+    /// (QcomIpc resource WRITE, operation, a, 0, 0, 0) -> value; operations in `secure_firmware::ipc`.
+    /// The SoC-global parts of Qualcomm IPC: ring the shared doorbell, allocate an SMEM item under the hardware lock.
+    pub const QCOM_IPC: u64 = 161;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

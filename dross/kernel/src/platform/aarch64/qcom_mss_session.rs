@@ -28,6 +28,10 @@ use spin::Mutex;
 static USED: AtomicBool = AtomicBool::new(false);
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static RETAINED: Mutex<Option<Box<Session>>> = Mutex::new(None);
+/// Takes the boot's one modem start for a SecureFirmware session (qcom_secure_firmware): MSS_START then refuses.
+pub(super) fn claim() -> bool {
+    USED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
 pub(super) struct Session {
     startup: Startup<Backend>,
     epoch: u64,

@@ -33,6 +33,7 @@ pub(crate) fn adsp_inventory_mmio_owned(base: u64, bytes: u64) -> bool {
 pub(crate) mod qcom_pmic;
 mod qcom_mss_staging;
 mod qcom_mss_session;
+pub(crate) mod qcom_secure_firmware;
 pub(crate) use qcom_mss_session::wlfw as qcom_wlfw;
 pub(crate) fn mss_start(process:&alloc::sync::Arc<crate::process::Process>,
     authority:&crate::resource::Resource,mba:alloc::sync::Arc<crate::memory::Memory>,

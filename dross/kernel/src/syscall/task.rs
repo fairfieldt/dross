@@ -259,6 +259,8 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                         Kind::AdspStart => 21,
                         Kind::PmicRead => 22,
                         Kind::PmicControl => 23,
+                        Kind::SecureFirmware => 24,
+                        Kind::QcomIpc => 25,
                     },
                 ),
                 _ => (0, 0, 0),

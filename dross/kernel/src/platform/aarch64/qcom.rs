@@ -218,6 +218,14 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                     grants.push(Entry::new(Object::Resource(Arc::new(Resource{
                         kind:Kind::MssStart,base:1,size:1,
                     }))));
+                    // The modem service's: its SecureFirmware session (TrustZone assignments, clocks, reset) and the
+                    // SoC-global IPC pieces (doorbell, SMEM allocation); qcom_secure_firmware. Either this or
+                    // MSS_START starts the modem, once a boot.
+                    description.push_str("@resource/qcom-mss-firmware\n@resource/qcom-ipc-modem\n");
+                    grants.push(Entry::new(Object::Resource(Arc::new(Resource{
+                        kind:Kind::SecureFirmware,base:dross_abi::secure_firmware::MSS,size:1,
+                    }))));
+                    grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::QcomIpc,base:1,size:1}))));
                     match super::qcom_wlfw::register(fdt){
                         Ok(())=>{
                             description.push_str("@resource/qcom-wlfw-discovery\n");
