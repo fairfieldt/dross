@@ -239,7 +239,7 @@ def main():
             ])
         if line.startswith('native oscar-launcher '):
             line = line.replace('%start=terminal,notepad', '%start=terminal,notepad,wgpudraw')
-            line += ' @+agx=gpu @module/apps.conf=apps @module/oscar-wgpudraw=module/oscar-wgpudraw %gpu-hardware=1 %gpu-backend=vulkan'
+            line += ' @+agx=gpu @module/apps.conf=apps @module/oscar-wgpudraw=module/oscar-wgpudraw %gpu-backend=vulkan'
         if line.startswith('check /bin/busybox '):
             lines.append('native-check apple-agx-run 0 @+agx=factory @module/oscar-wgpu-agxfilecheck=image %child=oscar-wgpu-agxfilecheck %timeout-ms=120000')
         lines.append(line)

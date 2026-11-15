@@ -1234,7 +1234,7 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
     for (key, value) in graphics {
         seed = seed.value(key, value);
     }
-    seed=seed.value("gpu-backend","gles").value("gpu-hardware",if gpu{"1"}else{"0"});
+    seed=seed.value("gpu-backend","gles");
     // What each app is granted, and the launcher values apps need, from the app catalog
     // (desktop/oscar/catalog.toml): `grant MODULE NAME` and `value KEY VALUE` lines.
     if let Some(grants) = b.handle("module/launcher-grants") {

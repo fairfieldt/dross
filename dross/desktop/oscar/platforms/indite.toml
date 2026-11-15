@@ -14,7 +14,7 @@ serve = "@gpu-{client}=client"
 client = "@gpu-{client}=gpu"
 vulkan-driver = "vulkan-radv"
 session = "@scanout=scanout %gpu-bus=6"
-launcher = "%gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6"
+launcher = "%gpu-backend=vulkan %gpu-bus=6"
 
 [base]
 channels = ["channel seat", "channel ethernet", "channel disk"]

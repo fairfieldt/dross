@@ -13,7 +13,7 @@ serve = "@gpu-{client}=client"
 client = "@gpu-{client}=gpu"
 vulkan-driver = "vulkan-radv"
 session = "@scanout=scanout %gpu-bus=4"
-launcher = "%gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=4"
+launcher = "%gpu-backend=vulkan %gpu-bus=4"
 
 # The panel is portrait, shown turned: the keyboard spans the turned width.
 [touch]
