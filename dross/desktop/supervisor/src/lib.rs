@@ -168,9 +168,21 @@ pub struct Exit {
     pub faults: u64,
     pub failure: Option<Failure>,
 }
+/// The app's exit status that says it lost its GPU and kept what it had open (the browser's session.rs): the
+/// supervisor ends with it too, and the launcher starts the app again on a fresh GPU connection.
+pub const GPU_LOST: i64 = 75;
+
 impl Exit {
     pub fn clean(&self) -> bool {
         self.child_status == 0 && self.failure.is_none()
+    }
+    /// The status the supervisor ends with: GPU_LOST passed on as it came, 1 for any other failure.
+    pub fn status(&self) -> i32 {
+        if self.child_status == GPU_LOST && self.failure.is_none() {
+            GPU_LOST as i32
+        } else {
+            i32::from(!self.clean())
+        }
     }
 }
 

@@ -72,6 +72,15 @@ impl Worker {
                     timings: Timings::default(),
                 };
                 let result = engine.run(&reader, &waker, &stop);
+                // A GPU lost under the browser (its owner restarted) can't be drained or released, so there is no
+                // tearing down to do: the GPU's owner already let go of all of it. Keep the tabs and exit for the
+                // launcher to start the browser again on a fresh connection (session.rs).
+                if result.is_err() && engine.tabs.gpu_lost() {
+                    let urls = engine.tabs.urls();
+                    crate::session::save(&urls);
+                    println!("browser: GPU lost; keeping {} tabs and exiting to start again", urls.len());
+                    std::process::exit(crate::session::GPU_LOST);
+                }
                 // Each shutdown step is logged, so a close that hangs shows where.
                 let stopping = Instant::now();
                 let step = |what: &str| println!("browser: shutdown {what} ms={}", stopping.elapsed().as_millis());
