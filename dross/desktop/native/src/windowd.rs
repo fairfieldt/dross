@@ -456,6 +456,16 @@ fn connect(
     true
 }
 
+/// A touch frame's time from its driver's report (`TouchFrame::time`) to this read of the seat, a log line per
+/// window of frames (oscar_desktop::latency; dross/phone/touch_latency.py reads them).
+fn note_touch(samples: &mut oscar_desktop::latency::Samples, input: &Input) {
+    if let Input::TouchFrame { time, cancel: false, .. } = *input
+        && let Some(s) = samples.add(time, sys::clock())
+    {
+        dross_rt::println!("windowd: touch report-to-seat us p50 {} p95 {} max {} over {} frames", s.p50, s.p95, s.max, s.frames);
+    }
+}
+
 // How many seat messages one loop reads. Enough that a fast mouse can't outrun it.
 const SEAT_BATCH: usize = 256;
 
@@ -990,6 +1000,7 @@ fn run_common(
     let mut next_connection = connections.len() as u32 + 1;
     let mut bytes = vec![0; MAX_PACKET];
     let mut seat = SeatInput::default();
+    let mut touch_latency = oscar_desktop::latency::Samples::default();
     loop {
         match read(control, &mut bytes, 0) {
             Err(e) if idle(e) => {}
@@ -1006,6 +1017,7 @@ fn run_common(
                 let Some(input) = thread.queue.lock().pop_front() else {
                     break;
                 };
+                note_touch(&mut touch_latency, &input);
                 seat.push(scale_input(input, scale), |input| {
                     queue(&mut connections, server.input(input))
                 });
@@ -1018,6 +1030,7 @@ fn run_common(
                             message: Message::Input(input),
                             ..
                         }) => {
+                            note_touch(&mut touch_latency, &input);
                             seat.push(scale_input(input, scale), |input| {
                                 queue(&mut connections, server.input(input))
                             });
