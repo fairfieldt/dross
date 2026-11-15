@@ -588,7 +588,6 @@ impl Xhci {
     }
 
     /// For a restart: no device left, and a reset controller that holds no pointer into this run's memory.
-    #[cfg(target_arch = "aarch64")]
     fn quiesce(&mut self) -> Result<(), Error> {
         self.empty_and_halt();
         self.opw(USBCMD, CMD_RESET);
@@ -1517,6 +1516,11 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
         let _ = sys::channel_bind(ch, x.irq.notification, 1 << 62);
     }
     let mut window_shared = shared;
+    // init's stop request, for a controller with no cable owner (a `service usbd` line on PCI): it wakes the loop.
+    let supervisor = dross_rt::service::Service::from(&b);
+    if cable.is_none() && let Some(stop) = supervisor.stop_channel() {
+        let _ = sys::channel_bind(stop, x.irq.notification, 1 << 59);
+    }
     x.seat = b.handle("seat").map(seat::Seat::new);
     let ports = (x.m.read32(0x04) >> 24) as usize;
     // Give devices time to connect after the reset.
@@ -1563,6 +1567,18 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             });
             cable.stopped(x.space.domain(), x.space.next(), disk);
             return 0;
+        }
+        if cable.is_none() && supervisor.stop_requested() {
+            println!("USB: stopping for a restart");
+            match x.quiesce() {
+                Ok(()) => {
+                    // No IOMMU here: the controller is reset, so its physical buffers can go back.
+                    #[cfg(target_arch = "riscv64")]
+                    if let Err(e) = unsafe { x.space.reclaim_physical_quiescent() } { println!("USB: DMA kept: {e:?}"); }
+                    return 0;
+                }
+                Err(e) => { println!("USB: controller did not reset: {e:?}"); return 1; }
+            }
         }
         if let Some(cable) = cable.as_deref_mut() && cable.changed() {
             println!("USB cable changed");
