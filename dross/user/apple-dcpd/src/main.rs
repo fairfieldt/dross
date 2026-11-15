@@ -258,12 +258,19 @@ fn serve_settings(dcp: &mut Dcp, out: &mut Output, ch: Handle) {
         let _ = sys::close(h);
     }
     let status = match protocol::decode(&bytes[..n], nh) {
-        None => protocol::EINVAL,
-        Some(Request::Query) => protocol::DONE,
+        None => {
+            println!("dcp: brightness request refused: not DBQ1 or DBS1 1..=100");
+            protocol::EINVAL
+        }
+        Some(Request::Query) => {
+            println!("dcp: brightness asked: {}%", protocol::percent(out.chosen()));
+            protocol::DONE
+        }
         Some(Request::Set(percent)) => {
             let level = protocol::level(percent);
             if out.suspended.is_some() {
                 out.suspended = Some(level);
+                println!("dcp: brightness {percent}% (backlight {level}) when the display is on again");
                 protocol::DONE
             } else {
                 match out.relight(dcp, level) {
