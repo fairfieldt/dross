@@ -2433,12 +2433,13 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::SYSTEM_EXIT => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::System, 0, 1)?;
-            if a[2] > 1 {
+            // a[2]: 0 ends the run (a test machine returns to its boot loader), 1 only finishes the disks, 2 powers off.
+            if a[2] > 2 {
                 return Err(Error::InvalidArgs);
             }
             #[cfg(feature = "apple-restart-qualification")]
             {
-                if a[2] == 1 {
+                if a[2] != 0 {
                     return Err(Error::NotSupported);
                 }
                 crate::power::off(a[1] == 0);
@@ -2452,6 +2453,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     crate::supervisor::unmount();
                     crate::log_ring::flush();
                     return Ok(0);
+                }
+                if a[2] == 2 {
+                    println!("system: power off requested by {}", p.name);
+                    crate::supervisor::unmount();
+                    crate::log_ring::flush();
+                    crate::power::soft_off();
                 }
                 println!("system: exit requested by {} with code {}", p.name, a[1]);
                 crate::supervisor::unmount();

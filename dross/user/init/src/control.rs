@@ -319,7 +319,8 @@ fn reset(system: Handle, power_off: bool) -> ! {
     if !power_off {
         let _ = sys::raw(dross_abi::sys::SYSTEM_RESET, [system.0 as u64, 0, 0, 0, 0, 0]);
         println!("initctl: the kernel did not reset; its exit follows");
+        sys::system_exit(system, 0)
     }
-    sys::system_exit(system, 0)
+    sys::system_power_off(system)
 }
 
