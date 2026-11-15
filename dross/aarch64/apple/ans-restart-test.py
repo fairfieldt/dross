@@ -78,7 +78,11 @@ def boot(args, name):
         if result is not None and result.returncode == 0:
             return host
         time.sleep(5)
-    raise RuntimeError(f'{name}: no SSH')
+    # The panel shows the kernel log: the only record of where a boot without SSH stopped.
+    panel = args.out / f'{name}-panel.jpg'
+    subprocess.run(['gpuq', '--on', 'hallow', 'run', str(args.ticket), '--', 'sh', str(HERE.parents[2] / 'scripts/deck-camera.sh'),
+                    str(panel)], capture_output=True, timeout=60)
+    raise RuntimeError(f'{name}: no SSH (panel: {panel.name if panel.exists() else "no capture"})')
 
 
 def main():
