@@ -75,6 +75,9 @@ impl Host {
     pub fn write16(&mut self, bdf: u16, offset: u16, value: u16) -> Result<(), Error> {
         self.access(bdf, offset, 2, Some(value as u32)).map(|_| ())
     }
+    pub fn write8(&mut self, bdf: u16, offset: u16, value: u8) -> Result<(), Error> {
+        self.access(bdf, offset, 1, Some(value as u32)).map(|_| ())
+    }
     fn perform(&self, address: u64, width: u16, value: Option<u32>) -> u32 {
         if let Some(value) = value {
             fence();

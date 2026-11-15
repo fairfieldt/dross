@@ -1,11 +1,59 @@
-//! One FU740 configuration owner shared by the native GPU and USB services.
-//! A config transaction temporarily retargets one iATU aperture; every user
-//! therefore locks the same Host, rather than creating independent claims.
-use super::*;
-use alloc::sync::{Arc, Weak};
-use dross_rt::sync::{Mutex, MutexGuard};
-mod receiver;
+//! One owner of the FU740's DesignWare PCIe host: its configuration aperture and its inbound MSI receiver. A config
+//! transaction temporarily retargets one iATU aperture, so every user in a process locks the same Host rather than
+//! making claims of its own. pcid holds it as five's PCI root; rv-gpu's standalone acceptance images claim it too.
+use crate::designware::{self, Host};
+use alloc::{format, sync::{Arc, Weak}, vec::Vec};
+use dross_rt::{Handle, bootstrap::Bootstrap, println, sync::{Mutex, MutexGuard}, sys};
+use crate::msi_receiver as receiver;
 use receiver::{Cleanup, Resources};
+
+/// A mapped device register range.
+pub struct Mapping {
+    pub memory: Handle,
+    pub base: u64,
+    pub len: u64,
+}
+impl Mapping {
+    pub fn new(resource: Handle, phys: u64, len: u64, write: bool) -> Self {
+        let memory = sys::mem_physical(resource, phys, len).expect("device memory capability");
+        let flags = dross_abi::vm::READ | if write { dross_abi::vm::WRITE } else { 0 };
+        let base = sys::vm_map(memory, 0, len, 0, flags).expect("device mapping");
+        Self { memory, base, len }
+    }
+    pub fn read(&self, offset: u32) -> u32 {
+        assert!(offset % 4 == 0 && (offset as u64) < self.len);
+        designware::fence();
+        let result = unsafe { ((self.base + offset as u64) as *const u32).read_volatile() };
+        designware::fence();
+        result
+    }
+    pub fn write(&self, offset: u32, value: u32) {
+        assert!(offset % 4 == 0 && (offset as u64) < self.len);
+        designware::fence();
+        unsafe { ((self.base + offset as u64) as *mut u32).write_volatile(value) };
+        designware::fence();
+    }
+}
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        sys::vm_unmap(self.base, self.len).expect("unmap device");
+        sys::close(self.memory).expect("close device memory");
+    }
+}
+/// A `NAME 0xBASE 0xSIZE` bootstrap value.
+pub fn pair(boot: &Bootstrap, key: &str) -> (u64, u64) {
+    crate::function::descriptor(boot, key).expect("resource descriptor")
+}
+/// The host's DBI and configuration aperture, mapped, and the claimed Host over them.
+pub fn claim_host(boot: &Bootstrap) -> (Host, Mapping, Mapping) {
+    let (dbi_phys, dbi_len) = pair(boot, "dbi");
+    let (config_phys, config_len) = pair(boot, "config");
+    let dbi = Mapping::new(boot.handle("resource/dbi").expect("DBI grant"), dbi_phys, dbi_len, true);
+    let config = Mapping::new(boot.handle("resource/config").expect("config grant"), config_phys, config_len, true);
+    let host = unsafe { Host::claim(dbi.base, config.base, config_phys) }
+        .expect("firmware PCIe link/iATU; run pci enum in U-Boot before booti");
+    (host, dbi, config)
+}
 struct Owner {
     host: Mutex<Host>,
     dbi: Mapping,
@@ -99,20 +147,20 @@ impl MsiVector {
 }
 static OWNER: Mutex<Option<Weak<Owner>>> = Mutex::new(None);
 /// Assign what firmware left unassigned, before any driver reads a BAR.
-pub(super) fn assign_windows(boot: &Bootstrap, host: &mut Host) {
+pub fn assign_windows(boot: &Bootstrap, host: &mut Host) {
     let windows: Vec<(u64, u64)> = (0..boot.value_u64("windows").unwrap())
         .map(|i| (boot.value_u64(&format!("bus-window/{i}")).unwrap(), pair(boot, &format!("window/{i}")).1))
         .collect();
-    match pcid::assign::assign_missing(host, &windows) {
-        Ok(true) => println!("rv-gpu: firmware PCI assignment incomplete; assigned natively"),
-        Ok(false) => println!("rv-gpu: firmware PCI assignment complete"),
+    match crate::assign::assign_missing(host, &windows) {
+        Ok(true) => println!("pci: firmware PCI assignment incomplete; assigned natively"),
+        Ok(false) => println!("pci: firmware PCI assignment complete"),
         Err(error) => panic!("PCI memory assignment: {error:?}"),
     }
 }
 #[derive(Clone)]
 pub struct PciBroker(Arc<Owner>);
 impl PciBroker {
-    pub(super) fn from_claimed(host: Host, dbi: Mapping, config: Mapping) -> Self {
+    pub fn from_claimed(host: Host, dbi: Mapping, config: Mapping) -> Self {
         let mut registry = OWNER.lock();
         assert!(
             registry.as_ref().and_then(Weak::upgrade).is_none(),
@@ -133,21 +181,7 @@ impl PciBroker {
         if let Some(owner) = registry.as_ref().and_then(Weak::upgrade) {
             return Self(owner);
         }
-        let (dbi_phys, dbi_len) = pair(boot, "dbi");
-        let (config_phys, config_len) = pair(boot, "config");
-        let dbi = Mapping::new(
-            boot.handle("resource/dbi").unwrap(),
-            dbi_phys,
-            dbi_len,
-            true,
-        );
-        let config = Mapping::new(
-            boot.handle("resource/config").unwrap(),
-            config_phys,
-            config_len,
-            true,
-        );
-        let mut host = unsafe { Host::claim(dbi.base, config.base, config_phys) }.unwrap();
+        let (mut host, dbi, config) = claim_host(boot);
         assign_windows(boot, &mut host);
         let owner = Arc::new(Owner {
             host: Mutex::new(host),
@@ -292,10 +326,11 @@ impl MsiConfig {
     }
     pub fn claim(boot: &Bootstrap) -> Self { Self::new(PciBroker::claim(boot), boot) }
 }
-impl pcid::function::ConfigSpace for MsiConfig {
+impl crate::function::ConfigSpace for MsiConfig {
     fn read32(&mut self, bdf: u16, at: u16) -> u32 { self.broker.lock().read32(bdf, at).unwrap_or(u32::MAX) }
     fn write32(&mut self, bdf: u16, at: u16, value: u32) { let _ = self.broker.lock().write32(bdf, at, value); }
     fn write16(&mut self, bdf: u16, at: u16, value: u16) { let _ = self.broker.lock().write16(bdf, at, value); }
+    fn write8(&mut self, bdf: u16, at: u16, value: u8) { let _ = self.broker.lock().write8(bdf, at, value); }
     fn allocate_msi(&mut self, notification: Handle, bits: u64) -> sys::Result<(u64, u16)> {
         if self.vector.is_some() { return Err(dross_rt::Error::Busy); }
         let vector = self.broker.msi_vector(&self.boot, notification, bits)?;
@@ -306,5 +341,53 @@ impl pcid::function::ConfigSpace for MsiConfig {
     fn release_msi(&mut self) -> sys::Result<()> {
         if let Some(vector) = self.vector.take() { vector.release(); }
         self.broker.msi_health()
+    }
+}
+
+/// Configuration as a process on a FDT board reaches it: the FU740's DesignWare host (with its MSI receiver), or QEMU
+/// virt's ECAM, which has no MSI receiver and whose BARs nothing has placed.
+pub enum Bus {
+    Fu740(MsiConfig),
+    Ecam(crate::function::Ecam),
+}
+impl Bus {
+    /// The bootstrap's host: `platform fu740-pcie` or `pci-ecam`, as the kernel describes it.
+    pub fn claim(boot: &Bootstrap) -> Result<Self, &'static str> {
+        match boot.value("platform") {
+            Some("pci-ecam") => Ok(Self::Ecam(crate::function::claim_ecam(boot).ok_or("no ECAM")?)),
+            Some("fu740-pcie") => Ok(Self::Fu740(MsiConfig::claim(boot))),
+            _ => Err("no PCIe host"),
+        }
+    }
+    /// Another view of the same host, with its own MSI route.
+    pub fn another(&self) -> Self {
+        match self {
+            Self::Fu740(config) => Self::Fu740(MsiConfig { broker: config.broker.clone(), boot: Bootstrap {
+                handles: config.boot.handles.clone(), values: config.boot.values.clone() }, vector: None }),
+            Self::Ecam(ecam) => Self::Ecam(*ecam),
+        }
+    }
+}
+impl crate::function::ConfigSpace for Bus {
+    fn read32(&mut self, bdf: u16, at: u16) -> u32 {
+        match self { Self::Fu740(c) => c.read32(bdf, at & !3), Self::Ecam(c) => c.read32(bdf, at) }
+    }
+    fn write32(&mut self, bdf: u16, at: u16, value: u32) {
+        match self { Self::Fu740(c) => c.write32(bdf, at, value), Self::Ecam(c) => c.write32(bdf, at, value) }
+    }
+    fn write16(&mut self, bdf: u16, at: u16, value: u16) {
+        match self { Self::Fu740(c) => c.write16(bdf, at, value), Self::Ecam(c) => c.write16(bdf, at, value) }
+    }
+    fn write8(&mut self, bdf: u16, at: u16, value: u8) {
+        match self { Self::Fu740(c) => c.write8(bdf, at, value), Self::Ecam(c) => c.write8(bdf, at, value) }
+    }
+    fn allocate_msi(&mut self, notification: Handle, bits: u64) -> sys::Result<(u64, u16)> {
+        match self { Self::Fu740(c) => c.allocate_msi(notification, bits), Self::Ecam(_) => Err(dross_rt::Error::NotFound) }
+    }
+    fn release_msi(&mut self) -> sys::Result<()> {
+        match self { Self::Fu740(c) => c.release_msi(), Self::Ecam(_) => Ok(()) }
+    }
+    fn unassigned(&self) -> bool {
+        matches!(self, Self::Ecam(_))
     }
 }

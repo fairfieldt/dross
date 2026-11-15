@@ -9,10 +9,9 @@ use pcid::designware::{self, Host};
 mod scanout;
 mod acceleration;
 mod presenter;
-mod pci_broker;
 mod clocks;
 pub use clocks::ClockSampler;
-pub use pci_broker::{PciBroker, MsiConfig};
+pub use pcid::fu740::{PciBroker, MsiConfig, MsiVector};
 pub use presenter::Presenter;
 mod usb;
 mod usb_host;
@@ -163,29 +162,14 @@ impl atom::execute::Hardware for AtomCard<'_> {
     }
 }
 fn probe(boot: &Bootstrap) -> Framebuffer {
-    let (dbi_phys, dbi_len) = pair(boot, "dbi");
-    let (config_phys, config_len) = pair(boot, "config");
-    let dbi = Mapping::new(
-        boot.handle("resource/dbi").unwrap(),
-        dbi_phys,
-        dbi_len,
-        true,
-    );
-    let config = Mapping::new(
-        boot.handle("resource/config").unwrap(),
-        config_phys,
-        config_len,
-        true,
-    );
-    let mut host = unsafe { Host::claim(dbi.base, config.base, config_phys) }
-        .expect("firmware PCIe link/iATU; run pci enum in U-Boot before booti");
+    let (mut host, dbi, config) = pcid::fu740::claim_host(boot);
     let link = dbi.read(0x80);
     println!(
         "rv-gpu: firmware PCIe link gen{} x{}",
         (link >> 16) & 15,
         (link >> 20) & 63
     );
-    pci_broker::assign_windows(boot, &mut host);
+    pcid::fu740::assign_windows(boot, &mut host);
     let count = boot.value_u64("windows").unwrap() as usize;
     let mut windows = Vec::new();
     for i in 0..count {
@@ -580,7 +564,7 @@ pub struct Framebuffer {
     bus:acceleration::BusAuthority,
     staging:Option<acceleration::PinnedMapping>,
     quarantined:bool,
-    interrupt:Option<(pci_broker::MsiVector,Handle,u16,u16)>,
+    interrupt:Option<(MsiVector,Handle,u16,u16)>,
     vram_resource:Handle,
     vram_cpu:u64,
     gpu_base:u64,

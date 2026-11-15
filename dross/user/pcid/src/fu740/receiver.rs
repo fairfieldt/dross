@@ -98,6 +98,7 @@ pub(crate) fn dispatch<H: Copy, const N: usize>(
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex, mpsc};
+    use std::vec::Vec;
     use std::time::Duration;
 
     const TARGET: u8 = 1;

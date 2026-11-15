@@ -18,6 +18,8 @@ pub trait ConfigSpace {
     fn read32(&mut self, bdf: u16, offset: u16) -> u32;
     fn write32(&mut self, bdf: u16, offset: u16, value: u32);
     fn write16(&mut self, bdf: u16, offset: u16, value: u16);
+    /// One byte, without touching its neighbours (which may hold W1C status).
+    fn write8(&mut self, bdf: u16, offset: u16, value: u8);
     fn allocate_msi(&mut self, _notification: Handle, _bits: u64) -> Result<(u64, u16), Error> { Err(Error::NotFound) }
     /// Called only after MSI-X and bus mastering have been disabled.
     fn release_msi(&mut self) -> Result<(), Error> { Ok(()) }
@@ -28,6 +30,7 @@ pub trait ConfigSpace {
 }
 
 /// QEMU virt's host: configuration space mapped whole.
+#[derive(Clone, Copy)]
 pub struct Ecam {
     pub base: u64,
     pub bytes: u64,
@@ -63,9 +66,89 @@ impl ConfigSpace for Ecam {
     fn write16(&mut self, bdf: u16, offset: u16, value: u16) {
         self.write(bdf, offset, 2, value as u32);
     }
+    fn write8(&mut self, bdf: u16, offset: u16, value: u8) {
+        self.write(bdf, offset, 1, value as u32);
+    }
     fn unassigned(&self) -> bool {
         true
     }
+}
+
+impl crate::assign::Config for Ecam {
+    fn read32(&mut self, bdf: u16, offset: u16) -> Option<u32> {
+        Some(ConfigSpace::read32(self, bdf, offset))
+    }
+    fn write32(&mut self, bdf: u16, offset: u16, value: u32) -> Option<()> {
+        ConfigSpace::write32(self, bdf, offset, value);
+        Some(())
+    }
+    fn write16(&mut self, bdf: u16, offset: u16, value: u16) -> Option<()> {
+        ConfigSpace::write16(self, bdf, offset, value);
+        Some(())
+    }
+}
+
+/// A capability's offset in a function's list, if it has one.
+pub fn capability(config: &mut impl ConfigSpace, bdf: u16, id: u8) -> Option<u16> {
+    if config.read32(bdf, COMMAND) & (1 << 20) == 0 {
+        return None;
+    }
+    let mut at = config.read32(bdf, 0x34) & 0xfc;
+    for _ in 0..48 {
+        if at < 0x40 {
+            return None;
+        }
+        let header = config.read32(bdf, at as u16);
+        if header & 0xff == id as u32 {
+            return Some(at as u16);
+        }
+        at = header >> 8 & 0xfc;
+    }
+    None
+}
+
+/// A type-0 function's BARs, sized with decoding off, as bus addresses.
+pub fn size_bars(config: &mut impl ConfigSpace, bdf: u16) -> [Bar; 6] {
+    let mut bars = [Bar::default(); 6];
+    let command = config.read32(bdf, COMMAND) & 0xffff;
+    config.write16(bdf, COMMAND, (command & !3) as u16);
+    let mut i = 0;
+    while i < 6 {
+        let at = 0x10 + i as u16 * 4;
+        let low = config.read32(bdf, at);
+        config.write32(bdf, at, u32::MAX);
+        let probe = config.read32(bdf, at);
+        config.write32(bdf, at, low);
+        if probe == 0 || probe == u32::MAX && low == u32::MAX {
+            i += 1;
+            continue;
+        }
+        if low & 1 != 0 {
+            let size = (!(probe & !3) & 0xffff) + 1;
+            bars[i] = Bar { phys: (low & !3) as u64, size: size as u64, flags: Bar::IO };
+            i += 1;
+            continue;
+        }
+        let wide = low >> 1 & 3 == 2 && i < 5;
+        let mut phys = (low & !0xf) as u64;
+        let mut mask = (probe & !0xf) as u64 | 0xffff_ffff_0000_0000;
+        if wide {
+            let high = config.read32(bdf, at + 4);
+            config.write32(bdf, at + 4, u32::MAX);
+            let probe_high = config.read32(bdf, at + 4);
+            config.write32(bdf, at + 4, high);
+            phys |= (high as u64) << 32;
+            mask = (probe_high as u64) << 32 | (probe & !0xf) as u64;
+        }
+        let mut flags = if wide { Bar::MEM64 } else { 0 };
+        if low & 8 != 0 {
+            flags |= Bar::PREFETCH;
+        }
+        bars[i] = Bar { phys, size: (!mask).wrapping_add(1), flags };
+        i += if wide { 2 } else { 1 };
+    }
+    config.write16(bdf, COMMAND, command as u16);
+    bars
 }
 
 pub fn map(resource: Handle, physical: u64, bytes: u64) -> Result<u64, Error> {
@@ -201,12 +284,41 @@ pub struct Broker<C: ConfigSpace> {
     pub class: u32,
     pub info: Info,
     pub resource: Handle,
+    /// Each BAR's physical-memory grant: the host window it lies in.
+    pub bar_resources: [Handle; 6],
     interrupts: Option<msix::Enabled>,
+    msi: Option<u16>,
+    msix: Option<u16>,
+    /// Serves the whole function (`function`), not BAR 0 and the command register alone (`new`).
+    whole: bool,
 }
 
 impl<C: ConfigSpace> Broker<C> {
     pub fn new(config: C, bdf: u16, class: u32, info: Info, resource: Handle) -> Self {
-        Self { config, bdf, class, info, resource, interrupts: None }
+        Self { config, bdf, class, info, resource, bar_resources: [resource; 6], interrupts: None, msi: None, msix: None, whole: false }
+    }
+    /// A broker for a whole function: every memory BAR, each in its own window, and configuration writes as pcid
+    /// allows them (not the IDs, BARs, ROM, or the MSI and MSI-X capabilities).
+    pub fn function(mut config: C, info: Info, bar_resources: [Handle; 6]) -> Self {
+        let (msi, msix) = (capability(&mut config, info.bdf, 0x05), capability(&mut config, info.bdf, 0x11));
+        Self { bdf: info.bdf, class: info.class, resource: bar_resources[0], bar_resources, info, config, interrupts: None, msi, msix, whole: true }
+    }
+    /// What a driver may write, by pcid's rule (pcid main.rs `write_allowed`). A broker made with `new` takes only the
+    /// command register's driver bits.
+    fn write_allowed(&mut self, offset: u16, width: u16) -> bool {
+        let end = offset + width;
+        let overlaps = |start: u16, stop: u16| offset < stop && end > start;
+        if overlaps(0, 4) || overlaps(0x10, 0x28) || overlaps(0x30, 0x34) || end > 0x1000 {
+            return false;
+        }
+        if let Some(at) = self.msi {
+            let control = self.config.read32(self.bdf, at) >> 16;
+            let len = if control & 0x80 != 0 { 14 } else { 10 } + if control & 0x100 != 0 { 10 } else { 0 };
+            if overlaps(at, at + len) {
+                return false;
+            }
+        }
+        !self.msix.is_some_and(|at| overlaps(at, at + 12))
     }
     pub fn stop(&mut self) -> Result<(), Error> {
         stop_function(&mut self.config, self.bdf);
@@ -243,15 +355,45 @@ impl<C: ConfigSpace> Broker<C> {
                 self.config.write16(self.bdf, COMMAND, value as u16);
                 (Ok(0), Vec::new(), None)
             }
-            op::MAP_BAR if own && request.a == 0 => match sys::mem_physical(self.resource, self.info.bars[0].phys, self.info.bars[0].size) {
-                Ok(memory) => (Ok(0), Vec::new(), Some(memory)),
-                Err(error) => (Err(error), Vec::new(), None),
-            },
+            op::CONFIG_WRITE if own && aligned && self.whole
+                && self.write_allowed(request.a as u16, width as u16) => {
+                let at = request.a as u16;
+                match width {
+                    1 => self.config.write8(self.bdf, at, request.c as u8),
+                    2 => self.config.write16(self.bdf, at, request.c as u16),
+                    _ => self.config.write32(self.bdf, at, request.c as u32),
+                }
+                (Ok(0), Vec::new(), None)
+            }
+            op::MAP_BAR if own && (request.a == 0 || self.whole && request.a < 6) => {
+                let bar = self.info.bars[request.a as usize];
+                if bar.size == 0 || bar.flags & Bar::IO != 0 {
+                    return (Err(Error::InvalidArgs), Vec::new(), None);
+                }
+                let base = bar.phys & !0xfff;
+                let size = (bar.phys + bar.size - base).next_multiple_of(4096);
+                match sys::mem_physical(self.bar_resources[request.a as usize], base, size) {
+                    Ok(memory) => (Ok(0), Vec::new(), Some(memory)),
+                    Err(error) => (Err(error), Vec::new(), None),
+                }
+            }
             // No IOMMU domain or plain MSI. MSI-X attachments are handled by serve below.
             op::DISABLE_IRQS if own => (self.disable_irqs(), Vec::new(), None),
             op::DOMAIN | op::MSI if own => (Err(Error::NotFound), Vec::new(), None),
             _ => (Err(Error::AccessDenied), Vec::new(), None),
         }
+    }
+
+    /// One request and the handles it carried: the reply's status, payload and handle.
+    pub fn request(&mut self, request: Request, handles: &[Handle]) -> (Result<u64, Error>, Vec<u8>, Option<Handle>) {
+        if request.op == op::MSI && request.bdf == self.bdf as u32 && handles.len() == 1 && self.interrupts.is_none() {
+            return match msix::Enabled::enable(&mut self.config, &self.info, self.bar_resources[0], handles[0], request.a, request.c) {
+                Ok((enabled, token)) => { self.interrupts = Some(enabled); (Ok(0), Vec::new(), Some(token)) },
+                Err(error) => { let _ = sys::close(handles[0]); (Err(error), Vec::new(), None) }
+            };
+        }
+        for &handle in handles { let _ = sys::close(handle); }
+        self.answer(request)
     }
 
     /// Answers everything waiting. False once the driver can't be answered, or has gone.
@@ -268,16 +410,7 @@ impl<C: ConfigSpace> Broker<C> {
                 for &handle in &handles[..attached] { let _ = sys::close(handle); }
                 return false;
             };
-            let (status, payload, handle) = if request.op == op::MSI && request.bdf == self.bdf as u32
-                && attached == 1 && self.interrupts.is_none() {
-                match msix::Enabled::enable(&mut self.config, &self.info, self.resource, handles[0], request.a, request.c) {
-                    Ok((enabled, token)) => { self.interrupts = Some(enabled); (Ok(0), Vec::new(), Some(token)) },
-                    Err(error) => { let _ = sys::close(handles[0]); (Err(error), Vec::new(), None) }
-                }
-            } else {
-                for &handle in &handles[..attached] { let _ = sys::close(handle); }
-                self.answer(request)
-            };
+            let (status, payload, handle) = self.request(request, &handles[..attached]);
             let reply = pci::reply(status, &payload);
             if sys::channel_write(channel, &reply, handle.as_slice()).is_err() {
                 if let Some(handle) = handle { let _ = sys::close(handle); }
@@ -309,6 +442,7 @@ mod tests {
                 assert_eq!(at, COMMAND); self.command = value;
             }
             fn write32(&mut self, _: u16, _: u16, _: u32) { unreachable!() }
+            fn write8(&mut self, _: u16, _: u16, _: u8) { unreachable!() }
             fn release_msi(&mut self) -> Result<(), Error> {
                 self.releases += 1;
                 Err(Error::NoResources)

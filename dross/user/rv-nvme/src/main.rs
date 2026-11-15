@@ -15,7 +15,7 @@ use dross_rt::{
     println, sys,
 };
 use nvmed::controller::CLASS;
-use pcid::function::{Broker, COMMAND, COMMAND_MASTER, ConfigSpace, Ecam, claim_ecam, descriptor, enumerate, map, register_bar, stop_function, windows};
+use pcid::function::{Broker, COMMAND, COMMAND_MASTER, ConfigSpace, enumerate, register_bar, stop_function, windows};
 use rv_storage::probe::{pair, raw, spawn_image};
 dross_rt::main!(main);
 
@@ -33,51 +33,10 @@ const ERASABLE: u32 = 0xf1a5_8086;
 const ACCOUNT_BYTES: u64 = 512 << 20;
 const RUN_MS: u64 = 900_000;
 const RECLAIM_MS: u64 = 5_000;
-enum Config {
-    Ecam(Ecam),
-    Bridge(rv_gpu::MsiConfig),
-}
-
-impl ConfigSpace for Config {
-    fn read32(&mut self, bdf: u16, offset: u16) -> u32 {
-        match self {
-            Config::Ecam(ecam) => ecam.read32(bdf, offset),
-            Config::Bridge(host) => host.read32(bdf, offset & !3),
-        }
-    }
-    fn write32(&mut self, bdf: u16, offset: u16, value: u32) {
-        match self {
-            Config::Ecam(ecam) => ecam.write32(bdf, offset, value),
-            Config::Bridge(host) => {
-                let _ = host.write32(bdf, offset, value);
-            }
-        }
-    }
-    fn write16(&mut self, bdf: u16, offset: u16, value: u16) {
-        match self {
-            Config::Ecam(ecam) => ecam.write16(bdf, offset, value),
-            Config::Bridge(host) => {
-                let _ = host.write16(bdf, offset, value);
-            }
-        }
-    }
-    fn allocate_msi(&mut self, notification: Handle, bits: u64) -> Result<(u64,u16), Error> {
-        match self { Self::Bridge(host) => host.allocate_msi(notification,bits), _ => Err(Error::NotFound) }
-    }
-    fn release_msi(&mut self) -> Result<(), Error> {
-        if let Self::Bridge(host) = self { host.release_msi() } else { Ok(()) }
-    }
-    fn unassigned(&self) -> bool {
-        matches!(self, Config::Ecam(_))
-    }
-}
+type Config = pcid::fu740::Bus;
 
 fn claim(boot: &Bootstrap) -> Result<(&'static str, Config), &'static str> {
-    match boot.value("platform") {
-        Some("pci-ecam") => Ok(("pci-ecam", Config::Ecam(claim_ecam(boot).ok_or("no ECAM")?))),
-        Some("fu740-pcie") => Ok(("fu740-pcie", Config::Bridge(rv_gpu::MsiConfig::claim(boot)))),
-        _ => Err("no PCIe host"),
-    }
+    Config::claim(boot).map(|bus| (if bus.unassigned() { "pci-ecam" } else { "fu740-pcie" }, bus))
 }
 
 fn fixture_memory() -> Result<OwnedHandle, Error> {

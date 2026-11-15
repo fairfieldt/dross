@@ -161,6 +161,7 @@ mod tests {
     impl ConfigSpace for Config {
         fn read32(&mut self, _: u16, at: u16) -> u32 { self.0[at as usize / 4] }
         fn write32(&mut self, _: u16, _: u16, _: u32) { panic!("unexpected config write") }
+        fn write8(&mut self, _: u16, _: u16, _: u8) { panic!("unexpected config write") }
         fn write16(&mut self, _: u16, at: u16, value: u16) {
             assert_eq!(at, COMMAND); self.0[1] = self.0[1] & 0xffff0000 | value as u32;
         }
@@ -229,6 +230,7 @@ mod tests {
                 self.writes.push(value);
             }
             fn write32(&mut self, _: u16, _: u16, _: u32) { unreachable!() }
+            fn write8(&mut self, _: u16, _: u16, _: u8) { unreachable!() }
         }
         for after in [0, 6, u32::MAX, 0x102] {
             let mut c = Readback { after, reads: 0, writes: Vec::new() };

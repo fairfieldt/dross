@@ -934,45 +934,7 @@ const HOME_UUID: &str = "d0550000-0000-4000-8000-686f6d650001";
 const WRITABLE_DRIVES: [u32; 2] = [0xf1a5_8086, 0x0010_1b36];
 const NVME: u32 = 0x01_08_02;
 
-/// PCI configuration as this program can reach it: through the display's owner of the bus, or QEMU's ECAM.
-enum Bus {
-    Display(rv_gpu::MsiConfig),
-    Ecam(pcid::function::Ecam),
-}
-impl pcid::function::ConfigSpace for Bus {
-    fn read32(&mut self, bdf: u16, offset: u16) -> u32 {
-        match self {
-            Bus::Display(broker) => broker.read32(bdf, offset & !3),
-            Bus::Ecam(ecam) => ecam.read32(bdf, offset),
-        }
-    }
-    fn write32(&mut self, bdf: u16, offset: u16, value: u32) {
-        match self {
-            Bus::Display(broker) => {
-                let _ = broker.write32(bdf, offset, value);
-            }
-            Bus::Ecam(ecam) => ecam.write32(bdf, offset, value),
-        }
-    }
-    fn write16(&mut self, bdf: u16, offset: u16, value: u16) {
-        match self {
-            Bus::Display(broker) => {
-                let _ = broker.write16(bdf, offset, value);
-            }
-            Bus::Ecam(ecam) => ecam.write16(bdf, offset, value),
-        }
-    }
-    fn allocate_msi(&mut self, notification: Handle, bits: u64) -> Result<(u64,u16), Error> {
-        match self { Self::Display(host) => host.allocate_msi(notification,bits), _ => Err(Error::NotFound) }
-    }
-    fn release_msi(&mut self) -> Result<(), Error> {
-        if let Self::Display(host) = self { host.release_msi() } else { Ok(()) }
-    }
-
-    fn unassigned(&self) -> bool {
-        matches!(self, Bus::Ecam(_))
-    }
-}
+use pcid::fu740::Bus;
 
 /// The disk behind `files`: nvmed and fsd, each its own process, with this program answering nvmed's PCI requests.
 struct Files {
@@ -987,11 +949,11 @@ struct Files {
 
 /// Starts them if the bundle has them and there's a drive. Without one the desktop goes on: programs just get no files.
 fn start_files(b: &bootstrap::Bootstrap, display: Option<rv_gpu::PciBroker>, admin: Option<Handle>) -> Option<Files> {
-    use pcid::function::{Broker, ConfigSpace, claim_ecam, enumerate, register_bar, stop_function, windows};
+    use pcid::function::{Broker, ConfigSpace, claim_ecam, enumerate, register_bar, windows};
     let (driver, server) = (b.handle("module/nvmed")?, b.handle("module/fsd")?);
     let authority = b.handle("resource/dma-physical")?;
     let mut bus = match display {
-        Some(broker) => Bus::Display(rv_gpu::MsiConfig::new(broker, b)),
+        Some(broker) => Bus::Fu740(rv_gpu::MsiConfig::new(broker, b)),
         None => Bus::Ecam(claim_ecam(b)?),
     };
     let Some(bdf) = enumerate(&mut bus, NVME, "rv-desktop") else {
