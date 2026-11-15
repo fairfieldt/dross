@@ -12,6 +12,7 @@ elif [ -s "$1/$key" ]; then
 else
     /usr/sbin/dropbearkey -t ed25519 -f "$2/$key.new" >/dev/null 2>&1 && mv "$2/$key.new" "$2/$key" &&
         cp "$2/$key" "$1/$key"
+    rm -f "$2/$key.new.pub"
 fi
 chmod 600 "$1/$key" "$2/$key" 2>/dev/null
 sync
