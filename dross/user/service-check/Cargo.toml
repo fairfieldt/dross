@@ -37,8 +37,19 @@ name = "seat-relay"
 path = "src/bin/seat-relay.rs"
 test = false
 bench = false
+[[bin]]
+name = "audio-fake"
+path = "src/bin/audio-fake.rs"
+test = false
+bench = false
+[[bin]]
+name = "audio-check"
+path = "src/bin/audio-check.rs"
+test = false
+bench = false
 [dependencies]
 dross-rt = {path="../rt"}
 dross-abi = {path="../../abi"}
 powerd = {path="../powerd", default-features=false}
 oscar-location-control = {path="../location-control", features=["native"]}
+audiod = {path="../audiod", features=["client"]}

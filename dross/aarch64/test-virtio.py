@@ -24,6 +24,22 @@ DESKTOP = ROOT / 'desktop/target/aarch64-unknown-none/release'
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
 
 
+def resource_service(work):
+    """The resource service apps take their fonts from, as every desktop graph has it (desktop_graph.py, `service
+    oscar-resourced`): (its init lines, what the `broker` line adds for it, the rule the desktop view adds, modules).
+    The FONTS must be among the guest's modules too. Needs, in desktop/, `-p oscar-resources --features native --bin
+    oscar-resourced`."""
+    sys.path.insert(0, str(ROOT / 'desktop/tools'))
+    import desktop_graph
+    pack = work / 'resources.pack'
+    pack.write_bytes(desktop_graph.resources_pack())
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    return ('channel resourcesadmin\n',
+            f'service oscar-resourced @resourcesadmin=admin @module/resources.pack=pack {fonts}\n',
+            '@resourcesadmin=admin/resources ', ',desktop/resources:resources',
+            [('oscar-resourced', DESKTOP / 'oscar-resourced'), ('resources.pack', pack)])
+
+
 def tree(work):
     """The disk's starting contents: scripts for each boot, and a file to read back."""
     root = work / 'disk-root'
@@ -1248,7 +1264,7 @@ def recorder(work, accel):
     as long as the recording ran. During the first take the fake is restarted (`initctl restart mic-fake`): the
     recording carries on through it with a short silence. A second take becomes `Recording 2.wav`. Needs `cargo build --release --target
     aarch64-unknown-none -p audiod --features native --bin mic-fake` and, in desktop/, the same for oscar-recorder
-    (--features app), oscar-launcher and oscar-desktop-native (--features native)."""
+    (--features app), oscar-launcher, oscar-desktop-native and oscar-resourced (oscar-resources) (--features native)."""
     import struct
     socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
     socket_path.unlink(missing_ok=True)
@@ -1263,10 +1279,13 @@ def recorder(work, accel):
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     apps = work / 'apps.conf'
     # Recorder has the microphone reach; Notepad, beside it, has files only and gets no microphone handle.
-    apps.write_text('recorder oscar-recorder native 320x132 files,microphone Recorder\n')
-    conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\nmount root /disk\n'
-            'broker @micadmin=admin/microphone @fsadmin=admin/files @services=view/desktop '
-            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files\n'
+    apps.write_text('recorder oscar-recorder native 320x132 files,microphone,resources Recorder\n')
+    channel, resourced, admin, rule, resource_modules = resource_service(work)
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\n'
+            + channel + 'mount root /disk\n'
+            'broker @micadmin=admin/microphone @fsadmin=admin/files ' + admin + '@services=view/desktop '
+            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files' + rule + '\n'
+            + resourced
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             # The launcher connects a program's services when it starts it: the files must be there by then.
@@ -1278,7 +1297,7 @@ def recorder(work, accel):
             f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps '
             f'@module/oscar-recorder=module/oscar-recorder {fonts} %start=recorder\n'
             'sleep 3000000\nreboot\n')
-    modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'), ('apps.conf', apps),
+    modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'), ('apps.conf', apps), *resource_modules,
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-recorder']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
     guest = Guest(work, conf, accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
@@ -1344,6 +1363,91 @@ def recorder(work, accel):
               + (f', carried through the restart with {gap / 48:.0f} ms of silence' if take == 1 else ''), flush=True)
 
 
+def audio_restart(work, accel):
+    """A playback stream across restarts of its provider (ARCHITECTURE.md §2.5: a gap, not an error). audio-check, an
+    app with the `audio` reach, plays a tone through audiod's playback client for 30 s; the launcher gives it its
+    first stream and its own `audio-view` of the factory. audio-fake, the provider, is an init service on the wired
+    factory, restarted twice under it with `initctl restart`: run 1's streams close with it (PeerClosed), and run 2
+    hands its streams to run 3, which refuses them (NotFound). Each time the client must open a new stream through
+    its view, log the gap, and go on: frames must reach runs 2 and 3, and no write may fail. Needs `cargo build
+    --release --target aarch64-unknown-none -p service-check --bin audio-fake --bin audio-check` and, in desktop/,
+    oscar-launcher and oscar-desktop-native (--features native)."""
+    socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
+    socket_path.unlink(missing_ok=True)
+    session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    home = work / 'disk-root'
+    home.mkdir(parents=True)
+    # Each restart once the client has shown it is streaming, then has come back from the last one.
+    (home / 'restart.sh').write_text(
+        "grep -m 1 -q 'audio-check: streaming' /dev/kmsg\nsleep 2\n"
+        '/usr/bin/initctl restart audio-fake\necho audio-test: restart 1: $?\n'
+        "grep -m 1 -q 'audio stream: a new stream after a gap' /dev/kmsg\nsleep 3\n"
+        '/usr/bin/initctl restart audio-fake\necho audio-test: restart 2: $?\n')
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    apps = work / 'apps.conf'
+    apps.write_text('audio-check audio-check native 320x132 audio Audio check\n')
+    conf = ('channel seat\nchannel launch\nchannel audiofactory\nchannel disk\nmount root /disk\n'
+            + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
+                                   '%width=$display-width %height=$display-height %stride=$display-stride')
+            + DISK_READY + served('native fsd @disk=block @root=service %writable=1')
+            # Each later run comes up 1.5 s after the last ends: longer than one open waits (1 s), so the client
+            # drops frames, tries again, and must not block or fail meanwhile.
+            + 'service audio-fake @audiofactory=factory %start-ms=1500\n'
+            'start /bin/busybox sh /disk/restart.sh\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
+            f'native oscar-launcher @launch=windowd @audiofactory=audio @module/apps.conf=apps '
+            f'@module/audio-check=module/audio-check {fonts} %start=audio-check\n'
+            'sleep 3000000\nreboot\n')
+    modules = [('audio-fake', NATIVE / 'audio-fake'), ('audio-check', NATIVE / 'audio-check'), ('apps.conf', apps),
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher']],
+               *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
+    guest = Guest(work, conf, accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
+                  arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
+                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
+    try:
+        guest.wait_for(b'audio-fake: run 1 serving', 90)
+        guest.wait_for(b'launcher: started audio-check', 90)
+        guest.wait_for(b'audio-check: streaming', 30)
+        for line in [b'audio-test: restart 1: 0', b'audio stream: lost (PeerClosed)', b'audio-fake: run 2 serving',
+                     b'audio-test: restart 2: 0', b'audio-fake: run 3: 1 streams handed over',
+                     b'audio stream: lost (NotFound)', b'audio-check: done']:
+            guest.wait_for(line, 60)
+        time.sleep(1)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
+        socket_path.unlink(missing_ok=True)
+    output = guest.output.decode(errors='replace')
+    if 'audio-check: audio true, audio-view true' not in output:
+        raise RuntimeError(f'the launcher did not give a stream and a view; see {work}/serial.log')
+    gaps = re.findall(r'audio stream: a new stream after a gap of (\d+) ms, (\d+) frames dropped', output)
+    done = re.search(r'audio-check: done: (\d+) frames queued, (\d+) dropped, (\d+) full, (\d+) gaps, (\d+) failed', output)
+    if not done or len(gaps) != 2:
+        raise RuntimeError(f'gaps {gaps}, summary {done and done[0]!r}; see {work}/serial.log')
+    queued, dropped, full, recovered, failed = map(int, done.groups())
+    if failed or recovered != 2 or 'audio stream: ended after' in output or 'write failed' in output:
+        raise RuntimeError(f'{done[0]}; see {work}/serial.log')
+    # What each run of the provider took in: every run must have had a good share of the 30 s.
+    received = {}
+    for run, frames in re.findall(r'audio-fake: run (\d+): (\d+) frames in', output):
+        received[int(run)] = max(received.get(int(run), 0), int(frames))
+    for run, frames in re.findall(r'audio-fake: run (\d+) stopping: (\d+) frames', output):
+        received[int(run)] = max(received.get(int(run), 0), int(frames))
+    if any(received.get(run, 0) < 48000 for run in (1, 2, 3)):
+        raise RuntimeError(f'frames each run received: {received}; see {work}/serial.log')
+    # The first gap is run 2's 1.5 s start and a little, heard as silence: the client wrote on, its frames dropped.
+    # In the second the old stream stays open until run 3 serves and refuses it; its writes time out meanwhile.
+    if not 1400 <= int(gaps[0][0]) <= 3000 or int(gaps[0][1]) < 48000 or int(gaps[1][0]) > 3000:
+        raise RuntimeError(f'gaps {gaps}, {dropped} frames dropped; see {work}/serial.log')
+    # Writing went on through the gaps: 30 s of 10 ms writes, each queued or dropped, but for the timed-out ones.
+    if queued + dropped < 27 * 48000:
+        raise RuntimeError(f'{done[0]}: the client fell behind; see {work}/serial.log')
+    print(f'ok audio-restart: the stream came through two restarts with gaps of {", ".join(ms for ms, _ in gaps)} ms '
+          f'({dropped} frames dropped); runs received {received}; no write failed', flush=True)
+
+
 def shell_mic(work, accel):
     """A program started from a shell asks for the microphone (unix/probe/mic-level.c opens /dev/microphone): the
     launcher asks the user, and the program gets the microphone only by a yes. Four runs against the fake
@@ -1380,11 +1484,13 @@ def shell_mic(work, accel):
         + 'echo shellmic: all written\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    channel, resourced, admin, rule, resource_modules = resource_service(work)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\n'
-            'channel settings\nchannel settingsadmin\nchannel settingsview\nmount root /disk\n'
-            'broker @micadmin=admin/microphone @fsadmin=admin/files @services=view/desktop '
-            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files,desktop/settings:settings '
+            'channel settings\nchannel settingsadmin\nchannel settingsview\n' + channel + 'mount root /disk\n'
+            'broker @micadmin=admin/microphone @fsadmin=admin/files ' + admin + '@services=view/desktop '
+            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files,desktop/settings:settings' + rule + ' '
             '@settingsadmin=admin/settings @settingsview=view/settingsd %rules/settingsd=settings:files,files:files\n'
+            + resourced
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home %settings-root=/settings\n'
@@ -1396,7 +1502,7 @@ def shell_mic(work, accel):
             f'native oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants @module/oscar-settings=module/oscar-settings {fonts}\n'
             'start /bin/busybox sh /disk/run.sh\n'
             'sleep 3000000\nreboot\n')
-    modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'),
+    modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'), *resource_modules,
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-settingsd',
                                                      'oscar-settings']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
@@ -2188,7 +2294,7 @@ def main():
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
-             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
+             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
              'seat-restart': seat_restart}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 

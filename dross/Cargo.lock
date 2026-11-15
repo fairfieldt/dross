@@ -1102,6 +1102,7 @@ dependencies = [
 name = "service-check"
 version = "0.1.0"
 dependencies = [
+ "audiod",
  "dross-abi",
  "dross-rt",
  "oscar-location-control",
