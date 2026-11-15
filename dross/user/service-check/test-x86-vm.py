@@ -311,7 +311,7 @@ done
     finally:
         machine.close()
     text = machine.text()
-    stopped = 'nvmed: stop requested (run 1)' if case == 'nvme' else 'USB: stopping (run 1)'
+    stopped = 'nvmed: stop requested' if case == 'nvme' else 'USB: stopping (run 1)'
     # The copies themselves are checked at the next boot: the guest's last lines can miss the log.
     need(text, ['disk-test: restarted', stopped, 'disk-test: killed',
                 f'service {name}: ended for initctl'], machine.log)

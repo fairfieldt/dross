@@ -46,6 +46,12 @@ struct Disk {
     failed: bool,
     /// The provider answered ESTALE: the window and disk this holds belong to a run of it that has gone.
     stale: bool,
+    /// The disk's part of the last GENERATION (its low half): a provider's new run with the same one serves the same
+    /// disk, so what its last run lost is sent again (`recover`) instead of failing and mounting again.
+    disk_generation: Option<u32>,
+    /// A flush the provider's dead run lost: `recover` sends it again.
+    reflush: bool,
+    recovering: bool,
     /// The channel to the provider has gone (a broker connection dies with the provider's run).
     lost: bool,
     cache: cache::Cache,
@@ -162,6 +168,9 @@ impl Disk {
             len: block_size.checked_mul(blocks).ok_or(-22)?,
             failed: false,
             stale: false,
+            disk_generation: None,
+            reflush: false,
+            recovering: false,
             lost: false,
             cache: cache::Cache::new(),
             flushing: false,
@@ -399,12 +408,51 @@ impl Disk {
                 }
             }
         };
-        (n == 16 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0)
-            .then(|| u64::from_le_bytes(reply[8..16].try_into().unwrap()))
+        let generation = (n == 16 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0)
+            .then(|| u64::from_le_bytes(reply[8..16].try_into().unwrap()));
+        if let Some(generation) = generation {
+            self.disk_generation = Some(generation as u32);
+        }
+        generation
+    }
+    /// After an ESTALE from a provider's new run (DRIVER-RESTART.md, "Clients reconnect"): resync, take its window,
+    /// and if it serves the same disk (GENERATION's disk part unchanged), send again the flush its dead run lost; the
+    /// caller sends again the request that failed. Nothing reaches the file system, which needs no new mount: a lost
+    /// write is written, not reported. False if the disk changed or the provider did not answer: the disk stays stale
+    /// and the main loop mounts again, as before.
+    fn recover(&mut self) -> bool {
+        if self.recovering {
+            return false;
+        }
+        self.recovering = true;
+        let before = self.disk_generation;
+        let mut same = self.refresh().is_ok() && {
+            let now = self.generation().map(|g| g as u32);
+            before.is_some() && now == before
+        };
+        if same && core::mem::take(&mut self.reflush) {
+            match self.command(3, 0, 0) {
+                Ok(()) => self.flushed = self.flushes,
+                Err(e) => {
+                    unsafe { lwext4::oscar_flush_failed(e as i32) };
+                    same = false;
+                }
+            }
+        }
+        self.recovering = false;
+        if same {
+            println!("the disk's provider restarted: the same disk, and what its last run lost is sent again");
+        } else {
+            self.stale = true;
+        }
+        same
     }
     /// Starts a flush. It covers every write finished before it, and the device takes nothing else until it is done.
     fn flush_begin(&mut self) -> Result<(), i64> {
-        self.settle()?;
+        match self.settle() {
+            Err(e) if e == -ESTALE && self.recover() => {}
+            other => other?,
+        }
         sys::channel_write(self.ch, &[3], &[]).map_err(|_| 5)?;
         self.flushing = true;
         self.flushes += 1;
@@ -505,6 +553,12 @@ impl Disk {
     fn flush_done(&mut self, status: Option<i64>) -> Result<(), i64> {
         self.flush_ended = sys::clock();
         let status = status.unwrap_or(-5);
+        // Lost with the provider's run: `recover` sends it again; the file system isn't told.
+        if status == ESTALE {
+            self.stale = true;
+            self.reflush = true;
+            return Err(-ESTALE);
+        }
         self.stale |= status == ESTALE;
         if status < 0 {
             unsafe { lwext4::oscar_flush_failed(-status as i32) };
@@ -581,7 +635,10 @@ impl Disk {
             if (chunk + chunks).checked_mul(per_chunk).is_none_or(|end| end > self.blocks) {
                 return Err(22);
             }
-            self.command(1, chunk * per_chunk, count as u32)?;
+            match self.command(1, chunk * per_chunk, count as u32) {
+                Err(e) if e == -ESTALE && self.recover() => self.command(1, chunk * per_chunk, count as u32)?,
+                other => other?,
+            }
             let window = self.window.as_ptr();
             for i in 0..chunks {
                 // SAFETY: `chunks` chunks fit in the window, which was just read into.
@@ -601,14 +658,24 @@ impl Disk {
         while at < len {
             let n = (len - at).min(self.window.len());
             let count = (n / size as usize) as u32;
-            if write {
-                // The window doesn't change under a command.
-                self.settle()?;
-                // SAFETY: lwext4 supplies a readable buffer of `len` bytes.
-                // Do not create a mutable slice for write-source memory.
-                unsafe { core::ptr::copy_nonoverlapping(buf.add(at), self.window.as_mut_ptr(), n) };
-            }
-            let result = self.command(if write { 2 } else { 1 }, block, count);
+            // Once more after a provider restart (`recover`): its new window gets the bytes again.
+            let mut again = false;
+            let result = loop {
+                if write {
+                    // The window doesn't change under a command.
+                    match self.settle() {
+                        Err(e) if e == -ESTALE && !again && self.recover() => { again = true; continue; }
+                        other => other?,
+                    }
+                    // SAFETY: lwext4 supplies a readable buffer of `len` bytes.
+                    // Do not create a mutable slice for write-source memory.
+                    unsafe { core::ptr::copy_nonoverlapping(buf.add(at), self.window.as_mut_ptr(), n) };
+                }
+                match self.command(if write { 2 } else { 1 }, block, count) {
+                    Err(e) if e == -ESTALE && !again && self.recover() => again = true,
+                    result => break result,
+                }
+            };
             if write {
                 self.cache_wrote(block, n, result.is_ok());
             }
@@ -694,7 +761,11 @@ unsafe extern "C" fn fsd_flush_wait() -> i32 {
     if disk.is_null() {
         return 19;
     }
-    unsafe { &mut *disk }.settle().err().unwrap_or(0) as i32
+    let disk = unsafe { &mut *disk };
+    match disk.settle() {
+        Err(e) if e == -ESTALE && disk.recover() => 0,
+        result => result.err().unwrap_or(0) as i32,
+    }
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fsd_integrity(file: *const core::ffi::c_char, line: u32) {

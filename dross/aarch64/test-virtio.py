@@ -1878,14 +1878,17 @@ echo relay-test: copied after the restart
         needed = [b'relay-test: restarted', second, b'relay-test: copied after the restart']
         if mode == 'virtiod':
             needed += [b'virtiod: run 1 stopping, as init asked', b'virtiod: disk stopped, run 1: device reset, memory reclaimed',
-                       b'run 2, generation 0x200000001', b'window asked for again, mounted again']
+                       b'run 2, generation 0x200000001']
+            if b'window asked for again, mounted again' not in output and b'what its last run lost is sent again' not in output:
+                raise RuntimeError(f'{mode}: fsd neither recovered nor mounted again; see {run}/restart.log')
         if mode == 'broker':
             needed.append(b"the disk's provider restarted: connected again")
         for line in needed:
             if line not in output:
                 raise RuntimeError(f'{mode}: no {line.decode()!r}; see {run}/restart.log')
         if mode.startswith('fresh') or mode == 'broker':
-            if b'window asked for again, mounted again' not in output:
+            # fsd sends again what the dead run lost when the disk is the same (no new mount), and mounts again otherwise.
+            if b'window asked for again, mounted again' not in output and b'what its last run lost is sent again' not in output:
                 raise RuntimeError(f'fresh: fsd did not map the new window; see {run}/restart.log')
             if b'a new window' not in output.split(b'block-relay: run 2', 1)[1][:200]:
                 raise RuntimeError(f'fresh: run 2 did not make a new window; see {run}/restart.log')
@@ -1983,7 +1986,10 @@ cp /disk/test/payload /ram/test/copy && sync
               b"ramdiskd: run 2, generation 0x200000001, 64 MiB: the last run's disk and window",
               b'ram-test: read back after the restart']
     if mode == 'ramdiskd-remount':
-        needed += [b'ram-test: relay restarted', b'window asked for again, mounted again', b'ram-test: read back after the remount']
+        needed += [b'ram-test: relay restarted', b'ram-test: read back after the remount']
+        # The same disk behind the relay: fsd sends again what was lost and reads from the device, or mounts again.
+        if b'window asked for again, mounted again' not in output and b'what its last run lost is sent again' not in output:
+            raise RuntimeError(f'{mode}: fsd neither recovered nor mounted again; see {run}/restart.log')
     for line in needed:
         if line not in output:
             raise RuntimeError(f'{mode}: no {line.decode()!r}; see {run}/restart.log')
