@@ -112,7 +112,7 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     until reboot. `releasable(master)` names the masters with a proof. Today that is only USB (dwc3d): it is
     powered and clocked as at creation, and then the kernel stops the core the way the driver's own stop does
     (Run/Stop cleared, events acknowledged until DSTS.DEVCTRLHLT within 100 ms, device events off, event buffer
-    pointed away). host tests: driver/adreno630/tests/smmu.rs `usb_bank_*`. To add a master (ufsd's UFS, adrenod's
+    pointed away). Host tests: driver/adreno630/tests/smmu.rs `usb_bank_*`. To add a master (ufsd's UFS, adrenod's
     GPU), give it a stop proof in `master_stopped` and add it to `releasable`. Its owner must also be a process
     the power lease follows (qcom_power.rs passes UFS, USB and BT leases to the next holder of the grant). The
     Apps/UFS bank is a one-shot namespace handoff (`smmu_handoff.rs`): until it has its own adoption path, it
