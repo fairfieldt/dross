@@ -78,8 +78,32 @@ pub fn changed(name: &[u8; 16], up: bool, _mtu: u32) {
     }
 }
 
+/// DIAGNOSTIC ONLY (scratch): MagicDNS packets on this TUN: a query's id and when it was read, and when its answer was
+/// written; printed when the file closes, after the lookups, so the console's load doesn't lose them.
+static DNS_TRACE: Mutex<Vec<(u16, u64, u64)>> = Mutex::new(Vec::new());
+fn dns_trace(read: bool, p: &[u8]) {
+    if p.len() < 30 || p[0] >> 4 != 4 || p[9] != 17 {
+        return;
+    }
+    let header = usize::from(p[0] & 15) * 4;
+    let Some(udp) = p.get(header..header + 10) else { return };
+    let (sport, dport) = (u16::from_be_bytes([udp[0], udp[1]]), u16::from_be_bytes([udp[2], udp[3]]));
+    let magic = [100, 100, 100, 100];
+    let id = u16::from_be_bytes([udp[8], udp[9]]);
+    let now = time::now_ns();
+    let mut trace = DNS_TRACE.lock();
+    if read && dport == 53 && p[16..20] == magic {
+        if trace.len() < 20000 { trace.push((id, now, 0)); }
+    } else if !read && sport == 53 && p[12..16] == magic {
+        if let Some(e) = trace.iter_mut().rev().find(|e| e.0 == id && e.2 == 0) { e.2 = now; }
+    }
+}
 impl Drop for Attached {
     fn drop(&mut self) {
+        for (id, read, wrote) in DNS_TRACE.lock().drain(..) {
+            crate::println!("unixd: TUNDNS {id:04x} read {}.{:06} answered {}", read / 1_000_000_000, read / 1000 % 1_000_000,
+                if wrote == 0 { alloc::string::String::from("never") } else { alloc::format!("+{} us", (wrote - read) / 1000) });
+        }
         let [read, written, full, bad] = self.counts.each_ref().map(|c| c.load(Ordering::Relaxed));
         let end = self.name.iter().position(|&b| b == 0).unwrap_or(16);
         crate::println!(
@@ -266,6 +290,7 @@ impl Tun {
                 continue;
             }
             attached.counts[0].fetch_add(1, Ordering::Relaxed);
+            dns_trace(true, bytes);
             return Ok((family, bytes.to_vec()));
         }
     }
@@ -389,6 +414,7 @@ impl Tun {
         if length > packet.len() || length > MTU as usize || (family == 6 && length == 40 && packet[6] == 0) {
             return Err(EINVAL);
         }
+        dns_trace(false, &packet[..length]);
         let mut out = [0u8; oipl::MAX_PACKET];
         let encoded = oipl::encode(
             oipl::Message::Packet { generation: GENERATION, family, bytes: &packet[..length] },

@@ -30,6 +30,17 @@ if [ -f /etc/tailnet-tun ]; then
         grep -q "bad address" /tmp/ping-out && echo "TAILNET-DNS-MISS libc lookup of sbx-peer failed"
         sleep 1
     done ) &
+    # Console stress: every 20 s, eight writers of 256 KiB of lines each (a program's whole burst allowance), far more
+    # than the serial console takes in that time, and a goroutine dump.
+    [ -f /etc/tailnet-stress ] && ( n=0; until [ -f /tmp/dns-stop ]; do
+        n=$((n + 1)); echo "TAILNET-STRESS burst $n"
+        for w in 1 2 3 4 5 6 7 8; do
+            yes "TAILNET-STRESS $n.$w console load: the quick brown fox jumps over the lazy dog 0123456789 abcdefghij" | head -c 262144 &
+        done
+        wait
+        $TS debug daemon-goroutines 2>&1 | head -c 262144
+        sleep 20
+    done ) &
 fi
 $TS status
 LIMIT=30 bounded $TS ping -c 5 --until-direct=false sbx-peer

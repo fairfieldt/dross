@@ -53,6 +53,34 @@ pub struct Config {
     wait: Option<crate::wait::Registration>,
 }
 #[derive(Default)]
+/// DIAGNOSTIC ONLY (scratch): MagicDNS packets on TUN links: a query's id, when the stack gave it to the link, when it went
+/// into the driver's channel, and when the answer came back; printed when the link goes, after the lookups.
+static DNS_TRACE: spin::Mutex<Vec<(u16, u64, u64, u64)>> = spin::Mutex::new(Vec::new());
+fn dns_trace(stage: u8, p: &[u8]) {
+    if p.len() < 30 || p[0] >> 4 != 4 || p[9] != 17 {
+        return;
+    }
+    let header = usize::from(p[0] & 15) * 4;
+    let Some(udp) = p.get(header..header + 10) else { return };
+    let (sport, dport) = (u16::from_be_bytes([udp[0], udp[1]]), u16::from_be_bytes([udp[2], udp[3]]));
+    let magic = [100, 100, 100, 100];
+    let id = u16::from_be_bytes([udp[8], udp[9]]);
+    let now = sys::clock();
+    let mut trace = DNS_TRACE.lock();
+    match stage {
+        0 if dport == 53 && p[16..20] == magic => if trace.len() < 20000 { trace.push((id, now, 0, 0)) },
+        1 if dport == 53 && p[16..20] == magic => if let Some(e) = trace.iter_mut().rev().find(|e| e.0 == id && e.2 == 0) { e.2 = now },
+        2 if sport == 53 && p[12..16] == magic => if let Some(e) = trace.iter_mut().rev().find(|e| e.0 == id && e.3 == 0) { e.3 = now },
+        _ => {}
+    }
+}
+fn dns_report() {
+    for (id, queued, sent, answered) in DNS_TRACE.lock().drain(..) {
+        let after = |t: u64| if t == 0 { alloc::string::String::from("never") } else { alloc::format!("+{} us", (t - queued) / 1000) };
+        sys::log(&alloc::format!("netd: TUNDNS {id:04x} queued {}.{:06} into channel {} answered {}", queued / 1_000_000_000,
+            queued / 1000 % 1_000_000, after(sent), after(answered)));
+    }
+}
 pub struct Links {
     tuns: Vec<Tun>,
     configs: Vec<Config>,
@@ -214,6 +242,7 @@ impl Tun {
                                 }
                             }
                             Message::Packet { family, bytes, .. } => {
+                                dns_trace(2, bytes);
                                 let family = if family == 4 { Family::Ipv4 } else { Family::Ipv6 };
                                 if engine.tun_receive(self.slot, family, bytes).is_err() {
                                     self.dropped += 1;
@@ -249,6 +278,7 @@ impl Tun {
             };
             let info = self.state.info.unwrap();
             if info.supports(family) && bytes.len() <= self.mtu as usize {
+                dns_trace(0, &bytes);
                 self.tx.push_back((family, bytes));
             }
         }
@@ -264,6 +294,7 @@ impl Tun {
                 .map_err(|_| Error::InvalidArgs)?;
             match sys::channel_write(self.channel.as_handle().as_raw(), packet, &[]) {
                 Ok(()) => {
+                    dns_trace(1, bytes);
                     self.tx.pop_front();
                 }
                 Err(Error::ShouldWait) => break,
@@ -287,6 +318,7 @@ pub fn service(d: &mut Daemon) -> bool {
             Err(e) => {
                 let tun = d.links.tuns.remove(i);
                 sys::log(&alloc::format!("netd: link {} removed: {e:?}", tun.name));
+                dns_report();
                 let _ = d.engine.tun_remove(tun.slot);
                 if let Some(r) = d.resolver.as_mut() {
                     let _ = r.set_domains(4 + tun.slot as u32, IpEndpoint::V4(Default::default()), &[]);
