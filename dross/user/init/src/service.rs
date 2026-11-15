@@ -2,8 +2,9 @@
 //! running machine without a reboot.
 //!
 //! It starts like a `native` line. When the process exits, for any reason, init starts it again with the same
-//! handles and values. A file on the root replaces the built-in program when it exists: `/tmp/services/NAME`
-//! unless `%shipped=PATH` (not passed on) names another. Init looks at it when it starts a run, so a new build takes
+//! handles and values. One that exits within 5 s of starting waits 5 s first, then twice as long each time it does
+//! so again, up to 30 s; init logs the first three such exits, then says once that it goes on quietly. A file on the
+//! root replaces the built-in program when it exists: `/tmp/services/NAME` unless `%shipped=PATH` (not passed on) names another. Init looks at it when it starts a run, so a new build takes
 //! over at `initctl restart NAME` (which ship.py --restart runs after writing the file): init asks the running process to stop (the bytes `stop` on its `service/stop` channel), ends it if it has
 //! not gone in five seconds (`%stop-ms=MS`, up to a minute), and starts the new file. A service that stops must leave its hardware safe to take
 //! again. Before exiting it may answer `stopped` followed by a handoff, bytes and handles that the next start
@@ -43,6 +44,10 @@ pub const STOP_MS: u64 = 5_000;
 pub const MAX_STOP_MS: u64 = 60_000;
 /// A service that exits sooner than this after starting waits this long before its next start.
 const SETTLE_MS: u64 = 5_000;
+/// One that keeps doing so (Dropbear with no network to listen on) waits twice as long each time, up to this; init
+/// says so for the first few, then once, then nothing until a run lasts.
+const MAX_SETTLE_MS: u64 = 30_000;
+const LOUD_QUICK_EXITS: u32 = 3;
 /// Where `ship.py --restart NAME` puts a new build when the line names no `%shipped` path.
 pub const SHIPPED_DIR: &str = "/tmp/services";
 
@@ -462,6 +467,8 @@ impl Service {
     pub fn supervise(mut self, id: usize, pause: Handle, queue: Option<Handle>) -> ! {
         let mut starts = 0u64;
         let mut handoff = None;
+        // Runs in a row that ended by themselves within SETTLE_MS of starting.
+        let mut quick = 0u32;
         loop {
             if halted(&self.name) {
                 update(id, |s| s.state = State::Halted);
@@ -497,7 +504,8 @@ impl Service {
                 if s.order == Order::Restart { s.order = Order::None; }
                 (s.state, s.starts, s.shipped, s.pid) = (State::Running, starts, running.is_some(), pid);
             });
-            if starts > 1 || running.is_some() {
+            let quiet = quick > LOUD_QUICK_EXITS;
+            if (starts > 1 || running.is_some()) && !quiet {
                 println!("service {}: start {starts}{}", self.name, if running.is_some() { ", shipped" } else { "" });
             }
             // Woken by the run's exit or by an order; no timer while it runs.
@@ -532,7 +540,17 @@ impl Service {
                 }
             });
             update(id, |s| (s.pid, s.last) = (0, Some(code)));
-            println!("service {}: exited with {code}", self.name);
+            let soon = !ordered && sys::clock() - started < SETTLE_MS * 1_000_000;
+            if !soon && quiet {
+                println!("service {}: start {starts} lasted, after {} that didn't", self.name, quick - LOUD_QUICK_EXITS);
+            }
+            quick = if soon { quick.saturating_add(1) } else { 0 };
+            if quick <= LOUD_QUICK_EXITS {
+                println!("service {}: exited with {code}", self.name);
+            } else if quick == LOUD_QUICK_EXITS + 1 {
+                println!("service {}: exited with {code} at once again; it is started every {} s, quietly, until a run lasts",
+                         self.name, MAX_SETTLE_MS / 1000);
+            }
             // A shipped build that fails as soon as it starts is not used again until another is shipped.
             if !ordered && running.is_some() && code != 0 && handoff.is_none() && sys::clock() - started < SETTLE_MS * 1_000_000 {
                 println!("service {}: the shipped build failed at its start; the next start runs the built-in", self.name);
@@ -543,9 +561,10 @@ impl Service {
             if handoff.is_none() { self.release_pci(process); }
             let _ = sys::close(process);
             // A run initctl stopped is started again (or kept stopped) at once.
-            if !ordered && sys::clock() - started < SETTLE_MS * 1_000_000 {
+            if soon {
                 update(id, |s| s.state = State::Waiting);
-                let _ = sys::notify_wait(pause, sys::after_ms(SETTLE_MS));
+                let settle = (SETTLE_MS << (quick - 1).min(8)).min(MAX_SETTLE_MS);
+                let _ = sys::notify_wait(pause, sys::after_ms(settle));
             }
         }
     }

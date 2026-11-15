@@ -410,7 +410,8 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
             # converted for it, or Dropbear's own (`dropbear:PATH`), or the machine's own (`device:FOLDER`): made on
             # its first connection in FOLDER on its disk, where the root's /etc/dropbear leads, and kept there.
             *([f'check /usr/sbin/dropbearconvert 0 openssh dropbear {key_path} /tmp/hostkey'] if key_kind == 'openssh' else []),
-            joined('service /usr/sbin/dropbear %unix=1 -F -s -p 22',
+            # It hands nothing on, so a stop needn't wait the usual 5 s for the Unix program it can't ask.
+            joined('service /usr/sbin/dropbear %unix=1 %stop-ms=1000 -F -s -p 22',
                    '-R' if key_kind == 'device' else f'-r {"/tmp/hostkey" if key_kind == "openssh" else key_path}'),
             READY,
             # The machine's own host key's folder, once its disk is there.
