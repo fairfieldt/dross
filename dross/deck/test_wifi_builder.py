@@ -74,14 +74,14 @@ class WifiBuilderTests(unittest.TestCase):
         self.assertNotIn('power', line)
         self.assertTrue(line.endswith('GEOMETRY ENVIRONMENT'))
 
-    def test_full_launcher_names_the_prepared_quake_directory(self):
+    def test_full_launcher_has_its_programs_and_graphics_values(self):
         line = launcher(desktop)
         self.assertIn('@launch=windowd', line)
         self.assertIn('@module/launcher-programs.pack=programs-pack', line)
         self.assertIn('%VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json ', line)
         self.assertNotIn('pak', line)
-        self.assertIn('%quake=/disk/quake ', line)
-        self.assertEqual(line.count('%quake='), 1)
+        # Quake reads its folder of the user's files, which the launcher grants: no directory of its own.
+        self.assertNotIn('%quake=', line)
 
     def test_wifi_remote_observation_is_finite_without_a_new_option(self):
         # Wired: one runner log poll (an SSH call of up to 8 s, then 2 s) must see the verdict before the reset.

@@ -548,12 +548,13 @@ Windowd and each GPU program receive separate native gpud connections. The
 trusted keyboard is packaged with OSCR3/mobile
 wiring; QEMU touch tests do not establish physical touch usability. Every program
 comes from this build. Fonts, spelling data, the Webb3 CA
-and Freedoom are in the boot runtime; private Quake data stays on `/data`.
+and Freedoom are in the boot runtime; private Quake data stays in the user's
+`Quake/` folder on `/data`.
 
 Build from a clean checkout or a verified source archive. `--source-sha` names
 that source; boot prints it and the app hashes. `--quake-data` must contain
 `id1/pak0.pak`. The builder prepares `target/deck-desktop/data-root`, with
-`home/`, editable `src/` and `quake/`. `--source-tree` can choose another project.
+`home/` (Quake's data in `home/Quake/id1/`) and editable `src/`. `--source-tree` can choose another project.
 `--six` additionally fetches and prepares the pinned compiler, Git and language
 tools under `tools/`, with links from the boot root. Six is present with or
 without those tools. Tool wrappers put compiler temporary files and Cargo/cache

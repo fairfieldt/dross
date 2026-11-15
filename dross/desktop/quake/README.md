@@ -15,8 +15,6 @@ This builds `oscar-quake` with the native toolchain (`toolchain/build.py`) and p
 headers. Image builders build it from the catalog (`../tools/app_catalog.py`), `../gpu/build-m2.py --quake` builds it
 for the M2, and `tools/ship.py oscar-quake` sends it to a running machine.
 
-`build-musl.sh` and `test-qemu.py` are the earlier Linux build and its QEMU test; no image uses them.
-
 ## Data
 
 The data is the user's folder `Quake`, at the root of their files, with the names in lower case: `Quake/id1/pak0.pak`,

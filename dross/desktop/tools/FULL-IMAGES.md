@@ -37,7 +37,7 @@ program copies cannot override this cohort.
 
 The complete RAM root carries pinned Mesa/musl, dedicated Dropbear identity,
 fonts, spelling, Webb3 CA, Freedoom and optional links to tools. The new data
-tree carries files, editable source with Git metadata, private Quake data and,
+tree carries files (private Quake data in `home/Quake/`), editable source with Git metadata and,
 with `--six`, compiler/Git/language tools. Install the tree only to the confirmed
 data volume, separately from building. No script here selects a boot, installs
 an image or formats a physical disk. Keep the private image and game data out

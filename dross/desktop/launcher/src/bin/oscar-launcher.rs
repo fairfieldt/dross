@@ -1,8 +1,7 @@
 //! oscar-launcher: the program that holds the desktop's program images. The window server tells it when
 //! the hot key is pressed; it opens its window, and starts what's chosen on a new connection it hands the
 //! window server. Bootstrap: `windowd`, the private channel; `module/NAME`, images of the programs that
-//! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `quake` for where Quake's data is and
-//! the environment Mesa needs for it, `server` for the chat, `webb3` for the webb3 client, `start`, a command to start
+//! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `server` for the chat, `webb3` for the webb3 client, `start`, a command to start
 //! at once, `touch`, 1 where fingers are the only pointer, and `locale`. `gpu`: gpud channels, from each of which a Linux program it starts gets a connection of
 //! its own. Native GPU entries explicitly request `gpu` in their catalog reach.
 //! The window server hears the list of programs as `APPS`, for the touch shell's Home, and says `OPEN` with a command tapped there.
@@ -924,7 +923,6 @@ impl Desktop<'_> {
             "epoch",
             "boot-epoch",
             "open",
-            "quake",
             "map",
             "gpu-backend",
             "gpu-bus",
@@ -1307,22 +1305,9 @@ impl Desktop<'_> {
         let boot = boot.send()?;
         let iwad = self.b.value("iwad").unwrap_or("/freedoom1.wad");
         let doom = ["oscar-doom", "-iwad", iwad, "-warp", "1", "1", "-nosound"];
-        let quake = [
-            "oscar-quake",
-            "-basedir",
-            self.b.value("quake").unwrap_or("/root/quake"),
-        ];
         let plain = [program];
-        let argv: &[&str] = match entry.command.as_str() {
-            "doom" => &doom,
-            "quake" => &quake,
-            _ => &plain,
-        };
-        let mut environment = vec![String::from("HOME=/root")];
-        if entry.command == "quake" {
-            environment.extend(graphics_environment(self.b));
-        }
-        let environment: Vec<&str> = environment.iter().map(String::as_str).collect();
+        let argv: &[&str] = if entry.command == "doom" { &doom } else { &plain };
+        let environment = ["HOME=/root"];
         let process = match sys::spawn_linux(image, argv, &environment, Some(boot)) {
             Ok(p) => p,
             Err(e) => {
@@ -1330,7 +1315,6 @@ impl Desktop<'_> {
                 return Err(e);
             }
         };
-        if entry.command == "quake" { self.graphics_owned.push(process); }
         self.running.push(process);
         Ok(())
     }
@@ -1699,23 +1683,6 @@ struct Job {
     leader: Handle,
     account: Handle,
     program: String,
-}
-
-/// What a program that draws with Mesa needs, as the session gives its GPU window server.
-fn graphics_environment(b: &Bootstrap) -> Vec<String> {
-    let mut environment: Vec<String> = [
-        "LD_LIBRARY_PATH",
-        "LD_PRELOAD",
-        "VK_DRIVER_FILES",
-        "EGL_PLATFORM",
-        "LIBGL_ALWAYS_SOFTWARE",
-        "GALLIUM_DRIVER",
-    ]
-    .iter()
-    .filter_map(|key| b.value(key).map(|value| format!("{key}={value}")))
-    .collect();
-    environment.push(String::from("DROSS_BOOTSTRAP=1"));
-    environment
 }
 
 /// A start page the browser may be given: an absolute http(s) URL of bounded length, as one word.

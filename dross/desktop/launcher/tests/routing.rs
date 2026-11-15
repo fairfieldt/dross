@@ -126,7 +126,7 @@ fn aarch64_native_gpu_bootstrap_excludes_linux_and_pci_selection() {
     ] {
         assert!(!route.inherits(key), "{key}");
     }
-    for key in ["width", "height", "epoch", "quake", "demo", "server"] {
+    for key in ["width", "height", "epoch", "demo", "server"] {
         assert!(route.inherits(key));
     }
 }

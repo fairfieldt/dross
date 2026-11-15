@@ -94,8 +94,7 @@ def sd_config(config, sd_image, source, finite, namespace=None):
             raise ValueError('unexpected captured USB namespace')
         replacements = [('%files-root=/home', '%files-root=/' + namespace + '/home'),
                         ('%source-root=/src', '%source-root=/' + namespace + '/src'),
-                        ('%source-path=/disk/src', '%source-path=/disk/' + namespace + '/src'),
-                        ('%quake=/disk/quake', '%quake=/disk/' + namespace + '/quake')]
+                        ('%source-path=/disk/src', '%source-path=/disk/' + namespace + '/src')]
         for before, after in replacements:
             if sum(line.count(before) for line in lines) != 1:
                 raise ValueError('desktop namespace field is missing or repeated: ' + before)

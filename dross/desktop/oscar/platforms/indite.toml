@@ -27,7 +27,7 @@ netd = "%ip={ip} %prefix={prefix} %gateway={gateway}"
 fsd = "%source-root=/src %link=/.tailscale:/var/lib/tailscale"
 # gpud brings the second GPU's display up before the session takes it.
 late = ["sleep 3000"]
-launcher = "%LD_LIBRARY_PATH=/usr/lib:/lib %LD_PRELOAD=/usr/lib/libgpud_drm.so %VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json %source-path=/disk/src %quake=/disk/quake %webb3={webb3}"
+launcher = "%LD_LIBRARY_PATH=/usr/lib:/lib %LD_PRELOAD=/usr/lib/libgpud_drm.so %VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json %source-path=/disk/src %webb3={webb3}"
 
 # trashcan on the second GPU's compute, answering on the network ({trashcan}: its line).
 [features.trashcan]
