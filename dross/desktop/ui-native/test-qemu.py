@@ -9,7 +9,7 @@ desktop = here.parent
 dross = desktop.parent
 out = Path(os.environ['OSCAR_UI_QEMU_OUT']) if 'OSCAR_UI_QEMU_OUT' in os.environ else desktop / 'target/ui-qemu'
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf', 'NotoSansArabic-Regular.ttf', 'NotoSansHebrew-Regular.ttf',
-         'NotoSansDevanagari-Regular.ttf', 'NotoSansThai-Regular.ttf']
+         'NotoSansDevanagari-Regular.ttf', 'NotoSansThai-Regular.ttf', 'NotoSans-Bold.ttf']
 # Where Notepad's frame is, cascaded from the terminal's, on the screen in --apps.
 NOTEPAD = (104, 68)
 # Focus starts on the newest window, the form. Alt-Tab goes on to Trash, then to the chat window.
