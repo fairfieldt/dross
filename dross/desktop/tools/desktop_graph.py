@@ -17,9 +17,13 @@ import time
 import os
 import re
 import subprocess
+import sys
 import tomllib
 
 import app_catalog
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'user/init/tools'))
+from init_conf_check import unsupervised  # noqa: E402
 
 PLATFORMS = app_catalog.DESKTOP / 'oscar/platforms'
 # On the data disk, as fsd serves them: the user's files and the programs folder ship.py writes.
@@ -327,6 +331,9 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
     platform's lines (an address, say); `launcher_extra` is what the image adds for build inputs (the browser's
     checked assets)."""
     data = platform_data(name)
+    # A driver that isn't a `service` line is a warning until ARCHITECTURE.md's Phase 7 (init_conf_check.py).
+    for warning in unsupervised(data, f'{name}.toml'):
+        print('warning: ' + warning, file=sys.stderr)
     values = dict(values or {})
     # A touch screen gets the on-screen keyboard (the catalog's `touch` capability).
     features = set(features) | ({'touch'} if 'touch' in app_catalog.load()['platforms'][catalog or name].get('provides', []) else set())
