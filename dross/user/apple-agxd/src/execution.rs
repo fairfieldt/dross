@@ -19,11 +19,11 @@ use dross_abi::Error;
 mod context;
 #[path = "execution/encode.rs"]
 mod encode;
-#[path = "execution/progress.rs"]
-mod progress;
 #[cfg(feature = "inject-fault")]
 #[path = "execution/inject.rs"]
 mod inject;
+#[path = "execution/progress.rs"]
+mod progress;
 #[cfg(test)]
 #[path = "execution/tests.rs"]
 mod tests;
