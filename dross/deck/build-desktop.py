@@ -460,6 +460,8 @@ def main(profile="deck"):
     parser.add_argument('--address', type=ipaddress.IPv4Interface, required=True, help='reserved NIC IPv4/prefix')
     parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--check', action='store_true', help='bounded presentation checks, then reboot')
+    parser.add_argument('--power-off', action='store_true',
+                        help='with --check: power the machine off (ACPI S5) at the end instead of rebooting')
     parser.add_argument('--bench', action='store_true',
                         help='Mac Pro, with --check and --quake-data: the benchmark set instead of the checks, then reboot')
     parser.add_argument('--s3-cycles', type=int, metavar='N',
@@ -772,6 +774,16 @@ def deck_conf(args):
     return conf
 
 
+def power_off_ending(args, conf):
+    """With --power-off, a run's `reboot` verdict line becomes `poweroff`: the same observation sleep follows, then init's
+    end powers the machine off (no powerd here: the kernel's ACPI S5)."""
+    if not getattr(args, 'power_off', False):
+        return conf
+    if 'reboot' not in conf:
+        sys.exit('--power-off needs an image that ends its run (--check)')
+    return ['poweroff' if line == 'reboot' else line for line in conf]
+
+
 def quake_files(args, binaries):
     """What Quake's timedemo needs beside the session (quake_timedemo_lines): native Quake, the launcher and its list,
     and its files in RAM with what serves them."""
@@ -829,7 +841,7 @@ def stage(args, mesa, target):
         files['rtw8822c_fw.bin'] = (args.firmware / 'rtw8822c_fw.bin').read_bytes()
         files['wifi.credentials'] = args.wifi_credentials.read_bytes()
     files['rootfs.tar'] = runtime_root(args, mesa)
-    conf = desktop_conf(args) if is_desktop(args) else grant_vulkan_driver(deck_conf(args))
+    conf = power_off_ending(args, desktop_conf(args) if is_desktop(args) else grant_vulkan_driver(deck_conf(args)))
     files['vulkan-radv'] = (ROOT / 'toolchain/target/modules/x86_64/vulkan-radv').read_bytes()
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
                   'watchdog.seconds': b'120\n'})
@@ -940,7 +952,7 @@ def stage_mac(args, mesa, target):
             conf.append('check busybox 0 sh /usr/share/dross/trashcan-check.sh')
         # `reboot` first: init reports the checks' verdict there, and reboots after the window.
         conf += ['reboot', f'sleep {check_observation_ms(args)}']
-    conf = desktop_conf(args) if is_desktop(args) else grant_vulkan_driver(conf)
+    conf = power_off_ending(args, desktop_conf(args) if is_desktop(args) else grant_vulkan_driver(conf))
     files['vulkan-radv'] = (ROOT / 'toolchain/target/modules/x86_64/vulkan-radv').read_bytes()
     if args.check and not bench:
         files['oscar-vkcheck-native'] = (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/oscar-vkcheck').read_bytes()
