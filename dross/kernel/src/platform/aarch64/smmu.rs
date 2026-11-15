@@ -16,7 +16,7 @@ use wlan::{prepare_wlan, wlan_namespace_unchanged, wlan_only_own_rows_changed};
 #[cfg(test)]
 use crate::smmu_test_io as io;
 use crate::{account, mem, memory::Memory};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{sync::{Arc, Weak}, vec::Vec};
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -425,8 +425,77 @@ pub struct Domain {
     clean: Option<Arc<handoff::Clean>>,
     installed: AtomicBool,
     trace: Mutex<InstallTrace>,
+    /// Apps/UFS only: the process using the domain now (DRIVER-RESTART.md section 3). The kernel keeps the installed
+    /// domain for the boot (iommu.rs `platform_for`), and it passes to the next holder of the UFS lease once this one
+    /// has stopped (`take_over`). None until the syscall records the creator.
+    holder: Mutex<Option<Weak<crate::process::Process>>>,
 }
 impl Domain {
+    /// Whether this is the Apps/UFS domain, the one that outlives its holder.
+    pub fn is_ufs(&self) -> bool {
+        self.group.master == Master::Ufs
+    }
+    /// The UFS group's index, for the caller that keeps its domain: whether `index` names it.
+    pub fn is_ufs_group(index: u64) -> bool {
+        GROUPS.lock().get(index as usize).is_some_and(|g| g.master == Master::Ufs)
+    }
+    /// Records the process that created the Apps/UFS domain as its holder.
+    pub fn hold(&self, p: &Arc<crate::process::Process>) {
+        if self.is_ufs() {
+            *self.holder.lock() = Some(Arc::downgrade(p));
+        }
+    }
+    /// Whether `p` may map into or unmap from this domain: any holder of the handle for the other banks, only the
+    /// recorded holder for the Apps/UFS domain.
+    pub fn held_by(&self, p: &crate::process::Process) -> bool {
+        if !self.is_ufs() {
+            return true;
+        }
+        self.holder.lock().as_ref().is_some_and(|h| core::ptr::eq(h.as_ptr(), p))
+    }
+    /// The installed Apps/UFS domain passes to `p`, the next holder of the UFS lease, once its holder has stopped
+    /// (DRIVER-RESTART.md section 3, "Proven release"). The kernel reads the controller first: its transfer and task
+    /// lists stopped and both doorbells zero mean no command can still move data, so every mapping the old holder
+    /// left is cleared, its TLB entries flushed and its pages let go. The bank stays installed exactly as it was:
+    /// SCTLR, the SMR and S2CR are not touched, so the USB and WLAN banks beside it keep their aperture. A live
+    /// holder keeps the domain (Busy); a controller that may still be moving data keeps everything pinned.
+    pub fn take_over(&self, p: &Arc<crate::process::Process>) -> Result<usize, Error> {
+        use crate::board::qcom_custody::{Claim, claim};
+        if !self.is_ufs() {
+            return Err(Error::Busy);
+        }
+        let mut holder = self.holder.lock();
+        match claim(holder.as_ref(), &Arc::downgrade(p)) {
+            Claim::TakeOver | Claim::Free => {}
+            Claim::Own | Claim::Held => return Err(Error::Busy),
+        }
+        if !self.installed.load(Ordering::Acquire) {
+            return Err(Error::AccessDenied);
+        }
+        self.healthy()?;
+        if let Err(e) = master_quiescent(&self.group) {
+            crate::println!("smmu: Apps/UFS domain kept from a new holder ({e:?}): the controller's lists or doorbells still run, its memory stays pinned");
+            return Err(e);
+        }
+        let mut state = self.state.lock();
+        for mapping in &state.mappings {
+            for address in (mapping.iova..mapping.iova + mapping.len).step_by(4096) {
+                let table = state.table(3, address >> 21).ok_or(Error::NotFound)?;
+                unsafe {
+                    table.entry(((address >> 12) & 511) as usize).write_volatile(0);
+                }
+            }
+        }
+        if let Err(e) = state.clean().and_then(|_| self.flush_owned()).and_then(|_| self.healthy()) {
+            self.group.failed.store(true, Ordering::Release);
+            return Err(e);
+        }
+        let cleared = state.mappings.len();
+        state.mappings.clear();
+        *holder = Some(Arc::downgrade(p));
+        crate::println!("smmu: Apps/UFS domain passes to a new holder; {cleared} mappings of the last cleared");
+        Ok(cleared)
+    }
     /// Fixed actual group metadata only; creates no new mapping/ownership claim.
     pub(super) fn rmtfs_source_scope(&self)->Result<(),Error>{
         if self.group.master!=Master::Ufs||self.group.scope!=(UfsScope{controller:0x1d84000,gcc:0x100000,smmu:0x15000000,smmu_size:0x80000,stream:0x100,mask:15,irq:128}){return Err(Error::WrongType)}
@@ -491,6 +560,7 @@ impl Domain {
             clean,
             installed: AtomicBool::new(false),
             trace: Mutex::new(InstallTrace::default()),
+            holder: Mutex::new(None),
         };
         // Publish the exact binding before enabling its IRQ. From this point,
         // every failure pins tables and reserves this group until reboot.

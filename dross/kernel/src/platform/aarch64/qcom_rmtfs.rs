@@ -282,6 +282,10 @@ pub(crate) fn bind(
     authority(grant)?;
     lease.verify_rmtfs_source(p)?;
     domain.rmtfs_source_scope()?;
+    // The Apps/UFS domain outlives its holder (iommu.rs `platform_for`): only the process holding it now publishes.
+    if !domain.held_by(p) {
+        return Err(Error::AccessDenied);
+    }
     let charge = p
         .account
         .reserve(core::mem::size_of::<Issuer>() as u64 + 64)?;

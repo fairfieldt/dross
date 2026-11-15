@@ -10,6 +10,9 @@ use std::{
 };
 #[path = "../../../dross/kernel/src/platform/aarch64/smmu.rs"]
 mod smmu;
+#[path = "../../../dross/kernel/src/platform/aarch64/qcom_custody.rs"]
+#[allow(dead_code)]
+mod qcom_custody;
 use dross_abi::{Error, dma};
 static SERIAL: Mutex<()> = Mutex::new(());
 static CONSOLE: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -42,15 +45,33 @@ fn hooks() -> &'static Mutex<Hooks> {
     HOOKS.get_or_init(|| Mutex::new(Hooks::default()))
 }
 mod process {
-    pub struct Process;
+    #[derive(Default)]
+    pub struct Process {
+        pub dying: std::sync::atomic::AtomicBool,
+    }
+    impl Process {
+        pub fn is_dying(&self) -> bool {
+            self.dying.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
 }
 mod sched {
     pub fn try_current_process() -> Option<std::sync::Arc<crate::process::Process>> {
-        Some(std::sync::Arc::new(crate::process::Process))
+        Some(std::sync::Arc::new(crate::process::Process::default()))
     }
 }
 // Explicit host boundary models: no claim of actual physical WDT/power proof.
 mod board {
+    pub(crate) use crate::qcom_custody;
+    // As qcom_power.rs has it in the kernel: a process holds authority weakly, and is gone once it is dying.
+    impl qcom_custody::Holder for std::sync::Weak<crate::process::Process> {
+        fn same(&self, other: &Self) -> bool {
+            std::sync::Weak::ptr_eq(self, other)
+        }
+        fn gone(&self) -> bool {
+            self.upgrade().is_none_or(|p| p.is_dying())
+        }
+    }
     pub mod qcom_power {
         pub fn require_ufs_owner(_: &std::sync::Arc<crate::process::Process>) -> Result<(), dross_abi::Error> {
             if crate::hooks().lock().unwrap().deny_owner { Err(dross_abi::Error::AccessDenied) } else { Ok(()) }
@@ -946,4 +967,123 @@ fn usb_bank_refuses_without_writing_unless_powered_halted_and_leased() {
     hooks().lock().unwrap().deny_usb_owner = false;
     drop(open_usb().unwrap());
     drop(ufs);
+}
+
+// The Apps/UFS domain follows its grant (DRIVER-RESTART.md section 3): the kernel keeps it for the boot, and it passes
+// to the next holder of the UFS lease once its holder has stopped and the controller is quiescent.
+fn process() -> std::sync::Arc<process::Process> {
+    std::sync::Arc::new(process::Process::default())
+}
+fn leaf(iova: u64) -> u64 {
+    let cb = mem::map_mmio(0x15043000, 4096);
+    let root = unsafe { ((cb + 0x20) as *const u64).read_volatile() } & 0x0000fffffffff000;
+    let l2 = unsafe { ((root + ((iova >> 30) & 511) * 8) as *const u64).read_volatile() } & 0x0000fffffffff000;
+    let l3 = unsafe { ((l2 + ((iova >> 21) & 511) * 8) as *const u64).read_volatile() } & 0x0000fffffffff000;
+    unsafe { ((l3 + ((iova >> 12) & 511) * 8) as *const u64).read_volatile() }
+}
+#[test]
+fn ufs_domain_stays_with_a_live_holder() {
+    let _guard = setup();
+    let d = open().unwrap();
+    let first = process();
+    d.hold(&first);
+    let next = process();
+    assert!(d.held_by(&first) && !d.held_by(&next));
+    assert_eq!(d.take_over(&first), Err(Error::Busy), "the holder asking again");
+    assert_eq!(d.take_over(&next), Err(Error::Busy), "another process while the holder lives");
+    assert!(d.held_by(&first) && !d.held_by(&next));
+    drop(d);
+}
+#[test]
+fn ufs_domain_with_a_running_controller_stays_pinned() {
+    let _guard = setup();
+    let d = open().unwrap();
+    let first = process();
+    d.hold(&first);
+    let m = std::sync::Arc::new(memory::Memory::new(1));
+    d.map(m.clone(), 0, 4096, 0x100000, dma::READ | dma::WRITE).unwrap();
+    first.dying.store(true, Ordering::Release);
+    let next = process();
+    for (name, register) in [("transfer list", 0x1d84060), ("task list", 0x1d84080), ("transfer doorbell", 0x1d84058), ("task doorbell", 0x1d84078)] {
+        write(register, 1);
+        hooks().lock().unwrap().events.clear();
+        assert_eq!(d.take_over(&next), Err(Error::Busy), "{name}");
+        assert!(trace().iter().all(|e| !matches!(e, Event::Write(..))), "{name}: nothing written");
+        assert_eq!(std::sync::Arc::strong_count(&m), 2, "{name}: the old holder's page stays pinned");
+        assert_ne!(leaf(0x100000), 0, "{name}: and mapped");
+        assert!(!d.held_by(&next));
+        write(register, 0);
+    }
+    assert!(CONSOLE.lock().unwrap().iter().any(|l| l.contains("kept from a new holder")));
+    // Stopped, it passes on.
+    assert_eq!(d.take_over(&next), Ok(1));
+    assert_eq!(std::sync::Arc::strong_count(&m), 1);
+    drop(d);
+}
+#[test]
+fn a_stopped_holders_ufs_domain_passes_on_with_its_mappings_cleared() {
+    let _guard = setup();
+    smmu::register_ufs(scope()).unwrap();
+    smmu::register_usb().unwrap();
+    usb_powered_and_halted();
+    let d = smmu::Domain::new_platform(0).unwrap();
+    assert!(smmu::Domain::is_ufs_group(0) && !smmu::Domain::is_ufs_group(1));
+    let usb = open_usb().unwrap();
+    let first = process();
+    d.hold(&first);
+    let a = std::sync::Arc::new(memory::Memory::new(2));
+    let b = std::sync::Arc::new(memory::Memory::new(1));
+    d.map(a.clone(), 0, 8192, 0x100000, dma::READ | dma::WRITE).unwrap();
+    d.map(b.clone(), 0, 4096, 0x40000000, dma::READ).unwrap();
+    let console_buffer = std::sync::Arc::new(memory::Memory::new(1));
+    usb.map(console_buffer.clone(), 0, 4096, 0x200000, dma::READ | dma::WRITE).unwrap();
+    let sctlr = read(0x15043000);
+    let (smr, s2cr) = (read(0x15000814), read(0x15000c14));
+    // The holder has gone (its last handle may live on, as RMTFS's custody keeps one).
+    drop(first);
+    let next = process();
+    hooks().lock().unwrap().events.clear();
+    assert_eq!(d.take_over(&next), Ok(2));
+    assert_eq!(std::sync::Arc::strong_count(&a), 1, "pages let go");
+    assert_eq!(std::sync::Arc::strong_count(&b), 1);
+    assert_eq!(leaf(0x100000), 0);
+    assert_eq!(leaf(0x101000), 0);
+    assert_eq!(leaf(0x40000000), 0);
+    // Only the bank's leaves and its own TLB maintenance: no SMR, S2CR, GR1 or SCTLR write.
+    for e in trace() {
+        if let Event::Write(p, _) = e {
+            assert!(p < 0x15000800 || p >= 0x15002000, "global write {p:#x}");
+            assert_ne!(p, 0x15043000, "SCTLR written");
+        }
+    }
+    assert!(trace().contains(&Event::Write(0x15043618, 0)) || trace().iter().any(|e| matches!(e, Event::Write(p, _) if (0x15043600..0x15043700).contains(p))), "own ASID flushed");
+    assert_eq!((read(0x15043000), read(0x15000814), read(0x15000c14)), (sctlr, smr, s2cr), "the bank stays as it was");
+    assert!(d.held_by(&next));
+    // The new holder maps into the same domain; another live process can't take it.
+    let c = std::sync::Arc::new(memory::Memory::new(1));
+    d.map(c.clone(), 0, 4096, 0x100000, dma::READ | dma::WRITE).unwrap();
+    assert_ne!(leaf(0x100000), 0);
+    assert_eq!(d.take_over(&process()), Err(Error::Busy));
+    // The USB bank beside it is untouched and keeps working.
+    let more = std::sync::Arc::new(memory::Memory::new(1));
+    usb.map(more.clone(), 0, 4096, 0x300000, dma::READ | dma::WRITE).unwrap();
+    assert_eq!(std::sync::Arc::strong_count(&console_buffer), 2);
+    drop(usb);
+    drop(d);
+    drop((a, b, c, more, console_buffer));
+}
+#[test]
+fn only_the_ufs_domain_passes_between_holders() {
+    let _guard = setup();
+    smmu::register_ufs(scope()).unwrap();
+    smmu::register_usb().unwrap();
+    usb_powered_and_halted();
+    let d = open().unwrap();
+    let usb = open_usb().unwrap();
+    let p = process();
+    usb.hold(&p);
+    assert!(usb.held_by(&process()), "other banks: any holder of the handle");
+    assert_eq!(usb.take_over(&process()), Err(Error::Busy));
+    drop(usb);
+    drop(d);
 }
