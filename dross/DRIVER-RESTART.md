@@ -327,9 +327,11 @@ Services in normal images: phone-buttonsd, oscar-phone-status, btd (phone/driver
 grant to the next run. The Apps/UFS and USB SMMU domains pass to the next holder as above. Normal-use images carry no probe
 watchdog: the guard's own `*_used` flags apply only to probe images, except the WLAN start's (phone/WATCHDOG.md,
 "Normal use"). The owners' own once-per-boot flags (MSS start, WLAN start, RMTFS, PAS slot) stay: TZ starts that
-hardware once. Still to do: ufsd taking UFS from phone-modemd, with the Apps/UFS domain's handover; qcom-touchd
-in userland as a service; fsd. Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno (adrenod). None of this
-has run on a phone yet. Owner: #2020.
+hardware once. ufsd (phone/ufsd) is the one owner of UFS, a service: on stop it flushes the disk and leaves both
+lists stopped and both doorbells clear, and the next run takes the Apps/UFS domain. fsd connects again through the
+broker and remounts; phone-modemd reads the modem partition through it and connects again if it restarts mid-read;
+boot-slots asks it to mark the booted slot. Still to do: qcom-touchd in userland as a service. Handoff only (TZ
+one-shots): qcom-mss, Wi-Fi, Adreno (adrenod). None of this has run on a phone yet. Owner: #2020.
 
 ## Adoption list
 
