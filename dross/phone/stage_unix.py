@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Stage the phone's Unix root archive: BusyBox and Dropbear, and root's authorized key.
+"""Stage the phone's Unix boot root archive: BusyBox and Dropbear, and root's authorized key. The rest of its Linux
+root is on its disk (desktop_graph.linux_root, at /disk/linux).
 
 Inputs come from `unix/build.py --arch aarch64` (the pinned BusyBox and Dropbear, both static). The image holds no
 secret. The phone makes its own host key on its first SSH connection and keeps it on its disk, where the root's
@@ -69,6 +70,14 @@ def stage(unix, out, authorized_key=None, check_keys=False):
     kmsg = out / 'kmsg'
     subprocess.run([str(HERE.parent / 'unix/cc'), '-O2', '-static', str(HERE.parent / 'unix/probe/kmsg.c'), '-o', str(kmsg)],
                    env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    # init's control for a root shell (unix/probe/initctl.c): ship.py --restart and `initctl restart NAME` need it.
+    initctl = out / 'initctl'
+    subprocess.run([str(HERE.parent / 'unix/cc'), '-O2', '-static', str(HERE.parent / 'unix/probe/initctl.c'), '-o', str(initctl)],
+                   env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    # ufsd's GPT survey of every UFS logical unit, for a root shell (unix/probe/ufs-survey.c).
+    survey = out / 'ufs-survey'
+    subprocess.run([str(HERE.parent / 'unix/cc'), '-O2', '-static', str(HERE.parent / 'unix/probe/ufs-survey.c'), '-o', str(survey)],
+                   env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     archive_path = out / 'rootfs.tar'
     with tarfile.open(archive_path, 'w', format=tarfile.USTAR_FORMAT) as archive:
         def data(name, content, mode=0o644, elf=False):
@@ -82,6 +91,8 @@ def stage(unix, out, authorized_key=None, check_keys=False):
         for binary in ['dropbear', 'dropbearkey', 'dropbearconvert', 'dbclient']:
             data('usr/sbin/' + binary, (dropbear / binary).read_bytes(), 0o755, elf=True)
         data('usr/bin/kmsg', kmsg.read_bytes(), 0o755, elf=True)
+        data('usr/bin/ufs-survey', survey.read_bytes(), 0o755, elf=True)
+        data('usr/bin/initctl', initctl.read_bytes(), 0o755, elf=True)
         if check_keys:
             host, client = keys(out)
             data('etc/phone-hostkey', host.read_bytes(), 0o600)
@@ -119,6 +130,11 @@ def stage(unix, out, authorized_key=None, check_keys=False):
         # The one desktop graph's root: what this machine is, for tools/ship.py; the shell's `open`; logd, which keeps
         # the kernel log on the disk.
         data('etc/dross-platform', desktop_graph.record('phone'))
+        # The Linux root on the disk (desktop_graph.LINUX_ROOT_DIR), which ship.py --missing puts there: init links
+        # it in after the disk wait, wherever this root has nothing, and copies the apps' data it has into the user's
+        # files. Without one, this root is the whole of it.
+        for name in ['linux-root.sh', 'user-data.sh']:
+            data('etc/' + name, (HERE.parent / 'desktop/oscar' / name).read_bytes())
         open_script = HERE.parent / 'desktop/oscar/open.sh'
         info = tarfile.TarInfo('usr/bin/open')
         info.size, info.mode = open_script.stat().st_size, 0o755

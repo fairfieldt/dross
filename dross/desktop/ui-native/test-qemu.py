@@ -9,7 +9,7 @@ desktop = here.parent
 dross = desktop.parent
 out = Path(os.environ['OSCAR_UI_QEMU_OUT']) if 'OSCAR_UI_QEMU_OUT' in os.environ else desktop / 'target/ui-qemu'
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf', 'NotoSansArabic-Regular.ttf', 'NotoSansHebrew-Regular.ttf',
-         'NotoSansDevanagari-Regular.ttf', 'NotoSansThai-Regular.ttf']
+         'NotoSansDevanagari-Regular.ttf', 'NotoSansThai-Regular.ttf', 'NotoSans-Bold.ttf']
 # Where Notepad's frame is, cascaded from the terminal's, on the screen in --apps.
 NOTEPAD = (104, 68)
 # Focus starts on the newest window, the form. Alt-Tab goes on to Trash, then to the chat window.
@@ -2234,6 +2234,10 @@ def catalog(image_dir, platform):
         '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     import desktop_graph
     entries = app_catalog.image_entries(image_dir)
+    if 'launcher-programs.pack' in entries:
+        # The launcher's programs come in its pack (desktop_graph.launcher_packs), as app_catalog.check reads them.
+        import desktop_graph
+        entries = {**desktop_graph.unpack(entries['launcher-programs.pack']), **entries}
     # The launcher's programs come in its pack (desktop_graph.launcher_packs); this launcher gets them one by one.
     if desktop_graph.PROGRAMS_PACK in entries:
         entries = {**desktop_graph.unpack(entries[desktop_graph.PROGRAMS_PACK]), **entries}
@@ -2247,6 +2251,13 @@ def catalog(image_dir, platform):
     modules.append(('resources.pack', destination / 'resources.pack'))
     grants = ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs))
     fonts = ' '.join(f'@module/{n}=file/{n}' for n in FONTS)
+    # The browser opens from the launcher's search and loads its blank page on the CPU: QEMU gives programs no GPU,
+    # and no network here. Its assets as the image's launcher checks them (the image's own CA bundle).
+    browser = 'oscar-browser-window' in shipped.programs
+    browser_words = ''
+    if browser:
+        import browser_input
+        browser_words = browser_input.launcher_words() + ' %gpu-software=1'
     conf = destination / 'init.conf'
     # The resource service as desktop_graph runs it, and a broker for the launcher's view of it.
     conf.write_text('channel launch\nchannel seat\nchannel services\nchannel resourcesadmin\n'
@@ -2255,7 +2266,7 @@ def catalog(image_dir, platform):
                     'native usbd @seat=seat %width=$display-width %height=$display-height\n'
                     'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher '
                     '%app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'
-                    f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {grants} {fonts} %start=scrawl\n'
+                    f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {grants} {fonts} {browser_words} %start=scrawl\n'
                     'sleep 60000\nreboot\n')
     rootfs = destination / 'empty.tar'
     with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
@@ -2263,7 +2274,11 @@ def catalog(image_dir, platform):
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
         '--features', '', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
     os.environ.setdefault('TIMEOUT', '90')
-    log, status = boot_and_type(destination, None, ['meta_l-spc', 'pause', 'pause', 'shot-launcher'], ready='launcher: lists')
+    keys = ['meta_l-spc', 'pause', 'pause', 'shot-launcher']
+    if browser:
+        os.environ['TIMEOUT'] = str(max(int(os.environ['TIMEOUT']), 150))
+        keys += typed_keys('browser\n') + ['pause'] * 30 + ['shot-browser']
+    log, status = boot_and_type(destination, None, keys, ready='launcher: lists')
     if (destination / 'launcher.ppm').exists():
         to_png(destination / 'launcher.ppm', destination / 'launcher.png')
     text = log.read_text(errors='replace')
@@ -2277,6 +2292,13 @@ def catalog(image_dir, platform):
             problems.append(f'the log lacks `{wanted}`')
     if 'no fonts' in text:
         problems.append('a program had no fonts')
+    if browser:
+        if (destination / 'browser.ppm').exists():
+            to_png(destination / 'browser.ppm', destination / 'browser.png')
+        if 'launcher: started oscar-browser-window supervised' not in text or 'browser: load=Complete' not in text:
+            problems.append('the browser did not open its page from the launcher')
+        if 'panicked' in text:
+            problems.append('a program panicked')
     print('status', status, 'screenshot', destination / 'launcher.png')
     if problems:
         raise SystemExit('; '.join(problems))

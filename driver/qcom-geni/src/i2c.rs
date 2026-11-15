@@ -100,6 +100,58 @@ pub fn select_fifo_mode<R: Registers>(io: &mut R) -> Result<Inventory> {
     Ok(after)
 }
 
+/// An engine a previous owner left, perhaps mid-transfer (its process died): abort
+/// a command still active, then clear the IRQ status and TX watermark and drain
+/// RX words left behind, and require it idle with both FIFOs empty. Refuses,
+/// without writes, firmware other than I2C or a disabled FIFO interface. An idle
+/// engine gets only the clears. Linux's geni_i2c_abort_xfer is the same abort.
+pub fn reset_engine<R: Registers>(io: &mut R) -> Result<Inventory> {
+    let state = inventory(io)?;
+    if state.protocol != 3 || state.fifo_disabled {
+        return Err(Error::Unsupported);
+    }
+    if !(2..=32).contains(&state.rx_depth) {
+        return Err(Error::Unsupported);
+    }
+    if state.primary_active {
+        io.write32(reg::TX_WATERMARK, 0)?;
+        io.write32(reg::COMMAND_CTRL, 1 << 1)?;
+        let end = io.now_us().checked_add(100_000).ok_or(Error::Timeout)?;
+        while io.read32(reg::STATUS)? & 1 != 0 {
+            if io.now_us() >= end {
+                return Err(Error::Timeout);
+            }
+            io.pause();
+        }
+    }
+    io.write32(reg::IRQ_CLEAR, u32::MAX)?;
+    io.write32(reg::TX_WATERMARK, 0)?;
+    let words = io.read32(reg::RX_STATUS)? & 0x01ff_ffff;
+    if words > state.rx_depth as u32 {
+        return Err(Error::Malformed);
+    }
+    for _ in 0..words {
+        io.read32(reg::RX_FIFO)?;
+    }
+    let after = inventory(io)?;
+    if after.primary_active
+        || after.secondary_active
+        || io.read32(reg::TX_STATUS)? & 0x0fff_ffff != 0
+        || io.read32(reg::RX_STATUS)? & 0x01ff_ffff != 0
+    {
+        return Err(Error::Busy);
+    }
+    Ok(after)
+}
+
+/// Stop the engine raising interrupts: the primary IRQ enables and the SE's
+/// route to the GIC, as a stopping owner leaves it for the next one.
+pub fn quiesce<R: Registers>(io: &mut R) -> Result<()> {
+    io.write32(reg::IRQ_ENABLE, 0)?;
+    io.write32(reg::SE_IRQ_ENABLE, 0)?;
+    io.write32(reg::IRQ_CLEAR, u32::MAX)
+}
+
 /// The actual initialized FIFO protocol state. Only successful attach creates
 /// it; moving it into a guarded session does not repeat any hardware setup.
 pub struct ControllerState {

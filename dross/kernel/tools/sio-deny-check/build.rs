@@ -56,7 +56,7 @@ fn main() {
     )
     .unwrap();
     let devices = fs::read_to_string(a64.join("devices.rs")).unwrap();
-    fs::write(out.join("mtp.rs"), [function(&devices,"fn mtp_resources("), function(&devices,"fn usb_resources("), function(&devices,"pub fn interrupt_of(")].join("\n")).unwrap();
+    fs::write(out.join("mtp.rs"), [function(&devices,"fn mtp_resources("), function(&devices,"fn usb_resources("), function(&devices,"pub fn interrupt_of("), function(&devices,"pub fn interrupt_named("), function(&devices,"pub fn interrupt_at(")].join("\n")).unwrap();
     for name in ["native.rs", "aic_sio.rs"] {
         let source = if name == "native.rs" { module.join(name) } else { a64.join(name) };
         println!("cargo:rerun-if-changed={}",source.display());
@@ -66,6 +66,15 @@ fn main() {
     let modules = format!(
         r#"
  #[path={groups:?}]pub mod dart_groups;
+ // The kernel's board module as object.rs and dart_groups see it: the PCIe layout (geometry) and opaque session types.
+ pub mod board{{
+  pub mod pcie_inventory{{#[path={layout:?}]pub mod layout;}}
+  pub mod qcom_power{{pub struct Lease;}}
+  pub mod qcom_wlfw{{pub struct Session;}}
+  pub mod qcom_rmtfs{{pub struct Issuer;pub struct Backing;}}
+  pub mod qcom_adsp_prepare{{pub struct InitializedSession;}}
+  pub mod qcom_adsp_start{{pub struct RunningSession;}}
+ }}
  #[path={aic_source:?}]pub(crate) mod aic_source;
  pub mod pmgr{{#[path={pmgr:?}]mod inventory;pub(super) fn validate_inventory(t:&fdt::Fdt<'_>)->Result<(),&'static str>{{inventory::validate(t)}}}}
  pub mod sio{{
@@ -91,6 +100,7 @@ fn main() {
   pub(crate) fn coupled(p:u64,g:u64,d:u64,a:crate::aic_source::SioFaultSource,l:&'static crate::sio::core::FaultLatch)->impl crate::sio::core::Io+fresh::ReadIo{{unsafe{{actual::Native::from_admitted_views(p,g,d,a,l)}}}}
  }}
  "#,
+        layout = a64.join("pcie_inventory/layout.rs"),
         fresh_guard = a64.join("sio_admac_deny/empty_guard.rs"),
         fresh = a64.join("sio_admac_deny/fresh.rs"),
         groups = std::env::var_os("SIO_DENY_GROUP_SOURCE").map(PathBuf::from).unwrap_or_else(|| a64.join("dart_groups.rs")),

@@ -1,28 +1,7 @@
-# OnePlus 6 read-only F12 discovery
+# OnePlus F12 discovery
 
-Phase A uses the actual process-bound Cold5 lease and its retained controller,
-masked IRQ389, rail, clock and pad owners. It does not configure reports, poll
-contacts, activate a GPIO interrupt, calibrate, reset or load firmware.
-
-`TOUCH_SESSION`125 accepts `(Cold5 PowerLease WRITE, DISCOVER0, output Memory
-WRITE,0,0,0)`. Output must be exactly4096 bytes of mutable owned Pages or
-Contiguous backing. This is a backing-kind check, not a universal proof that
-ordinary RAM has never been aliased or DMA-mapped. Device/firmware/Normal-NC
-pool/shared/COW/pager/view/slice backing is refused. No physical address,
-I2C address, register, value, payload or deadline is a caller operand.
-
-Handle rights, arguments, process, epoch, publication and grade are checked
-before the fixed4s actual watchdog borrow. Pre-device guard contention returns
-ShouldWait without poisoning. After a borrow, failed IO/layout/guard completion
-quarantines the lease and retains all owners until reset. Healthy completion
-returns only the short borrow; the independent18s boot watchdog remains armed.
-The success record is copied only after healthy guard completion.
-
-The initialized nonClone ControllerState moves from cold setup into SensorHeld.
-A transient guarded IO session borrows that state without attach or setup.
-Cold initialization emits its existing hardware transaction sequence. Discovery
-permits only fixed page0 select/read pointers and bounded FIFO transfers; its
-write gate denies clock, packing, pad, analog, DMA and firmware operations.
+`rmi4::discovery`, run by qcom-touchd after `identify` on a sensor fresh from reset. It does not configure reports,
+poll contacts, calibrate, reset or load firmware: only page 0 select and read pointers are written.
 
 The actual cold PDT/product supplies F01/F12 metadata. The fixed profile accepts
 S3706B, then reads Query0 and the query/control/data descriptor triples. Logical
@@ -41,10 +20,8 @@ optional offsets areffff with size0. Ctrl8/20 raw values occupy60..78. Three
 552-byte descriptor rows start at80: presence count at0, structure length at2,
 presence35 bytes at4, structure512 bytes at40. Unused bytes are zero.
 
-Source pins and physical Cold2/coexistence evidence are in
-`results/oneplus-6/port-20261111/touch/ownership/` and the sibling physical
-archives. `check-f12-descriptor.py` compiles the pinned Linux descriptor parser
-unchanged and compares256 valid cases with Rust. Malformed/wire-failure and
-state-move/poison tests run with `cargo test -p qcom-geni` in the driver workspace.
-`check-f12-session.py` compiles actual lease/preflight/gate/codec branches against
-explicit host boundaries. These tests are not physical F12/input acceptance.
+Source pins and physical evidence are in `results/oneplus-6/port-20261111/touch/ownership/` and the sibling
+physical archives (the kernel's session ran this code on both phones before it moved to qcom-touchd).
+`check-f12-descriptor.py` compiles the pinned Linux descriptor parser unchanged and compares 256 valid cases with
+Rust. Malformed/wire-failure tests run with `cargo test -p qcom-geni` in the driver workspace. These tests are not
+physical F12/input acceptance.

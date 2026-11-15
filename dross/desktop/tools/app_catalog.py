@@ -32,7 +32,10 @@ DATA_INPUTS = ('quake-data',)
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'bluetooth', 'linux', 'touch')
 NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
 LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl'}
-PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'exceptions', 'ship-exception'}
+# The one `disk` entry that is not an app: the platform's Linux root (desktop_graph.linux_root) goes on its data disk at
+# /disk/linux, with every Linux program it ships, rather than in its image.
+LINUX_ROOT = 'linux-root'
+PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'exceptions', 'ship-exception', 'disk'}
 TOOL_KEYS = {'builder', 'out', 'files', 'links'}
 APP_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'helpers', 'needs', 'uses', 'data', 'grants', 'values', 'listed', 'on'}
 HEADER = ('# What the launcher can start: COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...\n'
@@ -73,6 +76,24 @@ class Platform:
 
     grants: list = field(default_factory=list)
     values: dict = field(default_factory=dict)
+    disk: tuple = ()
+
+    @property
+    def linux_on_disk(self):
+        """Whether its Linux root is on its data disk (`disk` names LINUX_ROOT) rather than in its image."""
+        return LINUX_ROOT in self.disk
+
+    @property
+    def disk_programs(self):
+        """The programs it keeps on its disk rather than in its image (`disk`): those of the apps it names there, and,
+        where its Linux root is on the disk, every Linux program, which runs only with that root. The image lists the
+        apps, and ship.py --missing puts the programs there."""
+        on_disk = lambda entry, name: entry.id in self.disk or (self.linux_on_disk and (
+            (name == entry.program and entry.runs == 'linux') or name in LINUX_CARGO))
+        names = {name for entry in self.entries for name in (entry.program, *entry.helpers)}
+        kept = {name for entry in self.entries for name in (entry.program, *entry.helpers) if not on_disk(entry, name)}
+        return {name for entry in self.entries for name in (entry.program, *entry.helpers)
+                if on_disk(entry, name)} & self.programs & names - kept
 
     @property
     def programs(self):
@@ -188,6 +209,12 @@ def validate(catalog):
         if set(platform.get('when', {})) - set(platform.get('provides', [])) or set(platform) - PLATFORM_KEYS:
             problems.append(f'{name}: `when` names capabilities it provides, and keys are {", ".join(sorted(PLATFORM_KEYS))}')
         exceptions = platform.get('exceptions', {})
+        for app in platform.get('disk', []):
+            if app == LINUX_ROOT:
+                if 'linux' not in platform.get('provides', []):
+                    problems.append(f'{name}: disk names {LINUX_ROOT}, and it does not provide linux')
+            elif app not in apps or app in exceptions:
+                problems.append(f'{name}: disk names {app}, which it does not ship')
         for app, exception in exceptions.items():
             if app not in apps:
                 problems.append(f'{name}: exception for {app}, which is not in the catalog')
@@ -213,7 +240,7 @@ def platform(name, inputs=(), catalog=None):
     if spec is None:
         raise ValueError(f'{name} is not a platform in {CATALOG.name}: {", ".join(catalog["platforms"])}')
     arch = spec['arch']
-    result = Platform(name, arch, [], tuple(spec.get('provides', [])))
+    result = Platform(name, arch, [], tuple(spec.get('provides', [])), disk=tuple(spec.get('disk', [])))
     for app, app_spec in catalog['apps'].items():
         exception = spec.get('exceptions', {}).get(app)
         if exception and exception.get('unless') in inputs:
@@ -335,7 +362,10 @@ def manifest(programs, source, protocol, arch='x86_64', *, native_gpu=False):
     missing = required - programs.keys()
     if missing:
         raise ValueError('catalog has no program/helper: ' + ', '.join(sorted(missing)))
-    hardware = {row[1] for row in rows if 'gpu' in row[4].split(',')}
+    # Hardware-only: it asks for the GPU and has no way without one. An app whose catalog `uses` names the GPU (the
+    # browser renders on the CPU) runs either way.
+    with_cpu_path = {spec['program'] for spec in load()['apps'].values() if 'gpu' in spec.get('uses', {})}
+    hardware = {row[1] for row in rows if 'gpu' in row[4].split(',') and row[1] not in with_cpu_path}
     apps = {row[1] for row in rows}
     return {'source_sha': source, 'protocol': str(protocol), 'arch': arch, 'apps': sorted(apps),
             'hardware_only_apps': sorted(hardware), 'software_apps': sorted(apps - hardware),
@@ -449,6 +479,10 @@ def build(name, environment=None, inputs=None, run=subprocess.run):
     return paths
 
 
+# Programs a build script makes from this tree alone, for any architecture: ship.py runs their recipes as they are.
+SCRIPT_BUILT = ('oscar-doom', 'oscar-python')
+
+
 def ship_programs(arch='x86_64'):
     """tools/ship.py's table for a machine's architecture: program -> (cargo arguments, a build script, or None if
     another step builds it; the directory it lands in), for every program the catalog ships on that architecture; and
@@ -471,6 +505,9 @@ def ship_programs(arch='x86_64'):
         elif command[0] == sys.executable and '--arch' in command:
             # A script told its architecture (desktop/quake/build-native.py): ship.py runs it with its arguments.
             table[program] = ((DROSS / command[1], *command[2:]), step.output.parent)
+        elif arch != 'x86_64' and program in SCRIPT_BUILT:
+            # The recipe itself, which ship.py runs as it is.
+            table[program] = (step, step.output.parent)
         elif arch != 'x86_64':
             script = command[1] if command[0] in ('sh', sys.executable) else command[0]
             unbuilt[program] = f'built by {script} in the {arch} image builder; ship.py runs build scripts for x86_64 only'
@@ -485,9 +522,9 @@ def ship_programs(arch='x86_64'):
 
 def image_apps(name):
     """For an image a builder outside `cargo xtask image` makes (`image` in the catalog, the phones): the listed apps'
-    programs in the launcher's order, and every program it carries."""
+    programs in the launcher's order, and every program it carries: not those it keeps on its disk."""
     shipped = platform(name)
-    return [e.program for e in shipped.entries if e.listed], sorted(shipped.programs)
+    return [e.program for e in shipped.entries if e.listed], sorted(shipped.programs - shipped.disk_programs)
 
 
 # Reading images.
@@ -639,7 +676,7 @@ def check(name, modules):
     for line in launcher_lines(modules):
         if '=apps' not in line.split() and not any(word.endswith('=apps') for word in line.split()):
             problems.append('the launcher is not given apps.conf as `apps`')
-    for program in sorted(shipped.programs):
+    for program in sorted(shipped.programs - shipped.disk_programs):
         if program not in modules:
             problems.append(f'missing program {program}')
     root = None
@@ -652,7 +689,8 @@ def check(name, modules):
             problems.append(f'missing {grant.program}\'s grant {grant.name} ({grant.module})')
     if not load()['platforms'][name].get('ship-exception'):
         problems += ship_problems(modules)
-    places = tool_places(name)
+    # A root on the data disk (`disk` names LINUX_ROOT) has the tools there, not in the image's.
+    places = {} if shipped.linux_on_disk else tool_places(name)
     if places and modules.get('rootfs.tar'):
         with tarfile.open(fileobj=io.BytesIO(modules['rootfs.tar'])) as archive:
             members = {m.name.removeprefix('./'): m for m in archive}

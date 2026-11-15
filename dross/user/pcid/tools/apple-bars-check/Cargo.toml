@@ -14,3 +14,10 @@ apple-pmgr = { path = "../../../apple-pmgr", default-features = false }
 apple-smc = { path = "../../../apple-smc", default-features = false }
 dross-abi = { path = "../../../../abi" }
 dross-rt = { path = "../../../rt", default-features = false }
+# pcid's native.rs (included under cfg(test)) uses these; pcid itself gets them
+# only for aarch64-none targets, with the same paths and features.
+apple-wifi = { path = "../../../../../driver/apple-wifi" }
+apple-bluetooth = { path = "../../../../../driver/apple-bluetooth" }
+oscar-ethernet = { path = "../../../../unix/ethernet" }
+oscar-wifi-control = { path = "../../../wifi-control" }
+powerd = { path = "../../../powerd", default-features = false }

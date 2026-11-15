@@ -31,7 +31,7 @@ pub(crate) fn adsp_inventory_mmio_owned(base: u64, bytes: u64) -> bool {
     qcom_adsp_inventory::kernel_mmio_owned(base, bytes)
 }
 pub(crate) mod qcom_pmic;
-mod qcom_custody;
+pub(crate) mod qcom_custody;
 mod qcom_mss_staging;
 mod qcom_mss_session;
 pub(crate) use qcom_mss_session::wlfw as qcom_wlfw;
@@ -41,8 +41,8 @@ pub(crate) fn mss_start(process:&alloc::sync::Arc<crate::process::Process>,
     qcom_mss_session::start(process,authority,mba,bundle)
 }
 mod qcom_gpu_power;
-mod qcom_geni_power;
-mod qcom_touch;
+mod qcom_touch_power;
+pub(crate) mod qcom_tlmm_irq;
 mod qcom_watchdog;
 mod qcom_watchdog_runtime;
 mod qcom_ufs_guard;

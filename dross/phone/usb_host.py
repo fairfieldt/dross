@@ -15,6 +15,10 @@ own (its --out/phone-client).
 With --shell (a dev session image) it prints the ssh command and opens an interactive shell on the phone instead of
 the scripted session; the shell ends when you leave it or when the phone's session ends.
 
+When the device leaves the bus and comes back within --rejoin seconds (dwc3d restarted on the running phone: a stop,
+a crash or a shipped build), it finds the interface again, perhaps under another name, and carries on: the session
+is tried again until one runs to its end. Each return is recorded as a rejoin.
+
 Exit status: 0 if the session ran to its end, 1 if frames moved but the session didn't, 2 if the device or its
 interface never appeared, 3 if no frame came back. Only the Dross device and its interface are recorded.
 """
@@ -122,6 +126,8 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
     p.add_argument('--serial', help="only the phone with this USB serial string, as adb and fastboot show it. With two "
                    "phones attached, name one")
     p.add_argument('--for', dest='duration', type=float, help='seconds to keep trying once it appears (default hold + 60)')
+    p.add_argument('--rejoin', type=float, default=60, help='seconds to wait for a device that left the bus to come back '
+                   '(a restarted dwc3d); 0 ends at the first departure')
     a = p.parse_args(argv)
     if a.duration is None:
         a.duration = a.hold + 60
@@ -164,23 +170,43 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
     record['device'] = found[0]
     note('device')
     seen = now()
-    name = None
-    while now() - seen < a.duration:
-        devices = look()
-        if devices is None:
+
+    def interface(until):
+        """The device's Ethernet interface once macOS has made it; None if the device left first or `until` passed."""
+        while now() < until:
+            devices = look()
+            if devices is None:
+                sleep(0.1)
+                continue
+            found = find(devices, a.serial)
+            if found is None:
+                return None
+            if found[1]:
+                return found[1][0]
             sleep(0.1)
-            continue
-        found = find(devices, a.serial)
-        if found is None:
-            return finish(2, 'the device left before macOS made its interface')
-        if found[1]:
-            name = found[1][0]
-            break
-        sleep(0.1)
+        return None
+
+    name = interface(seen + a.duration)
     if not name:
-        return finish(2, 'macOS made no Ethernet interface for the device')
+        return finish(2, 'the device left before macOS made its interface' if find(look() or [], a.serial) is None
+                      else 'macOS made no Ethernet interface for the device')
     record['interface'] = name
     note('interface', name=name)
+    # The interface as it is now and how long to keep at it, which a rejoin renews; the workers read both each try.
+    link = {'name': name, 'until': seen + a.duration}
+
+    def rejoin():
+        """Waits up to --rejoin for the device to come back with an interface. Its name, or None."""
+        gone_at = now()
+        while now() - gone_at < a.rejoin:
+            devices = look()
+            found = find(devices, a.serial) if devices is not None else None
+            if found:
+                name = interface(gone_at + a.rejoin)
+                if name:
+                    return name
+            sleep(0.2)
+        return None
 
     results = {'ping6': None, 'ssh': None, 'ssh_partial': None, 'phone': None}
     session = []
@@ -193,10 +219,10 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         # Frames both ways with no IPv4 at all: the phone answers on its MAC-derived link-local address.
         # If netd's address isn't the EUI-64 one, all-nodes still finds it: any reply from an address that isn't ours.
         tries = 0
-        while not gone.is_set() and now() - seen < a.duration:
+        while not gone.is_set() and now() < link['until']:
             target = PHONE_IP6 if tries % 2 == 0 else 'ff02::1'
             tries += 1
-            status, text = runner(['ping6', '-c', '2', f'{target}%{name}'], 5)
+            status, text = runner(['ping6', '-c', '2', f'{target}%{link["name"]}'], 5)
             others = set(re.findall(r'bytes from (fe80::[0-9a-f:]+)', text)) - own
             if status == 0 and (target == PHONE_IP6 or others):
                 results['ping6'] = text
@@ -216,9 +242,9 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         rounds = max(1, int(a.hold / a.every))
         script = (f'uname -a; i=0; while [ $i -lt {rounds} ]; do echo "tick $i $(cat /proc/uptime 2>/dev/null || date)"; '
                   f'i=$((i+1)); sleep {a.every:g}; done; uname -a; echo ssh-ok')
-        command = ssh_command(a.key, target, name, '-o', 'BatchMode=yes') + [script]
-        while not gone.is_set() and now() - seen < a.duration:
+        while not gone.is_set() and now() < link['until']:
             begun = stamp()
+            command = ssh_command(a.key, target, link['name'], '-o', 'BatchMode=yes') + [script]
             status, text = runner(command, a.hold + 30)
             if status == 0 and 'ssh-ok' in text:
                 results['ssh'] = text
@@ -227,16 +253,25 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
             note('ssh try', began=begun, status=status, output=text.strip()[-300:])
             if text.count('tick') > 0:
                 results['ssh_partial'] = text
-                return
+                # The link dropped under the session; with a rejoin to wait for, try a whole session again.
+                if a.rejoin <= 0:
+                    return
             sleep(0.5)
 
     workers = [threading.Thread(target=ping6, daemon=True)]
     workers[0].start()
-    while now() - seen < a.duration:
+    while now() < link['until']:
+        name = link['name']
         status, text = runner(['ifconfig', name], 5)
         if status != 0:
             note('interface gone')
-            break
+            back = rejoin() if a.rejoin > 0 else None
+            if not back:
+                break
+            link.update(name=back, until=max(link['until'], now() + a.duration))
+            record['rejoins'] = record.get('rejoins', 0) + 1
+            note('rejoined', name=back)
+            continue
         state = interface_state(text)
         own.update(re.findall(r'inet6 (fe80::[0-9a-f:]+)%', text))
         record['ether'] = state['ether']
@@ -258,7 +293,7 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
             break
         sleep(0.1)
     if a.shell and results['phone']:
-        command = ssh_command(a.key, results['phone'], name, '-t')
+        command = ssh_command(a.key, results['phone'], link['name'], '-t')
         print('\nThe phone is up. To connect from another terminal:\n  ' + ' '.join(command) + '\n'
               "Opening a shell now. It ends when you leave it or when the phone's session ends.\n", file=sys.stderr, flush=True)
         note('shell opened')

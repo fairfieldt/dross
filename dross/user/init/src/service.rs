@@ -97,6 +97,8 @@ pub enum Order {
     None,
     Stop,
     Restart,
+    /// End the run with no stop request, as a crash would, and start it again as after a crash.
+    Kill,
 }
 
 /// A service's state as its supervisor last left it, for initctl.
@@ -530,7 +532,7 @@ impl Service {
             let pid = sys::process_info(process).map_or(0, |info| info.pid);
             // An order given before this start (a restart of a run that had ended) is done by it.
             update(id, |s| {
-                if s.order == Order::Restart { s.order = Order::None; }
+                if matches!(s.order, Order::Restart | Order::Kill) { s.order = Order::None; }
                 (s.state, s.starts, s.shipped, s.pid) = (State::Running, starts, running.is_some(), pid);
             });
             let quiet = quick > LOUD_QUICK_EXITS;
@@ -540,6 +542,7 @@ impl Service {
             // Woken by the run's exit or by an order; no timer while it runs.
             let subscription = queue.and_then(|q| sys::object_subscribe(q, process, dross_abi::event::EXITED, EXITED_KEY).ok());
             let mut ordered = false;
+            let mut killed = false;
             let code = loop {
                 if let Ok(code) = sys::process_wait(process, 0) { break code; }
                 match (queue, subscription) {
@@ -550,6 +553,12 @@ impl Service {
                     _ => { let _ = sys::process_wait(process, sys::after_ms(ORDER_MS)); }
                 }
                 let order = take_order(id);
+                if order == Order::Kill {
+                    println!("service {}: ended for initctl with no stop request, as a crash", self.name);
+                    killed = true;
+                    let _ = sys::process_terminate(process, -9);
+                    break sys::process_wait(process, sys::after_ms(STOP_MS)).unwrap_or(-9);
+                }
                 if order != Order::None {
                     println!("service {}: {} for initctl", self.name, if order == Order::Stop { "stopping" } else { "restarting" });
                     update(id, |s| s.state = State::Stopping);
@@ -581,7 +590,7 @@ impl Service {
                          self.name, MAX_SETTLE_MS / 1000);
             }
             // A shipped build that fails as soon as it starts is not used again until another is shipped.
-            if !ordered && running.is_some() && code != 0 && handoff.is_none() && sys::clock() - started < SETTLE_MS * 1_000_000 {
+            if !ordered && !killed && running.is_some() && code != 0 && handoff.is_none() && sys::clock() - started < SETTLE_MS * 1_000_000 {
                 println!("service {}: the shipped build failed at its start; the next start runs the built-in", self.name);
                 self.failed = running;
             }

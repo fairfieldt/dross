@@ -10,6 +10,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-bluetooth"
+version = "0.1.0"
+
+[[package]]
 name = "apple-pinctrl"
 version = "0.1.0"
 dependencies = [
@@ -33,12 +37,17 @@ dependencies = [
 name = "apple-retained-map-check"
 version = "0.1.0"
 dependencies = [
+ "apple-bluetooth",
  "apple-pinctrl",
  "apple-pmgr",
  "apple-smc",
+ "apple-wifi",
  "dross-abi",
  "dross-rt",
+ "oscar-ethernet",
+ "oscar-wifi-control",
  "pcid",
+ "powerd",
 ]
 
 [[package]]
@@ -125,6 +134,7 @@ dependencies = [
 name = "pcid"
 version = "0.1.0"
 dependencies = [
+ "apple-bluetooth",
  "apple-pinctrl",
  "apple-pmgr",
  "apple-smc",

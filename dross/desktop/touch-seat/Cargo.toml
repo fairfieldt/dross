@@ -4,13 +4,12 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-2.0-only"
 
-# The OnePlus phones' side of the touch shell: the seat owner for the touch and key workers, and the status
-# service that reads the battery. Its own package, so that only a phone image links the phone's drivers.
+# The OnePlus phones' side of the touch shell: the seat writer for the key worker, and the status service that reads
+# the battery. Its own package, so that only a phone image links the phone's drivers.
 [dependencies]
 oscar-desktop = { path = "../core" }
 dross-rt = { path = "../../user/rt", default-features = false, features = ["runtime"] }
 dross-abi = { path = "../../abi" }
-qcom-platform = { path = "../../user/qcom-platform", features = ["native-api"] }
 phone-buttons-bridge = { path = "../../phone/buttonsbridge" }
 pmi8998-battery = { path = "../../../driver/pmi8998-battery" }
 

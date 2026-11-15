@@ -1226,6 +1226,11 @@ mod tests {
                 link::PAGE_BYTES
             ));
         }
+        // The Wi-Fi windows and MSI the kernel derives from the tree, at J413's values (the board check).
+        for (name, base, size) in WIFI_WINDOWS {
+            text.push_str(&format!("@{name}\n{name}-base {base}\n{name}-size {size}\n"));
+        }
+        text.push_str(&format!("@wifi-irq\nwifi-irq {WIFI_IRQ}\n"));
         for (old, wrong) in [
             ("j413-pcie-cold-link-v6", "j413-pcie-cold-link-v5"),
             ("version 6", "version 5"),
@@ -1233,21 +1238,26 @@ mod tests {
             ("apple,j413", "apple,j415"),
             ("radio-power-dtb-binding 0", "radio-power-dtb-binding 2"),
             ("power-domain-bindings 1", "power-domain-bindings 0"),
+            // A tree whose PCIe ranges or msi-ranges differ from J413's is refused, not followed.
+            ("wifi-irq 793", "wifi-irq 794"),
+            ("tcm-base 28991029248", "tcm-base 28974252032"),
+            ("bar0rw-size 65536", "bar0rw-size 32768"),
         ] {
+            assert!(text.contains(old), "{old}");
             let changed = text.replace(old, wrong);
-            assert!(!link_descriptor(&metadata(changed.as_bytes(), 6).unwrap()));
+            assert!(!link_descriptor(&metadata(changed.as_bytes(), LINK_HANDLES).unwrap()));
         }
         let extra = format!("{text}@dart0\ndart0-base 27934064640\ndart0-size 4096\n");
-        assert!(!link_descriptor(&metadata(extra.as_bytes(), 7).unwrap()));
+        assert!(!link_descriptor(&metadata(extra.as_bytes(), LINK_HANDLES + 1).unwrap()));
         for window in link::WINDOWS {
             let changed = text.replace(
                 &format!("{}-size 4096", window.name),
                 &format!("{}-size 8192", window.name),
             );
-            assert!(!link_descriptor(&metadata(changed.as_bytes(), 6).unwrap()));
+            assert!(!link_descriptor(&metadata(changed.as_bytes(), LINK_HANDLES).unwrap()));
         }
-        let meta = metadata(text.as_bytes(), link::WINDOWS.len()).unwrap();
-        assert_eq!(meta.values.len(), 19);
+        let meta = metadata(text.as_bytes(), LINK_HANDLES).unwrap();
+        assert_eq!(meta.values.len(), 19 + 2 * WIFI_WINDOWS.len() + 1);
         assert!(link_descriptor(&meta));
         assert_eq!(meta.value("profile"), Some(link::PROFILE));
         assert_eq!(meta.value_u64("version"), Some(link::VERSION));

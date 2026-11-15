@@ -178,8 +178,7 @@ runs = "native"
 size = "800x600"
 reach = ["gpu"]
 helpers = ["oscar-native-supervisor"]
-needs = ["network"]
-uses = { gpu = "renders on the CPU" }
+uses = { gpu = "renders on the CPU", network = "opens no pages from the network" }
 
 [apps.tray]
 name = "Tray"
@@ -247,11 +246,15 @@ builder = "aarch64/apple/desktop.py"
 provides = ["gpu", "vulkan", "gl", "network", "files", "linux", "audio", "microphone", "camera", "bluetooth"]
 
 # The OnePlus 6 and 6T touch shell (cargo xtask image phone, which runs phone/shell_image.py) and its QEMU twin
-# (aarch64/phone.py). It carries native programs only, until the phone has a root to ship programs to.
+# (aarch64/phone.py). Its image carries native programs only; its Linux root is on its disk.
 [platforms.phone]
 arch = "aarch64"
 builder = "phone/shell_image.py"
-provides = ["location", "files", "touch"]
+provides = ["location", "files", "touch", "linux"]
+# Too big for the boot partition with the rest (64 MiB): the image lists them and ship.py --missing, run by the
+# install after the first boot from flash, puts them on the disk. `linux-root`: the Linux root, at /disk/linux, and
+# with it the Linux programs (Terminal, Doom, Six's six-run).
+disk = ["browser", "python", "linux-root"]
 
 
 # Quake: one engine, oscar-quake (vkQuake), on each platform's Vulkan driver module.
@@ -261,34 +264,12 @@ reason = "No Vulkan driver here yet: Cedar (TeraScale 2) has none, and the pinne
 [platforms.aarch64.exceptions.quake]
 reason = "No Vulkan driver here yet: QEMU virt has no GPU, and the pinned AArch64 Mesa has no lavapipe."
 
-# Browser: Servo, built outside the image because the build takes hours.
-[platforms.deck.exceptions.browser]
-reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
-
-[platforms.indite.exceptions.browser]
-reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
-
+# Browser: Servo, one program per architecture, built outside the image (desktop/tools/browser_input.py).
 [platforms.five.exceptions.browser]
-reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
-
-[platforms.aarch64.exceptions.browser]
-unless = "browser"
-reason = "Servo is built outside the image (desktop/browser/tools/build-m2.py): pass --browser ELF."
-
-[platforms.phone.exceptions.terminal]
-reason = "A Linux program: the phone image has no Linux root yet, only native programs."
-
-[platforms.phone.exceptions.doom]
-reason = "A Linux program: the phone image has no Linux root yet, only native programs."
+reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build.py --arch)."
 
 [platforms.phone.exceptions.quake]
 reason = "Needs a Vulkan driver module, and the phone's Turnip is still linked into programs rather than a module."
-
-[platforms.phone.exceptions.python]
-reason = "Its interpreter is built by user/python/build.py, which the phone image builders don't run yet."
-
-[platforms.phone.exceptions.browser]
-reason = "Servo is built outside the image, and the phone builders take no --browser input yet."
 
 [platforms.phone.exceptions.tray]
 reason = "The touch shell has its own status bar (oscar-phone-status) in the tray's place."

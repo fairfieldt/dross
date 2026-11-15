@@ -8,13 +8,16 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
-dross-host = { path = "../../toolchain/host" }
-dross-c-runtime = { path = "../../toolchain/c-runtime" }
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi" }
 oscar-desktop-native = { path = "../../desktop/native" }
 oscar-desktop = { path = "../../desktop/core" }
 qcom-platform = { path = "../../user/qcom-platform", features = ["native-api"] }
+
+# The native process runtime; the host builds only the relay and admission tests.
+[target.'cfg(target_os = "dross")'.dependencies]
+dross-host = { path = "../../toolchain/host" }
+dross-c-runtime = { path = "../../toolchain/c-runtime" }
 
 [profile.release]
 panic = "abort"

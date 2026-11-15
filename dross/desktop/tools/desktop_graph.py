@@ -346,6 +346,76 @@ def unix_tools(arch, out):
     return tools
 
 
+# Where a platform that keeps its Linux root on its data disk (the catalog's `disk` names app_catalog.LINUX_ROOT) has
+# it, as the Linux side sees the disk; desktop/oscar/linux-root.sh links it into the boot root after the disk wait.
+LINUX_ROOT_DIR = '/disk/linux'
+LINUX_ROOT_SCRIPT = 'etc/linux-root.sh'
+
+
+def linux_root(archive, name, arch, out):
+    """Writes the desktop's Linux root, the same for every platform, into `archive` (an open tarfile): the Unix side's
+    base root (unix/build.py: BusyBox, Dropbear, musl's loader and its libc names), the catalog's command-line tools in
+    place of the base's at those places, the desktop's own scripts and programs (open, close, SSH's loop, logd,
+    initctl, settings), the programs folder's link (/oscar), and the apps' data for a data disk no builder filled.
+    A platform's image adds what is its own: what it is (/etc/dross-platform), Tailscale, Mesa, the fonts. `out` is
+    a directory for what this builds. Returns the base root's musl loader."""
+    import io
+    import tarfile
+    base = app_catalog.DROSS / f'unix/target/{arch}/esp/modules/rootfs.tar'
+    if not base.is_file():
+        raise ValueError(f'no Unix root at {base}: run python3 unix/build.py --arch {arch}')
+    loader = f'lib/ld-musl-{arch}.so.1'
+    tools = app_catalog.tool_root(name)
+    replaced = set(tools[0]) | set(tools[1])
+    with tarfile.open(base) as root:
+        musl = root.extractfile(loader).read()
+        for member in root:
+            member.name = member.name.removeprefix('./')
+            if member.name not in replaced:
+                archive.addfile(member, root.extractfile(member) if member.isfile() else None)
+    app_catalog.add_tools(archive, name, tools)
+
+    def add(path, data, mode=0o644):
+        entry = tarfile.TarInfo(path)
+        entry.size, entry.mode = len(data), mode
+        archive.addfile(entry, io.BytesIO(data))
+
+    def link(path, target):
+        entry = tarfile.TarInfo(path)
+        entry.type, entry.linkname, entry.mode = tarfile.SYMTYPE, target, 0o777
+        archive.addfile(entry)
+    # tools/ship.py's side of the machine: the programs folder on the data disk at /oscar.
+    link('oscar', '/disk' + PROGRAMS_ROOT)
+    oscar = app_catalog.DESKTOP / 'oscar'
+    # The shell's `open APP` and `close APP` (unixd's /dev/open/APP).
+    for path, source, mode in [('usr/bin/open', 'open.sh', 0o755), ('usr/bin/close', 'close.sh', 0o755),
+                               ('etc/booted-ok.sh', 'booted-ok.sh', 0o644)]:
+        add(path, (oscar / source).read_bytes(), mode)
+    for path, built in unix_tools(arch, out).items():
+        add(path, Path(built).read_bytes(), 0o755)
+    for alias in ['libc.so', f'libc.musl-{arch}.so.1']:
+        link('lib/' + alias, '/' + loader)
+    # The apps' data from this tree, which init copies into the user's files the first time (Doom's IWAD), and
+    # Freedoom's notices.
+    for path, data in user_data(name).items():
+        add(path, data)
+    for notice in ['COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
+        add('usr/share/licenses/freedoom/' + notice, (app_catalog.DESKTOP / 'target/freedoom' / notice).read_bytes())
+    return musl
+
+
+def linux_root_archive(name, out):
+    """The platform's Linux root alone (linux_root) as out/linux-root.tar, for a platform that keeps it on its data disk,
+    where tools/ship.py --missing puts it."""
+    import tarfile
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / 'linux-root.tar'
+    with tarfile.open(path, 'w', format=tarfile.PAX_FORMAT) as archive:
+        linux_root(archive, name, app_catalog.load()['platforms'][name]['arch'], out)
+    return path
+
+
 def build_time():
     """When the image is built (seconds), which init and the launcher compare with when a build was shipped
     (ship.py's NAME.source): a build shipped before this image was built gives way to the image's own."""
@@ -433,6 +503,10 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
             *([f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}'] if writable else []),
             # The apps' data the user's files lack (USER_DATA), in the background; nothing there is overwritten.
             *([f'start /bin/busybox sh /{USER_DATA_SCRIPT} /{USER_DATA} /disk{files}'] if writable else []),
+            # A Linux root kept on the data disk, linked into the boot root, in the background: without one, nothing
+            # else changes (desktop/oscar/linux-root.sh).
+            *([f'start /bin/busybox sh /{LINUX_ROOT_SCRIPT} {LINUX_ROOT_DIR} /{USER_DATA} /disk{files}']
+              if shipped.linux_on_disk else []),
             # The kernel log kept on the data disk across resets; init restarts it (a Unix program as a service).
             *([f'service /usr/bin/logd %unix=1 /disk{LOG_ROOT}'] if writable else []),
             *lines(selected, 'services', values),
