@@ -1443,9 +1443,12 @@ def provider_restart(work, accel):
     remounting; writing from the old window would put the new run's memory on the disk. Either way a file copied after
     the restart reads back exactly at the next boot, and the host's e2fsck finds the disk clean. `fresh-read`: as
     `fresh`, read-only and idle, with only a file's data to read after the restart (its metadata cached before): the
-    ESTALE on a data read alone must make fsd ask again (hallow, usb-crash-274)."""
+    ESTALE on a data read alone must make fsd ask again (hallow, usb-crash-274). `virtiod`: no relay; virtiod itself is
+    the service (`%service=virtio-block`, disks only), and `initctl restart virtio-block` lands under the writer: the
+    stopping run resets the device and reclaims its window, and the next serves a new window under a new generation, so
+    fsd must ask again and remount, as for `fresh`."""
     sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
-    for mode in ('handover', 'fresh', 'fresh-read'):
+    for mode in ('handover', 'fresh', 'fresh-read', 'virtiod'):
         run = work / mode
         root = run / 'disk-root'
         (root / 'test').mkdir(parents=True)
@@ -1458,8 +1461,9 @@ while :; do
   sleep 0.05
 done
 ''')
+        restarted = 'virtio-block' if mode == 'virtiod' else 'block-relay'
         (root / 'test/restart.sh').write_text(f'''sleep 4
-/usr/bin/initctl restart block-relay && echo relay-test: restarted
+/usr/bin/initctl restart {restarted} && echo relay-test: restarted
 i=0
 until touch /disk/test/probe 2>/dev/null; do
   i=$((i + 1)); [ $i -gt 300 ] && {{ echo relay-test: the disk never came back; exit 1; }}
@@ -1487,12 +1491,18 @@ echo relay-test: copied after the restart
         start = 'channel disk\nchannel relayed\nchannel fsready\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
         relay = f'service block-relay @disk=upstream @relayed=client %mode={mode.removesuffix("-read")} %delay-ms=20\n'
         modules = [('block-relay', NATIVE / 'block-relay')]
-        if mode == 'fresh-read':
+        first = start
+        if mode == 'virtiod':
+            served = VIRTIOD.replace('native virtiod', 'service virtiod', 1).format(extra='@disk=disk %service=virtio-block')
+            first, relay, modules = start.replace(VIRTIOD.format(extra='@disk=disk'), served), '', []
+            lines = ('native fsd @disk=block @root=service @fsready=ready %writable=1\nwait fsready 60000\n'
+                     'start /bin/busybox sh /disk/test/writer.sh\ncheck /bin/busybox 0 sh /disk/test/restart.sh\nreboot\n')
+        elif mode == 'fresh-read':
             lines = 'native fsd @relayed=block @root=service @fsready=ready\nwait fsready 60000\ncheck /bin/busybox 0 sh /disk/test/restart-read.sh\nreboot\n'
         else:
             lines = ('native fsd @relayed=block @root=service @fsready=ready %writable=1\nwait fsready 60000\n'
                      'start /bin/busybox sh /disk/test/writer.sh\ncheck /bin/busybox 0 sh /disk/test/restart.sh\nreboot\n')
-        guest = Guest(run, start + relay + lines, disk=image, accel=accel, modules=modules)
+        guest = Guest(run, first + relay + lines, disk=image, accel=accel, modules=modules)
         try:
             guest.finish(180)
         finally:
@@ -1501,15 +1511,20 @@ echo relay-test: copied after the restart
         # The session's own `reboot`, after the provider restarted under the mount: the disk must still finish.
         clean(image, f'provider-restart {mode}')
         output = guest.output
-        for needed in (b'relay-test: restarted', b'block-relay: run 2', b'relay-test: copied after the restart'):
-            if needed not in output:
-                raise RuntimeError(f'{mode}: no {needed.decode()!r}; see {run}/restart.log')
+        second = b'virtiod: disk' if mode == 'virtiod' else b'block-relay: run 2'
+        needed = [b'relay-test: restarted', second, b'relay-test: copied after the restart']
+        if mode == 'virtiod':
+            needed += [b'virtiod: run 1 stopping, as init asked', b'virtiod: disk stopped, run 1: device reset, memory reclaimed',
+                       b'run 2, generation 0x200000001', b'window asked for again, mounted again']
+        for line in needed:
+            if line not in output:
+                raise RuntimeError(f'{mode}: no {line.decode()!r}; see {run}/restart.log')
         if mode.startswith('fresh'):
             if b'window asked for again, mounted again' not in output:
                 raise RuntimeError(f'fresh: fsd did not map the new window; see {run}/restart.log')
             if b'a new window' not in output.split(b'block-relay: run 2', 1)[1][:200]:
                 raise RuntimeError(f'fresh: run 2 did not make a new window; see {run}/restart.log')
-        else:
+        elif mode == 'handover':
             if b"the last run's window" not in output.split(b'block-relay: run 2', 1)[1][:200]:
                 raise RuntimeError(f'handover: run 2 did not take the window over; see {run}/restart.log')
         print(f'ok provider-restart {mode}: written across the restart', flush=True)
