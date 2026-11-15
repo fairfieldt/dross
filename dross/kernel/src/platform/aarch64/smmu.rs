@@ -88,6 +88,18 @@ struct Group {
     peer: Option<Arc<Group>>,
     /// WLAN only: the complete namespace snapshot its bank/SMR choice was made from.
     snapshot: Mutex<Option<inventory::Snapshot>>,
+    /// A releasable master's bank after its owner has gone (`release`), for the next owner to adopt.
+    retained: Mutex<Option<Retained>>,
+}
+/// What a group keeps between owners (DRIVER-RESTART.md §3, "proven release"). The bank, its SMR and VMID stay
+/// programmed and translating: an SMMU context is never disabled and an SMR never invalidated, as either may fall
+/// back to firmware bypass. Until `released`, `state` still maps the old owner's memory, pinned, because the master
+/// was not yet shown stopped; once released only the root table is left, zeroed, because TTBR0 still names it.
+struct Retained {
+    binding: Binding,
+    geometry: model::Geometry,
+    state: State,
+    released: bool,
 }
 #[derive(Clone, Copy)]
 struct Binding {
@@ -197,6 +209,7 @@ fn register(master: Master, scope: UfsScope) -> Result<u64, Error> {
         guard: Mutex::new(None),
         peer,
         snapshot: Mutex::new(None),
+        retained: Mutex::new(None),
     }));
     Ok(TAG | index as u64)
 }
@@ -276,6 +289,161 @@ fn usb_quiescent(group: &Group) -> Result<(), Error> {
         return Err(Error::Busy);
     }
     Ok(())
+}
+/// Whether a master's bank can pass to another owner once its owner has gone (DRIVER-RESTART.md §3): only a
+/// master with a stop proof the kernel can read (`master_stopped`). The Apps/UFS bank is a one-shot namespace
+/// handoff and Adreno's firmware runs on its tables; they move only with their domain handle (a service handoff).
+/// WLAN and ADSP audio banks belong to the kernel.
+fn releasable(master: Master) -> bool {
+    master == Master::Usb
+}
+/// The release proof for a master whose owner has gone, read from registers only the kernel trusts. No owner
+/// check: there is none. USB: powered and clocked as at creation, then the kernel stops the core as the driver's
+/// own stop does (dwc3d `Controller::shut_down`, Linux `dwc3_gadget_run_stop`): Run/Stop cleared, events
+/// acknowledged until DSTS.DEVCTRLHLT, at most 100 ms (as dart.rs gives xHCI), then device events off and the
+/// event buffer pointed away. A core that was already halted (a clean stop) is written the same way, which
+/// changes nothing it uses. The tables still map the old owner's memory meanwhile, so events written while it
+/// halts land where it put its event buffer.
+fn master_stopped(group: &Group) -> bool {
+    if group.master != Master::Usb {
+        return false;
+    }
+    let gcc = group.scope.gcc;
+    if mapped_read(gcc + 0xf008) & (1 << 16) == 0
+        || mapped_read(gcc + 0x7d038) & (1 << 31) == 0
+        || !branch_on(gcc + 0xf00c)
+        || !branch_on(gcc + 0x502c)
+        || !branch_on(gcc + 0x8201c)
+    {
+        crate::println!("smmu: Usb not powered as at creation; its core is not read");
+        return false;
+    }
+    let core = mem::map_mmio(group.scope.controller + 0xc000, PAGE);
+    let (dctl, devten, dsts) = (core + 0x704, core + 0x708, core + 0x70c);
+    let count = core + 0x40c;
+    // DCTL: Run/Stop (bit 31) and the link state change request (8:5) cleared, as dwc3d's write_dctl does.
+    io::write32(dctl, io::read32(dctl) & !(1 << 31 | 0xf << 5));
+    let start = crate::platform::ticks();
+    let bound = (crate::time::tick_hz() / 10).max(1);
+    let halted = loop {
+        let pending = io::read32(count) & 0xfffc;
+        if pending != 0 {
+            io::write32(count, pending);
+        }
+        if io::read32(dsts) & (1 << 22) != 0 {
+            break true;
+        }
+        if crate::platform::ticks().wrapping_sub(start) >= bound {
+            break false;
+        }
+        core::hint::spin_loop();
+    };
+    io::write32(devten, 0);
+    if !halted {
+        crate::println!("smmu: Usb core did not halt in 100 ms (DSTS={:08x})", io::read32(dsts));
+        return false;
+    }
+    // GEVNTADRLO/HI zero and GEVNTSIZ masked and empty: the core has nowhere to write an event.
+    io::write32(core + 0x400, 0);
+    io::write32(core + 0x404, 0);
+    io::write32(core + 0x408, 1 << 31);
+    let stale = io::read32(count);
+    io::write32(count, stale);
+    true
+}
+/// The bank still holds exactly what `install` wrote: its SMR matches only this master's stream and selects the
+/// bank, CBAR/CBA2R carry its VMID, SCTLR still translates. Reads only.
+fn rows_ours(group: &Group, b: Binding) -> bool {
+    let smr = 1 << 31 | (group.scope.mask << 16) | group.scope.stream;
+    io::read32(b.base + 0x800 + b.smr as u64 * 4) == smr
+        && io::read32(b.base + 0xc00 + b.smr as u64 * 4) == stream_control(group.master, b.bank)
+        && io::read32(b.base + PAGE + b.bank as u64 * 4) == (1 << 16) | (15 << 12) | (3 << 8) | u32::from(b.vmid)
+        && io::read32(b.base + PAGE + 0x800 + b.bank as u64 * 4) == 1
+        && io::read32(b.cb) & 1 != 0
+}
+/// Releases a retained bank whose owner has gone: the master is proven stopped, the bank is still ours and
+/// unfaulted, every table entry is zeroed and cleaned, and the bank's TLB and walk cache are invalidated (TLBIASID
+/// + TLBSYNC). Only then are the old owner's pages unpinned and its tables freed, all but the root, which TTBR0
+/// still names until the next owner's replaces it. The bank stays enabled throughout: with an empty table any
+/// access by the stream faults instead of reaching memory. The caller holds CONFIG.
+fn release(group: &Group, retained: &mut Retained) -> Result<(), Error> {
+    if retained.released {
+        return Ok(());
+    }
+    if group.failed.load(Ordering::Acquire) {
+        return Err(Error::AccessDenied);
+    }
+    power_ready(group)?;
+    if !master_stopped(group) {
+        return Err(Error::Busy);
+    }
+    let b = retained.binding;
+    if !rows_ours(group, b) || io::read32(b.cb + 0x58) & 0xc00001fe != 0 {
+        group.failed.store(true, Ordering::Release);
+        return Err(Error::AccessDenied);
+    }
+    for table in &retained.state.tables {
+        for i in 0..512 {
+            // SAFETY: a private table page of this state, never mapped to a user.
+            unsafe { table.entry(i).write_volatile(0) };
+        }
+    }
+    retained.state.clean()?;
+    if let Err(e) = flush(b, None) {
+        group.failed.store(true, Ordering::Release);
+        return Err(e);
+    }
+    // Nothing translates through the old tables now: free all but the root, and unpin the old owner's memory.
+    let mut tables = core::mem::take(&mut retained.state.tables);
+    tables.truncate(1);
+    retained.state.tables = tables;
+    retained.state.mappings.clear();
+    retained.released = true;
+    Ok(())
+}
+/// A new owner takes a released bank (a USB lease holder with its core halted, as for a new bank): the rows are
+/// still ours and unfaulted, a fresh root table replaces the zeroed one in TTBR0, and the bank's TLB is invalidated
+/// before the old root is freed. Nothing but TTBR0 and the bank's TLBI/SYNC is written. A bank still holding the
+/// old owner's memory is released first, if its master can now be shown stopped. The caller holds CONFIG.
+fn adopt(group: &Arc<Group>) -> Result<Option<Domain>, Error> {
+    let mut slot = group.retained.lock();
+    let Some(retained) = slot.as_mut() else {
+        return Ok(None);
+    };
+    if let Err(e) = release(group, retained) {
+        crate::println!("smmu: {:?} bank kept from the previous owner: not released ({e:?})", group.master);
+        return Err(if e == Error::AccessDenied { e } else { Error::Busy });
+    }
+    master_quiescent(group)?;
+    let b = retained.binding;
+    if !rows_ours(group, b) || io::read32(b.cb + 0x58) & 0xc00001fe != 0 {
+        group.failed.store(true, Ordering::Release);
+        return Err(Error::AccessDenied);
+    }
+    let root = Table::new(1, 0)?;
+    if root.physical >= 1u64 << retained.geometry.physical_bits {
+        return Err(Error::OutOfRange);
+    }
+    io::write64(b.cb + 0x20, root.physical | ((b.asid as u64) << 48));
+    if let Err(e) = flush(b, None) {
+        // TTBR0 may name either root now: both stay, with the group, until reboot.
+        retained.state.tables.push(root);
+        group.failed.store(true, Ordering::Release);
+        return Err(e);
+    }
+    let retained = slot.take().ok_or(Error::Busy)?;
+    // The old root is freed here: TTBR0 names the new one and the TLB was invalidated after the write.
+    drop(retained.state);
+    crate::println!("smmu: {:?} CB{} SMR{} VMID{} taken over from the previous owner", group.master, b.bank, b.smr, b.vmid);
+    Ok(Some(Domain {
+        group: group.clone(),
+        binding: b,
+        geometry: retained.geometry,
+        state: Mutex::new(State { tables: alloc::vec![root], mappings: Vec::new() }),
+        clean: None,
+        installed: AtomicBool::new(true),
+        trace: Mutex::new(InstallTrace::default()),
+    }))
 }
 fn master_quiescent(group: &Group) -> Result<(), Error> {
     power_ready(group)?;
@@ -466,6 +634,18 @@ impl Domain {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| Error::Busy)?;
         let _configuration = CONFIG.lock();
+        if releasable(group.master) {
+            match adopt(&group) {
+                Ok(Some(domain)) => return Ok(domain),
+                Ok(None) => {}
+                Err(e) => {
+                    if !group.failed.load(Ordering::Acquire) {
+                        group.busy.store(false, Ordering::Release);
+                    }
+                    return Err(e);
+                }
+            }
+        }
         let prepared = prepare(&group);
         let (binding, geometry, root, clean) = match prepared {
             Ok(v) => v,
@@ -1343,6 +1523,23 @@ fn flush(binding: Binding, diagnostic: Option<&Mutex<InstallTrace>>) -> Result<(
 }
 impl Drop for Domain {
     fn drop(&mut self) {
+        // A releasable master's installed, unfaulted bank goes back to its group for the next owner, released at once
+        // if its master can be shown stopped. CONFIG is free here: every Drop under it follows a failure.
+        if releasable(self.group.master) && self.installed.load(Ordering::Acquire) && !self.group.failed.load(Ordering::Acquire) {
+            let _configuration = CONFIG.lock();
+            let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new() });
+            let mut retained = Retained { binding: self.binding, geometry: self.geometry, state, released: false };
+            let (master, bank) = (self.group.master, self.binding.bank);
+            match release(&self.group, &mut retained) {
+                Ok(()) => crate::println!("smmu: {master:?} CB{bank} released: its master has stopped; kept for the next owner"),
+                Err(e) => crate::println!("smmu: {master:?} CB{bank} kept with its memory ({e:?}); the next owner retries the release"),
+            }
+            *self.group.retained.lock() = Some(retained);
+            if !self.group.failed.load(Ordering::Acquire) {
+                self.group.busy.store(false, Ordering::Release);
+            }
+            return;
+        }
         let failed = self.group.failed.swap(true, Ordering::AcqRel);
         let uncertain_apps = self.group.master == Master::Ufs
             && (!self.installed.load(Ordering::Acquire) || failed || self.clean.is_none());

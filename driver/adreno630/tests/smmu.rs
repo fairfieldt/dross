@@ -947,3 +947,144 @@ fn usb_bank_refuses_without_writing_unless_powered_halted_and_leased() {
     drop(open_usb().unwrap());
     drop(ufs);
 }
+
+fn writes_of(events: &[Event]) -> Vec<(u64, u64)> {
+    events.iter().filter_map(|e| if let Event::Write(p, v) = e { Some((*p, *v)) } else { None }).collect()
+}
+fn console_has(text: &str) -> bool {
+    CONSOLE.lock().unwrap().iter().any(|l| l.contains(text))
+}
+#[test]
+fn usb_bank_of_a_stopped_owner_is_released_and_taken_over_by_the_next() {
+    let _guard = setup();
+    smmu::register_ufs(scope()).unwrap();
+    smmu::register_usb().unwrap();
+    usb_powered_and_halted();
+    let ufs = open().unwrap();
+    let pages_with_ufs = ram().lock().unwrap().len();
+    let usb = open_usb().unwrap();
+    let m = std::sync::Arc::new(memory::Memory::new(2));
+    usb.map(m.clone(), 0, 8192, 0x100000, dma::READ | dma::WRITE).unwrap();
+    drop(m);
+    write(0x0a60c704, 1 << 31 | 0x5 << 5 | 1 << 19);
+    hooks().lock().unwrap().events.clear();
+    // The owner leaves (its last handle closes): the controller reads halted, as dwc3d's stop leaves it.
+    drop(usb);
+    assert!(console_has("smmu: Usb CB4 released"), "{:?}", CONSOLE.lock().unwrap());
+    let events = trace();
+    let writes = writes_of(&events);
+    // The core stopped as the driver's own stop does, Run/Stop and the link request cleared, keep-connect kept.
+    assert!(writes.contains(&(0x0a60c704, 1 << 19)));
+    for (at, value) in [(0x0a60c708, 0), (0x0a60c400, 0), (0x0a60c404, 0), (0x0a60c408, 1 << 31)] {
+        assert!(writes.contains(&(at, value)), "{at:#x}");
+    }
+    // The bank's own TLBIASID and SYNC; nothing global, no SMR/S2CR/CBAR, never SCTLR off.
+    let tlbi = event_at(&events, Event::Write(0x15044610, 5));
+    assert!(tlbi < event_at(&events, Event::Write(0x150447f0, 0)));
+    for (p, _) in &writes {
+        let o = p.wrapping_sub(0x15000000);
+        assert!(*p >= 0x0a600000 && *p < 0x0a610000 || o == 0x44610 || o == 0x447f0, "write {p:#x}");
+    }
+    assert_eq!(read(0x15000818), 0x80000740, "SMR stays valid");
+    assert_eq!(read(0x15044000) & 1, 1, "bank still translates");
+    // The old owner's pages are unpinned, its tables freed but the zeroed root TTBR0 still names.
+    assert_eq!(ram().lock().unwrap().len(), pages_with_ufs + 1);
+    // A new lease holder takes the same bank: only TTBR0 and the bank's TLB are written.
+    hooks().lock().unwrap().events.clear();
+    let next = open_usb().unwrap();
+    let writes = writes_of(&trace());
+    assert_eq!(writes.len(), 3, "{writes:x?}");
+    assert_eq!(writes[0].0, 0x15044020, "TTBR0");
+    assert_eq!(writes[0].1 >> 48, 5, "ASID kept");
+    assert_eq!(&writes[1..], &[(0x15044610, 5), (0x150447f0, 0)]);
+    assert!(console_has("smmu: Usb CB4 SMR6 VMID1 taken over"));
+    assert_eq!(ram().lock().unwrap().len(), pages_with_ufs + 1, "old root freed, new root in its place");
+    let m = std::sync::Arc::new(memory::Memory::new(1));
+    next.map(m.clone(), 0, 4096, 0x100000, dma::READ | dma::WRITE).unwrap();
+    // Twice more, as restarts go.
+    drop(next);
+    drop(m);
+    let again = open_usb().unwrap();
+    drop(again);
+    assert!(open_usb().is_ok());
+    drop(ufs);
+}
+#[test]
+fn usb_bank_of_a_crashed_owner_keeps_its_memory_until_the_core_halts() {
+    let _guard = setup();
+    smmu::register_ufs(scope()).unwrap();
+    smmu::register_usb().unwrap();
+    usb_powered_and_halted();
+    let ufs = open().unwrap();
+    let pages_with_ufs = ram().lock().unwrap().len();
+    let usb = open_usb().unwrap();
+    let m = std::sync::Arc::new(memory::Memory::new(2));
+    usb.map(m.clone(), 0, 8192, 0x100000, dma::READ | dma::WRITE).unwrap();
+    drop(m);
+    // A crash with the core running: the kernel clears Run/Stop, but this core never reports halted.
+    write(0x0a60c70c, 0);
+    drop(usb);
+    assert!(console_has("smmu: Usb core did not halt in 100 ms"));
+    assert!(console_has("smmu: Usb CB4 kept with its memory"));
+    // Nothing was unmapped or freed: the old owner's two pages and every table stay.
+    assert!(ram().lock().unwrap().len() >= pages_with_ufs + 2 + 3);
+    let leaf = ram().lock().unwrap().len();
+    // The next owner is refused while the core still runs, and nothing of the bank is written.
+    hooks().lock().unwrap().events.clear();
+    assert_eq!(open_usb().err(), Some(Error::Busy));
+    assert!(writes_of(&trace()).iter().all(|(p, _)| (0x0a600000..0x0a610000).contains(p)));
+    assert_eq!(ram().lock().unwrap().len(), leaf);
+    // Once it halts, the next owner's request releases the bank and takes it over.
+    write(0x0a60c70c, 1 << 22);
+    let next = open_usb().unwrap();
+    assert!(console_has("taken over"));
+    assert_eq!(ram().lock().unwrap().len(), pages_with_ufs + 1);
+    drop(next);
+    drop(ufs);
+}
+#[test]
+fn usb_bank_that_faulted_or_changed_is_never_given_again() {
+    for (name, break_it) in [
+        ("fault", (|| write(0x15044058, 2)) as fn()),
+        ("SMR rewritten", || write(0x15000818, 0x80000741)),
+        ("CBAR changed", || write(0x15001010, 0x1f302)),
+    ] {
+        let _guard = setup();
+        smmu::register_ufs(scope()).unwrap();
+        smmu::register_usb().unwrap();
+        usb_powered_and_halted();
+        let ufs = open().unwrap();
+        let usb = open_usb().unwrap();
+        let m = std::sync::Arc::new(memory::Memory::new(1));
+        usb.map(m.clone(), 0, 4096, 0x100000, dma::READ | dma::WRITE).unwrap();
+        drop(m);
+        break_it();
+        let pages = ram().lock().unwrap().len();
+        drop(usb);
+        assert!(!console_has("released"), "{name}");
+        assert_eq!(ram().lock().unwrap().len(), pages, "{name}: memory stays pinned");
+        hooks().lock().unwrap().events.clear();
+        assert!(open_usb().is_err(), "{name}");
+        assert!(!writes_of(&trace()).iter().any(|(p, _)| (0x15000000..0x15080000).contains(p)), "{name}");
+        drop(ufs);
+        // Tables and pages stay with the group until reboot; the next test's setup models the reboot.
+        smmu::test_reset();
+        ram().lock().unwrap().clear();
+    }
+}
+#[test]
+fn usb_bank_is_not_taken_while_its_owner_lives_or_by_a_caller_without_the_lease() {
+    let _guard = setup();
+    smmu::register_ufs(scope()).unwrap();
+    smmu::register_usb().unwrap();
+    usb_powered_and_halted();
+    let ufs = open().unwrap();
+    let usb = open_usb().unwrap();
+    assert_eq!(open_usb().err(), Some(Error::Busy), "the owner still holds it");
+    drop(usb);
+    hooks().lock().unwrap().deny_usb_owner = true;
+    assert!(open_usb().is_err());
+    hooks().lock().unwrap().deny_usb_owner = false;
+    assert!(open_usb().is_ok(), "a refusal leaves the bank for the lease holder");
+    drop(ufs);
+}
