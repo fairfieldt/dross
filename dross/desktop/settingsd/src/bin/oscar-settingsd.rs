@@ -41,6 +41,9 @@ dross_rt::main!(main);
 /// How long a store or an owner has to answer; owners answer within a frame or two.
 const STORE_MS: u64 = 3000;
 const OWNER_MS: u64 = 1500;
+/// A broker request runs out of time only after the broker has given up on a provider (2 s); one that runs out ends
+/// the view for good, the store's way in among it.
+const BROKER_MS: u64 = 5000;
 /// How often an owner that refused its values at start, a store that wasn't there, or Wi-Fi is tried again.
 const RETRY_MS: u64 = 5000;
 const MAX_CLIENTS: usize = 16;
@@ -156,8 +159,14 @@ impl Native {
         }
         self.wifi = None;
         let Some(view) = self.view.as_mut().filter(|v| !v.is_retired()) else { return false };
-        let Ok(connection) = view.connect(wifi::SERVICE, PROTOCOL_WIFI_CONTROL, directory::ENDPOINT_RIGHTS, soon(STORE_MS)) else {
-            return false;
+        let connection = match view.connect(wifi::SERVICE, PROTOCOL_WIFI_CONTROL, directory::ENDPOINT_RIGHTS, soon(BROKER_MS)) {
+            Ok(connection) => connection,
+            Err(error) => {
+                if view.is_retired() {
+                    println!("settingsd: the broker view ended on a Wi-Fi request: {error:?}");
+                }
+                return false;
+            }
         };
         let mut client = wifi::Client::new(connection.endpoint);
         if client.describe(soon(STORE_MS)).is_err() {
@@ -198,7 +207,7 @@ impl Owners for Native {
 /// The private store, through the broker view.
 fn store(view: &mut Option<directory::Client>) -> Option<Directory> {
     let view = view.as_mut().filter(|v| !v.is_retired())?;
-    match view.connect("settings", PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, soon(STORE_MS)) {
+    match view.connect("settings", PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, soon(BROKER_MS)) {
         Ok(connection) => Directory::new(connection.endpoint).ok(),
         Err(error) => {
             // Once: it is asked again every few seconds until it answers.
@@ -256,6 +265,7 @@ impl Settingsd {
         let view = &mut self.service.owners.view;
         let Some(mut directory) = store(view) else { return };
         let (Some(settings), Some(permissions)) = (read(&mut directory, store::SETTINGS), read(&mut directory, store::PERMISSIONS)) else {
+            println!("settingsd: the store didn't read");
             return;
         };
         let keeper = &mut self.service.keeper;
@@ -280,7 +290,7 @@ impl Settingsd {
     fn import(&mut self) {
         let view = &mut self.service.owners.view;
         let Some(view) = view.as_mut().filter(|v| !v.is_retired()) else { return };
-        let Ok(connection) = view.connect("files", PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, soon(STORE_MS)) else { return };
+        let Ok(connection) = view.connect("files", PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, soon(BROKER_MS)) else { return };
         let Ok(mut files) = Directory::new(connection.endpoint) else { return };
         let (Some(settings), Some(permissions)) = (read(&mut files, store::OLD_SETTINGS), read(&mut files, store::OLD_PERMISSIONS)) else {
             return;
@@ -463,6 +473,21 @@ fn main(bootstrap: Handle) -> i32 {
         if resumed { directory::Client::resumed(handle) } else { directory::Client::new(handle) }
     };
     let notify = sys::notify_create().expect("notification");
+    // A run before this one may have left an answer on its broker view, to a request it didn't live to read. Taken as
+    // this run's, it would end the view, and the store with it.
+    if resumed && let Some(view) = b.handle("services") {
+        let until = sys::after_ms(2500);
+        loop {
+            let mut bytes = [0u8; 512];
+            let mut handles = [Handle(0); 4];
+            match sys::channel_read(view, &mut bytes, &mut handles, until) {
+                Ok((_, count)) => handles[..count].iter().for_each(|handle| {
+                    let _ = sys::close(*handle);
+                }),
+                Err(_) => break,
+            }
+        }
+    }
     let mut native = Native {
         window: b.handle("window"),
         volume: b.handle("volume"),
@@ -474,7 +499,6 @@ fn main(bootstrap: Handle) -> i32 {
         wifi: None,
     };
     let reported = native.read_brightness();
-    native.connect_wifi();
     let boot = |name: &str| b.value(name).map(String::from);
     let mut keeper = Keeper::new(Settings::default(), Permissions::default(), boot);
     if let Some(percent) = reported {
@@ -499,6 +523,8 @@ fn main(bootstrap: Handle) -> i32 {
         }
         let _ = sys::notify_wait(notify, sys::after_ms(500));
     }
+    // Wi-Fi after the store: a request to a busy provider must not keep the store from being read.
+    d.service.owners.connect_wifi();
     d.battery_known = d.service.owners.read_battery();
     for owner in [Owner::Window, Owner::Audio, Owner::Display, Owner::Power, Owner::Wifi] {
         d.give(owner);
