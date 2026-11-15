@@ -1670,6 +1670,7 @@ dependencies = [
  "oscar-desktop-native",
  "oscar-intl",
  "oscar-msgc",
+ "oscar-settingsd",
  "oscar-text",
  "oscar-text-native",
  "oscar-ui",

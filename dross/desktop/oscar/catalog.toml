@@ -24,7 +24,8 @@
 #             file or directory in this repository, or `quake-data` for the player's own id1 directory (--quake-data)
 #   grants    transitional: files it gets as boot-image Memory, grant/PROGRAM/NAME: NAME = { module, file }
 #   values    launcher values it needs, given to the launcher on every platform
-#   listed    false for a desktop part that ships with the apps but isn't listed (the tray, which init runs as a service)
+#   listed    false for a desktop part that ships with the apps but isn't listed (the tray and settingsd, which init runs
+#             as services)
 #   on.ARCH   where one architecture builds the same source differently: only `runs`, `reach` and `helpers` change
 #
 # Capabilities: gpu (a hardware 3D GPU for programs), vulkan (a Vulkan driver for programs: hardware, or lavapipe on
@@ -143,8 +144,8 @@ uses = { location = "says there is no receiver" }
 name = "Settings"
 program = "oscar-settings"
 runs = "native"
-size = "340x420"
-reach = ["bluetooth"]
+size = "720x480"
+reach = ["bluetooth", "wifi", "settings"]
 
 [apps.camera]
 name = "Camera"
@@ -202,7 +203,16 @@ name = "Tray"
 program = "oscar-tray"
 runs = "native"
 listed = false
-uses = { network = "shows no network icon", audio = "shows no volume", files = "uses the default time zone" }
+uses = { network = "shows no network icon", audio = "shows no volume" }
+
+# The one keeper of the desktop's settings (desktop/settings/DESIGN.md 7): Settings, the tray and the launcher change
+# them through it, and it gives each to its owner.
+[apps.settingsd]
+name = "Settings service"
+program = "oscar-settingsd"
+runs = "native"
+listed = false
+uses = { files = "keeps no settings", audio = "keeps no volume" }
 
 
 # What still reads data outside the file service, and why. Each goes when its app reads its folder instead.
@@ -318,6 +328,12 @@ reason = "Servo is built outside the image, and the phone builders take no --bro
 
 [platforms.phone.exceptions.tray]
 reason = "The touch shell has its own status bar (oscar-phone-status) in the tray's place."
+
+[platforms.phone.exceptions.settingsd]
+reason = "The phone image writes its own init.conf (phone/shell_image.py), not the one desktop graph that runs settingsd."
+
+[platforms.five.exceptions.settingsd]
+reason = "rv-desktop builds its graph in code (user/rv-desktop), not the one desktop graph that runs settingsd."
 
 [platforms.five.exceptions.tray]
 reason = "Not yet built or run for RISC-V: its libraries (dross-rt, oscar-wifi-control, powerd and audiod, no_std) have not been compiled for riscv64."

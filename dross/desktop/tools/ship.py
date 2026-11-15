@@ -120,6 +120,7 @@ SERVICES = {
     'apple-pinctrl': (dross / 'user/apple-pinctrl/Cargo.toml', ('--features', 'native')),
     'apple-audio': (dross / 'Cargo.toml', ('--features', 'native,feedback-native')),
     'oscar-tray': (desktop / 'Cargo.toml', ('--features', 'native')),
+    'oscar-settingsd': (desktop / 'Cargo.toml', ('--features', 'native')),
 }
 # What `uname -m` says, to the target a native service builds for.
 TRIPLES = {'aarch64': 'aarch64-unknown-none', 'x86_64': 'x86_64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
@@ -283,7 +284,7 @@ def service_starts(host, name):
 
 
 # The desktop's own services, which init runs from a shipped build in /oscar/bin/VERSION (the one desktop graph).
-SHIPPED_SERVICES = ('oscar-launcher', 'oscar-tray')
+SHIPPED_SERVICES = ('oscar-launcher', 'oscar-tray', 'oscar-settingsd')
 
 
 def restart_shipped(host, name):
