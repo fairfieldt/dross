@@ -65,7 +65,7 @@ boot clock (at most 13000, before the probe watchdog's bark) it gives the host 3
 exits. Lines on the screen start `usb:`; the last is `usb: PASS console ...` or `usb: FAIL ...` with what the host did.
 
 On the Mac, run `python3 dross/phone/usb_console.py --out FILE` before the boot; with the network, also
-`python3 dross/phone/usb_host.py --key IMAGE/phone-client --out FILE.json`, which records the interface macOS makes, when it
+`python3 dross/phone/usb_host.py --key IMAGE/phone-client --out FILE.json` (the check image's own key), which records the interface macOS makes, when it
 gets an address, a ping6 to the phone's link-local address and one `ssh` to 169.254.64.2. It waits for 1209:0002, opens its
 `/dev/cu.usbmodem*` with DTR set and saves the text. It needs no administrator rights.
 
@@ -85,7 +85,7 @@ frames moving; 10 min is the kernel's cap). Before booting it, on the Mac:
 
 ```
 python3 dross/phone/usb_console.py --out results/.../usb/console-N.log
-python3 dross/phone/usb_host.py --key IMAGE-DIR/phone-client --out results/.../usb/shell-N.json --shell
+python3 dross/phone/usb_host.py --key ~/.config/dross/oneplus-6t/phone-client --out results/.../usb/shell-N.json --shell
 ```
 
 The second prints the `ssh -6 ... root@fe80::64:72ff:fe6f:7373%enN` command and opens a shell on the phone. Unplugging

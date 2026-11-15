@@ -12,19 +12,16 @@ class NativeGpuCatalog(unittest.TestCase):
         text=app_catalog.catalog('aarch64',native_gpu=True)
         rows=app_catalog.entries(text)
         gpu={row[0]:row for row in rows if 'gpu' in row[4].split(',')}
-        self.assertEqual(set(gpu),{'quake-wgpu','wgpudraw'})
+        self.assertEqual(set(gpu),{'wgpudraw'})
         self.assertEqual(gpu['wgpudraw'][1:5],['oscar-wgpudraw','native','480x320','gpu'])
-        self.assertEqual(gpu['quake-wgpu'][1:5],['oscar-quake-session','native','640x400','assets,datagram,gpu'])
         programs={row[1]:b'fixture image' for row in rows}
-        programs.update({name:b'fixture helper' for name in ['six-run','oscar-terminal','oscar-quake-wgpu','oscar-quakeserver']})
+        programs.update({name:b'fixture helper' for name in ['six-run','oscar-terminal']})
         manifest=app_catalog.manifest(programs,'a'*40,3,'aarch64',native_gpu=True)
-        self.assertEqual(manifest['hardware_only_apps'],['oscar-quake-session','oscar-wgpudraw'])
+        self.assertEqual(manifest['hardware_only_apps'],['oscar-wgpudraw'])
         self.assertEqual(len(manifest['software_apps']),len(app_catalog.entries(app_catalog.apps_conf('aarch64'))))
-        self.assertNotIn('oscar-wgpu-service',manifest['programs'])
-        for required in ['oscar-wgpudraw','oscar-quake-wgpu','oscar-quakeserver']:
-            missing=dict(programs);del missing[required]
-            with self.assertRaisesRegex(ValueError,required):
-                app_catalog.manifest(missing,'a'*40,3,'aarch64',native_gpu=True)
+        missing=dict(programs);del missing['oscar-wgpudraw']
+        with self.assertRaisesRegex(ValueError,'oscar-wgpudraw'):
+            app_catalog.manifest(missing,'a'*40,3,'aarch64',native_gpu=True)
 
     def test_native_catalog_is_not_silently_selected_on_other_targets(self):
         for arch in ['x86_64','riscv64','unknown']:

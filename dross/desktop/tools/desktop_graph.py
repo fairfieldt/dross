@@ -62,6 +62,14 @@ GRAPH_FEATURES = {'gpu', 'gpu-session', 'vulkan-driver', 'touch'}
 GPU_KEYS = {'driver', 'driver-slot', 'channels', 'client', 'channel', 'serve', 'vulkan-driver', 'session', 'launcher'}
 
 
+# Doom's IWAD, in its folder of the user's files, as the catalog installs it.
+DOOM_IWAD = 'Doom/freedoom1.wad'
+# The apps' data from this tree (app_catalog.tree_data), in the root, for a data disk no builder filled (hallow's, the
+# Unmatched's): init copies what the user's files lack at every boot, and changes nothing that is there.
+USER_DATA = 'usr/share/dross/user-data'
+USER_DATA_SCRIPT = 'etc/user-data.sh'
+
+
 # Packs (desktop/core pack): the image's catalog programs as one boot module, and its fonts as one file in its root, so
 # a bootstrap message carries one handle for each however many there are. The fonts pack is the only copy of the fonts
 # an image carries; the launcher and the tray are given it.
@@ -138,6 +146,12 @@ def launcher_packs(name, modules, inputs=(), catalog=None):
     # The pack goes through the boot loader with the rest of the bundle, so it holds only what each program loads.
     modules[PROGRAMS_PACK] = pack({name: packed_program(data) for name, data in sorted(programs.items())})
     return modules
+
+
+def user_data(name, inputs=()):
+    """{path in the root: bytes} of the apps' data from this tree, under USER_DATA, and the script that copies it."""
+    return {USER_DATA_SCRIPT: (app_catalog.DESKTOP / 'oscar/user-data.sh').read_bytes(),
+            **{f'{USER_DATA}/{path}': source.read_bytes() for path, source in app_catalog.tree_data(name).items()}}
 
 
 def resources_pack():
@@ -418,6 +432,8 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
             *([f'check /bin/busybox 0 mkdir -p {key_path}'] if key_kind == 'device' and writable else []),
             # The folder ship.py writes programs and the app list to; the launcher's shipped build is read from it.
             *([f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}'] if writable else []),
+            # The apps' data the user's files lack (USER_DATA), in the background; nothing there is overwritten.
+            *([f'start /bin/busybox sh /{USER_DATA_SCRIPT} /{USER_DATA} /disk{files}'] if writable else []),
             # The kernel log kept on the data disk across resets; init restarts it (a Unix program as a service).
             *([f'service /usr/bin/logd %unix=1 /disk{LOG_ROOT}'] if writable else []),
             *lines(selected, 'services', values),
@@ -450,7 +466,8 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
                shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
                # No proxy: apps name hosts, tailnet ones among them, through netd's resolver, and reach them over tailscale0.
                f'%start={start}' if start else '', f'%source-path=/disk{files}', f'%image-commit={source_sha[:12]}',
-               '%epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake', words(selected, 'launcher', values),
+               # Doom's IWAD is in its folder of the user's files (catalog.toml's `data`), as Quake's paks are.
+               f'%epoch=$boot-epoch %iwad=/disk{files}/{DOOM_IWAD}', words(selected, 'launcher', values),
                launcher_extra)),
         *([joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray', image_time, '@tray=tray @trayview=services', fonts,
                words(selected, 'tray', values))] if tray else []),

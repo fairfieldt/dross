@@ -383,6 +383,25 @@ fn the_session_end_powers_bluetooth_off_and_refuses_power_on() {
 }
 
 #[test]
+fn an_owner_asked_to_stop_powers_bluetooth_off_before_its_session_end() {
+    // init asks btd to stop long before its session would end: Bluetooth goes off at once.
+    let mut o = owner(600_000);
+    o.pause(50);
+    o.set_power(true);
+    o.until(Power::On, counts::POWER_MS);
+    let asked = o.now_us();
+    o.service.end();
+    let (verdict, lines) = o.finish();
+    assert!(o.now_us() < asked + CLOSE_MS * 1000);
+    assert_eq!(verdict.line(), "session PASS on=1 off=1 scans=0 framing=0");
+    assert!(lines.ends_with(&["session over: Bluetooth off".to_string(),
+        "power off: pre-shutdown answered, power-off byte sent".to_string()]), "{lines:#?}");
+    let port = o.port();
+    assert!(!port.chip.powered());
+    assert_eq!(pulses(port).last(), Some(&OFF));
+}
+
+#[test]
 fn a_controller_that_does_not_start_is_powered_off_and_tried_again() {
     let mut o = owner_with(Knobs { boots: false, ..room_knobs() }, 20_000, None);
     o.pause(50);

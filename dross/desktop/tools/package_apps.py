@@ -58,10 +58,8 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=N
         shutil.rmtree(tree)
     for name in ['home', 'src']:
         (tree / name).mkdir(parents=True, exist_ok=True)
-    if quake:
-        if not (quake / 'id1/pak0.pak').is_file():
-            raise ValueError('Quake data must contain id1/pak0.pak')
-        shutil.copytree(quake, tree / 'quake')
+    if quake and not (quake / 'id1/pak0.pak').is_file():
+        raise ValueError('Quake data must contain id1/pak0.pak')
     app_catalog.install_data(platform, tree / 'home', {'quake-data': quake / 'id1'} if quake else {})
     if source:
         shutil.copytree(source, tree / 'src', dirs_exist_ok=True,
@@ -97,15 +95,17 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=N
     return tree
 
 
-def add_root_assets(archive, packed_fonts=False):
+def add_root_assets(archive, packed_fonts=False, platform=None):
     """The runtime's own pinned fonts and freely distributable Doom data. A desktop's fonts are one pack
-    (desktop_graph.fonts_pack), beside the resource service's other files (desktop_graph.resources_pack); other images'
-    sessions are given the fonts one by one (font_grants)."""
+    (desktop_graph.fonts_pack), beside the resource service's other files (desktop_graph.resources_pack) and the
+    `platform`'s apps' data for its user's files (desktop_graph.user_data); other images' sessions are given the fonts
+    one by one (font_grants)."""
     if packed_fonts:
         import desktop_graph
-        # The fonts, and the resource service's other files: the CA roots and the word list.
+        # The fonts, the resource service's other files (the CA roots and the word list), and the apps' data.
         for path, data in [(desktop_graph.FONTS_PACK, desktop_graph.fonts_pack()),
-                           (desktop_graph.RESOURCES_PACK, desktop_graph.resources_pack())]:
+                           (desktop_graph.RESOURCES_PACK, desktop_graph.resources_pack()),
+                           *(desktop_graph.user_data(platform).items() if platform else [])]:
             entry = tarfile.TarInfo(path)
             entry.mode, entry.size = 0o644, len(data)
             archive.addfile(entry, io.BytesIO(data))
@@ -119,7 +119,9 @@ def add_root_assets(archive, packed_fonts=False):
     # What the catalog grants each app (desktop/oscar/catalog.toml), by module name.
     for name, path in sorted(app_catalog.load_grant_files().items()):
         archive.add(path, arcname='usr/share/dross/apps/' + name)
-    archive.add(DESKTOP / 'target/freedoom/freedoom1.wad', arcname='freedoom1.wad')
+    # A desktop's Doom reads its IWAD from the user's Doom folder (desktop_graph.DOOM_IWAD); other images from the root.
+    if not packed_fonts:
+        archive.add(DESKTOP / 'target/freedoom/freedoom1.wad', arcname='freedoom1.wad')
     for name in ['COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
         archive.add(DESKTOP / 'target/freedoom' / name, arcname='usr/share/licenses/freedoom/' + name)
     # These names are read from the boot root, so a launcher gets the complete

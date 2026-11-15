@@ -4,11 +4,9 @@
 use fdt::{Fdt, node::FdtNode};
 
 pub const PAGE: u64 = 4096;
+/// J413's expected values (the board check); everything else reads the tree.
 pub const ECAM: u64 = 0x690000000;
 pub const PORT0: u64 = 0x681000000;
-pub const ROOT_PAGE: u64 = ECAM;
-pub const WIFI_PAGE: u64 = ECAM + 0x100000;
-pub const BT_PAGE: u64 = WIFI_PAGE + 0x1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -30,11 +28,72 @@ pub struct Window {
     pub name: &'static str,
     pub base: u64,
 }
+/// One `ranges` entry: PCI bus addresses `bus..bus + size` reach the CPU at `cpu`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciRange {
+    pub bus: u64,
+    pub cpu: u64,
+    pub size: u64,
+}
+impl PciRange {
+    /// The CPU address of `size` bytes at `offset` into the range, if they fit.
+    pub fn cpu_at(&self, offset: u64, size: u64) -> Option<u64> {
+        (offset.checked_add(size)? <= self.size).then_some(self.cpu + offset)
+    }
+}
+/// The PCIe host's addresses and interrupts, read from the tree once the checks in `inspect` pin it to J413.
+/// The kernel's PCIe DMA group, its interrupt reservation and the DART exclusion all use these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Geometry {
+    /// The PMGR block holding the PCIe power-state words.
+    pub pmgr: u64,
+    /// Configuration space (`config`), the root complex (`rc`) and port 0's registers (`port0`).
+    pub ecam: u64,
+    pub rc: u64,
+    pub port: u64,
+    /// Port 0's DART (base, size) and its interrupt; port 0's own interrupt.
+    pub dart: (u64, u64),
+    pub dart_irq: u32,
+    pub port_irq: u32,
+    /// The first AIC source of `msi-ranges` and how many follow.
+    pub msi: (u32, u32),
+    /// Port 0's secondary bus, where the Wi-Fi and Bluetooth functions sit.
+    pub bus: u8,
+}
+impl Geometry {
+    pub fn is_msi(&self, source: u32) -> bool {
+        source.checked_sub(self.msi.0).is_some_and(|i| i < self.msi.1)
+    }
+    pub fn owns_irq(&self, source: u32) -> bool {
+        source == self.port_irq || source == self.dart_irq || self.is_msi(source)
+    }
+    /// Every AIC source the PCIe group reserves: port, DART, then the MSI vectors.
+    pub fn sources(&self) -> impl Iterator<Item = u32> + Clone {
+        [self.port_irq, self.dart_irq].into_iter().chain(self.msi.0..self.msi.0 + self.msi.1)
+    }
+    pub fn overlaps_dart(&self, base: u64, len: u64) -> bool {
+        base < self.dart.0 + self.dart.1 && base.saturating_add(len) > self.dart.0
+    }
+    /// The secondary bus's configuration space: one MB per bus.
+    pub fn bus_config(&self) -> (u64, u64) {
+        (self.ecam + ((self.bus as u64) << 20), 1 << 20)
+    }
+    /// Bus/device/function numbers on the secondary bus.
+    pub fn owns_bdf(&self, bdf: u16) -> bool {
+        bdf >> 8 == self.bus as u16
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
+    pub geometry: Geometry,
     pub windows: [Window; 4],
     pub power_domain_count: u8,
     pub pwren_binding: bool,
+    /// The host bridge's 32-bit memory range, from `ranges` (endpoint BARs live here).
+    pub memory: PciRange,
+    /// The first AIC source of `msi-ranges` and how many follow.
+    pub msi_first: u32,
+    pub msi_count: u32,
 }
 fn compatible(node: &FdtNode<'_, '_>, name: &str) -> bool {
     node.compatible()
@@ -254,26 +313,65 @@ pub fn inspect(tree: &Fdt<'_>) -> Result<Layout, Error> {
     {
         return Err(Error::Ranges);
     }
+    // The values below are read from the tree, which the checks above pin to J413 (the board check); every grant
+    // and driver value derives from them, not from separate literals.
+    let cells64 = |b: &[u8], at: usize| Some((word(b, at)? as u64) << 32 | word(b, at + 4)? as u64);
+    let memory = PciRange {
+        bus: cells64(ranges, 8 * 4).ok_or(Error::Ranges)?,
+        cpu: cells64(ranges, 10 * 4).ok_or(Error::Ranges)?,
+        size: cells64(ranges, 12 * 4).ok_or(Error::Ranges)?,
+    };
+    let msi = host.property("msi-ranges").ok_or(Error::Msi)?.value;
+    let (msi_first, msi_count) = (word(msi, 2 * 4).ok_or(Error::Msi)?, word(msi, 4 * 4).ok_or(Error::Msi)?);
+    let host_reg = |index: usize| host.reg().and_then(|mut r| r.nth(index)).map(|r| r.starting_address as u64);
+    let dart_reg = dart.reg().and_then(|mut r| r.next()).ok_or(Error::Dart)?;
+    // The PMGR block holding the host's first power domain (checked above to be apcie_gp at 0x23b700000).
+    let gp = word(power, 0).ok_or(Error::Power)? as usize;
+    let pmgr = tree
+        .all_nodes()
+        .find(|n| {
+            compatible(n, "apple,t8112-pmgr")
+                && n.children().any(|c| c.property("phandle").and_then(|p| p.as_usize()) == Some(gp))
+        })
+        .and_then(|n| n.reg()?.next())
+        .ok_or(Error::Power)?;
+    let geometry = Geometry {
+        pmgr: pmgr.starting_address as u64,
+        ecam: host_reg(0).ok_or(Error::Registers)?,
+        rc: host_reg(1).ok_or(Error::Registers)?,
+        port: host_reg(2).ok_or(Error::Registers)?,
+        dart: (dart_reg.starting_address as u64, dart_reg.size.ok_or(Error::Dart)? as u64),
+        dart_irq: word(dart.property("interrupts").ok_or(Error::Dart)?.value, 4).ok_or(Error::Dart)?,
+        port_irq: word(host.property("interrupts").ok_or(Error::Msi)?.value, 4).ok_or(Error::Msi)?,
+        msi: (msi_first, msi_count),
+        bus: word(port.property("bus-range").ok_or(Error::Port)?.value, 0).ok_or(Error::Port)? as u8,
+    };
+    // Configuration pages: the root port's (bus 0) and the two functions' on the secondary bus.
+    let (bus, _) = geometry.bus_config();
     Ok(Layout {
+        geometry,
         windows: [
             Window {
                 name: "port0",
-                base: PORT0,
+                base: geometry.port,
             },
             Window {
                 name: "root",
-                base: ROOT_PAGE,
+                base: geometry.ecam,
             },
             Window {
                 name: "wifi",
-                base: WIFI_PAGE,
+                base: bus,
             },
             Window {
                 name: "bluetooth",
-                base: BT_PAGE,
+                base: bus + PAGE,
             },
         ],
         power_domain_count: (power.len() / 4) as u8,
         pwren_binding,
+        memory,
+        msi_first,
+        msi_count,
     })
 }

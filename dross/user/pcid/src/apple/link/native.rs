@@ -160,9 +160,10 @@ fn seed_roles(meta: &Bootstrap) -> bool {
             .all(|name| meta.handles.iter().any(|v| v.0 == *name))
 }
 
-/// Whole-BAR windows for the Wi-Fi driver, after the six cold-link pages.
+/// Whole-BAR windows for the Wi-Fi driver, after the six cold-link pages. The kernel derives them from the
+/// device tree's PCIe ranges and the driver maps what it was granted; these are J413's values, the board check.
 const WIFI_WINDOWS: [(&str, u64, u64); 2] = [("bar0rw", 0x6c1000000, 0x10000), ("tcm", 0x6c0000000, 0x1000000)];
-/// The Wi-Fi function's MSI: AIC source of the first PCIe MSI vector.
+/// J413's Wi-Fi MSI, the first vector of the tree's msi-ranges (board check; the driver binds the granted one).
 const WIFI_IRQ: u32 = 793;
 /// Handles in the link capsule: the cold-link pages, the Wi-Fi windows and the Wi-Fi interrupt.
 const LINK_HANDLES: usize = link::WINDOWS.len() + WIFI_WINDOWS.len() + 1;

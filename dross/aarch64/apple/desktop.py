@@ -246,7 +246,7 @@ def main():
         if payload[:4] == b'\x7fELF':
             if payload[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', payload, 18)[0] != 183:
                 parser.error(f'{name}: expected AArch64 ELF')
-            # QuakeGL uses the Unix dynamic interpreter and is already stripped; preserve it unchanged.
+            # A Linux program uses the Unix dynamic interpreter and is already stripped; preserve it unchanged.
             if struct.unpack_from('<H', payload, 16)[0] == 2:
                 payload = compact(payload)
         elif name == desktop_graph.PROGRAMS_PACK:
@@ -348,7 +348,6 @@ def main():
         target = directory / 'dross-speaker-model'
         target.write_bytes(compact(args.audio.read_bytes()))
         modules['dross-speaker-model'] = target
-    modules.pop('oscar-quakegl', None)
     # The catalog's list for this image, with the AGX owner: Quake is the native one (desktop/oscar/catalog.toml).
     listing = out / 'apps.conf'
     listing.write_bytes(app_catalog.apps_conf('hallow', {'agx', 'browser'}))

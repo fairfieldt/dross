@@ -65,18 +65,10 @@ pub struct Graphics {
     pub checked_close: bool,
 }
 impl Graphics {
-    /// legacy_supervisor retains the existing x86/RV catalog's Quake route.
-    /// AArch64 native applications request their renderer explicitly with gpu.
-    pub fn for_app(
-        architecture: Architecture,
-        native: bool,
-        gpu: bool,
-        legacy_supervisor: bool,
-    ) -> Self {
+    /// Native applications request their renderer explicitly with gpu.
+    pub fn for_app(architecture: Architecture, native: bool, gpu: bool) -> Self {
         Self {
-            fresh_connection: !native
-                || gpu
-                || (architecture != Architecture::Aarch64 && legacy_supervisor),
+            fresh_connection: !native || gpu,
             native_agx: architecture == Architecture::Aarch64 && native && gpu,
             checked_close: native && gpu,
         }

@@ -21,7 +21,7 @@ native usbd @seat=seat %controller=0x0404 %width=1280 %height=800
 require fsready 60000 7265616479
 native deck-watchdog @watchdog=resource/physical
 native oscar-session @keyboard=client/keyboard %mobile=1 @module/oscar-windowd-gpu=module/oscar-windowd-gpu
-service oscar-launcher %shipped=/oscar/bin/3/oscar-launcher @services=services @module/apps.conf=apps %source-path=/disk/src %quake=/disk/quake
+service oscar-launcher %shipped=/oscar/bin/3/oscar-launcher @services=services @module/apps.conf=apps %source-path=/disk/src
 native oscar-keyboard @keyboard=window
 '''
 
@@ -66,22 +66,11 @@ class ProductionTests(unittest.TestCase):
         self.assertIn('%files-root=/' + sd.state.NAMESPACE + '/home', output)
         self.assertIn('%source-root=/' + sd.state.NAMESPACE + '/src', output)
         self.assertIn('%source-path=/disk/' + sd.state.NAMESPACE + '/src', output)
-        self.assertIn('%quake=/disk/' + sd.state.NAMESPACE + '/quake', output)
 
     def test_wrong_or_unstamped_source_rejected(self):
         for source, image in [('b' * 40, IMAGE), (SOURCE, b'no source'), ('bad', IMAGE)]:
             with self.assertRaises(ValueError):
                 sd.sd_config(CONFIG, image, source, False)
-
-    def test_native_quake_assets_reach_the_preserved_namespace(self):
-        config = CONFIG.replace(b'%source-root=/src ', b'%source-root=/src %assets-root=/quake ')
-        output = sd.sd_config(config, IMAGE, SOURCE, False, sd.state.NAMESPACE).decode()
-        self.assertIn('%assets-root=/' + sd.state.NAMESPACE + '/quake ', output)
-        self.assertNotIn('%assets-root=/quake ', output)
-        for value in [b'/other', b'/quake-else', b'/quake %assets-root=/quake']:
-            with self.assertRaises(ValueError):
-                sd.sd_config(config.replace(b'%assets-root=/quake', b'%assets-root=' + value),
-                             IMAGE, SOURCE, False, sd.state.NAMESPACE)
 
     def test_competing_block_owner_and_fixture_input_rejected(self):
         for config in [CONFIG + b'native other @disk=block\n',

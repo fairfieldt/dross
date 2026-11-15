@@ -731,6 +731,11 @@ where
     pub fn radio(&mut self) -> &mut Radio<P, R> {
         self.c.backend()
     }
+    /// Ends the session at the next pass, as its end time would: Bluetooth is powered off, then
+    /// the steps finish. For an owner that init asks to stop (DRIVER-RESTART.md).
+    pub fn end(&mut self) {
+        self.end_us = 0;
+    }
     /// One pass. True when the session is over and the controller off (or past [`CLOSE_MS`]).
     pub fn step<E: Platform<P>>(&mut self, env: &mut E) -> bool {
         let busy = self.c.backend().poll(env);

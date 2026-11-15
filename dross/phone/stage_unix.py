@@ -5,7 +5,8 @@ Inputs come from `unix/build.py --arch aarch64` (the pinned BusyBox and Dropbear
 secret. The phone makes its own host key on its first SSH connection and keeps it on its disk, where the root's
 /etc/dropbear leads (desktop_graph.ssh_hostkey). Root logs in with the key the Mac keeps for that phone in
 ~/.config/dross/oneplus-6{,t}/ (phone/shell_image.py --authorized-key): only its public half is in the image.
-Dropbear listens on port 22 of every address the phone has. Prints the archive it wrote.
+Dropbear listens on port 22 of every address the phone has. /usr/bin/kmsg prints the kernel log, so a host can read it
+over SSH (ship.py --restart waits there for init to start a shipped service). Prints the archive it wrote.
 
 A loopback SSH check image (`check_keys`: user/dwc3d/tools/capture-console-image.py, phone/qemu_tcp6_relay.py)
 also gets a throwaway host and client key, made fresh in --out, and the scripts that run Dropbear and `dbclient`
@@ -13,6 +14,7 @@ to 127.0.0.1.
 """
 import argparse
 import io
+import os
 import subprocess
 import sys
 import tarfile
@@ -64,6 +66,9 @@ def stage(unix, out, authorized_key=None, check_keys=False):
     arch = ARCHITECTURES['aarch64']
     busybox = unix / 'src/busybox-1.37.0'
     dropbear = unix / 'src/dropbear-2026.94'
+    kmsg = out / 'kmsg'
+    subprocess.run([str(HERE.parent / 'unix/cc'), '-O2', '-static', str(HERE.parent / 'unix/probe/kmsg.c'), '-o', str(kmsg)],
+                   env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     archive_path = out / 'rootfs.tar'
     with tarfile.open(archive_path, 'w', format=tarfile.USTAR_FORMAT) as archive:
         def data(name, content, mode=0o644, elf=False):
@@ -76,6 +81,7 @@ def stage(unix, out, authorized_key=None, check_keys=False):
         data('bin/busybox', (busybox / 'busybox_unstripped').read_bytes(), 0o755, elf=True)
         for binary in ['dropbear', 'dropbearkey', 'dropbearconvert', 'dbclient']:
             data('usr/sbin/' + binary, (dropbear / binary).read_bytes(), 0o755, elf=True)
+        data('usr/bin/kmsg', kmsg.read_bytes(), 0o755, elf=True)
         if check_keys:
             host, client = keys(out)
             data('etc/phone-hostkey', host.read_bytes(), 0o600)
