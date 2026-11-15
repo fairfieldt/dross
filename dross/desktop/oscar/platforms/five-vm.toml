@@ -3,6 +3,8 @@
 # (desktop/tools/desktop_graph.py): only devices and their services. QEMU's ECAM stands in for the FU740's DesignWare
 # host (pcid serves both), bochs-display for Cedar's scanout, its NVMe for the 600p and qemu-xhci for the ASMedia xHCI.
 arch = "riscv64"
+# Made on its first connection, on its own disk: no private key goes over the network with the image.
+ssh-hostkey = "device:/disk/.ssh"
 # No firmware framebuffer: the window server takes its surface from a display driver's scanout.
 display = "scanout"
 

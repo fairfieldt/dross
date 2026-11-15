@@ -77,40 +77,39 @@ def gpud(out):
     return out / 'gpud', client / 'libgpud_drm.so'
 
 
+class Keyless:
+    """An archive that takes no private key: the unix build's test identities stay out, as the board's network boot
+    refuses them (rv64/netboot.py check_public). root/.ssh/authorized_keys, a public key, stays."""
+    def __init__(self, archive):
+        self.archive = archive
+    def addfile(self, member, data=None):
+        name = member.name.removeprefix('./')
+        if name.startswith('etc/test-') and not name.endswith('.pub'):
+            return
+        self.archive.addfile(member, data)
+    def add(self, *args, **kwargs):
+        self.archive.add(*args, **kwargs)
+
+
 def root(out, platform, mesa, quake, extra=()):
-    """The Linux root: the staged one, the catalog's tools, Mesa and what desktop_graph's lines run."""
+    """The Linux root: the desktop's own (desktop_graph.linux_root), what this machine is, Mesa, the fonts and the
+    resource pack, and the player's Quake data."""
     path = out / 'rootfs.tar'
-    tools = app_catalog.tool_root('five')
-    replaced = set(tools[0]) | set(tools[1])
     with tarfile.open(path, 'w', format=tarfile.PAX_FORMAT) as archive:
-        with tarfile.open(STAGE / 'rootfs.tar') as base:
-            for member in base:
-                name = member.name.removeprefix('./')
-                # The staged root's test SSH client keys stay out; its host key is the one desktop_graph converts.
-                if name in replaced or name.startswith('root/.ssh'):
-                    continue
-                archive.addfile(member, base.extractfile(member) if member.isfile() else None)
-        app_catalog.add_tools(archive, 'five', tools)
-        link(archive, 'oscar', '/disk' + desktop_graph.PROGRAMS_ROOT)
+        desktop_graph.linux_root(Keyless(archive), 'five', 'riscv64', out)
+        # The host key Dropbear makes on the first connection, kept on the data disk (`ssh-hostkey = device:...`).
+        kind, folder = desktop_graph.ssh_hostkey(platform)
+        if kind == 'device':
+            link(archive, 'etc/dropbear', folder)
         add(archive, 'etc/dross-platform', desktop_graph.record(platform))
         add(archive, 'etc/tailscale.sh', (ROOT / 'desktop/oscar/tailscale.sh').read_bytes(), 0o755)
-        for source, place in [('open.sh', 'usr/bin/open'), ('close.sh', 'usr/bin/close'), ('sshd-loop.sh', 'etc/sshd-loop.sh'),
-                              ('booted-ok.sh', 'etc/booted-ok.sh')]:
-            archive.add(ROOT / 'desktop/oscar' / source, arcname=place)
-        for name, tool in desktop_graph.unix_tools('riscv64', out).items():
-            archive.add(tool, arcname=name)
         link(archive, 'var/lib/tailscale', desktop_graph.tailscale_state(platform))
-        for name in ['freedoom1.wad', 'COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
-            archive.add(ROOT / 'desktop/target/freedoom' / name,
-                        arcname=name if name.endswith('.wad') else 'usr/share/licenses/freedoom/' + name)
         add(archive, desktop_graph.FONTS_PACK, desktop_graph.fonts_pack())
         add(archive, desktop_graph.RESOURCES_PACK, desktop_graph.resources_pack())
         archive.add(mesa / 'usr/lib', arcname='usr/lib')
-        for path, place in extra:
-            archive.add(path, arcname=place)
+        for source, place in extra:
+            archive.add(source, arcname=place)
         archive.add(quake / 'pak0.pak', arcname='root/quake/id1/pak0.pak')
-        for name in ['libc.so', 'libc.musl-riscv64.so.1']:
-            link(archive, 'lib/' + name, '/lib/ld-musl-riscv64.so.1')
     return path
 
 

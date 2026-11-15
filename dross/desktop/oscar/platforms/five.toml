@@ -4,6 +4,8 @@
 # and pcid gives each driver its function, with MSIs through the host's receiver. five-vm.toml is the same graph on QEMU.
 # The board has no IOMMU: drivers get physical DMA, and each resets its device before enabling DMA (ARCHITECTURE.md).
 arch = "riscv64"
+# Made on its first connection, on its own disk: no private key goes over the network with the image.
+ssh-hostkey = "device:/disk/.ssh"
 # No firmware framebuffer: nothing runs Cedar's video BIOS. gpud brings the card up and serves the scanout.
 display = "scanout"
 
