@@ -29,10 +29,8 @@ NATIVE = ROOT / 'target' / TARGET / 'release'
 DESKTOP = ROOT / 'desktop/target' / TARGET / 'release'
 UNIX = ROOT / 'unix/target/riscv64'
 STAGE = UNIX / 'esp/modules'
-# The kernel's own programs, built by unix/build.py from this tree.
-KERNEL_NATIVE = UNIX / 'kernel' / TARGET / 'release'
 # The drivers and services each platform's lines start, built here: (cargo package, features, binary).
-SERVICES = {'five-vm': [('pcid', 'native', 'pcid'), ('vm-display', '', 'vm-display'), ('nvmed', 'native', 'nvmed'), ('usbd', '', 'usbd'),
+SERVICES = {'five-vm': [('init', '', 'init'), ('pcid', 'native', 'pcid'), ('vm-display', '', 'vm-display'), ('nvmed', 'native', 'nvmed'), ('usbd', '', 'usbd'),
                         ('fsd', '', 'fsd'), ('dross-serviced', '', 'serviced')]}
 DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar-desktop-native', 'native', 'oscar-windowd'),
                     ('oscar-launcher', 'native', 'oscar-launcher'), ('oscar-settingsd', 'native', 'oscar-settingsd')]
@@ -92,6 +90,7 @@ def root(out, platform, mesa, quake):
             archive.add(ROOT / 'desktop/target/freedoom' / name,
                         arcname=name if name.endswith('.wad') else 'usr/share/licenses/freedoom/' + name)
         add(archive, desktop_graph.FONTS_PACK, desktop_graph.fonts_pack())
+        add(archive, desktop_graph.RESOURCES_PACK, desktop_graph.resources_pack())
         archive.add(mesa / 'usr/lib', arcname='usr/lib')
         archive.add(quake / 'pak0.pak', arcname='root/quake/id1/pak0.pak')
         for name in ['libc.so', 'libc.musl-riscv64.so.1']:
@@ -125,7 +124,8 @@ def main():
         run([sys.executable, 'unix/build.py', '--arch', 'riscv64'])
     run(['sh', 'rv64/build.sh', 'rv-plain'])
     run(['sh', 'desktop/fonts/fetch.sh'])
-    modules = {'init': KERNEL_NATIVE / 'init', 'unixd': STAGE / 'unixd', 'unix-netd': STAGE / 'unix-netd'}
+    # init from this tree, as every other line's program: unix/build.py's is its own Unix image's.
+    modules = {'unixd': STAGE / 'unixd', 'unix-netd': STAGE / 'unix-netd'}
     for package, features, binary in SERVICES[args.platform]:
         modules[binary] = cargo(package, features, binary)
     for package, features, binary in DESKTOP_PROGRAMS:
