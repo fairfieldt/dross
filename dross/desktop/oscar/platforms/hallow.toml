@@ -65,10 +65,9 @@ fsd = "{data_disk}"
 netd = "%ip={ip} %prefix={prefix}{via} %dns-server={dns}"
 late = ["check /usr/bin/kmsg 0 /tmp/boot.log"]
 session = "%offset=$display-offset %scale=2"
-# Settings' About page names the machine.
-launcher = "%board=$apple-smc-board %chip=$apple-smc-chip"
 # No software GL: every hallow image runs the GPU (the graph's [gpu]), and its programs draw through the AGX owner.
-launcher = "@powermenu=power-menu %LD_LIBRARY_PATH=/usr/lib:/lib"
+# The machine's board and chip are for Settings' About page.
+launcher = "@powermenu=power-menu %LD_LIBRARY_PATH=/usr/lib:/lib %board=$apple-smc-board %chip=$apple-smc-chip"
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
 
 # PMGR owns power and reset for the Wi-Fi group and the speakers.

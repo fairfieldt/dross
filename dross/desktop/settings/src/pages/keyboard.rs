@@ -6,7 +6,7 @@ use oscar_intl::Msg;
 use oscar_settingsd::{keys::LAYOUTS, wire::Described};
 use oscar_ui::{
     AnyId, Backend, Event, Id, Ui,
-    widgets::{Checkbox, Column, Label, Slider, Stack, primary_shift_shortcut},
+    widgets::{Checkbox, Column, Grid, Label, Slider, Stack, primary_shift_shortcut},
 };
 
 /// A layout's name, by its position in `LAYOUTS`.
@@ -19,6 +19,8 @@ fn layout_name(at: usize) -> Msg {
 }
 
 pub struct Keyboard {
+    /// Its labels and controls, which a narrow window lays out a column each.
+    pub form: Id<Grid>,
     pub frame: Frame,
     layouts: (Id<Label>, Id<Column>),
     boxes: Vec<Id<Checkbox>>,
@@ -47,7 +49,7 @@ impl Keyboard {
         let switch = ui.add(column, Label::plain(""));
         let delay = field(ui, grid, m::repeat_delay(), Slider::new(m::repeat_delay(), 200, 1000).step(50).with_value(500));
         let rate = field(ui, grid, m::repeat_speed(), Slider::new(m::repeat_speed(), 2, 40).with_value(30));
-        Self { frame, layouts: (label, column), boxes, switch, delay, rate, chosen: Vec::new(), has: [false; 3] }
+        Self { frame, form: grid, layouts: (label, column), boxes, switch, delay, rate, chosen: Vec::new(), has: [false; 3] }
     }
 
     pub fn show<B: Backend>(&mut self, ui: &mut Ui<B>, values: &[Described]) {

@@ -4,9 +4,11 @@ use crate::{Request, m};
 use alloc::vec::Vec;
 use oscar_intl::Msg;
 use oscar_settingsd::wire::Described;
-use oscar_ui::{AnyId, Backend, Event, Id, Ui, widgets::{Checkbox, Label, Slider, Stack}};
+use oscar_ui::{AnyId, Backend, Event, Id, Ui, widgets::{Checkbox, Grid, Label, Slider, Stack}};
 
 pub struct Pointer {
+    /// Its labels and controls, which a narrow window lays out a column each.
+    pub form: Id<Grid>,
     pub frame: Frame,
     speed: (Id<Label>, Id<Slider>),
     natural: (Id<Label>, Id<Checkbox>),
@@ -19,7 +21,7 @@ impl Pointer {
         let grid = form(ui, frame.body);
         let speed = field(ui, grid, m::pointer_speed(), Slider::new(m::pointer_speed(), 1, 10).with_value(5));
         let natural = unlabelled(ui, grid, Checkbox::new(m::natural_scrolling()).detail(m::natural_scrolling_detail()));
-        Self { frame, speed, natural, has: (false, false) }
+        Self { frame, form: grid, speed, natural, has: (false, false) }
     }
     pub fn show<B: Backend>(&mut self, ui: &mut Ui<B>, values: &[Described]) {
         let speed = number(values, "pointer-speed");

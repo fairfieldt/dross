@@ -89,7 +89,10 @@ class Mic(unittest.TestCase):
         self.assertNotIn('@audiocontrol', launcher)
         tray = next(l for l in text.splitlines() if l.startswith('service oscar-tray '))
         self.assertIn(' @wifiui=wifi', tray)
-        self.assertIn(' @audiocontrol=volume', tray)
+        self.assertNotIn('@audiocontrol', tray)
+        # settingsd holds the volume control, and the tray sets the volume through it.
+        settingsd = next(l for l in text.splitlines() if l.startswith('service oscar-settingsd '))
+        self.assertIn(' @audiocontrol=volume', settingsd)
         # The AOP capsule goes to its one owner, a restartable service; the speaker capsules go to apple-audio's service line.
         self.assertEqual(text.count('@hardware/apple-aop=hardware'), 1)
         self.assertEqual(text.count(' @hardware/apple-audio-playback=playback '), 1)

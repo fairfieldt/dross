@@ -79,6 +79,8 @@ pub fn chip(number: u64) -> Option<String> {
 }
 
 pub struct About {
+    /// Its labels and controls, which a narrow window lays out a column each.
+    pub form: Id<Grid>,
     pub frame: Frame,
     copy: Id<Button>,
     /// Each line's label and value, for Copy.
@@ -111,7 +113,7 @@ impl About {
         let row = ui.add(frame.body, Row::new());
         let copy = ui.add(row, Button::new(m::copy()));
         ui.set_min_size(copy, crate::ROW_BUTTON, ROW);
-        Self { frame, copy, lines }
+        Self { frame, form: grid, copy, lines }
     }
     /// The lines as Copy puts them on the clipboard.
     pub fn text<B: Backend>(&self, ui: &Ui<B>) -> String {

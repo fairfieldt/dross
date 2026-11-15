@@ -437,6 +437,35 @@ fn a_narrow_window_takes_turns_with_back_and_escape() {
 }
 
 #[test]
+fn a_narrow_window_puts_labels_above_their_controls() {
+    // Where the pointer speed's label is, against its slider: beside it, or above it.
+    let above = |ui: &mut Ui<Headless>| {
+        let label = find(ui, Role::Label, "Pointer speed");
+        let slider = find(ui, Role::Slider, "Pointer speed");
+        let natural = find(ui, Role::Checkbox, "Natural scrolling");
+        // A control that names itself has no empty line above it.
+        assert!(natural.rect.y - (slider.rect.y + slider.rect.h as i32) < 2 * ROW as i32, "{natural:?} after {slider:?}");
+        if label.rect.y + label.rect.h as i32 <= slider.rect.y {
+            assert!(slider.rect.x <= label.rect.x + 1, "under it, from the same edge");
+            true
+        } else {
+            assert!(slider.rect.x > label.rect.x + label.rect.w as i32, "beside it");
+            false
+        }
+    };
+    let (mut ui, mut settings, _) = everything(720, 480);
+    choose(&mut ui, &mut settings, "Pointer");
+    assert!(!above(&mut ui));
+    settings.handle(&mut ui, Event::Resized { width: 400, height: 480 }, None, 0);
+    assert!(above(&mut ui), "narrowed, the label goes above");
+    settings.handle(&mut ui, Event::Resized { width: 720, height: 480 }, None, 0);
+    assert!(!above(&mut ui), "widened, beside again");
+    let (mut ui, mut settings, _) = everything(354, 673);
+    choose(&mut ui, &mut settings, "Pointer");
+    assert!(above(&mut ui), "a phone");
+}
+
+#[test]
 fn search_finds_pages_and_settings_and_the_app_itself() {
     let (mut ui, mut settings, _) = everything(720, 480);
     search(&mut ui, &mut settings, "bright");

@@ -12,6 +12,7 @@ pub struct Display {
     brightness: (Id<Label>, Id<Slider>),
     heading: Id<Label>,
     times: Id<Grid>,
+    form: Id<Grid>,
     battery: (Id<Label>, Id<Select>),
     charger: (Id<Label>, Id<Select>),
     has: [bool; 3],
@@ -27,6 +28,10 @@ fn value_of(choice: usize) -> Option<String> {
 }
 
 impl Display {
+    /// The page's forms, which a narrow window lays out a column each.
+    pub fn forms(&self) -> [Id<Grid>; 2] {
+        [self.form, self.times]
+    }
     pub fn build<B: Backend>(ui: &mut Ui<B>, stack: Id<Stack>) -> Self {
         let frame = Frame::scrolling(ui, stack, m::page_display());
         let grid = form(ui, frame.body);
@@ -40,7 +45,7 @@ impl Display {
             .collect();
         let battery = field(ui, times, m::on_battery(), Select::new(m::on_battery(), options.clone()));
         let charger = field(ui, times, m::on_charger(), Select::new(m::on_charger(), options));
-        Self { frame, brightness, heading, times, battery, charger, has: [false; 3] }
+        Self { frame, brightness, heading, times, form: grid, battery, charger, has: [false; 3] }
     }
     pub fn show<B: Backend>(&mut self, ui: &mut Ui<B>, values: &[Described]) {
         let brightness = number(values, "brightness");

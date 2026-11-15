@@ -364,6 +364,12 @@ impl Settings {
     }
     fn lay_out<B: Backend>(&mut self, ui: &mut Ui<B>) {
         let narrow = self.narrow();
+        // Narrow, a form's labels go above their controls.
+        let columns = if narrow { 1 } else { 2 };
+        let [brightness, times] = self.display.forms();
+        for form in [brightness, times, self.keyboard.form, self.pointer.form, self.about.form] {
+            ui.update(form, |grid, cx| grid.set_columns(cx, columns));
+        }
         ui.set_visible(self.nav, !narrow || !self.open);
         ui.set_visible(self.pane, !narrow || self.open);
         ui.set_visible(self.back_row, narrow && self.open);
