@@ -321,11 +321,21 @@ impl Xhci {
         Some(t)
     }
 
+    /// Acknowledges the interrupter before the event ring is read, as Linux's xhci_irq does: USBSTS.EINT, then
+    /// IMAN.IP. Clearing IP after reading instead lost every event that arrived in between: IP cleared with the event
+    /// unread, and Event Handler Busy, set with IP, stays set until that event is consumed, so no later event raised
+    /// the interrupt either until a timer woke the loop (hallow: an event waiting at every 100 ms timeout).
+    fn acknowledge(&self) {
+        self.opw(USBSTS, 1 << 3);
+        self.m.write32(self.rt + 0x20, 0b11);
+    }
+
     /// The first event `want` accepts, before `end` (other events wait in `pending`).
     fn try_wait_event(&mut self, end: u64, want: impl Fn(&Trb) -> bool) -> Option<Trb> {
         loop {
             // Read the clock first: a pause of this thread must not lose an event that arrived during it.
             let late = sys::clock() > end;
+            self.acknowledge();
             while let Some(t) = self.poll_event() {
                 if want(&t) {
                     return Some(t);
@@ -350,8 +360,7 @@ impl Xhci {
                 return None;
             }
             if self.input_live && let Some(seat) = &mut self.seat {seat.flush();}
-            // Clear the interrupter's pending bit, then wait for the next MSI (or poll every 10 ms).
-            self.m.write32(self.rt + 0x20, 0b11);
+            // Anything that arrived since the acknowledgement has raised the interrupt again.
             let _ = self.irq.wait(sys::after_ms(10).min(end));
         }
     }
@@ -1546,6 +1555,7 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             if let Err(e) = x.cable_changed(cable) { println!("USB cable: controller did not restart: {e:?}"); }
             x.report_usage();
         }
+        x.acknowledge();
         while let Some(t) = x.pending.pop_front().or_else(|| x.poll_event()) {
             x.event(&t);
         }
@@ -1564,7 +1574,6 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             network.poll(&x);
             x.network = Some(network);
         }
-        x.m.write32(x.rt + 0x20, 0b11);
         // Input a full channel held back is tried again soon; otherwise wait for the controller.
         let next = x.seat.as_mut().and_then(|s| s.flush());
         // Measurement for the wired-network stall on hallow: what ends each wait, and whether an event was
@@ -1644,12 +1653,11 @@ impl Native {
         Self{x}
     }
     pub fn poll(&mut self) {
+        self.x.acknowledge();
         while let Some(t)=self.x.pending.pop_front().or_else(||self.x.poll_event()) {
             self.x.event(&t);
         }
         if let Some(seat)=&mut self.x.seat {seat.flush();}
-        self.x.opw(USBSTS,8);
-        self.x.m.write32(self.x.rt+0x20,3);
     }
     pub fn wait(&self,deadline:u64) {let _=self.x.irq.wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool) {self.x.seen}
