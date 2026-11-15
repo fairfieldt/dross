@@ -149,7 +149,7 @@ fn local(path: &Path, what: &str) -> Result<()> {
             continue;
         }
         current.push(&part);
-        if current.starts_with("/Volumes") {
+        if on_volume(&current) {
             let mut place = current.clone();
             place.extend(parts.iter().rev());
             return Err(format!("{what} leads to {}, on an external volume: macOS asks for approval at every access there. \
@@ -161,7 +161,15 @@ fn local(path: &Path, what: &str) -> Result<()> {
             current = PathBuf::from("/");
         }
     }
-    Ok(())
+    Err(format!("{what}: too many links to follow; refusing an input that may lead to an external volume"))
+}
+
+/// /Volumes, or its other name through the data volume's firmlink; the start-up disk ignores case.
+fn on_volume(path: &Path) -> bool {
+    let parts: Vec<String> = path.components().skip(1).map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    [&["volumes"][..], &["system", "volumes", "data", "volumes"][..]]
+        .iter()
+        .any(|prefix| parts.len() >= prefix.len() && parts.iter().zip(prefix.iter()).all(|(a, b)| a == b))
 }
 
 /// dross/, where the build steps run.

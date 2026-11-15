@@ -38,6 +38,25 @@ class LocalInputs(unittest.TestCase):
         os.symlink('disk/pak', self.dir / 'pak')
         self.assertEqual(local_inputs.external(self.dir / 'pak'), Path(f'{VOLUME}/pak'))
 
+    def test_parent_after_a_link_goes_through_its_target(self):
+        os.symlink(f'{VOLUME}/backup/results/quake', self.dir / 'quake')
+        place = local_inputs.external(self.dir / 'quake/../other')
+        self.assertIsNotNone(place)
+        self.assertTrue(str(place).startswith(VOLUME), place)
+
+    def test_a_link_loop_is_refused(self):
+        os.symlink('b', self.dir / 'a')
+        os.symlink('a', self.dir / 'b')
+        with self.assertRaises(local_inputs.TooManyLinks):
+            local_inputs.external(self.dir / 'a')
+        with self.assertRaises(SystemExit):
+            local_inputs.refuse_external(self.dir / 'a/x', 'QUAKE_DATA')
+
+    def test_other_spellings_of_volumes_are_found(self):
+        for spelling in ['/volumes', '/VOLUMES', '/System/Volumes/Data/Volumes', '/system/volumes/data/volumes']:
+            self.assertIsNotNone(local_inputs.external(f'{spelling}/NoSuchDisk-local-inputs-test/id1'), spelling)
+        self.assertIsNone(local_inputs.external('/System/Volumes/Data/Users'))
+
     def test_refusal_names_the_input(self):
         os.symlink(VOLUME, self.dir / 'disk')
         with self.assertRaises(SystemExit) as stop:
