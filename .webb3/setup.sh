@@ -74,6 +74,16 @@ rustup toolchain install --profile minimal "$RUST_NIGHTLY" \
 mkdir -p "$HOME/.local/bin"
 ln -sf "$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-strip" "$HOME/.local/bin/llvm-strip"
 
+# Host C (driver/: gpud's amdgpu display code, cedar) is written for clang, the Mac's cc: cedar passes clang's
+# -ferror-limit, and GCC 16 (Debian testing's cc) refuses gpud's int64_t/long long pointer mismatches.
+# [env] doesn't override a CC set in the environment.
+cat > "$HOME/.cargo/config.toml" <<'EOF'
+# Written by dross's .webb3/setup.sh: host C builds use clang, as on the Mac.
+[env]
+CC_x86_64_unknown_linux_gnu = "clang"
+CXX_x86_64_unknown_linux_gnu = "clang++"
+EOF
+
 step "Zig $ZIG_VERSION"
 zig_dir=/opt/zig-$ZIG_VERSION
 if [ ! -x "$zig_dir/zig" ]; then
