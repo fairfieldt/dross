@@ -66,7 +66,7 @@ slider, transient pin readings and sequence numbers through the wire format), `i
 `phone/buttonsbridge` (records to `Input::SeatKey`, release on terminal, vanish, read or seat failure, 10 tests). The window
 server's keyboard now names the phone's keys: usages `0x80`, `0x81` and `0x66` are `Key::VolumeUp`, `Key::VolumeDown` and
 `Key::Power` on every layout (`desktop/core`, wire codes `0x11001c` to `0x11001e`); they type nothing. The slider is a state kept in
-the bridge (`Bridge::slider()`), not keys. `phone/buttonsd` is the worker binary (polled keys, slider pin interrupts armed
+the bridge (`Bridge::slider()`), not keys. `user/phone-buttonsd` is the worker binary (polled keys, slider pin interrupts armed
 through the kernel's named controls, guard steps every 100 ms) and its own supervisor in `selftest` mode.
 
 Not done: wiring into `phone/windowcheck` (or the phone shell's supervisor). That needs the private Turnip SDK to build and

@@ -233,9 +233,9 @@ def main():
         for name in APPS:
             run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', 'desktop/Cargo.toml',
                  '--target-dir', str(desktop), *RECIPES[name][0]], **BUILD_ENV)
-        run([*cargo, '--manifest-path', 'phone/buttonsd/Cargo.toml', '--target-dir', str(out / 'cargo-buttonsd')])
+        run([*cargo, '--manifest-path', 'user/phone-buttonsd/Cargo.toml', '--target-dir', str(out / 'cargo-buttonsd')])
         if a.bluetooth:
-            run([*cargo, '--manifest-path', 'phone/btcheck/Cargo.toml', '--bin', 'phone-btd',
+            run([*cargo, '--manifest-path', 'user/phone-btd/Cargo.toml', '--bin', 'phone-btd',
                  '--target-dir', str(out / 'cargo-btd')])
         modules = [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
                    module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),

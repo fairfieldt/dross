@@ -14,7 +14,7 @@ path = "src/lib.rs"
 [dependencies]
 qca-bt = { path = "../../../driver/qca-bt" }
 bt-host = { path = "../../../driver/bt-host" }
-oscar-bluetooth-control = { path = "../../user/bluetooth-control" }
+oscar-bluetooth-control = { path = "../bluetooth-control" }
 
 [dev-dependencies]
 qca-bt = { path = "../../../driver/qca-bt", features = ["fake"] }

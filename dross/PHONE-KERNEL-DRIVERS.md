@@ -138,7 +138,7 @@ detection.
 
 | Step | State |
 |---|---|
-| 0. Homes | Not started |
+| 0. Homes | Done |
 | 1. Slider pins | Not started |
 | 2. PMIC keys and vibration | Not started |
 | 3. Bluetooth UART | Not started |

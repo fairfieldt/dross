@@ -47,7 +47,7 @@ after-session = [
 ]
 end = ["{end}"]
 
-# Bluetooth's owner (phone/btcheck/src/btd.rs): off until something asks for power.
+# Bluetooth's owner (user/phone-btd): off until something asks for power.
 [features.bluetooth]
 channels = ["channel btadmin", "channel btdone"]
 broker = "@btadmin=admin/bluetooth"
