@@ -4,6 +4,10 @@
 //! that accepts only the requesting function, so a device can raise only the vectors allocated to it. Without
 //! remapping (the Mac Pro) the address names the CPU directly, and the MSI window reservation plus vector
 //! hardening (interrupts.rs) are what limit a device.
+//!
+//! Wired lines (GSIs, `IRQ_BIND`) go through the I/O APICs (ioapic.rs) to a vector on the chosen CPU. A
+//! level-triggered line is masked when it fires and unmasked by `IRQ_ACK`, after the driver has served its device;
+//! an edge-triggered one stays unmasked. The last handle masks the line and frees its vector.
 
 use alloc::sync::Arc;
 use dross_abi::Error;
@@ -12,13 +16,20 @@ use spin::Mutex;
 use crate::cpu::{self, MAX_CPUS};
 use crate::ipc::Notification;
 
-/// Whether `IRQ_BIND` and `IRQ_ACK` have wired lines to work on: x86 devices interrupt through MSI.
-pub const WIRED: bool = false;
+/// Whether `IRQ_BIND` and `IRQ_ACK` have wired lines to work on: the I/O APICs' GSIs.
+pub const WIRED: bool = true;
+/// The resource kind `IRQ_BIND` takes: on x86 a GSI range (`resource/gsi`); `resource/irq` counts MSIs.
+pub const WIRED_KIND: crate::resource::Kind = crate::resource::Kind::Gsi;
+
+/// IRQ_BIND's flags on x86 (dross_abi::irq): GIVEN says LEVEL and ACTIVE_LOW are how the line signals; without
+/// it, the firmware's (ioapic::default_trigger).
+use dross_abi::irq::{ACTIVE_LOW as FLAG_ACTIVE_LOW, GIVEN as FLAG_GIVEN, LEVEL as FLAG_LEVEL};
 
 pub const FIRST_VECTOR: u8 = 0x40;
 pub const LAST_VECTOR: u8 = 0xdf;
 
-type Slot = Option<(Arc<Notification>, u64)>;
+/// A vector's owner: its notification and bits, and the GSI to mask when it fires (a level-triggered line).
+type Slot = Option<(Arc<Notification>, u64, Option<u32>)>;
 static TABLES: [Mutex<[Slot; 256]>; MAX_CPUS] = [const { Mutex::new([const { None }; 256]) }; MAX_CPUS];
 
 pub struct Interrupt {
@@ -26,6 +37,8 @@ pub struct Interrupt {
     vector: u8,
     /// Requester and index of the remapping entry, when the IOMMU remaps interrupts.
     remap: Option<(u16, u16)>,
+    /// The GSI of a wired line, and whether it is level-triggered.
+    wired: Option<(u32, bool)>,
     pub msi_address: u64,
     pub msi_data: u32,
 }
@@ -44,13 +57,14 @@ impl Interrupt {
         let v = {
             let mut t = TABLES[cpu_index as usize].lock();
             let v = (FIRST_VECTOR..=LAST_VECTOR).find(|&v| t[v as usize].is_none()).ok_or(Error::NoResources)?;
-            t[v as usize] = Some((notification, bits));
+            t[v as usize] = Some((notification, bits, None));
             v
         };
         let mut irq = Interrupt {
             cpu: cpu_index,
             vector: v,
             remap: None,
+            wired: None,
             // Fixed delivery, physical destination, edge.
             msi_address: 0xfee0_0000 | (pc.hw_id as u64) << 12,
             msi_data: v as u32,
@@ -68,21 +82,73 @@ impl Interrupt {
 }
 
 impl Interrupt {
-    /// Never called: `WIRED` is false.
-    pub fn bind(_: u32, _: u32, _: Arc<Notification>, _: u64) -> Result<Interrupt, Error> {
-        Err(Error::NotSupported)
+    /// GSI `gsi` on CPU `cpu_index`, signalling `bits` on `notification`. `flags`: FLAG_*. Busy if the line is bound.
+    pub fn bind(gsi: u32, cpu_index: u32, notification: Arc<Notification>, bits: u64, flags: u64) -> Result<Interrupt, Error> {
+        if flags & !(FLAG_GIVEN | FLAG_LEVEL | FLAG_ACTIVE_LOW) != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        let trigger = if flags & FLAG_GIVEN != 0 {
+            crate::ioapic::Trigger { level: flags & FLAG_LEVEL != 0, active_low: flags & FLAG_ACTIVE_LOW != 0 }
+        } else {
+            crate::ioapic::default_trigger(gsi)
+        };
+        let (ioapic, _) = crate::ioapic::locate(gsi)?;
+        let pc = cpu::get(cpu_index as usize).ok_or(Error::InvalidArgs)?;
+        {
+            let mut bound = BOUND.lock();
+            if bound.contains(&gsi) {
+                return Err(Error::Busy);
+            }
+            bound.push(gsi);
+        }
+        let v = {
+            let mut t = TABLES[cpu_index as usize].lock();
+            let Some(v) = (FIRST_VECTOR..=LAST_VECTOR).find(|&v| t[v as usize].is_none()) else {
+                BOUND.lock().retain(|&g| g != gsi);
+                return Err(Error::NoResources);
+            };
+            t[v as usize] = Some((notification, bits, trigger.level.then_some(gsi)));
+            v
+        };
+        // From here, dropping `irq` frees the vector, the remapping entry and the line.
+        let mut irq = Interrupt { cpu: cpu_index, vector: v, remap: None, wired: Some((gsi, trigger.level)), msi_address: 0, msi_data: 0 };
+        let route = match crate::iommu::ioapic_source(ioapic) {
+            Some(source) => {
+                let index = crate::iommu::remap_ioapic(source, pc.hw_id, v, trigger.level)?;
+                irq.remap = Some((source, index));
+                crate::ioapic::Route::Remapped { index, vector: v }
+            }
+            None => crate::ioapic::Route::Direct { apic_id: pc.hw_id, vector: v },
+        };
+        crate::ioapic::route(gsi, route, trigger)?;
+        crate::ioapic::unmask(gsi);
+        Ok(irq)
     }
-    /// Never called: `WIRED` is false.
-    pub fn ack(&self) {}
+    /// The driver has served the device: a level-triggered line may fire again.
+    pub fn ack(&self) {
+        if let Some((gsi, true)) = self.wired {
+            crate::ioapic::unmask(gsi);
+        }
+    }
 }
+
+/// GSIs with a binding: one owner per line.
+static BOUND: Mutex<alloc::vec::Vec<u32>> = Mutex::new(alloc::vec::Vec::new());
 
 impl Drop for Interrupt {
     fn drop(&mut self) {
+        // The line is masked before its vector or remapping entry can go to anyone else.
+        if let Some((gsi, _)) = self.wired {
+            crate::ioapic::release(gsi);
+        }
         // The device must lose the vector before another owner can get it.
         if let Some((bdf, index)) = self.remap {
             crate::iommu::unmap_msi(bdf, index);
         }
         TABLES[self.cpu as usize].lock()[self.vector as usize] = None;
+        if let Some((gsi, _)) = self.wired {
+            BOUND.lock().retain(|&g| g != gsi);
+        }
     }
 }
 
@@ -90,7 +156,11 @@ impl Drop for Interrupt {
 pub fn dispatch(vector: u8) -> bool {
     let slot = TABLES[cpu::this().index as usize].lock()[vector as usize].clone();
     match slot {
-        Some((n, bits)) => {
+        Some((n, bits, level)) => {
+            // A level-triggered line stays masked until IRQ_ACK, so it can't fire again while asserted.
+            if let Some(gsi) = level {
+                crate::ioapic::fired_level(gsi);
+            }
             n.signal(bits);
             true
         }
