@@ -16,7 +16,8 @@
 #   runs      native: a Dross program; linux: a Linux program, under the compatibility layer
 #   size      the window the launcher asks for
 #   reach     what the launcher gives it: files, source, assets, network, datagram, gpu, linux, audio, location,
-#             microphone, camera, folder (its data folder)
+#             microphone, camera, bluetooth, wifi, settings, resources (the shared read-only files: fonts, CA roots,
+#             word lists), folder (its data folder)
 #   helpers   other programs it starts, which ship with it
 #   needs     capabilities it can't run without
 #   uses      capabilities it uses when the platform has them, and what it does without
@@ -44,14 +45,14 @@ name = "Terminal"
 program = "oscar-term"
 runs = "linux"
 size = "760x500"
-reach = []
+reach = ["resources"]
 
 [apps.notepad]
 name = "Notepad"
 program = "oscar-notepad"
 runs = "native"
 size = "560x420"
-reach = ["files"]
+reach = ["files", "resources"]
 uses = { files = "edits without saving" }
 
 [apps.scrawl]
@@ -59,16 +60,15 @@ name = "Scrawl"
 program = "oscar-scrawl"
 runs = "native"
 size = "800x600"
-reach = ["files"]
+reach = ["files", "resources"]
 uses = { files = "edits without saving" }
-grants = { "file/en-words.txt" = { module = "en-words.txt", file = "desktop/scrawl/data/en-words.txt" } }
 
 [apps.recorder]
 name = "Recorder"
 program = "oscar-recorder"
 runs = "native"
 size = "320x132"
-reach = ["files", "microphone"]
+reach = ["files", "microphone", "resources"]
 uses = { microphone = "says No microphone.", files = "keeps no recordings" }
 
 [apps.six]
@@ -76,7 +76,7 @@ name = "Six"
 program = "oscar-six"
 runs = "native"
 size = "900x640"
-reach = ["source", "linux"]
+reach = ["source", "linux", "resources"]
 helpers = ["six-run"]
 uses = { files = "opens no project" }
 
@@ -85,7 +85,7 @@ name = "Oscar"
 program = "oscar-chat-gui"
 runs = "native"
 size = "520x400"
-reach = ["network"]
+reach = ["network", "resources"]
 uses = { network = "says it can't reach the server" }
 
 [apps.lichess]
@@ -93,27 +93,24 @@ name = "Lichess"
 program = "oscar-lichess"
 runs = "native"
 size = "720x800"
-reach = ["network"]
+reach = ["network", "resources"]
 uses = { network = "says it can't reach lichess.org" }
-grants = { ca = { module = "lichess-ca", file = "desktop/lichess/ca/roots.pem" } }
 
 [apps.webb3]
 name = "webb3"
 program = "oscar-webb3"
 runs = "native"
 size = "960x680"
-reach = ["files", "network"]
+reach = ["files", "network", "resources"]
 uses = { network = "says it can't reach the server", files = "keeps no drafts" }
-grants = { ca = { module = "webb3-ca", file = "desktop/webb3/ca/roots.pem" } }
 
 [apps.rag]
 name = "Rag"
 program = "oscar-rag"
 runs = "native"
 size = "960x680"
-reach = ["files", "network"]
+reach = ["files", "network", "resources"]
 uses = { network = "says it can't reach the server (rd.tdf.sh is on the tailnet)", files = "keeps nothing between runs" }
-grants = { ca = { module = "webb3-ca", file = "desktop/webb3/ca/roots.pem" } }
 values = { rag = "rd.tdf.sh" }
 
 [apps.python]
@@ -121,7 +118,7 @@ name = "Python"
 program = "oscar-python"
 runs = "native"
 size = "640x400"
-reach = ["files"]
+reach = ["files", "resources"]
 helpers = ["oscar-terminal"]
 uses = { files = "runs without saving" }
 
@@ -130,14 +127,14 @@ name = "Every Control"
 program = "oscar-controls"
 runs = "native"
 size = "640x520"
-reach = []
+reach = ["resources"]
 
 [apps.gps]
 name = "GPS"
 program = "oscar-gps"
 runs = "native"
 size = "340x300"
-reach = ["location"]
+reach = ["location", "resources"]
 uses = { location = "says there is no receiver" }
 
 [apps.settings]
@@ -145,14 +142,14 @@ name = "Settings"
 program = "oscar-settings"
 runs = "native"
 size = "720x480"
-reach = ["bluetooth", "wifi", "settings"]
+reach = ["bluetooth", "wifi", "settings", "resources"]
 
 [apps.camera]
 name = "Camera"
 program = "oscar-camera-view"
 runs = "native"
 size = "640x400"
-reach = ["camera"]
+reach = ["camera", "resources"]
 uses = { camera = "says there is no camera" }
 
 [apps.doom]
@@ -205,6 +202,14 @@ runs = "native"
 listed = false
 uses = { network = "shows no network icon", audio = "shows no volume" }
 
+# The shared read-only files apps reach as `resources`: the image's fonts, the one bundle of CA roots
+# (desktop/resources/ca/roots.pem) and Scrawl's word list. Each program maps the same pages.
+[apps.resources]
+name = "Resource service"
+program = "oscar-resourced"
+runs = "native"
+listed = false
+
 # The one keeper of the desktop's settings (desktop/settings/DESIGN.md 7): Settings, the tray and the launcher change
 # them through it, and it gives each to its owner.
 [apps.settingsd]
@@ -217,14 +222,9 @@ uses = { files = "keeps no settings", audio = "keeps no volume" }
 
 # What still reads data outside the file service, and why. Each goes when its app reads its folder instead.
 [transitional]
-scrawl = "Its word list is a boot-image Memory grant (file/en-words.txt); it moves to a read-only resource service."
-webb3 = "Its CA roots are a boot-image Memory grant (ca); they move to a read-only resource service."
-lichess = "Its CA roots are a boot-image Memory grant (ca); they move to a read-only resource service."
-rag = "Its CA roots (webb3's) are a boot-image Memory grant (ca); they move to a read-only resource service."
 browser = "Its CA roots and fonts are checked boot-image Memory grants; they move to a read-only resource service."
 doom = "Linux Doom reads the IWAD at /freedoom1.wad in the Linux root (%iwad), not from Doom/ in the user's files."
 quake-wgpu = "Its paks come through the `assets` service from a separate root (x86 /quake, the Unmatched's quake-assets disk)."
-fonts = "The launcher gives every app the system fonts as boot-image Memory (file/NAME)."
 
 # Programs a platform ships in an app's place, recorded in that platform's exception.
 [substitutes.oscar-quakegl]

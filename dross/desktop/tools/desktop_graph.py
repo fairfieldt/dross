@@ -65,6 +65,11 @@ PROGRAMS_PACK = 'launcher-programs.pack'
 PACK_WORDS = f'@module/{PROGRAMS_PACK}=programs-pack'
 FONTS_PACK = 'usr/share/fonts/fonts.pack'
 FONTS_GRANT = f'@/{FONTS_PACK}=fonts-pack'
+# The resource service's files besides the fonts (oscar_resources): the one bundle of CA roots and Scrawl's word list,
+# as one pack in the root, or a module where there is no root (the phones).
+RESOURCES_PACK = 'usr/share/dross/resources.pack'
+RESOURCES_GRANT = f'@/{RESOURCES_PACK}=pack'
+RESOURCES = {'ca/roots.pem': 'desktop/resources/ca/roots.pem', 'words/en.txt': 'desktop/scrawl/data/en-words.txt'}
 
 
 def pack(files):
@@ -129,6 +134,11 @@ def launcher_packs(name, modules, inputs=(), catalog=None):
     # The pack goes through the boot loader with the rest of the bundle, so it holds only what each program loads.
     modules[PROGRAMS_PACK] = pack({name: packed_program(data) for name, data in sorted(programs.items())})
     return modules
+
+
+def resources_pack():
+    """The resource service's files (RESOURCES) as one pack, for RESOURCES_PACK."""
+    return pack({name: (app_catalog.DROSS / path).read_bytes() for name, path in RESOURCES.items()})
 
 
 def fonts_pack():
@@ -321,9 +331,10 @@ def record(name, inputs=(), features=(), data=None):
                         'files': '/disk' + files, 'programs': '/disk' + programs}, indent=2) + '\n').encode()
 
 
-def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), values=None, start='terminal', tailscale=True,
+def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT, features=(), inputs=(), values=None, start='terminal', tailscale=True,
               launcher_extra='', catalog=None, grant_prefix='@module/', read_only=False, packs=False, without=()):
-    """The platform's init.conf. `fonts` are the launcher's and tray's font grants (the root's fonts pack); `values` fill {NAME} in the
+    """The platform's init.conf. `fonts` are the font grants of the launcher, the tray and the resource service (the
+    root's fonts pack); `resources` the resource service's pack (resources_pack); `values` fill {NAME} in the
     platform's lines (an address, say); `launcher_extra` is what the image adds for build inputs (the browser's
     checked assets)."""
     data = platform_data(name)
@@ -344,7 +355,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
     # The programs come in the launcher's pack (launcher_packs), unless a builder gives them one by one.
     apps = joined('@module/apps.conf=apps', PACK_WORDS if packs else
                   ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
-    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network,net/resolve:resolver,desktop/settings:settings').replace(' ', ',')
+    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network,net/resolve:resolver,desktop/settings:settings,desktop/resources:resources').replace(' ', ',')
     tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network,desktop/settings:settings').replace(' ', ',')
     # settingsd's own view: its private store, the user's files (for the one-time import) and the owners it reaches
     # through the broker.
@@ -359,11 +370,12 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
     key_kind, key_path = data.get('ssh-hostkey', 'openssh:/etc/test-hostkey').split(':', 1)
     conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel fsready', 'channel netready',
             'channel netadmin', *(['channel tray', 'channel trayview'] if tray else []), 'channel settings', 'channel settingsadmin',
-            'channel settingsview', *lines(selected, 'channels', values),
+            'channel settingsview', 'channel resourcesadmin', *lines(selected, 'channels', values),
             'mount root /disk', 'netservice netservice',
             joined('broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop', f'%rules/desktop={rules}',
                    f'@trayview=view/tray %rules/tray={tray_rules}' if tray else '', '@settingsadmin=admin/settings',
-                   f'@settingsview=view/settingsd %rules/settingsd={settingsd_rules}', words(selected, 'broker', values)),
+                   f'@settingsview=view/settingsd %rules/settingsd={settingsd_rules}', '@resourcesadmin=admin/resources',
+                   words(selected, 'broker', values)),
             *lines(selected, 'drivers', values),
             # The disk's blocks: a block device's channel (`disk`), or a service a platform's storage owner registers.
             overriding(joined('native fsd', data.get('disk', '@disk=block'), '@root=service @fsadmin=services @fsready=ready',
@@ -397,6 +409,9 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
         conf += ['start /bin/busybox sh /etc/tailscale.sh']
     conf += lines(selected, 'late', values)
     conf += [
+        # The shared read-only files apps reach as `resources` (oscar_resources): fonts, CA roots, word lists. Restarted
+        # by init; its clients connect again through their views.
+        joined('service oscar-resourced @resourcesadmin=admin', resources, fonts),
         # The one keeper of the desktop's settings (desktop/settings/DESIGN.md 7). Before the session, which takes the
         # other end of `settings`; a shipped build replaces it on the running machine.
         joined(f'service oscar-settingsd %shipped=/oscar/bin/{version}/oscar-settingsd', image_time,

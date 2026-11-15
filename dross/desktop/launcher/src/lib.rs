@@ -59,11 +59,13 @@ pub enum Reach {
     Wifi,
     /// The desktop's settings (settingsd), as `settings`: read and change them, and the permission lines.
     Settings,
+    /// The shared read-only files (oscar-resourced), as `resources`: the fonts, the CA roots, Scrawl's word list.
+    Resources,
 }
 
 /// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
 /// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `audio`, `microphone`, `location`, `camera`, `bluetooth`,
-/// `wifi`, `settings`, `folder:NAME`, any together, or `-` for nothing. `folder:NAME` is one folder at the root of the user's files, made if missing,
+/// `wifi`, `settings`, `resources`, `folder:NAME`, any together, or `-` for nothing. `folder:NAME` is one folder at the root of the user's files, made if missing,
 /// passed alone as `files`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
@@ -117,6 +119,7 @@ fn reach(word: &str) -> Option<(Vec<Reach>, Option<String>)> {
             "bluetooth" => Reach::Bluetooth,
             "wifi" => Reach::Wifi,
             "settings" => Reach::Settings,
+            "resources" => Reach::Resources,
             _ => return None,
         };
         if reach.contains(&one) {

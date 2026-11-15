@@ -52,16 +52,18 @@ The data goes in the same way everywhere:
 
 A launcher entry reaches its folder as `folder:NAME` (task #2056's launcher): that folder alone, created if missing.
 
+Files every app shares read-only come from the resource service, `oscar-resourced`, which init runs on every platform:
+the fonts, the one bundle of CA roots (`resources/ca/roots.pem`, Mozilla's, refreshed with `resources/ca/update.py`) and
+Scrawl's word list. An app reaches it as `resources`; each file is one read-only memory, so every app maps the same
+pages. A restarted service is found again through the app's view of it.
+
 These still read data another way, under `[transitional]` in the catalog. The list may only shrink:
 
 | What | How it reads data now |
 | --- | --- |
 | Quake wgpu | The `assets` service, from a separate root (x86 `/quake`, the Unmatched's quake-assets disk) |
 | Doom | The IWAD at `/freedoom1.wad` in the Linux root |
-| Scrawl | Its word list as boot-image Memory |
-| webb3, Lichess, Rag | Their CA roots as boot-image Memory |
 | Browser | Its CA roots and fonts as checked boot-image Memory |
-| Every app | The system fonts, from the launcher as boot-image Memory |
 
 ## The data disk
 
@@ -120,6 +122,7 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Quake wgpu (`oscar-quake-session`) | native | native | native | no | no | no |
 | Browser (`oscar-browser-window`) | no | no | no | with `--browser` | native | no |
 | Tray (`oscar-tray`) | native | native | no | native | native | no |
+| Resource service (`oscar-resourced`) | native | native | native | native | native | native |
 | Settings service (`oscar-settingsd`) | native | native | no | native | native | native |
 
 ## Before the catalog

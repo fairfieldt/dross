@@ -28,7 +28,7 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
            the microphones, the camera, the display service, and the Servo browser. --quake-data DIR (pak0.pak); --browser ELF
            (default desktop/browser/target/m2/oscar-browser-window, where desktop/browser/tools/build-m2.py --bin
            oscar-browser-window leaves it) and
-           --browser-roots PEM (default /etc/ssl/cert.pem): the build fails without them. ARGS go to
+           --browser-roots PEM (default desktop/resources/ca/roots.pem, every app's): the build fails without them. ARGS go to
            aarch64/apple/desktop.py (--address IP/PREFIX --gateway IP, its storage options, --dcp-settings SETTINGS
            for the display service, its checks such as --mic-check [MS], --wifi-check, --camera-check); --gpu-check runs
            oscar-vkcheck at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake);
@@ -395,7 +395,7 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     }
     // Every hallow image carries the whole catalog: the browser too, or no image.
     let browser = b.o.browser.clone().unwrap_or_else(|| b.root.join("desktop/browser/target/m2/oscar-browser-window"));
-    let roots = b.o.browser_roots.clone().unwrap_or_else(|| PathBuf::from("/etc/ssl/cert.pem"));
+    let roots = b.o.browser_roots.clone().unwrap_or_else(|| b.root.join("desktop/resources/ca/roots.pem"));
     if !browser.is_file() {
         return Err(format!("hallow images carry the whole catalog, and there is no browser at {}: build it with \
             python3 desktop/browser/tools/build-m2.py --bin oscar-browser-window --out NEW_DIR (it leaves it there), \

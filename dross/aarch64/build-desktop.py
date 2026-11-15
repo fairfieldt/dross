@@ -171,11 +171,13 @@ def main():
         for name in ['freedoom1.wad', 'COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
             archive.add(ROOT / 'desktop/target/freedoom' / name,
                         arcname=name if name.endswith('.wad') else 'usr/share/licenses/freedoom/' + name)
-        # The fonts, once: one pack the launcher and the tray are given.
-        fonts = desktop_graph.fonts_pack()
-        entry = tarfile.TarInfo(desktop_graph.FONTS_PACK)
-        entry.mode, entry.size = 0o644, len(fonts)
-        archive.addfile(entry, io.BytesIO(fonts))
+        # The fonts, once: one pack the resource service, the launcher and the tray are given; and the resource
+        # service's other files, the CA roots and the word list.
+        for path, data in [(desktop_graph.FONTS_PACK, desktop_graph.fonts_pack()),
+                           (desktop_graph.RESOURCES_PACK, desktop_graph.resources_pack())]:
+            entry = tarfile.TarInfo(path)
+            entry.mode, entry.size = 0o644, len(data)
+            archive.addfile(entry, io.BytesIO(data))
         archive.add(mesa / 'usr/lib', arcname='usr/lib',
                     filter=lambda member: None if git_manifest and member.name in git_manifest['files'] and not member.isdir() else member)
         if git_archive:
