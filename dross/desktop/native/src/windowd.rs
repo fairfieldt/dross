@@ -1311,6 +1311,7 @@ fn run_common(
             for down in [true, false] {
                 queue(&mut connections, server.input(Input::Pointer { x, y, down }));
             }
+            report_activity(activity, &mut activity_sent);
         }
         if let Some((channel, 4)) = asked
             && bytes[..4] == *SCREENSHOT
