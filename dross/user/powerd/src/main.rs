@@ -11,7 +11,7 @@ use dross_rt::{
     owned::OwnedHandle,
     println, sys,
 };
-use powerd::{apple::StateSource, events::Input, provider::Provider, service::Service, suspend::Participants as _};
+use powerd::{apple::StateSource, events::Input, provider::Provider, service::Service, source::Source, suspend::Participants as _};
 
 /// Suspend participants: bootstrap channels named `participant/NAME`, in launch order.
 struct Participants(alloc::vec::Vec<Handle>);
@@ -46,7 +46,13 @@ fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("power bootstrap");
     // Under an init `service` line, a stop request ends this run and init starts the next with the same grants.
     let supervision = dross_rt::service::Service::from(&b);
-    let mut source = StateSource::new(b.handle("smc").expect("restricted SMC state channel"));
+    // The battery: the SMC owner's readings (hallow), or the PMIC's through its read-only grants (the phones).
+    let mut source: alloc::boxed::Box<dyn Source> = match b.handle("smc") {
+        Some(smc) => alloc::boxed::Box::new(StateSource::new(smc)),
+        None => alloc::boxed::Box::new(powerd::qcom::PmicSource::new(
+            powerd::qcom::Pmic::from_bootstrap(&b).expect("a battery source: the SMC owner's channel or the PMIC's grants"),
+        )),
+    };
     let mut service = Service::new();
     // With nothing pending, the loop waits here for a message or its next battery query.
     let wake = sys::notify_create().expect("power wake");

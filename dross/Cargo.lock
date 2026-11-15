@@ -770,6 +770,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pmi8998-battery"
+version = "0.1.0"
+
+[[package]]
 name = "pmm"
 version = "0.1.0"
 
@@ -779,6 +783,7 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "pmi8998-battery",
 ]
 
 [[package]]
