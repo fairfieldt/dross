@@ -14,8 +14,8 @@ dross_rt::main!(main);
 const SECOND: u64 = 1_000_000_000;
 const A: [u8; 4] = [192, 0, 2, 1];
 const B: [u8; 4] = [192, 0, 2, 2];
-/// The replies one socket holds before it drops more: native's `MAX_DATAGRAMS`.
-const QUEUE: usize = 16;
+/// The replies one socket holds before it drops more.
+const QUEUE: usize = oscar_netstack3_native::datagrams::MAX_DATAGRAMS;
 fn config(index: u8) -> Config {
     Config {
         mac: [2, 0, 0, 0, 0, index],

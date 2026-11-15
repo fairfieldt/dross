@@ -132,7 +132,7 @@ pub fn left_unchanged(op: Option<u32>, reply: Option<&Message>) -> bool {
     let status = reply
         .and_then(|m| m.bytes().get(..8))
         .map(|b| i64::from_le_bytes(b.try_into().unwrap()));
-    matches!(op, Some(4 | 5 | 6 | 12 | 13 | 17)) && status == Some(-11)
+    matches!(op, Some(4 | 5 | 6 | 12 | 13 | 17 | 19 | 20)) && status == Some(-11)
 }
 /// A socket's state as its client's kernel sees it, on its channel.
 pub fn publish(c: &mut Connection) {
@@ -317,6 +317,93 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                 response.truncate_bytes(24 + read.copied);
                 response.bytes_mut()[..8].copy_from_slice(&(read.copied as i64).to_le_bytes());
                 response.bytes_mut()[8..24].copy_from_slice(&sockaddr(sender));
+                return Ok(Some(response));
+            }
+            // send many (19): a count, then each datagram as its address, its length and its bytes. How many went; a
+            // failure after the first ends the run, as sendmmsg's does.
+            19 => {
+                if arg.len() < 4 || !matches!(c.role, Role::Legacy(Phase::DatagramNew | Phase::Datagram)) {
+                    return Err(NetError::Invalid);
+                }
+                if matches!(c.role, Role::Legacy(Phase::DatagramNew)) {
+                    d.engine.udp_bind(c.socket, IpEndpoint::V4(Endpoint { address: [0; 4], port: 0 }))?;
+                    c.role = Role::Legacy(Phase::Datagram);
+                }
+                let count = u32::from_le_bytes(arg[..4].try_into().unwrap());
+                let mut rest = &arg[4..];
+                let mut sent = 0i64;
+                for _ in 0..count {
+                    if rest.len() < 20 {
+                        return Err(NetError::Invalid);
+                    }
+                    let length = u32::from_le_bytes(rest[16..20].try_into().unwrap()) as usize;
+                    let Some(bytes) = rest.get(20..20 + length) else { return Err(NetError::Invalid) };
+                    let send = |d: &mut Daemon| {
+                        endpoint(&rest[..16]).and_then(|to| d.engine.send_to(c.socket, bytes, Some(IpEndpoint::V4(to))))
+                    };
+                    let mut result = send(d);
+                    if sent > 0 && matches!(result, Err(NetError::WouldBlock)) {
+                        // One to this machine waits for the last to be delivered, as the loop would between requests.
+                        d.engine.pump(sys::clock());
+                        result = send(d);
+                    }
+                    match result {
+                        Ok(_) => sent += 1,
+                        Err(e) if sent == 0 => return Err(e),
+                        Err(_) => break,
+                    }
+                    rest = &rest[20 + length..];
+                }
+                scalar.bytes_mut()[..8].copy_from_slice(&sent.to_le_bytes());
+            }
+            // receive many (20): up to a count of datagrams, each cut to a maximum, as many as one reply holds. The count,
+            // then each as its sender's address, the bytes copied, its whole length, and the bytes.
+            20 => {
+                if arg.len() != 8 {
+                    return Err(NetError::Invalid);
+                }
+                if !matches!(c.role, Role::Legacy(Phase::Datagram)) {
+                    return Err(NetError::WouldBlock);
+                }
+                let want = u32::from_le_bytes(arg[..4].try_into().unwrap()).clamp(1, 1024);
+                let each = (u32::from_le_bytes(arg[4..].try_into().unwrap()) as usize).min(MAX_IO);
+                let mut response = message_with_space(8 + 24 + MAX_IO).map_err(|_| NetError::NoResources)?;
+                let mut at = 8;
+                let mut count = 0u32;
+                while count < want {
+                    let room = response.bytes().len() - at - 24;
+                    if count > 0 {
+                        // Only whole datagrams after the first, cut to `each` as asked, never by the reply's end.
+                        let mut none = [0u8; 0];
+                        match d.engine.recv_from(c.socket, &mut none, true) {
+                            Ok(next) if next.original_len.min(each) <= room => {}
+                            _ => break,
+                        }
+                    }
+                    let out = &mut response.bytes_mut()[at + 24..at + 24 + each.min(room)];
+                    let read = match d.engine.recv_from(c.socket, out, false) {
+                        Ok(read) => read,
+                        Err(e) if count == 0 => return Err(e),
+                        Err(_) => break,
+                    };
+                    let IpEndpoint::V4(sender) = read.sender else {
+                        if count == 0 {
+                            return Err(NetError::Unsupported);
+                        }
+                        break;
+                    };
+                    let header = &mut response.bytes_mut()[at..at + 24];
+                    header[..16].copy_from_slice(&sockaddr(sender));
+                    header[16..20].copy_from_slice(&(read.copied as u32).to_le_bytes());
+                    header[20..24].copy_from_slice(&(read.original_len as u32).to_le_bytes());
+                    at += 24 + read.copied;
+                    count += 1;
+                    if response.bytes().len() - at < 24 {
+                        break;
+                    }
+                }
+                response.truncate_bytes(at);
+                response.bytes_mut()[..8].copy_from_slice(&i64::from(count).to_le_bytes());
                 return Ok(Some(response));
             }
             1 => {

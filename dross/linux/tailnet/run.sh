@@ -182,6 +182,6 @@ if [ "$client" = dross ]; then
     held "native fetch after a reboot" "$tag-reboot.log" 'netcheck: fetched 200 1048576 bytes'
 fi
 grep -a -h -E 'SBX RESULT' "$c" "$p" | sed -E 's/^.*SBX RESULT/RESULT/' | cut -c1-140
-grep -a -h -E 'TAILNET-(PING round-trip|CURL|IPERF-[A-Z]+ .*(sender|receiver))' "$c" | sed -E 's/^.*TAILNET-/RESULT /' | cut -c1-140
+grep -a -h -E 'TAILNET-(PING round-trip|CURL|(IPERF|LINK)-[A-Z]+ .*(sender|receiver)|(IPERF|LINK)-[A-Z]+-CPU)' "$c" | sed -E 's/^.*TAILNET-/RESULT /' | cut -c1-140
 echo "$tag: $failed failed in ${took}s"
 exit "$failed"

@@ -37,6 +37,8 @@ little endian, port in network order, four IPv4 bytes, eight reserved bytes.
 | 16, get TCP option | u32 option | The value |
 | 17, ICMP echo receive from | u32 maximum bytes, u32 peek boolean | Count, sender's address, the local address the reply was sent to, bytes; the rest of a longer reply is lost |
 | 18, TCP info | Empty | 0, then the 56-byte record below; EOPNOTSUPP on a UDP or ICMP socket |
+| 19, UDP send many | u32 count, then each datagram as its address, u32 length and bytes | How many were sent; an error only if none was. Binds first as 12 does |
+| 20, UDP receive many | u32 most datagrams, u32 maximum bytes each | Count, then each datagram as sender's address, u32 bytes copied, u32 whole length, bytes; as many whole ones as fit in one reply |
 
 TCP options 15 and 16 name: 0 keepalive enabled, 1 keepalive idle seconds,
 2 keepalive interval seconds, 3 keepalive probe count, 4 Nagle disabled, 5 IPv4

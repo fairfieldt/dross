@@ -249,7 +249,7 @@ impl Socket {
         // What would let this go on: netd sets it before it answers, so "try again" and the bit agree.
         let wanted = match op {
             4 => SOCKET_READABLE | SOCKET_ERROR,
-            5 | 13 | 17 => SOCKET_READABLE | SOCKET_ERROR | SOCKET_HANGUP,
+            5 | 13 | 17 | 20 => SOCKET_READABLE | SOCKET_ERROR | SOCKET_HANGUP,
             _ => SOCKET_WRITABLE | SOCKET_ERROR | SOCKET_HANGUP,
         };
         loop {
@@ -784,6 +784,18 @@ fn many(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
     const MSG_WAITFORONE: u64 = 0x10000;
     const UIO_MAXIOV: u64 = 1024;
     let stride = super::super::abi::MSGHDR_BYTES as u64 + 8;
+    // An unconnected UDP socket's messages go to netd in one request each way (ONET 19 and 20), not one apiece.
+    let socket = get(p, a[0])?;
+    if socket.kind == Kind::Udp && socket.peer.lock().is_none() && a[3] & 2 == 0 {
+        let nonblocking = linux(p).files.get(a[0] as i32)?.nonblocking() || a[3] & MSG_DONTWAIT != 0;
+        if n == 307 {
+            return send_many(p, &socket, a[1], a[2].min(UIO_MAXIOV), stride, nonblocking);
+        }
+        // Linux's blocking recvmmsg waits for all of them unless MSG_WAITFORONE; that one stays below.
+        if a[4] == 0 && (nonblocking || a[3] & MSG_WAITFORONE != 0) {
+            return receive_many(p, &socket, a[1], a[2].min(UIO_MAXIOV), stride, nonblocking);
+        }
+    }
     let (each, deadline) = if n == 299 {
         let timeout = (a[4] != 0).then(|| read_timespec(p, a[4])).transpose()?;
         (47, timeout.map(|ns| time::now_ns().saturating_add(ns)))
@@ -805,6 +817,88 @@ fn many(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         }
     }
     Ok(done)
+}
+
+/// The most one ONET 19 request carries: netd's channel takes 64 KiB a message.
+const MANY_BYTES: usize = 60 * 1024;
+
+/// sendmmsg on an unconnected UDP socket: as many of the messages as fit in one ONET 19 request, which netd sends in
+/// turn. How many went, as sendmmsg says it.
+fn send_many(p: &Process, socket: &Socket, vec: u64, count: u64, stride: u64, nonblocking: bool) -> R {
+    let mut request = Vec::new();
+    request.extend_from_slice(&0u32.to_le_bytes());
+    let mut taken = 0u32;
+    for i in 0..count {
+        let bytes = read_user(p, vec + i * stride, super::super::abi::MSGHDR_BYTES as u64)?;
+        let header = super::super::abi::MessageHeader::decode(&bytes).ok_or(EINVAL)?;
+        if header.name == 0 {
+            // Unconnected: there is nowhere to send it.
+            if taken == 0 {
+                return Err(89);
+            }
+            break;
+        }
+        let mut to = address(p, header.name, header.name_len as u64)?;
+        if to[4..8] == [0; 4] {
+            to[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        }
+        let data = gather_at_most(p, &read_iov(p, header.iov, header.iov_len)?, MANY_BYTES as u64)?;
+        if taken > 0 && request.len() + 20 + data.len() > MANY_BYTES {
+            break;
+        }
+        request.extend_from_slice(&to);
+        request.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        request.extend_from_slice(&data);
+        taken += 1;
+    }
+    request[..4].copy_from_slice(&taken.to_le_bytes());
+    let reply = socket.retry(19, &request, nonblocking, &socket.write_timeout)?;
+    let sent = u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()).min(u64::from(taken));
+    // Each sent message's length, as sendmsg would have said it.
+    let mut rest = &request[4..];
+    for i in 0..sent {
+        let length = u32::from_le_bytes(rest[16..20].try_into().unwrap());
+        write_u32(p, vec + i * stride + super::super::abi::MSGHDR_BYTES as u64, length)?;
+        rest = &rest[20 + length as usize..];
+    }
+    Ok(sent)
+}
+
+/// recvmmsg on an unconnected UDP socket with no timeout: what netd has queued, up to `count`, in one ONET 20 request,
+/// waiting for the first unless nonblocking. Each message gets its sender and its bytes, cut to its buffers (MSG_TRUNC).
+fn receive_many(p: &Process, socket: &Socket, vec: u64, count: u64, stride: u64, nonblocking: bool) -> R {
+    let mut headers = Vec::new();
+    let mut each = 0;
+    for i in 0..count.min(64) {
+        let bytes = read_user(p, vec + i * stride, super::super::abi::MSGHDR_BYTES as u64)?;
+        let header = super::super::abi::MessageHeader::decode(&bytes).ok_or(EINVAL)?;
+        let iov = read_iov(p, header.iov, header.iov_len)?;
+        let capacity = iov.iter().try_fold(0u64, |sum, &(_, len)| sum.checked_add(len)).ok_or(EINVAL)?;
+        each = each.max(capacity);
+        headers.push((header, iov, capacity));
+    }
+    if headers.is_empty() {
+        return Ok(0);
+    }
+    let mut request = (headers.len() as u32).to_le_bytes().to_vec();
+    request.extend_from_slice(&(each.min(MANY_BYTES as u64) as u32).to_le_bytes());
+    let reply = socket.retry(20, &request, nonblocking, &socket.read_timeout)?;
+    let got = u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()).min(headers.len() as u64);
+    let mut rest = reply.bytes.get(8..).ok_or(5i64)?;
+    for (i, (header, iov, capacity)) in headers.iter().take(got as usize).enumerate() {
+        let message = vec + i as u64 * stride;
+        let from = rest.get(..16).ok_or(5i64)?;
+        let copied = u32::from_le_bytes(rest.get(16..20).ok_or(5i64)?.try_into().unwrap()) as usize;
+        let whole = u32::from_le_bytes(rest.get(20..24).ok_or(5i64)?.try_into().unwrap()) as u64;
+        let data = rest.get(24..24 + copied).ok_or(5i64)?;
+        address_out(p, header.name, message + 8, from)?;
+        write_user(p, message + 40, &0u64.to_le_bytes())?;
+        let taken = scatter(p, iov, &data[..data.len().min(*capacity as usize)])?;
+        write_user(p, message + 48, &(if whole > taken as u64 { 0x20u32 } else { 0 }).to_le_bytes())?;
+        write_u32(p, message + super::super::abi::MSGHDR_BYTES as u64, taken as u32)?;
+        rest = &rest[24 + copied..];
+    }
+    Ok(got)
 }
 
 impl Drop for Socket {
