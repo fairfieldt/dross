@@ -2232,14 +2232,17 @@ def catalog(image_dir, platform):
     run(desktop / 'fonts/fetch.sh')
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
         '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    import desktop_graph
     entries = app_catalog.image_entries(image_dir)
+    # The launcher's programs come in its pack (desktop_graph.launcher_packs); this launcher gets them one by one.
+    if desktop_graph.PROGRAMS_PACK in entries:
+        entries = {**desktop_graph.unpack(entries[desktop_graph.PROGRAMS_PACK]), **entries}
     shipped = app_catalog.platform(platform, {'browser'} if 'oscar-browser-window' in entries else ())
     modules = [(n, desktop / 'target/x86_64-unknown-none/release' / n) for n in ['oscar-windowd', 'oscar-session']]
     for name in sorted(shipped.programs | {'oscar-launcher', 'apps.conf'}):
         (destination / 'from-image' / name).write_bytes(entries[name])
         modules.append((name, destination / 'from-image' / name))
     modules += [(name, desktop / 'fonts' / name) for name in FONTS]
-    import desktop_graph
     (destination / 'resources.pack').write_bytes(desktop_graph.resources_pack())
     modules.append(('resources.pack', destination / 'resources.pack'))
     grants = ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs))
