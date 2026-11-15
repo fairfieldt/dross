@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use bt_host::{
     Address, AddressKind, ConnectConfig, Host, HostEvent, Peer,
     hci::PacketType,
+    hid::{self, Hid, Inputs, Outcome},
     host::{Config, DiscoveryConfig, Failure, FailureKind, State, Step},
     smp::Bond,
 };
@@ -30,6 +31,9 @@ pub trait Link {
 pub enum Notice {
     /// HCI start-up finished: versions and buffers as the controller reports them.
     Ready(bt_host::host::ControllerInfo),
+    /// A paired input device's boot reports are on (a keyboard's, a mouse's or both), or None: it has none this host
+    /// can read (report protocol only).
+    Input(Option<Inputs>),
     /// A discovery ended with this many LE and BR/EDR devices. `reports` counts its LE
     /// advertising reports, `rssi` their signal strength in bt-host's 5 dB bins, and
     /// `rssi_unavailable` the reports without one (see `bt_host::HostEvent::DiscoveryComplete`).
@@ -62,11 +66,41 @@ pub struct HostBackend<L: Link> {
     link_failed: bool,
     /// Paired devices with their keys (kept in memory; a platform may persist them).
     bonds: Vec<(Device, Bond)>,
+    /// The bonds changed since the platform last took them for its store.
+    bonds_changed: bool,
     pairing: Pairing,
     /// The connection being made, and why.
     procedure: Option<Procedure>,
     /// The device the link is up to.
     connected: Option<DeviceId>,
+    /// HID over GATT being set up on the link, then the reports it delivers.
+    hid: Option<Hid>,
+    inputs: Inputs,
+    input: Vec<Input>,
+    /// A wait for any paired keyboard or mouse to come back is under way (bt-host's accept-list connect).
+    returning: bool,
+    /// When the next such wait may start.
+    returning_at: u64,
+    /// Disconnected on purpose: not connected again until Connect.
+    held: Vec<DeviceId>,
+    /// A pairing or connection asked for while a wait was being cancelled: it starts when the host is free.
+    queued: Option<Procedure>,
+}
+
+/// Scanning while waiting for paired devices: 30 ms of every 160 ms, a fifth of the radio's time
+/// (E §7.8.12 units of 0.625 ms).
+const RETURN_SCAN_INTERVAL: u16 = 0x0100;
+const RETURN_SCAN_WINDOW: u16 = 0x0030;
+/// Each wait lasts this long and starts again at once; one the controller refuses is retried after
+/// `RETURN_RETRY_MS`.
+const RETURN_WAIT_MS: u32 = 30_000;
+const RETURN_RETRY_MS: u64 = 30_000;
+
+/// One report from a paired keyboard or mouse, in boot layout (HID 1.11 Appendix B).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Input {
+    Keyboard([u8; 8]),
+    Mouse { buttons: u8, dx: i32, dy: i32, wheel: i32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,9 +148,40 @@ impl<L: Link> HostBackend<L> {
             discovery: DiscoveryConfig::new(),
             link_failed: false,
             bonds: Vec::new(),
+            bonds_changed: false,
             pairing: Pairing::IDLE,
             procedure: None,
             connected: None,
+            hid: None,
+            inputs: Inputs::default(),
+            input: Vec::new(),
+            returning: false,
+            returning_at: 0,
+            held: Vec::new(),
+            queued: None,
+        }
+    }
+
+    /// The paired keyboards and mice to wait for: each by its identity address, with its IRK.
+    fn returners(&self) -> Vec<(Peer, Option<[u8; 16]>)> {
+        self.bonds
+            .iter()
+            .filter(|(d, _)| d.flags & flag::INPUT != 0 && d.id.transport == Transport::Le && !self.held.contains(&d.id))
+            .take(bt_host::host::MAX_ACCEPTED)
+            .map(|(d, b)| (b.identity.map_or(peer(d.id), |(kind, address)| Peer { kind, address }), b.irk))
+            .collect()
+    }
+    /// The paired device a connection that came from the accept list is to.
+    fn bonded(&self, p: Peer) -> Option<DeviceId> {
+        self.bonds
+            .iter()
+            .find(|(d, b)| b.identity == Some((p.kind, p.address)) || (d.id.address == p.address.0 && peer(d.id).kind == p.kind))
+            .map(|(d, _)| d.id)
+    }
+    /// Ends a wait for returning devices so the host can do what was asked.
+    fn stop_returning(&mut self, ms: u64) {
+        if self.returning {
+            let _ = self.host.cancel_connect(ms);
         }
     }
     /// Discoveries run with `config` instead of [`DiscoveryConfig::new`] (an active LE scan,
@@ -132,6 +197,60 @@ impl<L: Link> HostBackend<L> {
     pub fn notices(&mut self) -> Vec<Notice> {
         core::mem::take(&mut self.notices)
     }
+    /// Reports from the connected keyboard or mouse since the last call, oldest first.
+    pub fn input(&mut self) -> Vec<Input> {
+        core::mem::take(&mut self.input)
+    }
+
+    /// Sets up the connected device's boot reports if it is a paired input device.
+    fn start_hid(&mut self, ms: u64) {
+        let Some(id) = self.connected else { return };
+        if self.hid.is_some() || !self.bonds.iter().any(|(d, _)| d.id == id && d.flags & flag::INPUT != 0) {
+            return;
+        }
+        let mut hid = Hid::new();
+        let first = hid.request();
+        self.hid = Some(hid);
+        self.hid_send(ms, first);
+    }
+    fn hid_step(&mut self, ms: u64, outcome: Outcome) {
+        match outcome {
+            Outcome::Send => {
+                let next = self.hid.as_mut().and_then(Hid::request);
+                self.hid_send(ms, next);
+            }
+            Outcome::Ready(inputs) => {
+                self.hid = None;
+                self.inputs = inputs;
+                self.notices.push(Notice::Input(Some(inputs)));
+            }
+            Outcome::Unsupported | Outcome::Malformed => {
+                self.hid = None;
+                self.notices.push(Notice::Input(None));
+            }
+        }
+    }
+    fn hid_send(&mut self, ms: u64, request: Option<hid::Request>) {
+        let sent = match request {
+            Some(hid::Request::ReadByType { start, end }) => {
+                self.host.read_by_type(ms, start, end, bt_host::att::Uuid::Uuid16(hid::CHARACTERISTIC))
+            }
+            Some(hid::Request::FindInformation { start, end }) => self.host.find_information(ms, start, end),
+            Some(hid::Request::Write { handle, value }) => self.host.write(ms, handle, &value),
+            Some(hid::Request::WriteCommand { handle, value }) => {
+                let queued = self.host.write_command(handle, &value);
+                if queued.is_ok() {
+                    let outcome = self.hid.as_mut().map_or(Outcome::Malformed, Hid::sent);
+                    return self.hid_step(ms, outcome);
+                }
+                queued
+            }
+            None => Err(bt_host::Error::InvalidState),
+        };
+        if sent.is_err() {
+            self.hid_step(ms, Outcome::Unsupported);
+        }
+    }
     /// True while a procedure runs, so the owner polls sooner.
     pub fn busy(&self) -> bool {
         !self.link_failed && !matches!(self.host.state(), State::Ready | State::Connected)
@@ -145,6 +264,11 @@ impl<L: Link> HostBackend<L> {
     pub fn restore_bonds(&mut self, bonds: Vec<(Device, Bond)>) {
         self.bonds = bonds;
         self.bonds.truncate(MAX_PAIRED);
+        self.bonds_changed = false;
+    }
+    /// The bonds to store, once after each pairing or Forget; None if nothing changed since the last call.
+    pub fn changed_bonds(&mut self) -> Option<&[(Device, Bond)]> {
+        core::mem::take(&mut self.bonds_changed).then_some(&self.bonds[..])
     }
 
     fn pairing_ended(&mut self, state: PairingState) {
@@ -167,7 +291,7 @@ impl<L: Link> HostBackend<L> {
 
     fn on_event(&mut self, ms: u64, event: HostEvent) {
         match event {
-            HostEvent::Connected(_) => match self.procedure {
+            HostEvent::Connected(c) => match self.procedure {
                 Some(Procedure::Pair(id)) => {
                     self.connected = Some(id);
                     let mut random = [0u8; 20];
@@ -184,6 +308,19 @@ impl<L: Link> HostBackend<L> {
                     self.procedure = None;
                     match self.bonds.iter().find(|(d, _)| d.id == id).map(|(_, b)| b.clone()) {
                         Some(bond) => {
+                            let _ = self.host.encrypt(ms, &bond);
+                        }
+                        None => {
+                            let _ = self.host.disconnect(ms);
+                        }
+                    }
+                }
+                // A paired keyboard or mouse came back: encrypt with its key, then its reports start.
+                None if self.returning => {
+                    self.returning = false;
+                    match self.bonded(c.peer).and_then(|id| self.bonds.iter().find(|(d, _)| d.id == id).cloned()) {
+                        Some((device, bond)) => {
+                            self.connected = Some(device.id);
                             let _ = self.host.encrypt(ms, &bond);
                         }
                         None => {
@@ -215,7 +352,9 @@ impl<L: Link> HostBackend<L> {
                 self.bonds.retain(|(d, _)| d.id != id);
                 if self.bonds.len() < MAX_PAIRED {
                     self.bonds.push((device, bond));
+                    self.bonds_changed = true;
                     self.pairing_ended(PairingState::Paired);
+                    self.start_hid(ms);
                 } else {
                     self.pairing_ended(PairingState::Failed);
                 }
@@ -224,7 +363,47 @@ impl<L: Link> HostBackend<L> {
                 self.pairing_ended(PairingState::Failed);
                 let _ = self.host.disconnect(ms);
             }
-            HostEvent::Disconnected { .. } => self.unlinked(),
+            // A reconnection's link is encrypted with the stored key: its reports may start.
+            HostEvent::Encrypted { enabled: true } if self.pairing.state != PairingState::InProgress => self.start_hid(ms),
+            HostEvent::ReadByType(list) if self.hid.is_some() => {
+                let outcome = self.hid.as_mut().map_or(Outcome::Malformed, |h| h.read_by_type(&list));
+                self.hid_step(ms, outcome);
+            }
+            HostEvent::Information(list) if self.hid.is_some() => {
+                let outcome = self.hid.as_mut().map_or(Outcome::Malformed, |h| h.information(&list));
+                self.hid_step(ms, outcome);
+            }
+            HostEvent::Written { .. } if self.hid.is_some() => {
+                let outcome = self.hid.as_mut().map_or(Outcome::Malformed, |h| h.written(true));
+                self.hid_step(ms, outcome);
+            }
+            HostEvent::AttError(error) if self.hid.is_some() => {
+                let outcome = self.hid.as_mut().map_or(Outcome::Malformed, |h| h.att_error(&error));
+                self.hid_step(ms, outcome);
+            }
+            HostEvent::Notification { handle, value } => {
+                if Some(handle) == self.inputs.keyboard {
+                    if let Some(report) = hid::keyboard(&value) {
+                        self.input.push(Input::Keyboard(report));
+                    }
+                } else if Some(handle) == self.inputs.mouse {
+                    if let Some((buttons, dx, dy, wheel)) = hid::mouse(&value) {
+                        self.input.push(Input::Mouse { buttons, dx, dy, wheel });
+                    }
+                }
+            }
+            HostEvent::Disconnected { .. } => {
+                // Keys still down are released: nothing more will come from it.
+                if self.inputs.keyboard.is_some() {
+                    self.input.push(Input::Keyboard([0; 8]));
+                }
+                if self.inputs.mouse.is_some() {
+                    self.input.push(Input::Mouse { buttons: 0, dx: 0, dy: 0, wheel: 0 });
+                }
+                self.hid = None;
+                self.inputs = Inputs::default();
+                self.unlinked();
+            }
             _ => {}
         }
     }
@@ -303,7 +482,17 @@ impl<L: Link> HostBackend<L> {
                     let le = self.found.len() - classic;
                     self.notices.push(Notice::Discovered { le, classic, reports, rssi, rssi_unavailable });
                 }
+                // A wait for returning devices that ended with none: the next starts below. Not news.
+                HostEvent::Failed(failure)
+                    if self.returning && failure.step == Step::ConnectionComplete && failure.kind == FailureKind::Timeout =>
+                {
+                    self.returning = false;
+                }
                 HostEvent::Failed(failure) => {
+                    if self.returning {
+                        self.returning = false;
+                        self.returning_at = ms.saturating_add(RETURN_RETRY_MS);
+                    }
                     if self.host.state() == State::Broken {
                         // The controller's state is unknown: start again from HCI_Reset.
                         self.lost();
@@ -315,11 +504,48 @@ impl<L: Link> HostBackend<L> {
                 other => self.on_event(ms, other),
             }
         }
+        // A pairing or connection asked for during a wait starts once the wait has ended.
+        if self.power == Power::On && self.host.state() == State::Ready && !self.returning {
+            if let Some(procedure) = self.queued.take() {
+                let id = match procedure {
+                    Procedure::Pair(id) | Procedure::Connect(id) => id,
+                };
+                if self.host.connect(ms, ConnectConfig::new(peer(id))).is_ok() {
+                    self.procedure = Some(procedure);
+                } else if matches!(procedure, Procedure::Pair(_)) {
+                    self.pairing_ended(PairingState::Failed);
+                }
+            }
+        }
         // A discovery asked for while another procedure ran starts when the host is free.
         if self.wanted && self.power == Power::On && self.host.state() == State::Ready {
             self.wanted = false;
             if self.host.start_discovery(ms, self.discovery).is_err() {
                 self.state = DiscoveryState::Failed;
+            }
+        }
+        // Nothing else to do: wait for a paired keyboard or mouse to come back (after a restart, or
+        // back in range), unless it was disconnected on purpose.
+        if self.power == Power::On
+            && self.host.state() == State::Ready
+            && !self.returning
+            && !self.wanted
+            && self.queued.is_none()
+            && self.procedure.is_none()
+            && self.connected.is_none()
+            && ms >= self.returning_at
+        {
+            let returners = self.returners();
+            if !returners.is_empty() {
+                let params = bt_host::hci::ConnectionParameters {
+                    scan_interval: RETURN_SCAN_INTERVAL,
+                    scan_window: RETURN_SCAN_WINDOW,
+                    ..Default::default()
+                };
+                match self.host.connect_any(ms, &returners, params, RETURN_WAIT_MS) {
+                    Ok(()) => self.returning = true,
+                    Err(_) => self.returning_at = ms.saturating_add(RETURN_RETRY_MS),
+                }
             }
         }
         while let Some(out) = self.host.poll_transmit() {
@@ -373,6 +599,7 @@ impl<L: Link> Backend for HostBackend<L> {
         self.found.clear();
         self.state = DiscoveryState::Running;
         self.wanted = true;
+        self.stop_returning(_now / 1_000_000);
         Ok(())
     }
     fn discovery(&self) -> (DiscoveryState, &[Device]) {
@@ -386,7 +613,7 @@ impl<L: Link> Backend for HostBackend<L> {
         if id.transport != Transport::Le {
             return Err(Error::Unsupported);
         }
-        if self.procedure.is_some() || self.connected.is_some() || self.host.state() != State::Ready {
+        if self.procedure.is_some() || self.queued.is_some() || self.connected.is_some() || !(self.host.state() == State::Ready || self.returning) {
             return Err(Error::WouldBlock);
         }
         let found = self.found.iter().find(|d| d.id == id).ok_or(Error::Unavailable)?;
@@ -396,8 +623,13 @@ impl<L: Link> Backend for HostBackend<L> {
         if self.bonds.len() >= MAX_PAIRED {
             return Err(Error::Limit);
         }
-        self.host.connect(now / 1_000_000, ConnectConfig::new(peer(id))).map_err(|_| Error::WouldBlock)?;
-        self.procedure = Some(Procedure::Pair(id));
+        if self.returning {
+            self.stop_returning(now / 1_000_000);
+            self.queued = Some(Procedure::Pair(id));
+        } else {
+            self.host.connect(now / 1_000_000, ConnectConfig::new(peer(id))).map_err(|_| Error::WouldBlock)?;
+            self.procedure = Some(Procedure::Pair(id));
+        }
         self.pairing = Pairing { state: PairingState::InProgress, device: Some(id), passkey: None };
         Ok(())
     }
@@ -425,8 +657,15 @@ impl<L: Link> Backend for HostBackend<L> {
         if self.connected == Some(id) {
             return Ok(());
         }
-        if self.procedure.is_some() || self.connected.is_some() || self.host.state() != State::Ready {
+        // Connect undoes a Disconnect: it comes back by itself again from now on.
+        self.held.retain(|h| *h != id);
+        if self.procedure.is_some() || self.queued.is_some() || self.connected.is_some() || !(self.host.state() == State::Ready || self.returning) {
             return Err(Error::WouldBlock);
+        }
+        if self.returning {
+            self.stop_returning(now / 1_000_000);
+            self.queued = Some(Procedure::Connect(id));
+            return Ok(());
         }
         self.host.connect(now / 1_000_000, ConnectConfig::new(peer(id))).map_err(|_| Error::WouldBlock)?;
         self.procedure = Some(Procedure::Connect(id));
@@ -436,11 +675,18 @@ impl<L: Link> Backend for HostBackend<L> {
         if self.connected != Some(id) {
             return Err(Error::BadState);
         }
-        self.host.disconnect(now / 1_000_000).map_err(|_| Error::WouldBlock)
+        self.host.disconnect(now / 1_000_000).map_err(|_| Error::WouldBlock)?;
+        // On purpose: it stays disconnected until Connect.
+        if !self.held.contains(&id) {
+            self.held.push(id);
+        }
+        Ok(())
     }
     fn forget(&mut self, id: DeviceId) -> Result<()> {
         let at = self.bonds.iter().position(|(d, _)| d.id == id).ok_or(Error::BadState)?;
         self.bonds.remove(at);
+        self.bonds_changed = true;
+        self.held.retain(|h| *h != id);
         if self.pairing.device == Some(id) {
             self.pairing = Pairing::IDLE;
         }
@@ -453,6 +699,9 @@ impl<L: Link> Backend for HostBackend<L> {
                 let mut d = *d;
                 if self.connected == Some(d.id) && self.host.state() == State::Connected {
                     d.flags |= flag::CONNECTED;
+                }
+                if d.flags & flag::INPUT != 0 && d.id.transport == Transport::Le && !self.held.contains(&d.id) {
+                    d.flags |= flag::RECONNECTS;
                 }
                 d
             })
@@ -679,132 +928,8 @@ mod tests {
     /// A controller with one LE mouse nearby that pairs by Just Works and distributes its keys.
     mod pairing {
         use super::*;
-        use bt_host::crypto::{c1, reversed};
 
-        const MOUSE: [u8; 6] = [2, 0, 0, 0, 0, 0xC0];
-        const OWN: [u8; 6] = [0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0xDA];
-        const REQUEST: [u8; 7] = [0x01, 0x00, 0x00, 0x05, 16, 0x00, 0x03];
-        const RESPONSE: [u8; 7] = [0x02, 0x03, 0x00, 0x01, 16, 0x00, 0x03];
-        const SRAND: [u8; 16] = [0x11; 16];
-
-        #[derive(Default)]
-        struct Air {
-            to_host: VecDeque<(PacketType, Vec<u8>)>,
-            linked: bool,
-            /// The peer refuses pairing.
-            refuse: bool,
-        }
-        impl Air {
-            fn event(&mut self, e: Vec<u8>) {
-                self.to_host.push_back((PacketType::Event, e));
-            }
-            fn smp(&mut self, pdu: &[u8]) {
-                let mut p = std::vec![0x40, 0x20];
-                p.extend_from_slice(&((pdu.len() + 4) as u16).to_le_bytes());
-                p.extend_from_slice(&(pdu.len() as u16).to_le_bytes());
-                p.extend_from_slice(&[0x06, 0x00]);
-                p.extend_from_slice(pdu);
-                self.to_host.push_back((PacketType::Acl, p));
-            }
-        }
-        impl Link for Air {
-            fn send(&mut self, kind: PacketType, p: &[u8]) -> bool {
-                if kind == PacketType::Acl {
-                    // Every packet's buffer comes back at once (E §7.7.19).
-                    self.event(std::vec![0x13, 5, 1, 0x40, 0x00, 1, 0]);
-                    let (cid, pdu) = (u16::from_le_bytes([p[6], p[7]]), &p[8..]);
-                    assert_eq!(cid, 6, "only SMP on this link");
-                    match pdu[0] {
-                        0x01 if self.refuse => self.smp(&[0x05, 0x05]),
-                        0x01 => {
-                            assert_eq!(pdu, REQUEST);
-                            self.smp(&RESPONSE)
-                        }
-                        0x03 => {
-                            let confirm = reversed(c1(&[0; 16], &reversed(SRAND), &reversed(RESPONSE), &reversed(REQUEST), 1,
-                                &reversed(OWN), 1, &reversed(MOUSE)));
-                            let mut v = std::vec![0x03];
-                            v.extend_from_slice(&confirm);
-                            self.smp(&v);
-                        }
-                        0x04 => {
-                            let mut v = std::vec![0x04];
-                            v.extend_from_slice(&SRAND);
-                            self.smp(&v);
-                        }
-                        _ => {}
-                    }
-                    return true;
-                }
-                let opcode = u16::from_le_bytes([p[0], p[1]]);
-                let complete = |ret: &[u8]| {
-                    let mut e = std::vec![0x0E, 3 + ret.len() as u8, 1, p[0], p[1]];
-                    e.extend_from_slice(ret);
-                    e
-                };
-                let status = std::vec![0x0F, 4, 0, 1, p[0], p[1]];
-                match opcode {
-                    0x1001 => self.event(complete(&[0, 0x0C, 0, 0, 0x0C, 0x0F, 0, 0, 0])),
-                    0x1009 => self.event(complete(&[0, 1, 2, 3, 4, 5, 6])),
-                    0x1005 => self.event(complete(&[0, 0xFD, 0x03, 0x40, 0x08, 0, 0x01, 0])),
-                    0x2002 => self.event(complete(&[0, 0xFB, 0, 0x0F])),
-                    0x200C if p[3] == 1 => {
-                        self.event(complete(&[0]));
-                        let mut r = std::vec![0x02, 1, 0, 1];
-                        r.extend_from_slice(&MOUSE);
-                        let data = [6, 0x09, b'M', b'o', b'u', b's', b'e', 3, 0x19, 0xC2, 0x03];
-                        r.push(data.len() as u8);
-                        r.extend_from_slice(&data);
-                        r.push(0xC8);
-                        let mut e = std::vec![0x3E, r.len() as u8];
-                        e.extend(r);
-                        self.event(e);
-                    }
-                    0x0401 => {
-                        self.event(status);
-                        self.event(std::vec![0x01, 1, 0]);
-                    }
-                    0x200D => {
-                        self.event(status);
-                        let mut e = std::vec![0x3E, 19, 0x01, 0x00, 0x40, 0x00, 0x00, 0x01];
-                        e.extend_from_slice(&MOUSE);
-                        e.extend_from_slice(&[0x18, 0x00, 0x00, 0x00, 0xC8, 0x00, 0x00]);
-                        self.event(e);
-                        self.linked = true;
-                    }
-                    0x2019 => {
-                        self.event(status);
-                        self.event(std::vec![0x08, 4, 0x00, 0x40, 0x00, 0x01]);
-                        // Key distribution once the link is encrypted, unless this is a reconnection.
-                        if p[5..13] == [0; 8] {
-                            let mut ltk = std::vec![0x06];
-                            ltk.extend_from_slice(&[0x5A; 16]);
-                            self.smp(&ltk);
-                            self.smp(&[0x07, 0x34, 0x12, 1, 2, 3, 4, 5, 6, 7, 8]);
-                            let mut irk = std::vec![0x08];
-                            irk.extend_from_slice(&[0x99; 16]);
-                            self.smp(&irk);
-                            let mut id = std::vec![0x09, 0x01];
-                            id.extend_from_slice(&MOUSE);
-                            self.smp(&id);
-                        }
-                    }
-                    0x0406 => {
-                        self.event(status);
-                        self.event(std::vec![0x05, 4, 0x00, 0x40, 0x00, 0x16]);
-                        self.linked = false;
-                    }
-                    _ => self.event(complete(&[0])),
-                }
-                true
-            }
-            fn recv(&mut self) -> Option<(PacketType, Vec<u8>)> {
-                self.to_host.pop_front()
-            }
-            fn random(&mut self, out: &mut [u8]) {
-                out.fill(0x5A);
-            }
-        }
+        use crate::sim::Air;
 
         fn settle(c: &mut Controller<HostBackend<Air>>, now: &mut u64, ms: u64) {
             for _ in 0..ms / 10 {
@@ -840,7 +965,7 @@ mod tests {
             assert_eq!(c.backend().pairing(), Pairing { state: PairingState::Paired, device: Some(mouse), passkey: None });
             let Ok(Reply::Devices(list)) = c.handle(Authority::Manage, Request::ListDevices, now) else { panic!() };
             assert_eq!(list.len(), 1);
-            assert_eq!(list[0].flags, flag::CONNECTABLE | flag::INPUT | flag::PAIRED | flag::CONNECTED);
+            assert_eq!(list[0].flags, flag::CONNECTABLE | flag::INPUT | flag::PAIRED | flag::CONNECTED | flag::RECONNECTS);
             let bond = &c.backend().bonds()[0].1;
             assert_eq!((bond.ltk, bond.ediv, bond.authenticated), ([0x5A; 16], 0x1234, false));
             assert_eq!(c.handle(Authority::Manage, Request::Pair(mouse), now), Err(Error::WouldBlock));
@@ -861,6 +986,129 @@ mod tests {
             assert_eq!(c.handle(Authority::Manage, Request::Forget(mouse), now), Ok(Reply::Forgotten));
             assert_eq!(c.handle(Authority::Manage, Request::Connect(mouse), now), Err(Error::BadState));
             assert_eq!(c.status().paired, 0);
+        }
+
+        #[test]
+        fn a_bond_from_the_store_reconnects_after_a_restart_without_pairing() {
+            let (mut c, mut now, mouse) = ready(false);
+            assert!(c.backend().changed_bonds().is_none());
+            c.handle(Authority::Manage, Request::Pair(mouse), now).unwrap();
+            settle(&mut c, &mut now, 500);
+            // Stored once, after the pairing.
+            let bytes = crate::store::encode(c.backend().changed_bonds().expect("changed")).unwrap();
+            assert!(c.backend().changed_bonds().is_none());
+
+            // The next boot: a new backend with the stored bonds connects with the key; nothing pairs again.
+            let (mut c, mut now, _) = ready(false);
+            c.backend().restore_bonds(crate::store::decode(&bytes).unwrap());
+            assert!(c.backend().changed_bonds().is_none());
+            assert_eq!(c.status().paired, 1);
+            c.handle(Authority::Manage, Request::Connect(mouse), now).unwrap();
+            settle(&mut c, &mut now, 200);
+            assert_eq!((c.status().paired, c.status().connected), (1, 1));
+            assert!(c.backend().link().linked);
+            assert_eq!(c.backend().pairing().state, PairingState::Idle);
+            let bond = &c.backend().bonds()[0].1;
+            assert_eq!((bond.ltk, bond.irk), ([0x5A; 16], Some([0x99; 16])));
+
+            // Forget is stored too.
+            c.handle(Authority::Manage, Request::Disconnect(mouse), now).unwrap();
+            settle(&mut c, &mut now, 200);
+            c.handle(Authority::Manage, Request::Forget(mouse), now).unwrap();
+            assert_eq!(c.backend().changed_bonds().map(|b| b.len()), Some(0));
+        }
+
+        #[test]
+        fn a_paired_mouse_sends_boot_reports_after_pairing_and_after_reconnecting() {
+            let (mut c, mut now, mouse) = ready(false);
+            c.handle(Authority::Manage, Request::Pair(mouse), now).unwrap();
+            settle(&mut c, &mut now, 500);
+            // Its notifications are on and it is in boot protocol.
+            assert!(c.backend().notices().contains(&Notice::Input(Some(Inputs { keyboard: None, mouse: Some(0x13) }))));
+            assert_eq!((c.backend().link().mode, c.backend().link().notifying), (Some(0), true));
+            c.backend().link().report(&[0x01, 0x05, 0xFD]);
+            settle(&mut c, &mut now, 20);
+            assert_eq!(c.backend().input(), std::vec![Input::Mouse { buttons: 1, dx: 5, dy: -3, wheel: 0 }]);
+
+            // Gone: the button is let go. Back, with the stored key: the reports start again.
+            c.handle(Authority::Manage, Request::Disconnect(mouse), now).unwrap();
+            settle(&mut c, &mut now, 200);
+            assert_eq!(c.backend().input(), std::vec![Input::Mouse { buttons: 0, dx: 0, dy: 0, wheel: 0 }]);
+            c.backend().link().notifying = false;
+            c.backend().link().mode = None;
+            c.handle(Authority::Manage, Request::Connect(mouse), now).unwrap();
+            settle(&mut c, &mut now, 300);
+            assert_eq!(c.backend().link().mode, Some(0));
+            c.backend().link().report(&[0x00, 0xFF, 0x01, 0x02]);
+            settle(&mut c, &mut now, 20);
+            assert_eq!(c.backend().input(), std::vec![Input::Mouse { buttons: 0, dx: -1, dy: 1, wheel: 2 }]);
+        }
+
+        #[test]
+        fn a_paired_mouse_comes_back_by_itself_unless_it_was_disconnected_on_purpose() {
+            let (mut c, mut now, mouse) = ready(false);
+            c.handle(Authority::Manage, Request::Pair(mouse), now).unwrap();
+            settle(&mut c, &mut now, 500);
+            let bytes = crate::store::encode(c.backend().changed_bonds().unwrap()).unwrap();
+
+            // The next start-up, the mouse asleep: the host waits for it, asking nothing of anyone.
+            let link = Air { away: true, ..Default::default() };
+            let mut c = Controller::new(HostBackend::new(link, BackendKind::AppleBcm4387, None));
+            c.backend().restore_bonds(crate::store::decode(&bytes).unwrap());
+            let mut now = 1_000 * MS;
+            settle(&mut c, &mut now, 300);
+            assert_eq!(c.backend().link().accept_list_connects, 1);
+            assert_eq!(c.status().connected, 0);
+            let Ok(Reply::Devices(list)) = c.handle(Authority::Manage, Request::ListDevices, now) else { panic!() };
+            assert_eq!(list[0].flags & (flag::RECONNECTS | flag::CONNECTED), flag::RECONNECTS);
+            // It wakes: connected, encrypted with its key, reports flowing. No Connect was asked for.
+            c.backend().link().come_back();
+            settle(&mut c, &mut now, 300);
+            assert_eq!(c.status().connected, 1);
+            c.backend().link().report(&[0x00, 0x03, 0x04]);
+            settle(&mut c, &mut now, 20);
+            assert_eq!(c.backend().input(), std::vec![Input::Mouse { buttons: 0, dx: 3, dy: 4, wheel: 0 }]);
+
+            // Out of range and back: the same.
+            c.backend().link().go_away();
+            settle(&mut c, &mut now, 300);
+            assert_eq!(c.status().connected, 0);
+            c.backend().input();
+            c.backend().link().come_back();
+            settle(&mut c, &mut now, 300);
+            assert_eq!(c.status().connected, 1);
+
+            // A search while it waits ends the wait, runs, and the wait starts again after it.
+            c.backend().link().go_away();
+            settle(&mut c, &mut now, 300);
+            let waits = c.backend().link().accept_list_connects;
+            let Ok(Reply::Discover(_)) = c.handle(Authority::Manage, Request::Discover(DiscoverRequest { generation: 0, cursor: 0 }), now)
+            else {
+                panic!()
+            };
+            settle(&mut c, &mut now, 13_000);
+            assert_eq!(c.backend().discovery().0, DiscoveryState::Complete);
+            assert!(c.backend().link().accept_list_connects > waits);
+            c.backend().link().come_back();
+            settle(&mut c, &mut now, 300);
+            assert_eq!(c.status().connected, 1);
+
+            // Disconnected on purpose: it stays so while in range, and Connect brings it back for good.
+            c.handle(Authority::Manage, Request::Disconnect(mouse), now).unwrap();
+            settle(&mut c, &mut now, 300);
+            let waits = c.backend().link().accept_list_connects;
+            settle(&mut c, &mut now, 2_000);
+            assert_eq!((c.status().connected, c.backend().link().accept_list_connects), (0, waits));
+            let Ok(Reply::Devices(list)) = c.handle(Authority::Manage, Request::ListDevices, now) else { panic!() };
+            assert_eq!(list[0].flags & flag::RECONNECTS, 0);
+            c.handle(Authority::Manage, Request::Connect(mouse), now).unwrap();
+            settle(&mut c, &mut now, 300);
+            assert_eq!(c.status().connected, 1);
+            c.backend().link().go_away();
+            settle(&mut c, &mut now, 300);
+            c.backend().link().come_back();
+            settle(&mut c, &mut now, 300);
+            assert_eq!(c.status().connected, 1);
         }
 
         #[test]

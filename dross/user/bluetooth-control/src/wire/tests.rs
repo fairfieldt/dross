@@ -114,7 +114,7 @@ fn a_whole_session_round_trips_through_the_reply_codec() {
     // A new discovery marks the paired devices.
     let Ok(Reply::Discover(page)) = call(c, Request::Discover(DiscoverRequest { generation: 0, cursor: 0 })) else { panic!() };
     assert_eq!(page.generation, 2);
-    assert_eq!(page.entries[0].flags, flag::ALL);
+    assert_eq!(page.entries[0].flags, flag::ALL & !flag::RECONNECTS);
     assert_eq!(call(c, Request::Discover(DiscoverRequest { generation: 1, cursor: 0 })), Err(Error::BadState));
 
     assert!(matches!(call(c, Request::SetPower(false)), Ok(Reply::Status(s)) if s.power == Power::Off && s.connected == 0 && s.paired == 3));

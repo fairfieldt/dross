@@ -16,6 +16,8 @@ const HANDLE: u16 = 0x0040;
 const PEER_WIRE: [u8; 6] = [0x66, 0x55, 0x44, 0x33, 0x22, 0xC1];
 const PEER: Peer = Peer { kind: AddressKind::Random, address: Address(PEER_WIRE) };
 const OWN: Address = Address([0x11, 0x22, 0x33, 0x44, 0x55, 0xD6]);
+/// The controller's public address, as READ_BD_ADDR answers it in these tests.
+const PUBLIC: Address = Address([1, 2, 3, 4, 5, 6]);
 const KEY: [u8; 16] = [7; 16];
 
 fn cc_n(n: u8, op: u16, ret: &[u8]) -> Vec<u8> {
@@ -189,9 +191,10 @@ fn set_address(h: &mut H) {
     assert_eq!(h.events(), [HostEvent::RandomAddressSet]);
 }
 
-/// E §7.8.12 with the default parameters, peer random C1:22:33:44:55:66, own address random.
+/// E §7.8.12 with the default parameters, peer random C1:22:33:44:55:66, own address public: the
+/// controller's, which a paired device knows this host by across start-ups.
 const CREATE_CONNECTION: [u8; 28] = [
-    0x0D, 0x20, 0x19, 0x60, 0x00, 0x60, 0x00, 0x00, 0x01, 0x66, 0x55, 0x44, 0x33, 0x22, 0xC1, 0x01, 0x18, 0x00, 0x28,
+    0x0D, 0x20, 0x19, 0x60, 0x00, 0x60, 0x00, 0x00, 0x01, 0x66, 0x55, 0x44, 0x33, 0x22, 0xC1, 0x00, 0x18, 0x00, 0x28,
     0x00, 0x00, 0x00, 0xC8, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
@@ -210,7 +213,7 @@ fn connected_with(h: &mut H, le: &[u8]) {
     h.ev(&le_cc(0x00, 0x00, 0x01, PEER_WIRE));
     assert_eq!(
         h.events(),
-        [HostEvent::Connected(Connection { handle: HANDLE, interval: 0x18, latency: 0, supervision_timeout: 0xC8 })]
+        [HostEvent::Connected(Connection { handle: HANDLE, peer: PEER, interval: 0x18, latency: 0, supervision_timeout: 0xC8 })]
     );
     assert_eq!(h.host.state(), State::Connected);
     assert_eq!(h.host.att_mtu(), Some(23));
@@ -581,9 +584,19 @@ fn connect_success() {
 }
 
 #[test]
-fn connect_needs_random_address() {
+fn connect_needs_an_own_address() {
+    // A controller with no public address (BD_ADDR all zero) connects only from a random one.
     let mut h = H::new();
-    init(&mut h);
+    h.host.start(h.now).unwrap();
+    h.step(&[0x03, 0x0C, 0x00], &[0x00]);
+    h.step(&[0x01, 0x10, 0x00], &VERSION_RET);
+    h.step(&[0x09, 0x10, 0x00], &[0x00, 0, 0, 0, 0, 0, 0]);
+    h.step(&[0x05, 0x10, 0x00], &BUFFER_RET);
+    h.step(&[0x02, 0x20, 0x00], &[0x00, 0xFB, 0x00, 0x04]);
+    h.step(&[0x01, 0x0C, 0x08, 0x10, 0x80, 0, 0, 0, 0, 0, 0x20], &[0x00]);
+    h.step(&[0x01, 0x20, 0x08, 0x03, 0, 0, 0, 0, 0, 0, 0], &[0x00]);
+    h.quiet();
+    h.events();
     assert_eq!(h.host.connect(T0, ConnectConfig::new(PEER)), Err(Error::InvalidState));
     assert_eq!(h.host.set_random_address(T0, Address([1, 2, 3, 4, 5, 0x06])), Err(Error::InvalidParameter));
 }
@@ -595,7 +608,6 @@ fn set_random_address_error() {
     h.host.set_random_address(h.now, OWN).unwrap();
     h.step(&[0x05, 0x20, 0x06, 0x11, 0x22, 0x33, 0x44, 0x55, 0xD6], &[0x0C]);
     assert_eq!(h.events(), [failed(Step::SetRandomAddress, FailureKind::Status(0x0C))]);
-    assert_eq!(h.host.connect(T0, ConnectConfig::new(PEER)), Err(Error::InvalidState));
 }
 
 // E §7.7.65.1: a non-zero Status (here 0x3E, Connection Failed to be Established).
@@ -1055,7 +1067,8 @@ mod pairing {
     }
     /// The confirm value either side computes for `random` (H §2.2.3), in PDU byte order.
     fn confirm(passkey: u32, random: &[u8; 16]) -> [u8; 16] {
-        reversed(c1(&tk(passkey), &reversed(*random), &reversed(RESPONSE), &reversed(REQUEST), 1, &reversed(OWN.0), 1, &reversed(PEER_WIRE)))
+        // The initiator is this host at the controller's public address (READ_BD_ADDR above).
+        reversed(c1(&tk(passkey), &reversed(*random), &reversed(RESPONSE), &reversed(REQUEST), 0, &reversed(PUBLIC.0), 1, &reversed(PEER_WIRE)))
     }
     fn pdu(code: u8, body: &[u8]) -> Vec<u8> {
         let mut v = vec![code];
@@ -1171,5 +1184,75 @@ mod pairing {
         let mut idle = H::new();
         assert_eq!(idle.host.pair(0, MRAND, 1), Err(Error::NotConnected));
         assert_eq!(idle.host.write(0, 1, &[0]), Err(Error::NotConnected));
+    }
+}
+
+mod accept_list {
+    use super::*;
+    use bt_host::hci::ConnectionParameters;
+
+    const MOUSE: Peer = Peer { kind: AddressKind::Public, address: Address([0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6]) };
+    const IRK: [u8; 16] = [0x99; 16];
+
+    /// LE_Create_Connection to the Filter Accept List from the public address (E §7.8.12).
+    fn create_any() -> Vec<u8> {
+        vec![
+            0x0D, 0x20, 0x19, 0x60, 0x00, 0x60, 0x00, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0x00, 0x18, 0x00, 0x28, 0x00, 0x00,
+            0x00, 0xC8, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]
+    }
+
+    #[test]
+    fn whichever_listed_device_comes_back_connects() {
+        let mut h = H::new();
+        init(&mut h);
+        h.host.connect_any(h.now, &[(PEER, None), (MOUSE, Some(IRK))], ConnectionParameters::default(), 30_000).unwrap();
+        // The resolving list holds the device with an IRK, the accept list both.
+        h.step(&[0x2D, 0x20, 0x01, 0x00], &[0x00]);
+        h.step(&[0x29, 0x20, 0x00], &[0x00]);
+        let mut add = vec![0x27, 0x20, 0x27, 0x00, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6];
+        add.extend([0x99; 16]);
+        add.extend([0; 16]);
+        h.step(&add, &[0x00]);
+        h.step(&[0x2D, 0x20, 0x01, 0x01], &[0x00]);
+        h.step(&[0x10, 0x20, 0x00], &[0x00]);
+        h.step(&[0x11, 0x20, 0x07, 0x01, 0x66, 0x55, 0x44, 0x33, 0x22, 0xC1], &[0x00]);
+        h.step(&[0x11, 0x20, 0x07, 0x00, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6], &[0x00]);
+        assert_eq!(h.cmd(), create_any());
+        h.ev(&cs(0x00, 0x200D));
+        h.quiet();
+        // The mouse, at a private address the controller resolved: its identity (type 0x02, public identity).
+        h.ev(&le_cc(0x00, 0x00, 0x02, MOUSE.address.0));
+        assert_eq!(
+            h.events(),
+            [HostEvent::Connected(Connection { handle: HANDLE, peer: MOUSE, interval: 0x18, latency: 0, supervision_timeout: 0xC8 })]
+        );
+        assert_eq!(h.host.state(), State::Connected);
+    }
+
+    #[test]
+    fn cancelled_or_refused_it_ends_and_the_host_is_free() {
+        let mut h = H::new();
+        init(&mut h);
+        h.host.connect_any(h.now, &[(PEER, None)], ConnectionParameters::default(), 30_000).unwrap();
+        h.step(&[0x10, 0x20, 0x00], &[0x00]);
+        h.step(&[0x11, 0x20, 0x07, 0x01, 0x66, 0x55, 0x44, 0x33, 0x22, 0xC1], &[0x00]);
+        assert_eq!(h.cmd(), create_any());
+        h.ev(&cs(0x00, 0x200D));
+        // Asked to stop (a search wants the radio): cancel, then Unknown Connection Identifier.
+        h.host.cancel_connect(h.now).unwrap();
+        h.step(&[0x0E, 0x20, 0x00], &[0x00]);
+        h.ev(&le_cc(0x02, 0x00, 0x00, [0; 6]));
+        assert_eq!(h.events(), [failed(Step::ConnectionComplete, FailureKind::Timeout)]);
+        assert_eq!(h.host.state(), State::Ready);
+        assert_eq!(h.host.cancel_connect(h.now), Err(Error::InvalidState));
+
+        // A controller that refuses the list: nothing more is sent, and the host is ready again.
+        h.host.connect_any(h.now, &[(PEER, None)], ConnectionParameters::default(), 30_000).unwrap();
+        h.step(&[0x10, 0x20, 0x00], &[0x01]);
+        h.quiet();
+        assert_eq!(h.events(), [failed(Step::AcceptList, FailureKind::Status(0x01))]);
+        assert_eq!(h.host.state(), State::Ready);
+        assert_eq!(h.host.connect_any(h.now, &[], ConnectionParameters::default(), 30_000), Err(Error::InvalidParameter));
     }
 }

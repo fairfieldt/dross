@@ -21,7 +21,7 @@ use apple_bluetooth::{
     owner::{self, BAR0_BUS, BAR2_BUS, DMA_BYTES, DMA_IOVA},
     transport::{self, Bus, Kind},
 };
-use bt_host::hci::PacketType;
+use bt_host::{hci::PacketType, smp::Bond};
 use dross_abi::{io, sys as number, vm};
 use dross_rt::{
     Error, Handle,
@@ -31,8 +31,8 @@ use dross_rt::{
     println, sys,
 };
 use oscar_bluetooth_control::{
-    BackendKind, Power,
-    host::{HostBackend, Link, Notice},
+    BackendKind, Device, Power, store,
+    host::{HostBackend, Input, Link, Notice},
     server::Server,
     service::{Backend, Controller},
 };
@@ -422,6 +422,8 @@ fn session(
     controller: &mut Option<Controller<HostBackend<RingLink>>>,
     server: &mut Option<Server>,
     services: &mut Option<(Handle, bool)>,
+    bonds: &mut Bonds,
+    seat: &mut Seat,
     owner: Handle,
 ) -> Option<u32> {
     let firmware = transport::Firmware {
@@ -447,7 +449,12 @@ fn session(
         println!("apple-bluetoothd: set-up failed {error:?}");
         return None;
     }
-    let backend = HostBackend::new(RingLink(device), BackendKind::AppleBcm4387, loader.address);
+    let mut backend = HostBackend::new(RingLink(device), BackendKind::AppleBcm4387, loader.address);
+    // Paired devices: the last session's after a power cycle, else the store's.
+    backend.restore_bonds(match controller {
+        Some(controller) => controller.backend().bonds().to_vec(),
+        None => bonds.load(),
+    });
     let controller = match controller {
         Some(controller) => {
             *controller.backend() = backend;
@@ -496,9 +503,17 @@ fn session(
                     println!("apple-bluetoothd: discovery: {le} LE and {classic} BR/EDR devices from {reports} reports")
                 }
                 Notice::Failed(failure) => println!("apple-bluetoothd: host failure {failure:?}"),
+                Notice::Input(Some(inputs)) => println!(
+                    "apple-bluetoothd: input device ready: keyboard {} mouse {}",
+                    inputs.keyboard.is_some(), inputs.mouse.is_some()
+                ),
+                Notice::Input(None) => println!("apple-bluetoothd: input device has no boot reports; not used"),
             }
         }
         let served = server.as_mut().map_or(0, |s| s.poll(controller).requests);
+        bonds.save_changes(controller.backend());
+        let input = controller.backend().input();
+        seat.deliver(&input);
         // Bluetooth switched off lets the power owner cut the chip's supply when Wi-Fi is off too.
         let on = controller.backend().power() != Power::Off;
         if on != wanted {
@@ -506,7 +521,79 @@ fn session(
             send(owner, owner::WANTED, on as u32);
         }
         let quick = served != 0 || controller.backend().busy();
-        dross_rt::thread::sleep(Duration::from_millis(if quick { 2 } else { 20 }));
+        // A held key repeats every 33 ms: wake often enough for it.
+        dross_rt::thread::sleep(Duration::from_millis(if quick { 2 } else if seat.pending() { 5 } else { 20 }));
+    }
+}
+
+/// The desktop's seat, which a paired keyboard's and mouse's reports go to as a USB one's do.
+struct Seat {
+    seat: Option<usbd::seat::Seat>,
+    /// The keyboard's last report, against which the next one's changes are found.
+    keyboard: [u8; 8],
+    /// When a held key repeats next, or a packet the seat couldn't take is tried again.
+    next: Option<u64>,
+}
+impl Seat {
+    fn deliver(&mut self, input: &[Input]) {
+        let Some(seat) = self.seat.as_mut() else { return };
+        for event in input {
+            match *event {
+                Input::Keyboard(report) => {
+                    seat.keyboard(&report, &self.keyboard);
+                    self.keyboard = report;
+                }
+                Input::Mouse { buttons, dx, dy, wheel } => seat.mouse(buttons, dx, dy, wheel),
+            }
+        }
+        if !input.is_empty() || self.next.is_some_and(|at| sys::clock() >= at) {
+            self.next = seat.repeat();
+        }
+    }
+    fn pending(&self) -> bool {
+        self.next.is_some()
+    }
+}
+
+/// Paired devices on the machine's own disk (fsd's private `bluetooth` store). Until the store has been read, nothing
+/// is written to it: a pairing made while it is unavailable is kept in memory and saved, with what the store holds,
+/// once it can be read.
+struct Bonds {
+    store: store::Files,
+    read: bool,
+}
+impl Bonds {
+    fn load(&mut self) -> Vec<(Device, Bond)> {
+        match self.store.load() {
+            Ok(bonds) => {
+                self.read = true;
+                println!("apple-bluetoothd: {} paired devices from the store", bonds.len());
+                bonds
+            }
+            Err(error) => {
+                println!("apple-bluetoothd: paired devices not read ({error}); new ones are kept until they can be saved");
+                Vec::new()
+            }
+        }
+    }
+    fn save_changes(&mut self, backend: &mut HostBackend<RingLink>) {
+        let Some(changed) = backend.changed_bonds().map(<[_]>::to_vec) else { return };
+        let mut all = changed;
+        if !self.read {
+            for stored in self.load() {
+                if !all.iter().any(|(d, _)| d.id == stored.0.id) && all.len() < oscar_bluetooth_control::MAX_PAIRED {
+                    all.push(stored);
+                }
+            }
+            if !self.read {
+                return;
+            }
+            backend.restore_bonds(all.clone());
+        }
+        match self.store.save(&all) {
+            Ok(()) => println!("apple-bluetoothd: {} paired devices saved", all.len()),
+            Err(error) => println!("apple-bluetoothd: paired devices not saved ({error})"),
+        }
     }
 }
 
@@ -587,13 +674,22 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
     let mut services = b.handle("services").map(|h| (h, start > 1));
     let mut server: Option<Server> = None;
     let mut controller: Option<Controller<HostBackend<RingLink>>> = None;
+    // SAFETY: the bootstrap's handle, used only by the store.
+    let mut seat = Seat {
+        seat: b.handle("seat").map(|h| {
+            usbd::seat::Seat::new(h, b.value_u64("width").unwrap_or(1) as u32, b.value_u64("height").unwrap_or(1) as u32)
+        }),
+        keyboard: [0; 8],
+        next: None,
+    };
+    let mut bonds = Bonds { store: store::Files::new(b.handle("store").map(|h| unsafe { OwnedHandle::from_raw(h) }), start > 1), read: false };
     loop {
         if LINK_LOST.load(core::sync::atomic::Ordering::Acquire) {
             let g = await_go(owner, &mut va)?;
             println!("apple-bluetoothd: restarting with the new owner ({g})");
         }
         let stopping = match configure(bus.config) {
-            Ok(()) => session(bus, va, &loader, &mut controller, &mut server, &mut services, owner),
+            Ok(()) => session(bus, va, &loader, &mut controller, &mut server, &mut services, &mut bonds, &mut seat, owner),
             Err(error) => {
                 println!("apple-bluetoothd: function set-up failed {error:?}");
                 None

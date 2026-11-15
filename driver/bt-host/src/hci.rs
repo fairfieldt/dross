@@ -43,6 +43,11 @@ pub mod op {
     pub const LE_CREATE_CONNECTION: u16 = opcode(0x08, 0x000D);
     pub const LE_CREATE_CONNECTION_CANCEL: u16 = opcode(0x08, 0x000E);
     pub const LE_ENABLE_ENCRYPTION: u16 = opcode(0x08, 0x0019);
+    pub const LE_CLEAR_FILTER_ACCEPT_LIST: u16 = opcode(0x08, 0x0010);
+    pub const LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST: u16 = opcode(0x08, 0x0011);
+    pub const LE_ADD_DEVICE_TO_RESOLVING_LIST: u16 = opcode(0x08, 0x0027);
+    pub const LE_CLEAR_RESOLVING_LIST: u16 = opcode(0x08, 0x0029);
+    pub const LE_SET_ADDRESS_RESOLUTION_ENABLE: u16 = opcode(0x08, 0x002D);
 }
 
 /// Event codes (§7.7).
@@ -177,8 +182,21 @@ pub enum Command {
     WriteInquiryMode(u8),
     /// §7.8.11. Filter_Duplicates is always 0x00 (off): the scan counts every report.
     LeSetScanEnable(bool),
-    /// §7.8.12
-    LeCreateConnection { peer: Peer, params: ConnectionParameters },
+    /// §7.8.12: to `peer`, or with `accept_list` to whichever device on the Filter Accept List
+    /// advertises first (Initiator_Filter_Policy 0x01; `peer` is then not sent). `own` is the address
+    /// this host connects with.
+    LeCreateConnection { peer: Peer, params: ConnectionParameters, accept_list: bool, own: AddressKind },
+    /// §7.8.15
+    LeClearFilterAcceptList,
+    /// §7.8.16
+    LeAddDeviceToFilterAcceptList(Peer),
+    /// §7.8.38: the peer's identity address and its IRK; no local IRK (this host does not resolve as
+    /// a peripheral).
+    LeAddDeviceToResolvingList { peer: Peer, irk: [u8; 16] },
+    /// §7.8.40
+    LeClearResolvingList,
+    /// §7.8.44
+    LeSetAddressResolutionEnable(bool),
     /// §7.8.13
     LeCreateConnectionCancel,
     /// §7.1.6
@@ -210,6 +228,11 @@ impl Command {
             Command::LeSetScanEnable(_) => op::LE_SET_SCAN_ENABLE,
             Command::LeCreateConnection { .. } => op::LE_CREATE_CONNECTION,
             Command::LeCreateConnectionCancel => op::LE_CREATE_CONNECTION_CANCEL,
+            Command::LeClearFilterAcceptList => op::LE_CLEAR_FILTER_ACCEPT_LIST,
+            Command::LeAddDeviceToFilterAcceptList(_) => op::LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST,
+            Command::LeAddDeviceToResolvingList { .. } => op::LE_ADD_DEVICE_TO_RESOLVING_LIST,
+            Command::LeClearResolvingList => op::LE_CLEAR_RESOLVING_LIST,
+            Command::LeSetAddressResolutionEnable(_) => op::LE_SET_ADDRESS_RESOLUTION_ENABLE,
             Command::Disconnect { .. } => op::DISCONNECT,
             Command::LeEnableEncryption { .. } => op::LE_ENABLE_ENCRYPTION,
         }
@@ -268,7 +291,20 @@ impl Command {
             | Command::ReadBdAddr
             | Command::LeReadBufferSize
             | Command::InquiryCancel
-            | Command::LeCreateConnectionCancel => {}
+            | Command::LeCreateConnectionCancel
+            | Command::LeClearFilterAcceptList
+            | Command::LeClearResolvingList => {}
+            Command::LeAddDeviceToFilterAcceptList(peer) => {
+                p.push(peer.kind as u8);
+                p.extend_from_slice(&peer.address.0);
+            }
+            Command::LeAddDeviceToResolvingList { peer, irk } => {
+                p.push(peer.kind as u8);
+                p.extend_from_slice(&peer.address.0);
+                p.extend_from_slice(&irk);
+                p.extend_from_slice(&[0; 16]);
+            }
+            Command::LeSetAddressResolutionEnable(on) => p.push(on as u8),
             Command::Inquiry { length } => {
                 p.extend_from_slice(&GIAC);
                 p.push(length);
@@ -295,13 +331,15 @@ impl Command {
                 p.push(enable as u8);
                 p.push(0x00); // Filter_Duplicates: off
             }
-            Command::LeCreateConnection { peer, params: c } => {
+            Command::LeCreateConnection { peer, params: c, accept_list, own } => {
                 p.extend_from_slice(&c.scan_interval.to_le_bytes());
                 p.extend_from_slice(&c.scan_window.to_le_bytes());
-                p.push(0x00); // Initiator_Filter_Policy: use the peer address
+                // Initiator_Filter_Policy: the peer address, or the Filter Accept List.
+                p.push(accept_list as u8);
+                let peer = if accept_list { Peer { kind: AddressKind::Public, address: Address([0; 6]) } } else { peer };
                 p.push(peer.kind as u8);
                 p.extend_from_slice(&peer.address.0);
-                p.push(AddressKind::Random as u8); // Own_Address_Type
+                p.push(own as u8); // Own_Address_Type
                 for v in [
                     c.interval_min,
                     c.interval_max,

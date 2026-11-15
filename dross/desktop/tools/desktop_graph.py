@@ -15,6 +15,7 @@ import hashlib
 import json
 import time
 import os
+import re
 import subprocess
 import tomllib
 
@@ -265,6 +266,27 @@ def overriding(line):
     return ' '.join(w for i, w in enumerate(words) if not (w.startswith('%') and '=' in w and keys[w.split('=', 1)[0]] != i))
 
 
+def senders(conf):
+    """`channel NAME +K` in a feature: K more senders on the platform's `channel NAME N` (init hands a channel's
+    sender ends out first and its receiver last, so the count must match the lines that send on it)."""
+    extra = {}
+    for line in conf:
+        found = re.fullmatch(r'channel (\S+) \+(\d+)', line)
+        if found:
+            extra[found[1]] = extra.get(found[1], 0) + int(found[2])
+    out = []
+    for line in conf:
+        if re.fullmatch(r'channel \S+ \+\d+', line):
+            continue
+        found = re.fullmatch(r'channel (\S+)(?: (\d+))?', line)
+        if found and found[1] in extra:
+            line = f'channel {found[1]} {int(found[2] or 1) + extra.pop(found[1])}'
+        out.append(line)
+    if extra:
+        raise ValueError(f'more senders for channels the platform has no line for: {sorted(extra)}')
+    return out
+
+
 def joined(*parts):
     return ' '.join(part for part in parts if part)
 
@@ -377,4 +399,4 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
         *lines(selected, 'after-session', values),
         f'check /bin/busybox 0 echo DROSS_SOURCE_SHA={source_sha}', 'check /bin/busybox 0 uname -m',
         *lines(selected, 'end', values)]
-    return '\n'.join(added(conf, selected, values)) + '\n'
+    return '\n'.join(added(senders(conf), selected, values)) + '\n'

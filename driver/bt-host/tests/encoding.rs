@@ -123,7 +123,7 @@ fn le_create_connection() {
         min_ce_length: 0x0002,
         max_ce_length: 0x0004,
     };
-    let c = Command::LeCreateConnection { peer: peer(), params };
+    let c = Command::LeCreateConnection { peer: peer(), params, accept_list: false, own: AddressKind::Random };
     assert_eq!(c.validate(), Ok(()));
     assert_eq!(
         c.encode(),
@@ -133,7 +133,7 @@ fn le_create_connection() {
         ]
     );
     let public = Peer { kind: AddressKind::Public, ..peer() };
-    assert_eq!(Command::LeCreateConnection { peer: public, params }.encode()[8], 0x00);
+    assert_eq!(Command::LeCreateConnection { peer: public, params, accept_list: false, own: AddressKind::Random }.encode()[8], 0x00);
 }
 
 // E §7.8.12 ranges: interval 0x0006-0x0C80, latency up to 0x01F3, timeout 0x000A-0x0C80 and
@@ -143,7 +143,7 @@ fn le_create_connection_ranges() {
     let check = |f: fn(&mut ConnectionParameters)| {
         let mut p = ConnectionParameters::default();
         f(&mut p);
-        Command::LeCreateConnection { peer: peer(), params: p }.validate()
+        Command::LeCreateConnection { peer: peer(), params: p, accept_list: false, own: AddressKind::Random }.validate()
     };
     assert_eq!(check(|_| {}), Ok(()));
     assert_eq!(check(|p| p.interval_min = 0x0005), Err(Error::InvalidParameter));
@@ -178,7 +178,7 @@ fn disconnect() {
 #[test]
 fn answered_by_status() {
     assert!(Command::Disconnect { handle: 1, reason: 0x13 }.answered_by_status());
-    assert!(Command::LeCreateConnection { peer: peer(), params: Default::default() }.answered_by_status());
+    assert!(Command::LeCreateConnection { peer: peer(), params: Default::default(), accept_list: false, own: AddressKind::Random }.answered_by_status());
     assert!(!Command::Reset.answered_by_status());
     assert!(!Command::LeCreateConnectionCancel.answered_by_status());
 }
