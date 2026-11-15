@@ -8,14 +8,16 @@
 //! state, hallow's wired network stopped answering, even when idle (results/apple-m2/20261110-preflight/
 //! power-idle-ab/headless-*). The states above wait until that is understood.
 //!
-//! Every WINDOW a cluster's utilisation is the busy time of every governed CPU together (both clusters), as a share of
-//! one CPU (at most all of it), scaled by the cluster's frequency over its top frequency (so it measures work, not
+//! Every WINDOW a cluster's utilisation is the threads' run time on every governed CPU together (both clusters, as the
+//! scheduler counts it for /proc), as a share of one CPU (at most all of it), scaled by the cluster's frequency over its top frequency (so it measures work, not
 //! time). It rises at once and decays over about TAU. The cluster runs at the lowest state with 25% headroom over it,
 //! schedutil's `1.25 * util * max`, and at its top state while that share is SATURATED. All CPUs together, not the
 //! busiest one or one cluster's: a frame passes between Quake, agxd, windowd, unixd and the storage drivers, on both
 //! clusters, so no one CPU or cluster is busy for long while the chain as a whole is. The busiest CPU's share held
 //! Quake at 45 ms a frame instead of 18 (results/apple-m2/20261110-preflight/power-ab-5a799c33d/framecheck), and each
-//! cluster's own CPUs at 25-70 ms with stalls of up to 9.8 s (power-ab-e4ed3a921/framecheck). A cluster whose CPUs have all been halted
+//! cluster's own CPUs at 25-70 ms with stalls of up to 9.8 s (power-ab-e4ed3a921/framecheck). Time not halted, measured
+//! around the idle loop's halt, saw 1-4% of one CPU at idle where run time saw 11-19%, and 30-44% under Quake where run
+//! time saw 77-79%: with run time Quake ran at 16.6-16.9 ms a frame, base's speed (power-ab-cand4-ec7a8a1c). A cluster whose CPUs have all been halted
 //! for HOLD drops to its lowest state, and the first CPU to wake for anything puts the chosen state back before it
 //! handles the wake, waiting out a transition in progress so that the restore lands. (The removed governor, c4ed8a72,
 //! dropped on every halt and skipped writes during a transition, which could leave a working cluster at its lowest
@@ -57,12 +59,10 @@ struct Cluster {
     chosen: AtomicU32,
     util: AtomicU64,
     evaluated: AtomicU64,
-    /// Each CPU's halted total and threads' run time at this cluster's last evaluation.
-    last_idle: [AtomicU64; MAX_CPUS],
+    /// Each CPU's threads' run time at this cluster's last evaluation.
     last_run: [AtomicU64; MAX_CPUS],
-    /// Since the last report: busy time by either measure (all CPUs together, at most one CPU's per window), and
-    /// saturated windows of all windows.
-    halt_busy: AtomicU64,
+    /// Since the last report: run time (all CPUs together, at most one CPU's per window), and saturated windows of all
+    /// windows.
     run_busy: AtomicU64,
     saturated: AtomicU32,
     windows: AtomicU32,
@@ -92,9 +92,7 @@ impl Cluster {
             chosen: AtomicU32::new(0),
             util: AtomicU64::new(SCALE),
             evaluated: AtomicU64::new(0),
-            last_idle: [const { AtomicU64::new(0) }; MAX_CPUS],
             last_run: [const { AtomicU64::new(0) }; MAX_CPUS],
-            halt_busy: AtomicU64::new(0),
             run_busy: AtomicU64::new(0),
             saturated: AtomicU32::new(0),
             windows: AtomicU32::new(0),
@@ -163,22 +161,14 @@ impl Cluster {
             return;
         }
         let governed = CLUSTERS.iter().fold(0, |m, c| m | c.members.load(Ordering::Acquire));
-        // Two measures of the same thing: time not halted, and the scheduler's run time of threads (what /proc
-        // reports). The larger is the demand.
-        let (mut halt_busy, mut run_busy) = (0u64, 0u64);
+        let mut busy = 0u64;
         for cpu in (0..MAX_CPUS).filter(|i| governed & (1 << i) != 0) {
-            let since = IDLE_SINCE[cpu].load(Ordering::Relaxed);
-            let idle = IDLE_TICKS[cpu].load(Ordering::Relaxed) + if since != 0 { now.saturating_sub(since) } else { 0 };
-            let delta = idle.saturating_sub(self.last_idle[cpu].swap(idle, Ordering::Relaxed)).min(window);
-            halt_busy += window - delta;
             let ran = crate::sched::busy_ticks(cpu);
-            run_busy += ran.saturating_sub(self.last_run[cpu].swap(ran, Ordering::Relaxed)).min(window);
+            busy += ran.saturating_sub(self.last_run[cpu].swap(ran, Ordering::Relaxed)).min(window);
         }
-        let (halt_busy, run_busy) = (halt_busy.min(window), run_busy.min(window));
-        self.halt_busy.fetch_add(halt_busy, Ordering::Relaxed);
-        self.run_busy.fetch_add(run_busy, Ordering::Relaxed);
+        let busy = busy.min(window);
+        self.run_busy.fetch_add(busy, Ordering::Relaxed);
         self.windows.fetch_add(1, Ordering::Relaxed);
-        let busy = halt_busy.max(run_busy);
         let count = self.count.load(Ordering::Relaxed);
         let chosen = self.chosen.load(Ordering::Relaxed);
         let (current, top) = (self.mhz(chosen), self.mhz(count - 1));
@@ -209,9 +199,6 @@ static CLUSTERS: [Cluster; 2] = [Cluster::new(), Cluster::new()];
 /// Each cluster's CPUs by MPIDR affinity (Aff2.Aff1.Aff0), from the device tree.
 static MPIDRS: [AtomicU64; 16] = [const { AtomicU64::new(u64::MAX) }; 16];
 static CLUSTER_OF: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(NONE) }; MAX_CPUS];
-/// Each CPU's halted time so far, and when its current halt began.
-static IDLE_TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-static IDLE_SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static WINDOW: AtomicU64 = AtomicU64::new(0);
 static TAU: AtomicU64 = AtomicU64::new(0);
 static HOLD: AtomicU64 = AtomicU64::new(0);
@@ -318,7 +305,6 @@ pub fn idle_enter() -> Option<u64> {
     let cpu = crate::cpu::this().index as usize;
     let cluster = cluster(cpu)?;
     let now = crate::platform::ticks();
-    IDLE_SINCE[cpu].store(now, Ordering::Relaxed);
     cluster.halted.fetch_or(1u64 << cpu, Ordering::SeqCst);
     if !cluster.all_halted() || cluster.lowered.load(Ordering::SeqCst) {
         return None;
@@ -355,10 +341,6 @@ pub fn idle_exit() {
     let cpu = crate::cpu::this().index as usize;
     let Some(cluster) = cluster(cpu) else { return };
     let now = crate::platform::ticks();
-    let since = IDLE_SINCE[cpu].swap(0, Ordering::Relaxed);
-    if since != 0 {
-        IDLE_TICKS[cpu].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
-    }
     cluster.halted.fetch_and(!(1u64 << cpu), Ordering::SeqCst);
     let quiet = cluster.quiet_since.load(Ordering::Acquire);
     if cluster.lowered.load(Ordering::SeqCst) {
@@ -414,15 +396,14 @@ fn report(now: u64) {
         let span = cluster.span.swap(0, Ordering::Relaxed);
         let mhz = cluster.mhz_ticks.swap(0, Ordering::Relaxed).checked_div(span);
         let percent = |busy: u64| (busy * 100).checked_div(span).unwrap_or(0);
-        let (halt, run) = (cluster.halt_busy.swap(0, Ordering::Relaxed), cluster.run_busy.swap(0, Ordering::Relaxed));
+        let run = cluster.run_busy.swap(0, Ordering::Relaxed);
         let (saturated, windows) = (cluster.saturated.swap(0, Ordering::Relaxed), cluster.windows.swap(0, Ordering::Relaxed));
         let transitions = cluster.transitions.swap(0, Ordering::Relaxed);
         crate::log::print(format_args!(
             "cpufreq: cluster {slot} {} MHz mean while not lowered, lowered {}% of the last 30 s, {transitions} transitions; \
-             demand {}% halt / {}% run of one CPU, {saturated} of {windows} windows saturated",
+             demand {}% of one CPU, {saturated} of {windows} windows saturated",
             mhz.unwrap_or(0),
             (low.min(window) * 100).checked_div(window).unwrap_or(0),
-            percent(halt),
             percent(run)
         ));
     }
