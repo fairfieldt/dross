@@ -62,3 +62,10 @@ driver/qcom-tlmm/tests/cascade.rs runs the kernel's TLMM cascade on a modelled T
 dross/user/qcom-platform/tools/check-kernel-power.py runs the kernel's profile 4 (touch, touch-not-cxo,
 touch-restart) against modeled MMIO; dross/phone/test_touch_grants.py checks the phone image's line against the kernel's
 grants. None of these is a run on a phone.
+
+## On a phone
+
+- dross/phone/windowcheck runs the driver under a finite check: it gives qcom-touchd its grants, a seat it relays and
+  a stop channel, then stops it and requires exit 0 with no contact left down (its README says how to build it).
+- dross/phone/touch_latency.py reads touch latency off a running phone's kernel log: windowd's report-to-seat lines
+  (the same code on main, branch phone/touch-latency-windowd, for the kernel path) and qcom-touchd's wake-to-seat lines.
