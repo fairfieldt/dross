@@ -157,3 +157,10 @@ fn an_app_line_may_ask_for_its_own_audio_stream() {
     assert_eq!(line.reach, [Reach::Files, Reach::Audio]);
     assert!(app_line("doom oscar-doom linux 640x400 audio,audio Doom").is_none());
 }
+#[test]
+fn an_app_line_may_ask_for_the_system_picker() {
+    let line = app_line("browser oscar-browser-window native 800x600 gpu,picker Browser").unwrap();
+    assert_eq!(line.reach, [Reach::Gpu, Reach::Picker]);
+    assert_eq!(oscar_launcher::reach_word("picker"), Some(Reach::Picker));
+    assert!(app_line("browser oscar-browser-window native 800x600 picker,picker Browser").is_none());
+}
