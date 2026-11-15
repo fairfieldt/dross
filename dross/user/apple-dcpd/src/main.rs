@@ -327,7 +327,6 @@ fn output(b: &Bootstrap, display: iomfb::Iomfb, mode: &apple_dcp::dict::Mode) ->
         cleared: false,
         suspended: None,
         dimmed: None,
-        level: None,
     }
 }
 
@@ -462,16 +461,13 @@ struct Output {
     suspended: Option<u32>,
     /// While the display's idle policy has it dimmed: the backlight level to restore.
     dimmed: Option<u32>,
-    /// The backlight level of this run's last swap that changed it, which the DCP reports only later.
-    level: Option<u32>,
 }
 impl Output {
-    /// The backlight level (1 to backlight::MAX) the panel has now: the last one this run set, else the one the
-    /// DCP last reported (an earlier run's, or the firmware's).
+    /// The backlight level (1 to backlight::MAX) the panel has now.
     fn level(&self) -> u32 {
-        self.level.or_else(|| self.display.nits.map(|nits| (nits as u64 / self.display.scale.max(1)) as u32))
-            .unwrap_or(apple_dcp::iomfb::backlight::MAX / 2)
-            .clamp(1, apple_dcp::iomfb::backlight::MAX)
+        self.display.nits.map_or(apple_dcp::iomfb::backlight::MAX / 2, |nits| {
+            (nits as u64 / self.display.scale.max(1)) as u32
+        }).clamp(1, apple_dcp::iomfb::backlight::MAX)
     }
     /// The user's level: the panel's, or the one it comes back at while dimmed for idle or off.
     fn chosen(&self) -> u32 {
@@ -482,8 +478,11 @@ impl Output {
     fn relight(&mut self, dcp: &mut Dcp, level: u32) -> Result<()> {
         self.brightness = Some(apple_dcp::iomfb::backlight::dac(level));
         let result = if self.session.held() && self.surface.is_some() { self.present(dcp) } else { self.restore(dcp) };
+        // The DCP reports its level once, at start (results/apple-m2/20261110-preflight/power-ab-e4ed3a921: none
+        // after a dim's swap), so keep the one this swap set where its report goes. The handoff carries it, so a
+        // restarted run (or an older build) starts from the user's level, not the firmware's.
         if result.is_ok() {
-            self.level = Some(level);
+            self.display.nits = u32::try_from(level as u64 * self.display.scale.max(1)).ok();
         }
         result
     }
