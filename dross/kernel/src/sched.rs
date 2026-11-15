@@ -252,6 +252,18 @@ fn lock_queue_of(t: &Thread) -> (&'static PerCpu, MutexGuard<'static, RunQueue>)
     }
 }
 
+/// For a kernel stack fault's report: the thread this CPU thinks it runs, and its own stack.
+pub fn stack_diagnostic() {
+    match cpu::this().sched.rq.try_lock() {
+        Some(rq) => match rq.current.as_ref() {
+            Some(t) => crate::println!("stack fault diagnostic: current tid {} kstack {:#x}..{:#x} ksp {:#x} state {:?}", t.tid,
+                t.kstack.load(Ordering::Relaxed), t.kstack_top(), unsafe { *t.ksp.get() }, t.state()),
+            None => crate::println!("stack fault diagnostic: no current thread"),
+        },
+        None => crate::println!("stack fault diagnostic: run queue held"),
+    }
+}
+
 /// The thread running on this CPU.
 pub fn current() -> Arc<Thread> {
     cpu::this()
