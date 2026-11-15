@@ -229,6 +229,9 @@ fn main(bootstrap: Handle) -> i32 {
             return 1;
         }
     };
+    // The window server makes a window fit the screen, so a phone's is narrower than asked: the page and the list then
+    // take turns.
+    let (width, height) = oscar_ui::Backend::dimensions(&backend).unwrap_or((width, height));
     let mut ui = match Ui::open(backend, UiOptions { width, height, scale: 1, text, intl }) {
         Ok(ui) => ui,
         Err(e) => {
