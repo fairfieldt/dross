@@ -159,12 +159,12 @@ registers it and moves its codec to a neutral crate.
 | Class | Interface (existing) | Defined in | Registered | Required semantics |
 |---|---|---|---|---|
 | Block | fsd block channel: INFO, READ, WRITE, FLUSH, GENERATION; one shared window | `user/fsd/README.md:298-327` | `BLOCK` (`schema.def`, used for broker routing) | must answer GENERATION, numbered with `Service::generation`; a stale window answers ESTALE |
-| Network link | OETH v1 Ethernet frames (crate `oscar-ethernet`); OIPL for raw IP links | `unix/ethernet/PROTOCOL.md`, `unix/ip-link/PROTOCOL.md` | no | first message of every run is Info; netd re-attaches the same MAC/MTU (DRIVER-RESTART.md §4) |
+| Network link | OETH v1 Ethernet frames (crate `oscar-ethernet`); OIPL for raw IP links | `unix/ethernet/PROTOCOL.md`, `unix/ip-link/PROTOCOL.md` | `OETH`, `OIPL` | first message of every run is Info; netd re-attaches the same MAC/MTU (DRIVER-RESTART.md §4) |
 | Wi-Fi control | WFCT (crate `oscar-wifi-control`) | `user/wifi-control/PROTOCOL.md` | `WIFI_CONTROL` | provider re-registers with `Client::resumed`; networks in fsd's private `wifi` store |
 | Bluetooth control | BTCT (crate `oscar-bluetooth-control`), host stack `driver/bt-host` | `user/bluetooth-control/PROTOCOL.md` | `BLUETOOTH_CONTROL` | as Wi-Fi; paired keys in the private `bluetooth` store |
-| Audio | audiod v2: `factory`, `stream` (STREAM_WRITE of Memory), `control` (volume); capture v2 for `microphone` | `user/audiod/src/stream.rs:1-36`, `capture.rs:1-31` | only `MICROPHONE` (no ordinals) | register `AUDIO`; streams survive a provider restart as a gap, not an error |
-| Input/seat | windowd `Input` messages on the trusted seat channel; writer `usbd::seat::Seat` | `desktop/core/src/protocol.rs:157-216`, `user/usbd/src/seat.rs` | no | several writers; a new run's first record resets what the old run held (as touch-seat's keys do) |
-| Display/scanout | 8-byte ACQUIRE, PRESENT, RELEASE, VIEW channel, init-wired; firmware framebuffer as fallback | `user/apple-dcp/src/scanout.rs:1-20`; served by `driver/gpud/src/display.rs` and apple-dcpd | no | handoff of the live surface (apple-dcpd proven); brightness as a settings owner |
+| Audio | audiod v2: `factory`, `stream` (STREAM_WRITE of Memory), `control` (volume); capture v2 for `microphone` | `user/audiod/src/stream.rs:1-36`, `capture.rs:1-31` | `AUDIO`, `MICROPHONE` | streams survive a provider restart as a gap, not an error |
+| Input/seat | windowd `Input` messages on the trusted seat channel; writer `dross_rt::seat::Seat` | `desktop/core/src/protocol.rs:157-216`, `user/rt/src/seat.rs` | `SEAT` | several writers; a new run's first record resets what the old run held (as touch-seat's keys do) |
+| Display/scanout | 8-byte ACQUIRE, PRESENT, RELEASE, VIEW channel, init-wired; firmware framebuffer as fallback | `user/scanout/src/lib.rs` (crate `oscar-scanout`); served by `driver/gpud/src/display.rs` and apple-dcpd | `SCANOUT` | handoff of the live surface (apple-dcpd proven); brightness as a settings owner |
 | GPU | per-family GPU service plus the Vulkan driver module (`ModuleV1`); `gpu` and `gpu-factory` connections | `toolchain/driver-module/DESIGN.md`, `user/rt/src/protocol/gpu.rs` | no (transport is family-private by design, DESIGN.md:70-77) | clients connect through a factory; a restart surfaces as VK_ERROR_DEVICE_LOST (DRIVER-RESTART.md §4) |
 | Camera | OCAM (crate `oscar-camera`) | `user/camera/PROTOCOL.md` | `CAMERA` | camera off when the streaming client closes; re-register on start |
 | Power, battery, thermal | OPWR from powerd; suspend participants PMQ1/PMR1/PMA1; restart and power-off routes | `user/powerd/POWER.md:66-97,209-251` | `POWER` | powerd is the only provider; platforms plug in adapters |
@@ -256,9 +256,11 @@ DRIVER-RESTART.md is the contract. Every platform must meet all of it.
    - Broker clients reconnect through `dross_rt::reconnect::Provider`, which honours a bound and the broker's
      `instance`, and never replays a request whose outcome it didn't learn.
    - Proven so far: netd across a NIC restart, fsd across a block-provider restart, oscar-gps across a location
-     restart, and touch-seat's keys (DRIVER-RESTART.md §4; `aarch64/test-virtio.py:247-367`).
-   - Still to do: gpud and Mesa (report device lost), windowd's seat (a closed seat ends windowd today,
-     `desktop/DESIGN.md:146`), and audio stream clients.
+     restart, touch-seat's keys, and audio stream clients through `audiod::playback` and the launcher's
+     `audio-view` (DRIVER-RESTART.md §4; `aarch64/test-virtio.py` `network-restart`, `location-restart`,
+     `audio-restart`).
+   - Still to do: gpud and Mesa (report device lost), and windowd's seat (a closed seat ends windowd today,
+     `desktop/DESIGN.md:146`).
 5. **Honest exceptions are the same everywhere.** The session roots cannot restart. The driver carrying the only
    link drops the SSH session that restarted it. Firmware one-shots restart only by handing over the session: the
    phones' modem, Wi-Fi and ZAP, the Deck's PSP and acpid's `_INI`, and hallow's DCP, SMC and AGX epoch.
