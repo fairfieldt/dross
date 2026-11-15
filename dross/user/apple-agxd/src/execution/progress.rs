@@ -255,6 +255,24 @@ pub(super) fn owner_step(engine: &mut Engine<'_>, now: u64) -> Result<(), Failur
         return Err(engine.unknown(Error::TimedOut));
     }
     drain(engine).map_err(|error| engine.unknown(error))?;
+    if now >= engine.measure.next_report {
+        let m = &engine.measure;
+        if m.jobs > 0 {
+            dross_rt::println!(
+                "agx measure: jobs {} unmapping {} buffers {} run_us {} max_run_us {} retire_us {}",
+                m.jobs,
+                m.unmapping,
+                m.buffers,
+                m.run_ns / m.jobs / 1000,
+                m.max_run_ns / 1000,
+                m.retire_ns / m.jobs / 1000
+            );
+        }
+        engine.measure = Measure {
+            next_report: now + 5_000_000_000,
+            ..Measure::default()
+        };
+    }
     recover(engine, now).map_err(|error| engine.unknown(error))
 }
 fn control_events(engine: &mut Engine<'_>) -> Result<(), Error> {
@@ -582,6 +600,7 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
                 }
             }
             job.phase = JobPhase::Retiring;
+            run.proven = dross_rt::sys::clock();
             // Completion is proven and every use has ended: idle metadata
             // returns to the queue's pool without a firmware TLB flush.
             step = "recycle";
@@ -592,6 +611,11 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
                 .unwrap()
                 .metadata
                 .recycle(&mut data.spare);
+            let left = job.running.as_ref().unwrap().metadata.buffers.len() as u64;
+            if left > 0 {
+                engine.measure.unmapping += 1;
+                engine.measure.buffers += left;
+            }
         }
         step = "retire-buffers";
         let run = job.running.as_mut().unwrap();
@@ -603,6 +627,15 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
     match result {
         Ok(None) => Ok(JobProgress::Pending),
         Ok(Some(())) => {
+            if let Some(run) = job.running.as_ref() {
+                let now = dross_rt::sys::clock();
+                let m = &mut engine.measure;
+                m.jobs += 1;
+                let ran = run.proven.saturating_sub(run.started);
+                m.run_ns += ran;
+                m.max_run_ns = m.max_run_ns.max(ran);
+                m.retire_ns += now.saturating_sub(run.proven);
+            }
             engine.finish_job(job.ticket)?;
             job.phase = JobPhase::Completed;
             Ok(JobProgress::Complete(CompletionProof {
