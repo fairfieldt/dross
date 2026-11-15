@@ -1942,7 +1942,6 @@ dependencies = [
  "oscar-desktop",
  "phone-buttons-bridge",
  "pmi8998-battery",
- "qcom-platform",
 ]
 
 [[package]]

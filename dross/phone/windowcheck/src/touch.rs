@@ -1,181 +1,109 @@
-//! One spawned touch worker to one trusted OSCR seat. No boundary coalescing.
+//! The check's seat relay: qcom-touchd writes its seat (a channel this check holds the other end of) and the check
+//! passes each input on to the window server's seat, checking the driver's seat protocol on the way: a cancel first
+//! (each run drops what an earlier one left down), then complete TouchFrames from its one device, and a cancel at the
+//! end if contacts are still down when it stops.
 use dross_abi::Error;
-use oscar_desktop::protocol::{Input, TouchPoint};
-use qcom_platform::touch_ipc::Receiver;
+use oscar_desktop::protocol::{Input, Message, Packet};
+
+/// The touchscreen's seat device (qcom_touchd::seat::DEVICE).
+pub const DEVICE: u32 = 1;
+
 #[derive(Default)]
-pub struct Bridge {
-    receiver: Receiver,
+pub struct Relay {
+    started: bool,
+    down: bool,
+    pub frames: u32,
+    pub contacts: u32,
+    pub lifts: u32,
+    pub cancels: u32,
     time: u64,
-    cancelled: bool,
 }
-/// Controlled GUI termination is required even when the priority cancel cannot
-/// be delivered. The caller retains all owners if stop proof is unavailable.
-pub fn end_on_error<E>(
-    cancel: Option<Input>,
-    mut send: impl FnMut(Input) -> Result<(), E>,
-    stop: impl FnOnce() -> Result<u64, E>,
-) -> (Option<E>, Result<u64, E>) {
-    let cancel_error = cancel.and_then(|input| send(input).err());
-    (cancel_error, stop())
-}
-impl Bridge {
+
+impl Relay {
+    /// One message from the driver: the input to pass on, or why the driver broke its protocol.
     pub fn accept(&mut self, bytes: &[u8], handles: usize) -> Result<Input, Error> {
-        if self.cancelled {
-            return Err(Error::AccessDenied);
+        if handles != 0 {
+            return Err(Error::InvalidArgs);
         }
-        let r = self.receiver.accept(bytes, handles)?;
-        self.time = r.time_ns;
-        let Some(frame) = r.frame else {
-            return self.cancel(self.time).ok_or(Error::AccessDenied);
+        let packet = Packet::decode(bytes).map_err(|_| Error::InvalidArgs)?;
+        let Message::Input(input @ Input::TouchFrame { device, time, count, cancel, .. }) = packet.message else {
+            return Err(Error::InvalidArgs);
         };
-        let mut contacts = [TouchPoint::default(); 16];
-        for (p, c) in contacts
-            .iter_mut()
-            .zip(frame.slots.iter())
-            .take(usize::from(frame.count))
-        {
-            // Kernel snapshots are already physical panel coordinates. Windowd
-            // applies its own logical-output scaling exactly once.
-            *p = TouchPoint {
-                id: u32::from(c.id),
-                x: i32::from(c.x),
-                y: i32::from(c.y),
-            };
+        if device != DEVICE || count > 16 || cancel && count != 0 || time < self.time {
+            return Err(Error::InvalidArgs);
         }
-        Ok(Input::TouchFrame {
-            device: 1,
-            time: self.time,
-            count: frame.count,
-            contacts,
-            cancel: false,
-        })
-    }
-    pub fn cancel(&mut self, now: u64) -> Option<Input> {
-        if self.cancelled {
-            return None;
+        if !self.started {
+            // A run starts with the cancel that drops whatever an earlier run left down.
+            if !cancel {
+                return Err(Error::InvalidArgs);
+            }
+            self.started = true;
         }
-        self.cancelled = true;
-        Some(Input::TouchFrame {
-            device: 1,
-            time: now.max(self.time).max(1),
-            count: 0,
-            contacts: [TouchPoint::default(); 16],
-            cancel: true,
-        })
+        self.time = time;
+        if cancel {
+            self.cancels += 1;
+            self.down = false;
+        } else {
+            self.frames += 1;
+            if count > 0 {
+                self.contacts += u32::from(!self.down);
+                self.down = true;
+            } else if self.down {
+                self.lifts += 1;
+                self.down = false;
+            }
+        }
+        Ok(input)
     }
-    pub fn cancelled(&self) -> bool {
-        self.cancelled
+    /// Contacts are down: a stop must be followed by the driver's cancel.
+    pub fn down(&self) -> bool {
+        self.down
+    }
+    /// The driver's first contact has been lifted: the check can end shortly.
+    pub fn lifted(&self) -> bool {
+        self.lifts > 0 && !self.down
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dross_abi::touch::{Contact, Contacts};
-    use qcom_platform::touch_ipc::Record;
-    fn record(seq: u64, count: u8) -> Record {
-        let mut slots = [Contact::default(); 10];
-        if count != 0 {
-            slots[0] = Contact {
-                id: 9,
-                x: 1079,
-                y: 2279,
-                pressure: 9,
-            };
+    use oscar_desktop::protocol::TouchPoint;
+    fn frame(time: u64, count: u8, cancel: bool) -> Vec<u8> {
+        let mut contacts = [TouchPoint::default(); 16];
+        for (i, c) in contacts.iter_mut().take(count as usize).enumerate() {
+            *c = TouchPoint { id: i as u32, x: 10, y: 20 };
         }
-        Record {
-            sequence: seq,
-            epoch: 1,
-            time_ns: seq,
-            seed: seq == 1,
-            frame: Some(Contacts { count, slots }),
-        }
+        Packet::new(0, 0, Message::Input(Input::TouchFrame { device: DEVICE, time, count, contacts, cancel }))
+            .encode()
+            .unwrap()
     }
     #[test]
-    fn seed_boundaries_coordinates_and_terminal_cancel_remain_distinct() {
-        let mut b = Bridge::default();
-        for (seq, count) in [(1, 0), (2, 1), (3, 0)] {
-            let input = b.accept(&record(seq, count).encode().unwrap(), 0).unwrap();
-            let Input::TouchFrame {
-                device,
-                time,
-                count: n,
-                contacts,
-                cancel,
-            } = input
-            else {
-                panic!()
-            };
-            assert_eq!((device, time, n, cancel), (1, seq, count, false));
-            if count != 0 {
-                assert_eq!(
-                    contacts[0],
-                    TouchPoint {
-                        id: 9,
-                        x: 1079,
-                        y: 2279
-                    }
-                );
-            }
-            assert!(
-                contacts[usize::from(count)..]
-                    .iter()
-                    .all(|p| *p == TouchPoint::default())
-            );
+    fn a_run_starts_with_a_cancel_then_frames_down_and_a_lift() {
+        let mut r = Relay::default();
+        for (time, count, cancel) in [(1, 0, true), (2, 0, false), (3, 1, false), (4, 2, false), (5, 0, false)] {
+            r.accept(&frame(time, count, cancel), 0).unwrap();
         }
-        let end = Record {
-            frame: None,
-            ..record(4, 0)
-        };
-        assert!(matches!(
-            b.accept(&end.encode().unwrap(), 0).unwrap(),
-            Input::TouchFrame {
-                count: 0,
-                cancel: true,
-                ..
-            }
-        ));
-        assert!(b.cancel(9).is_none());
-        assert!(b.accept(&record(5, 0).encode().unwrap(), 0).is_err());
+        assert_eq!((r.frames, r.contacts, r.lifts, r.cancels), (4, 1, 1, 1));
+        assert!(r.lifted() && !r.down());
     }
     #[test]
-    fn worker_death_and_poison_have_one_prioritized_cancel_without_lift() {
-        let mut b = Bridge::default();
-        b.accept(&record(1, 1).encode().unwrap(), 0).unwrap();
-        assert!(b.accept(&record(1, 1).encode().unwrap(), 0).is_err());
-        assert!(matches!(
-            b.cancel(0),
-            Some(Input::TouchFrame {
-                time: 1,
-                cancel: true,
-                ..
-            })
-        ));
-        assert!(b.cancel(100).is_none());
+    fn a_driver_that_skips_the_cancel_or_sends_anything_else_is_refused() {
+        assert!(Relay::default().accept(&frame(1, 0, false), 0).is_err());
+        let mut r = Relay::default();
+        r.accept(&frame(5, 0, true), 0).unwrap();
+        assert!(r.accept(&frame(4, 0, false), 0).is_err(), "time went back");
+        assert!(r.accept(&frame(6, 0, false), 1).is_err(), "a handle");
+        let key = Packet::new(0, 0, Message::Input(Input::Pointer { x: 0, y: 0, down: true })).encode().unwrap();
+        assert!(r.accept(&key, 0).is_err());
     }
     #[test]
-    fn rejected_terminal_cancel_still_closes_lifetime_and_requires_stop_proof() {
-        use std::cell::RefCell;
-        let order = RefCell::new(Vec::new());
-        let cancel = Bridge::default().cancel(1);
-        let (failure, stopped) = end_on_error(
-            cancel,
-            |_| {
-                order.borrow_mut().push("cancel");
-                Err("full")
-            },
-            || {
-                order.borrow_mut().push("stop");
-                Ok(2)
-            },
-        );
-        assert_eq!(order.into_inner(), ["cancel", "stop"]);
-        assert_eq!(failure, Some("full"));
-        assert_eq!(stopped, Ok(2));
-        let (failure, stopped) = end_on_error(cancel, |_| Ok(()), || Err("uncertain"));
-        assert_eq!(failure, None);
-        assert_eq!(stopped, Err("uncertain"));
-        let (_, stopped) =
-            end_on_error::<&str>(None, |_| panic!("no worker cancellation"), || Ok(2));
-        assert_eq!(stopped, Ok(2));
+    fn a_stop_with_contacts_down_ends_with_the_drivers_cancel() {
+        let mut r = Relay::default();
+        r.accept(&frame(1, 0, true), 0).unwrap();
+        r.accept(&frame(2, 1, false), 0).unwrap();
+        assert!(r.down());
+        r.accept(&frame(3, 0, true), 0).unwrap();
+        assert!(!r.down() && !r.lifted());
     }
 }

@@ -34,5 +34,14 @@ pub trait I2c {
     fn write(&mut self, address: u8, bytes: &[u8]) -> Result<()>;
     fn write_read(&mut self, address: u8, bytes: &[u8], response: &mut [u8]) -> Result<()>;
 }
+/// A borrowed bus, so one controller can serve a transport per phase.
+impl<T: I2c + ?Sized> I2c for &mut T {
+    fn write(&mut self, address: u8, bytes: &[u8]) -> Result<()> {
+        (**self).write(address, bytes)
+    }
+    fn write_read(&mut self, address: u8, bytes: &[u8], response: &mut [u8]) -> Result<()> {
+        (**self).write_read(address, bytes, response)
+    }
+}
 #[cfg(test)]
 mod tests;

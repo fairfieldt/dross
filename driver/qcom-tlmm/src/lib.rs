@@ -59,7 +59,7 @@ pub const TABLE: [Row; 4] = [
 pub enum Refusal {
     /// GPIO 0-3 and 81-84 belong to the secure world; touching them resets the phone.
     Secure,
-    /// Owned by the touch code (`qcom_touch.rs`).
+    /// The touchscreen's pins, granted to its driver (`qcom-touchd`) by the kernel.
     Touch,
     /// Not in the table.
     NotListed,
