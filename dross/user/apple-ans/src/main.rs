@@ -12,10 +12,11 @@
 //! dross partition. More clients take numbered keys, each with its own channel and window: `@x=block2
 //! %partition2=GUID %writable2=1`, up to block4; those must name a partition.
 //!
-//! As an init `service` (DRIVER-RESTART.md): a stop flushes every writable client, shuts the controller down and puts
-//! the coprocessor to sleep, as at exit, then hands the next run everything the hardware and the clients hold: the
-//! controller's control and window memory, RTKit's buffers (still allowed through their SART entries) and each
-//! client's own window. The next run boots the coprocessor again with those, so every client keeps the window it has
+//! As an init `service` (DRIVER-RESTART.md): a stop flushes every writable client and hands the next run the
+//! coprocessor and controller still running, with everything they and the clients hold: the controller's control and
+//! window memory and queue state, RTKit's session and buffers (still allowed through their SART entries) and each
+//! client's own window. The next run goes on where this one stopped, neither booting nor starting anything (a
+//! coprocessor this driver has slept and halted doesn't start again: #293), so every client keeps the window it has
 //! mapped and its next request is served; GENERATION reports each run's number, so a client that asks sees the new
 //! run. A run started without that handoff (the last run died, or the handoff was refused) serves nothing: it answers
 //! every request with ESTALE and touches no hardware, as a client still holding the dead run's window must not write
@@ -48,7 +49,7 @@ const IDLE_MS: u64 = 1_000;
 /// What a restarted run answers: the window and disk the client holds belong to a run that has gone.
 const ESTALE: i64 = -116;
 /// The handoff's layout, so a run never reads another build's as its own.
-const HANDOFF_VERSION: u64 = 1;
+const HANDOFF_VERSION: u64 = 2;
 /// RTKit's buffers, as this run allocated or took them: (memory, bus address, bytes). Handed to the next run.
 static RTKIT_BUFFERS: dross_rt::Lock<Vec<(Handle, u64, usize)>> = dross_rt::Lock::new(Vec::new());
 
@@ -112,18 +113,18 @@ impl DmaAllocator for Allowed {
     }
 }
 
-/// What the last run handed over: the controller's control and window memory, RTKit's buffers, and the windows of
-/// clients 2 to 4 (by number).
+/// What the last run handed over, the coprocessor and controller still running: the controller's control and window
+/// memory, RTKit's buffers, clients 2 to 4's windows (by number), the controller's queue state and RTKit's session.
 struct Taken {
     control: DmaBuffer,
     window: DmaBuffer,
     rtkit: Vec<DmaBuffer>,
     clients: Vec<(u64, DmaBuffer)>,
+    controller: [u64; nvmed::controller::HANDOVER_WORDS],
 }
 
-fn take(run: &mut dross_rt::service::Service) -> Option<Taken> {
-    let handoff = run.handoff()?;
-    let mut reader = dross_rt::service::Reader::new(&handoff);
+/// The last run's handoff, up to its RTKit session, which `Rtkit::resume_owned` reads from `reader` after this.
+fn take(reader: &mut dross_rt::service::Reader) -> Option<Taken> {
     if reader.u64()? != HANDOFF_VERSION {
         return None;
     }
@@ -133,15 +134,23 @@ fn take(run: &mut dross_rt::service::Service) -> Option<Taken> {
         let len = reader.u64()? as usize;
         kept(mem, iova, len).ok()
     };
-    let control = buffer(&mut reader)?;
-    let window = buffer(&mut reader)?;
-    let rtkit = (0..reader.u64()?).map(|_| buffer(&mut reader)).collect::<Option<Vec<_>>>()?;
-    let clients = (0..reader.u64()?).map(|_| Some((reader.u64()?, buffer(&mut reader)?))).collect::<Option<Vec<_>>>()?;
-    Some(Taken { control, window, rtkit, clients })
+    let control = buffer(reader)?;
+    let window = buffer(reader)?;
+    let rtkit = (0..reader.u64()?).map(|_| buffer(reader)).collect::<Option<Vec<_>>>()?;
+    let clients = (0..reader.u64()?).map(|_| Some((reader.u64()?, buffer(reader)?))).collect::<Option<Vec<_>>>()?;
+    let mut controller = [0u64; nvmed::controller::HANDOVER_WORDS];
+    for word in &mut controller {
+        *word = reader.u64()?;
+    }
+    Some(Taken { control, window, rtkit, clients, controller })
 }
 
-/// Hands this run's memory to the next (`take`). False if init refused it: the next run then serves nothing.
-fn hand_over(run: &dross_rt::service::Service, control: &DmaBuffer, window: &DmaBuffer, clients: &[(u64, Handle, u64, usize)]) -> bool {
+/// Hands the running coprocessor and controller to the next run (`take`), touching neither: no shutdown, no sleep. False
+/// if there is nothing to hand over (the controller isn't running, or RTKit has messages queued) or init refused it; the
+/// caller then stops the hardware as at exit, and the next run serves nothing.
+fn hand_over(run: &dross_rt::service::Service, controller: &Controller<Ans>, control: &DmaBuffer, window: &DmaBuffer,
+             clients: &[(u64, Handle, u64, usize)]) -> bool {
+    let Some(words) = controller.hand_over() else { return false };
     let mut writer = dross_rt::service::Writer::default();
     let put = |writer: &mut dross_rt::service::Writer, mem: Handle, iova: u64, len: usize| {
         writer.handle(mem).u64(iova).u64(len as u64);
@@ -159,10 +168,16 @@ fn hand_over(run: &dross_rt::service::Service, control: &DmaBuffer, window: &Dma
         writer.u64(n);
         put(&mut writer, mem, iova, len);
     }
+    for word in words {
+        writer.u64(word);
+    }
+    if !controller.hw.rt.hand_over(&mut writer) {
+        return false;
+    }
     match run.stopped(&writer.bytes, &writer.handles) {
         Ok(()) => true,
         Err(error) => {
-            println!("ans: no handoff ({error:?}): the next run serves nothing until the machine restarts");
+            println!("ans: no handoff ({error:?})");
             false
         }
     }
@@ -300,18 +315,6 @@ fn check(controller: &mut Controller<Ans>) -> Result<String, String> {
 
 fn run(boot: &Bootstrap) -> (i32, String) {
     let mut run = dross_rt::service::Service::from(boot);
-    let taken = if run.start() > 1 {
-        match take(&mut run) {
-            Some(taken) => {
-                println!("ans: run {} took over the controller's memory, {} RTKit buffers and {} client windows", run.start(),
-                    taken.rtkit.len(), taken.clients.len());
-                Some(taken)
-            }
-            None => return refuse(boot, &run),
-        }
-    } else {
-        None
-    };
     let fail = |what: &str, error: Error| (1, format!("{what}: {error:?}"));
     let (Ok(coprocessor), Ok(nvme), Ok(sart_at)) = (map(boot, "coprocessor"), map(boot, "nvme"), map(boot, "sart")) else {
         return (1, String::from("missing ANS register grants"));
@@ -320,81 +323,107 @@ fn run(boot: &Bootstrap) -> (i32, String) {
         return (1, String::from("no physical DMA authority"));
     };
     let mailbox = coprocessor + boot.value_u64("mailbox-offset").unwrap_or(0x8000);
-    if io::read32(coprocessor + CPU_CONTROL) & CPU_RUN != 0 {
-        return (1, String::from("ANS coprocessor already running; refusing to take it over"));
-    }
-    let window = Window { at: sart_at };
-    let sart = Sart::new(&window);
-    for index in (0..sart::ENTRIES).filter(|i| sart.protected & 1 << i != 0) {
-        let entry = Sart::entry(&window, index);
-        println!("ans: boot firmware SART entry {index}: {:#x}+{:#x} flags {:#x}", entry.address, entry.bytes, entry.flags);
-    }
-    let (taken_control, taken_window, rtkit_kept, mut taken_clients) = match taken {
-        Some(t) => (Some(t.control), Some(t.window), t.rtkit, t.clients),
-        None => (None, None, Vec::new(), Vec::new()),
-    };
-    let allowed = Allowed { authority, sart, window: Window { at: sart_at }, kept: rtkit_kept };
-    let mut rt = Rtkit::with_allocator(mailbox, Some(Box::new(allowed)), (0, 0));
-    io::write32(coprocessor + CPU_CONTROL, CPU_RUN);
-    io::device_fence();
-    rt.send(0, (6 << 52) | 0x220);
-    if let Err(line) = wait_power(&mut rt, "RTKit start", POWER_ON, POWER_ON, 5_000) {
-        return (1, line);
-    }
-    let until = sys::after_ms(1_000);
-    while io::read32(nvme + BOOT_STATUS) != BOOT_STATUS_OK && sys::clock() < until {
-        rt.work();
-    }
     let quiet = match sys::notify_create() {
         Ok(quiet) => quiet,
         Err(error) => return fail("notification", error),
     };
-    let control = match taken_control.map_or_else(|| physical(authority, APPLE_CONTROL_BYTES), Ok) {
-        Ok(control) => control,
-        Err(error) => return fail("DMA memory", error),
-    };
-    let window = match taken_window.map_or_else(|| physical(authority, WINDOW), Ok) {
-        Ok(window) => window,
-        Err(error) => return fail("DMA memory", error),
-    };
-    let mut client_memory: Vec<(u64, Handle, u64, usize)> = Vec::new();
     let memory = |buffer: &DmaBuffer| Memory { cpu: buffer.ptr as *mut u8, bus: buffer.iova, bytes: buffer.len };
-    // SAFETY: both buffers stay mapped and pinned for the program's life; nothing else writes `control`.
     let nvme_irq = bind(boot, "irq", quiet, NVME_BIT);
     let mailbox_irq = bind(boot, "mailbox-irq", quiet, MAILBOX_BIT);
     println!("ans: completions {}, RTKit messages {}", if nvme_irq.is_some() { "by interrupt" } else { "polled" },
         if mailbox_irq.is_some() { "by interrupt" } else { "polled" });
-    let mut controller = unsafe { Controller::new_apple(Ans { nvme, rt, quiet, nvme_irq, mailbox_irq }, memory(&control), memory(&window)) };
-    let started = controller.start();
+    let mut client_memory: Vec<(u64, Handle, u64, usize)> = Vec::new();
+    let (mut controller, control, window, mut taken_clients) = if run.start() > 1 {
+        // A restart: the last run left the coprocessor and controller running and handed both over. Neither is
+        // booted, started or written to here; this run goes on where that one stopped.
+        let handoff = run.handoff();
+        let mut reader = handoff.as_ref().map(dross_rt::service::Reader::new);
+        let Some(taken) = reader.as_mut().and_then(take) else { return refuse(boot, &run) };
+        let Taken { control, window, mut rtkit, clients, controller: words } = taken;
+        let window_view = Window { at: sart_at };
+        let sart = Sart::new(&window_view);
+        let allowed = Allowed { authority, sart, window: Window { at: sart_at }, kept: Vec::new() };
+        RTKIT_BUFFERS.with(|kept| kept.extend(rtkit.iter().map(|b| (b.mem, b.iova, b.len))));
+        let Some(rt) = Rtkit::resume_owned(mailbox, Some(Box::new(allowed)), (0, 0), reader.as_mut().unwrap(), |iova, len| {
+            rtkit.iter().position(|b| b.iova == iova && b.len == len).map(|at| rtkit.remove(at))
+        }) else {
+            return refuse(boot, &run);
+        };
+        // SAFETY: the same memory, at the same bus addresses, the last run's controller used; pinned and mapped here.
+        let Some(controller) = (unsafe {
+            Controller::resume(Ans { nvme, rt, quiet, nvme_irq, mailbox_irq }, memory(&control), memory(&window), true, &words)
+        }) else {
+            return refuse(boot, &run);
+        };
+        println!("ans: run {} took over the running controller ({} RTKit buffers, {} client windows)", run.start(),
+            RTKIT_BUFFERS.with(|kept| kept.len()), clients.len());
+        (controller, control, window, clients)
+    } else {
+        if io::read32(coprocessor + CPU_CONTROL) & CPU_RUN != 0 {
+            return (1, String::from("ANS coprocessor already running; refusing to take it over"));
+        }
+        let window_view = Window { at: sart_at };
+        let sart = Sart::new(&window_view);
+        for index in (0..sart::ENTRIES).filter(|i| sart.protected & 1 << i != 0) {
+            let entry = Sart::entry(&window_view, index);
+            println!("ans: boot firmware SART entry {index}: {:#x}+{:#x} flags {:#x}", entry.address, entry.bytes, entry.flags);
+        }
+        let allowed = Allowed { authority, sart, window: Window { at: sart_at }, kept: Vec::new() };
+        let mut rt = Rtkit::with_allocator(mailbox, Some(Box::new(allowed)), (0, 0));
+        io::write32(coprocessor + CPU_CONTROL, CPU_RUN);
+        io::device_fence();
+        rt.send(0, (6 << 52) | 0x220);
+        if let Err(line) = wait_power(&mut rt, "RTKit start", POWER_ON, POWER_ON, 5_000) {
+            return (1, line);
+        }
+        let until = sys::after_ms(1_000);
+        while io::read32(nvme + BOOT_STATUS) != BOOT_STATUS_OK && sys::clock() < until {
+            rt.work();
+        }
+        let (control, window) = match (physical(authority, APPLE_CONTROL_BYTES), physical(authority, WINDOW)) {
+            (Ok(control), Ok(window)) => (control, window),
+            (Err(error), _) | (_, Err(error)) => return fail("DMA memory", error),
+        };
+        // SAFETY: both buffers stay mapped and pinned for the program's life; nothing else writes `control`.
+        let mut controller = unsafe { Controller::new_apple(Ans { nvme, rt, quiet, nvme_irq, mailbox_irq }, memory(&control), memory(&window)) };
+        if let Err(error) = controller.start() {
+            return (1, format!("ans: controller start: {error:?}"));
+        }
+        (controller, control, window, Vec::new())
+    };
+    let id = controller.identity;
+    println!("ans: {} firmware {}, NVMe {}.{}, namespace {}: {} blocks of {} bytes, at most {} a command, {}",
+        text(&id.model), text(&id.firmware), id.version >> 16, id.version >> 8 & 0xff, id.namespace,
+        id.blocks, id.block_bytes, id.most_blocks, if id.volatile_cache { "write cache" } else { "no write cache" });
     let mut code = 1;
     let mut stopping = false;
-    let mut line = match started {
-        Ok(()) => {
-            let id = controller.identity;
-            println!("ans: {} firmware {}, NVMe {}.{}, namespace {}: {} blocks of {} bytes, at most {} a command, {}",
-                text(&id.model), text(&id.firmware), id.version >> 16, id.version >> 8 & 0xff, id.namespace,
-                id.blocks, id.block_bytes, id.most_blocks, if id.volatile_cache { "write cache" } else { "no write cache" });
-            if boot.value("check") == Some("1") {
-                match check(&mut controller) {
-                    Ok(line) => { code = 0; line }
-                    Err(line) => line,
-                }
-            } else {
-                match bindings(boot, &mut controller, authority, &window, &mut taken_clients, &mut client_memory) {
-                    Ok(mut clients) if !clients.is_empty() => {
-                        let data = window.ptr as *mut u8;
-                        let generation = run.generation(1);
-                        stopping = serve(&mut controller, &mut clients, data, &run, generation);
-                        code = 0;
-                        String::from(if stopping { "ans: stop requested" } else { "ans: clients left" })
-                    }
-                    Ok(_) => String::from("ans: no block channel"),
-                    Err(line) => line,
-                }
-            }
+    let mut line = if boot.value("check") == Some("1") {
+        match check(&mut controller) {
+            Ok(line) => { code = 0; line }
+            Err(line) => line,
         }
-        Err(error) => format!("ans: controller start: {error:?}"),
+    } else {
+        match bindings(boot, &mut controller, authority, &window, &mut taken_clients, &mut client_memory) {
+            Ok(mut clients) if !clients.is_empty() => {
+                let data = window.ptr as *mut u8;
+                let generation = run.generation(1);
+                stopping = serve(&mut controller, &mut clients, data, &run, generation);
+                code = 0;
+                String::from(if stopping { "ans: stop requested" } else { "ans: clients left" })
+            }
+            Ok(_) => String::from("ans: no block channel"),
+            Err(line) => line,
+        }
     };
+    // Asked to stop: the next run takes the coprocessor and controller over running, as they are. (A coprocessor this
+    // driver has put to sleep and halted doesn't start again: #293.)
+    if stopping {
+        // RTKit hands over only between messages: take what has arrived first.
+        controller.hw.rt.work();
+    }
+    if stopping && hand_over(&run, &controller, &control, &window, &client_memory) {
+        return (0, format!("{line}; the running controller handed over"));
+    }
     let stopped = controller.stop();
     let rt = &mut controller.hw.rt;
     rt.send(0, (0xb << 52) | POWER_QUIESCED as u64);
@@ -410,10 +439,6 @@ fn run(boot: &Bootstrap) -> (i32, String) {
         code = 1;
     }
     // The SART entries stay: buffers are pinned until reboot and a sleeping coprocessor still holds their addresses.
-    // Asked to stop with the coprocessor asleep, the next run takes all of it over.
-    if stopping && slept.is_ok() && hand_over(&run, &control, &window, &client_memory) {
-        line = format!("{line}; handed over");
-    }
     (code, line)
 }
 
