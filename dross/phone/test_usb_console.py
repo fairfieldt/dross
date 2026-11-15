@@ -145,6 +145,41 @@ class Test(unittest.TestCase):
         events = [e['event'] for e in record['events']]
         self.assertEqual(events[:5], ['port', 'opened', 'first text', 'left', 'rejoined'])
 
+    def test_a_device_back_between_two_looks_is_known_by_its_new_session(self):
+        # A restarted dwc3d can leave and rejoin the bus between two ioreg looks: the same device, a new sessionID.
+        first_master, first_slave = pty.openpty()
+        second_master, second_slave = pty.openpty()
+        state = {'phase': 0}
+
+        def lister():
+            if state['phase'] == 0:
+                device = tree(os.ttyname(first_slave))
+                device[1]['sessionID'] = 1
+            else:
+                device = tree(os.ttyname(second_slave))
+                device[1]['sessionID'] = 2
+            return device
+
+        def phone():
+            time.sleep(0.2)
+            os.write(first_master, b'run 1\n')
+            time.sleep(0.2)
+            state['phase'] = 1
+            os.close(first_master)
+            time.sleep(0.3)
+            os.write(second_master, b'run 2\n')
+            time.sleep(0.3)
+            os.close(second_master)
+
+        threading.Thread(target=phone, daemon=True).start()
+        status = usb_console.main(['--out', str(self.out), '--wait', '5', '--read', '3', '--poll', '0.01', '--rejoin', '1'],
+                                  lister=lister, echo=io.StringIO())
+        os.close(first_slave)
+        os.close(second_slave)
+        self.assertEqual(status, 0)
+        self.assertEqual(self.out.read_bytes(), b'run 1\nrun 2\n')
+        self.assertEqual(self.record()['rejoins'], 1)
+
     def test_text_sent_before_the_port_is_set_raw_is_kept(self):
         # The phone sends as soon as open() raises DTR, before the tool changes the line settings.
         master, slave = pty.openpty()

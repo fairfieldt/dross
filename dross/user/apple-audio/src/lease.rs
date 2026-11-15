@@ -87,6 +87,29 @@ fn m(base: u64, off: u64, mask: u32, v: u32) {
     let old = r(base, off);
     w(base, off, (old & !mask) | (v & mask));
 }
+/// The transport back to the state firmware leaves at boot: the sense and speaker
+/// units off and both channels stopped with their rings dropped (Linux terminate_all),
+/// the sync generators and MCLKs off (mca_fe_disable_clocks), the BE ports disabled,
+/// then the NCO channel off. A stop ends with it; a run without a handoff starts with it.
+fn to_boot_state(admac: u64, mca: u64, nco: u64) {
+    let (fe, sfe) = (mca + sp::cluster(sp::FE), mca + sp::cluster(sense::FE));
+    m(sfe + sense::RXB, sp::SERDES_STATUS, sp::SERDES_EN, 0);
+    w(admac, ad::RX_STOP, ad::start_bit(sense::CHANNEL));
+    m(fe + sp::TXA, sp::SERDES_STATUS, sp::SERDES_EN, 0);
+    w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
+    for ch in [sp::CHANNEL, sense::CHANNEL] {
+        w(admac + ad::chan(ch), ad::CTL, ad::CTL_RST_RINGS);
+        w(admac + ad::chan(ch), ad::CTL, 0);
+    }
+    m(sfe, sp::SYNCGEN_STATUS, 1, 0);
+    m(fe, sp::SYNCGEN_STATUS, 1, 0);
+    m(fe, sp::STATUS, 1, 0);
+    for be in sp::BE {
+        m(mca + sp::cluster(be), sp::PORT_ENABLES, sp::PORT_ENABLE_BITS, 0);
+    }
+    m(nco + sp::NCO_STRIDE * sp::FE as u64, 0, 1 << 31, 0);
+}
+
 fn spin(ns: u64) {
     let until = sys::clock() + ns;
     while sys::clock() < until {
@@ -377,6 +400,7 @@ impl Owner {
         // previous run's stop hands over its SIO DART domain and both buffers, which
         // stay mapped; otherwise this run creates them.
         let adopted = supervisor.handoff().and_then(|h| handover::adopt(&h, tx_bytes, rx_bytes));
+        let handed_over = adopted.is_some();
         let (space, tx, rx) = match adopted {
             Some((space, tx, rx, volume, streams)) => {
                 service.adopt(volume, &streams);
@@ -438,6 +462,11 @@ impl Owner {
             }
         }
         step(&alloc::format!("domains on {states:x?}; NCO, MCA and ADMAC next"));
+        if !handed_over {
+            // A crashed run leaves the transport running; the kernel stopped ADMAC
+            // before giving this run the stream. Start from the boot state as after a stop.
+            to_boot_state(admac, mca, nco);
+        }
         let n = nco + sp::NCO_STRIDE * sp::FE as u64;
         let (Ok(nominal), Ok(slow)) =
             (crate::nco::Image::for_j413_rate(sp::BCLK_HZ), crate::nco::Image::for_j413_rate(sp::NCO_HZ))
@@ -965,25 +994,8 @@ impl Owner {
             ),
             Err(e) => dross_rt::println!("audio-lease: QUERY {e:?}"),
         }
-        m(rx_unit, sp::SERDES_STATUS, sp::SERDES_EN, 0);
-        w(admac, ad::RX_STOP, ad::start_bit(sense::CHANNEL));
-        m(tx_unit, sp::SERDES_STATUS, sp::SERDES_EN, 0);
-        w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
-        // As Linux's terminate_all: stopped channels also drop their rings.
-        for ch in [sp::CHANNEL, sense::CHANNEL] {
-            w(admac + ad::chan(ch), ad::CTL, ad::CTL_RST_RINGS);
-            w(admac + ad::chan(ch), ad::CTL, 0);
-        }
-        // Back to the state firmware leaves at boot, which the next run starts from as
-        // this one did: sync generators and MCLKs off (Linux mca_fe_disable_clocks),
-        // the BE ports disabled, then the NCO channel off. AP88 is already low.
-        m(sfe, sp::SYNCGEN_STATUS, 1, 0);
-        m(fe, sp::SYNCGEN_STATUS, 1, 0);
-        m(fe, sp::STATUS, 1, 0);
-        for be in sp::BE {
-            m(mca + sp::cluster(be), sp::PORT_ENABLES, sp::PORT_ENABLE_BITS, 0);
-        }
-        m(n, 0, 1 << 31, 0);
+        // AP88 is already low.
+        to_boot_state(admac, mca, nco);
         say("transport stopped; buffers and domain retained");
         let _retained = (client, model);
         // A stop hands the applications' streams to the next run. After a protection

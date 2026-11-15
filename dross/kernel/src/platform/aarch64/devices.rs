@@ -98,21 +98,31 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         let mut grants = Vec::new();
         direct_resources(fdt, &mut description, &mut grants);
         isp_resources(fdt, &mut description, &mut grants);
-        if grants.len() + ANS_GRANTS <= dross_abi::MSG_HANDLES {
-            ans_resources(fdt, &mut description, &mut grants);
-        } else {
-            crate::println!("ans: no room in the platform collection; internal storage not granted");
-        }
+        ans_resources(fdt, &mut description, &mut grants);
         crate::println!("aarch64: platform collection holds {} grants", grants.len());
-        assert!(grants.len() <= dross_abi::MSG_HANDLES);
-        let (producer, consumer) = crate::ipc::ChannelEnd::pair();
-        producer.write(crate::ipc::Message::new(description.into_bytes(), grants))
-            .unwrap_or_else(|_| panic!("Apple platform bootstrap descriptor"));
         text.push_str("@hardware/apple-platform\n");
-        handles.push(Entry::with_rights(Object::Channel(consumer), dross_abi::rights::READ | dross_abi::rights::WAIT | dross_abi::rights::TRANSFER));
+        handles.push(collection(description, grants, "Apple"));
     } else {
         direct_resources(fdt, text, handles);
     }
+}
+
+/// A platform's grant collection (`hardware/apple-platform`, `hardware/qcom-platform`): the description and the first
+/// MSG_HANDLES grants in one message, then the rest MSG_HANDLES at a time, so its size follows the platform's devices
+/// rather than one message's limit (hallow's reached 59 of 64 with the ANS interrupts). Init reads messages until it has
+/// every grant the description names (user/init/src/platform.rs). The channel holds CHANNEL_DEPTH messages.
+pub(super) fn collection(description: String, mut grants: Vec<Entry>, platform: &str) -> Entry {
+    assert!(grants.len() <= dross_abi::MSG_HANDLES * dross_abi::CHANNEL_DEPTH, "{platform} platform collection");
+    let (producer, consumer) = crate::ipc::ChannelEnd::pair();
+    let rest = grants.split_off(grants.len().min(dross_abi::MSG_HANDLES));
+    producer.write(Message::new(description.into_bytes(), grants))
+        .unwrap_or_else(|_| panic!("{platform} platform bootstrap descriptor"));
+    let mut rest = rest.into_iter().peekable();
+    while rest.peek().is_some() {
+        let part: Vec<Entry> = rest.by_ref().take(dross_abi::MSG_HANDLES).collect();
+        producer.write(Message::new(Vec::new(), part)).unwrap_or_else(|_| panic!("{platform} platform grants"));
+    }
+    Entry::with_rights(Object::Channel(consumer), dross_abi::rights::READ | dross_abi::rights::WAIT | dross_abi::rights::TRANSFER)
 }
 
 fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
@@ -388,11 +398,11 @@ fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     text.push_str(&registers);
 }
 
-const ANS_GRANTS: usize = 4;
 
 /// The internal SSD's ANS2 controller: its coprocessor with mailbox, SART and NVMe registers, and trusted physical DMA.
 /// ANS2 has no DART: the NVMMU takes physical addresses from the driver's TCBs, so the driver is trusted with DMA.
-/// Interrupts are not granted; the driver polls.
+/// Its two interrupts, where the tree names them: the NVMe controller's (completions) and the mailbox's recv-not-empty
+/// (RTKit's messages), so the driver sleeps instead of polling.
 fn ans_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
     let Some(node) = fdt.all_nodes().find(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8112-nvme-ans2"))
         && n.property("status").and_then(|p| p.as_str()).is_none_or(|s| s == "okay" || s == "ok")) else { return; };
@@ -401,7 +411,8 @@ fn ans_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     let mut registers = node.reg().expect("ANS registers");
     let nvme = registers.next().map(|r| (r.starting_address as u64, r.size.unwrap_or(0) as u64)).expect("ANS NVMe registers");
     let asc = registers.next().map(|r| (r.starting_address as u64, r.size.unwrap_or(0) as u64)).expect("ANS coprocessor registers");
-    let (Some(mailbox), Some(sart)) = (phandle("mboxes").as_ref().and_then(first), phandle("apple,sart").as_ref().and_then(first)) else { return; };
+    let mailbox_node = phandle("mboxes");
+    let (Some(mailbox), Some(sart)) = (mailbox_node.as_ref().and_then(first), phandle("apple,sart").as_ref().and_then(first)) else { return; };
     // The mailbox follows the coprocessor's CPU registers in one window, as on every M1-M3 ANS2.
     assert!(mailbox.0 > asc.0 && mailbox.0 - asc.0 <= 0x10000, "ANS mailbox outside the coprocessor window");
     let coprocessor = (asc.0, mailbox.0 + mailbox.1 - asc.0);
@@ -413,6 +424,15 @@ fn ans_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     }
     text.push_str(&format!("@resource/apple-ans-dma\napple-ans-mailbox-offset {}\n", mailbox.0 - asc.0));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource::root(Kind::PhysicalDma, 1)))));
+    // As the MTP's: trees without interrupt-names list an ASC mailbox's four in the binding's order.
+    let mailbox_irq = mailbox_node.as_ref().and_then(|m| interrupt_named(m, "recv-not-empty").or_else(|| {
+        (m.property("interrupts").map(|p| p.value.len()) == Some(48)).then(|| interrupt_at(m, 3)).flatten()
+    }));
+    for (name, irq) in [("irq", interrupt_of(&node)), ("mailbox-irq", mailbox_irq)] {
+        let Some(irq) = irq else { continue };
+        text.push_str(&format!("@resource/apple-ans-{name}\napple-ans-{name} {irq}\n"));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: irq as u64, size: 1 }))));
+    }
     WIDE_DMA.store(true, Ordering::Release);
     COHERENT_DMA.store(true, Ordering::Release);
 }

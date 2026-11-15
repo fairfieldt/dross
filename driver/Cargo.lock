@@ -221,6 +221,7 @@ dependencies = [
  "dross-rt",
  "gpud-platform",
  "libc",
+ "oscar-ethernet",
 ]
 
 [[package]]
@@ -266,6 +267,7 @@ dependencies = [
  "libc",
  "oscar-desktop",
  "oscar-desktop-native",
+ "oscar-scanout",
 ]
 
 [[package]]
@@ -378,6 +380,17 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
+]
+
+[[package]]
+name = "oscar-ethernet"
+version = "0.1.0"
+
+[[package]]
+name = "oscar-scanout"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
 ]
 
 [[package]]

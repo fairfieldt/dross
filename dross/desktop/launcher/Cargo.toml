@@ -7,7 +7,7 @@ description = "Type a program's name to start it"
 
 [features]
 # The native program. It holds the program images and hands the window server new connections.
-native = ["dep:dross-rt", "dep:dross-abi", "dross-rt/runtime", "dep:oscar-ui-native", "dep:oscar-text-native", "dep:oscar-desktop-native", "dep:oscar-desktop", "dep:audiod", "dep:oscar-settingsd", "oscar-settingsd/client", "dep:oscar-resources", "oscar-resources/client"]
+native = ["dep:dross-rt", "dep:dross-abi", "dross-rt/runtime", "dep:oscar-ui-native", "dep:oscar-text-native", "dep:oscar-desktop-native", "dep:oscar-desktop", "dep:audiod", "audiod/client","dep:oscar-settingsd", "oscar-settingsd/client", "dep:oscar-resources", "oscar-resources/client"]
 
 [dependencies]
 oscar-ui = { path = "../ui" }

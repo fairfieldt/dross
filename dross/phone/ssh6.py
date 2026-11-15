@@ -5,8 +5,8 @@
     ssh6.py --host SERIAL      prints ADDRESS%INTERFACE for ssh or ship.py --host
 
 The phone is the Dross device (1209:0003) whose USB serial string is SERIAL; macOS makes an Ethernet interface for
-it, and the phone answers there on its own link-local address, which follows from the interface's MAC (phone/usb_host.py
-`phone_address`, which this uses to find both). KEY is
+it, and the phone answers there on its own link-local address, derived from its serial number, or on the fixed one an
+older image uses (phone/usb_host.py `phone_address`, which this uses to find both). KEY is
 the image's phone-client key. Host keys are not checked or saved: every image build makes a new one.
 
 With --wait, it keeps looking for the device and retries while ssh itself fails to connect (exit 255), up to
@@ -33,7 +33,7 @@ def interface(serial):
     devices = usb_host.listing(usb_host.ioreg)
     found = usb_host.find(devices, serial) if devices is not None else None
     name = found[1][0] if found and found[1] else None
-    address = usb_host.phone_address(name) if name else None
+    address = usb_host.phone_address(name, serial) if name else None
     return (name, address) if address else None
 
 

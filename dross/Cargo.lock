@@ -115,7 +115,6 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "oscar-bluetooth-control",
- "usbd",
 ]
 
 [[package]]
@@ -140,6 +139,7 @@ dependencies = [
  "apple-rtkit",
  "dross-abi",
  "dross-rt",
+ "oscar-scanout",
  "powerd",
 ]
 
@@ -159,7 +159,6 @@ dependencies = [
  "apple-rtkit",
  "dross-abi",
  "dross-rt",
- "usbd",
 ]
 
 [[package]]
@@ -694,6 +693,7 @@ dependencies = [
 name = "oscar-desktop"
 version = "0.1.0"
 dependencies = [
+ "dross-rt",
  "noto-sans-mono-bitmap",
 ]
 
@@ -710,13 +710,26 @@ dependencies = [
 [[package]]
 name = "oscar-ethernet"
 version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
 
 [[package]]
 name = "oscar-ip-link"
 version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
 
 [[package]]
 name = "oscar-location-control"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
+name = "oscar-scanout"
 version = "0.1.0"
 dependencies = [
  "dross-rt",
@@ -1120,6 +1133,7 @@ dependencies = [
 name = "service-check"
 version = "0.1.0"
 dependencies = [
+ "audiod",
  "dross-abi",
  "dross-rt",
  "oscar-location-control",
@@ -1310,10 +1324,8 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "virtiod"
 version = "0.1.0"
 dependencies = [
- "deck-input",
  "dross-abi",
  "dross-rt",
- "oscar-desktop",
  "oscar-ethernet",
 ]
 
