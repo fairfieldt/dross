@@ -36,3 +36,13 @@ of them fetches its vertex control stream from an unmapped address. Ship it with
 onto a running desktop with the browser open, open Quake, and check: `agx inject` then the fault events, `firmware
 resumed` or the channel recovery, `job … ended by a fault`, `realm=N lost to a GPU fault` and its retirement, with
 agxd, windowd and the browser running on; then Quake opens and draws again on the same agxd.
+
+## On hallow
+
+results/apple-m2/m2-gpu/agxd-recovery/slot-20261115-1103 (#292, 0f0619a9e with the inject build of 76f5acc5b): the
+corrupted render job (Quake's vertex control stream at 0x7f00000000) made the firmware report Timeout on slot 3 and
+halt; the owner failed the two pending stamps, resumed the firmware, ended jobs 10700 (pipe 0) and 10701 (pipe 1),
+and lost realms 2 (Quake) and 3 (windowd, drawing at the time). Both retired in 120 and 145 ms. Quake exited;
+windowd reconnected and drew on the GPU again 290 ms after the loss. The same agxd ran on, Quake opened and drew
+on it again, and a restart then handed the epoch (310 handles) back to the image's agxd. The browser had ended
+before the fault: it does not survive an agxd restart (it found its connection gone at its next frame).
