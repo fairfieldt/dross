@@ -278,8 +278,9 @@ as they are.
 ### Phones (OnePlus 6/6T, branches oscar/phone-shell, phone/gpu-shell)
 
 The kernel binds every power lease, SMMU domain, modem/WLFW session and ZAP slot to the first process and keeps
-it until reset, with once-per-boot flags (MSS start, WLAN start, RMTFS, UART attach, PAS slot, watchdog
-`*_used`). USB and WLAN SMMU banks depend on phone-modemd's UFS domain, and dwc3d carries the console and SSH.
+it until reset, with once-per-boot flags (MSS start, WLAN start, RMTFS, PAS slot). Normal-use images carry no probe
+watchdog: the guard's own `*_used` flags apply only to probe images, except the WLAN start's (phone/WATCHDOG.md,
+"Normal use"). USB and WLAN SMMU banks depend on phone-modemd's UFS domain, and dwc3d carries the console and SSH.
 Ready now: oscar-phone-status (pmi8998, read-only) and phone-buttonsd once the slider "armed" flag follows its
 owner. Need lease and domain re-binding: ufsd, dwc3d, btd. Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno.
 Owner: #2020.

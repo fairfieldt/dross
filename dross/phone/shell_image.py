@@ -254,8 +254,8 @@ def main():
                    *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
         run([sys.executable, 'phone/build_enchilada.py', '--stock-dtb', str(inputs['stock']),
              '--mainline-dtb', str(inputs['mainline']), '--out', str(out), '--config', str(out / 'input.conf'),
-             *[x for m in modules for x in ('--module', m)], '--probe-watchdog',
-             *(['--normal-use'] if a.probe is None else ['--usb-session-ms', str(a.probe)])],
+             *[x for m in modules for x in ('--module', m)],
+             *(['--normal-use'] if a.probe is None else ['--probe-watchdog', '--usb-session-ms', str(a.probe)])],
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',

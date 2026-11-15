@@ -82,14 +82,19 @@ const WLAN_START_MIN_NS: u64 = 3_000_000_000;
 const RMTFS_SNAPSHOT_BUDGET_NS:u64=4_000_000_000;
 const RMTFS_SNAPSHOT_MIN_NS:u64=2_000_000_000;
 const ADSP_INVENTORY_BUDGET_NS: u64 = 1_000_000_000;
-// Normal use (`dross,deadline-guard` in /chosen, beside the probe request): the phone is a computer someone is
+// Normal use (`dross,deadline-guard` in /chosen, instead of the probe request): the phone is a computer someone is
 // using, not a finite probe. The hardware watchdog is not armed and never written. The guard is the same state
-// machine over a counter kept here (`Count`), so every guarded operation keeps its budget, its deadline checks
-// and its once-per-boot rules, and none of them has to pet or be given a session. The kernel renews that counter
-// from its timer interrupt, which is what stands in for the pets: an operation's budget is always measured
-// against a countdown with at least 12 s left. Nothing here can reset the phone. The way out of a hang is the
-// PMIC's own power-key reset (hold power about 12 s: results/oneplus-6/port-20261111/buttons/resin-sources-1.md),
-// which Dross never touches.
+// machine over a counter kept here (`Count`), so every guarded operation keeps its budget and its deadline checks,
+// and none of them has to pet or be given a session. The guard's own once-per-boot rules (`Core::once_per_boot`)
+// are the probe's: in normal use the modem start, ADSP start, storage snapshot and firmware discovery are refused a
+// second time only by their own owners (qcom_mss_session, qcom_adsp_prepare, qcom_rmtfs, qcom_wlfw), because the
+// hardware behind them is started once (TZ authenticates it) and a restart of their driver is a handoff of the
+// running session. The WLAN start window keeps its rule in both modes: it is the one refusal that comes before
+// that start touches anything, and a second start would fail after taking a ticket, which faults the guard. The
+// kernel renews that counter from its timer interrupt, which is what stands in for the pets: an operation's budget
+// is always measured against a countdown with at least 12 s left. Nothing here can reset the phone. The way out of
+// a hang is the PMIC's own power-key reset (hold power about 12 s:
+// results/oneplus-6/port-20261111/buttons/resin-sources-1.md), which Dross never touches.
 static KERNEL_FEEDS: AtomicBool = AtomicBool::new(false);
 /// What the guard counts on: the hardware watchdog for a probe, or a counter of its own in normal use.
 pub(super) enum Count {
@@ -204,6 +209,12 @@ struct Core<R> {
     /// Normal use: the timer interrupt feeds too, on any CPU, between a caller reading the clock and taking the
     /// guard. A time before the last one seen is then that race, not a clock running backwards.
     kernel_feeds: bool,
+}
+impl<R> Core<R> {
+    /// Whether the guard's once-per-boot rules apply: in a probe, not in normal use (see the note above `Count`).
+    fn once_per_boot(&self) -> bool {
+        !self.kernel_feeds
+    }
 }
 impl<R: Registers> Core<R> {
     fn new(
@@ -427,7 +438,7 @@ impl<R: Registers> Core<R> {
         if !self.ready {
             return Err(Error::NotSupported);
         }
-        if self.mss_used {
+        if self.mss_used && self.once_per_boot() {
             return Err(Error::AccessDenied);
         }
         if self.active.is_some() {
@@ -447,7 +458,7 @@ impl<R: Registers> Core<R> {
     }
     fn borrow_rmtfs_snapshot(&mut self,now:u64)->Result<Ticket,Error>{
         if !self.ready{return Err(Error::NotSupported)}
-        if self.rmtfs_used{return Err(Error::AccessDenied)}
+        if self.rmtfs_used&&self.once_per_boot(){return Err(Error::AccessDenied)}
         if self.active.is_some(){return Err(Error::Busy)}
         let remaining=self.health(now)?;
         let budget=remaining.checked_sub(MARGIN_NS).ok_or(Error::TimedOut)?.min(RMTFS_SNAPSHOT_BUDGET_NS);
@@ -456,7 +467,7 @@ impl<R: Registers> Core<R> {
     }
     fn borrow_adsp_lifecycle(&mut self,now:u64)->Result<Ticket,Error>{
         if !self.ready{return Err(Error::NotSupported)}
-        if self.adsp_used{return Err(Error::AccessDenied)}
+        if self.adsp_used&&self.once_per_boot(){return Err(Error::AccessDenied)}
         if self.active.is_some(){return Err(Error::Busy)}
         let remaining=self.health(now)?;
         let budget=remaining.checked_sub(MARGIN_NS).ok_or(Error::TimedOut)?.min(ADSP_LIFECYCLE_BUDGET_NS);
@@ -468,7 +479,7 @@ impl<R: Registers> Core<R> {
         if !self.ready {
             return Err(Error::NotSupported);
         }
-        if self.wlfw_used {
+        if self.wlfw_used && self.once_per_boot() {
             return Err(Error::AccessDenied);
         }
         if self.active.is_some() {
@@ -603,13 +614,19 @@ enum Slot {
 }
 struct Admission {
     reset: ResetPlatform,
+    /// Normal use (`dross,deadline-guard`) rather than a probe (`dross,native-probe-watchdog`).
+    normal_use: bool,
 }
 fn admit(fdt: &fdt::Fdt<'_>) -> Result<Option<Admission>, &'static str> {
     let Some(chosen) = fdt.find_node("/chosen") else {
         return Ok(None);
     };
-    let Some(flag) = chosen.property("dross,native-probe-watchdog") else {
-        return Ok(None);
+    // A probe or normal use, never both: a normal image carries none of the probe's rules.
+    let (flag, normal_use) = match (chosen.property("dross,native-probe-watchdog"), chosen.property("dross,deadline-guard")) {
+        (None, None) => return Ok(None),
+        (Some(flag), None) => (flag, false),
+        (None, Some(flag)) => (flag, true),
+        (Some(_), Some(_)) => return Err("both a finite probe and normal use requested"),
     };
     if !flag.value.is_empty()
         || chosen.property("dross,watchdog-qualification").is_some()
@@ -630,7 +647,7 @@ fn admit(fdt: &fdt::Fdt<'_>) -> Result<Option<Admission>, &'static str> {
         return Err("finite recovery board cohort unavailable");
     }
     let reset = ResetPlatform::admit(fdt).ok_or("stock reset descriptor unavailable")?;
-    Ok(Some(Admission { reset }))
+    Ok(Some(Admission { reset, normal_use }))
 }
 fn fresh_counter(
     owner: &mut Owner<Count>,
@@ -665,7 +682,7 @@ pub(super) fn arm_if_requested(fdt: &fdt::Fdt<'_>) -> Result<bool, &'static str>
         return Ok(false);
     };
     let modem_session = modem_session_ms(fdt)?;
-    let deadline_only = fdt.find_node("/chosen").is_some_and(|c| c.property("dross,deadline-guard").is_some());
+    let deadline_only = admission.normal_use;
     {
         let mut slot = BOOT.lock();
         if !matches!(*slot, Slot::Empty) {
@@ -956,7 +973,7 @@ pub(super) fn borrow_ufs_handoff() -> Result<FiniteGuard, Error> {
     borrow(Kind::UfsHandoff, UFS_HANDOFF_BUDGET_NS)
 }
 
-/// One fixed discovery attempt per boot, only when the complete six-second
+/// One fixed discovery attempt per boot in a probe, only when the complete six-second
 /// window plus bark margin remains. No clipping, extension or renewal exists.
 pub(super) fn borrow_wlfw_discovery() -> Result<FiniteGuard, Error> {
     with_core(|core| core.borrow_wlfw_discovery(crate::time::now_ns())).map(|ticket| FiniteGuard {
