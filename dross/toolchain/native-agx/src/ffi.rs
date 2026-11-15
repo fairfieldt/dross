@@ -138,14 +138,19 @@ pub extern "C" fn dross_agx_fd_close(fd: i32) -> i32 {
 const REACH_OWNER_NS: u64 = 30_000_000_000;
 
 /// Whether `file`'s close may end though its owner never answered it: its owner's end is closed, and an owner answers
-/// through the factory again (`Files::reach_owner`), tried for up to REACH_OWNER_NS while the next run comes up. An app
-/// that destroys its device after a GPU owner restart then goes on (#2056: vkQuake's main thread parked in
-/// VkDevice destruction, results/apple-m2/m2-gpu/agxd-cpu/slot-7211-20261115-1418).
+/// through the factory again (`Files::reach_owner`), both within REACH_OWNER_NS. An app that destroys its device after
+/// a GPU owner restart then goes on (#2056: vkQuake's main thread parked in VkDevice destruction,
+/// results/apple-m2/m2-gpu/agxd-cpu/slot-7211-20261115-1418).
 fn owner_replaced(file: &ClientFile) -> bool {
-    if !file.owner_gone() {
-        return false;
-    }
     let until = dross_rt::sys::clock().saturating_add(REACH_OWNER_NS);
+    // The owner closes a lost realm's endpoint only once the realm has retired, which comes some time after the loss
+    // the app saw (166 ms on hallow, results/apple-m2/m2-gpu/agxd-fence/slot-20261115-1528-resume): wait for it.
+    while !file.owner_gone() {
+        if dross_rt::sys::clock() >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     loop {
         match FILES.lock().unwrap().reach_owner() {
             Ok(reached) => return reached,
