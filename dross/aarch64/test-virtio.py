@@ -1248,7 +1248,9 @@ def audio_restart(work, accel):
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             + DISK_READY + served('native fsd @disk=block @root=service %writable=1')
-            + 'service audio-fake @audiofactory=factory\n'
+            # Each later run comes up 1.5 s after the last ends: longer than one open waits (1 s), so the client
+            # drops frames, tries again, and must not block or fail meanwhile.
+            + 'service audio-fake @audiofactory=factory %start-ms=1500\n'
             'start /bin/busybox sh /disk/restart.sh\n'
             f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
             f'native oscar-launcher @launch=windowd @audiofactory=audio @module/apps.conf=apps '
@@ -1291,9 +1293,13 @@ def audio_restart(work, accel):
         received[int(run)] = max(received.get(int(run), 0), int(frames))
     if any(received.get(run, 0) < 48000 for run in (1, 2, 3)):
         raise RuntimeError(f'frames each run received: {received}; see {work}/serial.log')
-    longest = max(int(ms) for ms, _ in gaps)
-    if longest > 5000:
-        raise RuntimeError(f'a gap of {longest} ms; see {work}/serial.log')
+    # The first gap is run 2's 1.5 s start and a little, heard as silence: the client wrote on, its frames dropped.
+    # In the second the old stream stays open until run 3 serves and refuses it; its writes time out meanwhile.
+    if not 1400 <= int(gaps[0][0]) <= 3000 or int(gaps[0][1]) < 48000 or int(gaps[1][0]) > 3000:
+        raise RuntimeError(f'gaps {gaps}, {dropped} frames dropped; see {work}/serial.log')
+    # Writing went on through the gaps: 30 s of 10 ms writes, each queued or dropped, but for the timed-out ones.
+    if queued + dropped < 27 * 48000:
+        raise RuntimeError(f'{done[0]}: the client fell behind; see {work}/serial.log')
     print(f'ok audio-restart: the stream came through two restarts with gaps of {", ".join(ms for ms, _ in gaps)} ms '
           f'({dropped} frames dropped); runs received {received}; no write failed', flush=True)
 

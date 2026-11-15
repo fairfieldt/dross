@@ -1,7 +1,7 @@
 //! audio-fake: a playback provider for VM tests of stream clients across its restart (aarch64/test-virtio.py
 //! `audio-restart`). It serves audiod's version 2 wire on an init-wired `factory` (STREAM_OPEN, then STREAM_WRITE on
 //! each stream), plays each stream's queue at 48 kHz into nothing, and logs what each run received. Run it as an
-//! init `service`.
+//! init `service`; `%start-ms=N` makes each later run wait N ms before it serves, as a slow device reset would.
 //!
 //! The two ways a stream ends with its provider's run take turns, so one test sees both: an odd run's streams close
 //! with it (the client sees PeerClosed); an even run hands its stream endpoints to the next run, which doesn't know
@@ -45,6 +45,12 @@ fn main(boot: Handle) -> i32 {
             let _ = sys::channel_bind(channel, notify, STREAM_BIT);
             clients.push(Client { channel, key: None });
         }
+    }
+    // `%start-ms`: a later run takes this long to come up, as a driver resetting its device would; requests wait.
+    if run > 1
+        && let Some(ms) = b.value_u64("start-ms")
+    {
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(ms));
     }
     println!("audio-fake: run {run} serving");
     let mut mixer = Mixer::new();

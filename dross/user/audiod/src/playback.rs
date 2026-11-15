@@ -4,10 +4,12 @@
 //! A `stream` endpoint is made by the provider's run, so it dies with that run: the program sees `PeerClosed`, or,
 //! when a run hands its endpoints to the next one, the next run may not know the stream and refuses its writes
 //! (`NotFound`). `Playback` then drops the old stream and asks for a new one on the endpoint it opens streams with
-//! (an init-wired `factory`, or the launcher's `audio-view`, which the launcher serves from its own factory). It
-//! retries within `reconnect::Policy`'s bound, never waiting longer than one open (`OPEN_WAIT`) in a call, and
-//! returns the frames it couldn't send as `Wrote::Dropped`: the program hears a gap and goes on writing. Only when
-//! the bound has passed, or there is nothing to open streams with, does a write fail.
+//! (an init-wired `factory`, or the launcher's `audio-view`, which the launcher serves from its own factory). The
+//! request waits there for the provider's next run; meanwhile each write looks for the answer without waiting (but
+//! for `QUICK_WAIT` right after asking, which covers a quick restart) and returns its frames as `Wrote::Dropped`:
+//! the program hears a gap and goes on writing. An unanswered request is asked again, within
+//! `reconnect::Policy`'s bound. Only when the bound has passed, or there is nothing to open streams with, does a
+//! write fail. A call waits at most `WRITE_WAIT` and a little for a write's answer, or `QUICK_WAIT` for an open's.
 //!
 //! The core is generic over a `Transport` so the reconnect logic is tested on the host; `Channels` is the real one.
 use crate::stream::MAX_WRITE_FRAMES;
@@ -15,11 +17,15 @@ use alloc::format;
 use dross_abi::Error;
 use dross_rt::reconnect::Policy;
 
-/// How long one STREAM_OPEN may wait for its answer. A provider that is between runs leaves the request queued on
-/// an init-wired factory; its next run answers it if it starts within this.
+/// The deadline a STREAM_OPEN carries. A provider that is between runs leaves the request queued on an init-wired
+/// factory; its next run answers it if it comes within this, and otherwise it is asked again.
 pub const OPEN_WAIT: u64 = 1_000_000_000;
-/// How long one STREAM_WRITE may wait (the protocol allows a deadline up to 2 s away).
-pub const WRITE_WAIT: u64 = 1_500_000_000;
+/// How long past its deadline an open's answer is still looked for.
+pub const OPEN_GRACE: u64 = 250_000_000;
+/// How long a write waits for the answer to an open it has just asked.
+pub const QUICK_WAIT: u64 = 50_000_000;
+/// The deadline a STREAM_WRITE carries; its answer is waited for until 100 ms after.
+pub const WRITE_WAIT: u64 = 1_000_000_000;
 
 /// What became of the frames given to `Playback::write`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,8 +45,11 @@ pub trait Transport {
     fn now(&self) -> u64;
     /// Whether this transport has anything to open streams with.
     fn can_open(&self) -> bool;
-    /// One STREAM_OPEN, answered by `deadline`. `PeerClosed` or `BadHandle` mean the opener itself has gone.
-    fn open(&mut self, id: u64, deadline: u64) -> Result<Self::Stream, Error>;
+    /// Sends one STREAM_OPEN carrying `deadline`. `PeerClosed` or `BadHandle`: the opener itself has gone.
+    fn ask_open(&mut self, id: u64, deadline: u64) -> Result<(), Error>;
+    /// The answer to the STREAM_OPEN `id`, waiting until `until` at most; answers to earlier ones are dropped.
+    /// Ok(None): none yet. Err: the provider refused it (its status), or the opener has gone.
+    fn opened(&mut self, id: u64, until: u64) -> Result<Option<Self::Stream>, Error>;
     /// One STREAM_WRITE and its answer: (status, frames queued). An `Err` is an exchange that failed: `PeerClosed`
     /// or `BadHandle` when the stream's run has gone, `TimedOut` when no answer came.
     fn write(&mut self, stream: &Self::Stream, id: u64, pcm: &[u8], deadline: u64) -> Result<(i32, u32), Error>;
@@ -50,6 +59,12 @@ pub trait Transport {
 /// Whether an answer on a stream means its run has gone (or never knew it), so a new stream is needed.
 pub fn refused(error: Error) -> bool {
     matches!(error, Error::PeerClosed | Error::BadHandle | Error::NotFound)
+}
+
+/// Whether a refused write may go through later: the provider was slow (the request outlived its deadline) or
+/// short of memory. The frames are dropped; the stream is kept.
+fn transient(error: Error) -> bool {
+    matches!(error, Error::TimedOut | Error::ShouldWait | Error::NoMemory | Error::Busy)
 }
 
 /// Since a stream was lost (or the first open failed): when, the next try, and how much was dropped.
@@ -68,6 +83,8 @@ pub struct Playback<T: Transport> {
     policy: Policy,
     next_id: u64,
     gap: Option<Gap>,
+    /// The STREAM_OPEN asked and not yet answered: its ID and deadline.
+    pending: Option<(u64, u64)>,
     /// The bound passed, or the opener went: every write fails from now on.
     gone: bool,
     /// Gaps so far that ended with a new stream.
@@ -77,7 +94,7 @@ pub struct Playback<T: Transport> {
 impl<T: Transport> Playback<T> {
     /// `stream`, if the program was given one; without, the first write opens one.
     pub fn new(transport: T, stream: Option<T::Stream>, policy: Policy) -> Self {
-        Self { transport, stream, policy, next_id: 1, gap: None, gone: false, recovered: 0 }
+        Self { transport, stream, policy, next_id: 1, gap: None, pending: None, gone: false, recovered: 0 }
     }
     pub fn transport(&self) -> &T {
         &self.transport
@@ -115,14 +132,12 @@ impl<T: Transport> Playback<T> {
             match self.transport.write(stream, id, pcm, deadline) {
                 Ok((0, queued)) => return Ok(Wrote::Queued(queued)),
                 Ok((status, queued)) if status == Error::ShouldWait as i32 => return Ok(Wrote::Full(queued)),
-                Ok((status, _)) => {
-                    let error = Error::from_status(status as i64).unwrap_or(Error::InvalidArgs);
-                    if !refused(error) {
-                        return Err(error);
-                    }
-                    self.lose(error);
-                }
-                Err(Error::TimedOut | Error::ShouldWait) => return Ok(self.dropped(frames)),
+                Ok((status, _)) => match Error::from_status(status as i64).unwrap_or(Error::InvalidArgs) {
+                    error if refused(error) => self.lose(error),
+                    error if transient(error) => return Ok(self.dropped(frames)),
+                    error => return Err(error),
+                },
+                Err(error) if transient(error) => return Ok(self.dropped(frames)),
                 Err(error) if refused(error) => self.lose(error),
                 Err(error) => return Err(error),
             }
@@ -145,7 +160,7 @@ impl<T: Transport> Playback<T> {
         self.transport.log(&format!("audio stream: lost ({why:?}); opening another"));
     }
 
-    /// Tries for a new stream if one is due. Ok(false): not now (the frames are dropped). Err: never again.
+    /// Looks for a new stream, asking for one if due. Ok(false): none yet (the frames are dropped). Err: never.
     fn reopen(&mut self) -> Result<bool, Error> {
         if self.gone {
             return Err(Error::PeerClosed);
@@ -158,13 +173,25 @@ impl<T: Transport> Playback<T> {
         if now.saturating_sub(gap.since) > self.policy.total.as_nanos() {
             return self.give_up(now, Error::PeerClosed, "no provider within the bound");
         }
-        if now < gap.next_try {
-            return Ok(false);
-        }
-        let id = self.id();
-        match self.transport.open(id, now.saturating_add(OPEN_WAIT)) {
-            Ok(stream) => {
+        let (id, deadline, wait) = match self.pending {
+            Some((id, deadline)) => (id, deadline, now),
+            None if now < gap.next_try => return Ok(false),
+            None => {
+                let (id, deadline) = (self.id(), now.saturating_add(OPEN_WAIT));
+                match self.transport.ask_open(id, deadline) {
+                    Ok(()) => self.pending = Some((id, deadline)),
+                    Err(error @ (Error::PeerClosed | Error::BadHandle)) => {
+                        return self.give_up(now, error, "the opener has gone");
+                    }
+                    Err(_) => return Ok(self.try_later()),
+                }
+                (id, deadline, now.saturating_add(QUICK_WAIT))
+            }
+        };
+        match self.transport.opened(id, wait) {
+            Ok(Some(stream)) => {
                 self.stream = Some(stream);
+                self.pending = None;
                 self.gap = None;
                 if gap.lost {
                     self.recovered += 1;
@@ -176,15 +203,21 @@ impl<T: Transport> Playback<T> {
                 }
                 Ok(true)
             }
+            Ok(None) if self.transport.now() < deadline.saturating_add(OPEN_GRACE) => Ok(false),
+            Ok(None) => Ok(self.try_later()),
             Err(error @ (Error::PeerClosed | Error::BadHandle)) => self.give_up(now, error, "the opener has gone"),
-            Err(_) => {
-                let next_try = self.transport.now().saturating_add(self.policy.pause.as_nanos());
-                if let Some(gap) = &mut self.gap {
-                    gap.next_try = next_try;
-                }
-                Ok(false)
-            }
+            Err(_) => Ok(self.try_later()),
         }
+    }
+
+    /// The open asked (if any) is given up on; the next goes after the policy's pause.
+    fn try_later(&mut self) -> bool {
+        self.pending = None;
+        let next_try = self.transport.now().saturating_add(self.policy.pause.as_nanos());
+        if let Some(gap) = &mut self.gap {
+            gap.next_try = next_try;
+        }
+        false
     }
 
     fn give_up(&mut self, now: u64, error: Error, why: &str) -> Result<bool, Error> {
@@ -194,9 +227,11 @@ impl<T: Transport> Playback<T> {
             self.transport.log(&format!("audio stream: ended after {ms} ms without one: {why}"));
         }
         self.stream = None;
+        self.pending = None;
         Err(error)
     }
 }
+
 
 /// The launcher's side of `audio-view`: what it forwards to its factory. Only STREAM_OPEN, checked as the factory
 /// would check it; the reply's handle (the new stream) goes back with the program's own request ID.
@@ -296,16 +331,23 @@ mod system {
         fn can_open(&self) -> bool {
             self.opener.is_some()
         }
-        fn open(&mut self, id: u64, deadline: u64) -> Result<OwnedHandle, Error> {
+        fn ask_open(&mut self, id: u64, deadline: u64) -> Result<(), Error> {
             let opener = self.opener.as_ref().ok_or(Error::BadHandle)?.as_handle().as_raw();
             let request = Request { op: st::STREAM_OPEN, id, deadline, value: 0, flag: 0 };
-            sys::channel_write(opener, &request.encode(), &[])?;
-            let mut reply = answer(opener, id, deadline.saturating_add(250_000_000))?;
+            sys::channel_write(opener, &request.encode(), &[])
+        }
+        fn opened(&mut self, id: u64, until: u64) -> Result<Option<OwnedHandle>, Error> {
+            let opener = self.opener.as_ref().ok_or(Error::BadHandle)?.as_handle().as_raw();
+            let mut reply = match answer(opener, id, until) {
+                Ok(reply) => reply,
+                Err(Error::TimedOut | Error::ShouldWait) => return Ok(None),
+                Err(error) => return Err(error),
+            };
             let status = i32::from_le_bytes(reply.bytes()[4..8].try_into().unwrap());
             if status != 0 {
                 return Err(Error::from_status(status as i64).unwrap_or(Error::InvalidArgs));
             }
-            reply.take_handle(0).ok_or(Error::InvalidArgs)
+            reply.take_handle(0).map(Some).ok_or(Error::InvalidArgs)
         }
         fn write(&mut self, stream: &OwnedHandle, id: u64, pcm: &[u8], deadline: u64) -> Result<(i32, u32), Error> {
             let size = (pcm.len() as u64).div_ceil(4096) * 4096;
@@ -320,7 +362,7 @@ mod system {
             let mut message = Message::try_from_bytes(&request.encode())?;
             message.try_push_handle(memory.into_untyped()).map_err(|e| e.error)?;
             owned::try_send(stream.as_handle(), message).map_err(|e| e.error)?;
-            let reply = answer(stream.as_handle().as_raw(), id, deadline.saturating_add(500_000_000))?;
+            let reply = answer(stream.as_handle().as_raw(), id, deadline.saturating_add(100_000_000))?;
             let b = reply.bytes();
             Ok((i32::from_le_bytes(b[4..8].try_into().unwrap()), u32::from_le_bytes(b[16..20].try_into().unwrap())))
         }
@@ -415,7 +457,7 @@ mod system {
                     *next += 1;
                     let forwarded = Request { id, ..request };
                     sys::channel_write(factory, &forwarded.encode(), &[])
-                        .and_then(|()| answer(factory, id, request.deadline.saturating_add(250_000_000)))
+                        .and_then(|()| answer(factory, id, request.deadline.saturating_add(OPEN_GRACE)))
                 }
             };
             let sent = match reply {
@@ -454,21 +496,26 @@ mod tests {
     use core::cell::Cell;
     use dross_rt::deadline::Duration;
 
-    /// A provider whose runs end and start on cue. Each open costs `open_ns` of the clock; a stream is the run that
-    /// made it and its number there.
+    /// A provider whose runs end and start on cue. A STREAM_OPEN waits on the factory until a run answers it: at
+    /// once if the run is there, late (TimedOut) if its deadline passed first. Each answer costs `open_ns` of the
+    /// clock; a stream is the run that made it and its number there.
     #[derive(Default)]
     struct Fake {
         now: Cell<u64>,
         /// The current run, or None between runs.
         run: Option<u32>,
-        /// The run's streams the run knows (a run handed over streams it no longer knows).
+        /// The streams the current run knows (a run handed earlier streams doesn't know them).
         known: Vec<(u32, u32)>,
         /// Frames each run received.
         received: Vec<(u32, u64)>,
+        /// STREAM_OPENs asked and not answered: ID and deadline.
+        asked: Vec<(u64, u64)>,
         opener: bool,
         opens: u32,
         open_ns: u64,
         full: bool,
+        /// Writes are answered TimedOut, as a run answers one that waited past its deadline.
+        late: bool,
         handed_over: bool,
         logs: Vec<String>,
     }
@@ -494,21 +541,30 @@ mod tests {
         fn can_open(&self) -> bool {
             self.opener
         }
-        fn open(&mut self, _id: u64, deadline: u64) -> Result<(u32, u32), Error> {
-            assert!(deadline - self.now() <= OPEN_WAIT, "an open waits at most OPEN_WAIT");
+        fn ask_open(&mut self, id: u64, deadline: u64) -> Result<(), Error> {
+            assert!(deadline - self.now() <= OPEN_WAIT);
             self.opens += 1;
             if !self.opener {
                 return Err(Error::PeerClosed);
             }
+            self.asked.push((id, deadline));
+            Ok(())
+        }
+        fn opened(&mut self, id: u64, until: u64) -> Result<Option<(u32, u32)>, Error> {
+            let Some(at) = self.asked.iter().position(|a| a.0 == id) else { return Ok(None) };
             let Some(run) = self.run else {
-                // Queued on the factory with nobody to answer it: the open waits out its deadline.
-                self.now.set(deadline);
-                return Err(Error::TimedOut);
+                // Nobody to answer: the call waits as long as it may.
+                self.now.set(self.now().max(until));
+                return Ok(None);
             };
+            let (_, deadline) = self.asked.remove(at);
+            if self.now() > deadline {
+                return Err(Error::TimedOut);
+            }
             self.advance(self.open_ns);
             let stream = (run, self.opens);
             self.known.push(stream);
-            Ok(stream)
+            Ok(Some(stream))
         }
         fn write(&mut self, stream: &(u32, u32), _id: u64, pcm: &[u8], _deadline: u64) -> Result<(i32, u32), Error> {
             if self.run != Some(stream.0) && !(self.handed_over && self.run.is_some()) {
@@ -517,6 +573,9 @@ mod tests {
             let run = self.run.unwrap();
             if !self.known.contains(stream) {
                 return Ok((Error::NotFound as i32, 0));
+            }
+            if self.late {
+                return Ok((Error::TimedOut as i32, 0));
             }
             if self.full {
                 return Ok((Error::ShouldWait as i32, 24_000));
@@ -532,11 +591,13 @@ mod tests {
 
     const CHUNK: [u8; 4 * 480] = [0; 4 * 480];
 
-    /// Ten milliseconds of audio a write, as a program paces itself.
+    /// Ten milliseconds of audio a write, as a program paces itself. No write may wait longer than a quick open.
     fn play(p: &mut Playback<Fake>, writes: usize) -> Vec<Wrote> {
         (0..writes)
             .map(|_| {
+                let before = p.transport.now();
                 let wrote = p.write(&CHUNK).expect("no error across a restart");
+                assert!(p.transport.now() - before <= QUICK_WAIT + p.transport.open_ns, "a write waited");
                 p.transport.advance(10_000_000);
                 wrote
             })
@@ -548,20 +609,19 @@ mod tests {
         let mut p = Playback::new(Fake::with_run(), None, Policy::default());
         assert!(play(&mut p, 5).iter().all(|w| *w == Wrote::Queued(480)));
         assert_eq!(p.transport.received(1), 2400);
-        // The provider stops: its streams close. Its next run takes a second to come.
+        // The provider stops: its streams close. Its next run comes while the open waits on the factory.
         p.transport.run = None;
         p.transport.known.clear();
-        let between = play(&mut p, 3);
+        let between = play(&mut p, 5);
         assert!(between.iter().all(|w| *w == Wrote::Dropped(480)), "{between:?}");
         assert!(p.transport.logged("lost (PeerClosed)"));
         assert!(!p.connected() && p.alive());
         p.transport.run = Some(2);
-        let after = play(&mut p, 40);
-        assert!(after.iter().any(|w| *w == Wrote::Queued(480)));
-        assert!(after.iter().rev().take(10).all(|w| *w == Wrote::Queued(480)), "{after:?}");
-        assert!(p.transport.received(2) >= 480 * 10);
-        assert!(p.transport.logged("a new stream after a gap of"), "{:?}", p.transport.logs);
-        assert_eq!(p.recovered, 1);
+        let after = play(&mut p, 10);
+        assert!(after.iter().all(|w| *w == Wrote::Queued(480)), "{after:?}");
+        assert_eq!(p.transport.received(2), 4800);
+        assert!(p.transport.logged("frames dropped"), "{:?}", p.transport.logs);
+        assert_eq!((p.recovered, p.transport.opens), (1, 2));
     }
 
     #[test]
@@ -580,21 +640,38 @@ mod tests {
     }
 
     #[test]
-    fn tries_are_spaced_and_each_waits_one_open_at_most() {
+    fn a_slow_run_is_a_gap_and_a_late_answer_is_asked_again() {
+        let mut p = Playback::new(Fake::with_run(), None, Policy::default());
+        play(&mut p, 1);
+        p.transport.run = None;
+        let start = p.transport.now();
+        // The next run comes 1.1 s on: past the first open's deadline, before it is given up on.
+        while p.transport.now() - start < 1_100_000_000 {
+            assert_eq!(play(&mut p, 1), [Wrote::Dropped(480)]);
+        }
+        p.transport.run = Some(2);
+        let after = play(&mut p, 40);
+        // That open is answered TimedOut; the next is asked after the pause, and answered.
+        assert!(after.iter().rev().take(10).all(|w| *w == Wrote::Queued(480)), "{after:?}");
+        assert_eq!(p.transport.opens, 3);
+        let dropped = after.iter().filter(|w| matches!(w, Wrote::Dropped(_))).count();
+        assert!((15..=25).contains(&dropped), "{dropped} dropped after the run came");
+        assert_eq!(p.recovered, 1);
+        assert!(p.transport.logged("after a gap of 13"), "{:?}", p.transport.logs);
+    }
+
+    #[test]
+    fn tries_are_spaced_and_never_wait_long() {
         let mut p = Playback::new(Fake::with_run(), None, Policy::default());
         play(&mut p, 1);
         p.transport.run = None;
         let opens = p.transport.opens;
         let start = p.transport.now();
-        // 2 s of writes with nobody there: an open waits OPEN_WAIT, then 200 ms pass before the next.
+        // 2 s with nobody there: an open is looked for until its deadline and a grace, then asked again 200 ms on.
         while p.transport.now() - start < 2_000_000_000 {
-            let before = p.transport.now();
-            assert!(matches!(p.write(&CHUNK), Ok(Wrote::Dropped(480))));
-            assert!(p.transport.now() - before <= OPEN_WAIT);
-            p.transport.advance(10_000_000);
+            assert_eq!(play(&mut p, 1), [Wrote::Dropped(480)]);
         }
-        let tries = p.transport.opens - opens;
-        assert!((2..=3).contains(&tries), "{tries} tries in 2 s");
+        assert_eq!(p.transport.opens - opens, 2);
     }
 
     #[test]
@@ -613,7 +690,7 @@ mod tests {
         };
         assert_eq!(error, Error::PeerClosed);
         let elapsed = p.transport.now() - start;
-        assert!(elapsed <= policy.total.as_nanos() + OPEN_WAIT + 20_000_000, "{elapsed}");
+        assert!(elapsed <= policy.total.as_nanos() + QUICK_WAIT + 20_000_000, "{elapsed}");
         assert!(!p.alive());
         assert!(p.transport.logged("ended after"));
         // It stays ended, at once, even if a provider appears.
@@ -634,6 +711,18 @@ mod tests {
         assert_eq!(p.write(&CHUNK), Err(Error::PeerClosed));
         assert!(p.transport.logged("nothing to open another with"));
         assert_eq!(p.transport.opens, 0);
+    }
+
+    #[test]
+    fn a_late_write_is_dropped_and_the_stream_kept() {
+        let mut p = Playback::new(Fake::with_run(), None, Policy::default());
+        play(&mut p, 1);
+        p.transport.late = true;
+        assert_eq!(play(&mut p, 1), [Wrote::Dropped(480)]);
+        p.transport.late = false;
+        assert_eq!(play(&mut p, 1), [Wrote::Queued(480)]);
+        assert_eq!(p.transport.opens, 1);
+        assert!(p.transport.logs.is_empty());
     }
 
     #[test]
