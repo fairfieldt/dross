@@ -321,11 +321,21 @@ impl Xhci {
         Some(t)
     }
 
+    /// Acknowledges the interrupter before the event ring is read, as Linux's xhci_irq does: USBSTS.EINT, then
+    /// IMAN.IP. Clearing IP after reading instead lost every event that arrived in between: IP cleared with the event
+    /// unread, and Event Handler Busy, set with IP, stays set until that event is consumed, so no later event raised
+    /// the interrupt either until a timer woke the loop (hallow: an event waiting at every 100 ms timeout).
+    fn acknowledge(&self) {
+        self.opw(USBSTS, 1 << 3);
+        self.m.write32(self.rt + 0x20, 0b11);
+    }
+
     /// The first event `want` accepts, before `end` (other events wait in `pending`).
     fn try_wait_event(&mut self, end: u64, want: impl Fn(&Trb) -> bool) -> Option<Trb> {
         loop {
             // Read the clock first: a pause of this thread must not lose an event that arrived during it.
             let late = sys::clock() > end;
+            self.acknowledge();
             while let Some(t) = self.poll_event() {
                 if want(&t) {
                     return Some(t);
@@ -350,8 +360,7 @@ impl Xhci {
                 return None;
             }
             if self.input_live && let Some(seat) = &mut self.seat {seat.flush();}
-            // Clear the interrupter's pending bit, then wait for the next MSI (or poll every 10 ms).
-            self.m.write32(self.rt + 0x20, 0b11);
+            // Anything that arrived since the acknowledgement has raised the interrupt again.
             let _ = self.irq.wait(sys::after_ms(10).min(end));
         }
     }
@@ -1520,7 +1529,6 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
     }
     println!("input ready");
     let mut reported = false;
-    let (mut wakes, mut wakes_since, mut missed) = ((0u32, 0u32, 0u32, 0u32), sys::clock(), ((0u32, 0u32), (0u32, 0u32)));
     loop {
         if let Some(p)=&mut power {
             x.input_live=false;
@@ -1546,6 +1554,7 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             if let Err(e) = x.cable_changed(cable) { println!("USB cable: controller did not restart: {e:?}"); }
             x.report_usage();
         }
+        x.acknowledge();
         while let Some(t) = x.pending.pop_front().or_else(|| x.poll_event()) {
             x.event(&t);
         }
@@ -1564,36 +1573,13 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             network.poll(&x);
             x.network = Some(network);
         }
-        x.m.write32(x.rt + 0x20, 0b11);
         // Input a full channel held back is tried again soon; otherwise wait for the controller.
         let next = x.seat.as_mut().and_then(|s| s.flush());
-        // Measurement for the wired-network stall on hallow: what ends each wait, and whether an event was
-        // already posted when a wait ran out (an interrupt that never woke us).
-        let before = (x.opr(USBSTS), x.m.read32(x.rt + 0x20));
-        // At most 10 ms, as the waits for a command's event: on hallow the controller posts events without raising
-        // its interrupt (IMAN.IP stays clear; clearing USBSTS.EINT or rewriting ERDP with EHB doesn't change that), so
-        // an idle link's next frame waited for this timer. At 100 ms wired idle pings had a 72 ms median and every TCP
-        // connect cost 101 ms; at 10 ms, 2.6 ms and 11 ms (results/apple-m2/m2-usb3/irq-variants-282).
-        match x.irq.wait(next.unwrap_or(sys::after_ms(10)).min(sys::after_ms(10))) {
-            Ok(bits) if bits & 1 != 0 => wakes.0 += 1,
-            Ok(_) => wakes.1 += 1,
-            Err(_) => {
-                wakes.2 += 1;
-                if x.events.read32(x.ev_idx * 16 + 12) & 1 == x.ev_cycle {
-                    wakes.3 += 1;
-                    missed = (before, (x.opr(USBSTS), x.m.read32(x.rt + 0x20)));
-                }
-            }
-        }
-        if sys::clock() - wakes_since >= 5_000_000_000 {
-            if wakes.3 != 0 {
-                println!("USB wakes in 5 s: interrupt {} channel {} timeout {}, {} with an event waiting (USBSTS/IMAN before the wait {:#x}/{:#x}, after {:#x}/{:#x})",
-                    wakes.0, wakes.1, wakes.2, wakes.3, missed.0.0, missed.0.1, missed.1.0, missed.1.1);
-            } else {
-                println!("USB wakes in 5 s: interrupt {} channel {} timeout {}", wakes.0, wakes.1, wakes.2);
-            }
-            (wakes, wakes_since) = ((0, 0, 0, 0), sys::clock());
-        }
+        // The controller's interrupt ends this wait; the timer is only a fallback. Before the interrupter was
+        // acknowledged ahead of reading the ring, every idle wait ran out with an event waiting, and wired idle pings
+        // took 72 ms; after, no wait ran out under the lanes' SSH load and idle pings take 0.54 ms
+        // (results/apple-m2/m2-usb3/irq-order-291).
+        let _ = x.irq.wait(next.unwrap_or(sys::after_ms(100)).min(sys::after_ms(100)));
     }
 }
 
@@ -1644,12 +1630,11 @@ impl Native {
         Self{x}
     }
     pub fn poll(&mut self) {
+        self.x.acknowledge();
         while let Some(t)=self.x.pending.pop_front().or_else(||self.x.poll_event()) {
             self.x.event(&t);
         }
         if let Some(seat)=&mut self.x.seat {seat.flush();}
-        self.x.opw(USBSTS,8);
-        self.x.m.write32(self.x.rt+0x20,3);
     }
     pub fn wait(&self,deadline:u64) {let _=self.x.irq.wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool) {self.x.seen}
