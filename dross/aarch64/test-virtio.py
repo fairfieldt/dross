@@ -1113,11 +1113,13 @@ def shell_mic(work, accel):
     subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/mic-level.c'), '-o', str(tool), '-lm'],
                    env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     tool.chmod(0o755)
-    command = home / 'settings'
+    # In a folder of its own: /settings at the disk's root is settingsd's store.
+    (home / 'bin').mkdir()
+    command = home / 'bin/settings'
     subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/settings.c'), '-o', str(command)],
                    env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     command.chmod(0o755)
-    settings_runs = ['/disk/settings', '/disk/settings clock 12', '/disk/settings key-repeat-delay 5']
+    settings_runs = ['/disk/bin/settings', '/disk/bin/settings clock 12', '/disk/bin/settings key-repeat-delay 5']
     (home / 'run.sh').write_text(''.join(
         f'echo shellmic: asking {n}\n/disk/mic-level 1 > /disk/out{n} 2>&1\necho shellmic: {n} exit=$?\nsync\n'
         for n in range(1, 5)) + ''.join(

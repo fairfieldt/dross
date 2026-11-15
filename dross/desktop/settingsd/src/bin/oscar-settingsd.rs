@@ -198,8 +198,17 @@ impl Owners for Native {
 /// The private store, through the broker view.
 fn store(view: &mut Option<directory::Client>) -> Option<Directory> {
     let view = view.as_mut().filter(|v| !v.is_retired())?;
-    let connection = view.connect("settings", PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, soon(STORE_MS)).ok()?;
-    Directory::new(connection.endpoint).ok()
+    match view.connect("settings", PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, soon(STORE_MS)) {
+        Ok(connection) => Directory::new(connection.endpoint).ok(),
+        Err(error) => {
+            // Once: it is asked again every few seconds until it answers.
+            static SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                println!("settingsd: no store yet: {error:?}");
+            }
+            None
+        }
+    }
 }
 /// A file's text; empty if there is no such file, None if it couldn't be read.
 fn read(directory: &mut Directory, path: &str) -> Option<String> {
