@@ -745,10 +745,11 @@ impl SeatThread {
     }
     /// The pointer's shape comes from the window server, on the main loop.
     fn set_shape(&self, shape: u32) {
-        if self.shape.swap(shape, Ordering::Relaxed) != shape
-            && let Input::Pointer { x, y, .. } = self.pointer.lock().place()
-        {
-            self.move_cursor((x, y));
+        if self.shape.swap(shape, Ordering::Relaxed) != shape {
+            let place = self.pointer.lock().place();
+            if let Input::Pointer { x, y, .. } = place {
+                self.move_cursor((x, y));
+            }
         }
     }
 }
