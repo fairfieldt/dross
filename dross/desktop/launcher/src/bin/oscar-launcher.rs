@@ -1155,7 +1155,10 @@ impl Desktop<'_> {
         let mut owners: Vec<OwnedHandle> = Vec::new();
         let mut boot = Builder::default().value("child-name", "oscar-browser-window")
             .value("run-ms", if fixture { "45000" } else { "0" })
-            .value("boot-epoch", b.value("boot-epoch").ok_or(Error::InvalidArgs)?);
+            .value("boot-epoch", b.value("boot-epoch").ok_or_else(|| {
+                println!("launcher: browser: no boot-epoch to give it");
+                Error::InvalidArgs
+            })?);
         // Each from the resource service, or, from an image before it, the launcher's own grant of it.
         for (role, length, digest, resource) in [
             ("asset/tls-roots", "asset-bytes/tls-roots", "asset-sha256/tls-roots", oscar_resources::CA_ROOTS),
