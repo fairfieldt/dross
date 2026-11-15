@@ -75,7 +75,8 @@ fn main(boot: Handle) -> i32 {
     }
     if let Some(seat) = b.handle("seat").filter(|_| !inputs.is_empty()) {
         let (width, height) = (b.value_u64("width").unwrap_or(1024) as u32, b.value_u64("height").unwrap_or(768) as u32);
-        spawn("input", alloc::boxed::Box::new(move || input::run(inputs, seat, width, height)));
+        let run = b.value_u64("service-start").unwrap_or(1);
+        spawn("input", alloc::boxed::Box::new(move || input::run(inputs, seat, run, width, height)));
     }
     println!("virtiod: {} devices started", threads.len());
     for thread in threads {

@@ -670,7 +670,7 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
     let mut controller: Option<Controller<HostBackend<RingLink>>> = None;
     // SAFETY: the bootstrap's handle, used only by the store.
     let mut seat = Seat {
-        seat: b.handle("seat").map(dross_rt::seat::Seat::new),
+        seat: dross_rt::seat::Seat::from_bootstrap(&b, "apple-bluetoothd"),
         keyboard: [0; 8],
         next: None,
     };

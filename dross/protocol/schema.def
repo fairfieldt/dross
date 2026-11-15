@@ -202,6 +202,9 @@ ORDINAL SCANOUT RELEASE 2
 ORDINAL SCANOUT VIEW 3
 # Input on the window server's trusted seat channel (dross_rt::seat): desktop/core/src/protocol.rs's packets,
 # `OSCR` header, so major is that file's VERSION. Ordinals are its ops; a few share one and differ in length.
+# Several writers share the channel. The header's window field is the writer (an id it keeps on every run, 0 for one
+# that doesn't say) and its serial the writer's run. A writer sends SEAT_RESET (no body) first on each run, and the
+# window server releases what the writer's earlier runs held (DRIVER-RESTART.md §4).
 PROTOCOL SEAT 0x54414553 3
 ORDINAL SEAT POINTER 10
 ORDINAL SEAT KEY 11
@@ -214,6 +217,7 @@ ORDINAL SEAT GAMEPAD 25
 ORDINAL SEAT SEAT_KEY 40
 ORDINAL SEAT SEAT_MOTION 50
 ORDINAL SEAT SEAT_WHEEL 51
+ORDINAL SEAT SEAT_RESET 52
 ORDINAL SEAT TOUCH_FRAME 105
 ORDINAL SEAT TOUCH 106
 # Ethernet frames between a NIC driver and netd (unix/ethernet/PROTOCOL.md, crate oscar-ethernet).
