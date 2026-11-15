@@ -187,6 +187,9 @@ Every image's init serves a control channel on a thread of its own (user/init/sr
   can't reach. A name two programs share is refused; use the number.
 - `initctl restart NAME|NUMBER` / `initctl start NAME|NUMBER`: services only. A service halted for the session's
   end is refused.
+- `initctl kill NAME|NUMBER`: services only. The run is terminated with no stop request, as a crash ends it, and
+  its supervisor goes on as after a crash: no handoff, pcid's `RELEASE_ALL` on x86, a new start after the settle
+  time. It answers once the next run is running. This is how a test proves the crash path of a real driver.
 - `initctl reset [--power-off]`: restarts (or powers off) without waiting for the session's end or any drain. The
   control thread answers first, then finishes the disks (the kernel bounds this), asks powerd for 1.9 s on its own
   route, and if the machine is still running 2 s after powerd accepted (or powerd refused or did not answer), the

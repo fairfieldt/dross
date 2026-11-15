@@ -237,8 +237,9 @@ fn main(boot: Handle) -> i32 {
         pb=pb.handle("power",end);
     }
     if let Some(owned)=b.value("kernel-owned-bdfs") {pb=pb.value("kernel-owned-bdfs",owned);}
-    // QEMU's edu device only exists under QEMU; init.conf can start usbd itself (`native usbd @seat=input`).
-    let conf_usbd = lines.iter().any(|w| w[0] == "native" && w.get(1) == Some(&"usbd"));
+    // QEMU's edu device only exists under QEMU; init.conf can start usbd itself (`native usbd @seat=input`, or a
+    // `service usbd` line).
+    let conf_usbd = lines.iter().any(|w| matches!(w[0], "native" | "service") && w.get(1) == Some(&"usbd"));
     drivers = ["edutest", "usbd"].into_iter().filter(|&d| (d != "edutest" || test) && (d != "usbd" || !conf_usbd)).collect();
     for &d in &drivers {
         let (mine, theirs) = sys::channel_create().unwrap();

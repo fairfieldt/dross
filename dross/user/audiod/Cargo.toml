@@ -42,3 +42,10 @@ path = "src/bin/mic-fake.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "audio-restart-client"
+path = "src/bin/audio-restart-client.rs"
+required-features = ["native"]
+test = false
+bench = false

@@ -91,6 +91,9 @@ pub enum Order {
     None,
     Stop,
     Restart,
+    /// End the run with no stop request, as a crash does (initctl kill), and let the supervisor go on as after a
+    /// crash: no handoff, pcid's release, a start after the settle time.
+    Kill,
 }
 
 /// A service's state as its supervisor last left it, for initctl.
@@ -494,7 +497,7 @@ impl Service {
             let pid = sys::process_info(process).map_or(0, |info| info.pid);
             // An order given before this start (a restart of a run that had ended) is done by it.
             update(id, |s| {
-                if s.order == Order::Restart { s.order = Order::None; }
+                if matches!(s.order, Order::Restart | Order::Kill) { s.order = Order::None; }
                 (s.state, s.starts, s.shipped, s.pid) = (State::Running, starts, running.is_some(), pid);
             });
             if starts > 1 || running.is_some() {
@@ -513,6 +516,11 @@ impl Service {
                     _ => { let _ = sys::process_wait(process, sys::after_ms(ORDER_MS)); }
                 }
                 let order = take_order(id);
+                if order == Order::Kill {
+                    println!("service {}: ended for initctl, as a crash", self.name);
+                    let _ = sys::process_terminate(process, -9);
+                    break sys::process_wait(process, sys::after_ms(STOP_MS)).unwrap_or(-9);
+                }
                 if order != Order::None {
                     println!("service {}: {} for initctl", self.name, if order == Order::Stop { "stopping" } else { "restarting" });
                     update(id, |s| s.state = State::Stopping);

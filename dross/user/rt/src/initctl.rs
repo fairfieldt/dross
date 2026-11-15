@@ -50,6 +50,8 @@ pub enum Op {
     Restart = 3,
     Start = 4,
     Reset = 5,
+    /// A service ended without a stop request, as a crash ends it; its supervisor starts it again.
+    Kill = 6,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -71,6 +73,7 @@ impl Request {
             3 => Op::Restart,
             4 => Op::Start,
             5 => Op::Reset,
+            6 => Op::Kill,
             _ => return None,
         };
         let flags = word(8);
@@ -82,7 +85,7 @@ impl Request {
         if field[length..].iter().any(|&b| b != 0) || !field[..length].iter().all(|b| b.is_ascii_graphic()) {
             return None;
         }
-        let named = matches!(op, Op::Stop | Op::Restart | Op::Start);
+        let named = matches!(op, Op::Stop | Op::Restart | Op::Start | Op::Kill);
         if named != (length != 0) {
             return None;
         }

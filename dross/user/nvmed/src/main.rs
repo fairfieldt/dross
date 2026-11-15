@@ -19,6 +19,7 @@ use nvmed::{
 dross_rt::main!(main);
 
 const WINDOW: usize = 1 << 20;
+const ESTALE: i64 = -116;
 const PCI_MS: u64 = 5_000;
 const COMMAND: u16 = 4;
 const COMMAND_MEMORY: u32 = 1 << 1;
@@ -205,6 +206,11 @@ fn run(boot: &Bootstrap) -> (i32, String) {
 fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, window: Handle, writable: bool, run: &service::Service) {
     let mut service = Service { writable, range: None, last_error: None };
     let mut shared = false;
+    // A restarted run's window is new memory (pcid released the last run's domain): a client that may still map the
+    // old one gets ESTALE for READ, WRITE and FLUSH until its INFO takes this run's (user/fsd/README.md, "Block
+    // channel"). GENERATION is numbered above every earlier run's.
+    let mut stale = run.start() > 1;
+    let generation = run.generation(1);
     let mut request = [0u8; 16];
     let mut failed = false;
     loop {
@@ -224,6 +230,16 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
             }
             Err(_) => return,
         };
+        if length == 1 && request[0] == 4 {
+            let mut reply = [0u8; 16];
+            reply[8..16].copy_from_slice(&generation.to_le_bytes());
+            if sys::channel_write(block, &reply, &[]).is_err() { return; }
+            continue;
+        }
+        if stale && matches!((length, request[0]), (13, 1 | 2) | (1, 3)) {
+            if sys::channel_write(block, &ESTALE.to_le_bytes(), &[]).is_err() { return; }
+            continue;
+        }
         let sent = match service.answer(controller, &request[..length]) {
             Reply::Info { block_bytes, blocks } => {
                 let mut reply = [0u8; 20];
@@ -238,7 +254,7 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
                             let _ = sys::close(copy);
                         })
                     })
-                    .inspect(|()| shared = true)
+                    .inspect(|()| (shared, stale) = (true, false))
                 }
             }
             Reply::Status(status) => sys::channel_write(block, &status.to_le_bytes(), &[]),
