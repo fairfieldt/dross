@@ -8,9 +8,13 @@
 //! state, hallow's wired network stopped answering, even when idle (results/apple-m2/20261110-preflight/
 //! power-idle-ab/headless-*). The states above wait until that is understood.
 //!
-//! Every WINDOW a cluster's utilisation is its busiest CPU's busy share, scaled by the cluster's frequency over its
-//! top frequency (so it measures work, not time). It rises at once and decays over about TAU. The cluster runs at the
-//! lowest state with 25% headroom over it: schedutil's `1.25 * util * max`. A cluster whose CPUs have all been halted
+//! Every WINDOW a cluster's utilisation is the busy time of all its CPUs together, as a share of one CPU (at most all
+//! of it), scaled by the cluster's frequency over its top frequency (so it measures work, not time). It rises at once
+//! and decays over about TAU. The cluster runs at the lowest state with 25% headroom over it, schedutil's
+//! `1.25 * util * max`, and at its top state while that share is SATURATED. All its CPUs together, not the busiest:
+//! a frame passes between Quake, agxd and windowd, so no one CPU is busy for long while the chain as a whole is, and
+//! the busiest CPU's share held both clusters at their lowest states with Quake at 45 ms a frame instead of 18
+//! (results/apple-m2/20261110-preflight/power-ab-5a799c33d/framecheck). A cluster whose CPUs have all been halted
 //! for HOLD drops to its lowest state, and the first CPU to wake for anything puts the chosen state back before it
 //! handles the wake, waiting out a transition in progress so that the restore lands. (The removed governor, c4ed8a72,
 //! dropped on every halt and skipped writes during a transition, which could leave a working cluster at its lowest
@@ -26,6 +30,9 @@ const STATE: u64 = 0x1f;
 const MAX_STATES: usize = 24;
 /// How often a working cluster's state is chosen again.
 const WINDOW_NS: u64 = 4_000_000;
+/// A cluster this busy (of one CPU's time, all its CPUs together) runs at its top state: busy time can't show how much
+/// more work there is.
+const SATURATED_PERCENT: u64 = 95;
 /// Utilisation falls by about 1/e over this long without work (PELT's 32 ms).
 const TAU_NS: u64 = 32_000_000;
 /// How long a whole cluster must stay halted before it drops to its lowest state.
@@ -140,19 +147,20 @@ impl Cluster {
             return;
         }
         let members = self.members.load(Ordering::Acquire);
-        let mut busiest = 0u64;
+        let mut busy = 0u64;
         for cpu in (0..MAX_CPUS).filter(|i| members & (1 << i) != 0) {
             let since = IDLE_SINCE[cpu].load(Ordering::Relaxed);
             let idle = IDLE_TICKS[cpu].load(Ordering::Relaxed) + if since != 0 { now.saturating_sub(since) } else { 0 };
             let delta = idle.saturating_sub(LAST_IDLE[cpu].swap(idle, Ordering::Relaxed)).min(window);
-            busiest = busiest.max(window - delta);
+            busy += window - delta;
         }
+        let busy = busy.min(window);
         let count = self.count.load(Ordering::Relaxed);
         let chosen = self.chosen.load(Ordering::Relaxed);
         let (current, top) = (self.mhz(chosen), self.mhz(count - 1));
         self.mhz_ticks.fetch_add(current * window, Ordering::Relaxed);
         self.span.fetch_add(window, Ordering::Relaxed);
-        let now_util = (busiest * SCALE / window) * current / top;
+        let now_util = (busy * SCALE / window) * current / top;
         let old = self.util.load(Ordering::Relaxed);
         let util = if now_util >= old {
             now_util
@@ -162,7 +170,11 @@ impl Cluster {
         };
         self.util.store(util, Ordering::Relaxed);
         let wanted = util * top * 5 / (SCALE * 4);
-        let index = (0..count).find(|&i| self.mhz(i) >= wanted).unwrap_or(count - 1);
+        let index = if busy * 100 >= window * SATURATED_PERCENT {
+            count - 1
+        } else {
+            (0..count).find(|&i| self.mhz(i) >= wanted).unwrap_or(count - 1)
+        };
         if index != chosen && !self.lowered.load(Ordering::SeqCst) && self.request(self.level(index)) {
             self.chosen.store(index, Ordering::Relaxed);
         }
