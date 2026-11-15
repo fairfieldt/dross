@@ -8,6 +8,9 @@ guest's uptime around what it does; all of that must keep its pace.
         once while nothing serves it, and /late must work once fsd does.
   hung: `mount hung /mnt/hung` is served by hung-fs (user/service-check/src/bin/hung-fs.rs), which answers its first
         request and never another. Two shells look into /mnt/hung: they, and only they, wait.
+  root: the same, mounted right under / (as /system and /disk are; #296: a hung apple-ans held up SSH logins). One
+        shell is stuck listing /hung; meanwhile `ls /`, which looks at /hung, keeps its pace, and `stat /hung` (the
+        mount point) answers at once from what it was mounted with.
   race: as lookups no longer hold the namespace while fsd answers, shells rename, create, remove and list names in one
         directory of an fsd mount at once. None of their calls may fail, and at the end the directory must list what
         is on the disk.
@@ -81,7 +84,12 @@ CONFS = {
     # Below a directory of the root, so that `ls /`, which looks at each name in /, isn't one of its callers.
     'hung': ('channel go\nmount hung /mnt/hung\nnative hung-fs @hung=service\n'
              + BEGIN + 'start /bin/busybox sh /hung-toucher.sh first ls\nsleep 1000\n'
-             + 'start /bin/busybox sh /hung-toucher.sh second stat\nsleep 1500\n'
+             + 'start /bin/busybox sh /hung-toucher.sh second stat /x\nsleep 1500\n'
+             + 'check /bin/busybox 0 sh /init-check.sh\nsleep 4000\n' + END),
+    # Right under /: `ls /` looks at /hung, as it looks at /system on hallow.
+    'root': ('channel go\nmount hung /hung\nnative hung-fs @hung=service\n'
+             + BEGIN + 'start /bin/busybox sh /root-toucher.sh\nsleep 1500\n'
+             + 'check /bin/busybox 0 sh /root-stat.sh\n'
              + 'check /bin/busybox 0 sh /init-check.sh\nsleep 4000\n' + END),
     'race': ('channel disk\nchannel fsready\nmount data /data\n' + guest.VIRTIOD.format(extra='@disk=disk')
              + 'native fsd @disk=block @data=service @fsready=ready %writable=1\n'
@@ -112,8 +120,12 @@ SCRIPTS = {
     'race-end.sh': (''.join(f'until [ -e /tmp/race-{name} ]; do sleep 0.2; done\n' for name in RACERS)
                     + 'for name in $(ls -a /data/r); do echo "mount-stall: final $name"; '
                     'stat /data/r/$name > /dev/null || echo "mount-stall: race-err final $name"; done\n'),
-    'hung-toucher.sh': (NOW + 'echo "mount-stall: hung $1 start $now"\n$2 /mnt/hung > /dev/null 2>&1; rc=$?\n' + NOW
+    'hung-toucher.sh': (NOW + 'echo "mount-stall: hung $1 start $now"\n$2 /mnt/hung$3 > /dev/null 2>&1; rc=$?\n' + NOW
                         + 'echo "mount-stall: hung $1 done rc=$rc $now"\n'),
+    'root-toucher.sh': (NOW + 'echo "mount-stall: hung first start $now"\nls /hung > /dev/null 2>&1; rc=$?\n' + NOW
+                        + 'echo "mount-stall: hung first done rc=$rc $now"\n'),
+    'root-stat.sh': (NOW + 'echo "mount-stall: root stat start $now"\nstat /hung > /dev/null; rc=$?\n' + NOW
+                     + 'echo "mount-stall: root stat done rc=$rc $now"\n'),
 }
 
 
@@ -288,6 +300,37 @@ def check_hung(log, lines, failures):
     init_check(lines, failures, start, 2.5)
 
 
+def check_root(log, lines, failures):
+    """The mount right under /: its one caller waits, `ls /` keeps pace, and a stat of the mount point answers."""
+    answered = re.search(r'hung-fs: answered request (\d+)', log)
+    ignored = re.findall(r'hung-fs: request (\d+) \(\d+ bytes\) not answered', log)
+    print(f'hung-fs: answered request {answered.group(1) if answered else "none"}, then left {len(ignored)} unanswered')
+    if not answered or not ignored:
+        failures.append('hung-fs did not answer once and then hold requests')
+    rounds = lister(lines, failures)
+    start = first(lines, 'hung first start ', r'start ([\d.]+)')
+    if not start:
+        failures.append('init could not start the caller of /hung')
+        return
+    start = float(start.group(1))
+    if first(lines, 'hung first done ', r'rc=(\d+)'):
+        failures.append('the caller listing the hung mount returned')
+    stat = first(lines, 'root stat done ', r'rc=(\d+) ([\d.]+)')
+    began = first(lines, 'root stat start ', r'start ([\d.]+)')
+    if not stat or not began:
+        failures.append('stat /hung never answered')
+    else:
+        took = float(stat.group(2)) - float(began.group(1))
+        print(f'stat /hung: rc={stat.group(1)} in {took:.2f} s, with ls /hung stuck')
+        if stat.group(1) != '0' or took > PROMPT:
+            failures.append(f'stat /hung: rc={stat.group(1)} in {took:.2f} s')
+    after = [r for r in rounds if r[0] > start]
+    print(f'lister: {len(after)} rounds of ls / after the caller got stuck in /hung')
+    if len(after) < 16:
+        failures.append(f'only {len(after)} listings of / after the first look into /hung')
+    init_check(lines, failures, start, 1.5)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work', type=Path, required=True, help='new directory for each boot\'s bundle and log')
@@ -304,7 +347,7 @@ def main():
         if case == 'race':
             check_race(log, lines, failures, work / case)
         else:
-            (check_late if case == 'late' else check_hung)(log, lines, failures)
+            {'late': check_late, 'hung': check_hung, 'root': check_root}[case](log, lines, failures)
         if 'init: all checks passed' not in log:
             failures.append('init did not pass its checks')
         if finished is not True:
