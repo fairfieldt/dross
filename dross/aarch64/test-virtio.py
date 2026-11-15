@@ -244,6 +244,85 @@ def network(work, accel):
         guest.close()
 
 
+def network_restart(work, accel):
+    """netd across a restart of its link's driver (DRIVER-RESTART.md, "Clients reconnect"). eth-relay sits between
+    virtiod's NIC and netd as an init service and is restarted under a live SSH session: its next run takes the
+    driver's Info over and sends it to netd first, as a restarted NIC driver does. netd must take that as the same
+    link again rather than end, the open TCP connection must carry on, and a new one must work after."""
+    image = disk(work)
+    address = '127.0.0.1'
+    if shutil.which('tailscale'):
+        address = subprocess.check_output(['tailscale', 'ip', '-4'], text=True, timeout=10,
+                                         env={**os.environ, 'TAILSCALE_BE_CLI': '1'}).strip().splitlines()[0]
+    with socket.socket() as probe:
+        probe.bind((address, 0))
+        port = probe.getsockname()[1]
+    conf = ('channel disk\nchannel ethernet\nchannel relayed\nchannel netready\nmount root /disk\n'
+            'netservice netservice\n'
+            + VIRTIOD.format(extra='@disk=disk @ethernet=ethernet')
+            + 'native fsd @disk=block @root=service %writable=1\n'
+            'service eth-relay @ethernet=upstream @relayed=client\n'
+            'native unix-netd @relayed=ethernet @netservice=service @netready=ready\n'
+            'wait netready 60000\n'
+            'start /bin/busybox sh /disk/test/sshd.sh\n'
+            'sleep 3000000\nreboot\n')
+    guest = Guest(work, conf, disk=image, accel=accel,
+                  modules=[('unix-netd', UNIX / 'esp/modules/unix-netd'), ('eth-relay', NATIVE / 'eth-relay')],
+                  arguments=['-netdev', f'user,id=net,hostfwd=tcp:{address}:{port}-:22',
+                             '-device', 'virtio-net-device,netdev=net'])
+    try:
+        guest.wait_for(b'sshd: starting', 90)
+        known = work / 'known_hosts'
+        known.write_text(f'[{address}]:{port} ' + (UNIX / 'test-hostkey.pub').read_text())
+        ssh = ['ssh', '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
+               '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={known}', '-o', 'ConnectTimeout=30',
+               '-i', str(UNIX / 'test-client'), '-p', str(port), f'root@{address}']
+        def run(command, data=None):
+            result = subprocess.run(ssh + [command], input=data, capture_output=True, timeout=120)
+            if result.returncode != 0:
+                raise RuntimeError(f'ssh {command}: {result.returncode} {result.stderr.decode(errors="replace")}')
+            return result.stdout
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                run('true')
+                break
+            except (RuntimeError, subprocess.TimeoutExpired):
+                guest.check()
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(1)
+        # One connection open across the restart: it sends 16 MiB, the restart lands in the middle, and every byte
+        # must arrive.
+        payload = os.urandom(16 << 20)
+        upload = subprocess.Popen(ssh + ['cat > /disk/test/upload; sha256sum /disk/test/upload'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        sent = threading.Thread(target=lambda: (upload.stdin.write(payload), upload.stdin.close()))
+        sent.start()
+        time.sleep(0.5)
+        restart = run('/usr/bin/initctl restart eth-relay && echo restarted')
+        if b'restarted' not in restart:
+            raise RuntimeError(f'initctl: {restart!r}')
+        sent.join(120)
+        out, err = upload.communicate(timeout=120)
+        if upload.returncode != 0 or not out.startswith(hashlib.sha256(payload).hexdigest().encode()):
+            raise RuntimeError(f'upload across the restart: {upload.returncode} {out!r} {err!r}')
+        print('ok network-restart: 16 MiB sent over one connection across the link restart', flush=True)
+        payload = os.urandom(8 << 20)
+        result = run('cat > /disk/test/after; sha256sum /disk/test/after', payload)
+        if not result.startswith(hashlib.sha256(payload).hexdigest().encode()):
+            raise RuntimeError(result)
+        output = guest.output
+        for needed in (b'eth-relay: run 1: the driver', b'eth-relay: run 2: the last run', b'Info handed over'):
+            if needed not in output:
+                raise RuntimeError(f'no {needed.decode()!r}; see {work}/serial.log')
+        if b'netd: stopped' in output:
+            raise RuntimeError(f'netd ended; see {work}/serial.log')
+        print('ok network-restart: a new connection after it; netd kept running', flush=True)
+    finally:
+        guest.close()
+
+
 NETSTACK = ROOT / 'netstack3/target/aarch64-unknown-none/release'
 
 
@@ -1827,7 +1906,7 @@ def main():
                 work = args.keep / name
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
-            {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'desktop': desktop,
+            {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
              'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
