@@ -104,7 +104,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     launcher = next((line for line in base.splitlines() if line.split()[1:2] == ['oscar-launcher']), '')
     # The browser's checked asset grants come from the base's launcher line. Whether the base carries the browser at all
     # is main's check (carries: its own module or in the launcher's programs pack), not this line's words.
-    extra = ' '.join(word for word in launcher.split() if word.startswith(('@module/tls-roots.pem=', '@module/NotoSans-', '%asset-', '%font-')))
+    extra = ' '.join(word for word in launcher.split() if word.startswith(('%asset-', '%font-')))
     chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, browser_url,
                                          wifi_check, dcp, screenshot_port, vkcheck, observe, mic_check,
                                          quake_demo, wifi_netd, soak_minutes, lid_suspend, mic_restart,
@@ -298,10 +298,6 @@ def main():
             target = directory / 'tls-download-check'
             target.write_bytes(compact((ROOT / 'desktop/target/aarch64-unknown-none/release/tls-download-check').read_bytes()))
             modules['tls-download-check'] = target
-            # proof.ovh.net's roots (ISRG Root X1/X2).
-            target = directory / 'tls-roots.pem'
-            target.write_bytes((ROOT / 'desktop/webb3/ca/roots.pem').read_bytes())
-            modules['tls-roots.pem'] = target
     if args.audio:
         subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                         '--config', 'profile.release.debug=0', '-p', 'apple-audio', '--features', 'native,feedback-native',

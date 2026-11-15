@@ -64,7 +64,8 @@ class SixBuilderTests(unittest.TestCase):
         # Every program but the desktop parts init runs as services (the tray, settingsd): those aren't in the pack.
         deck = desktop.app_catalog.platform('deck')
         self.assertEqual(set(packed), deck.programs - {e.program for e in deck.entries if not e.listed})
-        self.assertIn('grant/oscar-webb3/ca', line)
+        # webb3's CA roots come from the resource service, not a grant.
+        self.assertNotIn('grant/oscar-webb3/ca', line)
         self.assertNotIn('grant/oscar-six/files', line)
 
     def test_links_reach_the_disk_and_replace_nothing(self):

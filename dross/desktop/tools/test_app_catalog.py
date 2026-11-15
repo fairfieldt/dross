@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -124,7 +125,7 @@ class Catalog(unittest.TestCase):
 
     def test_settings_reaches_wifi_and_settingsd_and_only_desktop_parts_are_unlisted(self):
         catalog = app_catalog.load()
-        self.assertEqual(catalog['apps']['settings']['reach'], ['bluetooth', 'wifi', 'settings'])
+        self.assertEqual(catalog['apps']['settings']['reach'], ['bluetooth', 'wifi', 'settings', 'resources'])
         self.assertIs(catalog['apps']['settingsd']['listed'], False)
         c = copy.deepcopy(catalog)
         c['apps']['notepad']['listed'] = False
@@ -252,8 +253,8 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
 
 
 # What may still read data outside the file service. Remove a name when its app moves; never add one.
-# Rag came in with its CA roots granted as webb3's are, and goes with them.
-TRANSITIONAL = {'scrawl', 'webb3', 'lichess', 'rag', 'browser', 'doom', 'quake', 'quake-wgpu', 'fonts'}
+# Scrawl's word list, the CA roots and the fonts, the browser's among them, went to the resource service (oscar-resourced).
+TRANSITIONAL = {'doom', 'quake', 'quake-wgpu'}
 
 
 class Data(unittest.TestCase):
@@ -262,7 +263,7 @@ class Data(unittest.TestCase):
 
     def test_memory_grants_must_be_transitional(self):
         catalog = copy.deepcopy(app_catalog.load())
-        catalog['apps']['notepad']['grants'] = {'x': {'module': 'webb3-ca', 'file': 'desktop/webb3/ca/roots.pem'}}
+        catalog['apps']['notepad']['grants'] = {'x': {'module': 'notepad-x', 'file': 'desktop/resources/ca/roots.pem'}}
         self.assertTrue(any('transitional' in p for p in app_catalog.validate(catalog)))
 
     def test_data_goes_to_the_apps_folder(self):
@@ -297,32 +298,44 @@ class Data(unittest.TestCase):
         self.assertTrue(any('data is' in p for p in app_catalog.validate(catalog)))
 
 
+def granting():
+    """The catalog with a grant, as an app still reading boot-image Memory would have one: webb3's `ca`."""
+    catalog = copy.deepcopy(app_catalog.load())
+    catalog['apps']['webb3']['grants'] = {'ca': {'module': 'webb3-ca', 'file': 'desktop/resources/ca/roots.pem'}}
+    catalog['transitional']['webb3'] = 'a test'
+    return mock.patch.object(app_catalog, 'load', lambda path=app_catalog.CATALOG: catalog)
+
+
 class Grants(unittest.TestCase):
+    def test_no_app_reads_boot_image_memory(self):
+        self.assertEqual(app_catalog.load_grant_files(), {})
+
     def test_grants_follow_the_apps(self):
-        aarch64 = app_catalog.platform('aarch64')
-        self.assertIn('@module/webb3-ca=grant/oscar-webb3/ca', aarch64.launcher_grants())
-        self.assertIn('@module/en-words.txt=grant/oscar-scrawl/file/en-words.txt', aarch64.launcher_grants())
-        self.assertIn('@/usr/share/dross/apps/lichess-ca=grant/oscar-lichess/ca',
-                      app_catalog.platform('deck').launcher_grants('@/usr/share/dross/apps/'))
-        self.assertIn(b'grant webb3-ca grant/oscar-webb3/ca\n', app_catalog.platform('five').launcher_conf())
+        with granting():
+            self.assertIn('@module/webb3-ca=grant/oscar-webb3/ca', app_catalog.platform('aarch64').launcher_grants())
+            self.assertIn('@/usr/share/dross/apps/webb3-ca=grant/oscar-webb3/ca',
+                          app_catalog.platform('deck').launcher_grants('@/usr/share/dross/apps/'))
+            self.assertIn(b'grant webb3-ca grant/oscar-webb3/ca\n', app_catalog.platform('five').launcher_conf())
 
     def test_missing_grant_file(self):
-        modules = image('aarch64')
-        del modules['webb3-ca']
-        self.assertIn("missing oscar-webb3's grant ca (webb3-ca)", app_catalog.check('aarch64', modules))
+        with granting():
+            modules = image('aarch64')
+            del modules['webb3-ca']
+            self.assertIn("missing oscar-webb3's grant ca (webb3-ca)", app_catalog.check('aarch64', modules))
 
     def test_grant_from_the_root(self):
-        modules = image('deck')
-        data = modules.pop('lichess-ca')
-        root = io.BytesIO()
-        with tarfile.open(fileobj=root, mode='w') as tar, tarfile.open(fileobj=io.BytesIO(modules['rootfs.tar'])) as base:
-            for member in base:
-                tar.addfile(member, base.extractfile(member) if member.isfile() else None)
-            info = tarfile.TarInfo('usr/share/dross/apps/lichess-ca')
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-        modules['rootfs.tar'] = root.getvalue()
-        self.assertEqual(app_catalog.check('deck', modules), [])
+        with granting():
+            modules = image('deck')
+            data = modules.pop('webb3-ca')
+            root = io.BytesIO()
+            with tarfile.open(fileobj=root, mode='w') as tar, tarfile.open(fileobj=io.BytesIO(modules['rootfs.tar'])) as base:
+                for member in base:
+                    tar.addfile(member, base.extractfile(member) if member.isfile() else None)
+                info = tarfile.TarInfo('usr/share/dross/apps/webb3-ca')
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+            modules['rootfs.tar'] = root.getvalue()
+            self.assertEqual(app_catalog.check('deck', modules), [])
 
 
 class Ship(unittest.TestCase):

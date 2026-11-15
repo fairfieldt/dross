@@ -172,4 +172,6 @@ pub const FILE_SHARED_REGION: u32 = 9;
 pub const FILE_RELEASE_SHARED: u32 = 10;
 pub const FILES_REMOVE_TREE: u32 = 9;
 pub const PROTOCOL_SETTINGS: u32 = 0x54544553;
+/// The read-only resource service (desktop/resources): `RSRC`.
+pub const PROTOCOL_RESOURCES: u32 = 0x43525352;
 pub const MAJOR_SETTINGS: u16 = 1;

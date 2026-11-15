@@ -1670,6 +1670,7 @@ dependencies = [
  "oscar-desktop-native",
  "oscar-intl",
  "oscar-msgc",
+ "oscar-resources",
  "oscar-settingsd",
  "oscar-text",
  "oscar-text-native",
@@ -1687,6 +1688,7 @@ dependencies = [
  "oscar-http",
  "oscar-intl",
  "oscar-msgc",
+ "oscar-resources",
  "oscar-text",
  "oscar-text-native",
  "oscar-tls",
@@ -1796,6 +1798,7 @@ dependencies = [
  "oscar-intl",
  "oscar-markdown",
  "oscar-msgc",
+ "oscar-resources",
  "oscar-text",
  "oscar-text-native",
  "oscar-tls",
@@ -1820,6 +1823,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-resources"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-desktop",
+]
+
+[[package]]
 name = "oscar-scrawl"
 version = "0.1.0"
 dependencies = [
@@ -1827,6 +1839,7 @@ dependencies = [
  "oscar-image",
  "oscar-intl",
  "oscar-msgc",
+ "oscar-resources",
  "oscar-text",
  "oscar-text-native",
  "oscar-ui",
@@ -1917,6 +1930,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
+ "oscar-resources",
  "oscar-text",
 ]
 
@@ -1928,6 +1942,7 @@ dependencies = [
  "dross-rt",
  "getrandom 0.2.17",
  "oscar-http",
+ "oscar-resources",
  "rcgen",
  "ring",
  "rustls",
@@ -2034,6 +2049,7 @@ dependencies = [
  "oscar-intl",
  "oscar-markdown",
  "oscar-msgc",
+ "oscar-resources",
  "oscar-text",
  "oscar-text-native",
  "oscar-tls",
