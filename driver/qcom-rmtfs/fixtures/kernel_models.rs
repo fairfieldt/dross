@@ -332,6 +332,11 @@ fn model() {
     if case == "guard-failure" {
         wdt::COMPLETE_FAIL.store(true, Release);
         assert_eq!(sealed(&p, args), Err(Error::AccessDenied));
+        // A failed attempt keeps the domain for the boot.
+        let t = p.handles.lock();
+        let Object::Domain(d) = &t.get(ids[2]).unwrap().object else { panic!() };
+        assert_eq!(Arc::strong_count(d), 2, "table and issuer");
+        drop(t);
         for id in &args[..5] {
             assert!(p.handles.lock().get(*id as u32).is_ok());
         }
@@ -339,7 +344,17 @@ fn model() {
         assert!(wdt::FAULTS.load(Acquire) > 0);
         return;
     }
+    // The issuer holds the publisher's Apps/UFS domain only until the seal succeeds; then only its owner does, so the
+    // owner's last close can release the bank to its next run (smmu.rs `release`).
+    let domain = {
+        let t = p.handles.lock();
+        let Object::Domain(d) = &t.get(ids[2]).unwrap().object else { panic!() };
+        d.clone()
+    };
+    assert_eq!(Arc::strong_count(&domain), 3, "table, issuer, and this test");
     let out = sealed(&p, args).unwrap() as u32;
+    assert_eq!(Arc::strong_count(&domain), 2, "the issuer let the domain go at the seal");
+    drop(domain);
     if case.starts_with("claim-")||case=="wlfw-boundary"{claim_case(&p,out,&case);return;}
     assert_eq!(crate::memory::READS.load(Acquire), 98);
     for h in &args[..5] {
@@ -348,7 +363,8 @@ fn model() {
     {
         let t = p.handles.lock();
         let e = t.get(out).unwrap();
-        assert_eq!(e.rights & rights::TRANSFER, 0);
+        // The publisher sends it to the modem owner.
+        assert_ne!(e.rights & rights::TRANSFER, 0);
         let Object::RmtfsBacking(b) = &e.object else { panic!() };
         for i in 0..4 {
             assert_eq!(driver::fixture_byte(b, i), 0x11 * (i as u8 + 1));
@@ -363,15 +379,15 @@ fn model() {
 }
 
 fn discovery_arguments(p:&Arc<Process>,backing:u32)->[u64;6]{
- let mut t=p.handles.lock();let a=t.insert(Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::WlfwDiscovery,base:1,size:1})),rights::WRITE)).unwrap();let w=t.insert(Entry::with_rights(Object::Memory(Memory::fixture_module(3039232)),rights::READ)).unwrap();[a as u64,w as u64,backing as u64,0,0,0]
+ let mut t=p.handles.lock();let a=t.insert(Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::WlfwDiscovery,base:1,size:1})),rights::WRITE)).unwrap();let w=t.insert(Entry::with_rights(Object::Memory(Memory::fixture_module(3039232)),rights::READ)).unwrap();let b=t.insert(Entry::with_rights(Object::Memory(Memory::fixture_module(19152)),rights::READ)).unwrap();[a as u64,w as u64,backing as u64,b as u64,0,0]
 }
 fn claim_case(p:&Arc<Process>,out:u32,case:&str){
  use crate::board::{qcom_mss_session as mss,qcom_rmtfs::attachment::{self,Claim},qcom_wlfw::Acquisition};
  let backing={let t=p.handles.lock();let Object::RmtfsBacking(b)=&t.get(out).unwrap().object else{panic!()};b.clone()};
  let args=discovery_arguments(p,out);
  if case=="wlfw-boundary"{
-  for i in 3..6{let mut bad=args;bad[i]=1;assert!(matches!(super::wlfw::inputs(p,bad),Err(Error::InvalidArgs)));}
-  for i in 0..3{let mut bad=args;bad[i]=1u64<<40;assert!(matches!(super::wlfw::inputs(p,bad),Err(Error::BadHandle)));}
+  for i in 4..6{let mut bad=args;bad[i]=1;assert!(matches!(super::wlfw::inputs(p,bad),Err(Error::InvalidArgs)));}
+  for i in 0..4{let mut bad=args;bad[i]=1u64<<40;assert!(matches!(super::wlfw::inputs(p,bad),Err(Error::BadHandle)));}
   let mut same=args;same[2]=same[1];assert!(matches!(super::wlfw::inputs(p,same),Err(Error::InvalidArgs)));
   entry_rights(p,args[0]as u32,rights::READ);assert!(super::wlfw::inputs(p,args).is_err());entry_rights(p,args[0]as u32,rights::WRITE);
   entry_rights(p,args[1]as u32,rights::READ|rights::WRITE);assert!(super::wlfw::inputs(p,args).is_err());entry_rights(p,args[1]as u32,rights::READ);
@@ -379,8 +395,14 @@ fn claim_case(p:&Arc<Process>,out:u32,case:&str){
   let input=super::wlfw::inputs(p,args).unwrap();assert!(p.handles.lock().get(out).is_err());drop(input);assert!(p.handles.lock().get(out).is_ok());assert_eq!(crate::memory::BACK_READS.load(Acquire),0);return;
  }
  if case=="claim-unready"{driver::fixture_ready(&backing,false)}if case=="claim-unsealed"{driver::fixture_unsealed(&backing)}
- let foreign=Process::fixture(256<<20);let process=if case=="claim-foreign"{&foreign}else{p};
- if ["claim-unready","claim-unsealed","claim-foreign","claim-no-budget"].contains(&case){assert!(Claim::prepare(process,backing).is_err());assert_eq!(crate::memory::BACK_READS.load(Acquire),0);return;}
+ if ["claim-unready","claim-unsealed","claim-no-budget"].contains(&case){assert!(Claim::prepare(p,backing).is_err());assert_eq!(crate::memory::BACK_READS.load(Acquire),0);return;}
+ // The publisher (ufsd, holding UFS) hands the sealed backing to the modem owner: it moves between processes, and
+ // the other process attaches it. The issuer itself stays with its publisher.
+ if case=="claim-other-process"{
+  assert_ne!(Entry::new(Object::RmtfsBacking(backing.clone())).rights&rights::TRANSFER,0);
+  let modem=Process::fixture(256<<20);let claim=Claim::prepare(&modem,backing.clone()).unwrap();
+  assert_eq!(crate::memory::BACK_READS.load(Acquire),98);assert!(Claim::prepare(p,backing).is_err());claim.poison();return;
+ }
  // Actual private copies remain valid after controller health changes. Bind/seal
  // already completed all original quiescence checks before this flag is set.
  crate::iommu::HEALTH_FAIL.store(true,Release);

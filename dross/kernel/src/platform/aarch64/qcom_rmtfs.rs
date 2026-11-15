@@ -24,7 +24,10 @@ const CHUNK: usize = 65536;
 static ZERO: [u8; 4096] = [0; 4096];
 static ADMITTED: AtomicBool = AtomicBool::new(false);
 static USED: AtomicBool = AtomicBool::new(false);
-// Permanent actual process/power/domain custody even if user closes its issuer.
+// Permanent actual process/power custody even if user closes its issuer. The Apps/UFS domain is held only until the
+// seal succeeds (`PendingSeal::complete_after_install`): the backing is private CPU copies no device maps, so nothing
+// after it needs the domain, and its owner (ufsd) can then release it to its next run (smmu.rs `release`). A
+// failed or uncertain attempt keeps the domain for the boot, as before.
 static ISSUER: Mutex<Option<Arc<Issuer>>> = Mutex::new(None);
 static QUARANTINE: Mutex<Option<Arc<Backing>>> = Mutex::new(None);
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -42,7 +45,8 @@ struct Inner {
 pub(crate) struct Issuer {
     process: Arc<Process>,
     lease: Arc<Lease>,
-    domain: Arc<Domain>,
+    /// The publisher's Apps/UFS domain, until the seal succeeds.
+    domain: Mutex<Option<Arc<Domain>>>,
     inner: Mutex<Inner>,
     _charge: Charge,
 }
@@ -227,7 +231,7 @@ impl Issuer {
             return Err(Error::AccessDenied);
         }
         self.lease.verify_rmtfs_source(p)?;
-        self.domain.verify_rmtfs_source()
+        self.domain.lock().as_ref().ok_or(Error::AccessDenied)?.verify_rmtfs_source()
     }
     fn poison(&self) {
         let guard = {
@@ -293,7 +297,7 @@ pub(crate) fn bind(
     let issuer = Arc::new(Issuer {
         process: p.clone(),
         lease,
-        domain,
+        domain: Mutex::new(Some(domain)),
         inner: Mutex::new(Inner {
             phase: Phase::Pending,
             guard: Some(guard),
@@ -383,6 +387,9 @@ impl PendingSeal {
         self.attempt.issuer.inner.lock().phase = Phase::Sealed;
         self.backing.ready.store(true, Ordering::Release);
         self.attempt.complete = true;
+        // Sealed: the domain goes back to its owner alone (its own handle keeps it until it closes).
+        let domain = self.attempt.issuer.domain.lock().take();
+        drop(domain);
         Ok(())
     }
 }

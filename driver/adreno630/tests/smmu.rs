@@ -1088,3 +1088,137 @@ fn usb_bank_is_not_taken_while_its_owner_lives_or_by_a_caller_without_the_lease(
     assert!(open_usb().is_ok(), "a refusal leaves the bank for the lease holder");
     drop(ufs);
 }
+
+// The Apps/UFS bank is released and adopted in place as USB's is (DRIVER-RESTART.md §3): its stop proof is read
+// only (transfer and task lists stopped, both doorbells zero), and the kernel writes nothing to the UFS controller.
+fn ufs_controller_written(events: &[Event]) -> bool {
+    writes_of(events).iter().any(|(p, _)| (0x1d84000..0x1d87000).contains(p))
+}
+#[test]
+fn ufs_bank_of_a_stopped_owner_is_released_and_taken_over_by_the_next() {
+    let _guard = setup();
+    smmu::register_ufs(scope()).unwrap();
+    smmu::register_usb().unwrap();
+    usb_powered_and_halted();
+    let ufs = open().unwrap();
+    let usb = open_usb().unwrap();
+    let console_page = std::sync::Arc::new(memory::Memory::new(1));
+    usb.map(console_page.clone(), 0, 4096, 0x100000, dma::READ | dma::WRITE).unwrap();
+    let pages_before_ufs_maps = ram().lock().unwrap().len();
+    let m = std::sync::Arc::new(memory::Memory::new(2));
+    ufs.map(m.clone(), 0, 8192, 0x100000, dma::READ | dma::WRITE).unwrap();
+    let (smr, s2cr, cbar) = (read(0x15000814), read(0x15000c14), read(0x1500100c));
+    hooks().lock().unwrap().events.clear();
+    // ufsd's stop leaves the lists stopped; its last handle closes.
+    drop(ufs);
+    assert!(console_has("smmu: Ufs CB3 released"), "{:?}", CONSOLE.lock().unwrap());
+    let events = trace();
+    assert!(!ufs_controller_written(&events), "the kernel writes nothing to the UFS controller");
+    // Only the bank's own TLBIASID and SYNC: no SMR, S2CR, CBAR, SCTLR or global write.
+    for (p, _) in writes_of(&events) {
+        assert!(p == 0x15043610 || p == 0x150437f0, "write {p:#x}");
+    }
+    assert_eq!((read(0x15000814), read(0x15000c14), read(0x1500100c)), (smr, s2cr, cbar));
+    assert_eq!(read(0x15043000) & 1, 1, "bank still translates");
+    assert_eq!(std::sync::Arc::strong_count(&m), 1, "the old owner's pages unpinned");
+    drop(m);
+    // While it waits, the USB bank beside it keeps working.
+    let more = std::sync::Arc::new(memory::Memory::new(1));
+    usb.map(more.clone(), 0, 4096, 0x200000, dma::READ | dma::WRITE).unwrap();
+    // The next UFS lease holder takes the same bank: no second namespace handoff, only TTBR0 and the bank's TLB.
+    hooks().lock().unwrap().events.clear();
+    let next = open().unwrap();
+    let events = trace();
+    assert!(!events.contains(&Event::GuardBorrow), "no second handoff");
+    let writes = writes_of(&events);
+    assert_eq!(writes.len(), 3, "{writes:x?}");
+    assert_eq!(writes[0].0, 0x15043020, "TTBR0");
+    assert_eq!(&writes[1..], &[(0x15043610, writes[0].1 >> 48), (0x150437f0, 0)]);
+    assert!(console_has("smmu: Ufs CB3 SMR5 VMID0 taken over"));
+    let m = std::sync::Arc::new(memory::Memory::new(1));
+    next.map(m.clone(), 0, 4096, 0x100000, dma::READ | dma::WRITE).unwrap();
+    assert_eq!(read(0x15000814), smr);
+    // Twice more, as restarts go; the USB bank keeps working throughout.
+    drop(next);
+    drop(m);
+    let again = open().unwrap();
+    drop(again);
+    let last = open().unwrap();
+    let third = std::sync::Arc::new(memory::Memory::new(1));
+    usb.map(third.clone(), 0, 4096, 0x300000, dma::READ | dma::WRITE).unwrap();
+    assert!(ram().lock().unwrap().len() >= pages_before_ufs_maps);
+    drop(last);
+    drop(usb);
+    drop((console_page, more, third));
+}
+#[test]
+fn ufs_bank_of_an_owner_with_running_lists_keeps_its_memory_until_they_stop() {
+    for (name, register) in [("transfer list", 0x1d84060), ("task list", 0x1d84080), ("transfer doorbell", 0x1d84058), ("task doorbell", 0x1d84078)] {
+        let _guard = setup();
+        smmu::register_ufs(scope()).unwrap();
+        smmu::register_usb().unwrap();
+        usb_powered_and_halted();
+        let ufs = open().unwrap();
+        let usb = open_usb().unwrap();
+        let m = std::sync::Arc::new(memory::Memory::new(2));
+        ufs.map(m.clone(), 0, 8192, 0x100000, dma::READ | dma::WRITE).unwrap();
+        // A crash with a command in flight.
+        write(register, 1);
+        hooks().lock().unwrap().events.clear();
+        drop(ufs);
+        assert!(console_has("smmu: Ufs lists or doorbells still running"), "{name}");
+        assert!(console_has("smmu: Ufs CB3 kept with its memory"), "{name}");
+        assert!(writes_of(&trace()).is_empty(), "{name}: nothing written anywhere");
+        assert_eq!(std::sync::Arc::strong_count(&m), 2, "{name}: the old owner's pages stay pinned");
+        // The next owner is refused, writing nothing; the USB bank beside it is unaffected.
+        hooks().lock().unwrap().events.clear();
+        assert_eq!(open().err(), Some(Error::Busy), "{name}");
+        assert!(writes_of(&trace()).is_empty(), "{name}");
+        let page = std::sync::Arc::new(memory::Memory::new(1));
+        usb.map(page.clone(), 0, 4096, 0x100000, dma::READ | dma::WRITE).unwrap();
+        // Once the controller stops, the next owner's request releases the bank and takes it over.
+        write(register, 0);
+        let next = open().unwrap();
+        assert!(console_has("taken over"), "{name}");
+        assert_eq!(std::sync::Arc::strong_count(&m), 1, "{name}");
+        drop(next);
+        drop(usb);
+        drop((m, page));
+    }
+}
+#[test]
+fn ufs_bank_is_not_taken_while_its_owner_lives_or_without_the_lease() {
+    let _guard = setup();
+    let ufs = open().unwrap();
+    assert_eq!(smmu::Domain::new_platform(0).err(), Some(Error::Busy), "the owner still holds it");
+    drop(ufs);
+    hooks().lock().unwrap().deny_owner = true;
+    hooks().lock().unwrap().events.clear();
+    assert!(smmu::Domain::new_platform(0).is_err());
+    assert!(writes_of(&trace()).is_empty());
+    hooks().lock().unwrap().deny_owner = false;
+    drop(smmu::Domain::new_platform(0).unwrap());
+}
+#[test]
+fn ufs_bank_that_faulted_or_changed_is_never_given_again() {
+    for (name, break_it) in [
+        ("fault", (|| write(0x15043058, 2)) as fn()),
+        ("SMR rewritten", || write(0x15000814, 0x800f0101)),
+        ("CBAR changed", || write(0x1500100c, 0x1f301)),
+    ] {
+        let _guard = setup();
+        let ufs = open().unwrap();
+        let m = std::sync::Arc::new(memory::Memory::new(1));
+        ufs.map(m.clone(), 0, 4096, 0x100000, dma::READ | dma::WRITE).unwrap();
+        break_it();
+        drop(ufs);
+        assert!(!console_has("released"), "{name}");
+        assert_eq!(std::sync::Arc::strong_count(&m), 2, "{name}: memory stays pinned");
+        hooks().lock().unwrap().events.clear();
+        assert!(smmu::Domain::new_platform(0).is_err(), "{name}");
+        assert!(!writes_of(&trace()).iter().any(|(p, _)| (0x15000000..0x15080000).contains(p)), "{name}");
+        drop(m);
+        smmu::test_reset();
+        ram().lock().unwrap().clear();
+    }
+}

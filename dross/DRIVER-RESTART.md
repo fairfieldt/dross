@@ -109,14 +109,19 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     and owned as at creation, the rows still ours, then a new root goes into TTBR0 and the TLB is invalidated
     before the old root is freed. A master that cannot be shown stopped keeps its memory pinned, and the next
     owner's request retries the release. A fault, changed rows or a TLB sync timeout keep the group reserved
-    until reboot. `releasable(master)` names the masters with a proof. Today that is only USB (dwc3d): it is
-    powered and clocked as at creation, and then the kernel stops the core the way the driver's own stop does
-    (Run/Stop cleared, events acknowledged until DSTS.DEVCTRLHLT within 100 ms, device events off, event buffer
-    pointed away). Host tests: driver/adreno630/tests/smmu.rs `usb_bank_*`. To add a master (ufsd's UFS, adrenod's
-    GPU), give it a stop proof in `master_stopped` and add it to `releasable`. Its owner must also be a process
-    the power lease follows (qcom_power.rs passes UFS, USB and BT leases to the next holder of the grant). The
-    Apps/UFS bank is a one-shot namespace handoff (`smmu_handoff.rs`): until it has its own adoption path, it
-    moves only as a handed-over domain (below).
+    until reboot. `releasable(master)` names the masters with a proof. USB (dwc3d): it is powered and clocked
+    as at creation, and then the kernel stops the core the way the driver's own stop does (Run/Stop cleared,
+    events acknowledged until DSTS.DEVCTRLHLT within 100 ms, device events off, event buffer pointed away).
+    Apps/UFS (ufsd): read only, the kernel writes nothing to the UFS controller; the transfer and task lists read
+    stopped and both doorbells zero, as ufsd's own stop leaves them. Its one-shot part is the namespace handoff
+    at the first install (`smmu_handoff.rs`); the bank keeps that record, so its rows are checked against the SMR,
+    CBAR and CBA2R the handoff recorded, and the next UFS lease holder adopts it with no second handoff. The USB
+    and WLAN banks beside it keep working while it waits. The RMTFS issuer holds the Apps/UFS domain only until
+    its seal succeeds (a failed or uncertain attempt keeps it for the boot), so ufsd's domain is released once the
+    modem has its NV copies. Host tests: driver/adreno630/tests/smmu.rs `usb_bank_*` and `ufs_bank_*`. To add a
+    master (adrenod's GPU), give it a stop proof in `master_stopped` and add it to `releasable`. Its owner must
+    also be a process the power lease follows (qcom_power.rs passes UFS, USB and BT leases to the next holder of
+    the grant).
   - *Handed-over domain.* Where the master cannot be stopped (DCP and SMC run iBoot's firmware; AGX's firmware
     epoch), the driver puts its domain handle in its handoff. The domain never closes, nothing is released,
     and the next run maps into it. It must also hand over which device addresses are in use, because the next
@@ -306,11 +311,11 @@ as they are.
 
 Services in normal images: phone-buttonsd, oscar-phone-status, btd (phone/driver-restart), dwc3d
 (phone/driver-restart-2). The UFS, USB and BT power leases and the key sources' "armed" flags follow their
-grant to the next run. The USB SMMU bank is released and adopted as above. ufsd (phone/ufsd) is the one owner of
+grant to the next run. The USB and Apps/UFS SMMU banks are released and adopted as above. ufsd is the one owner of
 UFS, a service: on stop it flushes the disk and leaves both lists stopped and both doorbells clear, and the next run
-takes the Apps/UFS domain once the kernel has read the controller quiescent (phone/ufsd-kernel). fsd connects again
-through the broker and remounts; phone-modemd reads the modem partition through it and connects again if it
-restarts mid-read. Still to do: qcom-touchd in userland as a service; the probe watchdog's
+adopts the Apps/UFS bank once the kernel has read the controller so. fsd connects again through the broker and
+remounts; phone-modemd reads the modem partition through it and connects again if it restarts mid-read. Still to
+do: qcom-touchd in userland as a service; the probe watchdog's
 once-per-boot flags dropped from normal images; fsd. Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno (adrenod).
 None of this has run on a phone yet. Owner: #2020.
 
