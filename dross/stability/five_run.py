@@ -4,7 +4,9 @@
 The image must print `rv-desktop: build SOURCE` and halt. A desktop that runs until Ctrl-D takes the manifest's
 options: `expect`, the UART line to boot to (default the build line); `type`, lines `TEXT=>MARKER` to type at the
 serial console after it, each waited for, then Ctrl-D and the halt; `required` and `failures`, UART lines the run
-must and must not have (failures default to panics, kernel faults and checks FAILED)."""
+must and must not have (failures default to panics, kernel faults and checks FAILED). A graph image (user/init with
+desktop_graph's lines, rv64/build-graph.py) sets `graph`, whose build line is init's `DROSS_SOURCE_SHA=SOURCE`, and
+`live`: it doesn't halt, so the run ends at `expect` and the warm reset after it stops the system."""
 import fcntl
 import importlib.util
 import json
@@ -86,6 +88,9 @@ class Backend:
                         '--log', str(self.out/'uart.log'), '--expect', options.get('expect', build_marker(self.manifest)),
                         '--timeout', str(self.manifest['duration_seconds'])]
             for line in options.get('type', []): sys.argv += ['--type', line]
+            # A graph image (user/init's desktop) doesn't halt on Ctrl-D: the run ends at `expect`, and the warm
+            # reset after it stops the system.
+            if options.get('live'): sys.argv += ['--live']
             if session is not None:
                 import five_desktop
                 sys.argv[sys.argv.index('--expect')+1] = five_desktop.READY_MARKER
@@ -127,6 +132,10 @@ class Backend:
 
 
 def build_marker(manifest):
+    """The line saying which build ran: rv-desktop's, or for a graph image (`graph` option) the one init's
+    `check /bin/busybox 0 echo DROSS_SOURCE_SHA=...` line prints."""
+    if (manifest.get('options') or {}).get('graph'):
+        return 'DROSS_SOURCE_SHA='+manifest['source_commit_claimed']
     return 'rv-desktop: build '+manifest['source_commit_claimed']
 
 
