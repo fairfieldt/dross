@@ -21,8 +21,9 @@ channels = ["channel usbdone", "channel frames", "channel keys", "channel status
             "channel ethernet", "channel tcp6", "channel diskadmin", "channel diskview", "channel modemstorage",
             "channel bootgood"]
 # GPS finds location/control, which phone-modemd registers and serves. ufsd registers the storage services: fsd's view
-# reaches the disk, phone-modemd's the modem partition (read-only) and the NV snapshot.
-broker = "@locadmin=admin/location @diskadmin=admin/storage @diskview=view/storage %rules/storage=block/userdata:block @modemstorage=view/modem-storage %rules/modem-storage=block/modem:block"
+# reaches the disk, phone-modemd's the modem partition (read-only) and the NV snapshot, and a root shell's the GPT survey
+# (`ufs-survey`, through unixd's /dev/storage-survey).
+broker = "@locadmin=admin/location @diskadmin=admin/storage @diskview=view/storage %rules/storage=block/userdata:block @modemstorage=view/modem-storage %rules/modem-storage=block/modem:block @unix-storage=view/unix-storage %rules/unix-storage=storage/survey:survey"
 rules = "location/control:location"
 drivers = [
     # The one owner of UFS (user/ufsd/src/phone.rs), before the console: it installs the Apps/UFS domain first thing,
