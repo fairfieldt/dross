@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Build a OnePlus 6 or 6T image that boots into Oscar's touch shell; no phone commands.
+"""Build a OnePlus 6 or 6T image that boots into Oscar's touch shell; no phone commands. Run it as
+`cargo xtask image phone --out DIR -- --stock DTB --mainline DTB --board-dir DIR`, which builds the Unix side first and
+checks the image against init's capacities and the app catalog, as for every other desktop.
 
 The CPU window server draws on the firmware framebuffer at a scale of 3, with the status bar clear of the
 notch. qcom-touchd reads the touchscreen and phone-buttonsd the volume and power keys for as long as the
