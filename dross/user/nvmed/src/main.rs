@@ -207,7 +207,7 @@ fn run(boot: &Bootstrap) -> (i32, String) {
 /// Answers requests until the client goes or init asks this run to stop. A controller that fails meanwhile answers with
 /// errors, and shows in the stop.
 fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, window: &DmaBuffer, writable: bool, run: &Service) {
-    let mut view = View { writable, range: None, last_error: None };
+    let mut view = View { writable, range: None, last_error: None, slow: None };
     // SAFETY: the window stays mapped until `reclaim`, after this returns; the controller writes it only during a request.
     let bytes = unsafe { core::slice::from_raw_parts_mut(window.ptr as *mut u8, window.len) };
     let mut server = Server::new(Window { memory: window.mem, bytes }, run, false);
@@ -222,15 +222,11 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
             println!("stop requested; flush {}", if flushed { "ok" } else { "failed" });
             return;
         }
-        let started = sys::clock();
-        let answered = server.answer_next(&mut view.on(controller), block);
-        // A request that keeps fsd, and so every program using the disk, waiting a second or more says so.
-        let took = sys::clock().saturating_sub(started) / 1_000_000;
-        if took >= 1000 {
-            println!("a request took {took} ms");
-        }
-        match answered {
+        match server.answer_next(&mut view.on(controller), block) {
             Ok(true) => {
+                if let Some((what, blocks, took)) = view.slow.take() {
+                    println!("{what} of {blocks} blocks took {took} ms");
+                }
                 if let Some(error) = view.last_error.take() {
                     println!("a request failed: {error:?}");
                     failed = true;
