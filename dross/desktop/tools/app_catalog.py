@@ -493,9 +493,10 @@ def image_apps(name):
 # Reading images.
 
 def bundle_entries(path):
-    """{name: bytes} from a DROSSRV1 bundle (rv64/pack.py), or from the DROSSBND bundle inside an x86 DROSS.EFI."""
+    """{name: bytes} from a DROSSRV1 bundle (rv64/pack.py), deflated (DROSSRZ1, the phones') or not, or from the
+    DROSSBND bundle inside an x86 DROSS.EFI."""
     data = Path(path).read_bytes()
-    if data[:8] == b'DROSSRV1':
+    if data[:8] in (b'DROSSRV1', b'DROSSRZ1'):
         sys.path.insert(0, str(DROSS / 'rv64'))
         from pack import unpack
         return unpack(data)
@@ -521,7 +522,7 @@ def image_entries(directory):
     for name in ['desktop.bundle', 'image/desktop.bundle', 'DROSS.EFI', 'image/native.bundle']:
         if (directory / name).is_file():
             return bundle_entries(directory / name)
-    raise ValueError(f'{directory}: no desktop.bundle or DROSS.EFI')
+    raise ValueError(f'{directory}: no desktop.bundle, DROSS.EFI or native.bundle')
 
 
 def tools(name, catalog=None):
