@@ -32,20 +32,9 @@ from pathlib import Path
 VENDOR = 0x1209
 PRODUCT = 0x0003
 PHONE_IP = '169.254.64.2'
-
-
-def phone_mac(host_mac):
-    """The phone's own MAC from the one the Mac's interface was given: dwc3d sets the host's to the phone's with bit 0x04
-    of the first byte added (descriptors.rs `Macs`), and derives both from the phone's serial number, so each phone has
-    its own. None for an address that isn't such a pair's host side."""
-    try:
-        octets = [int(part, 16) for part in host_mac.split(':')]
-    except (AttributeError, ValueError):
-        return None
-    if len(octets) != 6 or octets[0] & 0x07 != 0x06:
-        return None
-    octets[0] &= ~0x04
-    return ':'.join(f'{b:02x}' for b in octets)
+KEPT = ['idVendor', 'idProduct', 'Device Speed', 'locationID', 'USB Product Name', 'USB Serial Number']
+# The address pair every image before per-phone addresses used (descriptors.rs DEVICE_MAC 02:64:72:6f:73:73).
+FIXED_PHONE_IP6 = 'fe80::64:72ff:fe6f:7373'
 
 
 def link_local(mac):
@@ -55,17 +44,33 @@ def link_local(mac):
     return 'fe80::' + ':'.join(f'{w:x}' for w in words)
 
 
-def phone_ip6(host_mac):
-    """The phone's link-local address behind the interface whose MAC is `host_mac`, or None."""
-    mac = phone_mac(host_mac)
+def phone_mac(serial):
+    """The phone's own MAC as dwc3d derives it from its serial number (descriptors.rs `Macs::from_serial`): 02 and the
+    first five bytes of the serial's FNV-1a hash. None for a serial a USB descriptor can't carry."""
+    if not serial or not 1 <= len(serial) <= 32 or not serial.isascii() or not serial.isalnum():
+        return None
+    h = 0xcbf29ce484222325
+    for byte in serial.encode():
+        h = ((h ^ byte) * 0x100000001b3) & (2 ** 64 - 1)
+    return '02:' + ':'.join(f'{b:02x}' for b in h.to_bytes(8, 'big')[:5])
+
+
+def phone_ip6(serial):
+    """The link-local address of the phone with this USB serial string, or None."""
+    mac = phone_mac(serial)
     return link_local(mac) if mac else None
 
 
-def phone_address(name, runner=None):
-    """The phone's link-local address behind interface `name`, from the interface's own MAC (`ifconfig`), or None."""
-    status, text = (runner or run)(['ifconfig', name], 5)
-    return phone_ip6(interface_state(text)['ether']) if status == 0 else None
-KEPT = ['idVendor', 'idProduct', 'Device Speed', 'locationID', 'USB Product Name', 'USB Serial Number']
+def phone_address(name, serial=None, runner=None):
+    """The phone's link-local address behind interface `name`: its own one, derived from its serial number, or the
+    fixed one an older image uses, whichever answers a ping. macOS does not take the host MAC the phone offers (the
+    interface reads 02:00:00:00:00:00), so the address can't come from the interface. None if neither answers."""
+    candidates = [address for address in [phone_ip6(serial), FIXED_PHONE_IP6] if address]
+    for address in candidates:
+        status, _ = (runner or run)(['ping6', '-c', '1', '-i', '0.2', f'{address}%{name}'], 3)
+        if status == 0:
+            return address
+    return None
 
 
 def ioreg():
@@ -248,7 +253,7 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         tries = 0
         while not gone.is_set() and now() < link['until']:
             # The phone's address follows from the interface's MAC; if that can't be read yet, all-nodes finds it.
-            expected = phone_address(link['name'], runner)
+            expected = phone_address(link['name'], (record.get('device') or {}).get('USB Serial Number') or a.serial, runner)
             if expected:
                 record['phone_ip6'] = expected
             target = expected if tries % 2 == 0 and expected else 'ff02::1'
@@ -334,14 +339,14 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         for worker in workers:
             worker.join(timeout=10)
         record.update(first_active_s=first['active'], first_inet_s=first['inet'], traffic=traffic, ping6=results['ping6'],
-                      shell_status=status, ether_matches=phone_mac(record.get('ether')) is not None)
+                      shell_status=status)
         return finish(0, f'interactive shell ended with status {status}')
     gone.set()
     for worker in workers + session:
         worker.join(timeout=a.hold + 40)
     record.update(first_active_s=first['active'], first_inet_s=first['inet'], traffic=traffic,
                   ping6=results['ping6'], ssh=results['ssh'], ssh_partial=results['ssh_partial'],
-                  ether_matches=phone_mac(record.get('ether')) is not None)
+                  )
     if results['ssh']:
         return finish(0, f'ssh session of {a.hold:g} s ran on the phone')
     if results['ping6']:
