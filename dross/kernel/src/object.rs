@@ -31,7 +31,7 @@ pub enum Object {
     Interrupt(Arc<Interrupt>),
     Domain(Arc<Domain>),
     #[cfg(target_arch = "aarch64")]
-    PowerLease(Arc<crate::board::qcom_power::Lease>),
+    PowerLease(Arc<crate::board::qcom_power::LeaseHandle>),
     #[cfg(target_arch = "aarch64")]
     WlfwSession(Arc<crate::board::qcom_wlfw::Session>),
     #[cfg(target_arch="aarch64")]
@@ -64,7 +64,8 @@ impl Entry {
             #[cfg(target_arch = "aarch64")]
             Object::RmtfsIssuer(_)|Object::RmtfsBacking(_)=>rights::READ|rights::WRITE|rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]
-            Object::PowerLease(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
+            // TRANSFER: a driver hands its lease to its next run (DRIVER-RESTART.md section 2).
+            Object::PowerLease(_) => rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER,
             #[cfg(target_arch = "aarch64")]
             Object::WlfwSession(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
             Object::Memory(m) if m.is_normal_noncached() => rights::ALL & !rights::EXECUTE

@@ -1010,11 +1010,6 @@ fn arm_timer(rq: &mut RunQueue) {
     if rq.working && let Some(due) = platform::cpu_tick_due() {
         at = at.min(due);
     }
-    // A phone in normal use feeds its watchdog from this interrupt, with or without other deadlines.
-    #[cfg(target_arch = "aarch64")]
-    {
-        at = at.min(crate::board::watchdog_feed_ticks());
-    }
     if at != u64::MAX {
         platform::timer::arm_by(at);
     }

@@ -270,73 +270,57 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     }
     let armed = runtime::arm_if_requested(&f);
     if case == "deadline-guard" {
-        // Normal use: the same admission, reset preparation and providers, and a guard that works, with the
-        // hardware watchdog read once and never written.
+        // Normal use: the same admission and reset preparation, the watchdog read once and never written, and no
+        // guard: no power provider (qcom_power takes its own deadlines), only the PAS provider, plain deadlines.
         assert_eq!(armed, Ok(true));
         assert_eq!(PREPARED.load(Ordering::SeqCst), 1);
-        assert_eq!(INSTALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(INSTALLS.load(Ordering::SeqCst), 1);
+        assert!(qcom_power::PROVIDER.lock().unwrap().is_none());
         assert_eq!(RESETS.load(Ordering::SeqCst), 0);
         unsafe {
             assert_eq!(*WORDS.0.get(), [0; 6]);
         }
         assert!(runtime::kernel_mmio_owned(0x17980004, 4));
-        let provider = qcom_power::PROVIDER.lock().unwrap().unwrap();
-        // Touch power, then minutes of key waits with no cable and no session: each has its one-second deadline,
-        // and the timer interrupt's renewal is all that stands behind them.
-        let mut touch_power = provider(qcom_power::TOUCH).unwrap();
-        let now = time::now_ns();
-        assert!(touch_power.deadline() > now && touch_power.deadline() <= now + 5_000_000_000);
-        touch_power.complete_after_healthy_publication().unwrap();
-        drop(touch_power);
-        for step in 0..300_000u32 {
-            // The model's clock moves 1 ms a reading: five minutes.
-            runtime::kernel_feed(time::now_ns());
-            if step % 12 == 0 {
-                let mut wait = runtime::borrow_key_wait().unwrap();
-                let now = time::now_ns();
-                assert!(wait.deadline() > now && wait.deadline() <= now + 1_000_000_000);
-                wait.complete_after_healthy_operation().unwrap();
-            }
-            if step % 100 == 50 {
-                // The key worker's step, the modem's and USB's: admitted with no session asked for.
-                runtime::borrow_key_wait().unwrap().complete_after_healthy_operation().unwrap();
-                runtime::borrow_modem_service().unwrap().complete_after_healthy_operation().unwrap();
-                runtime::borrow_usb_session().unwrap().complete_after_healthy_operation().unwrap();
-            }
+        // Each borrow is its own deadline: minutes of key waits and modem steps with nothing behind them.
+        for _ in 0..300_000u32 {
+            let mut wait = runtime::borrow_key_wait().unwrap();
+            let now = time::now_ns();
+            assert!(wait.deadline() > now && wait.deadline() <= now + 1_000_000_000);
+            wait.complete_after_healthy_operation().unwrap();
         }
         assert!(time::now_ns() > 300_000_000_000);
-        // No once-per-boot rule of the guard's own: the storage snapshot, the modem start, the ADSP start and
-        // firmware discovery, long after boot and with no session in the image, each admitted again (their owners
-        // refuse a second start of the hardware itself). Discovery keeps its 6 to 10 s window.
-        for _ in 0..2 {
-            runtime::borrow_rmtfs_snapshot().unwrap().complete_after_healthy_operation().unwrap();
-            runtime::kernel_feed(time::now_ns());
-            runtime::borrow_mss().unwrap().complete_after_healthy_operation().unwrap();
-            runtime::kernel_feed(time::now_ns());
-            runtime::borrow_adsp_lifecycle().unwrap().complete_after_healthy_operation().unwrap();
-            runtime::kernel_feed(time::now_ns());
-        }
-        // The WLAN start window needs a discovery first.
-        assert!(runtime::borrow_wlan_start().is_err());
+        // No shared window: operations overlap.
+        let mut mss = runtime::borrow_mss().unwrap();
+        let mut serve = runtime::borrow_modem_service().unwrap();
         let mut discovery = runtime::borrow_wlfw_discovery().unwrap();
         let now = time::now_ns();
-        assert!(discovery.deadline() >= now + 5_900_000_000 && discovery.deadline() <= now + 10_000_000_000);
-        // The renewal goes on under an operation in flight, and serve steps follow it without end.
-        for _ in 0..3_000 {
-            runtime::kernel_feed(time::now_ns());
-        }
+        assert!(mss.deadline() > now && mss.deadline() <= now + 12_000_000_000);
+        assert!(discovery.deadline() > now && discovery.deadline() <= now + 10_000_000_000);
+        serve.complete_after_healthy_operation().unwrap();
         discovery.complete_after_healthy_operation().unwrap();
-        runtime::kernel_feed(time::now_ns());
-        runtime::borrow_wlfw_discovery().unwrap().complete_after_healthy_operation().unwrap();
-        runtime::kernel_feed(time::now_ns());
-        // The WLAN start keeps its rule: once, before it touches anything.
-        runtime::borrow_wlan_start().unwrap().complete_after_healthy_operation().unwrap();
-        runtime::kernel_feed(time::now_ns());
-        assert!(runtime::borrow_wlan_start().is_err());
-        for _ in 0..2_000 {
-            runtime::kernel_feed(time::now_ns());
-            runtime::borrow_modem_service().unwrap().complete_after_healthy_operation().unwrap();
+        mss.complete_after_healthy_operation().unwrap();
+        // No once-per-boot rule here: their owners refuse a second start of TZ-authenticated hardware.
+        for _ in 0..2 {
+            runtime::borrow_rmtfs_snapshot().unwrap().complete_after_healthy_operation().unwrap();
+            runtime::borrow_mss().unwrap().complete_after_healthy_operation().unwrap();
+            runtime::borrow_adsp_lifecycle().unwrap().complete_after_healthy_operation().unwrap();
+            runtime::borrow_wlfw_discovery().unwrap().complete_after_healthy_operation().unwrap();
+            runtime::borrow_wlan_start().unwrap().complete_after_healthy_operation().unwrap();
+            runtime::borrow_ufs_handoff().unwrap().complete_after_healthy_operation().unwrap();
         }
+        // A failed operation fails alone: one dropped unfinished, one past its deadline; the next ones go on.
+        drop(runtime::borrow_mss().unwrap());
+        let mut late = runtime::borrow_key_wait().unwrap();
+        for _ in 0..1_000 {
+            time::now_ns();
+        }
+        assert!(late.verify_deadline(time::now_ns(), late.deadline()).is_err());
+        assert!(late.complete_after_healthy_operation().is_err());
+        drop(late);
+        runtime::borrow_key_wait().unwrap().complete_after_healthy_operation().unwrap();
+        runtime::borrow_mss().unwrap().complete_after_healthy_operation().unwrap();
+        // USB session steps are a probe's: normal use has no session.
+        assert!(runtime::borrow_usb_session().is_err());
         unsafe {
             assert_eq!(*WORDS.0.get(), [0; 6]);
         }

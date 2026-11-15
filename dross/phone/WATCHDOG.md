@@ -191,21 +191,23 @@ flight pets, so a boot that stops making progress ends in the bite. An image som
 `build_enchilada.py --normal-use` adds `/chosen dross,deadline-guard` instead of the probe request
 (`dross,native-probe-watchdog`; the kernel refuses a tree with both), and then:
 
-- The hardware watchdog is read once, must be off as the bootloader leaves it, and is never written. Nothing in the
-  kernel can reset the phone on a timer.
-- The guard is the same state machine (`qcom_watchdog_runtime::Core`) over a counter of its own on the boot clock
-  (`Count::Deadline`). Every guarded operation keeps its budget and its deadline checks: power acquisition, the
-  storage snapshot, the modem start, firmware discovery, modem serve steps, touch, the key step, USB.
-- The guard's own once-per-boot rules are the probe's and do not apply: it admits the modem start, the ADSP start, the
-  storage snapshot and firmware discovery again. What is started once is refused a second time by its owner
-  (qcom_mss_session, qcom_adsp_prepare, qcom_rmtfs, qcom_wlfw), because TZ authenticates that hardware once and its
-  driver restarts by handing the running session over (DRIVER-RESTART.md, section 7). The WLAN start window keeps its
-  rule: it is the refusal that comes before that start touches anything.
-- No operation pets and none needs a session: modem serve steps and USB session steps are admitted for as long as the
-  phone is up. The kernel renews the counter from its timer interrupt (`kernel_feed`), no sooner than 2 s after the last
-  renewal, and the scheduler keeps a timer deadline for it, so a budget is always measured against at least 12 s.
-- A guard that faults (an operation past its deadline, an abandoned borrow) refuses guarded operations until a reset, as
-  it does for a probe. It does not reset the phone.
+- There is no guard. The hardware watchdog is read once at boot and must be off, as the bootloader leaves it: the
+  OnePlus 6 read ENABLE 0 and STATUS 0 at kernel entry
+  (`results/oneplus-6/port-20261111/ufs-and-watchdog-inventory-1/observations.json`), every probe boot on both phones
+  has found it off before arming it (`arm_if_requested` refuses an inherited active watchdog), and XBL carries only
+  EDK2's software watchdog (`results/oneplus-6t/firmware/abl-findings.md`). It is never armed or written, so nothing
+  pets it and nothing in the kernel can reset the phone on a timer. The kernel keeps only the reset route
+  (`prepare_reset_admitted`) and the watchdog's page, so no grant can map it.
+- Each operation that a probe borrows the guard for gets a plain deadline on the boot clock instead
+  (`FiniteGuard::Deadline`): power acquisitions (5 s, taken in qcom_power itself, which installs no provider), the PAS
+  authentication, the modem start, the ADSP start, the storage snapshot, firmware discovery, the WLAN start, modem
+  serve steps and the key step. There is no shared window (operations run side by side), no once-per-boot rule, no
+  session, and nothing to pet. USB session steps are a probe's only (NotSupported).
+- A failed operation fails alone: an overrun or abandoned borrow fails that operation, and a failed power acquisition
+  or retained operation quarantines its own lease and profile (the coordinator's `isolate_failures`), not every lease.
+  Only the RSC itself failing, which every profile sends through, still stops all of them. Starting TrustZone-
+  authenticated hardware twice is refused by its owner (qcom_mss_session, qcom_adsp_prepare, qcom_rmtfs, qcom_wlfw,
+  qcom_pas); those restart by handing their lease over (DRIVER-RESTART.md, section 3).
 
 The way out of a hang is the PMIC's own power-key reset, which Dross never configures or touches: the live PON
 registers enable power-alone reset at 10.256 s then 2 s
@@ -213,5 +215,6 @@ registers enable power-alone reset at 10.256 s then 2 s
 
 `phone/shell_image.py` builds its images this way; `--probe MS` builds a test image under the probe rule. Host model,
 both modes: `cargo test --manifest-path driver/adreno630/Cargo.toml --test watchdog-runtime` (the `deadline-guard` case
-runs touch, key, modem and USB steps for five minutes of model time with the hardware words untouched). No phone has
-run normal use yet.
+runs five minutes of key steps, overlapping and repeated TZ-path borrows, and an overrun and an abandoned borrow that
+fail alone, with the hardware words untouched); `user/qcom-platform/tools/check-kernel-power.py` (usb-close, bt-alone)
+for leases with no guard. No phone has run normal use yet.

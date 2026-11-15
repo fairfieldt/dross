@@ -105,6 +105,12 @@ impl Ticket<'_> {
     pub unsafe fn complete_healthy(self) {
         self.gate.held.store(false, Ordering::Release);
     }
+    /// # Safety
+    /// Normal use only: the acquisition failed, its own profile and lease stay quarantined, and no watchdog guard was
+    /// armed for it, so nothing but this ticket keeps other profiles' acquisitions waiting.
+    pub unsafe fn release_after_failure(self) {
+        self.gate.held.store(false, Ordering::Release);
+    }
     // No Drop release: a lost new operation retains admission custody until reset.
 }
 

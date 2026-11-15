@@ -25,10 +25,10 @@ def main():
     p.add_argument('--probe-watchdog', action='store_true',
                    help='Arm the qualified fixed watchdog for this finite probe boot')
     p.add_argument('--normal-use', action='store_true',
-                   help='an interactive image, not a probe (instead of --probe-watchdog). The hardware watchdog is not '
-                        'armed, guarded operations keep only their deadlines (/chosen dross,deadline-guard) and none '
-                        'of the probe\'s once-per-boot rules or session caps, so the boot needs no cable or session '
-                        'and has no end. Hold power about 12 s to reset the phone')
+                   help='an interactive image, not a probe (instead of --probe-watchdog; /chosen dross,deadline-guard). '
+                        'No guard: the hardware watchdog stays off, each operation has only its own deadline, and '
+                        'there are no once-per-boot rules or session caps, so the boot needs no cable or session and '
+                        'has no end. Hold power about 12 s to reset the phone')
     p.add_argument('--modem-session-seconds', type=int, metavar='N',
                    help='Let completed modem serve steps pet the probe watchdog for N s '
                         '(1-60; needs --probe-watchdog)')

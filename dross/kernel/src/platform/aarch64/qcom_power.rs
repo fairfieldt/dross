@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! One kernel-owned APSS RSC and actual process/epoch-bound platform power leases.
+//! One kernel-owned APSS RSC and epoch-bound platform power leases.
 //! No user process owns shared writable GCC/RSC/GPUCC. ACK owners and uncertain custody live until reset.
-//! A UFS, touch, USB or Bluetooth lease follows its grant (DRIVER-RESTART.md): once its holder has stopped, the next process
-//! to present the same profile's authority holds it, with the power as it was. Device quiescence is proven where DMA
-//! is admitted (smmu.rs installs a bank only for a stopped master), not here.
+//! Authority follows the handle (DRIVER-RESTART.md section 3): a lease belongs to the process that holds it now, which is
+//! whoever last acquired it with the grant or presented a handle to it. It is released when its last handle closes or
+//! its holder has no threads left (`process_gone`); the next process with the grant (UFS, touch, USB, Bluetooth) or with
+//! a handle (any profile, as a driver's handoff carries it) then holds it, with the power as it was. Release changes no
+//! vote: no profile has an off sequence, so the power state needs no proof here. Device quiescence is proven where DMA
+//! is admitted and released (smmu.rs `take_over`, `holder_gone`). The modem, ADSP and GPU leases carry sessions
+//! TrustZone started once; the grant never passes them on, only their handle does.
 use crate::{
     memory::Memory,
     process::Process,
@@ -105,7 +109,20 @@ pub unsafe fn install_operation_guard_provider(
         return Err(Error::Busy);
     }
     *current = Some(provider);
+    PROBE.store(true, Ordering::Release);
     Ok(())
+}
+/// A probe image: the probe watchdog's provider is installed. Only a probe keeps the rule that one failed operation
+/// refuses every lease until reset; in normal use a failure quarantines its own lease and profile alone.
+static PROBE: AtomicBool = AtomicBool::new(false);
+/// After a failure: the lease's readiness is withdrawn, and in a probe every lease is refused from then on.
+fn quarantine(lease: Option<&Lease>) {
+    if let Some(lease) = lease {
+        lease.ready.quarantine();
+    }
+    if PROBE.load(Ordering::Acquire) {
+        QUARANTINED.store(true, Ordering::Release);
+    }
 }
 static ADMITTED: AtomicBool = AtomicBool::new(false);
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -338,9 +355,9 @@ enum Receipt {
     Usb(Held<super::qcom_usb_power::UsbHeld>),
     Bt(Held<super::qcom_bt_uart::BtHeld>),
 }
-/// Profiles whose lease passes to the next holder of the grant once its holder has stopped: their drivers restart as
-/// init services. The modem, the ADSP and the GPU keep sessions TZ started for their holder and pass only by a
-/// handoff of that session.
+/// Profiles whose lease passes to the next holder of the grant once it is released: their drivers restart as init
+/// services. The modem, the ADSP and the GPU keep sessions TrustZone started once (MSS and WLFW, PAS1, the PAS13
+/// ZAP): the grant never passes them on, only a handle to the lease, which their driver puts in its service handoff.
 const FOLLOWS_GRANT: [u64; 4] = [UFS, TOUCH, USB, BT];
 
 /// A process holding kernel authority, weakly: it is gone once its last thread is leaving.
@@ -355,10 +372,42 @@ impl Holder for Weak<Process> {
 
 pub struct Lease {
     ready: common::publication::Publication,
-    owner: Mutex<Weak<Process>>,
+    /// The process holding it now; none (a dangling Weak) once released.
+    holder: Mutex<Weak<Process>>,
+    /// The object every handle to this lease shares, while one is open (`LeaseHandle`).
+    handle: Mutex<Weak<LeaseHandle>>,
     epoch: u64,
     profile: u64,
     receipt: Receipt,
+}
+/// What a `PowerLease` handle holds. Every handle to one lease, in any process or in a message (a service handoff),
+/// shares one of these, so its drop is the last handle closing: the lease is then released.
+pub struct LeaseHandle(LeaseArc);
+impl LeaseHandle {
+    /// The caller presented this handle: it holds the lease from now on if it did not already, once the previous
+    /// holder has released it or gone. Any profile: a handle is how a TrustZone session's lease reaches a driver's
+    /// next run. Busy while another live process holds it.
+    pub fn present(&self, process: &Arc<Process>) -> Result<LeaseArc, Error> {
+        let lease = &self.0;
+        let mut holder = lease.holder.lock();
+        match claim(Some(&*holder), &Arc::downgrade(process)) {
+            Claim::Own => {}
+            Claim::Free | Claim::TakeOver => {
+                *holder = Arc::downgrade(process);
+                crate::println!("qcom-power: profile{} lease passes with its handle; power stays as it was", lease.profile);
+            }
+            Claim::Held => return Err(Error::Busy),
+        }
+        Ok(lease.clone())
+    }
+}
+impl Drop for LeaseHandle {
+    fn drop(&mut self) {
+        // A handle made since (a new holder's) means this was not the last.
+        if self.0.handle.lock().upgrade().is_none() {
+            self.0.release(None, "its last handle closed");
+        }
+    }
 }
 impl Lease {
     /// Actual caller/epoch/coordinator custody and the private acknowledged
@@ -368,9 +417,29 @@ impl Lease {
         if self.profile!=ADSP{return Err(Error::WrongType);}
         with_existing_owner(|owner|owner.verify(self))
     }
+    /// The handle every holder of this lease shares, made anew if none is open.
+    pub fn handle(self: &Arc<Self>) -> Arc<LeaseHandle> {
+        let mut slot = self.handle.lock();
+        if let Some(handle) = slot.upgrade() {
+            return handle;
+        }
+        let handle = Arc::new(LeaseHandle(self.clone()));
+        *slot = Arc::downgrade(&handle);
+        handle
+    }
+    /// No process holds it from now on (if `only` is given, only if that process did). Power and receipts stay as
+    /// they are.
+    fn release(&self, only: Option<&Process>, why: &str) {
+        let mut holder = self.holder.lock();
+        if Weak::ptr_eq(&holder, &Weak::new()) || only.is_some_and(|p| !core::ptr::eq(holder.as_ptr(), p)) {
+            return;
+        }
+        *holder = Weak::new();
+        crate::println!("qcom-power: profile{} lease released: {why}; power stays as it was", self.profile);
+    }
     fn bound(&self, process: &Arc<Process>) -> Result<(), Error> {
         if self
-            .owner
+            .holder
             .lock()
             .upgrade()
             .is_none_or(|owner| !Arc::ptr_eq(&owner, process))
@@ -382,11 +451,11 @@ impl Lease {
     /// The caller presented this lease's authority: it holds the lease already, or takes it over from a holder that
     /// has stopped if the profile follows its grant. Busy otherwise.
     fn take_over(&self, process: &Arc<Process>) -> Result<(), Error> {
-        let mut owner = self.owner.lock();
-        match claim(Some(&*owner), &Arc::downgrade(process)) {
+        let mut holder = self.holder.lock();
+        match claim(Some(&*holder), &Arc::downgrade(process)) {
             Claim::Own => Ok(()),
-            Claim::TakeOver if FOLLOWS_GRANT.contains(&self.profile) => {
-                *owner = Arc::downgrade(process);
+            Claim::Free | Claim::TakeOver if FOLLOWS_GRANT.contains(&self.profile) => {
+                *holder = Arc::downgrade(process);
                 crate::println!("qcom-power: profile{} lease passes to a new holder; power stays as it was", self.profile);
                 Ok(())
             }
@@ -493,7 +562,7 @@ impl Owner {
         let epoch = NEXT_EPOCH
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
             .map_err(|_| Error::NoResources)?;
-        let coordinator = Coordinator::new(
+        let mut coordinator = Coordinator::new(
             KernelRegisters,
             Layout {
                 driver: 2,
@@ -506,6 +575,9 @@ impl Owner {
             epoch,
         )
         .map_err(common_error)?;
+        if !PROBE.load(Ordering::Acquire) {
+            coordinator.isolate_failures();
+        }
         Ok(Self {
             database,
             coordinator,
@@ -566,8 +638,8 @@ impl Owner {
     fn verify(&self, lease: &Lease) -> Result<(), Error> {
         self.verify_metadata(lease)?;
         match (&lease.receipt,lease.profile) {
-            (Receipt::Mss(held),MSS)=>if let Err(e)=held.receipt().lock().verify_held(){lease.ready.quarantine();QUARANTINED.store(true,Ordering::Release);return Err(e)},
-            (Receipt::Adsp(held),ADSP)=>if let Err(e)=held.receipt().verify_held(){lease.ready.quarantine();QUARANTINED.store(true,Ordering::Release);return Err(e)},
+            (Receipt::Mss(held),MSS)=>if let Err(e)=held.receipt().lock().verify_held(){quarantine(Some(lease));return Err(e)},
+            (Receipt::Adsp(held),ADSP)=>if let Err(e)=held.receipt().verify_held(){quarantine(Some(lease));return Err(e)},
             (Receipt::Touch(held),TOUCH)=>held.receipt().verify_held()?,
             (Receipt::Bt(held),BT)=>held.receipt().verify_held()?,
             (Receipt::Usb(held),USB)=>held.receipt().verify_held()?,
@@ -694,7 +766,8 @@ impl Owner {
         };
         let lease = Arc::new(Lease {
             ready: common::publication::Publication::new(),
-            owner: Mutex::new(Arc::downgrade(process)),
+            holder: Mutex::new(Arc::downgrade(process)),
+            handle: Mutex::new(Weak::new()),
             epoch: self.coordinator.epoch(),
             profile,
             receipt,
@@ -730,6 +803,10 @@ pub struct Acquisition {
 impl Acquisition {
     pub fn lease(&self) -> LeaseArc {
         self.attempt.owner().0.clone()
+    }
+    /// The object for the caller's new handle: the one its other handles to this lease share, if any are open.
+    pub fn handle(&self) -> Arc<LeaseHandle> {
+        self.attempt.owner().0.handle()
     }
     /// Called only after the actual opaque handle entry was installed. Readiness remains false until completion.
     pub fn complete_after_install(mut self) -> Result<(), Error> {
@@ -776,11 +853,33 @@ impl Acquisition {
 impl Drop for Acquisition {
     fn drop(&mut self) {
         if self.attempt.pending_fresh() {
-            // No recursive REGISTRY acquisition from failure destructors. Every access checks this sticky flag.
-            QUARANTINED.store(true, Ordering::Release);
-            self.attempt.owner().0.ready.quarantine();
+            // No recursive REGISTRY acquisition from failure destructors. Every access checks the lease's readiness,
+            // and in a probe this sticky flag.
+            quarantine(Some(&self.attempt.owner().0));
+            // Normal use: the failure is this profile's alone, so the next acquisition need not wait for a reset.
+            if let (Some(ticket), false) = (self.ticket.take(), PROBE.load(Ordering::Acquire)) {
+                unsafe { ticket.release_after_failure() };
+            }
         }
         // ManuallyDrop deliberately retains an armed/uncertain guard. No Drop disarm.
+    }
+}
+/// PLATFORM_POWER_ACQUIRE with a handle to the lease instead of the grant (a driver's handoff): the caller holds the
+/// lease from now on, if it is still a live one.
+pub fn adopt(process: &Arc<Process>, handle: &LeaseHandle) -> Result<(), Error> {
+    let lease = handle.present(process)?;
+    with_existing_owner(|owner| owner.verify(&lease))
+}
+/// A process with no threads left: the leases it held are released (DRIVER-RESTART.md section 3). Its handles close a
+/// moment later, which changes nothing more. Never under REGISTRY: called from process.rs outside every lock here.
+pub fn process_gone(process: &Process) {
+    let leases: Vec<LeaseArc> = {
+        let registry = REGISTRY.lock();
+        let Some(owner) = &registry.owner else { return };
+        owner.leases.iter().flatten().cloned().collect()
+    };
+    for lease in leases {
+        lease.release(Some(process), "its holder has gone");
     }
 }
 fn existing(process: &Arc<Process>, profile: u64) -> Result<Option<LeaseArc>, Error> {
@@ -845,18 +944,12 @@ pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisiti
         }
         _ => {}
     }
-    // Touch's acquisition is bounded by its own deadline, not the probe watchdog: it works in an image without the
-    // guard and never waits on the shared guard window (DRIVER-RESTART.md; design: no guard in normal images).
-    let guard = if UNGUARDED.contains(&authority.base) {
-        DeadlineGuard::new().map(|guard| Box::new(guard) as Box<dyn OperationGuard>)
-    } else {
-        let Some(provider) = *GUARD_PROVIDER.lock() else {
-            unsafe {
-                ticket.cancel_before_guard_arm();
-            }
-            return Err(Error::NotSupported);
-        };
-        provider(authority.base)
+    // An acquisition is bounded by its own deadline unless a probe image's watchdog guard is installed (normal images
+    // have none: design/unified-architecture.md section 2.1). Touch never borrows the probe guard.
+    let provider = *GUARD_PROVIDER.lock();
+    let guard = match provider {
+        Some(provider) if !UNGUARDED.contains(&authority.base) => provider(authority.base),
+        _ => DeadlineGuard::new().map(|guard| Box::new(guard) as Box<dyn OperationGuard>),
     };
     let guard = match guard {
         Ok(guard) => guard,
@@ -869,7 +962,7 @@ pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisiti
             return Err(Error::ShouldWait);
         }
         Err(e) => {
-            QUARANTINED.store(true, Ordering::Release);
+            quarantine(None);
             return Err(e);
         }
     };
@@ -877,8 +970,14 @@ pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisiti
     let lease = match with_owner(|owner| owner.acquire(authority.base, process, &**retained)) {
         Ok(lease) => lease,
         Err(e) => {
-            QUARANTINED.store(true, Ordering::Release);
-            let _guard = retained;
+            // The coordinator keeps the profile Uncertain, so it is never acquired again; in a probe everything stops.
+            quarantine(None);
+            if !PROBE.load(Ordering::Acquire) {
+                // A plain deadline holds nothing: let it go, and the gate with it, so other profiles go on.
+                let mut guard = retained;
+                unsafe { core::mem::ManuallyDrop::drop(&mut guard) };
+                unsafe { ticket.release_after_failure() };
+            }
             return Err(e);
         }
     };
@@ -1122,8 +1221,7 @@ impl Lease {
                     })
             };
             if result.is_err() {
-                self.ready.quarantine();
-                QUARANTINED.store(true, Ordering::Release);
+                quarantine(Some(self));
             }
             result.map_err(|e| exact_error.unwrap_or_else(|| common_error(e)))
         })
@@ -1170,8 +1268,7 @@ pub(super) fn mss_wlan_rails(process: &Arc<Process>, lease: &LeaseArc) -> Result
         );
         if let Err(e) = result {
             crate::println!("wlan-power: refused {:?}", exact_error.unwrap_or(e));
-            lease.ready.quarantine();
-            QUARANTINED.store(true, Ordering::Release);
+            quarantine(Some(lease));
             return Err(common_error(e));
         }
         Ok(())
@@ -1203,8 +1300,7 @@ pub(super) fn adsp_speaker_hold(process: &Arc<Process>) -> Result<(), Error> {
         crate::println!("speaker-power: {} RPMh votes acknowledged", owner.coordinator.completed() - before);
         if let Err(e) = result {
             crate::println!("speaker-power: refused {e:?}");
-            lease.ready.quarantine();
-            QUARANTINED.store(true, Ordering::Release);
+            quarantine(Some(&lease));
             return Err(common_error(e));
         }
         Ok(())

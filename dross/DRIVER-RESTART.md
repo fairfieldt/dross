@@ -139,11 +139,18 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
   duplicates of its handles (handles without DUPLICATE go to one start only, logged). The capsule channel
   itself must carry DUPLICATE, set where the kernel issues it, as apple-audio's and apple-aop's are.
 - **Authority bound to a process.** Several kernel owners bind to the first process by identity and keep it
-  until reset: the M2 PMGR page, the Qualcomm power leases and their `*_used` once-per-boot flags, the
-  PCIe DMA view, the Adreno ZAP slot, the slider "armed" flags. Under this contract such authority belongs to
+  until reset: the M2 PMGR page, the PCIe DMA view, the Adreno ZAP slot. Under this contract such authority belongs to
   whoever holds the grant handle, and is released when that process exits, after the same kind of proof as a
   DMA group. Where the hardware itself is one-shot (TZ authenticating a modem or ZAP once), the driver's restart
   path is a handoff of the running session, not a second authentication.
+  The Qualcomm power leases do this (qcom_power.rs): a lease is held by whoever last acquired it with the grant or
+  presented a handle to it (a `PowerLease` handle carries TRANSFER, and PLATFORM_POWER_ACQUIRE takes one in place of
+  the grant). It is released when its last handle closes or its holder has no threads left (`process_gone`); release
+  changes no vote, since no profile has an off sequence. The next process with the grant then holds a UFS, touch,
+  USB or Bluetooth lease; the modem, ADSP and GPU leases pass only with their handle, which their driver puts in its
+  handoff. The sessions on those leases (qcom_mss_session's, the WLFW session, the ADSP's, the PAS13 slot) still
+  check the process that started them, so a modem or ZAP handoff also needs those to follow the lease (Phase 5's
+  SecureFirmware primitive). The key sources' "armed" flags follow their grant (qcom_custody.rs).
 
 ### 4. Clients reconnect
 
@@ -328,10 +335,11 @@ sources' "armed" flags follow their grant to the next run. The Apps/UFS and USB 
 as above. qcom-touchd: the kernel grants power profile 4 (clocks and rails only), I2C12's registers, the touch
 interrupt (pin 125 through the kernel's TLMM cascade) and the five touch pins; each run starts the sensor from reset
 and writes the seat itself, sending a cancel first (driver/qcom-geni/COLD-PROBE.md). Normal-use images carry no
-probe watchdog: the guard's own `*_used` flags apply only to probe images, except the WLAN start's
-(phone/WATCHDOG.md, "Normal use"). The owners' own once-per-boot flags (MSS start, WLAN start, RMTFS, PAS slot)
-stay: TZ starts that hardware once. Still to do: ufsd taking UFS from phone-modemd; leases that follow the handle
-and no guard in normal images (Phase 4.1); fsd. Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno (adrenod).
+probe watchdog and no guard: each operation has its own deadline, none waits for another, a failure fails alone, and
+power leases work without one (phone/WATCHDOG.md, "Normal use"). Leases follow their handle and are released on last
+close or when their holder has gone (section 3). The owners' own once-per-boot flags (MSS start, WLAN start, RMTFS,
+PAS slot) stay: TZ starts that hardware once. Still to do: ufsd taking UFS from phone-modemd; the TZ sessions
+following their lease; fsd. Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno (adrenod).
 None of this has run on a phone yet. Owner: #2020.
 
 ## Adoption list

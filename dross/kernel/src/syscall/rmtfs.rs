@@ -124,7 +124,7 @@ pub(super) fn bind(process: &Arc<Process>, args: [u64; 6]) -> Result<BindInputs,
     if authority.base != 1 || authority.size != 1 {
         return Err(Error::AccessDenied);
     }
-    let lease = get_obj!(table, ids[1], PowerLease, rights::WRITE)?;
+    let lease = get_obj!(table, ids[1], PowerLease, rights::WRITE)?.present(process)?;
     let domain = get_obj!(table, ids[2], Domain, rights::WRITE)?;
     let reserved = ReservedInputs::reserve(process, &mut table, &ids[..1])?;
     Ok(BindInputs {

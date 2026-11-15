@@ -37,9 +37,12 @@ pub mod sys {
     pub const DMA_CACHE_SYNC: u64 = 148;
     /// Private Normal-NC RAM; requires a writable platform DMA domain. No physical address is returned.
     pub const DMA_MEMORY_NC_CREATE: u64 = 150;
-    /// (exact PlatformPower authority WRITE,0,0,0,0,0) -> opaque current-process/epoch lease.
-    /// The kernel retains actual acknowledged owners until reset; no raw votes or physical addresses.
-    /// ShouldWait while another guarded operation (a USB session step, a touch poll) is in flight.
+    /// (exact PlatformPower authority WRITE, or a PowerLease handle WRITE,0,0,0,0,0) -> lease handle (TRANSFER).
+    /// The caller holds the lease from then on; with a lease handle (a driver's handoff), only once its previous
+    /// holder has released it or gone. Released when its last handle closes or its holder has no threads left; the
+    /// grant then passes a UFS, touch, USB or Bluetooth lease on, never the modem's, ADSP's or GPU's. Votes stay
+    /// until reset; no raw votes or physical addresses. In a probe image, ShouldWait while another guarded
+    /// operation is in flight; normal images have no guard.
     pub const PLATFORM_POWER_ACQUIRE: u64 = 151;
     /// (opaque GPU PowerLease WRITE, ENSURE_GX_RETENTION=0, 0,0,0,0).
     /// Fixed retention-bit operation; no arbitrary clock register/power value.
@@ -164,7 +167,8 @@ pub mod sys {
     /// completed poll pass. The kernel reads the controller's DSTS itself and feeds the probe watchdog only if the core runs,
     /// the link is on and the host's start-of-frame number moves, within the session span the image's `/chosen`
     /// `dross,usb-session-ms` allowed (at most 10 min). ShouldWait while another guarded operation is in flight;
-    /// NotSupported without a session. No operand: nothing a caller says can count as progress.
+    /// NotSupported without a session, and in normal images, which have none. No operand: nothing a caller says can
+    /// count as progress.
     pub const USB_SESSION_STEP: u64 = 147;
     /// (exact PmicRead resource READ, operation, a, b, 0, 0) -> value; operations in `pmic`.
     /// Read-only SPMI PMIC access through the kernel-held arbiter, only inside the resource's flat
