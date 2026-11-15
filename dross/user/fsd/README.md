@@ -295,6 +295,55 @@ A planned reboot (`reboot`, `reboot -f`, init.conf's `reboot`) asks each mount t
 checkpoints, stops the journal and marks the disk clean, then fsd exits, and nothing needs replaying at the next mount. The
 kernel waits 20 s at most and resets anyway; a disk left unfinished is what a power cut leaves, and just as safe.
 
+## Restarting
+
+The one desktop graph runs the data disk's fsd as an init `service` (DRIVER-RESTART.md): `initctl restart fsd`, or
+`tools/ship.py --restart fsd` with a new build, stops it and starts it again, and init keeps the mount channel open
+meanwhile, so a program touching /disk waits for the next run rather than failing.
+
+A stop (`src/restart.rs`): fsd reads no more requests (they wait in their channels for the next run), finishes what it
+has read (a large read's turns, mappings being answered, syncs; at most 8 s), writes back what programs stored in
+mapped files, unmounts the disk clean and answers its last flush. It then hands init, for the next run: each Unix
+program's open file (its channel, inode and open flags), each mapped file's memory with what was loaded and the
+hashes of what was written back, the pager channel that memory asks on, the change-count page unixd maps, and the
+disk's window (a provider sends it once) and broker connection. The next run mounts and opens each file again by its
+inode (`oscar_open_inode`), so a program sees only a pause: its descriptors, its mappings and stores made in them
+after the write-back all carry on. A file deleted while open can't be found by inode once its last description
+closes, so the stop closes and frees it; its holder's next request gets ESTALE. Native programs' capabilities close
+too; they connect again through the broker, which the new run registers with again (`Client::resumed`).
+
+A crash, or `initctl kill fsd`, leaves no handoff. Everything the dead run held in memory is gone, as at a power cut
+(Durability above): the next mount replays the journal, and what wasn't synced may be lost. The run writes RESET on
+the mount channel before anything else (`i64 "fsdreset"`, `u64` its generation, `Service::generation`): unixd then
+drops what it kept of the old run (cached lookups, mapped views, the change-count page, which the new run starts above
+any count the old one reached) and sends BARRIER (op 22, `u64 nonce`), answered (`i64 "barrier!"`, the nonce) after
+every reply owed for what was read before it. A request the dead run had read and not answered is then known to be
+lost and fails with EIO; one still queued is answered. A file opened through the dead run fails with ESTALE (logd starts
+again on that, and carries on after its last record). Its mapping is memory whose pager has gone: pages loaded stay,
+stores in them reach no file, a page not loaded faults (SIGBUS), and msync of it fails with EIO (the kernel's
+OBJECT_INFO flag bit 4), so a program learns to map the file again.
+
+The disk itself must not take a write from the dead run after the new run starts. Through the broker (the phone's
+`block/userdata`), the new run connects afresh, and a provider serves one client at a time: what the dead run sent is
+done (or dropped) before the next client is taken. On init's own channel (`@disk=block`: hallow, indite, the Deck,
+virtio) the dead run may have left requests queued and answers unread, and the provider sent its window once. The new
+run sends RESET (`dross_rt::protocol::block`) before anything else: the provider answers what came before it, in order
+(as a disk finishes writes already issued), then the RESET, and sends the window again with the next INFO. The run
+drops every answer until its own RESET's and touches the window only after it. usbd (and apple-usbd), virtiod, nvmed,
+sdhcid, ramdiskd and block-relay answer RESET. A provider that doesn't leaves the disk alone: every request on /disk
+gets EIO until the machine restarts. A run that can't serve the disk for any other reason does the same, rather than
+exit into a restart loop with programs waiting.
+
+Native programs that hold a `files` directory from the launcher (`filesystem::Directory::from_bootstrap`) get a
+`files-view` beside it, and connect again through it to the new run: a call whose request never went is sent again,
+one whose answer was lost fails once. Files they opened through the run that went are gone; they open them again.
+
+`tools/test-restart-vm.py` restarts and kills fsd in AArch64 guests while a program writes and syncs files through open
+descriptors and another fills a shared mapping and msyncs it, ships a build as ship.py does, and checks every synced
+file and the mapping on the disk with e2fsck and debugfs afterwards. Its `wired` case kills fsd under a writing loop
+on init's channel and requires the disk back without a reboot, and a native program (files-check) holding a `files`
+directory and an open file across the restart and the kill to get both back.
+
 ## Block channel
 
 One client uses a shared 1 MiB DMA window. Requests are serialized; it must not
@@ -307,6 +356,7 @@ change the window while a command is outstanding. Integers are little-endian.
 | WRITE (2) | same as READ | `i64 status`; blocks come from window offset zero |
 | FLUSH (3) | `u8 op` | `i64 status`; preceding writes reached stable storage |
 | GENERATION (4) | `u8 op` | `i64 status, u64 count`; changes when a disk that left is back. Optional |
+| RESET (5) | `u8 op, u64 nonce` | `i64 "blkreset"`, `u64 nonce`, after the answers to everything sent before it; the next INFO carries the window again |
 
 A negative status is an errno. READ/WRITE reject empty, oversized or out-of-range
 requests. INFO gives READ, WRITE, MAP and TRANSFER rights on the window.
