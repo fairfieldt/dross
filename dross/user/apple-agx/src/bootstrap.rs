@@ -17,6 +17,22 @@ pub const HW_CAL_B_BYTES: usize = 0x1884;
 pub const GLOBALS_BYTES: usize = 0x12394;
 /// Compiled GlobalsG14V13_5 field. 0xb requests shader load/store soft faults.
 pub const GLOBALS_FAULT_CONTROL: usize = 0x10fd8;
+/// Compiled GlobalsG14V13_5 fields (results/apple-m2/m2-gpu/recovery-offsets/globals-offsets.txt, the probe of
+/// tools/check-bootstrap.py): the stamps the firmware was waiting on when it halted, 0x100 of {info, value}, and
+/// what it recorded of the last fault.
+pub const GLOBALS_PENDING_STAMPS: usize = 0x111a8;
+pub const PENDING_STAMPS: usize = 0x100;
+pub const GLOBALS_FAULT_INFO: usize = 0x11a2c;
+pub const FAULT_INFO_BYTES: usize = 0x18;
+/// A pending stamp's event slot, if its entry is live (V>=13.5: valid in bit 0, slot in bits 4..11).
+pub fn pending_stamp_slot(info: u32) -> Option<u32> {
+    (info & 1 != 0).then_some((info >> 4) & 0x7f)
+}
+/// FwStatus flags after its 16-byte FWCtl ring (Aurora fw/initdata.rs FwStatusFlags): the firmware sets `halted`
+/// when it stops on a fault or timeout, and runs again once the owner clears it and sets `resume`.
+pub const FW_STATUS_HALT_COUNT: usize = 0x10;
+pub const FW_STATUS_HALTED: usize = 0x20;
+pub const FW_STATUS_RESUME: usize = 0x30;
 pub const VERTEX_STATS_BYTES: usize = 0x690;
 pub const FRAGMENT_STATS_BYTES: usize = 0x748;
 /// Aurora's deliberately overallocated opaque compute statistics buffer, not an asserted wire size.

@@ -163,12 +163,15 @@ impl Graph {
             out.u64(buffer.gpu_address());
         }
         for channel in &self.channels {
-            out.u64(channel.state.gpu_address()).u64(channel.ring.gpu_address());
+            out.u64(channel.state.gpu_address())
+                .u64(channel.ring.gpu_address());
         }
         for pointer in self.tx_wptr {
             out.u64(pointer.into());
         }
-        out.u64(self.event_rptr.into()).u64(self.fwctl_wptr.into()).u64(self.submission_vote.into());
+        out.u64(self.event_rptr.into())
+            .u64(self.fwctl_wptr.into())
+            .u64(self.submission_vote.into());
     }
     /// The previous run's graph, its buffers found in the adopted UAT. Nothing is written to the firmware.
     pub(crate) fn adopt(memory: &Uat, from: &mut dross_rt::service::Reader) -> Result<Self, Error> {
@@ -178,13 +181,28 @@ impl Graph {
         for slot in &mut buffers {
             *slot = Some(buffer(field()?)?);
         }
-        let [initdata, runtime, status, globals, calibration_a, calibration_b, stats_vertex, stats_fragment, stats_compute] =
-            buffers.map(Option::unwrap);
+        let [
+            initdata,
+            runtime,
+            status,
+            globals,
+            calibration_a,
+            calibration_b,
+            stats_vertex,
+            stats_fragment,
+            stats_compute,
+        ] = buffers.map(Option::unwrap);
         let mut channels = Vec::new();
-        channels.try_reserve_exact(18).map_err(|_| Error::NoMemory)?;
+        channels
+            .try_reserve_exact(18)
+            .map_err(|_| Error::NoMemory)?;
         for index in 0..18 {
             let (state, ring) = (buffer(field()?)?, buffer(field()?)?);
-            channels.push(Channel { state, ring, id: protocol(wire::ChannelId::new(index))? });
+            channels.push(Channel {
+                state,
+                ring,
+                id: protocol(wire::ChannelId::new(index))?,
+            });
         }
         let channels: [Channel; 18] = channels.try_into().map_err(|_| Error::InvalidArgs)?;
         let pointer = |value: u64| u32::try_from(value).map_err(|_| Error::InvalidArgs);
@@ -193,15 +211,40 @@ impl Graph {
             *slot = pointer(field()?)?;
         }
         let (event_rptr, fwctl_wptr) = (pointer(field()?)?, pointer(field()?)?);
-        let submission_vote = match field()? { 0 => false, 1 => true, _ => return Err(Error::InvalidArgs) };
+        let submission_vote = match field()? {
+            0 => false,
+            1 => true,
+            _ => return Err(Error::InvalidArgs),
+        };
         Ok(Self {
-            initdata, runtime, status, globals, calibration_a, calibration_b, stats_vertex, stats_fragment,
-            stats_compute, channels, tx_wptr, event_rptr, fwctl_wptr, submission_vote,
+            initdata,
+            runtime,
+            status,
+            globals,
+            calibration_a,
+            calibration_b,
+            stats_vertex,
+            stats_fragment,
+            stats_compute,
+            channels,
+            tx_wptr,
+            event_rptr,
+            fwctl_wptr,
+            submission_vote,
         })
     }
     fn buffers(&self) -> [Buffer; 9] {
-        [self.initdata, self.runtime, self.status, self.globals, self.calibration_a, self.calibration_b,
-         self.stats_vertex, self.stats_fragment, self.stats_compute]
+        [
+            self.initdata,
+            self.runtime,
+            self.status,
+            self.globals,
+            self.calibration_a,
+            self.calibration_b,
+            self.stats_vertex,
+            self.stats_fragment,
+            self.stats_compute,
+        ]
     }
     pub fn build(memory: &mut Uat, b: &Bootstrap) -> Result<Self, Error> {
         Self::build_with(memory, b)
@@ -554,6 +597,21 @@ impl Graph {
             return Err(Error::Busy);
         }
         let packet = protocol(queue::invalidate_context(context, current))?;
+        self.queue(memory, wire::ChannelId::DEVICE_CONTROL.index(), packet)
+    }
+    /// Aurora gpu.rs handle_channel_error: the firmware drops the failed work on `pipe` up to `value` and runs
+    /// the channel again. Await its consumption before reusing anything the failed work named.
+    pub(crate) fn queue_channel_recovery(
+        &mut self,
+        memory: &mut Uat,
+        pipe: apple_agx::mailbox::QueueKind,
+        info: wire::Region,
+        value: u32,
+    ) -> Result<u32, Error> {
+        if !self.submission_vote {
+            return Err(Error::Busy);
+        }
+        let packet = protocol(queue::recover_channel(pipe, info, value))?;
         self.queue(memory, wire::ChannelId::DEVICE_CONTROL.index(), packet)
     }
     pub(crate) fn queue_firmware_control(
