@@ -162,14 +162,15 @@ fn arrivals_wake_the_owner() {
     factory
         .try_send(Message::try_from_bytes(&[11, 0, 0, 0, 0, 0, 0, 0]).unwrap())
         .unwrap();
-    assert_eq!(sys::notify_wait(event, sys::clock()), Ok(1));
+    // Each endpoint wakes the owner by its own bit: the factory's is the first, the renderer's the next.
+    assert_eq!(sys::notify_wait(event, sys::clock()), Ok(1 << 8));
     pump(&mut b, 1);
     let mut reply = factory.receive(limit()).unwrap();
     let renderer = Native::adopt(reply.take_handle(0).unwrap()).ok().unwrap();
     let _ = sys::notify_wait(event, sys::clock());
     assert!(!b.has_pending_work());
     drop(renderer);
-    assert_eq!(sys::notify_wait(event, sys::clock()), Ok(1));
+    assert_eq!(sys::notify_wait(event, sys::clock()), Ok(1 << 9));
     pump(&mut b, 2);
     cleanup(&mut b);
     sys::log("agx broker: endpoint arrivals and closure wake the owner");

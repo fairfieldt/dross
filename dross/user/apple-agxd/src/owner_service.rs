@@ -115,6 +115,8 @@ fn run(
         }
     );
     let mut fired = false;
+    // Notification bits seen since the last broker pass: which endpoints to read (the first pass reads all).
+    let mut woken = u64::MAX;
     let mut broker = Broker::new(hardware, Native { event }).map_err(|_| Error::NoMemory)?;
     let realm = broker
         .add_factory(endpoint)
@@ -152,7 +154,7 @@ fn run(
         while let Some(realm) = broker.backend_mut().take_faulted() {
             broker.lose_faulted(realm);
         }
-        broker.step(now);
+        broker.step_woken(now, core::mem::take(&mut woken));
         if fired {
             fired = false;
             if let Some(irq) = irq {
@@ -254,6 +256,7 @@ fn run(
                     let bits = sys::notify_wait(event, sys::clock().saturating_add(IRQ_BUSY_NS))
                         .unwrap_or(0);
                     fired |= bits & MAILBOX_BIT != 0;
+                    woken |= bits;
                     continue;
                 }
                 let mut out = Writer::default();
@@ -298,6 +301,7 @@ fn run(
         };
         let bits = sys::notify_wait(event, sys::clock().saturating_add(wait)).unwrap_or(0);
         fired |= bits & MAILBOX_BIT != 0;
+        woken |= bits;
     }
 }
 

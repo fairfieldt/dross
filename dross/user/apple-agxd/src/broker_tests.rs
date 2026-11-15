@@ -25,6 +25,7 @@ struct Io {
     reads: BTreeMap<u32, usize>,
     pairs: usize,
     watched: Vec<u32>,
+    bits: Vec<u64>,
 }
 impl Io {
     fn new() -> Self {
@@ -41,6 +42,7 @@ impl Io {
             reads: BTreeMap::new(),
             pairs: 0,
             watched: Vec::new(),
+            bits: Vec::new(),
         }
     }
     fn input(&mut self, server: u32, incoming: Incoming) {
@@ -72,8 +74,9 @@ impl Transport<Memory> for Io {
         self.pairs += 1;
         Ok((Endpoint(self.next - 1), Endpoint(self.next)))
     }
-    fn watch(&mut self, endpoint: &Endpoint) {
+    fn watch(&mut self, endpoint: &Endpoint, bit: u64) {
         self.watched.push(endpoint.0);
+        self.bits.push(bit);
     }
     fn receive(&mut self, endpoint: &Endpoint) -> Result<Option<Incoming>, Errno> {
         *self.reads.entry(endpoint.0).or_default() += 1;
@@ -154,6 +157,41 @@ fn drive(b: &mut Broker<Cpu, Io>, now: u64) {
     for _ in 0..3 {
         b.step(now);
     }
+}
+
+#[test]
+fn an_endpoint_is_read_when_woken_while_it_may_hold_a_message_or_at_a_sweep() {
+    let (mut b, _) = setup();
+    let (_, server) = child(&mut b);
+    // Each endpoint has its own bit, clear of the owner's endpoint and mailbox bits.
+    assert_eq!(b.io.bits.len(), 2);
+    assert!(
+        b.io.bits
+            .iter()
+            .all(|bit| bit.count_ones() == 1 && *bit >= 1 << 8)
+    );
+    assert_ne!(b.io.bits[0], b.io.bits[1]);
+    let bit = b.io.bits[1];
+    let reads = |b: &Broker<Cpu, Io>| b.io.reads.get(&server).copied().unwrap_or(0);
+    // Read until found empty, then left alone until woken or swept.
+    b.step_woken(1, 0);
+    let idle = reads(&b);
+    b.step_woken(2, 0);
+    b.step_woken(3, 0);
+    assert_eq!(reads(&b), idle);
+    b.step_woken(4, bit);
+    assert_eq!(reads(&b), idle + 1);
+    b.step_woken(5, !bit);
+    assert_eq!(reads(&b), idle + 1);
+    b.step_woken(SWEEP_NS + 1, 0);
+    assert_eq!(reads(&b), idle + 2);
+    // A message is read while its endpoint still holds more.
+    b.io.call(server, 9, Request::SyncCreate { signaled: true });
+    b.io.call(server, 10, Request::SyncCreate { signaled: true });
+    b.step_woken(SWEEP_NS + 2, bit);
+    b.step_woken(SWEEP_NS + 3, 0);
+    b.step_woken(SWEEP_NS + 4, 0);
+    assert!(reads(&b) >= idle + 5);
 }
 
 #[test]

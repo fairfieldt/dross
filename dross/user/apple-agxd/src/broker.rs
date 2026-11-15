@@ -52,8 +52,8 @@ pub(crate) trait Transport<M: MemoryLease> {
     fn pair(&mut self) -> Result<(Self::Endpoint, Self::Endpoint), Errno>;
     /// Immediate receive. At most one bounded control snapshot is copied.
     fn receive(&mut self, endpoint: &Self::Endpoint) -> Result<Option<Incoming>, Errno>;
-    /// Ask to be woken when a message reaches `endpoint` or its peer closes.
-    fn watch(&mut self, _endpoint: &Self::Endpoint) {}
+    /// Ask to be woken, by notification bit `bit`, when a message reaches `endpoint` or its peer closes.
+    fn watch(&mut self, _endpoint: &Self::Endpoint, _bit: u64) {}
     fn prepare_reply(&mut self, answer: Answer<M>) -> Result<(ReplyToken, Self::Reply), Errno>;
     fn send_reply(&mut self, reply: Self::Reply) -> Result<(), SendFailure<Self::Reply>>;
     fn prepare_open(
@@ -131,9 +131,9 @@ impl<M: MemoryLease> Transport<M> for Native {
         let restricted = client.try_duplicate(CLIENT_RIGHTS).map_err(native_errno)?;
         Ok((server, restricted))
     }
-    fn watch(&mut self, endpoint: &Channel) {
-        // Best effort: an unbound endpoint is still found by the timed pass.
-        let _ = sys::channel_bind(endpoint.as_handle().as_raw(), self.event, 1);
+    fn watch(&mut self, endpoint: &Channel, bit: u64) {
+        // Best effort: an unbound endpoint is still found by the periodic sweep.
+        let _ = sys::channel_bind(endpoint.as_handle().as_raw(), self.event, bit);
     }
     fn receive(&mut self, endpoint: &Channel) -> Result<Option<Incoming>, Errno> {
         let message = match endpoint.receive(Deadline::IMMEDIATE) {
@@ -240,6 +240,10 @@ struct Open<R> {
 }
 struct Peer<B: Backend, T: Transport<B::BoMemory>> {
     endpoint: Option<T::Endpoint>,
+    /// This endpoint's own notification bit, and whether it may still hold a message: it is read only then, or
+    /// at a sweep, instead of on every pass.
+    wake: u64,
+    ready: bool,
     connection: Connection<B>,
     role: Role,
     state: State,
@@ -258,7 +262,15 @@ pub(crate) struct Broker<B: Backend, T: Transport<B::BoMemory> = Native> {
     terminal: Option<Option<u64>>,
     timings: diagnostics::Observer,
     failure_reports: u8,
+    /// Notification bits not yet given to an endpoint.
+    free_wake: u64,
+    /// When every endpoint is read next, whatever woke the owner.
+    next_sweep: u64,
 }
+/// Endpoints' notification bits: one each, clear of the owner's own (endpoint 1, mailbox 2).
+const WAKE_BITS: u64 = 0xffff << 8;
+/// Every endpoint is read at least this often, in case a wakeup was missed.
+const SWEEP_NS: u64 = 10_000_000;
 impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
     pub fn new(backend: B, io: T) -> Result<Self, Errno> {
         let mut peers = Vec::new();
@@ -273,6 +285,8 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             terminal: None,
             timings: diagnostics::Observer::default(),
             failure_reports: 0,
+            free_wake: WAKE_BITS,
+            next_sweep: 0,
         })
     }
     /// Sole-owner linearization point. This never disconnects, retires, polls
@@ -373,9 +387,12 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             Err(errno) => Err(AddFailure { errno, endpoint }),
             Ok((connection, replies)) => {
                 let realm = connection.realm();
-                self.io.watch(&endpoint);
+                let wake = self.take_wake();
+                self.io.watch(&endpoint, wake);
                 self.peers.push(Peer {
                     endpoint: Some(endpoint),
+                    wake,
+                    ready: true,
                     connection,
                     replies,
                     role: Role::Factory,
@@ -385,6 +402,13 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
                 Ok(realm)
             }
         }
+    }
+    /// A free notification bit for a new endpoint; with none left (more endpoints than bits), the shared bit 1,
+    /// whose endpoints the owner finds through `ready` and the sweep.
+    fn take_wake(&mut self) -> u64 {
+        let bit = self.free_wake & self.free_wake.wrapping_neg();
+        self.free_wake &= !bit;
+        if bit == 0 { 1 } else { bit }
     }
     fn child(&mut self) -> Result<(RealmId, T::Endpoint), Errno> {
         if self.terminal.is_some() {
@@ -398,9 +422,12 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
         self.io.check_endpoint(&endpoint)?;
         let connection = Connection::new(&mut *self.backend, Arc::clone(&self.admission))?;
         let realm = connection.realm();
-        self.io.watch(&endpoint);
+        let wake = self.take_wake();
+        self.io.watch(&endpoint, wake);
         self.peers.push(Peer {
             endpoint: Some(endpoint),
+            wake,
+            ready: true,
             connection,
             replies,
             role: Role::Unclaimed,
@@ -621,9 +648,20 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
     /// One finite pass over the at-most-16 existing endpoints. The owner loop
     /// supplies CLOCK nanoseconds and may wait on readiness/timer events between
     /// passes. No connection lock or blocking receive/send survives this call.
+    /// One pass that reads every endpoint.
     pub fn step(&mut self, now: u64) {
+        self.step_woken(now, u64::MAX);
+    }
+    /// One pass. An endpoint is read only if its bit is in `woken`, it may still hold a message, or a sweep is due:
+    /// a receive per endpoint per pass cost 14% of a core under Quake on hallow, about 9,000 a second
+    /// (results/apple-m2/m2-gpu/agxd-cpu/quake-285-84d53339).
+    pub fn step_woken(&mut self, now: u64, woken: u64) {
         if self.terminal.is_some() {
             return;
+        }
+        let sweep = now >= self.next_sweep;
+        if sweep {
+            self.next_sweep = now.saturating_add(SWEEP_NS);
         }
         let started_pass = diagnostics::clock();
         let mut realms = [None; service::MAX_CONNECTIONS];
@@ -655,6 +693,10 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             if self.peers[index].state != State::Active || self.peers[index].open.is_some() {
                 continue;
             }
+            let peer = &self.peers[index];
+            if !(sweep || peer.ready || woken & peer.wake != 0) {
+                continue;
+            }
             let started = diagnostics::clock();
             let incoming = self
                 .io
@@ -667,6 +709,7 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
                 started,
                 incoming.as_ref().err().copied(),
             );
+            self.peers[index].ready = !matches!(incoming, Ok(None));
             match incoming {
                 Ok(None) => {}
                 Err(errno) => self.lose(realm, errno),
@@ -718,7 +761,8 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             result.as_ref().err().copied(),
         );
         result?;
-        self.peers.swap_remove(index);
+        let peer = self.peers.swap_remove(index);
+        self.free_wake |= peer.wake;
         Ok(())
     }
 }
