@@ -119,8 +119,9 @@ class Machine:
         root = rootfs(work, files or {})
         run(sys.executable, DROSS / 'stage-image.py', '--out', stage, '--init-conf', work / 'init.conf', '--rootfs', root,
             '--features', 'unix', *[f'--module={n}={p}' for n, p in modules.items()],
-            # Without an xHCI, init's own usbd would find none and fail the checks.
-            *([] if usb else ['--omit-module', 'usbd']), cwd=DROSS,
+            # Without an xHCI, init's own usbd would find none and fail the checks. The kernel's selftests are
+            # stability/'s, not this test's.
+            *([] if usb else ['--omit-module', 'usbd']), '--omit-module', 'selftest', cwd=DROSS,
             stdout=subprocess.DEVNULL)
         esp = stage / 'esp'
         shutil.rmtree(esp, ignore_errors=True)
@@ -132,10 +133,13 @@ class Machine:
         self.log.write_bytes(b'')
         if iommu == 'amd':
             cpu = 'EPYC,+x2apic,-fxsr-opt,-misalignsse,-osvw,-topoext,-nrip-save,-xsavec'
-            # dma-remap (QEMU 11) remaps for assigned devices too; QEMU 10 translates emulated devices without it.
+            # QEMU 11 (run-qemu.sh) places the IOMMU's PCI function itself and has dma-remap; QEMU 10 (voyage) makes
+            # its own function and translates emulated devices without dma-remap.
             help = subprocess.run(['qemu-system-x86_64', '-device', 'amd-iommu,help'], capture_output=True, text=True).stdout
-            remap = ',dma-remap=on' if 'dma-remap' in help else ''
-            unit = ['-device', 'AMDVI-PCI,id=amdvi,addr=10.0', '-device', f'amd-iommu,intremap=on{remap},pci-id=amdvi']
+            if 'pci-id' in help:
+                unit = ['-device', 'AMDVI-PCI,id=amdvi,addr=10.0', '-device', 'amd-iommu,intremap=on,dma-remap=on,pci-id=amdvi']
+            else:
+                unit = ['-device', 'amd-iommu,intremap=on']
         else:
             cpu = 'IvyBridge,+x2apic'
             unit = ['-device', 'intel-iommu,intremap=on']
@@ -279,8 +283,11 @@ done
         machine.close()
     text = machine.text()
     stopped = 'nvmed: stop requested (run 1)' if case == 'nvme' else 'USB: stopping (run 1)'
-    need(text, ['disk-test: restarted', stopped, 'disk-test: copy 1 written', 'disk-test: killed',
-                f'service {name}: ended for initctl, as a crash', 'disk-test: copy 2 written'], machine.log)
+    # The copies themselves are checked at the next boot: the guest's last lines can miss the log.
+    need(text, ['disk-test: restarted', stopped, 'disk-test: killed',
+                f'service {name}: ended for initctl, as a crash'], machine.log)
+    if 'disk-test: the disk never came back' in text:
+        raise RuntimeError(f'the disk never came back; see {machine.log}')
     released(text, name, 2)
     print(f'ok {case} ({iommu}): fsd wrote through a restart and a crash of {name}; pcid released it both times',
           flush=True)
