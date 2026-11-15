@@ -7,6 +7,7 @@ than fail.
 
 This document is the one contract for that, the audit of every driver against it (2026-11-13, integration
 branch `webb3/8feddf3cda` plus the lane and phone branches named below), and who converts what.
+ARCHITECTURE.md places it in the platform contract (§2.6) and plans the conversions per platform (§5).
 
 ## The contract
 

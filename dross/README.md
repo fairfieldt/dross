@@ -7,6 +7,10 @@ matching platform, service, driver, window protocol and app artifacts.
 [Native RV64 bring-up](rv64/README.md) covers QEMU and the hardware-tested HiFive Unmatched handoff.
 [AArch64 on QEMU virt](aarch64/README.md) covers the port with virtio devices.
 
+See [One architecture for every Dross platform](ARCHITECTURE.md) for the platform contract (what the kernel keeps,
+how devices are described, the standard device-class interfaces, restart and reconnect), the shared code, each
+platform's gaps and the migration plan.
+
 See [Stability plan and validation](STABILITY.md) for the test matrix, failure and
 retry checks, evidence format, and remaining milestones.
 
@@ -151,6 +155,7 @@ cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
 | `deck` | Steam Deck desktop, `DIR/DROSS.EFI`, with the same pinned Mesa; `--check` for the GPU checks | `-- ` the arguments of `deck/build-desktop.py` |
 | `five` | HiFive Unmatched desktop: `DIR/kernel.Image`, `DIR/desktop.bundle`; builds Mesa r600 once per tree | `--quake-data DIR` (`pak0.pak`), `--test` (a seat on the serial console); `-- ` the arguments of `rv64/build-desktop.py`, including `--six-tools DIR` |
 | `aarch64` | AArch64 QEMU virt or OnePlus 6T desktop | `-- ` the arguments of `aarch64/build-desktop.py` |
+| `x86-vm` | x86 QEMU desktop (`desktop/oscar/platforms/x86-vm.toml`: q35, Intel IOMMU, e1000, NVMe, xHCI, HDA), `DIR/DROSS.EFI` and `DIR/data.img`; run with `desktop/tools/run-x86-vm.py DIR` on an x86_64 host with KVM (`--check SECONDS` waits for the session) | |
 | `hallow` | M2 MacBook Air desktop, `DIR/kernel.Image` and `DIR/desktop.bundle`: always the whole machine and the whole catalog (the GPU, Wi-Fi and Bluetooth, speaker audio, the microphones, the camera, the display service, the browser), with no option to leave a part out; builds Mesa once per tree, fetches the trackpad firmware and the pinned speakersafetyd source once, and builds the speaker safety model (`toolchain/speaker-safety/build-native.py`) | `--quake-data DIR`; `--browser ELF` (default `desktop/browser/target/m2/oscar-browser-window`) and `--browser-roots PEM` (default `/etc/ssl/cert.pem`); a missing one stops the build. `--gpu-check` runs `oscar-vkcheck` on the GPU at boot; `--quake-timedemo` makes Quake run `timedemo demo1` when it starts; `-- ` the arguments of `aarch64/apple/desktop.py` (`--address IP/PREFIX --gateway IP`, its storage options, `--dcp-settings SETTINGS`, and checks such as `--mic-check [MS]`, `--wifi-check`, `--camera-check`) |
 
 `--source SHA` names the tree's commit where it has no `.git`. `DIR` is new for each build and outside `target/`;
