@@ -23,8 +23,7 @@ pub trait Bus {
     /// Order an index load before following DMA-buffer loads.
     fn dma_acquire(&mut self);
     fn log(&mut self, args: fmt::Arguments<'_>);
-    /// Announce the next step before touching the chip. An owner may pause
-    /// here so a log reader records the step before it runs.
+    /// Announce the next step before touching the chip.
     fn step(&mut self, what: &str) {
         self.log(format_args!("bluetooth: step {what}"));
     }
