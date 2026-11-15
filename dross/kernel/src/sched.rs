@@ -187,6 +187,9 @@ struct RunQueue {
     /// The page table root loaded on this CPU.
     page_root: u64,
     slice_end: u64,
+    /// The CPU runs a thread rather than its idle loop: the platform may want a timer interrupt while it does
+    /// (`platform::cpu_tick_due`).
+    working: bool,
 }
 
 pub struct Cpu {
@@ -216,6 +219,7 @@ impl Cpu {
                 prev: None,
                 page_root: 0,
                 slice_end: 0,
+                working: false,
             }),
             need_resched: AtomicBool::new(false),
             resched_at: AtomicU64::new(0),
@@ -790,6 +794,7 @@ pub fn request_resched() {
 
 /// The timer fired: wake expired sleepers; the time slice may be over.
 pub fn timer_interrupt() {
+    platform::cpu_tick();
     let pc = cpu::this();
     let now = platform::ticks();
     // Bound each interrupt and allocate no temporary expiry list. Remaining due
@@ -869,6 +874,7 @@ pub fn schedule() {
         }
         State::Woken => {
             cur.set(State::Running);
+            rq.working = !is_idle;
             arm_timer(&mut rq);
             return;
         }
@@ -884,6 +890,7 @@ pub fn schedule() {
         STEALABLE.fetch_sub(1, Ordering::AcqRel);
     }
     next.on_cpu.store(true, Ordering::Relaxed);
+    rq.working = !rq.idle.as_ref().is_some_and(|idle| Arc::ptr_eq(&next, idle));
     if Arc::ptr_eq(&next, &cur) {
         arm_timer(&mut rq);
         return;
@@ -1000,6 +1007,9 @@ fn arm_timer(rq: &mut RunQueue) {
     if !rq.queue.is_empty() {
         at = at.min(rq.slice_end);
     }
+    if rq.working && let Some(due) = platform::cpu_tick_due() {
+        at = at.min(due);
+    }
     // A phone in normal use feeds its watchdog from this interrupt, with or without other deadlines.
     #[cfg(target_arch = "aarch64")]
     {
@@ -1115,7 +1125,12 @@ pub fn idle() -> ! {
         for due in [collection, partial].into_iter().flatten() {
             crate::platform::timer::arm_by(crate::time::ticks_at_ns(due));
         }
+        // A cluster performance state may drop after its CPUs stay halted for a while: wake to do it.
+        if let Some(due) = crate::platform::cpu_idle_enter() {
+            crate::platform::timer::arm_by(due);
+        }
         arch::idle_wait();
+        crate::platform::cpu_idle_exit();
         HALTED.fetch_and(!bit, Ordering::AcqRel);
     }
 }
