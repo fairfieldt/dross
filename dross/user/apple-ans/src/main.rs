@@ -12,12 +12,14 @@
 //! dross partition. More clients take numbered keys, each with its own channel and window: `@x=block2
 //! %partition2=GUID %writable2=1`, up to block4; those must name a partition.
 //!
-//! As an init `service`: a stop flushes every writable client and shuts the controller down as at exit. A later run
-//! serves nothing. fsd maps its window once, at its first INFO, and a new run's windows would be new memory, so a
-//! client still writing from the old run's window would put that memory on the disk (how #252's usbd restart wrote
-//! garbage over the USB data disk; DRIVER-RESTART.md, "Clients reconnect"). Until windows are handed from run to run,
-//! a restarted apple-ans answers every request with ESTALE and touches no hardware: the clients see a failed disk,
-//! nothing is written, and the next boot serves again.
+//! As an init `service` (DRIVER-RESTART.md): a stop flushes every writable client, shuts the controller down and puts
+//! the coprocessor to sleep, as at exit, then hands the next run everything the hardware and the clients hold: the
+//! controller's control and window memory, RTKit's buffers (still allowed through their SART entries) and each
+//! client's own window. The next run boots the coprocessor again with those, so every client keeps the window it has
+//! mapped and its next request is served; GENERATION reports each run's number, so a client that asks sees the new
+//! run. A run started without that handoff (the last run died, or the handoff was refused) serves nothing: it answers
+//! every request with ESTALE and touches no hardware, as a client still holding the dead run's window must not write
+//! through it (#252), and the next boot serves again.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -45,6 +47,10 @@ const POWER_SLEEP: u16 = 0x01;
 const IDLE_MS: u64 = 1_000;
 /// What a restarted run answers: the window and disk the client holds belong to a run that has gone.
 const ESTALE: i64 = -116;
+/// The handoff's layout, so a run never reads another build's as its own.
+const HANDOFF_VERSION: u64 = 1;
+/// RTKit's buffers, as this run allocated or took them: (memory, bus address, bytes). Handed to the next run.
+static RTKIT_BUFFERS: dross_rt::Lock<Vec<(Handle, u64, usize)>> = dross_rt::Lock::new(Vec::new());
 
 struct Window {
     at: u64,
@@ -68,22 +74,97 @@ fn physical(authority: Handle, bytes: usize) -> Result<DmaBuffer, Error> {
     Ok(DmaBuffer { mem, domain: Handle(0), ptr, iova, len: size as usize })
 }
 
-/// RTKit's log, crash and report buffers: physical memory the coprocessor may reach through one SART entry each.
+/// A buffer the last run handed over: mapped again here, at the same bus address.
+fn kept(mem: Handle, iova: u64, len: usize) -> Result<DmaBuffer, Error> {
+    let ptr = sys::vm_map(mem, 0, len as u64, 0, vm::READ | vm::WRITE)?;
+    Ok(DmaBuffer { mem, domain: Handle(0), ptr, iova, len })
+}
+
+/// RTKit's log, crash and report buffers: physical memory the coprocessor may reach through one SART entry each. A
+/// restarted run first gives back the buffers the last run had, whose entries still allow them, so restarts don't use
+/// up the SART's sixteen entries or pin more memory.
 struct Allowed {
     authority: Handle,
     sart: Sart,
     window: Window,
+    kept: Vec<DmaBuffer>,
 }
 
 impl DmaAllocator for Allowed {
     fn allocate(&mut self, bytes: usize, _access: u64) -> Result<DmaBuffer, Error> {
-        let buffer = physical(self.authority, bytes)?;
-        let entry = self.sart.allow(&self.window, buffer.iova, buffer.len as u64).map_err(|error| {
-            println!("ans: SART refused {:#x}+{:#x}: {error:?}", buffer.iova, buffer.len);
-            Error::NoResources
-        })?;
-        println!("ans: SART entry {entry} allows {:#x}+{:#x}", buffer.iova, buffer.len);
+        let size = (bytes as u64).next_multiple_of(16384) as usize;
+        let buffer = match self.kept.iter().position(|buffer| buffer.len == size) {
+            Some(at) => self.kept.remove(at),
+            None => physical(self.authority, bytes)?,
+        };
+        match Sart::find(&self.window, buffer.iova, buffer.len as u64) {
+            Some(entry) => println!("ans: SART entry {entry} still allows {:#x}+{:#x}", buffer.iova, buffer.len),
+            None => {
+                let entry = self.sart.allow(&self.window, buffer.iova, buffer.len as u64).map_err(|error| {
+                    println!("ans: SART refused {:#x}+{:#x}: {error:?}", buffer.iova, buffer.len);
+                    Error::NoResources
+                })?;
+                println!("ans: SART entry {entry} allows {:#x}+{:#x}", buffer.iova, buffer.len);
+            }
+        }
+        RTKIT_BUFFERS.with(|kept| kept.push((buffer.mem, buffer.iova, buffer.len)));
         Ok(buffer)
+    }
+}
+
+/// What the last run handed over: the controller's control and window memory, RTKit's buffers, and the windows of
+/// clients 2 to 4 (by number).
+struct Taken {
+    control: DmaBuffer,
+    window: DmaBuffer,
+    rtkit: Vec<DmaBuffer>,
+    clients: Vec<(u64, DmaBuffer)>,
+}
+
+fn take(run: &mut dross_rt::service::Service) -> Option<Taken> {
+    let handoff = run.handoff()?;
+    let mut reader = dross_rt::service::Reader::new(&handoff);
+    if reader.u64()? != HANDOFF_VERSION {
+        return None;
+    }
+    let buffer = |reader: &mut dross_rt::service::Reader| -> Option<DmaBuffer> {
+        let mem = reader.handle()?;
+        let iova = reader.u64()?;
+        let len = reader.u64()? as usize;
+        kept(mem, iova, len).ok()
+    };
+    let control = buffer(&mut reader)?;
+    let window = buffer(&mut reader)?;
+    let rtkit = (0..reader.u64()?).map(|_| buffer(&mut reader)).collect::<Option<Vec<_>>>()?;
+    let clients = (0..reader.u64()?).map(|_| Some((reader.u64()?, buffer(&mut reader)?))).collect::<Option<Vec<_>>>()?;
+    Some(Taken { control, window, rtkit, clients })
+}
+
+/// Hands this run's memory to the next (`take`). False if init refused it: the next run then serves nothing.
+fn hand_over(run: &dross_rt::service::Service, control: &DmaBuffer, window: &DmaBuffer, clients: &[(u64, Handle, u64, usize)]) -> bool {
+    let mut writer = dross_rt::service::Writer::default();
+    let put = |writer: &mut dross_rt::service::Writer, mem: Handle, iova: u64, len: usize| {
+        writer.handle(mem).u64(iova).u64(len as u64);
+    };
+    writer.u64(HANDOFF_VERSION);
+    put(&mut writer, control.mem, control.iova, control.len);
+    put(&mut writer, window.mem, window.iova, window.len);
+    let rtkit = RTKIT_BUFFERS.with(|kept| kept.clone());
+    writer.u64(rtkit.len() as u64);
+    for (mem, iova, len) in rtkit {
+        put(&mut writer, mem, iova, len);
+    }
+    writer.u64(clients.len() as u64);
+    for &(n, mem, iova, len) in clients {
+        writer.u64(n);
+        put(&mut writer, mem, iova, len);
+    }
+    match run.stopped(&writer.bytes, &writer.handles) {
+        Ok(()) => true,
+        Err(error) => {
+            println!("ans: no handoff ({error:?}): the next run serves nothing until the machine restarts");
+            false
+        }
     }
 }
 
@@ -181,10 +262,19 @@ fn check(controller: &mut Controller<Ans>) -> Result<String, String> {
 }
 
 fn run(boot: &Bootstrap) -> (i32, String) {
-    let run = dross_rt::service::Service::from(boot);
-    if run.start() > 1 {
-        return refuse(boot, &run);
-    }
+    let mut run = dross_rt::service::Service::from(boot);
+    let taken = if run.start() > 1 {
+        match take(&mut run) {
+            Some(taken) => {
+                println!("ans: run {} took over the controller's memory, {} RTKit buffers and {} client windows", run.start(),
+                    taken.rtkit.len(), taken.clients.len());
+                Some(taken)
+            }
+            None => return refuse(boot, &run),
+        }
+    } else {
+        None
+    };
     let fail = |what: &str, error: Error| (1, format!("{what}: {error:?}"));
     let (Ok(coprocessor), Ok(nvme), Ok(sart_at)) = (map(boot, "coprocessor"), map(boot, "nvme"), map(boot, "sart")) else {
         return (1, String::from("missing ANS register grants"));
@@ -202,7 +292,11 @@ fn run(boot: &Bootstrap) -> (i32, String) {
         let entry = Sart::entry(&window, index);
         println!("ans: boot firmware SART entry {index}: {:#x}+{:#x} flags {:#x}", entry.address, entry.bytes, entry.flags);
     }
-    let allowed = Allowed { authority, sart, window: Window { at: sart_at } };
+    let (taken_control, taken_window, rtkit_kept, mut taken_clients) = match taken {
+        Some(t) => (Some(t.control), Some(t.window), t.rtkit, t.clients),
+        None => (None, None, Vec::new(), Vec::new()),
+    };
+    let allowed = Allowed { authority, sart, window: Window { at: sart_at }, kept: rtkit_kept };
     let mut rt = Rtkit::with_allocator(mailbox, Some(Box::new(allowed)), (0, 0));
     io::write32(coprocessor + CPU_CONTROL, CPU_RUN);
     io::device_fence();
@@ -218,15 +312,21 @@ fn run(boot: &Bootstrap) -> (i32, String) {
         Ok(quiet) => quiet,
         Err(error) => return fail("notification", error),
     };
-    let (control, window) = match (physical(authority, APPLE_CONTROL_BYTES), physical(authority, WINDOW)) {
-        (Ok(control), Ok(window)) => (control, window),
-        (Err(error), _) | (_, Err(error)) => return fail("DMA memory", error),
+    let control = match taken_control.map_or_else(|| physical(authority, APPLE_CONTROL_BYTES), Ok) {
+        Ok(control) => control,
+        Err(error) => return fail("DMA memory", error),
     };
+    let window = match taken_window.map_or_else(|| physical(authority, WINDOW), Ok) {
+        Ok(window) => window,
+        Err(error) => return fail("DMA memory", error),
+    };
+    let mut client_memory: Vec<(u64, Handle, u64, usize)> = Vec::new();
     let memory = |buffer: &DmaBuffer| Memory { cpu: buffer.ptr as *mut u8, bus: buffer.iova, bytes: buffer.len };
     // SAFETY: both buffers stay mapped and pinned for the program's life; nothing else writes `control`.
     let mut controller = unsafe { Controller::new_apple(Ans { nvme, rt, quiet }, memory(&control), memory(&window)) };
     let started = controller.start();
     let mut code = 1;
+    let mut stopping = false;
     let mut line = match started {
         Ok(()) => {
             let id = controller.identity;
@@ -239,12 +339,13 @@ fn run(boot: &Bootstrap) -> (i32, String) {
                     Err(line) => line,
                 }
             } else {
-                match bindings(boot, &mut controller, authority, &window) {
+                match bindings(boot, &mut controller, authority, &window, &mut taken_clients, &mut client_memory) {
                     Ok(mut clients) if !clients.is_empty() => {
                         let data = window.ptr as *mut u8;
-                        serve(&mut controller, &mut clients, data, &run);
+                        let generation = run.generation(1);
+                        stopping = serve(&mut controller, &mut clients, data, &run, generation);
                         code = 0;
-                        String::from("ans: clients left")
+                        String::from(if stopping { "ans: stop requested" } else { "ans: clients left" })
                     }
                     Ok(_) => String::from("ans: no block channel"),
                     Err(line) => line,
@@ -268,6 +369,10 @@ fn run(boot: &Bootstrap) -> (i32, String) {
         code = 1;
     }
     // The SART entries stay: buffers are pinned until reboot and a sleeping coprocessor still holds their addresses.
+    // Asked to stop with the coprocessor asleep, the next run takes all of it over.
+    if stopping && slept.is_ok() && hand_over(&run, &control, &window, &client_memory) {
+        line = format!("{line}; handed over");
+    }
     (code, line)
 }
 
@@ -286,8 +391,8 @@ struct Client {
 
 /// The clients named in the bootstrap: `block` with `%partition` and `%writable`, then `block2`..`block4` with numbered
 /// keys, which must name a partition.
-fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handle, window: &DmaBuffer)
-    -> Result<Vec<Client>, String> {
+fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handle, window: &DmaBuffer,
+            taken: &mut Vec<(u64, DmaBuffer)>, memory: &mut Vec<(u64, Handle, u64, usize)>) -> Result<Vec<Client>, String> {
     let mut clients = Vec::new();
     for n in 1..=4 {
         let key = |name: &str| if n == 1 { String::from(name) } else { format!("{name}{n}") };
@@ -309,7 +414,12 @@ fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handl
         let (mem, cpu, own) = if n == 1 {
             (window.mem, window.ptr as *mut u8, false)
         } else {
-            let buffer = physical(authority, WINDOW).map_err(|error| format!("ans: client window: {error:?}"))?;
+            // The last run's window for this client, which it may still have mapped, else a new one.
+            let buffer = match taken.iter().position(|(m, _)| *m == n as u64) {
+                Some(at) => taken.remove(at).1,
+                None => physical(authority, WINDOW).map_err(|error| format!("ans: client window: {error:?}"))?,
+            };
+            memory.push((n as u64, buffer.mem, buffer.iova, buffer.len));
             (buffer.mem, buffer.ptr as *mut u8, true)
         };
         let service = Service { writable: writable && range.is_some(), range, last_error: None };
@@ -319,8 +429,15 @@ fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handl
 }
 
 /// Answers one request from `client`, moving its data between its window and the controller's (`data`).
-fn answer(controller: &mut Controller<Ans>, client: &mut Client, request: &[u8], data: *mut u8) -> Result<(), Error> {
+fn answer(controller: &mut Controller<Ans>, client: &mut Client, request: &[u8], data: *mut u8, generation: u64)
+    -> Result<(), Error> {
     let op = request.first().copied().unwrap_or(0xff);
+    // GENERATION: this run's, never one an earlier run reported (Service::generation).
+    if request == [4] {
+        let mut reply = [0u8; 16];
+        reply[8..].copy_from_slice(&generation.to_le_bytes());
+        return sys::channel_write(client.channel, &reply, &[]);
+    }
     let bytes = if request.len() == 13 {
         let count = u32::from_le_bytes(request[9..13].try_into().unwrap()) as usize;
         count.saturating_mul(controller.identity.block_bytes as usize).min(WINDOW)
@@ -357,13 +474,14 @@ fn answer(controller: &mut Controller<Ans>, client: &mut Client, request: &[u8],
 }
 
 /// Answers block requests until every client has gone or init asks this run to stop, as nvmed does for one. A stop
-/// flushes the writable clients first.
-fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8, run: &dross_rt::service::Service) {
+/// flushes the writable clients first. True if it ended for a stop.
+fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8, run: &dross_rt::service::Service,
+         generation: u64) -> bool {
     let mut request = [0u8; 16];
-    let Ok(wake) = sys::notify_create() else { return };
+    let Ok(wake) = sys::notify_create() else { return false };
     for (index, client) in clients.iter().enumerate() {
         if sys::channel_bind(client.channel, wake, 1 + index as u64).is_err() {
-            return;
+            return false;
         }
     }
     if let Some(stop) = run.stop_channel() {
@@ -374,14 +492,14 @@ fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8
             let writable = clients.iter().any(|client| client.service.writable);
             let flushed = if writable { controller.flush() } else { Ok(()) };
             println!("ans: stop requested; flush {}", match flushed { Ok(()) => "ok", Err(_) => "failed" });
-            return;
+            return true;
         }
         let mut busy = false;
         for client in clients.iter_mut().filter(|client| !client.gone) {
             match sys::channel_read(client.channel, &mut request, &mut [], 0) {
                 Ok((length, _)) => {
                     busy = true;
-                    if answer(controller, client, &request[..length], data).is_err() {
+                    if answer(controller, client, &request[..length], data, generation).is_err() {
                         client.gone = true;
                     }
                 }
@@ -390,7 +508,7 @@ fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8
             }
         }
         if clients.iter().all(|client| client.gone) {
-            return;
+            return false;
         }
         if !busy {
             controller.hw.rt.work();
@@ -404,8 +522,8 @@ fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8
 
 /// A restarted run: no hardware, ESTALE to every request, until init asks it to stop.
 fn refuse(boot: &Bootstrap, run: &dross_rt::service::Service) -> (i32, String) {
-    println!("ans: run {} serves nothing: a restarted apple-ans can't hand its clients' windows over; restart the \
-        machine to use the internal SSD again", run.start());
+    println!("ans: run {} serves nothing: the last run handed nothing over, so its clients' windows can't be kept; \
+        restart the machine to use the internal SSD again", run.start());
     let Ok(wake) = sys::notify_create() else { return (1, String::from("ans: notification")) };
     let channels: Vec<Handle> = (1..=4)
         .filter_map(|n| boot.handle(&if n == 1 { String::from("block") } else { format!("block{n}") }))
