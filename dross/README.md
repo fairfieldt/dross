@@ -7,6 +7,10 @@ matching platform, service, driver, window protocol and app artifacts.
 [Native RV64 bring-up](rv64/README.md) covers QEMU and the hardware-tested HiFive Unmatched handoff.
 [AArch64 on QEMU virt](aarch64/README.md) covers the port with virtio devices.
 
+See [One architecture for every Dross platform](ARCHITECTURE.md) for the platform contract (what the kernel keeps,
+how devices are described, the standard device-class interfaces, restart and reconnect), the shared code, each
+platform's gaps and the migration plan.
+
 See [Stability plan and validation](STABILITY.md) for the test matrix, failure and
 retry checks, evidence format, and remaining milestones.
 
