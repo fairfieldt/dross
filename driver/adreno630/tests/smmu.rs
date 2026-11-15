@@ -1027,7 +1027,7 @@ fn a_stopped_holders_ufs_domain_passes_on_with_its_mappings_cleared() {
     smmu::register_usb().unwrap();
     usb_powered_and_halted();
     let d = smmu::Domain::new_platform(0).unwrap();
-    assert!(smmu::Domain::is_ufs_group(0) && !smmu::Domain::is_ufs_group(1));
+    assert!(smmu::Domain::is_kept_group(0) && smmu::Domain::is_kept_group(1));
     let usb = open_usb().unwrap();
     let first = process();
     d.hold(&first);
@@ -1072,18 +1072,99 @@ fn a_stopped_holders_ufs_domain_passes_on_with_its_mappings_cleared() {
     drop(d);
     drop((a, b, c, more, console_buffer));
 }
+fn usb_leaf(iova: u64) -> u64 {
+    let cb = mem::map_mmio(0x15044000, 4096);
+    let root = unsafe { ((cb + 0x20) as *const u64).read_volatile() } & 0x0000fffffffff000;
+    let l2 = unsafe { ((root + ((iova >> 30) & 511) * 8) as *const u64).read_volatile() } & 0x0000fffffffff000;
+    let l3 = unsafe { ((l2 + ((iova >> 21) & 511) * 8) as *const u64).read_volatile() } & 0x0000fffffffff000;
+    unsafe { ((l3 + ((iova >> 12) & 511) * 8) as *const u64).read_volatile() }
+}
 #[test]
-fn only_the_ufs_domain_passes_between_holders() {
+fn the_usb_bank_passes_to_the_next_lease_holder_once_the_core_is_halted() {
+    // dwc3d restarted (DRIVER-RESTART.md section 3): the bank is kept, and the next run takes it over.
+    let _guard = setup();
+    smmu::register_ufs(scope()).unwrap();
+    smmu::register_usb().unwrap();
+    smmu::register_wlan().unwrap();
+    assert!(!smmu::Domain::is_kept_group(2), "the kernel's own WLAN bank is not kept");
+    usb_powered_and_halted();
+    let ufs = open().unwrap();
+    let usb = open_usb().unwrap();
+    let first = process();
+    usb.hold(&first);
+    assert!(usb.held_by(&first) && !usb.held_by(&process()), "only the holder maps");
+    let m = std::sync::Arc::new(memory::Memory::new(2));
+    usb.map(m.clone(), 0, 8192, 0x100000, dma::READ | dma::WRITE).unwrap();
+    let next = process();
+    assert_eq!(usb.take_over(&next), Err(Error::Busy), "a live holder keeps it");
+    first.dying.store(true, Ordering::Release);
+    // A crash with the core running: nothing written, the old holder's pages pinned and mapped.
+    write(0x0a60c70c, 0);
+    hooks().lock().unwrap().events.clear();
+    assert_eq!(usb.take_over(&next), Err(Error::Busy));
+    assert!(trace().iter().all(|e| !matches!(e, Event::Write(..))), "nothing written");
+    assert_eq!(std::sync::Arc::strong_count(&m), 2);
+    assert_ne!(usb_leaf(0x100000), 0);
+    assert!(CONSOLE.lock().unwrap().iter().any(|l| l.contains("Usb domain kept from a new holder")));
+    // Halted (the next run's dwc3d halts it itself), but asked by a caller without the USB lease: refused.
+    write(0x0a60c70c, 1 << 22);
+    hooks().lock().unwrap().deny_usb_owner = true;
+    assert!(usb.take_over(&next).is_err());
+    assert_eq!(std::sync::Arc::strong_count(&m), 2);
+    hooks().lock().unwrap().deny_usb_owner = false;
+    // The lease holder with the core halted takes it: the old leaves cleared, the bank's own TLB flushed, nothing
+    // else written; the bank stays enabled, its SMR and S2CR valid.
+    let (sctlr, smr, s2cr, cbar) = (read(0x15044000), read(0x15000818), read(0x15000c18), read(0x15001010));
+    hooks().lock().unwrap().events.clear();
+    assert_eq!(usb.take_over(&next), Ok(1));
+    assert_eq!(std::sync::Arc::strong_count(&m), 1, "pages let go");
+    assert_eq!(usb_leaf(0x100000), 0);
+    assert_eq!(usb_leaf(0x101000), 0);
+    for e in trace() {
+        if let Event::Write(p, _) = e {
+            assert!((0x15044600..0x15044800).contains(&p) || !(0x15000000..0x15080000).contains(&p), "write {p:#x}");
+        }
+    }
+    assert!(trace().iter().any(|e| matches!(e, Event::Write(p, _) if (0x15044600..0x15044700).contains(p))), "own ASID flushed");
+    assert_eq!((read(0x15044000), read(0x15000818), read(0x15000c18), read(0x15001010)), (sctlr, smr, s2cr, cbar));
+    assert!(CONSOLE.lock().unwrap().iter().any(|l| l.contains("Usb domain CB4 passes to a new holder; 1 mappings")));
+    assert!(usb.held_by(&next) && !usb.held_by(&first));
+    // The new holder maps again, twice over as restarts go.
+    let again = std::sync::Arc::new(memory::Memory::new(1));
+    usb.map(again.clone(), 0, 4096, 0x100000, dma::READ | dma::WRITE).unwrap();
+    assert_ne!(usb_leaf(0x100000), 0);
+    let third = process();
+    next.dying.store(true, Ordering::Release);
+    assert_eq!(usb.take_over(&third), Ok(1));
+    assert_eq!(std::sync::Arc::strong_count(&again), 1);
+    // The Apps/UFS domain beside it is untouched.
+    let disk = std::sync::Arc::new(memory::Memory::new(1));
+    ufs.map(disk.clone(), 0, 4096, 0x100000, dma::READ).unwrap();
+    drop(usb);
+    drop(ufs);
+    drop((m, again, disk));
+}
+#[test]
+fn a_usb_bank_that_faulted_is_never_passed_on() {
     let _guard = setup();
     smmu::register_ufs(scope()).unwrap();
     smmu::register_usb().unwrap();
     usb_powered_and_halted();
-    let d = open().unwrap();
+    let ufs = open().unwrap();
     let usb = open_usb().unwrap();
-    let p = process();
-    usb.hold(&p);
-    assert!(usb.held_by(&process()), "other banks: any holder of the handle");
-    assert_eq!(usb.take_over(&process()), Err(Error::Busy));
+    let first = process();
+    usb.hold(&first);
+    let m = std::sync::Arc::new(memory::Memory::new(1));
+    usb.map(m.clone(), 0, 4096, 0x100000, dma::READ | dma::WRITE).unwrap();
+    first.dying.store(true, Ordering::Release);
+    write(0x15044058, 2);
+    hooks().lock().unwrap().events.clear();
+    assert!(usb.take_over(&process()).is_err());
+    assert!(trace().iter().all(|e| !matches!(e, Event::Write(..))), "nothing written");
+    assert_eq!(std::sync::Arc::strong_count(&m), 2, "pinned until reboot");
     drop(usb);
-    drop(d);
+    drop(ufs);
+    drop(m);
+    smmu::test_reset();
+    ram().lock().unwrap().clear();
 }

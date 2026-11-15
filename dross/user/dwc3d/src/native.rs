@@ -235,15 +235,15 @@ fn required(boot: &Bootstrap, name: &'static str) -> Result<Handle, Error> {
 
 /// How long the USB bank waits for the Apps/UFS domain another process installs (`%ufs-domain=OWNER`).
 const UFS_DOMAIN_WAIT_MS: u64 = 5_000;
-/// How long a restarted run asks for the bank its previous run had: the kernel gives it back once the old process is
-/// gone and the core is shown halted (smmu.rs `release`).
+/// How long a restarted run asks for the bank its previous run had: the kernel passes it on once the old process is
+/// gone and the core reads halted (smmu.rs `take_over`).
 const BANK_BACK_MS: u64 = 10_000;
 /// How long a restarted run gives a host that was there before to configure it again before it calls the run failed.
 const HOST_BACK_MS: u64 = 30_000;
 
 /// This run as an init service (DRIVER-RESTART.md). A stop request takes the device off the bus and hands the next run
-/// where the console's log had reached and whether a host had configured the device; the kernel releases the USB bank
-/// when this process is gone, and the next run takes the same bank again.
+/// where the console's log had reached and whether a host had configured the device. The kernel keeps the USB bank, and
+/// passes it to the next run once this process is gone and the core reads halted.
 pub struct Run {
     service: Service,
     /// Started again by init in this boot, after a stop, a crash or a shipped build.
@@ -379,10 +379,10 @@ fn bring_up(boot: &Bootstrap, identity: Identity, restarted: bool) -> Result<(Dr
     // The kernel installs the bank only for a halted core; say what it will find.
     let (id, dsts) = (core.read(crate::regs::GSNPSID), core.read(crate::regs::DSTS));
     println!("usb: core id={id:08x} dsts={dsts:08x}; SMMU bank");
-    if restarted && dsts & crate::regs::DSTS_DEVCTRLHLT == 0 {
-        // A previous run that crashed left it running and the kernel could not halt it in its 100 ms: try for 2 s.
-        let halted = crate::controller::halt(&mut core);
-        println!("usb: core left running; halted={} dsts={:08x}", halted as u8, core.read(crate::regs::DSTS));
+    if restarted {
+        // As the previous run left it: after a stop, halted with its events off; after a crash, perhaps still running.
+        let halted = crate::controller::stop_core(&mut core);
+        println!("usb: core as the last run left it stopped; halted={} dsts={:08x}", halted as u8, core.read(crate::regs::DSTS));
     }
     let mut space = step("USB SMMU bank", usb_bank(boot, usb_dma, group, restarted))?;
     let buffer = step("DMA memory", space.alloc_noncached(layout::BYTES).map_err(|_| Error::Power("DMA memory")))?;

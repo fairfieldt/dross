@@ -277,6 +277,14 @@ fn usb_quiescent(group: &Group) -> Result<(), Error> {
     }
     Ok(())
 }
+/// Groups whose installed domain the kernel keeps for the boot and passes from one holder to the next (DRIVER-RESTART.md
+/// section 3), because an Apps SMMU context is never disabled nor an SMR invalidated (either may fall back to firmware
+/// bypass), so a dropped one could not be installed again. Each has a quiescence proof the next holder's request reads
+/// (`master_quiescent`): the Apps/UFS controller's lists stopped and doorbells zero; the USB core powered and halted, read
+/// for a caller holding the USB lease. To add a master (adrenod's GPU), give it such a proof and name it here.
+fn kept(master: Master) -> bool {
+    matches!(master, Master::Ufs | Master::Usb)
+}
 fn master_quiescent(group: &Group) -> Result<(), Error> {
     power_ready(group)?;
     if group.master == Master::Usb {
@@ -425,43 +433,44 @@ pub struct Domain {
     clean: Option<Arc<handoff::Clean>>,
     installed: AtomicBool,
     trace: Mutex<InstallTrace>,
-    /// Apps/UFS only: the process using the domain now (DRIVER-RESTART.md section 3). The kernel keeps the installed
-    /// domain for the boot (iommu.rs `platform_for`), and it passes to the next holder of the UFS lease once this one
-    /// has stopped (`take_over`). None until the syscall records the creator.
+    /// A kept domain's holder (Apps/UFS and USB, `kept`): the process using the domain now (DRIVER-RESTART.md
+    /// section 3). The kernel keeps such a domain for the boot (iommu.rs `platform_for`), and it passes to the next
+    /// holder of the master's power lease once this one has stopped (`take_over`). None until the syscall records
+    /// the creator.
     holder: Mutex<Option<Weak<crate::process::Process>>>,
 }
 impl Domain {
-    /// Whether this is the Apps/UFS domain, the one that outlives its holder.
-    pub fn is_ufs(&self) -> bool {
-        self.group.master == Master::Ufs
+    /// Whether this domain outlives its holder (`kept`).
+    pub fn is_kept(&self) -> bool {
+        kept(self.group.master)
     }
-    /// The UFS group's index, for the caller that keeps its domain: whether `index` names it.
-    pub fn is_ufs_group(index: u64) -> bool {
-        GROUPS.lock().get(index as usize).is_some_and(|g| g.master == Master::Ufs)
+    /// Whether group `index`'s domain is kept, by the caller that keeps it.
+    pub fn is_kept_group(index: u64) -> bool {
+        GROUPS.lock().get(index as usize).is_some_and(|g| kept(g.master))
     }
-    /// Records the process that created the Apps/UFS domain as its holder.
+    /// Records the process that created a kept domain as its holder.
     pub fn hold(&self, p: &Arc<crate::process::Process>) {
-        if self.is_ufs() {
+        if self.is_kept() {
             *self.holder.lock() = Some(Arc::downgrade(p));
         }
     }
     /// Whether `p` may map into or unmap from this domain: any holder of the handle for the other banks, only the
-    /// recorded holder for the Apps/UFS domain.
+    /// recorded holder for a kept domain.
     pub fn held_by(&self, p: &crate::process::Process) -> bool {
-        if !self.is_ufs() {
+        if !self.is_kept() {
             return true;
         }
         self.holder.lock().as_ref().is_some_and(|h| core::ptr::eq(h.as_ptr(), p))
     }
-    /// The installed Apps/UFS domain passes to `p`, the next holder of the UFS lease, once its holder has stopped
-    /// (DRIVER-RESTART.md section 3, "Proven release"). The kernel reads the controller first: its transfer and task
-    /// lists stopped and both doorbells zero mean no command can still move data, so every mapping the old holder
-    /// left is cleared, its TLB entries flushed and its pages let go. The bank stays installed exactly as it was:
-    /// SCTLR, the SMR and S2CR are not touched, so the USB and WLAN banks beside it keep their aperture. A live
-    /// holder keeps the domain (Busy); a controller that may still be moving data keeps everything pinned.
+    /// A kept domain passes to `p`, the next holder of its master's power lease, once its holder has stopped
+    /// (DRIVER-RESTART.md section 3, "Proven release"). The kernel reads the master quiescent first (`master_quiescent`):
+    /// then no transfer can still move data, so every mapping the old holder left is cleared, the bank's TLB entries
+    /// flushed and its pages let go. The bank stays installed exactly as it was: SCTLR, the SMR, S2CR and GR1 are not
+    /// touched, so the banks beside the Apps/UFS one keep their aperture. A live holder keeps the domain (Busy); a master
+    /// that may still be moving data keeps everything pinned.
     pub fn take_over(&self, p: &Arc<crate::process::Process>) -> Result<usize, Error> {
         use crate::board::qcom_custody::{Claim, claim};
-        if !self.is_ufs() {
+        if !self.is_kept() {
             return Err(Error::Busy);
         }
         let mut holder = self.holder.lock();
@@ -474,7 +483,7 @@ impl Domain {
         }
         self.healthy()?;
         if let Err(e) = master_quiescent(&self.group) {
-            crate::println!("smmu: Apps/UFS domain kept from a new holder ({e:?}): the controller's lists or doorbells still run, its memory stays pinned");
+            crate::println!("smmu: {:?} domain kept from a new holder ({e:?}): its master may still move data; its memory stays pinned", self.group.master);
             return Err(e);
         }
         let mut state = self.state.lock();
@@ -493,7 +502,7 @@ impl Domain {
         let cleared = state.mappings.len();
         state.mappings.clear();
         *holder = Some(Arc::downgrade(p));
-        crate::println!("smmu: Apps/UFS domain passes to a new holder; {cleared} mappings of the last cleared");
+        crate::println!("smmu: {:?} domain CB{} passes to a new holder; {cleared} mappings of the last cleared", self.group.master, self.binding.bank);
         Ok(cleared)
     }
     /// Fixed actual group metadata only; creates no new mapping/ownership claim.

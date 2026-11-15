@@ -59,6 +59,23 @@ pub fn halt<B: Bus>(bus: &mut B) -> bool {
     }
 }
 
+/// Halts the core, turns its device events off and, once halted, points its event buffer away (GEVNTADR zero, GEVNTSIZ
+/// masked and empty), so it has nowhere to write. False if it never halted. For a core a previous run of the driver left
+/// as it was, before this run asks for the SMMU bank: the kernel passes the bank on only with the core halted, and then
+/// clears the old run's mappings, which a core still writing events would fault on.
+pub fn stop_core<B: Bus>(bus: &mut B) -> bool {
+    let halted = halt(bus);
+    bus.write(DEVTEN, 0);
+    if halted {
+        bus.write(GEVNTADRLO, 0);
+        bus.write(GEVNTADRHI, 0);
+        bus.write(GEVNTSIZ, GEVNTSIZ_INTMASK);
+        let stale = bus.read(GEVNTCOUNT);
+        bus.write(GEVNTCOUNT, stale);
+    }
+    halted
+}
+
 pub struct Controller<B: Bus> {
     bus: B,
     position: usize,
@@ -155,16 +172,7 @@ impl<B: Bus> Controller<B> {
 
     /// Stops the core using the event buffer, so the memory behind it can be given back. False if it wouldn't stop.
     pub fn shut_down(&mut self) -> bool {
-        let halted = self.halt();
-        self.bus.write(DEVTEN, 0);
-        if halted {
-            self.bus.write(GEVNTADRLO, 0);
-            self.bus.write(GEVNTADRHI, 0);
-            self.bus.write(GEVNTSIZ, GEVNTSIZ_INTMASK);
-            let stale = self.bus.read(GEVNTCOUNT);
-            self.bus.write(GEVNTCOUNT, stale);
-        }
-        halted
+        stop_core(&mut self.bus)
     }
 
     fn write_dctl(&mut self, clear: u32, set: u32) {

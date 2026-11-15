@@ -18,9 +18,10 @@ pub use smmu::{
     register_adsp_audio, register_ufs, register_usb, register_wlan,
 };
 const SMMU: u64 = 1 << 63;
-/// The installed Apps/UFS domain, kept for the boot: a dropped one could never be installed again, and the USB and
-/// WLAN banks rely on it. It passes from one holder of the UFS lease to the next (`Domain::platform_for`).
-static UFS: spin::Mutex<Option<Arc<Domain>>> = spin::Mutex::new(None);
+/// The installed Apps/UFS and USB domains by group id, kept for the boot (smmu.rs `kept`): a dropped one could never be
+/// installed again, and the USB and WLAN banks rely on the Apps/UFS one. Each passes from one holder of its power lease to
+/// the next (`Domain::platform_for`).
+static KEPT: spin::Mutex<alloc::vec::Vec<(u64, Arc<Domain>)>> = spin::Mutex::new(alloc::vec::Vec::new());
 pub fn platform_power_profile(group: u64) -> Result<Option<PlatformPowerProfile>, Error> {
     if group & SMMU == 0 {
         return Ok(None);
@@ -65,11 +66,11 @@ impl Domain {
     /// UFS lease) gets the same domain once its holder has stopped and the controller is quiescent
     /// (smmu `take_over`), with the old holder's mappings cleared. Every other group gets a new domain, as before.
     pub fn platform_for(p: &Arc<crate::process::Process>, id: u64) -> Result<Arc<Self>, Error> {
-        if id & SMMU == 0 || !smmu::Domain::is_ufs_group(id & !SMMU) {
+        if id & SMMU == 0 || !smmu::Domain::is_kept_group(id & !SMMU) {
             return Self::new_platform_for(p, id).map(Arc::new);
         }
-        let mut kept = UFS.lock();
-        if let Some(domain) = kept.as_ref() {
+        let mut kept = KEPT.lock();
+        if let Some((_, domain)) = kept.iter().find(|(group, _)| *group == id) {
             let Self::Smmu(d) = &**domain else { return Err(Error::WrongType) };
             d.take_over(p)?;
             return Ok(domain.clone());
@@ -77,7 +78,8 @@ impl Domain {
         let Self::Smmu(d) = Self::new_platform_for(p, id)? else { return Err(Error::WrongType) };
         d.hold(p);
         let domain = Arc::new(Self::Smmu(d));
-        *kept = Some(domain.clone());
+        kept.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        kept.push((id, domain.clone()));
         Ok(domain)
     }
     /// Whether `p` may map into or unmap from this domain (smmu `held_by`; any holder of the handle otherwise).

@@ -98,25 +98,20 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     today: ADMAC is turned off by the kernel and must read off; an ASC's CPU must read stopped (a running one
     stays reserved; the kernel does not halt it); USB is released when unpowered, or once the kernel has
     cleared xHCI Run/Stop and read HCHalted. The streams are disabled first in every case.
-  - *Qualcomm SMMU (phones), retained bank.* An Apps SMMU context is never disabled and an SMR never
-    invalidated: either may fall back to firmware bypass. So `smmu.rs` releases a bank in place instead. When
-    the domain's last handle closes, `release` reads the master's stop proof (`master_stopped`), checks that the
-    bank's SMR, S2CR, CBAR, CBA2R and SCTLR still hold exactly what the kernel wrote and that its FSR is clean,
-    zeroes and cleans every table entry, and invalidates the bank's TLB (TLBIASID and TLBSYNC). Only then does
-    it unpin the old owner's memory and free its tables, keeping the zeroed root because TTBR0 still names it.
-    The bank stays enabled and translating, with every access faulting. `busy` is cleared and the bank waits in
-    the group (`Retained`). The next owner's DMA_DOMAIN_CREATE adopts it (`adopt`): the master must be quiescent
-    and owned as at creation, the rows still ours, then a new root goes into TTBR0 and the TLB is invalidated
-    before the old root is freed. A master that cannot be shown stopped keeps its memory pinned, and the next
-    owner's request retries the release. A fault, changed rows or a TLB sync timeout keep the group reserved
-    until reboot. `releasable(master)` names the masters with a proof. Today that is only USB (dwc3d): it is
-    powered and clocked as at creation, and then the kernel stops the core the way the driver's own stop does
-    (Run/Stop cleared, events acknowledged until DSTS.DEVCTRLHLT within 100 ms, device events off, event buffer
-    pointed away). Host tests: driver/adreno630/tests/smmu.rs `usb_bank_*`. To add a master (ufsd's UFS, adrenod's
-    GPU), give it a stop proof in `master_stopped` and add it to `releasable`. Its owner must also be a process
-    the power lease follows (qcom_power.rs passes UFS, USB and BT leases to the next holder of the grant). The
-    Apps/UFS bank is a one-shot namespace handoff (`smmu_handoff.rs`): until it has its own adoption path, it
-    moves only as a handed-over domain (below).
+  - *Qualcomm SMMU (phones), kept domain.* An Apps SMMU context is never disabled and an SMR never invalidated:
+    either may fall back to firmware bypass, so a bank once dropped could never be installed again. The kernel
+    keeps the Apps/UFS and USB domains for the boot instead (iommu.rs `platform_for`, smmu.rs `kept`) and records
+    the process that made each as its holder. Only the holder maps, unmaps or publishes into it. A later
+    DMA_DOMAIN_CREATE by a process holding the master's power lease, which passes to the next holder of the
+    grant (qcom_power.rs), gets the same domain (`take_over`) once the holder is dying or gone and the kernel
+    reads the master quiescent (`master_quiescent`): for UFS, the transfer and task lists stopped and both
+    doorbells zero; for USB, the core powered and clocked as at creation and DSTS.DEVCTRLHLT set (the next dwc3d
+    run halts the core itself first and points its event buffer away). The kernel then zeroes every leaf the old
+    holder mapped, cleans the tables, invalidates the bank's own TLB and lets the pages go. SCTLR, SMR, S2CR and
+    GR1 are not written, so the banks beside the Apps/UFS one keep their aperture. A live holder keeps the domain
+    (Busy). A master that may still move data, or a bank that faulted, keeps everything pinned. Host tests:
+    driver/adreno630/tests/smmu.rs (the UFS and USB take-over cases). To add a master (adrenod's GPU), give it
+    a quiescence proof in `master_quiescent` that reads only registers the kernel trusts, and name it in `kept`.
   - *Handed-over domain.* Where the master cannot be stopped (DCP and SMC run iBoot's firmware; AGX's firmware
     epoch), the driver puts its domain handle in its handoff. The domain never closes, nothing is released,
     and the next run maps into it. It must also hand over which device addresses are in use, because the next
@@ -323,7 +318,7 @@ as they are.
 
 Services in normal images: phone-buttonsd, oscar-phone-status, btd (phone/driver-restart), dwc3d
 (phone/driver-restart-2). The UFS, USB and BT power leases and the key sources' "armed" flags follow their
-grant to the next run. The USB SMMU bank is released and adopted as above. Normal-use images carry no probe
+grant to the next run. The Apps/UFS and USB SMMU domains pass to the next holder as above. Normal-use images carry no probe
 watchdog: the guard's own `*_used` flags apply only to probe images, except the WLAN start's (phone/WATCHDOG.md,
 "Normal use"). The owners' own once-per-boot flags (MSS start, WLAN start, RMTFS, PAS slot) stay: TZ starts that
 hardware once. Still to do: ufsd taking UFS from phone-modemd, with the Apps/UFS domain's handover; qcom-touchd
