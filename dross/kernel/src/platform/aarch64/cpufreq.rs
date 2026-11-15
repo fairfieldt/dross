@@ -71,6 +71,8 @@ struct Cluster {
     halted: AtomicU64,
     /// CPUs the device tree places in the cluster.
     expected: AtomicU32,
+    /// The device tree's `capacity-dmips-mhz` of its CPUs: work per clock, relative to the other cluster's.
+    capacity: AtomicU32,
     /// Counter ticks when the whole cluster last became halted; zero while any CPU of it works.
     quiet_since: AtomicU64,
     lowered: AtomicBool,
@@ -99,6 +101,7 @@ impl Cluster {
             members: AtomicU64::new(0),
             halted: AtomicU64::new(0),
             expected: AtomicU32::new(0),
+            capacity: AtomicU32::new(0),
             quiet_since: AtomicU64::new(0),
             lowered: AtomicBool::new(false),
             lowered_at: AtomicU64::new(0),
@@ -263,6 +266,9 @@ pub fn init(fdt: &fdt::Fdt<'_>) {
         if cpu_count < MPIDRS.len() {
             MPIDRS[cpu_count].store(mpidr << 8 | slot as u64, Ordering::Relaxed);
             CLUSTERS[slot].expected.fetch_add(1, Ordering::Relaxed);
+            if let Some(capacity) = cpu.property("capacity-dmips-mhz").and_then(|p| p.as_usize()) {
+                CLUSTERS[slot].capacity.store(capacity as u32, Ordering::Relaxed);
+            }
             cpu_count += 1;
         }
     }
@@ -293,6 +299,28 @@ fn cluster(cpu: usize) -> Option<&'static Cluster> {
         }
     }
     CLUSTERS.get(slot as usize).filter(|c| c.count.load(Ordering::Relaxed) != 0)
+}
+
+/// The CPUs of the cluster that does less work per clock (the E cores), once every CPU of both clusters has started;
+/// zero before then, and with one cluster or equal ones.
+pub fn little_mask() -> u64 {
+    if !READY.load(Ordering::Acquire) {
+        return 0;
+    }
+    let [a, b] = &CLUSTERS;
+    let complete = |c: &Cluster| {
+        let members = c.members.load(Ordering::Acquire);
+        c.count.load(Ordering::Relaxed) != 0 && members.count_ones() == c.expected.load(Ordering::Relaxed)
+    };
+    if !complete(a) || !complete(b) {
+        return 0;
+    }
+    let (ca, cb) = (a.capacity.load(Ordering::Relaxed), b.capacity.load(Ordering::Relaxed));
+    match ca.cmp(&cb) {
+        core::cmp::Ordering::Less if ca != 0 => a.members.load(Ordering::Acquire),
+        core::cmp::Ordering::Greater if cb != 0 => b.members.load(Ordering::Acquire),
+        _ => 0,
+    }
 }
 
 /// Just before this CPU halts in the idle loop, with nothing left to run. When it is the last of its cluster to halt,
