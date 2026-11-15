@@ -1,7 +1,9 @@
 # wgpu graphics
 
 This crate uses wgpu 30.0.1 over Mesa RADV/Vulkan or Mesa OpenGL/GLES and Oscar's existing GPU services.
-It is separate from the compositor and is not an OS graphics ABI commitment.
+It is separate from the compositor. wgpu is the graphics API for Oscar's own apps and toolkit, on the platform's
+Vulkan driver-module interface (`dross-native-vulkan`); ported programs keep their native API on the same modules,
+vkQuake on Vulkan and Servo's GL through Zink ([../gpu](../gpu/README.md#which-graphics-api-a-program-uses)).
 The current source uses OSCR3 and is integrated with the target-aware game
 catalog. The initial port used d99e85df; later production integration uses the
 common370 platform baseline. Build a matching release cohort, not a mix of
