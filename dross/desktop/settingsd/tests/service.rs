@@ -149,16 +149,19 @@ fn read_connections_can_read_and_not_change() {
 fn every_value_is_given_again_after_a_restart_or_an_owners_return() {
     // A new run: the saved values and the defaults for the rest.
     let mut s = service("clock 12\npointer-speed 8\nvolume 30\n", &[], &[Owner::Window, Owner::Audio]);
-    assert!(s.apply_all(Owner::Window));
+    assert!(s.apply_all(Owner::Window, true));
     let given: Vec<&str> = s.owners.given.iter().map(|(n, _)| *n).collect();
     assert_eq!(given, ["timezone", "clock", "layout", "key-repeat-delay", "key-repeat-rate", "pointer-speed", "natural-scroll"]);
     assert!(s.owners.given.contains(&("clock", "12".into())) && s.owners.given.contains(&("pointer-speed", "8".into())));
     s.owners.given.clear();
-    assert!(s.apply_all(Owner::Audio));
+    assert!(s.apply_all(Owner::Audio, false));
+    assert_eq!(s.owners.given, [("volume", "30".into())], "mute is the owner's own default");
+    s.owners.given.clear();
+    assert!(s.apply_all(Owner::Audio, true));
     assert_eq!(s.owners.given, [("volume", "30".into()), ("mute", "0".into())]);
     // An owner that doesn't answer yet is tried again by the program.
     s.owners.refuse.push("volume");
-    assert!(!s.apply_all(Owner::Audio));
+    assert!(!s.apply_all(Owner::Audio, false));
 }
 
 #[test]

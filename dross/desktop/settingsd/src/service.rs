@@ -99,11 +99,14 @@ impl<O: Owners> Service<O> {
             .collect()
     }
 
-    /// Gives every key of `owner` its value again: settingsd has started, or the owner has come back.
-    pub fn apply_all(&mut self, owner: Owner) -> bool {
+    /// Gives the keys of `owner` their values again: settingsd has started, or the owner has come back. With `every`
+    /// false, only those saved or given at boot: the rest are the owner's own defaults already, and a radio or a panel
+    /// isn't touched for nothing.
+    pub fn apply_all(&mut self, owner: Owner, every: bool) -> bool {
         let mut all = true;
         for key in KEYS.iter().filter(|key| key.owner == owner) {
-            if self.key(key.name).is_some() {
+            let chosen = self.keeper.settings.get(key.name).is_some() || self.keeper.boot.iter().any(|(n, _)| *n == key.name);
+            if self.key(key.name).is_some() && (every || chosen) {
                 all &= self.owners.apply(key, &self.keeper);
             }
         }

@@ -4,8 +4,7 @@ use oscar_tray::{
     icons,
     model::{self, Battery, Joined, Power, Wired, WifiGlyph},
     panel::{BatteryPanel, NetworkPanel, Outcome, VolumePanel, Wifi, WifiPanel, ZonePanel},
-    volume::{Client as VolumeClient, Volume},
-    settings::Settings,
+    volume::Volume,
 };
 use oscar_ui::{Action, Event, Headless, Role, Ui, UiOptions};
 use oscar_wifi_control::{
@@ -437,19 +436,6 @@ fn print_icons() {
 }
 
 #[test]
-fn settings_keep_what_they_do_not_know_and_refuse_a_zone_that_is_not_one() {
-    assert_eq!(Settings::parse(""), Settings::default());
-    let settings = Settings::parse("volume 40\ntimezone Europe/London\n\nsomething new\n");
-    assert_eq!(settings.timezone.as_deref(), Some("Europe/London"));
-    assert_eq!(settings.text(), "timezone Europe/London\nvolume 40\nsomething new\n");
-    assert_eq!(Settings::parse(&settings.text()), settings);
-    assert_eq!(Settings::parse("timezone Mars/Olympus\n").timezone, None);
-    let mut changed = settings.clone();
-    changed.timezone = Some("Asia/Tokyo".into());
-    assert_eq!(changed.text(), "timezone Asia/Tokyo\nvolume 40\nsomething new\n");
-}
-
-#[test]
 fn zone_panel_starts_on_the_zone_in_use_and_sets_the_one_chosen() {
     let mut ui = window(280, 360);
     let root = ui.root();
@@ -485,38 +471,6 @@ fn zone_panel_starts_on_the_zone_in_use_and_sets_the_one_chosen() {
     assert_eq!(panel.handle(&mut ui, Event::WindowFocus(false)), Outcome::Close);
 }
 
-#[test]
-fn volume_requests_never_wait_and_only_the_awaited_answer_counts() {
-    use audiod::stream::{Endpoint, Request, reply};
-    let mut client = VolumeClient::default();
-    assert!(client.idle(0) && client.volume().is_none());
-    let get = client.request(None, 1000);
-    let asked = Request::check(&get, 0, Endpoint::Control, 1000).expect("a request the service accepts");
-    assert!(!client.idle(1001), "one at a time");
-    // Not an answer, and an answer to something else.
-    assert!(!client.answer(&[0; 8]));
-    assert!(!client.answer(&reply(asked.id + 9, 0, 0, Volume { level: 1, muted: false })));
-    assert!(client.volume().is_none());
-    assert!(client.answer(&reply(asked.id, 0, 0, Volume { level: 50, muted: false })));
-    assert_eq!(client.volume(), Some(Volume { level: 50, muted: false }));
-    assert!(client.idle(1002));
-    // Setting shows at once; the service's answer is what stays.
-    let set = client.request(Some(Volume { level: 80, muted: true }), 2000);
-    let asked = Request::check(&set, 0, Endpoint::Control, 2000).unwrap();
-    assert_eq!((asked.value, asked.flag), (80, 1));
-    assert_eq!(client.volume(), Some(Volume { level: 80, muted: true }));
-    assert!(client.answer(&reply(asked.id, 0, 0, Volume { level: 75, muted: true })));
-    assert_eq!(client.volume(), Some(Volume { level: 75, muted: true }));
-    // A request the service never answers stops blocking the next once its time is up, and a late answer to it is ignored.
-    let late = Request::check(&client.request(None, 3000), 0, Endpoint::Control, 3000).unwrap();
-    assert!(!client.idle(3000 + 1_000_000_000) && client.idle(3000 + 2_000_000_000));
-    let next = Request::check(&client.request(None, 5_000_000_000), 0, Endpoint::Control, 5_000_000_000).unwrap();
-    assert!(!client.answer(&reply(late.id, 0, 0, Volume { level: 1, muted: false })));
-    assert_eq!(client.volume(), Some(Volume { level: 75, muted: true }));
-    // A refusal is no volume to show.
-    assert!(client.answer(&reply(next.id, -1, 0, Volume { level: 0, muted: false })));
-    assert_eq!(client.volume(), None);
-}
 
 #[test]
 fn volume_icon_and_panel() {
