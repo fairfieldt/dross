@@ -213,6 +213,8 @@ late = ["service apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple
 [features.system-disk]
 # tailscaled's node keys too (/var/lib/tailscale leads here), so the tailnet needs no data disk.
 tailscale-state = "/system/tailscale"
+# The machine's SSH host key, kept with what keeps it reachable.
+ssh-keys = "/system/ssh"
 # settingsd's `settings` store too, so preferences need no data disk.
 settings-store = "system"
 channels = ["channel sysdisk", "channel sysfiles", "channel sysready", "channel sysadmin", "mount sysroot /system"]

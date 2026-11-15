@@ -3,8 +3,8 @@
 root is on its disk (desktop_graph.linux_root, at /disk/linux).
 
 Inputs come from `unix/build.py --arch aarch64` (the pinned BusyBox and Dropbear, both static). The image holds no
-secret. The phone makes its own host key on its first SSH connection and keeps it on its disk, where the root's
-/etc/dropbear leads (desktop_graph.ssh_hostkey). Root logs in with the key the Mac keeps for that phone in
+secret. The phone makes its own host key on its first SSH connection and keeps it on its disk (desktop_graph.ssh_root,
+desktop/oscar/ssh-keys.sh). Root logs in with the key the Mac keeps for that phone in
 ~/.config/dross/oneplus-6{,t}/ (phone/shell_image.py --authorized-key): only its public half is in the image.
 Dropbear listens on port 22 of every address the phone has. /usr/bin/kmsg prints the kernel log, so a host can read it
 over SSH (ship.py --restart waits there for init to start a shipped service). Prints the archive it wrote.
@@ -101,15 +101,12 @@ def stage(unix, out, authorized_key=None, check_keys=False):
             data('etc/phone-sshd.sh', SSHD.encode())
             data('etc/phone-ssh-check.sh', CHECK.encode())
         else:
-            if authorized_key is not None:
-                data('root/.ssh/authorized_keys', Path(authorized_key).read_bytes(), 0o600)
-            # The phone's own host key: Dropbear's -R makes it in /etc/dropbear, which is a folder on its disk.
-            kind, folder = desktop_graph.ssh_hostkey('phone')
-            if kind != 'device':
-                raise ValueError(f'the phone\'s host key is {kind}, not its own')
-            info = tarfile.TarInfo('etc/dropbear')
-            info.type, info.linkname, info.mode = tarfile.SYMTYPE, folder, 0o777
-            archive.addfile(info)
+            # The phone's own host key, kept on its disk, and root's key (desktop_graph.ssh_root).
+            def link(name, target):
+                info = tarfile.TarInfo(name)
+                info.type, info.linkname, info.mode = tarfile.SYMTYPE, target, 0o777
+                archive.addfile(info)
+            desktop_graph.ssh_root(data, link, Path(authorized_key).read_bytes() if authorized_key else None)
         data('usr/share/licenses/busybox/LICENSE', (busybox / 'LICENSE').read_bytes())
         data('usr/share/licenses/dropbear/LICENSE', (dropbear / 'LICENSE').read_bytes())
         for path in (busybox / 'busybox.links').read_text().splitlines():

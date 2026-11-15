@@ -1,8 +1,6 @@
 # Mac Pro 6,1 (indite): what this platform adds to the one desktop graph (desktop/tools/desktop_graph.py). Only devices
 # and their services; the desktop itself is the graph's. deck/build-desktop.py fills {NAME}.
 arch = "x86_64"
-# deck/build-desktop.py's --host-key is Dropbear's own.
-ssh-hostkey = "dropbear:/etc/dropbear/hostkey"
 
 # Two D700s: gpud on the first (02:00.0) for compute, on the second (06:00.0) for the display and the desktop.
 [gpu]

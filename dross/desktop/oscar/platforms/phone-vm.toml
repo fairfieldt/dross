@@ -1,8 +1,6 @@
 # A phone's touch session on QEMU virt (aarch64/phone.py), at a phone's geometry, with the phone's catalog: what it
 # adds to the one desktop graph (desktop/tools/desktop_graph.py). aarch64/phone.py fills {NAME}.
 arch = "aarch64"
-# Its SSH host key is its own: Dropbear makes it on the first connection, on the data disk, and keeps it.
-ssh-hostkey = "device:/disk/.ssh"
 # The network may never come, as on a phone without a host: nothing waits for it.
 network-optional = true
 

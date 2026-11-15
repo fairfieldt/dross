@@ -1,8 +1,6 @@
 # Steam Deck LCD: what this platform adds to the one desktop graph (desktop/tools/desktop_graph.py). Only devices and
 # their services; the desktop itself is the graph's. deck/build-desktop.py fills {NAME}.
 arch = "x86_64"
-# deck/build-desktop.py's --host-key is Dropbear's own.
-ssh-hostkey = "dropbear:/etc/dropbear/hostkey"
 
 # gpud drives the GPU and the display; each client gets a channel of its own.
 [gpu]

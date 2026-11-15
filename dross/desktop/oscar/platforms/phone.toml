@@ -1,8 +1,6 @@
 # OnePlus 6 and 6T (phone/shell_image.py): what the phone adds to the one desktop graph (desktop/tools/desktop_graph.py).
 # Only devices and their services; the desktop itself is the graph's. phone/shell_image.py fills {NAME}.
 arch = "aarch64"
-# Its SSH host key is its own: Dropbear makes it on the first connection, on the data disk, and keeps it.
-ssh-hostkey = "device:/disk/.ssh"
 # ufsd owns UFS and serves the `userdata` partition as the broker service block/userdata; fsd reaches it through a
 # view of its own, so a restarted fsd, or fsd after a restarted ufsd, connects again.
 disk = "@diskview=disk-view %block-service=block/userdata"

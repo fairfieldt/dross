@@ -62,6 +62,7 @@ PANEL = {'enchilada': {'size': (1080, 2280), 'cutout': (330, 126)},
 SCALE = 3
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import ship  # noqa: E402
+import machine_keys  # noqa: E402
 import browser_input  # noqa: E402
 APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('phone')
 # What cargo builds: the apps' programs and helpers the image carries. The browser and its supervisor are too big for
@@ -154,19 +155,6 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-# The key root logs in with on each phone, which the Mac keeps across images.
-KEYS = {'enchilada': Path.home() / '.config/dross/oneplus-6', 'fajita': Path.home() / '.config/dross/oneplus-6t'}
-
-
-def client_key(board):
-    """The public key root logs in with on this phone (KEYS), made with its private half the first time."""
-    key = KEYS[board] / 'phone-client'
-    if not key.exists():
-        key.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', f'dross-{board}-root', '-f', str(key)], check=True)
-    return key.with_suffix('.pub')
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--stock', type=Path, required=True, help='stock appended DTB')
@@ -218,7 +206,7 @@ def main():
     board = enchilada_dtb.board(fdt.parse(inputs['mainline'].read_bytes()))
     if board not in PANEL:
         p.error(f"no touch shell for {board}: qcom-touchd knows the 6's and 6T's sensors only")
-    inputs['authorized-key'] = (a.authorized_key or client_key(board)).resolve()
+    inputs['authorized-key'] = (a.authorized_key or machine_keys.public(board)).resolve()
     git = lambda *c: subprocess.check_output(['git', *c], cwd=REPO, text=True).strip()
     head, clean = git('rev-parse', 'HEAD'), git('status', '--porcelain') == ''
     out.mkdir(parents=True)

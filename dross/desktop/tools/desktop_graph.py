@@ -46,7 +46,7 @@ LINES = ('channels', 'drivers', 'disks', 'services', 'late', 'after-session', 'e
 # `requires` enables other groups with this one; `add.PROGRAM` appends words to the line that starts PROGRAM.
 # `tailscale-state`: where tailscaled keeps the node's keys, if not the data disk (TAILSCALE_STATE).
 # `settings-store`: a system disk's fsd keeps settingsd's private `settings` store, so the data disk's doesn't.
-KEYS = set(WORDS) | set(LINES) | {'requires', 'add', 'tailscale-state', 'settings-store'}
+KEYS = set(WORDS) | set(LINES) | {'requires', 'add', 'tailscale-state', 'settings-store', 'ssh-keys'}
 # settingsd's private store on the data disk, beside the user's files and hidden from them, where no system disk keeps it.
 SETTINGS_ROOT = '/settings'
 TAILSCALE_STATE = '/disk/.tailscale'
@@ -184,13 +184,26 @@ def browser_words():
     return ' '.join(words)
 
 
-def ssh_hostkey(name):
-    """The platform's SSH host key (`ssh-hostkey`): its kind (openssh, dropbear or device) and path. A `device` key's
-    folder is where the root's /etc/dropbear leads (phone/stage_unix.py), on the machine's own disk."""
-    kind, path = platform_data(name).get('ssh-hostkey', 'openssh:/etc/test-hostkey').split(':', 1)
-    if kind not in ('openssh', 'dropbear', 'device'):
-        raise ValueError(f'{name}: ssh-hostkey {kind}:{path}')
-    return kind, path
+# SSH: every machine's host key is its own. Dropbear makes one (-R) on its first connection in SSH_RAM, where the
+# root's /etc/dropbear leads, so SSH needs no disk; once the disks are there, desktop/oscar/ssh-keys.sh puts the key
+# the machine keeps (`ssh-keys`, a feature group's, default on the data disk) in its place, or keeps the new one there.
+# The root authorizes the one key the Mac keeps for the machine (machine_keys.py). An image holds no secret.
+SSH_RAM = '/tmp/ssh'
+SSH_KEYS = '/disk/.ssh'
+
+
+def ssh_root(add, link, authorized_key):
+    """What a desktop's root holds for SSH, through its builder's `add(path, bytes, mode)` and `link(path, target)`:
+    /etc/dropbear leading to SSH_RAM, the script that keeps the host key, and root's authorized key (bytes, or None
+    for no login)."""
+    link('etc/dropbear', SSH_RAM)
+    add('etc/ssh-keys.sh', (app_catalog.DESKTOP / 'oscar/ssh-keys.sh').read_bytes(), 0o644)
+    if authorized_key is not None:
+        add('root/.ssh/authorized_keys', authorized_key, 0o600)
+
+
+# What the Unix side's base root holds for unix/test.py's own SSH checks, which no desktop root carries.
+TEST_KEYS = {'etc/test-hostkey', 'etc/test-client', 'etc/test-stranger', 'root/.ssh/authorized_keys'}
 
 
 def platform_data(name):
@@ -198,7 +211,7 @@ def platform_data(name):
     if not path.is_file():
         raise ValueError(f'{name}: no desktop/oscar/platforms/{name}.toml')
     data = tomllib.loads(path.read_text())
-    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey', 'boot-staging', 'disk', 'network-optional'}
+    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'boot-staging', 'disk', 'network-optional'}
     unknown |= {f'gpu.{key}' for key in set(data.get('gpu', {})) - GPU_KEYS}
     for group in [data.get('base', {}), *data.get('features', {}).values()]:
         unknown |= set(group) - KEYS
@@ -352,7 +365,7 @@ LINUX_ROOT_DIR = '/disk/linux'
 LINUX_ROOT_SCRIPT = 'etc/linux-root.sh'
 
 
-def linux_root(archive, name, arch, out):
+def linux_root(archive, name, arch, out, authorized_key=None):
     """Writes the desktop's Linux root, the same for every platform, into `archive` (an open tarfile): the Unix side's
     base root (unix/build.py: BusyBox, Dropbear, musl's loader and its libc names), the catalog's command-line tools in
     place of the base's at those places, the desktop's own scripts and programs (open, close, SSH's loop, logd,
@@ -371,7 +384,7 @@ def linux_root(archive, name, arch, out):
         musl = root.extractfile(loader).read()
         for member in root:
             member.name = member.name.removeprefix('./')
-            if member.name not in replaced:
+            if member.name not in replaced and member.name not in TEST_KEYS:
                 archive.addfile(member, root.extractfile(member) if member.isfile() else None)
     app_catalog.add_tools(archive, name, tools)
 
@@ -395,6 +408,10 @@ def linux_root(archive, name, arch, out):
         add(path, Path(built).read_bytes(), 0o755)
     for alias in ['libc.so', f'libc.musl-{arch}.so.1']:
         link('lib/' + alias, '/' + loader)
+    # SSH with the machine's own host key, and root's key, `authorized_key` (bytes): none for a root kept on a disk,
+    # whose boot root has them.
+    if authorized_key is not None:
+        ssh_root(add, link, authorized_key)
     # The apps' data from this tree, which init copies into the user's files the first time (Doom's IWAD), and
     # Freedoom's notices.
     for path, data in user_data(name).items():
@@ -468,7 +485,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
     # Tailscale's state is on the data disk, which must then be writable, or on a system disk of the platform's own.
     state = next((group['tailscale-state'] for group in reversed(selected) if 'tailscale-state' in group), TAILSCALE_STATE)
     tailscale = tailscale and (bool(writable) or state != TAILSCALE_STATE)
-    key_kind, key_path = ssh_hostkey(name)
+    ssh_keys = next((group['ssh-keys'] for group in reversed(selected) if 'ssh-keys' in group), SSH_KEYS)
     conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel fsready', 'channel netready',
             'channel netadmin', *(['channel tray', 'channel trayview'] if tray else []), 'channel settings', 'channel settingsadmin',
             'channel settingsview', 'channel resourcesadmin', *lines(selected, 'channels', values),
@@ -490,15 +507,10 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
                    words(selected, 'netd', values)),
             # SSH first, on every image: a root shell needs no data disk, so a disk that fails is one command to look
             # at. Dropbear is a service: init starts it again when it exits, as it does when it can't listen yet (no
-            # network). Its host key (`ssh-hostkey`) is an OpenSSH one in the root (`openssh:PATH`, the default)
-            # converted for it, or Dropbear's own (`dropbear:PATH`), or the machine's own (`device:FOLDER`): made on
-            # its first connection in FOLDER on its disk, where the root's /etc/dropbear leads, and kept there.
-            *([f'check /usr/sbin/dropbearconvert 0 openssh dropbear {key_path} /tmp/hostkey'] if key_kind == 'openssh' else []),
-            joined('service /usr/sbin/dropbear %unix=1 -F -s -p 22',
-                   '-R' if key_kind == 'device' else f'-r {"/tmp/hostkey" if key_kind == "openssh" else key_path}'),
+            # network). It makes the machine's host key in SSH_RAM on its first connection (ssh_root).
+            f'check /bin/busybox 0 mkdir -p {SSH_RAM}',
+            'service /usr/sbin/dropbear %unix=1 -F -s -p 22 -R',
             READY,
-            # The machine's own host key's folder, once its disk is there.
-            *([f'check /bin/busybox 0 mkdir -p {key_path}'] if key_kind == 'device' and writable else []),
             # The folder ship.py writes programs and the app list to; the launcher's shipped build is read from it.
             *([f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}'] if writable else []),
             # The apps' data the user's files lack (USER_DATA), in the background; nothing there is overwritten.
@@ -510,6 +522,9 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
             # The kernel log kept on the data disk across resets; init restarts it (a Unix program as a service).
             *([f'service /usr/bin/logd %unix=1 /disk{LOG_ROOT}'] if writable else []),
             *lines(selected, 'services', values),
+            # The machine's own host key, kept on its disk (a system disk's, waited for among the services), in place
+            # of the one Dropbear made in RAM, or kept there the first time.
+            *([f'start /bin/busybox sh /etc/ssh-keys.sh {SSH_RAM} {ssh_keys}'] if not read_only else []),
             # What follows may want the network; without one it goes on, and says so. A machine with no cable most
             # of the time (a phone) doesn't wait for one at all.
             *([] if data.get('network-optional') else ['wait netready 30000'])]
