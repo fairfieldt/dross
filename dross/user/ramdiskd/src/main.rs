@@ -27,6 +27,13 @@ fn run(boot: &Bootstrap) -> Result<(), Error> {
     let mut request = [0u8; 16];
     loop {
         let (length, _) = sys::channel_read(channel, &mut request, &mut [], FOREVER)?;
+        // A new run of the client (fsd after a crash): answer RESET after what came before it, and send the window
+        // again with its next INFO.
+        if let Some(nonce) = dross_rt::protocol::block::reset_nonce(&request[..length]) {
+            shared = false;
+            sys::channel_write(channel, &dross_rt::protocol::block::reset_reply(nonce), &[])?;
+            continue;
+        }
         let reply = serve(disk, window, &request[..length]);
         let (bytes, n) = reply.encode();
         if matches!(reply, Reply::Info { .. }) && !shared {

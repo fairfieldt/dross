@@ -1906,6 +1906,35 @@ fn main(boot: Handle) -> i32 {
     }
 }
 
+/// RESET on an init-wired block channel an earlier run used: the answers owed to that run are read and dropped, until
+/// the provider's answer to this one. Ok with how many were dropped; Err says why the disk can't be used.
+fn reset_block(block: Handle, run: &Service) -> Result<u32, &'static str> {
+    use dross_rt::protocol::block::{is_reset_reply, reset_request};
+    let nonce = sys::clock() ^ run.generation(0);
+    sys::channel_write(block, &reset_request(nonce), &[]).map_err(|_| "its provider's channel has gone")?;
+    // The provider answers what is queued first, each in its usual time: a large write's turn is well under this.
+    let deadline = sys::after_ms(15_000);
+    let mut dropped = 0;
+    loop {
+        let mut reply = [0u8; 32];
+        let mut handles = [Handle(0); 4];
+        match sys::channel_read(block, &mut reply, &mut handles, deadline) {
+            Ok((n, nh)) => {
+                // A window sent to the dead run's INFO goes with its answer.
+                for &h in &handles[..nh] {
+                    let _ = sys::close(h);
+                }
+                if is_reset_reply(&reply[..n], nonce) {
+                    return Ok(dropped);
+                }
+                dropped += 1;
+            }
+            Err(dross_rt::Error::TimedOut) => return Err("its provider didn't answer RESET (a build without it?)"),
+            Err(_) => return Err("its provider's channel has gone"),
+        }
+    }
+}
+
 /// Serves the disk until the machine's end (UNMOUNT) or init's stop. Err: this run can't serve it.
 fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &mut bool) -> Result<i32, ()> {
     // A run after the first: the one before it may have died with work half done.
@@ -1914,12 +1943,19 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
     let owned_block = wired.is_none();
     let (block, mut provider) = match wired {
         // init gives every run its own handle on one channel. A run before this one that ended without handing on
-        // the window may have left a request whose answer is still to come, and a provider sends its window only
-        // once: nothing this run sent or read there could be trusted, so it leaves the disk alone.
-        Some(_) if resumed && kept.as_ref().is_none_or(|k| k.window.is_none()) => {
-            println!("disk: the run before this one ended without a handoff; its provider can't serve a new run on init's channel, so the disk is left alone until the machine restarts");
-            return Err(());
-        }
+        // the window may have left requests queued or answers unread, and a provider sends its window only once.
+        // RESET (dross_rt::protocol::block): the provider answers all of that first, then this run's RESET, and
+        // sends the window again with the next INFO. A provider that doesn't know RESET leaves the disk alone.
+        Some(block) if resumed && kept.as_ref().is_none_or(|k| k.window.is_none()) => match reset_block(block, run) {
+            Ok(dropped) => {
+                println!("disk: the run before this one ended without a handoff; its provider settled {dropped} answer(s) owed to it and starts this run afresh");
+                (Some(block), None)
+            }
+            Err(why) => {
+                println!("disk: the run before this one ended without a handoff, and {why}: the disk is left alone until the machine restarts");
+                return Err(());
+            }
+        },
         Some(block) => (Some(block), None),
         // The broker gives every connection a channel of its own: the run before's went with it, unless it handed
         // this one on.
