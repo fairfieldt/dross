@@ -69,6 +69,32 @@ pub fn device_translation_invalidate(scope: u64) -> Result<(), dross_abi::Error>
     #[cfg(not(target_arch = "aarch64"))]
     { let _ = scope; Err(dross_abi::Error::NotSupported) }
 }
+/// Just before a CPU halts in the idle loop, for platform CPU performance states: a counter tick by which the CPU
+/// must wake again, if the platform needs one.
+pub fn cpu_idle_enter() -> Option<u64> {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::cpufreq::idle_enter();
+    #[cfg(not(target_arch = "aarch64"))]
+    None
+}
+/// Just after a CPU wakes in the idle loop, before it takes the interrupt that woke it.
+pub fn cpu_idle_exit() {
+    #[cfg(target_arch = "aarch64")]
+    crate::board::cpufreq::idle_exit();
+}
+/// From the scheduler's timer interrupt, for platform CPU performance states.
+pub fn cpu_tick() {
+    #[cfg(target_arch = "aarch64")]
+    crate::board::cpufreq::tick();
+}
+/// While a CPU runs a thread: a counter tick by which the timer must interrupt it, for platform CPU performance
+/// states, if the platform needs one.
+pub fn cpu_tick_due() -> Option<u64> {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::cpufreq::tick_due();
+    #[cfg(not(target_arch = "aarch64"))]
+    None
+}
 /// Monotonic counter ticks. Units are converted by `time`, never assumed to be CPU cycles.
 pub fn ticks() -> u64 {
     #[cfg(target_arch = "x86_64")]
