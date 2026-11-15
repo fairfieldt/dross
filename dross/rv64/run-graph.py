@@ -136,6 +136,8 @@ def main():
                     print(f'STEP PASS: {waiting[0]}', flush=True)
                     waiting, settled = None, now + a.settle
                 if waiting and now >= waiting[3]:
+                    if a.screenshot:
+                        qmp(monitor, 'screendump', filename=str(a.screenshot.resolve()))
                     raise SystemExit(f'FAIL: step {waiting[0]} gave no {waiting[1]!r}; see {a.log}')
                 if settled and now >= settled and not waiting:
                     if steps:
