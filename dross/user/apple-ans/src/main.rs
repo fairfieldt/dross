@@ -328,10 +328,15 @@ fn run(boot: &Bootstrap) -> (i32, String) {
         Err(error) => return fail("notification", error),
     };
     let memory = |buffer: &DmaBuffer| Memory { cpu: buffer.ptr as *mut u8, bus: buffer.iova, bytes: buffer.len };
-    let nvme_irq = bind(boot, "irq", quiet, NVME_BIT);
-    let mailbox_irq = bind(boot, "mailbox-irq", quiet, MAILBOX_BIT);
-    println!("ans: completions {}, RTKit messages {}", if nvme_irq.is_some() { "by interrupt" } else { "polled" },
-        if mailbox_irq.is_some() { "by interrupt" } else { "polled" });
+    // The interrupts are bound once the coprocessor runs (as #294 did, which booted; #296 bound them before its boot
+    // and never came up, cause not yet known).
+    let interrupts = || {
+        let nvme_irq = bind(boot, "irq", quiet, NVME_BIT);
+        let mailbox_irq = bind(boot, "mailbox-irq", quiet, MAILBOX_BIT);
+        println!("ans: completions {}, RTKit messages {}", if nvme_irq.is_some() { "by interrupt" } else { "polled" },
+            if mailbox_irq.is_some() { "by interrupt" } else { "polled" });
+        (nvme_irq, mailbox_irq)
+    };
     let mut client_memory: Vec<(u64, Handle, u64, usize)> = Vec::new();
     let (mut controller, control, window, mut taken_clients) = if run.start() > 1 {
         // A restart: the last run left the coprocessor and controller running and handed both over. Neither is
@@ -344,6 +349,7 @@ fn run(boot: &Bootstrap) -> (i32, String) {
         let sart = Sart::new(&window_view);
         let allowed = Allowed { authority, sart, window: Window { at: sart_at }, kept: Vec::new() };
         RTKIT_BUFFERS.with(|kept| kept.extend(rtkit.iter().map(|b| (b.mem, b.iova, b.len))));
+        let (nvme_irq, mailbox_irq) = interrupts();
         let Some(rt) = Rtkit::resume_owned(mailbox, Some(Box::new(allowed)), (0, 0), reader.as_mut().unwrap(), |iova, len| {
             rtkit.iter().position(|b| b.iova == iova && b.len == len).map(|at| rtkit.remove(at))
         }) else {
@@ -384,10 +390,13 @@ fn run(boot: &Bootstrap) -> (i32, String) {
             (Ok(control), Ok(window)) => (control, window),
             (Err(error), _) | (_, Err(error)) => return fail("DMA memory", error),
         };
+        let (nvme_irq, mailbox_irq) = interrupts();
         // SAFETY: both buffers stay mapped and pinned for the program's life; nothing else writes `control`.
         let mut controller = unsafe { Controller::new_apple(Ans { nvme, rt, quiet, nvme_irq, mailbox_irq }, memory(&control), memory(&window)) };
         if let Err(error) = controller.start() {
-            return (1, format!("ans: controller start: {error:?}"));
+            // As at exit: the coprocessor is not left running for a run that won't know it.
+            let (_, line) = shut_down(&mut controller, coprocessor);
+            return (1, format!("ans: controller start: {error:?}; {line}"));
         }
         (controller, control, window, Vec::new())
     };
@@ -397,7 +406,7 @@ fn run(boot: &Bootstrap) -> (i32, String) {
         id.blocks, id.block_bytes, id.most_blocks, if id.volatile_cache { "write cache" } else { "no write cache" });
     let mut code = 1;
     let mut stopping = false;
-    let mut line = if boot.value("check") == Some("1") {
+    let line = if boot.value("check") == Some("1") {
         match check(&mut controller) {
             Ok(line) => { code = 0; line }
             Err(line) => line,
@@ -424,6 +433,17 @@ fn run(boot: &Bootstrap) -> (i32, String) {
     if stopping && hand_over(&run, &controller, &control, &window, &client_memory) {
         return (0, format!("{line}; the running controller handed over"));
     }
+    let (clean, stopped) = shut_down(&mut controller, coprocessor);
+    if !clean {
+        code = 1;
+    }
+    (code, format!("{line}; {stopped}"))
+}
+
+/// The controller shut down, the coprocessor quiesced, put to sleep and halted, as at exit. The SART entries stay:
+/// buffers are pinned until reboot and a sleeping coprocessor still holds their addresses. (A coprocessor halted
+/// here doesn't start again within this boot: #293.) True if all of it was clean, and the line for the log.
+fn shut_down(controller: &mut Controller<Ans>, coprocessor: u64) -> (bool, String) {
     let stopped = controller.stop();
     let rt = &mut controller.hw.rt;
     rt.send(0, (0xb << 52) | POWER_QUIESCED as u64);
@@ -433,13 +453,8 @@ fn run(boot: &Bootstrap) -> (i32, String) {
     let slept = quiesced.and_then(|()| wait_power(rt, "IOP sleep", POWER_QUIESCED, POWER_SLEEP, 2_000));
     io::write32(coprocessor + CPU_CONTROL, 0);
     io::device_fence();
-    line = format!("{line}; stopped clean={} quiescent={} tcb_failures={} sleep={}", stopped.clean as u8,
-        stopped.quiescent as u8, controller.tcb_failures, slept.as_ref().map_or_else(|e| e.as_str(), |()| "ok"));
-    if !stopped.clean || slept.is_err() {
-        code = 1;
-    }
-    // The SART entries stay: buffers are pinned until reboot and a sleeping coprocessor still holds their addresses.
-    (code, line)
+    (stopped.clean && slept.is_ok(), format!("stopped clean={} quiescent={} tcb_failures={} sleep={}", stopped.clean as u8,
+        stopped.quiescent as u8, controller.tcb_failures, slept.as_ref().map_or_else(|e| e.as_str(), |()| "ok")))
 }
 
 /// One client: its channel, the partition it may reach, and the window it sees. The first client's window is the
