@@ -1023,6 +1023,21 @@ pub(super) fn initctl(p: &Process, flags: u32) -> Result<Arc<File>, Errno> {
     }
 }
 
+/// `/dev/storage-survey`: ufsd's GPT survey of every logical unit (user/ufsd/src/phone.rs), for root only (EACCES
+/// otherwise; ENOENT where init gave unixd no storage view). The open file is one connection, a message a read or write.
+pub(super) fn storage_survey(p: &Process, flags: u32) -> Result<Arc<File>, Errno> {
+    if super::unix::state(p).credentials.lock().uid[1] != 0 {
+        return Err(EACCES);
+    }
+    let handle = crate::qemu::storage_connect("storage/survey", dross_rt::protocol::schema::PROTOCOL_STORAGE_SURVEY).ok_or(ENOENT)?;
+    match crate::object::Object::adopt(handle) {
+        Ok(crate::object::Object::Channel(end)) => {
+            Ok(File::new(Kind::Channel(Arc::new(super::unix::channel::Stream::new(end))), flags & !O_CLOEXEC))
+        }
+        _ => Err(EIO),
+    }
+}
+
 /// `/dev/open/NAME` and `/dev/close/NAME`: the shell's `open NAME` and `close NAME`. The user's session starts the
 /// app as a click would, or closes it as its windows' close button does; the open file is an empty one.
 /// `/dev/open/NAME/ARGUMENT` is `open NAME ARGUMENT`: everything after the name, slashes and all (the path reaches
