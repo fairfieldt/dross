@@ -10,8 +10,14 @@ name = "rv-storage"
 path = "src/main.rs"
 test = false
 bench = false
+[features]
+# The programs' runtime. Host tests run without it (`cargo test -p rv-storage --no-default-features`), so the block
+# server's tests link dross-rt without a second panic handler.
+default = ["native"]
+native = ["dross-rt/runtime"]
+
 [dependencies]
-dross-rt = { path = "../rt", features = ["runtime"] }
+dross-rt = { path = "../rt", default-features = false }
 dross-abi = { path = "../../abi" }
 
 [[bin]]

@@ -1,6 +1,12 @@
 //! virtiod: drives QEMU virt's virtio-mmio devices, as usbd drives a USB controller's: a block device for fsd, Ethernet
 //! for netd, the display and the seat. QEMU's transports share 4 KiB pages, so they can't be delegated to separate
 //! programs anyway. Each device class has a thread. Devices are coherent; DMA is the explicit physical-DMA grant.
+//!
+//! As an init `service` line (DRIVER-RESTART.md), virtiod serves disks only, with the same grants as a native line and
+//! `@disk=` (and `@disk2=`); its network, display and seat stay on a native line, whose threads can't yet be stopped.
+//! Two virtiods share the transports safely: each touches only the devices it was given channels for. At init's stop
+//! each disk resets its device and reclaims its memory, and the next run serves under a new generation with a new
+//! window (block.rs).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -13,7 +19,7 @@ mod net;
 mod seat;
 use alloc::vec::Vec;
 use device::Device;
-use dross_rt::{Handle, bootstrap::Bootstrap, println, sys, thread};
+use dross_rt::{Handle, bootstrap::Bootstrap, println, service::{STOP, Service}, sys, thread};
 dross_rt::main!(main);
 
 const TRANSPORT_BYTES: u64 = 0x200;
@@ -39,16 +45,32 @@ fn main(boot: Handle) -> i32 {
         Ok(handle) => threads.push(handle),
         Err(error) => println!("virtiod: {name} thread: {error:?}"),
     };
+    let service = Service::from(&b);
+    let supervised = service.supervised();
     let (mut disk, mut ethernet, mut display) = (b.handle("disk"), b.handle("ethernet"), b.handle("display"));
     // A second network device, if there is one, as a second link; a second block device as a second disk.
     let mut ethernet2 = b.handle("ethernet2");
     let mut disk2 = b.handle("disk2");
+    let mut seat = b.handle("seat");
+    if supervised && [ethernet, ethernet2, display, seat].iter().any(Option::is_some) {
+        println!("virtiod: as a service it serves disks only; Ethernet, the display and the seat need a native line");
+        for channel in [ethernet.take(), ethernet2.take(), display.take(), seat.take()].into_iter().flatten() {
+            let _ = sys::close(channel);
+        }
+    }
+    // Each disk's thread stops at a message from main, which waits for init's stop.
+    let mut stops = Vec::new();
     for index in 0..count {
         let device = Device::new(mapped + index * TRANSPORT_BYTES, irq, first_irq + index as u32, dma);
         match device.id() {
             BLOCK => {
                 if let Some(channel) = disk.take().or_else(|| disk2.take()) {
-                    spawn("block", alloc::boxed::Box::new(move || block::run(device, channel)));
+                    let stop = supervised.then(sys::channel_create).and_then(Result::ok).map(|(ours, theirs)| {
+                        stops.push(ours);
+                        theirs
+                    });
+                    let run = service.start();
+                    spawn("block", alloc::boxed::Box::new(move || block::run(device, channel, run, stop)));
                 }
             }
             NET => {
@@ -75,11 +97,22 @@ fn main(boot: Handle) -> i32 {
     for channel in [ethernet, ethernet2].into_iter().flatten() {
         let _ = sys::close(channel);
     }
-    if let Some(seat) = b.handle("seat").filter(|_| !inputs.is_empty()) {
+    if let Some(seat) = seat.take().filter(|_| !inputs.is_empty()) {
         let (width, height) = (b.value_u64("width").unwrap_or(1024) as u32, b.value_u64("height").unwrap_or(768) as u32);
         spawn("input", alloc::boxed::Box::new(move || input::run(inputs, seat, width, height)));
     }
-    println!("virtiod: {} devices started", threads.len());
+    println!("virtiod: {} devices started, run {}", threads.len(), service.start());
+    if let Some(stop) = service.stop_channel() {
+        if let Ok(wake) = sys::notify_create() && sys::channel_bind(stop, wake, 1).is_ok() {
+            while !service.stop_requested() {
+                let _ = sys::notify_wait(wake, u64::MAX);
+            }
+            println!("virtiod: run {} stopping, as init asked", service.start());
+            for stop in &stops {
+                let _ = sys::channel_write(*stop, STOP, &[]);
+            }
+        }
+    }
     for thread in threads {
         let _ = sys::thread_wait(thread, u64::MAX);
     }
