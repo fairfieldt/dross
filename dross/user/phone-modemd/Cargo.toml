@@ -3,7 +3,7 @@ name = "phone-modemd"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
-description = "SDM845 UFS owner: serves the userdata disk, marks the boot slot good, and reads the modem's files for modemd"
+description = "SDM845 modem files for modemd: the firmware through ufsd's block/modem, sealed, and the NV snapshot from ufsd"
 
 [dependencies]
 dross-rt = { path = "../rt", default-features = false }

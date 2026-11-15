@@ -1,7 +1,7 @@
 //! oscar-webb3: a native program on dross. Bootstrap: `window`, `network` and `resolver` (the network service),
 //! `files` (a directory to save and attach files from, and to keep drafts and preferences under, in `.webb3/SERVER`, and pasted
-//! keys in `.webb3/servers.json`; without it they last as long as the program, and nothing can be saved), `key` (a memory object holding the device key), `ca` (one holding PEM certificates to trust, for TLS), fonts as
-//! `file/NAME`, values `proxy` (HOST:PORT of a SOCKS5 proxy to connect through), `webb3` (the server, HOST:PORT), `webb3-at` (with TLS, where to connect if not HOST; the server must
+//! keys in `.webb3/servers.json`; without it they last as long as the program, and nothing can be saved), `key` (a memory object holding the device key), `resources` (the resource
+//! service: the fonts, and the CA roots to trust, for TLS), values `proxy` (HOST:PORT of a SOCKS5 proxy to connect through), `webb3` (the server, HOST:PORT), `webb3-at` (with TLS, where to connect if not HOST; the server must
 //! still prove it is HOST), `epoch` (the time at boot, for checking certificates and saying how old things are), `open` (a
 //! task's number, to open once the list comes), `width`, `height`, `locale`.
 #![no_std]
@@ -300,14 +300,13 @@ fn boot_connection(b: &Bootstrap) -> Option<Connection> {
 /// TLS if the program was given certificates to trust. Certificates that can't be read mean no connections.
 fn connector(b: &Bootstrap, network: &NativeNetwork, connection: &Connection) -> Result<MaybeTls<Socks5<NativeNetwork>>, String> {
     let inner = Socks5 { inner: network.clone(), proxy: b.value("proxy").map(String::from) };
-    let Some(ca) = b.handle("ca") else {
+    let Some(roots) = oscar_resources::client::ca_roots(b) else {
         if connection.tls_only {
             return Err(String::from("no certificates"));
         }
         return Ok(MaybeTls::Plain(inner));
     };
-    let roots = read_text(ca).ok_or(String::from("no certificates"))?;
-    Ok(MaybeTls::Tls(TlsConnector { inner, config: oscar_tls::config(roots.as_bytes(), now)?, peer: connection.at.clone() }))
+    Ok(MaybeTls::Tls(TlsConnector { inner, config: oscar_tls::config(roots, now)?, peer: connection.at.clone() }))
 }
 
 /// A window's worth of client, for one server: what's kept for it, and the thread that talks to it.
@@ -321,7 +320,7 @@ fn begin(
     waker: Waker,
 ) -> Option<(Net, Receiver<News>)> {
     let boot = boot_connection(b);
-    let tls = b.handle("ca").is_some();
+    let tls = oscar_resources::client::ca_roots(b).is_some();
     let boot_address = boot.as_ref().map(|boot| origin_of(&boot.address, tls));
     let connection = match servers.current() {
         Some(server) => Some(Connection { address: server.host_port.clone(), key: server.key.clone(), at: None, tls_only: true }),

@@ -154,5 +154,28 @@ class Capacities(unittest.TestCase):
         self.assertTrue(checker.check(f'channel c {checker.limits()["CHANNEL_SENDERS"] + 1}\n'))
 
 
+
+class Unsupervised(unittest.TestCase):
+    """ARCHITECTURE.md §2.3: a graph's drivers and system services are `service` lines; a warning until Phase 7."""
+    def test_a_native_driver_is_named_with_its_group(self):
+        data = {'base': {'drivers': ['native usbd @x=y', 'service apple-smc @a=b']},
+                'features': {'wifi': {'drivers': ['native deck-wifi'], 'services': ['start ethd']}}}
+        warnings = checker.unsupervised(data, 'x.toml')
+        self.assertEqual(len(warnings), 3)
+        self.assertIn('x.toml [base.drivers]: native usbd', warnings[0])
+        self.assertIn('[features.wifi.drivers]: native deck-wifi', warnings[1])
+        self.assertIn('[features.wifi.services]: start ethd', warnings[2])
+
+    def test_session_roots_checks_and_other_groups_are_exempt(self):
+        data = {'base': {'drivers': ['native pcid', 'native serviced', 'check /bin/busybox 0 true',
+                                     'native-check x 0', 'native wifi-control-check @v=view'],
+                         'late': ['native oscar-session'], 'channels': ['channel a']}}
+        self.assertEqual(checker.unsupervised(data, 'x.toml'), [])
+
+    def test_every_platform_graph_parses(self):
+        # Warnings only: the count shrinks as Phases 2-6 convert drivers; it must never fail an image.
+        warnings = checker.graph_warnings()
+        self.assertTrue(all('should be a `service` line' in w for w in warnings))
+
 if __name__ == '__main__':
     unittest.main()

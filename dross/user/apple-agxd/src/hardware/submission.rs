@@ -253,7 +253,13 @@ pub(super) fn poll(
     };
     match h.engine.poll(job) {
         Ok(JobProgress::Pending) => Completion::Pending,
-        Ok(JobProgress::Complete(proof)) => Completion::Verified(proof),
+        Ok(JobProgress::Complete(proof)) => {
+            // A fault ended this job and the firmware recovered: its realm goes, the others carry on.
+            if proof.faulted && !h.faulted.contains(&realm) && h.faulted.try_reserve(1).is_ok() {
+                h.faulted.push(realm);
+            }
+            Completion::Verified(proof)
+        }
         Err(failure) => {
             let (error, _) = h.failure(failure);
             state.error = Some(error);

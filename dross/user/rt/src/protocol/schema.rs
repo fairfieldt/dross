@@ -162,6 +162,10 @@ pub const BLOCK_INFO: u32 = 0;
 pub const BLOCK_READ: u32 = 1;
 pub const BLOCK_WRITE: u32 = 2;
 pub const BLOCK_FLUSH: u32 = 3;
+pub const PROTOCOL_STORAGE_SURVEY: u32 = 0x59565253;
+pub const MAJOR_STORAGE_SURVEY: u16 = 1;
+pub const PROTOCOL_BOOT_SLOT: u32 = 0x544f4c53;
+pub const MAJOR_BOOT_SLOT: u16 = 1;
 pub const PROTOCOL_POWER: u32 = 0x5257504f;
 pub const MAJOR_POWER: u16 = 1;
 pub const POWER_DESCRIBE: u32 = 0;
@@ -175,4 +179,6 @@ pub const FILE_SHARED_REGION: u32 = 9;
 pub const FILE_RELEASE_SHARED: u32 = 10;
 pub const FILES_REMOVE_TREE: u32 = 9;
 pub const PROTOCOL_SETTINGS: u32 = 0x54544553;
+/// The read-only resource service (desktop/resources): `RSRC`.
+pub const PROTOCOL_RESOURCES: u32 = 0x43525352;
 pub const MAJOR_SETTINGS: u16 = 1;

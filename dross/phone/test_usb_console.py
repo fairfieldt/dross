@@ -100,7 +100,7 @@ class Test(unittest.TestCase):
 
         threading.Thread(target=phone, daemon=True).start()
         echo = io.StringIO()
-        status = usb_console.main(['--out', str(self.out), '--wait', '5', '--read', '5', '--poll', '0.01'],
+        status = usb_console.main(['--out', str(self.out), '--wait', '5', '--read', '5', '--poll', '0.01', '--rejoin', '0'],
                                   lister=lister, echo=echo)
         os.close(slave)
         self.assertEqual(status, 0)
@@ -110,6 +110,40 @@ class Test(unittest.TestCase):
         self.assertEqual(record['bytes'], len(lines))
         self.assertEqual([e['event'] for e in record['events']], ['device', 'port', 'opened', 'first text', 'closed'])
         self.assertIn(record['reason'], ['the device left', 'the port closed'])
+
+    def test_a_device_that_leaves_and_comes_back_is_read_on_into_the_same_file(self):
+        # dwc3d restarted on the phone: the port goes, the device is off the bus for a moment, then back with a new port.
+        first_master, first_slave = pty.openpty()
+        second_master, second_slave = pty.openpty()
+        state = {'phase': 0}
+
+        def lister():
+            return [tree(os.ttyname(first_slave)), tree()[:1], tree(os.ttyname(second_slave))][state['phase']]
+
+        def phone():
+            time.sleep(0.2)
+            os.write(first_master, b'run 1\n')
+            time.sleep(0.2)
+            state['phase'] = 1
+            os.close(first_master)
+            time.sleep(0.3)
+            state['phase'] = 2
+            time.sleep(0.3)
+            os.write(second_master, b'run 2\n')
+            time.sleep(0.3)
+            os.close(second_master)
+
+        threading.Thread(target=phone, daemon=True).start()
+        status = usb_console.main(['--out', str(self.out), '--wait', '5', '--read', '4', '--poll', '0.01', '--rejoin', '1'],
+                                  lister=lister, echo=io.StringIO())
+        os.close(first_slave)
+        os.close(second_slave)
+        self.assertEqual(status, 0)
+        self.assertEqual(self.out.read_bytes(), b'run 1\nrun 2\n')
+        record = self.record()
+        self.assertEqual(record['rejoins'], 1)
+        events = [e['event'] for e in record['events']]
+        self.assertEqual(events[:5], ['port', 'opened', 'first text', 'left', 'rejoined'])
 
     def test_text_sent_before_the_port_is_set_raw_is_kept(self):
         # The phone sends as soon as open() raises DTR, before the tool changes the line settings.

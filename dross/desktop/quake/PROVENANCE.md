@@ -24,10 +24,8 @@ The engine meets Oscar in `platform/` and `src/bin/oscar-quake/`, without a chan
 logo, menu pictures, a default configuration and entity fixes for some maps. It comes with upstream's GPL tree, and upstream
 doesn't list separate terms for it. It is the only art in this directory.
 
-No game data is here. `pak0.pak`, `pak1.pak` and music are the player's: the program looks for them in a directory it is
-given, and neither the build nor an image fetches or includes them.
+No game data is here. `pak0.pak`, `pak1.pak` and music are the player's: the program looks for them in the Quake folder
+the launcher grants it, and neither the build nor an image fetches or includes them.
 
-Built separately and not committed: Vulkan-Headers `vulkan-sdk-1.4.341.0` (Apache-2.0, fetched by `build-musl.sh` and checked
+Built separately and not committed: Vulkan-Headers `vulkan-sdk-1.4.341.0` (Apache-2.0, fetched by `build-native.py` and checked
 against its SHA-256), since vkQuake needs headers newer than any packaged here.
-
-`test-qemu.py` fetches Alpine's `mesa-vulkan-swrast` 26.1.6 for the test image alone, checked against its SHA-256.

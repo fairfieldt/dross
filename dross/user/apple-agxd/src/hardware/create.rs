@@ -16,7 +16,8 @@ pub(super) fn prepare(
     })?;
     // A host-only BO grant need not stall behind another renderer. VM/queue/
     // timestamp preparation is serialized against actual device operations.
-    if !matches!(recipe, Create::Bo { .. }) && (h.serial.is_some() || h.engine.exclusive_busy(None)) {
+    if !matches!(recipe, Create::Bo { .. }) && (h.serial.is_some() || h.engine.exclusive_busy(None))
+    {
         return Err(PrepareFailure {
             errno: -16,
             retained: None,

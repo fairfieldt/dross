@@ -33,7 +33,7 @@ adding that driver to an already-running editor-only desktop.
 
 ## Build
 
-Use the normal RV64 desktop prerequisites and `MESA`/`QUAKE_DATA` environment
+Use the normal RV64 desktop prerequisites and `MESA` environment
 from [build-desktop.py](build-desktop.py). In a checkout, retain the source ID and
 prepare the audited tools outside `target/`:
 

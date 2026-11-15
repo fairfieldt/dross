@@ -9,11 +9,12 @@ description = "TLS 1.3 between oscar-http and any Transport"
 # The random source on dross.
 native = ["dep:dross-rt", "dep:dross-abi", "oscar-http/native"]
 # The check program: native plus the runtime entry, heap and panic handler.
-check = ["native", "dross-rt/runtime"]
+check = ["native", "dross-rt/runtime", "dep:oscar-resources"]
 
 [dependencies]
 oscar-http = { path = "../http" }
 dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+oscar-resources = { path = "../resources", features = ["client"], optional = true }
 dross-abi = { path = "../../abi", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # ring's bare-metal random source calls the hook this crate registers, with sys::random behind it.

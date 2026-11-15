@@ -7,6 +7,10 @@ matching platform, service, driver, window protocol and app artifacts.
 [Native RV64 bring-up](rv64/README.md) covers QEMU and the hardware-tested HiFive Unmatched handoff.
 [AArch64 on QEMU virt](aarch64/README.md) covers the port with virtio devices.
 
+See [One architecture for every Dross platform](ARCHITECTURE.md) for the platform contract (what the kernel keeps,
+how devices are described, the standard device-class interfaces, restart and reconnect), the shared code, each
+platform's gaps and the migration plan.
+
 See [Stability plan and validation](STABILITY.md) for the test matrix, failure and
 retry checks, evidence format, and remaining milestones.
 
@@ -148,10 +152,10 @@ cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
 |---|---|---|
 | `qemu` | x86 QEMU: `DIR/esp`, for `PREBUILT=1 ./run-qemu.sh` after copying it to `target/esp` | `--init-conf FILE` |
 | `indite` | Mac Pro desktop, `DIR/DROSS.EFI`: the whole runtime with the pinned Mesa ([FULL-IMAGES.md](desktop/tools/FULL-IMAGES.md)); `--check` for the GPU checks on both D700s; `--check --bench --quake-data DIR` for the benchmark ([RUN-MANIFEST.md](stability/RUN-MANIFEST.md), Mac Pro benchmark) | `-- ` the arguments of `desktop/tools/build-mac-desktop.py` |
-| `deck` | Steam Deck desktop, `DIR/DROSS.EFI`, with the same pinned Mesa; `--check` for the GPU checks | `-- ` the arguments of `deck/build-desktop.py` |
-| `five` | HiFive Unmatched desktop: `DIR/kernel.Image`, `DIR/desktop.bundle`; builds Mesa r600 once per tree | `--quake-data DIR` (`pak0.pak`), `--test` (a seat on the serial console); `-- ` the arguments of `rv64/build-desktop.py`, including `--six-tools DIR` |
+| `deck` | Steam Deck desktop, `DIR/DROSS.EFI`, with the same pinned Mesa; `--check --quake-data DIR` for the GPU checks and Quake's timedemo (deck/README.md) | `-- ` the arguments of `deck/build-desktop.py` |
+| `five` | HiFive Unmatched desktop: `DIR/kernel.Image`, `DIR/desktop.bundle`; builds Mesa r600 once per tree | `--test` (a seat on the serial console); `-- ` the arguments of `rv64/build-desktop.py`, including `--six-tools DIR` |
 | `aarch64` | AArch64 QEMU virt or OnePlus 6T desktop | `-- ` the arguments of `aarch64/build-desktop.py` |
-| `hallow` | M2 MacBook Air desktop, `DIR/kernel.Image` and `DIR/desktop.bundle`: always the whole machine and the whole catalog (the GPU, Wi-Fi and Bluetooth, speaker audio, the microphones, the camera, the display service, the browser), with no option to leave a part out; builds Mesa once per tree, fetches the trackpad firmware and the pinned speakersafetyd source once, and builds the speaker safety model (`toolchain/speaker-safety/build-native.py`) | `--quake-data DIR`; `--browser ELF` (default `desktop/browser/target/m2/oscar-browser-window`) and `--browser-roots PEM` (default `/etc/ssl/cert.pem`); a missing one stops the build. `--gpu-check` runs `oscar-vkcheck` on the GPU at boot; `--quake-timedemo` makes Quake run `timedemo demo1` when it starts; `-- ` the arguments of `aarch64/apple/desktop.py` (`--address IP/PREFIX --gateway IP`, its storage options, `--dcp-settings SETTINGS`, and checks such as `--mic-check [MS]`, `--wifi-check`, `--camera-check`) |
+| `hallow` | M2 MacBook Air desktop, `DIR/kernel.Image` and `DIR/desktop.bundle`: always the whole machine and the whole catalog (the GPU, Wi-Fi and Bluetooth, speaker audio, the microphones, the camera, the display service, the browser), with no option to leave a part out; builds Mesa once per tree, fetches the trackpad firmware and the pinned speakersafetyd source once, and builds the speaker safety model (`toolchain/speaker-safety/build-native.py`) | `--quake-data DIR`; `--browser ELF` (default `desktop/browser/target/aarch64/oscar-browser-window`, where `desktop/browser/tools/build.py --arch aarch64` leaves it; every desktop takes it the same way); a missing one stops the build. `--gpu-check` runs `oscar-vkcheck` on the GPU at boot; `--quake-timedemo` makes Quake run `timedemo demo1` when it starts; `-- ` the arguments of `aarch64/apple/desktop.py` (`--address IP/PREFIX --gateway IP`, its storage options, `--dcp-settings SETTINGS`, and checks such as `--mic-check [MS]`, `--wifi-check`, `--camera-check`) |
 
 `--source SHA` names the tree's commit where it has no `.git`. `DIR` is new for each build and outside `target/`;
 it gets the artifacts, `build.log` and `image.json`, the source and each artifact's SHA-256, which

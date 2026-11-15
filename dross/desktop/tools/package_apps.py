@@ -16,8 +16,9 @@ ROOT = ship.dross
 DESKTOP = ship.desktop
 
 
-def build(out, source_sha, *, musl_libc=None, platform='deck'):
-    """Every program the catalog ships on `platform` (an x86_64 one), stripped, and its record in apps-manifest.json."""
+def build(out, source_sha, *, musl_libc=None, platform='deck', browser=None):
+    """Every program the catalog ships on `platform` (an x86_64 one), stripped, and its record in apps-manifest.json.
+    `browser` is the browser ELF the image takes as an input (browser_input.py)."""
     environment = dict(os.environ)
     if musl_libc is not None:
         loader = Path(musl_libc).resolve(strict=True)
@@ -27,7 +28,10 @@ def build(out, source_sha, *, musl_libc=None, platform='deck'):
     subprocess.run([DESKTOP / 'fonts/fetch.sh'], check=True, env=environment)
     subprocess.run([DESKTOP / 'doom/build-musl.sh'], check=True, env=environment)
     programs = {name: ship.built(name, recipe, directory, env=environment)
-                for name, (recipe, directory) in ship.PROGRAMS.items()}
+                for name, (recipe, directory) in ship.PROGRAMS.items() if name not in ship.BUILT_OUTSIDE}
+    if browser is None:
+        raise ValueError('every image carries the browser: pass the input (browser_input.py)')
+    programs['oscar-browser-window'] = ship.stripped(Path(browser).read_bytes(), env=environment)
     record = app_catalog.record(platform, programs, source_sha, ship.protocol_version())
     directory = out / 'programs'
     directory.mkdir(parents=True, exist_ok=True)
@@ -58,10 +62,8 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=N
         shutil.rmtree(tree)
     for name in ['home', 'src']:
         (tree / name).mkdir(parents=True, exist_ok=True)
-    if quake:
-        if not (quake / 'id1/pak0.pak').is_file():
-            raise ValueError('Quake data must contain id1/pak0.pak')
-        shutil.copytree(quake, tree / 'quake')
+    if quake and not (quake / 'id1/pak0.pak').is_file():
+        raise ValueError('Quake data must contain id1/pak0.pak')
     app_catalog.install_data(platform, tree / 'home', {'quake-data': quake / 'id1'} if quake else {})
     if source:
         shutil.copytree(source, tree / 'src', dirs_exist_ok=True,
@@ -97,15 +99,20 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=N
     return tree
 
 
-def add_root_assets(archive, packed_fonts=False):
-    """The runtime's own pinned fonts, spelling data, CA and freely distributable Doom data. A desktop's fonts are one
-    pack (desktop_graph.fonts_pack); other images' sessions are given them one by one (font_grants)."""
+def add_root_assets(archive, packed_fonts=False, platform=None):
+    """The runtime's own pinned fonts and freely distributable Doom data. A desktop's fonts are one pack
+    (desktop_graph.fonts_pack), beside the resource service's other files (desktop_graph.resources_pack) and the
+    `platform`'s apps' data for its user's files (desktop_graph.user_data); other images' sessions are given the fonts
+    one by one (font_grants)."""
     if packed_fonts:
         import desktop_graph
-        fonts = desktop_graph.fonts_pack()
-        entry = tarfile.TarInfo(desktop_graph.FONTS_PACK)
-        entry.mode, entry.size = 0o644, len(fonts)
-        archive.addfile(entry, io.BytesIO(fonts))
+        # The fonts, the resource service's other files (the CA roots and the word list), and the apps' data.
+        for path, data in [(desktop_graph.FONTS_PACK, desktop_graph.fonts_pack()),
+                           (desktop_graph.RESOURCES_PACK, desktop_graph.resources_pack()),
+                           *(desktop_graph.user_data(platform).items() if platform else [])]:
+            entry = tarfile.TarInfo(path)
+            entry.mode, entry.size = 0o644, len(data)
+            archive.addfile(entry, io.BytesIO(data))
     else:
         for font in ship.FONTS:
             archive.add(font, arcname='usr/share/fonts/' + font.name)
@@ -116,7 +123,9 @@ def add_root_assets(archive, packed_fonts=False):
     # What the catalog grants each app (desktop/oscar/catalog.toml), by module name.
     for name, path in sorted(app_catalog.load_grant_files().items()):
         archive.add(path, arcname='usr/share/dross/apps/' + name)
-    archive.add(DESKTOP / 'target/freedoom/freedoom1.wad', arcname='freedoom1.wad')
+    # A desktop's Doom reads its IWAD from the user's Doom folder (desktop_graph.DOOM_IWAD); other images from the root.
+    if not packed_fonts:
+        archive.add(DESKTOP / 'target/freedoom/freedoom1.wad', arcname='freedoom1.wad')
     for name in ['COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
         archive.add(DESKTOP / 'target/freedoom' / name, arcname='usr/share/licenses/freedoom/' + name)
     # These names are read from the boot root, so a launcher gets the complete

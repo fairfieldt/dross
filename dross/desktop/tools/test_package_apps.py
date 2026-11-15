@@ -93,8 +93,12 @@ class RuntimeLoaderTest(unittest.TestCase):
                  patch.object(ship, 'tailscale_binaries', return_value=[]), \
                  patch.object(ship.subprocess, 'check_output', return_value=str(sysroot)), \
                  patch.object(package_apps.app_catalog, 'record', return_value={}):
-                programs = package_apps.build(out, '1' * 40, musl_libc=loader)
+                browser = root / 'oscar-browser-window'
+                browser.write_bytes(b'browser input')
+                programs = package_apps.build(out, '1' * 40, musl_libc=loader, browser=browser)
                 self.assertEqual(programs['test-app'], b'image runtime')
+                # The browser is the image's input, not a recipe's output.
+                self.assertEqual(programs['oscar-browser-window'], b'browser input')
                 self.assertEqual((out / 'programs/test-app').read_bytes(), b'image runtime')
                 self.assertEqual(os.environ['DROSS_MUSL_LIBC'], '/wrong/host/loader')
 

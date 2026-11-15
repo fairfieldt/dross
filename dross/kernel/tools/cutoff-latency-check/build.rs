@@ -73,6 +73,12 @@ fn main() {
     ]
     .map(|n| item(&text, n))
     .join("\n");
+    // The model is the AArch64 kernel on any host: keep each method's cutoff window, which production compiles
+    // only for AArch64 (one per method; an x86-64 host would otherwise drop them and copy with F never opened).
+    let gate = "#[cfg(target_arch=\"aarch64\")]\n                let _cutoff=";
+    assert_eq!(methods.matches(gate).count(), 3, "memory.rs cutoff windows");
+    let methods = methods.replace(gate, "let _cutoff=");
+    assert!(!methods.contains("target_arch"), "memory.rs copy methods gained another arch gate");
     fs::write(out.join("memory.rs"), format!("impl Memory{{{methods}}}")).unwrap();
     let address_space = source("mem/address_space.rs");
     let text = fs::read_to_string(&address_space).unwrap();

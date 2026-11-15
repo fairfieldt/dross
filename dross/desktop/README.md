@@ -161,10 +161,10 @@ native unix-netd ... @netadmin=services
 native oscar-launcher ... @services=services @module/oscar-webb3=module/oscar-webb3 %proxy=127.0.0.1:1055 %webb3=HOST:PORT
 ```
 
-With a `ca` grant, a memory object of PEM certificates, webb3 uses TLS 1.3 and trusts only those. Pass `%epoch=$boot-epoch`
-for checking dates; without it no certificate is accepted. `webb3/ca/roots.pem` has the roots for Let's Encrypt, which
-signs `webb3.tdf.sh`. With `%webb3-at=ADDRESS:PORT` it connects there, for a server whose name leads somewhere this
-machine can't reach, and the server must still prove it is the name in `webb3`. Without a `ca` grant it uses plain HTTP.
+With the CA roots from the resource service (its `resources` reach), webb3 uses TLS 1.3 and trusts only those. Pass
+`%epoch=$boot-epoch` for checking dates; without it no certificate is accepted. The roots are one bundle for every app,
+`resources/ca/roots.pem`. With `%webb3-at=ADDRESS:PORT` it connects there, for a server whose name leads somewhere this
+machine can't reach, and the server must still prove it is the name in `webb3`. Without the roots it uses plain HTTP.
 `%proxy=ADDRESS:PORT` makes its connections through a SOCKS5 proxy, such as `tailscaled`'s, which also resolves the names; a
 server's name then needs the proxy to know it. `%open=NUMBER` opens a task once the list comes. The log has counts and errors, not what tasks say.
 

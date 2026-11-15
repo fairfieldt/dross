@@ -169,7 +169,8 @@ fn capability_kind_rights_scope_and_metadata_cannot_be_substituted() {
             Model {
                 events: events.clone(),
                 fail: None,
-                bad_info: Some(Event::Authority)
+                bad_info: Some(Event::Authority),
+                domain_rights: 0xb,
             }
         )
         .is_err()

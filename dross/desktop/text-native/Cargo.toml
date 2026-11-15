@@ -12,6 +12,7 @@ oscar-text = { path = "../text" }
 oscar-desktop = { path = "../core" }
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi" }
+oscar-resources = { path = "../resources", features = ["client"] }
 
 [[bin]]
 name = "oscar-textcheck"

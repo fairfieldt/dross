@@ -34,13 +34,17 @@ fn main(handle: Handle) -> i32 {
         return 1;
     };
     if fake {
-        println!("modemd: serving the fake location backend");
+        // As an init `service`, the fake stops when asked: VM tests restart it under its clients (test-virtio.py
+        // location-restart, aarch64/phone.py --check).
+        println!("modemd: serving the fake location backend, run {}", service.start());
         let mut controller = Controller::new(Fake::new(8_000_000_000, Some(40_000_000_000)));
         loop {
-            server.poll(&mut controller);
             if service.stop_requested() {
+                let _ = service.stopped(&[], &[]);
+                println!("modemd: fake backend stopped");
                 return 0;
             }
+            server.poll(&mut controller);
             thread::sleep(Duration::from_nanos(20_000_000));
         }
     }

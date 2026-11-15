@@ -15,10 +15,15 @@
 //! With `guard-steps` 0 something else keeps the boot alive (the phone shell's USB session): no steps are taken, which
 //! would also collide with that holder's, and the session may be as long as that one, 600000 ms, or with
 //! `session-ms` 0 for as long as the phone is up.
+//!
+//! The phone shell runs it from an init `service` line (dross/DRIVER-RESTART.md): when init asks it to stop, it sends
+//! its terminal record, so the seat releases any key it held, disarms the slider pins and exits. Each run starts with a
+//! new epoch and a seed record, which the seat takes as a new worker on the same channel. A run that crashes leaves the
+//! pins armed; the kernel gives them to the next run, which holds the same grant.
 #![no_std]
 #![no_main]
 use core::fmt::Write;
-use dross_rt::{Error, Handle, abi::{io, pmic, vm}, bootstrap::Bootstrap, sys};
+use dross_rt::{Error, Handle, abi::{io, pmic, vm}, bootstrap::Bootstrap, service::Service, sys};
 use qcom_buttons::{
     Edge, Key, Raw,
     ipc::{Output, Payload, Receiver, Record, SliderState},
@@ -222,6 +227,7 @@ fn run(handle: Handle) -> i32 {
             return 0;
         }
     };
+    let service = Service::from(&boot);
     let sink = boot.handle("keys");
     let selftest = sink.is_none();
     let steps = boot.value_u64("guard-steps") != Some(0);
@@ -255,8 +261,8 @@ fn run(handle: Handle) -> i32 {
     }
     let mut hw = Hw { pon, keys, pages, failed: false };
     let mut irq = irq_setup(&boot, &pages);
-    out!("buttonsd: {} session {session_ms} ms, slider interrupts {}", if selftest { "selftest" } else { "worker" },
-        if irq.is_some() { "armed" } else { "off (polling)" });
+    out!("buttonsd: {} session {session_ms} ms, slider interrupts {}, run {}", if selftest { "selftest" } else { "worker" },
+        if irq.is_some() { "armed" } else { "off (polling)" }, service.start());
     let start = sys::clock();
     let now_ms = |c: u64| (c.saturating_sub(start) / 1_000_000) as u32;
     let epoch = start | 1;
@@ -269,7 +275,12 @@ fn run(handle: Handle) -> i32 {
     }
     let mut since_step = STEP_EVERY_MS;
     let mut stepped = true;
+    let mut stopped = false;
     while !failed && sys::clock().saturating_sub(start) / 1_000_000 < session_ms {
+        if service.stop_requested() {
+            stopped = true;
+            break;
+        }
         if steps && since_step >= STEP_EVERY_MS {
             since_step = 0;
             if let Err(e) = sys::pmic(hw.pon, pmic::KEY_WAIT_STEP, 0, 0) {
@@ -311,7 +322,8 @@ fn run(handle: Handle) -> i32 {
         let all = (0..3).all(|i| seen.press[i] >= 1 && seen.press[i] == seen.release[i]);
         out!("buttonsd: DONE {}", if ok && all && seen.slider_changes >= 2 { "PASS" } else { "FAIL" });
     } else {
-        out!("buttonsd: worker ended after {} records, irq wakes {wakes} masked {}", worker.sequence(), masked as u8);
+        out!("buttonsd: worker {} after {} records, irq wakes {wakes} masked {}", if stopped { "stopped" } else { "ended" },
+            worker.sequence(), masked as u8);
     }
     let _ = (Edge::Press, Payload::Terminal);
     sys::log_written();

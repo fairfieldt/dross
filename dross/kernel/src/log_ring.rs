@@ -276,6 +276,24 @@ fn write_through(target: u64) {
 }
 const STALE_SLICES: usize = 50;
 
+/// A kernel line from where nothing may wait for the console (an NMI): into the ring, and queued for the console like
+/// a program's line, for the idle loop to write out. An NMI that printed waited for the console lock, and for a line
+/// another CPU was putting on QEMU's framebuffer, tens of ms during which the interrupted program couldn't run
+/// (x86 SMP4 soak, "NMI in user mode leaves the program running"; results/kernel-nmi-console-2034). No heap.
+pub fn queued_kernel_line(args: fmt::Arguments) {
+    let mut text = [0u8; 160];
+    let mut cursor = Cursor { buf: &mut text, len: 0 };
+    let _ = write!(cursor, "{args}");
+    let len = cursor.len;
+    let line = &text[..len];
+    let us = crate::time::now_ns() / 1000;
+    add(us, format_args!("{}", core::str::from_utf8(line).unwrap_or("(a kernel line that isn't text)")));
+    let mut pending = PENDING.lock();
+    if pending.dropped != 0 || !pending.push(us, line) {
+        pending.dropped += 1;
+    }
+}
+
 struct Cursor<'a> {
     buf: &'a mut [u8],
     len: usize,

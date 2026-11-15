@@ -1,10 +1,10 @@
 # OnePlus 6 and 6T (phone/shell_image.py): what the phone adds to the one desktop graph (desktop/tools/desktop_graph.py).
 # Only devices and their services; the desktop itself is the graph's. phone/shell_image.py fills {NAME}.
 arch = "aarch64"
-# phone/stage_unix.py's host key, as OpenSSH writes it.
-ssh-hostkey = "openssh:/etc/phone-hostkey"
-# phone-modemd owns UFS and serves the `userdata` partition as the broker service block/userdata; fsd reaches it
-# through a view of its own, so a restarted fsd connects again.
+# Its SSH host key is its own: Dropbear makes it on the first connection, on the data disk, and keeps it.
+ssh-hostkey = "device:/disk/.ssh"
+# ufsd owns UFS and serves the `userdata` partition as the broker service block/userdata; fsd reaches it through a
+# view of its own, so a restarted fsd, or fsd after a restarted ufsd, connects again.
 disk = "@diskview=disk-view %block-service=block/userdata"
 # The network is the USB cable's, there only while a host is plugged in: the shell doesn't wait for it, and SSH starts
 # whenever it can listen.
@@ -17,22 +17,34 @@ keyboard = "%width={keyboard_width} %screen-height={keyboard_height}"
 launcher = "%max-width={max_width} %max-height={max_height}"
 
 [base]
-channels = ["channel usbdone", "channel frames", "channel keys", "channel status", "channel seat", "channel locadmin",
-            "channel ethernet", "channel tcp6", "channel diskadmin", "channel diskview", "channel bootgood", "channel vibadmin",
-            "channel modemfiles"]
-# GPS finds location/control, which modemd registers and serves; fsd's view reaches the disk service;
-# phone-vibrad serves vibration/control.
-broker = "@locadmin=admin/location @diskadmin=admin/storage @diskview=view/storage %rules/storage=block/userdata:block @vibadmin=admin/vibration"
+channels = ["channel usbdone", "channel keys", "channel status", "channel seat", "channel locadmin",
+            "channel ethernet", "channel tcp6", "channel diskadmin", "channel diskview", "channel modemstorage",
+            "channel bootslotview", "channel bootgood", "channel vibadmin", "channel modemfiles"]
+# GPS finds location/control, which modemd registers and serves. ufsd registers the storage services: fsd's view
+# reaches the disk, phone-modemd's the modem partition (read-only) and the NV snapshot, and a root shell's the GPT survey
+# (`ufs-survey`, through unixd's /dev/storage-survey). phone-vibrad serves vibration/control.
+broker = "@locadmin=admin/location @diskadmin=admin/storage @diskview=view/storage %rules/storage=block/userdata:block @modemstorage=view/modem-storage %rules/modem-storage=block/modem:block @unix-storage=view/unix-storage %rules/unix-storage=storage/survey:survey @bootslotview=view/boot-slots %rules/boot-slots=storage/boot-slot:boot-slot @vibadmin=admin/vibration"
 rules = "location/control:location vibration/control:vibration"
 drivers = [
-    # Before the console, so the Apps/UFS domain is installed before the USB bank.
-    # It also marks the bootloader's slot successful once init says the boot is good (`send bootgood good`, below),
-    # and reads the modem's files for modemd.
-    "native phone-modemd {ufs_owner} @modemfiles=modem-files @diskadmin=disk-services @bootgood=bootgood %boot-slot=$qcom-slot{disk_fresh}",
+    # The one owner of UFS (user/ufsd/src/phone.rs), before the console: it installs the Apps/UFS domain first thing,
+    # and the USB bank goes beside it. It serves the disk, the modem partition and the GPT survey, and marks the
+    # bootloader's slot (and no other) successful when boot-slots asks. An init service: a stop, a crash or a
+    # shipped build restarts it, and the kernel passes its lease and domain to the next run once the controller is
+    # idle (DRIVER-RESTART.md).
+    "service ufsd {ufs} @diskadmin=storage-admin %boot-slot=$qcom-slot{disk_fresh}",
+    # Marks the slot successful through ufsd once init says the boot is good (`send bootgood good`, below), so the
+    # bootloader stops counting its retries down.
+    "service boot-slots @bootgood=bootgood @bootslotview=boot-slot-view %slot=$qcom-slot",
+    # The modem's files for modemd, a client of ufsd: the firmware through block/modem, sealed here, and the NV
+    # snapshot from ufsd.
+    "service phone-modemd {modem_files} @modemstorage=modem-storage @modemfiles=modem-files",
     # The modem: booted on the first location request, served from then on; a stop hands the running modem to
     # the next run (user/modemd/src/handoff.rs), after letting a start-up finish (up to 45 s) and the link settle.
     "service modemd @locadmin=services @modemfiles=files {modem} %stop-ms=60000",
-    "native dwc3d @usbdone=done @ethernet=ethernet {usb}",
+    # The USB console and network. In normal use an init service: a stop, a crash or a shipped build restarts it on
+    # the running phone, and the kernel passes its SMMU bank to the next run (DRIVER-RESTART.md). A test image's
+    # console ends the boot, so there it runs once.
+    "{usb_line} dwc3d @usbdone=done @ethernet=ethernet {usb}",
 ]
 fsd = "%format=1 %uuid=0f5ca7d1-5c00-4d15-8000-70686f6e6521"
 # The phone's fixed link-local address on the cable; nothing is routed beyond it.
@@ -41,26 +53,32 @@ session = "@status=status %offset=$display-offset %scale=3"
 # SSH over the cable's IPv6 link-local address.
 late = ["native tcp6-relay @tcp6=network %port=22"]
 after-session = [
-    # The sensor after the screen is up, as the window check ordered them.
-    "native qcom-touchd @frames=frames @resource/qcom-touch-cold-power=resource/qcom-touch-cold-power %session-ms={session_ms}",
-    # The kernel, or a probe's USB session, keeps the boot alive: the key worker takes no watchdog steps.
-    "native phone-buttonsd @keys=keys {keys} %session-ms={session_ms} %guard-steps=0",
-    "native oscar-touch-seat @frames=frames @keys=keys @seat=seat",
-    "native oscar-phone-status @status=status {battery}",
+    # The touchscreen's driver writes its frames to the seat itself (as hallow's apple-mtp does), after the screen is up.
+    # An init service: ship.py --restart qcom-touchd replaces it on the running phone, and init starts it again if it
+    # exits; each run takes the same power lease, registers, interrupt and pins and starts the sensor from reset. It
+    # shares the seat's sending end with oscar-touch-seat (`@+seat` keeps that end for the line after it), so it
+    # must come first.
+    "service qcom-touchd {touch} @+seat=seat",
+    # The kernel, or a probe's USB session, keeps the boot alive: the key worker takes no watchdog steps. It and
+    # the battery reader are init services (DRIVER-RESTART.md): ship.py --restart NAME replaces either on the
+    # running phone, and init starts either again if it exits.
+    "service phone-buttonsd @keys=keys {keys} %session-ms={session_ms} %guard-steps=0",
+    "native oscar-touch-seat @keys=keys @seat=seat",
+    "service oscar-phone-status @status=status {battery}",
     # The vibration motor, for whoever asks; it never vibrates on its own.
     "service phone-vibrad @vibadmin=services @resource/qcom-vibra-control=resource/qcom-vibra-control",
     # The boot is good: the shell is up and the disk has been waited for (not SSH or the network, which may never
-    # come). phone-modemd then marks the slot successful, so the bootloader stops counting its retries down.
+    # come). boot-slots then has ufsd mark the slot successful.
     "send bootgood good",
 ]
 end = ["{end}"]
 
-# Bluetooth's owner (user/phone-btd): off until something asks for power.
+# Bluetooth's owner (user/phone-btd): off until something asks for power. An init service, like the key worker.
 [features.bluetooth]
 channels = ["channel btadmin", "channel btdone"]
 broker = "@btadmin=admin/bluetooth"
 rules = "bluetooth/control:bluetooth"
-drivers = ["native btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes={bt_patch_bytes} %bt-nvm-bytes={bt_nvm_bytes} %session-ms={session_ms}"]
+drivers = ["service btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes={bt_patch_bytes} %bt-nvm-bytes={bt_nvm_bytes} %session-ms={session_ms}"]
 
 # Wi-Fi: qcom-wland brings WLAN to mission mode over WLFW, a client of modemd's QRTR endpoint (`wlanqrtr`; modemd now
 # starts the modem at boot), with WLAN's rails and MSA assignment on its kernel resource and the image's board data;
@@ -93,3 +111,7 @@ requires = ["wifi"]
 channels = ["channel soaknet", "channel soakresolver"]
 services = ["native tls-download-check @soaknet=network @soakresolver=resolver @module/tls-roots.pem=ca %epoch=$boot-epoch %host=proof.ovh.net %path=/files/100Mb.dat %bytes=104857600 %rounds=0 %start=60"]
 netd = "@soaknet=native/network @soakresolver=native/resolver"
+
+[features.browser]
+# No GPU for programs here: the Servo browser renders on the CPU.
+launcher = "%gpu-software=1"

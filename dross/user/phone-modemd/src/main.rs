@@ -1,10 +1,8 @@
-//! phone-modemd: the phone's UFS owner. It serves Dross's own disk, LUN 0's `userdata` partition (src/storage.rs),
-//! marks the bootloader's slot successful once the boot is good, and reads the modem's files for modemd
-//! (src/files.rs), which boots and serves the modem and runs `location/control`.
+//! phone-modemd: the modem's files for modemd, a client of ufsd (src/files.rs). An init `service` holding nothing of
+//! UFS: a restart costs only the request it was answering, which modemd asks again.
 //!
-//! Bootstrap: the UFS power, registers and DMA grants and values; `disk-services` (the broker, block/userdata) or
-//! `disk` (a fixed channel); `bootgood` and `%boot-slot`; `modem-files`, modemd's channel, with
-//! `resource/qcom-mss-start` (the kernel's seal of the modem's firmware takes it).
+//! Bootstrap: `modem-files`, modemd's channel; `modem-storage`, a broker view whose rules name ufsd's `block/modem`;
+//! `resource/qcom-mss-start`, which the kernel's seal of the modem's firmware takes.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -13,43 +11,33 @@ dross_rt::main!(main);
 
 #[cfg(target_arch = "aarch64")]
 fn main(handle: Handle) -> i32 {
-    use dross_rt::{bootstrap::Bootstrap, deadline::Duration, owned::OwnedHandle, thread};
-    use phone_modemd::{files, storage};
+    use dross_rt::{bootstrap::Bootstrap, deadline::Duration, service::Service, thread};
+    use phone_modemd::files;
     let Ok(boot) = Bootstrap::read(handle) else { return 1 };
-    // The UFS lease and Apps/UFS domain before anything that can wait or fail: the USB console's bank goes beside
-    // that domain, and dwc3d waits for it only a few seconds. Should the disk not come up, the process stays, and
-    // the domain with it.
-    let Some((_, owner)) = storage::take(&boot) else {
-        println!("phone-modemd: no UFS; the process stays for the USB console's sake");
-        loop {
-            thread::sleep(Duration::from_secs(60));
-        }
+    let service = Service::from(&boot);
+    let Some(channel) = boot.handle("modem-files") else {
+        println!("phone-modemd: no modem-files channel");
+        return 1;
     };
-    // The disk: through the broker as block/userdata (`disk-services`, an admin connection), so a restarted fsd
-    // connects again; or on a fixed init channel (`disk`), which serves only the first fsd.
-    if let Some(admin) = boot.handle("disk-services") {
-        // SAFETY: the bootstrap handed this process the handle; nothing else owns it.
-        storage::provide(owner.clone(), unsafe { OwnedHandle::from_raw(admin) });
-    } else if let Some(disk) = boot.handle("disk") {
-        storage::serve(owner.clone(), disk);
+    let grants = files::Grants::from(&boot);
+    if grants.is_none() {
+        println!("phone-modemd: modem-start grant or modem-storage view missing; requests are refused");
     }
-    // The boot slot marked successful once init says the boot is good (`@bootgood`, and the bootloader's slot as
-    // `%boot-slot`), as Android's boot control HAL does: the bootloader stops counting the slot's retries down.
-    match (boot.handle("bootgood"), boot.value("boot-slot")) {
-        (Some(channel), Some("a")) => {
-            let _ = storage::mark_when_good(owner.clone(), channel, 'a');
-        }
-        (Some(channel), Some("b")) => {
-            let _ = storage::mark_when_good(owner.clone(), channel, 'b');
-        }
-        (Some(_), slot) => println!("phone-modemd: boot slot {slot:?} unknown; it won't be marked successful"),
-        (None, _) => {}
-    }
-    if let Some(channel) = boot.handle("modem-files") {
-        files::serve(owner, channel, files::Grants::from(&boot));
+    println!("phone-modemd: run {}: serving modem files", service.start());
+    let served = thread::spawn_with(
+        thread::Options { stack_bytes: 1 << 20, ..Default::default() },
+        move || files::serve(channel, grants),
+    );
+    if let Err(e) = served {
+        println!("phone-modemd: no files thread {e:?}");
+        return 1;
     }
     loop {
-        thread::sleep(Duration::from_secs(60));
+        if service.stop_requested() {
+            let _ = service.stopped(&[], &[]);
+            return 0;
+        }
+        thread::sleep(Duration::from_nanos(100_000_000));
     }
 }
 

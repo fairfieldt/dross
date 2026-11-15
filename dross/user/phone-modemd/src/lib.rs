@@ -1,11 +1,9 @@
-//! The phone's UFS owner: it serves Dross's disk (the `userdata` partition), marks the boot slot good, and reads
-//! the modem's files for modemd (src/files.rs), which boots and serves the modem. Phase 4.2 splits this into
-//! ufsd and boot-slots. Grants and bootstrap: src/main.rs.
+//! The modem's files for modemd (src/files.rs), a client of ufsd: the MBA, modem bundle and wlanmdsp from the active
+//! slot's modem partition through ufsd's `block/modem`, sealed here, and LUN 5's NV snapshot from ufsd. Grants and
+//! bootstrap: src/main.rs.
 #![no_std]
 
 extern crate alloc;
 
 #[cfg(all(feature = "native", target_arch = "aarch64"))]
 pub mod files;
-#[cfg(all(feature = "native", target_arch = "aarch64"))]
-pub mod storage;

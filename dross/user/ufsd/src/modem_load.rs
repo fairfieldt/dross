@@ -1,18 +1,16 @@
 //! The modem's firmware from the phone's own modem partition, as a normal OS
-//! loads it: `probe::ModemFirmware` reads `modem_<active slot>` on LUN 4, the
+//! loads it: ufsd serves `modem_<active slot>` on LUN 4 read-only as `block/modem`
+//! (`probe::ModemFirmware`), phone-modemd reads it through `bytes`, the
 //! FAT reader finds `image/mba.mbn`, `image/wlanmdsp.mbn` and the modem's
 //! `modem.mdt` and splits, the splits are packed into the MSS bundle as
 //! pack-modem.py packs them, and each of the three is sealed by the kernel
 //! (MEM_SEAL_FIRMWARE), which keeps it only if it is a pinned file.
 use crate::{
-    hci::Hci,
-    modem_fat::{Fat, bundle_header, bundle_parts},
-    native::{Buffer, Registers},
-    probe::{CONTROL_BYTES, ModemFirmware},
+    modem_fat::{Bytes, Fat, bundle_header, bundle_parts},
 };
 use alloc::vec::Vec;
 use dross_abi::vm;
-use dross_rt::{Handle, pci::DmaSpace, println, sys};
+use dross_rt::{Handle, println, sys};
 
 const PAGE: u64 = 4096;
 
@@ -23,17 +21,6 @@ pub struct Firmware {
     pub bundle: Handle,
     pub wlan: Handle,
 }
-impl Firmware {
-    /// The boot modules, when the image carries them.
-    pub fn from_boot(boot: &dross_rt::bootstrap::Bootstrap) -> Option<Self> {
-        Some(Self {
-            mba: boot.handle("firmware/mba")?,
-            bundle: boot.handle("firmware/modem-bundle")?,
-            wlan: boot.handle("firmware/wlanmdsp")?,
-        })
-    }
-}
-
 /// Process memory to fill, then seal.
 struct Staged {
     memory: Handle,
@@ -90,40 +77,16 @@ fn bundle<B: crate::modem_fat::Bytes>(authority: Handle, fat: &mut Fat<B>) -> Re
     staged.seal(authority, total, "modem bundle")
 }
 
-/// Read and seal the three files. `authority` is the modem-start authority the
-/// kernel's seal takes; `registers` and `space` are the caller's UFS lease's.
-/// Every path that opened the partition finishes its probe before returning:
-/// `ModemFirmware::open` on its own refusals, here on a refused volume or a
-/// failed file. A probe that cannot be stopped keeps its DMA memory.
-pub fn load(authority: Handle, registers: Registers, space: &mut DmaSpace) -> Result<Firmware, &'static str> {
-    let control = Buffer::new(space, CONTROL_BYTES).map_err(|_| "control buffer")?;
+/// Read and seal the three files from `bytes`, the partition's `size` bytes. `authority` is the modem-start authority
+/// the kernel's seal takes, so only the process that may start the modem seals its firmware.
+pub fn load<B: Bytes>(authority: Handle, bytes: B, size: u64) -> Result<Firmware, &'static str> {
     let started = sys::clock();
-    let reader = ModemFirmware::open(Hci::new(registers), control).map_err(|e| {
-        println!("modem firmware: partition refused {e:?}");
-        "partition"
-    })?;
-    let slot = reader.slot();
-    let size = reader.len();
-    let mut fat = match Fat::open(reader, size) {
-        Ok(fat) => fat,
-        Err((_, reader)) => {
-            let _ = reader.finish();
-            return Err("not a FAT volume");
-        }
+    let mut fat = Fat::open(bytes, size).map_err(|_| "not a FAT volume")?;
+    let firmware = Firmware {
+        mba: file(authority, &mut fat, "mba.mbn")?,
+        wlan: file(authority, &mut fat, "wlanmdsp.mbn")?,
+        bundle: bundle(authority, &mut fat)?,
     };
-    let result = (|| {
-        Ok(Firmware {
-            mba: file(authority, &mut fat, "mba.mbn")?,
-            wlan: file(authority, &mut fat, "wlanmdsp.mbn")?,
-            bundle: bundle(authority, &mut fat)?,
-        })
-    })();
-    if let Err(e) = fat.into_bytes().finish() {
-        println!("modem firmware: probe did not stop cleanly {e:?}");
-        return Err("probe stop");
-    }
-    if result.is_ok() {
-        println!("modem firmware: modem_{slot} read and sealed in {} ms", (sys::clock() - started) / 1_000_000);
-    }
-    result
+    println!("modem firmware: read and sealed in {} ms", (sys::clock() - started) / 1_000_000);
+    Ok(firmware)
 }

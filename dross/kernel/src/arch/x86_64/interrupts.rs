@@ -212,11 +212,12 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
         // An audit NMI that found the kernel: touch nothing (GS may still be the user's) and let it try again.
         #[cfg(feature = "audit-test")]
         2 if !from_user && AUDIT_NMI.compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire).is_ok() => return,
-        // Not the program's doing. Return at once: this runs on the NMI stack, where nothing may switch threads.
+        // Not the program's doing. Return at once: this runs on the NMI stack, where nothing may switch threads, and
+        // the line is queued, not printed: printing waits for the console, which another CPU may hold for tens of ms.
         2 if from_user => {
             #[cfg(feature = "audit-test")]
             let _ = AUDIT_NMI.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
-            println!("cpu{}: NMI in user mode at {:#x}", cpu::index(), f.rip);
+            crate::log_ring::queued_kernel_line(format_args!("cpu{}: NMI in user mode at {:#x}", cpu::index(), f.rip));
             return;
         }
         18 => machine_check(f),

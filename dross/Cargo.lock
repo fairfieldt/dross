@@ -446,6 +446,7 @@ dependencies = [
  "qcom-platform",
  "qcom-rmtfs",
  "qcom-spmi",
+ "qcom-tlmm",
  "rand_chacha",
  "rand_core",
  "sha2",
@@ -500,8 +501,6 @@ dependencies = [
  "dma-memory",
  "dross-rt",
  "oscar-ethernet",
- "pmi8998-battery",
- "ufsd",
 ]
 
 [[package]]
@@ -771,10 +770,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pmi8998-battery"
-version = "0.1.0"
-
-[[package]]
 name = "pmm"
 version = "0.1.0"
 
@@ -884,6 +879,20 @@ dependencies = [
 [[package]]
 name = "qcom-spmi"
 version = "0.1.0"
+
+[[package]]
+name = "qcom-tlmm"
+version = "0.1.0"
+
+[[package]]
+name = "qcom-touchd"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-desktop",
+ "qcom-geni",
+]
 
 [[package]]
 name = "qcom-wland"
@@ -1113,6 +1122,7 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "oscar-location-control",
  "powerd",
 ]
 

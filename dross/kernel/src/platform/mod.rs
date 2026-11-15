@@ -82,6 +82,14 @@ pub fn cpu_idle_exit() {
     #[cfg(target_arch = "aarch64")]
     crate::board::cpufreq::idle_exit();
 }
+/// The CPUs that do less work per clock (and use less energy for it), where light threads belong; zero where all CPUs
+/// are alike or the platform doesn't know.
+pub fn cpu_little_mask() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::cpufreq::little_mask();
+    #[cfg(not(target_arch = "aarch64"))]
+    0
+}
 /// From the scheduler's timer interrupt, for platform CPU performance states.
 pub fn cpu_tick() {
     #[cfg(target_arch = "aarch64")]
@@ -154,6 +162,12 @@ pub(crate) fn audio_cutoff_handle_closed(p:&crate::process::Process,h:u32,e:&cra
 }
 pub(crate) fn audio_cutoff_process_dying(p:&crate::process::Process){
     #[cfg(target_arch="aarch64")] crate::board::audio_cutoff::process_dying(p);
+    #[cfg(not(target_arch="aarch64"))] let _=p;
+}
+
+/// A process with no threads left: platform authority it held is released after a proof (DRIVER-RESTART.md section 3).
+pub(crate) fn process_gone(p:&crate::process::Process){
+    #[cfg(target_arch="aarch64")] crate::iommu::process_gone(p);
     #[cfg(not(target_arch="aarch64"))] let _=p;
 }
 

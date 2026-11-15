@@ -178,3 +178,63 @@ fn a_dangling_input_from_the_worker_never_has_modifiers_or_text() {
         }
     }
 }
+
+fn run(epoch: u64, sequence: u64, payload: Payload) -> [u8; BYTES] {
+    Record { sequence, epoch, time_ns: 100 + sequence, payload }.encode().unwrap()
+}
+
+#[test]
+fn a_restarted_worker_after_a_clean_end_is_taken_as_a_fresh_start() {
+    let mut bridge = Bridge::default();
+    let mut ch = Channel::new(vec![state(1, Position::Ring), rec(2, Payload::Terminal)]);
+    let mut sent = Vec::new();
+    assert_eq!(pump(&mut bridge, |b| ch.read(b), |i| { sent.push(i); Ok(()) }), Ok(Pumped::Ended));
+    // The next run: a new epoch, from sequence 1.
+    let mut ch = Channel::new(vec![
+        run(5, 1, Payload::Slider(SliderState::Position(Position::Silent))),
+        run(5, 2, Payload::Key(Event { key: Button::Power, edge: Edge::Press, at_ms: 0 })),
+    ]);
+    sent.clear();
+    assert_eq!(pump(&mut bridge, |b| ch.read(b), |i| { sent.push(i); Ok(()) }), Ok(Pumped::Idle));
+    assert_eq!(sent, vec![Input::SeatKey { usage: 0x66, state: KeyState::Press, modifiers: 0 }]);
+    assert_eq!(bridge.slider(), Some(SliderState::Position(Position::Silent)));
+}
+
+#[test]
+fn a_worker_restarted_while_a_key_is_down_has_that_key_released_first() {
+    let mut bridge = Bridge::default();
+    let mut ch = Channel::new(vec![
+        state(1, Position::Ring),
+        key(2, Button::VolumeUp, Edge::Press),
+        // The old run was killed with volume up held; the next run starts.
+        run(9, 1, Payload::Slider(SliderState::Position(Position::Ring))),
+        run(9, 2, Payload::Key(Event { key: Button::VolumeUp, edge: Edge::Press, at_ms: 0 })),
+    ]);
+    let mut sent = Vec::new();
+    assert_eq!(pump(&mut bridge, |b| ch.read(b), |i| { sent.push(i); Ok(()) }), Ok(Pumped::Idle));
+    assert_eq!(sent, vec![
+        Input::SeatKey { usage: 0x80, state: KeyState::Press, modifiers: 0 },
+        Input::SeatKey { usage: 0x80, state: KeyState::Release, modifiers: 0 },
+        Input::SeatKey { usage: 0x80, state: KeyState::Press, modifiers: 0 },
+    ]);
+}
+
+#[test]
+fn sequence_one_again_under_the_same_epoch_is_still_a_fault() {
+    let mut bridge = Bridge::default();
+    let mut ch = Channel::new(vec![state(1, Position::Ring), state(1, Position::Silent)]);
+    let r = pump(&mut bridge, |b| ch.read(b), |_| Ok(()));
+    assert_eq!(r, Err(PumpError::Worker(Fault::Sequence)));
+}
+
+#[test]
+fn a_restart_after_a_refused_record_reopens_the_keys() {
+    let mut bridge = Bridge::default();
+    let mut ch = Channel::new(vec![state(1, Position::Ring), key(7, Button::Power, Edge::Press)]);
+    assert_eq!(pump(&mut bridge, |b| ch.read(b), |_| Ok(())), Err(PumpError::Worker(Fault::Sequence)));
+    let mut ch = Channel::new(vec![run(11, 1, Payload::Slider(SliderState::Position(Position::Ring))),
+        run(11, 2, Payload::Key(Event { key: Button::Power, edge: Edge::Press, at_ms: 0 }))]);
+    let mut sent = Vec::new();
+    assert_eq!(pump(&mut bridge, |b| ch.read(b), |i| { sent.push(i); Ok(()) }), Ok(Pumped::Idle));
+    assert_eq!(sent, vec![Input::SeatKey { usage: 0x66, state: KeyState::Press, modifiers: 0 }]);
+}

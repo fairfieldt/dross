@@ -25,17 +25,19 @@ def main():
     p.add_argument('--probe-watchdog', action='store_true',
                    help='Arm the qualified fixed watchdog for this finite probe boot')
     p.add_argument('--normal-use', action='store_true',
-                   help='with --probe-watchdog: an interactive image, not a probe. The hardware watchdog is not armed '
-                        'and guarded operations keep only their deadlines (/chosen dross,deadline-guard), so the boot '
-                        'needs no cable or session and has no end. Hold power about 12 s to reset the phone')
+                   help='an interactive image, not a probe (instead of --probe-watchdog). The hardware watchdog is not '
+                        'armed, guarded operations keep only their deadlines (/chosen dross,deadline-guard) and none '
+                        'of the probe\'s once-per-boot rules or session caps, so the boot needs no cable or session '
+                        'and has no end. Hold power about 12 s to reset the phone')
     p.add_argument('--usb-session-ms', type=int,
                    help='with --probe-watchdog: allow a USB session this long (/chosen dross,usb-session-ms); '
                         'the kernel refuses more than 600000')
     a = p.parse_args()
     if a.usb_session_ms is not None and (not a.probe_watchdog or not 0 < a.usb_session_ms <= 600_000):
         p.error('--usb-session-ms needs --probe-watchdog and 1..600000 ms')
-    if a.normal_use and (not a.probe_watchdog or a.usb_session_ms is not None):
-        p.error('--normal-use needs --probe-watchdog, and takes no session: nothing has to keep it alive')
+    if a.normal_use and (a.probe_watchdog or a.usb_session_ms is not None):
+        p.error('--normal-use is not a probe: it takes no --probe-watchdog and no session, since nothing has to keep '
+                'it alive')
     # Resolve/read caller inputs before changing cwd or replacing output files.
     config = a.config.read_bytes() if a.config else b'sleep 15000\nreboot\n'
     modules = []
@@ -57,14 +59,15 @@ def main():
     mainline = fdt.parse(a.mainline_dtb.read_bytes())
     board = enchilada_dtb.board(mainline)
     tree = enchilada_dtb.adapt(fdt.parse(a.stock_dtb.read_bytes()), mainline)
+    chosen = tree.find('/chosen')
+    if (a.probe_watchdog or a.normal_use) and chosen is None:
+        p.error('adapted board tree has no /chosen node')
     if a.probe_watchdog:
-        chosen = tree.find('/chosen')
-        if chosen is None:
-            p.error('adapted board tree has no /chosen node')
         chosen.set('dross,native-probe-watchdog', b'')
     if a.usb_session_ms is not None:
         chosen.set('dross,usb-session-ms', a.usb_session_ms.to_bytes(4, 'big'))
     if a.normal_use:
+        # The kernel refuses a tree that asks for both (qcom_watchdog_runtime::admit).
         chosen.set('dross,deadline-guard', b'')
     (out / f'dross-{board}.dtb').write_bytes(tree.pack())
 

@@ -13,7 +13,6 @@ pub mod sio_admac_deny;
 pub mod sio_admac_guard;
 pub mod pcie_cold_deny;
 pub mod pcie_dependent;
-pub mod touch;
 pub mod pmic;
 pub mod secure_firmware;
 
@@ -51,10 +50,7 @@ pub mod sys {
     /// (exact AdspInventory resource READ,0,0,0,0,0) -> one readonly copied page.
     /// Fixed CMDDB/host0-2 SMEM headers only; no power, PAS or payload authority.
     pub const ADSP_INVENTORY: u64 = 124;
-    /// (actual current-process Cold5 PowerLease WRITE, fixed operation,
-    /// exact4096B ordinary private output Memory WRITE,0,0,0). Status only.
-    /// DISCOVER0, CONFIGURE1 or POLL2 only; no caller I2C/MMIO/value/timing operands.
-    pub const TOUCH_SESSION: u64 = 125;
+    // 125 was TOUCH_SESSION, the kernel's touchscreen session, removed: the driver is userland's qcom-touchd.
     // 126 and 127 were the kernel's RMTFS publisher and sealed NV backing (RMTFS_PUBLISHER_BIND,
     // RMTFS_BACKING_SEAL): the modem service serves the modem's files itself. Not reused.
     /// (exact AdspPrepare WRITE, actual profile6 PowerLease WRITE, immutable MDT READ,0,0,0).

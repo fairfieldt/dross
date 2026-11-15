@@ -595,3 +595,36 @@ fn a_faulted_guard_is_not_fed_and_a_probe_is_never_fed() {
     // Without the image's request the interrupt hook does nothing: the probe rule stands.
     assert_eq!(kernel_feed_due(), u64::MAX);
 }
+
+#[test]
+fn in_normal_use_only_the_wlan_start_is_once_per_boot() {
+    let (mut c, m) = fixture();
+    c.kernel_feeds = true;
+    at(&m, 10_000_000);
+    // The probe's once-per-boot rules are not the guard's in normal use: each is admitted again, and a second start
+    // of the hardware is refused by its owner (qcom_mss_session, qcom_adsp_prepare, qcom_rmtfs, qcom_wlfw).
+    for _ in 0..2 {
+        for kind in [Kind::Mss, Kind::AdspLifecycle, Kind::RmtfsSnapshot, Kind::WlfwDiscovery] {
+            let t = match kind {
+                Kind::Mss => c.borrow_mss(10_000_000),
+                Kind::AdspLifecycle => c.borrow_adsp_lifecycle(10_000_000),
+                Kind::RmtfsSnapshot => c.borrow_rmtfs_snapshot(10_000_000),
+                _ => c.borrow_wlfw_discovery(10_000_000),
+            }
+            .unwrap();
+            assert_eq!(t.kind, kind);
+            c.complete(t, 10_000_000).unwrap();
+        }
+    }
+    // The WLAN start still follows a discovery and is refused before a second ticket is taken.
+    let w = c.borrow_wlan_start(10_000_000).unwrap();
+    c.complete(w, 10_000_000).unwrap();
+    assert_eq!(c.borrow_wlan_start(10_000_000), Err(Error::AccessDenied));
+    assert_eq!((c.state, c.active), (State::Armed, None));
+    // A probe keeps every rule.
+    let (mut c, m) = fixture();
+    at(&m, 10_000_000);
+    let t = c.borrow_mss(10_000_000).unwrap();
+    c.complete(t, 10_000_000).unwrap();
+    assert_eq!(c.borrow_mss(10_000_000), Err(Error::AccessDenied));
+}

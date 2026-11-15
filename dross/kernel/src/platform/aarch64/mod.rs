@@ -29,12 +29,13 @@ pub(crate) fn adsp_inventory_mmio_owned(base: u64, bytes: u64) -> bool {
     qcom_adsp_inventory::kernel_mmio_owned(base, bytes)
 }
 pub(crate) mod qcom_pmic;
+pub(crate) mod qcom_custody;
 mod qcom_mss_staging;
 pub(crate) mod qcom_secure_firmware;
 pub(crate) mod qcom_wlan;
 mod qcom_gpu_power;
-mod qcom_geni_power;
-mod qcom_touch;
+mod qcom_touch_power;
+pub(crate) mod qcom_tlmm_irq;
 mod qcom_watchdog;
 mod qcom_watchdog_runtime;
 mod qcom_ufs_guard;
@@ -46,7 +47,7 @@ mod qcom_recovery_qualification;
 mod gpu;
 mod pmgr;
 pub(crate) mod pmgr_owner;
-mod pcie_inventory;
+pub(crate) mod pcie_inventory;
 mod ans_inventory;
 mod audio;
 mod audio_transport;

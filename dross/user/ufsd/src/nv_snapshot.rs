@@ -123,7 +123,6 @@ enum State {
     Capturing,
     Complete,
     Failed,
-    Drained,
     Stopped,
 }
 pub struct NvSnapshot<H: Hardware, C: DmaMemory> {

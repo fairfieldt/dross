@@ -2,8 +2,9 @@
 //! running machine without a reboot.
 //!
 //! It starts like a `native` line. When the process exits, for any reason, init starts it again with the same
-//! handles and values. A file on the root replaces the built-in program when it exists: `/tmp/services/NAME`
-//! unless `%shipped=PATH` (not passed on) names another. Init looks at it when it starts a run, so a new build takes
+//! handles and values. One that exits within 5 s of starting waits 5 s first, then twice as long each time it does
+//! so again, up to 30 s; init logs the first three such exits, then says once that it goes on quietly. A file on the
+//! root replaces the built-in program when it exists: `/tmp/services/NAME` unless `%shipped=PATH` (not passed on) names another. Init looks at it when it starts a run, so a new build takes
 //! over at `initctl restart NAME` (which ship.py --restart runs after writing the file): init asks the running process to stop (the bytes `stop` on its `service/stop` channel), ends it if it has
 //! not gone in five seconds (`%stop-ms=MS`, up to a minute), and starts the new file. A service that stops must leave its hardware safe to take
 //! again. Before exiting it may answer `stopped` followed by a handoff, bytes and handles that the next start
@@ -23,7 +24,8 @@
 //!
 //! With `%unix=1` (not passed on) the program is a Unix one, started like a `start` line: its arguments are its
 //! argv, and the line's handles and values its bootstrap. Everything above holds, except that a Unix program
-//! cannot read `service/stop`: a stop ends it once `%stop-ms` has passed, with no handoff.
+//! cannot read `service/stop` or hand anything on: a stop sends it SIGTERM (BusyBox's `kill`, through unixd) and ends
+//! it if it has not gone once `%stop-ms` has passed.
 //!
 //! A root shell's `initctl stop NAME` stops a service the same way and keeps it stopped until `initctl start` or
 //! `initctl restart`; `restart` stops it and starts it at once (control.rs). A handoff given at that stop goes to
@@ -43,6 +45,10 @@ pub const STOP_MS: u64 = 5_000;
 pub const MAX_STOP_MS: u64 = 60_000;
 /// A service that exits sooner than this after starting waits this long before its next start.
 const SETTLE_MS: u64 = 5_000;
+/// One that keeps doing so (Dropbear with no network to listen on) waits twice as long each time, up to this; init
+/// says so for the first few, then once, then nothing until a run lasts.
+const MAX_SETTLE_MS: u64 = 30_000;
+const LOUD_QUICK_EXITS: u32 = 3;
 /// Where `ship.py --restart NAME` puts a new build when the line names no `%shipped` path.
 pub const SHIPPED_DIR: &str = "/tmp/services";
 
@@ -91,6 +97,8 @@ pub enum Order {
     None,
     Stop,
     Restart,
+    /// End the run with no stop request, as a crash would, and start it again as after a crash.
+    Kill,
 }
 
 /// A service's state as its supervisor last left it, for initctl.
@@ -276,12 +284,34 @@ pub struct Unix {
 impl Unix {
     fn spawn(&self, image: Handle, boot: Handle) -> sys::Result<Handle> {
         let argv: Vec<&str> = self.argv.iter().map(String::as_str).collect();
+        self.run(image, &argv, Some(boot))
+    }
+    fn run(&self, image: Handle, argv: &[&str], boot: Option<Handle>) -> sys::Result<Handle> {
         match self.personality {
-            Some(endpoint) => sys::spawn_linux_served(endpoint, image, &argv, &crate::LINUX_ENV, Some(boot), None),
-            None => sys::spawn_linux(image, &argv, &crate::LINUX_ENV, Some(boot)),
+            Some(endpoint) => sys::spawn_linux_served(endpoint, image, argv, &crate::LINUX_ENV, boot, None),
+            None => sys::spawn_linux(image, argv, &crate::LINUX_ENV, boot),
         }
     }
+    /// Asks the run `process` to stop as a Unix program is asked: SIGTERM, which unixd delivers when the root's BusyBox
+    /// `kill` sends it (the Unix process's pid is its dross one). False if it couldn't be sent.
+    fn terminate(&self, system: Option<Handle>, process: Handle) -> bool {
+        let Ok(pid) = sys::process_info(process).map(|info| info.pid) else { return false };
+        let Some(image) = system.and_then(|system| sys::unix_image(system, "/bin/busybox").ok()) else { return false };
+        let pid = alloc::format!("{pid}");
+        let sent = self.run(image, &["kill", "-TERM", &pid], None).map(|kill| {
+            let code = sys::process_wait(kill, sys::after_ms(KILL_MS));
+            if code.is_err() {
+                let _ = sys::process_terminate(kill, -9);
+            }
+            let _ = sys::close(kill);
+            code == Ok(0)
+        });
+        let _ = sys::close(image);
+        sent.unwrap_or(false)
+    }
 }
+/// How long BusyBox's `kill` has to send a Unix service its SIGTERM.
+const KILL_MS: u64 = 2_000;
 
 /// This machine's ELF e_machine.
 #[cfg(target_arch = "aarch64")]
@@ -441,6 +471,12 @@ impl Service {
     /// it if it has not gone within `%stop-ms`. Its exit code, and the handoff.
     fn stop_run(&self, process: Handle, stop: Handle) -> (i64, Option<Handoff>) {
         let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
+        // A Unix program reads no `service/stop`: it gets SIGTERM, as Unix asks a service to stop.
+        if let Some(unix) = &self.unix
+            && !unix.terminate(self.system, process)
+        {
+            println!("service {}: SIGTERM could not be sent", self.name);
+        }
         let deadline = sys::after_ms(self.stop_ms);
         // A program with state to keep answers before it exits; one without just exits.
         let handoff = stopped(stop, deadline);
@@ -462,6 +498,8 @@ impl Service {
     pub fn supervise(mut self, id: usize, pause: Handle, queue: Option<Handle>) -> ! {
         let mut starts = 0u64;
         let mut handoff = None;
+        // Runs in a row that ended by themselves within SETTLE_MS of starting.
+        let mut quick = 0u32;
         loop {
             if halted(&self.name) {
                 update(id, |s| s.state = State::Halted);
@@ -494,15 +532,17 @@ impl Service {
             let pid = sys::process_info(process).map_or(0, |info| info.pid);
             // An order given before this start (a restart of a run that had ended) is done by it.
             update(id, |s| {
-                if s.order == Order::Restart { s.order = Order::None; }
+                if matches!(s.order, Order::Restart | Order::Kill) { s.order = Order::None; }
                 (s.state, s.starts, s.shipped, s.pid) = (State::Running, starts, running.is_some(), pid);
             });
-            if starts > 1 || running.is_some() {
+            let quiet = quick > LOUD_QUICK_EXITS;
+            if (starts > 1 || running.is_some()) && !quiet {
                 println!("service {}: start {starts}{}", self.name, if running.is_some() { ", shipped" } else { "" });
             }
             // Woken by the run's exit or by an order; no timer while it runs.
             let subscription = queue.and_then(|q| sys::object_subscribe(q, process, dross_abi::event::EXITED, EXITED_KEY).ok());
             let mut ordered = false;
+            let mut killed = false;
             let code = loop {
                 if let Ok(code) = sys::process_wait(process, 0) { break code; }
                 match (queue, subscription) {
@@ -513,6 +553,12 @@ impl Service {
                     _ => { let _ = sys::process_wait(process, sys::after_ms(ORDER_MS)); }
                 }
                 let order = take_order(id);
+                if order == Order::Kill {
+                    println!("service {}: ended for initctl with no stop request, as a crash", self.name);
+                    killed = true;
+                    let _ = sys::process_terminate(process, -9);
+                    break sys::process_wait(process, sys::after_ms(STOP_MS)).unwrap_or(-9);
+                }
                 if order != Order::None {
                     println!("service {}: {} for initctl", self.name, if order == Order::Stop { "stopping" } else { "restarting" });
                     update(id, |s| s.state = State::Stopping);
@@ -532,9 +578,19 @@ impl Service {
                 }
             });
             update(id, |s| (s.pid, s.last) = (0, Some(code)));
-            println!("service {}: exited with {code}", self.name);
+            let soon = !ordered && sys::clock() - started < SETTLE_MS * 1_000_000;
+            if !soon && quiet {
+                println!("service {}: start {starts} lasted, after {} that didn't", self.name, quick - LOUD_QUICK_EXITS);
+            }
+            quick = if soon { quick.saturating_add(1) } else { 0 };
+            if quick <= LOUD_QUICK_EXITS {
+                println!("service {}: exited with {code}", self.name);
+            } else if quick == LOUD_QUICK_EXITS + 1 {
+                println!("service {}: exited with {code} at once again; it is started every {} s, quietly, until a run lasts",
+                         self.name, MAX_SETTLE_MS / 1000);
+            }
             // A shipped build that fails as soon as it starts is not used again until another is shipped.
-            if !ordered && running.is_some() && code != 0 && handoff.is_none() && sys::clock() - started < SETTLE_MS * 1_000_000 {
+            if !ordered && !killed && running.is_some() && code != 0 && handoff.is_none() && sys::clock() - started < SETTLE_MS * 1_000_000 {
                 println!("service {}: the shipped build failed at its start; the next start runs the built-in", self.name);
                 self.failed = running;
             }
@@ -543,9 +599,10 @@ impl Service {
             if handoff.is_none() { self.release_pci(process); }
             let _ = sys::close(process);
             // A run initctl stopped is started again (or kept stopped) at once.
-            if !ordered && sys::clock() - started < SETTLE_MS * 1_000_000 {
+            if soon {
                 update(id, |s| s.state = State::Waiting);
-                let _ = sys::notify_wait(pause, sys::after_ms(SETTLE_MS));
+                let settle = (SETTLE_MS << (quick - 1).min(8)).min(MAX_SETTLE_MS);
+                let _ = sys::notify_wait(pause, sys::after_ms(settle));
             }
         }
     }
