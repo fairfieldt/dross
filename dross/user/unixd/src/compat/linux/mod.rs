@@ -520,6 +520,15 @@ pub fn syscall(f: &mut Frame) -> u64 {
         Some(r) => r,
         None => dispatch(&p, f, n, a),
     };
+    // DIAGNOSTIC ONLY (scratch): a write that says it wrote more than it was given (tailscaled: "invalid return from
+    // write: got 4140 from a write of 155").
+    if n == 1 && r.as_ref().is_ok_and(|&v| v > a[2]) {
+        let kind = linux(&p).files.get(a[0] as i32).map(|f| alloc::format!("{:?}", core::mem::discriminant(&f.kind)));
+        crate::println!(
+            "unixd: BADWRITE {} pid {} tid {} fd {} len {} returned {:?} kind {:?}",
+            p.name, p.pid(), sched::current().tid, a[0], a[2], r, kind
+        );
+    }
 
     if TRACE {
         crate::println!(

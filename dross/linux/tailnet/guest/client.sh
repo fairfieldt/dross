@@ -36,6 +36,8 @@ if [ -f /etc/tailnet-tun ]; then
     # Console stress: every 20 s, eight writers of 256 KiB of lines each (a program's whole burst allowance), far more
     # than the serial console takes in that time, and a goroutine dump.
     if [ -f /etc/tailnet-stress ]; then
+        # The console drops lines under the load, so the kernel log's copy keeps any crash for the end.
+        ( grep -a -E -A 80 "BADWRITE|: panic:|fatal error:" /dev/kmsg > /tmp/kmsg-catch ) &
         ( n=0; until [ -f /tmp/dns-stop ]; do
             n=$((n + 1)); echo "TAILNET-STRESS burst $n at $(cut -d' ' -f1 /proc/uptime) s"
             for w in 1 2 3 4 5 6 7 8; do
@@ -102,6 +104,7 @@ if [ -n "${stress:-}" ]; then
     i=0; while kill -0 $stress 2>/dev/null && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
     sleep 60
     exec 1>&3 2>&3; cat /tmp/client.out
+    sed 's/^/TAILNET-KMSG /' /tmp/kmsg-catch | head -400
 fi
 kill -9 $(cat /run/tailscale/tailscaled.pid)
 sleep 1
