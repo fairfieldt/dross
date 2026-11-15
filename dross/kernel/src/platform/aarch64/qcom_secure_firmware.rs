@@ -26,7 +26,7 @@ use crate::{
     process::Process,
     resource::{Kind, Resource},
 };
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::{
     mem::ManuallyDrop,
     sync::atomic::{AtomicBool, Ordering},
@@ -44,6 +44,8 @@ mod share_plan;
 
 /// One session per boot unless it was let go untouched.
 static OPENED: AtomicBool = AtomicBool::new(false);
+/// The modem's session, for WLAN's two operations (qcom_wlan), whose firmware runs inside the modem's.
+static MSS_SESSION: Mutex<Option<Weak<Session>>> = Mutex::new(None);
 /// The kernel's mapping of SMEM for allocation, made once.
 static SMEM: Mutex<Option<qcom_mss_smem::Session>> = Mutex::new(None);
 /// QDSP6 and RMB pages delegated for user mapping, once.
@@ -141,11 +143,6 @@ pub(crate) fn open(process: &Arc<Process>, authority: &Resource, metadata: u64) 
     if OPENED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return Err(Error::Busy);
     }
-    // The kernel's own modem start (MSS_START) and this are the same one-shot modem: whichever comes first.
-    if !super::qcom_mss_session::claim() {
-        OPENED.store(false, Ordering::Release);
-        return Err(Error::Busy);
-    }
     let result = (|| {
         let buffer = Arc::new(at("metadata buffer", Memory::dma_noncached_in(metadata, process.account.clone()))?);
         // SAFETY: the reservations come from the admitted stock tree (`qcom_mss_io::admit`); the aliases are the
@@ -163,7 +160,7 @@ pub(crate) fn open(process: &Arc<Process>, authority: &Resource, metadata: u64) 
         Ok(Inner {
             process: process.clone(),
             power,
-            // SAFETY: admitted resources under the actual lease (as MSS_START makes it).
+            // SAFETY: admitted resources under the actual lease.
             io: unsafe { Mmio::new(resources) },
             assign,
             staging,
@@ -177,13 +174,46 @@ pub(crate) fn open(process: &Arc<Process>, authority: &Resource, metadata: u64) 
     match result {
         Ok(inner) => {
             crate::println!("secure-firmware: MSS session opened");
-            Ok(Arc::new(Session { inner: ManuallyDrop::new(Mutex::new(inner)), touched: AtomicBool::new(false) }))
+            let session = Arc::new(Session { inner: ManuallyDrop::new(Mutex::new(inner)), touched: AtomicBool::new(false) });
+            *MSS_SESSION.lock() = Some(Arc::downgrade(&session));
+            Ok(session)
         }
         Err(e) => {
             OPENED.store(false, Ordering::Release);
             Err(e)
         }
     }
+}
+
+/// The modem's session once its boot is confirmed (MBA's round trip done): WLAN's operations run under it.
+fn running_mss() -> Result<Arc<Session>, Error> {
+    let session = MSS_SESSION.lock().as_ref().and_then(Weak::upgrade).ok_or(Error::ShouldWait)?;
+    if !session.inner.lock().confirmed {
+        return Err(Error::ShouldWait);
+    }
+    Ok(session)
+}
+/// WLAN's rails and reference clock (ath10k_hw_power_on), voted under the modem's lease. Once per boot; the caller
+/// (qcom_wlan) remembers that it was done.
+pub(super) fn wlan_rails() -> Result<(), Error> {
+    let session = running_mss()?;
+    let inner = session.inner.lock();
+    at("WLAN rails", power::mss_wlan_rails(&inner.process, &inner.power))
+}
+/// One WLFW MSA subregion from HLOS to MSS_MSA+WLAN (secure) or also WLAN_CE, as ath10k_qmi_map_msa_permission.
+pub(super) fn wlan_assign(base: u64, bytes: u64, secure: bool) -> Result<(), Error> {
+    let session = running_mss()?;
+    let mut inner = session.inner.lock();
+    if inner.assign.wlan_msa_given(base, bytes) {
+        return Ok(());
+    }
+    let to = if secure { Owners::Wlan } else { Owners::WlanCe };
+    let plan = Range::wlan_msa(base, bytes).and_then(|range| Assignment::new(range, Owners::Hlos, to)).map_err(|e| mss_error("MSA range", e))?;
+    session.touch();
+    let deadline = crate::time::now_ns().saturating_add(ASSIGN_NS);
+    inner.assign.apply_wlan_msa(&plan, deadline).map_err(|e| mss_error("MSA assignment", e))?;
+    crate::println!("secure-firmware: WLAN MSA {base:#x}+{bytes:#x} assigned (secure {secure})");
+    Ok(())
 }
 
 fn spin_until(deadline: u64) {

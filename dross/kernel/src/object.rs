@@ -33,13 +33,7 @@ pub enum Object {
     #[cfg(target_arch = "aarch64")]
     PowerLease(Arc<crate::board::qcom_power::Lease>),
     #[cfg(target_arch = "aarch64")]
-    WlfwSession(Arc<crate::board::qcom_wlfw::Session>),
-    #[cfg(target_arch = "aarch64")]
     SecureFirmware(Arc<crate::board::qcom_secure_firmware::Session>),
-    #[cfg(target_arch="aarch64")]
-    RmtfsIssuer(Arc<crate::board::qcom_rmtfs::Issuer>),
-    #[cfg(target_arch="aarch64")]
-    RmtfsBacking(Arc<crate::board::qcom_rmtfs::Backing>),
     #[cfg(target_arch="aarch64")]
     AdspInitialized(Arc<crate::board::qcom_adsp_prepare::InitializedSession>),
     #[cfg(target_arch="aarch64")]
@@ -64,11 +58,7 @@ impl Entry {
             #[cfg(target_arch="aarch64")]
             Object::AdspInitialized(_)|Object::AdspRunning(_)=>rights::READ|rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]
-            Object::RmtfsIssuer(_)|Object::RmtfsBacking(_)=>rights::READ|rights::WRITE|rights::DUPLICATE,
-            #[cfg(target_arch = "aarch64")]
             Object::PowerLease(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
-            #[cfg(target_arch = "aarch64")]
-            Object::WlfwSession(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
             // A service hands its session to its next run.
             #[cfg(target_arch = "aarch64")]
             Object::SecureFirmware(_) => rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER,

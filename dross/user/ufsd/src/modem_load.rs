@@ -9,13 +9,30 @@ use crate::{
     modem_fat::{Fat, bundle_header, bundle_parts},
     native::{Buffer, Registers},
     probe::{CONTROL_BYTES, ModemFirmware},
-    rfsa::Firmware,
 };
 use alloc::vec::Vec;
 use dross_abi::vm;
 use dross_rt::{Handle, pci::DmaSpace, println, sys};
 
 const PAGE: u64 = 4096;
+
+/// The three immutable firmware objects the modem takes: boot modules, or copies sealed from the modem partition.
+#[derive(Clone, Copy)]
+pub struct Firmware {
+    pub mba: Handle,
+    pub bundle: Handle,
+    pub wlan: Handle,
+}
+impl Firmware {
+    /// The boot modules, when the image carries them.
+    pub fn from_boot(boot: &dross_rt::bootstrap::Bootstrap) -> Option<Self> {
+        Some(Self {
+            mba: boot.handle("firmware/mba")?,
+            bundle: boot.handle("firmware/modem-bundle")?,
+            wlan: boot.handle("firmware/wlanmdsp")?,
+        })
+    }
+}
 
 /// Process memory to fill, then seal.
 struct Staged {

@@ -861,18 +861,6 @@ fn require(process: &Arc<Process>, profile: u64) -> Result<LeaseArc, Error> {
     })
 }
 impl Lease {
-    /// Check THIS passed receipt, not merely some process-held UFS lease.
-    pub(crate) fn verify_rmtfs_source(&self,process:&Arc<Process>)->Result<(),Error>{
-        self.bound(process)?;
-        if self.profile!=UFS{return Err(Error::WrongType)}
-        with_existing_owner(|owner|{
-            owner.verify(self)?;
-            match &self.receipt {
-                Receipt::Ufs(held) if held.receipt().after().transfer_run==0&&held.receipt().after().task_run==0=>Ok(()),
-                _=>Err(Error::AccessDenied),
-            }
-        })
-    }
 }
 pub fn require_ufs_owner(process: &Arc<Process>) -> Result<(), Error> {
     let lease = require(process, UFS)?;
@@ -938,7 +926,7 @@ pub fn ensure_gx_retention(lease: &LeaseArc, process: &Arc<Process>) -> Result<(
 /// Shared controls are never obtainable through a broader physical capability. Read-only Memory grants
 /// are constructed separately by the kernel and retain their permission ceiling.
 pub fn kernel_mmio_owned(physical: u64, bytes: u64) -> bool {
-    if super::qcom_aop::kernel_mmio_owned(physical,bytes) || super::qcom_mss_power::kernel_mmio_owned(physical, bytes) || super::qcom_geni_power::kernel_mmio_owned(physical,bytes) || super::qcom_wlfw::kernel_mmio_owned(physical,bytes) || super::qcom_speaker_amp::kernel_mmio_owned(physical,bytes) || super::qcom_bt_uart::kernel_mmio_owned(physical,bytes) {
+    if super::qcom_aop::kernel_mmio_owned(physical,bytes) || super::qcom_mss_power::kernel_mmio_owned(physical, bytes) || super::qcom_geni_power::kernel_mmio_owned(physical,bytes) || super::qcom_speaker_amp::kernel_mmio_owned(physical,bytes) || super::qcom_bt_uart::kernel_mmio_owned(physical,bytes) {
         return true;
     }
     if !ADMITTED.load(Ordering::Acquire) {
@@ -1003,9 +991,9 @@ pub fn authorize_mmio(
     bytes: u64,
     writable: bool,
 ) -> Result<(), Error> {
-    // The WLAN block hangs the bus until WLFW has it in mission mode: no mapping at all before.
-    if super::qcom_wlfw::wlan_window(physical, bytes) {
-        super::qcom_wlfw::wlan_ready()?;
+    // The WLAN block hangs the bus until its rails are on: no mapping at all before.
+    if super::qcom_wlan::wlan_window(physical, bytes) {
+        super::qcom_wlan::wlan_ready()?;
     }
     if !ADMITTED.load(Ordering::Acquire) {
         return Ok(());
@@ -1193,9 +1181,6 @@ pub(super) fn mss_lease_for(process: &Arc<Process>) -> Result<LeaseArc, Error> {
     let lease = require(process, MSS)?;
     lease.verify_mss_owner(process)?;
     Ok(lease)
-}
-pub(super) fn require_mss_owner(process: &Arc<Process>) -> Result<(), Error> {
-    mss_lease_for(process).map(|_| ())
 }
 pub(super) fn mss_resources(
     process: &Arc<Process>,

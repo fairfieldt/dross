@@ -438,20 +438,10 @@ pub fn gpu_gx_control(lease:Handle)->Result<()>{
     syscall(n::GPU_GX_CONTROL,[lease.0 as u64,0,0,0,0,0]).map(|_|())
 }
 
-/// Start the board's one fixed MSS firmware session under this process's held
-/// profile3 power lease. No transport handle, epoch or physical address returns.
-pub fn mss_start(authority: Handle, immutable_mba: Handle, immutable_bundle: Handle) -> Result<()> {
-    syscall(n::MSS_START,[authority.0 as u64,immutable_mba.0 as u64,immutable_bundle.0 as u64,0,0,0]).map(|_|())
-}
 
-/// Discover WLFW through this process's actual retained modem session.
-/// No caller packet, node, epoch, address or deadline is accepted.
-pub fn wlfw_discover(authority:Handle,wlan:Handle,backing:Handle,board:Handle)->Result<Handle>{
-    syscall(n::WLFW_DISCOVER,[authority.0 as u64,wlan.0 as u64,backing.0 as u64,board.0 as u64,0,0]).map(|h|Handle(h as u32))
-}
 /// Copy `length` bytes of `source` into a never-writable Memory, kept only if it is a
 /// pinned modem firmware file (abi MEM_SEAL_FIRMWARE). `authority` is the modem-start
-/// authority MSS_START takes.
+/// authority (`resource/qcom-mss-start`).
 pub fn mem_seal_firmware(authority: Handle, source: Handle, length: u64) -> Result<Handle> {
     syscall(n::MEM_SEAL_FIRMWARE, [authority.0 as u64, source.0 as u64, length, 0, 0, 0]).map(|h| Handle(h as u32))
 }
@@ -534,15 +524,6 @@ pub fn uart_counters(lease: Handle) -> Result<u64> {
     syscall(n::UART_RECV, [lease.0 as u64, 0, 0, 0, 0, 0])
 }
 
-/// Bind a transferable one-shot publisher grant to this process's actual owners.
-pub fn rmtfs_publisher_bind(grant:Handle,lease:Handle,domain:Handle)->Result<Handle>{
-    syscall(n::RMTFS_PUBLISHER_BIND,[grant.0 as u64,lease.0 as u64,domain.0 as u64,0,0,0]).map(|h|Handle(h as u32))
-}
-/// Consume issuer/source views into opaque private backing. No transfer, mapping,
-/// payload output, media writes or per-CDB provenance is granted.
-pub fn rmtfs_backing_seal(issuer:Handle,images:[Handle;4])->Result<Handle>{
-    syscall(n::RMTFS_BACKING_SEAL,[issuer.0 as u64,images[0].0 as u64,images[1].0 as u64,images[2].0 as u64,images[3].0 as u64,0]).map(|h|Handle(h as u32))
-}
 
 /// Kernel-owned Normal-NC backing for shared device control structures. No cacheable fallback.
 pub fn dma_memory_nc_create(domain: Handle, bytes: u64) -> Result<Handle> {

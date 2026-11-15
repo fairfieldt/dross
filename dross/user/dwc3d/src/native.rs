@@ -11,13 +11,6 @@
 //! process once the console is up; `%ufs-check=gpt-survey` the same way reads every LUN's GPT (ufsd::survey). Both run
 //! on the Apps/UFS domain installed here, so its lines reach the host even if it fails.
 //! Another process cannot do it: the UFS lease, and with it that domain, stays with the process that first took it.
-//! `%ufs-check=wifi-gate` (with the RMTFS, MSS and WLFW grants and firmware modules) runs ufsd's RMTFS/MSS/WLFW start-up
-//! and WLAN scan the same way, on its own thread so the console keeps being served. USB session steps pause while it
-//! runs: the probe guard has one operation in flight at a time, and the flow's own windows (and WLFW's pets) are what
-//! the 6 ran under. They resume when it ends cleanly; after a failure that keeps DMA ownership, the bite ends the boot.
-//! `%ufs-check=modem-partition` (the Wi-Fi gate's grants and board data, but no firmware modules) reads the MBA, modem
-//! and wlanmdsp from the active slot's modem partition on LUN 4, has the kernel seal them, and runs the start-up from
-//! those copies through WLFW discovery, with no WLAN start.
 //! `%ufs-check=adsp-start` (with the ADSP grants and the `mdt` and `loads` modules) starts the ADSP as
 //! phone-adsp-startcheck does - power, PAS1 init, load, auth, ready, one APR GET_STATE - on its own thread, for a phone
 //! whose console is USB. It uses no UFS; the name is the side check's. `%ufs-check=amp-probe` does the same, then reads
@@ -352,14 +345,6 @@ fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) -> Option<
         return BatteryCheck::start(boot);
     }
     let Some(ufs) = slot.as_mut() else { return None };
-    if name == "wifi-gate" {
-        wifi_gate(boot, slot, started);
-        return None;
-    }
-    if name == "modem-partition" {
-        modem_partition(boot, slot, started);
-        return None;
-    }
     if name != "nv-inventory" && name != "gpt-survey" {
         println!("usb: UFS check {name}: unknown; nothing run");
         return None;
@@ -379,116 +364,7 @@ fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) -> Option<
     None
 }
 
-/// `%ufs-check=modem-partition`: the modem's firmware read from the active slot's modem partition on LUN 4 and
-/// sealed by the kernel (ufsd::modem_load), then the RMTFS/MSS/WLFW start-up from those copies to FW_READY and
-/// mission mode, with no WLAN start. On a thread of its own like the Wi-Fi gate. USB session steps keep running
-/// through the partition read, which takes no probe guard window, and pause only for the start-up, so its windows
-/// are the ones the Wi-Fi gate ran under.
-fn modem_partition(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
-    use ufsd::{modem_load, native::Registers, probe::NvStaging, rfsa::{self, Firmware, Inputs}};
-    let placeholder = Firmware { mba: Handle(0), bundle: Handle(0), wlan: Handle(0) };
-    let Some(inputs) = Inputs::with_firmware(boot, placeholder) else {
-        println!("usb: UFS check modem-partition: RMTFS, MSS, WLFW grants or board data missing; nothing run");
-        return;
-    };
-    if Firmware::from_boot(boot).is_some() {
-        println!("usb: UFS check modem-partition: the image carries firmware modules; nothing run");
-        return;
-    }
-    let staging = match NvStaging::allocate_native() {
-        Ok(v) => v,
-        Err(error) => {
-            println!("usb: UFS check modem-partition: staging {error:?}; nothing run");
-            return;
-        }
-    };
-    let Some(authority) = boot.handle("resource/qcom-mss-start") else { return };
-    let (Ok(reader), Ok(registers)) = (Registers::sdm845(boot), Registers::sdm845(boot)) else {
-        println!("usb: UFS check modem-partition: power/MMIO refused; nothing run");
-        return;
-    };
-    let Some(Ufs { _lease: lease, space }) = slot.take() else { return };
-    let thread = dross_rt::thread::spawn_with(
-        dross_rt::thread::Options { stack_bytes: CHECK_STACK, ..Default::default() },
-        move || {
-            let mut space = space;
-            let read_at = milliseconds();
-            match modem_load::load(authority, reader, &mut space) {
-                Ok(firmware) => {
-                    println!("usb: modem-partition: firmware read and sealed in {} ms", milliseconds() - read_at);
-                    CHECKING.store(true, Ordering::Release);
-                    match rfsa::start(&inputs.firmware(firmware), staging, lease, registers, &mut space, retain_thread) {
-                        Some(running) => {
-                            println!("usb: modem-partition: PASS WLFW discovery from the partition's firmware");
-                            core::mem::forget(running);
-                        }
-                        None => println!("usb: modem-partition: no control buffer; nothing sent to UFS"),
-                    }
-                }
-                Err(e) => println!("usb: modem-partition: FAIL firmware {e}"),
-            }
-            core::mem::forget(space);
-            println!("usb: UFS check modem-partition ends t={}ms; session steps resume", milliseconds() - started);
-            CHECKING.store(false, Ordering::Release);
-        },
-    );
-    match thread {
-        Ok(handle) => {
-            let _ = handle.detach();
-        }
-        Err(error) => println!("usb: UFS check modem-partition: no thread {error:?}"),
-    }
-}
 
-/// The Wi-Fi gate on a thread of its own, which takes the UFS lease's domain with it and never gives it back.
-fn wifi_gate(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
-    use ufsd::{native::Registers, probe::NvStaging, rfsa::{self, Inputs}};
-    let Some(inputs) = Inputs::from_boot(boot) else {
-        println!("usb: UFS check wifi-gate: RMTFS, MSS, WLFW grants or firmware modules missing; nothing run");
-        return;
-    };
-    // Staging is private CPU memory; no UFS DMA has been asked for yet.
-    let staging = match NvStaging::allocate_native() {
-        Ok(v) => v,
-        Err(error) => {
-            println!("usb: UFS check wifi-gate: staging {error:?}; nothing run");
-            return;
-        }
-    };
-    let registers = match Registers::sdm845(boot) {
-        Ok(v) => v,
-        Err(error) => {
-            println!("usb: UFS check wifi-gate: power/MMIO refused {error:?}; nothing run");
-            return;
-        }
-    };
-    let Some(Ufs { _lease: lease, space }) = slot.take() else { return };
-    CHECKING.store(true, Ordering::Release);
-    let thread = dross_rt::thread::spawn_with(
-        dross_rt::thread::Options { stack_bytes: CHECK_STACK, ..Default::default() },
-        move || {
-            let mut space = space;
-            match rfsa::start(&inputs, staging, lease, registers, &mut space, retain_thread) {
-                Some(running) => rfsa::finish(running),
-                None => println!("usb: UFS check wifi-gate: no control buffer; nothing sent to UFS"),
-            }
-            // The domain outlives what it was given, as for the USB bank.
-            core::mem::forget(space);
-            println!("usb: UFS check wifi-gate ends t={}ms; session steps resume", milliseconds() - started);
-            CHECKING.store(false, Ordering::Release);
-        },
-    );
-    match thread {
-        Ok(handle) => {
-            let _ = handle.detach();
-        }
-        Err(error) => {
-            // The closure, and with it the domain, were dropped unused.
-            CHECKING.store(false, Ordering::Release);
-            println!("usb: UFS check wifi-gate: no thread {error:?}");
-        }
-    }
-}
 
 /// What follows a passed ADSP start.
 #[derive(Clone, Copy)]

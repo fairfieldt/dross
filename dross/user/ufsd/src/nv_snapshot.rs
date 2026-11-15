@@ -246,38 +246,6 @@ impl<H: Hardware, C: DmaMemory> NvSnapshot<H, C> {
         }
         Ok(())
     }
-    /// Trusted source-only publisher path. The real fixed driver must have
-    /// completed capture before any handle is sealed. No payload returns.
-    #[cfg(all(feature = "native", target_arch = "aarch64"))]
-    pub fn seal_backing(
-        &mut self,
-        issuer: dross_rt::Handle,
-    ) -> core::result::Result<dross_rt::Handle, dross_rt::Error> {
-        use dross_abi::{Error as NativeError, rights};
-        use dross_rt::sys;
-        if self.state != State::Complete || self.staging.native.is_none() {
-            return Err(NativeError::AccessDenied);
-        }
-        self.inventory.finish().map_err(|_| NativeError::Busy)?;
-        self.inventory
-            .0
-            .control
-            .write(0, &[0; super::CONTROL_BYTES]);
-        self.inventory.0.control.flush(0, super::CONTROL_BYTES);
-        self.state = State::Drained;
-        let mut sources = [dross_rt::Handle(0); 4];
-        for (i, image) in self.staging.native.as_ref().unwrap().iter().enumerate() {
-            sources[i] = sys::dup(image.memory, rights::READ | rights::DUPLICATE)?;
-        }
-        let result = sys::rmtfs_backing_seal(issuer, sources);
-        if result.is_ok() {
-            self.staging.zero();
-            self.state = State::Stopped;
-        } else {
-            self.state = State::Failed;
-        }
-        result
-    }
     /// The modem service's files (5.3): after a complete capture, stop the probe and hand the four images over
     /// as Memory handles (modemst1, modemst2, fsg, fsc; READ, MAP, TRANSFER, DUPLICATE), unzeroed, instead of
     /// sealing them in the kernel. The caller sends them on and closes its handles.

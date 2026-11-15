@@ -69,10 +69,10 @@ fn power_authority(description:&mut String,grants:&mut Vec<Entry>,name:&str,prof
     grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::PlatformPower,base:profile,size:1}))));
 }
 
-/// The Wi-Fi owner's grants (user/qcom-wland): the WLAN block as Linux's ath10k_snoc maps it (8 MiB), its twelve
-/// copy-engine interrupts (SPI 414-425, level) and, beside the Apps/UFS group, the stream-0x40 SMMU group. The block is
-/// mapped and the domain made only once WLFW has WLAN in mission mode (qcom_wlfw::wlan_ready); before that, both refuse
-/// with ShouldWait.
+/// The Wi-Fi owner's grants (user/qcom-wland): WLAN's `SecureFirmware` resource (its rails and MSA assignment on the
+/// modem's session, qcom_wlan), the WLAN block as Linux's ath10k_snoc maps it (8 MiB), its twelve copy-engine
+/// interrupts (SPI 414-425, level) and, beside the Apps/UFS group, the stream-0x40 SMMU group. The block is mapped and
+/// the domain made only once WLAN's rails are on (qcom_wlan::wlan_ready); before that, both refuse with ShouldWait.
 fn wlan(description:&mut String, grants:&mut Vec<Entry>, ufs_dma_admitted:bool) {
     use wcn3990::snoc::regs::{MEMBASE,MEMBASE_BYTES};
     const CE_IRQ:u64=414+32;
@@ -84,6 +84,8 @@ fn wlan(description:&mut String, grants:&mut Vec<Entry>, ufs_dma_admitted:bool) 
         Ok(group)=>group,
         Err(error)=>{crate::println!("qcom-wlan: no SMMU group {error:?}");return;}
     };
+    description.push_str("@resource/qcom-wlan-firmware\n");
+    grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::SecureFirmware,base:dross_abi::secure_firmware::WLAN,size:1}))));
     description.push_str(&format!("@resource/qcom-wlan-regs\nqcom-wlan-regs-base {MEMBASE}\nqcom-wlan-regs-size {MEMBASE_BYTES}\n"));
     grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::Physical,base:MEMBASE,size:MEMBASE_BYTES}))));
     for intid in CE_IRQ..CE_IRQ+12 {
@@ -145,7 +147,6 @@ fn adreno(fdt:&fdt::Fdt<'_>, description:&mut String, grants:&mut Vec<Entry>) ->
 }
 
 pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
-    super::qcom_rmtfs::metadata_diagnostic(fdt);
     let Some(root) = fdt.find_node("/") else { return };
     if !compatible(&root, &["qcom,sdm845"]) { return; }
     display_handoff(fdt);
@@ -223,12 +224,6 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
         crate::println!("qcom-rmtfs: gates db=1 ufs={} dma={} power={power_registration:?}",ufs.is_some(),ufs_dma_admitted);
         if power_registration.is_ok() {
             if ufs.is_some(){power_authority(&mut description,&mut grants,"qcom-ufs-power",super::qcom_power::UFS);}
-            let publisher_registration=if ufs_dma_admitted{Some(super::qcom_rmtfs::register(fdt))}else{None};
-            crate::println!("qcom-rmtfs: publisher metadata={publisher_registration:?}");
-            if ufs_dma_admitted&&publisher_registration.is_some_and(|r|r.is_ok()){
-                description.push_str("@resource/qcom-rmtfs-publisher\nqcom-rmtfs-publisher-schema 1\nqcom-rmtfs-snapshot-bytes 6422528\n");
-                grants.push(Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::RmtfsPublisher,base:1,size:1})),rights::READ|rights::WRITE|rights::DUPLICATE|rights::TRANSFER));
-            }
             if gpu_admitted{power_authority(&mut description,&mut grants,"qcom-gpu-power",super::qcom_power::GPU);}
             match super::qcom_power::register_optional_touch(fdt) {
                 Ok(())=>{
@@ -245,22 +240,16 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                         kind:Kind::MssStart,base:1,size:1,
                     }))));
                     // The modem service's: its SecureFirmware session (TrustZone assignments, clocks, reset) and the
-                    // SoC-global IPC pieces (doorbell, SMEM allocation); qcom_secure_firmware. Either this or
-                    // MSS_START starts the modem, once a boot.
+                    // SoC-global IPC pieces (doorbell, SMEM allocation); qcom_secure_firmware. The modem starts once a
+                    // boot. (`qcom-mss-start` is only MEM_SEAL_FIRMWARE's authority, for the modem's files.)
                     description.push_str("@resource/qcom-mss-firmware\n@resource/qcom-ipc-modem\n");
                     grants.push(Entry::new(Object::Resource(Arc::new(Resource{
                         kind:Kind::SecureFirmware,base:dross_abi::secure_firmware::MSS,size:1,
                     }))));
                     grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::QcomIpc,base:1,size:1}))));
-                    match super::qcom_wlfw::register(fdt){
-                        Ok(())=>{
-                            description.push_str("@resource/qcom-wlfw-discovery\n");
-                            grants.push(Entry::new(Object::Resource(Arc::new(Resource{
-                                kind:Kind::WlfwDiscovery,base:1,size:1,
-                            }))));
-                            wlan(&mut description,&mut grants,ufs_dma_admitted);
-                        },
-                        Err(error)=>crate::println!("qcom-wlfw: metadata refused {error:?}"),
+                    match super::qcom_wlan::register(fdt){
+                        Ok(())=>wlan(&mut description,&mut grants,ufs_dma_admitted),
+                        Err(error)=>crate::println!("qcom-wlan: qcom,icnss metadata refused {error:?}"),
                     }
                 },
                 Err(error) => crate::println!("qcom-mss-power: metadata refused {error:?}"),

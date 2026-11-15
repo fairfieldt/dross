@@ -16,11 +16,8 @@ use crate::sched::{self, WaitError};
 use crate::{mem, println, time};
 
 mod task;
-mod mss;
 #[cfg(target_arch = "aarch64")]
 mod secure_firmware;
-mod wlfw;
-#[cfg(target_arch="aarch64")]mod rmtfs;
 mod touch;
 
 type R = Result<u64, Error>;
@@ -133,20 +130,6 @@ impl IncomingHandles {
             return Err(error);
         }
         Ok(id as u64)
-    }
-    /// Atomic fixed publisher input consumption and output install. Rights and
-    /// distinct input identities were validated before reservation/effects.
-    #[cfg(target_arch="aarch64")]
-    fn one_guarded_consuming(&mut self,entry:Entry,inputs:&mut rmtfs::ReservedInputs,complete:impl FnOnce()->Result<(),Error>)->R{
-        let index=self.ids.iter().position(|h|*h!=0).ok_or(Error::NoResources)?;let id=self.ids[index];
-        let mut table=self.process.handles.lock();
-        if !inputs.belongs(&self.process)||!table.reserved(id,self.token)||!inputs.valid(&table){return Err(Error::PeerClosed)}
-        assert!(table.finish_transfer(id,self.token,Some(entry)).is_none());self.ids[index]=0;
-        inputs.consume_locked(&mut table);
-        if let Err(error)=complete(){
-            inputs.restore_consumed_locked(&mut table);let closed=table.remove(id);drop(table);drop(closed);return Err(error)
-        }
-        inputs.consumed();drop(table);Ok(id as u64)
     }
 
 }
@@ -650,8 +633,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::IRQ_BIND
         | sys::DMA_DOMAIN_CREATE
         | sys::DMA_MEMORY_NC_CREATE
-        | sys::PLATFORM_POWER_ACQUIRE | sys::WLFW_DISCOVER | sys::ADSP_INVENTORY
-        | sys::RMTFS_PUBLISHER_BIND | sys::RMTFS_BACKING_SEAL | sys::ADSP_PREPARE | sys::ADSP_START
+        | sys::PLATFORM_POWER_ACQUIRE | sys::ADSP_INVENTORY
+        | sys::ADSP_PREPARE | sys::ADSP_START
         | sys::MEM_SEAL_FIRMWARE => 1,
         sys::DMA_BUFFER if matches!(a[1], dma::physical::ALLOCATE | dma::private::ALLOCATE_16K) => 1,
         #[cfg(target_arch = "aarch64")]
@@ -2010,22 +1993,6 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
-        sys::RMTFS_PUBLISHER_BIND=>{
-            #[cfg(target_arch="aarch64")]{
-                let mut input=rmtfs::bind(&p,a)?;
-                let mut pending=crate::board::qcom_rmtfs::bind(&p,&input.authority,input.lease,input.domain)?;
-                incoming.one_guarded_consuming(Entry::new(Object::RmtfsIssuer(pending.issuer())),&mut input.reserved,||pending.complete_after_install())
-            }
-            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
-        },
-        sys::RMTFS_BACKING_SEAL=>{
-            #[cfg(target_arch="aarch64")]{
-                let mut input=rmtfs::seal(&p,a)?;
-                let mut pending=crate::board::qcom_rmtfs::seal(&p,input.issuer,input.images)?;
-                incoming.one_guarded_consuming(Entry::new(Object::RmtfsBacking(pending.backing())),&mut input.reserved,||pending.complete_after_install())
-            }
-            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
-        },
         // Bluetooth UART (phone/plans/bluetooth.md, stage 3), each a bounded
         // step under the caller's held profile 8 lease (qcom_bt_uart.rs).
         sys::UART_ATTACH=>{
@@ -2065,14 +2032,13 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
-        // Modem serve step and QRTR client ports on the WLFW session (abi 132-135).
         sys::MEM_SEAL_FIRMWARE => {
             if a[3..].iter().any(|&n| n != 0) {
                 return Err(Error::InvalidArgs);
             }
             #[cfg(target_arch="aarch64")]
             {
-                // The modem-start authority, as MSS_START takes it: only the process that may start the modem seals
+                // The modem-start authority: only the process that may start the modem seals
                 // its firmware, so no other process can spend the caller's work or memory on it.
                 let (authority,source)={
                     let t=p.handles.lock();
@@ -2093,16 +2059,6 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch="aarch64"))]
             {Err(Error::NotSupported)}
         },
-        sys::WLFW_DISCOVER => {
-            let mut inputs=wlfw::inputs(&p,a)?;
-            #[cfg(target_arch="aarch64")]
-            {
-                let acquisition=crate::board::qcom_wlfw::acquire(&p,&inputs.authority,inputs.wlan,inputs.board,inputs.backing)?;
-                incoming.one_guarded_consuming(Entry::new(Object::WlfwSession(acquisition.session())),&mut inputs.reserved,||acquisition.complete_after_install())
-            }
-            #[cfg(not(target_arch="aarch64"))]
-            {let _=inputs;Err(Error::NotSupported)}
-        },
         sys::SECURE_FIRMWARE => {
             #[cfg(target_arch="aarch64")]
             { secure_firmware::secure_firmware(&p, &mut incoming, a) }
@@ -2112,12 +2068,6 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::QCOM_IPC => {
             #[cfg(target_arch="aarch64")]
             { secure_firmware::qcom_ipc(&p, &mut incoming, a) }
-            #[cfg(not(target_arch="aarch64"))]
-            { Err(Error::NotSupported) }
-        },
-        sys::MSS_START => {
-            #[cfg(target_arch="aarch64")]
-            { mss::start(&p,a,crate::board::mss_start) }
             #[cfg(not(target_arch="aarch64"))]
             { Err(Error::NotSupported) }
         },
@@ -2198,7 +2148,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     Some(crate::iommu::PlatformPowerProfile::Ufs)=>crate::board::qcom_power::require_ufs_owner(&p)?,
                     Some(crate::iommu::PlatformPowerProfile::Gpu)=>crate::board::qcom_power::require_gpu_owner(&p)?,
                     Some(crate::iommu::PlatformPowerProfile::Usb)=>crate::board::qcom_power::require_usb_owner(&p)?,
-                    Some(crate::iommu::PlatformPowerProfile::Wlan)=>crate::board::qcom_wlfw::wlan_ready()?,
+                    Some(crate::iommu::PlatformPowerProfile::Wlan)=>crate::board::qcom_wlan::wlan_ready()?,
                     None=>{},
                 }
                 let domain=Domain::new_platform_for(&p,a[1])?;

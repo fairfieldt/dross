@@ -16,6 +16,10 @@
 
 /// The modem (MSS). The SDM845's only peripheral with a session so far; the ADSP (PAS 1) comes with 5.5.
 pub const MSS: u64 = 1;
+/// WCN3990 (WLAN), whose firmware runs inside the modem's: no session of its own. Its `SecureFirmware` resource
+/// (base `WLAN`) takes `WLAN_POWER` and `WLAN_ASSIGN` directly, on the modem's session, while the modem runs. The
+/// Wi-Fi service (user/qcom-wland) holds it and drives WLFW itself, through the modem service's QRTR endpoint.
+pub const WLAN: u64 = 2;
 
 /// (SecureFirmware resource WRITE, OPEN, metadata bytes) -> session. Needs the caller to hold the peripheral's
 /// power lease (`PLATFORM_POWER_ACQUIRE`); the session keeps it. `metadata bytes` (4 KiB multiple, at most 64 KiB)
@@ -58,6 +62,15 @@ pub const INTERRUPT: u64 = 10;
 /// (session READ, STATE) -> bits: 0 opened by a live process, 1 reset done, 2 MBA confirmed, 3 unknown owner
 /// (quarantined), 8..=15 MBA owner, 16..=23 MPSS owner, 24..=31 metadata owner (`OWNER_*`).
 pub const STATE: u64 = 11;
+
+/// (WLAN resource WRITE, WLAN_POWER) -> 0. WLAN's rails and reference clock (ath10k_hw_power_on), voted once
+/// WLFW's FW_READY asks for them; held until the device restarts, so a second call (a restarted service) is Ok.
+/// ShouldWait while the modem isn't running. Until then, the WLAN block can't be mapped nor its SMMU domain made.
+pub const WLAN_POWER: u64 = 12;
+/// (WLAN resource WRITE, WLAN_ASSIGN, base, bytes, secure) -> 0. One MSA subregion WLFW's MSA_INFO returned,
+/// inside the fixed WLAN MSA reservation, from HLOS to MSS_MSA+WLAN (`secure` 1) or also WLAN_CE (0), as
+/// ath10k_qmi_map_msa_permission. Never given back; the same region again is Ok, an overlapping one refused.
+pub const WLAN_ASSIGN: u64 = 13;
 
 /// `POWER` steps, in the order a boot takes them.
 pub const PROXY_CLOCKS: u64 = 0;

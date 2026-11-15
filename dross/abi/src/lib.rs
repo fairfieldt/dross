@@ -46,12 +46,8 @@ pub mod sys {
     /// (opaque GPU PowerLease WRITE, ENSURE_GX_RETENTION=0, 0,0,0,0).
     /// Fixed retention-bit operation; no arbitrary clock register/power value.
     pub const GPU_GX_CONTROL:u64=152;
-    /// (fixed MssStart authority WRITE, immutable MBA READ, immutable modem bundle READ,0,0,0).
-    /// Status only; the authenticated session remains kernel-owned until reset.
-    pub const MSS_START: u64 = 153;
-    /// (exact WlfwDiscovery WRITE, immutable exact OEM wlanmdsp READ/noWRITE, sealedBacking READ|WRITE,0,0,0) -> session.
-    /// Only actual0x45/v1 advertisement after retained MSS startup; no raw protocol/ranges.
-    pub const WLFW_DISCOVER:u64=154;
+    // 153 and 154 were the kernel's own modem start and WLFW discovery (MSS_START, WLFW_DISCOVER): the modem service
+    // boots the modem on its SecureFirmware session and the Wi-Fi service drives WLFW itself. Not reused.
     /// (exact AdspInventory resource READ,0,0,0,0,0) -> one readonly copied page.
     /// Fixed CMDDB/host0-2 SMEM headers only; no power, PAS or payload authority.
     pub const ADSP_INVENTORY: u64 = 124;
@@ -59,12 +55,8 @@ pub mod sys {
     /// exact4096B ordinary private output Memory WRITE,0,0,0). Status only.
     /// DISCOVER0, CONFIGURE1 or POLL2 only; no caller I2C/MMIO/value/timing operands.
     pub const TOUCH_SESSION: u64 = 125;
-    /// (one-shot transferable publisher grant WRITE, actual UFS PowerLease WRITE,
-    /// actual UFS Domain WRITE,0,0,0) -> process-bound nontransferable issuer.
-    pub const RMTFS_PUBLISHER_BIND:u64=126;
-    /// (issuer WRITE,fs1 READ/noWRITE,fs2 READ/noWRITE,fsg READ/noWRITE,fsc READ/noWRITE,0).
-    /// Trusted finite user-driver attestation; kernel private copy, no media-read proof.
-    pub const RMTFS_BACKING_SEAL:u64=127;
+    // 126 and 127 were the kernel's RMTFS publisher and sealed NV backing (RMTFS_PUBLISHER_BIND,
+    // RMTFS_BACKING_SEAL): the modem service serves the modem's files itself. Not reused.
     /// (exact AdspPrepare WRITE, actual profile6 PowerLease WRITE, immutable MDT READ,0,0,0).
     /// Fixed cold PAS1 InitImage+MemSetup -> opaque process/epoch-bound initialized session.
     /// No DSP LOAD/Auth/SMEM mapping, IRQ, raw SMC/address or timer operand.
@@ -89,8 +81,8 @@ pub mod sys {
     /// 6 or 6T, OxygenOS 11.1.2.2; `qcom_mss::seal::PINS`). The copy is hashed,
     /// not the source, so a writable alias of the source changes nothing; the
     /// result can never be written and is accepted where a boot module is
-    /// (MSS_START, WLFW_DISCOVER). Only the holder of the modem-start authority
-    /// may seal; it may seal again (MSS_START is once per boot by itself).
+    /// (the modem service's start-up). Only the holder of the modem-start authority
+    /// may seal; it may seal again.
     /// AccessDenied: not a pinned file. InvalidArgs: no pin has this length, or
     /// the source is not RAM.
     pub const MEM_SEAL_FIRMWARE: u64 = 136;

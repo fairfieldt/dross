@@ -14,7 +14,7 @@ use alloc::sync::Arc;
 pub use dart::*;
 use dross_abi::Error;
 pub use smmu::{
-    Domain as SmmuDomain, PlatformPowerProfile, UfsScope, apps_inventory_report, apps_stream_matches, register_adreno,
+    Domain as SmmuDomain, PlatformPowerProfile, UfsScope, register_adreno,
     register_adsp_audio, register_ufs, register_usb, register_wlan,
 };
 const SMMU: u64 = 1 << 63;
@@ -44,8 +44,6 @@ pub enum Domain {
     Smmu(smmu::Domain),
 }
 impl Domain {
-    pub(crate) fn rmtfs_source_scope(&self)->Result<(),Error>{match self{Self::Smmu(d)=>d.rmtfs_source_scope(),Self::Dart(_)=>Err(Error::WrongType)}}
-    pub(crate) fn verify_rmtfs_source(&self)->Result<(),Error>{match self{Self::Smmu(d)=>d.verify_rmtfs_source(),Self::Dart(_)=>Err(Error::WrongType)}}
     pub fn new() -> Result<Self, Error> {
         dart::Domain::new().map(Self::Dart)
     }

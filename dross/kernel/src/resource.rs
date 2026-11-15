@@ -47,24 +47,20 @@ pub enum Kind {
     /// Fixed platform-issued GPU PAS13 authentication. No root resource,
     /// physical mapping, caller-selected PAS ID or raw secure-call authority.
     GpuZapAuth,
-    /// One fixed SDM845 MSS startup. No root grant, raw SMC, target range or transport authority.
+    /// The modem's firmware files: MEM_SEAL_FIRMWARE only (the modem itself starts through `SecureFirmware`).
     MssStart,
-    /// Fixed modem IPCRTR/WLFW discovery; no raw FIFO/packet/epoch authority.
-    WlfwDiscovery,
     /// One fixed copied ADSP metadata inventory. No power, PAS, mapping,
     /// caller-selected SMEM host/range or transport authority.
     AdspInventory,
     /// Fixed PAS1 shutdown only. No generic PAS, DSP/SMEM or START authority.
     AdspPrepare,
     AdspStart,
-    /// One platform-issued trusted NV publisher bootstrap. Transferable once to
-    /// its native producer; sub-resources cannot create another grant.
-    RmtfsPublisher,
     /// A flat range (`slave << 16 | address`) of SPMI PMIC registers readable through `PMIC`.
     PmicRead,
     /// A named PMIC control profile (base = profile number, size 1); see `dross_abi::pmic::control`.
     PmicControl,
-    /// A remote processor's SecureFirmware session (base = `dross_abi::secure_firmware::MSS`, size 1): opens one.
+    /// A remote processor's SecureFirmware (base = `dross_abi::secure_firmware::MSS`, size 1): opens its session; or
+    /// WLAN's (base `WLAN`), whose two operations run on the modem's session.
     SecureFirmware,
     /// The SoC-global parts of Qualcomm IPC for one remote (base = its SMEM host, size 1): the doorbell, SMEM items.
     QcomIpc,
@@ -89,7 +85,7 @@ impl Resource {
 
     pub fn sub(&self, base: u64, size: u64) -> Result<Resource, Error> {
         if matches!(self.kind,Kind::AudioCutoff|Kind::SioAdmacDeny|Kind::PcieColdDeny
-            |Kind::RmtfsPublisher|Kind::AdspPrepare|Kind::AdspStart|Kind::PmicControl
+            |Kind::AdspPrepare|Kind::AdspStart|Kind::PmicControl
             |Kind::SecureFirmware|Kind::QcomIpc) { return Err(Error::AccessDenied); }
         if size == 0 || !self.covers(base, size) {
             return Err(Error::OutOfRange);

@@ -26,6 +26,15 @@ const GRANTED: u32 = rights::READ | rights::WRITE | rights::MAP | rights::TRANSF
 
 pub(super) fn secure_firmware(p: &Arc<Process>, incoming: &mut IncomingHandles, a: [u64; 6]) -> Result<u64, Error> {
     let operation = a[1];
+    // WLAN's two operations, on its resource rather than a session (dross_abi::secure_firmware::WLAN).
+    if matches!(operation, sf::WLAN_POWER | sf::WLAN_ASSIGN) {
+        if a[5] != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        let authority = get_obj!(p.handles.lock(), handle(a[0])?, Resource, rights::WRITE)?;
+        authority.check(crate::resource::Kind::SecureFirmware, sf::WLAN, 1)?;
+        return crate::board::qcom_wlan::operation(operation, [a[2], a[3], a[4]]);
+    }
     if operation == sf::OPEN {
         if a[3..].iter().any(|&n| n != 0) {
             return Err(Error::InvalidArgs);
