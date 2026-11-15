@@ -37,3 +37,8 @@ dross-rt = {path="../rt"}
 dross-abi = {path="../../abi"}
 powerd = {path="../powerd", default-features=false}
 oscar-location-control = {path="../location-control", features=["native"]}
+
+[[bin]]
+name = "irq-check"
+path = "src/bin/irq-check.rs"
+test = false

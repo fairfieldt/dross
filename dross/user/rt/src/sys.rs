@@ -726,6 +726,10 @@ fn syscall(nr: u64, a: [u64; 6]) -> Result<u64> {
 pub fn irq_bind(resource:Handle,source:u32,notification:Handle,bits:u64,cpu:u32)->Result<Handle> {
     syscall(n::IRQ_BIND,[resource.0 as u64,source as u64,notification.0 as u64,bits,cpu as u64,0]).map(|h|Handle(h as u32))
 }
+/// x86: GSI `source` (resource/gsi), signalling as `flags` says (dross_abi::irq::*; 0: as the firmware says).
+pub fn irq_bind_flags(resource:Handle,source:u32,notification:Handle,bits:u64,cpu:u32,flags:u64)->Result<Handle> {
+    syscall(n::IRQ_BIND,[resource.0 as u64,source as u64,notification.0 as u64,bits,cpu as u64,flags]).map(|h|Handle(h as u32))
+}
 pub fn irq_ack(irq:Handle)->Result<()> {syscall(n::IRQ_ACK,[irq.0 as u64,0,0,0,0,0]).map(|_|())}
 
 /// Explicit coherent physical DMA for a trusted bus master without an IOMMU.

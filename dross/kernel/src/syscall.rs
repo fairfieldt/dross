@@ -805,8 +805,13 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let notification=get_obj!(t,a[2] as u32,Notification,rights::SIGNAL)?;
             drop(t);
             if !crate::irq::WIRED { return Err(Error::NotSupported); }
-            resource.check(Kind::Irq,a[1],1)?;
-            let irq=Interrupt::bind(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?,notification,a[3])?;
+            resource.check(crate::irq::WIRED_KIND,a[1],1)?;
+            let (source,cpu)=(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?);
+            // x86: a[5] says how the line signals (irq.rs FLAG_*); elsewhere it must be zero.
+            #[cfg(target_arch="x86_64")]
+            let irq=Interrupt::bind(source,cpu,notification,a[3],a[5])?;
+            #[cfg(not(target_arch="x86_64"))]
+            let irq={ if a[5]!=0 { return Err(Error::InvalidArgs); } Interrupt::bind(source,cpu,notification,a[3])? };
             insert(&mut incoming,Object::Interrupt(Arc::new(irq)))
         }
         sys::IRQ_ACK => {

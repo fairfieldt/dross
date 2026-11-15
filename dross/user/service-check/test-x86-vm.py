@@ -112,7 +112,7 @@ def rootfs(work, files):
 
 
 class Machine:
-    def __init__(self, work, conf, devices, iommu, modules, files=None, usb=False):
+    def __init__(self, work, conf, devices, iommu, modules, files=None, usb=False, i8042=False):
         self.work = work
         work.mkdir(parents=True, exist_ok=True)
         (work / 'init.conf').write_text(PREAMBLE + conf)
@@ -145,7 +145,7 @@ class Machine:
             cpu = 'IvyBridge,+x2apic'
             unit = ['-device', 'intel-iommu,intremap=on']
         accel = ['-accel', ACCEL, '-machine', 'kernel-irqchip=split'] if ACCEL else ['-accel', 'tcg']
-        command = ['qemu-system-x86_64', '-machine', 'q35,i8042=off', *accel, '-cpu', cpu, '-smp', '4', '-m', '2G',
+        command = ['qemu-system-x86_64', '-machine', 'q35' if i8042 else 'q35,i8042=off', *accel, '-cpu', cpu, '-smp', '4', '-m', '2G',
                    *unit, '-drive', f'if=pflash,format=raw,readonly=on,file={code}',
                    '-drive', f'if=pflash,format=raw,file={stage}/vars.fd', '-drive', f'format=raw,file=fat:rw:{esp}',
                    '-device', 'isa-debug-exit,iobase=0xf4,iosize=4', *devices, '-serial', f'file:{self.log}',
@@ -361,7 +361,31 @@ def audio(work, iommu):
           flush=True)
 
 
-CASES = {'nic': nic, 'nvme': lambda w, i: disk(w, i, 'nvme'), 'usb': lambda w, i: disk(w, i, 'usb'), 'audio': audio}
+def wired(work, iommu):
+    """I/O APIC lines: the keyboard (GSI 1, edge) and the SCI (GSI 9, level) by interrupt (irq-check.rs)."""
+    conf = ('gsi kbd 1 1\ngsi kbd2 1 1\ngsi sci 9 1\nioport i8042 0x60 5\nioport pm 0x600 4\n'
+            'native-check irq-check 0 @kbd=kbd @kbd2=kbd2 @sci=sci @i8042=i8042 @pm=pm %pm1a=0x600\nsleep 2000\nreboot\n')
+    machine = Machine(work, conf, [], iommu, {'irq-check': NATIVE / 'irq-check'}, i8042=True)
+    try:
+        deadline = time.monotonic() + 120
+        def until(marker):
+            while marker not in machine.text():
+                if machine.qemu.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(f'no {marker!r}; see {machine.log}')
+                time.sleep(.2)
+        until('irq-check: keyboard bound')
+        machine.monitor([f'sendkey {k}' for k in 'dross'], .2)
+        until('irq-check: SCI bound')
+        machine.monitor(['system_powerdown'])
+        machine.finish(60)
+    finally:
+        machine.close()
+    text = machine.text()
+    need(text, ['scan codes by interrupt', 'irq-check: SCI is level', 'irq-check: ok'], machine.log)
+    print(f'ok irq ({iommu}): the keyboard and the SCI by I/O APIC interrupts; level masked until acked', flush=True)
+
+
+CASES = {'nic': nic, 'irq': wired, 'nvme': lambda w, i: disk(w, i, 'nvme'), 'usb': lambda w, i: disk(w, i, 'usb'), 'audio': audio}
 
 
 def main():

@@ -12,6 +12,8 @@ use dross_abi::Error;
 
 static APPLE: AtomicBool = AtomicBool::new(false);
 pub const WIRED: bool = true;
+/// The resource kind `IRQ_BIND` takes: the platform's interrupt sources.
+pub const WIRED_KIND: crate::resource::Kind = crate::resource::Kind::Irq;
 
 pub fn init(fdt: &fdt::Fdt<'_>) {
     if let Some(node) = fdt.find_compatible(&["apple,aic2"]) {

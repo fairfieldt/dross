@@ -169,14 +169,17 @@ fn main(boot: Handle) -> i32 {
     }
     // Delegate only the explicitly configured physical range to a fixed-MMIO
     // driver (for example, the EFCH watchdog), rather than all physical memory.
-    for w in all.iter().filter(|w| matches!(w[0], "physical" | "ioport") && w.len() == 4) {
+    // `gsi NAME FIRST COUNT`: wired interrupt lines (x86 GSIs) for IRQ_BIND.
+    for w in all.iter().filter(|w| matches!(w[0], "physical" | "ioport" | "gsi") && w.len() == 4) {
         let number = |s: &str| s.strip_prefix("0x").map_or_else(|| s.parse::<u64>(), |s| u64::from_str_radix(s, 16));
         let range = number(w[2]).ok().zip(number(w[3]).ok());
-        let physical = w[0] == "physical";
-        let cap = range.filter(|(base, size)| *size != 0 && if physical {
-                base % 4096 == 0 && size % 4096 == 0
-            } else { base.checked_add(*size).is_some_and(|end| end <= 65536) })
-            .and_then(|(base, size)| sys::resource_sub(b.handle(if physical { "resource/physical" } else { "resource/ioport" })?, base, size).ok());
+        let root = match w[0] { "physical" => "resource/physical", "ioport" => "resource/ioport", _ => "resource/gsi" };
+        let cap = range.filter(|(base, size)| *size != 0 && match w[0] {
+                "physical" => base % 4096 == 0 && size % 4096 == 0,
+                "ioport" => base.checked_add(*size).is_some_and(|end| end <= 65536),
+                _ => base.checked_add(*size).is_some(),
+            })
+            .and_then(|(base, size)| sys::resource_sub(b.handle(root)?, base, size).ok());
         match cap {
             Some(cap) => channels.push((w[1], alloc::vec![cap])),
             None => { println!("init.conf: invalid {} resource {}", w[0], w[1]); ok = false; }
@@ -446,7 +449,7 @@ fn main(boot: Handle) -> i32 {
             // `include PATH`: more lines from a file on the root, run here. They can be `channel`, `start`, `native`,
             // `sleep` and `wait`, and what they start has no PCI, as pcid has its connections by then.
             "include" if words.len() == 2 => ok &= include(&mut b, &mut channels, words[1]),
-            "channel" | "netservice" | "mount" | "physical" | "ioport" | "root" | "broker" => {}
+            "channel" | "netservice" | "mount" | "physical" | "ioport" | "gsi" | "root" | "broker" => {}
             "start" | "native" | "service" => li += 1,
             "check" | "native-check" => {
                 let end = ends[li].take();
