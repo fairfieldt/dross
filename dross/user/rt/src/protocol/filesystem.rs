@@ -179,6 +179,28 @@ fn result(mut message: Message) -> Result<(Vec<u8>, Option<OwnedHandle>), FileEr
 #[derive(Debug)]
 pub struct Directory {
     rpc: Rpc,
+    /// The broker view to connect again through when the service's run has gone (fsd restarted).
+    again: Option<Again>,
+}
+
+/// A directory's way back to its service (DRIVER-RESTART.md, "Clients reconnect").
+struct Again(crate::reconnect::Provider);
+// SAFETY: as Rpc's: a Directory is the only owner of its view, and its `&mut self` calls keep one reader; moving it
+// to another thread doesn't add one.
+unsafe impl Send for Again {}
+impl core::fmt::Debug for Again {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Again")
+    }
+}
+
+/// Whether a call failed because the service's run has gone, so the directory can connect again.
+fn lost(error: &NetworkError) -> bool {
+    match error {
+        NetworkError::NotSent(e) | NetworkError::OutcomeUnknown(e) => crate::reconnect::lost(*e),
+        NetworkError::Retired => true,
+        _ => false,
+    }
 }
 
 impl Directory {
@@ -186,7 +208,33 @@ impl Directory {
     pub fn new(endpoint: OwnedHandle) -> Result<Self, FileError> {
         Ok(Self {
             rpc: Rpc::new(endpoint, PROTOCOL_FILES)?,
+            again: None,
         })
+    }
+
+    /// The directory a program was given as `name` (its launcher's `files`, say). With `NAME-view` beside it (a
+    /// broker view whose rules name the service, `NAME-service` or NAME), it connects again when the service restarts:
+    /// a call whose request never went is sent again to the new run; one whose answer was lost fails, and the next
+    /// call works. Files opened through the old run are gone; the program opens them again.
+    pub fn from_bootstrap(b: &crate::bootstrap::Bootstrap, name: &str) -> Option<Self> {
+        let view = b.handle(&alloc::format!("{name}-view"));
+        let again = view.map(|view| {
+            // SAFETY: the bootstrap gave this program the handle; this takes it once.
+            let view = super::directory::Client::new(unsafe { OwnedHandle::from_raw(view) });
+            let service = b.value(&alloc::format!("{name}-service")).unwrap_or(name);
+            Again(crate::reconnect::Provider::new(view, service, PROTOCOL_FILES, super::directory::ENDPOINT_RIGHTS,
+                crate::reconnect::Policy::default()))
+        });
+        let rpc = match b.handle(name) {
+            // SAFETY: as above.
+            Some(endpoint) => Rpc::new(unsafe { OwnedHandle::from_raw(endpoint) }, PROTOCOL_FILES).ok()?,
+            None => {
+                let mut again = again?;
+                let reached = again.0.connect().ok()?;
+                return Some(Self { rpc: Rpc::new(reached.endpoint, PROTOCOL_FILES).ok()?, again: Some(again) });
+            }
+        };
+        Some(Self { rpc, again })
     }
 
     fn call(
@@ -195,7 +243,20 @@ impl Directory {
         parts: &[&[u8]],
         deadline: Deadline,
     ) -> Result<(Vec<u8>, Option<OwnedHandle>), FileError> {
-        result(self.rpc.call(ordinal, parts, None, deadline)?)
+        match self.rpc.call(ordinal, parts, None, deadline) {
+            Err(error) if self.again.is_some() && lost(&error) => {
+                let unsent = matches!(error, NetworkError::NotSent(_) | NetworkError::Retired);
+                let reached = self.again.as_mut().unwrap().0.connect().map_err(|_| FileError::Service(error))?;
+                crate::sys::log("files: connected again to a new run of the service");
+                self.rpc = Rpc::new(reached.endpoint, PROTOCOL_FILES)?;
+                if unsent {
+                    result(self.rpc.call(ordinal, parts, None, deadline)?)
+                } else {
+                    Err(FileError::Service(error))
+                }
+            }
+            other => result(other?),
+        }
     }
 
     pub fn open(&mut self, path: &str, flags: u32, deadline: Deadline) -> Result<File, FileError> {

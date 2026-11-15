@@ -171,8 +171,11 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     and mounts afresh (aarch64/test-virtio.py `provider-restart`, mode `broker`).
   - `location/control`: oscar-gps uses `oscar_location_control::client::Client::reconnecting` on a view the
     launcher gives it as `location-view` (test-virtio `location-restart`: a status every 100 ms across a restart
-    of phone-modemd's fake backend, none failed). The broker serves 32 views in all (`schema::MAX_VIEWS`), so the
-    launcher gives an app a view only for a reach whose client reconnects: location so far.
+    of phone-modemd's fake backend, none failed).
+  - `files` (and the other file-protocol reaches): an app's `filesystem::Directory::from_bootstrap` connects again
+    through the `files-view` the launcher gives beside the connection, after fsd restarts.
+  - The launcher gives an app a view for each reach whose client reconnects (settings, location, files). The broker
+    serves 256 views in all (`schema::MAX_VIEWS`, 32 until 2026-11-15).
 - **Init-wired clients** need no reconnect, only the new run's first message:
   - netd: a restarted NIC driver sends its Info first, and netd takes the same MAC and MTU as the same link again
     (test-virtio `network-restart`: 16 MiB over one TCP connection across a restart of the link's provider, and
