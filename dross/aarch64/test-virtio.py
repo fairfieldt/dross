@@ -976,8 +976,14 @@ def tray(work, accel):
             time.sleep(.2)
         if b'settingsd: timezone Asia/Kolkata' not in guest.output[before:]:
             raise RuntimeError('the restarted settingsd did not give the session its time zone again')
+        while b'tray: volume Some(Volume { level: 60, muted: true })' not in guest.output[before:]:
+            guest.check()
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'the tray did not get the volume from the restarted settingsd; see {guest.log}')
+            time.sleep(.2)
+        ready = settle('before the volume panel')
         click(qmp_path, *VOLUME)
-        panel = settle('the volume panel after settingsd restarted', settle('before the volume panel'))
+        settle('the volume panel after settingsd restarted', ready)
         keys(['left'])
         guest.wait_for(b'tray-volume-fake: level 55, muted', 20)
         print('ok settingsd restarts: its values hold, and the tray reconnects and sets the volume through it', flush=True)

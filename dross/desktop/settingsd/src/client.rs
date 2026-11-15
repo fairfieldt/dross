@@ -114,7 +114,7 @@ impl Client {
                     Some(m) if m.magic == *wire::EVENT => self.events.push(m.body),
                     _ => {}
                 },
-                Err(dross_rt::Error::ShouldWait) => break,
+                Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => break,
                 _ => {
                     self.endpoint = None;
                 }
