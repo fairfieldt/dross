@@ -20,7 +20,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 # What every five-vm boot must print: pcid on the ECAM, the display and disk drivers as services, the disk mounted, the
 # session on the scanout.
-REQUIRED = ['pcid: ', 'functions on pci-ecam', 'vm-display: ', 'windowd: display ', 'scanout']
+REQUIRED = ['functions on pci-ecam', 'vm-display: ', 'windowd: display ', 'scanout', 'xhci ']
 
 
 def qmp(path, command, **arguments):
@@ -64,7 +64,8 @@ def main():
            '-kernel', str(image / 'kernel.Image'), '-initrd', str(image / 'desktop.bundle'),
            '-device', 'bochs-display', '-display', 'none', '-serial', 'stdio', '-monitor', 'none',
            '-qmp', f'unix:{monitor},server=on,wait=off', '-no-reboot', '-nic', 'none',
-           '-drive', f'file={disk},if=none,format=raw,id=data', '-device', 'nvme,serial=five-vm,drive=data']
+           '-drive', f'file={disk},if=none,format=raw,id=data', '-device', 'nvme,serial=five-vm,drive=data',
+           '-device', 'qemu-xhci', '-device', 'usb-kbd', '-device', 'usb-mouse']
     required = REQUIRED + a.require
     restarts = list(a.restart)
     print(' '.join(cmd), flush=True)

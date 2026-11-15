@@ -394,7 +394,8 @@ impl Xhci {
         self.try_wait_event(end,|e| trb_type(e)==EV_COMMAND && (e[0] as u64 |(e[1] as u64)<<32)==addr)
     }
 
-    fn init(pci: &Pci, bdf: u16) -> Xhci {
+    /// `physical`: a board with no IOMMU (riscv64) grants physical DMA itself; there is no domain to ask pcid for.
+    fn init(pci: &Pci, bdf: u16, physical: Option<Handle>) -> Xhci {
         let dev = pci.open(bdf).expect("open");
         // Enable MMIO, keeping firmware DMA stopped until our domain and rings exist.
         // Linux pci_enable_device also leaves bus mastering for the later host start.
@@ -402,6 +403,20 @@ impl Xhci {
         dev.config_write(4, 2, (command | 2) & !4).expect("enable MMIO");
         let m = dev.map_bar(0).expect("bar 0");
         let xh = Self::init_host(Some(dev.info),m,|| {
+            #[cfg(target_arch="riscv64")]
+            if let Some(authority) = physical {
+                // SAFETY: this run owns the controller's bus mastering through pcid; a crash leaves its pins in the
+                // kernel, and the next run resets the controller before it enables DMA (ARCHITECTURE.md, five).
+                let space = unsafe { DmaSpace::trusted_physical(authority) };
+                let n = sys::notify_create().unwrap();
+                // QEMU's ECAM has no MSI receiver: the main loop's bounded waits poll instead.
+                let irq = dev.enable_msi(n,1).or_else(|error| {
+                    println!("xhci: no MSI ({error:?}); polling");
+                    IrqEvent::demultiplexed(n,1)
+                }).expect("interrupt");
+                return (space, irq);
+            }
+            let _ = physical;
             let space = dev.dma_space().expect("dma space");
             println!("xhci: DMA domain ready");
             let n = sys::notify_create().unwrap();
@@ -1388,7 +1403,7 @@ pub fn run(boot: Handle) -> i32 {
         };
         bdf
     };
-    let x = Xhci::init(&pci, bdf);
+    let x = Xhci::init(&pci, bdf, b.handle("resource/dma-physical"));
     let power=b.handle("power").map(|ch|power::Power::new(ch,pci.open(bdf).expect("power PCI owner")));
     serve(b, x, power, None)
 }

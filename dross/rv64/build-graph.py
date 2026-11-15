@@ -32,7 +32,7 @@ STAGE = UNIX / 'esp/modules'
 # The kernel's own programs, built by unix/build.py from this tree.
 KERNEL_NATIVE = UNIX / 'kernel' / TARGET / 'release'
 # The drivers and services each platform's lines start, built here: (cargo package, features, binary).
-SERVICES = {'five-vm': [('pcid', 'native', 'pcid'), ('vm-display', '', 'vm-display'), ('nvmed', 'native', 'nvmed'),
+SERVICES = {'five-vm': [('pcid', 'native', 'pcid'), ('vm-display', '', 'vm-display'), ('nvmed', 'native', 'nvmed'), ('usbd', '', 'usbd'),
                         ('fsd', '', 'fsd'), ('dross-serviced', '', 'serviced')]}
 DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar-desktop-native', 'native', 'oscar-windowd'),
                     ('oscar-launcher', 'native', 'oscar-launcher'), ('oscar-settingsd', 'native', 'oscar-settingsd')]
