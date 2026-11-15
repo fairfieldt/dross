@@ -221,7 +221,30 @@ fn main(boot: Handle) -> i32 {
     let mut drivers: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
     let mut driver_ends = alloc::vec::Vec::new();
     let mut conf_ends = alloc::vec::Vec::new();
-    if let (Some(pcid), Some(ecam)) = (b.handle("module/pcid"), b.value_u64("ecam")) {
+    let board = matches!(b.value("platform"), Some("fu740-pcie" | "pci-ecam"));
+    if let (Some(pcid), true) = (b.handle("module/pcid"), board) {
+    // A device-tree board (riscv64): the host's grants and descriptors as the kernel gave them, duplicated, as drivers
+    // keep using the same physical DMA grant (pcid/src/board.rs).
+    let mut pb = Builder::default();
+    for (name, handle) in &b.handles {
+        if ["resource/dbi", "resource/config", "resource/ecam", "resource/pcie-msi", "resource/dma-physical"].contains(&name.as_str())
+            || name.starts_with("resource/window/") {
+            pb = pb.handle(name, sys::dup(*handle, rights::ALL).expect("PCI host grant"));
+        }
+    }
+    for (name, value) in &b.values {
+        if ["platform", "dbi", "config", "ecam", "windows", "pcie-msi", "dma"].contains(&name.as_str())
+            || name.starts_with("window/") || name.starts_with("bus-window/") {
+            pb = pb.value(name, value);
+        }
+    }
+    for (i, _) in lines.iter().enumerate() {
+        let (mine, theirs) = sys::channel_create().unwrap();
+        pb = pb.handle(&alloc::format!("client/conf{i}"), mine);
+        conf_ends.push(Some(theirs));
+    }
+    bootstrap::spawn(pcid, "pcid", pb, u64::MAX).expect("spawn pcid");
+    } else if let (Some(pcid), Some(ecam)) = (b.handle("module/pcid"), b.value_u64("ecam")) {
     let buses = b.value("ecam-buses").unwrap_or("0 0");
     let last: u64 = buses.split(' ').nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
     let physical = b.handle("resource/physical").unwrap();

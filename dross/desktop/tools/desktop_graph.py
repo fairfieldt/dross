@@ -160,7 +160,7 @@ def platform_data(name):
     if not path.is_file():
         raise ValueError(f'{name}: no desktop/oscar/platforms/{name}.toml')
     data = tomllib.loads(path.read_text())
-    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey', 'boot-staging', 'disk', 'network-optional'}
+    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey', 'boot-staging', 'disk', 'network-optional', 'display'}
     unknown |= {f'gpu.{key}' for key in set(data.get('gpu', {})) - GPU_KEYS}
     for group in [data.get('base', {}), *data.get('features', {}).values()]:
         unknown |= set(group) - KEYS
@@ -401,8 +401,12 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
         # other end of `settings`; a shipped build replaces it on the running machine.
         joined(f'service oscar-settingsd %shipped=/oscar/bin/{version}/oscar-settingsd', image_time,
                '@settings=window @settingsadmin=admin @settingsview=services', words(selected, 'settingsd', values)),
-        joined('native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher',
-               '@tray=tray' if tray else '', '@settings=settings %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format',
+        joined('native oscar-session @module/oscar-windowd=module/oscar-windowd @seat=input @launch=launcher',
+               '@tray=tray' if tray else '', '@settings=settings %app=none',
+               # The firmware's framebuffer; a platform without one (`display = "scanout"`) gives the session a
+               # display driver's scanout channel in its `session` words instead.
+               '' if data.get('display') == 'scanout' else
+               '@display=display %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format',
                words(selected, 'session', values)),
         # A build shipped to /oscar/bin/VERSION/oscar-launcher replaces this one on the running machine.
         overriding(joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,

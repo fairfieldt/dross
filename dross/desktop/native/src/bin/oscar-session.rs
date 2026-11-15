@@ -16,10 +16,14 @@ fn main(bootstrap: Handle) -> i32 {
     let (server, client) = sys::channel_create().expect("window connection");
     let (control, lifetime) = sys::channel_create().expect("server lifetime");
     let mut wb = Builder::default()
-        .handle("display", b.handle("display").expect("exclusive display"))
         .handle("input", b.handle("input").expect("seat input"))
         .handle("client/trash", server)
         .handle("control", lifetime);
+    // The firmware's display, or, where there is none, a display driver's scanout (windowd takes its surface).
+    assert!(b.handle("display").is_some() || b.handle("scanout").is_some(), "a display or a scanout");
+    if let Some(display) = b.handle("display") {
+        wb = wb.handle("display", display);
+    }
     if let Some(scanout) = b.handle("scanout") {
         wb = wb.handle("scanout", scanout);
     }

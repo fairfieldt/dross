@@ -1,0 +1,20 @@
+# five-vm: the HiFive Unmatched's graph (five.toml) on QEMU virt, riscv64, under TCG on an x86_64 host
+# (rv64/build-graph.py, rv64/run-graph.py). What this platform adds to the one desktop graph
+# (desktop/tools/desktop_graph.py): only devices and their services. QEMU's ECAM stands in for the FU740's DesignWare
+# host (pcid serves both), bochs-display for Cedar's scanout, and its NVMe for the 600p.
+arch = "riscv64"
+# No firmware framebuffer: the window server takes its surface from a display driver's scanout.
+display = "scanout"
+
+[base]
+channels = ["channel scanout", "channel seat", "channel ethernet", "channel disk"]
+drivers = [
+    "service vm-display @scanout=scanout",
+    "service nvmed @disk=block @resource/dma-physical=resource/dma-physical %writable=1",
+]
+session = "@scanout=scanout"
+# Software rendering for Linux GL programs: QEMU gives programs no GPU.
+launcher = "%LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe"
+# QEMU's user network answers DNS at 10.0.2.3.
+netd = "%dns-server=10.0.2.3"
+end = ["sleep 604800000", "reboot"]
