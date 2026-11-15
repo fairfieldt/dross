@@ -119,7 +119,8 @@ SERVICES = {
     'apple-audio': (dross / 'Cargo.toml', ('--features', 'native,feedback-native')),
     'oscar-tray': (desktop / 'Cargo.toml', ('--features', 'native')),
     'oscar-settingsd': (desktop / 'Cargo.toml', ('--features', 'native')),
-    # The phones' key worker, battery reader and Bluetooth owner (desktop/oscar/platforms/phone.toml).
+    # The phones' touchscreen driver, key worker, battery reader and Bluetooth owner (desktop/oscar/platforms/phone.toml).
+    'qcom-touchd': (dross / 'Cargo.toml', ('--features', 'native')),
     'phone-buttonsd': (dross / 'phone/buttonsd/Cargo.toml', ()),
     'oscar-phone-status': (desktop / 'Cargo.toml', (), 'oscar-touch-seat'),
     'btd': (dross / 'phone/btcheck/Cargo.toml', (), 'phone-btcheck', 'phone-btd'),

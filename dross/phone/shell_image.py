@@ -2,8 +2,8 @@
 """Build a OnePlus 6 or 6T image that boots into Oscar's touch shell; no phone commands.
 
 The CPU window server draws on the firmware framebuffer at a scale of 3, with the status bar clear of the
-notch. qcom-touchd reads the touchscreen and phone-buttonsd the volume and power keys for as long as the
-phone is up, and oscar-touch-seat passes their contacts and keys to the window server's seat.
+notch. qcom-touchd drives the touchscreen and writes its contacts to the window server's seat, and phone-buttonsd
+reads the volume and power keys, which oscar-touch-seat passes to the seat, for as long as the phone is up.
 oscar-phone-status reads the battery from the PMIC for the status bar.
 
 The phone runs until it is restarted: no cable, no session and no end. The hardware watchdog is not armed and
@@ -69,6 +69,11 @@ DESKTOP = [*CORE, *APPS]
 KEYS = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read', 'hardware/qcom-tlmm-gpio24',
         'hardware/qcom-tlmm-gpio52', 'hardware/qcom-tlmm-gpio124', 'hardware/qcom-tlmm-gpio126',
         'resource/qcom-keys-irq-control', 'resource/qcom-tlmm-irq']
+# The touchscreen's (kernel qcom_touch_power.rs): power profile 4, I2C12's registers and interrupt, and its five pins.
+TOUCH = ['@resource/qcom-touch-power=resource/qcom-touch-power', '@resource/qcom-touch-se=resource/qcom-touch-se',
+         '%se-base=$qcom-touch-se-base', '%se-size=$qcom-touch-se-size',
+         '@resource/qcom-touch-irq=resource/qcom-touch-irq', '%irq=$qcom-touch-irq-source',
+         *[f'@hardware/qcom-tlmm-gpio{pin}=hardware/qcom-tlmm-gpio{pin}' for pin in (49, 50, 88, 99, 125)]]
 # driver/pmi8998-battery GRANTS: read-only.
 BATTERY = ['resource/qcom-pmic-revid-read', 'resource/qcom-pmic-charger-read', 'resource/qcom-pmic-fg-read']
 # As user/dwc3d/tools/capture-console-image.py gives them to the console. The modem owner installs the Apps/UFS
@@ -123,7 +128,7 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
         usb, session_ms, usb_line = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms, 'native'
         end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot']
     values = {'modem': ' '.join(MODEM), 'disk_fresh': ' %disk-fresh=1' if fresh_disk else '', 'usb': ' '.join(USB) + ' ' + usb, 'usb_line': usb_line,
-              'session_ms': session_ms, 'keys': ' '.join(f'@{name}={name}' for name in KEYS),
+              'session_ms': session_ms, 'touch': ' '.join(TOUCH), 'keys': ' '.join(f'@{name}={name}' for name in KEYS),
               'battery': ' '.join(f'@{name}={name}' for name in BATTERY), 'end': end,
               'cutout': f'{cutout[0]}x{cutout[1]}', 'keyboard_width': width // SCALE, 'keyboard_height': height // SCALE,
               'max_width': width // SCALE - 12, 'max_height': height // SCALE - 28,
@@ -185,7 +190,7 @@ def main():
         inputs['board/' + row['file']] = (a.board_dir / row['file']).resolve()
     board = enchilada_dtb.board(fdt.parse(inputs['mainline'].read_bytes()))
     if board not in PANEL:
-        p.error(f"no touch shell for {board}: the kernel's touch session knows the 6's and 6T's sensors only")
+        p.error(f"no touch shell for {board}: qcom-touchd knows the 6's and 6T's sensors only")
     git = lambda *c: subprocess.check_output(['git', *c], cwd=REPO, text=True).strip()
     head, clean = git('rev-parse', 'HEAD'), git('status', '--porcelain') == ''
     out.mkdir(parents=True)
@@ -217,7 +222,7 @@ def main():
         user = out / 'cargo-user'
         cargo = ['cargo', 'build', '--offline', '--locked', '--release', '--target', 'aarch64-unknown-none']
         run([*cargo, '-p', 'dwc3d', '--features', 'native', '--bin', 'dwc3d', '--target-dir', str(user)])
-        run([*cargo, '-p', 'qcom-platform', '--features', 'native', '--bin', 'qcom-touchd', '--target-dir', str(user)])
+        run([*cargo, '-p', 'qcom-touchd', '--features', 'native', '--bin', 'qcom-touchd', '--target-dir', str(user)])
         run([*cargo, '-p', 'dross-serviced', '--target-dir', str(user)])
         run([*cargo, '-p', 'tcp6-relay', '--bin', 'tcp6-relay', '--target-dir', str(user)])
         run([*cargo, '-p', 'fsd', '--bin', 'fsd', '--target-dir', str(user)])
@@ -282,8 +287,9 @@ def main():
         'artifacts': {n: {'bytes': (out / n).stat().st_size, 'sha256': sha(out / n)} for n in names},
         'commands': commands, 'toolchain': subprocess.check_output(['rustc', '-vV'], text=True),
         'scope': 'CPU oscar-windowd on the firmware framebuffer, %mobile=1 at scale 3 with the notch as %cutout; '
-                 'qcom-touchd with the Cold5 touch authority and phone-buttonsd with the PMIC and slider pin read grants '
-                 ', through oscar-touch-seat to the seat; oscar-phone-status with the three '
+                 'qcom-touchd as a service with touch power profile 4, I2C12, its interrupt and the five touch pins, '
+                 'writing to the seat; phone-buttonsd with the PMIC and slider pin read grants, through oscar-touch-seat '
+                 'to the seat; oscar-phone-status with the three '
                  'read-only PMIC battery grants; '
                  'dwc3d as the USB console and network with USB power profile 7, installing the Apps/UFS domain itself '
                  'if phone-modemd has not within 5 s; unixd with BusyBox and Dropbear, '
