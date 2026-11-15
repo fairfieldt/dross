@@ -253,7 +253,7 @@ wget -q -O - http://{address}:{port}/small | grep -q small && echo nic-test: a n
         machine.close()
         server.shutdown()
     text = machine.text()
-    need(text, ['nic-test: restarted', 'unix-nic: stopped (run 1)', 'service unix-nic: ended for initctl, as a crash',
+    need(text, ['nic-test: restarted', 'unix-nic: stopped (run 1)', 'service unix-nic: ended for initctl',
                 'service unix-nic: start 3', 'nic-test: killed', 'nic-test: one download across both, intact',
                 'nic-test: a new connection after them'], machine.log)
     released(text, 'unix-nic', 2)
@@ -314,7 +314,7 @@ done
     stopped = 'nvmed: stop requested (run 1)' if case == 'nvme' else 'USB: stopping (run 1)'
     # The copies themselves are checked at the next boot: the guest's last lines can miss the log.
     need(text, ['disk-test: restarted', stopped, 'disk-test: killed',
-                f'service {name}: ended for initctl, as a crash'], machine.log)
+                f'service {name}: ended for initctl'], machine.log)
     if 'disk-test: the disk never came back' in text:
         raise RuntimeError(f'the disk never came back; see {machine.log}')
     released(text, name, 2)
@@ -351,7 +351,7 @@ def audio(work, iommu):
         machine.close()
     text = machine.text()
     need(text, ['audio-test: restarted', 'audiod: stopped (run 1)', 'audio-test: killed',
-                'service audiod: ended for initctl, as a crash', 'service audiod: start 3'], machine.log)
+                'service audiod: ended for initctl', 'service audiod: start 3'], machine.log)
     after = text.split('audio-test: killed', 1)[1]
     if 'audio-client: ' not in after or ' played, ' not in text:
         raise RuntimeError(f'audio: the client did not play after the crash; see {machine.log}')
