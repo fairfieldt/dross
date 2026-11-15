@@ -35,6 +35,27 @@ pub fn invalidate_context(context: Region, current: [u8; 4]) -> Result<[u8; 0x40
     Ok(packet)
 }
 
+/// Source G14/13.5 DeviceControl RecoverChannel (Aurora gpu.rs handle_channel_error): after a channel error on
+/// `pipe`, the firmware drops the failed work up to `event_value` and runs the channel again. `info` is the queue's
+/// info for that pipe. Tag 0xf follows GrowTVBAck (0xe, after 13.3's Unk0d); fields from offset 4, as DestroyContext.
+pub fn recover_channel(pipe: QueueKind, info: Region, event_value: u32) -> Result<[u8; 0x40], Error> {
+    firmware(info, QUEUE_INFO_BYTES, 8)?;
+    let mut packet = [0; 0x40];
+    word(&mut packet, 0, 0xf);
+    word(&mut packet, 4, pipe_type(pipe));
+    pointer(&mut packet, 8, info);
+    word(&mut packet, 0x10, event_value);
+    Ok(packet)
+}
+/// The firmware's pipe numbers, as in its channel-error events (event.rs).
+fn pipe_type(pipe: QueueKind) -> u32 {
+    match pipe {
+        QueueKind::Tiler => 0,
+        QueueKind::Render => 1,
+        QueueKind::Compute => 2,
+    }
+}
+
 fn word(out: &mut [u8], offset: usize, value: u32) {
     out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -237,6 +258,18 @@ mod tests {
     use crate::uat::GpuVa;
     fn region(offset: u64, size: u64) -> Region {
         Region::new(GpuVa::new(0xffffffa800000000 + offset).unwrap(), size).unwrap()
+    }
+    #[test]
+    fn recover_channel_matches_the_compiled_device_control_layout() {
+        // execution/check.py asserts these offsets on Aurora's compiled DeviceControlMsg::RecoverChannel.
+        let info = region(0x123000, QUEUE_INFO_BYTES as u64);
+        let packet = recover_channel(QueueKind::Compute, info, 0x1234).unwrap();
+        assert_eq!(packet[0..4], 0xfu32.to_le_bytes());
+        assert_eq!(packet[4..8], 2u32.to_le_bytes());
+        assert_eq!(packet[8..16], 0xffffffa800123000u64.to_le_bytes());
+        assert_eq!(packet[0x10..0x14], 0x1234u32.to_le_bytes());
+        assert!(packet[0x14..].iter().all(|byte| *byte == 0));
+        assert!(recover_channel(QueueKind::Render, region(0x123000, 8), 1).is_err());
     }
     #[test]
     fn rings_bound_indices_and_leave_one_empty_including_u32_edge() {
