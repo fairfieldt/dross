@@ -158,8 +158,12 @@ const RING_MAX: [u16; 5] = [64, 2048, 64, 1024, 2048];
 const RING_ITEM_V7: [u16; 5] = [40, 32, 24, 24, 40];
 const RING_ITEM_PRE_V7: [u16; 5] = [40, 32, 24, 16, 32];
 /// The receive post ring is created at full depth, but only this many receive
-/// buffers are kept posted.
-pub const RX_BUFFERS: usize = 64;
+/// buffers are kept posted (the firmware takes up to 575). With 64, a 15 s iperf3
+/// download held all of them (rx_batch_max 64/64): 164 Mb/s, 615 retransmits, pings
+/// 83/936 ms. With 256: 691 Mb/s, 5 retransmits, 9.6/20.8 ms (hallow #285 with
+/// #2045, results/net-perf-2045/wifi-rx-ab). 192 starved again. With 64 transmit
+/// buffers this nearly fills the 1 MB DMA region (0xee440).
+pub const RX_BUFFERS: usize = 256;
 const RX_BUFFER_BYTES: usize = 2048;
 /// Received frames held for the service loop between drains (256 with 64 buffers, as before).
 const RX_QUEUE: usize = 4 * RX_BUFFERS;
