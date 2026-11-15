@@ -348,7 +348,8 @@ fn model() {
     {
         let t = p.handles.lock();
         let e = t.get(out).unwrap();
-        assert_eq!(e.rights & rights::TRANSFER, 0);
+        // The publisher sends it to the modem owner.
+        assert_ne!(e.rights & rights::TRANSFER, 0);
         let Object::RmtfsBacking(b) = &e.object else { panic!() };
         for i in 0..4 {
             assert_eq!(driver::fixture_byte(b, i), 0x11 * (i as u8 + 1));
@@ -379,8 +380,14 @@ fn claim_case(p:&Arc<Process>,out:u32,case:&str){
   let input=super::wlfw::inputs(p,args).unwrap();assert!(p.handles.lock().get(out).is_err());drop(input);assert!(p.handles.lock().get(out).is_ok());assert_eq!(crate::memory::BACK_READS.load(Acquire),0);return;
  }
  if case=="claim-unready"{driver::fixture_ready(&backing,false)}if case=="claim-unsealed"{driver::fixture_unsealed(&backing)}
- let foreign=Process::fixture(256<<20);let process=if case=="claim-foreign"{&foreign}else{p};
- if ["claim-unready","claim-unsealed","claim-foreign","claim-no-budget"].contains(&case){assert!(Claim::prepare(process,backing).is_err());assert_eq!(crate::memory::BACK_READS.load(Acquire),0);return;}
+ if ["claim-unready","claim-unsealed","claim-no-budget"].contains(&case){assert!(Claim::prepare(p,backing).is_err());assert_eq!(crate::memory::BACK_READS.load(Acquire),0);return;}
+ // The publisher (ufsd, holding UFS) hands the sealed backing to the modem owner: it moves between processes, and
+ // the other process attaches it. The issuer itself stays with its publisher.
+ if case=="claim-other-process"{
+  assert_ne!(Entry::new(Object::RmtfsBacking(backing.clone())).rights&rights::TRANSFER,0);
+  let modem=Process::fixture(256<<20);let claim=Claim::prepare(&modem,backing.clone()).unwrap();
+  assert_eq!(crate::memory::BACK_READS.load(Acquire),98);assert!(Claim::prepare(p,backing).is_err());claim.poison();return;
+ }
  // Actual private copies remain valid after controller health changes. Bind/seal
  // already completed all original quiescence checks before this flag is set.
  crate::iommu::HEALTH_FAIL.store(true,Release);

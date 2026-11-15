@@ -99,7 +99,7 @@ assert tree.find('/').props['qcom,board-id']==bytes(8)
 tree.find('/').set('qcom,board-id',b'\0\0\0\x08'+bytes(4))
 runtime=out/'runtime-board8.dtb';runtime.write_bytes(tree.pack())
 env=dict(os.environ,RMTFS_DTB=str(runtime),RMTFS_PRELOADER_DTB=str(a.dtb.resolve()))
-for case in ['normal','bind-boundary','domain-busy','source-shape','guard-admission-fail','publish-timeout','rights','duplicates','cross-process','wrong-lease','wrong-domain','copy-timeout','too-late','allocation','guard-failure','foreign-publication','stale','observer','observer-failure','wlfw-boundary','claim-unready','claim-unsealed','claim-foreign','claim-no-budget','claim-once','claim-publish','claim-publish-fail','claim-cancel','claim-observer']:
+for case in ['normal','bind-boundary','domain-busy','source-shape','guard-admission-fail','publish-timeout','rights','duplicates','cross-process','wrong-lease','wrong-domain','copy-timeout','too-late','allocation','guard-failure','foreign-publication','stale','observer','observer-failure','wlfw-boundary','claim-unready','claim-unsealed','claim-other-process','claim-no-budget','claim-once','claim-publish','claim-publish-fail','claim-cancel','claim-observer']:
  subprocess.run(['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'cargo'),'--','syscall::tests::model','--exact','--test-threads=1'],env=dict(env,RMTFS_CASE=case),check=True)
  print('PASS',case,flush=True)
 inputs=[board/'qcom_rmtfs.rs',k/'syscall/rmtfs.rs',k/'syscall.rs',k/'object.rs',k/'resource.rs',k/'account.rs',board/'qcom_power.rs',board/'smmu.rs',r/'driver/qcom-rmtfs/fixtures/kernel_models.rs',Path(__file__).resolve()]
