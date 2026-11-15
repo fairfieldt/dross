@@ -85,17 +85,19 @@ class Grants(unittest.TestCase):
         for flag in ['grants::DUPLICATE', 'grants::TRANSFER', 'grants::READ', 'grants::WRITE', 'grants::MAP']:
             self.assertRegex(KERNEL, re.escape(flag) + r' != 0 \{ rights::')
 
-    def test_the_whole_platform_bootstrap_fits_in_one_message(self):
-        # The kernel's message carries at most MSG_HANDLES handles and init reads that many: a grant past the limit is
-        # silently missing. Count the grants that are always published by qcom.rs plus this table's.
+    def test_the_platform_bootstrap_is_not_limited_to_one_message(self):
+        # One channel message carries at most MSG_HANDLES handles. The kernel writes the collection through
+        # devices.rs `collection`, which says how many grants there are and sends the rest in continuation messages,
+        # and init reads until it has them all (user/init/src/platform.rs), so a grant past 64 is not lost.
         abi = (ROOT / 'dross/abi/src/lib.rs').read_text()
         self.assertEqual(int(re.search(r'pub const MSG_HANDLES: usize = (\d+);', abi).group(1)), MAX_HANDLES)
-        pushes = len(re.findall(r'grants\.push\(', KERNEL))
-        # `pushes` counts push sites, many of them in loops or conditionals, so it is only a floor; the real count is
-        # printed by the kernel at boot ("qcom: bootstrap handles N"), which the phone images record.
-        self.assertGreater(pushes, 10)
+        self.assertIn('devices::collection(', KERNEL)
+        devices = (ROOT / 'dross/kernel/src/platform/aarch64/devices.rs').read_text()
+        self.assertIn('platform-handles {}', devices)
+        init = (ROOT / 'dross/user/init/src/platform.rs').read_text()
+        self.assertIn('"platform-handles "', init)
+        self.assertGreater(len(re.findall(r'grants\.push\(', KERNEL)), 10)
         self.assertRegex(KERNEL, r'bootstrap handles')
-
 
 if __name__ == '__main__':
     unittest.main()
