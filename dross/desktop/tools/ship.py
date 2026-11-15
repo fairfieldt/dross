@@ -20,6 +20,8 @@ PLATFORM = 'indite'
 # owner, so their Quake is the native one.
 INPUTS = {'hallow': {'agx'}}
 WITH = set()
+# The browser ELF to ship (--browser), in place of the one desktop/browser/tools/build.py left in this tree.
+BROWSER = None
 # What a build needs in its environment for the architecture: the musl linker, and Zig for C in native programs.
 MUSL_ENV = {}
 # Program: what builds it and where it lands, for every app and helper the catalog (desktop/oscar/catalog.toml) ships
@@ -165,6 +167,8 @@ def remote(host, command, **kwargs):
 
 def built(name, build, directory, *, env=None):
     """The program's bytes, stripped, as the launcher reads all of them at each start."""
+    if name == 'oscar-browser-window' and BROWSER is not None:
+        return stripped(BROWSER.read_bytes(), env=env)
     if isinstance(build, app_catalog.Recipe):
         # A catalog recipe (app_catalog.SCRIPT_BUILT): its script, with its environment, from dross/.
         subprocess.run(build.command, cwd=dross, check=True, stdout=subprocess.DEVNULL,
@@ -633,6 +637,9 @@ def main():
     what.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
                       'and wait for init to restart it with its device grants (DRIVER-RESTART.md)')
     parser.add_argument('--file', type=Path, help='with --restart: ship this native ELF instead of building one')
+    parser.add_argument('--browser', type=Path,
+                        help='the browser ELF to ship, by name or with --missing (default the one '
+                             'desktop/browser/tools/build.py --arch ARCH left in this tree)')
     what.add_argument('--missing', action='store_true',
                       help="what the machine's platform keeps on its disk rather than in its image (the catalog's `disk`, "
                            "such as the phone's browser), where it isn't yet: an install runs this after the first boot")
@@ -640,6 +647,11 @@ def main():
                       help="an app's data into its folder of the user's files, as the catalog places it: --data quake "
                            "DIR puts DIR's pak0.pak at Quake/id1/pak0.pak, beside what's already there")
     args = parser.parse_args()
+    global BROWSER
+    if args.browser:
+        if not args.browser.is_file():
+            parser.error(f'--browser: no file at {args.browser}')
+        BROWSER = args.browser.resolve()
     if args.platform:
         app_catalog.platform(args.platform)
     if not args.host:
