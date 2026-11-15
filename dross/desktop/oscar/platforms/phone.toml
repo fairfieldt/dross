@@ -26,7 +26,10 @@ drivers = [
     # Before the console, so the Apps/UFS domain is installed before the USB bank.
     # It also marks the bootloader's slot successful once init says the boot is good (`send bootgood good`, below).
     "native phone-modemd @locadmin=services {modem} @diskadmin=disk-services @bootgood=bootgood %boot-slot=$qcom-slot{disk_fresh}",
-    "native dwc3d @usbdone=done @ethernet=ethernet {usb}",
+    # The USB console and network. In normal use an init service: a stop, a crash or a shipped build restarts it on
+    # the running phone, and the kernel passes its SMMU bank to the next run (DRIVER-RESTART.md). A test image's
+    # console ends the boot, so there it runs once.
+    "{usb_line} dwc3d @usbdone=done @ethernet=ethernet {usb}",
 ]
 fsd = "%format=1 %uuid=0f5ca7d1-5c00-4d15-8000-70686f6e6521"
 # The phone's fixed link-local address on the cable; nothing is routed beyond it.

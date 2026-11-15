@@ -40,6 +40,25 @@ impl Event {
     }
 }
 
+/// Clears Run/Stop and waits for the core to halt, acknowledging events unread because a core won't halt with any pending.
+/// False if it never halted. For a core a previous run of the driver left running, before this run has a controller.
+pub fn halt<B: Bus>(bus: &mut B) -> bool {
+    bus.update(DCTL, DCTL_RUN_STOP | DCTL_ULSTCHNGREQ_MASK, 0);
+    let start = bus.now_us();
+    loop {
+        let count = bus.read(GEVNTCOUNT) & GEVNTCOUNT_MASK;
+        if count != 0 {
+            bus.write(GEVNTCOUNT, count);
+        }
+        if bus.read(DSTS) & DSTS_DEVCTRLHLT != 0 {
+            return true;
+        }
+        if bus.now_us().saturating_sub(start) >= RUN_STOP_US {
+            return false;
+        }
+    }
+}
+
 pub struct Controller<B: Bus> {
     bus: B,
     position: usize,
@@ -131,20 +150,7 @@ impl<B: Bus> Controller<B> {
     /// Clears Run/Stop and waits for the core to halt, acknowledging events unread because a core won't halt with any pending.
     /// False if it never halted, which a soft reset may still mend.
     pub fn halt(&mut self) -> bool {
-        self.write_dctl(DCTL_RUN_STOP, 0);
-        let start = self.bus.now_us();
-        loop {
-            let count = self.bus.read(GEVNTCOUNT) & GEVNTCOUNT_MASK;
-            if count != 0 {
-                self.bus.write(GEVNTCOUNT, count);
-            }
-            if self.bus.read(DSTS) & DSTS_DEVCTRLHLT != 0 {
-                return true;
-            }
-            if self.bus.now_us().saturating_sub(start) >= RUN_STOP_US {
-                return false;
-            }
-        }
+        halt(&mut self.bus)
     }
 
     /// Stops the core using the event buffer, so the memory behind it can be given back. False if it wouldn't stop.
