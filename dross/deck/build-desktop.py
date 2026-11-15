@@ -458,6 +458,8 @@ def main(profile="deck"):
     parser.add_argument('--address', type=ipaddress.IPv4Interface, required=True, help='reserved NIC IPv4/prefix')
     parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--check', action='store_true', help='bounded presentation checks, then reboot')
+    parser.add_argument('--power-off', action='store_true',
+                        help='with --check: power the machine off (ACPI S5) at the end instead of rebooting')
     parser.add_argument('--bench', action='store_true',
                         help='Mac Pro, with --check and --quake-data: the benchmark set instead of the checks, then reboot')
     parser.add_argument('--s3-cycles', type=int, metavar='N',
@@ -796,6 +798,11 @@ def stage(args, mesa, target):
         files['wifi.credentials'] = args.wifi_credentials.read_bytes()
     files['rootfs.tar'] = runtime_root(args, mesa)
     conf = desktop_conf(args) if is_desktop(args) else grant_vulkan_driver(deck_conf(args))
+    if getattr(args, 'power_off', False):
+        # The verdict line, then the same observation sleep; init's end then powers off (no powerd: the kernel's S5).
+        if 'reboot' not in conf:
+            sys.exit('--power-off needs an image that ends its run (--check)')
+        conf = ['poweroff' if line == 'reboot' else line for line in conf]
     files['vulkan-radv'] = (ROOT / 'toolchain/target/modules/x86_64/vulkan-radv').read_bytes()
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
                   'watchdog.seconds': b'120\n'})
