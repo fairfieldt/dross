@@ -52,10 +52,12 @@ pub struct Config {
     endpoint: OwnedHandle,
     wait: Option<crate::wait::Registration>,
 }
-#[derive(Default)]
 /// DIAGNOSTIC ONLY (scratch): MagicDNS packets on TUN links: a query's id, when the stack gave it to the link, when it went
 /// into the driver's channel, and when the answer came back; printed when the link goes, after the lookups.
-static DNS_TRACE: spin::Mutex<Vec<(u16, u64, u64, u64)>> = spin::Mutex::new(Vec::new());
+struct Trace(core::cell::RefCell<Vec<(u16, u64, u64, u64)>>);
+// SAFETY: netd runs on one thread.
+unsafe impl Sync for Trace {}
+static DNS_TRACE: Trace = Trace(core::cell::RefCell::new(Vec::new()));
 fn dns_trace(stage: u8, p: &[u8]) {
     if p.len() < 30 || p[0] >> 4 != 4 || p[9] != 17 {
         return;
@@ -66,7 +68,7 @@ fn dns_trace(stage: u8, p: &[u8]) {
     let magic = [100, 100, 100, 100];
     let id = u16::from_be_bytes([udp[8], udp[9]]);
     let now = sys::clock();
-    let mut trace = DNS_TRACE.lock();
+    let mut trace = DNS_TRACE.0.borrow_mut();
     match stage {
         0 if dport == 53 && p[16..20] == magic => if trace.len() < 20000 { trace.push((id, now, 0, 0)) },
         1 if dport == 53 && p[16..20] == magic => if let Some(e) = trace.iter_mut().rev().find(|e| e.0 == id && e.2 == 0) { e.2 = now },
@@ -75,12 +77,13 @@ fn dns_trace(stage: u8, p: &[u8]) {
     }
 }
 fn dns_report() {
-    for (id, queued, sent, answered) in DNS_TRACE.lock().drain(..) {
+    for (id, queued, sent, answered) in DNS_TRACE.0.borrow_mut().drain(..) {
         let after = |t: u64| if t == 0 { alloc::string::String::from("never") } else { alloc::format!("+{} us", (t - queued) / 1000) };
         sys::log(&alloc::format!("netd: TUNDNS {id:04x} queued {}.{:06} into channel {} answered {}", queued / 1_000_000_000,
             queued / 1000 % 1_000_000, after(sent), after(answered)));
     }
 }
+#[derive(Default)]
 pub struct Links {
     tuns: Vec<Tun>,
     configs: Vec<Config>,
