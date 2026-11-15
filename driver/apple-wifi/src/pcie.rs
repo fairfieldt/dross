@@ -161,6 +161,8 @@ const RING_ITEM_PRE_V7: [u16; 5] = [40, 32, 24, 16, 32];
 /// buffers are kept posted.
 pub const RX_BUFFERS: usize = 64;
 const RX_BUFFER_BYTES: usize = 2048;
+/// Received frames held for the service loop between drains (256 with 64 buffers, as before).
+const RX_QUEUE: usize = 4 * RX_BUFFERS;
 const CTL_BUFFERS: usize = 8;
 const TX_BUFFERS: usize = 64;
 const TX_BUFFER_BYTES: usize = 2048;
@@ -896,7 +898,7 @@ impl<B: Bus> Device<B> {
                 let at = self.rx_bufs + index * RX_BUFFER_BYTES;
                 let start = if offset != 0 { offset } else { self.rx_dataoffset as usize };
                 self.rx_this_poll += 1;
-                if start + len <= RX_BUFFER_BYTES && self.rx_frames.len() < 256 {
+                if start + len <= RX_BUFFER_BYTES && self.rx_frames.len() < RX_QUEUE {
                     let frame = self.dma.read(at + start, len);
                     self.rx_frames.push(frame);
                 } else {
