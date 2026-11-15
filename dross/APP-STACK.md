@@ -7,10 +7,11 @@ port. Programs needing `std` use the Unixd/Linux adapter.
 
 ## Current programs
 
-Chat, webb3, Notepad, Scrawl, Six, Controls, the launcher, system keyboard and
-MicroPython run natively. `oscar-terminal` is the native byte-stream window;
-`oscar-term` provides Linux shell tabs. Six uses a Linux helper for external tools.
-Doom and both Quake renderers use Unixd/Linux compatibility. fsd serves native
+Chat, webb3, Notepad, Scrawl, Six, Controls, the launcher, system keyboard,
+MicroPython and Quake (vkQuake, on the platform's Vulkan driver module) run
+natively. `oscar-terminal` is the native byte-stream window; `oscar-term`
+provides Linux shell tabs. Six uses a Linux helper for external tools. Doom uses
+Unixd/Linux compatibility. fsd serves native
 file capabilities and the Unix filesystem adapter. See [STATUS.md](STATUS.md) for
 profile-specific tools and acceptance limits.
 

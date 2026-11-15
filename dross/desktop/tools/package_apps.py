@@ -58,10 +58,8 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=N
         shutil.rmtree(tree)
     for name in ['home', 'src']:
         (tree / name).mkdir(parents=True, exist_ok=True)
-    if quake:
-        if not (quake / 'id1/pak0.pak').is_file():
-            raise ValueError('Quake data must contain id1/pak0.pak')
-        shutil.copytree(quake, tree / 'quake')
+    if quake and not (quake / 'id1/pak0.pak').is_file():
+        raise ValueError('Quake data must contain id1/pak0.pak')
     app_catalog.install_data(platform, tree / 'home', {'quake-data': quake / 'id1'} if quake else {})
     if source:
         shutil.copytree(source, tree / 'src', dirs_exist_ok=True,

@@ -1,7 +1,0 @@
-[package]
-name="richter-audio-headless"
-version="0.0.1"
-edition="2024"
-license="MIT"
-[dependencies]
-hound="3.5"

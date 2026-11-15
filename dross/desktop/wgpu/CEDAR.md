@@ -57,13 +57,8 @@ patch and UART/JTAG/teardown logs are retained under
 native window/protocol cohort from the integrated baseline. The shared-checkout
 snapshot also cross-built, but was not the physical-test input.
 
-A subsequent RAM-only native Quake demo run rendered 240 frames, including
-231 world frames and 216 distinct images, with the world and HUD independently
-verified in a physical USB3 Video capture. That test used the same Mesa/r600
-path and explicit CPU readback transfer. Its source, capture, exact artifacts,
-storage audit and checked-halt logs are retained in the `cedar/quake/` evidence
-subdirectory. This establishes demo rendering; local-server gameplay has its
-own validation.
+A RAM-only demo run of the wgpu Quake port, since retired, also rendered on Cedar; its evidence is in the
+`cedar/quake/` subdirectory.
 
 All Five UART/JTAG/boot operations require a gpuq whole-device lease and the
 existing `/tmp/unmatched-board.lock`. The board remains powered; no storage,

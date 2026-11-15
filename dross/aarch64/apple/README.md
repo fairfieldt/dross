@@ -18,8 +18,8 @@ On hallow, the EL1 kernel with 4 KiB CPU pages passes `rv-smoke` on one and
 all eight physical cores, including user faults, timers, IPC and cross-cluster
 IPIs. Oscar uses the inherited 2560×1600 framebuffer at scale 2. All eleven
 packaged app entries have launched in native batches: Terminal, Notepad, Six,
-Scrawl, Controls, Chat, Webb3, Lichess, Python, Doom and QuakeGL. Quake renders
-through Mesa softpipe; this is not accelerated graphics. Logged-out services
+Scrawl, Controls, Chat, Webb3, Lichess, Python, Doom and Quake. Quake was then
+QuakeSpasm on Mesa softpipe, since retired for the native vkQuake on the AGX. Logged-out services
 have not been authenticated.
 
 USB1 hosts the attached Anker hub through DWC3/xHCI and translated 16 KiB DART

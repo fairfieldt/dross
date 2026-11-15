@@ -1,6 +1,6 @@
-//! Read-only RAM assets over the existing Device/BlockService/fsd contracts.
-//! The private supervisor must end its game/server and close their asset
-//! endpoints before calling stop. This component proves only fsd0 + worker join.
+//! A read-only RAM image served as the user's `files` over the existing Device/BlockService/fsd contracts, for an
+//! image with no disk (the Mac Pro benchmark's Quake folder). Its clients must close their endpoints before stop.
+//! This component proves only fsd0 + worker join.
 use crate::block::{self, BLOCK_SIZE};
 
 fn range(length: u64, lba: u64, bytes: usize) -> Result<core::ops::Range<u64>, block::Error> {
@@ -142,32 +142,14 @@ mod runtime {
             length: words[2],
         })
     }
-    /// What the image is served as: a program's read-only `assets`, or the user's `files`, read-only, for an image
-    /// with no disk (the Mac Pro benchmark's Quake folder).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Serve {
-        Assets,
-        Files,
-    }
     impl Assets {
-        /// image/fsd are borrowed boot Memories; admin is consumed. No writable
-        /// mount flag, physical device or ambient path is accepted.
-        pub fn start(
-            image: Handle,
-            fsd: Handle,
-            admin: OwnedHandle,
-            epoch: &str,
-        ) -> Result<Self, StartFailure> {
-            Self::serve(image, fsd, admin, epoch, Serve::Assets)
-        }
-
-        /// As `start`, served as `serve` says.
+        /// Serves the image as the user's `files`, read-only. image/fsd are borrowed boot Memories; admin is consumed.
+        /// No writable mount flag, physical device or ambient path is accepted.
         pub fn serve(
             image: Handle,
             fsd: Handle,
             admin: OwnedHandle,
             epoch: &str,
-            serve: Serve,
         ) -> Result<Self, StartFailure> {
             let mut assets = None;
             let result = (|| {
@@ -246,12 +228,8 @@ mod runtime {
                     state,
                     stopped: false,
                 });
-                let roots = match serve {
-                    Serve::Assets => "assets-root /\nassets-only 1\n",
-                    // No `writable`: fsd serves it read-only.
-                    Serve::Files => "files-root /\n",
-                };
-                let text = format!("@block\n@service\n@services\n@ready\n{roots}epoch {epoch}\n");
+                // No `writable`: fsd serves it read-only.
+                let text = format!("@block\n@service\n@services\n@ready\nfiles-root /\nepoch {epoch}\n");
                 let mut message = Message::try_from_bytes(text.as_bytes())?;
                 for handle in [
                     block.into_untyped(),
@@ -266,7 +244,7 @@ mod runtime {
                 // SAFETY: actual Memory type + READ authority were checked.
                 let executable = unsafe { BorrowedHandle::<MemoryObject>::from_raw(fsd) };
                 let process =
-                    launch::spawn(executable, "quake-assets-fsd", message, Default::default())
+                    launch::spawn(executable, "ram-files-fsd", message, Default::default())
                         .map_err(|failure| {
                             // Native SPAWN failure proves no child was published. Drop
                             // its owned unsent/queued bootstrap to close peer endpoints.
@@ -334,7 +312,7 @@ mod runtime {
     }
 }
 #[cfg(not(test))]
-pub use runtime::{Assets, Serve, StartFailure, StopError};
+pub use runtime::{Assets, StartFailure, StopError};
 
 #[cfg(test)]
 mod tests {

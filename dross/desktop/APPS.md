@@ -19,14 +19,13 @@ A platform declares the capabilities it gives programs (`provides`): `gpu`, `vul
 `files`, `camera`, `microphone`, `location`, `bluetooth` and `linux` (the Linux compatibility layer with a root). An app lists what it can't run without (`needs`), and what it uses when it's there and
 does without otherwise (`uses`): Quake plays silent without audio, Notepad edits without saving without files. An app
 whose needs a platform lacks, or that a platform doesn't ship for any other reason, has an exception under that platform
-with the reason. Without one, the catalog doesn't load. An exception may name a `substitute` that ships in the app's place
-until the reason is gone. Remove the exception when the reason is gone.
+with the reason. Without one, the catalog doesn't load. Nothing ships in the app's place. Remove the exception when the
+reason is gone.
 
 ## Checking a booted image
 
-The launcher logs the list it loads (`launcher: lists ...`), and what it leaves out for want of a GPU (`launcher: hides
-quake-wgpu (no GPU)`). `tools/app_catalog.py check-log PLATFORM LOG` compares that with the catalog; it accepts a hidden
-app only if the app needs a GPU.
+The launcher logs the list it loads (`launcher: lists ...`). `tools/app_catalog.py check-log PLATFORM LOG` compares that
+with the catalog.
 
 - AArch64, under HVF on an ARM Mac: `aarch64/run-desktop.py --headless DIR/image`, then `check-log aarch64` on its
   `serial.log`.
@@ -61,7 +60,6 @@ These still read data another way, under `[transitional]` in the catalog. The li
 
 | What | How it reads data now |
 | --- | --- |
-| Quake wgpu | The `assets` service, from a separate root (x86 `/quake`, the Unmatched's quake-assets disk) |
 | Doom on five | The IWAD at `/freedoom1.wad` in the Linux root, until five runs the desktop graph |
 
 ## The data disk
@@ -117,8 +115,7 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Settings (`oscar-settings`) | native | native | native | native | native | native |
 | Camera (`oscar-camera-view`) | native | native | native | native | native | native |
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | no |
-| Quake (`oscar-quake`) | native | native | oscar-quakegl (linux) | oscar-quakegl (linux) | native | no |
-| Quake wgpu (`oscar-quake-session`) | native | native | native | no | no | no |
+| Quake (`oscar-quake`) | native | native | no | no | native | no |
 | Browser (`oscar-browser-window`) | no | no | no | with `--browser` | native | no |
 | Tray (`oscar-tray`) | native | native | no | native | native | no |
 | Resource service (`oscar-resourced`) | native | native | native | native | native | native |
@@ -136,7 +133,6 @@ What each image shipped at da36fa3e, the integration head this replaced. Each bu
 | Terminal, Doom | Linux | Linux | Linux | Linux |
 | Notepad, Scrawl, Six, Oscar, Lichess, webb3, Python, Every Control | native | native | native | native |
 | Quake | vkQuake (`oscar-quake`), Linux, RADV through gpud, no audio | QuakeSpasm (`oscar-quakegl`), Linux, r600 OpenGL | QuakeSpasm, softpipe | QuakeSpasm, softpipe, audio with `--audio` |
-| Quake wgpu | native, gpud Vulkan | native, GLES through oscar-wgpu-service | absent | absent (only in the native-GPU regression image) |
 | Browser | absent | absent | with `--browser`, on the CPU | with `--browser`, on the AGX with `--agx` |
 | Rag | absent | absent | absent | absent |
 | Tray | yes | absent | yes | yes |
@@ -144,4 +140,5 @@ What each image shipped at da36fa3e, the integration head this replaced. Each bu
 The catalog keeps what each platform could run and records why for everything else. Two things changed for the user:
 the M2 and AArch64 launchers now list from the catalog rather than the launcher's built-in list (the same apps; webb3's
 window is 960x680 as elsewhere, and Oscar's command is `oscar-chat` as elsewhere), and Quake is named "Quake" everywhere,
-with an audio stream where the platform has audio.
+with an audio stream where the platform has audio. QuakeSpasm and a second, wgpu Quake have since been retired: vkQuake is
+the one Quake.

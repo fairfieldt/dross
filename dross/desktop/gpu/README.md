@@ -1,7 +1,14 @@
 # Vulkan rendering on Oscar
 
-The [wgpu prototype](../wgpu/README.md) supplies shared Vulkan/GLES application
-rendering; the [Quake port](../quake-wgpu/README.md) exercises that interface.
+## Which graphics API a program uses
+
+- Oscar's own apps and the toolkit draw through **wgpu** ([../wgpu](../wgpu/README.md)), on the platform's driver
+  module.
+- Ported programs keep their **native API** on the same driver modules: vkQuake uses Vulkan
+  ([../quake](../quake/README.md)), and Servo keeps WebRender's OpenGL ES, through Zink on the Vulkan module. They
+  aren't rewritten onto wgpu.
+- The platform grants the driver: a Vulkan driver module (Honeykrisp, RADV, Turnip, or lavapipe on the CPU),
+  loaded through `dross-native-vulkan`.
 
 `oscar-windowd-gpu` is a musl executable. It implements the same native OSCR
 channels and shared-window extension as native windowd, using Vulkan graphics
