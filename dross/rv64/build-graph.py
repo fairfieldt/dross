@@ -31,7 +31,11 @@ UNIX = ROOT / 'unix/target/riscv64'
 STAGE = UNIX / 'esp/modules'
 # The drivers and services each platform's lines start, built here: (cargo package, features, binary).
 SERVICES = {'five-vm': [('init', '', 'init'), ('pcid', 'native', 'pcid'), ('vm-display', '', 'vm-display'), ('nvmed', 'native', 'nvmed'), ('usbd', '', 'usbd'),
-                        ('fsd', '', 'fsd'), ('dross-serviced', '', 'serviced')]}
+                        ('fsd', '', 'fsd'), ('dross-serviced', '', 'serviced')],
+            'five': [('init', '', 'init'), ('pcid', 'native', 'pcid'), ('nvmed', 'native', 'nvmed'), ('usbd', '', 'usbd'),
+                     ('rv-net', 'native', 'rv-net'), ('fsd', '', 'fsd'), ('dross-serviced', '', 'serviced')]}
+# The graph's features each platform's image has: five's Cedar is the platform's [gpu].
+FEATURES = {'five-vm': set(), 'five': {'gpu'}}
 DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar-desktop-native', 'native', 'oscar-windowd'),
                     ('oscar-launcher', 'native', 'oscar-launcher'), ('oscar-settingsd', 'native', 'oscar-settingsd')]
 
@@ -63,7 +67,17 @@ def link(archive, name, target):
     archive.addfile(entry)
 
 
-def root(out, platform, mesa, quake):
+def gpud(out):
+    """gpud, a Rust program on the dross toolchain's std, and libgpud_drm.so, through which Mesa reaches it."""
+    run([sys.executable, 'toolchain/build.py', '--arch', 'riscv64', '../driver/gpud/Cargo.toml', '--bin', 'gpud'])
+    run([sys.executable, 'rv64/module.py', 'toolchain/target/build/riscv64-unknown-dross/release/gpud', str(out / 'gpud')])
+    client = out / 'gpud-client'
+    run(['sh', '../driver/client/build.sh', str(client)], env=dict(os.environ, CC='zig cc -target riscv64-linux-musl'),
+        stdout=subprocess.DEVNULL)
+    return out / 'gpud', client / 'libgpud_drm.so'
+
+
+def root(out, platform, mesa, quake, extra=()):
     """The Linux root: the staged one, the catalog's tools, Mesa and what desktop_graph's lines run."""
     path = out / 'rootfs.tar'
     tools = app_catalog.tool_root('five')
@@ -92,6 +106,8 @@ def root(out, platform, mesa, quake):
         add(archive, desktop_graph.FONTS_PACK, desktop_graph.fonts_pack())
         add(archive, desktop_graph.RESOURCES_PACK, desktop_graph.resources_pack())
         archive.add(mesa / 'usr/lib', arcname='usr/lib')
+        for path, place in extra:
+            archive.add(path, arcname=place)
         archive.add(quake / 'pak0.pak', arcname='root/quake/id1/pak0.pak')
         for name in ['libc.so', 'libc.musl-riscv64.so.1']:
             link(archive, 'lib/' + name, '/lib/ld-musl-riscv64.so.1')
@@ -128,6 +144,10 @@ def main():
     modules = {'unixd': STAGE / 'unixd', 'unix-netd': STAGE / 'unix-netd'}
     for package, features, binary in SERVICES[args.platform]:
         modules[binary] = cargo(package, features, binary)
+    extra = []
+    if 'gpu' in FEATURES[args.platform]:
+        modules['gpud'], library = gpud(out)
+        extra.append((library, 'usr/lib/libgpud_drm.so'))
     for package, features, binary in DESKTOP_PROGRAMS:
         modules[binary] = cargo(package, features, binary, desktop=True)
     loader = out / 'ld-musl-riscv64.so.1'
@@ -137,17 +157,19 @@ def main():
     shipped = app_catalog.platform('five')
     modules.update(apps)
     modules.update(shipped.grant_files)
-    conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog='five', packs=True)
+    conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog='five', packs=True,
+                                   features=FEATURES[args.platform])
     (out / 'init.conf').write_text(conf)
     (out / 'apps.conf').write_bytes(app_catalog.apps_conf('five'))
-    modules.update({'init.conf': out / 'init.conf', 'apps.conf': out / 'apps.conf', 'rootfs.tar': root(out, args.platform, mesa, quake)})
+    modules.update({'init.conf': out / 'init.conf', 'apps.conf': out / 'apps.conf', 'rootfs.tar': root(out, args.platform, mesa, quake, extra)})
     packed = desktop_graph.launcher_packs(args.platform, modules, catalog='five')
     (out / desktop_graph.PROGRAMS_PACK).write_bytes(packed[desktop_graph.PROGRAMS_PACK])
     packed[desktop_graph.PROGRAMS_PACK] = out / desktop_graph.PROGRAMS_PACK
     pack(out / 'desktop.bundle', list(packed.items()))
     (out / 'kernel.Image').write_bytes((ROOT / 'target/dross-rv64-plain.Image').read_bytes())
     disk = out / 'data.img'
-    if not disk.exists():
+    # The board's data disk is its 600p, prepared once (rv64/make-desktop-fs.py); only the VM's is an image.
+    if args.platform == 'five-vm' and not disk.exists():
         tree = out / 'initial-data'
         (tree / 'home').mkdir(parents=True, exist_ok=True)
         app_catalog.install_data('five', tree / 'home', {'quake-data': quake})
@@ -155,7 +177,7 @@ def main():
     manifest = {'source_sha': args.source_sha, 'platform': args.platform, 'catalog': 'five', 'architecture': 'riscv64',
                 'modules': {name: artifact(path) for name, path in sorted(packed.items())},
                 'files': {name: artifact(out / name) for name in ['kernel.Image', 'desktop.bundle', 'init.conf']},
-                'data_initial': artifact(disk)}
+                'data_initial': artifact(disk) if disk.exists() else None}
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(out, flush=True)
 
