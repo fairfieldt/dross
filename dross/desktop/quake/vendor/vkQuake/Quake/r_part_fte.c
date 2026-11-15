@@ -5698,6 +5698,34 @@ static void ReallocateIndexBuffer ()
 	}
 }
 
+/*
+===============
+PScript_ReleaseDevice -- oscar: the GPU device is going (lost, or vid_recreate). The particle vertex and index buffers
+are destroyed now, on the old device; they are made again as needed.
+===============
+*/
+void PScript_ReleaseDevice (void)
+{
+	for (int i = 0; i < 2; ++i)
+	{
+		if (vertex_buffers[i] != VK_NULL_HANDLE)
+			vkDestroyBuffer (vulkan_globals.device, vertex_buffers[i], NULL);
+		if (vertex_buffers_memory[i].handle != VK_NULL_HANDLE)
+			R_FreeVulkanMemory (&vertex_buffers_memory[i], &num_vulkan_dynbuf_allocations);
+		if (index_buffers[i] != VK_NULL_HANDLE)
+			vkDestroyBuffer (vulkan_globals.device, index_buffers[i], NULL);
+		if (index_buffers_memory[i].handle != VK_NULL_HANDLE)
+			R_FreeVulkanMemory (&index_buffers_memory[i], &num_vulkan_dynbuf_allocations);
+		vertex_buffers[i] = index_buffers[i] = VK_NULL_HANDLE;
+		cl_strisvert[i] = NULL;
+		cl_strisidx[i] = NULL;
+		cl_maxstrisvert[i] = 0;
+		cl_maxstrisidx[i] = 0;
+	}
+	cl_curstrisvert = NULL;
+	cl_curstrisidx = NULL;
+}
+
 static vec3_t pright, pup;
 
 static void R_EmitFanSparkParticle (scenetris_t *t, particle_t *p, plooks_t *type, unsigned int vertofs, unsigned int idxofs)

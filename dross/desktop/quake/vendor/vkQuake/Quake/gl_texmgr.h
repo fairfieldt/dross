@@ -89,6 +89,9 @@ typedef struct gltexture_s
 	VkDescriptorSet		descriptor_set;
 	VkFramebuffer		frame_buffer;
 	VkDescriptorSet		storage_descriptor_set;
+	// oscar: a copy of an in-memory source (source_file ""), whose memory may not outlive loading, so that the
+	// texture can be made again on a new GPU device
+	byte			   *source_copy;
 } gltexture_t;
 
 extern gltexture_t *notexture;
@@ -125,6 +128,11 @@ void TexMgr_ReloadImage (gltexture_t *glt, int shirt, int pants);
 void TexMgr_ReloadNobrightImages (void);
 
 void TexMgr_UpdateTextureDescriptorSets (void);
+
+// oscar: a lost GPU device. Release destroys every texture's objects and the heap on the old device; recreate makes
+// each texture again on the new one from its source (TexMgr_InitHeap and the samplers come first)
+void TexMgr_ReleaseDevice (void);
+void TexMgr_RecreateTextures (void);
 
 typedef struct glheapstats_s glheapstats_t;
 glheapstats_t				 TexMgr_GetHeapStats (void);
