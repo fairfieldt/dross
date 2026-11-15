@@ -195,6 +195,7 @@ impl Transport for Owner {
                     Reply::Empty
                 }
                 Request::SyncWait { .. } => Reply::Wait { first_signaled: 0 },
+                Request::VmBind { .. } => Reply::Empty,
                 _ => return Err(Error::UNSUPPORTED),
             })
         };
@@ -806,4 +807,130 @@ fn without_a_factory_no_owner_is_reached_and_a_failed_reconnect_is_an_error() {
     // The next run isn't up yet: the caller tries again, and parks once its bound has passed.
     files.lock().unwrap().set_reconnect(Box::new(|| Err(Error::NO_DEVICE)));
     assert_eq!(files.lock().unwrap().reach_owner(), Err(Error::NO_DEVICE));
+}
+
+fn bind(bo: u32, address: u64, flags: u32) -> wire::Bind {
+    wire::Bind {
+        flags,
+        bo,
+        offset: 0,
+        bytes: 16384,
+        address,
+    }
+}
+/// A VM with `n` BOs bound, and the BOs.
+fn bound(files: &Registry, fd: i32, n: u64) -> (u32, Vec<u32>) {
+    let vm = vm(files, fd);
+    let bos: Vec<u32> = (0..n).map(|_| bo(files, fd)).collect();
+    for (i, &bo) in bos.iter().enumerate() {
+        let binds = vec![bind(bo, 0x1000000 + i as u64 * 16384, 6)];
+        call(files, fd, Request::VmBind { vm, binds }).unwrap();
+    }
+    (vm, bos)
+}
+fn free(files: &Registry, fd: i32, vm: u32, bos: &[u32]) {
+    for (i, &bo) in bos.iter().enumerate() {
+        let binds = vec![bind(bo, 0x1000000 + i as u64 * 16384, 1)];
+        assert_eq!(
+            call(files, fd, Request::VmBind { vm, binds }),
+            Ok(Reply::Empty)
+        );
+        assert_eq!(call(files, fd, Request::BoClose { bo }), Ok(Reply::Empty));
+    }
+}
+
+#[test]
+fn a_run_of_frees_goes_to_the_owner_as_one_vm_bind_before_the_next_call() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    let (vm, bos) = bound(&files, fd, 3);
+    let binds = server.count(Op::VmBind);
+    free(&files, fd, vm, &bos);
+    assert_eq!(server.count(Op::VmBind), binds);
+    assert_eq!(server.count(Op::BoClose), 0);
+    call(&files, fd, Request::GetTime).unwrap();
+    assert_eq!(server.count(Op::VmBind), binds + 1);
+    let calls = server.calls.lock().unwrap().clone();
+    let batch = calls
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            Request::VmBind { binds, .. } => Some(binds.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(batch.iter().map(|b| b.bo).collect::<Vec<_>>(), bos);
+    assert_eq!(server.count(Op::BoClose), 3);
+    // The closes went after the unbinds, and before the call that sent them.
+    let ops: Vec<Op> = calls.iter().map(Request::op).collect();
+    assert_eq!(
+        &ops[ops.len() - 5..],
+        &[
+            Op::VmBind,
+            Op::BoClose,
+            Op::BoClose,
+            Op::BoClose,
+            Op::GetTime
+        ]
+    );
+    assert!(
+        bos.iter()
+            .all(|bo| !server.rows.lock().unwrap().contains_key(bo))
+    );
+    close(&files, fd).unwrap();
+    assert!(server.rows.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_bind_after_held_unbinds_goes_after_them_and_a_lone_close_is_not_held() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    let (vm, bos) = bound(&files, fd, 2);
+    let binds = vec![bind(bos[0], 0x1000000, 1)];
+    call(&files, fd, Request::VmBind { vm, binds }).unwrap();
+    // The freed range bound again, to the other BO: the held unbind goes first.
+    let binds = vec![bind(bos[1], 0x1000000, 6)];
+    call(&files, fd, Request::VmBind { vm, binds }).unwrap();
+    let calls = server.calls.lock().unwrap().clone();
+    let last: Vec<u32> = calls[calls.len() - 2..]
+        .iter()
+        .map(|r| match r {
+            Request::VmBind { binds, .. } => binds[0].flags,
+            _ => panic!("{r:?}"),
+        })
+        .collect();
+    assert_eq!(last, [1, 6]);
+    // Nothing held: a close goes at once.
+    call(&files, fd, Request::BoClose { bo: bos[0] }).unwrap();
+    assert_eq!(server.count(Op::BoClose), 1);
+    close(&files, fd).unwrap();
+}
+
+#[test]
+fn a_refused_batch_goes_again_one_unbind_at_a_time() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    let (vm, bos) = bound(&files, fd, 3);
+    let binds = server.count(Op::VmBind);
+    free(&files, fd, vm, &bos);
+    *server.fail.lock().unwrap() = Some((Op::VmBind, Error::INVALID));
+    call(&files, fd, Request::GetTime).unwrap();
+    assert_eq!(server.count(Op::VmBind), binds + 1 + 3);
+    assert_eq!(server.count(Op::BoClose), 3);
+    close(&files, fd).unwrap();
+    assert!(server.rows.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_final_close_drops_held_unbinds_and_still_closes_held_bos() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    let (vm, bos) = bound(&files, fd, 2);
+    let binds = server.count(Op::VmBind);
+    free(&files, fd, vm, &bos);
+    close(&files, fd).unwrap();
+    assert_eq!(server.count(Op::VmBind), binds);
+    assert_eq!(server.count(Op::VmDestroy), 1);
+    assert_eq!(server.count(Op::BoClose), 2);
+    assert!(server.rows.lock().unwrap().is_empty());
 }
