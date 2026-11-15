@@ -542,6 +542,8 @@ pub mod power {
     pub fn reset() -> ! { retained("System.reset") }
     #[cfg(feature = "apple-restart-qualification")]
     pub fn off(_ok: bool) -> ! { retained("power.off") }
+    /// A power-off request: here, the end of a passed run (a platform's own power-off goes through its owner).
+    pub fn soft_off() -> ! { off(true) }
     // No diagnostics here: recursive early faults must not fault while logging.
     #[cfg(feature = "apple-restart-qualification")]
     pub(super) fn psci_reset() -> ! { cpu::halt_forever() }

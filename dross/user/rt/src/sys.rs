@@ -609,6 +609,13 @@ pub fn system_exit(system: Handle, code: u64) -> ! {
     exit(code as i64)
 }
 
+/// Powers the machine off, once the disks are finished: ACPI S5 on a PC; where the platform has no power-off of its
+/// own (or under the restart qualification build), the same end as `system_exit` with code 0.
+pub fn system_power_off(system: Handle) -> ! {
+    let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 2, 0, 0, 0]);
+    system_exit(system, 0)
+}
+
 /// Deadline `ms` milliseconds from now.
 pub fn after_ms(ms: u64) -> u64 {
     clock().saturating_add(ms.saturating_mul(1_000_000))

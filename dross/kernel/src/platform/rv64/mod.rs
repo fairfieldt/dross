@@ -172,6 +172,8 @@ pub mod power {
     }
     /// Restarts the machine for the supervisor: SBI system reset as for a passed run.
     pub fn reset() -> ! { off(true) }
+    /// A power-off request: SBI system reset (shutdown), as for a passed run.
+    pub fn soft_off() -> ! { off(true) }
     /// Ends the run, which passed if `ok`.
     pub fn off(ok: bool) -> ! {
         let _ = super::sbi(0x53525354, 0, [0, if ok { 0 } else { 1 }, 0, 0, 0, 0]);
