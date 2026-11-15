@@ -277,6 +277,19 @@ impl<T: Transport> File<T> {
             state.phase = Phase::Closing;
         }
     }
+    /// Whether this file's owner has closed its end (`Connection::owner_gone`).
+    pub fn owner_gone(&self) -> bool {
+        self.connection.owner_gone()
+    }
+    /// Ends a close the owner can no longer answer, once the caller knows the realm retired (see
+    /// `Files::reach_owner`): nothing is sent, and what the file recorded of the owner's objects is let go, as the
+    /// owner has let go of them. Other files' calls on the dead connection fail on their own.
+    pub fn abandon(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.phase = Phase::Closed;
+        state.resources.clear();
+        self.changed.notify_all();
+    }
     fn retain(&self, error: Error) -> Error {
         self.connection.poison();
         self.state.lock().unwrap().phase = Phase::Retained;
@@ -508,6 +521,21 @@ impl<T: Transport> Files<T> {
         dross_rt::sys::log("native-agx: reconnected to a restarted GPU owner");
         self.descriptors.replace(fd, fresh)?;
         Ok(())
+    }
+    /// Whether a GPU owner answers now: the anchor's connection, if its owner's end is open, or else a fresh one
+    /// through the factory, which then becomes the anchor's (as `revive`). False without a factory. A lost file whose
+    /// owner's end is closed, closed after this is true, held nothing the GPU still uses: either the owner closed the
+    /// end once the realm had retired, or the owner exited and an owner answers again, which is a later run (it takes
+    /// over only once every realm retired, and otherwise starts a new firmware epoch) or refuses (an error here).
+    pub fn reach_owner(&mut self) -> Result<bool> {
+        let (Some(fd), true) = (self.anchor, self.reconnect.is_some()) else { return Ok(false) };
+        let file = self.descriptors.get(fd)?;
+        if file.connection.live().is_ok() && !file.connection.owner_gone() {
+            return Ok(true);
+        }
+        file.connection.poison();
+        self.revive(fd)?;
+        Ok(true)
     }
     pub fn open(&mut self, source: i32) -> Result<i32> {
         self.revive(source)?;
