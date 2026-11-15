@@ -438,12 +438,6 @@ impl Engine<'_> {
             let Some(prompt) = crate::controls::describe(&control) else {
                 continue;
             };
-            if let crate::controls::Prompt::Files { .. } = prompt {
-                // The browser can reach only its own profile, not the user's files: the page gets no file.
-                println!("browser: tab={} file picker dismissed: no files to choose from", tab.0);
-                crate::controls::resolve(control, crate::controls::Answer::Dismiss);
-                continue;
-            }
             self.next_control += 1;
             let id = self.next_control;
             println!("browser: control={id} tab={} {}", tab.0, crate::controls::name(&prompt));

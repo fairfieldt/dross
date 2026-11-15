@@ -32,7 +32,10 @@ pub fn describe(control: &EmbedderControl) -> Option<Prompt> {
         EmbedderControl::ColorPicker(picker) => Prompt::Color {
             current: picker.current_color().map(|color| [color.red, color.green, color.blue]),
         },
-        EmbedderControl::FilePicker(picker) => Prompt::Files { multiple: picker.allow_select_multiple() },
+        EmbedderControl::FilePicker(picker) => Prompt::Files {
+            multiple: picker.allow_select_multiple(),
+            extensions: extensions(picker.filter_patterns().iter().map(|pattern| pattern.0.as_str())),
+        },
         EmbedderControl::SimpleDialog(SimpleDialog::Alert(dialog)) => Prompt::Alert { message: dialog.message().into() },
         EmbedderControl::SimpleDialog(SimpleDialog::Confirm(dialog)) => {
             Prompt::Confirm { message: dialog.message().into() }
@@ -73,6 +76,13 @@ pub fn resolve(control: EmbedderControl, answer: Answer) {
             picker.submit();
         }
         (EmbedderControl::ColorPicker(picker), _) => picker.submit(),
+        // Only what the picker gave: a path under /picked/, which is all of the user's files this browser can open.
+        (EmbedderControl::FilePicker(mut picker), Answer::Files(paths))
+            if !paths.is_empty() && paths.iter().all(|path| path.starts_with("/picked/")) =>
+        {
+            picker.select(&paths.into_iter().map(std::path::PathBuf::from).collect::<Vec<_>>());
+            picker.submit();
+        }
         (EmbedderControl::FilePicker(picker), _) => picker.dismiss(),
         (EmbedderControl::SimpleDialog(SimpleDialog::Prompt(mut dialog)), Answer::Confirm(text)) => {
             if let Some(text) = text {
@@ -95,6 +105,23 @@ pub fn resolve(control: EmbedderControl, answer: Answer) {
         (EmbedderControl::ContextMenu(menu), _) => menu.dismiss(),
         (EmbedderControl::InputMethod(_), _) => {}
     }
+}
+
+/// An input's `accept` patterns as extensions the picker takes: `.png` or `png` as `png`. A MIME type (`image/*`) says
+/// no extension, so with any of them the picker shows every file.
+pub fn extensions<'a>(patterns: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut extensions = Vec::new();
+    for pattern in patterns {
+        let extension = pattern.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !oscar_file_chooser::extension(&extension) {
+            return Vec::new();
+        }
+        if !extensions.contains(&extension) {
+            extensions.push(extension);
+        }
+    }
+    extensions.truncate(oscar_file_chooser::MAX_EXTENSIONS);
+    extensions
 }
 
 fn selectable(options: &[SelectElementOptionOrOptgroup]) -> Vec<usize> {
@@ -132,5 +159,6 @@ pub fn kind(answer: &Answer) -> &'static str {
         Answer::Confirm(_) => "confirm",
         Answer::Dismiss => "dismiss",
         Answer::Menu(_) => "menu",
+        Answer::Files(_) => "files",
     }
 }

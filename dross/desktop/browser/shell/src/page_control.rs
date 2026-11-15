@@ -17,7 +17,9 @@ pub struct Choice {
 pub enum Prompt {
     Select { choices: Vec<Choice>, selected: Vec<usize>, multiple: bool },
     Color { current: Option<[u8; 3]> },
-    Files { multiple: bool },
+    /// A file input: the system picker (oscar_file_chooser) shows the user's files, not a window of the browser's.
+    /// `extensions` are the input's `accept` ones, in lower case; none takes any file.
+    Files { multiple: bool, extensions: Vec<String> },
     Alert { message: String },
     Confirm { message: String },
     Prompt { message: String, value: String },
@@ -37,6 +39,8 @@ pub enum Answer {
     Dismiss,
     /// The index of the chosen context menu item.
     Menu(usize),
+    /// The paths of the files the picker gave (dross_host's `/picked/N/NAME`).
+    Files(Vec<String>),
 }
 
 /// `#rrggbb` (or `rrggbb`) as a colour.

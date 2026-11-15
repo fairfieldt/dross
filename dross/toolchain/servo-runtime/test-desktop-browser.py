@@ -22,6 +22,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 REPO = Path(__file__).resolve().parents[3]
@@ -241,9 +242,25 @@ def interactive(desktop, out, base, server_log):
             'passed': all(steps.get(k) for k in ['load', 'typing', 'scroll', 'new_tab', 'first_tab_again', 'scrolled_further', 'no_panic'])}
 
 
+# A file in the user's files for the file input to pick, and what the page should read from it.
+PICKED_NAME, PICKED_TEXT = 'picker-test.txt', 'picked-through-the-system-picker'
+DEBUGFS = Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs')
+
+
+def put_user_file(image, name, text):
+    """Writes `text` to `home/NAME` on the data disk (an ext filesystem), where the user's files are."""
+    with tempfile.TemporaryDirectory() as scratch:
+        source = Path(scratch)/name
+        source.write_text(text + '\n')
+        subprocess.run([str(DEBUGFS), '-w', '-R', f'write {source} home/{name}', str(image)], check=True,
+                       capture_output=True)
+
+
 def controls(desktop, out, base, server_log):
     """One boot: a page's alert, confirm and prompt, its select, colour input and context menu, each answered in its
-    window over the browser's (desktop/browser/shell/src/page_control.rs), and what the page heard back."""
+    window over the browser's (desktop/browser/shell/src/page_control.rs), its file input answered through the system
+    picker (desktop/file-chooser), and what the page heard back."""
+    put_user_file(desktop/'data.img', PICKED_NAME, PICKED_TEXT)
     process = subprocess.Popen([sys.executable, str(RUN), str(desktop), '--headless'],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                start_new_session=True)
@@ -300,6 +317,25 @@ def controls(desktop, out, base, server_log):
         control('color'); qmp.tap('a', 'ctrl'); qmp.type('ff0000'); qmp.tap('ret')
         steps['color'] = wait_report(server_log, '(input|change)-color-(#|%23)ff0000', 20, 'the typed colour')
         time.sleep(1)
+        # The file input, 80 px below the colour: the system picker's window over the browser's, the user's files in
+        # it. Typing the name and Enter picks it; the page reads it back.
+        click(200, 375)
+        wait_for(serial, r'browser: control=\d+ picker asked', 30, 'the file input asked the picker')
+        wait_for(serial, r'file-chooser: window open \(open\)', 30, 'the file chooser')
+        time.sleep(1.5)
+        shot('files')
+        qmp.type(PICKED_NAME); qmp.tap('ret')
+        wait_for(serial, r'launcher: oscar-browser-window was given the file it asked for', 20, 'the launcher gave the file')
+        steps['file'] = wait_report(server_log, rf'file-{re.escape(PICKED_NAME)}-{PICKED_TEXT}', 20, 'the page read the picked file')
+        time.sleep(1)
+        # Again, canceled: the page gets no file and nothing changes.
+        click(200, 375)
+        wait_for(serial, r'file-chooser: window open \(open\)', 30, 'the file chooser again')
+        time.sleep(1.5)
+        qmp.tap('esc')
+        wait_for(serial, r'browser: control=\d+ picker canceled', 20, 'the picker canceled')
+        steps['file_canceled'] = True
+        time.sleep(1)
         click(600, 500, 'right')
         control('menu'); qmp.tap('esc')
         wait_for(serial, r'browser: control=\d+ tab=\d+ answered dismiss', 20, 'the menu dismissed')
@@ -317,7 +353,8 @@ def controls(desktop, out, base, server_log):
     text = (out/'controls-serial.log').read_text(errors='replace')
     steps['no_panic'] = 'panicked at' not in text and 'panic on cpu' not in text
     return {'name': 'controls', 'checks': steps,
-            'passed': all(steps.get(k) for k in ['confirm', 'prompt', 'select', 'color', 'menu', 'no_panic'])}
+            'passed': all(steps.get(k) for k in ['confirm', 'prompt', 'select', 'color', 'file', 'file_canceled', 'menu',
+                                                 'no_panic'])}
 
 
 def sites(desktop, out, urls, seconds=20):
