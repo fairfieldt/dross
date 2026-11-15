@@ -4,6 +4,7 @@ mod devices;
 mod map;
 mod watchdog;
 pub(crate) mod cpufreq;
+pub(crate) mod pmgr_survey;
 #[cfg(feature = "apple-restart-qualification")]
 mod restart_qualification;
 mod qcom;
