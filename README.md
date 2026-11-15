@@ -33,15 +33,17 @@ Private repositories:
 - [GitHub](https://github.com/fairfieldt/dross)
 - [git.tdf.sh](https://git.tdf.sh/fairfieldt/dross)
 
-To fetch from GitHub and push to both hosts in a new clone:
+git.tdf.sh is the repository's home. GitHub is a push mirror: Forgejo sends
+each push on to it within seconds and overwrites what is there, so a commit or
+branch pushed only to GitHub is lost at the next sync. Clone from and push to
+git.tdf.sh:
 
 ```sh
-git clone https://github.com/fairfieldt/dross.git
-cd dross
-git remote add forgejo git@git.tdf.sh:fairfieldt/dross.git
-git remote set-url --add --push origin https://github.com/fairfieldt/dross.git
-git remote set-url --add --push origin git@git.tdf.sh:fairfieldt/dross.git
+git clone git@git.tdf.sh:fairfieldt/dross.git
 ```
 
-`git push` updates both hosts sequentially. If one fails, retry that host
-explicitly and compare `main` on both remotes.
+In a clone made from GitHub, point pushes at git.tdf.sh:
+
+```sh
+git remote set-url --push origin git@git.tdf.sh:fairfieldt/dross.git
+```

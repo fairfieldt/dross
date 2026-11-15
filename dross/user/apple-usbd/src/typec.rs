@@ -4,7 +4,7 @@
 //! Bus access follows m1n1's src/i2c.c and tps6598x.c, the registers Linux drivers/usb/typec/tipd.
 use crate::{cable::Cable, phy::{Regs, udelay}};
 use alloc::vec::Vec;
-use dross_rt::{Handle, bootstrap::Bootstrap, deadline::Duration, println, service::Service, sys, thread};
+use dross_rt::{Handle, bootstrap::Bootstrap, println, service::Service, sys};
 
 const FIFO_TX: u32 = 0x00;
 const TX_READ: u32 = 1 << 10;
@@ -51,6 +51,10 @@ struct Port { index: usize, address: u8, out: Handle, raw: Option<(u32, u32)>, s
 
 /// A cable must hold still this long before it is reported: plugging in passes through several states.
 const SETTLE_NS: u64 = 500_000_000;
+/// How often the controllers are read while a cable settles, and while nothing changes. Each pass is four I2C block
+/// reads; at 100 ms throughout, the watcher took 1% of a core on an idle machine (#2025, power-65028db45).
+const SETTLING_MS: u64 = 100;
+const IDLE_MS: u64 = 1000;
 
 /// Reports each port's cable on its channel, first at once and then whenever it changes.
 /// `description` is the kernel's message as it arrived, passed on to the next run when init restarts this one.
@@ -65,6 +69,10 @@ pub fn serve(b: &Bootstrap, service: &Service, kept: (Vec<u8>, Vec<Handle>)) -> 
         ports.push(Port { index, address: address as u8, out, raw: None, seen: None, told: None, failed: false });
     }
     println!("apple-usbd: watching {} USB-C port controllers", ports.len());
+    // A stop request, or a port's run asking for its cable again, ends the wait at once.
+    let wake = sys::notify_create().expect("watcher notification");
+    if let Some(stop) = service.stop_channel() { let _ = sys::channel_bind(stop, wake, 1); }
+    for port in &ports { let _ = sys::channel_bind(port.out, wake, 1); }
     loop {
         for port in &mut ports {
             // A port's run that started without its predecessor's handoff asks for the cable again: reports go out
@@ -93,6 +101,7 @@ pub fn serve(b: &Bootstrap, service: &Service, kept: (Vec<u8>, Vec<Handle>)) -> 
                 if sys::channel_write(port.out, &cable.encode(), &[]).is_ok() { port.told = Some(cable); }
             }
         }
+        let settling = ports.iter().any(|p| !p.failed && p.seen.map(|(cable, _)| cable) != p.told);
         if service.stop_requested() {
             // Nothing to quiesce: the bus is idle between reads. The next run reports every port again at once.
             let w = crate::typed::write_watcher(&kept);
@@ -100,6 +109,6 @@ pub fn serve(b: &Bootstrap, service: &Service, kept: (Vec<u8>, Vec<Handle>)) -> 
             if let Err(e) = service.stopped(&w.bytes, &w.handles) { println!("apple-usbd: handoff refused: {e:?}"); }
             return 0;
         }
-        thread::sleep(Duration::from_millis(100));
+        let _ = sys::notify_wait(wake, sys::after_ms(if settling { SETTLING_MS } else { IDLE_MS }));
     }
 }

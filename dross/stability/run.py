@@ -19,6 +19,8 @@ import time
 from watch import capture
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'dross/desktop/tools'))
+from local_inputs import refuse_external
 
 
 def write_json(path, value):
@@ -299,7 +301,9 @@ def main():
     if args.qemu_host and not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]*', args.qemu_host):
         parser.error('--qemu-host must be a hostname')
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-    out = (args.out or ROOT / 'results/stability' / stamp).resolve()
+    out = args.out or ROOT / 'results/stability' / stamp
+    refuse_external(out, '--out' if args.out else 'the default evidence directory (pass --out)')
+    out = out.resolve()
     # Source inventory must never recursively ingest a prior validation snapshot.
     if out == ROOT or ROOT in out.parents and out.relative_to(ROOT).parts[0] != 'results':
         parser.error('--out must be outside the checkout or under results/')

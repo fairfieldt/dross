@@ -36,6 +36,15 @@ static NATIVE_WATCH: Mutex<NativeWatch> = Mutex::new(NativeWatch {
     running: false,
     queue: None,
 });
+/// Times a native source's state was asked of the kernel (one capability query each), for /proc/syscalls.
+pub static NATIVE_QUERIES: AtomicU64 = AtomicU64::new(0);
+/// Of those, the monitor's (a refresh of every watched source on each of its wakes) and a waiter's (`poll`), and how
+/// often the monitor woke.
+pub static MONITOR_QUERIES: AtomicU64 = AtomicU64::new(0);
+pub static POLL_QUERIES: AtomicU64 = AtomicU64::new(0);
+pub static MONITOR_WAKES: AtomicU64 = AtomicU64::new(0);
+/// Whether the monitor has said it polls a source it can't subscribe to.
+static POLL_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The key of a post that only wakes the monitor.
 const POKE: u64 = 0;
 /// What a channel can signal; a notification signals PENDING.
@@ -69,6 +78,7 @@ impl Signals {
         result
     }
     fn native_bits(&self) -> u64 {
+        NATIVE_QUERIES.fetch_add(1, Ordering::Relaxed);
         // Drop the temporary capability reference before the monitor sleeps.
         self.native
             .as_ref()
@@ -109,6 +119,9 @@ impl Signals {
         }
     }
     pub fn poll(&self, me: &Arc<dyn Waiter>, ready: impl FnOnce(u64) -> u16) -> u16 {
+        if self.native.is_some() {
+            POLL_QUERIES.fetch_add(1, Ordering::Relaxed);
+        }
         self.refresh();
         let (result, wait) = {
             let mut state = self.inner.lock();
@@ -241,15 +254,23 @@ impl Watched {
             return false;
         };
         let kinds: &[u64] = if self.supported != 0 { &[self.supported] } else { &[CHANNEL_BITS, dross_abi::event::PENDING] };
+        let mut refused = None;
         for &supported in kinds {
             let mask = wanted(supported);
             if mask == 0 {
                 continue;
             }
-            if let Ok(subscription) = sys::object_subscribe(queue, handle, mask, self.key) {
-                (self.subscription, self.mask, self.fired, self.supported) = (Some(subscription), mask, false, supported);
-                return true;
+            match sys::object_subscribe(queue, handle, mask, self.key) {
+                Ok(subscription) => {
+                    (self.subscription, self.mask, self.fired, self.supported) = (Some(subscription), mask, false, supported);
+                    return true;
+                }
+                Err(error) => refused = Some((error, mask)),
             }
+        }
+        // Polled every millisecond from here: say so once, since it keeps unixd awake.
+        if !POLL_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            crate::println!("unixd: polling a native source every 1 ms: subscription {refused:?}, signals {bits:#x}");
         }
         false
     }
@@ -284,6 +305,7 @@ fn native_monitor() {
                 w.cancel(queue);
                 return false;
             };
+            MONITOR_QUERIES.fetch_add(1, Ordering::Relaxed);
             source.refresh();
             if !source.retain_watch() {
                 w.cancel(queue);
@@ -302,7 +324,9 @@ fn native_monitor() {
             }
         }
         let deadline = if poll { sys::after_ms(1) } else { dross_rt::FOREVER };
-        if let Ok(count) = sys::event_wait(queue, &[], &mut events, deadline) {
+        let woke = sys::event_wait(queue, &[], &mut events, deadline);
+        MONITOR_WAKES.fetch_add(1, Ordering::Relaxed);
+        if let Ok(count) = woke {
             for event in &events[..count] {
                 if let Some(w) = watched.iter_mut().find(|w| w.subscription == Some(event.subscription)) {
                     w.fired = true;

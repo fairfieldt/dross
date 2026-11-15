@@ -4,9 +4,9 @@
 //! simulated firmware. Sequence follows Asahi Linux's apple-isp driver (see lib.rs).
 use crate::{
     ACK, BOOTARGS_BYTES, BUFFER_ACK, BUFFER_COMMAND, BUFFER_RENDER, BootArgs, Buffer, CHANNEL_DESCRIPTION_BYTES, Channel,
-    ChannelKind, Command, IMX558_VERSION, IPC_BYTES, MAGIC_READY, MAGIC_REQUEST, MESSAGE_BYTES, META_BYTES, POOL_BUFFERS,
-    POOL_META, POOL_META_CAPTURE, POOL_RENDERED, Preset, SETFILE_BYTES, command, decode_buffers, encode_buffers, get16, get32,
-    report_pending,
+    ChannelKind, Command, Controls, FRAME_RATE_MAX, IMX558_VERSION, IPC_BYTES, MAGIC_READY, MAGIC_REQUEST, MESSAGE_BYTES, META_BYTES, POOL_BUFFERS,
+    POOL_META, POOL_META_CAPTURE, POOL_RENDERED, Preset, SETFILE_BYTES, command, decode_buffers, encode_buffers, frame_rate_min, get16,
+    get32, report_pending,
 };
 use alloc::{format, string::String, vec::Vec};
 
@@ -137,6 +137,8 @@ pub struct Engine<H: Hw> {
     /// Frames finished in this session.
     pub sequence: u64,
     pub sessions: u32,
+    /// Applied to every session; changed live by `set_controls`.
+    pub controls: Controls,
 }
 
 impl<H: Hw> Engine<H> {
@@ -144,7 +146,8 @@ impl<H: Hw> Engine<H> {
     pub fn new(hw: H, heap_top: u64, platform: u32, calibration: Option<Vec<u8>>) -> Self {
         Self { hw, heap_top, platform, surfaces: Vec::new(), ipc: None, channels: Vec::new(), command_iova: 0, command_at: 0,
             firmware_log: false, log_lines: 0, meta: Vec::new(), frames: Vec::new(), failed: None, calibration, calibration_iova: 0,
-            streaming: None, powered: false, open: false, booted: false, identified: false, sequence: 0, sessions: 0 }
+            streaming: None, powered: false, open: false, booted: false, identified: false, sequence: 0, sessions: 0,
+            controls: Controls::default() }
     }
 
     /// The coprocessor is running. Known only while the ISP is powered; otherwise it cannot be.
@@ -489,6 +492,8 @@ impl<H: Hw> Engine<H> {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.hw.write(Block::Gpio, 3 * 4, MAGIC_READY);
         self.wait_gpio(3, 0, "firmware channels")?;
+        // As Linux, from here the firmware's messages raise the mailbox interrupt; `pump` acknowledges it.
+        self.hw.write(Block::Mbox, MBOX_ENABLE, 0xf);
         self.command(command::print_enable(self.firmware_log))?;
         self.command(command::set_pmu_base())?;
         self.command(command::set_dsid_clear_base())?;
@@ -538,11 +543,41 @@ impl<H: Hw> Engine<H> {
             command::output_config_set(0, preset.width, preset.height, preset.stride()), command::preview_stream_set(0, 1),
             command::cnr_start(0), command::mbnr_enable(0), command::ae_scene_metering_config_set(0),
             command::ae_metering_mode_set(0, 3), command::ae_stability_set(0, 32), command::ae_stability_to_stable_set(0, 20),
-            command::sif_pixel_format_set(0), command::ae_frame_rate_max_set(0, 7680), command::ae_frame_rate_min_set(0, 3840),
+            command::sif_pixel_format_set(0), command::ae_frame_rate_max_set(0, FRAME_RATE_MAX),
             command::temporal_filter_start(0, 1), command::motion_history_start(0), command::temporal_filter_enable(0),
             command::buffer_pool_config_set(0, POOL_META as u16), command::buffer_pool_config_set(0, POOL_META_CAPTURE as u16),
         ];
         for step in steps { self.command(step)?; }
+        // The frame-rate floor is part of the stream's setup, as in Linux; the other controls are optional
+        // firmware commands, so a refusal is logged and the session goes on.
+        self.command(command::ae_frame_rate_min_set(0, frame_rate_min(&self.controls)))?;
+        let controls = self.controls;
+        if let Err(line) = self.apply_optional(&controls, None) { self.hw.log(&format!("controls: {line}")); }
+        Ok(())
+    }
+
+    /// The firmware commands for the controls that differ from `previous` (all of them when `None`).
+    fn apply_optional(&mut self, controls: &Controls, previous: Option<&Controls>) -> Result<(), String> {
+        let changed = |f: fn(&Controls) -> u32| previous.is_none_or(|p| f(p) != f(controls));
+        if changed(|c| c.flicker_hz) { self.command(command::ae_flicker_frequency_set(0, controls.flicker_hz))?; }
+        // The firmware's auto-exposure is on from the start: only a change needs a command.
+        if previous.is_some_and(|p| p.auto_exposure != controls.auto_exposure) || previous.is_none() && !controls.auto_exposure {
+            self.command(if controls.auto_exposure { command::ae_start(0) } else { command::ae_stop(0) })?;
+        }
+        Ok(())
+    }
+
+    /// Changes the controls for this session, if one is on, and the next.
+    pub fn set_controls(&mut self, controls: Controls) -> Result<(), String> {
+        if !controls.valid() { return Err(String::from("invalid controls")); }
+        let previous = self.controls;
+        if self.streaming.is_some() {
+            if previous.low_light != controls.low_light {
+                self.command(command::ae_frame_rate_min_set(0, frame_rate_min(&controls)))?;
+            }
+            self.apply_optional(&controls, Some(&previous))?;
+        }
+        self.controls = controls;
         Ok(())
     }
 

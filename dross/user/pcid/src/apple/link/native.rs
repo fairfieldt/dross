@@ -852,10 +852,27 @@ impl<P: PinCtrl> Native<P> {
     pub fn adopted(&self) -> bool { self.adopted.is_some() }
     /// A later run of the service this boot (`service-start` above 1).
     pub fn restarted(&self) -> bool { self.resumed }
-    /// Where the kernel's DMA group stands (abi pcie_dependent GROUP_STATE), or None on a kernel without the query.
-    pub fn dma_group_state(&self) -> Option<u64> {
+    /// The cold path assigns the root port's windows itself and admits only their reset values (registers.rs
+    /// `identify_inner`: memory 0, prefetch 0x00010001, COMMAND 0). A run before this one set them, and Bluetooth
+    /// widened the memory window (run 280: c300c000), so a restart puts them back first. Returns what it changed.
+    pub fn reset_root_windows(&self) -> Option<[u32; 3]> {
+        let (port, root) = (self.pages[0].view.address(), self.pages[2].view.address());
+        let ready = |o: u64| { let v = io::read32(port + o); v != u32::MAX && v & 1 != 0 };
+        if !(ready(0x800) && ready(0x804) && ready(0x814)) {
+            return None;
+        }
+        let before = [io::read32(root + 4) & 0xffff, io::read32(root + 0x20), io::read32(root + 0x24)];
+        if before[0] != 0 { io::write32(root + 4, 0); }
+        if before[1] != 0 { io::write32(root + 0x20, 0); }
+        if before[2] != 0x0001_0001 { io::write32(root + 0x24, 0x0001_0001); }
+        io::device_fence();
+        Some(before)
+    }
+    /// Where the kernel's DMA group stands (abi pcie_dependent GROUP_STATE); None without a SocDma grant, the
+    /// kernel's error if the query fails (an older kernel, or a wrong syscall number: #283's 156 clash).
+    pub fn dma_group_state(&self) -> Option<Result<u64, Error>> {
         let authority = self.dma.as_ref()?.authority()?.as_handle().as_raw();
-        sys::raw(number::PCIE_DEPENDENT, [authority.0 as u64, dross_abi::pcie_dependent::GROUP_STATE, 0, 0, 0, 0]).ok()
+        Some(sys::raw(number::PCIE_DEPENDENT, [authority.0 as u64, dross_abi::pcie_dependent::GROUP_STATE, 0, 0, 0, 0]))
     }
     pub fn cold_mode(&self) -> bool { self.mode.cold() }
     pub fn cold_topology_mode(&self)->bool { self.mode.topology() }

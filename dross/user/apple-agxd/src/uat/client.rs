@@ -1620,6 +1620,15 @@ impl Uat {
             bytes,
         })
     }
+    /// Whether a job on VM `id` may start now, as far as pending unmaps go: false while the kernel's, the
+    /// timestamp's or this VM's own unmap is under way, which `begin_use` and the job's metadata would refuse
+    /// once the job is admitted. A quarantined unmap is not waited for: it never ends, and `begin_use` reports it.
+    pub(crate) fn admits_use(&self, id: VmId) -> bool {
+        let pending = |unmap: &Option<UnmapId>, quarantined: bool| unmap.is_some() && !quarantined;
+        !(pending(&self.clients.kernel_unmap, self.clients.kernel_quarantined)
+            || pending(&self.clients.timestamp_unmap, self.clients.timestamp_quarantined)
+            || self.clients.vm(id).is_ok_and(|vm| vm.unmap.is_some()))
+    }
     pub(crate) fn begin_use(&mut self, id: VmId) -> Result<UseLease, Error> {
         self.healthy()?;
         self.clients.realm_available(Realm::Vm(id))?;

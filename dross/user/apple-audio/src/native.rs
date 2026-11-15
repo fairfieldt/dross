@@ -10,6 +10,8 @@ use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 mod lease;
 pub use lease::Service;
 
+/// I2C polls sleep rather than spin: set once the lease's first renewal is done.
+pub(crate) static SLEEP_POLLS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub struct DeviceRegisters {
     base: u64,
     _memory: Handle,
@@ -172,8 +174,14 @@ impl i2c::Registers for DeviceRegisters {
         sys::clock()
     }
     fn wait(&mut self) {
-        // About 5 µs: a 100 kHz byte is 90 µs, so a 1 ms sleep per poll made
-        // each transfer cost a scheduler tick and the codec init miss its window.
+        // In the muted-init window, about 5 µs of spinning: a 100 kHz byte is 90 µs,
+        // and a scheduler tick per poll made the codec init miss its window. Once
+        // the lease runs, sleep 200 µs instead: each period's gain and latch reads
+        // are about 32 transfers of 0.36 ms, which spinning made 14% of a core.
+        if SLEEP_POLLS.load(core::sync::atomic::Ordering::Relaxed) {
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(200_000));
+            return;
+        }
         let until = sys::clock().saturating_add(5_000);
         while sys::clock() < until {
             core::hint::spin_loop();

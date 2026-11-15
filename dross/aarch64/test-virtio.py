@@ -1162,7 +1162,10 @@ def shell_open(work, accel):
                                  'sh /disk/open nosuchapp; echo shellopen: nosuchapp exit=$?\n'
                                  'sh /disk/open notepad https://example.com/a?b; echo shellopen: notepad url exit=$?\n'
                                  'sleep 3; sh /disk/close notepad; echo shellopen: close notepad exit=$?\n'
-                                 'sh /disk/close notepad; echo shellopen: close again exit=$?\n')
+                                 'sh /disk/close notepad; echo shellopen: close again exit=$?\n'
+                                 # close -f reaches the launcher as a close carrying `force`; no other argument does.
+                                 'sh /disk/open notepad; sleep 3; sh /disk/close -f notepad; echo shellopen: close -f exit=$?\n'
+                                 '{ : < /dev/close/notepad/other; } 2>&1 | grep -q "nvalid argument" && echo shellopen: other refused\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel disk\nchannel fsadmin\nchannel fsready\n'
@@ -1191,7 +1194,10 @@ def shell_open(work, accel):
                      b'launcher: notepad takes no such argument', b'open: notepad doesn\'t take "https://example.com/a?b"',
                      b'shellopen: notepad url exit=1',
                      b'launcher: close oscar-notepad from a shell', b'launcher: closed oscar-notepad',
-                     b'shellopen: close notepad exit=0', b'close: notepad is not running', b'shellopen: close again exit=1']:
+                     b'shellopen: close notepad exit=0', b'close: notepad is not running', b'shellopen: close again exit=1',
+                     # close -f ends the app at once: no close request to its windows, no wait.
+                     b'launcher: close -f oscar-notepad from a shell', b'launcher: ended oscar-notepad',
+                     b'shellopen: close -f exit=0', b'shellopen: other refused']:
             guest.wait_for(line, 90)
             print(f'ok {line.decode()}', flush=True)
     finally:
@@ -1507,6 +1513,68 @@ echo failed-test: rebooting
     print('ok failed-mount: the healthy disk finished clean beside a refused one', flush=True)
 
 
+def bonds(work, accel):
+    """Paired Bluetooth devices across a reboot, as on hallow's /system fsd: a private `bluetooth` store beside Wi-Fi's
+    (%bluetooth-root, %wifi-root), which only a view with `bluetooth:files` reaches. bluetooth-store-check saves two
+    bonds, the guest reboots, and the next boot reads them back field by field; both boots check that the same fsd's
+    `files` service, which serves the disk's root, can't reach the store. (Root's own mount of the disk can, as it can
+    Wi-Fi's.) Needs bluetooth-store-check built for
+    aarch64-unknown-none (user/bluetooth-control, --features native) beside init."""
+    image = disk(work)
+    fsd = 'native fsd @disk=block @root=service %writable=1 %files-root=/ %wifi-root=/wifi %bluetooth-root=/bluetooth'
+    for phase in ['save', 'load']:
+        conf = ('channel disk\nchannel fsadmin\nchannel fsready\nchannel store\nchannel user\nmount root /disk\n'
+                'broker @fsadmin=admin/files @store=view/bluetooth %rules/bluetooth=bluetooth:files '
+                '@user=view/user %rules/user=files:files\n'
+                + VIRTIOD.format(extra='@disk=disk') + fsd + ' @fsadmin=services @fsready=ready\n'
+                'require fsready 60000 7265616479\n'
+                f'native-check bluetooth-store-check 0 @store=store @user=user %phase={phase}\nreboot\n')
+        guest = Guest(work, conf, disk=image, accel=accel,
+                      modules=[('serviced', NATIVE / 'serviced'), ('bluetooth-store-check', NATIVE / 'bluetooth-store-check')])
+        try:
+            guest.finish(120)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{phase}.log')
+        if b'bluetooth-store-check: PASS' not in guest.output:
+            raise RuntimeError(f'bonds {phase}: no PASS; see {work / (phase + ".log")}')
+        clean(image, f'bonds {phase}')
+        print(f'ok bonds {phase}', flush=True)
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    mode = subprocess.run([str(sbin / 'debugfs'), '-R', 'stat /bluetooth/bonds', str(image)], capture_output=True, text=True).stdout
+    if 'Mode:  0600' not in mode and 'Mode: 0600' not in mode:
+        raise RuntimeError('bonds: the file is not 0600: ' + mode[:200])
+    print('ok bonds: the file is 0600 on the disk', flush=True)
+
+
+def reconnect(work, accel):
+    """A paired mouse coming back by itself after a reboot: bluetooth-reconnect-check runs the real host
+    (bluetooth-control's HostBackend over bt-host) and the real bond store (fsd's private `bluetooth` store), with a
+    simulated controller and mouse in place of the radio. The first boot pairs and saves; the second reads the bond,
+    waits while the mouse is away without connecting, and when it wakes, it connects, encrypts and reports with no
+    Connect from anyone. Needs bluetooth-reconnect-check built for aarch64-unknown-none (user/bluetooth-control,
+    --features native) beside init."""
+    image = disk(work)
+    fsd = 'native fsd @disk=block @root=service %writable=1 %private-only=1 %bluetooth-root=/bluetooth'
+    for phase in ['pair', 'return']:
+        conf = ('channel disk\nchannel fsadmin\nchannel fsready\nchannel store\nmount root /disk\n'
+                'broker @fsadmin=admin/files @store=view/bluetooth %rules/bluetooth=bluetooth:files\n'
+                + VIRTIOD.format(extra='@disk=disk') + fsd + ' @fsadmin=services @fsready=ready\n'
+                'require fsready 60000 7265616479\n'
+                f'native-check bluetooth-reconnect-check 0 @store=store %phase={phase}\nreboot\n')
+        guest = Guest(work, conf, disk=image, accel=accel,
+                      modules=[('serviced', NATIVE / 'serviced'), ('bluetooth-reconnect-check', NATIVE / 'bluetooth-reconnect-check')])
+        try:
+            guest.finish(120)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{phase}.log')
+        if b'bluetooth-reconnect-check: PASS' not in guest.output:
+            raise RuntimeError(f'reconnect {phase}: no PASS; see {work / (phase + ".log")}')
+        clean(image, f'reconnect {phase}')
+        print(f'ok reconnect {phase}', flush=True)
+
+
 def layout(work, accel):
     """Hallow's USB disk getting the layout every data disk shares (desktop/APPS.md), on a copy of its folders, with
     hallow's own fsd words (desktop/oscar/platforms/hallow.toml): links at the shared names, nothing moved. The Linux side
@@ -1689,7 +1757,7 @@ def main():
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
-             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

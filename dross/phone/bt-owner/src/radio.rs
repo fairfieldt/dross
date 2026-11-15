@@ -467,6 +467,8 @@ where
                 }
                 // The reset before a shutdown.
                 Notice::Ready(_) => {}
+                // Boot reports from a paired keyboard or mouse: this owner pairs with nothing.
+                Notice::Input(_) => {}
                 Notice::Discovered { le, classic, reports, rssi, rssi_unavailable } => {
                     self.found = Some(Found { le, classic, reports, rssi, no_rssi: rssi_unavailable })
                 }

@@ -1224,6 +1224,13 @@ impl Uat {
             memory.block(physical, 0, PAGE)?;
             pages.push(TablePage { physical, level: u8::try_from(level).map_err(|_| Error::InvalidArgs)? });
         }
+        // The preflight followed only the granted tables: each link it found out of them must be a page handed over.
+        for &child in &preflight.owned_links[..preflight.owned_link_count] {
+            if !pages.iter().any(|page| page.physical == child) {
+                println!("agx uat: adopted tables link {child:#x}, which no handed-over table page is");
+                return Err(Error::AccessDenied);
+            }
+        }
         let (lower, upper_l2) = (field(from.u64())?, field(from.u64())?);
         if !pages.iter().any(|page| page.physical == lower) || !pages.iter().any(|page| page.physical == upper_l2) {
             return Err(Error::InvalidArgs);
@@ -1281,8 +1288,15 @@ impl Uat {
     }
     /// A firmware buffer this UAT recorded, by its GPU address: how the graph and RTKit find theirs again in
     /// an adopted UAT.
+    /// The graph and RTKit record `gpu_address()`, the canonical form, so an upper-half buffer is found by either
+    /// (results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1243: by its raw address only, the graph's first buffer
+    /// was not found and the adoption stopped at TablesPrepared).
     pub(crate) fn recorded(&self, address: u64) -> Result<Buffer, Error> {
-        self.buffers.iter().find(|buffer| buffer.address.raw() == address).copied().ok_or(Error::InvalidArgs)
+        self.buffers
+            .iter()
+            .find(|buffer| buffer.address.canonical() == address || buffer.address.raw() == address)
+            .copied()
+            .ok_or(Error::InvalidArgs)
     }
     pub fn published(&self) -> bool {
         self.published

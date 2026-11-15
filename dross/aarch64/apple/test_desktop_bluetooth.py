@@ -21,7 +21,7 @@ broker @services=view/desktop %rules/desktop=files:files
 native fsd @disk=block @root=service %writable=1 %files-root=/home %source-root=/home
 native unix-netd @ethernet=ethernet @netadmin=services @netready=ready %dns-server=10.0.2.3
 native oscar-session @display=display
-native oscar-launcher @services=services %start=terminal %source-path=/disk/home
+native oscar-launcher @services=services %start=terminal %source-path=/disk/home @module/oscar-browser-window=module/oscar-browser-window
 service oscar-tray @tray=tray @trayview=services
 sleep 604800000
 reboot
@@ -44,20 +44,46 @@ def owner(**options):
 
 class Bluetooth(unittest.TestCase):
     def test_owner_gets_only_the_channel_and_the_driver_its_own_service_line(self):
-        plain = configure(wifi=True)
-        self.assertNotIn('bluetooth', plain)
-        self.assertNotIn('channel bt', plain)
-        text = configure(wifi=True, bluetooth=True)
-        self.assertEqual(owner(wifi=True, bluetooth=True).split(), owner(wifi=True).split() + ['@btowner=bluetooth'])
+        # Bluetooth is in every image, with Wi-Fi (the same chip): no option leaves it out.
+        text = configure()
+        self.assertIn('@btowner=bluetooth', owner().split())
         daemon = line(text, 'service apple-bluetoothd ')
         self.assertEqual(daemon.split()[2:], ['@resource/apple-bluetooth-cfg=cfg', '@resource/apple-bluetooth-bar2=bar2',
                                               '@resource/apple-bluetooth-bar0=bar0', '@resource/apple-bluetooth-data=data',
                                               '@btowner=owner', '@/usr/lib/dross/firmware/bluetooth-4387.bin=firmware',
-                                              '@btadmin=services'])
+                                              '@btadmin=services', '@btstore=store', '@seat=seat',
+                                              '%width=$display-width', '%height=$display-height'])
         self.assertNotIn('bluetooth-control-check', text)
 
+    def test_the_seat_has_one_sender_more_with_bluetooth_and_its_receiver_last(self):
+        text = configure()
+        self.assertIn('channel seat 4\n', text)
+        self.assertNotIn('channel seat +', text)
+        lines = text.splitlines()
+        self.assertEqual(len([w for l in lines for w in l.split() if w == '@seat=seat']), 4)
+        # The session takes the seat last: init gives the last taker the receiving end.
+        self.assertEqual([l.split()[1] for l in lines if '@seat=' in l][-1], 'oscar-session')
+        # A feature's `channel NAME +K` adds to the platform's line, and only to one that exists.
+        senders = desktop.desktop_graph.senders
+        self.assertEqual(senders(['channel seat 3', 'channel x', 'channel seat +1', 'channel x +2']), ['channel seat 4', 'channel x 3'])
+        self.assertEqual(senders(['channel seat 3']), ['channel seat 3'])
+        with self.assertRaises(ValueError):
+            senders(['channel seat +1'])
+
+    def test_paired_devices_live_in_a_private_store_on_the_system_disk(self):
+        text = configure()
+        self.assertIn('channel btstore\n', text)
+        brokers = ' '.join(l for l in text.splitlines() if l.startswith('broker ')).split()
+        self.assertIn('@btstore=view/btstore', brokers)
+        self.assertIn('%rules/btstore=bluetooth:files', brokers)
+        system = line(text, 'native fsd @+sysdisk=block ')
+        self.assertIn('%bluetooth-root=/bluetooth', system.split())
+        self.assertIn('%private-only=1', system.split())
+        # Only the Bluetooth owner's view names the store.
+        self.assertEqual([w for w in brokers if 'bluetooth:files' in w], ['%rules/btstore=bluetooth:files'])
+
     def test_programs_reach_the_service_through_the_desktop_view_and_the_check_through_its_own(self):
-        text = configure(wifi=True, bluetooth=True, bluetooth_check=True)
+        text = configure(bluetooth_check=True)
         for channel in ('btowner', 'btadmin', 'btcheck'):
             self.assertIn(f'channel {channel}\n', text)
         brokers = ' '.join(l for l in text.splitlines() if l.startswith('broker ')).split()
@@ -66,7 +92,7 @@ class Bluetooth(unittest.TestCase):
         # Settings' `bluetooth` reach: the launcher connects through the desktop view.
         desktop = next(w for w in brokers if w.startswith('%rules/desktop='))
         self.assertIn('bluetooth/control:bluetooth', desktop.split('=', 1)[1].split(','))
-        self.assertNotIn('bluetooth/control', ' '.join(l for l in configure(wifi=True).splitlines() if l.startswith('broker ')))
+        self.assertNotIn('btcheck', configure())
         self.assertEqual(line(text, 'native bluetooth-control-check ').split()[2:], ['@btcheck=view', '%mode=read'])
 
     def test_module_holds_exactly_one_bin_and_one_ptb(self):

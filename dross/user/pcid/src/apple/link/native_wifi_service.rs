@@ -411,6 +411,8 @@ fn participate<B: Bus>(
                 *suspended = false;
                 Status::Done
             }
+            // Only the display dims.
+            Kind::Dim => Status::Done,
         };
         println!("apple-pcie-link: Wi-Fi power {:?} epoch {} -> {status:?}", request.kind, request.epoch);
         let _ = sys::channel_write(channel, &Reply { status, epoch: request.epoch }.encode(), &[]);
@@ -622,11 +624,17 @@ pub(super) fn run<B: Bus>(
         if sys::clock() - report > 30_000_000_000 {
             report = sys::clock();
             let state = if backend.device.is_none() { "off" } else if backend.joined.is_some() { "connected" } else { "disconnected" };
-            let errors = backend.device.as_mut().map(|d| {
+            let device = backend.device.as_mut().map(|d| {
                 d.console();
-                d.tx_status_errors
+                let seen = (d.tx_status_errors, d.rx_batch_max, d.rx_host_dropped);
+                d.rx_batch_max = 0;
+                seen
             });
-            println!("apple-pcie-link: Wi-Fi {state} rx={rx} tx={tx} rx_dropped={rx_dropped} tx_dropped={tx_dropped} tx_in_flight_peak={tx_peak} tx_errors={errors:?} interrupts={}", wake.interrupts);
+            let (errors, rx_batch_max, rx_host_dropped) = match device {
+                Some((e, b, h)) => (Some(e), b, h),
+                None => (None, 0, 0),
+            };
+            println!("apple-pcie-link: Wi-Fi {state} rx={rx} tx={tx} rx_dropped={rx_dropped} tx_dropped={tx_dropped} tx_in_flight_peak={tx_peak} tx_errors={errors:?} rx_batch_max={rx_batch_max}/{} rx_host_dropped={rx_host_dropped} interrupts={}", apple_wifi::pcie::RX_BUFFERS, wake.interrupts);
             tx_peak = 0;
         }
         if !busy {

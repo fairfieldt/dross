@@ -175,7 +175,10 @@ fn main(boot: Handle) -> i32 {
     let launcher = if disk {
         // A file written and synced first, so the disk has a journal in use when the session ends.
         // init.conf has no quoting: the script is on the disk the host made (check-session-power.py).
-        String::from("native oscar-session @sessionshutdown=shutdown\nstart /bin/busybox sh /disk/reboot.sh\n")
+        // A logd-like service writing to the disk, which exits when a write fails: once the disks are being
+        // finished it must stay stopped, not restart into the unmount.
+        String::from("native oscar-session @sessionshutdown=shutdown\nservice /bin/busybox %unix=1 sh /disk/logger.sh\n\
+                      start /bin/busybox sh /disk/reboot.sh\n")
     } else if unix {
         alloc::format!("start /bin/busybox {}\n", if case == "unix-poweroff" { "poweroff" } else { "reboot" })
     } else if menu.is_empty() {

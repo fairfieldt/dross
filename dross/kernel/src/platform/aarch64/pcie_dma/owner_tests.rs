@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::{make,memory,io_counts,disable_power,owner_ran,released_to_baseline,fail_store_after,link_stuck,link_trained,port_reset_ignored,reset_silent};
+use crate::tests::{make,memory,io_counts,disable_power,owner_ran,released_to_baseline,fail_store_after,link_stuck,link_trained,port_reset_ignored,reset_silent,next_owner_cold_path};
 use crate::policy::{Phase,GRANULE};
 use ::core::sync::atomic::Ordering;
 fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex<crate::tests::Device>>){
@@ -49,7 +49,7 @@ fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex
   if via_death{p.dying.store(true,Ordering::Release);g.process_dying(&p)}else{v.close_for(&p)}
   drop(v);assert!(weak.upgrade().is_none());assert_eq!(g.engine.lock().phase(),Phase::Fresh);assert!(released_to_baseline(&d));
   assert_eq!(p.account.stats()[0],0,"tables, metadata and mapped memory all freed");
-  let q=Process::new(p.account.clone());let next=View::create(g,&q,SCOPE).unwrap();assert_eq!(next.lease.epoch,2);
+  next_owner_cold_path(&d);let q=Process::new(p.account.clone());let next=View::create(g,&q,SCOPE).unwrap();assert_eq!(next.lease.epoch,2);
   next.map(&q,memory(&q.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();
   assert!(matches!(View::create(g,&Process::new(p.account.clone()),SCOPE),Err(Error::Busy)));
  }
@@ -141,7 +141,7 @@ fn dependent_setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::s
  assert!(matches!(View::create(g,&Process::new(p.account.clone()),SCOPE),Err(Error::Busy)));
  assert_eq!(g.finish_release(),Ok(()));assert!(!g.release_pending());assert_eq!(g.finish_release(),Err(Error::InvalidArgs));
  assert_eq!(g.engine.lock().phase(),Phase::Fresh);assert!(released_to_baseline(&d));assert!(weak.upgrade().is_none());
- View::create(g,&Process::new(p.account.clone()),SCOPE).unwrap();
+ next_owner_cold_path(&d);View::create(g,&Process::new(p.account.clone()),SCOPE).unwrap();
 }
 #[test]fn a_fault_while_waiting_for_the_dependent_keeps_the_seal(){
  let(g,p,d,_)=dependent_setup();let v=View::create(g,&p,SCOPE).unwrap();v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();

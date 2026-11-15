@@ -59,8 +59,17 @@ pub fn halt(name: &str) -> Option<(Handle, Handle)> {
     RUNS.with(|runs| runs.iter().position(|(run, ..)| run == name).map(|at| { let (_, process, stop) = runs.remove(at); (process, stop) }))
 }
 
+/// The disks are being finished for the machine's end: no service is started again, so none (logd, say) restarts
+/// into a disk that is going away.
+static ALL_HALTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Ends every service's restarts. Runs already going go on until the machine resets.
+pub fn halt_all() {
+    ALL_HALTED.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
 fn halted(name: &str) -> bool {
-    HALTED.with(|halted| halted.iter().any(|halted| halted == name))
+    ALL_HALTED.load(core::sync::atomic::Ordering::Relaxed) || HALTED.with(|halted| halted.iter().any(|halted| halted == name))
 }
 
 /// Where a service is, for `initctl list`.

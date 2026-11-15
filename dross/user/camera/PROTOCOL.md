@@ -21,10 +21,19 @@ its view and passes `camera` to programs whose `apps.conf` line lists `camera`; 
 | `START` 2 | mode index (u32) | buffer count (u32), the mode; one Memory handle per buffer |
 | `FRAME` 3 | wait in milliseconds (u32, at most 2000) | buffer index (u32), sequence (u64), capture time in monotonic ns (u64) |
 | `STOP` 4 | none | none |
+| `CONTROLS` 5 | none | the controls |
+| `SET_CONTROLS` 6 | the controls | the controls as the camera now has them |
 
 A mode is six u32 words: width, height, row stride, format, frame bytes, frames per 1000 seconds. The only
 format is `NV12`: `height` rows of luma, then `height / 2` rows of interleaved Cb and Cr, every row `stride`
 bytes. Every reply begins with a status word (i32); a failed one carries nothing else.
+
+The controls are three u32 words: auto-exposure (0 or 1), low light (0 or 1) and the lights' mains frequency (50
+or 60). They belong to the camera, not to a connection: a change takes effect at once on a session that is on and
+holds for later sessions until the service restarts. Defaults: auto-exposure and low light on, 60 Hz. Low light
+lets auto-exposure halve the frame rate in a dark room for longer exposures. Auto-exposure off holds exposure and
+gain where they are. White balance is always automatic. A camera without controls answers `CONTROLS` with the
+defaults and `SET_CONTROLS` with `UNSUPPORTED`.
 
 ## Streaming
 

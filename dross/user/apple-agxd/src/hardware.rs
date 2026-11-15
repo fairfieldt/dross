@@ -226,6 +226,11 @@ impl<'a> Hardware<'a> {
             timings: diagnostics::Observer::default(),
         })
     }
+    /// A close or an exclusive operation (a queue's or an unmap's teardown) is under way: each of its firmware round
+    /// trips is a pass, and not all of them raise the mailbox interrupt.
+    pub(crate) fn tearing_down(&self) -> bool {
+        !self.closes.is_empty() || self.engine.operating()
+    }
     /// The owner's counters and the engine's slots for the next run (RESTART.md). Only when idle.
     /// What keeps the owner and its epoch from going to the next run now, for the log; None when they can.
     pub(crate) fn not_ready_to_hand_over(&self) -> Option<&'static str> {

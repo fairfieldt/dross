@@ -65,8 +65,8 @@ fsd = "{data_disk}"
 netd = "%ip={ip} %prefix={prefix}{via} %dns-server={dns}"
 late = ["check /usr/bin/kmsg 0 /tmp/boot.log"]
 session = "%offset=$display-offset %scale=2"
-# Linux GL programs render on the CPU: no Linux driver for this GPU.
-launcher = "@powermenu=power-menu %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe"
+# No software GL: every hallow image runs the GPU (the graph's [gpu]), and its programs draw through the AGX owner.
+launcher = "@powermenu=power-menu %LD_LIBRARY_PATH=/usr/lib:/lib"
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
 
 # PMGR owns power and reset for the Wi-Fi group and the speakers.
@@ -93,10 +93,13 @@ add = { apple-pmgr = "@pmgrwifi=wifi", apple-smc = "@smcradio=radio %radio-profi
 # A service: init restarts it with the same grants and replaces it with a shipped build. It asks the Wi-Fi owner,
 # over `btowner`, for what only the owner may do (the DMA region, the root port, chip power), and serves the shared
 # Bluetooth control API.
+# Paired devices are kept in the private `bluetooth` store on dross-data (system-disk's fsd), beside Wi-Fi's networks.
 [features.bluetooth]
-channels = ["channel btowner", "channel btadmin"]
-services = ["service apple-bluetoothd @resource/apple-bluetooth-cfg=cfg @resource/apple-bluetooth-bar2=bar2 @resource/apple-bluetooth-bar0=bar0 @resource/apple-bluetooth-data=data @btowner=owner @/usr/lib/dross/firmware/bluetooth-4387.bin=firmware @btadmin=services"]
-broker = "@btadmin=admin/bluetooth"
+# A paired keyboard's and mouse's reports go to the seat, as a USB one's do: one more sender on it.
+requires = ["system-disk"]
+channels = ["channel btowner", "channel btadmin", "channel btstore", "channel seat +1"]
+services = ["service apple-bluetoothd @resource/apple-bluetooth-cfg=cfg @resource/apple-bluetooth-bar2=bar2 @resource/apple-bluetooth-bar0=bar0 @resource/apple-bluetooth-data=data @btowner=owner @/usr/lib/dross/firmware/bluetooth-4387.bin=firmware @btadmin=services @btstore=store @seat=seat %width=$display-width %height=$display-height"]
+broker = "@btadmin=admin/bluetooth @btstore=view/btstore %rules/btstore=bluetooth:files"
 # Programs whose catalog entry has `bluetooth` reach (Settings) get it through the launcher's view.
 rules = "bluetooth/control:bluetooth"
 add = { apple-pcie-link = "@btowner=bluetooth" }
@@ -167,9 +170,11 @@ late = ["check /bin/busybox 0 sleep 16", "check /bin/busybox 0 mkdir -p /tmp/ser
 
 # The internal display service.
 [features.dcp]
-# The display goes black with its backlight off, after Wi-Fi; it comes back first.
-channels = ["channel dcpsuspend"]
-add = { powerd = "@dcpsuspend=participant/display" }
+# The display goes black with its backlight off, after Wi-Fi; it comes back first. With no input for a while it dims
+# and then goes off the same way (powerd's display_idle): the window server reports input on `activity`.
+channels = ["channel dcpsuspend", "channel activity"]
+add = { powerd = "@dcpsuspend=participant/display @activity=activity" }
+session = "@activity=activity"
 late = ["service apple-dcpd @resource/apple-dcp-asc=asc %asc-base=$apple-dcp-asc-base %asc-size=$apple-dcp-asc-size @resource/apple-dcp-mailbox=mailbox %mailbox-base=$apple-dcp-mailbox-base %mailbox-size=$apple-dcp-mailbox-size @resource/apple-dcp-dma=dma %device=$apple-dcp-dma %iova=$apple-dcp-iova @resource/apple-dcp-display-dma=display-dma %display-device=$apple-dcp-display-dma @resource/apple-dcp-piodma-dma=piodma-dma %piodma-device=$apple-dcp-piodma-dma %boot-surface=$apple-dcp-boot-surface %display-width=$display-width %display-height=$display-height %display-stride=$display-stride %display-format=$display-format %disp-0-base=$apple-dcp-disp-0-base %disp-0-size=$apple-dcp-disp-0-size %disp-0-iova=$apple-dcp-disp-0-iova %disp-1-base=$apple-dcp-disp-1-base %disp-1-size=$apple-dcp-disp-1-size %disp-1-iova=$apple-dcp-disp-1-iova %disp-2-base=$apple-dcp-disp-2-base %disp-2-size=$apple-dcp-disp-2-size %disp-2-iova=$apple-dcp-disp-2-iova %disp-3-base=$apple-dcp-disp-3-base %disp-3-size=$apple-dcp-disp-3-size %disp-3-iova=$apple-dcp-disp-3-iova %disp-4-base=$apple-dcp-disp-4-base %disp-4-size=$apple-dcp-disp-4-size %disp-4-iova=$apple-dcp-disp-4-iova {dcp} @dcpsuspend=power-participant"]
 
 # The GPU compositor draws into DCP's surface; the session waits until DCP serves it.
@@ -187,17 +192,14 @@ rules = "camera:camera,camera/status:camera"
 # The tray's in-use indicator: whether the camera streams, never its frames.
 tray-rules = "camera/status:camera"
 broker = "@camadmin=admin/camera"
-late = ["service apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple-isp-coproc-base %coproc-size=$apple-isp-coproc-size @resource/apple-isp-words=words %words-base=$apple-isp-words-base %words-size=$apple-isp-words-size @resource/apple-isp-power=power %power-base=$apple-isp-power-base %power-size=$apple-isp-power-size @resource/apple-isp-dma=dma %device=$apple-isp-dma %heap-top=$apple-isp-heap-top %platform=$apple-isp-platform %mbox=$apple-isp-mbox %gpio=$apple-isp-gpio %mbox2=$apple-isp-mbox2 @/usr/lib/dross/firmware/isp-imx558.dat=calibration @camadmin=services {camera_settings}"]
+late = ["service apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple-isp-coproc-base %coproc-size=$apple-isp-coproc-size @resource/apple-isp-words=words %words-base=$apple-isp-words-base %words-size=$apple-isp-words-size @resource/apple-isp-power=power %power-base=$apple-isp-power-base %power-size=$apple-isp-power-size @resource/apple-isp-dma=dma %device=$apple-isp-dma @resource/apple-isp-irq=irq %irq=$apple-isp-irq %heap-top=$apple-isp-heap-top %platform=$apple-isp-platform %mbox=$apple-isp-mbox %gpio=$apple-isp-gpio %mbox2=$apple-isp-mbox2 @/usr/lib/dross/firmware/isp-imx558.dat=calibration @camadmin=services {camera_settings}"]
 
-# Without serving, the ISP runs a capture test and exits.
-[features.camera-test]
-late = ["native apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple-isp-coproc-base %coproc-size=$apple-isp-coproc-size @resource/apple-isp-words=words %words-base=$apple-isp-words-base %words-size=$apple-isp-words-size @resource/apple-isp-power=power %power-base=$apple-isp-power-base %power-size=$apple-isp-power-size @resource/apple-isp-dma=dma %device=$apple-isp-dma %heap-top=$apple-isp-heap-top %platform=$apple-isp-platform %mbox=$apple-isp-mbox %gpio=$apple-isp-gpio %mbox2=$apple-isp-mbox2 @/usr/lib/dross/firmware/isp-imx558.dat=calibration {camera_test}"]
 
 # The machine's own state, on the internal SSD: apple-ans serves the dross-data partition (by GUID, writable, never
 # macOS's) to a second fsd, which makes its ext4 filesystem on first use (%format=1, refused if anything else is
 # there) and serves it at /system. What keeps the machine reachable and updatable lives here, not on the user's data
-# disk: OS update staging (boot-update) and Wi-Fi's saved networks (a private `wifi` store, registered on
-# admin/system; %private-only=1 registers nothing else). The wait is bounded and not required: a first start formats
+# disk: OS update staging (boot-update), Wi-Fi's saved networks and Bluetooth's paired devices (private `wifi` and
+# `bluetooth` stores, registered on admin/system; %private-only=1 registers nothing else). The wait is bounded and not required: a first start formats
 # 64 GiB, and the desktop goes on without it.
 [features.system-disk]
 # tailscaled's node keys too (/var/lib/tailscale leads here), so the tailnet needs no data disk.
@@ -211,7 +213,7 @@ drivers = [
 # unserved mount held up init's own file lookups for 150 s in #264). Only the bounded wait comes later, before the
 # services that read it (the Wi-Fi owner's saved networks).
 disks = [
-    "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready @sysadmin=services %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %private-only=1 %wifi-root=/wifi %epoch=$boot-epoch",
+    "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready @sysadmin=services %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %private-only=1 %wifi-root=/wifi %bluetooth-root=/bluetooth %epoch=$boot-epoch",
 ]
 services = ["wait sysready 60000"]
 

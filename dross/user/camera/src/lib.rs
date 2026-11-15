@@ -57,6 +57,28 @@ pub struct FrameInfo {
     pub timestamp: u64,
 }
 
+/// How the camera exposes and colours its picture. They belong to the camera, not a connection: a change holds for
+/// every later session until the service restarts, and takes effect at once on a session that is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Controls {
+    /// The camera sets exposure and gain itself. Off holds them where they are.
+    pub auto_exposure: bool,
+    /// In a dark room the frame rate may drop to half, for longer exposures and a brighter picture.
+    pub low_light: bool,
+    /// The mains frequency of the room's lights, 50 or 60 Hz: exposures avoid their flicker.
+    pub flicker_hz: u32,
+}
+impl Default for Controls {
+    fn default() -> Self {
+        Self { auto_exposure: true, low_light: true, flicker_hz: 60 }
+    }
+}
+impl Controls {
+    pub fn valid(&self) -> bool {
+        matches!(self.flicker_hz, 50 | 60)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Unsupported,

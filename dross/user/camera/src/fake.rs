@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! A camera with no hardware: a moving gradient at 30 frames a second, for machines without a camera
 //! and for tests of the service, its clients and the indicator.
-use crate::{Error, FrameInfo, Mode, Result, server::Backend};
+use crate::{Controls, Error, FrameInfo, Mode, Result, server::Backend};
 use alloc::{vec, vec::Vec};
 use dross_abi::{rights, vm};
 use dross_rt::{Handle, sys};
@@ -17,10 +17,11 @@ pub struct Fake {
     next: u64,
     pub starts: u32,
     pub stops: u32,
+    pub controls: Controls,
 }
 impl Fake {
     pub fn new() -> Self {
-        Self { mode: Mode::nv12(640, 480, 640, 30_000), buffers: Vec::new(), held: None, sequence: 0, next: 0, starts: 0, stops: 0 }
+        Self { mode: Mode::nv12(640, 480, 640, 30_000), buffers: Vec::new(), held: None, sequence: 0, next: 0, starts: 0, stops: 0, controls: Controls::default() }
     }
     pub fn streaming(&self) -> bool {
         !self.buffers.is_empty()
@@ -40,6 +41,11 @@ impl Default for Fake {
     fn default() -> Self { Self::new() }
 }
 impl Backend for Fake {
+    fn controls(&self) -> Controls { self.controls }
+    fn set_controls(&mut self, controls: Controls) -> Result<Controls> {
+        self.controls = controls;
+        Ok(controls)
+    }
     fn modes(&self) -> Vec<Mode> {
         vec![self.mode]
     }

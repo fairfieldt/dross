@@ -519,6 +519,8 @@ fn finish_disks(why: &str) -> bool {
         return true;
     }
     println!("power: finishing the disks {why}");
+    // A service that exits now (logd, as its disk goes) stays stopped rather than restarting into the unmount.
+    service::halt_all();
     let started = sys::clock();
     match sys::system_prepare_exit(Handle(SYSTEM.load(Ordering::Relaxed))) {
         Ok(()) => {

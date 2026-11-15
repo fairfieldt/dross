@@ -446,17 +446,21 @@ impl Owner {
         };
         // Start at the nominal rate; the loop below keeps the captures' lag behind
         // their nominal stamps between LATE_LOW_NS and LATE_HIGH_NS.
+        step("NCO rate words");
         for (i, v) in nominal.words().into_iter().enumerate() {
             w(n, 4 + 4 * i as u64, v);
         }
+        step("NCO enable");
         let mut nco_slow = false;
         m(n, 0, 1 << 31, 1 << 31);
+        step("I2C inspect");
         for c in &mut self.controllers {
             if let Err(e) = c.inspect() {
                 return say(&alloc::format!("I2C inspect {e:?}"));
             }
         }
         // MCA: BE ports, speaker FE1 (TX, clock provider), sense FE2 (RXB, consumer).
+        step("MCA BE ports");
         for be in sp::BE {
             let c = mca + sp::cluster(be);
             w(c, sp::PORT_DATA_SEL, sp::PORT_DATA);
@@ -465,13 +469,16 @@ impl Owner {
         }
         let fe = mca + sp::cluster(sp::FE);
         let tx_unit = fe + sp::TXA;
+        step("MCA speaker FE");
         w(tx_unit, sp::TX_BITSTART, 1);
         let (mask, conf) = sp::tx_serdes_conf();
         m(tx_unit, sp::TX_SERDES_CONF, mask, conf);
         for (i, v) in sp::tx_slot_masks().into_iter().enumerate() {
             w(tx_unit, sp::TX_SERDES_SLOTMASK + 4 * i as u64, v);
         }
+        step("MCA switch");
         w(switch, sp::DMA_ADAPTER.0, sp::DMA_ADAPTER.1);
+        step("MCA speaker FE clock");
         for (off, v) in &sp::FE_CLOCK[1..] {
             w(fe, *off, *v);
         }
@@ -480,6 +487,7 @@ impl Owner {
         m(fe, sp::STATUS, 1, 1);
         let sfe = mca + sp::cluster(sense::FE);
         let rx_unit = sfe + sense::RXB;
+        step("MCA sense FE");
         w(rx_unit, sense::RX_BITSTART, 1);
         let (mask, conf) = sense::rx_serdes_conf();
         m(rx_unit, sense::RX_SERDES_CONF, mask, conf);
@@ -827,6 +835,8 @@ impl Owner {
                             dross_rt::println!("audio-lease: renewed {k} deadline=+{}ns", d - observed);
                         }
                         last_deadline = d;
+                        // Past the window's tight first renewal: transfers may now sleep.
+                        SLEEP_POLLS.store(true, core::sync::atomic::Ordering::Relaxed);
                     }
                     Err(e) => {
                         dross_rt::println!("audio-lease: RENEW {k} refused {e:?}");
@@ -931,9 +941,15 @@ impl Owner {
                     renewing = false;
                 }
             }
-            // A period is 85 ms and the deadline follows each capture by 246 ms, so a 1 ms sleep
-            // between polls costs no margin and leaves the CPU idle for a session of hours.
-            sleep(1);
+            // Wake for the next capture's end (its nominal end plus 1 ms; the clock runs at
+            // most a few ms behind), then poll each ms until its report is in. Between, wake
+            // every 5 ms while applications stream (their writes wait for an answer), 20 ms
+            // while not renewing (the 60 ms cut watch) and otherwise not at all: about 12
+            // wakes a second at idle instead of 1000.
+            let due = sense::capture(anchor, k).1 + 1_000_000;
+            let cap = if service.mixer.streams() > 0 { 5 } else if !renewing { 20 } else { 100 };
+            let now = sys::clock();
+            sleep(if due > now { ((due - now) / 1_000_000).clamp(1, cap) } else { 1 });
         }
         match sys::audio_cutoff_query(cutoff, epoch) {
             Ok(s) => dross_rt::println!(
@@ -958,6 +974,16 @@ impl Owner {
             w(admac + ad::chan(ch), ad::CTL, ad::CTL_RST_RINGS);
             w(admac + ad::chan(ch), ad::CTL, 0);
         }
+        // Back to the state firmware leaves at boot, which the next run starts from as
+        // this one did: sync generators and MCLKs off (Linux mca_fe_disable_clocks),
+        // the BE ports disabled, then the NCO channel off. AP88 is already low.
+        m(sfe, sp::SYNCGEN_STATUS, 1, 0);
+        m(fe, sp::SYNCGEN_STATUS, 1, 0);
+        m(fe, sp::STATUS, 1, 0);
+        for be in sp::BE {
+            m(mca + sp::cluster(be), sp::PORT_ENABLES, sp::PORT_ENABLE_BITS, 0);
+        }
+        m(n, 0, 1 << 31, 0);
         say("transport stopped; buffers and domain retained");
         let _retained = (client, model);
         // A stop hands the applications' streams to the next run. After a protection

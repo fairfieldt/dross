@@ -1198,23 +1198,39 @@ impl Desktop<'_> {
         }
         let child = sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?;
         owners.push(unsafe { OwnedHandle::from_raw(child) });boot = boot.handle("child", child);
-        if !software {
+        // The GPU when the service gives a renderer; otherwise the CPU, so the browser still opens when the GPU is
+        // down or lost (the page renders more slowly, nothing else changes).
+        let renderer = if software {
+            None
+        } else {
             if b.handles.iter().filter(|(name,_)| name == "gpu").count() != 1 {
                 return Err(Error::NoResources);
             }
-            let raw = dross_rt::protocol::gpu::connect(b.handle("gpu").unwrap())?;
-            // The common CONNECT returns a renderer Channel, never a factory.
-            let original = unsafe { OwnedHandle::from_raw(raw) };
-            sys::channel_progress(raw)?;
-            let grant = original.try_duplicate(rights::READ | rights::WRITE | rights::WAIT |
-                rights::DUPLICATE | rights::TRANSFER)?;
-            drop(original);boot = boot.handle("gpu", grant.as_handle().as_raw());owners.push(grant);
-            // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
-            if let Some(driver) = self.vulkan_driver()? {
-                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
-                owners.push(driver);
+            match dross_rt::protocol::gpu::connect(b.handle("gpu").unwrap()).and_then(|raw| {
+                // The common CONNECT returns a renderer Channel, never a factory.
+                let original = unsafe { OwnedHandle::from_raw(raw) };
+                sys::channel_progress(raw)?;
+                original.try_duplicate(rights::READ | rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER)
+            }) {
+                Ok(grant) => Some(grant),
+                Err(error) => {
+                    println!("launcher: browser has no GPU ({error:?}); rendering on the CPU");
+                    None
+                }
             }
-        } else { boot = boot.value("arg", "--software"); }
+        };
+        match renderer {
+            Some(grant) => {
+                boot = boot.handle("gpu", grant.as_handle().as_raw());
+                owners.push(grant);
+                // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
+                if let Some(driver) = self.vulkan_driver()? {
+                    boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+                    owners.push(driver);
+                }
+            }
+            None => boot = boot.value("arg", "--software"),
+        }
         if fixture { boot = boot.value("arg", "--window-fixture"); }
         if let Some(url) = url { boot = boot.value("arg", &format!("--url={url}")); }
         // Each start gets a fresh connect-only factory from the broker. Without one the browser
@@ -1441,6 +1457,17 @@ impl Desktop<'_> {
         });
     }
 
+    /// Ends an app's process and everything it started (its job: a supervised app with its supervisor), and
+    /// waits briefly for it to go.
+    fn end_job(&self, process: Handle) {
+        let pid = sys::process_info(process).map(|info| info.pid).ok();
+        match self.jobs.iter().find(|job| sys::process_info(job.leader).map(|info| info.pid).ok() == pid) {
+            Some(job) => { let _ = sys::account_terminate(job.account, -9); }
+            None => { let _ = sys::process_terminate(process, -9); }
+        }
+        let _ = sys::process_wait(process, sys::after_ms(2000));
+    }
+
     /// A shell's `close NAME`: the app's windows are asked to close, as their close buttons do, and its processes are
     /// waited for; one still running after CLOSE_MS is ended. NotFound if the app isn't running.
     fn close_from_shell(&mut self, request: &shell_grant::Request) -> i32 {
@@ -1451,6 +1478,26 @@ impl Desktop<'_> {
         let program = self.available.iter().find(|e| e.command == request.reach || e.program == request.reach)
             .map(|e| e.program.clone()).unwrap_or_else(|| request.reach.clone());
         let processes: Vec<Handle> = self.named.iter().filter(|(_, name)| *name == program).map(|(p, _)| *p).collect();
+        // `close -f APP`: end it at once, with no close request and no wait (an app that won't close, or a test
+        // that needs it gone mid-frame).
+        let force = match request.argument.as_str() {
+            "" => false,
+            "force" => true,
+            _ => return Error::InvalidArgs as i32,
+        };
+        if force {
+            if processes.is_empty() {
+                println!("launcher: close -f {} from a shell (pid {}): not running", request.reach, request.pid);
+                return Error::NotFound as i32;
+            }
+            println!("launcher: close -f {program} from a shell (pid {}): ending it now", request.pid);
+            for process in processes {
+                self.end_job(process);
+            }
+            self.reap();
+            println!("launcher: ended {program}");
+            return 0;
+        }
         let mut asked = LAUNCHER_CLOSE_APP.to_vec();
         asked.extend_from_slice(program.as_bytes());
         let mut windows = false;
@@ -1487,12 +1534,7 @@ impl Desktop<'_> {
             if sys::process_wait(process, until).is_err() {
                 // The whole job, so that an app its supervisor started doesn't outlive it.
                 println!("launcher: {program} did not close in time; ending it and all it started");
-                let pid = sys::process_info(process).map(|info| info.pid).ok();
-                match self.jobs.iter().find(|job| sys::process_info(job.leader).map(|info| info.pid).ok() == pid) {
-                    Some(job) => { let _ = sys::account_terminate(job.account, -9); }
-                    None => { let _ = sys::process_terminate(process, -9); }
-                }
-                let _ = sys::process_wait(process, sys::after_ms(2000));
+                self.end_job(process);
             }
         }
         self.reap();

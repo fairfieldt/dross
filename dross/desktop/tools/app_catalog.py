@@ -574,8 +574,8 @@ def add_tools(archive, name, built=None):
 
 
 def image_inputs(modules):
-    """The optional build inputs an image was given, from what it carries: the browser, and the AGX owner (hallow's
-    --agx), with which Quake is the native one on the GPU."""
+    """The build inputs an image was given, from what it carries: the browser, and the AGX owner (every hallow image),
+    with which Quake is the native one on the GPU."""
     return {name for name, module in [('browser', 'oscar-browser-window'), ('agx', 'apple-agxd')] if module in modules}
 
 

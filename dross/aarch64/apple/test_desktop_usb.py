@@ -21,7 +21,7 @@ native virtiod @disk=disk @ethernet=ethernet
 native fsd @disk=block @root=service %writable=1 %files-root=/home %source-root=/home
 native unix-netd @ethernet=ethernet @netadmin=services @netready=ready %dns-server=10.0.2.3
 native oscar-session @display=display
-native oscar-launcher @services=services %start=terminal %source-path=/disk/home
+native oscar-launcher @services=services %start=terminal %source-path=/disk/home @module/oscar-browser-window=module/oscar-browser-window
 sleep 604800000
 reboot
 '''
@@ -58,9 +58,10 @@ class UsbPorts(unittest.TestCase):
         self.assertIn(' %idle=wait ', zero)
 
     def test_channels_have_an_end_for_each_user(self):
-        # Seat: both ports and the internal keyboard and trackpad write, the display server reads.
-        self.assertIn('channel seat 3\n', self.text)
-        self.assertEqual(self.text.count('@seat=seat'), 3)
+        # Seat: both ports, the internal keyboard and trackpad, and Bluetooth's keyboards and mice write; the display
+        # server reads.
+        self.assertIn('channel seat 4\n', self.text)
+        self.assertEqual(self.text.count('@seat=seat'), 4)
         for name in ('typec0', 'typec1'):
             self.assertIn(f'channel {name}\n', self.text)
             self.assertEqual(self.text.count(f'@{name}='), 2)

@@ -18,6 +18,7 @@ OUTPUT = ROOT / 'target/rv64-gl'
 
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
+from local_inputs import refuse_external
 
 
 def root(data):
@@ -63,6 +64,8 @@ def main():
     if args.six_tools and args.nvme_root:
         parser.error('--six-tools uses the RAM root beside the existing NVMe home')
     mesa, data = os.environ['MESA'], os.environ['QUAKE_DATA']
+    for what, path in [('MESA', mesa), ('QUAKE_DATA', data), ('--six-tools', args.six_tools)]:
+        refuse_external(path, what)
     # build-gl.sh takes the loader from its ROOTFS, and the staged root has one.
     environment = dict(os.environ, MESA=mesa, ROOTFS=str(cohort.STAGE / 'rootfs.tar'))
     subprocess.run(['sh', 'rv64/build-gl.sh'], cwd=ROOT, check=True, env=environment)

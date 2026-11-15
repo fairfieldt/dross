@@ -122,6 +122,9 @@ ORDINAL CAMERA STATUS 1
 ORDINAL CAMERA START 2
 ORDINAL CAMERA FRAME 3
 ORDINAL CAMERA STOP 4
+# The camera's exposure and colour settings, and setting them.
+ORDINAL CAMERA CONTROLS 5
+ORDINAL CAMERA SET_CONTROLS 6
 # Microphone capture and its state-only monitor: audiod's version-2 capture messages (user/audiod/src/capture.rs).
 PROTOCOL MICROPHONE 0x43494d4f 1
 # Bluetooth: discovery, pairing, connections and radio power; one protocol for every controller.

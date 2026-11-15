@@ -79,8 +79,7 @@ pub fn read_record(cursor: &mut u64) -> Option<alloc::vec::Vec<u8>> {
 }
 
 /// Lines from programs' `LOG` calls. They go into the ring at once, but to the console later, from `drain`, which runs
-/// where interrupts can be taken: the idle loop, and a later `LOG` once a line has waited `STALE_US` (`STALE_SLICES`
-/// of it). A program that
+/// where interrupts can be taken: the idle loop, and a later `LOG` once a line has waited `STALE_US`. A program that
 /// logs can't hold its CPU with interrupts off for as long as a slow UART takes, and an idle CPU writing lines stops
 /// every `SLICE_US` to take its interrupts, even partway through a line: otherwise a thread woken there waited for the
 /// whole line, up to 65 ms with QEMU's framebuffer (results/kernel-perf-20261109/step0). A kernel line writes what is
@@ -210,17 +209,38 @@ pub fn user_line(name: &str, text: &[u8]) {
         if pending.dropped != 0 || !pending.push(us, line.as_bytes()) {
             pending.dropped += 1;
         }
-        pending.oldest_us().is_some_and(|at| us.saturating_sub(at) >= STALE_US)
+        let stale = pending.oldest_us().is_some_and(|at| us.saturating_sub(at) >= STALE_US);
+        stale.then_some(pending.tail)
     };
-    if stale {
-        drain(STALE_SLICES);
+    if let Some(through) = stale {
+        write_through(through);
     }
 }
-/// How much a `LOG` call writes out of a stale queue: about 1 ms of slices, leaving the rest to idle CPUs and later
-/// calls. Draining it all here held the caller's CPU for as long as the UART took over the whole backlog, seconds after
-/// a burst such as a goroutine dump, and the threads queued on that CPU waited out every timer meanwhile: unixd's
-/// readiness monitor among them, so a TUN packet sat unread and MagicDNS lookups timed out
-/// (results/net-tun-unixd/dns-miss: "cpu10 rescheduled 1952.9 ms after its timer", last system call LOG).
+
+/// A `LOG` that finds the queue stale writes it out as far as its own line, as a slow console makes a program wait,
+/// but `STALE_SLICES` at a time with the CPU's other threads let run between. Holding the CPU for all of it starved
+/// them for as long as the UART took, seconds after a goroutine dump: unixd's readiness monitor among them, so a TUN
+/// packet sat unread and MagicDNS lookups timed out (results/net-tun-unixd/dns-miss: "cpu10 rescheduled 1952.9 ms after
+/// its timer", last system call LOG). Gives up after `WAIT_MS`, as `wait_written` does, so a stuck console can't hold
+/// the caller.
+fn write_through(target: u64) {
+    const WAIT_MS: u64 = 1000;
+    let end = crate::time::now_ns().saturating_add(WAIT_MS * 1_000_000);
+    loop {
+        // Not waiting for the console: another CPU's kernel line holds it, interrupts off, for as long as it writes the
+        // whole queue, and this CPU's threads would wait that long too. This one yields instead and tries again. Only
+        // here: with the idle loop's slices skipping too, the x86 NMI selftest's kernel line took 48 ms to write two
+        // queued lines, its CPU's program stood still, and the test failed (results/kernel-log-drain/nmi-everywhere).
+        drain_with(STALE_SLICES, false);
+        let done = PENDING.lock().head >= target && !PARTIAL.load(core::sync::atomic::Ordering::Relaxed);
+        // Only a program's thread switches here: the idle loop finishing a line keeps to its own slices.
+        if done || crate::time::now_ns() > end || crate::sched::try_current_process().is_none() {
+            return;
+        }
+        crate::sched::request_resched();
+        crate::sched::preempt_point();
+    }
+}
 const STALE_SLICES: usize = 50;
 
 struct Cursor<'a> {
@@ -286,13 +306,20 @@ fn write_out(budget: Option<u64>, write: Piece) -> bool {
 
 /// Writes queued program lines to the console for up to `slices` of `SLICE_US`, taking interrupts between them.
 pub fn drain(slices: usize) {
+    drain_with(slices, true);
+}
+/// As `drain`, but unless `wait`, stops at once if another CPU holds the console. False if it did.
+fn drain_with(slices: usize, wait: bool) -> bool {
     let budget = crate::time::ns_to_ticks(SLICE_US * 1000).max(1);
     for _ in 0..slices {
-        if !crate::log::console(&mut |write| write_out(Some(budget), write)) {
-            return;
+        match crate::log::console(wait, &mut |write| write_out(Some(budget), write)) {
+            Some(true) => {}
+            Some(false) => return true,
+            None => return false,
         }
         crate::sched::preemption_window();
     }
+    true
 }
 
 pub fn pending() -> bool {

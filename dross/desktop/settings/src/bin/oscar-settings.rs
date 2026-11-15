@@ -1,6 +1,7 @@
 //! oscar-settings: a native program on dross. Bootstrap: `window`, `bluetooth` (a connection to `bluetooth/control`,
 //! if the machine has Bluetooth), fonts as `file/NAME`, values `width`, `height`, `locale`. Without `bluetooth` the
-//! panel says Bluetooth is unavailable. The names of devices a search finds are shown in the window and never logged.
+//! panel says Bluetooth is unavailable. The names of devices a search finds or that are paired are shown in the window
+//! and never logged.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -13,7 +14,7 @@ use dross_rt::{
     println, sys,
 };
 use oscar_bluetooth_control::{
-    Description, Device, DiscoverRequest, Error, Status,
+    Description, Device, DiscoverRequest, Error, Pairing, PairingState, Status,
     client::Client,
 };
 use oscar_intl::Intl;
@@ -43,6 +44,15 @@ struct Bluetooth {
     search: Option<u64>,
 }
 impl Bluetooth {
+    fn paired(&mut self) -> Vec<Device> {
+        let Some(client) = self.client.as_mut() else { return Vec::new() };
+        let devices = client.devices(soon());
+        self.keep(devices).unwrap_or_default()
+    }
+    fn pairing(&mut self) -> Option<Pairing> {
+        let pairing = self.client.as_mut()?.pairing(soon());
+        self.keep(pairing).ok()
+    }
     fn status(&mut self) -> Option<Status> {
         let status = self.client.as_mut()?.status(soon());
         self.keep(status).ok()
@@ -123,13 +133,16 @@ fn main(bootstrap: Handle) -> i32 {
     app.show_bluetooth(&mut ui, bluetooth.description, status, false);
     let ready = bluetooth.description.is_some_and(|d| d.readiness == oscar_bluetooth_control::Readiness::Ready);
     println!("settings: window open, bluetooth {}", if ready { "ready" } else { "unavailable" });
+    app.show_paired(&mut ui, &bluetooth.paired());
     // A power change asked for: what it asked, and until when the button stays held.
     let mut power: Option<(bool, u64)> = None;
+    // A pairing started here, until it ends.
+    let mut pairing = false;
     loop {
         if app.closed {
             return 0;
         }
-        let busy = power.is_some() || app.searching();
+        let busy = power.is_some() || app.searching() || pairing;
         let wait = if bluetooth.client.is_none() { u64::MAX } else { sys::after_ms(if busy { ASK_MS } else { LOOK_MS }) };
         let request = match ui.wait(wait) {
             Ok(Event::Timeout) => None,
@@ -166,8 +179,40 @@ fn main(bootstrap: Handle) -> i32 {
                     }
                 }
             }
+            // Only that it was used: never which device.
+            Some(Request::Pair(id)) => {
+                println!("settings: bluetooth pair");
+                let asked = bluetooth.client.as_mut().map(|client| client.pair(id, soon()));
+                if let Some(Ok(p)) = asked.map(|a| bluetooth.keep(a)) {
+                    pairing = true;
+                    app.show_pairing(&mut ui, p);
+                }
+            }
+            Some(Request::Connect(id)) => {
+                let asked = bluetooth.client.as_mut().map(|client| client.connect(id, soon()));
+                let _ = asked.map(|a| bluetooth.keep(a));
+            }
+            Some(Request::Disconnect(id)) => {
+                let asked = bluetooth.client.as_mut().map(|client| client.disconnect(id, soon()));
+                let _ = asked.map(|a| bluetooth.keep(a));
+            }
+            Some(Request::Forget(id)) => {
+                let asked = bluetooth.client.as_mut().map(|client| client.forget(id, soon()));
+                let _ = asked.map(|a| bluetooth.keep(a));
+            }
             _ => {}
         }
+        if pairing {
+            match bluetooth.pairing() {
+                Some(p) => {
+                    app.show_pairing(&mut ui, p);
+                    pairing = matches!(p.state, PairingState::InProgress | PairingState::DisplayPasskey | PairingState::ConfirmPasskey);
+                }
+                None => pairing = false,
+            }
+        }
+        let paired = bluetooth.paired();
+        app.show_paired(&mut ui, &paired);
         let status = bluetooth.status();
         if let (Some((on, until)), Some(status)) = (power, status) {
             let there = (status.power == oscar_bluetooth_control::Power::On) == on;
