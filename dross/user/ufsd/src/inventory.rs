@@ -1,5 +1,5 @@
-//! The fixed LUN5 metadata/GPT report, for the standalone checker and for a process that already owns the Apps/UFS
-//! domain (dwc3d, which then prints it over its USB console). No NV payload or media writes.
+//! The fixed LUN5 metadata/GPT report, for the standalone checker (ufsd-sdm845-nv-inventory). On a running phone,
+//! ufsd's storage/survey reports LUN 5 with every other LUN. No NV payload or media writes.
 use crate::{
     hci::Hci,
     native::{Buffer, Registers},

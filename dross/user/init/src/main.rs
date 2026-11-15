@@ -104,6 +104,10 @@ fn main(boot: Handle) -> i32 {
     // the other end as `grant-request` (dross_rt::shell_grant).
     let unix_grants = (b.handle("module/unixd").is_some() && conf.contains("@unix-grants="))
         .then(|| sys::channel_create().expect("unix grant request channel"));
+    // A root shell's view of storage services (`ufs-survey`, /dev/storage-survey), when init.conf gives the broker
+    // that view (`@unix-storage=view/NAME`): unixd holds the other end as `storage-view`.
+    let unix_storage = (b.handle("module/unixd").is_some() && conf.contains("@unix-storage="))
+        .then(|| sys::channel_create().expect("unix storage view channel"));
     // A root shell's control of what init started (control.rs): unixd serves the other end as /dev/initctl.
     let initctl = b.handle("module/unixd").is_some().then(|| sys::channel_create().expect("initctl channel"));
     // ...and powerd's forced restart for it, when init.conf gives powerd that channel (`@initctl-power=system/initctl`).
@@ -133,6 +137,9 @@ fn main(boot: Handle) -> i32 {
         if let Some((_, theirs)) = initctl {
             seed = seed.handle("initctl", theirs);
         }
+        if let Some((_, theirs)) = unix_storage {
+            seed = seed.handle("storage-view", theirs);
+        }
         if let Some(rootfs) = b.handle("module/rootfs.tar") {
             let grant = sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs");
             terminal_observed::note_special_grant("unixd", "rootfs", grant);
@@ -153,6 +160,9 @@ fn main(boot: Handle) -> i32 {
     }
     if let Some((ours, _)) = unix_grants {
         channels.push(("unix-grants", alloc::vec![ours]));
+    }
+    if let Some((ours, _)) = unix_storage {
+        channels.push(("unix-storage", alloc::vec![ours]));
     }
     if let Some((_, theirs)) = initctl_power {
         channels.push(("initctl-power", alloc::vec![theirs]));
@@ -1059,6 +1069,8 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "microphone")) => Some((service, schema::PROTOCOL_MICROPHONE)),
                 Some((service, "location")) => Some((service, schema::PROTOCOL_LOCATION_CONTROL)),
                 Some((service, "block")) => Some((service, schema::PROTOCOL_BLOCK)),
+                Some((service, "survey")) => Some((service, schema::PROTOCOL_STORAGE_SURVEY)),
+                Some((service, "boot-slot")) => Some((service, schema::PROTOCOL_BOOT_SLOT)),
                 Some((service, "resolver")) => Some((service, schema::PROTOCOL_RESOLVER)),
                 Some((service, "settings")) => Some((service, schema::PROTOCOL_SETTINGS)),
                 Some((service, "resources")) => Some((service, schema::PROTOCOL_RESOURCES)),

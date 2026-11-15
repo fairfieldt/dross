@@ -11,7 +11,7 @@ It also checks how the kernel's platform grants are used. A grant issued without
 such as hardware/apple-audio-playback) can only be moved to its owner with `@!NAME=...`, once: a plain `@NAME=...`
 asks init to duplicate it, which fails at boot. The set comes from the kernel source (move_only_grants).
 
-Some channels init makes itself, with one end for init.conf (INIT_CHANNELS): `@unix-power=` and `@unix-grants=`
+Some channels init makes itself, with one end for init.conf (INIT_CHANNELS): `@unix-power=`, `@unix-grants=` and `@unix-storage=`
 (unixd holds the other end) and `@initctl-power=` (init's control thread holds it, for a root shell's `initctl reset`;
 only powerd takes it, as `system/initctl`, beside its `smc-system`). Each may be taken once and not declared again.
 
@@ -35,7 +35,7 @@ IMPLICIT_HANDLES = 3
 PLATFORM_VALUE_BYTES = 128
 LAUNCH = ('start', 'native', 'check', 'native-check', 'service')
 # Channels init makes itself when a line names them (main.rs), each with one end for init.conf.
-INIT_CHANNELS = ('unix-power', 'unix-grants', 'initctl-power')
+INIT_CHANNELS = ('unix-power', 'unix-grants', 'unix-storage', 'initctl-power')
 
 
 def limits():
@@ -91,6 +91,11 @@ def move_only_grants(kernel=None):
             push = min(pushes, key=lambda at: min(abs(at - match.start()), abs(at - match.end())))
             entry = _call_argument(text, push + len('handles.push'))
             if entry.lstrip().startswith('Entry::new('):
+                continue
+            # A platform's grant collection (devices::collection): its channel with READ, WAIT and TRANSFER, no
+            # DUPLICATE, sent in as many messages as its grants need.
+            if re.match(r'\s*(super::devices::)?collection\(', entry):
+                found[match.group(1)] = f'{source.relative_to(kernel.parent.parent) if kernel.parent.parent in source.parents else source}'
                 continue
             if not entry.lstrip().startswith('Entry::with_rights('):
                 raise ValueError(f'{source}: cannot read the rights of grant {match.group(1)}')

@@ -3,7 +3,7 @@
 
 The finite recovery provider and process/memory objects are model boundaries;
 actual qcom_power, qcom_mss_power, qcom_adsp_power, qcom_usb_power, qcom_aop,
-qcom_mss_io, qcom_bt_uart, RSC, ledger and QMP state execute. The Bluetooth
+qcom_mss_io, qcom_bt_uart, qcom_touch_power, RSC, ledger and QMP state execute. The Bluetooth
 cases (run on --overlay-dtb, the tree with stock DTBO entry 5 applied) check
 that profile 8 writes only GPLL0 and the three QUP0/SE6 branch votes besides RPMh and sends
 Wi-Fi's exact L7A/L17A/L25A and rfclka2 words, rfclka2 last; with MSS (and so
@@ -23,6 +23,11 @@ borrow meets another guarded operation in flight is refused ShouldWait with no w
 quarantine, and succeeds when asked again (bt-guard-busy). A USB or Bluetooth lease whose holder has
 stopped passes, with no write, to the next process presenting the grant, and the attached Bluetooth port with it;
 a live holder's lease never does, nor a stopped modem holder's (usb-restart, bt-restart, mss-holder-stopped).
+The touch cases (overlaid tree) check that profile 4 sends the QUP votes and then BOB and LDO28, writes only GPLL0's and
+the three QUP1/SE12 GCC votes besides RPMh, refuses with no write when SE12's DFS bank 0 is not the crystal
+(touch-not-cxo), that I2C12's registers map only for the lease's holder, and that the lease passes to the next run
+once its holder has stopped, with no write (touch-restart). Touch takes no watchdog borrow: the model's provider
+refuses profile 4, and touch-no-guard installs none.
 The native AOP mapping boundary is
 redirected to this instrumented address map; no host physical mapping exists.
 No hardware power authority is published and no physical operation occurs.
@@ -36,7 +41,7 @@ shim=out.parent/(out.name+'-platform');(shim/'src').mkdir(parents=True,exist_ok=
 (shim/'Cargo.toml').write_text('[package]\nname="power-platform-shim"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nreal-platform={package="qcom-platform",path='+json.dumps(str(root/'dross/user/qcom-platform'))+'}\n')
 (shim/'src/lib.rs').write_text('#![no_std]\npub use real_platform::*;\n#[path='+json.dumps(str(root/'dross/user/qcom-platform/src/mss.rs'))+'] pub mod mss;\n')
 (out/'Cargo.toml').write_text('[package]\nname="kernel-power-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="=0.1.5"\nreal-abi={package="dross-abi",path='+json.dumps(str(root/'dross/abi'))+'}\nqcom-mss={path='+json.dumps(str(root/'driver/qcom-mss'))+'}\nqcom-audio={path='+json.dumps(str(root/'driver/qcom-audio'))+'}\nqcom-geni={path='+json.dumps(str(root/'driver/qcom-geni'))+'}\nqcom-platform={package="power-platform-shim",path='+json.dumps(str(shim))+'}\n[lib]\npath="lib.rs"\n')
-for name in ['qcom_power','qcom_custody','qcom_mss_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_usb_power','qcom_bt_uart']:
+for name in ['qcom_power','qcom_custody','qcom_mss_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_usb_power','qcom_bt_uart','qcom_touch_power']:
  path=a.power_source if name=='qcom_power' else platform/(name+'.rs')
  s=path.read_text()
  if name=='qcom_aop':
@@ -49,7 +54,7 @@ for name in ['qcom_power','qcom_custody','qcom_mss_power','qcom_mss_io','qcom_ao
 source=r'''#![allow(dead_code)]
 extern crate alloc;
 extern crate self as dross_abi;
-pub use real_abi::{Error,touch};
+pub use real_abi::Error;
 use std::{collections::BTreeMap,sync::{Mutex,OnceLock}};
 #[macro_export]macro_rules! println{($($a:tt)*)=>{std::println!($($a)*)}}
 pub mod memory{use super::*;pub struct Memory(pub Vec<u8>);impl Memory{pub fn size(&self)->u64{self.0.len()as u64}pub fn read(&self,o:u64,b:&mut[u8])->Result<(),Error>{b.copy_from_slice(&self.0[o as usize..o as usize+b.len()]);Ok(())}}}
@@ -86,32 +91,10 @@ pub mod io{
  }
 }
 pub mod platform{
- // Explicit refusal-only unrelated Touch boundaries. Positive cold sequencing
- // is covered by the separate actual-source cold/IRQ harnesses, never here.
- pub mod qcom_geni_power{
-  use crate::Error;use qcom_platform::{Registers,rpmh::Rsc,cmd_db::Database};
-  pub struct ControllerHeld;
-  pub fn acquire<R:Registers>(_:&mut R,_:&mut Rsc,_:&Database)->Result<ControllerHeld,Error>{Err(Error::NotSupported)}
-  pub fn register(_: &fdt::Fdt<'_>)->Result<(),Error>{Err(Error::NotSupported)}
-  pub fn cold_admitted()->bool{false}
-  pub fn report_command_db(_: &Database<'_>){}
-  pub fn kernel_mmio_owned(_:u64,_:u64)->bool{false}
-  impl ControllerHeld{pub fn verify_held(&self)->Result<(),Error>{Err(Error::NotSupported)}}
- }
- pub mod qcom_touch{
-  use crate::Error;use qcom_platform::{Registers,rpmh::Rsc,cmd_db::Database};
-  pub struct SensorHeld;
-  pub fn acquire<R:Registers>(_:&mut R,_:&mut Rsc,_:&Database,_:&dyn super::qcom_power::OperationGuard)->Result<SensorHeld,Error>{Err(Error::NotSupported)}
-  impl SensorHeld{
-   pub fn verify_held(&self)->Result<(),Error>{Err(Error::NotSupported)}
-   pub fn discover(&self,_:&dyn super::qcom_power::OperationGuard)->Result<(),Error>{Err(Error::NotSupported)}
-   pub fn preflight_operation(&self,_:u64)->Result<(),Error>{Err(Error::NotSupported)}
-   pub fn report(&self,_:u64,_:&dyn super::qcom_power::OperationGuard)->Result<(),Error>{Err(Error::NotSupported)}
-   pub fn poison(&self){panic!("unrelated Touch must never acquire in MSS model")}
-  }
-  pub fn encode_discovery(_: &(),_:u64)->[u8;4096]{panic!("unrelated Touch snapshot cannot be positive")}
-  pub fn encode_report(_: &(),_:u64,_:u64,_:u64)->[u8;4096]{panic!("unrelated Touch report cannot be positive")}
- }
+ // The tree's interrupt as qcom_touch_power reads it (devices.rs), without the GIC trigger write.
+ // The touch attention pin's source number (qcom_tlmm_irq.rs); the cascade itself has its own test (driver/qcom-tlmm).
+ pub mod qcom_tlmm_irq{pub const PIN_SOURCE_BASE:u32=0x1_0000;}
+ pub mod devices{pub fn interrupt_of(n:&fdt::node::FdtNode<'_,'_>)->Option<u32>{let c=n.property("interrupts")?.value;let w=|at:usize|Some(u32::from_be_bytes(c.get(at..at+4)?.try_into().ok()?));if w(0)?!=0{return None}w(4)?.checked_add(32)}}
  pub mod qcom_watchdog_runtime{
   use crate::Error;pub struct Guard;
   unsafe impl super::qcom_power::OperationGuard for Guard{
@@ -123,8 +106,6 @@ pub mod platform{
    pub fn complete_without_progress(&mut self)->Result<(),Error>{Err(Error::NotSupported)}}
   pub fn borrow_usb_session()->Result<Guard,Error>{Err(Error::NotSupported)}
   pub fn allow_usb_session(_:u64)->Result<(),Error>{Err(Error::NotSupported)}
-  pub fn borrow_touch_discover()->Result<Guard,Error>{Err(Error::NotSupported)}
-  pub fn borrow_touch_session(_:u64)->Result<Guard,Error>{Err(Error::NotSupported)}
  }
  pub mod qcom_wlfw{pub fn kernel_mmio_owned(_:u64,_:u64)->bool{false}}
  pub mod qcom_speaker_amp{pub fn kernel_mmio_owned(_:u64,_:u64)->bool{false}}
@@ -138,7 +119,7 @@ proof=(root/'dross/kernel/src/arch/aarch64/paging_mss.rs').read_text().split('//
 proof='use crate::Error;\n'+proof[proof.index('#[derive'):]
 (out/'reservations.rs').write_text(proof)
 source=source.replace('pub mod platform{','pub mod paging{pub mod mss{include!("reservations.rs");}}\npub mod platform{')
-for n in ['qcom_power','qcom_custody','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_mss_power','qcom_usb_power','qcom_bt_uart']:source+='#[path='+json.dumps(str(out/(n+'.rs')))+'] pub mod '+n+';\n'
+for n in ['qcom_power','qcom_custody','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_mss_power','qcom_usb_power','qcom_bt_uart','qcom_touch_power']:source+='#[path='+json.dumps(str(out/(n+'.rs')))+'] pub mod '+n+';\n'
 source+=r'''
 #[cfg(test)]mod tests{
  use crate::*;use alloc::sync::Arc;use super::qcom_power as p;use resource::{Kind,Resource};
@@ -540,8 +521,79 @@ fn adsp_database()->Vec<u8> {
   }
   drop(lease);
  }
+
+ /// Touch's resources: the three ARCs, BOB and LDO28 (VRM 0x40010 and 0x40020), the five QUP buses.
+ fn touch_database()->Vec<u8>{
+  let arc:&[u8]=&[0,0,48,0,128,0,0,1];let bcm=|vcd:u8|->[u8;8]{[1,0,0,0,1,0,vcd,0]};
+  let (cn,qup,sn)=(bcm(2),bcm(4),bcm(2));
+  let groups:[(u16,&[(&str,&[u8])]);3]=[(3,&[("mx.lvl",arc),("cx.lvl",arc),("xo.lvl",arc)]),(4,&[("bobb1",&[]),("ldoa28",&[])]),
+   (5,&[("CN0",&cn),("QUP0",&qup),("SN3",&sn),("SN11",&sn),("SN12",&sn)])];
+  let mut bytes=vec![0;1024];bytes[..4].copy_from_slice(&1u32.to_le_bytes());bytes[4..8].copy_from_slice(&[0xdb,0x30,3,12]);let mut at=144;
+  for (group,(kind,entries)) in groups.into_iter().enumerate(){
+   let h=8+group*16;let auxiliary=at+entries.len()*24;
+   bytes[h..h+2].copy_from_slice(&kind.to_le_bytes());bytes[h+2..h+4].copy_from_slice(&((at-144)as u16).to_le_bytes());
+   bytes[h+4..h+6].copy_from_slice(&((auxiliary-144)as u16).to_le_bytes());bytes[h+6..h+8].copy_from_slice(&(entries.len()as u16).to_le_bytes());let mut next=auxiliary;
+   for (i,(name,data)) in entries.iter().enumerate(){
+    let p=at+i*24;bytes[p..p+name.len()].copy_from_slice(name.as_bytes());
+    let address=(u32::from(kind)<<16)+(i as u32+1)*16;bytes[p+16..p+20].copy_from_slice(&address.to_le_bytes());
+    bytes[p+20..p+22].copy_from_slice(&(data.len()as u16).to_le_bytes());bytes[p+22..p+24].copy_from_slice(&((next-auxiliary)as u16).to_le_bytes());
+    bytes[next..next+data.len()].copy_from_slice(data);next+=data.len();
+   }at=next;
+  }bytes
+ }
+ fn touch_case(){
+  let case=std::env::var("MSS_CASE").unwrap();
+  let process=Arc::new(process::Process);let other=Arc::new(process::Process);
+  let authority=Resource{kind:Kind::PlatformPower,base:p::TOUCH,size:1};
+  assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));
+  let bytes=touch_database();p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
+  let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();p::register_optional_touch(&tree).unwrap();
+  assert!(matches!(p::register_optional_touch(&tree),Err(Error::Busy)));
+  // The wrapper's common page and the QUP clock page stay the kernel's; the engine and the pins are the driver's.
+  for(base,bytes)in[(0xac0000,0x6000),(0x118000,4)]{assert!(p::kernel_mmio_owned(base,bytes));}
+  for(base,bytes)in[(0xa90000,0x4000),(0x3931000,0x1000),(0x3963000,0x1000),(0x357d000,0x1000)]{assert!(!p::kernel_mmio_owned(base,bytes));}
+  assert!(model().lock().unwrap().writes.is_empty());hardware();
+  if case=="touch-not-cxo"{model().lock().unwrap().words.insert(0x1184d8+0x1c,1<<8);}
+  // Touch never borrows the probe watchdog (the model's provider refuses profile 4): touch-no-guard runs with no
+  // provider installed at all, as a normal image without the guard does.
+  if case!="touch-no-guard"{unsafe{p::install_operation_guard_provider(provider)}.unwrap();}
+  // No lease, no mapping of the engine, read or write: its clocks may be off.
+  assert!(p::authorize_mmio(&process,0xa90000,0x4000,false).is_err());
+  if case=="touch-not-cxo"{assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());return;}
+  let before=rsc_commands().len();
+  let pending=p::acquire(&process,&authority).unwrap();let lease=pending.lease();pending.complete_after_install().unwrap();
+  let sent=rsc_commands();
+  // The ARCs and buses first (hold_controller), the analog supplies last: BOB 3.6 V AUTO on, LDO28 3.008 V HPM on.
+  assert_eq!(sent[sent.len()-6..],[(0x40010,3600),(0x40018,2),(0x40014,1),(0x40020,3008),(0x40028,7),(0x40024,1)]);
+  assert!(sent.len()>before+6);
+  for &(a,v) in &model().lock().unwrap().writes{
+   if (0x179e0000..0x179e4000).contains(&a){continue;}
+   assert!(a==0x152000||a==0x15200c,"write {a:#x}={v:#x} outside GPLL0 and the QUP1/SE12 votes");
+  }
+  assert_eq!(model().lock().unwrap().words.get(&0x15200c).copied().unwrap_or(0)&(1<<20|1<<21|1<<26),1<<20|1<<21|1<<26);
+  assert!(p::authorize_mmio(&process,0xa90000,0x4000,true).is_ok());
+  assert!(p::authorize_mmio(&other,0xa90000,0x4000,false).is_err());
+  let count=model().lock().unwrap().writes.len();
+  let again=p::acquire(&process,&authority).unwrap();again.complete_after_install().unwrap();
+  assert_eq!(model().lock().unwrap().writes.len(),count,"a second acquire by the holder writes nothing");
+  assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));
+  if case=="touch-restart"{
+   // qcom-touchd stops or dies; its next run presents the grant: the same lease, the power as it was, no write.
+   stop(&process);
+   let next=p::acquire(&other,&authority).unwrap();let taken=next.lease();next.complete_after_install().unwrap();
+   assert!(Arc::ptr_eq(&taken,&lease));assert_eq!(model().lock().unwrap().writes.len(),count,"a lease taken over writes nothing");
+   assert!(p::authorize_mmio(&other,0xa90000,0x4000,true).is_ok());assert!(p::authorize_mmio(&process,0xa90000,0x4000,false).is_err());
+   let third=Arc::new(process::Process);assert!(matches!(p::acquire(&third,&authority),Err(Error::Busy)));
+   // And again after that run: a service restarts as often as it is asked to.
+   stop(&other);
+   let after=p::acquire(&third,&authority).unwrap();after.complete_after_install().unwrap();
+   assert_eq!(model().lock().unwrap().writes.len(),count);assert!(p::authorize_mmio(&third,0xa90000,0x1000,false).is_ok());
+  }
+  drop(lease);
+ }
  #[test]fn actual_typed_mss_lease_owner_publication_and_stage_boundaries(){
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("usb"){usb_case();return;}
+  if std::env::var("MSS_CASE").unwrap_or_default().starts_with("touch"){touch_case();return;}
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("adsp"){adsp_case();return;}
   if std::env::var("MSS_CASE").as_deref()==Ok("bt-wifi"){bt_wifi_case();return;}
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("bt"){bt_case();return;}
@@ -592,7 +644,7 @@ for case in ['partial-power','abandon','guard-fail','mss-holder-stopped','adsp',
 if a.overlay_dtb:
  (out/'current.dtb').write_bytes(a.overlay_dtb.read_bytes())
  # The Bluetooth cases need the overlaid tree; without --overlay-dtb they do not run.
- for case in ['bt','bt-clock-off','bt-stopped','bt-wifi','bt-rx-stuck','bt-guard-busy','bt-restart']:
+ for case in ['bt','bt-clock-off','bt-stopped','bt-wifi','bt-rx-stuck','bt-guard-busy','bt-restart','touch','touch-not-cxo','touch-restart','touch-no-guard']:
   print('Scenario:',case,flush=True)
   subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
  print('Scenario: usb-overlay',flush=True)
@@ -601,4 +653,4 @@ if a.fajita_overlay_dtb:
  (out/'current.dtb').write_bytes(a.fajita_overlay_dtb.read_bytes())
  print('Scenario: usb-fajita',flush=True)
  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE='usb-fajita'))
-print(json.dumps(dict(actual_source=str(a.power_source),physical_operations=0,boundaries=['modeled MMIO read/write/peer acknowledgements','modeled finite guard','modeled process identity and readonly snapshot'],actual_modules=['qcom_power','qcom_mss_power','qcom_adsp_power','qcom_aop','qcom_mss_io','QMP','RSC','ledger','publication']),indent=2))
+print(json.dumps(dict(actual_source=str(a.power_source),physical_operations=0,boundaries=['modeled MMIO read/write/peer acknowledgements','modeled finite guard','modeled process identity and readonly snapshot'],actual_modules=['qcom_power','qcom_mss_power','qcom_adsp_power','qcom_aop','qcom_mss_io','qcom_usb_power','qcom_bt_uart','qcom_touch_power','QMP','RSC','ledger','publication']),indent=2))

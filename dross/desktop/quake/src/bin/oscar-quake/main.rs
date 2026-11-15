@@ -71,9 +71,7 @@ fn main() {
     // The server may have made it fit the screen.
     let (width, height) = window.dimensions();
     platform::install(window, b.value_u64("window-surfaces").map(|n| n as u32));
-    if let Some(stream) = b.handle("audio") {
-        audio::install(stream);
-    }
+    audio::install(b.handle("audio"), b.handle("audio-view"));
     let arguments = arguments(&b, width, height);
     if let Err(message) = prepare(&b) {
         println!("oscar-quake: {message}");

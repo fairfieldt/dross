@@ -73,6 +73,14 @@ impl Sart {
     }
 
     /// Removes every entry this driver added. Only once the coprocessor is stopped.
+    /// The entry that already allows exactly `address`..+`bytes`, if one does: a restarted driver's kept buffer.
+    pub fn find(io: &impl Io, address: u64, bytes: u64) -> Option<usize> {
+        (0..ENTRIES).find(|&i| {
+            let entry = Self::entry(io, i);
+            entry.flags != 0 && entry.address == address && entry.bytes == bytes
+        })
+    }
+
     pub fn revoke_all(&mut self, io: &impl Io) {
         for index in (0..ENTRIES).filter(|&i| self.ours & 1 << i != 0) {
             io.write32(CONFIG + index * 4, 0);
@@ -96,6 +104,17 @@ mod tests {
         fn write32(&self, offset: usize, value: u32) {
             self.0.borrow_mut()[offset / 4] = value;
         }
+    }
+
+    #[test]
+    fn a_kept_buffer_finds_its_entry() {
+        let fake = Fake(RefCell::new([0; 0x30]));
+        let mut sart = Sart::new(&fake);
+        let index = sart.allow(&fake, 0x8_1fcb_0000, 0x8000).unwrap();
+        // The next run's view: the entry is there and allows exactly that buffer.
+        assert_eq!(Sart::find(&fake, 0x8_1fcb_0000, 0x8000), Some(index));
+        assert_eq!(Sart::find(&fake, 0x8_1fcb_0000, 0x4000), None);
+        assert_eq!(Sart::find(&fake, 0x8_1fcb_8000, 0x8000), None);
     }
 
     #[test]

@@ -601,6 +601,13 @@ under the run's primary results.
   watchdog reset hallow; MCA0 is now powered and read back too. Idle, nothing
   playing: apple-audio uses 1.3% of a core (it was 15.7%) and the speaker model
   0.6%. Evidence: `audio/restart-280d-1/`, `audio/restart-280d-2/`.
+- [x] A crashed apple-audio gives the speakers back without a reboot. A shipped
+  build panicked with ADMAC running and no handoff; the kernel stopped all 24
+  ADMAC channels, read every descriptor ring empty and released SIO DART stream
+  2 (before, it stayed reserved until reboot). Init's next start created a new
+  domain 7 ms later, re-claimed the cutoff, renewed and unmuted 3.0 s after it
+  started, as clean restarts do; no DART fault on the boot. Evidence:
+  `audio/sio-reclaim-8eb7016a-1/`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume. The CS42L84 at I2C3

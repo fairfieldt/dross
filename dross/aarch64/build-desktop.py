@@ -21,6 +21,7 @@ from desktop_profile import geometry, phone_configuration
 from fetch_git import fetch as fetch_git
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
+import browser_input
 import desktop_graph
 from local_inputs import refuse_external
 # rv64 is on sys.path for the shared bundle packer, but has a different
@@ -41,15 +42,12 @@ def main():
     parser.add_argument('--profile', choices=['desktop', '6t'], default='desktop')
     parser.add_argument('--orientation', choices=['portrait', 'landscape'], default='portrait')
     parser.add_argument('--unix-ready', action='store_true', help='use this tree\'s completed Unix build')
-    parser.add_argument('--browser', type=Path, help='Servo browser ELF from desktop/browser/tools/build-m2.py --bin oscar-browser-window')
+    browser_input.add_arguments(parser, 'aarch64')
     args = parser.parse_args()
-    # Every hallow image carries the whole catalog: its base is never built without the browser.
-    if args.platform == 'hallow' and not args.browser:
-        parser.error('a hallow base carries the whole catalog: give --browser ELF (desktop/browser/tools/build-m2.py '
-                     '--bin oscar-browser-window)')
+    browser_input.resolve(parser, args, 'aarch64')
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
         parser.error('--source-sha must be a full lowercase Git SHA')
-    ships_quake = any(entry.id == 'quake' for entry in app_catalog.platform(args.platform, {'browser'} if args.browser else ()).entries)
+    ships_quake = any(entry.id == 'quake' for entry in app_catalog.platform(args.platform).entries)
     if not os.environ.get('MESA') or ships_quake and not os.environ.get('QUAKE_DATA'):
         parser.error('set MESA to the AArch64 Mesa install' + (' and QUAKE_DATA to the folder containing pak0.pak' if ships_quake else ''))
     for what, path in [('MESA', os.environ['MESA']), ('QUAKE_DATA', os.environ.get('QUAKE_DATA') if ships_quake else None),
@@ -87,20 +85,19 @@ def main():
         run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
              '--target', 'aarch64-unknown-none', '-p', 'oscar-keyboard', '--features', 'native', '--bins'])
     unix = ROOT / 'unix/target/aarch64/esp/modules'
-    inputs = {'oscar-browser-window': args.browser} if args.browser else {}
-    apps = app_catalog.build(args.platform, inputs=inputs)
+    apps = app_catalog.build(args.platform, inputs={'oscar-browser-window': args.browser})
     apps_conf = out / 'apps.conf'
-    apps_conf.write_bytes(app_catalog.apps_conf(args.platform, {'browser'} if args.browser else ()))
-    shipped = app_catalog.platform(args.platform, {'browser'} if args.browser else ())
+    apps_conf.write_bytes(app_catalog.apps_conf(args.platform))
+    shipped = app_catalog.platform(args.platform)
     run(['sh', 'desktop/fonts/fetch.sh'])
     native = ROOT / 'target/aarch64-unknown-none/release'
     desktop = ROOT / 'desktop/target/aarch64-unknown-none/release'
     # The browser's CA roots and fonts come from the resource service; the launcher checks them against these words.
-    browser = desktop_graph.browser_words() if args.browser else ''
+    browser = browser_input.launcher_words()
     # The one desktop graph, with this platform's devices (desktop/oscar/platforms/aarch64.toml).
-    inputs = {'browser'} if args.browser else set()
+    inputs = {'browser'}
     conf = desktop_graph.init_conf('aarch64', source_sha=args.source_sha, inputs=inputs,
-                                   features={'browser'} if args.browser else set(), launcher_extra=browser.strip(),
+                                   features={'browser'}, launcher_extra=browser.strip(),
                                    catalog=args.platform, packs=True)
     if display:
         conf = phone_configuration(conf, display)
@@ -124,16 +121,11 @@ def main():
         programs[name] = {'bytes': path.stat().st_size,
                           'sha256': hashlib.file_digest(path.open('rb'), 'sha256').hexdigest()}
     rootfs = out / 'rootfs.tar'
-    # The catalog's command-line tools (curl, iperf3, ping...), in place of any the base root has at those places.
-    tools = app_catalog.tool_root(args.platform)
-    replaced = set(tools[0]) | set(tools[1])
     with tarfile.open(rootfs, 'w', format=tarfile.PAX_FORMAT) as archive:
-        with tarfile.open(unix / 'rootfs.tar') as base:
-            profile_loader = base.extractfile('lib/ld-musl-aarch64.so.1').read()
-            for member in base:
-                if member.name.removeprefix('./') not in replaced:
-                    archive.addfile(member, base.extractfile(member) if member.isfile() else None)
-        app_catalog.add_tools(archive, args.platform, tools)
+        # The desktop's Linux root, the same on every platform (desktop_graph.linux_root): the Unix side's base root,
+        # the catalog's command-line tools, the shell's and SSH's scripts, logd, initctl and settings, /oscar, and the
+        # apps' data. Then what is this platform's.
+        profile_loader = desktop_graph.linux_root(archive, args.platform, 'aarch64', out)
         # Tailscale in /usr/bin, as on x86: /oscar is the programs folder.
         for program, path in tailnet.items():
             archive.add(path, arcname='usr/bin/' + program)
@@ -141,35 +133,16 @@ def main():
         entry = tarfile.TarInfo('etc/tailscale.sh')
         entry.size, entry.mode = len(script), 0o755
         archive.addfile(entry, io.BytesIO(script))
-        # tools/ship.py's side of the machine: the programs folder on the data disk at /oscar, and what this is.
-        link = tarfile.TarInfo('oscar')
-        link.type, link.linkname, link.mode = tarfile.SYMTYPE, '/disk' + desktop_graph.PROGRAMS_ROOT, 0o777
-        archive.addfile(link)
+        # What this is, for tools/ship.py.
         identity = desktop_graph.record(args.platform, inputs)
         entry = tarfile.TarInfo('etc/dross-platform')
         entry.size, entry.mode = len(identity), 0o644
         archive.addfile(entry, io.BytesIO(identity))
-        # The shell's `open APP`: the user's session starts it (desktop/oscar/open.sh, unixd's /dev/open/APP).
-        archive.add(ROOT / 'desktop/oscar/open.sh', arcname='usr/bin/open')
-        # SSH whenever the network can take it, started before the disk is waited for (desktop_graph).
-        archive.add(ROOT / 'desktop/oscar/sshd-loop.sh', arcname='etc/sshd-loop.sh')
-        archive.add(ROOT / 'desktop/oscar/booted-ok.sh', arcname='etc/booted-ok.sh')
-        archive.add(ROOT / 'desktop/oscar/close.sh', arcname='usr/bin/close')
-        for name, path in desktop_graph.unix_tools('aarch64', out).items():
-            archive.add(path, arcname=name)
         state = tarfile.TarInfo('var/lib/tailscale')
         state.type = tarfile.SYMTYPE
         state.linkname = desktop_graph.tailscale_state(args.platform)
         state.mode = 0o777
         archive.addfile(state)
-        # The apps' data for a data disk no builder filled, which init copies into the user's files.
-        for path, data in desktop_graph.user_data(args.platform).items():
-            entry = tarfile.TarInfo(path)
-            entry.mode, entry.size = 0o644, len(data)
-            archive.addfile(entry, io.BytesIO(data))
-        # Freedoom's notices; the IWAD itself is in the user's Doom folder (desktop_graph.DOOM_IWAD).
-        for name in ['COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
-            archive.add(ROOT / 'desktop/target/freedoom' / name, arcname='usr/share/licenses/freedoom/' + name)
         # The fonts, once: one pack the resource service, the launcher and the tray are given; and the resource
         # service's other files, the CA roots and the word list.
         for path, data in [(desktop_graph.FONTS_PACK, desktop_graph.fonts_pack()),
@@ -184,12 +157,6 @@ def main():
                 for member in git:
                     archive.addfile(member, git.extractfile(member) if member.isfile() else None)
             archive.add(out / 'git/manifest.json', arcname='usr/share/licenses/git/APK-SOURCES.json')
-        for name in ['libc.so', 'libc.musl-aarch64.so.1']:
-            alias = tarfile.TarInfo('lib/' + name)
-            alias.type = tarfile.SYMTYPE
-            alias.linkname = '/lib/ld-musl-aarch64.so.1'
-            alias.mode = 0o777
-            archive.addfile(alias)
         if (mesa / 'SOURCES').exists():
             archive.add(mesa / 'SOURCES', arcname='usr/share/licenses/mesa/SOURCES')
         if tools_manifest:
@@ -236,7 +203,7 @@ def main():
                                  'sha256': hashlib.file_digest(disk.open('rb'), 'sha256').hexdigest()}, 'architecture': 'aarch64', 'display': 'software virtio-gpu',
                 'programs': programs,
                 'apps': app_catalog.record(args.platform, {n: p.read_bytes() for n, p in apps.items()}, args.source_sha,
-                                           app_catalog.protocol_version(), {'browser'} if args.browser else ()),
+                                           app_catalog.protocol_version()),
                 'tailnet': json.loads((out / 'tailnet/manifest.json').read_text()),
                 'files': {p.name: {'sha256': hashlib.file_digest(p.open('rb'), 'sha256').hexdigest(),
                                    'bytes': p.stat().st_size}

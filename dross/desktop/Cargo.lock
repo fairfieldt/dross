@@ -1491,6 +1491,7 @@ dependencies = [
 name = "oscar-desktop"
 version = "0.1.0"
 dependencies = [
+ "dross-rt",
  "noto-sans-mono-bitmap",
 ]
 
@@ -1542,6 +1543,18 @@ dependencies = [
  "dross-rt",
  "oscar-desktop",
  "oscar-desktop-native",
+]
+
+[[package]]
+name = "oscar-file-chooser"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-intl",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
 ]
 
 [[package]]
@@ -1618,6 +1631,7 @@ dependencies = [
  "dross-rt",
  "oscar-desktop",
  "oscar-desktop-native",
+ "oscar-file-chooser",
  "oscar-intl",
  "oscar-msgc",
  "oscar-resources",
@@ -1887,7 +1901,6 @@ dependencies = [
  "oscar-desktop",
  "phone-buttons-bridge",
  "pmi8998-battery",
- "qcom-platform",
 ]
 
 [[package]]

@@ -1,5 +1,10 @@
 //! Source-function projection compared with production fixed action values.
+// no_std like pcid's own apple-pcie-link binary, so native.rs's `use super::*`
+// reaches dross_rt's println! without colliding with std's prelude macro.
+#![no_std]
 extern crate alloc;
+extern crate std;
+use std::println;
 use pcid::apple::link::{self, AccessWidth, BarSize, ChipIdentity, ConfigAction};
 #[cfg(test)]
 #[path = "../../../src/apple/link/native.rs"]

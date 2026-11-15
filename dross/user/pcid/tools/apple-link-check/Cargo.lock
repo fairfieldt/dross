@@ -10,15 +10,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-bluetooth"
+version = "0.1.0"
+
+[[package]]
 name = "apple-link-check"
 version = "0.1.0"
 dependencies = [
+ "apple-bluetooth",
  "apple-pmgr",
  "apple-smc",
+ "apple-wifi",
  "dross-abi",
  "dross-rt",
  "fdt",
+ "oscar-ethernet",
+ "oscar-wifi-control",
  "pcid",
+ "powerd",
 ]
 
 [[package]]
@@ -131,6 +140,7 @@ dependencies = [
 name = "pcid"
 version = "0.1.0"
 dependencies = [
+ "apple-bluetooth",
  "apple-pinctrl",
  "apple-pmgr",
  "apple-smc",

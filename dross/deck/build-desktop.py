@@ -16,6 +16,7 @@ from build import ROOT, package, run, boot_return_policy
 
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
+import browser_input
 import desktop_graph
 from local_inputs import refuse_external
 import package_apps
@@ -478,11 +479,24 @@ def main(profile="deck"):
     parser.add_argument('--webb3-at', help='numeric server IPv4:port when connecting without a resolver or proxy')
     parser.add_argument('--wifi-credentials', type=Path, help='private prepacked US/channel48 DWFI file')
     parser.add_argument('--display-core', action='store_true', help='take over the display with Display Core')
+    parser.add_argument('--start', default='terminal',
+                        help="apps the desktop opens when it starts, by their catalog IDs separated by commas (default terminal)")
+    parser.add_argument('--browser-url', help='the page Browser opens instead of a blank one, e.g. with --start browser')
     parser.add_argument('--trashcan', type=Path, help=f'Mac Pro: a directory holding {TRASHCAN}, {TRASHCAN_MODEL} and {TRASHCAN_MTP}, '
                         'for the data tree')
     parser.add_argument('--trashcan-in-place', action='store_true',
                         help='Mac Pro: start the verified server and models already installed on the data volume')
+    browser_input.add_arguments(parser, 'x86_64')
     args = parser.parse_args()
+    listed = {entry.id for entry in app_catalog.platform(profile).entries if entry.listed}
+    starts = args.start.split(',')
+    if len(starts) != len(set(starts)) or not set(starts) <= listed:
+        parser.error('--start takes unique catalog IDs separated by commas: ' + ', '.join(sorted(listed)))
+    if args.browser_url and not re.fullmatch(r'https?://\S{1,2000}', args.browser_url):
+        parser.error('--browser-url takes an absolute http(s) URL without spaces')
+    if not args.check or (args.check and (args.data or args.sd_data) and args.quake_data is not None):
+        # An image with the desktop's apps carries the browser.
+        browser_input.resolve(parser, args, 'x86_64')
     for name, value in vars(args).items():
         if isinstance(value, Path):
             refuse_external(value, '--' + name.replace('_', '-'))
@@ -621,7 +635,7 @@ def main(profile="deck"):
             run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-keyboard',
                  '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
         args.programs = package_apps.build(OUT, source_sha=args.source_sha, platform=profile,
-                                          musl_libc=mesa / 'lib/ld-musl-x86_64.so.1')
+                                          musl_libc=mesa / 'lib/ld-musl-x86_64.so.1', browser=args.browser)
         package_apps.data_tree(OUT, quake=args.quake_data,
                                source=args.source_tree or ROOT.parent, tools=args.six,
                                musl_libc=mesa / 'lib/ld-musl-x86_64.so.1', pi=args.pi, platform=profile)
@@ -665,6 +679,11 @@ def desktop_conf(args):
     values = {'ip': args.address.ip, 'prefix': args.address.network.prefixlen, 'gateway': args.gateway,
               'gpu_grants': native_gpu_grants(args), 'webb3': getattr(args, 'webb3', WEBB3_SERVER)}
     features = {'gpu', 'gpu-session', 'vulkan-driver'}
+    browser_url = getattr(args, 'browser_url', None)
+    start = getattr(args, 'start', 'terminal')
+    if browser_url:
+        values['browser_url'] = browser_url
+        features |= {'browser-url'} | ({'browser-start'} if 'browser' in start.split(',') else set())
     if args.profile == 'deck':
         sd = getattr(args, 'sd_data', False)
         values.update(acpi=acpi_lines(), display_core=' --display-core' if args.display_core else '',
@@ -678,8 +697,9 @@ def desktop_conf(args):
                                              '@gpu0-trash=gpu @gpu1-trash=gpu', args.address.ip) if trashcan else '')
         features |= {'trashcan'} if trashcan else set()
     launcher = ' '.join(word for word in [f'%webb3-at={args.webb3_at}' if getattr(args, 'webb3_at', None) else '',
-                                          f'%proxy={args.proxy}' if getattr(args, 'proxy', None) else ''] if word)
-    conf = desktop_graph.init_conf(args.profile, source_sha=args.source_sha,
+                                          f'%proxy={args.proxy}' if getattr(args, 'proxy', None) else '',
+                                          browser_input.launcher_words()] if word)
+    conf = desktop_graph.init_conf(args.profile, source_sha=args.source_sha, start=start,
                                    features=features, values=values, launcher_extra=launcher,
                                    grant_prefix='@/usr/share/dross/apps/', packs=True)
     return conf.splitlines()
@@ -1034,7 +1054,6 @@ def runtime_root(args, mesa):
                 tar.addfile(info)
             data('etc/dross-platform', desktop_graph.record(args.profile))
             data('usr/bin/open', (ROOT / 'desktop/oscar/open.sh').read_bytes(), 0o755)
-            data('etc/sshd-loop.sh', (ROOT / 'desktop/oscar/sshd-loop.sh').read_bytes(), 0o755)
             data('etc/booted-ok.sh', (ROOT / 'desktop/oscar/booted-ok.sh').read_bytes(), 0o755)
             data('usr/bin/close', (ROOT / 'desktop/oscar/close.sh').read_bytes(), 0o755)
             for name, path in desktop_graph.unix_tools('x86_64', OUT).items():

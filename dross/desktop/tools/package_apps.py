@@ -16,8 +16,9 @@ ROOT = ship.dross
 DESKTOP = ship.desktop
 
 
-def build(out, source_sha, *, musl_libc=None, platform='deck'):
-    """Every program the catalog ships on `platform` (an x86_64 one), stripped, and its record in apps-manifest.json."""
+def build(out, source_sha, *, musl_libc=None, platform='deck', browser=None):
+    """Every program the catalog ships on `platform` (an x86_64 one), stripped, and its record in apps-manifest.json.
+    `browser` is the browser ELF the image takes as an input (browser_input.py)."""
     environment = dict(os.environ)
     if musl_libc is not None:
         loader = Path(musl_libc).resolve(strict=True)
@@ -27,7 +28,10 @@ def build(out, source_sha, *, musl_libc=None, platform='deck'):
     subprocess.run([DESKTOP / 'fonts/fetch.sh'], check=True, env=environment)
     subprocess.run([DESKTOP / 'doom/build-musl.sh'], check=True, env=environment)
     programs = {name: ship.built(name, recipe, directory, env=environment)
-                for name, (recipe, directory) in ship.PROGRAMS.items()}
+                for name, (recipe, directory) in ship.PROGRAMS.items() if name not in ship.BUILT_OUTSIDE}
+    if browser is None:
+        raise ValueError('every image carries the browser: pass the input (browser_input.py)')
+    programs['oscar-browser-window'] = ship.stripped(Path(browser).read_bytes(), env=environment)
     record = app_catalog.record(platform, programs, source_sha, ship.protocol_version())
     directory = out / 'programs'
     directory.mkdir(parents=True, exist_ok=True)

@@ -24,7 +24,7 @@ assert '{ P_BI_TCXO, 0 }' in gcc
 rcg=s['clk-rcg2.c'];start=rcg.index('unsigned long\nclk_rcg2_calc_rate(');actual=balanced(rcg,start)
 pin=s['pinctrl-sdm845-v2.c'];assert '.compatible = "qcom,sdm845-pinctrl-v2"' in pin
 legacy=(a.references/'pinctrl-sdm845.c').read_text();assert '.compatible = "qcom,sdm845-pinctrl-v2"' not in legacy
-kernel=(pathlib.Path(__file__).resolve().parents[3]/'dross/kernel/src/platform/aarch64/qcom_geni_power.rs').read_text()
+kernel=(pathlib.Path(__file__).resolve().parents[3]/'dross/kernel/src/platform/aarch64/qcom_touch_power.rs').read_text()
 assert 'const PINCTRL_COMPATIBLE: &str = "qcom,sdm845-pinctrl-v2";' in kernel
 rows_pin=[]
 for gpio,tile,base in [(49,'NORTH',0x3931000),(50,'NORTH',0x3932000),(88,'EAST',0x3558000),(99,'NORTH',0x3963000),(125,'EAST',0x357d000)]:

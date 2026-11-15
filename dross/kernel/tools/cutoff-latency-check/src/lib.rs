@@ -267,6 +267,15 @@ pub mod mem {
         p
     }
 }
+// Host stand-in for the kernel's Normal-NC pool. No model Memory is DmaNoncached, so neither is reached.
+pub mod dma_noncached {
+    pub fn alias(_: u64) -> u64 {
+        unreachable!("NC pool absent in the host model")
+    }
+    pub fn barrier() {
+        unreachable!("NC pool absent in the host model")
+    }
+}
 pub mod byte_copy {
     use crate::mem;
     use ::core::cell::UnsafeCell;
@@ -276,6 +285,9 @@ pub mod byte_copy {
         Pages(()),
         SharedPages(()),
         Contiguous(u64),
+        // Production's private Normal-NC pool kind. The model never builds one: read/write take its alias and
+        // barrier only for it, so the projected bodies compile unchanged and the RAM path stays the one tested.
+        DmaNoncached(u64),
         Device,
     }
     pub struct Memory {
@@ -297,7 +309,10 @@ pub mod byte_copy {
             unsafe { &*self.bytes.get() }
         }
         fn is_ram(&self) -> bool {
-            !matches!(self.kind, Kind::Device)
+            !matches!(self.kind, Kind::Device | Kind::DmaNoncached(_))
+        }
+        fn is_dma_noncached(&self) -> bool {
+            matches!(self.kind, Kind::DmaNoncached(_))
         }
         fn fault_in_with(&self, _: u64, _: u64, _: bool) -> Result<(), Error> {
             Ok(())

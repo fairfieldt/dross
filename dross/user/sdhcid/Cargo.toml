@@ -10,11 +10,12 @@ license = "MIT"
 path = "src/lib.rs"
 
 [features]
-native = ["dep:dross-rt", "dep:sha2"]
+native = ["dross-rt/runtime", "dep:sha2"]
 
 [dependencies]
 sha2 = { version = "0.10", default-features = false, optional = true }
-dross-rt = { path = "../rt", optional = true }
+# Without its runtime for host tests (the block server); `native` adds it.
+dross-rt = { path = "../rt", default-features = false }
 
 [[bin]]
 name = "sdhci-check"

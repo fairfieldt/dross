@@ -53,3 +53,11 @@ fsd = "%uuid=ea51d279-682c-45ac-bc9f-e19915151515"
 # Wi-Fi in place of the wired network.
 [features.wifi]
 drivers = ["native deck-wifi @ethernet=ethernet @module/rtw8822c_fw.bin=file/rtw8822c_fw.bin @module/wifi.credentials=wifi/credentials %wifi-mode=station %wifi-country=US %wifi-channel=48"]
+
+# --browser-url: the page Browser opens instead of a blank one.
+[features.browser-url]
+launcher = "%browser-url={browser_url}"
+
+# --start browser with --browser-url: the page waits for the network.
+[features.browser-start]
+late = ["check /bin/busybox 0 sleep 10"]

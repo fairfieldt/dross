@@ -3,15 +3,30 @@
 version = 4
 
 [[package]]
+name = "admac-muted-plan"
+version = "0.1.0"
+dependencies = [
+ "apple-sio-admac-deny-probe",
+]
+
+[[package]]
+name = "apple-bluetooth"
+version = "0.1.0"
+
+[[package]]
 name = "apple-otp-check"
 version = "0.1.0"
 dependencies = [
+ "apple-bluetooth",
  "apple-pmgr",
  "apple-smc",
  "apple-wifi",
  "dross-abi",
  "dross-rt",
+ "oscar-ethernet",
+ "oscar-wifi-control",
  "pcid",
+ "powerd",
 ]
 
 [[package]]
@@ -27,6 +42,8 @@ dependencies = [
 name = "apple-pmgr"
 version = "0.1.0"
 dependencies = [
+ "admac-muted-plan",
+ "apple-sio-admac-deny-probe",
  "bootinfo",
  "dross-abi",
  "dross-rt",
@@ -38,6 +55,13 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+]
+
+[[package]]
+name = "apple-sio-admac-deny-probe"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
 ]
 
 [[package]]
@@ -95,6 +119,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-ethernet"
+version = "0.1.0"
+
+[[package]]
 name = "oscar-wifi-control"
 version = "0.1.0"
 dependencies = [
@@ -105,11 +133,16 @@ dependencies = [
 name = "pcid"
 version = "0.1.0"
 dependencies = [
+ "apple-bluetooth",
  "apple-pinctrl",
  "apple-pmgr",
  "apple-smc",
+ "apple-wifi",
  "dross-abi",
  "dross-rt",
+ "oscar-ethernet",
+ "oscar-wifi-control",
+ "powerd",
 ]
 
 [[package]]

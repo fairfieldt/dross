@@ -44,7 +44,9 @@ table. A write range cannot widen this. LBA 62000000..62199999 is refused too: i
 the network boot's chainloaded U-Boot, which that agent writes by its own path.
 
 `block::Device` and `native::BlockService` are independent of the card: any driver
-with whole-block read, write and flush can serve fsd with them.
+with whole-block read, write and flush can serve fsd with them. BlockService answers
+through the shared block server (dross_rt::protocol::block): GENERATION numbered with
+the run (`BlockService::of_run`, Service::generation), RESET, and ESTALE until INFO.
 
 A platform launcher can wire `rv-storage @disk=block` to the existing
 `fsd @disk=block @files=files` and pass a file capability to a client. fsd remains
@@ -56,7 +58,7 @@ Build and protocol checks:
 
 ```
 cargo build --release --target riscv64gc-unknown-none-elf -p rv-storage -p fsd
-cargo test -p rv-storage --lib --target aarch64-apple-darwin
+cargo test -p rv-storage --lib --no-default-features --target aarch64-apple-darwin
 ```
 
 The scripted bus tests cover initialization and geometry, published CRC vectors,
