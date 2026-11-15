@@ -347,7 +347,10 @@ def manifest(programs, source, protocol, arch='x86_64', *, native_gpu=False):
     missing = required - programs.keys()
     if missing:
         raise ValueError('catalog has no program/helper: ' + ', '.join(sorted(missing)))
-    hardware = {row[1] for row in rows if 'gpu' in row[4].split(',')}
+    # Hardware-only: it asks for the GPU and has no way without one. An app whose catalog `uses` names the GPU (the
+    # browser renders on the CPU) runs either way.
+    with_cpu_path = {spec['program'] for spec in load()['apps'].values() if 'gpu' in spec.get('uses', {})}
+    hardware = {row[1] for row in rows if 'gpu' in row[4].split(',') and row[1] not in with_cpu_path}
     apps = {row[1] for row in rows}
     return {'source_sha': source, 'protocol': str(protocol), 'arch': arch, 'apps': sorted(apps),
             'hardware_only_apps': sorted(hardware), 'software_apps': sorted(apps - hardware),
