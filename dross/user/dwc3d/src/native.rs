@@ -28,7 +28,7 @@
 //! charger state three times, a second apart, from PMIC reads only (driver/pmi8998-battery); it uses no UFS either.
 use crate::console::{Console, Restart, SIDE_CHECK_FALLBACK_MS, Source, kmsg_line, side_check_due};
 use core::sync::atomic::{AtomicBool, Ordering};
-use crate::descriptors::{Class, DEVICE_MAC, Identity, Macs};
+use crate::descriptors::{Class, Identity, Macs};
 use crate::gadget::Driver;
 use crate::oeth::{Channel, ChannelError, Front};
 use crate::qcom::{self, PhyTable};
@@ -728,7 +728,8 @@ fn adsp_start(boot: &Bootstrap, started: u64, then: After) {
 pub fn run(boot: &Bootstrap, this: &Run) -> Result<Option<Restart>, Error> {
     let system = boot.handle("resource/system");
     let ethernet = boot.handle("ethernet");
-    let macs = Macs::from_device(DEVICE_MAC).unwrap();
+    // Each phone's own pair of addresses, from its serial number: two phones on one host must differ.
+    let macs = Macs::for_machine(boot.value("usb-serial"));
     let identity = match (system, ethernet) {
         (Some(_), Some(_)) => Identity::console_and_network(macs),
         (Some(_), None) => Identity::console(macs),
