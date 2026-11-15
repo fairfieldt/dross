@@ -1856,13 +1856,12 @@ fn main(boot: Handle) -> i32 {
         link_layout(links, readonly);
     }
     let root = |name: &str| b.value(name).map(resolved_root);
-    let (files_root, programs_root, source_root, assets_root) =
-        (root("files-root"), root("programs-root"), root("source-root"), root("assets-root"));
+    let (files_root, programs_root, source_root) = (root("files-root"), root("programs-root"), root("source-root"));
     // Private stores, each its owner's alone: Wi-Fi's saved networks, Bluetooth's paired devices and settingsd's settings.
     let private: Vec<(&'static str, String)> =
         [("wifi", "wifi-root"), ("bluetooth", "bluetooth-root"), ("settings", "settings-root")].into_iter().filter_map(|(service, value)| Some((service, root(value)?))).collect();
     let private: Vec<(&'static str, &str)> = private.iter().map(|(service, path)| (*service, path.as_str())).collect();
-    let mut native = match native::start(files, b.handle("services"), files_root.as_deref().unwrap_or("/"), programs_root.as_deref(), source_root.as_deref(), assets_root.as_deref(), b.value("assets-only") == Some("1"), !readonly, &private, b.value("private-only") == Some("1"), ready) {
+    let mut native = match native::start(files, b.handle("services"), files_root.as_deref().unwrap_or("/"), programs_root.as_deref(), source_root.as_deref(), !readonly, &private, b.value("private-only") == Some("1"), ready) {
         Ok(native) => native,
         Err(e) => {
             println!("{e}");

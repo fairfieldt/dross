@@ -412,7 +412,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
                shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
                # No proxy: apps name hosts, tailnet ones among them, through netd's resolver, and reach them over tailscale0.
                f'%start={start}' if start else '', f'%source-path=/disk{files}', f'%image-commit={source_sha[:12]}',
-               '%epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake', words(selected, 'launcher', values),
+               '%epoch=$boot-epoch %iwad=/freedoom1.wad', words(selected, 'launcher', values),
                launcher_extra)),
         *([joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray', image_time, '@tray=tray @trayview=services', fonts,
                words(selected, 'tray', values))] if tray else []),

@@ -8,7 +8,6 @@ SteamOS with its boot settings restored. That establishes a recovery control,
 not a wgpu or current full-app pass. See `results/wgpu-multigpu-20261107/deck/`
 and `results/continuing-work-20261107/GRAPHICS-PROGRESS.md`.
 
-Current full builders package a distinct Quake wgpu entry and OSCR3 keyboard.
 Build and validate a matching release cohort; do not substitute historical core,
 shim, Mesa or client binaries. See [current boundaries](../STATUS.md).
 
