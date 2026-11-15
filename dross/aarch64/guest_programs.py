@@ -60,7 +60,8 @@ MAKERS = [(UNIX / 'native', 'python3 netstack3/build-netd.py --arch aarch64'),
           (ROOT / 'target/dross-aarch64.Image', 'sh aarch64/build.sh virtio'),
           (ROOT / 'desktop/fonts', 'sh desktop/fonts/fetch.sh')]
 
-# The programs this run has built already.
+# The cargo calls this run has made already. A call builds what one guest packs, the same each time that guest boots:
+# which packages share a call decides their dependencies' features, so a call never depends on what ran before it.
 built = set()
 
 
@@ -89,7 +90,7 @@ def plan(paths):
     groups = {}
     for path in paths:
         directory = Path(path).parent.resolve()
-        if directory not in WORKSPACES or Path(path).resolve() in built:
+        if directory not in WORKSPACES:
             continue
         name = Path(path).name
         workspace, manifest, environment, table, where = WORKSPACES[directory]
@@ -120,11 +121,13 @@ def build(paths):
     exists. Returns `paths`."""
     paths = [Path(path) for path in paths]
     for command, environment in plan(paths):
+        if tuple(command) in built:
+            continue
         print('+', ' '.join(command), flush=True)
         result = subprocess.run(command, cwd=ROOT, env={**os.environ, **{k: str(v) for k, v in environment.items()}})
         if result.returncode != 0:
             raise SystemExit(f'building the test\'s programs failed ({result.returncode}): {" ".join(command)}')
-    built.update(path.resolve() for path in paths if path.parent.resolve() in WORKSPACES)
+        built.add(tuple(command))
     for path in paths:
         if not path.exists():
             maker = next((command for place, command in MAKERS if path.resolve().is_relative_to(place.resolve())), None)
