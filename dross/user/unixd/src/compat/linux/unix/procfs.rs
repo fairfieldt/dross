@@ -182,6 +182,9 @@ fn served_text() -> String {
         }
     }
     let _ = writeln!(out, "native-queries {}", crate::events::NATIVE_QUERIES.load(Ordering::Relaxed));
+    let _ = writeln!(out, "native-queries-monitor {}", crate::events::MONITOR_QUERIES.load(Ordering::Relaxed));
+    let _ = writeln!(out, "native-queries-poll {}", crate::events::POLL_QUERIES.load(Ordering::Relaxed));
+    let _ = writeln!(out, "native-monitor-wakes {}", crate::events::MONITOR_WAKES.load(Ordering::Relaxed));
     out
 }
 fn stat_text(p: &Process) -> String {
