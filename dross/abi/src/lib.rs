@@ -76,9 +76,9 @@ pub mod sys {
     /// LPASS GLINK edge, open apr_audio_svc and send one read-only GET_STATE.
     /// No packet, service, address or timing operand; any failure quarantines.
     pub const ADSP_CORE_STATE:u64=130;
-    /// (ready WlfwSession WRITE,0,0,0,0,0) -> WMI ready status. One bounded attempt per
-    /// boot after mission mode: own SMMU bank, copy engines, HTC, WMI. No operands.
-    pub const WLAN_START:u64=131;
+    /// Retired (WLAN start-up in the kernel, with an image's network key): the Wi-Fi owner, user/qcom-wland, drives
+    /// the copy engines itself. The number stays taken so an old program gets NotSupported, never another call.
+    pub const WLAN_START_RETIRED:u64=131;
     /// (ready WlfwSession WRITE, step bound in ns,0,0,0,0) -> datagrams delivered to ports.
     /// One bounded pass over the session WLFW discovery returned: serve the
     /// modem's RMTFS, RFSA, TFTP and locator requests, route datagrams to held

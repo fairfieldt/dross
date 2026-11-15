@@ -5,7 +5,8 @@
 //! values, and the board data module firmware/bdwlan. The MBA, modem and
 //! wlanmdsp are read from the active slot's modem partition and sealed, unless
 //! the image carries them as boot modules (test images). `%backend=fake` serves the scripted fake instead, needing only
-//! `services`, so the GPS app can be run where there is no modem.
+//! `services`, so the GPS app can be run where there is no modem. `%modem-start=boot` starts the modem at once rather
+//! than at the first location client: Wi-Fi's WLFW start-up runs inside the modem's (qcom-wland waits for it).
 //!
 //! With `disk` (fsd's `block`), it also serves Dross's own disk, LUN 0's `dross` partition (src/storage.rs): this
 //! process owns UFS, and the modem's start-up borrows the controller from the disk.
@@ -23,6 +24,7 @@ fn main(handle: Handle) -> i32 {
     let Ok(boot) = Bootstrap::read(handle) else { return 1 };
     let services = boot.handle("services");
     let fake = boot.value("backend") == Some("fake");
+    let boot_start = boot.value("modem-start") == Some("boot");
     // The UFS lease and Apps/UFS domain before anything that can wait or fail: the USB console's bank goes beside
     // that domain, and dwc3d waits for it only a few seconds. Should the service not come up, the process stays,
     // and the domain with it.
@@ -72,6 +74,10 @@ fn main(handle: Handle) -> i32 {
         }
     };
     let mut controller = Controller::new(modem);
+    // `%modem-start=boot`: the modem (and with it WLFW's start-up to WLAN mission mode) at once, for Wi-Fi.
+    if boot_start {
+        controller.backend().power_on(sys::clock());
+    }
     loop {
         server.poll(&mut controller);
         let busy = controller.backend().pump(sys::clock());

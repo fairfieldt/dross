@@ -118,7 +118,7 @@ pub fn verify_mic(kck: &[u8; 16], eapol: &[u8]) -> bool {
 }
 
 /// An RSN EAPOL-Key frame with a zero IV, RSC and MIC.
-fn build(
+pub(crate) fn build(
     protocol_version: u8,
     key_info: u16,
     key_length: u16,
@@ -143,7 +143,7 @@ fn build(
 }
 
 /// Fills in the MIC of a frame made by `build`.
-fn sign(kck: &[u8; 16], mut f: Vec<u8>) -> Vec<u8> {
+pub(crate) fn sign(kck: &[u8; 16], mut f: Vec<u8>) -> Vec<u8> {
     let m = mic(kck, &f).expect("built frame is well formed");
     f[MIC_OFFSET..MIC_OFFSET + MIC_LEN].copy_from_slice(&m);
     f
@@ -183,11 +183,11 @@ impl Drop for Gtk {
 /// Element ID of the RSN element.
 const EID_RSN: u8 = 0x30;
 /// Element ID of vendor-specific elements and KDEs.
-const EID_VENDOR: u8 = 0xdd;
+pub(crate) const EID_VENDOR: u8 = 0xdd;
 /// The IEEE 802.11 OUI used by KDEs.
 const OUI_IEEE80211: [u8; 3] = [0x00, 0x0f, 0xac];
 /// KDE data type of the GTK KDE (Table 12-9).
-const KDE_GTK: u8 = 1;
+pub(crate) const KDE_GTK: u8 = 1;
 
 /// Decrypts the key data of message 3 with the KEK and returns the RSN
 /// element (whole, ID and length included) and the GTK. Other elements and

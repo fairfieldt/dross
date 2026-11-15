@@ -53,6 +53,9 @@ def build():
     # Bluetooth with fixed nearby devices: this machine has no radio.
     subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'oscar-bluetooth-control',
                     '--features', 'native', '--bin', 'bluetooth-fake'], cwd=ROOT, check=True)
+    # Wi-Fi with fixed networks and the shared owner store (phone-vm.toml): this machine has no radio either.
+    subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'oscar-wifi-control',
+                    '--features', 'native', '--bin', 'wifi-fake'], cwd=ROOT, check=True)
     # The Unix server and the filesystem server, as aarch64/build.sh builds them for the desktop.
     subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'dross-unixd', '-p', 'fsd',
                     '--bin', 'unixd', '--bin', 'fsd'], cwd=ROOT, check=True)
@@ -342,15 +345,22 @@ def check(qmp, out, dimensions, child, scale, cutout, panel):
     time.sleep(8.5)
     qmp.screen(out,'gps',dimensions,panel)
     log=(out/'qemu.log').read_text(errors='replace')
-    # Settings, against Bluetooth's fake: on, a search that lists its devices in the window, then off. A phone's
-    # window opens on the list of pages, Bluetooth first; its page has the two buttons under its name. Where each is,
-    # from the top of the window's content: desktop/settings/tests/window.rs, the_phone_check_finds_bluetooth_where_it_taps.
+    # Settings: Wi-Fi's page against the Wi-Fi fake (the networks it hears), then back, and Bluetooth's fake: on, a
+    # search that lists its devices in the window, then off. A phone's window opens on the list of pages, Wi-Fi then
+    # Bluetooth; a page has Back above it, and Bluetooth's has the two buttons under its name. Where each is, from the
+    # top of the window's content: desktop/settings/tests/window.rs, the_phone_check_finds_bluetooth_where_it_taps.
     open_from_home('oscar-settings')
     wait_for(child,out/'qemu.log','settings: window open',15)
     time.sleep(.5)
     qmp.screen(out,'settings',dimensions,panel)
     top=home['status']+24
     qmp.tap(width//2,(top+80)*scale,width,height)
+    wait_for(child,out/'qemu.log','settings: wifi page',10)
+    time.sleep(1.5)
+    qmp.screen(out,'settings-wifi',dimensions,panel)
+    qmp.tap(width//4,(top+30)*scale,width,height)
+    time.sleep(.5)
+    qmp.tap(width//2,(top+124)*scale,width,height)
     wait_for(child,out/'qemu.log','settings: bluetooth page',10)
     time.sleep(.5)
     qmp.screen(out,'settings-bluetooth',dimensions,panel)
@@ -492,7 +502,7 @@ def main():
             parser.error('the Unix side is not built in this checkout: run python3 dross/unix/build.py --arch aarch64')
         pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'), ('serviced', NATIVE / 'serviced'),
                       ('phone-modemd', NATIVE / 'phone-modemd'), ('unixd', NATIVE / 'unixd'), ('fsd', NATIVE / 'fsd'),
-                      ('ramdiskd', NATIVE / 'ramdiskd'), ('bluetooth-fake', NATIVE / 'bluetooth-fake'), ('rootfs.tar', root_archive(work, args.check)),
+                      ('ramdiskd', NATIVE / 'ramdiskd'), ('bluetooth-fake', NATIVE / 'bluetooth-fake'), ('wifi-fake', NATIVE / 'wifi-fake'), ('rootfs.tar', root_archive(work, args.check)),
                       # The graph's network, which waits for a cable this machine doesn't have.
                       ('unix-netd', UNIX / 'esp/modules/unix-netd'),
                       *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', 'oscar-settingsd',

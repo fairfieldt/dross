@@ -873,6 +873,17 @@ name = "qcom-tlmm"
 version = "0.1.0"
 
 [[package]]
+name = "qcom-wland"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-ethernet",
+ "oscar-wifi-control",
+ "wcn3990",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"

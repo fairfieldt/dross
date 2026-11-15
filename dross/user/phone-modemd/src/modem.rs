@@ -132,6 +132,35 @@ impl Modem {
         ufsd::rfsa::Inputs::with_firmware(boot, placeholder).is_some() && boot.handle("resource/qcom-ufs-power").is_some()
     }
 
+    /// Starts the modem without a location session: at boot, for Wi-Fi, whose WLFW start-up runs inside the modem's
+    /// (`%modem-start=boot`). Nothing happens if it is starting or up already.
+    pub fn power_on(&mut self, now: u64) {
+        if let Phase::Down(boot) = &mut self.phase {
+            let Some(grants) = boot.take() else {
+                self.phase = Phase::Failed;
+                return;
+            };
+            let (send, done) = channel();
+            let thread = dross_rt::thread::spawn_with(
+                dross_rt::thread::Options { stack_bytes: STACK_BYTES, ..Default::default() },
+                move || {
+                    let _ = send.send(bring_up(grants));
+                },
+            );
+            match thread {
+                Ok(handle) => {
+                    let _ = handle.detach();
+                    println!("modemd: starting the modem");
+                    self.phase = Phase::Starting { since: now, done };
+                }
+                Err(e) => {
+                    println!("modemd: no start-up thread {e:?}");
+                    self.phase = Phase::Failed;
+                }
+            }
+        }
+    }
+
     /// One turn of the owner's loop. Returns true while the modem needs serving
     /// often (a session is running or starting).
     pub fn pump(&mut self, now: u64) -> bool {
@@ -230,28 +259,7 @@ impl Backend for Modem {
     }
 
     fn start(&mut self, now: u64) -> ControlResult<()> {
-        if let Phase::Down(boot) = &mut self.phase {
-            let Some(grants) = boot.take() else { return Err(oscar_location_control::Error::Unavailable) };
-            let (send, done) = channel();
-            let thread = dross_rt::thread::spawn_with(
-                dross_rt::thread::Options { stack_bytes: STACK_BYTES, ..Default::default() },
-                move || {
-                    let _ = send.send(bring_up(grants));
-                },
-            );
-            match thread {
-                Ok(handle) => {
-                    let _ = handle.detach();
-                    println!("modemd: starting the modem");
-                    self.phase = Phase::Starting { since: now, done };
-                }
-                Err(e) => {
-                    println!("modemd: no start-up thread {e:?}");
-                    self.phase = Phase::Failed;
-                    return Err(oscar_location_control::Error::Unavailable);
-                }
-            }
-        }
+        self.power_on(now);
         if matches!(self.phase, Phase::Failed) {
             return Err(oscar_location_control::Error::Unavailable);
         }

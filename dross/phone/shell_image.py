@@ -31,8 +31,9 @@ bus, and a reboot at the end of the session.
 Home lists the native programs of the one program table (desktop/tools/ship.py), the same as any other
 machine's: until the phone has a root to ship programs to, the image carries them. Those that want a disk or a
 network start without one. The clock
-is the image's build time plus the time since boot, in UTC. Wi-Fi is left out of the status bar: nothing
-reads it yet. The battery is left out too whenever a sample fails a read or a check.
+is the image's build time plus the time since boot, in UTC. Wi-Fi (qcom-wland) joins networks saved in Settings or
+with the `wifi` command; the status bar doesn't show it yet. The battery is left out whenever a sample fails a read
+or a check.
 """
 import argparse
 import hashlib
@@ -127,8 +128,9 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
               'bt_patch_bytes': BT_FIRMWARE['crbtfw21'][1], 'bt_nvm_bytes': BT_FIRMWARE['crnv21'][1]}
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     # Nothing is routed beyond the cable, so no Tailscale; Home opens on its own, so no %start.
+    # Wi-Fi on every phone image (phone.toml's [features.wifi]): qcom-wland and the modem started at boot.
     return desktop_graph.init_conf('phone', source_sha=source_sha or '0' * 40, fonts=fonts,
-                                   features={'bluetooth'} if bluetooth else set(), values=values, start='',
+                                   features={'wifi', *(['bluetooth'] if bluetooth else [])}, values=values, start='',
                                    tailscale=False)
 
 
@@ -221,6 +223,7 @@ def main():
         import stage_unix
         stage_unix.stage(unix, out)
         run([*cargo, '-p', 'phone-modemd', '--features', 'native', '--bin', 'phone-modemd', '--target-dir', str(user)])
+        run([*cargo, '-p', 'qcom-wland', '--features', 'native', '--bin', 'qcom-wland', '--target-dir', str(user)])
         run([sys.executable, str(REPO / 'driver/wcn3990/tools/pack-board-data.py'), '--source', str(a.board_dir.resolve()),
              '--out', str(out / 'bdwlan.bundle')])
         desktop = out / 'cargo-desktop'
@@ -248,6 +251,7 @@ def main():
                    *([module(out / 'cargo-btd/aarch64-unknown-none/release/phone-btd', 'btd'),
                       *[f'{name}={out / name}' for name in BT_FIRMWARE]] if a.bluetooth else []),
                    module(user / 'aarch64-unknown-none/release/phone-modemd', 'phone-modemd'),
+                   module(user / 'aarch64-unknown-none/release/qcom-wland', 'qcom-wland'),
                    f'bdwlan={out / "bdwlan.bundle"}',
                    *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
                    *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
@@ -259,7 +263,7 @@ def main():
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
-             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-modemd.elf', 'bdwlan.bundle', 'phone-buttonsd.elf',
+             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-modemd.elf', 'qcom-wland.elf', 'bdwlan.bundle', 'phone-buttonsd.elf',
              'tcp6-relay.elf', 'fsd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
              *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else [])]
     result = {
@@ -281,7 +285,8 @@ def main():
                  'if phone-modemd has not within 5 s; unixd with BusyBox and Dropbear, '
                  'unix-netd at 169.254.64.2 and tcp6-relay to port 22; phone-modemd with the UFS, RMTFS, MSS and WLFW '
                  'grants and the board data, serving location/control, which reads the modem firmware from the active '
-                 "slot's modem partition and starts the modem the first time a client starts GPS. "
+                 "slot's modem partition and starts the modem at boot (%modem-start=boot); qcom-wland, the Wi-Fi owner, "
+                 'takes the copy engines once WLFW has WLAN in mission mode and joins networks saved in Settings. '
                  + ('The hardware watchdog is not armed; guarded operations keep their deadlines against a counter the '
                     'kernel renews. Nothing ends the boot but a restart (usb_console.py --restart, or hold power about '
                     '12 s). ' if a.probe is None else
@@ -291,8 +296,7 @@ def main():
                  + 'The phone\'s userdata partition (LUN 0, the last partition, whole) as the disk for people\'s files '
                  'and shipped programs, served by phone-modemd: READ(10), WRITE(10) and SYNCHRONIZE CACHE inside its GPT '
                  'extent only. The first time, Android\'s f2fs or ext4 there has its first 16 blocks zeroed, and fsd '
-                 'formats it. Elsewhere UFS is read only: the GPT, the modem partition and the NV snapshot. No GPU, '
-                 'no Wi-Fi association.',
+                 'formats it. Elsewhere UFS is read only: the GPT, the modem partition and the NV snapshot. No GPU.',
         'without': a.without,
         'unverified': ['the cutout estimate']
         + (['the deadline guard on the phone: touch, keys and battery reads for minutes with the cable out',

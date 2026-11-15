@@ -153,16 +153,16 @@ impl Rsn {
 /// (ieee80211_send_assoc's element order): capability ESS plus Privacy when
 /// the BSS sets it, short preamble/slot time on 2.4 GHz when it does; SSID,
 /// Supported Rates and Extended Supported Rates as the BSS advertises them,
-/// then our RSN element.
+/// then our RSN element; an open BSS (no RSN element, no Privacy) gets none.
 pub fn assoc_request_for(bssid: [u8; 6], sa: [u8; 6], beacon: &Beacon, band_2ghz: bool, listen_interval: u16) -> Result<Vec<u8>> {
     let e = &beacon.elements;
     let ssid = e.ssid.as_ref().ok_or(Error::Missing)?;
     let rates = e.rates.as_ref().ok_or(Error::Missing)?;
-    let rsn = parse_rsn(e.rsn.as_ref().ok_or(Error::Missing)?)?;
-    if !rsn.psk_ccmp() || beacon.capability & CAP_PRIVACY == 0 {
+    let open = is_open(beacon);
+    if !open && !(beacon.capability & CAP_PRIVACY != 0 && parse_rsn(e.rsn.as_ref().ok_or(Error::Missing)?)?.psk_ccmp()) {
         return Err(Error::Unsupported);
     }
-    let mut capability = CAP_ESS | CAP_PRIVACY;
+    let mut capability = if open { CAP_ESS } else { CAP_ESS | CAP_PRIVACY };
     if band_2ghz {
         capability |= beacon.capability & (CAP_SHORT_PREAMBLE | CAP_SHORT_SLOT_TIME);
     }
@@ -174,8 +174,18 @@ pub fn assoc_request_for(bssid: [u8; 6], sa: [u8; 6], beacon: &Beacon, band_2ghz
             ies.extend_from_slice(v);
         }
     }
-    ies.extend_from_slice(&RSN_PSK_CCMP);
+    if !open {
+        ies.extend_from_slice(&RSN_PSK_CCMP);
+    }
     Ok(assoc_request(bssid, sa, capability, listen_interval, &ies))
+}
+/// A BSS with no RSN element and no Privacy bit: open, no encryption.
+pub fn is_open(beacon: &Beacon) -> bool {
+    beacon.elements.rsn.is_none() && beacon.capability & CAP_PRIVACY == 0
+}
+/// A BSS this station can join with a WPA2 passphrase: RSN with PSK and CCMP.
+pub fn is_wpa2_psk(beacon: &Beacon) -> bool {
+    beacon.capability & CAP_PRIVACY != 0 && beacon.elements.rsn.as_deref().map(parse_rsn).is_some_and(|r| r.is_ok_and(|r| r.psk_ccmp()))
 }
 
 /// A management frame addressed to us from the BSS.

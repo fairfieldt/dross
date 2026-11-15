@@ -39,13 +39,16 @@ Implemented:
   byte-compared with the Linux encoder by `tools/check-source.py`) and
   WLAN_MODE mission. `snoc::regs` is the WCN3990 CE register map from hw.c/ce.c.
 
-The phone reached FW_READY with this code (results/oneplus-6/port-20261111/
-wlfw-qmi-2). It has not associated or transferred packets. Copy engines need
-DMA through an Apps SMMU context for stream 0x40, which Dross does not provide
-yet, so start-up stops after mission mode with read-only CE and SMMU checks.
-Tests establish source-qualified protocol and transport behavior. No physical
-register, firmware-memory or radio action is performed by this crate's tools
-or examples.
+After mission mode, `radio.rs` runs the copy engines (rings, HTC, WMI, HTT) and `station.rs` the station (scans,
+open and WPA2-PSK joins, Ethernet frames both ways, leaving) as pure state over two traits, the CE registers and
+device memory. The Wi-Fi owner `dross/user/qcom-wland` runs them in user space: it maps the WLAN block, binds the CE
+interrupts and makes the stream-0x40 SMMU domain from the kernel's grants once WLFW reports mission mode, serves
+`wifi/control` with the shared owner store, and carries frames to netd on OETH (netd does DHCP). On a stop it hands
+the domain, buffers and `Radio::save` state to its next run. WLFW itself still runs in the kernel's modem session
+until the modem service's user-space QRTR exists; then `handshake.rs` moves into qcom-wland too.
+
+The kernel's one-shot WLAN start-up (scan, association, 4-way, DHCP and ping with a host-derived PMK in the image)
+reached a ping on 2026-11-12 (results/oneplus-6/port-20261111/wlan-dhcp-4) and was removed with WLAN_START.
 
 ## Validate
 

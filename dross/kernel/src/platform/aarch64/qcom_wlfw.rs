@@ -39,6 +39,10 @@ const SOURCE: u32 = 481;
 /// Time kept after the WLFW start-up deadline for its report and completion checks.
 const HANDSHAKE_MARGIN_NS: u64 = 300_000_000;
 static USED: AtomicBool = AtomicBool::new(false);
+/// WLAN mission mode is on: the copy engines are powered and configured, and the Wi-Fi owner (a user service,
+/// user/qcom-wland) may map their registers and make the stream-0x40 SMMU domain. Never cleared: the WLAN firmware
+/// runs until reset.
+static MISSION: AtomicBool = AtomicBool::new(false);
 static METADATA: Mutex<Option<Metadata>> = Mutex::new(None);
 static LINK: Mutex<Option<Arc<Session>>> = Mutex::new(None);
 #[derive(Clone, Copy)]
@@ -156,12 +160,22 @@ fn admit_wlan(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     Ok(())
 }
 /// The admitted WLAN membase stays kernel-only: no physical capability maps it.
-pub(crate) fn kernel_mmio_owned(base: u64, bytes: u64) -> bool {
-    if !METADATA.lock().is_some_and(|m| m.wlan) {
-        return false;
-    }
+pub(crate) fn kernel_mmio_owned(_base: u64, _bytes: u64) -> bool {
+    // The WLAN block (MEMBASE) is the Wi-Fi owner's, mapped only once mission mode is on (`wlan_window`).
+    false
+}
+/// Whether [base, base+bytes) touches the WLAN block, whose registers hang the bus while it is unpowered.
+pub(crate) fn wlan_window(base: u64, bytes: u64) -> bool {
     let end = base.checked_add(bytes).unwrap_or(u64::MAX);
     base < regs::MEMBASE + regs::MEMBASE_BYTES && end > regs::MEMBASE
+}
+/// Ok once WLAN mission mode is on (the Wi-Fi owner may map the WLAN block and make its DMA domain); ShouldWait
+/// before, while the modem and WLFW start, and NotSupported where the board has no admitted WLAN.
+pub(crate) fn wlan_ready() -> Result<(), Error> {
+    if !METADATA.lock().is_some_and(|m| m.wlan) {
+        return Err(Error::NotSupported);
+    }
+    if MISSION.load(Ordering::Acquire) { Ok(()) } else { Err(Error::ShouldWait) }
 }
 /// Metadata only; optional failure does not change the already admitted MSS owner.
 pub(crate) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
@@ -788,9 +802,9 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
                 }
                 Action::Ready => {
                     // Mission mode is on. Linux continues with ath10k_ce_alloc_rri and
-                    // init_pipes; those need DMA through an Apps SMMU context for
-                    // stream 0x40, which no Dross owner provides yet. Stop here after
-                    // read-only checks of the CE block and that stream.
+                    // init_pipes: here the Wi-Fi owner does, a user service with the
+                    // WLAN block, its interrupts and the stream-0x40 SMMU group as grants
+                    // (qcom.rs), from now on. First, read-only checks of the CE block.
                     ce_report(ce_probe());
                     smmu_report();
                     // Read-only Apps namespace inventory for choosing an own bank and
@@ -804,6 +818,7 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
                     let announced = inner.protocol.observed();
                     census(&announced);
                     report(&observed, &inner.protocol.firmware_observed(), None);
+                    MISSION.store(true, Ordering::Release);
                     return Ok(());
                 }
                 Action::Assign(region) => {
@@ -1051,9 +1066,6 @@ fn report(o: &HandshakeObserved, f: &wlan::discovery::firmware::FirmwareObserved
 
 #[path = "qcom_rmtfs_services.rs"]
 mod native_files;
-#[path = "qcom_wlan_start.rs"]
-mod start;
-pub(crate) use start::start as wlan_start;
 #[path = "qcom_modem_serve.rs"]
 mod modem;
 pub(crate) use modem::{open as qrtr_open, receive as qrtr_receive, send as qrtr_send, serve as modem_serve};

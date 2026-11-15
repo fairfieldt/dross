@@ -705,14 +705,19 @@ fn pairing_shows_the_passkey_and_a_paired_device_can_be_connected_and_forgotten(
     assert!(page_words(&mut ui).contains(&"Pairing failed".to_string()));
 }
 
-/// aarch64/phone.py's check taps Bluetooth by where it is in the 6T's window (348 by 752): the list's first row, then
-/// the page's two buttons. Their middles, from the top of the window's content, are those it uses.
+/// aarch64/phone.py's check taps Wi-Fi and Bluetooth by where they are in the 6T's window (348 by 752): the list's
+/// first row (Wi-Fi), the page's Back, the second row (Bluetooth), then that page's two buttons. Their middles, from
+/// the top of the window's content, are those it uses.
 #[test]
 fn the_phone_check_finds_bluetooth_where_it_taps() {
-    let (mut ui, mut settings) = opened(348, 752, Given { bluetooth: true, settings: true, ..Given::default() });
+    let given = Given { wifi: Some(oscar_wifi_control::capability::ALL), bluetooth: true, settings: true, ..Given::default() };
+    let (mut ui, mut settings) = opened(348, 752, given);
     let middle = |rect: oscar_ui::Rect| rect.y + rect.h as i32 / 2;
     let list = find(&mut ui, Role::Navigation, "Settings");
-    assert_eq!((list.items[0].name.as_str(), middle(list.items[0].rect)), ("Bluetooth", 80));
+    assert_eq!((list.items[0].name.as_str(), middle(list.items[0].rect)), ("Wi-Fi", 80));
+    assert_eq!((list.items[1].name.as_str(), middle(list.items[1].rect)), ("Bluetooth", 80 + ROW as i32));
+    settings.open(&mut ui, Page::Wifi);
+    assert_eq!(middle(find(&mut ui, Role::Button, "Back").rect), 30);
     settings.open(&mut ui, Page::Bluetooth);
     let mut service = Controller::new(Fake::default());
     let description = describe_bluetooth(&mut service);

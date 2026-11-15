@@ -141,19 +141,9 @@ pub fn start(
     Some(Started { session, start, _mss_lease: mss_lease, _issuer: issuer, _backing: backing })
 }
 
-/// The Wi-Fi gate's last step: copy engines, HTC and WMI in their own watchdog window after mission mode, and a scan.
-/// `key` is an image's network key module (tools/wifi-key-image.py). Ok(()) once the session is closed; after a
-/// failure the copy engines may own retained buffers, so `retain` is called.
-pub fn wlan(started: Started, key: Option<Handle>, retain: fn() -> !) {
-    let result = match key {
-        Some(key) => sys::wlan_start_with_key(started.session, key),
-        None => sys::wlan_start(started.session),
-    };
-    println!("RMTFS WLAN start {result:?} elapsed_ns={}", sys::clock().saturating_sub(started.start));
-    match result {
-        Ok(_) => {
-            let _ = sys::close(started.session);
-        }
-        Err(_) => retain(),
-    }
+/// The Wi-Fi gate's end: WLFW brought WLAN to mission mode. The copy engines are the Wi-Fi owner's
+/// (user/qcom-wland), not this check's; the session is closed and the modem keeps running.
+pub fn finish(started: Started) {
+    println!("RMTFS WLFW mission mode elapsed_ns={}", sys::clock().saturating_sub(started.start));
+    let _ = sys::close(started.session);
 }
