@@ -197,7 +197,8 @@ fn serve_power(dcp: &mut Dcp, out: &mut Output, ch: Handle) {
         Kind::Dim if out.suspended.is_some() || out.dimmed.is_some() => Status::Done,
         Kind::Dim => {
             let level = out.level();
-            match out.relight(dcp, (level / 4).max(1)) {
+            // Never to black: the dimmest level the panel still shows (levels below it are off).
+            match out.relight(dcp, (level / 4).max(apple_dcp::brightness::DIMMEST)) {
                 Ok(()) => {
                     out.dimmed = Some(level);
                     println!("dcp: dimmed from backlight {level}");
@@ -243,6 +244,43 @@ fn wake(dcp: &mut Dcp, out: &mut Output) -> Result<()> {
         println!("dcp: display on after suspend");
     }
     result
+}
+
+/// Answer settingsd's brightness request, if one is waiting (apple_dcp::brightness). A set is shown at once, and
+/// lights a display dimmed for idle at the new value; while the display is off it is the value it comes back at,
+/// answered without waiting for a swap.
+fn serve_settings(dcp: &mut Dcp, out: &mut Output, ch: Handle) {
+    use apple_dcp::brightness::{self as protocol, Request};
+    let mut bytes = [0u8; protocol::REQUEST + 1];
+    let mut handles = [Handle(0); 1];
+    let Ok((n, nh)) = sys::channel_read(ch, &mut bytes, &mut handles, 0) else { return };
+    for &h in &handles[..nh] {
+        let _ = sys::close(h);
+    }
+    let status = match protocol::decode(&bytes[..n], nh) {
+        None => protocol::EINVAL,
+        Some(Request::Query) => protocol::DONE,
+        Some(Request::Set(percent)) => {
+            let level = protocol::level(percent);
+            if out.suspended.is_some() {
+                out.suspended = Some(level);
+                protocol::DONE
+            } else {
+                match out.relight(dcp, level) {
+                    Ok(()) => {
+                        out.dimmed = None;
+                        println!("dcp: brightness {percent}% (backlight {level})");
+                        protocol::DONE
+                    }
+                    Err(error) => {
+                        println!("dcp: brightness {percent}% failed: {error}");
+                        protocol::EIO
+                    }
+                }
+            }
+        }
+    };
+    let _ = sys::channel_write(ch, &protocol::reply(status, protocol::percent(out.chosen())), &[]);
 }
 
 /// Leave the running session to the next run: everything the DCP holds or uses goes over, untouched.
@@ -322,6 +360,7 @@ fn serve_forever(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, service: &Servi
     let mut channel = b.handle("scanout");
     let mut view = b.handle("view");
     let power = b.handle("power-participant");
+    let settings = b.handle("settings");
     let mut stopping = false;
     loop {
         out.pump(dcp)?;
@@ -339,6 +378,9 @@ fn serve_forever(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, service: &Servi
         }
         if let Some(ch) = power.filter(|_| !stopping) {
             serve_power(dcp, out, ch);
+        }
+        if let Some(ch) = settings.filter(|_| !stopping) {
+            serve_settings(dcp, out, ch);
         }
         if stopping {
             pause();
@@ -421,17 +463,28 @@ struct Output {
     dimmed: Option<u32>,
 }
 impl Output {
-    /// The backlight level (0 to backlight::MAX) the DCP last reported.
+    /// The backlight level (1 to backlight::MAX) the panel has now.
     fn level(&self) -> u32 {
         self.display.nits.map_or(apple_dcp::iomfb::backlight::MAX / 2, |nits| {
             (nits as u64 / self.display.scale.max(1)) as u32
         }).clamp(1, apple_dcp::iomfb::backlight::MAX)
     }
+    /// The user's level: the panel's, or the one it comes back at while dimmed for idle or off.
+    fn chosen(&self) -> u32 {
+        self.suspended.or(self.dimmed).unwrap_or_else(|| self.level())
+    }
     /// Set the backlight to `level` with a swap of what is shown: the window server's surface if it holds
     /// scanout, else the firmware's.
     fn relight(&mut self, dcp: &mut Dcp, level: u32) -> Result<()> {
         self.brightness = Some(apple_dcp::iomfb::backlight::dac(level));
-        if self.session.held() && self.surface.is_some() { self.present(dcp) } else { self.restore(dcp) }
+        let result = if self.session.held() && self.surface.is_some() { self.present(dcp) } else { self.restore(dcp) };
+        // The DCP reports its level once, at start (results/apple-m2/20261110-preflight/power-ab-e4ed3a921: none
+        // after a dim's swap), so keep the one this swap set where its report goes. The handoff carries it, so a
+        // restarted run (or an older build) starts from the user's level, not the firmware's.
+        if result.is_ok() {
+            self.display.nits = u32::try_from(level as u64 * self.display.scale.max(1)).ok();
+        }
+        result
     }
     fn surface(&mut self, dcp: &mut Dcp, b: &Bootstrap) -> Result<&Surface> {
         if self.surface.is_none() {

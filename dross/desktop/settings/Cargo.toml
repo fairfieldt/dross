@@ -3,17 +3,24 @@ name = "oscar-settings"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
-description = "Settings for the machine's shared services, one panel each; Bluetooth first"
+description = "Settings: a page for each thing the machine lets its user change"
 
 [features]
 # The program itself: native on dross, with the services it is given.
-app = ["dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native", "oscar-bluetooth-control/native"]
+app = [
+    "dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native", "oscar-bluetooth-control/native",
+    "oscar-settingsd/client", "oscar-wifi-control/native",
+]
 
 [dependencies]
 oscar-ui = { path = "../ui" }
 oscar-intl = { path = "../intl" }
 oscar-text = { path = "../text" }
 oscar-bluetooth-control = { path = "../../user/bluetooth-control" }
+oscar-wifi-control = { path = "../../user/wifi-control" }
+oscar-panels = { path = "../panels" }
+oscar-settingsd = { path = "../settingsd" }
+oscar-desktop = { path = "../core" }
 dross-rt = { path = "../../user/rt", default-features = false, optional = true }
 oscar-ui-native = { path = "../ui-native", optional = true }
 oscar-text-native = { path = "../text-native", optional = true }

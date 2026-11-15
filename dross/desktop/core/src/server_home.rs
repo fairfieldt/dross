@@ -57,13 +57,14 @@ pub(super) struct Shell {
     pub wifi: Option<Wifi>,
     pub battery: Option<Battery>,
     pub cutout: Cutout,
+    pub twelve_hour: bool,
     pub pressed: Option<Target>,
     /// A press that began on the status bar, which nothing hears the rest of.
     pub bar_down: bool,
 }
 impl Shell {
     pub fn status(&self, width: u32) -> StatusLayout {
-        StatusLayout::new(width, self.cutout, crate::canvas::char_w() as u32, self.wifi.is_some(), self.battery.map(|b| b.percent))
+        StatusLayout::new(width, self.cutout, crate::canvas::char_w() as u32, self.twelve_hour, self.wifi.is_some(), self.battery.map(|b| b.percent))
     }
 }
 
@@ -614,8 +615,8 @@ pub(super) fn paint_status(seat: &TextSeat, minute: Option<u64>, c: &mut impl Pa
     let layout = shell.status(c.bounds().w);
     bevel(c, layout.bar, Theme::PANEL, false);
     bevel(c, layout.time, Theme::FACE, true);
-    let time = minute.map(|m| alloc::format!("{:02}:{:02}", m / 60 % 24, m % 60));
-    c.text(layout.time.x + 7, layout.time.y + 3, time.as_deref().unwrap_or("--:--"), Theme::INK, layout.time);
+    let time = crate::status::clock_text(minute, shell.twelve_hour);
+    c.text(layout.time.x + 7, layout.time.y + 3, &time, Theme::INK, layout.time);
     if let (Some(r), Some(wifi)) = (layout.wifi, shell.wifi) {
         // Four steps, the tallest last. The ones the signal reaches are solid.
         let bars = match wifi {

@@ -168,7 +168,16 @@ impl Witness {
         } else {
             self.id_overflow += 1;
         }
-        match packet.message {
+        // A seat's relative motion (`SeatMotion`) is a pointer at the position it adds up to.
+        let message = match packet.message {
+            Message::SeatMotion { dx, dy, down } => {
+                let (x, y, _) = self.pointer.unwrap_or((0, 0, false));
+                Message::Input(Input::Pointer { x: x.saturating_add(dx), y: y.saturating_add(dy), down })
+            }
+            Message::SeatWheel { .. } => Message::Input(Input::Wheel { x: 0, y: 0, delta: 0 }),
+            message => message,
+        };
+        match message {
             Message::Input(Input::Pointer { x, y, down }) => {
                 self.pointer_packets += 1;
                 let first = self.pointer.is_none();
@@ -389,6 +398,19 @@ mod tests {
         assert_eq!(w.id_count, 1);
         assert_eq!(w.axis_min, [0, -100, 0, -200, 0, 0]);
     }
+    #[test]
+    fn a_seats_relative_motion_and_its_wheel_count_as_pointer_and_wheel() {
+        let mut w = Witness::default();
+        let mut seat = |message| w.packet(&Packet::new(0, 0, message).encode().unwrap(), 0).unwrap();
+        seat(Message::SeatMotion { dx: 0, dy: 0, down: false });
+        seat(Message::SeatMotion { dx: 4, dy: -2, down: false });
+        seat(Message::SeatMotion { dx: 0, dy: 0, down: true });
+        seat(Message::SeatMotion { dx: 0, dy: 0, down: false });
+        seat(Message::SeatWheel { delta: 1, trackpad: false });
+        assert_eq!(w.classes & (POINTER_MOTION | POINTER_DOWN | POINTER_UP), POINTER_MOTION | POINTER_DOWN | POINTER_UP);
+        assert_eq!((w.pointer_packets, w.wheel_packets), (4, 1));
+    }
+
     #[test]
     fn malformed_or_capability_packets_never_count_as_input() {
         let mut w = Witness::default();

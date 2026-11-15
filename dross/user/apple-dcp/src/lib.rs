@@ -3,6 +3,7 @@
 //! shared-memory access; nothing here maps memory or touches hardware.
 #![no_std]
 #![forbid(unsafe_code)]
+pub mod brightness;
 pub mod call;
 pub mod dict;
 pub mod iomfb;

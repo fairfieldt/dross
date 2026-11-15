@@ -108,6 +108,22 @@ impl Cutout {
     }
 }
 
+/// The clock's text for a minute of the day: `13:05`, or `1:05 PM` with a 12-hour clock, and `--:--` with no clock.
+pub fn clock_text(minute: Option<u64>, twelve_hour: bool) -> alloc::string::String {
+    let Some(minute) = minute else { return "--:--".into() };
+    let (hour, minute) = (minute / 60 % 24, minute % 60);
+    if twelve_hour {
+        let half = if hour < 12 { "AM" } else { "PM" };
+        alloc::format!("{}:{minute:02} {half}", (hour + 11) % 12 + 1)
+    } else {
+        alloc::format!("{hour:02}:{minute:02}")
+    }
+}
+/// The most letters `clock_text` makes.
+pub fn clock_chars(twelve_hour: bool) -> u32 {
+    if twelve_hour { 8 } else { 5 }
+}
+
 /// The least a status bar is high.
 pub const BAR_H: u32 = 32;
 /// What the bar keeps clear at each side, for a panel's rounded corners.
@@ -129,11 +145,11 @@ pub struct StatusLayout {
 }
 impl StatusLayout {
     /// `char_w` is the width of one letter of the shell's font. `percent` is the battery's, if it has one to show.
-    pub fn new(width: u32, cutout: Cutout, char_w: u32, wifi: bool, percent: Option<u8>) -> Self {
+    pub fn new(width: u32, cutout: Cutout, char_w: u32, twelve_hour: bool, wifi: bool, percent: Option<u8>) -> Self {
         let height = BAR_H.max(cutout.height);
         let bar = Rect::new(0, 0, width, height);
         let middle = |h: u32| (height.saturating_sub(h) / 2) as i32;
-        let time = Rect::new(SIDE as i32, middle(WELL_H), 5 * char_w + 14, WELL_H);
+        let time = Rect::new(SIDE as i32, middle(WELL_H), clock_chars(twelve_hour) * char_w + 14, WELL_H);
         let mut right = width.saturating_sub(SIDE) as i32;
         let battery = percent.map(|percent| {
             let digits = if percent >= 100 { 4 } else if percent >= 10 { 3 } else { 2 };
@@ -148,5 +164,39 @@ impl StatusLayout {
     /// Every part that draws something.
     pub fn parts(&self) -> impl Iterator<Item = Rect> {
         [Some(self.time), self.wifi, self.battery.map(|b| b.0), self.battery.map(|b| b.1)].into_iter().flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_twelve_hour_clock_says_am_and_pm() {
+        let at = |hour: u64, minute: u64| Some(hour * 60 + minute);
+        for (time, twelve, text) in [
+            (at(0, 0), true, "12:00 AM"),
+            (at(0, 5), true, "12:05 AM"),
+            (at(9, 30), true, "9:30 AM"),
+            (at(11, 59), true, "11:59 AM"),
+            (at(12, 0), true, "12:00 PM"),
+            (at(13, 5), true, "1:05 PM"),
+            (at(23, 59), true, "11:59 PM"),
+            (at(0, 0), false, "00:00"),
+            (at(13, 5), false, "13:05"),
+            (None, true, "--:--"),
+            (None, false, "--:--"),
+        ] {
+            assert_eq!(clock_text(time, twelve), text);
+            assert!(text.len() as u32 <= clock_chars(twelve));
+        }
+    }
+
+    #[test]
+    fn the_time_well_fits_a_twelve_hour_clock() {
+        let cutout = Cutout::default();
+        let well = |twelve| StatusLayout::new(400, cutout, 8, twelve, false, None).time;
+        assert_eq!(well(false).w, 5 * 8 + 14);
+        assert_eq!(well(true).w, 8 * 8 + 14);
     }
 }

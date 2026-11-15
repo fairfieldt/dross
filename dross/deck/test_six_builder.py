@@ -61,7 +61,9 @@ class SixBuilderTests(unittest.TestCase):
         self.assertIn('@/usr/share/fonts/fonts.pack=fonts-pack', line)
         programs = {name: b'\x7fELF' for name in desktop.app_catalog.platform('deck').programs}
         packed = desktop.desktop_graph.unpack(desktop.desktop_graph.launcher_packs('deck', programs)['launcher-programs.pack'])
-        self.assertEqual(set(packed), desktop.app_catalog.platform('deck').programs - {'oscar-tray'})
+        # Every program but the desktop parts init runs as services (the tray, settingsd): those aren't in the pack.
+        deck = desktop.app_catalog.platform('deck')
+        self.assertEqual(set(packed), deck.programs - {e.program for e in deck.entries if not e.listed})
         self.assertIn('grant/oscar-webb3/ca', line)
         self.assertNotIn('grant/oscar-six/files', line)
 

@@ -119,7 +119,16 @@ class Catalog(unittest.TestCase):
                 self.assertIn(row[2], ('native', 'linux'))
                 self.assertRegex(row[3], r'^\d+x\d+$')
                 self.assertTrue(row[4] == '-' or {w.split(':')[0] for w in row[4].split(',')} <= set(app_catalog.REACH), row)
-            self.assertNotIn(' oscar-tray ', app_catalog.apps_conf(name).decode())
+            for part in ('oscar-tray', 'oscar-settingsd'):
+                self.assertNotIn(f' {part} ', app_catalog.apps_conf(name).decode())
+
+    def test_settings_reaches_wifi_and_settingsd_and_only_desktop_parts_are_unlisted(self):
+        catalog = app_catalog.load()
+        self.assertEqual(catalog['apps']['settings']['reach'], ['bluetooth', 'wifi', 'settings'])
+        self.assertIs(catalog['apps']['settingsd']['listed'], False)
+        c = copy.deepcopy(catalog)
+        c['apps']['notepad']['listed'] = False
+        self.assertIn('notepad: only desktop parts are unlisted', app_catalog.validate(c))
 
     def test_quake_is_one_engine_with_recorded_stand_ins(self):
         for name in app_catalog.load()['platforms']:
