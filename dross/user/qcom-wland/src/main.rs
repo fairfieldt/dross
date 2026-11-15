@@ -134,10 +134,6 @@ mod native {
         }
     }
 
-    fn random(out: &mut [u8]) -> bool {
-        sys::random(out).is_ok()
-    }
-
     fn handle(b: &Bootstrap, name: &str) -> Option<OwnedHandle> {
         // SAFETY: the bootstrap's handle, used only through this owner.
         b.handle(name).map(|h| unsafe { OwnedHandle::from_raw(h) })
@@ -284,8 +280,8 @@ mod native {
         // SAFETY: `space` is leaked: the radio is its only user until a stop drops the radio and reads it again.
         let lent: &'static mut Space = unsafe { &mut *space };
         let started = match saved.as_deref() {
-            Some(words) => Radio::resume(mmio, lent, random, words),
-            None => Radio::start(mmio, lent, mac, random),
+            Some(words) => Radio::resume(mmio, lent, words),
+            None => Radio::start(mmio, lent, mac),
         };
         match started {
             Ok(radio) => controller.backend_mut().radio = Some(radio),

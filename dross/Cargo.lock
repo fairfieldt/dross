@@ -881,6 +881,7 @@ dependencies = [
  "oscar-ethernet",
  "oscar-wifi-control",
  "wcn3990",
+ "wifi-supplicant",
 ]
 
 [[package]]
@@ -1303,6 +1304,13 @@ name = "wcn3990"
 version = "0.1.0"
 dependencies = [
  "sha2",
+]
+
+[[package]]
+name = "wifi-supplicant"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
 ]
 
 [[package]]

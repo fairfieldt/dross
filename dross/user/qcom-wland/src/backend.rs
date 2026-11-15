@@ -11,11 +11,57 @@ use oscar_wifi_control::{
     profile::{Profile, ProfileId, Secret},
     service::Backend,
 };
+use alloc::boxed::Box;
 use wcn3990::{
     copy_engine::Registers,
+    ieee80211::RSN_PSK_CCMP,
     radio::{Dma, Radio, Stage},
-    station::{self, Protection, Seen},
+    station::{self, Auth, AuthStep, Protection, Seen},
 };
+use wifi_supplicant::{Host, Key, Session};
+
+/// The shared supplicant (driver/supplicant, unchanged hostap) as the station's `Auth`: its EAPOL frames go to the AP,
+/// its keys into the firmware. The firmware takes the pairwise key once, for both directions, after message 4.
+pub struct Supplicant(Session);
+struct Steps<'a>(&'a mut Vec<AuthStep>);
+impl Host for Steps<'_> {
+    fn send(&mut self, payload: &[u8]) -> bool {
+        self.0.push(AuthStep::Send(payload.to_vec()));
+        true
+    }
+    fn install_key(&mut self, which: Key, key: &[u8; 16], _sequence: &[u8]) -> bool {
+        match which {
+            Key::PairwiseNext => {}
+            Key::Pairwise => self.0.push(AuthStep::Key(None, *key)),
+            Key::Group(index) => self.0.push(AuthStep::Key(Some(index), *key)),
+        }
+        true
+    }
+}
+impl Supplicant {
+    /// For joining `seen` from `own` with `pmk`; None if the BSS's RSN element can't make a session.
+    pub fn new(own: [u8; 6], seen: &Seen, pmk: &[u8; 32]) -> Option<Self> {
+        let body = seen.beacon.as_ref()?.elements.rsn.as_ref()?;
+        let mut ap = alloc::vec![48, body.len() as u8];
+        ap.extend_from_slice(body);
+        Session::new(own, seen.bssid, &seen.ssid, pmk, &ap, &[], &RSN_PSK_CCMP).ok().map(Self)
+    }
+}
+impl Auth for Supplicant {
+    fn associated(&mut self, steps: &mut Vec<AuthStep>) -> bool {
+        self.0.associated(&mut Steps(steps)).is_ok()
+    }
+    fn eapol(&mut self, payload: &[u8], steps: &mut Vec<AuthStep>) -> bool {
+        // A frame hostap drops (a replay, a bad MIC) is not the end; giving up on the association is.
+        self.0.eapol(&mut Steps(steps), payload).is_ok() && self.0.disconnected().is_none()
+    }
+    fn poll(&mut self, steps: &mut Vec<AuthStep>) -> bool {
+        self.0.poll(&mut Steps(steps)).is_ok() && self.0.disconnected().is_none()
+    }
+    fn completed(&self) -> bool {
+        self.0.completed()
+    }
+}
 
 pub struct Wlan<R: Registers, D: Dma> {
     pub radio: Option<Radio<R, D>>,
@@ -65,7 +111,7 @@ pub fn target<'a>(results: &'a [Seen], profile: &Profile) -> Option<&'a Seen> {
 /// The PMK for a profile's network: derived from its passphrase (IEEE 802.11 J.4) when the join starts, never kept.
 pub fn pmk(profile: &Profile) -> Option<[u8; 32]> {
     match profile.secret()? {
-        Secret::Passphrase(p) => Some(wcn3990::wpa::psk_pmk(p, profile.ssid().as_bytes())),
+        Secret::Passphrase(p) => wifi_supplicant::derive_pmk(p, profile.ssid().as_bytes()),
         Secret::Pmk(k) => Some(*k),
     }
 }
@@ -96,8 +142,18 @@ impl<R: Registers, D: Dma> Wlan<R, D> {
     /// Start a join now, the radio being free: `profile` is the saved network `id`.
     pub fn start_join(&mut self, id: ProfileId, profile: &Profile, now: u64) -> Result<()> {
         let radio = self.ready_mut().ok_or(Error::Unavailable)?;
+        let own = radio.mac().ok_or(Error::Unavailable)?;
         let seen = target(radio.scan_results(), profile).cloned().ok_or(Error::Unavailable)?;
-        radio.join(seen, pmk(profile), now).map_err(|_| Error::BadState)?;
+        let auth: Option<Box<dyn Auth>> = match profile.secret() {
+            None => None,
+            Some(_) => {
+                let mut key = pmk(profile).ok_or(Error::BadState)?;
+                let session = Supplicant::new(own, &seen, &key);
+                key.fill(0);
+                Some(Box::new(session.ok_or(Error::Unsupported)?))
+            }
+        };
+        radio.join(seen, auth, now).map_err(|_| Error::BadState)?;
         self.joined = Some(id);
         self.pending = None;
         Ok(())
@@ -238,6 +294,40 @@ mod tests {
         let b = bss(&seen(b"home", -55, Protection::Wpa2Psk));
         assert_eq!((b.frequency_mhz, b.signal_dbm, b.security), (5180, -55, Security::Wpa2PersonalCcmp));
         assert_eq!(bss(&seen(b"x", -60, Protection::Other)).security, Security::OtherProtected);
+    }
+
+    unsafe extern "C" {
+        /// The authenticator's message 3, from the supplicant crate's host-only fixtures (unchanged hostap routines).
+        fn deck_rsn_fixture_m3(pmk: *const u8, own: *const u8, ap: *const u8, m2: *const u8, m2_len: usize, replay: u8, out: *mut u8, capacity: usize) -> i32;
+    }
+
+    #[test]
+    fn the_shared_supplicant_gives_the_station_message_4_then_one_pairwise_and_one_group_key() {
+        let (own, ap) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
+        let mut home = seen(b"IEEE", -40, Protection::Wpa2Psk);
+        home.bssid = ap;
+        home.beacon.as_mut().unwrap().elements.rsn = Some(RSN_PSK_CCMP[2..].to_vec());
+        let profile = Profile::wpa2_personal(b"IEEE", None, Secret::Passphrase(b"password")).unwrap();
+        let key = pmk(&profile).unwrap();
+        let mut auth = Supplicant::new(own, &home, &key).unwrap();
+        let mut steps = Vec::new();
+        assert!(auth.associated(&mut steps));
+        let mut m1 = [0u8; 99];
+        m1[..9].copy_from_slice(&[2, 3, 0, 95, 2, 0, 0x8a, 0, 16]);
+        m1[16] = 1;
+        m1[17..49].fill(0x42);
+        assert!(auth.eapol(&m1, &mut steps));
+        let Some(AuthStep::Send(m2)) = steps.pop() else { panic!("no message 2") };
+        assert!(steps.is_empty(), "nothing installed in the firmware before message 3");
+        let mut m3 = alloc::vec![0u8; 512];
+        let n = unsafe { deck_rsn_fixture_m3(key.as_ptr(), own.as_ptr(), ap.as_ptr(), m2.as_ptr(), m2.len(), 2, m3.as_mut_ptr(), m3.len()) };
+        assert!(n > 0 && !auth.completed());
+        assert!(auth.eapol(&m3[..n as usize], &mut steps));
+        assert!(auth.completed());
+        assert!(matches!(steps[0], AuthStep::Send(_)));
+        assert!(matches!(steps[1], AuthStep::Key(None, _)));
+        assert_eq!(steps[2], AuthStep::Key(Some(1), [0x77; 16]));
+        assert_eq!(steps.len(), 3);
     }
 
     #[test]

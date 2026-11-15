@@ -40,7 +40,8 @@ Implemented:
   WLAN_MODE mission. `snoc::regs` is the WCN3990 CE register map from hw.c/ce.c.
 
 After mission mode, `radio.rs` runs the copy engines (rings, HTC, WMI, HTT) and `station.rs` the station (scans,
-open and WPA2-PSK joins, Ethernet frames both ways, leaving) as pure state over two traits, the CE registers and
+open and WPA2-PSK joins, Ethernet frames both ways, leaving; the handshakes are the shared supplicant's,
+`driver/supplicant`, through the `Auth` trait) as pure state over two traits, the CE registers and
 device memory. The Wi-Fi owner `dross/user/qcom-wland` runs them in user space: it maps the WLAN block, binds the CE
 interrupts and makes the stream-0x40 SMMU domain from the kernel's grants once WLFW reports mission mode, serves
 `wifi/control` with the shared owner store, and carries frames to netd on OETH (netd does DHCP). On a stop it hands

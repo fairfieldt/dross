@@ -11,6 +11,7 @@ dross-abi = { path = "../../abi" }
 oscar-wifi-control = { path = "../wifi-control" }
 oscar-ethernet = { path = "../../unix/ethernet" }
 wcn3990 = { path = "../../../driver/wcn3990" }
+wifi-supplicant = { path = "../../../driver/supplicant" }
 
 [features]
 native = ["dross-rt/runtime", "oscar-wifi-control/native"]

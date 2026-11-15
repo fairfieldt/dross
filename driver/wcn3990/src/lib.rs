@@ -47,8 +47,6 @@ pub mod wmi_sta;
 pub mod station;
 pub mod radio;
 pub mod ieee80211;
-pub mod wpa;
-pub mod eapol;
 pub mod ath_regd;
 pub mod fifo;
 pub mod glink;

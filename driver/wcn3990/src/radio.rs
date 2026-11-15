@@ -90,7 +90,6 @@ pub struct Radio<R: Registers, D: Dma> {
     mac: Option<[u8; 6]>,
     freqs: Vec<u16>,
     random_mac: [u8; 6],
-    random: fn(&mut [u8]) -> bool,
     wmi_queue: VecDeque<(&'static str, Vec<u8>)>,
     htt_wait_until: u64,
     htt_version: bool,
@@ -110,7 +109,7 @@ pub struct Radio<R: Registers, D: Dma> {
 impl<R: Registers, D: Dma> Radio<R, D> {
     /// The rings, the HTT RX ring and the TX slots, then the copy engines started (ath10k_snoc_hif_power_up's tail
     /// and hif_start). The CE interrupts may fire from now on. `random_mac` is used if the firmware reports no address.
-    pub fn start(mut regs: R, mut dma: D, random_mac: [u8; 6], random: fn(&mut [u8]) -> bool) -> Result<Self> {
+    pub fn start(mut regs: R, mut dma: D, random_mac: [u8; 6]) -> Result<Self> {
         let mut ce = dma.alloc(CE_BYTES, true)?;
         let mut engine = Engine::new(CE_BYTES)?;
         engine.power_up(&mut regs, &mut ce)?;
@@ -120,14 +119,14 @@ impl<R: Registers, D: Dma> Radio<R, D> {
         let mut rx_ring = htt_rx::RxRing::new(0, HTT_RING, HTT_BUFFERS, HTT_RX_POSTED, HTT_BYTES)?;
         let fw_index = rx_ring.fill(&mut htt)?;
         let tx = dma.alloc(TX_BYTES, false)?;
-        let mut radio = Self::with(regs, dma, engine, ce, htt, tx, Htc::new()?, rx_ring, random_mac, random);
+        let mut radio = Self::with(regs, dma, engine, ce, htt, tx, Htc::new()?, rx_ring, random_mac);
         radio.fw_index = fw_index;
         radio.log.push_back(format!("wlan-ce: rings up; htt rx {} buffers", HTT_RX_POSTED));
         Ok(radio)
     }
     #[allow(clippy::too_many_arguments)]
     fn with(regs: R, dma: D, engine: Engine, ce: D::Buffer, htt: D::Buffer, tx: D::Buffer, htc: Htc, rx_ring: htt_rx::RxRing,
-            random_mac: [u8; 6], random: fn(&mut [u8]) -> bool) -> Self {
+            random_mac: [u8; 6]) -> Self {
         Self {
             regs,
             dma,
@@ -146,7 +145,6 @@ impl<R: Registers, D: Dma> Radio<R, D> {
             mac: None,
             freqs: Vec::new(),
             random_mac,
-            random,
             wmi_queue: VecDeque::new(),
             htt_wait_until: 0,
             htt_version: false,
@@ -191,7 +189,7 @@ impl<R: Registers, D: Dma> Radio<R, D> {
         self.join.is_none() && self.scan.is_none() && self.wmi_queue.is_empty() && self.tx_backlog.is_empty()
     }
     /// The radio a previous run `save`d, over the buffers it handed over: `dma` returns them in the order it made them.
-    pub fn resume(regs: R, mut dma: D, random: fn(&mut [u8]) -> bool, saved: &[u64]) -> Result<Self> {
+    pub fn resume(regs: R, mut dma: D, saved: &[u64]) -> Result<Self> {
         let mut words = saved.iter().copied();
         if words.next() != Some(SAVE_VERSION) {
             return Err(Error::Unsupported);
@@ -210,7 +208,7 @@ impl<R: Registers, D: Dma> Radio<R, D> {
         let freqs = (0..w()?.min(256)).map(|_| w().map(|f| f as u16)).collect::<Result<Vec<_>>>()?;
         let data_free = (0..w()?.min(DATA_SLOTS as u64)).map(|_| w().map(|i| i as u16)).collect::<Result<Vec<_>>>()?;
         let sizes = (0..w()?.min(64)).map(|_| w().map(|b| b as usize)).collect::<Result<Vec<_>>>()?;
-        let mut radio = Self::with(regs, dma, engine, ce, htt, tx, htc, rx_ring, mac, random);
+        let mut radio = Self::with(regs, dma, engine, ce, htt, tx, htc, rx_ring, mac);
         for bytes in sizes {
             let chunk = radio.dma.alloc(bytes, true)?;
             radio.chunks.push(chunk);
@@ -258,13 +256,13 @@ impl<R: Registers, D: Dma> Radio<R, D> {
     pub fn scan_results(&self) -> &[Seen] {
         &self.last_scan
     }
-    /// Join `target` (from `scan_results`); `pmk` for WPA2, None for an open network.
-    pub fn join(&mut self, target: Seen, pmk: Option<[u8; 32]>, now: u64) -> Result<()> {
+    /// Join `target` (from `scan_results`); `auth`, the network's supplicant, for WPA2, None for an open network.
+    pub fn join(&mut self, target: Seen, auth: Option<alloc::boxed::Box<dyn station::Auth>>, now: u64) -> Result<()> {
         let mac = self.mac.ok_or(Error::Busy)?;
         if self.stage != Stage::Ready || self.scan.is_some() || self.join.is_some() {
             return Err(Error::Busy);
         }
-        self.join = Some(Join::new(mac, target, pmk, self.random, now)?);
+        self.join = Some(Join::new(mac, target, auth, now)?);
         Ok(())
     }
     /// Leave the joined BSS, if any.
@@ -615,15 +613,11 @@ mod tests {
             Ok(Mem { iova, bytes: vec![0; bytes] })
         }
     }
-    fn random(out: &mut [u8]) -> bool {
-        out.fill(7);
-        true
-    }
 
     #[test]
     fn start_lays_out_rings_htt_and_tx_slots_and_waits_for_htc_ready() {
         let mut space = Space::default();
-        let mut radio = Radio::start(Regs::default(), &mut space, [2, 0, 0, 0, 0, 1], random).unwrap();
+        let mut radio = Radio::start(Regs::default(), &mut space, [2, 0, 0, 0, 0, 1]).unwrap();
         assert_eq!(radio.stage(), Stage::HtcReady);
         assert!(radio.poll(1).is_ok());
         // Nothing to scan or join on, and netd's frames are dropped until a port is open.
@@ -639,7 +633,7 @@ mod tests {
     #[test]
     fn a_saved_radio_resumes_over_the_same_buffers() {
         let mut space = Space::default();
-        let mut radio = Radio::start(Regs::default(), &mut space, [2, 0, 0, 0, 0, 1], random).unwrap();
+        let mut radio = Radio::start(Regs::default(), &mut space, [2, 0, 0, 0, 0, 1]).unwrap();
         assert_eq!(radio.save(), Err(Error::Busy), "not before WMI ready");
         // As after WMI ready and the HTT set-up, with host memory for the firmware and some frames in flight.
         (radio.service_seen, radio.ready_seen, radio.htt_setup_sent, radio.stage) = (true, true, true, Stage::Ready);
@@ -647,7 +641,7 @@ mod tests {
         let chunk = (&mut *radio.dma).alloc(3 * 4096, true).unwrap();
         radio.chunks.push(chunk);
         radio.data_free.retain(|&id| id != 3);
-        radio.join = Some(Join::new([2, 9, 8, 7, 6, 5], station_target(), None, random, 0).unwrap());
+        radio.join = Some(Join::new([2, 9, 8, 7, 6, 5], station_target(), None, 0).unwrap());
         assert_eq!(radio.save(), Err(Error::Busy), "not while joined");
         radio.join = None;
         let saved = radio.save().unwrap();
@@ -655,7 +649,7 @@ mod tests {
         // The next run's Dma hands back the same buffers in the same order.
         let asked = core::mem::take(&mut space.asked);
         let mut replay = Space::default();
-        let resumed = Radio::resume(Regs::default(), &mut replay, random, &saved).unwrap();
+        let resumed = Radio::resume(Regs::default(), &mut replay, &saved).unwrap();
         assert_eq!(resumed.stage(), Stage::Ready);
         assert_eq!(resumed.mac(), Some([2, 9, 8, 7, 6, 5]));
         assert_eq!((resumed.freqs.clone(), resumed.next_mgmt, resumed.fw_index), (vec![2412, 5180], 7, 2047));
@@ -663,7 +657,7 @@ mod tests {
         assert!(!resumed.data_free.contains(&3));
         drop(resumed);
         assert_eq!(replay.asked, asked);
-        assert!(Radio::resume(Regs::default(), &mut Space::default(), random, &saved[..saved.len() - 3]).is_err());
+        assert!(Radio::resume(Regs::default(), &mut Space::default(), &saved[..saved.len() - 3]).is_err());
     }
     fn station_target() -> Seen {
         use crate::ieee80211 as f;

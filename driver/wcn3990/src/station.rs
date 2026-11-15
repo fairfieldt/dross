@@ -1,10 +1,11 @@
 //! The station over WMI and HTT after WMI ready, in the order mac80211, wpa_supplicant and ath10k drive WCN3990 (Linux
 //! v6.12): the start-up commands (pdev parameters, channel list, regulatory domain, the STA vdev), passive scans, and
-//! joining one BSS: vdev start, peer create, open authentication, association, peer assoc and vdev up, the WPA2 4-way
-//! handshake over HTT data (`wpa`, `eapol`), keys and authorization; then Ethernet frames both ways, and leaving (deauth,
-//! vdev down, peer delete, vdev stop). Pure state: `radio.rs` moves the commands and frames. Moved out of the kernel's
-//! one-shot WLAN start-up (qcom_wlan_{scan,assoc}.rs, removed); DHCP is netd's. No key material is logged.
-use crate::{Error, Result, ath_regd, eapol, htt_rx, htt_tx, ieee80211 as f, wmi, wmi_scan as s, wmi_sta as t, wpa};
+//! joining one BSS: vdev start, peer create, open authentication, association, peer assoc and vdev up, the WPA2
+//! handshakes over HTT data (an `Auth`, the owner's supplicant: driver/supplicant, unchanged hostap), the keys it gives
+//! installed in the firmware, and authorization; then Ethernet frames both ways, and leaving (deauth, vdev down, peer
+//! delete, vdev stop). Pure state: `radio.rs` moves the commands and frames. Moved out of the kernel's one-shot WLAN
+//! start-up (qcom_wlan_{scan,assoc}.rs, removed); DHCP is netd's. No key material is logged.
+use crate::{Error, Result, ath_regd, htt_rx, htt_tx, ieee80211 as f, wmi, wmi_scan as s, wmi_sta as t};
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 
 /// ath10k picks the first free vdev, 0, for the first interface.
@@ -16,10 +17,10 @@ const REPLY_NS: u64 = 200_000_000;
 const TRIES: u32 = 3;
 /// Bound on vdev start response, peer map and authorize, and on leaving.
 const STEP_NS: u64 = 1_000_000_000;
-/// Waits for EAPOL messages 1 and 3 from the AP (its own retry period is ~1 s).
-const EAPOL_NS: u64 = 3_000_000_000;
-/// Each install-key completion (ath10k_install_key waits 3 s).
-const KEY_NS: u64 = 3_000_000_000;
+/// The 4-way handshake and its keys, from association to the last install-key completion (the AP retries its messages
+/// about once a second; ath10k_install_key waits 3 s for each key).
+const HANDSHAKE_NS: u64 = 8_000_000_000;
+const EAPOL_ETHERTYPE: u16 = 0x888e;
 /// A scan that has not completed by then has failed.
 const SCAN_NS: u64 = 20_000_000_000;
 const BSS_LIMIT: usize = 64;
@@ -33,6 +34,25 @@ pub enum Action {
     Mgmt(&'static str, Vec<u8>),
     /// A native-wifi data frame for HTT TX; Protected frames are encrypted by the firmware (htt_tx::no_encrypt).
     Data(&'static str, Vec<u8>),
+}
+
+/// What a supplicant asks of the station, in order.
+#[derive(Debug, Eq, PartialEq)]
+pub enum AuthStep {
+    /// An EAPOL frame (802.1X payload) for the AP.
+    Send(Vec<u8>),
+    /// Install the pairwise key (`None`) or a group key with its index, in the firmware.
+    Key(Option<u8>, [u8; 16]),
+}
+/// The host's side of WPA2-PSK for one join: the owner wraps the shared supplicant (driver/supplicant) in it. Each call
+/// appends what to do to `steps`, and returns false if the supplicant refused.
+pub trait Auth {
+    fn associated(&mut self, steps: &mut Vec<AuthStep>) -> bool;
+    fn eapol(&mut self, payload: &[u8], steps: &mut Vec<AuthStep>) -> bool;
+    /// Timers that are due.
+    fn poll(&mut self, steps: &mut Vec<AuthStep>) -> bool;
+    /// The handshake has finished: every key it gives has been asked for.
+    fn completed(&self) -> bool;
 }
 
 pub fn mac_text(m: [u8; 6]) -> String {
@@ -190,10 +210,7 @@ enum State {
     PeerMap,
     Auth,
     Assoc,
-    Msg1,
-    Msg3,
-    KeyPairwise,
-    KeyGroup,
+    Handshake,
     Authorize,
     Up,
     Leaving,
@@ -210,29 +227,20 @@ pub enum Link {
     Down,
 }
 
-struct FourWay {
-    ptk: wpa::Ptk,
-    anonce: [u8; 32],
-    snonce: [u8; 32],
-    replay: [u8; 8],
-    version: u8,
-    gtk: Option<eapol::Gtk>,
-}
-
 /// Joining one BSS and, once joined, its link: from vdev start to an open port, then Ethernet frames, then leaving.
 pub struct Join {
     mac: [u8; 6],
     bssid: [u8; 6],
     target: Seen,
     beacon: f::Beacon,
-    pmk: Option<[u8; 32]>,
+    auth: Option<alloc::boxed::Box<dyn Auth>>,
+    /// Install-key commands not yet completed.
+    keys_pending: u32,
     state: State,
     since: u64,
     tries: u32,
     actions: VecDeque<Action>,
     aid: u16,
-    way: Option<FourWay>,
-    random: fn(&mut [u8]) -> bool,
     /// What exists on the firmware's side, for leaving: the vdev started, the peer, the vdev up.
     started: bool,
     peer: bool,
@@ -244,11 +252,10 @@ pub struct Join {
     pub dropped: u32,
 }
 impl Join {
-    /// `pmk`: the network's WPA2 PMK (wpa::psk_pmk from the saved passphrase), or None for an open network. `random`
-    /// fills SNonces.
-    pub fn new(mac: [u8; 6], target: Seen, pmk: Option<[u8; 32]>, random: fn(&mut [u8]) -> bool, now: u64) -> Result<Self> {
+    /// `auth`: the network's supplicant for a WPA2 network, None for an open one.
+    pub fn new(mac: [u8; 6], target: Seen, auth: Option<alloc::boxed::Box<dyn Auth>>, now: u64) -> Result<Self> {
         let beacon = target.beacon.clone().ok_or(Error::Missing)?;
-        match (target.protection, pmk.is_some()) {
+        match (target.protection, auth.is_some()) {
             (Protection::Open, false) | (Protection::Wpa2Psk, true) => {}
             _ => return Err(Error::Unsupported),
         }
@@ -289,14 +296,13 @@ impl Join {
             bssid: target.bssid,
             target,
             beacon,
-            pmk,
+            auth,
+            keys_pending: 0,
             state: State::VdevStart,
             since: now,
             tries: 0,
             actions,
             aid: 0,
-            way: None,
-            random,
             started: false,
             peer: false,
             up: false,
@@ -315,7 +321,7 @@ impl Join {
     pub fn link(&self) -> Link {
         match self.state {
             State::VdevStart | State::PeerMap | State::Auth | State::Assoc => Link::Associating,
-            State::Msg1 | State::Msg3 | State::KeyPairwise | State::KeyGroup | State::Authorize => Link::Authenticating,
+            State::Handshake | State::Authorize => Link::Authenticating,
             State::Up => Link::Up,
             State::Leaving => Link::Leaving,
             State::Down => Link::Down,
@@ -333,7 +339,8 @@ impl Join {
         if let Some(why) = why {
             self.log.push(format!("wlan-join: leaving: {why}"));
         }
-        self.way = None;
+        // The supplicant's state goes with the association; its keys with the peer.
+        self.auth = None;
         if self.aid != 0 {
             self.actions.push_back(Action::Mgmt("deauth", f::deauth(self.bssid, self.mac, f::REASON_DEAUTH_LEAVING)));
         }
@@ -368,7 +375,7 @@ impl Join {
         dst.copy_from_slice(&ethernet[..6]);
         let ethertype = u16::from_be_bytes([ethernet[12], ethernet[13]]);
         let mut frame = htt_tx::llc_frame(self.bssid, self.mac, dst, ethertype, &ethernet[ETHERNET_HEADER..]);
-        if self.pmk.is_some() {
+        if self.target.protection == Protection::Wpa2Psk {
             // mac80211 marks frames it hands to hardware crypto Protected; the firmware adds the CCMP header and MIC.
             frame[1] |= 0x40;
         }
@@ -388,7 +395,7 @@ impl Join {
             self.dropped += 1;
             return None;
         };
-        if l.ethertype == eapol::ETHERTYPE {
+        if l.ethertype == EAPOL_ETHERTYPE {
             let payload = l.payload.to_vec();
             self.eapol(&payload, now);
             return None;
@@ -509,7 +516,7 @@ impl Join {
         let mut rates = e.rates.clone().unwrap_or_default();
         rates.extend_from_slice(e.ext_rates.as_deref().unwrap_or(&[]));
         let band_2ghz = self.target.channel <= 14;
-        let wpa2 = self.pmk.is_some();
+        let wpa2 = self.auth.is_some();
         let pa = t::PeerAssoc {
             vdev: VDEV,
             mac: self.bssid,
@@ -532,9 +539,39 @@ impl Join {
         self.actions.push_back(Action::Wmi("sta ps off", wmi::command(t::cmd::STA_POWERSAVE_MODE, &t::sta_ps_mode(VDEV, t::sta_ps::MODE_DISABLED))));
         self.since = now;
         if wpa2 {
-            self.state = State::Msg1;
+            self.state = State::Handshake;
+            self.supplicant(now, |auth, steps| auth.associated(steps));
         } else {
             self.authorize(now);
+        }
+    }
+    /// One call into the supplicant, then what it asked for: EAPOL frames to the AP, keys into the firmware.
+    fn supplicant(&mut self, now: u64, call: impl FnOnce(&mut dyn Auth, &mut Vec<AuthStep>) -> bool) {
+        let Some(auth) = self.auth.as_mut() else { return };
+        let mut steps = Vec::new();
+        let accepted = call(auth.as_mut(), &mut steps);
+        for step in steps {
+            match step {
+                AuthStep::Send(payload) => {
+                    self.actions.push_back(Action::Data("eapol", htt_tx::eapol_frame(self.bssid, self.mac, &payload)));
+                }
+                AuthStep::Key(index, key) => {
+                    let (index, kind, name) = match index {
+                        None => (0, t::KEY_PAIRWISE, "key pairwise"),
+                        Some(i) => (u32::from(i), t::KEY_GROUP, "key group"),
+                    };
+                    match t::install_key(VDEV, self.bssid, index, kind, &key) {
+                        Ok(cmd) => {
+                            self.actions.push_back(Action::Wmi(name, wmi::command(t::cmd::VDEV_INSTALL_KEY, &cmd)));
+                            self.keys_pending += 1;
+                        }
+                        Err(_) => return self.fail("a key the firmware can't take", now),
+                    }
+                }
+            }
+        }
+        if !accepted && self.state == State::Handshake {
+            self.fail("the handshake was refused (wrong passphrase?)", now);
         }
     }
     fn authorize(&mut self, now: u64) {
@@ -545,101 +582,20 @@ impl Join {
         self.state = State::Authorize;
         self.since = now;
     }
-    /// An EAPOL frame from the AP.
-    fn eapol(&mut self, bytes: &[u8], now: u64) {
-        let Ok(k) = eapol::parse(bytes) else { return };
-        let info = k.key_info;
-        let ack = info & eapol::KEY_INFO_ACK != 0;
-        let mic = info & eapol::KEY_INFO_MIC != 0;
-        let pairwise = info & eapol::KEY_INFO_PAIRWISE != 0;
-        if info & eapol::KEY_INFO_VERSION_MASK != eapol::KEY_INFO_VERSION_HMAC_SHA1_AES || !pairwise || !ack {
-            return;
-        }
-        match (self.state, mic) {
-            (State::Msg1 | State::Msg3, false) => self.message_1(&k, now),
-            (State::Msg3, true) => self.message_3(bytes, &k, now),
-            _ => {}
+    /// An EAPOL frame from the AP: the 4-way handshake, and later group-key handshakes.
+    fn eapol(&mut self, payload: &[u8], now: u64) {
+        if matches!(self.state, State::Handshake | State::Authorize | State::Up) {
+            self.supplicant(now, |auth, steps| auth.eapol(payload, steps));
         }
     }
-    fn message_1(&mut self, k: &eapol::KeyFrame, now: u64) {
-        let Some(pmk) = self.pmk else { return };
-        // wpa_supplicant keeps its SNonce while the ANonce is unchanged.
-        let snonce = match self.way.as_ref() {
-            Some(w) if w.anonce == k.nonce => w.snonce,
-            _ => {
-                let mut n = [0u8; 32];
-                if !(self.random)(&mut n) {
-                    return self.fail("no entropy for the SNonce", now);
-                }
-                n
-            }
-        };
-        let ptk = wpa::ptk(&pmk, self.bssid, self.mac, &k.nonce, &snonce);
-        let msg2 = eapol::message_2(k.protocol_version, k.replay, &snonce, &f::RSN_PSK_CCMP, &ptk.kck);
-        self.way = Some(FourWay { ptk, anonce: k.nonce, snonce, replay: k.replay, version: k.protocol_version, gtk: None });
-        self.actions.push_back(Action::Data("eapol msg2", htt_tx::eapol_frame(self.bssid, self.mac, &msg2)));
-        self.state = State::Msg3;
-        self.since = now;
-    }
-    fn message_3(&mut self, bytes: &[u8], k: &eapol::KeyFrame, now: u64) {
-        // Taken while checked: a failure drops (and zeroes) the PTK.
-        let Some(mut w) = self.way.take() else { return };
-        let needed = eapol::KEY_INFO_INSTALL | eapol::KEY_INFO_ENCRYPTED_KEY_DATA | eapol::KEY_INFO_SECURE;
-        if k.key_info & needed != needed {
-            self.way = Some(w);
-            return;
-        }
-        if !eapol::verify_mic(&w.ptk.kck, bytes) {
-            return self.fail("wrong passphrase (message 3 MIC)", now);
-        }
-        if k.replay <= w.replay || k.nonce != w.anonce {
-            return self.fail("message 3 replay or ANonce", now);
-        }
-        let Ok((rsn, gtk)) = eapol::message_3_key_data(&w.ptk.kek, k) else {
-            return self.fail("message 3 key data", now);
-        };
-        let beacon_rsn = self.beacon.elements.rsn.as_deref().unwrap_or(&[]);
-        let rsn_body = if rsn.first() == Some(&0x30) { &rsn[2.min(rsn.len())..] } else { &rsn[..] };
-        if rsn_body != beacon_rsn {
-            return self.fail("message 3 RSN element differs from the beacon", now);
-        }
-        if gtk.key.len() != 16 {
-            return self.fail("group key length", now);
-        }
-        let msg4 = eapol::message_4(w.version, k.replay, &w.ptk.kck);
-        self.actions.push_back(Action::Data("eapol msg4", htt_tx::eapol_frame(self.bssid, self.mac, &msg4)));
-        w.replay = k.replay;
-        w.gtk = Some(gtk);
-        // wpa_supplicant_process_3_of_4 installs the PTK right after sending message 4, without waiting for its TX
-        // status; message 4 carries NO_ENCRYPT, so the new key cannot apply to it.
-        match t::install_key(VDEV, self.bssid, 0, t::KEY_PAIRWISE, &w.ptk.tk) {
-            Ok(cmd) => {
-                self.actions.push_back(Action::Wmi("key pairwise", wmi::command(t::cmd::VDEV_INSTALL_KEY, &cmd)));
-                self.state = State::KeyPairwise;
-                self.since = now;
-                self.way = Some(w);
-            }
-            Err(_) => self.fail("pairwise key", now),
-        }
-    }
+    /// VDEV_INSTALL_KEY_COMPLETE: once the handshake has finished and its keys are in, the port opens.
     fn key_installed(&mut self, now: u64) {
-        match self.state {
-            State::KeyPairwise => {
-                let Some(gtk) = self.way.as_ref().and_then(|w| w.gtk.as_ref()) else { return };
-                match t::install_key(VDEV, self.bssid, u32::from(gtk.key_id), t::KEY_GROUP, &gtk.key) {
-                    Ok(cmd) => {
-                        self.actions.push_back(Action::Wmi("key group", wmi::command(t::cmd::VDEV_INSTALL_KEY, &cmd)));
-                        self.state = State::KeyGroup;
-                        self.since = now;
-                    }
-                    Err(_) => self.fail("group key", now),
-                }
-            }
-            State::KeyGroup => {
-                self.way = None;
-                self.authorize(now);
-            }
-            _ => {}
+        self.keys_pending = self.keys_pending.saturating_sub(1);
+        self.ready_to_authorize(now);
+    }
+    fn ready_to_authorize(&mut self, now: u64) {
+        if self.state == State::Handshake && self.keys_pending == 0 && self.auth.as_ref().is_some_and(|a| a.completed()) {
+            self.authorize(now);
         }
     }
     /// Timeouts and retries (ieee80211_sta_work's auth/assoc timers).
@@ -658,9 +614,11 @@ impl Join {
                     self.send_assoc(now);
                 }
             }
-            State::Msg1 if waited > EAPOL_NS => self.fail("no EAPOL message 1", now),
-            State::Msg3 if waited > EAPOL_NS => self.fail("no EAPOL message 3 (wrong passphrase?)", now),
-            State::KeyPairwise | State::KeyGroup if waited > KEY_NS => self.fail("no install key completion", now),
+            State::Handshake if waited > HANDSHAKE_NS => self.fail("the handshake didn't finish (wrong passphrase?)", now),
+            State::Handshake | State::Up => {
+                self.supplicant(now, |auth, steps| auth.poll(steps));
+                self.ready_to_authorize(now);
+            }
             State::Authorize if waited > STEP_NS => self.fail("authorize not sent", now),
             State::Leaving if now.saturating_sub(self.leave_since) > STEP_NS => {
                 self.log.push(String::from("wlan-join: no vdev stopped event; down anyway"));
@@ -675,16 +633,38 @@ impl Join {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{eapol::*, wpa::{aes_key_wrap, psk_pmk}};
-    use alloc::vec;
+    use alloc::{boxed::Box, vec};
 
     const AP: [u8; 6] = [0x02, 0, 0, 0, 0x0a, 0x01];
     const US: [u8; 6] = [0x02, 0, 0, 0, 0x0b, 0x02];
-    const ANONCE: [u8; 32] = [0x11; 32];
 
-    fn random(out: &mut [u8]) -> bool {
-        out.fill(0x22);
-        true
+    /// A supplicant's side scripted: message 1 answers with 2; message 3 with 4 and both keys; "bad" is refused.
+    #[derive(Default)]
+    struct Script {
+        done: bool,
+    }
+    impl Auth for Script {
+        fn associated(&mut self, _: &mut Vec<AuthStep>) -> bool {
+            true
+        }
+        fn eapol(&mut self, payload: &[u8], steps: &mut Vec<AuthStep>) -> bool {
+            match payload {
+                b"m1" => steps.push(AuthStep::Send(b"m2".to_vec())),
+                b"m3" => {
+                    steps.extend([AuthStep::Send(b"m4".to_vec()), AuthStep::Key(None, [1; 16]), AuthStep::Key(Some(1), [2; 16])]);
+                    self.done = true;
+                }
+                b"rekey" => steps.extend([AuthStep::Send(b"g2".to_vec()), AuthStep::Key(Some(2), [3; 16])]),
+                _ => return false,
+            }
+            true
+        }
+        fn poll(&mut self, _: &mut Vec<AuthStep>) -> bool {
+            true
+        }
+        fn completed(&self) -> bool {
+            self.done
+        }
     }
     fn seen(protection: Protection) -> Seen {
         let rsn = (protection == Protection::Wpa2Psk).then(|| f::RSN_PSK_CCMP[2..].to_vec());
@@ -693,7 +673,7 @@ mod tests {
         let beacon = f::Beacon { bssid: AP, beacon_interval: 100, capability, elements };
         Seen { bssid: AP, ssid: b"home".to_vec(), channel: 6, rssi: -50, protection, beacon: Some(beacon) }
     }
-    fn wmi_names(j: &mut Join) -> Vec<&'static str> {
+    fn names(j: &mut Join) -> Vec<&'static str> {
         let mut names = Vec::new();
         while let Some(a) = j.next_action() {
             names.push(match a {
@@ -702,75 +682,80 @@ mod tests {
         }
         names
     }
-    /// As the AP: message 1, and message 3 with the GTK, under the PTK `pmk` gives with the station's SNonce.
-    fn ap_messages(pmk: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
-        let msg1 = build(2, 2 | KEY_INFO_PAIRWISE | KEY_INFO_ACK, 16, [0, 0, 0, 0, 0, 0, 0, 1], &ANONCE, &[]);
-        let auth = crate::wpa::ptk(pmk, AP, US, &ANONCE, &[0x22; 32]);
-        let mut plain = f::RSN_PSK_CCMP.to_vec();
-        plain.extend_from_slice(&[EID_VENDOR, 6 + 16, 0x00, 0x0f, 0xac, KDE_GTK, 1, 0]);
-        plain.extend_from_slice(&[0x5a; 16]);
-        plain.push(EID_VENDOR);
-        while plain.len() % 8 != 0 {
-            plain.push(0);
-        }
-        let wrapped = aes_key_wrap(&auth.kek, &plain).unwrap();
-        let info = 2 | KEY_INFO_PAIRWISE | KEY_INFO_INSTALL | KEY_INFO_ACK | KEY_INFO_MIC | KEY_INFO_SECURE | KEY_INFO_ENCRYPTED_KEY_DATA;
-        (msg1, sign(&auth.kck, build(2, info, 16, [0, 0, 0, 0, 0, 0, 0, 2], &ANONCE, &wrapped)))
+    /// An EAPOL frame from the AP, native wifi FromDS, as HTT delivers it.
+    fn from_ap(payload: &[u8]) -> Vec<u8> {
+        let mut rx = vec![0x08, 0x02, 0, 0];
+        rx.extend_from_slice(&US);
+        rx.extend_from_slice(&AP);
+        rx.extend_from_slice(&AP);
+        rx.extend_from_slice(&[0, 0, 0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        rx.extend_from_slice(payload);
+        rx
+    }
+    fn associated(j: &mut Join) {
+        (j.state, j.started, j.peer) = (State::Assoc, true, true);
+        names(j);
+        j.reply(f::Reply::Assoc { reassoc: false, capability: 0x11, status: 0, aid: 1 }, 1);
     }
 
     #[test]
-    fn a_join_needs_the_key_its_network_takes() {
-        let pmk = Some([1; 32]);
-        assert!(Join::new(US, seen(Protection::Open), pmk, random, 0).is_err());
-        assert!(Join::new(US, seen(Protection::Wpa2Psk), None, random, 0).is_err());
-        assert!(Join::new(US, seen(Protection::Other), pmk, random, 0).is_err());
-        let mut j = Join::new(US, seen(Protection::Wpa2Psk), pmk, random, 0).unwrap();
-        assert_eq!(wmi_names(&mut j).last(), Some(&"vdev start"));
+    fn a_join_needs_the_supplicant_its_network_takes() {
+        let auth = || Some(Box::new(Script::default()) as Box<dyn Auth>);
+        assert!(Join::new(US, seen(Protection::Open), auth(), 0).is_err());
+        assert!(Join::new(US, seen(Protection::Wpa2Psk), None, 0).is_err());
+        assert!(Join::new(US, seen(Protection::Other), auth(), 0).is_err());
+        let mut j = Join::new(US, seen(Protection::Wpa2Psk), auth(), 0).unwrap();
+        assert_eq!(names(&mut j).last(), Some(&"vdev start"));
         assert_eq!(j.link(), Link::Associating);
     }
 
     #[test]
-    fn the_four_way_handshake_from_the_saved_passphrase_opens_the_port() {
-        // A public test passphrase (IEEE 802.11-2020 J.4), derived at join time as the owner does.
-        let pmk = psk_pmk(b"ThisIsAPassword", b"home");
-        let mut j = Join::new(US, seen(Protection::Wpa2Psk), Some(pmk), random, 0).unwrap();
-        (j.state, j.started, j.peer, j.up, j.aid) = (State::Msg1, true, true, true, 1);
-        wmi_names(&mut j);
-        let (msg1, msg3) = ap_messages(&pmk);
-        j.eapol(&msg1, 1);
-        let Some(Action::Data("eapol msg2", frame)) = j.next_action() else { panic!("no message 2") };
-        let auth = crate::wpa::ptk(&pmk, AP, US, &ANONCE, &[0x22; 32]);
-        assert!(verify_mic(&auth.kck, htt_tx::eapol_payload(&frame).unwrap()));
-        j.eapol(&msg3, 2);
-        assert_eq!(wmi_names(&mut j), ["eapol msg4", "key pairwise"]);
-        j.key_installed(3);
-        assert_eq!(wmi_names(&mut j), ["key group"]);
-        j.key_installed(4);
-        assert_eq!(wmi_names(&mut j), ["authorize"]);
+    fn the_supplicants_frames_go_to_the_ap_and_its_keys_into_the_firmware_before_the_port_opens() {
+        let mut j = Join::new(US, seen(Protection::Wpa2Psk), Some(Box::new(Script::default())), 0).unwrap();
+        associated(&mut j);
+        assert_eq!(names(&mut j), ["peer assoc", "vdev up", "peer dummy_var", "sta ps off"]);
         assert_eq!(j.link(), Link::Authenticating);
-        j.wmi_sent("authorize", 5);
+        assert_eq!(j.data_rx(&from_ap(b"m1"), None, 2), None);
+        let Some(Action::Data("eapol", frame)) = j.next_action() else { panic!("no message 2") };
+        assert_eq!(htt_tx::eapol_payload(&frame), Some(&b"m2"[..]));
+        j.data_rx(&from_ap(b"m3"), None, 3);
+        assert_eq!(names(&mut j), ["eapol", "key pairwise", "key group"]);
+        j.wmi_event(t::event::VDEV_INSTALL_KEY_COMPLETE, &[], 4);
+        assert_eq!(j.link(), Link::Authenticating, "one key still being installed");
+        j.wmi_event(t::event::VDEV_INSTALL_KEY_COMPLETE, &[], 5);
+        assert_eq!(names(&mut j), ["authorize"]);
+        j.wmi_sent("authorize", 6);
+        assert_eq!(j.link(), Link::Up);
+        // A group rekey while up: its frame and key, and the port stays open.
+        j.data_rx(&from_ap(b"rekey"), None, 7);
+        assert_eq!(names(&mut j), ["eapol", "key group"]);
         assert_eq!(j.link(), Link::Up);
     }
 
     #[test]
-    fn a_wrong_passphrase_leaves_and_says_why() {
-        let pmk = psk_pmk(b"ThisIsAPassword", b"home");
-        let mut j = Join::new(US, seen(Protection::Wpa2Psk), Some(psk_pmk(b"not the password", b"home")), random, 0).unwrap();
-        (j.state, j.started, j.peer, j.up, j.aid) = (State::Msg1, true, true, true, 1);
-        wmi_names(&mut j);
-        let (msg1, msg3) = ap_messages(&pmk);
-        j.eapol(&msg1, 1);
-        j.eapol(&msg3, 2);
-        assert_eq!(j.failure, Some("wrong passphrase (message 3 MIC)"));
-        assert_eq!(wmi_names(&mut j), ["eapol msg2", "deauth", "vdev down", "peer delete", "vdev stop"]);
+    fn a_refused_handshake_leaves_and_says_why() {
+        let mut j = Join::new(US, seen(Protection::Wpa2Psk), Some(Box::new(Script::default())), 0).unwrap();
+        associated(&mut j);
+        names(&mut j);
+        j.data_rx(&from_ap(b"bad"), None, 2);
+        assert_eq!(j.failure, Some("the handshake was refused (wrong passphrase?)"));
+        assert_eq!(names(&mut j), ["deauth", "vdev down", "peer delete", "vdev stop"]);
         assert_eq!(j.link(), Link::Leaving);
         j.wmi_event(t::event::VDEV_STOPPED, &[], 3);
         assert_eq!(j.link(), Link::Down);
     }
 
     #[test]
+    fn a_handshake_that_never_finishes_ends_the_join() {
+        let mut j = Join::new(US, seen(Protection::Wpa2Psk), Some(Box::new(Script::default())), 0).unwrap();
+        associated(&mut j);
+        j.poll(1 + HANDSHAKE_NS + 1);
+        assert_eq!(j.link(), Link::Leaving);
+    }
+
+    #[test]
     fn ethernet_frames_both_ways_once_the_port_is_open() {
-        let mut j = Join::new(US, seen(Protection::Wpa2Psk), Some([1; 32]), random, 0).unwrap();
+        let mut j = Join::new(US, seen(Protection::Wpa2Psk), Some(Box::new(Script::default())), 0).unwrap();
         let mut ethernet = vec![0xff; 6];
         ethernet.extend_from_slice(&US);
         ethernet.extend_from_slice(&0x0800u16.to_be_bytes());
@@ -783,7 +768,6 @@ mod tests {
         assert_eq!(frame[4..10], AP);
         assert_eq!(frame[16..22], [0xff; 6]);
         assert_eq!(frame[24..32], [0xaa, 0xaa, 0x03, 0, 0, 0, 0x08, 0x00]);
-        // From the AP (FromDS: addr1 us, addr2 BSSID, addr3 the sender), native wifi as the firmware decaps it.
         let mut rx = vec![0x08, 0x02, 0, 0];
         rx.extend_from_slice(&US);
         rx.extend_from_slice(&AP);
@@ -799,11 +783,11 @@ mod tests {
 
     #[test]
     fn an_open_network_is_authorized_after_association_without_a_handshake() {
-        let mut j = Join::new(US, seen(Protection::Open), None, random, 0).unwrap();
+        let mut j = Join::new(US, seen(Protection::Open), None, 0).unwrap();
         (j.state, j.started, j.peer) = (State::Assoc, true, true);
-        wmi_names(&mut j);
+        names(&mut j);
         j.reply(f::Reply::Assoc { reassoc: false, capability: 1, status: 0, aid: 3 }, 1);
-        assert_eq!(wmi_names(&mut j), ["peer assoc", "vdev up", "peer dummy_var", "sta ps off", "authorize"]);
+        assert_eq!(names(&mut j), ["peer assoc", "vdev up", "peer dummy_var", "sta ps off", "authorize"]);
         j.wmi_sent("authorize", 2);
         assert_eq!(j.link(), Link::Up);
         let mut ethernet = vec![0xff; 6];
@@ -812,6 +796,6 @@ mod tests {
         assert_eq!(j.data_tx(&ethernet).unwrap()[1], 0x01, "not Protected");
         j.reply(f::Reply::Deauth { reason: 3 }, 3);
         assert_eq!(j.failure, Some("dropped by the AP"));
-        assert_eq!(wmi_names(&mut j), ["vdev down", "peer delete", "vdev stop"], "no deauth back to an AP that left");
+        assert_eq!(names(&mut j), ["vdev down", "peer delete", "vdev stop"], "no deauth back to an AP that left");
     }
 }
