@@ -209,12 +209,39 @@ pub fn user_line(name: &str, text: &[u8]) {
         if pending.dropped != 0 || !pending.push(us, line.as_bytes()) {
             pending.dropped += 1;
         }
-        pending.oldest_us().is_some_and(|at| us.saturating_sub(at) >= STALE_US)
+        let stale = pending.oldest_us().is_some_and(|at| us.saturating_sub(at) >= STALE_US);
+        stale.then_some(pending.tail)
     };
-    if stale {
-        drain(usize::MAX);
+    if let Some(through) = stale {
+        write_through(through);
     }
 }
+
+/// A `LOG` that finds the queue stale writes it out as far as its own line, as a slow console makes a program wait,
+/// but `STALE_SLICES` at a time with the CPU's other threads let run between. Holding the CPU for all of it starved
+/// them for as long as the UART took, seconds after a goroutine dump: unixd's readiness monitor among them, so a TUN
+/// packet sat unread and MagicDNS lookups timed out (results/net-tun-unixd/dns-miss: "cpu10 rescheduled 1952.9 ms after
+/// its timer", last system call LOG). Gives up after `WAIT_MS`, as `wait_written` does, so a stuck console can't hold
+/// the caller.
+fn write_through(target: u64) {
+    const WAIT_MS: u64 = 1000;
+    let end = crate::time::now_ns().saturating_add(WAIT_MS * 1_000_000);
+    loop {
+        // Not waiting for the console: another CPU's kernel line holds it, interrupts off, for as long as it writes the
+        // whole queue, and this CPU's threads would wait that long too. This one yields instead and tries again. Only
+        // here: with the idle loop's slices skipping too, the x86 NMI selftest's kernel line took 48 ms to write two
+        // queued lines, its CPU's program stood still, and the test failed (results/kernel-log-drain/nmi-everywhere).
+        drain_with(STALE_SLICES, false);
+        let done = PENDING.lock().head >= target && !PARTIAL.load(core::sync::atomic::Ordering::Relaxed);
+        // Only a program's thread switches here: the idle loop finishing a line keeps to its own slices.
+        if done || crate::time::now_ns() > end || crate::sched::try_current_process().is_none() {
+            return;
+        }
+        crate::sched::request_resched();
+        crate::sched::preempt_point();
+    }
+}
+const STALE_SLICES: usize = 50;
 
 struct Cursor<'a> {
     buf: &'a mut [u8],
@@ -279,13 +306,20 @@ fn write_out(budget: Option<u64>, write: Piece) -> bool {
 
 /// Writes queued program lines to the console for up to `slices` of `SLICE_US`, taking interrupts between them.
 pub fn drain(slices: usize) {
+    drain_with(slices, true);
+}
+/// As `drain`, but unless `wait`, stops at once if another CPU holds the console. False if it did.
+fn drain_with(slices: usize, wait: bool) -> bool {
     let budget = crate::time::ns_to_ticks(SLICE_US * 1000).max(1);
     for _ in 0..slices {
-        if !crate::log::console(&mut |write| write_out(Some(budget), write)) {
-            return;
+        match crate::log::console(wait, &mut |write| write_out(Some(budget), write)) {
+            Some(true) => {}
+            Some(false) => return true,
+            None => return false,
         }
         crate::sched::preemption_window();
     }
+    true
 }
 
 pub fn pending() -> bool {

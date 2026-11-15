@@ -83,10 +83,13 @@ fn line(w: &mut Serial, args: fmt::Arguments) {
 
 /// Queued program lines, which `f` writes in pieces through the writer it is given, all under one hold of the
 /// serial port and screen.
-pub fn console(f: &mut dyn FnMut(crate::log_ring::Piece) -> bool) -> bool {
+/// Unless `wait`, says None, writing nothing, while another CPU holds the port: a kernel line writes the whole queue
+/// before itself, for as long as the UART takes, and a program's `LOG` spinning here with interrupts off waited that
+/// long too, its CPU's threads with it (results/net-tun-unixd/dns-miss).
+pub fn console(wait: bool, f: &mut dyn FnMut(crate::log_ring::Piece) -> bool) -> Option<bool> {
     x86_64::instructions::interrupts::without_interrupts(|| {
-        let mut s = SERIAL.lock();
-        f(&mut |us, text, start, end| piece(&mut s, us, text, start, end))
+        let mut s = if wait { SERIAL.lock() } else { SERIAL.try_lock()? };
+        Some(f(&mut |us, text, start, end| piece(&mut s, us, text, start, end)))
     })
 }
 
