@@ -11,7 +11,9 @@
 //!   with the clocks off can hang the bus (as USB's windows, qcom_power::authorize_mmio).
 //! - `hardware/qcom-tlmm-gpioN` for the five pins in `PINS`, one page each, read and write: the bus pins (49, 50),
 //!   VIO enable (88), reset (99) and attention (125).
-//! - `resource/qcom-touch-irq`: SE12's interrupt, `IRQ`, configured level-triggered as the tree says.
+//! - `resource/qcom-touch-irq`: the sensor's attention line (GPIO125, level low), a pin of the TLMM summary interrupt
+//!   that qcom_tlmm_irq.rs delivers through IRQ_BIND (`ATTENTION_SOURCE`). The driver sets the pin's trigger; the
+//!   kernel turns it on at bind, off while a fire waits for the ack, and off at the last close.
 //!
 //! Every grant duplicates, so init can give each run of the service its own, and the lease follows the grant
 //! (qcom_power::FOLLOWS_GRANT): a new run takes it over once the last holder has stopped, power as it was. The
@@ -33,8 +35,11 @@ pub(super) const SE: (u64, u64) = (0xa90000, 0x4000);
 const KERNEL_OWNED: [(u64, u64); 2] = [(0x118000, 4096), (0xac0000, 0x6000)];
 /// The sensor's pins and their TLMM pages: R11 pinctrl-sdm845-v2 (the handed tree's compatible), tile + 0x1000 * pin.
 pub(super) const PINS: [(u8, u64); 5] = [(49, 0x3931000), (50, 0x3932000), (88, 0x3558000), (99, 0x3963000), (125, 0x357d000)];
-/// SE12's interrupt: SPI 357.
-pub(super) const IRQ: u32 = 389;
+/// SE12's own interrupt (SPI 357): checked against the tree; the driver polls its transfers instead.
+const SE_IRQ: u32 = 389;
+/// The attention pin and its interrupt source in the TLMM cascade.
+pub(super) const ATTENTION: u8 = 125;
+pub(super) const ATTENTION_SOURCE: u32 = super::qcom_tlmm_irq::PIN_SOURCE_BASE + ATTENTION as u32;
 const PINCTRL_COMPATIBLE: &str = "qcom,sdm845-pinctrl-v2";
 
 static ADMITTED: Mutex<bool> = Mutex::new(false);
@@ -93,7 +98,7 @@ fn admit<'b, 'a>(tree: &'b fdt::Fdt<'a>) -> Result<fdt::node::FdtNode<'b, 'a>, E
         || !cells(&gcc, "reg", &[0x100000, 0x1f0000])
         || !compatible(&se, "qcom,i2c-geni")
         || !cells(&se, "reg", &[0xa90000, 0x4000])
-        || !cells(&se, "interrupts", &[0, IRQ - 32, 0])
+        || !cells(&se, "interrupts", &[0, SE_IRQ - 32, 0])
         || !property(&se, "clock-names", b"se-clk\0m-ahb\0s-ahb\0")
         || !cells(&se, "clocks", &[gcc_id, 100, gcc_id, 110, gcc_id, 111])
         || !cells(&se, "qcom,wrapper-core", &[wrap_id])
@@ -210,7 +215,7 @@ fn windows() -> impl Iterator<Item = (u64, u64)> {
 /// Metadata admission; on success the caller publishes the grants. Configures the interrupt's trigger from the tree.
 pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     let se = admit(tree)?;
-    if super::devices::interrupt_of(&se) != Some(IRQ) {
+    if super::devices::interrupt_of(&se) != Some(SE_IRQ) {
         return Err(Error::NotSupported);
     }
     let mut admitted = ADMITTED.lock();

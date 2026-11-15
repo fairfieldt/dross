@@ -208,11 +208,19 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             // registers (mapped only under that lease), its interrupt and the sensor's five pins, read and write.
             match super::qcom_power::register_optional_touch(fdt) {
                 Ok(())=>{
-                    use super::qcom_touch_power::{IRQ,PINS,SE};
+                    use super::qcom_touch_power::{ATTENTION,ATTENTION_SOURCE,PINS,SE};
                     power_authority(&mut description,&mut grants,"qcom-touch-power",super::qcom_power::TOUCH);
                     physical(&mut description,&mut grants,"qcom-touch-se",SE.0,SE.1);
-                    description.push_str(&format!("@resource/qcom-touch-irq\nqcom-touch-irq-source {IRQ}\n"));
-                    grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::Irq,base:IRQ as u64,size:1}))));
+                    // The attention line, a pin of the TLMM summary interrupt the kernel now holds as a cascade
+                    // (qcom_tlmm_irq.rs); phone-buttonsd's bind of the summary keeps its slider pins.
+                    let attention=PINS.iter().find(|(pin,_)|*pin==ATTENTION).map(|&(pin,page)|(pin,page));
+                    match attention.map(|pin|super::qcom_tlmm_irq::register(&[pin])) {
+                        Some(Ok(()))=>{
+                            description.push_str(&format!("@resource/qcom-touch-irq\nqcom-touch-irq-source {ATTENTION_SOURCE}\n"));
+                            grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::Irq,base:ATTENTION_SOURCE as u64,size:1}))));
+                        },
+                        other=>crate::println!("qcom-touch: no attention interrupt {:?}",other.map(|r|r.err())),
+                    }
                     for (pin,page) in PINS {
                         super::devices::delegate_mmio_window(page,4096);
                         description.push_str(&format!("@hardware/qcom-tlmm-gpio{pin}\n"));

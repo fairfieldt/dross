@@ -228,6 +228,33 @@ pub fn enable_kernel_irq(source: u32) -> Result<(), Error> {
     enable(source, true);
     Ok(())
 }
+/// The parent line of a cascaded controller the kernel keeps (qcom_tlmm_irq.rs): reserved here so no plain binding
+/// can take it, level-triggered, routed to the boot CPU, and off until its controller turns it on.
+pub fn cascade_route(source: u32) -> Result<(), Error> {
+    if source < FIRST_SPI || source as usize >= SOURCES_MAX || dist() == 0 {
+        return Err(Error::InvalidArgs);
+    }
+    let target = crate::cpu::get(0).ok_or(Error::NotFound)?;
+    let mut sources = SOURCES.lock();
+    if sources[source as usize].is_some() {
+        return Err(Error::Busy);
+    }
+    sources[source as usize] = Some(Binding {
+        notification: Arc::new(Notification::new()?),
+        bits: 0,
+        masked: true,
+        poll_only: true,
+    });
+    drop(sources);
+    enable(source, false);
+    configure(source, false);
+    let affinity = target.hw_id as u64;
+    io::write64(dist() + GICD_IROUTER + (source - FIRST_SPI) as u64 * 8, (affinity & 0xff_ffff) | (affinity >> 24) << 32);
+    Ok(())
+}
+pub fn cascade_line(source: u32, on: bool) {
+    enable(source, on);
+}
 /// Actual continuously masked source custody for a kernel polling driver.
 /// Unlike Interrupt, this type has no ACK/unmask/Drop-unbind operation.
 /// A failed post-reservation transition deliberately keeps SOURCES occupied.
@@ -435,6 +462,13 @@ pub fn dispatch() {
             crate::memory::fixture::timer_irq(entry_ns);
             eoi(id);
             crate::sched::timer_interrupt();
+        } else if crate::board::qcom_tlmm_irq::owns(id as u32) {
+            // A cascaded controller: masked while it finds which pins fired; it says whether to unmask now.
+            enable(id as u32, false);
+            eoi(id);
+            if crate::board::qcom_tlmm_irq::fire() {
+                enable(id as u32, true);
+            }
         } else if crate::iommu::owns_irq(id as u32) {
             // The backend records its context fault and retains DMA backing.
             // Keep a faulting source masked; never hand it to a user ACK path.
