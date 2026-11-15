@@ -319,8 +319,7 @@ fn grow_event(
     Ok(())
 }
 fn job_events(engine: &mut Engine<'_>, job: &mut Job) -> Result<(), Error> {
-    // The owner pumps the firmware's events once a pass (owner_step) before its connections poll their jobs; every
-    // job poll pumping them again made each pass cost more with each job in flight.
+    drain(engine)?;
     // Shader soft-fault auxiliary bits never complete a target by themselves:
     // a target is seen by a later event on its slot, then proven by its stamp.
     if let Some(run) = job.running.as_mut() {
