@@ -204,6 +204,7 @@ pub const SEAT_GAMEPAD: u32 = 25;
 pub const SEAT_SEAT_KEY: u32 = 40;
 pub const SEAT_SEAT_MOTION: u32 = 50;
 pub const SEAT_SEAT_WHEEL: u32 = 51;
+pub const SEAT_SEAT_RESET: u32 = 52;
 pub const SEAT_TOUCH_FRAME: u32 = 105;
 pub const SEAT_TOUCH: u32 = 106;
 pub const PROTOCOL_OETH: u32 = 0x4854454f;

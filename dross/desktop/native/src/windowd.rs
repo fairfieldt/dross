@@ -5,7 +5,7 @@ use dross_rt::{Error, Handle, bootstrap::Bootstrap, sync::Mutex, sys};
 use oscar_desktop::{
     canvas::{Canvas, Rect},
     protocol::{Fault, Input, Key, KeyState, MAX_CLIPBOARD, MAX_PACKET, MAX_SURFACES, Message, Packet},
-    seat::{KeyRepeat, NotInput, SeatPointer},
+    seat::{KeyRepeat, NotInput, Reset, SeatPointer, SeatWriters},
     server::{Client, Delivery, MAX_WINDOWS, Server, home_apps},
     settings::{self, Refused, Setting},
     status::{Battery, Cutout, Report, StatusSource, Wifi},
@@ -696,12 +696,73 @@ impl SeatInput {
     }
 }
 
+/// Says that a seat writer started a run, and what that let go of.
+fn report_reset(reset: Reset) {
+    dross_rt::println!(
+        "windowd: seat writer {:08x} run {}: released {} held",
+        reset.writer,
+        reset.run,
+        reset.released
+    );
+}
+
+/// Why the seat stopped being read.
+enum SeatEnd {
+    /// No writer is left, nor init holding it for the next run: what they held is released, and the server goes on.
+    Closed(usize),
+    /// What isn't input: the seat's owner is broken, and so is this server.
+    Malformed,
+}
+
+/// Reads what's waiting on the seat and hands it on as input, each writer's new run first as releases of what its
+/// earlier runs held. `deadline` as `read` takes it. Ok once nothing is waiting, or after `batch` packets.
+fn read_seat(
+    input: Handle,
+    bytes: &mut [u8],
+    deadline: u64,
+    batch: usize,
+    writers: &mut SeatWriters,
+    pointer: &mut dyn FnMut(Message) -> Result<Option<Input>, NotInput>,
+    deliver: &mut dyn FnMut(Input),
+) -> Result<(), SeatEnd> {
+    for _ in 0..batch {
+        let n = match read(input, bytes, deadline) {
+            Ok(n) => n,
+            Err(e) if idle(e) => return Ok(()),
+            Err(Error::PeerClosed) => {
+                let released = writers.close(|m| {
+                    if let Ok(Some(input)) = pointer(m) {
+                        deliver(input)
+                    }
+                });
+                return Err(SeatEnd::Closed(released));
+            }
+            Err(_) => return Err(SeatEnd::Malformed),
+        };
+        let packet = Packet::decode(&bytes[..n]).map_err(|_| SeatEnd::Malformed)?;
+        let mut malformed = false;
+        let reset = writers.take(packet, |m| match pointer(m) {
+            Ok(Some(input)) => deliver(input),
+            Ok(None) => {}
+            Err(NotInput) => malformed = true,
+        });
+        if let Some(reset) = reset {
+            report_reset(reset);
+        }
+        if malformed {
+            return Err(SeatEnd::Malformed);
+        }
+    }
+    Ok(())
+}
+
 /// Seat input read on its own thread, for a display with a hardware cursor. The
 /// pointer reaches the display without waiting for a frame; everything goes on to
 /// the main loop in order through this queue.
 struct SeatThread {
     queue: Mutex<VecDeque<Input>>,
-    closed: AtomicBool,
+    /// The seat sent what isn't input.
+    failed: AtomicBool,
     cursor: Handle,
     shape: AtomicU32,
     /// The pointer's place, and the speed and scroll direction the main loop sets.
@@ -711,7 +772,7 @@ impl SeatThread {
     fn start(input: Handle, cursor: Handle, notify: Handle, width: u32, height: u32) -> Arc<Self> {
         let thread = Arc::new(Self {
             queue: Mutex::new(VecDeque::new()),
-            closed: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             cursor,
             shape: AtomicU32::new(0),
             pointer: Mutex::new(SeatPointer::new(width, height)),
@@ -719,23 +780,35 @@ impl SeatThread {
         let seat = thread.clone();
         spawn_thread(Box::new(move || {
             let mut bytes = vec![0; MAX_PACKET];
+            let mut writers = SeatWriters::default();
+            let mut deliver = |event: Input| {
+                if let Input::Pointer { x, y, .. } = event {
+                    seat.move_cursor((x, y));
+                }
+                seat.queue.lock().push_back(event);
+                let _ = sys::notify_signal(notify, 1);
+            };
             // The pointer starts in the middle, so that a wheel before any move finds the right window.
-            let mut event = Some(seat.pointer.lock().place());
-            loop {
-                if let Some(event) = event {
-                    if let Input::Pointer { x, y, .. } = event {
-                        seat.move_cursor((x, y));
-                    }
-                    seat.queue.lock().push_back(event);
+            let place = seat.pointer.lock().place();
+            deliver(place);
+            let mut pointer = |m| seat.pointer.lock().input(m);
+            let end = loop {
+                if let Err(end) =
+                    read_seat(input, &mut bytes, dross_rt::FOREVER, 1, &mut writers, &mut pointer, &mut deliver)
+                {
+                    break end;
+                }
+            };
+            match end {
+                SeatEnd::Closed(released) => {
+                    dross_rt::println!("windowd: the seat closed; released {released} held; going on without it");
+                    let _ = sys::close(input);
+                }
+                SeatEnd::Malformed => {
+                    seat.failed.store(true, Ordering::Release);
                     let _ = sys::notify_signal(notify, 1);
                 }
-                let Ok(n) = read(input, &mut bytes, dross_rt::FOREVER) else { break };
-                let Ok(packet) = Packet::decode(&bytes[..n]) else { break };
-                let Ok(next) = seat.pointer.lock().input(packet.message) else { break };
-                event = next;
             }
-            seat.closed.store(true, Ordering::Release);
-            let _ = sys::notify_signal(notify, 1);
         }));
         thread
     }
@@ -1190,6 +1263,9 @@ fn run_common(
     let mut presented = false;
     let mut bytes = vec![0; MAX_PACKET];
     let mut seat = SeatInput::default();
+    // The seat's writers apart, so that one starting again lets go of what it held (without a seat thread).
+    let mut writers = SeatWriters::default();
+    let mut seat_open = true;
     // The power coordinator's channel for the display's idle policy: "used" when input arrives, at most once a second.
     let activity = b.handle("activity");
     let mut activity_sent = 0u64;
@@ -1202,7 +1278,8 @@ fn run_common(
         // Pointer motion between button changes merges into the newest position, so a slow
         // frame can't leave the pointer trailing behind a queue of old reports.
         if let Some(thread) = &seat_thread {
-            if thread.closed.load(Ordering::Acquire) {
+            if thread.failed.load(Ordering::Acquire) {
+                dross_rt::println!("windowd: the seat sent what isn't input; ending");
                 return 1;
             }
             for _ in 0..SEAT_BATCH {
@@ -1216,29 +1293,25 @@ fn run_common(
                 }
                 report_activity(activity, &mut activity_sent);
             }
-        } else {
-            for _ in 0..SEAT_BATCH {
-                match read(input, &mut bytes, 0) {
-                    Ok(n) => match Packet::decode(&bytes[..n]).map_err(|_| NotInput).and_then(|p| pointer.input(p.message)) {
-                        Ok(input) => {
-                            if let Some(input) = input.filter(|input| repeat.observe(input, sys::clock())) {
-                                seat.push(scale_input(input, scale), |input| {
-                                    queue(&mut connections, server.input(input))
-                                });
-                            }
-                            report_activity(activity, &mut activity_sent);
-                        }
-                        Err(NotInput) => {
-                            dross_rt::println!("windowd: the seat sent what isn't input; ending");
-                            return 1;
-                        }
-                    },
-                    Err(e) if idle(e) => break,
-                    Err(error) => {
-                        // Whoever owns the seat owns this server's life: it must hold the channel open.
-                        dross_rt::println!("windowd: seat {error:?}; ending");
-                        return 1;
-                    }
+        } else if seat_open {
+            let mut deliver = |input: Input| {
+                if repeat.observe(&input, sys::clock()) {
+                    seat.push(scale_input(input, scale), |input| queue(&mut connections, server.input(input)));
+                }
+                report_activity(activity, &mut activity_sent);
+            };
+            let read = read_seat(input, &mut bytes, 0, SEAT_BATCH, &mut writers, &mut |m| pointer.input(m), &mut deliver);
+            match read {
+                Ok(()) => {}
+                // Init holds the seat open while a writer restarts, so this is the last of them gone.
+                Err(SeatEnd::Closed(released)) => {
+                    dross_rt::println!("windowd: the seat closed; released {released} held; going on without it");
+                    let _ = sys::close(input);
+                    seat_open = false;
+                }
+                Err(SeatEnd::Malformed) => {
+                    dross_rt::println!("windowd: the seat sent what isn't input; ending");
+                    return 1;
                 }
             }
         }

@@ -37,6 +37,7 @@ fn message(record: seat::Record) -> Message {
             }
             Message::Input(Input::TouchFrame { device: f.device, time: f.time, count: f.count, contacts, cancel: f.cancel })
         }
+        seat::Record::SeatReset => Message::SeatReset,
     }
 }
 
@@ -60,6 +61,7 @@ fn records() -> Vec<seat::Record> {
         SeatMotion { dx: 0, dy: 0, down: true },
         SeatWheel { delta: -1, trackpad: true },
         SeatWheel { delta: 120, trackpad: false },
+        SeatReset,
     ];
     for usage in [0u8, 1, 3, 4, 0x39, 0xdf, 0xe0, 0xe7, 0xe8, 0xff] {
         for s in [Press, Repeat, Release] {
@@ -109,5 +111,19 @@ fn same_bytes_as_the_window_server() {
             None => refused += 1,
         }
     }
-    assert!(sent >= 29 && refused >= 24, "{sent} sent, {refused} refused");
+    assert!(sent >= 30 && refused >= 24, "{sent} sent, {refused} refused");
+}
+
+#[test]
+fn a_writers_records_carry_its_id_and_run_as_the_window_servers_header() {
+    let writer = seat::writer_id("usbd");
+    for record in records() {
+        let ours = record.encode_from(writer, 4);
+        let theirs = Packet::new(4, writer, message(record)).encode().ok();
+        assert_eq!(ours, theirs, "{record:?}");
+        if let Some(bytes) = ours {
+            let packet = Packet::decode(&bytes).unwrap();
+            assert_eq!((packet.window, packet.serial), (writer, 4), "{record:?}");
+        }
+    }
 }
