@@ -94,13 +94,13 @@ after the image was built runs, whatever commit it came from. Nothing is deleted
 
 From `tools/app_catalog.py table`. The platforms are `cargo xtask image`'s: `deck` (Steam Deck), `indite` (Mac Pro
 6,1), `five` (HiFive Unmatched), `aarch64` (QEMU virt and the OnePlus 6T), `hallow` (M2 MacBook Air); and `phone`, the
-OnePlus touch shell (`phone/shell_image.py`, `aarch64/phone.py`), which carries native programs only until the phone has
-a root to ship to. A cell says how the
-app runs there: as a Dross program (`native`) or a Linux program (`linux`).
+OnePlus touch shell (`phone/shell_image.py`, `aarch64/phone.py`), whose image carries native programs only: its Linux
+root and Linux programs, the browser and Python are on its disk (the catalog's `disk`, put there by `tools/ship.py
+--missing`). A cell says how the app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 
 | App | deck | indite | five | aarch64 | hallow | phone |
 | --- | --- | --- | --- | --- | --- | --- |
-| Terminal (`oscar-term`) | linux | linux | linux | linux | linux | no |
+| Terminal (`oscar-term`) | linux | linux | linux | linux | linux | linux |
 | Notepad (`oscar-notepad`) | native | native | native | native | native | native |
 | Scrawl (`oscar-scrawl`) | native | native | native | native | native | native |
 | Recorder (`oscar-recorder`) | native | native | native | native | native | native |
@@ -109,12 +109,12 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Lichess (`oscar-lichess`) | native | native | native | native | native | native |
 | webb3 (`oscar-webb3`) | native | native | native | native | native | native |
 | Rag (`oscar-rag`) | native | native | native | native | native | native |
-| Python (`oscar-python`) | native | native | native | native | native | no |
+| Python (`oscar-python`) | native | native | native | native | native | native |
 | Every Control (`oscar-controls`) | native | native | native | native | native | native |
 | GPS (`oscar-gps`) | native | native | native | native | native | native |
 | Settings (`oscar-settings`) | native | native | native | native | native | native |
 | Camera (`oscar-camera-view`) | native | native | native | native | native | native |
-| Doom (`oscar-doom`) | linux | linux | linux | linux | linux | no |
+| Doom (`oscar-doom`) | linux | linux | linux | linux | linux | linux |
 | Quake (`oscar-quake`) | native | native | no | no | native | no |
 | Browser (`oscar-browser-window`) | native | native | no | native | native | native |
 | Tray (`oscar-tray`) | native | native | no | native | native | no |

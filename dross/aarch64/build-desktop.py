@@ -121,16 +121,11 @@ def main():
         programs[name] = {'bytes': path.stat().st_size,
                           'sha256': hashlib.file_digest(path.open('rb'), 'sha256').hexdigest()}
     rootfs = out / 'rootfs.tar'
-    # The catalog's command-line tools (curl, iperf3, ping...), in place of any the base root has at those places.
-    tools = app_catalog.tool_root(args.platform)
-    replaced = set(tools[0]) | set(tools[1])
     with tarfile.open(rootfs, 'w', format=tarfile.PAX_FORMAT) as archive:
-        with tarfile.open(unix / 'rootfs.tar') as base:
-            profile_loader = base.extractfile('lib/ld-musl-aarch64.so.1').read()
-            for member in base:
-                if member.name.removeprefix('./') not in replaced:
-                    archive.addfile(member, base.extractfile(member) if member.isfile() else None)
-        app_catalog.add_tools(archive, args.platform, tools)
+        # The desktop's Linux root, the same on every platform (desktop_graph.linux_root): the Unix side's base root,
+        # the catalog's command-line tools, the shell's and SSH's scripts, logd, initctl and settings, /oscar, and the
+        # apps' data. Then what is this platform's.
+        profile_loader = desktop_graph.linux_root(archive, args.platform, 'aarch64', out)
         # Tailscale in /usr/bin, as on x86: /oscar is the programs folder.
         for program, path in tailnet.items():
             archive.add(path, arcname='usr/bin/' + program)
@@ -138,35 +133,16 @@ def main():
         entry = tarfile.TarInfo('etc/tailscale.sh')
         entry.size, entry.mode = len(script), 0o755
         archive.addfile(entry, io.BytesIO(script))
-        # tools/ship.py's side of the machine: the programs folder on the data disk at /oscar, and what this is.
-        link = tarfile.TarInfo('oscar')
-        link.type, link.linkname, link.mode = tarfile.SYMTYPE, '/disk' + desktop_graph.PROGRAMS_ROOT, 0o777
-        archive.addfile(link)
+        # What this is, for tools/ship.py.
         identity = desktop_graph.record(args.platform, inputs)
         entry = tarfile.TarInfo('etc/dross-platform')
         entry.size, entry.mode = len(identity), 0o644
         archive.addfile(entry, io.BytesIO(identity))
-        # The shell's `open APP`: the user's session starts it (desktop/oscar/open.sh, unixd's /dev/open/APP).
-        archive.add(ROOT / 'desktop/oscar/open.sh', arcname='usr/bin/open')
-        # SSH whenever the network can take it, started before the disk is waited for (desktop_graph).
-        archive.add(ROOT / 'desktop/oscar/sshd-loop.sh', arcname='etc/sshd-loop.sh')
-        archive.add(ROOT / 'desktop/oscar/booted-ok.sh', arcname='etc/booted-ok.sh')
-        archive.add(ROOT / 'desktop/oscar/close.sh', arcname='usr/bin/close')
-        for name, path in desktop_graph.unix_tools('aarch64', out).items():
-            archive.add(path, arcname=name)
         state = tarfile.TarInfo('var/lib/tailscale')
         state.type = tarfile.SYMTYPE
         state.linkname = desktop_graph.tailscale_state(args.platform)
         state.mode = 0o777
         archive.addfile(state)
-        # The apps' data for a data disk no builder filled, which init copies into the user's files.
-        for path, data in desktop_graph.user_data(args.platform).items():
-            entry = tarfile.TarInfo(path)
-            entry.mode, entry.size = 0o644, len(data)
-            archive.addfile(entry, io.BytesIO(data))
-        # Freedoom's notices; the IWAD itself is in the user's Doom folder (desktop_graph.DOOM_IWAD).
-        for name in ['COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
-            archive.add(ROOT / 'desktop/target/freedoom' / name, arcname='usr/share/licenses/freedoom/' + name)
         # The fonts, once: one pack the resource service, the launcher and the tray are given; and the resource
         # service's other files, the CA roots and the word list.
         for path, data in [(desktop_graph.FONTS_PACK, desktop_graph.fonts_pack()),
@@ -181,12 +157,6 @@ def main():
                 for member in git:
                     archive.addfile(member, git.extractfile(member) if member.isfile() else None)
             archive.add(out / 'git/manifest.json', arcname='usr/share/licenses/git/APK-SOURCES.json')
-        for name in ['libc.so', 'libc.musl-aarch64.so.1']:
-            alias = tarfile.TarInfo('lib/' + name)
-            alias.type = tarfile.SYMTYPE
-            alias.linkname = '/lib/ld-musl-aarch64.so.1'
-            alias.mode = 0o777
-            archive.addfile(alias)
         if (mesa / 'SOURCES').exists():
             archive.add(mesa / 'SOURCES', arcname='usr/share/licenses/mesa/SOURCES')
         if tools_manifest:

@@ -28,10 +28,11 @@ is shipped or saved survives restarts.
 --probe SESSION_MS builds the test image instead: the strict probe watchdog, fed only while a host drives the
 bus, and a reboot at the end of the session.
 
-Home lists the native programs of the one program table (desktop/tools/ship.py), the same as any other
-machine's: until the phone has a root to ship programs to, the image carries them. Those that want a disk or a
-network start without one. The browser is the exception (the catalog's `disk`): too big for the boot partition with
-the rest, it goes on the disk with ship.py --missing, and Home lists it from then on (the image carries its assets). The clock
+Home lists the catalog's apps, the same as any other machine's. The image carries the native programs; those that want
+a disk or a network start without one. What the catalog's `disk` names goes on the disk with ship.py --missing instead,
+and Home lists it from then on: the browser and Python, too big for the boot partition with the rest, and the Linux
+root (at /disk/linux, linked into the image's root at each boot) with the Linux programs, Terminal and Doom. The image
+carries the browser's assets. The clock
 is the image's build time plus the time since boot, in UTC. Wi-Fi is left out of the status bar: nothing
 reads it yet. The battery is left out too whenever a sample fails a read or a check.
 """
@@ -323,7 +324,7 @@ def main():
     record.write_text(json.dumps(result, indent=1) + '\n')
     print(json.dumps({'image': str(image), 'bytes': image.stat().st_size, 'sha256': sha(image),
                       'record': str(record), 'clean': result['worktree_clean']}, indent=1))
-    print(f'once the phone is up, put what it keeps on its disk (the browser) there: python3 dross/desktop/tools/ship.py '
+    print(f'once the phone is up, put what it keeps on its disk (the browser, Python, the Linux root) there: python3 dross/desktop/tools/ship.py '
           f"--host 'fe80::64:72ff:fe6f:7373%enN' --key {out / 'phone-client'} --missing")
     print('no phone commands were run')
 

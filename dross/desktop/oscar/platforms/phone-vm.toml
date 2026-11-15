@@ -3,7 +3,7 @@
 arch = "aarch64"
 # phone/stage_unix.py's host key, as OpenSSH writes it.
 ssh-hostkey = "openssh:/etc/phone-hostkey"
-# No cable, as on a phone without a host: nothing serves its Ethernet.
+# The network may never come, as on a phone without a host: nothing waits for it.
 network-optional = true
 
 [touch]
@@ -18,9 +18,11 @@ rules = "location/control:location bluetooth/control:bluetooth"
 drivers = [
     "native phone-modemd @locadmin=services %backend=fake",
     "native bluetooth-fake @btadmin=services",
-    # A disk in memory, which fsd formats: room for what the phone keeps on its disk (the browser, 97 MiB).
-    "native ramdiskd @disk=disk %megabytes=320",
-    "native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride",
+    # A disk in memory, which fsd formats: room for what the phone keeps on its disk (the browser, 97 MiB, and the Linux
+    # root with the apps' data it brings).
+    "native ramdiskd @disk=disk %megabytes=512",
+    # Its network card stands in for the phone's USB cable, so ship.py reaches it over SSH.
+    "native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @ethernet=ethernet @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride",
 ]
 fsd = "%format=1 %uuid={disk_uuid}"
 # The radio and battery are fixed values: this machine has neither.

@@ -799,10 +799,13 @@ impl Desktop<'_> {
         let intl = Intl::new(&tags);
         let b = self.b;
         let mut programs: Vec<String> = ENTRIES.iter().map(|e| String::from(e.module.trim_start_matches("module/"))).collect();
-        // The browser's supervisor, given alone, in the image's program pack, or shipped beside the browser.
+        // Python's terminal and the browser's supervisor, each given alone, in the image's program pack, or shipped
+        // beside its app.
+        programs.push(String::from(TERMINAL.trim_start_matches("module/")));
         programs.push(String::from("oscar-native-supervisor"));
         let mut present = self.present(&programs);
         let supervisor = present.pop().unwrap_or(false);
+        let terminal = present.pop().unwrap_or(false);
         self.available = ENTRIES
             .iter()
             .zip(present)
@@ -811,7 +814,7 @@ impl Desktop<'_> {
             // The browser renders through a gpu grant, or on the CPU where that is configured.
             .filter(|e| e.command != "browser" || supervisor
                 && (b.handle("gpu").is_some() || b.value("gpu-software") == Some("1")))
-            .filter(|e| e.command != "python" || b.handle(TERMINAL).is_some())
+            .filter(|e| e.command != "python" || terminal)
             .map(|e| App::from_entry(e, &intl))
             .collect();
     }

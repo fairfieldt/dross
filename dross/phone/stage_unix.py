@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Stage the phone's Unix root archive: BusyBox, Dropbear and the scripts of the loopback SSH check.
+"""Stage the phone's Unix boot root archive: BusyBox, Dropbear and the scripts of the loopback SSH check. The rest of
+its Linux root is on its disk (desktop_graph.linux_root, at /disk/linux).
 
 Inputs come from `unix/build.py --arch aarch64` (the pinned BusyBox and Dropbear, both static). The host and
 client keys are made fresh in --out for each image: the phone's check runs `dbclient` to 127.0.0.1, and with
@@ -108,6 +109,11 @@ def stage(unix, out):
         # The one desktop graph's root: what this machine is, for tools/ship.py; the shell's `open`; logd, which keeps
         # the kernel log on the disk.
         data('etc/dross-platform', desktop_graph.record('phone'))
+        # The Linux root on the disk (desktop_graph.LINUX_ROOT_DIR), which ship.py --missing puts there: init links
+        # it in after the disk wait, wherever this root has nothing, and copies the apps' data it has into the user's
+        # files. Without one, this root is the whole of it.
+        for name in ['linux-root.sh', 'user-data.sh']:
+            data('etc/' + name, (HERE.parent / 'desktop/oscar' / name).read_bytes())
         open_script = HERE.parent / 'desktop/oscar/open.sh'
         info = tarfile.TarInfo('usr/bin/open')
         info.size, info.mode = open_script.stat().st_size, 0o755
