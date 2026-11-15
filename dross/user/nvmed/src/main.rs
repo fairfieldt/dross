@@ -216,6 +216,15 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
             }
             Err(_) => return,
         };
+        // A new run of the client (fsd after a crash): what came before this is answered, so answer RESET and send
+        // the window again with the next INFO.
+        if let Some(nonce) = dross_rt::protocol::block::reset_nonce(&request[..length]) {
+            shared = false;
+            if sys::channel_write(block, &dross_rt::protocol::block::reset_reply(nonce), &[]).is_err() {
+                return;
+            }
+            continue;
+        }
         let sent = match service.answer(controller, &request[..length]) {
             Reply::Info { block_bytes, blocks } => {
                 let mut reply = [0u8; 20];

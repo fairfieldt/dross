@@ -88,6 +88,13 @@ pub fn run(device: Device, channel: Handle) {
 
 impl Disk {
     fn serve(&mut self, channel: Handle, request: &[u8], shared: &mut bool) -> Result<(), Error> {
+        // A new run of the client (fsd after a crash): what came before this is answered, so answer RESET and send
+        // the window again with the next INFO.
+        if let Some(nonce) = dross_rt::protocol::block::reset_nonce(request) {
+            *shared = false;
+            println!("virtio-blk: the client started again (RESET); its next INFO gets the window");
+            return sys::channel_write(channel, &dross_rt::protocol::block::reset_reply(nonce), &[]);
+        }
         match (request.len(), request.first()) {
             (1, Some(0)) => {
                 let mut reply = alloc::vec::Vec::from(0i64.to_le_bytes());

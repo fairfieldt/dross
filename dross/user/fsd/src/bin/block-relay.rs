@@ -137,6 +137,14 @@ fn main(handle: Handle) -> i32 {
             continue;
         };
         let request = &request[..length];
+        // A new run of the client (fsd after a crash): answer RESET after what came before it, and send the window
+        // again with the next INFO.
+        if let Some(nonce) = dross_rt::protocol::block::reset_nonce(request) {
+            informed = false;
+            println!("block-relay: the client started again (RESET); its next INFO gets the window");
+            let _ = sys::channel_write(client, &dross_rt::protocol::block::reset_reply(nonce), &[]);
+            continue;
+        }
         let status = match (request.len(), request.first()) {
             (1, Some(0)) => {
                 let mut reply = [0u8; 20];
