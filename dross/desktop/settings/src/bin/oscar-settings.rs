@@ -1,6 +1,6 @@
 //! oscar-settings: a native program on dross. Bootstrap: `window`; optionally `bluetooth` (a connection to
-//! `bluetooth/control`), `wifi` (to `wifi/control`) and `settings` (to settingsd's `desktop/settings`), each given
-//! when the machine has the service; fonts as `file/NAME`; values `width`, `height`, `locale`, and for About
+//! `bluetooth/control`), `wifi` (to `wifi/control`), each given when the machine has the service, and `settings`, a
+//! broker view holding settingsd's `desktop/settings` alone, through which it connects again when settingsd restarts; fonts as `file/NAME`; values `width`, `height`, `locale`, and for About
 //! `image-time` (unix seconds of the build), `image-commit`, `board` (`apple,j413`) and `chip` (`33042`). A page
 //! whose service wasn't given isn't listed. What a search finds, devices and networks, is shown in the window and
 //! never logged: the log says only that a page was used.
@@ -22,7 +22,11 @@ use oscar_settings::{
     ASK_MS, Given, HEIGHT, LEAST_HEIGHT, LEAST_WIDTH, LOOK_MS, Machine, Page, Request, Search, Settings, WIDTH, m,
     pages::about,
 };
-use oscar_settingsd::{client::Client as SettingsClient, wire};
+use dross_rt::protocol::{directory, schema::PROTOCOL_SETTINGS};
+use oscar_settingsd::{
+    client::{Client as SettingsClient, SERVICE as SETTINGS_SERVICE},
+    wire,
+};
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_ui::{Event, Ui, UiOptions};
@@ -160,6 +164,24 @@ fn read_search(ui: &mut Ui<WindowBackend>, app: &mut Settings, bluetooth: &mut B
     }
 }
 
+/// A connection to settingsd through the launcher's view of it, when settingsd answers.
+fn connect_settings(view: &mut Option<directory::Client>) -> Option<SettingsClient> {
+    let view = view.as_mut().filter(|view| !view.is_retired())?;
+    let connection = view.connect(SETTINGS_SERVICE, PROTOCOL_SETTINGS, directory::ENDPOINT_RIGHTS, within(4000)).ok()?;
+    Some(SettingsClient::new(connection.endpoint))
+}
+
+/// Shows what a new settingsd connection says, and asks it for changes from now on. The watched source, if the window
+/// server lets its channel be watched.
+fn show_settings(ui: &mut Ui<WindowBackend>, app: &mut Settings, client: &mut SettingsClient) -> Option<u32> {
+    let described = client.describe(soon()).ok();
+    app.show_settings(ui, described.as_deref());
+    let watched = if client.watch(soon()).is_ok() { client.handle().and_then(|handle| ui.backend_mut().watch(handle).ok()) } else { None };
+    let grants = client.grants(soon()).ok();
+    app.show_grants(ui, grants.as_deref());
+    watched
+}
+
 fn machine(b: &Bootstrap) -> Machine {
     Machine {
         version: about::version(b.value("image-commit"), b.value_u64("image-time")),
@@ -191,9 +213,10 @@ fn main(bootstrap: Handle) -> i32 {
         failed: false,
     });
     let wifi_operations = wifi.as_mut().map(|wifi| wifi.client.describe(soon()).map_or(0, |d| d.operations));
-    // The launcher gives one settingsd connection for each start of the app. When it retires, as when settingsd
-    // restarts, the pages stay disabled until Settings is opened again.
-    let mut settings = b.handle("settings").map(|handle| SettingsClient::new(unsafe { OwnedHandle::from_raw(handle) }));
+    // A view of settingsd alone: a connection that retires, as when settingsd restarts, is replaced through it.
+    // SAFETY: the bootstrap's handle, which only this uses.
+    let mut view = b.handle("settings").map(|handle| directory::Client::new(unsafe { OwnedHandle::from_raw(handle) }));
+    let mut settings = connect_settings(&mut view);
 
     let tags = preferences(&b);
     let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
@@ -214,19 +237,14 @@ fn main(bootstrap: Handle) -> i32 {
         }
     };
     let _ = ui.set_resizable(LEAST_WIDTH, LEAST_HEIGHT);
-    let given = Given { wifi: wifi_operations, bluetooth: given_bluetooth, settings: settings.is_some(), machine: machine(&b) };
+    let given = Given { wifi: wifi_operations, bluetooth: given_bluetooth, settings: view.is_some(), machine: machine(&b) };
     let mut app = Settings::build(&mut ui, given, width);
 
     // settingsd's changes wake the loop, where the window server lets its channel be watched.
     let mut watched = None;
-    if let Some(client) = settings.as_mut() {
-        let described = client.describe(soon()).ok();
-        app.show_settings(&mut ui, described.as_deref());
-        if client.watch(soon()).is_ok() {
-            watched = client.handle().and_then(|handle| ui.backend_mut().watch(handle).ok());
-        }
-        let grants = client.grants(soon()).ok();
-        app.show_grants(&mut ui, grants.as_deref());
+    match settings.as_mut() {
+        Some(client) => watched = show_settings(&mut ui, &mut app, client),
+        None => app.show_settings(&mut ui, None),
     }
     bluetooth.description = bluetooth.client.as_mut().and_then(|client| client.describe(soon()).ok());
     let status = bluetooth.status();
@@ -243,7 +261,9 @@ fn main(bootstrap: Handle) -> i32 {
     let mut pairing = false;
     // The page last logged as used.
     let mut used: Option<Page> = None;
-    let mut settings_gone = false;
+    let mut settings_gone = settings.is_none() && view.is_some();
+    // When to ask the view for settingsd again, while there's no connection.
+    let mut next_settings = 0;
     loop {
         if app.closed {
             return 0;
@@ -257,7 +277,10 @@ fn main(bootstrap: Handle) -> i32 {
         }
         let wifi_showing = showing == Some(Page::Wifi) && wifi.is_some();
         let busy = power.is_some() || app.searching() || pairing || (wifi_showing && app.wifi_busy());
-        let looks = bluetooth.client.is_some() || wifi_showing || (watched.is_none() && settings.as_ref().is_some_and(|s| !s.retired()));
+        let looks = bluetooth.client.is_some()
+            || wifi_showing
+            || settings_gone
+            || (watched.is_none() && settings.as_ref().is_some_and(|s| !s.retired()));
         let wait = if wifi_showing && app.wifi_wants_refresh() {
             sys::clock()
         } else if busy {
@@ -396,6 +419,16 @@ fn main(bootstrap: Handle) -> i32 {
                 println!("settings: settingsd connection lost");
                 settings_gone = true;
                 app.show_settings(&mut ui, None);
+            }
+        }
+        // settingsd again, once it has restarted: the pages show what it says now.
+        if settings_gone && sys::clock() >= next_settings {
+            next_settings = sys::after_ms(LOOK_MS);
+            if let Some(mut client) = connect_settings(&mut view) {
+                println!("settings: settingsd connection back");
+                watched = show_settings(&mut ui, &mut app, &mut client).or(watched);
+                settings = Some(client);
+                settings_gone = false;
             }
         }
 

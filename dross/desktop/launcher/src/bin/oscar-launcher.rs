@@ -32,7 +32,7 @@ use dross_rt::{
     shell_grant,
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
-        directory::{Client, ENDPOINT_RIGHTS},
+        directory::{self, Client, ENDPOINT_RIGHTS},
         schema::{PROTOCOL_BLUETOOTH_CONTROL, PROTOCOL_CAMERA, PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
     },
     sys,
@@ -576,6 +576,16 @@ impl Desktop<'_> {
         };
         for (name, service, protocol) in &entry.services {
             let until = Deadline::from_now(Duration::from_secs(35));
+            // settingsd restarts under the programs that change settings: they get a view of it alone, through which
+            // they connect again, as the tray does through its own.
+            if *service == SETTINGS.1 {
+                let rule = directory::Rule { name: String::from(SETTINGS.1), protocol: *protocol, rights: ENDPOINT_RIGHTS };
+                match broker.delegate(&[rule], until).ok().and_then(Client::into_endpoint) {
+                    Some(view) => boot = boot.handle(name, view.into_raw()),
+                    None => println!("launcher: no view of {service}"),
+                }
+                continue;
+            }
             let connection = match broker.connect(service, *protocol, ENDPOINT_RIGHTS, until) {
                 Ok(connection) => {
                     // Where it is, for what it starts on the Linux side, which goes by paths.

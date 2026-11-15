@@ -1102,7 +1102,8 @@ def shell_mic(work, accel):
     microphone: Escape refuses; Allow Once gives levels; Always Allow gives levels and is remembered by settingsd;
     the fourth run is not asked. Then the `settings` command (unix/probe/settings.c, /dev/settings): asked once and
     allowed always, it lists the keys, then sets one without asking, and a value out of range is refused. Needs what
-    `recorder` needs, without the Recorder, and oscar-settingsd."""
+    `recorder` needs, without the Recorder, and oscar-settingsd and oscar-settings. Last, Settings is opened and
+    settingsd restarted under it: Settings connects again."""
     socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
     socket_path.unlink(missing_ok=True)
     session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
@@ -1124,7 +1125,11 @@ def shell_mic(work, accel):
         f'echo shellmic: asking {n}\n/disk/mic-level 1 > /disk/out{n} 2>&1\necho shellmic: {n} exit=$?\nsync\n'
         for n in range(1, 5)) + ''.join(
         f'echo shellmic: asking {n}\n{line} > /disk/out{n} 2>&1\necho shellmic: {n} exit=$?\nsync\n'
-        for n, line in enumerate(settings_runs, 5)) + 'echo shellmic: all written\n')
+        for n, line in enumerate(settings_runs, 5))
+        # Settings open while settingsd restarts: it connects again through the launcher's view of settingsd.
+        + 'echo shellmic: opening settings\n{ : < /dev/open/settings; } && echo shellmic: settings open\nsleep 5\n'
+        '/usr/bin/initctl restart oscar-settingsd\necho shellmic: settingsd restarted\nsleep 10\n'
+        + 'echo shellmic: all written\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\n'
@@ -1140,11 +1145,12 @@ def shell_mic(work, accel):
             'service oscar-settingsd @settings=window @settingsadmin=admin @settingsview=services\n'
             f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @settings=settings %app=none {session}\n'
             # The launcher takes the shell's requests: unixd holds the other end of `unix-grants`.
-            f'native oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants {fonts}\n'
+            f'native oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants @module/oscar-settings=module/oscar-settings {fonts}\n'
             'start /bin/busybox sh /disk/run.sh\n'
             'sleep 3000000\nreboot\n')
     modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'),
-               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-settingsd']],
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-settingsd',
+                                                     'oscar-settings']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
     guest = Guest(work, conf, accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
                   arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
@@ -1167,6 +1173,12 @@ def shell_mic(work, accel):
             guest.wait_for(logged, 30)
             guest.wait_for(f'shellmic: {run} exit={1 if run in (1, 7) else 0}'.encode(), 30)
             print(f'ok run {run}: {logged.decode()}', flush=True)
+        for line in [b'shellmic: settings open', b'settings: window open', b'service oscar-settingsd: restarting for initctl',
+                     b'settings: settingsd connection lost', b'settingsd: serving, run 2', b'settings: settingsd connection back']:
+            guest.wait_for(line, 60)
+        if guest.output.rfind(b'settings: settingsd connection back') < guest.output.rfind(b'settingsd: serving, run 2'):
+            raise RuntimeError('Settings reconnected before settingsd was back')
+        print('ok Settings open while settingsd restarts connects to it again', flush=True)
         guest.wait_for(b'shellmic: all written', 30)
         time.sleep(1)
     finally:
