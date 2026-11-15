@@ -89,6 +89,11 @@ impl Dcp {
             .handle("mailbox-irq")
             .zip(b.value_u64("mailbox-irq").and_then(|n| u32::try_from(n).ok()))
             .and_then(|(resource, source)| sys::irq_bind(resource, source, event, MAILBOX_BIT, 0).ok());
+        // An earlier run may have stopped between a wakeup and its acknowledgement, leaving the line masked:
+        // acknowledge once now. Level-triggered, it fires again at once if the inbox holds anything.
+        if let Some(irq) = irq {
+            let _ = sys::irq_ack(irq);
+        }
         println!(
             "dcp: mailbox wakeups {}",
             if irq.is_some() { "by interrupt" } else { "by polling" }
@@ -417,7 +422,8 @@ fn serve_forever(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, service: &Servi
     let power = b.handle("power-participant");
     let settings = b.handle("settings");
     // A request on any of them wakes the loop, as the mailbox does; each is read without waiting.
-    for ch in [channel, view, power, settings].into_iter().flatten() {
+    // So does a stop request: the handoff starts at once instead of after the current sleep.
+    for ch in [channel, view, power, settings, service.stop_channel()].into_iter().flatten() {
         let _ = sys::channel_bind(ch, dcp.event, CHANNEL_BIT);
     }
     // With the mailbox interrupt the loop sleeps until something arrives (bounded, in case a wakeup is missed);
