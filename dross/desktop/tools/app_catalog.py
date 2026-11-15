@@ -237,6 +237,24 @@ def load_grant_files():
     return {grant['module']: DROSS / grant['file'] for spec in load()['apps'].values() for grant in spec.get('grants', {}).values()}
 
 
+def tree_data(name, catalog=None):
+    """{path in the user's files: file in this tree} of the data every app `name` ships takes from the tree (not from a
+    build input such as the player's own Quake data): what an image carries to put into a data disk that lacks it."""
+    catalog = catalog or load()
+    found = {}
+    for entry in platform(name, catalog=catalog).entries:
+        data = catalog['apps'][entry.id].get('data')
+        if not data or data['from'] in DATA_INPUTS:
+            continue
+        source = DROSS / data['from']
+        target = Path(data['folder']) / data['into']
+        if source.is_dir():
+            found.update({str(target / p.relative_to(source)): p for p in sorted(source.rglob('*')) if p.is_file()})
+        else:
+            found[str(target)] = source
+    return found
+
+
 def install_data(name, files, inputs, catalog=None):
     """Installs the data of every app `name` ships into `files`, the root of the user's files on a disk a builder makes:
     each into its folder (`Quake/id1/pak0.pak`). `inputs` maps a DATA_INPUTS name to its directory; data from an input

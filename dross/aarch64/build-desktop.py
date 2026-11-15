@@ -162,6 +162,11 @@ def main():
         state.linkname = desktop_graph.tailscale_state(args.platform)
         state.mode = 0o777
         archive.addfile(state)
+        # The apps' data for a data disk no builder filled, which init copies into the user's files.
+        for path, data in desktop_graph.user_data(args.platform).items():
+            entry = tarfile.TarInfo(path)
+            entry.mode, entry.size = 0o644, len(data)
+            archive.addfile(entry, io.BytesIO(data))
         # Freedoom's notices; the IWAD itself is in the user's Doom folder (desktop_graph.DOOM_IWAD).
         for name in ['COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
             archive.add(ROOT / 'desktop/target/freedoom' / name, arcname='usr/share/licenses/freedoom/' + name)
