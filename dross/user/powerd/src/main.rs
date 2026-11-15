@@ -54,6 +54,10 @@ fn main(boot: Handle) -> i32 {
     // The generation clients see on each battery reading: powerd's own, rising across restarts of the SMC owner
     // (whose sampler counts from 0 again) and of powerd, since clients refuse a reading older than the last.
     let mut served_generation = 0u64;
+    // The display's turn-off times a previous run had (the settings service sets them), and whether its readings
+    // showed a battery.
+    let mut resumed_times = None;
+    let mut has_battery = None;
     // A previous run's clients: their connections and outstanding requests, so a restart doesn't drop them.
     let mut supervision = supervision;
     if let Some(handoff) = supervision.handoff() {
@@ -65,6 +69,14 @@ fn main(boot: Handle) -> i32 {
         }
         if let Some(generation) = r.u64() {
             served_generation = generation;
+        }
+        use powerd::display_idle::Times;
+        if let (Some(battery), Some(charger), Some(seen)) = (r.u64(), r.u64(), r.u64()) {
+            let word = |w: u64| u32::try_from(w).ok().and_then(Times::from_word);
+            if let (Some(battery), Some(charger)) = (word(battery), word(charger)) {
+                resumed_times = Some(Times { battery, charger });
+            }
+            has_battery = match seen { 1 => Some(false), 2 => Some(true), _ => None };
         }
         let handles: alloc::vec::Vec<_> = core::iter::from_fn(|| r.handle()).collect();
         match words {
@@ -164,13 +176,19 @@ fn main(boot: Handle) -> i32 {
     let display = b.handles.iter().filter(|(name, _)| name.starts_with("participant/"))
         .position(|(name, _)| name == "participant/display");
     let mut display_idle = powerd::display_idle::Policy::new(sys::clock());
+    if let Some(times) = resumed_times {
+        display_idle.set_times(times);
+    }
+    // The settings service's channel for the turn-off times (display_idle::settings): it alone holds the other end.
+    let display_settings = b.handle("display-settings");
     // After a display request failed: when to try again.
     let mut display_retry = 0;
     // `%lid-suspend=0`: closing the lid changes nothing (an image whose suspend hasn't been qualified on hardware).
     let lid_suspend = cfg!(feature = "lid-test") || b.value("lid-suspend") != Some("0");
     // A press that resumes is followed by its release, which must not end the session.
     let mut swallow_release = false;
-    for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()).chain(activity) {
+    for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()).chain(activity)
+        .chain(display_settings) {
         sys::channel_bind(channel, wake, 1).expect("event wake");
     }
     if restart.is_some() && retained.is_some() {
@@ -229,6 +247,10 @@ fn main(boot: Handle) -> i32 {
             }
             w.u64(service.revision());
             w.u64(served_generation);
+            let times = display_idle.times();
+            use powerd::display_idle::Times;
+            w.u64(Times::word(times.battery) as u64).u64(Times::word(times.charger) as u64);
+            w.u64(match has_battery { None => 0, Some(false) => 1, Some(true) => 2 });
             for &handle in &handles[..n] {
                 w.handle(handle);
             }
@@ -342,6 +364,33 @@ fn main(boot: Handle) -> i32 {
             }
         }
         let now = sys::clock();
+        if let Some(channel) = display_settings {
+            use powerd::display_idle::settings;
+            let mut bytes = [0u8; settings::REQUEST_BYTES + 1];
+            let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+            while let Ok((n, h)) = sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                for handle in &handles[..h] {
+                    let _ = sys::close(*handle);
+                }
+                let status = match settings::Request::decode(&bytes[..n], h) {
+                    Some(settings::Request::Query) => 0,
+                    Some(settings::Request::Set(times)) => {
+                        if times != display_idle.times() {
+                            println!("powerd: display off after {:?} s on battery, {:?} s on the charger", times.battery, times.charger);
+                        }
+                        display_idle.set_times(times);
+                        0
+                    }
+                    None => settings::REFUSED,
+                };
+                let flags = match has_battery {
+                    None if !source.lost() => settings::NOT_KNOWN,
+                    Some(true) => settings::HAS_BATTERY,
+                    _ => 0,
+                };
+                let _ = sys::channel_write(channel, &settings::reply(status, display_idle.times(), flags), &[]);
+            }
+        }
         if let (Some(index), true) = (display, suspend.state() != powerd::suspend::State::Suspended) {
             let mut used = false;
             let mut bytes = [0u8; 5];
@@ -385,6 +434,7 @@ fn main(boot: Handle) -> i32 {
                     // An SMC owner that just restarted answers before it has sampled: keep the last reading, which
                     // the cache shows as stale once it is older than battery::MAX_AGE_NS (15 s).
                     if value.valid != 0 {
+                        has_battery = Some(has_battery == Some(true) || value.valid & powerd::battery::CAPACITY != 0);
                         let mut value = value;
                         if source_generation != Some(value.generation) {
                             source_generation = Some(value.generation);
