@@ -436,8 +436,18 @@ impl Disk {
     fn status(&mut self, deadline: u64) -> Result<i64, dross_rt::Error> {
         let mut reply = [0u8; 32];
         let mut handles = [Handle(0); 1];
+        let mut waited = 0;
         loop {
-            let (n, nh) = sys::channel_read(self.ch, &mut reply, &mut handles, deadline)?;
+            // A forever wait in slices, so a provider that never answers shows in the log.
+            let slice = if deadline == dross_rt::FOREVER { sys::after_ms(5_000) } else { deadline };
+            let (n, nh) = match sys::channel_read(self.ch, &mut reply, &mut handles, slice) {
+                Err(dross_rt::Error::TimedOut) if deadline == dross_rt::FOREVER => {
+                    waited += 5;
+                    println!("waiting {waited} s for the disk's provider to answer");
+                    continue;
+                }
+                result => result?,
+            };
             for &handle in &handles[..nh] { let _ = sys::close(handle); }
             if n == 8 && nh == 0 {
                 return Ok(i64::from_le_bytes(reply[..8].try_into().unwrap()));
