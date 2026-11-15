@@ -1523,7 +1523,8 @@ static void GL_InitDevice (void)
 #endif
 
 	vkGetDeviceQueue (vulkan_globals.device, vulkan_globals.gfx_queue_family_index, 0, &vulkan_globals.queue);
-	vulkan_globals.queue_mutex = SDL_CreateMutex ();
+	if (!vulkan_globals.queue_mutex) // oscar: made once; a new GPU device keeps it
+		vulkan_globals.queue_mutex = SDL_CreateMutex ();
 
 	VkFormatProperties format_properties;
 
@@ -3011,8 +3012,8 @@ void GL_BeginRenderingTask (void *unused)
 		query_pool_create_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
 		query_pool_create_info.queryCount = 2 * DOUBLE_BUFFERED;
 		err = vkCreateQueryPool (vulkan_globals.device, &query_pool_create_info, NULL, &timestamp_query_pool);
-		if (err != VK_SUCCESS)
-			Sys_Error ("vkCreateQueryPool failed with code %i", (int)err);
+		if (err != VK_SUCCESS) // oscar: no GPU times then, as on a lost device, rather than an error
+			timestamp_query_pool = VK_NULL_HANDLE;
 	}
 
 	// The fence wait above guarantees this slot's previous timestamps are available.
@@ -3168,8 +3169,122 @@ void GL_DrawSceneUpscale (cb_context_t *cbx)
 	R_EndDebugUtilsLabel (cbx);
 }
 
+/*
+=================
+VID_RecreateDevice -- oscar
+
+The GPU device is lost (its owner restarted or faulted: platform/native.c notices), or vid_recreate asks for this on
+a healthy one. Between frames, with nothing rendering: every GPU object of the engine is destroyed on the old device,
+by the engine where it has a way and by native.c's record of what is left, the old device with them; then the device
+is made again as VID_Init made it, and everything on it from the engine's own data. The render resources (swapchain,
+render passes, pipelines) follow at once, in GL_BeginRendering, as after vid_restart.
+
+What is made again, and from what:
+- device, queue, command pools and buffers, fences: GL_InitDevice, GL_InitCommandBuffers
+- staging buffers and their command pool and fences: R_InitStagingBuffers
+- descriptor set layouts, descriptor pool, pipeline layouts: R_CreateDescriptorSetLayouts, R_CreateDescriptorPool,
+  R_CreatePipelineLayouts. Descriptor sets go with the pool and are allocated again by their owners below.
+- dynamic vertex, index and uniform buffers and their descriptor sets, the fan index buffer: R_InitGPUBuffers. The
+  ray-query storage buffers and AS scratch buffer are made as needed again.
+- texture and mesh heaps: TexMgr_InitHeap, R_InitMeshHeap
+- samplers and the GUI sampler descriptor sets: R_InitSamplers
+- palette octree buffers and view: R_CreatePaletteOctreeBuffers
+- frame upload buffers (lightstyles, lights, submodel transforms, bmodel instances): R_AllocateLightmapComputeBuffers
+- classic particle index buffer: R_InitParticleIndexBuffer; FTE particle buffers are made again as needed
+- warp render pass: R_CreateWarpRenderPass, before the textures, for the warp images' framebuffers
+- every texture: TexMgr_RecreateTextures, from its file or the copy of its in-memory source kept at load; warp
+  images empty; skybox cubemaps from their face files
+- alias model buffers (MDL, MD3, MD5): GLMesh_RecreateDevice, from what was uploaded, kept at load
+- the map, if one is loaded: lightmaps and their textures, brush model vertex buffer, surface data, indirect draw
+  and visibility buffers, workgroup bounds, their descriptor sets, acceleration structures: GL_RebuildMap
+- render resources (swapchain and its views and semaphores, color, depth, MSAA, OIT, UI buffers, SSAO, render
+  passes, framebuffers, pipelines, their descriptor sets): GL_CreateRenderResources, from GL_BeginRendering
+- the timestamp query pool is made again when scr_speeds asks for it
+Entity acceleration structures are made again as entities are drawn. Nothing else of the engine's is on the device.
+=================
+*/
+static qboolean vid_recreate_requested;
+static qboolean vid_recreating; // a console print while making the device may ask for a frame
+
+static void R_CreatePaletteOctreeBuffers (uint32_t *colors, int num_colors, palette_octree_node_t *nodes, int num_nodes);
+
+static void VID_Recreate_f (void)
+{
+	vid_recreate_requested = true;
+}
+
+static void GL_ReleaseCommandBuffers (void)
+{
+	for (int scbx_index = 0; scbx_index < SCBX_NUM; ++scbx_index)
+	{
+		SAFE_FREE (vulkan_globals.secondary_cb_contexts[scbx_index]);
+		SAFE_FREE (secondary_command_pools[scbx_index]);
+		for (int i = 0; i < DOUBLE_BUFFERED; ++i)
+			SAFE_FREE (secondary_command_buffers[scbx_index][i]);
+	}
+	for (int i = 0; i < DOUBLE_BUFFERED; ++i)
+	{
+		frame_submitted[i] = false;
+		timestamps_written[i] = false;
+	}
+	timestamp_query_pool = VK_NULL_HANDLE;
+}
+
+static void VID_RecreateDevice (void)
+{
+	vid_recreate_requested = false;
+	vid_recreating = true;
+	const double start = Sys_DoubleTime ();
+
+	// The old device: nothing is rendering, and on a lost device waits are over at once.
+	GL_SynchronizeEndRenderingTask ();
+	GL_WaitForDeviceIdle ();
+	GL_DestroyRenderResources ();
+	const qboolean map = GL_ReleaseMapDevice ();
+	GLMesh_ReleaseDevice ();
+	TexMgr_ReleaseDevice ();
+	PScript_ReleaseDevice ();
+	R_ReleaseDevice ();
+	GL_ReleaseCommandBuffers ();
+	palette_colors_buffer = palette_octree_buffer = VK_NULL_HANDLE;
+	palette_buffer_view = VK_NULL_HANDLE;
+	const unsigned released = oscar_vulkan_release_device (vulkan_globals.device);
+	vulkan_globals.device = VK_NULL_HANDLE;
+	vulkan_globals.queue = VK_NULL_HANDLE;
+	vulkan_globals.device_idle = true;
+
+	// The new device, as VID_Init and R_Init made the old one
+	GL_InitDevice ();
+	GL_InitCommandBuffers ();
+	R_InitStagingBuffers ();
+	R_CreateDescriptorSetLayouts ();
+	R_CreateDescriptorPool ();
+	R_InitGPUBuffers ();
+	R_InitMeshHeap ();
+	TexMgr_InitHeap ();
+	R_InitSamplers ();
+	R_CreatePipelineLayouts ();
+	R_CreatePaletteOctreeBuffers (palette_octree_colors, NUM_PALETTE_OCTREE_COLORS, palette_octree_nodes, NUM_PALETTE_OCTREE_NODES);
+	R_AllocateLightmapComputeBuffers ();
+	R_InitParticleIndexBuffer ();
+	R_CreateWarpRenderPass ();
+	TexMgr_RecreateTextures ();
+	GLMesh_RecreateDevice ();
+	if (map)
+		GL_RebuildMap ();
+	GL_WaitForDeviceIdle ();
+
+	vid_recreating = false;
+	printf ("oscar-quake: GPU device recreated (%u objects released) in %.0f ms\n", released, (Sys_DoubleTime () - start) * 1000.0);
+}
+
 qboolean GL_BeginRendering (qboolean use_tasks, task_handle_t *begin_rendering_task, int *width, int *height)
 {
+	if (vid_recreating)
+		return false;
+	if (vid_recreate_requested || oscar_vulkan_device_lost ())
+		VID_RecreateDevice ();
+
 	if (!use_tasks)
 		GL_SynchronizeEndRenderingTask ();
 
@@ -3996,6 +4111,7 @@ void VID_Init (void)
 	Cmd_AddCommand ("vid_test", VID_Test);		   // johnfitz
 	Cmd_AddCommand ("vid_describecurrentmode", VID_DescribeCurrentMode_f);
 	Cmd_AddCommand ("vid_describemodes", VID_DescribeModes_f);
+	Cmd_AddCommand ("vid_recreate", VID_Recreate_f); // oscar: what a lost GPU device does, on a healthy one
 
 #ifdef _DEBUG
 	Cmd_AddCommand ("create_palette_octree", CreatePaletteOctree_f);

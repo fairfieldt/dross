@@ -41,7 +41,8 @@ def prepare_source(root, qualified, original, out):
              'mesa/patches/mesa-26.1.6-asahi-host-tools.patch',
              'mesa/patches/mesa-26.1.6-asahi-native.patch',
              'mesa/patches/mesa-26.1.6-asahi-host-memory.patch',
-             'mesa/patches/mesa-26.1.6-asahi-batch.patch']
+             'mesa/patches/mesa-26.1.6-asahi-batch.patch',
+             'mesa/patches/mesa-26.1.6-asahi-lost-device.patch']
     patches = [SDK / p for p in order]
     for name, path in zip(order, patches):
         if tools.sha(path) != mesa['patches'][name]:
