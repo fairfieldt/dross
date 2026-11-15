@@ -573,7 +573,6 @@ impl Xhci {
     }
 
     /// For a restart: no device left, and a reset controller that holds no pointer into this run's memory.
-    #[cfg(target_arch = "aarch64")]
     fn quiesce(&mut self) -> Result<(), Error> {
         self.empty_and_halt();
         self.opw(USBCMD, CMD_RESET);
@@ -1388,7 +1387,16 @@ pub fn run(boot: Handle) -> i32 {
         };
         bdf
     };
-    let x = Xhci::init(&pci, bdf);
+    let mut x = Xhci::init(&pci, bdf);
+    // Under a `service` line each run numbers its disk above every earlier run's, and a client that may still map an
+    // earlier run's window gets ESTALE until it takes this run's (as `DiskStart::Replaced`): pcid released the old
+    // domain, so nothing of that window reaches the disk.
+    let run = dross_rt::service::Service::from(&b);
+    x.run_generation = run.generation(0);
+    if run.start() > 1 {
+        println!("disk: an earlier run's client gets ESTALE until it asks for this run's window");
+        x.storage_stale = true;
+    }
     let power=b.handle("power").map(|ch|power::Power::new(ch,pci.open(bdf).expect("power PCI owner")));
     serve(b, x, power, None)
 }
@@ -1456,6 +1464,8 @@ pub struct KeptDisk {
     pub identity: Option<Vec<u8>>,
 }
 pub const CABLE_EVENT: u64 = 1 << 59;
+/// Init's stop request on a PCI `service` line, signalled on the controller interrupt's notification.
+const STOP_EVENT: u64 = 1 << 58;
 
 /// `run_mmio` for a port with a `Cable`.
 /// # Safety
@@ -1502,6 +1512,14 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
         let _ = sys::channel_bind(ch, x.irq.notification, 1 << 62);
     }
     let mut window_shared = shared;
+    // Under a `service` line on PCI (x86), init's stop request: the controller is halted and reset, and the run
+    // ends without a handoff; pcid then turns off bus mastering and releases the domain. (A `Cable` owner hands over
+    // instead, below.)
+    let supervisor = dross_rt::service::Service::from(&b);
+    let stop_here = cable.is_none() && supervisor.supervised();
+    if stop_here && let Some(stop) = supervisor.stop_channel() {
+        let _ = sys::channel_bind(stop, x.irq.notification, STOP_EVENT);
+    }
     x.seat = b.handle("seat").map(seat::Seat::new);
     let ports = (x.m.read32(0x04) >> 24) as usize;
     // Give devices time to connect after the reset.
@@ -1535,6 +1553,11 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             p.poll(&mut x);
             x.input_live=true;
             if p.paused() {let _=x.irq.wait(sys::after_ms(10));continue;}
+        }
+        if stop_here && supervisor.stop_requested() {
+            println!("USB: stopping (run {})", supervisor.start());
+            if let Err(e) = x.quiesce() { println!("USB: controller did not reset: {e:?}"); }
+            return 0;
         }
         #[cfg(target_arch = "aarch64")]
         if let Some(cable) = cable.as_deref_mut() && cable.stop_requested() {

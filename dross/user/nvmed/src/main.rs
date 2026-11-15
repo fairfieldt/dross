@@ -10,7 +10,7 @@ use dross_rt::{
     Error, Handle,
     bootstrap::Bootstrap,
     pci::{Device, DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci, bdf_string},
-    println, sys,
+    println, service, sys,
 };
 use nvmed::{
     controller::{CLASS, CONTROL_BYTES, Controller, Hw, Memory},
@@ -141,6 +141,10 @@ fn run(boot: &Bootstrap) -> (i32, String) {
         let quiet = sys::notify_create()?;
         let wake = sys::notify_create()?;
         sys::channel_bind(block, wake, 1)?;
+        // Under a `service` line, init's stop request ends `serve`; the stop below quiesces the controller.
+        if let Some(stop) = service::Service::from(boot).stop_channel() {
+            sys::channel_bind(stop, wake, 2)?;
+        }
         let mut space = dma_space(&device, boot)?;
         let control = space.alloc(CONTROL_BYTES)?;
         let window = space.alloc(WINDOW)?;
@@ -181,7 +185,7 @@ fn run(boot: &Bootstrap) -> (i32, String) {
             if id.write_protected { ", write protected" } else { "" },
             if controller.hw.irq.is_some() { "MSI" } else { "polled" },
         );
-        serve(&mut controller, block, wake, window.mem, writable);
+        serve(&mut controller, block, wake, window.mem, writable, &service::Service::from(boot));
     }
     let stopped = controller.stop();
     println!("nvmed: completion IRQ events {}", controller.hw.irq_events);
@@ -198,12 +202,16 @@ fn run(boot: &Bootstrap) -> (i32, String) {
 }
 
 /// Answers requests until the client goes. A controller that fails meanwhile answers with errors, and shows in the stop.
-fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, window: Handle, writable: bool) {
+fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, window: Handle, writable: bool, run: &service::Service) {
     let mut service = Service { writable, range: None, last_error: None };
     let mut shared = false;
     let mut request = [0u8; 16];
     let mut failed = false;
     loop {
+        if run.stop_requested() {
+            println!("nvmed: stop requested (run {})", run.start());
+            return;
+        }
         let length = match sys::channel_read(block, &mut request, &mut [], 0) {
             Ok((length, _)) => length,
             Err(Error::TimedOut | Error::ShouldWait) => {

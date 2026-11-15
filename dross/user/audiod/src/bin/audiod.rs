@@ -2,7 +2,7 @@
 #![no_main]
 extern crate alloc;
 use audiod::{CLOSE, INFO, MESSAGE_BYTES, PLAY, Request};
-use dross_rt::{Error, Handle, bootstrap::Bootstrap, pci::Pci, println, sys};
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, pci::Pci, println, service::Service, sys};
 dross_rt::main!(main);
 
 fn main(boot: Handle) -> i32 {
@@ -19,13 +19,28 @@ fn run(boot: Handle) -> sys::Result<()> {
     let service = b.handle("service").ok_or(Error::BadHandle)?;
     let pci = Pci::with_timeout(b.handle("pci").ok_or(Error::BadHandle)?, 1000);
     let mut hda = audiod::hda::Hda::open(&pci)?;
+    // Under a `service` line, init's stop request: the stream is shut down (DMA and interrupts off) before exit.
+    let supervisor = Service::from(&b);
+    let wake = sys::notify_create()?;
+    sys::channel_bind(service, wake, 1)?;
+    if let Some(stop) = supervisor.stop_channel() {
+        sys::channel_bind(stop, wake, 2)?;
+    }
     println!("service ready");
     let mut bytes = [0u8; MESSAGE_BYTES];
     let mut handles = [Handle(0); 64];
     loop {
-        let (n, nh) = match sys::channel_read(service, &mut bytes, &mut handles, dross_rt::FOREVER)
-        {
+        if supervisor.stop_requested() {
+            hda.shutdown()?;
+            println!("stopped (run {})", supervisor.start());
+            return Ok(());
+        }
+        let (n, nh) = match sys::channel_read(service, &mut bytes, &mut handles, 0) {
             Ok(v) => v,
+            Err(Error::ShouldWait | Error::TimedOut) => {
+                let _ = sys::notify_wait(wake, dross_rt::FOREVER);
+                continue;
+            }
             Err(Error::PeerClosed) => {
                 hda.shutdown()?;
                 return Ok(());
