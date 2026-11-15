@@ -287,6 +287,14 @@ impl Node {
             ctime: info.ctime,
         };
     }
+    /// For a mount's own root: whether its server has answered yet, waiting a moment (EAGAIN if not: it may not have
+    /// started). Anything else is answered: Ok.
+    pub fn mount_answered(&self) -> Result<(), Errno> {
+        match &self.remote {
+            Some(r) if r.path.lock().as_str() == "/" => r.mount.answered(),
+            _ => Ok(()),
+        }
+    }
     pub fn refresh(&self) -> Result<(), Errno> {
         let Some(r) = &self.remote else { return Ok(()) };
         // A mount's own root keeps the details it was mounted with: a stat of a mount point, as `ls /` and a login
