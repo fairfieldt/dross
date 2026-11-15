@@ -10,8 +10,11 @@ const X: u64 = 8;
 const U: u64 = 16;
 const A: u64 = 64;
 const D: u64 = 128;
-/// Root entries below the shared supervisor mappings. Each covers 1 GiB.
-pub const USER_ROOT_ENTRIES: usize = 2;
+/// Root entries of Sv39's lower half, the user's. Each covers 1 GiB.
+pub const USER_ROOT_ENTRIES: usize = 256;
+/// The one among them that is the kernel's: the identity mapping of its linked image (dross_abi::layout::USER_HOLE),
+/// shared by every process root and supervisor-only.
+pub const KERNEL_ROOT_ENTRY: Option<usize> = Some(2);
 pub const ROOT_SHIFT: u32 = 30;
 pub const ROOT_LEVEL: u32 = 3;
 pub const FORK_SHARED: u64 = 1 << 63;
@@ -56,6 +59,9 @@ pub fn init(root: u64) {
 pub fn init_user_root(root: u64) {
     let k = table(kernel_root());
     table(root)[USER_ROOT_ENTRIES..].copy_from_slice(&k[USER_ROOT_ENTRIES..]);
+    if let Some(index) = KERNEL_ROOT_ENTRY {
+        table(root)[index] = k[index];
+    }
 }
 pub fn is_valid(entry: u64) -> bool {
     entry & V != 0
