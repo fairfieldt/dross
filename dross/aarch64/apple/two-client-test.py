@@ -97,6 +97,8 @@ def main():
             time.sleep(10)
         first = [l for l in streamed().splitlines() if 'boot-update: boot-update: ok' in l or 'boot-update: boot-update: failed' in l]
         record['boot_read'] = first[:1]
+        # fsd's read-only walk of dross-data before its mount (%check=1), the disk the race could have written.
+        record['system_check'] = [l for l in streamed().splitlines() if 'fsd: check:' in l][:30]
         ssh(f'mkdir -p {DIR} && rm -f {DIR}/*', address=host)
         ssh(WRITER, address=host, timeout=20)
         time.sleep(3)
@@ -124,6 +126,7 @@ def main():
         (args.out / 'boot2-kmsg.txt').write_text(text)
         states = re.findall(r'fsd: ext4: state (0x[0-9a-f]+) .*?incompat (0x[0-9a-f]+)', text)
         record['boot2_states'] = [f'state {s} incompat {i}' for s, i in states]
+        record['boot2_system_check'] = [l for l in text.splitlines() if 'fsd: check:' in l][:30]
         record['boot2_clean'] = bool(states) and all(int(s, 16) == 1 and not int(i, 16) & 4 for s, i in states)
         record['boot2_boot_update'] = [l for l in text.splitlines() if 'boot-update: boot-update: ok' in l or 'failed' in l][:2]
         record['boot2_restart'] = restart_dross(target='root@' + host)
