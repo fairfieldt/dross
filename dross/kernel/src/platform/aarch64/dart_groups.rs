@@ -7,6 +7,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool,Ordering};
 use spin::Mutex;
 use dross_abi::Error;
+use crate::board::pcie_inventory::layout::Geometry;
 #[derive(Clone, Copy)]
 pub(super) enum Master {
     /// `reset`: the Type-C PHY's PIPEHANDLER_AON_GEN, whose bit 0 releases the controller's reset, where it has one.
@@ -34,14 +35,17 @@ pub(super) struct Group {
 pub(super) struct Registry {
     pub(super) groups: Vec<Arc<Group>>,
     sio_reserved: bool,
-    pcie_reserved: bool,
+    /// The reserved PCIe host, once reserve_pcie has run.
+    pcie: Option<Geometry>,
 }
 pub(super) static GROUPS: Mutex<Registry> = Mutex::new(Registry {
-    groups: Vec::new(), sio_reserved: false, pcie_reserved: false,
+    groups: Vec::new(), sio_reserved: false, pcie: None,
 });
 // Published only by reserve_pcie after exclusion is established under GROUPS.
 // Nothing clears the reservation or permits a later conflicting registration.
 static PCIE_EXCLUSIVE:AtomicBool=AtomicBool::new(false);
+// The reserved host's addresses and interrupts (from the tree), readable without the GROUPS lock.
+static PCIE_GEOMETRY:spin::Once<Geometry>=spin::Once::new();
 fn conflicts(streams: &[(u64, u32)], irq: u32) -> bool {
     matches!(irq, 769 | 760) || streams.iter().any(|&(base, _)|
         base < 0x235008000 && base.saturating_add(0x4000) > 0x235004000)
@@ -56,13 +60,16 @@ pub(crate) fn reserve_sio() -> bool {
     r.sio_reserved = true;
     true
 }
-fn conflicts_pcie(streams: &[(u64, u32)], irq: u32) -> bool {
-    matches!(irq, 781 | 782) || (793..825).contains(&irq) || streams.iter().any(|&(base, _)|
-        base < 0x68100c000 && base.saturating_add(0x4000) > 0x681008000)
+fn conflicts_pcie(pcie: &Geometry, streams: &[(u64, u32)], irq: u32) -> bool {
+    pcie.owns_irq(irq) || streams.iter().any(|&(base, _)| pcie.overlaps_dart(base, 0x4000))
 }
-pub(crate) fn pcie_available() -> bool {
+pub(crate) fn pcie_available(pcie: &Geometry) -> bool {
     let r = GROUPS.lock();
-    !r.groups.iter().any(|g| conflicts_pcie(&g.streams, g.irq))
+    !r.groups.iter().any(|g| conflicts_pcie(pcie, &g.streams, g.irq))
+}
+/// The reserved PCIe host, once reserve_pcie has published it.
+pub(crate) fn pcie_geometry() -> Option<&'static Geometry> {
+    PCIE_GEOMETRY.get()
 }
 /// Reservation is permanent; registration and lookup reject every subsequent
 /// conflicting legacy group under this same registry lock. A live cold caller
@@ -70,10 +77,11 @@ pub(crate) fn pcie_available() -> bool {
 pub(crate) fn pcie_reserved_exclusive()->bool{
     PCIE_EXCLUSIVE.load(Ordering::Acquire)
 }
-pub(crate) fn reserve_pcie() -> bool {
+pub(crate) fn reserve_pcie(pcie: &Geometry) -> bool {
     let mut r = GROUPS.lock();
-    if r.groups.iter().any(|g| conflicts_pcie(&g.streams, g.irq)) { return false; }
-    r.pcie_reserved = true;
+    if r.groups.iter().any(|g| conflicts_pcie(pcie, &g.streams, g.irq)) { return false; }
+    r.pcie = Some(*pcie);
+    PCIE_GEOMETRY.call_once(|| *pcie);
     PCIE_EXCLUSIVE.store(true,Ordering::Release);
     true
 }
@@ -113,7 +121,7 @@ fn register_group_full(master: Master, streams: Vec<(u64, u32)>, irq: u32, devic
     firmware: Vec<(u64, u64, u64)>) -> Result<u64, Error> {
     let mut r = GROUPS.lock();
     if r.sio_reserved && conflicts(&streams, irq) { return Err(Error::AccessDenied); }
-    if r.pcie_reserved && conflicts_pcie(&streams, irq) { return Err(Error::AccessDenied); }
+    if r.pcie.as_ref().is_some_and(|p| conflicts_pcie(p, &streams, irq)) { return Err(Error::AccessDenied); }
     if let Some(i) = r.groups.iter().position(|g| g.streams == streams && g.irq == irq) { return Ok(i as u64); }
     if streams.iter().any(|s| r.groups.iter().any(|g| g.streams.contains(s))) { return Err(Error::Busy); }
     let index = r.groups.len() as u64;
@@ -124,6 +132,6 @@ pub(super) fn lookup(device: u64) -> Result<Arc<Group>, Error> {
     let r = GROUPS.lock();
     let group = r.groups.get(device as usize).ok_or(Error::NotFound)?;
     if r.sio_reserved && conflicts(&group.streams, group.irq) { return Err(Error::AccessDenied); }
-    if r.pcie_reserved && conflicts_pcie(&group.streams, group.irq) { return Err(Error::AccessDenied); }
+    if r.pcie.as_ref().is_some_and(|p| conflicts_pcie(p, &group.streams, group.irq)) { return Err(Error::AccessDenied); }
     Ok(group.clone())
 }

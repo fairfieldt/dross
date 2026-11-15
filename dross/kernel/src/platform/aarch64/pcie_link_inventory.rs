@@ -9,7 +9,6 @@ pub const RC_BASE: u64 = 0x680000000;
 pub const RC_BYTES: u64 = 0x100000;
 // fc0a0695 pcie-apple.c: CORE_PHY_DEFAULT_BASE(0), used when no phy0 reg exists.
 pub const PHY0_OFFSET: u64 = 0x84000;
-pub const PHY0_BASE: u64 = RC_BASE + PHY0_OFFSET;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
@@ -29,6 +28,7 @@ pub struct Inventory {
     pub power_domain_count: u8,
     pub pwren_binding: bool,
     pub memory: layout::PciRange,
+    pub geometry: layout::Geometry,
     /// The Wi-Fi function's MSI: the first vector of the tree's msi-ranges.
     pub wifi_msi: u32,
 }
@@ -88,36 +88,38 @@ pub fn inspect(tree: &fdt::Fdt<'_>) -> Result<Inventory, Error> {
     if old.msi_count == 0 {
         return Err(Error::Msi);
     }
-    let phy_end = PHY0_BASE.checked_add(PAGE).ok_or(Error::PhyGeometry)?;
-    let rc_end = RC_BASE.checked_add(RC_BYTES).ok_or(Error::RcExtent)?;
-    if PHY0_BASE % PAGE != 0 || PHY0_BASE < RC_BASE || phy_end > rc_end {
+    let rc = old.geometry.rc;
+    let phy = rc.checked_add(PHY0_OFFSET).ok_or(Error::PhyGeometry)?;
+    let phy_end = phy.checked_add(PAGE).ok_or(Error::PhyGeometry)?;
+    let rc_end = rc.checked_add(RC_BYTES).ok_or(Error::RcExtent)?;
+    if phy % PAGE != 0 || phy_end > rc_end {
         return Err(Error::PhyGeometry);
     }
     Ok(Inventory {
         windows: [
             Window {
                 name: "port",
-                base: layout::PORT0,
+                base: old.windows[0].base,
                 writable: true,
             },
             Window {
                 name: "phy",
-                base: PHY0_BASE,
+                base: phy,
                 writable: true,
             },
             Window {
                 name: "root",
-                base: layout::ROOT_PAGE,
+                base: old.windows[1].base,
                 writable: true,
             },
             Window {
                 name: "wifi",
-                base: layout::WIFI_PAGE,
+                base: old.windows[2].base,
                 writable: true,
             },
             Window {
                 name: "bluetooth",
-                base: layout::BT_PAGE,
+                base: old.windows[3].base,
                 writable: false,
             },
             // BAR0's first page through the tree's memory range (bus c1000000 -> CPU 6c1000000 on J413).
@@ -131,6 +133,7 @@ pub fn inspect(tree: &fdt::Fdt<'_>) -> Result<Inventory, Error> {
         power_domain_count: old.power_domain_count,
         pwren_binding: old.pwren_binding,
         memory: old.memory,
+        geometry: old.geometry,
         wifi_msi: old.msi_first,
     })
 }
