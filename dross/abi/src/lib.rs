@@ -80,28 +80,8 @@ pub mod sys {
     /// (ready WlfwSession WRITE,0,0,0,0,0) -> WMI ready status. One bounded attempt per
     /// boot after mission mode: own SMMU bank, copy engines, HTC, WMI. No operands.
     pub const WLAN_START:u64=131;
-    /// (ready WlfwSession WRITE, step bound in ns,0,0,0,0) -> datagrams delivered to ports.
-    /// One bounded pass over the session WLFW discovery returned: serve the
-    /// modem's RMTFS, RFSA, TFTP and locator requests, route datagrams to held
-    /// ports, check the modem is alive. The bound is at most 50 ms and is cut to
-    /// the step's watchdog window. Refused NotSupported unless the image allows a
-    /// modem session (`dross,modem-session-ms`); completed steps may pet the
-    /// watchdog for that span only. The caller sleeps between steps.
-    pub const MODEM_SERVE: u64 = 132;
-    /// (ready WlfwSession WRITE, service number,0,0,0,0) -> local port number.
-    /// A local port bound to a service the modem has announced; NotFound until it
-    /// has. At most four ports.
-    pub const QRTR_OPEN: u64 = 133;
-    /// (ready WlfwSession WRITE, local port, request Memory READ, length,0,0).
-    /// Copy `length` bytes (1..=4096) from the start of the Memory and queue them as
-    /// one datagram to the port's service; the next MODEM_SERVE writes it. The
-    /// router answers the modem's flow control; the caller never does.
-    pub const QRTR_SEND: u64 = 134;
-    /// (ready WlfwSession WRITE, local port, output Memory WRITE of at least 4096 bytes,0,0,0) -> bytes.
-    /// The oldest datagram queued for the port, written at offset 0; zero when none.
-    /// A response to the port's outstanding request is never dropped; the oldest
-    /// indication is when the queue is full. The sender is the port's service.
-    pub const QRTR_RECV: u64 = 135;
+    // 132 to 135 were the kernel's modem serve loop and its QRTR ports (MODEM_SERVE, QRTR_OPEN, QRTR_SEND,
+    // QRTR_RECV); the modem service serves the link in user space (`secure_firmware`, user/modemd). Not reused.
     /// (fixed MssStart authority WRITE, source Memory READ, length,0,0,0) -> Memory (READ|MAP|DUPLICATE|TRANSFER).
     /// Copy the first `length` bytes of ordinary RAM Memory into fresh frames
     /// charged to the caller and keep the copy only if its length and SHA-256 are

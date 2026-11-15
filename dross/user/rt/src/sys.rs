@@ -464,22 +464,6 @@ pub fn wlan_start_with_key(session:Handle,key:Handle)->Result<u64>{
 pub fn mem_seal_firmware(authority: Handle, source: Handle, length: u64) -> Result<Handle> {
     syscall(n::MEM_SEAL_FIRMWARE, [authority.0 as u64, source.0 as u64, length, 0, 0, 0]).map(|h| Handle(h as u32))
 }
-/// One bounded modem serve step on a WLFW session: datagrams delivered to ports.
-pub fn modem_serve(session: Handle, bound_ns: u64) -> Result<u64> {
-    syscall(n::MODEM_SERVE, [session.0 as u64, bound_ns, 0, 0, 0, 0])
-}
-/// A local port on the WLFW session's router, bound to an announced service.
-pub fn qrtr_open(session: Handle, service: u32) -> Result<u32> {
-    syscall(n::QRTR_OPEN, [session.0 as u64, service as u64, 0, 0, 0, 0]).map(|p| p as u32)
-}
-/// Queue the first `length` bytes of `request` as one datagram from `port`.
-pub fn qrtr_send(session: Handle, port: u32, request: Handle, length: usize) -> Result<u64> {
-    syscall(n::QRTR_SEND, [session.0 as u64, port as u64, request.0 as u64, length as u64, 0, 0])
-}
-/// The oldest datagram for `port`, written at offset 0 of `out` (4096 bytes or more); 0 when none.
-pub fn qrtr_recv(session: Handle, port: u32, out: Handle) -> Result<usize> {
-    syscall(n::QRTR_RECV, [session.0 as u64, port as u64, out.0 as u64, 0, 0, 0]).map(|n| n as usize)
-}
 /// One fixed readonly CMDDB/APPS-ADSP SMEM metadata copy. No hardware mapping,
 /// power/PAS, shared-memory write, payload or caller-selected range returns.
 pub fn adsp_inventory(authority: Handle) -> Result<Handle> {

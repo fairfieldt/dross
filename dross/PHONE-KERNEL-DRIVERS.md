@@ -25,41 +25,41 @@ PMI8998 adapter and the RTC; `PMIC*` is deleted.
 - **d. Clients.** buttonsd, vibrad and the battery reading (moved from oscar-phone-status into powerd's PMI8998
   adapter) on spmid; the RTC. Proof: buttons and the battery in the tray.
 
-## 5.3 IPC and modem (next, first)
+## 5.3 IPC and modem (stages a to c done, d in part; not yet run on a phone)
 
-Facts from the kernel today (survey 2026-11-15):
+Decided (#2020): the APCS IPC doorbell (`0x1799000c`, shared with the AOP, whose votes the kernel itself rings, and
+the ADSP) and SMEM hardware lock 3 stay in the kernel as two narrow operations; the modem service owns the QRTR
+router and serves an endpoint; the Wi-Fi service (5.4) is its client for WLFW (`0x45`); the kernel keeps only the
+Wi-Fi memory assignment and rails.
 
-- **MSS boot uses no PAS call.** MBA/RMB handshake (`driver/qcom-mss/src/startup.rs:81-118`) plus the SCM
-  memory-assign SMC `0x42000c16` (VMIDs HLOS 3, MSS_MSA 15, WLAN `0x18`, WLAN_CE `0x19`; `qcom-mss/src/assign.rs`).
-  The SecureFirmware kind therefore needs memory assign over a sealed Memory for MSS, and PAS for the ADSP (5.5).
-- **Registers:** QDSP6 `0x4080000`, RMB `0x4180000` (alt reset at `+0x44`), halt pages `0x1f63000/64000/65000`,
-  restart `0xc2b0000`, PDC bit 9 at `0xb2e0100` (shared register: a kernel operation). Regions: MPSS `0x8e000000`
-  (120 MiB), MBA `0x96600000` (2 MiB), WLAN MSA `0x8df00000`. GIC 298 (watchdog), 481 (GLINK); SMP2P 483 is polled.
-- **Shared with other stacks:** the APCS IPC doorbell `0x1799000c` (AOP bit 0, ADSP 8 and 10, MSS 12 and 14; its page
-  also holds TLMM `0x179900f0`) and SMEM's hardware lock 3 (`0x1f43000`). These cannot be granted to one process.
-  Either a kernel primitive (ring a granted bit; take lock 3 for a bounded SMEM allocation) or one `qcom-ipc` owner
-  for every edge. To decide before code.
-- **Code that exists:** `driver/qcom-mss` 2,781 lines, `driver/qcom-rmtfs` 1,582, `driver/wcn3990` (glink, qrtr,
-  router, tftp, servreg, qmi) about 14,000 with the Wi-Fi data path, `driver/qcom-loc` 2,216. Kernel-only: SMP2P and
-  SMEM allocation (`qcom_mss_smem.rs`), the session and discovery glue (`qcom_mss_session.rs`, `qcom_wlfw.rs`,
-  `qcom_modem_serve.rs`), about 3,500 lines.
-- **Behaviour to keep** (as linux-msm rmtfs, tqftpserv, pd-mapper and Linux qrtr do): handles keyed by node across
-  many QRTR ports, a new port per request, zero-size ALLOC_BUFF returns the base, region-relative iovecs,
-  `/readwrite/server_check.txt`. Fixed router ports: TFTP 2, transfers 3 up, locator 67, RMTFS 68, RFSA 69, WLFW 70.
-
-Stages:
-
-- **a.** `qcom-ipc` crate from wcn3990's smem, glink, qrtr, router and qmi plus the kernel's SMP2P, host-tested.
-- **b.** SecureFirmware resource kind: memory assign of a sealed region between fixed VMID sets; the MSS session
-  object that a handoff carries.
-- **c.** The modem service (split from phone-modemd once ufsd serves the block device): MBA/MPSS start from
-  `qcom-mss`, the router and file servers, location over `qcom-loc`. The handoff carries the session, the SMEM
-  mappings and the QRTR ports.
-- **d.** Delete `MSS_START`, `WLFW_DISCOVER`'s modem half, `MODEM_SERVE`, `QRTR_OPEN/SEND/RECV`, `paging_mss.rs`.
-- **Wi-Fi boundary (5.4, to agree):** the modem service owns the router and serves a QRTR endpoint; the Wi-Fi
-  service is a client of it for WLFW (service `0x45`). WLAN MSA assign and the WLAN rails stay kernel primitives
-  under the Wi-Fi grant.
-- **Proof:** a GPS fix through `location/control`; `ship.py --restart` of the modem service keeps the modem running.
+- **a. `driver/qcom-ipc` (done, 5c797c50f).** wcn3990's smem, smem_owner, glink, glink_edge, fifo, qrtr, router, qmi,
+  transport and qcom-mss's SMP2P, re-exported under their old paths. New: `window` (SMEM as granted pages; lockless
+  item lookup, as `qcom_smem_get`), `fifo_edge` (the kernel's GLINK FIFO pair over a window, resumable from
+  handed-over indices), `smp2p_host`, `client` (the router owner's endpoint: OPEN/SEND/CLOSE, HELLO with a
+  generation, DATAGRAM/LOST/FAILED) and `save` (the handoff codec).
+- **b. Kernel primitives (done, b3afb2c86).** `SECURE_FIRMWARE` 160 on `@resource/qcom-mss-firmware`: one session a
+  boot (an untouched one is let go), holding the opener (the MSS lease is checked against it), the assignment
+  ledger and the kernel's MBA/MPSS aliases; POWER (clock steps), RESET ASSERT/RELEASE (split where the host
+  publishes SMP2P), CONFIRM (MBA's round trip with the boot register checked quiet), ASSIGN, STAGE/ZERO (copies
+  gated by the ledger), ADDRESS, SHARE (the file service's buffer, HLOS+MSS_MSA), REGISTERS (QDSP6, RMB pages),
+  INTERRUPT (watchdog), STATE. The session carries TRANSFER for the handoff. `QCOM_IPC` 161 on
+  `@resource/qcom-ipc-modem`: RING bit 12 or 14, ALLOCATE item 428/478/479 under lock 3, WINDOW (SMEM header and
+  table read-only, the pair partition writable), INTERRUPT (GLINK). MSS_START and the session share the boot's one
+  modem start. Unlike the plan's first draft, MBA and MPSS are still written through kernel aliases (STAGE): the
+  regions are assigned away from HLOS during the boot, and a user mapping that outlived an assignment could fault
+  the CPU on the XPU; `paging_mss.rs` therefore stays.
+- **c. `user/modemd` (done, 8532bbc39).** A `service` line: the cold start in user space (`qcom_mss::startup` over
+  the session), the link (GLINK, router, TFTP/RMTFS/RFSA/locator), location/control, the QRTR endpoint on an
+  optional `qrtr` channel, and a handoff (session, SMEM windows, interrupt resources, shared buffer, wlanmdsp and a
+  state Memory: SMP2P, GLINK indices, link, file service, location ports). Files come from the UFS owner over
+  `modem-files` (phone-modemd now; ufsd after 4.2): MBA, bundle and wlanmdsp sealed as before, the NV images
+  published unsealed (`NvSnapshot::publish`).
+- **d. Deletions.** Done: `MODEM_SERVE` and `QRTR_OPEN/SEND/RECV` (132-135, retired), `qcom_modem_serve.rs`, the
+  probe guard's modem-serve session (`dross,modem-session-ms`). Left until 5.4 replaces the test images' Wi-Fi gate
+  (dwc3d, `ufsd::rfsa`): `MSS_START`, `WLFW_DISCOVER`, `WLAN_START`, `MEM_SEAL_FIRMWARE` (the files provider still
+  seals with it), `RMTFS_PUBLISHER_BIND/BACKING_SEAL`, and the kernel session, WLFW and RMTFS code behind them.
+- **Proof (to run):** RAM-boot the shell image; a GPS fix through `location/control`; `ship.py --restart modemd`
+  during and after a session, with the modem still answering (its SMP2P bits, a second GPS session).
 
 ## 5.2 Bluetooth
 
