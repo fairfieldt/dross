@@ -17,7 +17,7 @@ mod groups;
 mod fault;
 use groups::{Master, Group, GROUPS};
 pub use groups::{register, register_admac, register_asc, register_asc_streams, register_adopted_asc, register_isp};
-pub(crate) use groups::{sio_available, reserve_sio, pcie_available, reserve_pcie,pcie_reserved_exclusive};
+pub(crate) use groups::{sio_available, reserve_sio, pcie_available, reserve_pcie,pcie_reserved_exclusive,pcie_geometry};
 pub fn present() -> bool { pcie::present() || !GROUPS.lock().groups.is_empty() }
 pub fn bdf_kernel_owned(bdf: u16) -> bool { pcie::bdf_kernel_owned(bdf) }
 pub fn kernel_mmio_owned(phys: u64, len: u64) -> bool {

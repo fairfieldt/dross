@@ -212,3 +212,9 @@ pub(crate) fn error_mask(device:&Arc<Mutex<Device>>)->u32{device.lock().unwrap()
 
 #[path="cold_tests.rs"] mod cold_tests;
 #[path="cold_bridge_tests.rs"]pub(crate) mod cold_bridge_tests;
+
+/// J413's PCIe host as its device tree gives it (bootstrap_tests checks the tree yields exactly this).
+pub(crate) fn j413_geometry()->crate::board::layout::Geometry{
+ crate::board::layout::Geometry{pmgr:0x23b700000,ecam:0x690000000,rc:0x680000000,port:0x681000000,dart:(0x681008000,0x4000),
+  dart_irq:782,port_irq:781,msi:(793,32),bus:1}
+}
