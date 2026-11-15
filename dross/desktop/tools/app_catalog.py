@@ -25,7 +25,7 @@ DROSS = DESKTOP.parent
 CATALOG = DESKTOP / 'oscar/catalog.toml'
 ARCHES = ('x86_64', 'aarch64', 'riscv64')
 # `folder` is the app's own data folder, written `folder:NAME` with NAME its data folder (a launcher from task #2056).
-REACH = ('files', 'source', 'assets', 'network', 'datagram', 'gpu', 'linux', 'audio', 'location', 'microphone', 'camera', 'bluetooth', 'wifi',
+REACH = ('files', 'source', 'network', 'gpu', 'linux', 'audio', 'location', 'microphone', 'camera', 'bluetooth', 'wifi',
          'settings', 'folder')
 # Build inputs app data can come from: the player's own Quake id1 directory.
 DATA_INPUTS = ('quake-data',)
@@ -310,16 +310,14 @@ ARCH_PLATFORM = {'x86_64': 'deck', 'riscv64': 'five', 'aarch64': 'aarch64'}
 
 def catalog(arch='x86_64', *, native_gpu=False):
     """The launcher list for `arch`'s reference platform. With native_gpu (AArch64 only), the native-GPU regression
-    image's list: Quake wgpu on the AGX and its wgpudraw check program."""
+    image's list: with its wgpudraw check program on the AGX."""
     if native_gpu and arch != 'aarch64':
         raise ValueError('native GPU catalog requires aarch64')
     if arch not in ARCH_PLATFORM:
         raise ValueError('unsupported desktop architecture')
     text = apps_conf(ARCH_PLATFORM[arch]).decode()
     if native_gpu:
-        wgpu = load()['apps']['quake-wgpu']
-        text += (f"quake-wgpu {wgpu['program']} native {wgpu['size']} {','.join(wgpu['reach'] + ['gpu'])} {wgpu['name']}\n"
-                 'wgpudraw oscar-wgpudraw native 480x320 gpu 3D\n')
+        text += 'wgpudraw oscar-wgpudraw native 480x320 gpu 3D\n'
     return text.encode()
 
 
@@ -332,12 +330,10 @@ def manifest(programs, source, protocol, arch='x86_64', *, native_gpu=False):
     required = {row[1] for row in rows}
     for row in rows:
         required.update(helpers.get(row[1], ()))
-        if row[0] == 'quake-wgpu':
-            required.update(load()['apps']['quake-wgpu']['helpers'])
     missing = required - programs.keys()
     if missing:
         raise ValueError('catalog has no program/helper: ' + ', '.join(sorted(missing)))
-    hardware = {row[1] for row in rows if row[0] == 'quake-wgpu' or 'gpu' in row[4].split(',')}
+    hardware = {row[1] for row in rows if 'gpu' in row[4].split(',')}
     apps = {row[1] for row in rows}
     return {'source_sha': source, 'protocol': str(protocol), 'arch': arch, 'apps': sorted(apps),
             'hardware_only_apps': sorted(hardware), 'software_apps': sorted(apps - hardware),
@@ -424,17 +420,6 @@ def recipe(program, arch):
         # Native on every architecture; it loads the platform's driver module, so it needs no Mesa build.
         return Recipe([sys.executable, 'desktop/quake/build-native.py', '--arch', arch], {},
                       DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/oscar-quake')
-    if program == 'oscar-quakegl' and arch != 'x86_64':
-        # Needs MESA and MUSL from the platform builder.
-        directory = 'quakegl-musl' if arch == 'riscv64' else 'quakegl-musl-aarch64'
-        return Recipe(['sh', 'desktop/quakegl/build-musl.sh'], {'DROSS_LINUX_ARCH': arch},
-                      DESKTOP / 'target' / directory / 'bin/oscar-quakegl')
-    if program in ('oscar-quake-session', 'oscar-quake-wgpu', 'oscar-wgpu-service'):
-        return Recipe([sys.executable, 'desktop/quake-wgpu/build-native.py', '--arch', arch], {},
-                      DESKTOP / f'quake-wgpu/target/native-{arch}/bin' / program)
-    if program == 'oscar-quakeserver':
-        return Recipe(['sh', 'desktop/quake-wgpu/server/build-musl.sh', arch], {},
-                      DESKTOP / f'quake-wgpu/server/target/musl-{arch}/bin/oscar-quakeserver')
     if program == 'oscar-browser-window':
         return None
     raise ValueError(f'no recipe builds {program} for {arch}')
@@ -442,7 +427,7 @@ def recipe(program, arch):
 
 def build(name, environment=None, inputs=None, run=subprocess.run):
     """Builds every program platform `name` ships; returns {program: path}. `inputs` maps a program supplied from
-    outside (the browser) to its file; `environment` is added to each step's (MESA and MUSL for QuakeSpasm)."""
+    outside (the browser) to its file; `environment` is added to each step's."""
     inputs = inputs or {}
     shipped = platform(name, {'browser'} if 'oscar-browser-window' in inputs else ())
     done, paths = set(), {}
@@ -480,19 +465,18 @@ def ship_programs(arch='x86_64'):
             arguments = tuple(command[command.index('--release') + 1:])
             arguments = arguments[2:] + arguments[:2]  # ship.py's order: package first, then --target
             table[program] = (arguments, step.output.parent)
-        elif (command[0] == sys.executable and '--arch' in command
-              and program not in ('oscar-quake-session', 'oscar-wgpu-service')):
+        elif command[0] == sys.executable and '--arch' in command:
             # A script told its architecture (desktop/quake/build-native.py): ship.py runs it with its arguments.
             table[program] = ((DROSS / command[1], *command[2:]), step.output.parent)
         elif arch != 'x86_64':
             script = command[1] if command[0] in ('sh', sys.executable) else command[0]
             unbuilt[program] = f'built by {script} in the {arch} image builder; ship.py runs build scripts for x86_64 only'
-        elif program in ('oscar-quake-session', 'oscar-wgpu-service') or program == 'oscar-doom':
+        elif program == 'oscar-doom':
             table[program] = (None, step.output.parent)
         else:
             script = command[1] if command[0] in ('sh', sys.executable) else command[0]
             table[program] = (DROSS / script, step.output.parent)
-    # Built by another step: after the programs whose scripts make them (oscar-quake-session after oscar-quake-wgpu).
+    # Built by another step: after the programs whose scripts make them.
     return dict(sorted(table.items(), key=lambda item: item[1][0] is None)), unbuilt
 
 
@@ -690,15 +674,9 @@ def check_log(name, text, inputs=()):
         return ['the log has no `launcher: lists` line']
     want = [row[0] for row in entries(apps_conf(name, inputs))]
     have = lists[-1].split()
-    # A machine without a GPU (a VM of a GPU platform) leaves out what needs one, and logs it.
-    hidden = re.findall(r'launcher: hides ([^\r\n(]*) \(no GPU\)', text)
-    hidden = hidden[-1].split() if hidden else []
-    apps = load()['apps']
-    problems = [f'the launcher hid {app}, which runs without a GPU' for app in hidden if 'gpu' not in apps.get(app, {}).get('needs', [])]
-    shown = [app for app in want if app not in hidden]
-    if have != shown:
-        problems.append(f'the launcher listed {" ".join(have)}; the catalog has {" ".join(want)}')
-    return problems
+    if have != want:
+        return [f'the launcher listed {" ".join(have)}; the catalog has {" ".join(want)}']
+    return []
 
 
 def table():

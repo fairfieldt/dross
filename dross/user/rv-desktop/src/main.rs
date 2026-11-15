@@ -8,7 +8,6 @@
 extern crate alloc;
 mod seat_key;
 mod test_disk;
-mod assets;
 
 use alloc::{format, string::String, vec};
 use dross_abi::{personality, rights, vm};
@@ -401,16 +400,12 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         }
         files
     } else { None };
-    let assets = resources.platform.handle("module/quake-assets").map(|_| {
-        assets::Assets::start(resources.platform, services.as_mut().and_then(|s| s.assets.take()).expect("asset broker authority"))
-    });
     // Register/mount root before gpud, GL's loader or a terminal can ask for it.
     let unix = match start_unix(resources.platform, resources.system, files.as_ref().filter(|_| mounted_files), if disk_root { "/" } else { "/disk" }) {
         Ok(Some(unix)) => Some(unix),
         Ok(None) if !mounted_files => None,
         outcome => {
             println!("rv-desktop: required Unix root startup failed {outcome:?}");
-            if let Some(assets) = assets { assert!(assets.stop(), "asset startup cleanup"); }
             if let Some(services) = services { services.stop(); }
             if let Some(files) = files { files.stop(); }
             return 1;
@@ -419,7 +414,6 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     if rust_tools && let Err(error) = prepare_rust_sources(resources.system) {
         println!("rv-desktop: pinned Rust source setup failed {error:?}");
         if let Some(unix) = unix { unix.stop(); }
-        if let Some(assets) = assets { assert!(assets.stop(), "asset source setup cleanup"); }
         if let Some(services) = services { services.stop(); }
         if let Some(files) = files { files.stop(); }
         return 1;
@@ -763,10 +757,6 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         return 1;
     }
     let network_clean = network.is_none_or(|network| network.stop());
-    if assets.is_some_and(|assets| !assets.stop()) {
-        core::mem::forget(display);
-        recovery_hold(resources.system, "asset service stop unproved");
-    }
     if let Some(supervisor) = supervisor_pid {
         let mut allowed = vec![supervisor];
         for process in [unix.as_ref().map(|unix| unix.process), services.as_ref().map(|services| services.process),
@@ -1368,12 +1358,11 @@ struct Services {
     process: Handle,
     netd: Option<Handle>,
     files: Option<Handle>,
-    assets: Option<Handle>,
     desktop: Option<Handle>,
 }
 impl Services {
     fn stop(self) {
-        for handle in [self.netd, self.files, self.assets, self.desktop].into_iter().flatten() { sys::close(handle).unwrap(); }
+        for handle in [self.netd, self.files, self.desktop].into_iter().flatten() { sys::close(handle).unwrap(); }
         sys::process_terminate(self.process, 0).unwrap();
         assert_eq!(sys::process_wait(self.process, sys::after_ms(5_000)), Ok(0));
         sys::close(self.process).unwrap();
@@ -1384,20 +1373,18 @@ fn start_services(b: &bootstrap::Bootstrap) -> Option<Services> {
     let broker = b.handle("module/serviced")?;
     let (admin, admin_broker) = dross_rt::owned::Channel::pair().unwrap();
     let (view, view_broker) = dross_rt::owned::Channel::pair().unwrap();
-    let (assets_admin, assets_broker) = dross_rt::owned::Channel::pair().unwrap();
     let (files_admin, files_broker) = dross_rt::owned::Channel::pair().unwrap();
     let rule = |name: &str, protocol| directory::Rule { name: name.into(), protocol, rights: directory::ENDPOINT_RIGHTS };
-    let mut rules = vec![rule("net/connect", schema::PROTOCOL_NETWORK), rule("net/datagram", schema::PROTOCOL_NETWORK), rule("assets", schema::PROTOCOL_FILES), rule("files", schema::PROTOCOL_FILES), rule("programs", schema::PROTOCOL_FILES)];
+    let mut rules = vec![rule("net/connect", schema::PROTOCOL_NETWORK), rule("files", schema::PROTOCOL_FILES), rule("programs", schema::PROTOCOL_FILES)];
     if b.handle("module/six-tools").is_some() { rules.push(rule("source", schema::PROTOCOL_FILES)); }
     let mut seed = Seed::new();
     seed.try_handle("admin/netd", schema::PROTOCOL_DIRECTORY, admin_broker.into_untyped()).ok().unwrap();
-    seed.try_handle("admin/assets", schema::PROTOCOL_DIRECTORY, assets_broker.into_untyped()).ok().unwrap();
     seed.try_handle("admin/files", schema::PROTOCOL_DIRECTORY, files_broker.into_untyped()).ok().unwrap();
     seed.try_handle("view/desktop", schema::PROTOCOL_DIRECTORY, view_broker.into_untyped()).ok().unwrap();
     seed.try_value("rules/desktop", &directory::encode_rules(&rules).unwrap()).unwrap();
     let image = unsafe { dross_rt::owned::OwnedHandle::from_raw(sys::dup(broker, rights::READ).unwrap()) }.try_into_memory().ok().unwrap();
     let process = dross_rt::launch::spawn(image.as_handle(), "serviced", seed.build().ok().unwrap(), Default::default()).ok().unwrap().into_raw();
-    Some(Services { process, netd: Some(admin.into_raw()), files: Some(files_admin.into_raw()), assets: Some(assets_admin.into_raw()), desktop: Some(view.into_raw()) })
+    Some(Services { process, netd: Some(admin.into_raw()), files: Some(files_admin.into_raw()), desktop: Some(view.into_raw()) })
 }
 /// Netstack3 for the Unix server and for native programs, with `unix-netd` in the bundle: on the board's Ethernet through
 /// rv-net, leased by DHCP; without GEM, as on QEMU, on a link that goes nowhere, so that loopback works.

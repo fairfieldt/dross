@@ -91,9 +91,8 @@ def main():
     paths.update({name:desktop/name for name in ('oscar-session','oscar-windowd','oscar-launcher','oscar-notepad','oscar-scrawl','oscar-six','oscar-controls','oscar-webb3','oscar-lichess','oscar-chat-gui','oscar-terminal')})
     paths.update({name:hosted/name for name in ('oscar-term','six-run','oscar-doom')})
     paths.update({'oscar-python':ROOT/'dross/target/micropython/cargo/aarch64-unknown-none/release/oscar-python',
-                  'oscar-quakegl':ROOT/'dross/desktop/target/quakegl-musl-aarch64/bin/oscar-quakegl',
                   'unix-netd':ROOT/'dross/unix/target/aarch64/native/aarch64-unknown-none/release/unix-netd'})
-    hosted_names={'oscar-term','six-run','oscar-doom','oscar-quakegl'}
+    hosted_names={'oscar-term','six-run','oscar-doom'}
     modules={}
     builds={}
     for name,path in paths.items():

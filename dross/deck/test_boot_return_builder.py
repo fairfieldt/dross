@@ -55,8 +55,6 @@ class ReturnBuilderTests(unittest.TestCase):
             for changes in [dict(sd_data=False),dict(check=True),dict(profile='indite')]:
                 bad=types.SimpleNamespace(**{**vars(args),**changes})
                 with self.assertRaises(ValueError):desktop.load_boot_return_policy(bad)
-            full_check=types.SimpleNamespace(**{**vars(args),'check':True,'full_check':True})
-            self.assertEqual(desktop.load_boot_return_policy(full_check),policy())
             path.write_bytes(policy()+b'extra')
             with self.assertRaises(ValueError):desktop.load_boot_return_policy(args)
 
@@ -92,7 +90,7 @@ class ReturnBuilderTests(unittest.TestCase):
             put(target/'x86_64-unknown-uefi/release/dross-boot.efi',b'fixture-loader')
             for path in desktop.mac_firmware(root/'firmware'):put(path)
             for check in [False,True]:
-                args=types.SimpleNamespace(profile='indite',data=False,check=check,full_check=False,
+                args=types.SimpleNamespace(profile='indite',data=False,check=check,
                     source_sha='a'*40,boot_return_data=None,trashcan=None,trashcan_in_place=False,
                     programs={'fixture-app':b'app'},firmware=root/'firmware',address=ipaddress.IPv4Interface('192.0.2.2/24'),
                     gateway=ipaddress.IPv4Address('192.0.2.1'))
@@ -154,7 +152,7 @@ class ReturnBuilderTests(unittest.TestCase):
             put(root.parent/'driver/platform/tests/data/steamdeck-lcd-discovery.bin')
             put(target/'x86_64-unknown-uefi/release/dross-boot.efi',b'fixture-loader')
             path=root/'frozen.return';path.write_bytes(policy())
-            args=types.SimpleNamespace(profile='deck',data=True,sd_data=True,check=False,full_check=False,s3_cycles=None,wifi_credentials=None,
+            args=types.SimpleNamespace(profile='deck',data=True,sd_data=True,check=False,s3_cycles=None,wifi_credentials=None,
                 source_sha='a'*40,boot_return_policy=path,display_core=False,programs={'fixture-app':b'app'},firmware=root/'firmware',
                 address=ipaddress.IPv4Interface('192.0.2.2/24'),gateway=ipaddress.IPv4Address('192.0.2.1'))
             args.boot_return_data=desktop.load_boot_return_policy(args)

@@ -209,10 +209,9 @@ def main():
     spec = importlib.util.spec_from_file_location('app_catalog', ROOT / 'dross/desktop/tools/app_catalog.py')
     catalog = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(catalog)
-    # The uncorrected cached native Quake is deliberately absent. Keep all11
+    # The uncorrected cached native Quake is deliberately absent. Keep the
     # baseline entries and add the already-qualified native wgpudraw entry.
-    apps = '\n'.join(line for line in catalog.catalog('aarch64', native_gpu=True).decode().splitlines()
-                     if not line.startswith('quake-wgpu ')) + '\n'
+    apps = catalog.catalog('aarch64', native_gpu=True).decode()
     rows = catalog.entries(apps.encode())
     assert len(rows) == 12 and {row[1] for row in rows} <= set(modules)
     (work / 'apps.conf').write_text(apps)

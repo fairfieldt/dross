@@ -61,9 +61,7 @@ fn reach_service(reach: &Reach) -> Option<(&'static str, &'static str, u32)> {
     match reach {
         Reach::Files => Some(FILES),
         Reach::Source => Some(SOURCE),
-        Reach::Assets => Some(ASSETS),
         Reach::Network => Some(NETWORK),
-        Reach::Datagram => Some(DATAGRAM),
         Reach::Camera => Some(CAMERA),
         Reach::Microphone => Some(MICROPHONE),
         Reach::Location => Some(LOCATION),
@@ -102,8 +100,6 @@ const WIFI: (&str, &str, u32) = ("wifi", "wifi/control", dross_rt::protocol::sch
 const SETTINGS: (&str, &str, u32) = ("settings", "desktop/settings", dross_rt::protocol::schema::PROTOCOL_SETTINGS);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
 const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
-const ASSETS: (&str, &str, u32) = ("files", "assets", PROTOCOL_FILES);
-const DATAGRAM: (&str, &str, u32) = ("network", "net/datagram", PROTOCOL_NETWORK);
 const MICROPHONE: (&str, &str, u32) = ("microphone", "microphone", dross_rt::protocol::schema::PROTOCOL_MICROPHONE);
 /// Only a program whose entry names this can turn the camera on.
 const CAMERA: (&str, &str, u32) = ("camera", "camera", PROTOCOL_CAMERA);
@@ -230,32 +226,6 @@ const ENTRIES: &[Entry] = &[
         helper: None,
         audio: true,
         folder: Some("Quake"),
-    },
-    Entry {
-        command: "quake-wgpu",
-        module: "module/oscar-quake-session",
-        name: m::quake_wgpu,
-        size: (640, 400),
-        environment: Environment::Native,
-        gpu: true,
-        services: &[ASSETS, DATAGRAM],
-        helper: None,
-        audio: false,
-        folder: None,
-    },
-    // QuakeSpasm, where the GPU has OpenGL and no Vulkan. It reads back each frame, so a small window shows many more of them:
-    // desktop/quakegl/README.md.
-    Entry {
-        command: "quake",
-        module: "module/oscar-quakegl",
-        name: m::quake,
-        size: (640, 400),
-        environment: Environment::Linux,
-        gpu: false,
-        services: &[],
-        helper: None,
-        audio: true,
-        folder: None,
     },
     Entry {
         command: "lichess",
@@ -425,7 +395,6 @@ struct Desktop<'a> {
     /// The commands last logged as listed, so a change in the list shows in the log once.
     listed: String,
     /// What the list has that this machine can't run, by command.
-    hidden: String,
     /// This run, when init runs the launcher as a service a shipped build replaces.
     service: dross_rt::service::Service,
     /// Shipped files retired because this image is newer than what they were built from, logged once each.
@@ -476,7 +445,7 @@ impl Desktop<'_> {
         // A graphics owner needs its ordinary close event while windowd can
         // still acknowledge its last frame. A process wait proves it finished.
         let _ = sys::channel_write(self.windowd, LAUNCHER_CLOSE_APPS, &[]);
-        // A Quake session owns a GPU renderer and CPU server. Ask its
+        // A supervised app (the browser) owns processes of its own. Ask its
         // supervisor to close/reap them; never kill that ownership boundary.
         let managed_until = sys::after_ms(20_000);
         for (_, control) in &self.managed {
@@ -607,7 +576,7 @@ impl Desktop<'_> {
                 // No disk here yet: these programs run without files, and can't save. A machine with no network or
                 // no receiver is the same: the program starts, finds its service missing and says so itself.
                 Err(error)
-                    if (*protocol == PROTOCOL_FILES && *service != ASSETS.1)
+                    if *protocol == PROTOCOL_FILES
                         || *service == NETWORK.1
                         || *service == LOCATION.1
                         || *service == BLUETOOTH.1
@@ -772,9 +741,6 @@ impl Desktop<'_> {
         let listed = self.available.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
         if listed != self.listed {
             println!("launcher: lists {listed}");
-            if !self.hidden.is_empty() {
-                println!("launcher: hides {} (no GPU)", self.hidden);
-            }
             self.listed = listed;
         }
     }
@@ -802,18 +768,11 @@ impl Desktop<'_> {
                 .map(|text| String::from(text.trim_end_matches('\0')))
         });
         if let Some(text) = shipped.or_else(bundled) {
-            // Quake wgpu needs a GPU; without one it isn't listed, and the log says so.
-            let gpu = self.b.value("gpu-hardware") == Some("1") || self.b.value("gpu-software") == Some("1");
-            let (listed, hidden): (Vec<App>, Vec<App>) = text
-                .lines()
-                .filter_map(app_line)
-                .map(App::from_line)
-                .partition(|e| e.command != "quake-wgpu" || gpu);
+            let listed: Vec<App> = text.lines().filter_map(app_line).map(App::from_line).collect();
             // Of the list, only the programs that are here to start: an image from the boot, or one shipped to the disk.
             let programs: Vec<String> = listed.iter().map(|app| app.program.clone()).collect();
             let present = self.present(&programs);
             self.available = listed.into_iter().zip(present).filter(|(_, here)| *here).map(|(app, _)| app).collect();
-            self.hidden = hidden.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
             return;
         }
         let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
@@ -831,11 +790,6 @@ impl Desktop<'_> {
             // The browser renders through a gpu grant, or on the CPU where that is configured.
             .filter(|e| e.command != "browser" || supervisor
                 && (b.handle("gpu").is_some() || b.value("gpu-software") == Some("1")))
-            .filter(|e| {
-                e.command != "quake-wgpu"
-                    || b.value("gpu-hardware") == Some("1")
-                    || b.value("gpu-software") == Some("1")
-            })
             .filter(|e| e.command != "python" || b.handle(TERMINAL).is_some())
             .map(|e| App::from_entry(e, &intl))
             .collect();
@@ -901,12 +855,7 @@ impl Desktop<'_> {
              !entry.services.is_empty() || entry.helper.is_some()) {
             return Err(Error::AccessDenied);
         }
-        let graphics = Graphics::for_app(
-            ARCHITECTURE,
-            entry.environment == Environment::Native,
-            entry.gpu,
-            entry.program == "oscar-quake-session",
-        );
+        let graphics = Graphics::for_app(ARCHITECTURE, entry.environment == Environment::Native, entry.gpu);
         let mut request = LAUNCHER_ACTIVATE.to_vec();
         request.extend_from_slice(entry.program.as_bytes());
         sys::channel_write(self.windowd, &request, &[])?;
@@ -1048,33 +997,6 @@ impl Desktop<'_> {
             }
             if let Some(memory) = shipped_helper {
                 let _ = sys::close(memory);
-            }
-        }
-        if entry.command == "quake-wgpu" {
-            let helpers = vec![
-                ("server-image", "oscar-quakeserver"),
-                ("client-image", "oscar-quake-wgpu"),
-            ];
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            let helpers = {
-                let mut helpers = helpers;
-                if entry.environment == Environment::Native {
-                    helpers.push(("graphics-image", "oscar-wgpu-service"));
-                }
-                helpers
-            };
-            for (name, program) in helpers {
-                let shipped = self.shipped(program);
-                let image = shipped
-                    .or_else(|| self.module(program))
-                    .ok_or(Error::InvalidArgs)?;
-                boot = boot.handle(
-                    name,
-                    sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?,
-                );
-                if let Some(h) = shipped {
-                    let _ = sys::close(h);
-                }
             }
         }
         let program = entry.program.as_str();
@@ -1367,31 +1289,14 @@ impl Desktop<'_> {
                 let _ = directory.into_raw();
             }
         }
-        let managed = if entry.command == "quake-wgpu" {
-            let (ours, theirs) = sys::channel_create()?;
-            boot = boot.handle("session-control", theirs);
-            Some(ours)
-        } else {
-            None
-        };
         if entry.environment == Environment::Native {
             let started = if graphics.native_agx {
                 spawn::native(image, program, boot, renderer)
             } else {
                 bootstrap::spawn(image, program, boot, u64::MAX)
             };
-            let process = match started {
-                Ok(process) => process,
-                Err(error) => {
-                    if let Some(control) = managed {
-                        let _ = sys::close(control);
-                    }
-                    return Err(error);
-                }
-            };
-            if let Some(control) = managed {
-                self.managed.push((process, control));
-            } else if graphics.checked_close {
+            let process = started?;
+            if graphics.checked_close {
                 // A native renderer must receive ordinary CloseRequested and
                 // prove a normal exit before the compositor may be stopped.
                 self.graphics_owned.push(process);
@@ -1399,15 +1304,7 @@ impl Desktop<'_> {
             self.running.push(process);
             return Ok(());
         }
-        let boot = match boot.send() {
-            Ok(h) => h,
-            Err(e) => {
-                if let Some(h) = managed {
-                    let _ = sys::close(h);
-                }
-                return Err(e);
-            }
-        };
+        let boot = boot.send()?;
         let iwad = self.b.value("iwad").unwrap_or("/freedoom1.wad");
         let doom = ["oscar-doom", "-iwad", iwad, "-warp", "1", "1", "-nosound"];
         let quake = [
@@ -1424,28 +1321,15 @@ impl Desktop<'_> {
         let mut environment = vec![String::from("HOME=/root")];
         if entry.command == "quake" {
             environment.extend(graphics_environment(self.b));
-        } else if entry.command == "quake-wgpu" {
-            // The CPU session supervisor forwards the renderer values in its
-            // bootstrap, but must not preload the GPU shim into itself/server.
-            environment.push(String::from("DROSS_BOOTSTRAP=1"));
-            if let Some(path) = self.b.value("LD_LIBRARY_PATH") {
-                environment.push(format!("LD_LIBRARY_PATH={path}"));
-            }
         }
         let environment: Vec<&str> = environment.iter().map(String::as_str).collect();
         let process = match sys::spawn_linux(image, argv, &environment, Some(boot)) {
             Ok(p) => p,
             Err(e) => {
                 let _ = sys::close(boot);
-                if let Some(h) = managed {
-                    let _ = sys::close(h);
-                }
                 return Err(e);
             }
         };
-        if let Some(control) = managed {
-            self.managed.push((process, control));
-        }
         if entry.command == "quake" { self.graphics_owned.push(process); }
         self.running.push(process);
         Ok(())
@@ -1963,7 +1847,6 @@ fn main(bootstrap: Handle) -> i32 {
         graphics_owned: Vec::new(),
         checked_exits: CheckedExits::default(),
         listed: String::new(),
-        hidden: String::new(),
         service: dross_rt::service::Service::from(&b),
         retired: Vec::new(),
         shipped_source: None,

@@ -103,7 +103,7 @@ fn gpu_catalog_reach_requests_a_renderer_without_linux_or_owner_authority() {
     for private in ["gpu-owner", "maintenance", "physical", "agx-capsule"] {
         assert!(app_line(&format!("x image native 1x1 {private} X")).is_none());
     }
-    let route = Graphics::for_app(Architecture::Aarch64, line.native, true, false);
+    let route = Graphics::for_app(Architecture::Aarch64, line.native, true);
     assert!(route.fresh_connection);
     assert!(route.native_agx);
     assert!(route.checked_close);
@@ -111,7 +111,7 @@ fn gpu_catalog_reach_requests_a_renderer_without_linux_or_owner_authority() {
 
 #[test]
 fn aarch64_native_gpu_bootstrap_excludes_linux_and_pci_selection() {
-    let route = Graphics::for_app(Architecture::Aarch64, true, true, false);
+    let route = Graphics::for_app(Architecture::Aarch64, true, true);
     for key in [
         "gpu-backend",
         "gpu-bus",
@@ -129,18 +129,15 @@ fn aarch64_native_gpu_bootstrap_excludes_linux_and_pci_selection() {
     for key in ["width", "height", "epoch", "quake", "demo", "server"] {
         assert!(route.inherits(key));
     }
-    assert!(!Graphics::for_app(Architecture::Aarch64, true, false, true).fresh_connection);
 }
 
 #[test]
 fn existing_x86_rv_and_cpu_routes_keep_their_bootstrap_values() {
     for arch in [Architecture::X86_64, Architecture::Riscv64] {
-        let supervisor = Graphics::for_app(arch, true, false, true);
-        assert!(supervisor.fresh_connection);
-        assert!(!supervisor.native_agx);
-        assert!(!supervisor.checked_close);
+        let gpu = Graphics::for_app(arch, true, true);
+        assert!(gpu.fresh_connection && !gpu.native_agx && gpu.checked_close);
         for key in ["gpu-bus", "LD_PRELOAD", "EGL_PLATFORM"] {
-            assert!(supervisor.inherits(key));
+            assert!(gpu.inherits(key));
         }
     }
     for arch in [
@@ -148,9 +145,9 @@ fn existing_x86_rv_and_cpu_routes_keep_their_bootstrap_values() {
         Architecture::Aarch64,
         Architecture::Riscv64,
     ] {
-        let cpu = Graphics::for_app(arch, true, false, false);
+        let cpu = Graphics::for_app(arch, true, false);
         assert!(!cpu.fresh_connection && !cpu.native_agx && !cpu.checked_close);
-        let linux = Graphics::for_app(arch, false, false, false);
+        let linux = Graphics::for_app(arch, false, false);
         assert!(linux.fresh_connection && !linux.native_agx && !linux.checked_close);
     }
 }
