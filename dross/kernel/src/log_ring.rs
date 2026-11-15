@@ -159,6 +159,15 @@ impl Pending {
     fn at(&self, position: u64) -> usize {
         (position % PENDING_BYTES as u64) as usize
     }
+    /// Drops the oldest queued line. False if there was none.
+    fn skip(&mut self) -> bool {
+        if self.tail == self.head {
+            return false;
+        }
+        let length = u16::from_le_bytes([self.buf[self.at(self.head + 8)], self.buf[self.at(self.head + 9)]]);
+        self.head += 10 + u64::from(length);
+        true
+    }
     fn push(&mut self, us: u64, line: &[u8]) -> bool {
         let need = 10 + line.len() as u64;
         if self.tail - self.head + need > PENDING_BYTES as u64 {
@@ -282,7 +291,11 @@ struct Cursor<'a> {
 }
 impl Write for Cursor<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let n = s.len().min(self.buf.len() - self.len);
+        let mut n = s.len().min(self.buf.len() - self.len);
+        // Cut only between characters, so what is kept stays UTF-8.
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
         self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
         self.len += n;
         Ok(())
@@ -388,6 +401,31 @@ pub fn flush() {
 
 /// For a kernel line about to be written, or a panic: every queued program line first, through `write` (the caller
 /// holds the console).
+/// A kernel line said while programs' lines wait for the console goes in behind them, in its turn, as theirs do: written
+/// at once it would have to write every line before it first, with this CPU's interrupts off for as long as the UART
+/// took. Under a burst of program output that was seconds, and an NMI's line held its CPU long enough for the selftest
+/// to see its program stop. True if queued; false if nothing waits, or the queue is held (an interrupted holder on this
+/// CPU), and the caller writes it now as before. Records nothing in the ring: the caller does.
+pub fn queue_kernel_line(us: u64, args: fmt::Arguments) -> bool {
+    let mut text = [0u8; KERNEL_LINE];
+    let mut cursor = Cursor { buf: &mut text, len: 0 };
+    let _ = cursor.write_fmt(args);
+    let len = cursor.len;
+    let Some(mut pending) = PENDING.try_lock() else { return false };
+    if pending.tail == pending.head {
+        return false;
+    }
+    // A full queue gives up its oldest program lines for it, counted as dropped as theirs are when it is full.
+    while !pending.push(us, &text[..len]) {
+        if !pending.skip() {
+            return false;
+        }
+        pending.dropped += 1;
+    }
+    true
+}
+/// The most of a kernel line `queue_kernel_line` keeps.
+const KERNEL_LINE: usize = 512;
 pub fn before_kernel_line(write: Piece) {
     write_out(None, write);
 }
