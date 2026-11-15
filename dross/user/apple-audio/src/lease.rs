@@ -185,7 +185,11 @@ impl Ring {
     }
 }
 
-/// Application endpoints from the boot graph, mixed into the speaker ring.
+/// The most programs' connections to `audio` served at once; more are refused until one closes.
+const MAX_FACTORIES: usize = 32;
+
+/// Application endpoints from the boot graph and from programs' connections to the
+/// `audio` broker service, mixed into the speaker ring.
 /// Stream data is copied out of each received Memory and the handle closed
 /// before the reply; clients never see the DMA ring.
 pub struct Service {
@@ -193,9 +197,12 @@ pub struct Service {
     pub mixer: audiod::stream::Mixer,
     pub writes: u64,
     next_key: u64,
+    /// The broker admin connection `audio` is registered on, until `register` takes it.
+    admin: Option<Handle>,
+    registration: Option<audiod::factory::Registration>,
 }
 impl Service {
-    pub fn new(handles: alloc::vec::Vec<(Handle, audiod::stream::Endpoint)>) -> Self {
+    pub fn new(handles: alloc::vec::Vec<(Handle, audiod::stream::Endpoint)>, admin: Option<Handle>) -> Self {
         let mut mixer = audiod::stream::Mixer::new();
         let endpoints = handles
             .into_iter()
@@ -209,10 +216,23 @@ impl Service {
             })
             .collect();
         let next_key = 1 << 32;
-        Self { endpoints, mixer, writes: 0, next_key }
+        Self { endpoints, mixer, writes: 0, next_key, admin, registration: None }
     }
     pub fn active(&self) -> bool {
-        !self.endpoints.is_empty()
+        !self.endpoints.is_empty() || self.admin.is_some() || self.registration.is_some()
+    }
+    /// Registers `audio` on the broker, once, when the speakers are about to serve: programs connect only to a
+    /// run that can play. Waits for the broker, so never inside the timed loop. `resumed`: a later run of this
+    /// driver, on the same admin connection.
+    pub fn register(&mut self, resumed: bool) {
+        let Some(admin) = self.admin.take() else { return };
+        match audiod::factory::Registration::register(admin, resumed) {
+            Ok(registration) => {
+                dross_rt::println!("audio-service: registered `audio`");
+                self.registration = Some(registration);
+            }
+            Err(e) => dross_rt::println!("audio-service: `audio` not registered: {e:?}"),
+        }
     }
     /// The streams applications opened through the factory, for the next run of
     /// this driver: their clients keep the same channel across a restart.
@@ -221,7 +241,8 @@ impl Service {
         let mut taken = alloc::vec::Vec::new();
         let mut i = 0;
         while i < self.endpoints.len() {
-            if self.endpoints[i].2 >= 1 << 32 {
+            // Streams only: programs' factory connections end with this run, and they connect again.
+            if self.endpoints[i].2 >= 1 << 32 && self.endpoints[i].1 == audiod::stream::Endpoint::Stream {
                 let (channel, _, key) = self.endpoints.remove(i);
                 self.mixer.close(key);
                 taken.push(channel.into_raw());
@@ -248,6 +269,16 @@ impl Service {
     /// Answer every waiting request without blocking.
     pub fn poll(&mut self) {
         use audiod::stream::{self as st, Endpoint, Request};
+        // Programs' new connections to `audio`, each a factory of its own (the broker waits 2 s for this).
+        if let Some(registration) = &self.registration {
+            let factories = self.endpoints.iter().filter(|e| e.1 == Endpoint::Factory && e.2 >= 1 << 32).count();
+            for endpoint in registration.accept(MAX_FACTORIES.saturating_sub(factories)) {
+                // SAFETY: the broker moved this connection's end to this process alone.
+                let channel = unsafe { dross_rt::owned::Channel::from_raw(endpoint.into_raw()) };
+                self.endpoints.push((channel, Endpoint::Factory, self.next_key));
+                self.next_key += 1;
+            }
+        }
         let mut closed = alloc::vec::Vec::new();
         let mut opened = alloc::vec::Vec::new();
         for (i, (channel, kind, key)) in self.endpoints.iter().enumerate() {
@@ -577,6 +608,8 @@ impl Owner {
             r(tx_unit, sp::TX_SERDES_CONF),
             r(rx_unit, sense::RX_SERDES_CONF)
         );
+        // Programs connect from here on: registering waits for the broker, so before the window opens.
+        service.register(supervisor.start() > 1);
         let serving = service.active();
         let mut mixing = false;
         // The kernel window.

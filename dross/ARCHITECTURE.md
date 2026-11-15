@@ -257,8 +257,8 @@ DRIVER-RESTART.md is the contract. Every platform must meet all of it.
      `instance`, and never replays a request whose outcome it didn't learn.
    - Proven so far: netd across a NIC restart, fsd across a block-provider restart, oscar-gps across a location
      restart, touch-seat's keys, windowd across a seat writer's restart, and audio stream clients through
-     `audiod::playback` and the launcher's `audio-view` (DRIVER-RESTART.md §4; `aarch64/test-virtio.py`
-     `network-restart`, `location-restart`, `seat-restart`, `audio-restart`).
+     `audiod::playback` and their broker `audio-view`, across provider and launcher restarts (DRIVER-RESTART.md §4;
+     `aarch64/test-virtio.py` `network-restart`, `location-restart`, `seat-restart`, `audio-restart`).
    - Still to do: gpud and Mesa (report device lost).
 5. **Honest exceptions are the same everywhere.** The session roots cannot restart. The driver carrying the only
    link drops the SSH session that restarted it. Firmware one-shots restart only by handing over the session: the

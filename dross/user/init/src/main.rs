@@ -588,11 +588,12 @@ fn drain_graphics_once() -> bool {
         // stops its DMA with everything else. Without one, its custody is kept until reset, as before.
         let mut undrained = false;
         // A launcher run as a `service` (the one desktop graph) is stopped the same way, through its service stop:
-        // it ends its programs, waits for them, and exits 0. It is not started again.
+        // it ends its programs, waits for them, and exits 0. It is not started again, and HALT says so: a launcher
+        // asked to STOP hands its programs to its next run instead.
         if !owners.iter().any(|(name, process, _)| *name == "oscar-launcher" && process.0 != 0)
             && let Some((process, stop)) = service::halt("oscar-launcher")
         {
-            let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
+            let _ = sys::channel_write(stop, dross_rt::service::HALT, &[]);
             let status = sys::process_wait(process, within(40_000));
             let _ = sys::close(stop);
             let _ = sys::close(process);
@@ -1079,6 +1080,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "resolver")) => Some((service, schema::PROTOCOL_RESOLVER)),
                 Some((service, "settings")) => Some((service, schema::PROTOCOL_SETTINGS)),
                 Some((service, "resources")) => Some((service, schema::PROTOCOL_RESOURCES)),
+                Some((service, "audio")) => Some((service, schema::PROTOCOL_AUDIO)),
                 _ => None,
             };
             let Some((service, protocol)) = protocol else {

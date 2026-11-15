@@ -138,13 +138,15 @@ services = ["native tls-download-check @soaknet=network @soakresolver=resolver @
 netd = "@soaknet=native/network @soakresolver=native/resolver"
 
 # Speakers: apple-audio owns the amplifiers, MCA/ADMAC and the AP88 lease; the pinned Asahi thermal model runs as
-# its own process. Applications get streams from the launcher's factory; settingsd holds the volume control.
+# its own process. apple-audio registers `audio`, and applications reach it through the views the launcher has the
+# broker make (audiod::factory); settingsd holds the volume control.
 [features.audio]
 requires = ["pmgr"]
-channels = ["channel pmgraudio", "channel speakermodel", "channel audiofactory", "channel audiocontrol"]
+channels = ["channel pmgraudio", "channel speakermodel", "channel audioadmin", "channel audiocontrol"]
 drivers = ["service dross-speaker-model @speakermodel=feedback",
-           "service apple-audio @hardware/apple-audio=hardware @pmgraudio=power @hardware/apple-audio-muted-init=cutoff @hardware/apple-audio-playback=playback @hardware/apple-audio-jack=jack @speakermodel=model @audiofactory=factory @audiocontrol=control %cpu=0"]
-launcher = "@audiofactory=audio"
+           "service apple-audio @hardware/apple-audio=hardware @pmgraudio=power @hardware/apple-audio-muted-init=cutoff @hardware/apple-audio-playback=playback @hardware/apple-audio-jack=jack @speakermodel=model @audioadmin=services @audiocontrol=control %cpu=0"]
+rules = "audio:audio"
+broker = "@audioadmin=admin/audio"
 settingsd = "@audiocontrol=volume"
 add = { apple-pmgr = "@pmgraudio=audio" }
 
