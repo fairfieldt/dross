@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Ships programs and the rest of the desktop to a running dross machine over SSH, with no new image. See README.md.
 
-The machine's architecture chooses the build: the same program table for x86_64 and AArch64 machines. A phone is reached
+The machine's architecture chooses the build: the same program table for x86_64, AArch64 and RISC-V machines. A phone is reached
 at its USB network's IPv6 link-local address, with the Mac's interface after a percent sign, as --host or OSCAR_HOST:
 fe80::64:72ff:fe6f:7373%en7 (dross/phone/usb_host.py names the interface)."""
 import argparse, hashlib, io, json, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
@@ -13,8 +13,8 @@ desktop = Path(__file__).resolve().parents[1]
 dross = desktop.parent
 # The machines' architectures, by what `uname -m` says there, and the catalog platform whose list of programs
 # `--apps` sends to each unless --platform names another (a phone is `phone`).
-ARCHITECTURES = {'x86_64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64'}
-PLATFORMS = {'x86_64': 'indite', 'aarch64': 'hallow'}
+ARCHITECTURES = {'x86_64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64', 'riscv64': 'riscv64'}
+PLATFORMS = {'x86_64': 'indite', 'aarch64': 'hallow', 'riscv64': 'five'}
 PLATFORM = 'indite'
 # The build inputs a platform's machines have (desktop/oscar/catalog.toml, `unless`): hallow's desktops run the AGX
 # owner, so their Quake is the native one.
@@ -51,8 +51,9 @@ def tables(arch):
     modules = dross / f'toolchain/target/modules/{arch}'
     if arch == 'aarch64':
         programs['vulkan-honeykrisp'] = (desktop / 'gpu/build-m2.py', modules)
-    else:
+    elif arch == 'x86_64':
         programs['vulkan-radv'] = (desktop / 'gpu/build-native.py', modules)
+    # five's Cedar has no Vulkan driver (desktop/oscar/catalog.toml): nothing to ship there.
     # Built by another step: after the programs whose scripts make them.
     programs = dict(sorted(programs.items(), key=lambda item: item[1][0] is None))
     core = {
@@ -125,6 +126,10 @@ SERVICES = {
     'btd': (dross / 'phone/btcheck/Cargo.toml', (), 'phone-btcheck', 'phone-btd'),
     # The phones' USB console and network: restarting it drops the session that asked, and it comes back.
     'dwc3d': (dross / 'Cargo.toml', ('--features', 'native')),
+    # five's drivers (desktop/oscar/platforms/five.toml); gpud is built by the dross toolchain, not here.
+    'pcid': (dross / 'Cargo.toml', ('--features', 'native')),
+    'nvmed': (dross / 'Cargo.toml', ('--features', 'native')),
+    'rv-net': (dross / 'Cargo.toml', ('--features', 'native')),
 }
 # What `uname -m` says, to the target a native service builds for.
 TRIPLES = {'aarch64': 'aarch64-unknown-none', 'x86_64': 'x86_64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
