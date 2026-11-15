@@ -52,6 +52,39 @@ pub(crate) fn cold_progress(user: u64, kernel: u64) -> bool {
     true
 }
 
+/// Records whose writer gave up on the ring (`add`); the next record that gets in says how many.
+static LOST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// How long a writer waits for the ring. Its holders copy one record (a writer, or `read_record` for LOG_READ), so
+/// this is reached only when the holder is this CPU, interrupted, or an NMI's.
+const WAIT_NS: u64 = 200_000;
+
+/// Adds a kernel or program line to the ring. A writer waits briefly for a ring another CPU holds rather than drop its
+/// line: with a reader on LOG_READ (a /dev/kmsg reader, logd, the soak's log-reader), dropping at the first contention
+/// lost kernel lines a test then looked for (x86 SMP4 soak, "out of memory at a fault ... logged false").
+pub(crate) fn add(us: u64, args: fmt::Arguments) {
+    let mut ring = match RING.try_lock() {
+        Some(ring) => ring,
+        None => {
+            let until = crate::time::now_ns().saturating_add(WAIT_NS);
+            loop {
+                core::hint::spin_loop();
+                if let Some(ring) = RING.try_lock() {
+                    break ring;
+                }
+                if crate::time::now_ns() >= until {
+                    LOST.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    };
+    let lost = LOST.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if lost != 0 {
+        ring.record(us, format_args!("({lost} log records lost: the log was held too long)"));
+    }
+    ring.record(us, args);
+}
+
 /// The record at `cursor` (a byte position, 0 for the oldest kept), with the cursor moved past it.
 pub fn read_record(cursor: &mut u64) -> Option<alloc::vec::Vec<u8>> {
     let r = RING.lock();
@@ -64,18 +97,20 @@ pub fn read_record(cursor: &mut u64) -> Option<alloc::vec::Vec<u8>> {
         }
         *cursor = at + 1;
     }
-    let mut out = alloc::vec::Vec::new();
-    let mut at = *cursor;
-    while at < r.written {
-        let b = r.buf[(at % RING_BYTES as u64) as usize];
-        out.push(b);
-        at += 1;
-        if b == b'\n' {
-            *cursor = at;
-            return Some(out);
-        }
+    // Find the record's end first, so the copy allocates once: writers wait while this holds the ring.
+    let mut end = *cursor;
+    while end < r.written && r.buf[(end % RING_BYTES as u64) as usize] != b'\n' {
+        end += 1;
     }
-    None
+    if end >= r.written {
+        return None;
+    }
+    let mut out = alloc::vec::Vec::with_capacity((end + 1 - *cursor) as usize);
+    for at in *cursor..=end {
+        out.push(r.buf[(at % RING_BYTES as u64) as usize]);
+    }
+    *cursor = end + 1;
+    Some(out)
 }
 
 /// Lines from programs' `LOG` calls. They go into the ring at once, but to the console later, from `drain`, which runs
@@ -192,9 +227,7 @@ pub fn user_line(name: &str, text: &[u8]) {
     }
     line.truncate(end);
     let us = crate::time::now_ns() / 1000;
-    if let Some(mut ring) = RING.try_lock() {
-        ring.record(us, format_args!("{line}"));
-    }
+    add(us, format_args!("{line}"));
     let stale = {
         let mut pending = PENDING.lock();
         if pending.dropped != 0 {

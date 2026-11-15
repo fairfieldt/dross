@@ -65,6 +65,8 @@ fn oom_case(t: &mut Tally, system: Handle, image: Handle, name: &str, want: i64,
     let log = log_since(system, &mut cursor);
     let line = if own { alloc::format!("paging: out of memory for a page of pid {pid} (") } else { "paging: out of memory for a page of pid ".into() };
     let logged = log.lines().any(|l| l.contains(line.as_str()) && l.ends_with("; killed"));
+    // The kernel notes lines it couldn't add to its log (log_ring::add); a missing line with one is a lost line.
+    let lost = log.lines().any(|l| l.contains(" log records lost"));
     let deadline = sys::after_ms(2000);
     while sys::account_info(account).unwrap()[0] != 0 && sys::clock() < deadline { sys::yield_now(); }
     let left = sys::account_info(account).unwrap()[0];
@@ -74,7 +76,8 @@ fn oom_case(t: &mut Tally, system: Handle, image: Handle, name: &str, want: i64,
     empty_account(account);
     sys::close(account).unwrap();
     t.check(&alloc::format!("out of memory at a fault ends only {name}"), code == Ok(want) && logged && left == 0 && again == Ok(42),
-        &alloc::format!("(exit {code:?}, logged {logged}, {left} bytes left on its account, a new process there exits {again:?})"));
+        &alloc::format!("(exit {code:?}, logged {logged}{}, {left} bytes left on its account, a new process there exits {again:?})",
+            if lost { " (the kernel log lost records meanwhile)" } else { "" }));
 }
 /// Out of memory at fault time, for a native program and a Linux one, while a process on another account goes on.
 fn oom(t: &mut Tally, boot: &Bootstrap) {
