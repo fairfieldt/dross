@@ -805,7 +805,8 @@ impl Server {
         if size.0 == 0 || size.1 == 0 || size.0 > MAX_DIMENSION || size.1 > MAX_DIMENSION {
             return Err(Fault::Geometry);
         }
-        let screen = self.dimensions();
+        // Above the taskbar, as windows are: a press there is the taskbar's, so a menu line under it couldn't be used.
+        let screen = (self.dimensions().0, self.desktop_bottom());
         let old = self.popup_index().map(|index| &self.windows[index]);
         let within = old.map_or(content, |old| union(content, old.frame()));
         let placed = place_popup(content, within, anchor, size.0, size.1, rtl, screen);
