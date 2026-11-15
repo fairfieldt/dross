@@ -74,6 +74,7 @@ def root_archive(path, tailnet):
             archive.add(ROOT / 'desktop/target/freedoom' / name,
                         arcname=name if name.endswith('.wad') else 'usr/share/licenses/freedoom/' + name)
         data(desktop_graph.FONTS_PACK, desktop_graph.fonts_pack())
+        data(desktop_graph.RESOURCES_PACK, desktop_graph.resources_pack())
         for name in ['libc.so', 'libc.musl-x86_64.so.1']:
             link('lib/' + name, '/lib/ld-musl-x86_64.so.1')
 
