@@ -10,7 +10,8 @@ fn run(command: &mut Command) {
 fn main() {
     println!("cargo:rerun-if-changed=linux");
     println!("cargo:rerun-if-changed=shim");
-    println!("cargo:rerun-if-changed=vendor");
+    println!("cargo:rerun-if-changed=../supplicant/shim");
+    println!("cargo:rerun-if-changed=../supplicant/vendor");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let source = out.join("radio.c");
     let object = out.join("radio.o");
@@ -108,11 +109,11 @@ fn main() {
         run(Command::new(&ar).arg("crs").arg(&archive).arg(&tx_object));
     }
     let mut rsn_objects = Vec::new();
-    let sources = std::fs::read_to_string("vendor/hostap2.12/SOURCES").unwrap();
-    let mut rsn_sources: Vec<String> = sources.lines().map(|p| format!("vendor/hostap2.12/{p}")).collect();
-    rsn_sources.extend(["shim/rsn/entry.c".into(), "shim/rsn/format.c".into()]);
+    let sources = std::fs::read_to_string("../supplicant/vendor/hostap2.12/SOURCES").unwrap();
+    let mut rsn_sources: Vec<String> = sources.lines().map(|p| format!("../supplicant/vendor/hostap2.12/{p}")).collect();
+    rsn_sources.extend(["../supplicant/shim/entry.c".into(), "../supplicant/shim/format.c".into()]);
     if target != "x86_64-unknown-none" {
-        rsn_sources.push("shim/rsn/test-fixtures.c".into());
+        rsn_sources.push("../supplicant/shim/test-fixtures.c".into());
     }
     for source in rsn_sources {
         let object = out.join(format!("{}.o", source.replace('/', "_")));
@@ -140,11 +141,11 @@ fn main() {
             "-Dabort=deck_rsn_abort",
             "-Dfree=os_free",
             "-include",
-            "shim/rsn/includes.h",
-            "-Ivendor/hostap2.12/src",
-            "-Ivendor/hostap2.12/src/utils",
-            "-Ishim/rsn",
-            "-Ivendor/nanoprintf",
+            "../supplicant/shim/includes.h",
+            "-I../supplicant/vendor/hostap2.12/src",
+            "-I../supplicant/vendor/hostap2.12/src/utils",
+            "-I../supplicant/shim",
+            "-I../supplicant/vendor/nanoprintf",
             "-Wno-macro-redefined",
         ]);
         if target == "x86_64-unknown-none" {

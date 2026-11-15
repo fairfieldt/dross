@@ -2065,29 +2065,6 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
-        sys::WLAN_START => {
-            // a[1] = 1: a[2] is the read-only network key module (SSID + PMK).
-            if a[3..].iter().any(|&n| n != 0) || a[1] > 1 || (a[1] == 0 && a[2] != 0) {
-                return Err(Error::InvalidArgs);
-            }
-            #[cfg(target_arch="aarch64")]
-            {
-                let (session,key)={
-                    let t=p.handles.lock();
-                    let session=get_obj!(t,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
-                    let key=if a[1]==1 {
-                        let id=u32::try_from(a[2]).map_err(|_|Error::BadHandle)?;
-                        let m=get_obj!(t,id,Memory,rights::READ)?;
-                        if t.get(id)?.rights&rights::WRITE!=0||!m.is_immutable()||m.writable(){return Err(Error::AccessDenied);}
-                        Some(m)
-                    } else { None };
-                    (session,key)
-                };
-                crate::board::qcom_wlfw::wlan_start(&session,&p,key)
-            }
-            #[cfg(not(target_arch="aarch64"))]
-            {Err(Error::NotSupported)}
-        },
         // Modem serve step and QRTR client ports on the WLFW session (abi 132-135).
         sys::MEM_SEAL_FIRMWARE => {
             if a[3..].iter().any(|&n| n != 0) {
@@ -2221,6 +2198,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     Some(crate::iommu::PlatformPowerProfile::Ufs)=>crate::board::qcom_power::require_ufs_owner(&p)?,
                     Some(crate::iommu::PlatformPowerProfile::Gpu)=>crate::board::qcom_power::require_gpu_owner(&p)?,
                     Some(crate::iommu::PlatformPowerProfile::Usb)=>crate::board::qcom_power::require_usb_owner(&p)?,
+                    Some(crate::iommu::PlatformPowerProfile::Wlan)=>crate::board::qcom_wlfw::wlan_ready()?,
                     None=>{},
                 }
                 let domain=Domain::new_platform_for(&p,a[1])?;

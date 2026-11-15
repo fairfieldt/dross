@@ -1,8 +1,8 @@
-//! Fixed source attestation, private backing, authenticated MSS, real files/WLFW and WLFW start-up.
+//! Fixed source attestation, private backing, authenticated MSS, real files/WLFW and WLFW start-up to mission mode.
 #![no_std]
 #![no_main]
 extern crate alloc;
-use dross_rt::{Handle, println, sys};
+use dross_rt::{Handle, sys};
 dross_rt::main!(main);
 fn retain_until_reset() -> ! {
     loop {
@@ -43,8 +43,7 @@ fn main(handle: Handle) -> i32 {
     let Some(started) = rfsa::start(&inputs, staging, lease, registers, &mut space, retain_until_reset) else {
         return 1;
     };
-    // An image made by tools/wifi-key-image.py carries the network key module.
-    rfsa::wlan(started, boot.handle("firmware/wifikey"), retain_until_reset);
+    rfsa::finish(started);
     0
 }
 #[cfg(not(target_arch = "aarch64"))]

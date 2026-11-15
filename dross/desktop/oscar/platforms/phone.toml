@@ -61,3 +61,34 @@ channels = ["channel btadmin", "channel btdone"]
 broker = "@btadmin=admin/bluetooth"
 rules = "bluetooth/control:bluetooth"
 drivers = ["native btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes={bt_patch_bytes} %bt-nvm-bytes={bt_nvm_bytes} %session-ms={session_ms}"]
+
+# Wi-Fi: qcom-wland owns WCN3990's copy engines once WLFW, inside the modem's start-up (modemd, now started at
+# boot), has WLAN in mission mode. It serves wifi/control (Settings, the `wifi` command) and joins networks saved in the
+# private `wifi` store on the data disk (fsd's %wifi-root), as every machine's Wi-Fi owner does. netd's second link,
+# with DHCP; the cable's link-local network stays the first. A `service`: init restarts it, and a stop hands the running
+# copy engines to the next run.
+[features.wifi]
+channels = ["channel wifiethernet", "channel wifistore", "channel wifiadmin"]
+broker = "@wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wifi"
+fsd = "%wifi-root=/wifi"
+netd = "@wifiethernet=ethernet2 %dhcp2=1"
+services = ["service qcom-wland @resource/qcom-wlan-regs=resource/qcom-wlan-regs %regs-base=$qcom-wlan-regs-base @resource/qcom-wlan-irq=resource/qcom-wlan-irq %irq=$qcom-wlan-irq @resource/qcom-wlan-dma=resource/qcom-wlan-dma %dma-group=$qcom-wlan-dma-group @wifiethernet=ethernet @wifistore=store @wifiadmin=services"]
+# Settings (the `wifi` reach) and settingsd, which keeps the radio's on or off across restarts.
+rules = "wifi/control:wifi"
+settingsd-rules = "wifi/control:wifi"
+add = { modemd = "%modem-start=boot" }
+
+# Checks of the Wi-Fi service, as on hallow (shell_image.py --wifi-check): describe, scan, status and saved networks
+# (read), radio off and on with the rejoin timed (cycle, power), or `%minutes` with the radio off 20 s every 5 (soak).
+[features.wifi-check]
+requires = ["wifi"]
+channels = ["channel wificheck"]
+broker = "@wificheck=view/wificheck %rules/wificheck=wifi/control:wifi"
+services = ["native wifi-control-check @wificheck=view %mode={wifi_check}{soak_minutes}"]
+
+# With --wifi-check soak: back-to-back 100 MiB HTTPS downloads over Wi-Fi, one summary a minute, as on hallow.
+[features.soak]
+requires = ["wifi"]
+channels = ["channel soaknet", "channel soakresolver"]
+services = ["native tls-download-check @soaknet=network @soakresolver=resolver @module/tls-roots.pem=ca %epoch=$boot-epoch %host=proof.ovh.net %path=/files/100Mb.dat %bytes=104857600 %rounds=0 %start=60"]
+netd = "@soaknet=native/network @soakresolver=native/resolver"

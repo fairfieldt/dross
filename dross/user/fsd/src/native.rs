@@ -248,6 +248,17 @@ impl Directory {
 /// without asking. A page of memory, op 20 on the filesystem channel.
 /// The private roots (Wi-Fi's, Bluetooth's), if any: each hidden from every other Files service.
 static PRIVATE_ROOTS: core::sync::atomic::AtomicPtr<Vec<String>> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// Whether `path` is a private root or inside one: hidden from the Linux side too (main.rs).
+pub fn private(path: &str) -> bool {
+    let roots = PRIVATE_ROOTS.load(core::sync::atomic::Ordering::Acquire);
+    if roots.is_null() {
+        return false;
+    }
+    // SAFETY: set once from a leaked Vec and never freed.
+    let roots: &Vec<String> = unsafe { &*roots };
+    let path = path.trim_end_matches('/');
+    roots.iter().any(|root| path == root || path.strip_prefix(root.as_str()).is_some_and(|rest| rest.starts_with('/')))
+}
 
 pub static NATIVE_CHANGES: core::sync::atomic::AtomicPtr<core::sync::atomic::AtomicU64> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());

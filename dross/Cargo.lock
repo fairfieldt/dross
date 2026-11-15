@@ -886,6 +886,18 @@ name = "qcom-spmi"
 version = "0.1.0"
 
 [[package]]
+name = "qcom-wland"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-ethernet",
+ "oscar-wifi-control",
+ "wcn3990",
+ "wifi-supplicant",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1306,6 +1318,13 @@ version = "0.1.0"
 dependencies = [
  "qcom-ipc",
  "sha2",
+]
+
+[[package]]
+name = "wifi-supplicant"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
 ]
 
 [[package]]

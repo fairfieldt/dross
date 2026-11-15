@@ -20,12 +20,10 @@ pub mod wmi;
 pub mod wmi_scan;
 pub mod htt_rx;
 pub mod htt_tx;
-pub mod wifi_key;
 pub mod wmi_sta;
+pub mod station;
+pub mod radio;
 pub mod ieee80211;
-pub mod wpa;
-pub mod eapol;
-pub mod net;
 pub mod ath_regd;
 #[cfg(test)]
 mod tests;

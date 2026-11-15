@@ -77,9 +77,9 @@ pub mod sys {
     /// LPASS GLINK edge, open apr_audio_svc and send one read-only GET_STATE.
     /// No packet, service, address or timing operand; any failure quarantines.
     pub const ADSP_CORE_STATE:u64=130;
-    /// (ready WlfwSession WRITE,0,0,0,0,0) -> WMI ready status. One bounded attempt per
-    /// boot after mission mode: own SMMU bank, copy engines, HTC, WMI. No operands.
-    pub const WLAN_START:u64=131;
+    /// Retired (WLAN start-up in the kernel, with an image's network key): the Wi-Fi owner, user/qcom-wland, drives
+    /// the copy engines itself. The number stays taken so an old program gets NotSupported, never another call.
+    pub const WLAN_START_RETIRED:u64=131;
     // 132 to 135 were the kernel's modem serve loop and its QRTR ports (MODEM_SERVE, QRTR_OPEN, QRTR_SEND,
     // QRTR_RECV); the modem service serves the link in user space (`secure_firmware`, user/modemd). Not reused.
     /// (fixed MssStart authority WRITE, source Memory READ, length,0,0,0) -> Memory (READ|MAP|DUPLICATE|TRANSFER).

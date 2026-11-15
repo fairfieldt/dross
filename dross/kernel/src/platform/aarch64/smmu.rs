@@ -61,6 +61,8 @@ pub enum PlatformPowerProfile {
     Ufs,
     Gpu,
     Usb,
+    /// WCN3990's copy engines: the Wi-Fi owner's, once WLFW has WLAN in mission mode.
+    Wlan,
 }
 /// Registry metadata only: central DMA admission uses the actual caller-bound
 /// power lease before Domain::new_platform may inspect any hardware.
@@ -71,7 +73,8 @@ pub fn platform_power_profile(index: u64) -> Result<PlatformPowerProfile, Error>
         Master::Ufs => PlatformPowerProfile::Ufs,
         Master::AdrenoGpu | Master::AdrenoGmu => PlatformPowerProfile::Gpu,
         Master::Usb => PlatformPowerProfile::Usb,
-        Master::Wlan | Master::AdspAudio => return Err(Error::NotSupported),
+        Master::Wlan => PlatformPowerProfile::Wlan,
+        Master::AdspAudio => return Err(Error::NotSupported),
     })
 }
 struct Group {
@@ -136,6 +139,7 @@ pub fn register_adreno(stream: u32, irq: u32) -> Result<u64, Error> {
 }
 /// WCN3990 CE stream 0x40/1 on the Apps SMMU (stock qcom,icnss iommus). Metadata
 /// only; requires the Apps/UFS group, whose installed domain proves the aperture.
+/// The Wi-Fi owner makes the domain (DMA_DOMAIN_CREATE) once WLAN is in mission mode.
 pub fn register_wlan() -> Result<u64, Error> {
     register(
         Master::Wlan,
@@ -441,11 +445,6 @@ impl Domain {
     }
     pub fn attach(&self, _: u16) -> Result<(), Error> {
         Err(Error::NotSupported)
-    }
-    /// The kernel-owned WLAN copy-engine domain (register_wlan first).
-    pub fn new_wlan() -> Result<Self, Error> {
-        let index = GROUPS.lock().iter().position(|g| g.master == Master::Wlan).ok_or(Error::NotSupported)?;
-        Self::new_platform(index as u64)
     }
     /// The kernel-owned ADSP ASM shared-memory domain (register_adsp_audio first).
     pub fn new_adsp_audio() -> Result<Self, Error> {

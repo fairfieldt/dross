@@ -161,6 +161,7 @@ impl Permission {
             Reach::Microphone => m::permission_microphone(command),
             Reach::Bluetooth => m::permission_bluetooth(command),
             Reach::Settings => m::permission_settings(command),
+            Reach::Wifi => m::permission_wifi(command),
             _ => return None,
         };
         let root = ui.root();

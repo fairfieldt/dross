@@ -69,6 +69,32 @@ fn power_authority(description:&mut String,grants:&mut Vec<Entry>,name:&str,prof
     grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::PlatformPower,base:profile,size:1}))));
 }
 
+/// The Wi-Fi owner's grants (user/qcom-wland): the WLAN block as Linux's ath10k_snoc maps it (8 MiB), its twelve
+/// copy-engine interrupts (SPI 414-425, level) and, beside the Apps/UFS group, the stream-0x40 SMMU group. The block is
+/// mapped and the domain made only once WLFW has WLAN in mission mode (qcom_wlfw::wlan_ready); before that, both refuse
+/// with ShouldWait.
+fn wlan(description:&mut String, grants:&mut Vec<Entry>, ufs_dma_admitted:bool) {
+    use wcn3990::snoc::regs::{MEMBASE,MEMBASE_BYTES};
+    const CE_IRQ:u64=414+32;
+    if !ufs_dma_admitted {
+        crate::println!("qcom-wlan: no Apps/UFS SMMU group; no Wi-Fi grants");
+        return;
+    }
+    let group=match crate::iommu::register_wlan() {
+        Ok(group)=>group,
+        Err(error)=>{crate::println!("qcom-wlan: no SMMU group {error:?}");return;}
+    };
+    description.push_str(&format!("@resource/qcom-wlan-regs\nqcom-wlan-regs-base {MEMBASE}\nqcom-wlan-regs-size {MEMBASE_BYTES}\n"));
+    grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::Physical,base:MEMBASE,size:MEMBASE_BYTES}))));
+    for intid in CE_IRQ..CE_IRQ+12 {
+        crate::irq::configure(intid as u32,false);
+    }
+    description.push_str(&format!("@resource/qcom-wlan-irq\nqcom-wlan-irq {CE_IRQ}\n"));
+    grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::Irq,base:CE_IRQ,size:12}))));
+    description.push_str(&format!("@resource/qcom-wlan-dma\nqcom-wlan-dma-group {group}\nqcom-wlan-dma-granule 4096\n"));
+    grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::SocDma,base:group,size:1}))));
+}
+
 fn adreno(fdt:&fdt::Fdt<'_>, description:&mut String, grants:&mut Vec<Entry>) -> bool {
     let gpu=fdt.all_nodes().find(|n|compatible(n,&["qcom,kgsl-3d0"])
         && extent(n,0,0x5000000,0x40000)
@@ -232,6 +258,7 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                             grants.push(Entry::new(Object::Resource(Arc::new(Resource{
                                 kind:Kind::WlfwDiscovery,base:1,size:1,
                             }))));
+                            wlan(&mut description,&mut grants,ufs_dma_admitted);
                         },
                         Err(error)=>crate::println!("qcom-wlfw: metadata refused {error:?}"),
                     }

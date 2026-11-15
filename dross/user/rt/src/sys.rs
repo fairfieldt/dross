@@ -449,15 +449,6 @@ pub fn mss_start(authority: Handle, immutable_mba: Handle, immutable_bundle: Han
 pub fn wlfw_discover(authority:Handle,wlan:Handle,backing:Handle,board:Handle)->Result<Handle>{
     syscall(n::WLFW_DISCOVER,[authority.0 as u64,wlan.0 as u64,backing.0 as u64,board.0 as u64,0,0]).map(|h|Handle(h as u32))
 }
-/// WLAN start-up after mission mode on a ready WLFW session; returns the WMI ready status.
-pub fn wlan_start(session:Handle)->Result<u64>{
-    syscall(n::WLAN_START,[session.0 as u64,0,0,0,0,0])
-}
-/// As wlan_start, with the read-only network key boot module (SSID + PMK) for
-/// the WPA2 handshake after association.
-pub fn wlan_start_with_key(session:Handle,key:Handle)->Result<u64>{
-    syscall(n::WLAN_START,[session.0 as u64,1,key.0 as u64,0,0,0])
-}
 /// Copy `length` bytes of `source` into a never-writable Memory, kept only if it is a
 /// pinned modem firmware file (abi MEM_SEAL_FIRMWARE). `authority` is the modem-start
 /// authority MSS_START takes.

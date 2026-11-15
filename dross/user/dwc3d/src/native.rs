@@ -469,7 +469,7 @@ fn wifi_gate(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
         move || {
             let mut space = space;
             match rfsa::start(&inputs, staging, lease, registers, &mut space, retain_thread) {
-                Some(running) => rfsa::wlan(running, None, retain_thread),
+                Some(running) => rfsa::finish(running),
                 None => println!("usb: UFS check wifi-gate: no control buffer; nothing sent to UFS"),
             }
             // The domain outlives what it was given, as for the USB bank.

@@ -1003,6 +1003,10 @@ pub fn authorize_mmio(
     bytes: u64,
     writable: bool,
 ) -> Result<(), Error> {
+    // The WLAN block hangs the bus until WLFW has it in mission mode: no mapping at all before.
+    if super::qcom_wlfw::wlan_window(physical, bytes) {
+        super::qcom_wlfw::wlan_ready()?;
+    }
     if !ADMITTED.load(Ordering::Acquire) {
         return Ok(());
     }
