@@ -24,3 +24,7 @@ drivers = [
 # QEMU's user network answers DNS at 10.0.2.3: netd's resolver, which every app with network reach is given, asks it.
 netd = "%dns-server=10.0.2.3"
 end = ["sleep 604800000", "reboot"]
+
+[features.browser]
+# QEMU gives programs no GPU: the Servo browser renders on the CPU.
+launcher = "%gpu-software=1"
