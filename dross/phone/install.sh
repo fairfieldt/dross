@@ -53,7 +53,7 @@ console() {  # read the console in the background until the device leaves the bu
   local name=$1; shift
   if [ "$DRY" = 1 ]; then echo "+ (background) gpuq --on $MACHINE run $LEASE -- python3 $CONSOLE --serial $SERIAL --out $RESULTS/$name.log $*"; return 0; fi
   g python3 "$CONSOLE" --serial "$SERIAL" --out "$RESULTS/$name.log" "$@" > "$RESULTS/$name.stdout" 2>&1 &
-  echo "console $1: pid $!"
+  echo "console $name: pid $!"
 }
 fastboot_up() {  # wait for the phone in fastboot, up to 60 s
   [ "$DRY" = 1 ] && { g fastboot devices; return 0; }
@@ -94,7 +94,7 @@ echo "dross checkout: $(git -C "$DROSS" rev-parse HEAD)"
 step "1. getvar before"
 g fastboot devices
 getvar | tee "$RESULTS/getvar-before.txt"
-if [ "$DRY" != 1 ] && ! grep -q 'unlocked: yes' "$RESULTS/getvar-before.txt"; then die "$SERIAL is not in fastboot or not unlocked"; fi
+if [ "$DRY" != 1 ] && ! grep -Eq 'unlocked: ?yes' "$RESULTS/getvar-before.txt"; then die "$SERIAL is not in fastboot or not unlocked"; fi
 
 step "2. RAM boot"
 console console-1-ramboot
