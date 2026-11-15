@@ -1312,7 +1312,7 @@ impl Desktop<'_> {
         // no protocol annotation is treated as a kernel Channel type check.
         let mut renderer = Vec::new();
         if graphics.native_agx {
-            renderer.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
+            renderer.try_reserve_exact(4).map_err(|_| Error::NoMemory)?;
             let factory = self.b.handle("gpu").ok_or(Error::NoResources)?;
             let raw = dross_rt::protocol::gpu::connect(factory)?;
             // SAFETY: CONNECT returns one new owned slot. Keep it untyped until
@@ -1320,6 +1320,15 @@ impl Desktop<'_> {
             let owner: OwnedHandle = unsafe { OwnedHandle::from_raw(raw) };
             boot = boot.handle("gpu", owner.as_handle().as_raw());
             renderer.push(owner);
+            // The factory too, as windowd gets it from the session: the program's driver module holds it and connects
+            // again when apple-agxd restarts (native-agx hold_factory, Files::revive), so the program sees a lost device
+            // it can make again rather than a GPU gone for good (ARCHITECTURE.md §2.5, GPU).
+            if let Ok(copy) = sys::dup(factory, rights::ALL) {
+                // SAFETY: a new slot this process owns until the bootstrap moves it.
+                let copy = unsafe { OwnedHandle::from_raw(copy) };
+                boot = boot.handle(dross_rt::protocol::gpu::FACTORY, copy.as_handle().as_raw());
+                renderer.push(copy);
+            }
             // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
             if let Some(driver) = self.vulkan_driver()? {
                 boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
