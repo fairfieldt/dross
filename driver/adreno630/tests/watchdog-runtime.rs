@@ -77,7 +77,6 @@ mod qcom_power {
     pub const GPU: u64 = 2;
     pub const MSS: u64 = 3;
     pub const TOUCH: u64 = 4;
-    pub const TOUCH_COLD: u64 = 5;
     pub const ADSP: u64 = 6;
     pub const USB: u64 = 7;
     pub const BT: u64 = 8;
@@ -278,24 +277,21 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
         }
         assert!(runtime::kernel_mmio_owned(0x17980004, 4));
         let provider = qcom_power::PROVIDER.lock().unwrap().unwrap();
-        // Touch, then minutes of polls with no cable and no session: each has its one-second deadline, and the
-        // timer interrupt's renewal is all that stands behind them.
-        let mut cold_power = provider(qcom_power::TOUCH_COLD).unwrap();
+        // Touch power, then minutes of key waits with no cable and no session: each has its one-second deadline,
+        // and the timer interrupt's renewal is all that stands behind them.
+        let mut touch_power = provider(qcom_power::TOUCH).unwrap();
         let now = time::now_ns();
-        assert!(cold_power.deadline() > now && cold_power.deadline() <= now + 5_000_000_000);
-        cold_power.complete_after_healthy_publication().unwrap();
-        drop(cold_power);
-        for operation in [dross_abi::touch::DISCOVER, dross_abi::touch::CONFIGURE] {
-            runtime::borrow_touch_session(operation).unwrap().complete_after_healthy_operation().unwrap();
-        }
+        assert!(touch_power.deadline() > now && touch_power.deadline() <= now + 5_000_000_000);
+        touch_power.complete_after_healthy_publication().unwrap();
+        drop(touch_power);
         for step in 0..300_000u32 {
             // The model's clock moves 1 ms a reading: five minutes.
             runtime::kernel_feed(time::now_ns());
             if step % 12 == 0 {
-                let mut poll = runtime::borrow_touch_session(dross_abi::touch::POLL).unwrap();
+                let mut wait = runtime::borrow_key_wait().unwrap();
                 let now = time::now_ns();
-                assert!(poll.deadline() > now && poll.deadline() <= now + 1_000_000_000);
-                poll.complete_after_healthy_operation().unwrap();
+                assert!(wait.deadline() > now && wait.deadline() <= now + 1_000_000_000);
+                wait.complete_after_healthy_operation().unwrap();
             }
             if step % 100 == 50 {
                 // The key worker's step, the modem's and USB's: admitted with no session asked for.
@@ -382,14 +378,15 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     assert!(runtime::borrow_wlfw_discovery().is_err());
     touch_power.complete_after_healthy_publication().unwrap();
     drop(touch_power);
-    let mut cold_power = provider(qcom_power::TOUCH_COLD).unwrap();
+    assert!(provider(5).is_err(), "profile 5 (the kernel's touch session) is retired");
+    let mut touch_power = provider(qcom_power::TOUCH).unwrap();
     let now = time::now_ns();
-    let deadline = cold_power.deadline();
+    let deadline = touch_power.deadline();
     assert!(deadline > now && deadline <= now + 5_000_000_000);
-    cold_power.verify_deadline(now, deadline).unwrap();
-    assert!(provider(qcom_power::TOUCH).is_err());
-    cold_power.complete_after_healthy_publication().unwrap();
-    drop(cold_power);
+    touch_power.verify_deadline(now, deadline).unwrap();
+    assert!(provider(qcom_power::USB).is_err());
+    touch_power.complete_after_healthy_publication().unwrap();
+    drop(touch_power);
     let mut adsp_power=provider(qcom_power::ADSP).unwrap();
     let now=time::now_ns();let deadline=adsp_power.deadline();
     assert!(deadline>now&&deadline<=now+5_000_000_000);

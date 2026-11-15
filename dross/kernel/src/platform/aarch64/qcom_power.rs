@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! One kernel-owned APSS RSC and actual process/epoch-bound platform power leases.
 //! No user process owns shared writable GCC/RSC/GPUCC. ACK owners and uncertain custody live until reset.
-//! A UFS, USB or Bluetooth lease follows its grant (DRIVER-RESTART.md): once its holder has stopped, the next process
+//! A UFS, touch, USB or Bluetooth lease follows its grant (DRIVER-RESTART.md): once its holder has stopped, the next process
 //! to present the same profile's authority holds it, with the power as it was. Device quiescence is proven where DMA
 //! is admitted (smmu.rs installs a bank only for a stopped master), not here.
 use crate::{
@@ -32,10 +32,10 @@ use super::qcom_custody::{Claim, Holder, claim};
 pub const UFS: u64 = 1;
 pub const GPU: u64 = 2;
 pub const MSS: u64 = 3;
-/// Fixed controller-only touch GENI qualification; no I2C or rail authority.
+/// Touchscreen power (qcom_touch_power.rs): the QUP wrapper 1 and SE12 clocks and votes, then BOB and LDO28.
+/// The holder maps I2C12's registers; the driver (qcom-touchd) does the pins, the I2C and the sensor.
+/// 5 was the kernel's own touch session (retired, not reused).
 pub const TOUCH: u64 = 4;
-/// Separate fixed cold Synaptics probe; shares Touch custody, never the RO grade.
-pub const TOUCH_COLD: u64 = 5;
 /// Fixed ADSP load-state/proxy/bandwidth hold only, never PAS or DSP startup.
 pub const ADSP: u64 = 6;
 /// Fixed USB device-mode rails, bus vote, power domain, resets, rates and branches
@@ -83,7 +83,6 @@ struct Registration {
     gpu: bool,
     mss: bool,
     touch: bool,
-    touch_cold: bool,
     adsp: bool,
     usb: bool,
     bt: bool,
@@ -114,7 +113,6 @@ pub fn register(snapshot: Arc<Memory>, bytes: u64, ufs: bool, gpu: bool) -> Resu
         gpu,
         mss: false,
         touch: false,
-        touch_cold: false,
         adsp: false,
         usb: false,
         bt: false,
@@ -147,16 +145,16 @@ pub(super) fn register_optional_mss(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Optional fixed controller-only metadata/policy admission. Transactional
-/// ledger failure never disables UFS/GPU/MSS; registration reads no MMIO.
+/// Optional touch power admission: the handed tree's stock touch wiring and a policy that merges with the
+/// profiles already admitted. Transactional ledger failure never disables UFS/GPU/MSS; reads no MMIO.
 pub(super) fn register_optional_touch(tree:&fdt::Fdt<'_>)->Result<(),Error> {
     let mut registry=REGISTRY.lock();if registry.owner.is_some(){return Err(Error::Busy)}
     let r=registry.registration.as_mut().ok_or(Error::NotSupported)?;if r.touch{return Err(Error::Busy)}
     let mut bytes=vec![0;r.bytes as usize];r.snapshot.read(0,&mut bytes)?;let db=Database::parse(&bytes).map_err(common_error)?;
-    super::qcom_geni_power::report_command_db(&db);
-    common::geni::TouchPower::prepare(&db).map_err(|e|{crate::println!("qcom-geni-db: plan refused {e:?}");common_error(e)})?;
+    super::qcom_touch_power::report_command_db(&db);
+    common::geni::TouchPower::prepare(&db).map_err(|e|{crate::println!("qcom-touch: plan refused {e:?}");common_error(e)})?;
     let (_,_,_,_,touch,_,_)=prepare_policy(&db,r.ufs,r.gpu,r.mss,true,r.adsp)?;if !touch{return Err(Error::NotSupported)}
-    super::qcom_geni_power::register(tree)?;r.touch=true;r.touch_cold=super::qcom_geni_power::cold_admitted();Ok(())
+    super::qcom_touch_power::register(tree)?;r.touch=true;Ok(())
 }
 
 /// Optional fixed ADSP policy/admission, with no mailbox/RSC effect. The
@@ -211,10 +209,6 @@ fn bt_policy(db:&Database<'_>,ledger:&mut Ledger)->common::Result<()> {
     ledger.register_profile(|candidate|plan.register_boot_policy(db,candidate))
 }
 
-/// Actual full child/supply/pin metadata only; not a power or sensor-ready proof.
-pub(super) fn touch_cold_available()->bool {
-    REGISTRY.lock().registration.as_ref().is_some_and(|r|r.touch&&r.touch_cold)
-}
 pub struct KernelRegisters;
 impl KernelRegisters {
     fn address(block: Block, offset: u32, write: bool) -> common::Result<u64> {
@@ -290,7 +284,6 @@ struct Owner {
     /// The WCN3990 rail/clock votes are in the frozen ledger.
     wlan: bool,
     touch: bool,
-    touch_cold: bool,
     adsp: bool,
     /// The speaker amplifier's GENI SE4 votes are in the frozen ledger (ADSP only).
     speaker: bool,
@@ -307,16 +300,15 @@ enum Receipt {
     Ufs(Held<Stopped>),
     Gpu(Held<super::qcom_gpu_power::GpuHeld>),
     Mss(Held<Mutex<super::qcom_mss_power::MssHeld>>),
-    Touch(Held<super::qcom_geni_power::ControllerHeld>),
-    TouchCold(Held<super::qcom_touch::SensorHeld>),
+    Touch(Held<super::qcom_touch_power::TouchHeld>),
     Adsp(Held<super::qcom_adsp_power::AdspHeld>),
     Usb(Held<super::qcom_usb_power::UsbHeld>),
     Bt(Held<super::qcom_bt_uart::BtHeld>),
 }
 /// Profiles whose lease passes to the next holder of the grant once its holder has stopped: their drivers restart as
 /// init services. The modem, the ADSP and the GPU keep sessions TZ started for their holder and pass only by a
-/// handoff of that session; touch keeps its own session's deadlines.
-const FOLLOWS_GRANT: [u64; 3] = [UFS, USB, BT];
+/// handoff of that session.
+const FOLLOWS_GRANT: [u64; 4] = [UFS, TOUCH, USB, BT];
 
 /// A process holding kernel authority, weakly: it is gone once its last thread is leaving.
 impl Holder for Weak<Process> {
@@ -489,7 +481,6 @@ impl Owner {
             mss,
             wlan,
             touch,
-            touch_cold:touch&&r.touch_cold,
             adsp,
             speaker,
             speaker_held: false,
@@ -505,7 +496,7 @@ impl Owner {
             UFS => Ok(0),
             GPU => Ok(1),
             MSS => Ok(2),
-            TOUCH|TOUCH_COLD => Ok(3),
+            TOUCH => Ok(3),
             ADSP => Ok(4),
             USB => Ok(5),
             BT => Ok(6),
@@ -517,7 +508,7 @@ impl Owner {
             UFS => Ok(Profile::Ufs),
             GPU => Ok(Profile::Adreno),
             MSS => Ok(Profile::Wcn3990),
-            TOUCH|TOUCH_COLD => Ok(Profile::Touch),
+            TOUCH => Ok(Profile::Touch),
             ADSP => Ok(Profile::Adsp),
             USB => Ok(Profile::Usb),
             BT => Ok(Profile::Bluetooth),
@@ -546,9 +537,8 @@ impl Owner {
             (Receipt::Adsp(held),ADSP)=>if let Err(e)=held.receipt().verify_held(){lease.ready.quarantine();QUARANTINED.store(true,Ordering::Release);return Err(e)},
             (Receipt::Touch(held),TOUCH)=>held.receipt().verify_held()?,
             (Receipt::Bt(held),BT)=>held.receipt().verify_held()?,
-            (Receipt::TouchCold(held),TOUCH_COLD)=>if let Err(e)=held.receipt().verify_held(){lease.ready.quarantine();QUARANTINED.store(true,Ordering::Release);return Err(e)},
             (Receipt::Usb(held),USB)=>held.receipt().verify_held()?,
-            (Receipt::Touch(_)|Receipt::TouchCold(_)|Receipt::Mss(_)|Receipt::Adsp(_)|Receipt::Usb(_)|Receipt::Bt(_),_)=>return Err(Error::WrongType),
+            (Receipt::Touch(_)|Receipt::Mss(_)|Receipt::Adsp(_)|Receipt::Usb(_)|Receipt::Bt(_),_)=>return Err(Error::WrongType),
             _=>{},
         }
         Ok(())
@@ -629,22 +619,12 @@ impl Owner {
             TOUCH => {
                 if !self.touch {return Err(Error::NotSupported)}
                 let db=Database::parse(&self.database).map_err(common_error)?;let mut exact_error=None;
-                // SAFETY: actual fixed controller-only adapter under this sole
-                // RSC owner, finite guard and retained process/epoch receipt.
+                // SAFETY: fixed source-qualified adapter (clocks, then BOB and LDO28) under the sole
+                // RSC/ledger writer and the caller's finite guard; no pin or serial-engine register is written.
                 let held=unsafe{self.coordinator.acquire(Profile::Touch,|io,rsc|{
-                    super::qcom_geni_power::acquire(io,rsc,&db).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
+                    super::qcom_touch_power::acquire(io,rsc,&db,guard).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
                 })};
                 Receipt::Touch(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
-            }
-            TOUCH_COLD=> {
-                if !self.touch_cold {return Err(Error::NotSupported)}
-                let db=Database::parse(&self.database).map_err(common_error)?;let mut exact_error=None;
-                // Same Touch coordinator slot; the borrowed actual profile5
-                // guard covers fixed cold pads/rails/reset/PIO, never RO4.
-                let held=unsafe{self.coordinator.acquire(Profile::Touch,|io,rsc|{
-                    super::qcom_touch::acquire(io,rsc,&db,guard).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
-                })};
-                Receipt::TouchCold(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
             }
             ADSP => {
                 if !self.adsp{return Err(Error::NotSupported);}
@@ -793,13 +773,13 @@ pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisiti
     Owner::index(authority.base)?;
     // Optional unsupported metadata is refused before a guard/gate is consumed.
     // No source admission or numeric profile can publish an MSS authority.
-    if authority.base == MSS || authority.base == TOUCH || authority.base == TOUCH_COLD || authority.base == ADSP || authority.base == USB || authority.base == BT {
+    if authority.base == MSS || authority.base == TOUCH || authority.base == ADSP || authority.base == USB || authority.base == BT {
         let registry = REGISTRY.lock();
         let available = registry
             .owner
             .as_ref()
-            .map(|owner|match authority.base{MSS=>owner.mss,TOUCH=>owner.touch,ADSP=>owner.adsp,USB=>owner.usb,BT=>owner.bt,_=>owner.touch_cold})
-            .unwrap_or_else(|| registry.registration.as_ref().is_some_and(|r|match authority.base{MSS=>r.mss,TOUCH=>r.touch,ADSP=>r.adsp,USB=>r.usb,BT=>r.bt,_=>r.touch_cold}));
+            .map(|owner|match authority.base{MSS=>owner.mss,TOUCH=>owner.touch,ADSP=>owner.adsp,USB=>owner.usb,_=>owner.bt})
+            .unwrap_or_else(|| registry.registration.as_ref().is_some_and(|r|match authority.base{MSS=>r.mss,TOUCH=>r.touch,ADSP=>r.adsp,USB=>r.usb,_=>r.bt}));
         if !available {
             return Err(Error::NotSupported);
         }
@@ -840,8 +820,8 @@ pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisiti
     };
     let guard = match provider(authority.base) {
         Ok(guard) => guard,
-        // Another guarded operation is in flight (a USB session step, a touch poll). The borrow took
-        // nothing and no hardware was touched, so ask again, as touch and USB session steps do.
+        // Another guarded operation is in flight (a USB session step, another acquisition). The borrow took
+        // nothing and no hardware was touched, so ask again, as USB session steps do.
         Err(Error::Busy) => {
             unsafe {
                 ticket.cancel_before_guard_arm();
@@ -968,7 +948,7 @@ pub fn ensure_gx_retention(lease: &LeaseArc, process: &Arc<Process>) -> Result<(
 /// Shared controls are never obtainable through a broader physical capability. Read-only Memory grants
 /// are constructed separately by the kernel and retain their permission ceiling.
 pub fn kernel_mmio_owned(physical: u64, bytes: u64) -> bool {
-    if super::qcom_aop::kernel_mmio_owned(physical,bytes) || super::qcom_mss_power::kernel_mmio_owned(physical, bytes) || super::qcom_geni_power::kernel_mmio_owned(physical,bytes) || super::qcom_wlfw::kernel_mmio_owned(physical,bytes) || super::qcom_speaker_amp::kernel_mmio_owned(physical,bytes) || super::qcom_bt_uart::kernel_mmio_owned(physical,bytes) {
+    if super::qcom_aop::kernel_mmio_owned(physical,bytes) || super::qcom_mss_power::kernel_mmio_owned(physical, bytes) || super::qcom_touch_power::kernel_mmio_owned(physical,bytes) || super::qcom_wlfw::kernel_mmio_owned(physical,bytes) || super::qcom_speaker_amp::kernel_mmio_owned(physical,bytes) || super::qcom_bt_uart::kernel_mmio_owned(physical,bytes) {
         return true;
     }
     if !ADMITTED.load(Ordering::Acquire) {
@@ -1036,9 +1016,12 @@ pub fn authorize_mmio(
     if !ADMITTED.load(Ordering::Acquire) {
         return Ok(());
     }
-    // An unclocked USB register read can hang the bus: no mapping at all without the lease.
+    // An unclocked USB or touch register read can hang the bus: no mapping at all without the lease.
     if super::qcom_usb_power::window(physical, bytes) {
         require_usb_owner(process)?;
+    }
+    if super::qcom_touch_power::window(physical, bytes) {
+        require(process, TOUCH)?;
     }
     if !writable {
         return Ok(());
@@ -1259,45 +1242,3 @@ pub(super) unsafe fn mss_transfer_proxy(
     })
 }
 
-impl Lease {
-    /// No device access: preflight grade, current process and actual registered
-    /// epoch/readiness/receipt before borrowing the finite discovery guard.
-    pub(crate) fn touch_preflight(&self, process: &Arc<Process>) -> Result<(), Error> {
-        self.bound(process)?;
-        if self.profile != TOUCH_COLD { return Err(Error::WrongType); }
-        with_existing_owner(|owner| {
-            owner.verify_metadata(self)?;
-            if !matches!(&self.receipt, Receipt::TouchCold(_)) { return Err(Error::WrongType); }
-            Ok(())
-        })
-    }
-    pub(crate) fn touch_discover(&self, process:&Arc<Process>)->Result<[u8;4096],Error>{
-        self.touch_session(process,dross_abi::touch::DISCOVER)
-    }
-    pub(crate) fn touch_session(&self, process:&Arc<Process>,operation:u64)->Result<[u8;4096],Error>{
-        self.touch_preflight(process)?;
-        with_existing_owner(|owner| {
-            owner.verify_metadata(self)?;
-            let Receipt::TouchCold(held)=&self.receipt else{return Err(Error::WrongType)};
-            let sensor=held.receipt();
-            // Registry lock serializes stage preflight through guard and IO;
-            // concurrent/repeated configuration cannot pass a stale preflight.
-            sensor.preflight_operation(operation)?;
-            let mut guard=super::qcom_watchdog_runtime::borrow_touch_session(operation)
-                .map_err(|e|if e==Error::Busy{Error::ShouldWait}else{e})?;
-            let result=(||{
-                let bytes=if operation==dross_abi::touch::DISCOVER{
-                    let d=sensor.discover(&guard)?;
-                    super::qcom_touch::encode_discovery(&d,self.epoch)
-                }else{
-                    let report=sensor.report(operation,&guard)?;
-                    super::qcom_touch::encode_report(&report,self.epoch,operation,crate::time::now_ns())
-                };
-                guard.complete_after_healthy_operation()?;Ok(bytes)
-            })();
-            if result.is_err(){sensor.poison();self.ready.quarantine();QUARANTINED.store(true,Ordering::Release);}
-            result
-        })
-    }
-
-}

@@ -17,7 +17,7 @@ keyboard = "%width={keyboard_width} %screen-height={keyboard_height}"
 launcher = "%max-width={max_width} %max-height={max_height}"
 
 [base]
-channels = ["channel usbdone", "channel frames", "channel keys", "channel status", "channel seat", "channel locadmin",
+channels = ["channel usbdone", "channel keys", "channel status", "channel seat", "channel locadmin",
             "channel ethernet", "channel tcp6", "channel diskadmin", "channel diskview", "channel bootgood"]
 # GPS finds location/control, which phone-modemd registers and serves; fsd's view reaches the disk service.
 broker = "@locadmin=admin/location @diskadmin=admin/storage @diskview=view/storage %rules/storage=block/userdata:block"
@@ -35,13 +35,17 @@ session = "@status=status %offset=$display-offset %scale=3"
 # SSH over the cable's IPv6 link-local address.
 late = ["native tcp6-relay @tcp6=network %port=22"]
 after-session = [
-    # The sensor after the screen is up, as the window check ordered them.
-    "native qcom-touchd @frames=frames @resource/qcom-touch-cold-power=resource/qcom-touch-cold-power %session-ms={session_ms}",
+    # The touchscreen's driver writes its frames to the seat itself (as hallow's apple-mtp does), after the screen is up.
+    # An init service: ship.py --restart qcom-touchd replaces it on the running phone, and init starts it again if it
+    # exits; each run takes the same power lease, registers, interrupt and pins and starts the sensor from reset. It
+    # shares the seat's sending end with oscar-touch-seat (`@+seat` keeps that end for the line after it), so it
+    # must come first.
+    "service qcom-touchd {touch} @+seat=seat",
     # The kernel, or a probe's USB session, keeps the boot alive: the key worker takes no watchdog steps. It and
     # the battery reader are init services (DRIVER-RESTART.md): ship.py --restart NAME replaces either on the
     # running phone, and init starts either again if it exits.
     "service phone-buttonsd @keys=keys {keys} %session-ms={session_ms} %guard-steps=0",
-    "native oscar-touch-seat @frames=frames @keys=keys @seat=seat",
+    "native oscar-touch-seat @keys=keys @seat=seat",
     "service oscar-phone-status @status=status {battery}",
     # The boot is good: the shell is up and the disk has been waited for (not SSH or the network, which may never
     # come). phone-modemd then marks the slot successful, so the bootloader stops counting its retries down.

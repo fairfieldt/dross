@@ -885,15 +885,3 @@ pub fn sio_admac_deny_query(h:Handle,epoch:u64)->Result<dross_abi::sio_admac_den
  syscall(n::SIO_ADMAC_DENY,[h.0 as u64,2,epoch,&mut s as*mut _ as u64,dross_abi::sio_admac_deny::Snapshot::BYTES as u64,0])?;Ok(s)
 }
 
-/// Fixed read-only descriptor discovery through the actual retained Cold5 owner.
-pub fn touch_discover(lease: Handle, output: Handle) -> Result<()> {
-    syscall(n::TOUCH_SESSION, [lease.0 as u64, dross_abi::touch::DISCOVER,
-        output.0 as u64, 0, 0, 0]).map(|_| ())
-}
-
-pub fn touch_configure(lease:Handle,output:Handle)->Result<()>{
-    syscall(n::TOUCH_SESSION,[lease.0 as u64,dross_abi::touch::CONFIGURE,output.0 as u64,0,0,0]).map(|_|())
-}
-pub fn touch_poll(lease:Handle,output:Handle)->Result<()>{
-    syscall(n::TOUCH_SESSION,[lease.0 as u64,dross_abi::touch::POLL,output.0 as u64,0,0,0]).map(|_|())
-}

@@ -19,7 +19,6 @@ mod task;
 mod mss;
 mod wlfw;
 #[cfg(target_arch="aarch64")]mod rmtfs;
-mod touch;
 
 type R = Result<u64, Error>;
 
@@ -1891,26 +1890,6 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             insert(&mut incoming, Object::Interrupt(irq))
         }
         sys::DMA_BUFFER => dma_buffer(&p, &mut incoming, a),
-        sys::TOUCH_SESSION => {
-            let (lease_handle,output_handle)=touch::arguments(a)?;
-            #[cfg(target_arch="aarch64")]
-            {
-                let (lease,output) = {
-                    let handles = p.handles.lock();
-                    let lease = get_obj!(handles,lease_handle,PowerLease,rights::WRITE)?;
-                    let output = get_obj!(handles,output_handle,Memory,rights::WRITE)?;
-                    if !output.is_private_output(dross_abi::touch::SNAPSHOT_BYTES) { return Err(Error::AccessDenied); }
-                    (lease,output)
-                };
-                lease.touch_preflight(&p)?;
-                let bytes = lease.touch_session(&p,a[1])?;
-                // Fixed copied record after actual healthy guard completion.
-                output.write(0,&bytes)?;
-                Ok(0)
-            }
-            #[cfg(not(target_arch="aarch64"))]
-            { let _=(lease_handle,output_handle);Err(Error::NotSupported) }
-        },
         sys::ADSP_INVENTORY => {
             if a[1..].iter().any(|&n| n != 0) { return Err(Error::InvalidArgs); }
             let authority = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::READ)?;

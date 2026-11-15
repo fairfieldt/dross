@@ -898,7 +898,6 @@ fn power_provider(profile: u64) -> Result<Box<dyn super::qcom_power::OperationGu
         super::qcom_power::GPU,
         super::qcom_power::MSS,
         super::qcom_power::TOUCH,
-        super::qcom_power::TOUCH_COLD,
         super::qcom_power::ADSP,
         super::qcom_power::USB,
         super::qcom_power::BT,
@@ -1029,18 +1028,3 @@ pub(super) fn borrow_usb_session() -> Result<FiniteGuard, Error> {
 #[cfg(test)]
 #[path = "qcom_watchdog_runtime_tests.rs"]
 mod tests;
-
-/// Fixed readonly F12 descriptor window; no caller-selected budget or renewal.
-pub(super) fn borrow_touch_discover() -> Result<FiniteGuard, Error> {
-    borrow(Kind::TouchDiscover, TOUCH_DISCOVER_BUDGET_NS)
-}
-
-pub(super) fn borrow_touch_session(operation:u64)->Result<FiniteGuard,Error>{
-    use dross_abi::touch;
-    match operation {
-        touch::DISCOVER=>borrow_touch_discover(),
-        touch::CONFIGURE=>borrow(Kind::TouchConfigure,TOUCH_CONFIGURE_BUDGET_NS),
-        touch::POLL=>borrow(Kind::TouchPoll,TOUCH_POLL_BUDGET_NS),
-        _=>Err(Error::InvalidArgs),
-    }
-}
