@@ -123,7 +123,8 @@ impl Source {
     }
 }
 
-pub fn run(devices: Vec<Device>, channel: Handle, width: u32, height: u32) {
+/// `run` is init's number for this run of virtiod (`service-start`), 1 for a native one.
+pub fn run(devices: Vec<Device>, channel: Handle, run: u64, width: u32, height: u32) {
     let notification = sys::notify_create().expect("input notification");
     let mut sources: Vec<Source> = devices
         .into_iter()
@@ -131,7 +132,7 @@ pub fn run(devices: Vec<Device>, channel: Handle, width: u32, height: u32) {
         .enumerate()
         .map(|(index, device)| Source::new(device, notification, 1 << index, width, height))
         .collect();
-    let mut seat = Seat::new(channel);
+    let mut seat = Seat::new(channel, "virtiod", run);
     let (mut report, mut last) = (Report::default(), Report::default());
     let mut buttons = 0u8;
     loop {

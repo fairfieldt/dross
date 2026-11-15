@@ -295,7 +295,7 @@ fn main(boot: Handle) -> i32 {
     .unwrap();
     write32(irq_regs, 0);
     write32(irq_regs + 4, 12);
-    let seat = b.handle("seat").map(dross_rt::seat::Seat::new);
+    let seat = dross_rt::seat::Seat::from_bootstrap(&b, "apple-mtp");
     let rt = Rtkit::new(mailbox, Some(space), sram);
     let firmware = b.handle("firmware").map(|h| {
         let size = sys::mem_size(h).unwrap();

@@ -161,7 +161,9 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
 - **Channels init wired** (`@x=channel`) stay open across a restart, because init holds the original end. The
   peer sees no disconnect. Protocols must therefore let a new run reset its peer: the provider sends a reset
   (its `service-start` or an equivalent) first on each start, and the client drops state tied to the old run
-  (in-flight requests, cached objects). #2046's tray does this ("clear" on each start).
+  (in-flight requests, cached objects). #2046's tray does this ("clear" on each start). The seat's writers do too:
+  each run's first record is `SeatReset`, and windowd releases what that writer's earlier runs held
+  (`aarch64/test-virtio.py seat-restart`).
 - **Broker connections.** A provider re-registers its names on each start through
   `directory::Client::resumed` on the admin view init kept; the broker replaces the old registration. Client
   channels that came from an offer die with the old provider: the client sees `PeerClosed` and connects again

@@ -640,6 +640,20 @@ def typed(text):
             yield names.get(character, character)
 
 
+def drawn(socket_path, work, guest):
+    """Waits for the desktop to draw on virtio-gpu; its screen."""
+    deadline = time.monotonic() + 60
+    while True:
+        width, height, pixels = screen(socket_path, work, 'desktop')
+        colors = len({pixels[at:at + 3] for at in range(0, len(pixels), 3 * 97)})
+        if (width, height) == (1280, 800) and colors >= 3:
+            return width, height, pixels, colors
+        guest.check()
+        if time.monotonic() > deadline:
+            raise RuntimeError(f'the desktop never drew: {width}x{height}, {colors} colors')
+        time.sleep(.5)
+
+
 def desktop(work, accel):
     image = disk(work)
     socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
@@ -666,16 +680,7 @@ def desktop(work, accel):
     try:
         guest.wait_for(b'virtiod: display 1280x800', 60)
         guest.wait_for(b'virtiod: virtiod: 3 devices started', 60)
-        deadline = time.monotonic() + 60
-        while True:
-            width, height, pixels = screen(socket_path, work, 'desktop')
-            colors = len({pixels[at:at + 3] for at in range(0, len(pixels), 3 * 97)})
-            if (width, height) == (1280, 800) and colors >= 3:
-                break
-            guest.check()
-            if time.monotonic() > deadline:
-                raise RuntimeError(f'the desktop never drew: {width}x{height}, {colors} colors')
-            time.sleep(.5)
+        width, height, pixels, colors = drawn(socket_path, work, guest)
         print(f'ok the desktop on virtio-gpu: {width}x{height}, {colors} sampled colors', flush=True)
         # The terminal's shell is up once a key echoes on the display.
         before = pixels
@@ -707,6 +712,126 @@ def desktop(work, accel):
     if 'Typed_OK' not in result.stdout:
         raise RuntimeError(f'the typed command left: {result.stdout!r}')
     print('ok the typed command ran: its file is on the disk', flush=True)
+
+
+def qmp_events(path, *events):
+    """Sends input events through QMP: a key or button pressed with no release, say."""
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(10)
+        client.connect(str(path))
+        stream = client.makefile('rwb')
+        stream.readline()
+        for request in [{'execute': 'qmp_capabilities'},
+                        {'execute': 'input-send-event', 'arguments': {'events': list(events)}}]:
+            stream.write(json.dumps(request).encode() + b'\n')
+            stream.flush()
+            while True:
+                reply = json.loads(stream.readline())
+                if 'error' in reply:
+                    raise RuntimeError(reply)
+                if 'return' in reply:
+                    break
+
+
+def seat_restart(work, accel):
+    """windowd across a restart of a seat writer (DRIVER-RESTART.md §4): seat-relay sits between virtiod's seat and
+    the window server as an init service and is restarted with `initctl restart` while a key and the left button are
+    held. The new run's reset must release them (the key's repeat stops on the display, no key-up sent), windowd must go
+    on, and keys typed after the restart must reach the terminal: the command they type leaves its file on the disk."""
+    image = disk(work)
+    (work / 'disk-root/test/restart.sh').write_text('''until [ -e /disk/test/go ]; do sleep 0.1; done
+echo seat-test: go
+sleep 4
+/usr/bin/initctl restart seat-relay && echo seat-test: restarted
+''')
+    image.unlink()
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(work / 'disk-root')],
+                   check=True, stdout=subprocess.DEVNULL)
+    socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
+    qmp_path = socket_path.with_suffix('.qmp')
+    socket_path.unlink(missing_ok=True)
+    qmp_path.unlink(missing_ok=True)
+    session = ('%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format')
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    # virtiod writes its seat to the relay, and the relay to the window server, as its own writer.
+    conf = ('channel disk\nchannel seat\nchannel relayed\nchannel term\nmount root /disk\n'
+            + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
+                                   '%width=$display-width %height=$display-height %stride=$display-stride')
+            + 'native fsd @disk=block @root=service %writable=1\n'
+            'service seat-relay @seat=upstream @relayed=seat\n'
+            'start unix-terminal-bridge @term=terminal %columns=82 %rows=24\n'
+            'native oscar-session @module/oscar-windowd=module/oscar-windowd @module/oscar-terminal=module/oscar-terminal '
+            f'{fonts} @display=display @relayed=input @term=terminal %app=terminal {session}\n'
+            'start /bin/busybox sh /disk/test/restart.sh\n'
+            'sleep 3000000\nreboot\n')
+    modules = [('unix-terminal-bridge', UNIX / 'esp/modules/unix-terminal-bridge'), ('seat-relay', NATIVE / 'seat-relay'),
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-terminal']],
+               *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
+    guest = Guest(work, conf, disk=image, accel=accel, modules=modules, monitor=f'unix:{socket_path},server,nowait',
+                  arguments=['-qmp', f'unix:{qmp_path},server,nowait',
+                             '-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
+                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
+    def changing(name, seconds):
+        """Where the display above the taskbar (whose clock ticks) changes within this long: x0, y0, x1, y1, or None."""
+        width, height, before = screen(socket_path, work, name)
+        top = 3 * width * (height - 32)
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            time.sleep(.25)
+            after = screen(socket_path, work, name)[2]
+            if after[:top] != before[:top]:
+                changed = [at // 3 for at in range(0, top, 3) if after[at:at + 3] != before[at:at + 3]]
+                xs, ys = [at % width for at in changed], [at // width for at in changed]
+                return min(xs), min(ys), max(xs), max(ys)
+        return None
+    key = lambda down: {'type': 'key', 'data': {'down': down, 'key': {'type': 'qcode', 'data': 'a'}}}
+    button = lambda down: {'type': 'btn', 'data': {'down': down, 'button': 'left'}}
+    try:
+        guest.wait_for(b'seat-relay: run 1 writes the seat', 60)
+        drawn(socket_path, work, guest)
+        relay = re.search(rb'seat-relay: run 1 writes the seat as ([0-9a-f]{8})', guest.output).group(1)
+        print(f'ok the desktop drew through seat-relay (writer {relay.decode()})', flush=True)
+        for name in typed('touch /disk/test/go\n'):
+            monitor_command(socket_path, f'sendkey {name}')
+        guest.wait_for(b'seat-test: go', 30)
+        # Held, and never let go until after the restart: the window server's repeat types until it hears a release.
+        qmp_events(qmp_path, key(True), button(True))
+        time.sleep(1)
+        if not (area := changing('held', 5)):
+            raise RuntimeError('a held key did not repeat on the display')
+        print(f'ok a held key repeats (the display changed at {area})', flush=True)
+        guest.wait_for(b'seat-test: restarted', 30)
+        guest.wait_for(b'seat-relay: run 2 writes the seat', 30)
+        line = rb'windowd: seat writer ' + relay + rb' run 2: released (\d+) held'
+        deadline = time.monotonic() + 10
+        while not (released := re.search(line, guest.output)):
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'windowd said nothing of the relay\'s second run; see {guest.log}')
+            time.sleep(.1)
+        # The key and the button, and the keyboard state that says the key is down.
+        if int(released.group(1)) < 3:
+            raise RuntimeError(f'windowd released {released.group(1)} held at the restart, not the key, the button and '
+                               f'the keyboard state; see {guest.log}')
+        time.sleep(1)
+        if area := changing('released', 3):
+            raise RuntimeError(f'the key still repeats after the writer restarted: the display changed at {area}')
+        print(f'ok the restart released what the first run held ({released.group(1).decode()}): the repeat stopped', flush=True)
+        if b'windowd: the seat' in guest.output or b'session: windowd' in guest.output:
+            raise RuntimeError(f'windowd ended; see {guest.log}')
+        qmp_events(qmp_path, key(False), button(False))
+        # A line of a's, then a command typed through the relay's second run, whose result outlives the guest.
+        for name in typed('\necho After_OK > /disk/result; sync; /bin/busybox reboot -f\n'):
+            monitor_command(socket_path, f'sendkey {name}')
+        guest.finish(60)
+    finally:
+        guest.close()
+        socket_path.unlink(missing_ok=True)
+        qmp_path.unlink(missing_ok=True)
+    debugfs = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin')) / 'debugfs'
+    result = subprocess.run([str(debugfs), '-R', 'cat /result', str(image)], capture_output=True, text=True)
+    if 'After_OK' not in result.stdout:
+        raise RuntimeError(f'the command typed after the restart left: {result.stdout!r}')
+    print('ok keys after the restart reached the terminal: the typed command left its file on the disk', flush=True)
 
 
 def click(path, x, y, width=1280, height=800):
@@ -2049,7 +2174,8 @@ def main():
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
-             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
+             'seat-restart': seat_restart}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 
