@@ -223,8 +223,10 @@ def run(case, work):
     else:
         for marker in ['fsd-restart-test: restart exit=0', 'fsd-restart-test: writer exit=0', 'fsd-restart-test: mapper exit=0',
                        'fsd-restart-test: verify exit=0', 'fsd-restart-test: kill exit=0',
-                       'block-relay: the client started again (RESET)' if case == 'slow' else
-                       'virtio-blk: the client started again (RESET)', 'answer(s) owed to it and starts this run afresh',
+                       # fsd's line comes only once the provider has answered its RESET; virtiod answers it in
+                       # the shared block server (dross_rt::protocol::block), which logs nothing of its own.
+                       *(['block-relay: the client started again (RESET)'] if case == 'slow' else []),
+                       'answer(s) owed to it and starts this run afresh',
                        'fsd-restart-test: write after kill exit=0', 'fsd-restart-test: list after kill exit=0',
                        'files-check: holding a file', 'files: connected again to a new run of the service']:
             need(marker)
