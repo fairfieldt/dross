@@ -284,6 +284,8 @@ pub struct Fake {
     pub hidden_luns: Vec<u8>,
     /// What a power mode change reports, or None for nothing at all.
     pub power_mode_result: Option<u32>,
+    /// fPowerOnWPEn: a unit with bLUWriteProtect 1 refuses writes while it is set.
+    pub power_on_wp: bool,
 }
 
 impl Fake {
@@ -650,6 +652,9 @@ impl Fake {
                 self.device_init_reads = self.device_init_reads.saturating_sub(1);
                 response[23] = self.device_init as u8;
             }
+            (upiu::QUERY_READ, upiu::OP_READ_FLAG, upiu::FLAG_POWER_ON_WP) => {
+                response[23] = self.power_on_wp as u8;
+            }
             (upiu::QUERY_WRITE, upiu::OP_SET_FLAG, upiu::FLAG_DEVICE_INIT) => {
                 self.device_init = true;
                 response[23] = 1;
@@ -728,9 +733,12 @@ impl Fake {
             self.deliver(regions, &list);
             return;
         }
+        let power_on_wp = self.power_on_wp;
         let Some(lu) = self.luns.get_mut(&lun) else {
             return Self::check_condition(response, Some((5, 0x25, 0)));
         };
+        // bLUWriteProtect 1 protects only while fPowerOnWPEn is set; 2 always.
+        let protected = lu.write_protect != 0 && !(lu.write_protect == 1 && !power_on_wp);
         if lu.unit_attention && !matches!(cdb[0], scsi::INQUIRY | scsi::REQUEST_SENSE | scsi::REPORT_LUNS) {
             lu.unit_attention = false;
             return Self::check_condition(response, Some((scsi::UNIT_ATTENTION, 0x29, 0)));
@@ -767,7 +775,7 @@ impl Fake {
             scsi::READ_10 | scsi::WRITE_10 => {
                 if let Some(sparse)=&lu.sparse {
                     if lba+u64::from(count)>sparse.blocks || expected!=count as usize*block_size {return Self::check_condition(response,Some((5,0x21,0)));}
-                    if cdb[0]==scsi::WRITE_10&&lu.write_protect!=0{return Self::check_condition(response,Some((7,0x27,0)));}
+                    if cdb[0]==scsi::WRITE_10&&protected{return Self::check_condition(response,Some((7,0x27,0)));}
                     if cdb[0]==scsi::READ_10 {
                         let mut data=vec![0;expected];
                         for (i,chunk) in data.chunks_mut(block_size).enumerate(){let at=lba+i as u64;if let Some(b)=sparse.data.get(&at){chunk.copy_from_slice(b)}else{chunk.fill((at%251)as u8+1)}}
@@ -783,7 +791,7 @@ impl Fake {
                 if end > lu.data.len() {
                     return Self::check_condition(response, Some((5, 0x21, 0)));
                 }
-                if cdb[0] == scsi::WRITE_10 && lu.write_protect != 0 {
+                if cdb[0] == scsi::WRITE_10 && protected {
                     return Self::check_condition(response, Some((7, 0x27, 0)));
                 }
                 if expected != end - start {
@@ -908,6 +916,7 @@ impl Rig {
             vendor: BTreeMap::new(),
             hidden_luns: Vec::new(),
             power_mode_result: Some(hcs::PWR_LOCAL),
+            power_on_wp: true,
         };
         Rig { fake: Rc::new(RefCell::new(fake)), control: Shared(control), window: Shared(window) }
     }

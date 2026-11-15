@@ -23,6 +23,8 @@ pub const OP_READ_FLAG: u8 = 0x05;
 pub const OP_SET_FLAG: u8 = 0x06;
 
 pub const FLAG_DEVICE_INIT: u8 = 0x01;
+/// fPowerOnWPEn: a unit with bLUWriteProtect 1 is write-protected while this is set (until power cycle).
+pub const FLAG_POWER_ON_WP: u8 = 0x03;
 pub const DESCRIPTOR_DEVICE: u8 = 0x00;
 pub const DESCRIPTOR_UNIT: u8 = 0x02;
 pub const DESCRIPTOR_MAX_BYTES: u16 = 255;

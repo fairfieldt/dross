@@ -58,8 +58,9 @@ sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import ship  # noqa: E402
 APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('aarch64')
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
+# oscar-settingsd keeps the window server's settings (time zone, clock, layouts, key repeat, pointer), as on every desktop.
 CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-phone-status', 'oscar-keyboard',
-        'oscar-launcher']
+        'oscar-launcher', 'oscar-settingsd']
 DESKTOP = [*CORE, *APPS]
 # As phone/buttonscheck/grants.json gives them to buttonsd's self test.
 KEYS = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read', 'hardware/qcom-tlmm-gpio24',
@@ -103,75 +104,32 @@ DISK_UUID = '0f5ca7d1-5c00-4d15-8000-70686f6e6521'
 TAIL_MS = 11_000
 
 
-def configuration(board, probe_ms, bluetooth=False, fresh_disk=False):
-    """init.conf for normal use, or with `probe_ms` for a test session that long under the probe watchdog."""
+def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha=None):
+    """init.conf for normal use, or with `probe_ms` for a test session that long under the probe watchdog: the one
+    desktop graph (desktop/tools/desktop_graph.py) with the phone's devices (desktop/oscar/platforms/phone.toml)."""
+    import desktop_graph
     width, height = PANEL[board]['size']
     cutout = PANEL[board]['cutout']
     if probe_ms is None:
         # 0 is no end, to both workers. init has nothing more to do but wait (ten years) for the console to say
         # the host asked for a restart, which is the only thing dwc3d says in normal use.
         usb, session_ms = '%usb-stay=1', 0
-        end = ['wait usbdone 315360000000', 'sleep 300', 'reboot', '']
+        end = ['wait usbdone 315360000000', 'sleep 300', 'reboot']
     else:
         until = probe_ms + TAIL_MS
         usb, session_ms = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms
-        end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot', '']
+        end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot']
+    values = {'modem': ' '.join(MODEM), 'disk_fresh': ' %disk-fresh=1' if fresh_disk else '', 'usb': ' '.join(USB) + ' ' + usb,
+              'session_ms': session_ms, 'keys': ' '.join(f'@{name}={name}' for name in KEYS),
+              'battery': ' '.join(f'@{name}={name}' for name in BATTERY), 'end': end,
+              'cutout': f'{cutout[0]}x{cutout[1]}', 'keyboard_width': width // SCALE, 'keyboard_height': height // SCALE,
+              'max_width': width // SCALE - 12, 'max_height': height // SCALE - 28,
+              'bt_patch_bytes': BT_FIRMWARE['crbtfw21'][1], 'bt_nvm_bytes': BT_FIRMWARE['crnv21'][1]}
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
-    apps = ' '.join([*[f'@module/{name}=module/{name}' for name in APPS],
-                     *[f'@module/{name}={handle}' for name, (_, handle) in GRANTS.items()]])
-    return '\n'.join([
-        'channel usbdone', 'channel frames', 'channel keys', 'channel status', 'channel seat', 'channel launch',
-        'channel keyboard', 'channel locadmin', 'channel services', 'channel ethernet', 'channel netready',
-        'channel tcp6', 'netservice netservice', *(['channel btadmin', 'channel btdone'] if bluetooth else []),
-        'channel diskadmin', 'channel diskview', 'channel fsadmin', 'channel fsready', 'mount root /disk',
-        # The service broker. Programs reach what a machine has through it: GPS finds location/control, which
-        # phone-modemd registers and serves; the modem starts the first time GPS asks for it. Bluetooth's owner
-        # registers on its own admin end.
-        'broker @locadmin=admin/location @fsadmin=admin/files @diskadmin=admin/storage @services=view/desktop '
-        f'@diskview=view/storage %rules/storage={DISK_SERVICE}:block '
-        + ('@btadmin=admin/bluetooth ' if bluetooth else '')
-        + '%rules/desktop=location/control:location,files:files,programs:files'
-        + (',bluetooth/control:bluetooth' if bluetooth else ''),
-        # Before the console, so the Apps/UFS domain is installed before the USB bank, as on every earlier boot.
-        'native phone-modemd @locadmin=services ' + ' '.join(MODEM) + ' ' + DISK + (' %disk-fresh=1' if fresh_disk else ''),
-        'native dwc3d @usbdone=done @ethernet=ethernet ' + ' '.join(USB) + ' ' + usb,
-        # Bluetooth's owner, as phone/btcheck/src/btd.rs gives the line: it starts with Bluetooth off and touches
-        # nothing until something asks for power.
-        *(['native btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power '
-           '@module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 '
-           f'%bt-patch-bytes={BT_FIRMWARE["crbtfw21"][1]} %bt-nvm-bytes={BT_FIRMWARE["crnv21"][1]} '
-           f'%session-ms={session_ms}'] if bluetooth else []),
-        # The disk: formatted the first time it is found without a filesystem, then people's files under /home and
-        # shipped programs under /oscar, which the launcher reads as `programs`. A restart unmounts it cleanly: the
-        # kernel's exit asks unixd, which asks fsd (operation 19) through the `root` mount, before the reset.
-        f'native fsd @diskview=disk-view %block-service={DISK_SERVICE} @root=service @fsadmin=services @fsready=ready '
-        '%writable=1 %format=1 '
-        f'%uuid={DISK_UUID} %files-root=/home %programs-root=/oscar %epoch=$boot-epoch',
-        # The phone's fixed link-local address on the cable; nothing is routed beyond it.
-        'native unix-netd @ethernet=ethernet %ip=169.254.64.2 %prefix=16 @netservice=service @netready=ready '
-        '@tcp6=native/network',
-        'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input '
-        '@launch=launcher @keyboard=client/keyboard @status=status %app=none %mobile=1 '
-        f'%cutout={cutout[0]}x{cutout[1]} %width=$display-width %height=$display-height %stride=$display-stride '
-        f'%offset=$display-offset %format=$display-format %scale={SCALE}',
-        f'native oscar-keyboard @keyboard=window %width={width // SCALE} %screen-height={height // SCALE}',
-        f'native oscar-launcher @launch=windowd @services=services {apps} {fonts} %max-width={width // SCALE - 12} '
-        f'%max-height={height // SCALE - 28} %touch=1',
-        # The sensor after the screen is up, as the window check ordered them.
-        'native qcom-touchd @frames=frames @resource/qcom-touch-cold-power=resource/qcom-touch-cold-power '
-        f'%session-ms={session_ms}',
-        # The kernel, or a probe's USB session, keeps the boot alive: the key worker takes no watchdog steps.
-        'native phone-buttonsd @keys=keys ' + ' '.join(f'@{name}={name}' for name in KEYS)
-        + f' %session-ms={session_ms} %guard-steps=0',
-        'native oscar-touch-seat @frames=frames @keys=keys @seat=seat',
-        'native oscar-phone-status @status=status ' + ' '.join(f'@{name}={name}' for name in BATTERY),
-        # The shell is up by here whatever the network does. Then SSH, for a host on the cable.
-        'wait netready 5000',
-        'native tcp6-relay @tcp6=network %port=22',
-        'start /bin/busybox sh /etc/phone-sshd.sh',
-        'wait fsready 20000',
-        'check /bin/busybox 0 sh /etc/phone-disk.sh',
-        *end])
+    # Nothing is routed beyond the cable, so no Tailscale; Home opens on its own, so no %start.
+    return desktop_graph.init_conf('phone', source_sha=source_sha or '0' * 40, fonts=fonts,
+                                   features={'bluetooth'} if bluetooth else set(), values=values, start='',
+                                   tailscale=False)
 
 
 def sha(path):
@@ -240,7 +198,7 @@ def main():
                 subprocess.run(['mcopy', '-i', str(source), '::' + path, str(out / name)], check=True)
             if (out / name).stat().st_size != length or sha(out / name) != digest:
                 p.error(f'{path} in {a.bluetooth} is not the pinned file')
-    (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth), a.fresh_disk))
+    (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth), a.fresh_disk, a.source_sha if hasattr(a, 'source_sha') else None))
     commands = []
     env = dict(os.environ, CARGO_NET_OFFLINE='true')
     began = time.time_ns()
@@ -268,7 +226,8 @@ def main():
         desktop = out / 'cargo-desktop'
         run([*cargo, '--manifest-path', 'desktop/Cargo.toml', '--target-dir', str(desktop),
              '-p', 'oscar-desktop-native', '-p', 'oscar-touch-seat', '-p', 'oscar-launcher', '-p', 'oscar-keyboard',
-             '--features', 'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native',
+             '-p', 'oscar-settingsd',
+             '--features', 'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native,oscar-settingsd/native',
              *[x for name in CORE for x in ('--bin', name)]])
         # Each program as the table builds it for any machine.
         for name in APPS:
