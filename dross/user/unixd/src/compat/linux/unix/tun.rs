@@ -339,22 +339,10 @@ impl Tun {
             }
             VIRTIO_NET_HDR_GSO_NONE => self.send(&attached, packet, nonblocking)?,
             gso @ (VIRTIO_NET_HDR_GSO_TCPV4 | VIRTIO_NET_HDR_GSO_TCPV6) => {
-                // To netd as few packets as a channel message each holds, each joined from `size`-byte segments,
-                // which its TCP takes whole and acknowledges once. Once the first is in, the rest follow it, waiting
-                // for room if they must.
-                let v6 = gso == VIRTIO_NET_HDR_GSO_TCPV6;
-                let header = headers(packet, v6).ok_or(EINVAL)?;
-                if size == 0 || size > MTU as usize {
-                    return Err(EINVAL);
-                }
-                let joined = ((oipl::MAX_COALESCED - oipl::HEADER - header) / size).max(1);
+                // Once the first segment is in, the rest follow it, waiting for room if they must.
                 let mut first = true;
-                segment(packet, v6, size * joined, |one| {
-                    let result = if one.len() - header > size {
-                        self.send_coalesced(&attached, one, size as u16, nonblocking && first)
-                    } else {
-                        self.send(&attached, one, nonblocking && first)
-                    };
+                segment(packet, gso == VIRTIO_NET_HDR_GSO_TCPV6, size, |one| {
+                    let result = self.send(&attached, one, nonblocking && first);
                     first = false;
                     result
                 })?
@@ -362,20 +350,6 @@ impl Tun {
             _ => return Err(EINVAL),
         }
         Ok(data.len())
-    }
-
-    /// A TCP packet joined from segments of `segment` bytes into netd's channel as one Coalesced message, waiting for
-    /// room unless nonblocking.
-    fn send_coalesced(&self, attached: &Attached, packet: &[u8], segment: u16, nonblocking: bool) -> Result<(), Errno> {
-        let family = if packet[0] >> 4 == 6 { 6 } else { 4 };
-        let mut out = Vec::new();
-        out.try_reserve_exact(oipl::HEADER + packet.len()).map_err(|_| ENOMEM)?;
-        out.resize(oipl::HEADER + packet.len(), 0);
-        let length = oipl::encode(oipl::Message::Coalesced { generation: GENERATION, family, segment, bytes: packet }, &mut out)
-            .map_err(|_| EINVAL)?
-            .len();
-        out.truncate(length);
-        self.submit(attached, out, nonblocking)
     }
 
     /// One IP packet into netd's channel, waiting for room unless nonblocking.
@@ -395,22 +369,15 @@ impl Tun {
             &mut out,
         )
         .map_err(|_| EINVAL)?;
-        self.submit(attached, encoded.to_vec(), nonblocking)
-    }
-
-    /// One OIPL message into netd's channel, waiting for room unless nonblocking.
-    fn submit(&self, attached: &Attached, bytes: Vec<u8>, nonblocking: bool) -> Result<(), Errno> {
-        let mut message = Message::new(bytes, Vec::new());
         loop {
-            match attached.endpoint.write(message) {
+            match attached.endpoint.write(Message::new(encoded.to_vec(), Vec::new())) {
                 Ok(()) => {
                     attached.counts[1].fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
-                Err((dross_abi::Error::ShouldWait, back)) if !nonblocking => {
+                Err((dross_abi::Error::ShouldWait, _)) if !nonblocking => {
                     attached.counts[2].fetch_add(1, Ordering::Relaxed);
                     sched::sleep_ns(1_000_000).map_err(|_| EINTR)?;
-                    message = back;
                 }
                 Err((dross_abi::Error::ShouldWait, _)) => {
                     attached.counts[2].fetch_add(1, Ordering::Relaxed);
@@ -499,17 +466,6 @@ fn join(
     hdr[6..8].copy_from_slice(&(ip as u16).to_le_bytes());
     hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
     held
-}
-
-/// A TCP packet's IP and TCP header length, if it is one `segment` can cut.
-fn headers(packet: &[u8], v6: bool) -> Option<usize> {
-    let ip = match v6 {
-        true if packet.len() >= 40 && packet[0] >> 4 == 6 && packet[6] == 6 => 40,
-        false if packet.len() >= 20 && packet[0] >> 4 == 4 && packet[9] == 6 => usize::from(packet[0] & 15) * 4,
-        _ => return None,
-    };
-    let tcp = usize::from(*packet.get(ip + 12)? >> 4) * 4;
-    (ip >= 20 && tcp >= 20 && ip + tcp <= packet.len()).then_some(ip + tcp)
 }
 
 /// A TCP super-packet as segments of `size` bytes to `each`, as Linux's GSO cuts them: each with its own copy of the

@@ -303,42 +303,6 @@ impl Engine {
         );
         Ok(())
     }
-    /// One TCP packet from link `i` that its driver joined from segments of `segment` bytes each, as Linux's GRO does:
-    /// longer than the link's MTU, up to 64 KiB, and TCP takes it whole, so it acknowledges it once rather than every
-    /// other segment.
-    pub fn tun_receive_coalesced(&mut self, i: usize, family: Family, packet: &[u8], segment: u16) -> Result<(), Error> {
-        let tun = self.tun(i)?;
-        let protocol = match family {
-            Family::Ipv4 => packet.get(9),
-            Family::Ipv6 => packet.get(6),
-        };
-        if !tun.up
-            || packet.len() > usize::from(u16::MAX)
-            || u32::from(segment) >= tun.mtu
-            || protocol != Some(&6)
-            || !valid_ip(family, packet)
-            || (family == Family::Ipv6 && self.ipv6.is_none())
-        {
-            return Err(Error::Invalid);
-        }
-        let device = tun.device.clone();
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(packet.len()).map_err(|_| Error::NoResources)?;
-        bytes.extend_from_slice(packet);
-        self.api().device::<PureIpDevice>().receive_frame(
-            PureIpDeviceReceiveFrameMetadata {
-                device_id: device,
-                ip_version: match family {
-                    Family::Ipv4 => IpVersion::V4,
-                    Family::Ipv6 => IpVersion::V6,
-                },
-                parsing_context: Default::default(),
-                gso_info: None,
-            },
-            Buf::new(bytes, ..),
-        );
-        Ok(())
-    }
     /// The next IP packet for link `i` to send.
     pub fn tun_take_output(&mut self, i: usize) -> Option<Output> {
         if i >= TUN_LINKS {
