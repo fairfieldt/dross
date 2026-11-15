@@ -9,8 +9,13 @@ behind virtio-blk. The cases:
          with `initctl restart` (a stop: the open files and the mapping go to the next run) and `initctl kill` (a
          crash: nothing goes over) several times. logd writes the kernel log to the disk throughout.
   wired: init's own channel to virtiod (`@disk=block`, as hallow, indite and the Deck have their disks). A restart
-         hands the window on and works as above; after a kill the next run can't trust the channel and leaves the
-         disk alone: everything on /disk gets EIO, and nothing more is written.
+         hands the window on and works as above. A kill comes while a loop writes and syncs: the next run sends
+         RESET (dross_rt::protocol::block), virtiod answers what the dead run left queued and sends the window again,
+         and /disk works again with no reboot. Throughout, files-check holds a `files` directory through its broker
+         view, as an app does, and a file open in it: it must connect again after each restart and the kill, and get
+         the file back.
+  slow:  as wired, with block-relay on init's channel in front of virtiod holding each write 40 ms, so the kill
+         lands with a write in flight: the provider must answer it, then the RESET, before the new run reads anything.
 Then the machine restarts (the disk is unmounted clean), and on the host e2fsck -fn must find nothing to fix and every
 file the guest was told was synced must hold what was written, read with debugfs.
 
@@ -65,9 +70,16 @@ def conf(case):
                 + fsd_line(desktop_graph.platform_data('phone')['disk']) + '\n'
                 + 'wait fsready 30000\nservice /usr/bin/logd %unix=1 /disk/log\n'
                 'check /bin/busybox 0 sh /fsd-restart-test.sh\nreboot\n')
-    return (common + 'broker @fsadmin=admin/files\n' + guest.VIRTIOD.format(extra='@disk=disk')
-            + fsd_line('@disk=block') + '\n'
+    relay = ''
+    disk = '@disk=block'
+    if case == 'slow':
+        relay = 'channel relayed\nservice block-relay @disk=upstream @relayed=client %mode=handover %delay-ms=40\n'
+        disk = '@relayed=block'
+    return (common + 'channel fcview\nbroker @fsadmin=admin/files @fcview=view/fcheck %rules/fcheck=files:files\n'
+            + guest.VIRTIOD.format(extra='@disk=disk') + relay
+            + fsd_line(disk) + '\n'
             + 'wait fsready 30000\nservice /usr/bin/logd %unix=1 /disk/log\n'
+            'native files-check @fcview=files-view %seconds=30\n'
             'check /bin/busybox 0 sh /fsd-restart-test.sh\nreboot\n')
 
 
@@ -114,10 +126,19 @@ wait $W; say "writer exit=$?"
 wait $M; say "mapper exit=$?"
 /usr/bin/restart-check verify /disk/home/t 20 /disk/home/t/mapped 20; say "verify exit=$?"
 sync
+# A crash while a loop writes and syncs: requests may be queued or in flight on init's channel.
+( while :; do date >> /disk/home/t/loop 2>/dev/null; sync 2>/dev/null; done ) &
+L=$!
+sleep 1
 initctl kill fsd; say "kill exit=$?"
-sleep 2
-echo after > /disk/home/t/after-kill; say "write after kill exit=$?"
+sleep 3
+kill $L
+echo after > /disk/home/t/after-kill && sync; say "write after kill exit=$?"
 ls /disk/home/t > /dev/null; say "list after kill exit=$?"
+# files-check writes "after" in its held file last, then says how it went.
+i=0
+until grep -q after /disk/home/files-check 2>/dev/null; do i=$((i + 1)); [ $i -gt 120 ] && break; sleep 0.5; done
+sleep 1
 say done
 '''
 
@@ -160,7 +181,8 @@ def run(case, work):
     with disk.open('wb') as f:
         f.truncate(128 << 20)
     text = conf(case)
-    modules = [('rootfs.tar', rootfs), ('block-relay', guest.NATIVE / 'block-relay'), ('serviced', guest.NATIVE / 'serviced')]
+    modules = [('rootfs.tar', rootfs), ('block-relay', guest.NATIVE / 'block-relay'), ('serviced', guest.NATIVE / 'serviced'),
+               ('files-check', guest.NATIVE / 'files-check')]
     machine = guest.Guest(work, text, disk=disk, modules=modules, rootfs=False)
     try:
         machine.finish(420)
@@ -201,10 +223,24 @@ def run(case, work):
     else:
         for marker in ['fsd-restart-test: restart exit=0', 'fsd-restart-test: writer exit=0', 'fsd-restart-test: mapper exit=0',
                        'fsd-restart-test: verify exit=0', 'fsd-restart-test: kill exit=0',
-                       'its provider can\'t serve a new run on init\'s channel', 'this run serves no disk']:
+                       'block-relay: the client started again (RESET)' if case == 'slow' else
+                       'virtio-blk: the client started again (RESET)', 'answer(s) owed to it and starts this run afresh',
+                       'fsd-restart-test: write after kill exit=0', 'fsd-restart-test: list after kill exit=0',
+                       'files-check: holding a file', 'files: connected again to a new run of the service']:
             need(marker)
-        if 'fsd-restart-test: write after kill exit=0' in log or 'fsd-restart-test: list after kill exit=0' in log:
-            failures.append('the disk answered after a kill on init\'s channel')
+        if case == 'slow' and not re.search(r'its provider settled [1-9]\d* answer', log):
+            failures.append('the kill left no answer owed: nothing was in flight')
+        if 'this run serves no disk' in log:
+            failures.append('a run after the kill left the disk alone')
+        summary = re.search(r'files-check: (\d+) answered, (\d+) failed; (.*)', log)
+        if not summary:
+            failures.append('files-check never finished')
+        else:
+            answered, failed, held = int(summary[1]), int(summary[2]), summary[3]
+            # A call whose answer died with the old run fails once; the next connects again.
+            # The slow disk holds every write 40 ms, so fsd answers fewer in the same time.
+            if answered < (50 if case == 'slow' else 150) or failed > 4 or 'couldn\'t' in held:
+                failures.append(f'files-check: {answered} answered, {failed} failed; {held}')
         records, rounds = 20, 20
     for bad in ['panicked at', 'panic on cpu', 'Synchronous external abort', 'SIGBUS']:
         if bad in log:
@@ -231,8 +267,8 @@ def run(case, work):
         failures.append(f'{len(acked)} of {records} records were synced')
     if debugfs_cat(disk, '/home/t/mapped') != pattern(MAPPED, 1000000 + rounds):
         failures.append('the mapped file on the disk does not hold the last round')
-    if case == 'wired' and debugfs_cat(disk, '/home/t/after-kill') is not None:
-        failures.append('a file written after the kill is on the disk')
+    if case != 'phone' and debugfs_cat(disk, '/home/t/after-kill') != b'after\n':
+        failures.append('the file written after the kill is not on the disk')
     print(f'{case}: {len(acked)} records synced and checked on the disk; e2fsck exit {fsck.returncode}; log {machine.log}',
           flush=True)
     disk.unlink()
@@ -242,12 +278,12 @@ def run(case, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--work', type=Path, required=True, help='new directory for the bundles and the guest logs')
-    parser.add_argument('--case', choices=['phone', 'wired'], action='append', help='run only these (default: both)')
+    parser.add_argument('--case', choices=['phone', 'wired', 'slow'], action='append', help='run only these (default: all)')
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     failed = []
-    for case in args.case or ['phone', 'wired']:
+    for case in args.case or ['phone', 'wired', 'slow']:
         failures = run(case, work / case)
         print(f'{case}: ' + ('pass' if not failures else 'FAIL: ' + '; '.join(failures)), flush=True)
         failed += [case] if failures else []

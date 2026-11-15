@@ -326,13 +326,23 @@ OBJECT_INFO flag bit 4), so a program learns to map the file again.
 The disk itself must not take a write from the dead run after the new run starts. Through the broker (the phone's
 `block/userdata`), the new run connects afresh, and a provider serves one client at a time: what the dead run sent is
 done (or dropped) before the next client is taken. On init's own channel (`@disk=block`: hallow, indite, the Deck,
-virtio) the dead run may have a request whose answer is still to come, and the provider won't send its window again,
-so a run after a crash leaves the disk alone: every request on /disk gets EIO until the machine restarts. A run that
-can't serve the disk for any other reason does the same, rather than exit into a restart loop with programs waiting.
+virtio) the dead run may have left requests queued and answers unread, and the provider sent its window once. The new
+run sends RESET (`dross_rt::protocol::block`) before anything else: the provider answers what came before it, in order
+(as a disk finishes writes already issued), then the RESET, and sends the window again with the next INFO. The run
+drops every answer until its own RESET's and touches the window only after it. usbd (and apple-usbd), virtiod, nvmed,
+sdhcid, ramdiskd and block-relay answer RESET. A provider that doesn't leaves the disk alone: every request on /disk
+gets EIO until the machine restarts. A run that can't serve the disk for any other reason does the same, rather than
+exit into a restart loop with programs waiting.
+
+Native programs that hold a `files` directory from the launcher (`filesystem::Directory::from_bootstrap`) get a
+`files-view` beside it, and connect again through it to the new run: a call whose request never went is sent again,
+one whose answer was lost fails once. Files they opened through the run that went are gone; they open them again.
 
 `tools/test-restart-vm.py` restarts and kills fsd in AArch64 guests while a program writes and syncs files through open
 descriptors and another fills a shared mapping and msyncs it, ships a build as ship.py does, and checks every synced
-file and the mapping on the disk with e2fsck and debugfs afterwards.
+file and the mapping on the disk with e2fsck and debugfs afterwards. Its `wired` case kills fsd under a writing loop
+on init's channel and requires the disk back without a reboot, and a native program (files-check) holding a `files`
+directory and an open file across the restart and the kill to get both back.
 
 ## Block channel
 
@@ -346,6 +356,7 @@ change the window while a command is outstanding. Integers are little-endian.
 | WRITE (2) | same as READ | `i64 status`; blocks come from window offset zero |
 | FLUSH (3) | `u8 op` | `i64 status`; preceding writes reached stable storage |
 | GENERATION (4) | `u8 op` | `i64 status, u64 count`; changes when a disk that left is back. Optional |
+| RESET (5) | `u8 op, u64 nonce` | `i64 "blkreset"`, `u64 nonce`, after the answers to everything sent before it; the next INFO carries the window again |
 
 A negative status is an errno. READ/WRITE reject empty, oversized or out-of-range
 requests. INFO gives READ, WRITE, MAP and TRANSFER rights on the window.
