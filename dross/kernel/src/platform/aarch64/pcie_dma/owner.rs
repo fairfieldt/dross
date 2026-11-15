@@ -64,7 +64,8 @@ impl<B:Backend> Group<B>{
         // The one-use cold owner still closes at death. A map-capable lease waits for its View's last handle.
         if self.cold.load(Ordering::Acquire){self.close(&o.lease)}else{*o.process.lock()=Weak::new()}
     }}}
-    pub fn fault(&self){self.fault_source(782)}
+    /// A DART fault (the reserved host's DART interrupt).
+    pub fn fault(&self){self.fault_source(crate::iommu::pcie_geometry().map_or(0,|g|g.dart_irq))}
     pub fn fault_source(&self,source:u32){
         // Even before owner publication, an event permanently refuses claim.
         // No owner means no device reads or attempted containment stores.

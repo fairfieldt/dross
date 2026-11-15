@@ -42,6 +42,8 @@ struct Disk {
     failed: bool,
     /// The provider answered ESTALE: the window and disk this holds belong to a run of it that has gone.
     stale: bool,
+    /// The channel to the provider has gone (a broker connection dies with the provider's run).
+    lost: bool,
     cache: cache::Cache,
     /// A flush is outstanding: the next command waits for it, and meanwhile fsd serves what needs no disk.
     flushing: bool,
@@ -131,6 +133,7 @@ impl Disk {
             len: block_size.checked_mul(blocks).ok_or(-22)?,
             failed: false,
             stale: false,
+            lost: false,
             cache: cache::Cache::new(),
             flushing: false,
             flushes: 0,
@@ -339,9 +342,19 @@ impl Disk {
     /// How many times this disk has come up, for a server that can lose it and get it back.
     fn generation(&mut self) -> Option<u64> {
         let _ = self.settle();
-        sys::channel_write(self.ch, &[4], &[]).ok()?;
+        let gone = |e: dross_rt::Error| dross_rt::reconnect::lost(e);
+        if let Err(error) = sys::channel_write(self.ch, &[4], &[]) {
+            self.lost |= gone(error);
+            return None;
+        }
         let mut reply = [0u8; 16];
-        let (n, _) = sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER).ok()?;
+        let (n, _) = match sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER) {
+            Ok(read) => read,
+            Err(error) => {
+                self.lost |= gone(error);
+                return None;
+            }
+        };
         (n == 16 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0)
             .then(|| u64::from_le_bytes(reply[8..].try_into().unwrap()))
     }
@@ -1669,35 +1682,38 @@ fn close_client(client: Client, mapped: &mut [Mapped]) -> i64 {
 }
 /// The block device through the broker: `disk-view` is a view whose rules name `%block-service`. The provider gives
 /// every connection a fresh channel, so an fsd started again finds the disk again. It may still be registering when
-/// this starts, so the connection is tried for a few seconds.
-fn connect_block(b: &Bootstrap) -> Option<Handle> {
-    use dross_rt::deadline::{Deadline, Duration};
+/// this starts, so the connection is tried for a few seconds. The view is kept: when the provider restarts, the
+/// channel dies with its run, and fsd connects again through it (DRIVER-RESTART.md, "Clients reconnect").
+fn connect_block(b: &Bootstrap) -> Option<(Handle, dross_rt::reconnect::Provider)> {
+    use dross_rt::deadline::Duration;
     use dross_rt::owned::OwnedHandle;
     use dross_rt::protocol::{directory, schema};
+    use dross_rt::reconnect::{Policy, Provider};
     let (view, name) = (b.handle("disk-view")?, b.value("block-service")?);
+    // Resumed: an fsd restarted as a service uses the view an earlier run did.
     // SAFETY: the bootstrap handed this process the handle; nothing else owns it.
-    let mut directory = directory::Client::new(unsafe { OwnedHandle::from_raw(view) });
-    let give_up = sys::after_ms(10_000);
-    loop {
-        match directory.connect(name, schema::PROTOCOL_BLOCK, directory::ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(3))) {
-            Ok(connection) => {
-                println!("disk: connected to {name}");
-                // The view stays open: this process may want to connect again.
-                core::mem::forget(directory);
-                return Some(connection.endpoint.into_raw());
-            }
-            Err(e) if sys::clock() >= give_up => {
-                println!("disk: {name}: {e:?}");
-                return None;
-            }
-            Err(_) => dross_rt::thread::sleep(Duration::from_millis(200)),
+    let view = directory::Client::resumed(unsafe { OwnedHandle::from_raw(view) });
+    let policy = Policy { total: Duration::from_secs(10), ..Policy::default() };
+    let mut provider = Provider::new(view, name, schema::PROTOCOL_BLOCK, directory::ENDPOINT_RIGHTS, policy);
+    match provider.connect() {
+        Ok(reached) => {
+            println!("disk: connected to {name}");
+            Some((reached.endpoint.into_raw(), provider))
+        }
+        Err(e) => {
+            println!("disk: {name}: {e:?}");
+            None
         }
     }
 }
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
     // At least one way in: the kernel's mount, `service`, or `files` or the broker's `services` for native programs.
-    let (Some(block), service, files) = (b.handle("block").or_else(|| connect_block(&b)), b.handle("service"), b.handle("files")) else {
+    let (block, mut provider) = match b.handle("block") {
+        Some(block) => (Some(block), None),
+        None => connect_block(&b).map_or((None, None), |(block, provider)| (Some(block), Some(provider))),
+    };
+    let (Some(block), service, files) = (block, b.handle("service"), b.handle("files")) else {
         return 1;
     };
     if service.is_none() && files.is_none() && b.handle("services").is_none() {
@@ -1856,13 +1872,12 @@ fn main(boot: Handle) -> i32 {
         link_layout(links, readonly);
     }
     let root = |name: &str| b.value(name).map(resolved_root);
-    let (files_root, programs_root, source_root, assets_root) =
-        (root("files-root"), root("programs-root"), root("source-root"), root("assets-root"));
+    let (files_root, programs_root, source_root) = (root("files-root"), root("programs-root"), root("source-root"));
     // Private stores, each its owner's alone: Wi-Fi's saved networks, Bluetooth's paired devices and settingsd's settings.
     let private: Vec<(&'static str, String)> =
         [("wifi", "wifi-root"), ("bluetooth", "bluetooth-root"), ("settings", "settings-root")].into_iter().filter_map(|(service, value)| Some((service, root(value)?))).collect();
     let private: Vec<(&'static str, &str)> = private.iter().map(|(service, path)| (*service, path.as_str())).collect();
-    let mut native = match native::start(files, b.handle("services"), files_root.as_deref().unwrap_or("/"), programs_root.as_deref(), source_root.as_deref(), assets_root.as_deref(), b.value("assets-only") == Some("1"), !readonly, &private, b.value("private-only") == Some("1"), ready) {
+    let mut native = match native::start(files, b.handle("services"), files_root.as_deref().unwrap_or("/"), programs_root.as_deref(), source_root.as_deref(), !readonly, &private, b.value("private-only") == Some("1"), ready) {
         Ok(native) => native,
         Err(e) => {
             println!("{e}");
@@ -2238,12 +2253,33 @@ fn main(boot: Handle) -> i32 {
             // ESTALE alone is enough: a file-data read that gets it sets no ext4 error (adapter.c dev_read), and with
             // the metadata cached nothing else would (hallow, usb-crash-274).
             // SAFETY: as in fsd_blocks, this thread is the disk's one user.
-            let failing = unsafe { (*disk).stale } || (unsafe { lwext4::oscar_error() } != 0 && generation.is_some());
+            let failing = unsafe { (*disk).stale }
+                || (unsafe { lwext4::oscar_error() } != 0 && (generation.is_some() || provider.is_some()));
             if failing {
                 // SAFETY: as above.
                 let disk = unsafe { &mut *disk };
                 let _ = disk.settle();
-                let now = disk.generation();
+                let mut now = disk.generation();
+                // A broker connection that died with its provider's run: connect again through the view, then ask the
+                // new run for its window and mount afresh as for any new run.
+                if disk.lost && let Some(provider) = provider.as_mut() {
+                    match provider.connect() {
+                        Ok(reached) => {
+                            let _ = sys::close(disk.ch);
+                            disk.ch = reached.endpoint.into_raw();
+                            disk.lost = false;
+                            disk.flushing = false;
+                            disk.stale = true;
+                            let _ = sys::channel_bind(disk.ch, ready, 1);
+                            println!("the disk's provider restarted: connected again (instance {})", reached.instance);
+                            now = disk.generation();
+                        }
+                        Err(e) => {
+                            println!("the disk's provider is gone and didn't come back ({e:?}): staying failed");
+                            disk.lost = false;
+                        }
+                    }
+                }
                 if disk.stale || (now.is_some() && now != generation) {
                     match disk.refresh() {
                         Ok(()) => {

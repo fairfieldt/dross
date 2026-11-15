@@ -75,7 +75,11 @@ impl Observer {
                 0
             }
         };
-        if let Some(entry) = self.sites.iter_mut().find(|entry| entry.0 == site || entry.0.is_empty()) {
+        if let Some(entry) = self
+            .sites
+            .iter_mut()
+            .find(|entry| entry.0 == site || entry.0.is_empty())
+        {
             entry.0 = site;
             entry.1 = entry.1.saturating_add(1);
             entry.2 = entry.2.saturating_add(elapsed_ns);

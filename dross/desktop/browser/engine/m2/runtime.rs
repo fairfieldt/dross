@@ -767,7 +767,20 @@ pub fn run(
     };
     let started = Instant::now();
     let result = (|| {
-        ui.reserve(url)?;
+        // The tabs a GPU loss kept (session.rs), in place of the start page; the first was the active one.
+        let kept = crate::session::take();
+        if kept.is_empty() {
+            ui.reserve(url)?;
+        } else {
+            println!("browser: opening {} tabs kept when the GPU was lost", kept.len());
+            let mut first = None;
+            for url in kept {
+                first = first.or(Some(ui.reserve(url)?));
+            }
+            if let Some(first) = first {
+                ui.activate(first)?;
+            }
+        }
         let effects = ui.sync_tabs()?;
         ui.apply(initial)?;
         ui.apply(effects)?;

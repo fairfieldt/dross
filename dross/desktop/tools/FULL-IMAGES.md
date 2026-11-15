@@ -37,7 +37,7 @@ program copies cannot override this cohort.
 
 The complete RAM root carries pinned Mesa/musl, dedicated Dropbear identity,
 fonts, spelling, Webb3 CA, Freedoom and optional links to tools. The new data
-tree carries files, editable source with Git metadata, private Quake data and,
+tree carries files (private Quake data in `home/Quake/`), editable source with Git metadata and,
 with `--six`, compiler/Git/language tools. Install the tree only to the confirmed
 data volume, separately from building. No script here selects a boot, installs
 an image or formats a physical disk. Keep the private image and game data out
@@ -54,8 +54,7 @@ is available for manual startup with persistent `/data/var/lib/tailscale`, but
 no enrollment or auth key is included. Real server authentication, DNS and
 physical GPU/input checks remain separate acceptance gates.
 
-The hardware catalog now contains eleven apps, including separate classic and
-wgpu Quake entries. Software profiles expose ten. OSCR3 server, keyboard and
+The image carries the catalog's apps for its platform ([APPS.md](../APPS.md)). OSCR3 server, keyboard and
 all clients must match. A build/audit is not a physical all-app pass; consult
 [STATUS.md](../../STATUS.md) before reusing an older acceptance cohort.
 

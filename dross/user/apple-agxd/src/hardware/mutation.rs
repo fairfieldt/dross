@@ -430,7 +430,12 @@ pub(super) fn serial_holds(h: &Hardware<'_>, realm: RealmId) -> bool {
         .iter()
         .find(|change| change.borrow().owner == owner)
         .map(|change| change.borrow().realm)
-        .or_else(|| h.closes.iter().find(|close| close.owner == owner).map(|close| close.realm));
+        .or_else(|| {
+            h.closes
+                .iter()
+                .find(|close| close.owner == owner)
+                .map(|close| close.realm)
+        });
     holder.is_none_or(|holder| holder == realm)
 }
 pub(super) fn closed(h: &Hardware<'_>, realm: RealmId) -> bool {

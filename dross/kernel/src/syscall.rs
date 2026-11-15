@@ -1969,7 +1969,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             if a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
                 let authority=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::WRITE)?;
-                crate::board::qcom_pmic::control(&authority,a[1],a[2],a[3])
+                crate::board::qcom_pmic::control(&authority,&p,a[1],a[2],a[3])
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
@@ -2257,9 +2257,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     Some(crate::iommu::PlatformPowerProfile::Usb)=>crate::board::qcom_power::require_usb_owner(&p)?,
                     None=>{},
                 }
-                let domain=Domain::new_platform_for(&p,a[1])?;
+                let domain=Domain::platform_for(&p,a[1])?;
                 let restricted=domain.retained_pcie();
-                let object=Object::Domain(Arc::new(domain));
+                let object=Object::Domain(domain);
                 // TRANSFER lets a driver hand the view to its next run (owner.rs `adopt`); one handle, never duplicated.
                 return if restricted {incoming.one(Entry::with_rights(object,rights::READ|rights::WRITE|rights::MAP|rights::TRANSFER))}
                     else {insert(&mut incoming,object)};
@@ -2285,6 +2285,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::DMA_MAP => {
             let t = p.handles.lock();
             let d = get_obj!(t, a[0] as u32, Domain, rights::MAP)?;
+            // The Apps/UFS domain outlives its holder: only the process holding it now maps into it.
+            #[cfg(target_arch = "aarch64")]
+            if !d.held_by(&p) {
+                return Err(Error::AccessDenied);
+            }
             let e = t.get(a[1] as u32)?;
             let Object::Memory(m) = &e.object else {
                 return Err(Error::WrongType);
@@ -2322,6 +2327,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::DMA_UNMAP => {
             let d = get_obj!(p.handles.lock(), a[0] as u32, Domain, rights::MAP)?;
+            #[cfg(target_arch = "aarch64")]
+            if !d.held_by(&p) {
+                return Err(Error::AccessDenied);
+            }
             d.unmap(a[1], a[2]).map(|_| 0)
         }
         sys::SPAWN_LINUX | sys::SPAWN_LINUX_IN | sys::SPAWN_LINUX_SERVED => {

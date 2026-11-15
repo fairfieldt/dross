@@ -31,8 +31,7 @@ FAILURES = ['panic', 'kernel fault', 'rv64: user fault', 'checks FAILED', 'halte
             'u-prof build=', 'qstage build=']
 FULL_MODULES = {'init', 'gpud', 'unixd', 'unix-netd', 'serviced', 'rv-net', 'nvmed', 'fsd',
     'rootfs.tar', 'apps.conf', 'oscar-windowd-gl', 'oscar-terminal', 'oscar-launcher',
-    'oscar-term', 'unix-terminal-bridge', 'oscar-doom', 'oscar-quakegl', 'oscar-quake-wgpu',
-    'oscar-quake-session', 'oscar-quakeserver', 'oscar-wgpu-service', 'quake-assets',
+    'oscar-term', 'unix-terminal-bridge', 'oscar-doom',
     'oscar-scrawl', 'oscar-notepad', 'oscar-webb3', 'oscar-chat-gui', 'oscar-controls',
     'oscar-six', 'six-run', 'oscar-python'}
 

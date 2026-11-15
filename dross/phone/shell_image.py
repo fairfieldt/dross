@@ -58,9 +58,12 @@ sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import ship  # noqa: E402
 APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('aarch64')
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
-# oscar-settingsd keeps the window server's settings (time zone, clock, layouts, key repeat, pointer), as on every desktop.
+# oscar-settingsd keeps the window server's settings (time zone, clock, layouts, key repeat, pointer), as on every desktop;
+# oscar-resourced serves the apps' fonts, CA roots and word list.
 CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-phone-status', 'oscar-keyboard',
-        'oscar-launcher', 'oscar-settingsd']
+        'oscar-launcher', 'oscar-settingsd', 'oscar-resourced']
+# The resource service's pack (desktop_graph.resources_pack), a module: the phones have no root to keep it in.
+RESOURCES = 'resources.pack'
 DESKTOP = [*CORE, *APPS]
 # As phone/buttonscheck/grants.json gives them to buttonsd's self test.
 KEYS = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read', 'hardware/qcom-tlmm-gpio24',
@@ -113,13 +116,13 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
     if probe_ms is None:
         # 0 is no end, to both workers. init has nothing more to do but wait (ten years) for the console to say
         # the host asked for a restart, which is the only thing dwc3d says in normal use.
-        usb, session_ms = '%usb-stay=1', 0
+        usb, session_ms, usb_line = '%usb-stay=1', 0, 'service'
         end = ['wait usbdone 315360000000', 'sleep 300', 'reboot']
     else:
         until = probe_ms + TAIL_MS
-        usb, session_ms = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms
+        usb, session_ms, usb_line = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms, 'native'
         end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot']
-    values = {'modem': ' '.join(MODEM), 'disk_fresh': ' %disk-fresh=1' if fresh_disk else '', 'usb': ' '.join(USB) + ' ' + usb,
+    values = {'modem': ' '.join(MODEM), 'disk_fresh': ' %disk-fresh=1' if fresh_disk else '', 'usb': ' '.join(USB) + ' ' + usb, 'usb_line': usb_line,
               'session_ms': session_ms, 'keys': ' '.join(f'@{name}={name}' for name in KEYS),
               'battery': ' '.join(f'@{name}={name}' for name in BATTERY), 'end': end,
               'cutout': f'{cutout[0]}x{cutout[1]}', 'keyboard_width': width // SCALE, 'keyboard_height': height // SCALE,
@@ -128,6 +131,7 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     # Nothing is routed beyond the cable, so no Tailscale; Home opens on its own, so no %start.
     return desktop_graph.init_conf('phone', source_sha=source_sha or '0' * 40, fonts=fonts,
+                                   resources=f'@module/{RESOURCES}=pack',
                                    features={'bluetooth'} if bluetooth else set(), values=values, start='',
                                    tailscale=False)
 
@@ -223,11 +227,14 @@ def main():
         run([*cargo, '-p', 'phone-modemd', '--features', 'native', '--bin', 'phone-modemd', '--target-dir', str(user)])
         run([sys.executable, str(REPO / 'driver/wcn3990/tools/pack-board-data.py'), '--source', str(a.board_dir.resolve()),
              '--out', str(out / 'bdwlan.bundle')])
+        import desktop_graph
+        (out / RESOURCES).write_bytes(desktop_graph.resources_pack())
         desktop = out / 'cargo-desktop'
         run([*cargo, '--manifest-path', 'desktop/Cargo.toml', '--target-dir', str(desktop),
              '-p', 'oscar-desktop-native', '-p', 'oscar-touch-seat', '-p', 'oscar-launcher', '-p', 'oscar-keyboard',
-             '-p', 'oscar-settingsd',
-             '--features', 'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native,oscar-settingsd/native',
+             '-p', 'oscar-settingsd', '-p', 'oscar-resources',
+             '--features', 'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native,oscar-settingsd/native,'
+             'oscar-resources/native',
              *[x for name in CORE for x in ('--bin', name)]])
         # Each program as the table builds it for any machine.
         for name in APPS:
@@ -251,11 +258,12 @@ def main():
                    f'bdwlan={out / "bdwlan.bundle"}',
                    *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
                    *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
+                   f'{RESOURCES}={out / RESOURCES}',
                    *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
         run([sys.executable, 'phone/build_enchilada.py', '--stock-dtb', str(inputs['stock']),
              '--mainline-dtb', str(inputs['mainline']), '--out', str(out), '--config', str(out / 'input.conf'),
-             *[x for m in modules for x in ('--module', m)], '--probe-watchdog',
-             *(['--normal-use'] if a.probe is None else ['--usb-session-ms', str(a.probe)])],
+             *[x for m in modules for x in ('--module', m)],
+             *(['--normal-use'] if a.probe is None else ['--probe-watchdog', '--usb-session-ms', str(a.probe)])],
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',

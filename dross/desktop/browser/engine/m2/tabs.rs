@@ -548,6 +548,20 @@ impl Tabs {
         }
     }
 
+    /// Whether the GPU under the tabs is gone: its owner restarted or failed, and a tab's context can't be made
+    /// current again (NativeGl(ContextLost)). Then nothing of it can be drained or released either.
+    pub fn gpu_lost(&self) -> bool {
+        matches!(self.graphics, Graphics::Hardware)
+            && self.entries.iter().any(|tab| tab.context.make_current().is_err())
+    }
+
+    /// The tabs' addresses, the active one first.
+    pub fn urls(&self) -> Vec<String> {
+        let mut tabs: Vec<&Tab> = self.entries.iter().collect();
+        tabs.sort_by_key(|tab| Some(tab.id) != self.active);
+        tabs.iter().map(|tab| tab.url()).collect()
+    }
+
     pub fn take_contexts(&mut self) -> Vec<Rc<NativeRenderingContext>> {
         self.retiring
             .drain(..)

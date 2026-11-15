@@ -157,6 +157,12 @@ pub(crate) fn audio_cutoff_process_dying(p:&crate::process::Process){
     #[cfg(not(target_arch="aarch64"))] let _=p;
 }
 
+/// A process with no threads left: platform authority it held is released after a proof (DRIVER-RESTART.md section 3).
+pub(crate) fn process_gone(p:&crate::process::Process){
+    #[cfg(target_arch="aarch64")] crate::iommu::process_gone(p);
+    #[cfg(not(target_arch="aarch64"))] let _=p;
+}
+
 /// PCIe has no runtime stop receipt. Death seals the exact epoch and retains.
 pub(crate) fn pcie_dma_process_dying(p:&crate::process::Process){
     #[cfg(target_arch="aarch64")] crate::iommu::pcie_process_dying(p);

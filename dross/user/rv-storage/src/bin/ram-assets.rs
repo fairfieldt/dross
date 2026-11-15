@@ -1,5 +1,5 @@
-//! Standalone readonly RAM-asset coordinator. Private control belongs only to
-//! the supervisor, which must prove game/server exit and endpoint closure first.
+//! Standalone coordinator of a read-only RAM image served as the user's `files`. Private control belongs only to
+//! the supervisor, which must prove its clients' exit and endpoint closure first.
 //! ACK0 proves only fsd exit0 + block worker join, never global graphics drain.
 #![no_std]
 #![no_main]
@@ -13,7 +13,7 @@ use dross_rt::{
     owned::{Channel, OwnedHandle},
     println, sys,
 };
-use rv_storage::assets::{Assets, Serve};
+use rv_storage::assets::Assets;
 
 dross_rt::main!(main);
 
@@ -80,14 +80,11 @@ fn main(boot: Handle) -> i32 {
         Ok(channel) => channel,
         Err(_) => return 1,
     };
-    // `%serve=files`: the image is the user's files, read-only (an image with no disk); otherwise a program's assets.
-    let serve = if b.value("serve") == Some("files") { Serve::Files } else { Serve::Assets };
     let mut assets = match Assets::serve(
         image.as_handle().as_raw(),
         fsd.as_handle().as_raw(),
         admin,
         b.value("boot-epoch").unwrap_or("0"),
-        serve,
     ) {
         Ok(assets) => assets,
         Err(failure) => {

@@ -459,11 +459,8 @@ The independent recovery, parent check and physical boot logs are
 60 native and 28 POSIX checks. Physical recovery was tested by reboot; host
 interruption tests stop between block writes. No throughput measurements were taken.
 
-`%assets-only=1 %assets-root=PATH` registers only the read-only `assets` service.
 `%private-only=1` registers only the private stores (`%wifi-root=PATH` as `wifi`, `%bluetooth-root=PATH` as
 `bluetooth`, `%settings-root=PATH` as `settings`): hallow's `/system` fsd on the internal dross-data partition keeps
 Wi-Fi's saved networks, Bluetooth's paired devices and the desktop's settings there, away from the user's files and
 data disk. Platforms with one disk give its fsd `%settings-root` alone. Each private root is hidden from every
 other service of the same fsd, the other private store included.
-Use it for a separate immutable RAM asset image beside a writable home fsd; it
-does not register or replace `files`, `files-read`, `programs` or `source`.

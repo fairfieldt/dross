@@ -45,7 +45,7 @@ fn main(){
   pub mod pcie_dma{{
    pub use crate::policy as core;
    #[path={capsule:?}]pub mod capsule;
-   pub mod native{{pub fn register(){{crate::REGISTERED.fetch_add(1,::core::sync::atomic::Ordering::SeqCst);}}}}
+   pub mod native{{pub fn register(_:&crate::board::pcie_link_inventory::Inventory){{crate::REGISTERED.fetch_add(1,::core::sync::atomic::Ordering::SeqCst);}}}}
    #[path={bootstrap:?}]pub mod bootstrap;
   }}
  }}

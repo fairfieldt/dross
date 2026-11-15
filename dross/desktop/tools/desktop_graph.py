@@ -17,9 +17,13 @@ import time
 import os
 import re
 import subprocess
+import sys
 import tomllib
 
 import app_catalog
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'user/init/tools'))
+from init_conf_check import unsupervised  # noqa: E402
 
 PLATFORMS = app_catalog.DESKTOP / 'oscar/platforms'
 # On the data disk, as fsd serves them: the user's files and the programs folder ship.py writes.
@@ -58,6 +62,14 @@ GRAPH_FEATURES = {'gpu', 'gpu-session', 'vulkan-driver', 'touch'}
 GPU_KEYS = {'driver', 'driver-slot', 'channels', 'client', 'channel', 'serve', 'vulkan-driver', 'session', 'launcher'}
 
 
+# Doom's IWAD, in its folder of the user's files, as the catalog installs it.
+DOOM_IWAD = 'Doom/freedoom1.wad'
+# The apps' data from this tree (app_catalog.tree_data), in the root, for a data disk no builder filled (hallow's, the
+# Unmatched's): init copies what the user's files lack at every boot, and changes nothing that is there.
+USER_DATA = 'usr/share/dross/user-data'
+USER_DATA_SCRIPT = 'etc/user-data.sh'
+
+
 # Packs (desktop/core pack): the image's catalog programs as one boot module, and its fonts as one file in its root, so
 # a bootstrap message carries one handle for each however many there are. The fonts pack is the only copy of the fonts
 # an image carries; the launcher and the tray are given it.
@@ -65,6 +77,11 @@ PROGRAMS_PACK = 'launcher-programs.pack'
 PACK_WORDS = f'@module/{PROGRAMS_PACK}=programs-pack'
 FONTS_PACK = 'usr/share/fonts/fonts.pack'
 FONTS_GRANT = f'@/{FONTS_PACK}=fonts-pack'
+# The resource service's files besides the fonts (oscar_resources): the one bundle of CA roots and Scrawl's word list,
+# as one pack in the root, or a module where there is no root (the phones).
+RESOURCES_PACK = 'usr/share/dross/resources.pack'
+RESOURCES_GRANT = f'@/{RESOURCES_PACK}=pack'
+RESOURCES = {'ca/roots.pem': 'desktop/resources/ca/roots.pem', 'words/en.txt': 'desktop/scrawl/data/en-words.txt'}
 
 
 def pack(files):
@@ -131,27 +148,39 @@ def launcher_packs(name, modules, inputs=(), catalog=None):
     return modules
 
 
+def user_data(name, inputs=()):
+    """{path in the root: bytes} of the apps' data from this tree, under USER_DATA, and the script that copies it."""
+    return {USER_DATA_SCRIPT: (app_catalog.DESKTOP / 'oscar/user-data.sh').read_bytes(),
+            **{f'{USER_DATA}/{path}': source.read_bytes() for path, source in app_catalog.tree_data(name).items()}}
+
+
+def resources_pack():
+    """The resource service's files (RESOURCES) as one pack, for RESOURCES_PACK."""
+    return pack({name: (app_catalog.DROSS / path).read_bytes() for name, path in RESOURCES.items()})
+
+
 def fonts_pack():
     """Every font an image carries (ship.FONTS) as one pack, for FONTS_PACK in its root."""
     import ship
     return pack({path.name: path.read_bytes() for path in ship.FONTS})
 
 
-# What the browser is given besides its program: read-only assets the launcher hands it, checked against their lengths
-# and hashes. Module name -> (grant, key).
-BROWSER_ASSETS = {'tls-roots.pem': ('asset/tls-roots', 'tls-roots'), 'NotoSans-Regular.ttf': ('font/noto-sans', 'noto-sans'),
-                  'NotoSans-Bold.ttf': ('font/noto-sans-bold', 'noto-sans-bold')}
+# What the browser is given besides its program: read-only files the launcher takes from the resource service and hands
+# it, checked against their lengths and hashes. Grant -> (key, the file in this tree; the resource service has it too).
+BROWSER_ASSETS = {'asset/tls-roots': ('tls-roots', RESOURCES['ca/roots.pem']),
+                  'font/noto-sans': ('noto-sans', 'desktop/fonts/NotoSans-Regular.ttf'),
+                  'font/noto-sans-bold': ('noto-sans-bold', 'desktop/fonts/NotoSans-Bold.ttf')}
 
 
-def browser_words(assets):
-    """The launcher's words for the browser's assets, {module name: bytes}."""
+def browser_words():
+    """The launcher's words for the browser's assets: each one's length and hash."""
     words = []
-    for name, (role, key) in BROWSER_ASSETS.items():
-        data = assets[name]
+    for role, (key, path) in BROWSER_ASSETS.items():
+        data = (app_catalog.DROSS / path).read_bytes()
         if not 0 < len(data) <= 1 << 20:
-            raise ValueError(f'{name}: {len(data)} bytes')
+            raise ValueError(f'{path}: {len(data)} bytes')
         kind = 'asset' if role.startswith('asset/') else 'font'
-        words.append(f'@module/{name}={role} %{kind}-bytes/{key}={len(data)} %{kind}-sha256/{key}={hashlib.sha256(data).hexdigest()}')
+        words.append(f'%{kind}-bytes/{key}={len(data)} %{kind}-sha256/{key}={hashlib.sha256(data).hexdigest()}')
     return ' '.join(words)
 
 
@@ -321,12 +350,16 @@ def record(name, inputs=(), features=(), data=None):
                         'files': '/disk' + files, 'programs': '/disk' + programs}, indent=2) + '\n').encode()
 
 
-def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), values=None, start='terminal', tailscale=True,
+def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT, features=(), inputs=(), values=None, start='terminal', tailscale=True,
               launcher_extra='', catalog=None, grant_prefix='@module/', read_only=False, packs=False, without=()):
-    """The platform's init.conf. `fonts` are the launcher's and tray's font grants (the root's fonts pack); `values` fill {NAME} in the
+    """The platform's init.conf. `fonts` are the font grants of the launcher, the tray and the resource service (the
+    root's fonts pack); `resources` the resource service's pack (resources_pack); `values` fill {NAME} in the
     platform's lines (an address, say); `launcher_extra` is what the image adds for build inputs (the browser's
     checked assets)."""
     data = platform_data(name)
+    # A driver that isn't a `service` line is a warning until ARCHITECTURE.md's Phase 7 (init_conf_check.py).
+    for warning in unsupervised(data, f'{name}.toml'):
+        print('warning: ' + warning, file=sys.stderr)
     values = dict(values or {})
     # A touch screen gets the on-screen keyboard (the catalog's `touch` capability).
     features = set(features) | ({'touch'} if 'touch' in app_catalog.load()['platforms'][catalog or name].get('provides', []) else set())
@@ -344,7 +377,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
     # The programs come in the launcher's pack (launcher_packs), unless a builder gives them one by one.
     apps = joined('@module/apps.conf=apps', PACK_WORDS if packs else
                   ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
-    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network,net/resolve:resolver,desktop/settings:settings').replace(' ', ',')
+    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network,net/resolve:resolver,desktop/settings:settings,desktop/resources:resources').replace(' ', ',')
     tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network,desktop/settings:settings').replace(' ', ',')
     # settingsd's own view: its private store, the user's files (for the one-time import) and the owners it reaches
     # through the broker.
@@ -359,11 +392,12 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
     key_kind, key_path = data.get('ssh-hostkey', 'openssh:/etc/test-hostkey').split(':', 1)
     conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel fsready', 'channel netready',
             'channel netadmin', *(['channel tray', 'channel trayview'] if tray else []), 'channel settings', 'channel settingsadmin',
-            'channel settingsview', *lines(selected, 'channels', values),
+            'channel settingsview', 'channel resourcesadmin', *lines(selected, 'channels', values),
             'mount root /disk', 'netservice netservice',
             joined('broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop', f'%rules/desktop={rules}',
                    f'@trayview=view/tray %rules/tray={tray_rules}' if tray else '', '@settingsadmin=admin/settings',
-                   f'@settingsview=view/settingsd %rules/settingsd={settingsd_rules}', words(selected, 'broker', values)),
+                   f'@settingsview=view/settingsd %rules/settingsd={settingsd_rules}', '@resourcesadmin=admin/resources',
+                   words(selected, 'broker', values)),
             *lines(selected, 'drivers', values),
             # The disk's blocks: a block device's channel (`disk`), or a service a platform's storage owner registers.
             overriding(joined('native fsd', data.get('disk', '@disk=block'), '@root=service @fsadmin=services @fsready=ready',
@@ -383,6 +417,8 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
             READY,
             # The folder ship.py writes programs and the app list to; the launcher's shipped build is read from it.
             *([f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}'] if writable else []),
+            # The apps' data the user's files lack (USER_DATA), in the background; nothing there is overwritten.
+            *([f'start /bin/busybox sh /{USER_DATA_SCRIPT} /{USER_DATA} /disk{files}'] if writable else []),
             # The kernel log kept on the data disk across resets; init restarts it (a Unix program as a service).
             *([f'service /usr/bin/logd %unix=1 /disk{LOG_ROOT}'] if writable else []),
             *lines(selected, 'services', values),
@@ -397,6 +433,9 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
         conf += ['start /bin/busybox sh /etc/tailscale.sh']
     conf += lines(selected, 'late', values)
     conf += [
+        # The shared read-only files apps reach as `resources` (oscar_resources): fonts, CA roots, word lists. Restarted
+        # by init; its clients connect again through their views.
+        joined('service oscar-resourced @resourcesadmin=admin', resources, fonts),
         # The one keeper of the desktop's settings (desktop/settings/DESIGN.md 7). Before the session, which takes the
         # other end of `settings`; a shipped build replaces it on the running machine.
         joined(f'service oscar-settingsd %shipped=/oscar/bin/{version}/oscar-settingsd', image_time,
@@ -412,7 +451,8 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
                shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
                # No proxy: apps name hosts, tailnet ones among them, through netd's resolver, and reach them over tailscale0.
                f'%start={start}' if start else '', f'%source-path=/disk{files}', f'%image-commit={source_sha[:12]}',
-               '%epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake', words(selected, 'launcher', values),
+               # Doom's IWAD is in its folder of the user's files (catalog.toml's `data`), as Quake's paks are.
+               f'%epoch=$boot-epoch %iwad=/disk{files}/{DOOM_IWAD}', words(selected, 'launcher', values),
                launcher_extra)),
         *([joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray', image_time, '@tray=tray @trayview=services', fonts,
                words(selected, 'tray', values))] if tray else []),

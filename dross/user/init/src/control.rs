@@ -113,9 +113,9 @@ fn connection(channel: Handle, pid: u32, system: Handle) {
         }
         op => {
             println!("initctl: {op:?} {} requested by pid {pid}", request.name);
-            // Restart and start pick a service over a one-shot program of the same name; with no such service,
-            // the program is found and refused as not a service.
-            let services = matches!(op, Op::Restart | Op::Start);
+            // Restart, start and kill pick a service over a one-shot program of the same name; with no such
+            // service, the program is found (and refused as not a service, but for kill, which ends it).
+            let services = matches!(op, Op::Restart | Op::Start | Op::Kill);
             // A program run by several services (`%service=NAME` lines) stops, starts or restarts on all of
             // them, in line order, when named by its program; the first failure is reported.
             let shared = by_program(&request.name);
@@ -234,7 +234,7 @@ fn act(number: usize, op: Op) -> i32 {
     match target {
         None => STATUS_NOT_FOUND,
         Some(Target::Program(process)) => {
-            if op != Op::Stop {
+            if !matches!(op, Op::Stop | Op::Kill) {
                 return STATUS_NOT_SERVICE;
             }
             // Not a service: ended, and not started again.
@@ -258,6 +258,7 @@ fn act(number: usize, op: Op) -> i32 {
             let order = match op {
                 Op::Stop => service::Order::Stop,
                 Op::Restart => service::Order::Restart,
+                Op::Kill => service::Order::Kill,
                 _ => service::Order::None,
             };
             if let Err(service::State::Halted) = service::order(id, order) {
@@ -269,7 +270,7 @@ fn act(number: usize, op: Op) -> i32 {
                 let now = service::status(id);
                 let done = now.as_ref().is_some_and(|s| match op {
                     Op::Stop => s.state == service::State::Stopped,
-                    Op::Restart => s.state == service::State::Running && s.starts > before.starts,
+                    Op::Restart | Op::Kill => s.state == service::State::Running && s.starts > before.starts,
                     _ => s.state == service::State::Running,
                 });
                 if done { break 0; }

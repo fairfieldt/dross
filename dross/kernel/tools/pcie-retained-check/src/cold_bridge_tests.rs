@@ -412,13 +412,13 @@ fn setup() -> (
     Arc<crate::Process>,
     Arc<Mutex<Device>>,
 ) {
-    assert!(crate::iommu::reserve_pcie());
+    assert!(crate::iommu::reserve_pcie(&crate::tests::j413_geometry()));
     let (_, device, account, _) = make();
     let signals = Arc::new(Signals::new());
     let scope = Box::leak(Box::new(Scope::new(SCOPE, 1)));
     let ram = vec![0u32; 0x10000 / 4];
     let source =
-        crate::aic_pcie::PcieFaultSources::new(ram.as_ptr() as u64, 0x10000, 1024, 1024).unwrap();
+        crate::aic_pcie::PcieFaultSources::new(ram.as_ptr() as u64, 0x10000, 1024, 1024, crate::tests::j413_geometry().sources()).unwrap();
     let io = CpuIo {
         cpu: cpu_for(device.clone(), account.clone()),
         signals: signals.clone(),
@@ -627,6 +627,7 @@ fn native_finish_rechecks_power_config_geometry_masks_and_every_stream() {
 #[test]
 fn aic_source_view_refuses_geometry_overflow_and_out_of_scope_bits() {
     use crate::aic_pcie::PcieFaultSources as V;
+    let g = crate::tests::j413_geometry();
     for (maximum, sources) in [
         (0, 1024),
         (1023, 1023),
@@ -634,13 +635,13 @@ fn aic_source_view_refuses_geometry_overflow_and_out_of_scope_bits() {
         (1024, 1025),
         (1024, 824),
     ] {
-        assert!(V::new(0, 0x10000, maximum, sources).is_none());
+        assert!(V::new(0, 0x10000, maximum, sources, g.sources()).is_none());
     }
-    assert!(V::new(u64::MAX - 3, 0x10000, 1024, 1024).is_none());
-    assert!(V::new(1, 0x10000, 1024, 1024).is_none());
-    assert!(V::new(0, 8, 1024, 1024).is_none());
+    assert!(V::new(u64::MAX - 3, 0x10000, 1024, 1024, g.sources()).is_none());
+    assert!(V::new(1, 0x10000, 1024, 1024, g.sources()).is_none());
+    assert!(V::new(0, 8, 1024, 1024, g.sources()).is_none());
     let mut ram = vec![u32::MAX; 0x10000 / 4];
-    let view = V::new(ram.as_ptr() as u64, 0x10000, 1024, 1024).unwrap();
+    let view = V::new(ram.as_ptr() as u64, 0x10000, 1024, 1024, g.sources()).unwrap();
     let word = (0x2000 + 4 * 1024 + 4 * (1024 / 8)) / 4;
     ram[word + 24] = 1 << 12;
     ram[word + 25] = 1 << 25;
@@ -654,7 +655,7 @@ fn aic_source_view_refuses_geometry_overflow_and_out_of_scope_bits() {
 
 #[test]
 fn permanent_registry_witness_does_not_wait_for_the_legacy_isr_lock() {
-    assert!(crate::iommu::reserve_pcie());
+    assert!(crate::iommu::reserve_pcie(&crate::tests::j413_geometry()));
     let held = crate::dart_groups::GROUPS.lock();
     let (send, receive) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {

@@ -1,4 +1,4 @@
-//! Bootstrap: window, network, resolver, ca (PEM memory), epoch, file/* fonts; optional proxy.
+//! Bootstrap: window, network, resolver, resources (the fonts and the CA roots), epoch; optional proxy.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -17,18 +17,6 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 fn now() -> Option<u64> {
     let epoch = EPOCH.load(Ordering::Relaxed);
     (epoch != 0).then(|| epoch + sys::clock() / 1_000_000_000)
-}
-fn roots(memory: Handle) -> Option<Vec<u8>> {
-    let size = sys::mem_size(memory).ok()?;
-    if size > 1 << 20 {
-        return None;
-    }
-    let address = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ).ok()?;
-    // SAFETY: readable memory mapped above, copied before unmapping.
-    let bytes =
-        unsafe { core::slice::from_raw_parts(address as *const u8, size as usize) }.to_vec();
-    let _ = sys::vm_unmap(address, size);
-    Some(bytes.into_iter().take_while(|b| *b != 0).collect())
 }
 dross_rt::main!(main);
 fn main(bootstrap: Handle) -> i32 {
@@ -63,10 +51,7 @@ fn main(bootstrap: Handle) -> i32 {
     let _ = ui.set_resizable(600, 640);
     let mut app = App::build(&mut ui);
     let network = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
-    let config = b
-        .handle("ca")
-        .and_then(roots)
-        .and_then(|pem| oscar_tls::config(&pem, now).ok());
+    let config = oscar_resources::client::ca_roots(&b).and_then(|pem| oscar_tls::config(pem, now).ok());
     let mut client = config.map(|config| {
         Client::new(TlsConnector {
             inner: Socks5 {
