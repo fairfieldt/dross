@@ -1914,6 +1914,8 @@ fn main(boot: Handle) -> i32 {
     let mut parked: Vec<Parked> = Vec::new();
     loop {
         let mut progress = false;
+        // A pass that keeps every client waiting a second or more says so (clients give up at a few seconds).
+        let pass = sys::clock();
         // First, so that a signal taken here was sent before anything below looks: one sent later stays for the wait.
         let signalled = core::mem::take(&mut pending) | sys::notify_wait(ready, 0).unwrap_or(0);
         // SAFETY: as in fsd_blocks, this thread is the disk's one user; the borrow ends with the call.
@@ -2305,6 +2307,10 @@ fn main(boot: Handle) -> i32 {
             }
             let deadline = if failing { deadline.min(sys::after_ms(200)) } else { deadline };
             let deadline = reading_until.map_or(deadline, |at| deadline.min(at));
+            let took = sys::clock().saturating_sub(pass) / 1_000_000;
+            if took >= 1000 {
+                println!("fsd: one pass over the clients took {took} ms");
+            }
             match sys::notify_wait(ready, deadline) {
                 Ok(bits) => pending |= bits,
                 Err(dross_rt::Error::TimedOut) => {}

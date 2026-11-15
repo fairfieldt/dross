@@ -222,7 +222,14 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
             println!("stop requested; flush {}", if flushed { "ok" } else { "failed" });
             return;
         }
-        match server.answer_next(&mut view.on(controller), block) {
+        let started = sys::clock();
+        let answered = server.answer_next(&mut view.on(controller), block);
+        // A request that keeps fsd, and so every program using the disk, waiting a second or more says so.
+        let took = sys::clock().saturating_sub(started) / 1_000_000;
+        if took >= 1000 {
+            println!("a request took {took} ms");
+        }
+        match answered {
             Ok(true) => {
                 if let Some(error) = view.last_error.take() {
                     println!("a request failed: {error:?}");
