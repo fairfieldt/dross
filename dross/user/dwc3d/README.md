@@ -32,9 +32,8 @@ driver, so a pass shows the driver agrees with that reading, and no more. Source
 The kernel's USB power profile (7, `qcom_platform::usb`) votes the rails and bus, powers the domain, pulses the controller and PHY
 resets, sets the rates and turns the branches on. Then `native.rs`:
 
-1. installs the Apps/UFS SMMU domain if it was given the UFS grants (the USB bank goes beside it). With
-   `%ufs-domain=OWNER` another process installs it instead (phone-modemd in the shell): step 3 waits up to 5 s for it,
-   then installs it here with the same grants, so the console comes up even when that process does not;
+1. touches nothing of UFS. The USB bank goes beside the Apps/UFS SMMU domain, which ufsd installs first thing
+   (`%ufs-domain=ufsd` names it for the log): step 3 asks for the bank again while the kernel refuses it, up to 30 s;
 2. takes the USB lease, maps the core, wrapper and PHY pages (the kernel refuses them without the lease);
 3. creates the controller's private Apps SMMU bank for stream 0x740 (the kernel requires the lease and a halted core) and one
    Normal non-cacheable allocation for everything the controller reads or writes, so there is no cache maintenance to get wrong;
@@ -46,21 +45,18 @@ Without VBUS sensing an unplug raises no disconnect event: it looks like a suspe
 
 ## The console
 
-With no `ethernet` channel the driver is the console. It needs these init.conf arguments, as the image tool passes them
-(`tools/capture-console-image.py`):
+With no `ethernet` channel the driver is the console. The phone's image (`dross/phone/shell_image.py`,
+desktop/oscar/platforms/phone.toml) gives it these arguments, after ufsd's line:
 
 ```
-native-check dwc3d 0 @resource/qcom-ufs-power=resource/qcom-ufs-power @resource/qcom-ufs-dma=resource/qcom-ufs-dma
-  %qcom-ufs-dma-group=$qcom-ufs-dma-group @resource/qcom-usb-power=resource/qcom-usb-power
-  @resource/qcom-usb-dma=resource/qcom-usb-dma %qcom-usb-dma-group=$qcom-usb-dma-group
-  @resource/qcom-usb-core=resource/qcom-usb-core @resource/qcom-usb-qscratch=resource/qcom-usb-qscratch
-  @resource/qcom-usb-phy=resource/qcom-usb-phy %qcom-usb-phy-seq=$qcom-usb-phy-seq @resource/system=resource/system
-  %usb-until-ms=12000
+service dwc3d @resource/qcom-usb-power=resource/qcom-usb-power @resource/qcom-usb-dma=resource/qcom-usb-dma
+  %qcom-usb-dma-group=$qcom-usb-dma-group @resource/qcom-usb-core=resource/qcom-usb-core
+  @resource/qcom-usb-qscratch=resource/qcom-usb-qscratch @resource/qcom-usb-phy=resource/qcom-usb-phy
+  %qcom-usb-phy-seq=$qcom-usb-phy-seq @resource/system=resource/system %ufs-domain=ufsd ...
 ```
 
 It reads the kernel log with `LOG_READ` from the oldest record kept, so it carries every program's lines, including ones logged
-before it started, as dmesg-style text. Another image can carry its log the same way by adding this line as an early `native`
-line, provided nothing else in it holds the USB or (unless the UFS grants are left out) the UFS lease. At `usb-until-ms` on the
+before it started, as dmesg-style text. Another image can carry its log the same way by adding this line, provided nothing else in it holds the USB lease and ufsd installs the Apps/UFS domain. At `usb-until-ms` on the
 boot clock (at most 13000, before the probe watchdog's bark) it gives the host 300 ms to read what is queued, leaves the bus and
 exits. Lines on the screen start `usb:`; the last is `usb: PASS console ...` or `usb: FAIL ...` with what the host did.
 
@@ -75,22 +71,6 @@ gets an address, a ping6 to the phone's link-local address and one `ssh` to 169.
 device stays on the bus for as long as the phone is up, serves the console to whichever host opens it, and restarts
 after a recoverable error without a limit. With no VBUS sensing an unplug looks like a suspend and a replug starts with
 a USB reset, so a host that comes back enumerates the device again. That path has only run against the fake.
-
-## A dev session
-
-`tools/capture-console-image.py --unix dross/unix/target/aarch64 --network --session-ms 600000` builds an image that stays
-up for 10 min while a host drives the bus: the console, the network, Dropbear behind `tcp6-relay` on the phone's IPv6
-link-local address, and the kernel's USB session (it feeds the probe watchdog only while the controller shows the host's
-frames moving; 10 min is the kernel's cap). Before booting it, on the Mac:
-
-```
-python3 dross/phone/usb_console.py --out results/.../usb/console-N.log
-python3 dross/phone/usb_host.py --key IMAGE-DIR/phone-client --out results/.../usb/shell-N.json --shell
-```
-
-The second prints the `ssh -6 ... root@fe80::64:72ff:fe6f:7373%enN` command and opens a shell on the phone. Unplugging
-the cable, or the Mac sleeping, ends the session within about 18 s; otherwise the phone reboots to Android when the
-session span ends. macOS keeps a network service for the device ("dross console and network"); leave it to macOS.
 
 ## Choices that need a phone to confirm
 

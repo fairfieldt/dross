@@ -17,6 +17,7 @@ fn main(boot: Handle) -> i32 {
     if let Some(power) = b.handle("power-request") { dross_unixd::qemu::initialize_power(power); }
     if let Some(grants) = b.handle("grant-request") { dross_unixd::qemu::initialize_grants(grants); }
     if let Some(initctl) = b.handle("initctl") { dross_unixd::qemu::initialize_initctl(initctl); }
+    if let Some(view) = b.handle("storage-view") { dross_unixd::qemu::initialize_storage(view); }
     dross_unixd::linux::set_clock(b.value_u64("boot-epoch").unwrap_or(1_767_225_600));
     if let Some(info) = b.handle("resource/system").and_then(|system| dross_rt::sys::system_memory_info(system).ok()) {
         dross_unixd::linux::unix::vfs::set_physical_memory(info.physical_free);

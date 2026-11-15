@@ -56,9 +56,11 @@ fn check_time(end: u64) -> Result<(), Error> {
 fn mapped(_: qcom_rmtfs::Error) -> Error {
     Error::NoMemory
 }
-fn sealed(backing: &Backing, process: &Arc<Process>) -> Result<(), Error> {
+/// The backing was published whole. The process using it need not be the one that published it: the UFS owner
+/// (ufsd) reads and seals the NV images, and the modem owner, which holds the WLFW authority and started MSS, attaches
+/// them. Sealed copies are private CPU memory that no device maps, so nothing of the publisher's is needed any more.
+fn sealed(backing: &Backing) -> Result<(), Error> {
     if !backing.ready.load(Ordering::Acquire)
-        || !Arc::ptr_eq(process, &backing._issuer.process)
         || backing._issuer.inner.lock().phase != Phase::Sealed
     {
         return Err(Error::AccessDenied);
@@ -73,7 +75,7 @@ impl Claim {
         if !backing.ready.load(Ordering::Acquire) {
             return Err(Error::AccessDenied);
         }
-        sealed(&backing, process)?;
+        sealed(&backing)?;
         let charge = process.account.reserve(RUNTIME_BYTES)?;
         let claim = Arc::new(Self {
             backing,
@@ -114,7 +116,7 @@ impl Claim {
             check_time(end)?;
             let service = Service::prepare(images).map_err(mapped)?;
             check_time(end)?;
-            sealed(&claim.backing, process)?;
+            sealed(&claim.backing)?;
             **claim.service.lock() = Some(service);
             claim.phase.store(PREPARED, Ordering::Release);
             Ok(())
@@ -138,7 +140,7 @@ impl Claim {
         *self.buffer.lock() = Some(buffer.clone());
         let result = (|| {
             let base = buffer.geometry(process, guard)?;
-            sealed(&self.backing, process)?;
+            sealed(&self.backing)?;
             let mut slot = self.service.lock();
             let service = slot.as_mut().ok_or(Error::AccessDenied)?;
             service
@@ -166,7 +168,7 @@ impl Claim {
         let buffer = self.buffer.lock().clone().ok_or(Error::AccessDenied)?;
         let result = (|| {
             receipt.validate(&buffer, &self.process)?;
-            sealed(&self.backing, &self.process)?;
+            sealed(&self.backing)?;
             self.phase
                 .compare_exchange(TAKEN, PUBLISHED, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| Error::AccessDenied)?;

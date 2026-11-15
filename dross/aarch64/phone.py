@@ -342,6 +342,8 @@ def check(qmp, out, dimensions, child, scale, cutout, panel):
     qmp.screen(out,'app',dimensions,panel)
     # GPS, against the scripted receiver: Start, the receiver's start-up, then satellites. The button is the
     # first thing in the window, under its title bar.
+    # GPS's service is a restarted run by now (init.conf's `initctl restart phone-modemd`): it registered again.
+    wait_for(child,out/'qemu.log','service phone-modemd: start 2',15)
     open_from_home('oscar-gps')
     wait_for(child,out/'qemu.log','gps: window open, receiver present',15)
     time.sleep(.5)

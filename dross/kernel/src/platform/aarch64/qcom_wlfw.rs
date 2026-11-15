@@ -530,7 +530,8 @@ impl Edge for Scoped<'_> {
         crate::time::now_ns()
     }
 }
-/// Same-process120->122->123. No source/port/epoch/range/provider parameter.
+/// MSS start, then discovery, in the process that started MSS; the sealed RMTFS backing may come from its publisher,
+/// another process (the UFS owner). No source/port/epoch/range/provider parameter.
 pub(crate) fn acquire(
     process: &Arc<Process>,
     authority: &Resource,

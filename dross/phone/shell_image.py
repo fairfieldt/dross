@@ -22,7 +22,7 @@ about 12 s resets it when it answers none of them.
 Programs and files go on a disk mounted at /disk, with /oscar on it as on a desktop's root disk, so ship.py's
 paths are the same everywhere and the launcher lists what is shipped. The disk is the phone's whole `userdata`
 partition on UFS (LUN 0, Android's data partition as the GPT has it; Dross is the phone's OS), served by
-phone-modemd, which owns UFS. Android's file system on it is cleared the first time, fsd formats it then, and what
+ufsd, which owns UFS. Android's file system on it is cleared the first time, fsd formats it then, and what
 is shipped or saved survives restarts.
 
 --probe SESSION_MS builds the test image instead: the strict probe watchdog, fed only while a host drives the
@@ -76,12 +76,9 @@ TOUCH = ['@resource/qcom-touch-power=resource/qcom-touch-power', '@resource/qcom
          *[f'@hardware/qcom-tlmm-gpio{pin}=hardware/qcom-tlmm-gpio{pin}' for pin in (49, 50, 88, 99, 125)]]
 # driver/pmi8998-battery GRANTS: read-only.
 BATTERY = ['resource/qcom-pmic-revid-read', 'resource/qcom-pmic-charger-read', 'resource/qcom-pmic-fg-read']
-# As user/dwc3d/tools/capture-console-image.py gives them to the console. The modem owner installs the Apps/UFS
-# domain when it starts (the USB bank goes beside it); dwc3d waits up to 5 s for it, then installs it with its own
-# copy of the UFS grants, so the console comes up without the modem owner.
-USB = ['%ufs-domain=phone-modemd', '@resource/qcom-ufs-power=resource/qcom-ufs-power',
-       '@resource/qcom-ufs-dma=resource/qcom-ufs-dma', '%qcom-ufs-dma-group=$qcom-ufs-dma-group',
-       '@resource/qcom-usb-power=resource/qcom-usb-power',
+# dwc3d's grants (user/dwc3d/README.md). ufsd installs the Apps/UFS domain when it starts and the USB bank goes beside
+# it: dwc3d asks for the bank until it is there. dwc3d has no UFS grant.
+USB = ['%ufs-domain=ufsd', '@resource/qcom-usb-power=resource/qcom-usb-power',
        '@resource/qcom-usb-dma=resource/qcom-usb-dma', '%qcom-usb-dma-group=$qcom-usb-dma-group',
        '@resource/qcom-usb-core=resource/qcom-usb-core', '@resource/qcom-usb-qscratch=resource/qcom-usb-qscratch',
        '@resource/qcom-usb-phy=resource/qcom-usb-phy', '%qcom-usb-phy-seq=$qcom-usb-phy-seq',
@@ -92,20 +89,20 @@ USB = ['%ufs-domain=phone-modemd', '@resource/qcom-ufs-power=resource/qcom-ufs-p
 # bluetooth partition image, the same on both phones' images.
 BT_FIRMWARE = {'crbtfw21': ('image/crbtfw21.tlv', 217676, 'd2d072cfe6f5f7e0f767d4b16125636384362584d99df1f8b0d88c6ad7f54862'),
                'crnv21': ('image/crnv21.bin', 4619, '12b6244bc3819272c94db4d14beb39edd00b4221638389b9f7da5d902dcb0d1b')}
-# phone-modemd, the modem owner: the UFS lease and domain, the RMTFS, MSS and WLFW grants and the board data, as
-# dwc3d's modem-partition check takes them. The MBA, modem and wlanmdsp come from the phone's own modem partition.
-MODEM = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-regs=resource/qcom-ufs-regs',
-         '@resource/qcom-ufs-dma=resource/qcom-ufs-dma', '%qcom-ufs-dma-group=$qcom-ufs-dma-group',
-         '%qcom-ufs-dma-granule=$qcom-ufs-dma-granule',
-         '@resource/qcom-rmtfs-publisher=resource/qcom-rmtfs-publisher',
-         '%qcom-rmtfs-publisher-schema=$qcom-rmtfs-publisher-schema',
-         '%qcom-rmtfs-snapshot-bytes=$qcom-rmtfs-snapshot-bytes', '@resource/qcom-mss-power=resource/qcom-mss-power',
-         '@resource/qcom-mss-start=resource/qcom-mss-start',
+# ufsd, the one owner of UFS (user/ufsd/src/phone.rs): the UFS lease, registers and domain, and the RMTFS publisher
+# grant, since the NV snapshot is published by whoever holds the UFS lease and domain.
+UFS = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-regs=resource/qcom-ufs-regs',
+       '@resource/qcom-ufs-dma=resource/qcom-ufs-dma', '%qcom-ufs-dma-group=$qcom-ufs-dma-group',
+       '%qcom-ufs-dma-granule=$qcom-ufs-dma-granule',
+       '@resource/qcom-rmtfs-publisher=resource/qcom-rmtfs-publisher',
+       '%qcom-rmtfs-publisher-schema=$qcom-rmtfs-publisher-schema',
+       '%qcom-rmtfs-snapshot-bytes=$qcom-rmtfs-snapshot-bytes']
+# phone-modemd, the modem owner: the MSS and WLFW grants and the board data. The MBA, modem and wlanmdsp come from the
+# phone's own modem partition, through ufsd's block/modem, and the NV snapshot from ufsd.
+MODEM = ['@resource/qcom-mss-power=resource/qcom-mss-power', '@resource/qcom-mss-start=resource/qcom-mss-start',
          '@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery', '@module/bdwlan=firmware/bdwlan']
-# The disk's block device: phone-modemd serves the `userdata` partition (user/phone-modemd/src/storage.rs) as the
-# broker service block/userdata, and fsd connects to it through a view of its own, so a restarted fsd (or one shipped
-# anew) connects again.
-DISK = '@diskadmin=disk-services'
+# The disk's block device: ufsd serves the `userdata` partition as the broker service block/userdata, and fsd connects
+# to it through a view of its own, so a restarted fsd, or fsd after a restarted ufsd, connects again.
 DISK_SERVICE = 'block/userdata'
 DISK_UUID = '0f5ca7d1-5c00-4d15-8000-70686f6e6521'
 # dwc3d's SESSION_TAIL_MS: the console stops this long after the session's span.
@@ -127,7 +124,7 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
         until = probe_ms + TAIL_MS
         usb, session_ms, usb_line = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms, 'native'
         end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot']
-    values = {'modem': ' '.join(MODEM), 'disk_fresh': ' %disk-fresh=1' if fresh_disk else '', 'usb': ' '.join(USB) + ' ' + usb, 'usb_line': usb_line,
+    values = {'ufs': ' '.join(UFS), 'modem': ' '.join(MODEM), 'disk_fresh': ' %disk-fresh=1' if fresh_disk else '', 'usb': ' '.join(USB) + ' ' + usb, 'usb_line': usb_line,
               'session_ms': session_ms, 'touch': ' '.join(TOUCH), 'keys': ' '.join(f'@{name}={name}' for name in KEYS),
               'battery': ' '.join(f'@{name}={name}' for name in BATTERY), 'end': end,
               'cutout': f'{cutout[0]}x{cutout[1]}', 'keyboard_width': width // SCALE, 'keyboard_height': height // SCALE,
@@ -229,6 +226,8 @@ def main():
         # BusyBox, Dropbear and this image's own host and client keys.
         import stage_unix
         stage_unix.stage(unix, out)
+        run([*cargo, '-p', 'ufsd', '--features', 'native', '--bin', 'ufsd', '--target-dir', str(user)])
+        run([*cargo, '-p', 'boot-slots', '--features', 'native', '--bin', 'boot-slots', '--target-dir', str(user)])
         run([*cargo, '-p', 'phone-modemd', '--features', 'native', '--bin', 'phone-modemd', '--target-dir', str(user)])
         run([sys.executable, str(REPO / 'driver/wcn3990/tools/pack-board-data.py'), '--source', str(a.board_dir.resolve()),
              '--out', str(out / 'bdwlan.bundle')])
@@ -259,6 +258,8 @@ def main():
                    f'rootfs.tar={out / "rootfs.tar"}',
                    *([module(out / 'cargo-btd/aarch64-unknown-none/release/phone-btd', 'btd'),
                       *[f'{name}={out / name}' for name in BT_FIRMWARE]] if a.bluetooth else []),
+                   module(user / 'aarch64-unknown-none/release/ufsd', 'ufsd'),
+                   module(user / 'aarch64-unknown-none/release/boot-slots', 'boot-slots'),
                    module(user / 'aarch64-unknown-none/release/phone-modemd', 'phone-modemd'),
                    f'bdwlan={out / "bdwlan.bundle"}',
                    *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
@@ -272,7 +273,7 @@ def main():
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
-             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-modemd.elf', 'bdwlan.bundle', 'phone-buttonsd.elf',
+             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'ufsd.elf', 'boot-slots.elf', 'phone-modemd.elf', 'bdwlan.bundle', 'phone-buttonsd.elf',
              'tcp6-relay.elf', 'fsd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
              *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else [])]
     result = {
@@ -291,11 +292,13 @@ def main():
                  'writing to the seat; phone-buttonsd with the PMIC and slider pin read grants, through oscar-touch-seat '
                  'to the seat; oscar-phone-status with the three '
                  'read-only PMIC battery grants; '
-                 'dwc3d as the USB console and network with USB power profile 7, installing the Apps/UFS domain itself '
-                 'if phone-modemd has not within 5 s; unixd with BusyBox and Dropbear, '
-                 'unix-netd at 169.254.64.2 and tcp6-relay to port 22; phone-modemd with the UFS, RMTFS, MSS and WLFW '
+                 'ufsd, the one owner of UFS, with the UFS lease, registers and Apps/UFS domain and the RMTFS '
+                 'publisher grant, as an init service; dwc3d as the USB console and network with USB power profile 7, '
+                 "its SMMU bank beside ufsd's domain; unixd with BusyBox and Dropbear, "
+                 'unix-netd at 169.254.64.2 and tcp6-relay to port 22; phone-modemd with the MSS and WLFW '
                  'grants and the board data, serving location/control, which reads the modem firmware from the active '
-                 "slot's modem partition and starts the modem the first time a client starts GPS. "
+                 "slot's modem partition through ufsd's block/modem and starts the modem, with the NV snapshot ufsd "
+                 'seals, the first time a client starts GPS. '
                  + ('The hardware watchdog is not armed; guarded operations keep their deadlines against a counter the '
                     'kernel renews. Nothing ends the boot but a restart (usb_console.py --restart, or hold power about '
                     '12 s). ' if a.probe is None else
@@ -303,10 +306,10 @@ def main():
                  + ('btd with power profile 8, serving bluetooth/control with Bluetooth off until Settings asks. '
                     if a.bluetooth else '')
                  + 'The phone\'s userdata partition (LUN 0, the last partition, whole) as the disk for people\'s files '
-                 'and shipped programs, served by phone-modemd: READ(10), WRITE(10) and SYNCHRONIZE CACHE inside its GPT '
+                 'and shipped programs, served by ufsd: READ(10), WRITE(10) and SYNCHRONIZE CACHE inside its GPT '
                  'extent only. The first time, Android\'s f2fs or ext4 there has its first 16 blocks zeroed, and fsd '
-                 'formats it. Elsewhere UFS is read only: the GPT, the modem partition and the NV snapshot. No GPU, '
-                 'no Wi-Fi association.',
+                 "formats it. Elsewhere UFS is read only but for boot_<slot>'s successful bit on LUN 4: the GPT, the "
+                 'modem partition and the NV snapshot. No GPU, no Wi-Fi association.',
         'without': a.without,
         'unverified': ['the cutout estimate']
         + (['the deadline guard on the phone: touch, keys and battery reads for minutes with the cable out',
