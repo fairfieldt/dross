@@ -9,6 +9,7 @@ mod messages;
 mod navigation;
 mod preferences;
 mod runtime;
+mod session;
 mod storage;
 mod tabs;
 mod trust;

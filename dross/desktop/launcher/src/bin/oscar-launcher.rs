@@ -304,6 +304,10 @@ const ENTRIES: &[Entry] = &[
         folder: None,
     },
 ];
+/// The status a supervised app's supervisor ends with when the app lost its GPU or died of a fault
+/// (oscar_native_supervisor::START_AGAIN): the launcher starts the app again, and it opens what it kept.
+const START_AGAIN: i64 = 75;
+
 /// A program that can be started, from either list.
 #[derive(Clone)]
 struct App {
@@ -392,6 +396,8 @@ struct Desktop<'a> {
     jobs: Vec<Job>,
     /// What the shell's `open NAME ARGUMENT` gives the app it starts: the browser's start page.
     open_argument: Option<String>,
+    /// When (sys::clock) the browser was last started again after it lost its GPU, if it was.
+    browser_gpu_restart: Option<u64>,
     /// The image's programs, as one pack: each copied into a memory of its own the first time it starts.
     pack: ProgramPack,
     managed: Vec<(Handle, Handle)>,
@@ -1113,8 +1119,13 @@ impl Desktop<'_> {
         }
         // CPU rendering only where the desktop configures it; a missing renderer is never a fallback.
         let software = b.value("gpu-software") == Some("1");
-        let supervisor = self.module("oscar-native-supervisor").ok_or(Error::NotFound)?;
-        // A shipped browser takes the place of the built-in one, as for the other programs.
+        // A shipped browser and supervisor take the place of the built-in ones, as for the other programs.
+        let shipped_supervisor: Option<OwnedHandle> =
+            self.shipped("oscar-native-supervisor").map(|memory| unsafe { OwnedHandle::from_raw(memory) });
+        let supervisor = match &shipped_supervisor {
+            Some(memory) => memory.as_handle().as_raw(),
+            None => self.module("oscar-native-supervisor").ok_or(Error::NotFound)?,
+        };
         let shipped: Option<OwnedHandle> = self.shipped("oscar-browser-window").map(|memory| unsafe { OwnedHandle::from_raw(memory) });
         let image = match &shipped {
             Some(memory) => memory.as_handle().as_raw(),
@@ -1358,6 +1369,7 @@ impl Desktop<'_> {
         // launcher from claiming a clean stop at the session's end (stop_children).
         let names: Vec<(u64, String)> = self.named.iter()
             .filter_map(|(process, name)| Some((sys::process_info(*process).ok()?.pid, name.clone()))).collect();
+        let mut gpu_lost = false;
         reap_children(&mut self.running, &mut self.graphics_owned, &mut self.managed,
             &mut self.checked_exits, |process| {
                 let status = sys::process_wait(process, 0).ok()?;
@@ -1365,12 +1377,17 @@ impl Desktop<'_> {
                     let pid = sys::process_info(process).map(|info| info.pid).unwrap_or(0);
                     let name = names.iter().find(|(p, _)| *p == pid).map_or("a program", |(_, name)| name.as_str());
                     println!("launcher: {name} (pid {pid}) ended with status {status}");
+                    // Its supervisor says it lost its GPU or died of a fault (oscar_native_supervisor::START_AGAIN).
+                    gpu_lost |= name == "oscar-browser-window" && status == START_AGAIN;
                 }
                 Some(status)
             },
             |handle| { let _ = sys::close(handle); });
         // An app whose first process has ended is over: anything it started that is still running ends with it.
         self.end_jobs(false);
+        if gpu_lost {
+            self.restart_browser();
+        }
         self.named.retain(|(process, _)| {
             let gone = sys::process_wait(*process, 0).is_ok();
             if gone {
@@ -1378,6 +1395,26 @@ impl Desktop<'_> {
             }
             !gone
         });
+    }
+
+    /// Starts the browser again after it lost its GPU (its owner restarted or failed) or died of a fault: on a fresh
+    /// connection from the GPU's factory, it opens the tabs it kept. Not twice within 10 s, so a GPU that keeps failing
+    /// doesn't keep it starting; the next open does.
+    fn restart_browser(&mut self) {
+        let now = sys::clock();
+        if self.browser_gpu_restart.is_some_and(|then| now.saturating_sub(then) < 10_000_000_000) {
+            println!("launcher: the browser ended again within 10 s; not starting it again");
+            return;
+        }
+        self.browser_gpu_restart = Some(now);
+        let Some(entry) = self.available.iter().find(|app| app.command == "browser").cloned() else {
+            return;
+        };
+        self.open_argument = None;
+        println!("launcher: the browser lost its GPU or failed; starting it again");
+        if let Err(error) = self.start(&entry) {
+            println!("launcher: the browser didn't start again: {error:?}");
+        }
     }
 
     /// Ends an app's process and everything it started (its job: a supervised app with its supervisor), and
@@ -1836,6 +1873,7 @@ fn main(bootstrap: Handle) -> i32 {
         named: Vec::new(),
         jobs: Vec::new(),
         open_argument: None,
+        browser_gpu_restart: None,
         pack,
         managed: Vec::new(),
         graphics_owned: Vec::new(),
