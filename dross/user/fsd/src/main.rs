@@ -99,12 +99,18 @@ impl Disk {
         Self::strays(ch);
         let (n, nh, status) = loop {
             sys::channel_write(ch, &[0], &[]).map_err(|_| -5)?;
-            let (n, nh) = loop {
-                let (n, nh) = sys::channel_read(ch, &mut reply, &mut hs, dross_rt::FOREVER).map_err(|_| -5)?;
-                // A provider never answers INFO with ESTALE: this is a late answer to a request of the last run's
-                // (see `strays`).
-                if !(n == 8 && nh == 0 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == ESTALE) { break (n, nh); }
-            };
+            let mut read = sys::channel_read(ch, &mut reply, &mut hs, dross_rt::FOREVER).map_err(|_| -5)?;
+            // ESTALE may be a late answer to a request of a provider run that has gone (see `strays`), with INFO's
+            // answer right behind it, or INFO's own answer from a provider that refuses until it is reset. The
+            // first if another message follows within 100 ms.
+            while read == (8, 0) && i64::from_le_bytes(reply[..8].try_into().unwrap()) == ESTALE {
+                let mut next = [0u8; 20];
+                match sys::channel_read(ch, &mut next, &mut hs, sys::after_ms(100)) {
+                    Ok(more) => { reply = next; read = more; }
+                    Err(_) => break,
+                }
+            }
+            let (n, nh) = read;
             let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
             tries += 1;
             if status != -19 || tries == 50 {
@@ -355,11 +361,15 @@ impl Disk {
         let (n, _) = loop {
             match sys::channel_read(self.ch, &mut reply, &mut handles, dross_rt::FOREVER) {
                 Ok((16, 0)) => break (16, 0),
-                // A late answer to a request of a provider run that has gone (see `strays`).
-                Ok((n, nh)) => {
-                    for &handle in &handles[..nh] { let _ = sys::close(handle); }
-                    self.stale |= n == 8 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == ESTALE;
+                // A status: the answer of a provider without GENERATION (EINVAL), or ESTALE, the answer of a run that
+                // refuses until INFO or a late one from a run that has gone. Either way there is no count; an answer
+                // that comes after it is a stray (`strays`).
+                Ok((8, 0)) => {
+                    self.stale |= i64::from_le_bytes(reply[..8].try_into().unwrap()) == ESTALE;
+                    return None;
                 }
+                // A late answer to an INFO (see `strays`).
+                Ok((_, nh)) => for &handle in &handles[..nh] { let _ = sys::close(handle); },
                 Err(error) => {
                     self.lost |= gone(error);
                     return None;
@@ -367,7 +377,7 @@ impl Disk {
             }
         };
         (n == 16 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0)
-            .then(|| u64::from_le_bytes(reply[8..].try_into().unwrap()))
+            .then(|| u64::from_le_bytes(reply[8..16].try_into().unwrap()))
     }
     /// Starts a flush. It covers every write finished before it, and the device takes nothing else until it is done.
     fn flush_begin(&mut self) -> Result<(), i64> {

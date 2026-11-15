@@ -22,6 +22,7 @@ MSI off and read back, the IOMMU domain freed) before the next run takes the dev
 The kernel, init, pcid, usbd and unixd are built by stage-image.py. Logs go to --work.
 """
 import argparse
+import json
 import hashlib
 import http.server
 import io
@@ -148,12 +149,39 @@ class Machine:
                    *unit, '-drive', f'if=pflash,format=raw,readonly=on,file={code}',
                    '-drive', f'if=pflash,format=raw,file={stage}/vars.fd', '-drive', f'format=raw,file=fat:rw:{esp}',
                    '-device', 'isa-debug-exit,iobase=0xf4,iosize=4', *devices, '-serial', f'file:{self.log}',
-                   '-display', 'none', '-monitor', 'none', '-no-reboot']
+                   '-display', 'none', '-monitor', f'unix:{work}/monitor.sock,server,nowait', '-no-reboot']
         (work / 'command.txt').write_text(' '.join(command) + '\n')
         if sys.platform.startswith('linux') and shutil.which('nice'):
             command = ['nice', '-n', '10'] + command
         self.qemu = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=open(work / 'qemu-stderr.log', 'wb'))
+
+    def monitor(self, commands, seconds=.5):
+        replies = []
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(2)
+            client.connect(str(self.work / 'monitor.sock'))
+            for command in commands:
+                client.sendall(command.encode() + b'\n')
+                time.sleep(seconds)
+                reply = bytearray()
+                client.settimeout(.3)
+                try:
+                    while chunk := client.recv(65536):
+                        reply.extend(chunk)
+                except socket.timeout:
+                    pass
+                replies.append({'command': command, 'output': reply.decode(errors='replace')})
+        return replies
+
+    def hang(self):
+        """A guest that stopped making progress: an NMI to every CPU first (the kernel logs what each was running),
+        then each CPU's registers and the interrupt state, into hang.json."""
+        try:
+            evidence = self.monitor(['nmi'], 3) + self.monitor(['stop', 'info cpus', 'info registers -a', 'info irq', 'info pic'])
+        except OSError as error:
+            evidence = [{'error': str(error)}]
+        (self.work / 'hang.json').write_text(json.dumps(evidence, indent=2) + '\n')
 
     def text(self):
         return self.log.read_text(errors='replace')
@@ -163,9 +191,10 @@ class Machine:
         try:
             self.qemu.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
+            self.hang()
             self.qemu.kill()
             self.qemu.wait()
-            raise RuntimeError(f'no reboot in {timeout} s; see {self.log}')
+            raise RuntimeError(f'no reboot in {timeout} s; see {self.log} and {self.work}/hang.json')
         for failure in ['panicked at', 'panic on cpu', 'checks FAILED']:
             if failure in self.text():
                 raise RuntimeError(f'guest failed ({failure}); see {self.log}')
