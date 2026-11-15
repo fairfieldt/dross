@@ -256,8 +256,8 @@ DRIVER-RESTART.md is the contract. Every platform must meet all of it.
    - Broker clients reconnect through `dross_rt::reconnect::Provider`, which honours a bound and the broker's
      `instance`, and never replays a request whose outcome it didn't learn.
    - Proven so far: netd across a NIC restart, fsd across a block-provider restart, oscar-gps across a location
-     restart, touch-seat's keys, and audio stream clients through `audiod::playback` and the launcher's
-     `audio-view` (DRIVER-RESTART.md §4; `aarch64/test-virtio.py` `network-restart`, `location-restart`,
+     restart, touch-seat's keys, and audio stream clients through `audiod::playback` and their broker
+     `audio-view`, across provider and launcher restarts (DRIVER-RESTART.md §4; `aarch64/test-virtio.py` `network-restart`, `location-restart`,
      `audio-restart`).
    - Still to do: gpud and Mesa (report device lost), and windowd's seat (a closed seat ends windowd today,
      `desktop/DESIGN.md:146`).

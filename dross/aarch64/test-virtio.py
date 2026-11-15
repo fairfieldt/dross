@@ -1239,12 +1239,14 @@ def recorder(work, accel):
 
 
 def audio_restart(work, accel):
-    """A playback stream across restarts of its provider (ARCHITECTURE.md §2.5: a gap, not an error). audio-check, an
-    app with the `audio` reach, plays a tone through audiod's playback client for 30 s; the launcher gives it its
-    first stream and its own `audio-view` of the factory. audio-fake, the provider, is an init service on the wired
-    factory, restarted twice under it with `initctl restart`: run 1's streams close with it (PeerClosed), and run 2
-    hands its streams to run 3, which refuses them (NotFound). Each time the client must open a new stream through
-    its view, log the gap, and go on: frames must reach runs 2 and 3, and no write may fail. Needs `cargo build
+    """A playback stream across restarts of its provider and of the launcher (ARCHITECTURE.md §2.5: a gap, not an
+    error). audio-check, an app with the `audio` reach, plays a tone through audiod's playback client for 30 s; the
+    launcher has the broker make it an `audio-view`, a view of the `audio` service alone. audio-fake, the provider, is
+    an init service that registers `audio` (audiod::factory), restarted twice under it with `initctl restart`: run 1's
+    streams close with it (PeerClosed), and run 2 hands its streams to run 3, which refuses them (NotFound). Between
+    the two the launcher is restarted, so the second time the client connects through a view that has outlived the
+    launcher run that gave it. Each time the client must open a new stream through its view, log the gap, and go on:
+    frames must reach runs 2 and 3, and no write may fail. Needs `cargo build
     --release --target aarch64-unknown-none -p service-check --bin audio-fake --bin audio-check` and, in desktop/,
     oscar-launcher and oscar-desktop-native (--features native)."""
     socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
@@ -1257,25 +1259,27 @@ def audio_restart(work, accel):
     (home / 'restart.sh').write_text(
         "grep -m 1 -q 'audio-check: streaming' /dev/kmsg\nsleep 2\n"
         '/usr/bin/initctl restart audio-fake\necho audio-test: restart 1: $?\n'
-        "grep -m 1 -q 'audio stream: a new stream after a gap' /dev/kmsg\nsleep 3\n"
+        "grep -m 1 -q 'audio stream: a new stream after a gap' /dev/kmsg\nsleep 2\n"
+        '/usr/bin/initctl restart oscar-launcher\necho audio-test: launcher restarted: $?\nsleep 3\n'
         '/usr/bin/initctl restart audio-fake\necho audio-test: restart 2: $?\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     apps = work / 'apps.conf'
     apps.write_text('audio-check audio-check native 320x132 audio Audio check\n')
-    conf = ('channel seat\nchannel launch\nchannel audiofactory\nchannel disk\nmount root /disk\n'
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel audioadmin\nchannel disk\nmount root /disk\n'
+            'broker @audioadmin=admin/audio @services=view/desktop %rules/desktop=audio:audio\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             + DISK_READY + served('native fsd @disk=block @root=service %writable=1')
             # Each later run comes up 1.5 s after the last ends: longer than one open waits (1 s), so the client
             # drops frames, tries again, and must not block or fail meanwhile.
-            + 'service audio-fake @audiofactory=factory %start-ms=1500\n'
+            + 'service audio-fake @audioadmin=services %start-ms=1500\n'
             'start /bin/busybox sh /disk/restart.sh\n'
             f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
-            f'native oscar-launcher @launch=windowd @audiofactory=audio @module/apps.conf=apps '
+            f'service oscar-launcher @launch=windowd @services=services @module/apps.conf=apps '
             f'@module/audio-check=module/audio-check {fonts} %start=audio-check\n'
             'sleep 3000000\nreboot\n')
-    modules = [('audio-fake', NATIVE / 'audio-fake'), ('audio-check', NATIVE / 'audio-check'), ('apps.conf', apps),
+    modules = [('serviced', NATIVE / 'serviced'), ('audio-fake', NATIVE / 'audio-fake'), ('audio-check', NATIVE / 'audio-check'), ('apps.conf', apps),
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
     guest = Guest(work, conf, accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
@@ -1286,7 +1290,7 @@ def audio_restart(work, accel):
         guest.wait_for(b'launcher: started audio-check', 90)
         guest.wait_for(b'audio-check: streaming', 30)
         for line in [b'audio-test: restart 1: 0', b'audio stream: lost (PeerClosed)', b'audio-fake: run 2 serving',
-                     b'audio-test: restart 2: 0', b'audio-fake: run 3: 1 streams handed over',
+                     b'audio-test: launcher restarted: 0', b'audio-test: restart 2: 0', b'audio-fake: run 3: 1 streams handed over',
                      b'audio stream: lost (NotFound)', b'audio-check: done']:
             guest.wait_for(line, 60)
         time.sleep(1)
@@ -1295,8 +1299,13 @@ def audio_restart(work, accel):
         shutil.copy(guest.log, work / 'serial.log')
         socket_path.unlink(missing_ok=True)
     output = guest.output.decode(errors='replace')
-    if 'audio-check: audio true, audio-view true' not in output:
-        raise RuntimeError(f'the launcher did not give a stream and a view; see {work}/serial.log')
+    if 'audio-check: audio-view true' not in output:
+        raise RuntimeError(f'the launcher did not give a view; see {work}/serial.log')
+    # The second gap came after the launcher's restart, through the view its first run gave.
+    if not output.index('audio-test: launcher restarted: 0') < output.rindex('audio stream: a new stream after a gap'):
+        raise RuntimeError(f'no new stream after the launcher restarted; see {work}/serial.log')
+    if output.count('launcher: started audio-check') != 1 or 'the view has gone' in output:
+        raise RuntimeError(f'the app was started again, or lost its view; see {work}/serial.log')
     gaps = re.findall(r'audio stream: a new stream after a gap of (\d+) ms, (\d+) frames dropped', output)
     done = re.search(r'audio-check: done: (\d+) frames queued, (\d+) dropped, (\d+) full, (\d+) gaps, (\d+) failed', output)
     if not done or len(gaps) != 2:
@@ -1319,7 +1328,7 @@ def audio_restart(work, accel):
     # Writing went on through the gaps: 30 s of 10 ms writes, each queued or dropped, but for the timed-out ones.
     if queued + dropped < 27 * 48000:
         raise RuntimeError(f'{done[0]}: the client fell behind; see {work}/serial.log')
-    print(f'ok audio-restart: the stream came through two restarts with gaps of {", ".join(ms for ms, _ in gaps)} ms '
+    print(f'ok audio-restart: the stream came through two provider restarts and a launcher restart with gaps of {", ".join(ms for ms, _ in gaps)} ms '
           f'({dropped} frames dropped); runs received {received}; no write failed', flush=True)
 
 
