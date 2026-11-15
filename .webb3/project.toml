@@ -3,9 +3,12 @@ os = "linux"
 
 [vm]
 arch = "x86_64"
-cpus = 16
-memory = "32G"
-disk = "64G"
+# Measured on voyage, 2026-11-15: the image holds 12 GiB (toolchains 3.7 GiB, warm target/ 3.2 GiB); a clean
+# x86 kernel image builds in 47 s on 8 CPUs, peaking at 2.1 GiB; run-qemu.sh's guest takes 8 GiB more; a
+# pinned Mesa build adds 1.4 GiB of disk. Desktop images build several Mesas and Rust targets: room for them.
+cpus = 8
+memory = "16G"
+disk = "48G"
 # Hardware runs go through gpuq and the lab machines (dross/stability/run_prepared.py): the lab profile and
 # an SSH key for VMs. Builds, host tests and QEMU boots need neither.
 network = "lab"
