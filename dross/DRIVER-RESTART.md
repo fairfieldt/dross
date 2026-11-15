@@ -300,6 +300,9 @@ it until reset, with once-per-boot flags (MSS start, WLAN start, RMTFS, UART att
 Ready now: oscar-phone-status (pmi8998, read-only) and phone-buttonsd once the slider "armed" flag follows its
 owner. Need lease and domain re-binding: ufsd, dwc3d, btd. Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno.
 Owner: #2020.
+qcom-touchd (touchscreen) is a `service` on phone/touchd-userland: the kernel grants power profile 4 (clocks and
+rails only), I2C12's registers, its interrupt and the five touch pins; the lease follows its grant; each run starts the
+sensor from reset and writes the seat itself, sending a cancel first (driver/qcom-geni/COLD-PROBE.md). Host-tested only.
 
 ## Adoption list
 
