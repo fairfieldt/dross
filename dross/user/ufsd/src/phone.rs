@@ -356,7 +356,9 @@ pub fn run(boot: Bootstrap) -> i32 {
     let Some(window) = Window::new() else { return 1 };
     let disk_window = window.handle();
     let generation = service.generation(1);
-    let fresh = boot.value("disk-fresh") == Some("1");
+    // A test image's fresh disk is cleared by the boot's first run only: a restarted run must never clear the disk
+    // fsd has mounted since.
+    let fresh = boot.value("disk-fresh") == Some("1") && service.start() == 1;
     let platform = Native { power, regs, lease, space, control, data };
     let owner: Lock = Arc::new(Mutex::new(Shared(Owner::new(platform, window, generation, fresh, log))));
     println!("ufsd: run {}: the Apps/UFS domain and the UFS lease held; generation {generation:#x}", service.start());
