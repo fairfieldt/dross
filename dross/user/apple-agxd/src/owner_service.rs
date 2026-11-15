@@ -296,6 +296,9 @@ fn run(
             (false, true) => BUSY_POLL_NS,
             (false, false) => IDLE_POLL_NS,
         };
+        // A call taken in this pass is run and answered by the next one; nothing would end the wait for it, so a
+        // reply waited out the busy timeout, about 1 ms, and every call took at least that.
+        let wait = if broker.take_received() { 0 } else { wait };
         let bits = sys::notify_wait(event, sys::clock().saturating_add(wait)).unwrap_or(0);
         fired |= bits & MAILBOX_BIT != 0;
     }

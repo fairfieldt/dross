@@ -258,6 +258,8 @@ pub(crate) struct Broker<B: Backend, T: Transport<B::BoMemory> = Native> {
     terminal: Option<Option<u64>>,
     timings: diagnostics::Observer,
     failure_reports: u8,
+    /// A pass took in a call or CONNECT: the next pass runs it and sends its reply.
+    received: bool,
 }
 impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
     pub fn new(backend: B, io: T) -> Result<Self, Errno> {
@@ -273,6 +275,7 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             terminal: None,
             timings: diagnostics::Observer::default(),
             failure_reports: 0,
+            received: false,
         })
     }
     /// Sole-owner linearization point. This never disconnects, retires, polls
@@ -309,6 +312,11 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
     }
     /// Whether a later pass has work that no endpoint message will announce:
     /// queued or deferred calls, GPU jobs in flight, unsent replies or opens.
+    /// Whether a pass since the last call took in a call or CONNECT, which the next pass runs and answers: the
+    /// owner then starts that pass at once instead of waiting for an event or its timeout.
+    pub fn take_received(&mut self) -> bool {
+        core::mem::take(&mut self.received)
+    }
     pub fn has_pending_work(&self) -> bool {
         self.peers.iter().any(|peer| {
             peer.connection.pending_calls() != 0
@@ -671,6 +679,7 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
                 Ok(None) => {}
                 Err(errno) => self.lose(realm, errno),
                 Ok(Some(Incoming::Connect)) => {
+                    self.received = true;
                     if self.peers[index].role == Role::Renderer {
                         self.lose(realm, INVALID);
                     } else {
@@ -680,6 +689,7 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
                     }
                 }
                 Ok(Some(Incoming::Call(call))) => {
+                    self.received = true;
                     if self.peers[index].role == Role::Factory {
                         self.lose(realm, INVALID);
                         continue;
