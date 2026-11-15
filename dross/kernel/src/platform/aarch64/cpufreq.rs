@@ -8,13 +8,14 @@
 //! state, hallow's wired network stopped answering, even when idle (results/apple-m2/20261110-preflight/
 //! power-idle-ab/headless-*). The states above wait until that is understood.
 //!
-//! Every WINDOW a cluster's utilisation is the busy time of all its CPUs together, as a share of one CPU (at most all
-//! of it), scaled by the cluster's frequency over its top frequency (so it measures work, not time). It rises at once
-//! and decays over about TAU. The cluster runs at the lowest state with 25% headroom over it, schedutil's
-//! `1.25 * util * max`, and at its top state while that share is SATURATED. All its CPUs together, not the busiest:
-//! a frame passes between Quake, agxd and windowd, so no one CPU is busy for long while the chain as a whole is, and
-//! the busiest CPU's share held both clusters at their lowest states with Quake at 45 ms a frame instead of 18
-//! (results/apple-m2/20261110-preflight/power-ab-5a799c33d/framecheck). A cluster whose CPUs have all been halted
+//! Every WINDOW a cluster's utilisation is the busy time of every governed CPU together (both clusters), as a share of
+//! one CPU (at most all of it), scaled by the cluster's frequency over its top frequency (so it measures work, not
+//! time). It rises at once and decays over about TAU. The cluster runs at the lowest state with 25% headroom over it,
+//! schedutil's `1.25 * util * max`, and at its top state while that share is SATURATED. All CPUs together, not the
+//! busiest one or one cluster's: a frame passes between Quake, agxd, windowd, unixd and the storage drivers, on both
+//! clusters, so no one CPU or cluster is busy for long while the chain as a whole is. The busiest CPU's share held
+//! Quake at 45 ms a frame instead of 18 (results/apple-m2/20261110-preflight/power-ab-5a799c33d/framecheck), and each
+//! cluster's own CPUs at 25-70 ms with stalls of up to 9.8 s (power-ab-e4ed3a921/framecheck). A cluster whose CPUs have all been halted
 //! for HOLD drops to its lowest state, and the first CPU to wake for anything puts the chosen state back before it
 //! handles the wake, waiting out a transition in progress so that the restore lands. (The removed governor, c4ed8a72,
 //! dropped on every halt and skipped writes during a transition, which could leave a working cluster at its lowest
@@ -56,6 +57,8 @@ struct Cluster {
     chosen: AtomicU32,
     util: AtomicU64,
     evaluated: AtomicU64,
+    /// Each CPU's halted total at this cluster's last evaluation.
+    last_idle: [AtomicU64; MAX_CPUS],
     /// CPU indices in this cluster, and those halted now.
     members: AtomicU64,
     halted: AtomicU64,
@@ -82,6 +85,7 @@ impl Cluster {
             chosen: AtomicU32::new(0),
             util: AtomicU64::new(SCALE),
             evaluated: AtomicU64::new(0),
+            last_idle: [const { AtomicU64::new(0) }; MAX_CPUS],
             members: AtomicU64::new(0),
             halted: AtomicU64::new(0),
             expected: AtomicU32::new(0),
@@ -146,12 +150,12 @@ impl Cluster {
         {
             return;
         }
-        let members = self.members.load(Ordering::Acquire);
+        let governed = CLUSTERS.iter().fold(0, |m, c| m | c.members.load(Ordering::Acquire));
         let mut busy = 0u64;
-        for cpu in (0..MAX_CPUS).filter(|i| members & (1 << i) != 0) {
+        for cpu in (0..MAX_CPUS).filter(|i| governed & (1 << i) != 0) {
             let since = IDLE_SINCE[cpu].load(Ordering::Relaxed);
             let idle = IDLE_TICKS[cpu].load(Ordering::Relaxed) + if since != 0 { now.saturating_sub(since) } else { 0 };
-            let delta = idle.saturating_sub(LAST_IDLE[cpu].swap(idle, Ordering::Relaxed)).min(window);
+            let delta = idle.saturating_sub(self.last_idle[cpu].swap(idle, Ordering::Relaxed)).min(window);
             busy += window - delta;
         }
         let busy = busy.min(window);
@@ -184,10 +188,9 @@ static CLUSTERS: [Cluster; 2] = [Cluster::new(), Cluster::new()];
 /// Each cluster's CPUs by MPIDR affinity (Aff2.Aff1.Aff0), from the device tree.
 static MPIDRS: [AtomicU64; 16] = [const { AtomicU64::new(u64::MAX) }; 16];
 static CLUSTER_OF: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(NONE) }; MAX_CPUS];
-/// Each CPU's halted time so far, when its current halt began, and the total at its cluster's last evaluation.
+/// Each CPU's halted time so far, and when its current halt began.
 static IDLE_TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static IDLE_SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-static LAST_IDLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static WINDOW: AtomicU64 = AtomicU64::new(0);
 static TAU: AtomicU64 = AtomicU64::new(0);
 static HOLD: AtomicU64 = AtomicU64::new(0);
