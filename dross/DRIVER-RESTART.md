@@ -109,7 +109,13 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     run halts the core itself first and points its event buffer away). The kernel then zeroes every leaf the old
     holder mapped, cleans the tables, invalidates the bank's own TLB and lets the pages go. SCTLR, SMR, S2CR and
     GR1 are not written, so the banks beside the Apps/UFS one keep their aperture. A live holder keeps the domain
-    (Busy). A master that may still move data, or a bank that faulted, keeps everything pinned. Host tests:
+    (Busy). A master that may still move data, or a bank that faulted, keeps everything pinned.
+    The release does not wait for a next holder: when the holder has no threads left (process.rs, the same place
+    the PCIe view's death is seen), `holder_gone` reads a proof that needs no holder (`master_stopped`) and, if it
+    holds, clears the mappings at once and leaves the domain holderless. For UFS the proof is the lists and
+    doorbells read stopped; for USB the kernel stops the core itself as dwc3d's stop does (Run/Stop cleared,
+    DSTS.DEVCTRLHLT within 100 ms, as dart.rs gives xHCI, events off, event buffer pointed away). Without the
+    proof everything stays pinned and the next holder's `take_over` retries with its own. Host tests:
     driver/adreno630/tests/smmu.rs (the UFS and USB take-over cases). To add a master (adrenod's GPU), give it
     a quiescence proof in `master_quiescent` that reads only registers the kernel trusts, and name it in `kept`.
   - *Handed-over domain.* Where the master cannot be stopped (DCP and SMC run iBoot's firmware; AGX's firmware

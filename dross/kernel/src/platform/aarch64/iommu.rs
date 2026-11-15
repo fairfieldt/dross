@@ -22,6 +22,16 @@ const SMMU: u64 = 1 << 63;
 /// installed again, and the USB and WLAN banks rely on the Apps/UFS one. Each passes from one holder of its power lease to
 /// the next (`Domain::platform_for`).
 static KEPT: spin::Mutex<alloc::vec::Vec<(u64, Arc<Domain>)>> = spin::Mutex::new(alloc::vec::Vec::new());
+/// A process with no threads left: the kept domains it held are released if their masters can be shown stopped
+/// (smmu `holder_gone`).
+pub fn process_gone(p: &crate::process::Process) {
+    let kept: alloc::vec::Vec<Arc<Domain>> = KEPT.lock().iter().map(|(_, d)| d.clone()).collect();
+    for domain in kept {
+        if let Domain::Smmu(d) = &*domain {
+            d.holder_gone(p);
+        }
+    }
+}
 pub fn platform_power_profile(group: u64) -> Result<Option<PlatformPowerProfile>, Error> {
     if group & SMMU == 0 {
         return Ok(None);

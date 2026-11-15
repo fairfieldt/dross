@@ -1168,3 +1168,73 @@ fn a_usb_bank_that_faulted_is_never_passed_on() {
     smmu::test_reset();
     ram().lock().unwrap().clear();
 }
+#[test]
+fn a_gone_usb_holders_domain_is_released_once_the_kernel_halts_the_core() {
+    // dwc3d crashed: no threads left. The kernel stops the core itself and releases the domain on that last close.
+    let _guard = setup();
+    smmu::register_ufs(scope()).unwrap();
+    smmu::register_usb().unwrap();
+    usb_powered_and_halted();
+    let ufs = open().unwrap();
+    let usb = open_usb().unwrap();
+    let first = process();
+    usb.hold(&first);
+    let m = std::sync::Arc::new(memory::Memory::new(2));
+    usb.map(m.clone(), 0, 8192, 0x100000, dma::READ | dma::WRITE).unwrap();
+    // Someone else's death changes nothing.
+    usb.holder_gone(&process());
+    assert_eq!(std::sync::Arc::strong_count(&m), 2);
+    // A core that never reports halted: nothing cleared, the pages stay, the next holder retries.
+    write(0x0a60c704, 1 << 31 | 1 << 19);
+    write(0x0a60c70c, 0);
+    first.dying.store(true, Ordering::Release);
+    usb.holder_gone(&first);
+    assert!(CONSOLE.lock().unwrap().iter().any(|l| l.contains("Usb core did not halt in 100 ms")));
+    assert!(CONSOLE.lock().unwrap().iter().any(|l| l.contains("Usb domain kept with its memory")));
+    assert_eq!(std::sync::Arc::strong_count(&m), 2);
+    assert_ne!(usb_leaf(0x100000), 0);
+    assert_eq!(read(0x0a60c704) & (1 << 31), 0, "Run/Stop cleared");
+    // Halted: released on the holder's last close, with the core's events off and its event buffer pointed away.
+    write(0x0a60c70c, 1 << 22);
+    hooks().lock().unwrap().events.clear();
+    usb.holder_gone(&first);
+    assert!(CONSOLE.lock().unwrap().iter().any(|l| l.contains("Usb domain CB4 released: its holder has gone")));
+    assert_eq!(std::sync::Arc::strong_count(&m), 1, "pages let go");
+    assert_eq!(usb_leaf(0x100000), 0);
+    let writes: Vec<(u64, u64)> = trace().iter().filter_map(|e| if let Event::Write(p, v) = e { Some((*p, *v)) } else { None }).collect();
+    for (at, value) in [(0x0a60c708, 0), (0x0a60c400, 0), (0x0a60c404, 0), (0x0a60c408, 1 << 31)] {
+        assert!(writes.contains(&(at, value)), "{at:#x}");
+    }
+    for (p, _) in &writes {
+        assert!((0x0a600000..0x0a610000).contains(p) || (0x15044600..0x15044800).contains(p), "write {p:#x}");
+    }
+    assert!(!usb.held_by(&first));
+    // The next lease holder takes it with nothing left to clear.
+    let next = process();
+    assert_eq!(usb.take_over(&next), Ok(0));
+    assert!(usb.held_by(&next));
+    drop(usb);
+    drop(ufs);
+}
+#[test]
+fn a_gone_ufs_holders_domain_is_released_once_its_lists_stop() {
+    let _guard = setup();
+    let d = open().unwrap();
+    let first = process();
+    d.hold(&first);
+    let m = std::sync::Arc::new(memory::Memory::new(1));
+    d.map(m.clone(), 0, 4096, 0x100000, dma::READ | dma::WRITE).unwrap();
+    first.dying.store(true, Ordering::Release);
+    write(0x1d84058, 1);
+    hooks().lock().unwrap().events.clear();
+    d.holder_gone(&first);
+    assert!(trace().iter().all(|e| !matches!(e, Event::Write(..))), "nothing written while a doorbell rings");
+    assert_eq!(std::sync::Arc::strong_count(&m), 2);
+    write(0x1d84058, 0);
+    d.holder_gone(&first);
+    assert_eq!(std::sync::Arc::strong_count(&m), 1);
+    assert_eq!(leaf(0x100000), 0);
+    assert!(CONSOLE.lock().unwrap().iter().any(|l| l.contains("Ufs domain CB3 released")));
+    assert_eq!(d.take_over(&process()), Ok(0));
+    drop(d);
+}

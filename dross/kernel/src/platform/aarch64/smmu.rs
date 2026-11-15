@@ -285,6 +285,61 @@ fn usb_quiescent(group: &Group) -> Result<(), Error> {
 fn kept(master: Master) -> bool {
     matches!(master, Master::Ufs | Master::Usb)
 }
+/// The release proof read with no holder to ask (`Domain::holder_gone`). Apps/UFS: powered, and its transfer and task
+/// lists stopped with both doorbells zero. USB: powered and clocked as at creation, then the kernel stops the core as the
+/// driver's own stop does (dwc3d `stop_core`, Linux `dwc3_gadget_run_stop`): Run/Stop cleared, events acknowledged until
+/// DSTS.DEVCTRLHLT, at most 100 ms as dart.rs gives xHCI, then device events off and the event buffer pointed away. The
+/// old holder's tables still map its memory meanwhile, so events written while the core halts land where it put them.
+fn master_stopped(group: &Group) -> bool {
+    match group.master {
+        Master::Ufs => power_ready(group).is_ok() && {
+            let base = mem::map_mmio(group.scope.controller, 4096);
+            [0x58, 0x60, 0x78, 0x80].iter().all(|o| io::read32(base + o) == 0)
+        },
+        Master::Usb => {
+            let gcc = group.scope.gcc;
+            if power_ready(group).is_err()
+                || mapped_read(gcc + 0xf008) & (1 << 16) == 0
+                || mapped_read(gcc + 0x7d038) & (1 << 31) == 0
+                || !branch_on(gcc + 0xf00c)
+                || !branch_on(gcc + 0x502c)
+                || !branch_on(gcc + 0x8201c)
+            {
+                return false;
+            }
+            let core = mem::map_mmio(group.scope.controller + 0xc000, PAGE);
+            let (dctl, devten, dsts, count) = (core + 0x704, core + 0x708, core + 0x70c, core + 0x40c);
+            io::write32(dctl, io::read32(dctl) & !(1 << 31 | 0xf << 5));
+            let start = crate::platform::ticks();
+            let bound = (crate::time::tick_hz() / 10).max(1);
+            let halted = loop {
+                let pending = io::read32(count) & 0xfffc;
+                if pending != 0 {
+                    io::write32(count, pending);
+                }
+                if io::read32(dsts) & (1 << 22) != 0 {
+                    break true;
+                }
+                if crate::platform::ticks().wrapping_sub(start) >= bound {
+                    break false;
+                }
+                core::hint::spin_loop();
+            };
+            io::write32(devten, 0);
+            if !halted {
+                crate::println!("smmu: Usb core did not halt in 100 ms (DSTS={:08x})", io::read32(dsts));
+                return false;
+            }
+            io::write32(core + 0x400, 0);
+            io::write32(core + 0x404, 0);
+            io::write32(core + 0x408, 1 << 31);
+            let stale = io::read32(count);
+            io::write32(count, stale);
+            true
+        }
+        _ => false,
+    }
+}
 fn master_quiescent(group: &Group) -> Result<(), Error> {
     power_ready(group)?;
     if group.master == Master::Usb {
@@ -486,6 +541,14 @@ impl Domain {
             crate::println!("smmu: {:?} domain kept from a new holder ({e:?}): its master may still move data; its memory stays pinned", self.group.master);
             return Err(e);
         }
+        let cleared = self.clear_mappings()?;
+        *holder = Some(Arc::downgrade(p));
+        crate::println!("smmu: {:?} domain CB{} passes to a new holder; {cleared} mappings of the last cleared", self.group.master, self.binding.bank);
+        Ok(cleared)
+    }
+    /// Zeroes every leaf the holder mapped, cleans the tables, flushes the bank's own TLB and lets the pages go. The
+    /// caller has shown the master quiescent. A failure here marks the group failed: its memory stays pinned.
+    fn clear_mappings(&self) -> Result<usize, Error> {
         let mut state = self.state.lock();
         for mapping in &state.mappings {
             for address in (mapping.iova..mapping.iova + mapping.len).step_by(4096) {
@@ -501,9 +564,37 @@ impl Domain {
         }
         let cleared = state.mappings.len();
         state.mappings.clear();
-        *holder = Some(Arc::downgrade(p));
-        crate::println!("smmu: {:?} domain CB{} passes to a new holder; {cleared} mappings of the last cleared", self.group.master, self.binding.bank);
         Ok(cleared)
+    }
+    /// The holder `p` has no threads left (DRIVER-RESTART.md section 3: authority is released on its last close,
+    /// after a proof). If the kernel can show the master stopped with no holder to ask (`master_stopped`), the old
+    /// holder's mappings are cleared and the domain waits, holderless, for the next holder of the master's lease.
+    /// Otherwise everything stays pinned, and the next holder's request retries with its own proof (`take_over`).
+    pub fn holder_gone(&self, p: &crate::process::Process) {
+        if !self.is_kept() {
+            return;
+        }
+        let mut holder = self.holder.lock();
+        if !holder.as_ref().is_some_and(|h| core::ptr::eq(h.as_ptr(), p)) {
+            return;
+        }
+        let master = self.group.master;
+        if !self.installed.load(Ordering::Acquire) || self.group.failed.load(Ordering::Acquire) {
+            crate::println!("smmu: {master:?} domain stays pinned until reboot: it failed");
+            return;
+        }
+        let _configuration = CONFIG.lock();
+        if self.healthy().is_err() || !master_stopped(&self.group) {
+            crate::println!("smmu: {master:?} domain kept with its memory: its master was not shown stopped; the next holder retries");
+            return;
+        }
+        match self.clear_mappings() {
+            Ok(cleared) => {
+                *holder = None;
+                crate::println!("smmu: {master:?} domain CB{} released: its holder has gone and its master has stopped; {cleared} mappings cleared", self.binding.bank);
+            }
+            Err(e) => crate::println!("smmu: {master:?} domain stays pinned until reboot: clearing failed ({e:?})"),
+        }
     }
     /// Fixed actual group metadata only; creates no new mapping/ownership claim.
     pub(super) fn rmtfs_source_scope(&self)->Result<(),Error>{
