@@ -3,7 +3,7 @@
 //! is a bounded command DB copy after validating its live SRAM pointer.
 //! Stock tree evidence: results/oneplus-6/port-20261111/.
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use crate::{ipc::{ChannelEnd, Message}, memory::Memory,
+use crate::{memory::Memory,
     object::{Entry, Object}, resource::{Kind, Resource}};
 use dross_abi::rights;
 
@@ -379,10 +379,8 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
         crate::println!("qcom-probe-guard: refusing finite boot: {}", error);
         super::power::psci_reset();
     }
-    // The message carries at most MSG_HANDLES handles and init reads that many; a grant past it would be silently missing.
-    crate::println!("qcom: bootstrap handles {}/{}",grants.len(),dross_abi::MSG_HANDLES);
-    let (producer,consumer)=ChannelEnd::pair();
-    producer.write(Message::new(description.into_bytes(),grants)).unwrap_or_else(|_| panic!("Qualcomm bootstrap descriptor"));
+    // As many messages as the grants need (devices::collection); init reads every one the description names.
+    crate::println!("qcom: platform collection holds {} grants",grants.len());
     text.push_str("@hardware/qcom-platform\n");
-    handles.push(Entry::with_rights(Object::Channel(consumer),rights::READ | rights::WAIT | rights::TRANSFER));
+    handles.push(super::devices::collection(description,grants,"Qualcomm"));
 }

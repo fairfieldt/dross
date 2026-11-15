@@ -98,21 +98,31 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         let mut grants = Vec::new();
         direct_resources(fdt, &mut description, &mut grants);
         isp_resources(fdt, &mut description, &mut grants);
-        if grants.len() + ANS_GRANTS <= dross_abi::MSG_HANDLES {
-            ans_resources(fdt, &mut description, &mut grants);
-        } else {
-            crate::println!("ans: no room in the platform collection; internal storage not granted");
-        }
+        ans_resources(fdt, &mut description, &mut grants);
         crate::println!("aarch64: platform collection holds {} grants", grants.len());
-        assert!(grants.len() <= dross_abi::MSG_HANDLES);
-        let (producer, consumer) = crate::ipc::ChannelEnd::pair();
-        producer.write(crate::ipc::Message::new(description.into_bytes(), grants))
-            .unwrap_or_else(|_| panic!("Apple platform bootstrap descriptor"));
         text.push_str("@hardware/apple-platform\n");
-        handles.push(Entry::with_rights(Object::Channel(consumer), dross_abi::rights::READ | dross_abi::rights::WAIT | dross_abi::rights::TRANSFER));
+        handles.push(collection(description, grants, "Apple"));
     } else {
         direct_resources(fdt, text, handles);
     }
+}
+
+/// A platform's grant collection (`hardware/apple-platform`, `hardware/qcom-platform`): the description and the first
+/// MSG_HANDLES grants in one message, then the rest MSG_HANDLES at a time, so its size follows the platform's devices
+/// rather than one message's limit (hallow's reached 59 of 64 with the ANS interrupts). Init reads messages until it has
+/// every grant the description names (user/init/src/platform.rs). The channel holds CHANNEL_DEPTH messages.
+pub(super) fn collection(description: String, mut grants: Vec<Entry>, platform: &str) -> Entry {
+    assert!(grants.len() <= dross_abi::MSG_HANDLES * dross_abi::CHANNEL_DEPTH, "{platform} platform collection");
+    let (producer, consumer) = crate::ipc::ChannelEnd::pair();
+    let rest = grants.split_off(grants.len().min(dross_abi::MSG_HANDLES));
+    producer.write(Message::new(description.into_bytes(), grants))
+        .unwrap_or_else(|_| panic!("{platform} platform bootstrap descriptor"));
+    let mut rest = rest.into_iter().peekable();
+    while rest.peek().is_some() {
+        let part: Vec<Entry> = rest.by_ref().take(dross_abi::MSG_HANDLES).collect();
+        producer.write(Message::new(Vec::new(), part)).unwrap_or_else(|_| panic!("{platform} platform grants"));
+    }
+    Entry::with_rights(Object::Channel(consumer), dross_abi::rights::READ | dross_abi::rights::WAIT | dross_abi::rights::TRANSFER)
 }
 
 fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
@@ -388,7 +398,6 @@ fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     text.push_str(&registers);
 }
 
-const ANS_GRANTS: usize = 4;
 
 /// The internal SSD's ANS2 controller: its coprocessor with mailbox, SART and NVMe registers, and trusted physical DMA.
 /// ANS2 has no DART: the NVMMU takes physical addresses from the driver's TCBs, so the driver is trusted with DMA.
