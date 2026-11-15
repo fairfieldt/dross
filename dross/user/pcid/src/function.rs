@@ -401,7 +401,14 @@ impl<C: ConfigSpace> Broker<C> {
                 }
                 let base = bar.phys & !0xfff;
                 let size = (bar.phys + bar.size - base).next_multiple_of(4096);
-                match sys::mem_physical(self.bar_resources[request.a as usize], base, size) {
+                // b = 1: the BAR as a physical-memory grant of its own, from which the driver makes memory for parts
+                // of it (gpud hands out Cedar's VRAM buffers this way).
+                let grant = if request.b == 1 && self.whole {
+                    sys::resource_sub(self.bar_resources[request.a as usize], base, size)
+                } else {
+                    sys::mem_physical(self.bar_resources[request.a as usize], base, size)
+                };
+                match grant {
                     Ok(memory) => (Ok(0), Vec::new(), Some(memory)),
                     Err(error) => (Err(error), Vec::new(), None),
                 }

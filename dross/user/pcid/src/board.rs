@@ -96,6 +96,17 @@ struct Pcid {
     functions: Vec<Function>,
 }
 
+/// The bridges between the root and `bdf`, nearest the root first.
+fn ancestors(functions: &[Function], bus: &mut Bus, bdf: u16) -> Vec<u16> {
+    let mut found: Vec<(u16, u32)> = functions.iter().filter(|f| f.info.class >> 8 == 0x0604).filter_map(|f| {
+        let routing = bus.read32(f.info.bdf, 0x18);
+        let (secondary, subordinate) = (routing >> 8 & 0xff, routing >> 16 & 0xff);
+        ((secondary..=subordinate).contains(&((bdf >> 8) as u32))).then_some((f.info.bdf, secondary))
+    }).collect();
+    found.sort_by_key(|&(_, secondary)| secondary);
+    found.into_iter().map(|(bridge, _)| bridge).collect()
+}
+
 impl Pcid {
     fn find(&self, bdf: u32) -> Result<usize, Error> {
         self.functions.iter().position(|f| f.info.bdf as u32 == bdf).ok_or(Error::NotFound)
@@ -156,6 +167,19 @@ impl Pcid {
                     Some(owner) if owner != client => return (Err(Error::Busy), Vec::new(), None),
                     _ => f.owner = Some(client),
                 }
+                if f.broker.is_none() {
+                    // The path to the function forwards memory and its DMA, as Linux's pci_set_master leaves bridges.
+                    // Bridges stay so: other functions behind them may be running.
+                    let bdf = self.functions[i].info.bdf;
+                    for bridge in ancestors(&self.functions, &mut self.bus, bdf) {
+                        let command = self.bus.read32(bridge, pcid::function::COMMAND) & 0xffff;
+                        if command & 6 != 6 {
+                            self.bus.write16(bridge, pcid::function::COMMAND, (command | 6) as u16);
+                            println!("pcid: bridge {} forwards memory and bus mastering", pci::bdf_string(bridge));
+                        }
+                    }
+                }
+                let f = &mut self.functions[i];
                 if f.broker.is_none() {
                     let mut broker = Broker::function(another, f.info, f.resources);
                     broker.rom = f.rom;
