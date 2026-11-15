@@ -84,7 +84,7 @@ fn the_status_bar_clears_the_cutout_and_the_corners_on_both_phones() {
 
 #[test]
 fn a_source_that_does_not_know_leaves_its_part_out() {
-    let layout = StatusLayout::new(360, Cutout::default(), char_w() as u32, false, None);
+    let layout = StatusLayout::new(360, Cutout::default(), char_w() as u32, false, false, None);
     assert_eq!(layout.parts().collect::<Vec<_>>(), vec![layout.time]);
     let mut s = phone(PHONES[0]);
     let mut source = FixedStatus { wall_time: Some(13 * 3600 + 5 * 60), wifi: None, battery: Some(Battery { percent: 9, charging: true }) };

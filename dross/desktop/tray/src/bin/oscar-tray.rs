@@ -1,15 +1,13 @@
 //! oscar-tray: the taskbar's status icons. Init runs it as a service (`service oscar-tray ...` in init.conf,
 //! user/init/src/service.rs), so a new build shipped to a running machine replaces it: it leaves when asked on
 //! `service/stop`, keeping nothing that isn't already on the disk, and init starts the new one on the same channels.
-//! Bootstrap: `tray`, its channel to the window server, which stays open across its runs (`CLER`, `ICON`, `ZONE`,
-//! `CONN` and `PRES` in `windowd.rs`); `services`, a view of the service broker holding any of
-//! `wifi/control`, `power`, `net/connect`, `files`, `microphone/state` and `camera/status`; optionally `wifi`, a view holding `wifi/control` alone, asked first, and `volume`, the audio service's control
-//! endpoint;
-//! fonts as `file/NAME`; value `locale`.
+//! Bootstrap: `tray`, its channel to the window server, which stays open across its runs (`CLER`, `ICON`, `CONN` and
+//! `PRES` in `windowd.rs`); `services`, a view of the service broker holding any of `wifi/control`, `power`,
+//! `net/connect`, `desktop/settings`, `microphone/state` and `camera/status`; optionally `wifi`, a view holding
+//! `wifi/control` alone, asked first; fonts as `file/NAME`; value `locale`.
 //!
-//! A press on the clock opens the time zone list. What's set there goes to the window server at once (`ZONE`) and
-//! into the user's files (`settings.rs`), from where it's read at the next start; where the files can't be written,
-//! it lasts until then.
+//! The time zone, the volume and whether Wi-Fi is on are settings: the tray changes them through settingsd
+//! (`desktop/settings`), which gives them to their owners and keeps them.
 //!
 //! An icon is drawn only while its service answers, so a machine shows what it has: no Wi-Fi service, no Wi-Fi icon.
 //! Services are asked again every few seconds, which is also how one that starts late, or comes back, gets its icon.
@@ -25,9 +23,8 @@ use dross_rt::{
     println,
     protocol::{
         directory::{self, ENDPOINT_RIGHTS},
-        filesystem::{Directory, FileError, open_flags},
         network::Network,
-        schema::{PROTOCOL_CAMERA, PROTOCOL_FILES, PROTOCOL_MICROPHONE, PROTOCOL_NETWORK, PROTOCOL_POWER, PROTOCOL_WIFI_CONTROL},
+        schema::{PROTOCOL_CAMERA, PROTOCOL_MICROPHONE, PROTOCOL_NETWORK, PROTOCOL_POWER, PROTOCOL_SETTINGS, PROTOCOL_WIFI_CONTROL},
     },
     sys,
 };
@@ -42,9 +39,9 @@ use oscar_tray::{
         BATTERY_SIZE, BatteryPanel, NETWORK_SIZE, NetworkPanel, Outcome, VOLUME_SIZE, VolumePanel, WIFI_SIZE, Wifi, WifiPanel, ZONE_SIZE,
         ZonePanel,
     },
-    volume::{self, Volume},
-    settings::{self, Settings},
+    volume::Volume,
 };
+use oscar_settingsd::client as settings;
 use oscar_desktop::{server::CLOCK_PRESS, timezone};
 use oscar_ui::{BackendError, Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
@@ -52,8 +49,8 @@ use oscar_wifi_control::{Status, client, wire::{Reply, Request}};
 
 /// The window server's messages wake the loop through this bit, which no window uses.
 const TRAY_BIT: u64 = 63;
-/// And the audio service's answers through this one.
-const VOLUME_BIT: u64 = 62;
+/// And settingsd's news through this one.
+const SETTINGS_BIT: u64 = 62;
 /// And the microphone monitor's through this one.
 const MICROPHONE_BIT: u64 = 61;
 /// And init's stop request through this one.
@@ -72,6 +69,22 @@ struct WifiService {
     client: client::Client,
     operations: u32,
     failed: bool,
+}
+/// Wi-Fi as the panel reaches it: on or off goes through settingsd where it's there, so that it's kept.
+struct Radio<'a> {
+    wifi: &'a mut WifiService,
+    settings: Option<&'a mut settings::Client>,
+}
+impl Wifi for Radio<'_> {
+    fn call(&mut self, request: Request) -> oscar_wifi_control::Result<Reply> {
+        match (request, self.settings.as_mut()) {
+            (Request::SetRadio(on), Some(settings)) => {
+                let _ = settings.set("wifi", if on { "1" } else { "0" }, soon(8000));
+                self.wifi.call(Request::Status)
+            }
+            (request, _) => self.wifi.call(request),
+        }
+    }
 }
 impl Wifi for WifiService {
     fn call(&mut self, request: Request) -> oscar_wifi_control::Result<Reply> {
@@ -113,17 +126,12 @@ struct Services {
     microphone: Option<OwnedHandle>,
     microphone_monitor: microphone::Monitor,
     notify: Handle,
-    /// The audio service's control endpoint, until it closes: it does when the speakers can't be used.
-    volume: Option<Handle>,
-    volume_client: volume::Client,
-    /// The user's files, for the desktop's settings.
-    files: Option<Directory>,
-    /// The files have just been reached, so the settings are to be read.
-    files_new: bool,
+    /// settingsd, while it answers, and the volume as it last said; None where the machine has none.
+    settings: Option<settings::Client>,
+    volume: Option<Volume>,
     next_connect: u64,
     power_health: oscar_tray::health::Health<Battery>,
     network_health: oscar_tray::health::Health<Wired>,
-    next_volume: u64,
 }
 impl Services {
     /// Whether the camera streams, asked about once a second. None until it next needs asking.
@@ -168,58 +176,34 @@ impl Services {
         }
         self.microphone_monitor.in_use()
     }
-    /// Takes the audio service's answers, and asks again if nothing is awaited: for the volume, or to set it.
+    /// Takes settingsd's news of the volume, and sets it if asked. None where there is no volume to set.
     fn volume(&mut self, set: Option<Volume>) -> Option<Volume> {
-        let channel = self.volume?;
-        let mut bytes = [0u8; 64];
-        loop {
-            match sys::channel_read(channel, &mut bytes, &mut [], 0) {
-                Ok((n, 0)) => {
-                    self.volume_client.answer(&bytes[..n]);
-                }
-                Ok(_) => {}
-                Err(Error::ShouldWait | Error::TimedOut) => break,
-                Err(_) => {
-                    // The service has let go: no speakers to set a volume for.
-                    println!("tray: volume service closed");
-                    let _ = sys::close(channel);
-                    self.volume = None;
-                    self.volume_client = volume::Client::default();
-                    return None;
-                }
+        let settings = self.settings.as_mut()?;
+        if let Some(volume) = set {
+            let (_, level) = settings.set("volume", &alloc::format!("{}", volume.level), soon(2000));
+            let (_, muted) = settings.set("mute", if volume.muted { "1" } else { "0" }, soon(2000));
+            if let (Some(level), Some(muted)) = (level, muted) {
+                self.volume = Some(Volume { level: level.parse().unwrap_or(volume.level), muted: muted == "1" });
             }
         }
-        let now = sys::clock();
-        if set.is_some() || self.volume_client.idle(now) && now >= self.next_volume {
-            let request = self.volume_client.request(set, now);
-            let _ = sys::channel_write(channel, &request, &[]);
-            self.next_volume = sys::after_ms(1000);
+        for event in settings.events() {
+            match (event.split_once(' '), self.volume.as_mut()) {
+                (Some(("volume", level)), Some(volume)) => volume.level = level.parse().unwrap_or(volume.level),
+                (Some(("mute", muted)), Some(volume)) => volume.muted = muted == "1",
+                _ => {}
+            }
         }
-        self.volume_client.volume()
+        if settings.retired() {
+            println!("tray: settingsd gone");
+            self.settings = None;
+            self.volume = None;
+        }
+        self.volume
     }
-    /// The desktop's settings as the user's files have them. None while there are no files to ask.
-    fn settings(&mut self) -> Option<Settings> {
-        let files = self.files.as_mut()?;
-        match files.open(settings::PATH, open_flags::READ, soon(4000)).and_then(|mut file| file.read_to_end(settings::MAX_BYTES, soon(4000))) {
-            Ok(bytes) => Some(Settings::parse(core::str::from_utf8(&bytes).unwrap_or(""))),
-            Err(FileError::NotFound) => Some(Settings::default()),
-            Err(_) => None,
-        }
-    }
-    /// Writes the settings. False where they can't be kept, as on a disk that's read-only.
-    fn save(&mut self, settings: &Settings) -> bool {
-        let Some(files) = self.files.as_mut() else { return false };
-        match files.create_directory(settings::DIRECTORY, soon(4000)) {
-            Ok(()) | Err(FileError::Exists) => {}
-            Err(_) => return false,
-        }
-        files
-            .open(settings::PATH, open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE, soon(4000))
-            .and_then(|mut file| {
-                file.write_all(0, settings.text().as_bytes(), soon(4000))?;
-                file.sync(soon(8000))
-            })
-            .is_ok()
+    /// The clock's zone, as settingsd has it.
+    fn zone(&mut self) -> String {
+        let zone = self.settings.as_mut().and_then(|settings| settings.get("timezone", soon(2000)).ok());
+        zone.unwrap_or_else(|| String::from(timezone::DEFAULT))
     }
     fn connect(&mut self) {
         let now = sys::clock();
@@ -242,12 +226,20 @@ impl Services {
             }
         }
         let Some(directory) = self.directory.as_mut().filter(|d| !d.is_retired()) else { return };
-        if self.files.is_none()
-            && let Ok(connection) = directory.connect("files", PROTOCOL_FILES, ENDPOINT_RIGHTS, soon(4000))
-            && let Ok(files) = Directory::new(connection.endpoint)
+        if self.settings.is_none()
+            && let Ok(connection) = directory.connect(settings::SERVICE, PROTOCOL_SETTINGS, ENDPOINT_RIGHTS, soon(4000))
         {
-            self.files = Some(files);
-            self.files_new = true;
+            let mut client = settings::Client::new(connection.endpoint);
+            if client.watch(soon(2000)).is_ok() {
+                println!("tray: settings");
+                let level = client.get("volume", soon(2000)).ok().and_then(|level| level.parse().ok());
+                let muted = client.get("mute", soon(2000)).ok();
+                self.volume = level.map(|level| Volume { level, muted: muted.as_deref() == Some("1") });
+                if let Some(handle) = client.handle() {
+                    let _ = sys::channel_bind(handle, self.notify, 1 << SETTINGS_BIT);
+                }
+                self.settings = Some(client);
+            }
         }
         if self.camera.is_none()
             && let Ok(connection) = directory.connect(oscar_camera::STATUS_SERVICE, PROTOCOL_CAMERA, ENDPOINT_RIGHTS, soon(4000))
@@ -405,23 +397,13 @@ struct Tray {
     microphone: bool,
     camera: bool,
     said: (Option<model::WifiGlyph>, Option<Battery>, Option<Wired>),
-    settings: Settings,
     service: dross_rt::service::Service,
 }
 impl Tray {
-    /// Tells the window server the clock's zone.
-    fn send_zone(&self, name: &str) {
-        let mut message = Vec::from(*b"ZONE");
-        message.extend_from_slice(name.as_bytes());
-        let _ = sys::channel_write(self.tray, &message, &[]);
-    }
-    /// Sets the clock's zone now and for later sessions.
+    /// Sets the clock's zone, through settingsd.
     fn set_zone(&mut self, name: String) {
-        self.send_zone(&name);
-        self.settings.timezone = Some(name);
-        let settings = self.settings.clone();
-        let kept = self.services.save(&settings);
-        println!("tray: time zone {}{}", settings.timezone.as_deref().unwrap_or(""), if kept { "" } else { ", until restart" });
+        let set = self.services.settings.as_mut().map(|settings| settings.set("timezone", &name, soon(2000)).0);
+        println!("tray: time zone {name}{}", if matches!(set, Some(Ok(()))) { "" } else { " refused" });
     }
 
     fn window(&self, (width, height): (u32, u32), title: oscar_intl::Msg) -> Result<Ui<WindowBackend>, BackendError> {
@@ -451,8 +433,10 @@ impl Tray {
         }
         let opened = match icon {
             WIFI_ICON => self.services.wifi.as_ref().map(|wifi| wifi.operations).and_then(|operations| {
-                let mut ui = self.window(WIFI_SIZE, m::wifi_title()).ok()?;
-                let panel = WifiPanel::build(&mut ui, operations);
+                let mut ui = self.window(WIFI_SIZE, oscar_panels::m::wifi_title()).ok()?;
+                let root = ui.root();
+
+                let panel = WifiPanel::build(&mut ui, root, operations);
                 Some(Open { icon, ui, panel: Panel::Wifi(panel) })
             }),
             BATTERY_ICON => self.battery.and_then(|_| {
@@ -461,15 +445,19 @@ impl Tray {
                 Some(Open { icon, ui, panel: Panel::Battery(panel) })
             }),
             CLOCK_PRESS => {
-                let current = self.settings.timezone.clone().unwrap_or_else(|| String::from(timezone::DEFAULT));
-                self.window(ZONE_SIZE, m::zone_title()).ok().map(|mut ui| {
-                    let panel = ZonePanel::build(&mut ui, &current);
+                let current = self.services.zone();
+                self.window(ZONE_SIZE, oscar_panels::m::zone_title()).ok().map(|mut ui| {
+                    let root = ui.root();
+
+                    let panel = ZonePanel::build(&mut ui, root, &current);
                     Open { icon, ui, panel: Panel::Zone(panel) }
                 })
             }
             VOLUME_ICON => self.volume.and_then(|volume| {
-                let mut ui = self.window(VOLUME_SIZE, m::volume_title()).ok()?;
-                let panel = VolumePanel::build(&mut ui, volume);
+                let mut ui = self.window(VOLUME_SIZE, oscar_panels::m::volume_title()).ok()?;
+                let root = ui.root();
+
+                let panel = VolumePanel::build(&mut ui, root, volume);
                 Some(Open { icon, ui, panel: Panel::Volume(panel) })
             }),
             WIRED_ICON => self.wired.and_then(|_| {
@@ -486,24 +474,11 @@ impl Tray {
     /// Asks every service where things stand, and brings the icons and the open panel up to date.
     fn poll(&mut self) {
         self.services.connect();
-        // The settings are read once the files can be: a zone saved in an earlier session takes over from the default.
-        if core::mem::take(&mut self.services.files_new) {
-            match self.services.settings() {
-                Some(settings) => {
-                    if let Some(name) = &settings.timezone {
-                        self.send_zone(name);
-                        println!("tray: time zone {name}");
-                    }
-                    self.settings = settings;
-                }
-                None => self.services.files = None,
-            }
-        }
         let now = sys::clock();
         // The Wi-Fi panel asks for the status itself, along with everything else it shows.
         self.wifi = match (&mut self.open, &mut self.services.wifi) {
             (Some(Open { ui, panel: Panel::Wifi(panel), .. }), Some(wifi)) => {
-                panel.refresh(ui, wifi, now);
+                panel.refresh(ui, &mut Radio { wifi, settings: self.services.settings.as_mut() }, now);
                 let status = panel.status().copied();
                 if wifi.failed {
                     self.services.wifi = None;
@@ -629,7 +604,10 @@ impl Tray {
                             _ => 2,
                         };
                         let outcome = match (&mut open.panel, &mut self.services.wifi) {
-                            (Panel::Wifi(panel), Some(wifi)) => panel.handle(&mut open.ui, wifi, event, sys::clock()),
+                            (Panel::Wifi(panel), Some(wifi)) => {
+                                let mut radio = Radio { wifi, settings: self.services.settings.as_mut() };
+                                panel.handle(&mut open.ui, &mut radio, event, sys::clock())
+                            }
                             (Panel::Wifi(_), None) => Outcome::Close,
                             (Panel::Battery(panel), _) => panel.handle(event),
                             (Panel::Network(panel), _) => panel.handle(event),
@@ -673,7 +651,7 @@ impl Tray {
                 Some(Open { panel: Panel::Volume(panel), .. }) => panel.take_wanted(),
                 _ => None,
             };
-            if self.services.volume.is_some() {
+            if self.services.settings.is_some() {
                 self.show_volume(wanted);
             }
             if self.services.microphone.is_some() {
@@ -721,12 +699,9 @@ fn main(bootstrap: Handle) -> i32 {
             camera: None,
             next_camera: 0,
             notify,
-            volume: b.handle("volume").filter(|volume| sys::channel_bind(*volume, notify, 1 << VOLUME_BIT).is_ok()),
-            volume_client: volume::Client::default(),
-            files: None,
-            files_new: false,
+            settings: None,
+            volume: None,
             next_connect: 0,
-            next_volume: 0,
             power_health: Default::default(),
             network_health: Default::default(),
         },
@@ -739,7 +714,6 @@ fn main(bootstrap: Handle) -> i32 {
         microphone: false,
         camera: false,
         said: (None, None, None),
-        settings: Settings::default(),
         service: dross_rt::service::Service::from(&b),
     };
     // Whatever an earlier run drew is no longer kept up to date.

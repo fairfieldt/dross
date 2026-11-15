@@ -124,13 +124,10 @@ pub fn decode_reply(bytes: &[u8]) -> Option<(u64, i32)> {
     })
 }
 
-/// The user's standing answers, a line each in their settings: `shell microphone allow`.
+/// The user's standing answers, a line each, kept by settingsd: `shell microphone allow`.
 /// Programs started from a shell all run as one user, so the grant is for the shell as a whole.
 pub mod standing {
     use alloc::{format, string::String};
-    pub const DIRECTORY: &str = ".oscar";
-    pub const PATH: &str = ".oscar/permissions";
-    pub const MAX_BYTES: usize = 16 << 10;
     pub fn allows(text: &str, reach: &str) -> bool {
         text.lines().any(|line| line.split_whitespace().eq(["shell", reach, "allow"]))
     }

@@ -48,6 +48,9 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
     if path == "/dev/bluetooth" {
         return fs::granted(p, "bluetooth", flags);
     }
+    if path == "/dev/settings" {
+        return fs::granted(p, "settings", flags);
+    }
     // init's control, for root only: the open file is a connection to init's control thread.
     if path == "/dev/initctl" {
         return fs::initctl(p, flags);

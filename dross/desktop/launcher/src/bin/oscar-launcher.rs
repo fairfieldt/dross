@@ -32,7 +32,7 @@ use dross_rt::{
     shell_grant,
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
-        directory::{Client, ENDPOINT_RIGHTS},
+        directory::{self, Client, ENDPOINT_RIGHTS},
         schema::{PROTOCOL_BLUETOOTH_CONTROL, PROTOCOL_CAMERA, PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
     },
     sys,
@@ -68,11 +68,13 @@ fn reach_service(reach: &Reach) -> Option<(&'static str, &'static str, u32)> {
         Reach::Microphone => Some(MICROPHONE),
         Reach::Location => Some(LOCATION),
         Reach::Bluetooth => Some(BLUETOOTH),
+        Reach::Wifi => Some(WIFI),
+        Reach::Settings => Some(SETTINGS),
         Reach::Linux | Reach::Gpu | Reach::Audio => None,
     }
 }
 /// What a program started from a shell may ask the user for.
-const SHELL_REACHES: &[Reach] = &[Reach::Microphone, Reach::Bluetooth];
+const SHELL_REACHES: &[Reach] = &[Reach::Microphone, Reach::Bluetooth, Reach::Settings];
 
 /// What it takes to start one program.
 struct Entry {
@@ -96,6 +98,8 @@ const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
 const RESOLVE: (&str, &str, u32) = ("resolver", "net/resolve", dross_rt::protocol::schema::PROTOCOL_RESOLVER);
 const LOCATION: (&str, &str, u32) = ("location", "location/control", PROTOCOL_LOCATION_CONTROL);
 const BLUETOOTH: (&str, &str, u32) = ("bluetooth", "bluetooth/control", PROTOCOL_BLUETOOTH_CONTROL);
+const WIFI: (&str, &str, u32) = ("wifi", "wifi/control", dross_rt::protocol::schema::PROTOCOL_WIFI_CONTROL);
+const SETTINGS: (&str, &str, u32) = ("settings", "desktop/settings", dross_rt::protocol::schema::PROTOCOL_SETTINGS);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
 const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
 const ASSETS: (&str, &str, u32) = ("files", "assets", PROTOCOL_FILES);
@@ -125,8 +129,8 @@ const ENTRIES: &[Entry] = &[
     },
     Entry {
         command: "settings", module: "module/oscar-settings", name: m::settings,
-        size: (340, 420), environment: Environment::Native, gpu: false,
-        services: &[BLUETOOTH], helper: None, audio: false,
+        size: (720, 480), environment: Environment::Native, gpu: false,
+        services: &[BLUETOOTH, WIFI, SETTINGS], helper: None, audio: false,
         folder: None,
     },
     Entry {
@@ -572,6 +576,16 @@ impl Desktop<'_> {
         };
         for (name, service, protocol) in &entry.services {
             let until = Deadline::from_now(Duration::from_secs(35));
+            // settingsd restarts under the programs that change settings: they get a view of it alone, through which
+            // they connect again, as the tray does through its own.
+            if *service == SETTINGS.1 {
+                let rule = directory::Rule { name: String::from(SETTINGS.1), protocol: *protocol, rights: ENDPOINT_RIGHTS };
+                match broker.delegate(&[rule], until).ok().and_then(Client::into_endpoint) {
+                    Some(view) => boot = boot.handle(name, view.into_raw()),
+                    None => println!("launcher: no view of {service}"),
+                }
+                continue;
+            }
             let connection = match broker.connect(service, *protocol, ENDPOINT_RIGHTS, until) {
                 Ok(connection) => {
                     // Where it is, for what it starts on the Linux side, which goes by paths.
@@ -596,7 +610,9 @@ impl Desktop<'_> {
                     if (*protocol == PROTOCOL_FILES && *service != ASSETS.1)
                         || *service == NETWORK.1
                         || *service == LOCATION.1
-                        || *service == BLUETOOTH.1 =>
+                        || *service == BLUETOOTH.1
+                        || *service == WIFI.1
+                        || *service == SETTINGS.1 =>
                 {
                     println!("launcher: {service}: {error:?}");
                     continue;
@@ -970,6 +986,12 @@ impl Desktop<'_> {
             "VK_DRIVER_FILES",
             "EGL_PLATFORM",
             "DRI_PRIME",
+            // What Settings' About page shows: the image's build time and commit, and the machine's model and chip
+            // where the platform reports them.
+            "image-time",
+            "image-commit",
+            "board",
+            "chip",
         ] {
             if let Some(value) = self.b.value(name).filter(|_| graphics.inherits(name)) {
                 boot = boot.value(name, value);
@@ -1635,28 +1657,20 @@ impl Desktop<'_> {
         let until = Deadline::from_now(Duration::from_secs(10));
         self.services.as_mut()?.connect(service, protocol, ENDPOINT_RIGHTS, until).ok().map(|connection| connection.endpoint)
     }
-    fn settings_files(&mut self) -> Option<Directory> {
+    /// settingsd, which keeps the standing grants with the desktop's other settings.
+    fn settings(&mut self) -> Option<oscar_settingsd::client::Client> {
         let until = Deadline::from_now(Duration::from_secs(5));
-        let connection = self.services.as_mut()?.connect(FILES.1, PROTOCOL_FILES, ENDPOINT_RIGHTS, until).ok()?;
-        Directory::new(connection.endpoint).ok()
+        let connection = self.services.as_mut()?.connect(SETTINGS.1, SETTINGS.2, ENDPOINT_RIGHTS, until).ok()?;
+        Some(oscar_settingsd::client::Client::new(connection.endpoint))
     }
-    /// The user's standing grants file, if there is one.
+    /// The user's standing grants, a line each.
     fn permissions(&mut self) -> Option<String> {
-        let until = || Deadline::from_now(Duration::from_secs(5));
-        let mut files = self.settings_files()?;
-        let bytes = files.open(shell_grant::standing::PATH, open_flags::READ, until()).and_then(|mut file| file.read_to_end(shell_grant::standing::MAX_BYTES, until())).ok()?;
-        String::from_utf8(bytes).ok()
+        let lines = self.settings()?.grants(Deadline::from_now(Duration::from_secs(5))).ok()?;
+        Some(lines.join("\n"))
     }
     fn remember(&mut self, reach: &str) {
-        let until = || Deadline::from_now(Duration::from_secs(5));
-        let text = shell_grant::standing::allow(&self.permissions().unwrap_or_default(), reach);
-        let saved = self.settings_files().is_some_and(|mut files| {
-            let _ = files.create_directory(shell_grant::standing::DIRECTORY, until());
-            files
-                .open(shell_grant::standing::PATH, open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE, until())
-                .and_then(|mut file| file.write_all(0, text.as_bytes(), until()).and_then(|()| file.sync(until())))
-                .is_ok()
-        });
+        let line = format!("shell {reach} allow");
+        let saved = self.settings().is_some_and(|mut settings| settings.grant(&line, Deadline::from_now(Duration::from_secs(5))).is_ok());
         if !saved {
             println!("launcher: the standing grant for {reach} wasn't saved; it will be asked again");
         }

@@ -6,7 +6,8 @@ use alloc::{vec, vec::Vec};
 /// thing in it, so labels and fields line up without anyone saying how wide they are. A column with
 /// a flexible child shares the room left over, and that child fills its cell. Each row shares a text
 /// baseline. It mirrors in right-to-left locales. What's hidden with `Ui::set_visible` takes no cell, so
-/// to hide a row, hide all of it.
+/// to hide a row, hide all of it. In one column, as a narrow window has a form's labels above their controls, what
+/// has nothing to show (the empty label of a control that names itself) takes no row either.
 pub struct Grid {
     columns: usize,
     gap: Option<u32>,
@@ -49,8 +50,26 @@ impl Grid {
         self.padding = padding;
         self
     }
+    /// Lays the children out across this many columns from now on: one puts a form's labels above their controls.
+    pub fn set_columns(&mut self, cx: &mut Cx, columns: usize) {
+        if self.columns != columns.max(1) {
+            self.columns = columns.max(1);
+            cx.relayout();
+        }
+    }
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+    /// The children that take a cell.
+    fn cells(&self, cx: &mut Cx) -> Vec<u32> {
+        let mut children = cx.shown_children();
+        if self.columns == 1 {
+            children.retain(|child| cx.measure_child(*child, Proposal::default()).width > 0);
+        }
+        children
+    }
     fn plan(&self, cx: &mut Cx, width: Option<u32>) -> Plan {
-        let children = cx.shown_children();
+        let children = self.cells(cx);
         let gap = self.gap.unwrap_or(cx.theme().gap);
         let count = self.columns.min(children.len().max(1));
         let mut columns = vec![0u32; count];
@@ -110,7 +129,10 @@ impl Widget for Grid {
         }
     }
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
-        let children = cx.shown_children();
+        for child in cx.shown_children() {
+            cx.place_child(child, Rect::new(0, 0, 0, 0));
+        }
+        let children = self.cells(cx);
         let plan = self.plan(cx, Some(size.width));
         let rtl = cx.direction() == Dir::Rtl;
         let mut top = self.padding as i32;
