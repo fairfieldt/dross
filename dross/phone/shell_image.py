@@ -83,16 +83,14 @@ USB = ['%ufs-domain=phone-modemd', '@resource/qcom-ufs-power=resource/qcom-ufs-p
 # bluetooth partition image, the same on both phones' images.
 BT_FIRMWARE = {'crbtfw21': ('image/crbtfw21.tlv', 217676, 'd2d072cfe6f5f7e0f767d4b16125636384362584d99df1f8b0d88c6ad7f54862'),
                'crnv21': ('image/crnv21.bin', 4619, '12b6244bc3819272c94db4d14beb39edd00b4221638389b9f7da5d902dcb0d1b')}
-# phone-modemd, the modem owner: the UFS lease and domain, the RMTFS, MSS and WLFW grants and the board data, as
-# dwc3d's modem-partition check takes them. The MBA, modem and wlanmdsp come from the phone's own modem partition.
-MODEM = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-regs=resource/qcom-ufs-regs',
-         '@resource/qcom-ufs-dma=resource/qcom-ufs-dma', '%qcom-ufs-dma-group=$qcom-ufs-dma-group',
-         '%qcom-ufs-dma-granule=$qcom-ufs-dma-granule',
-         '@resource/qcom-rmtfs-publisher=resource/qcom-rmtfs-publisher',
-         '%qcom-rmtfs-publisher-schema=$qcom-rmtfs-publisher-schema',
-         '%qcom-rmtfs-snapshot-bytes=$qcom-rmtfs-snapshot-bytes', '@resource/qcom-mss-power=resource/qcom-mss-power',
-         '@resource/qcom-mss-start=resource/qcom-mss-start',
-         '@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery', '@module/bdwlan=firmware/bdwlan']
+# phone-modemd, the UFS owner: the UFS lease and domain, and the modem-start authority the kernel's seal of the modem's
+# firmware takes; it reads the modem's files for modemd.
+UFS_OWNER = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-regs=resource/qcom-ufs-regs',
+             '@resource/qcom-ufs-dma=resource/qcom-ufs-dma', '%qcom-ufs-dma-group=$qcom-ufs-dma-group',
+             '%qcom-ufs-dma-granule=$qcom-ufs-dma-granule', '@resource/qcom-mss-start=resource/qcom-mss-start']
+# modemd, the modem service: the MSS power, its SecureFirmware session and the IPC grant (doorbell, SMEM).
+MODEM = ['@resource/qcom-mss-power=resource/qcom-mss-power', '@resource/qcom-mss-firmware=resource/qcom-mss-firmware',
+         '@resource/qcom-ipc-modem=resource/qcom-ipc-modem']
 # The disk's block device: phone-modemd serves the `userdata` partition (user/phone-modemd/src/storage.rs) as the
 # broker service block/userdata, and fsd connects to it through a view of its own, so a restarted fsd (or one shipped
 # anew) connects again.
@@ -118,7 +116,7 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
         until = probe_ms + TAIL_MS
         usb, session_ms = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms
         end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot']
-    values = {'modem': ' '.join(MODEM), 'disk_fresh': ' %disk-fresh=1' if fresh_disk else '', 'usb': ' '.join(USB) + ' ' + usb,
+    values = {'modem': ' '.join(MODEM), 'ufs_owner': ' '.join(UFS_OWNER), 'disk_fresh': ' %disk-fresh=1' if fresh_disk else '', 'usb': ' '.join(USB) + ' ' + usb,
               'session_ms': session_ms, 'keys': ' '.join(f'@{name}={name}' for name in KEYS),
               'battery': ' '.join(f'@{name}={name}' for name in BATTERY), 'end': end,
               'cutout': f'{cutout[0]}x{cutout[1]}', 'keyboard_width': width // SCALE, 'keyboard_height': height // SCALE,
@@ -220,6 +218,7 @@ def main():
         import stage_unix
         stage_unix.stage(unix, out)
         run([*cargo, '-p', 'phone-modemd', '--features', 'native', '--bin', 'phone-modemd', '--target-dir', str(user)])
+        run([*cargo, '-p', 'modemd', '--features', 'native', '--bin', 'modemd', '--target-dir', str(user)])
         run([sys.executable, str(REPO / 'driver/wcn3990/tools/pack-board-data.py'), '--source', str(a.board_dir.resolve()),
              '--out', str(out / 'bdwlan.bundle')])
         desktop = out / 'cargo-desktop'
@@ -250,6 +249,7 @@ def main():
                    *([module(out / 'cargo-btd/aarch64-unknown-none/release/phone-btd', 'btd'),
                       *[f'{name}={out / name}' for name in BT_FIRMWARE]] if a.bluetooth else []),
                    module(user / 'aarch64-unknown-none/release/phone-modemd', 'phone-modemd'),
+                   module(user / 'aarch64-unknown-none/release/modemd', 'modemd'),
                    f'bdwlan={out / "bdwlan.bundle"}',
                    *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
                    *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
@@ -261,7 +261,7 @@ def main():
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
-             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-modemd.elf', 'bdwlan.bundle', 'phone-buttonsd.elf', 'phone-vibrad.elf',
+             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-modemd.elf', 'modemd.elf', 'bdwlan.bundle', 'phone-buttonsd.elf', 'phone-vibrad.elf',
              'tcp6-relay.elf', 'fsd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
              *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else [])]
     result = {

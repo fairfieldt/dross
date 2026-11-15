@@ -53,6 +53,15 @@ impl Host {
         Ok(host)
     }
 
+    /// The remote's state before our item exists: the baseline a fresh run's `Receiver` is built on, taken
+    /// before the remote is reset. None when the remote never published (a first boot).
+    pub fn baseline(window: &impl Window, part: Partition, remote_id: u16, epoch: u64) -> Result<Option<Snapshot>> {
+        let Some(item) = window::item(window, part, remote_id).map_err(|_| Error::Uncertain)? else { return Ok(None) };
+        item_ok(window, item, false)?;
+        let pointer = window.pointer(item.offset, ITEM_BYTES, false).map_err(|_| Error::Range)?;
+        // SAFETY: mapped readable for the window's life; the remote is the only writer.
+        unsafe { Remote::new(pointer, ITEM_BYTES, &(), epoch) }?.snapshot()
+    }
     pub fn out(&self) -> Item {
         self.out
     }

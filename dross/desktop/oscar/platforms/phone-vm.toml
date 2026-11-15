@@ -16,7 +16,7 @@ channels = ["channel seat", "channel locadmin", "channel disk", "channel btadmin
 broker = "@locadmin=admin/location @btadmin=admin/bluetooth"
 rules = "location/control:location bluetooth/control:bluetooth"
 drivers = [
-    "native phone-modemd @locadmin=services %backend=fake",
+    "service modemd @locadmin=services %backend=fake",
     "native bluetooth-fake @btadmin=services",
     # A disk in memory, which fsd formats.
     "native ramdiskd @disk=disk %megabytes=96",

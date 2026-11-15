@@ -78,6 +78,44 @@ pub struct Discovery {
     observed: Observed,
 }
 impl Discovery {
+    /// The link's state for the owner's next run, between frames only: nothing queued to publish.
+    pub fn save(&self, w: &mut crate::save::Writer) -> Result<()> {
+        if !self.frames.is_empty() || !self.packets.is_empty() || matches!(self.state, State::Cold | State::Uncertain) {
+            return Err(Error::Busy);
+        }
+        self.endpoint.save(w)?;
+        self.router.save(w)?;
+        w.option(self.bound, |w, s| {
+            w.u32(s.service).u32(s.instance).u32(s.address.node).u32(s.address.port);
+        })
+        .bool(self.notified)
+        .bool(self.hello)
+        .u8(match self.state { State::Negotiating => 0, State::Looking => 1, _ => 2 });
+        Ok(())
+    }
+    pub fn load(r: &mut crate::save::Reader<'_>) -> Result<Self> {
+        let endpoint = Endpoint::load(r)?;
+        let router = Router::load(r)?;
+        let bound = r.option(|r| {
+            Ok(Server { service: r.u32()?, instance: r.u32()?, address: Address { node: r.u32()?, port: r.u32()? } })
+        })?;
+        let notified = r.bool()?;
+        let hello = r.bool()?;
+        let state = match r.u8()? {
+            0 => State::Negotiating,
+            1 => State::Looking,
+            2 => State::Found,
+            _ => return Err(Error::Malformed),
+        };
+        let mut d = Self::new()?;
+        d.endpoint = endpoint;
+        d.router = router;
+        d.bound = bound;
+        d.notified = notified;
+        d.hello = hello;
+        d.state = state;
+        Ok(d)
+    }
     pub fn new() -> Result<Self> {
         Ok(Self {
             endpoint: Endpoint::new(1)?,

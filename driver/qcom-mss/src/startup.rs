@@ -203,6 +203,19 @@ impl<B: Backend> Startup<B> {
         }
         Ok(&mut self.backend)
     }
+    /// A running start-up's backend, for the owner that serves the modem from now on (and hands it to its next
+    /// run). The firmware copy is let go: the modem has authenticated it and no later step reads it.
+    pub fn into_backend(mut self) -> core::result::Result<B, Self> {
+        if self.phase != Phase::Running {
+            return Err(self);
+        }
+        // SAFETY: taken once; `self` is forgotten below, so its Drop never sees the moved backend.
+        let backend = unsafe { ManuallyDrop::take(&mut self.backend) };
+        // SAFETY: as above; Running means authentication finished, so nothing reads the firmware again.
+        unsafe { ManuallyDrop::drop(&mut self.firmware) };
+        core::mem::forget(self);
+        Ok(backend)
+    }
     pub fn complete_running(&mut self) -> Result<()> {
         if self.phase != Phase::Running {
             return Err(Error::State);

@@ -19,6 +19,7 @@ pub mod glink_edge;
 pub mod qmi;
 pub mod qrtr;
 pub mod router;
+pub mod save;
 pub mod smem;
 pub mod smem_owner;
 pub mod smp2p;

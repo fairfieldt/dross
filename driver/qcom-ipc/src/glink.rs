@@ -163,6 +163,65 @@ pub struct Endpoint {
     foreign_commands: u32,
 }
 impl Endpoint {
+    /// An open channel's state, for the link owner's next run. Refused (Busy) while a packet is half received:
+    /// the owner stops only between packets.
+    pub fn save(&self, w: &mut crate::save::Writer) -> Result<()> {
+        if self.state != State::Open || self.local_intents.iter().any(|i| i.remaining.is_some() || !i.data.is_empty()) {
+            return Err(Error::Busy);
+        }
+        w.u8(match self.profile { Profile::Ipcrtr => 0, Profile::AprAudio => 1 })
+            .u32(self.features)
+            .bool(self.version_acked)
+            .u16(self.local)
+            .option(self.remote, |w, r| {
+                w.u16(r);
+            })
+            .bool(self.open_acked)
+            .u32(self.next_intent)
+            .bool(self.intent_requested)
+            .u32(self.ignored_intents)
+            .u32(self.foreign_commands);
+        w.u32(self.local_intents.len() as u32);
+        for i in &self.local_intents {
+            w.u32(i.id).u64(i.size as u64).bool(i.reusable);
+        }
+        w.u32(self.remote_intents.len() as u32);
+        for i in &self.remote_intents {
+            w.u32(i.id).u64(i.size as u64).bool(i.in_use);
+        }
+        Ok(())
+    }
+    /// The channel `save` wrote, open as it was.
+    pub fn load(r: &mut crate::save::Reader<'_>) -> Result<Self> {
+        let profile = match r.u8()? {
+            0 => Profile::Ipcrtr,
+            1 => Profile::AprAudio,
+            _ => return Err(Error::Malformed),
+        };
+        let mut e = Self::with_profile(1, profile)?;
+        e.state = State::Open;
+        e.features = r.u32()?;
+        e.version_acked = r.bool()?;
+        e.local = r.u16()?;
+        e.remote = r.option(|r| r.u16())?;
+        e.open_acked = r.bool()?;
+        e.next_intent = r.u32()?;
+        e.intent_requested = r.bool()?;
+        e.ignored_intents = r.u32()?;
+        e.foreign_commands = r.u32()?;
+        if e.local == 0 || e.remote.is_none() {
+            return Err(Error::Malformed);
+        }
+        for _ in 0..r.count(64)? {
+            let (id, size, reusable) = (r.u32()?, r.usize()?, r.bool()?);
+            e.local_intents.push(LocalIntent { id, size, reusable, data: Vec::new(), remaining: None });
+        }
+        for _ in 0..r.count(64)? {
+            let (id, size, in_use) = (r.u32()?, r.usize()?, r.bool()?);
+            e.remote_intents.push(RemoteIntent { id, size, in_use });
+        }
+        Ok(e)
+    }
     /// Only construct after the platform proves ownership of a fresh SMEM edge epoch.
     pub fn new(local_channel: u16) -> Result<Self> {
         Self::with_profile(local_channel, Profile::Ipcrtr)

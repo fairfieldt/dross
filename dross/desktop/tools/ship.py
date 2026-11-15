@@ -117,6 +117,8 @@ DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': de
 # in dross/) don't build them: the manifest and extra arguments.
 SERVICES = {
     'virtiod': (dross / 'Cargo.toml', ('--features', 'native')),
+    # The phone's modem service: `ship.py --restart modemd` hands the running modem to the new build.
+    'modemd': (dross / 'Cargo.toml', ('--features', 'native')),
     'apple-pinctrl': (dross / 'user/apple-pinctrl/Cargo.toml', ('--features', 'native')),
     'apple-audio': (dross / 'Cargo.toml', ('--features', 'native,feedback-native')),
     'oscar-tray': (desktop / 'Cargo.toml', ('--features', 'native')),

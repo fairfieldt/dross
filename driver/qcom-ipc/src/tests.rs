@@ -354,3 +354,53 @@ fn volatile_smp2p_scopes_publish_version_last_and_never_write_remote() {
     assert_eq!(bytes.0, before);
 }
 }
+
+#[test]
+fn an_open_glink_channel_survives_save_and_load() {
+    let ep = glink_opened();
+    let mut w = crate::save::Writer::new();
+    ep.save(&mut w).unwrap();
+    let saved = w.finish();
+    let mut r = crate::save::Reader::new(&saved);
+    let mut again = crate::glink::Endpoint::load(&mut r).unwrap();
+    assert!(r.done());
+    assert_eq!(again.state(), crate::glink::State::Open);
+    // A packet on an intent the first run advertised arrives on the second.
+    let out = again.receive(&glink_data(9, 1, &packet(b"abc"), 0)).unwrap();
+    assert!(matches!(out.event, crate::glink::Event::Packet(_)));
+    assert!(crate::glink::Endpoint::load(&mut crate::save::Reader::new(&saved[..saved.len() - 1])).is_err());
+    let fresh = crate::glink::Endpoint::new(1).unwrap();
+    assert_eq!(fresh.save(&mut crate::save::Writer::new()), Err(Error::Busy), "only an open channel is carried");
+}
+
+#[test]
+fn a_router_keeps_its_ports_across_save_and_load() {
+    let mut router = crate::router::Router::new(1).unwrap();
+    let port = router.open(16).unwrap();
+    let mut w = crate::save::Writer::new();
+    router.save(&mut w).unwrap();
+    let saved = w.finish();
+    let mut r = crate::save::Reader::new(&saved);
+    let mut again = crate::router::Router::load(&mut r).unwrap();
+    assert!(r.done());
+    assert_eq!(again.port(port).map(|p| p.service), Some(16));
+    assert_eq!(again.open(16).unwrap(), port + 1, "port numbers continue, never reused");
+}
+
+#[test]
+fn a_qualified_smp2p_receiver_resumes_and_an_unqualified_one_is_not_saved() {
+    use crate::smp2p::*;
+    let ready = Snapshot { features: 1, flags: 0, valid_entries: 1, slave_kernel: Some(6) };
+    // SAFETY: test receivers.
+    let mut receiver = unsafe { Receiver::before_boot(7, None) }.unwrap();
+    let fresh = unsafe { Receiver::before_boot(7, Some(ready)) }.unwrap();
+    assert_eq!(fresh.save(), None);
+    receiver.observe(7, Some(ready), 0).unwrap();
+    let saved = receiver.save().unwrap();
+    let mut again = unsafe { Receiver::resume(saved) }.unwrap();
+    assert!(again.qualified_ready());
+    let e = again.observe(7, Some(ready), 0).unwrap();
+    assert_eq!(e.rising, 0, "no edge is replayed");
+    let fatal = Snapshot { slave_kernel: Some(7), ..ready };
+    assert_eq!(again.observe(7, Some(fatal), 0).unwrap().rising, 1);
+}

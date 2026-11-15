@@ -327,4 +327,6 @@ fn prepared_epoch_skips_already_completed_reset_and_requires_real_auth_ready() {
     s.signal(7, Event::Ready).unwrap();
     reach(&mut s, Phase::Running, &mut now);
     s.complete_running().unwrap();
+    // The owner then keeps the backend alone (the modem service's link and handoff).
+    assert!(s.into_backend().is_ok());
 }

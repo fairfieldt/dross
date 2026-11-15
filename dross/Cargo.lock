@@ -645,6 +645,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "modemd"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-location-control",
+ "qcom-ipc",
+ "qcom-loc",
+ "qcom-mdt",
+ "qcom-mss",
+ "qcom-rmtfs",
+ "wcn3990",
+]
+
+[[package]]
 name = "noto-sans-mono-bitmap"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -744,10 +759,8 @@ name = "phone-modemd"
 version = "0.1.0"
 dependencies = [
  "dross-rt",
- "oscar-location-control",
- "qcom-loc",
+ "modemd",
  "ufsd",
- "wcn3990",
 ]
 
 [[package]]

@@ -56,8 +56,8 @@ def build():
     # The Unix server and the filesystem server, as aarch64/build.sh builds them for the desktop.
     subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'dross-unixd', '-p', 'fsd',
                     '--bin', 'unixd', '--bin', 'fsd'], cwd=ROOT, check=True)
-    subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'phone-modemd',
-                    '--features', 'native', '--bin', 'phone-modemd'], cwd=ROOT, check=True)
+    subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'modemd',
+                    '--features', 'native', '--bin', 'modemd'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release',
                     '--target', 'aarch64-unknown-none', '-p', 'oscar-desktop-native', '-p', 'oscar-launcher',
                     '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '-p', 'oscar-settingsd', '--features',
@@ -491,7 +491,7 @@ def main():
         if not (UNIX / 'src/busybox-1.37.0/busybox_unstripped').is_file():
             parser.error('the Unix side is not built in this checkout: run python3 dross/unix/build.py --arch aarch64')
         pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'), ('serviced', NATIVE / 'serviced'),
-                      ('phone-modemd', NATIVE / 'phone-modemd'), ('unixd', NATIVE / 'unixd'), ('fsd', NATIVE / 'fsd'),
+                      ('modemd', NATIVE / 'modemd'), ('unixd', NATIVE / 'unixd'), ('fsd', NATIVE / 'fsd'),
                       ('ramdiskd', NATIVE / 'ramdiskd'), ('bluetooth-fake', NATIVE / 'bluetooth-fake'), ('rootfs.tar', root_archive(work, args.check)),
                       # The graph's network, which waits for a cable this machine doesn't have.
                       ('unix-netd', UNIX / 'esp/modules/unix-netd'),

@@ -153,6 +153,31 @@ impl Receiver {
             poisoned: false,
         })
     }
+    /// A qualified receiver's state, for the owner's next run; `resume` takes it back.
+    pub fn save(&self) -> Option<[u64; 4]> {
+        (self.qualified && !self.poisoned && !self.unpublished)
+            .then(|| [self.epoch, self.last as u64, self.valid as u64 | (self.ack as u64) << 32, self.flags as u64])
+    }
+    /// # Safety
+    /// `saved` is what `save` returned in an earlier run of the same owner, on the same remote run (epoch): the
+    /// receiver was qualified then and the remote hasn't been reset since.
+    pub unsafe fn resume(saved: [u64; 4]) -> Result<Self> {
+        let [epoch, last, valid, flags] = saved;
+        if epoch == 0 || last > u32::MAX as u64 || flags > u32::MAX as u64 || (valid & 0xffff_ffff) > 16 || valid >> 33 != 0 {
+            return Err(Error::Range);
+        }
+        Ok(Self {
+            epoch,
+            baseline: None,
+            qualified: true,
+            unpublished: false,
+            last: last as u32,
+            valid: valid as u16,
+            flags: flags as u32,
+            ack: valid >> 32 != 0,
+            poisoned: false,
+        })
+    }
     /// Current decoded peer state, qualified by this receiver's real reset epoch.
     /// This alone grants no authentication/power/transport authority.
     pub fn qualified_ready(&self)->bool{self.qualified && !self.poisoned && self.last&3==2}

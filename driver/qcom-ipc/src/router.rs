@@ -199,6 +199,63 @@ pub struct Router {
 }
 
 impl Router {
+    /// The router's state for the owner's next run: the peer, its announced servers and the client ports (their
+    /// queues are not carried: a client of a new run starts again, `qcom_ipc::client`'s HELLO). Counters restart.
+    pub fn save(&self, w: &mut crate::save::Writer) -> Result<()> {
+        if self.faulted {
+            return Err(Error::Uncertain);
+        }
+        w.u32(self.local)
+            .u8(match self.link { Link::Silent => 0, Link::Live => 1, Link::Stale => 2 })
+            .option(self.node, |w, n| {
+                w.u32(n);
+            })
+            .u32(self.next_port)
+            .bool(self.hello);
+        w.u32(self.servers.len() as u32);
+        for a in &self.servers {
+            w.u32(a.service).u32(a.instance).u32(a.node).u32(a.port);
+        }
+        w.u32(self.ports.len() as u32);
+        for p in &self.ports {
+            w.u32(p.number).u32(p.service).option(p.peer, |w, a| {
+                w.u32(a.node).u32(a.port);
+            });
+        }
+        Ok(())
+    }
+    pub fn load(r: &mut crate::save::Reader<'_>) -> Result<Self> {
+        let mut router = Self::new(r.u32()?)?;
+        router.link = match r.u8()? {
+            0 => Link::Silent,
+            1 => Link::Live,
+            2 => Link::Stale,
+            _ => return Err(Error::Malformed),
+        };
+        router.node = r.option(|r| r.u32())?;
+        router.next_port = r.u32()?;
+        router.hello = r.bool()?;
+        for _ in 0..r.count(SERVER_LIMIT)? {
+            router.servers.push(Announcement { service: r.u32()?, instance: r.u32()?, node: r.u32()?, port: r.u32()? });
+        }
+        for _ in 0..r.count(CLIENT_PORTS)? {
+            let (number, service) = (r.u32()?, r.u32()?);
+            let peer = r.option(|r| Ok(Address { node: r.u32()?, port: r.u32()? }))?;
+            router.ports.push(Port {
+                number,
+                service,
+                peer,
+                queue: VecDeque::new(),
+                outstanding: None,
+                dropped_indications: 0,
+                refused: 0,
+                mismatched: 0,
+                sent: 0,
+                received: 0,
+            });
+        }
+        Ok(router)
+    }
     pub fn new(local_node: u32) -> Result<Self> {
         if local_node == 0 || local_node == BROADCAST_NODE {
             return Err(Error::Range);

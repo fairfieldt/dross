@@ -7,7 +7,7 @@ pub mod handshake;
 pub mod board_data;
 
 // The transport is qcom-ipc's; these paths stay so the WLAN code and its users keep their names.
-pub use qcom_ipc::{Error, Result, fifo, glink, glink_edge, qmi, qrtr, router, smem, smem_owner, transport};
+pub use qcom_ipc::{Error, Result, fifo, glink, glink_edge, qmi, qrtr, router, save, smem, smem_owner, transport};
 #[allow(unused_imports)]
 use qcom_ipc::{le16, le32, le64};
 

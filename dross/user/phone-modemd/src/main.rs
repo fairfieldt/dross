@@ -1,14 +1,10 @@
-//! phone-modemd: the SDM845 modem owner and the `location/control` service.
+//! phone-modemd: the phone's UFS owner. It serves Dross's own disk, LUN 0's `userdata` partition (src/storage.rs),
+//! marks the bootloader's slot successful once the boot is good, and reads the modem's files for modemd
+//! (src/files.rs), which boots and serves the modem and runs `location/control`.
 //!
-//! Bootstrap: `services` (a broker admin connection) to register on; the grants
-//! `ufsd::rfsa::Inputs` takes plus the UFS power, registers and DMA grants and
-//! values, and the board data module firmware/bdwlan. The MBA, modem and
-//! wlanmdsp are read from the active slot's modem partition and sealed, unless
-//! the image carries them as boot modules (test images). `%backend=fake` serves the scripted fake instead, needing only
-//! `services`, so the GPS app can be run where there is no modem.
-//!
-//! With `disk` (fsd's `block`), it also serves Dross's own disk, LUN 0's `dross` partition (src/storage.rs): this
-//! process owns UFS, and the modem's start-up borrows the controller from the disk.
+//! Bootstrap: the UFS power, registers and DMA grants and values; `disk-services` (the broker, block/userdata) or
+//! `disk` (a fixed channel); `bootgood` and `%boot-slot`; `modem-files`, modemd's channel, with
+//! `resource/qcom-mss-start` (the kernel's seal of the modem's firmware takes it).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -17,72 +13,48 @@ dross_rt::main!(main);
 
 #[cfg(target_arch = "aarch64")]
 fn main(handle: Handle) -> i32 {
-    use dross_rt::{bootstrap::Bootstrap, deadline::Duration, owned::OwnedHandle, sys, thread};
-    use oscar_location_control::{fake::Fake, server::Server, service::Controller};
-    use phone_modemd::{modem::Modem, storage};
+    use dross_rt::{bootstrap::Bootstrap, deadline::Duration, owned::OwnedHandle, thread};
+    use phone_modemd::{files, storage};
     let Ok(boot) = Bootstrap::read(handle) else { return 1 };
-    let services = boot.handle("services");
-    let fake = boot.value("backend") == Some("fake");
     // The UFS lease and Apps/UFS domain before anything that can wait or fail: the USB console's bank goes beside
-    // that domain, and dwc3d waits for it only a few seconds. Should the service not come up, the process stays,
-    // and the domain with it.
-    let ufs = if fake { None } else { storage::take(&boot) };
-    // The disk: through the broker as block/userdata (`disk-services`, an admin connection), so a restarted fsd
-    // connects again; or on a fixed init channel (`disk`), which serves only the first fsd.
-    if let Some((_, owner)) = &ufs {
-        if let Some(admin) = boot.handle("disk-services") {
-            // SAFETY: the bootstrap handed this process the handle; nothing else owns it.
-            storage::provide(owner.clone(), unsafe { OwnedHandle::from_raw(admin) });
-        } else if let Some(disk) = boot.handle("disk") {
-            storage::serve(owner.clone(), disk);
-        }
-    }
-    // The boot slot marked successful once init says the boot is good (`@bootgood`, and the bootloader's slot as
-    // `%boot-slot`), as Android's boot control HAL does: the bootloader stops counting the slot's retries down.
-    if let Some((_, owner)) = &ufs {
-        match (boot.handle("bootgood"), boot.value("boot-slot")) {
-            (Some(channel), Some("a")) => { let _ = storage::mark_when_good(owner.clone(), channel, 'a'); }
-            (Some(channel), Some("b")) => { let _ = storage::mark_when_good(owner.clone(), channel, 'b'); }
-            (Some(_), slot) => println!("modemd: boot slot {slot:?} unknown; it won't be marked successful"),
-            (None, _) => {}
-        }
-    }
-    let modem = (!fake).then(|| Modem::new(boot, ufs));
-    let keep = || -> ! {
-        println!("modemd: location unavailable; the process stays for the USB console's sake");
+    // that domain, and dwc3d waits for it only a few seconds. Should the disk not come up, the process stays, and
+    // the domain with it.
+    let Some((_, owner)) = storage::take(&boot) else {
+        println!("phone-modemd: no UFS; the process stays for the USB console's sake");
         loop {
             thread::sleep(Duration::from_secs(60));
         }
     };
-    let Some(services) = services else {
-        println!("modemd: no services grant");
-        return if fake { 1 } else { keep() };
-    };
-    // SAFETY: the bootstrap handed this process the handle; nothing else owns it.
-    let Ok(mut server) = Server::register(unsafe { OwnedHandle::from_raw(services) }) else {
-        println!("modemd: location/control not registered");
-        return if fake { 1 } else { keep() };
-    };
-    let Some(modem) = modem else {
-        println!("modemd: serving the fake location backend");
-        let mut controller = Controller::new(Fake::new(8_000_000_000, Some(40_000_000_000)));
-        loop {
-            server.poll(&mut controller);
-            thread::sleep(Duration::from_nanos(20_000_000));
+    // The disk: through the broker as block/userdata (`disk-services`, an admin connection), so a restarted fsd
+    // connects again; or on a fixed init channel (`disk`), which serves only the first fsd.
+    if let Some(admin) = boot.handle("disk-services") {
+        // SAFETY: the bootstrap handed this process the handle; nothing else owns it.
+        storage::provide(owner.clone(), unsafe { OwnedHandle::from_raw(admin) });
+    } else if let Some(disk) = boot.handle("disk") {
+        storage::serve(owner.clone(), disk);
+    }
+    // The boot slot marked successful once init says the boot is good (`@bootgood`, and the bootloader's slot as
+    // `%boot-slot`), as Android's boot control HAL does: the bootloader stops counting the slot's retries down.
+    match (boot.handle("bootgood"), boot.value("boot-slot")) {
+        (Some(channel), Some("a")) => {
+            let _ = storage::mark_when_good(owner.clone(), channel, 'a');
         }
-    };
-    let mut controller = Controller::new(modem);
+        (Some(channel), Some("b")) => {
+            let _ = storage::mark_when_good(owner.clone(), channel, 'b');
+        }
+        (Some(_), slot) => println!("phone-modemd: boot slot {slot:?} unknown; it won't be marked successful"),
+        (None, _) => {}
+    }
+    if let Some(channel) = boot.handle("modem-files") {
+        files::serve(owner, channel, files::Grants::from(&boot));
+    }
     loop {
-        server.poll(&mut controller);
-        let busy = controller.backend().pump(sys::clock());
-        // While a session runs or the modem starts, step about every 25 ms; an idle
-        // modem still has its file requests answered ten times a second.
-        thread::sleep(Duration::from_nanos(if busy { 5_000_000 } else { 80_000_000 }));
+        thread::sleep(Duration::from_secs(60));
     }
 }
 
 #[cfg(not(target_arch = "aarch64"))]
 fn main(_: Handle) -> i32 {
-    println!("modemd: SDM845 only");
+    println!("phone-modemd: SDM845 only");
     1
 }

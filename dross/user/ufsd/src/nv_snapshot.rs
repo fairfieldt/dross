@@ -278,6 +278,32 @@ impl<H: Hardware, C: DmaMemory> NvSnapshot<H, C> {
         }
         result
     }
+    /// The modem service's files (5.3): after a complete capture, stop the probe and hand the four images over
+    /// as Memory handles (modemst1, modemst2, fsg, fsc; READ, MAP, TRANSFER, DUPLICATE), unzeroed, instead of
+    /// sealing them in the kernel. The caller sends them on and closes its handles.
+    #[cfg(all(feature = "native", target_arch = "aarch64"))]
+    pub fn publish(&mut self) -> core::result::Result<[dross_rt::Handle; 4], dross_rt::Error> {
+        use dross_abi::{Error as NativeError, rights};
+        use dross_rt::sys;
+        if self.state != State::Complete || self.staging.native.is_none() {
+            return Err(NativeError::AccessDenied);
+        }
+        self.inventory.finish().map_err(|_| NativeError::Busy)?;
+        self.inventory.0.control.write(0, &[0; super::CONTROL_BYTES]);
+        self.inventory.0.control.flush(0, super::CONTROL_BYTES);
+        let mut out = [dross_rt::Handle(0); 4];
+        for (i, image) in self.staging.native.as_ref().unwrap().iter().enumerate() {
+            out[i] = sys::dup(image.memory, rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE)?;
+        }
+        // The images now belong to whoever receives the handles: unmap ours without zeroing them.
+        for image in self.staging.native.take().unwrap() {
+            let _ = sys::vm_unmap(image.address, image.bytes as u64);
+            let _ = sys::close(image.memory);
+            core::mem::forget(image);
+        }
+        self.state = State::Stopped;
+        Ok(out)
+    }
     /// May stop a known metadata refusal, but never clears/retries uncertainty.
     /// No successful zero/release is reported until the actual lists are stopped.
     pub fn stop_and_zero(&mut self) -> Result<()> {

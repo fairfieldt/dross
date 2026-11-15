@@ -52,7 +52,9 @@ pub struct Segment {
     pub writable: bool,
 }
 
-/// SMEM as a few mapped segments.
+/// SMEM as a few mapped segments. A clone is another view of the same mappings (the SMP2P edge and the GLINK edge
+/// each keep one); every access is volatile, so views don't cache anything.
+#[derive(Clone)]
 pub struct Mapped {
     segments: Vec<Segment>,
 }
