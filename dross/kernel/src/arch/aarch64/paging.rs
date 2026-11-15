@@ -29,6 +29,8 @@ pub const UXN: u64 = 1 << 54;
 const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
 /// The lower half: 256 root entries of 512 GiB each.
 pub const USER_ROOT_ENTRIES: usize = 256;
+/// No kernel mapping among the user's root entries here (RV64 has one).
+pub const KERNEL_ROOT_ENTRY: Option<usize> = None;
 pub const ROOT_SHIFT: u32 = 39;
 pub const ROOT_LEVEL: u32 = 4;
 pub const FORK_SHARED: u64 = 1 << 63;
