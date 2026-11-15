@@ -17,11 +17,42 @@ pub fn syscall(frame: &mut Frame) -> u64 {
         return (-38i64) as u64;
     };
     let number = frame.original_syscall_number();
+    if let Some(result) = clock(&p, frame, number) {
+        return result;
+    }
     match forward(&p, &endpoint, frame, number, None) {
         Ok(result) => result,
         // Never execute the syscall a second time after a transport failure.
         Err(()) => (-5i64) as u64,
     }
+}
+/// Linux's clock_gettime of the clocks that are only the time (REALTIME, MONOTONIC and their RAW, COARSE and BOOTTIME
+/// forms), answered here as the server would: the kernel's clock, and for REALTIME the boot epoch it gave the server
+/// (`boot-epoch`). A Go program without a vDSO asks for the time on every scheduling decision and packet: 530k calls
+/// in 5 s of a tailnet receive, each a trip to unixd and back. None sends the call on, as do the CPU-time clocks.
+fn clock(p: &crate::process::Process, frame: &Frame, number: u64) -> Option<u64> {
+    #[cfg(target_arch = "x86_64")]
+    const CLOCK_GETTIME: u64 = 228;
+    #[cfg(not(target_arch = "x86_64"))]
+    const CLOCK_GETTIME: u64 = 113;
+    let [clock, at, ..] = frame.syscall_args();
+    if number != CLOCK_GETTIME {
+        return None;
+    }
+    let ns = match clock {
+        1 | 4 | 6 | 7 => crate::time::now_ns(),
+        0 | 5 => crate::time::now_ns().saturating_add(crate::time::boot_epoch().saturating_mul(1_000_000_000)),
+        _ => return None,
+    };
+    let mut timespec = [0u8; 16];
+    timespec[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+    timespec[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
+    // SAFETY: with_user checked the range is mapped writable while the lock is held. A page the server must bring in
+    // first goes to it.
+    p.aspace
+        .with_user(at, 16, true, |dst| unsafe { core::ptr::copy_nonoverlapping(timespec.as_ptr(), dst, 16) })
+        .ok()
+        .map(|()| 0)
 }
 fn forward(
     p: &Arc<crate::process::Process>,
