@@ -829,3 +829,51 @@ fn a_controller_that_is_not_running_hands_nothing_over() {
     // SAFETY: as above.
     assert!(unsafe { Controller::resume(hw, control, win, true, &words) }.is_none());
 }
+
+/// Two clients of one provider, as apple-ans serves /system and DROSSBOOT: each request answered by the shared block
+/// server in turn, the way a provider interleaves them, with a client using its window between its own requests.
+#[test]
+fn two_clients_of_one_controller_never_see_each_others_bytes() {
+    use crate::service::{View, shares_controller_window};
+    use dross_rt::protocol::block::{Server, Window};
+    let mut controller = apple_running();
+    let block = BLOCK;
+    let leak = |bytes: usize| -> &'static mut [u8] { std::boxed::Box::leak(vec![0u8; bytes].into_boxed_slice()) };
+    // Different bytes at three blocks, written straight through the controller.
+    let pattern = |seed: u8| -> Vec<u8> { (0..block).map(|at| (at as u8).wrapping_mul(7) ^ seed).collect() };
+    for (lba, seed) in [(10u64, 0xa1u8), (20, 0xb2)] {
+        window(&controller, block).copy_from_slice(&pattern(seed));
+        controller.write(lba, 1).unwrap();
+    }
+    let request = |op: u8, lba: u64| -> Vec<u8> {
+        let mut r = vec![op];
+        r.extend_from_slice(&lba.to_le_bytes());
+        r.extend_from_slice(&1u32.to_le_bytes());
+        r
+    };
+    // The first client's window: the controller's own only if the policy allows it for two clients.
+    let first: &'static mut [u8] = if shares_controller_window(2) {
+        // SAFETY: the controller's window, leaked for the test's life, as a provider shares it.
+        unsafe { core::slice::from_raw_parts_mut(controller.window().cpu, WINDOW) }
+    } else {
+        leak(WINDOW)
+    };
+    let first_at = first.as_mut_ptr();
+    let mut one = Server::of_run(Window { memory: dross_rt::Handle(0), bytes: first }, 1, true);
+    let mut two = Server::of_run(Window { memory: dross_rt::Handle(0), bytes: leak(WINDOW) }, 1, true);
+    let (mut view_one, mut view_two) = (View { writable: true, range: None, last_error: None },
+                                         View { writable: true, range: None, last_error: None });
+    let first_window = |len: usize| -> &'static [u8] { unsafe { core::slice::from_raw_parts(first_at, len) } };
+    // Client 1's read is answered; before it copies the data out, client 2's read is answered.
+    let _ = one.answer(&mut view_one.on(&mut controller), &request(1, 10));
+    let _ = two.answer(&mut view_two.on(&mut controller), &request(1, 20));
+    assert_eq!(first_window(block), &pattern(0xa1)[..], "client 1's read was overwritten by client 2's");
+    // Client 1 fills its window for a write; client 2's read is answered before client 1 sends the write.
+    let mine = pattern(0xc3);
+    // SAFETY: as above.
+    unsafe { core::slice::from_raw_parts_mut(first_at, block) }.copy_from_slice(&mine);
+    let _ = two.answer(&mut view_two.on(&mut controller), &request(1, 20));
+    let _ = one.answer(&mut view_one.on(&mut controller), &request(2, 30));
+    controller.read(30, 1).unwrap();
+    assert_eq!(window(&controller, block), &mine[..], "client 1 wrote client 2's bytes");
+}
