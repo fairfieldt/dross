@@ -180,6 +180,8 @@ ORDINAL FILE RELEASE_SHARED 10
 ORDINAL FILES REMOVE_TREE 9
 # The desktop's settings (desktop/settingsd/PROTOCOL.md): its own framing, so no ordinals here.
 PROTOCOL SETTINGS 0x54544553 1
+# The read-only resource service (desktop/resources): `RSRC`.
+PROTOCOL RESOURCES 0x43525352 1
 # Playback: audiod's version-2 `factory`, `stream` and `control` endpoints (user/audiod/src/stream.rs).
 # Its own 32-byte framing, not the Oscar header; major is the wire's version field. Version 1's PLAY is not registered.
 PROTOCOL AUDIO 0x4455414f 2
