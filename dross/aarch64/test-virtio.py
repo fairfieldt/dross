@@ -1093,8 +1093,10 @@ def recorder(work, accel):
 def shell_mic(work, accel):
     """A program started from a shell asks for the microphone (unix/probe/mic-level.c opens /dev/microphone): the
     launcher asks the user, and the program gets the microphone only by a yes. Four runs against the fake
-    microphone: Escape refuses; Allow Once gives levels; Always Allow gives levels and is remembered in the user's
-    files; the fourth run is not asked. Needs what `recorder` needs, without the Recorder."""
+    microphone: Escape refuses; Allow Once gives levels; Always Allow gives levels and is remembered by settingsd;
+    the fourth run is not asked. Then the `settings` command (unix/probe/settings.c, /dev/settings): asked once and
+    allowed always, it lists the keys, then sets one without asking, and a value out of range is refused. Needs what
+    `recorder` needs, without the Recorder, and oscar-settingsd."""
     socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
     socket_path.unlink(missing_ok=True)
     session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
@@ -1105,34 +1107,45 @@ def shell_mic(work, accel):
     subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/mic-level.c'), '-o', str(tool), '-lm'],
                    env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     tool.chmod(0o755)
+    command = home / 'settings'
+    subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/settings.c'), '-o', str(command)],
+                   env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    command.chmod(0o755)
+    settings_runs = ['/disk/settings', '/disk/settings clock 12', '/disk/settings key-repeat-delay 5']
     (home / 'run.sh').write_text(''.join(
         f'echo shellmic: asking {n}\n/disk/mic-level 1 > /disk/out{n} 2>&1\necho shellmic: {n} exit=$?\nsync\n'
-        for n in range(1, 5)) + 'echo shellmic: all written\n')
+        for n in range(1, 5)) + ''.join(
+        f'echo shellmic: asking {n}\n{line} > /disk/out{n} 2>&1\necho shellmic: {n} exit=$?\nsync\n'
+        for n, line in enumerate(settings_runs, 5)) + 'echo shellmic: all written\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\n'
-            'mount root /disk\n'
+            'channel settings\nchannel settingsadmin\nchannel settingsview\nmount root /disk\n'
             'broker @micadmin=admin/microphone @fsadmin=admin/files @services=view/desktop '
-            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files\n'
+            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files,desktop/settings:settings '
+            '@settingsadmin=admin/settings @settingsview=view/settingsd %rules/settingsd=settings:files,files:files\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
-            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home\n'
+            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home %settings-root=/settings\n'
             'require fsready 60000 7265616479\n'
             'native mic-fake @micadmin=services\n'
-            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
+            'service oscar-settingsd @settings=window @settingsadmin=admin @settingsview=services\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @settings=settings %app=none {session}\n'
             # The launcher takes the shell's requests: unixd holds the other end of `unix-grants`.
             f'native oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants {fonts}\n'
             'start /bin/busybox sh /disk/run.sh\n'
             'sleep 3000000\nreboot\n')
     modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'),
-               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher']],
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-settingsd']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
     guest = Guest(work, conf, accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
                   arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
                              '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
     # What the user does at each prompt, and what the launcher then logs.
     answers = [(['esc'], b'asked for microphone: Deny'), (['tab', 'tab', 'spc'], b'asked for microphone: Once'),
-               (['tab', 'tab', 'tab', 'spc'], b'asked for microphone: Always'), ([], b'has microphone by the standing grant')]
+               (['tab', 'tab', 'tab', 'spc'], b'asked for microphone: Always'), ([], b'has microphone by the standing grant'),
+               (['tab', 'tab', 'tab', 'spc'], b'asked for settings: Always'), ([], b'has settings by the standing grant'),
+               ([], b'has settings by the standing grant')]
     try:
         guest.wait_for(b'mic-fake: serving microphone and microphone/state', 90)
         for run, (keys, logged) in enumerate(answers, 1):
@@ -1144,7 +1157,7 @@ def shell_mic(work, accel):
                     monitor_command(socket_path, f'sendkey {key}')
                     time.sleep(.3)
             guest.wait_for(logged, 30)
-            guest.wait_for(f'shellmic: {run} exit={0 if run > 1 else 1}'.encode(), 30)
+            guest.wait_for(f'shellmic: {run} exit={1 if run in (1, 7) else 0}'.encode(), 30)
             print(f'ok run {run}: {logged.decode()}', flush=True)
         guest.wait_for(b'shellmic: all written', 30)
         time.sleep(1)
@@ -1165,9 +1178,17 @@ def shell_mic(work, accel):
         # The fake's triangle wave peaks at a tenth of full scale: -20.0 dBFS, and -24.8 dBFS RMS.
         if '48000 frames at 48000 Hz, 3 microphones' not in text or text.count('rms -24.8 dBFS, peak -20.0 dBFS') != 3:
             raise RuntimeError(f'run {run} measured: {text!r}')
-    if cat('/home/.oscar/permissions') != 'shell microphone allow\n':
-        raise RuntimeError(f'the standing grant file holds: {cat("/home/.oscar/permissions")!r}')
-    print('ok levels of the fake tone in runs 2 to 4; the standing grant is in the user\'s files', flush=True)
+    if cat('/settings/permissions') != 'shell microphone allow\nshell settings allow\n':
+        raise RuntimeError(f'settingsd\'s permissions hold: {cat("/settings/permissions")!r}')
+    print('ok levels of the fake tone in runs 2 to 4; the standing grants are in settingsd\'s store', flush=True)
+    listed, changed, refused = cat('/out5'), cat('/out6'), cat('/out7')
+    if not re.search(r'^clock +24$', listed, re.M) or not re.search(r'^timezone +America/Los_Angeles$', listed, re.M):
+        raise RuntimeError(f'settings listed: {listed!r}')
+    if changed != '12\n' or 'clock 12\n' not in cat('/settings/settings'):
+        raise RuntimeError(f'settings clock 12 said {changed!r}; the store holds {cat("/settings/settings")!r}')
+    if 'not a value key-repeat-delay can have' not in refused or 'key-repeat-delay' in cat('/settings/settings'):
+        raise RuntimeError(f'settings key-repeat-delay 5 said {refused!r}')
+    print('ok the settings command: asked once, it lists the keys, sets one and refuses a value out of range', flush=True)
 
 
 def shell_open(work, accel):

@@ -147,8 +147,12 @@ impl Native {
     }
     /// A connection to Wi-Fi, if there is none and the machine has it. True if one was made now.
     fn connect_wifi(&mut self) -> bool {
-        if self.wifi.as_ref().is_some_and(|w| !w.retired()) {
-            return false;
+        // A connection to a Wi-Fi service that has since restarted fails its next request.
+        if let Some(wifi) = self.wifi.as_mut() {
+            let _ = wifi.describe(soon(1000));
+            if !wifi.retired() {
+                return false;
+            }
         }
         self.wifi = None;
         let Some(view) = self.view.as_mut().filter(|v| !v.is_retired()) else { return false };
