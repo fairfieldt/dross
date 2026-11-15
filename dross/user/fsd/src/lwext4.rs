@@ -36,6 +36,7 @@ unsafe extern "C" {
     pub fn oscar_open(path: *const c_char, flags: c_int, fd: *mut c_int) -> c_int;
     pub fn oscar_close(fd: c_int) -> c_int;
     pub fn oscar_dup(fd: c_int, copy: *mut c_int) -> c_int;
+    pub fn oscar_open_inode(inode: u32, flags: c_int, fd: *mut c_int) -> c_int;
     pub fn oscar_inode_info(inode: u32, info: *mut Info) -> c_int;
     pub fn oscar_fd_info(fd: c_int, info: *mut Info) -> c_int;
     pub fn oscar_fd_read(
