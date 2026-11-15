@@ -1,8 +1,15 @@
 //! A client of the resource service, through the `resources` view the launcher gives a program with that reach: a
 //! broker view of oscar-resourced alone, through which it connects again when the service has restarted. One request
 //! at a time; a failed exchange drops the connection, and the next request connects again, once.
+//!
+//! The broker hands out views it won't let be duplicated, so a program has one client for its view (the functions at
+//! the end), which its threads take turns with.
 use crate::{GET, LIST, Reply, Request, SERVICE};
 use alloc::{string::String, vec::Vec};
+use core::{
+    cell::UnsafeCell,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use dross_rt::{
     Handle,
     bootstrap::Bootstrap,
@@ -24,16 +31,10 @@ pub struct Resources {
 }
 
 impl Resources {
-    /// The program's resources, if its bootstrap has the view. Each client has its own copy of the view, so a program
-    /// may make several; request ids start from the clock, past any an earlier client used on the view.
-    pub fn new(b: &Bootstrap) -> Option<Self> {
-        Self::from_view(b.handle(BOOTSTRAP)?)
-    }
-    pub fn from_view(view: Handle) -> Option<Self> {
-        let copy = sys::dup(view, directory::ENDPOINT_RIGHTS).ok()?;
-        // SAFETY: the copy was made just now and only this client holds it.
-        let view = directory::Client::resumed(unsafe { OwnedHandle::from_raw(copy) });
-        Some(Self { view, connection: None, next: sys::clock().max(1) })
+    /// A client of the view `view`, which it owns. Request ids start from the clock, past any an earlier client used
+    /// on the view.
+    pub fn from_view(view: OwnedHandle) -> Self {
+        Self { view: directory::Client::resumed(view), connection: None, next: sys::clock().max(1) }
     }
 
     /// File `name` as a read-only memory and its length in bytes, or None if there's no such file or no service.
@@ -112,20 +113,51 @@ impl Resources {
     }
 }
 
+/// The program's one client, made from its bootstrap's view the first time it's needed and never closed.
+struct Shared {
+    busy: AtomicBool,
+    client: UnsafeCell<Option<Resources>>,
+}
+// SAFETY: `client` is touched only while `busy` is held.
+unsafe impl Sync for Shared {}
+static SHARED: Shared = Shared { busy: AtomicBool::new(false), client: UnsafeCell::new(None) };
+
+/// `f` with the program's client, waiting for another thread's turn; None without the view.
+fn with<T>(b: &Bootstrap, f: impl FnOnce(&mut Resources) -> T) -> Option<T> {
+    while SHARED.busy.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        sys::yield_now();
+    }
+    // SAFETY: `busy` is held until the store below.
+    let client = unsafe { &mut *SHARED.client.get() };
+    if client.is_none()
+        && let Some(view) = b.handle(BOOTSTRAP)
+    {
+        // SAFETY: the bootstrap's view, which only this client uses, for the life of the program.
+        *client = Some(Resources::from_view(unsafe { OwnedHandle::from_raw(view) }));
+    }
+    let result = client.as_mut().map(f);
+    SHARED.busy.store(false, Ordering::Release);
+    result
+}
+
 /// File `name` from the program's resources, mapped read-only, or None.
 pub fn bytes(b: &Bootstrap, name: &str) -> Option<&'static [u8]> {
-    Resources::new(b)?.bytes(name)
+    with(b, |r| r.bytes(name)).flatten()
 }
 
 /// File `name` from the program's resources as a read-only memory, or None.
 pub fn memory(b: &Bootstrap, name: &str) -> Option<Handle> {
-    Resources::new(b)?.memory(name).map(|(memory, _)| memory)
+    with(b, |r| r.memory(name)).flatten().map(|(memory, _)| memory)
+}
+
+/// The names in the program's resources that start with `prefix`; none without the service.
+pub fn list(b: &Bootstrap, prefix: &str) -> Vec<String> {
+    with(b, |r| r.list(prefix)).unwrap_or_default()
 }
 
 /// The CA roots every app trusts (CA_ROOTS), mapped the first time they're asked for and kept for the life of the
 /// program; None without the service.
 pub fn ca_roots(b: &Bootstrap) -> Option<&'static [u8]> {
-    use core::sync::atomic::{AtomicUsize, Ordering};
     static AT: AtomicUsize = AtomicUsize::new(0);
     static LENGTH: AtomicUsize = AtomicUsize::new(0);
     let at = AT.load(Ordering::Acquire);

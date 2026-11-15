@@ -2222,7 +2222,8 @@ def keyboard():
 
 def catalog(image_dir, platform):
     """An x86 desktop image's own launcher, list and programs (`cargo xtask image deck|indite` output), under the CPU
-    window server: the launcher must list exactly the catalog's apps for the platform (desktop/APPS.md)."""
+    window server: the launcher must list exactly the catalog's apps for the platform (desktop/APPS.md). Its resource
+    service runs as the graph runs it, and Scrawl starts with its fonts and word list from there."""
     sys.path.insert(0, str(desktop / 'tools'))
     import app_catalog
     destination = desktop / f'target/catalog-qemu-{platform}'
@@ -2238,14 +2239,20 @@ def catalog(image_dir, platform):
         (destination / 'from-image' / name).write_bytes(entries[name])
         modules.append((name, destination / 'from-image' / name))
     modules += [(name, desktop / 'fonts' / name) for name in FONTS]
+    import desktop_graph
+    (destination / 'resources.pack').write_bytes(desktop_graph.resources_pack())
+    modules.append(('resources.pack', destination / 'resources.pack'))
     grants = ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs))
     fonts = ' '.join(f'@module/{n}=file/{n}' for n in FONTS)
     conf = destination / 'init.conf'
-    conf.write_text('channel launch\nchannel seat\n'
+    # The resource service as desktop_graph runs it, and a broker for the launcher's view of it.
+    conf.write_text('channel launch\nchannel seat\nchannel services\nchannel resourcesadmin\n'
+                    'broker @services=view/desktop %rules/desktop=desktop/resources:resources @resourcesadmin=admin/resources\n'
+                    f'service oscar-resourced @resourcesadmin=admin @module/resources.pack=pack {fonts}\n'
                     'native usbd @seat=seat %width=$display-width %height=$display-height\n'
                     'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher '
                     '%app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'
-                    f'native oscar-launcher @launch=windowd @module/apps.conf=apps {grants} {fonts}\n'
+                    f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {grants} {fonts} %start=scrawl\n'
                     'sleep 60000\nreboot\n')
     rootfs = destination / 'empty.tar'
     with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
@@ -2258,9 +2265,15 @@ def catalog(image_dir, platform):
         to_png(destination / 'launcher.ppm', destination / 'launcher.png')
     text = log.read_text(errors='replace')
     for line in text.splitlines():
-        if 'launcher:' in line or 'panic' in line:
+        if 'launcher:' in line or 'resourced:' in line or 'panic' in line:
             print(line[:200])
     problems = app_catalog.check_log(platform, text, {'browser'} if 'oscar-browser-window' in entries else ())
+    # Scrawl got its fonts and its word list from the resource service, and the launcher passed it none.
+    for wanted in ['resourced: serving', 'resourced: shares fonts/', 'resourced: shares words/en.txt']:
+        if wanted not in text:
+            problems.append(f'the log lacks `{wanted}`')
+    if 'no fonts' in text:
+        problems.append('a program had no fonts')
     print('status', status, 'screenshot', destination / 'launcher.png')
     if problems:
         raise SystemExit('; '.join(problems))

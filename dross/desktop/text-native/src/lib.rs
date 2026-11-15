@@ -34,12 +34,10 @@ pub fn packed_fonts(bootstrap: &Bootstrap) -> Vec<(&'static str, &'static [u8])>
 /// Returns the names of those that hold no font or can't be mapped.
 pub fn register_fonts(system: &mut TextSystem, bootstrap: &Bootstrap) -> Vec<String> {
     let mut rejected = Vec::new();
-    if let Some(mut resources) = oscar_resources::client::Resources::new(bootstrap) {
-        for name in resources.list(FONTS) {
-            match resources.bytes(&name) {
-                Some(bytes) if !system.register(bytes).is_empty() => {}
-                _ => rejected.push(String::from(&name[FONTS.len()..])),
-            }
+    for name in oscar_resources::client::list(bootstrap, FONTS) {
+        match oscar_resources::client::bytes(bootstrap, &name) {
+            Some(bytes) if !system.register(bytes).is_empty() => {}
+            _ => rejected.push(String::from(&name[FONTS.len()..])),
         }
     }
     for (name, bytes) in packed_fonts(bootstrap) {
