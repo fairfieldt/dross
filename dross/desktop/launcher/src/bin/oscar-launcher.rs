@@ -632,6 +632,22 @@ impl Desktop<'_> {
                 }
             };
             boot = boot.handle(name, connection.endpoint.into_raw());
+            // A view of its own for location, through which the app connects again when the service restarts
+            // (DRIVER-RESTART.md, "Clients reconnect"; oscar_location_control::client::Client::reconnecting). Only
+            // location's for now: the broker serves 32 views in all, and each open window of such an app holds one.
+            if *service == LOCATION.1 {
+                let until = Deadline::from_now(Duration::from_secs(5));
+                let rule = broker.list(until).ok().and_then(|rules| rules.into_iter().find(|r| r.name == LOCATION.1));
+                match rule.map(|rule| broker.delegate(&[rule], until)) {
+                    Some(Ok(view)) => {
+                        if let Some(view) = view.into_endpoint() {
+                            boot = boot.handle("location-view", view.into_raw());
+                        }
+                    }
+                    Some(Err(error)) => println!("launcher: a view for {service}: {error:?}"),
+                    None => println!("launcher: no rule for {service} to give a view of"),
+                }
+            }
             // Network reach carries name lookup too: a resolver of its own from netd's `net/resolve`, beside
             // `network`, so no app needs its own DNS or proxy settings. A netd without it leaves the app as before.
             if *service == NETWORK.1 && !self.b.handles.iter().any(|(n, _)| n == &format!("grant/{}/resolver", entry.program)) {

@@ -10,6 +10,7 @@ use dross_rt::{
     bootstrap::Bootstrap,
     deadline::{Deadline, Duration},
     owned::OwnedHandle,
+    protocol::directory,
     println, sys,
 };
 use oscar_gps::{ASK_MS, Gps, HEIGHT, Request, WIDTH, m};
@@ -39,8 +40,19 @@ fn main(bootstrap: Handle) -> i32 {
         println!("no fonts: pass them to this program as file/NAME");
         return 1;
     }
-    // SAFETY: the launcher gave this one handle to this program.
-    let mut service = b.handle("location").map(|handle| Client::new(unsafe { OwnedHandle::from_raw(handle) }));
+    // With a view of its own (the launcher's `location-view`), the client connects again when the service restarts;
+    // the launcher's first connection then goes unused. Without one, a service that fails once is gone for this
+    // window.
+    // SAFETY: the launcher gave these handles to this program alone.
+    let mut service = match (b.handle("location-view"), b.handle("location")) {
+        (Some(view), connection) => {
+            if let Some(connection) = connection {
+                let _ = sys::close(connection);
+            }
+            Some(Client::reconnecting(directory::Client::new(unsafe { OwnedHandle::from_raw(view) })))
+        }
+        (None, connection) => connection.map(|handle| Client::new(unsafe { OwnedHandle::from_raw(handle) })),
+    };
     let tags = preferences(&b);
     let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
     let intl = Intl::new(&tags);
@@ -60,7 +72,7 @@ fn main(bootstrap: Handle) -> i32 {
         }
     };
     let mut app = Gps::build(&mut ui);
-    // A service that fails once is gone for this window: the client retires itself.
+    // A failed answer leaves the window without a receiver until the next works: a reconnecting client tries again.
     let ask = |service: &mut Option<Client>, request: Option<Request>| {
         let answer = service.as_mut().and_then(|client| {
             match request {
@@ -70,9 +82,6 @@ fn main(bootstrap: Handle) -> i32 {
             }
             .ok()
         });
-        if answer.is_none() {
-            *service = None;
-        }
         answer
     };
     let first = ask(&mut service, None);
