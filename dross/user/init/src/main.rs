@@ -1058,6 +1058,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "microphone")) => Some((service, schema::PROTOCOL_MICROPHONE)),
                 Some((service, "location")) => Some((service, schema::PROTOCOL_LOCATION_CONTROL)),
                 Some((service, "block")) => Some((service, schema::PROTOCOL_BLOCK)),
+                Some((service, "survey")) => Some((service, schema::PROTOCOL_STORAGE_SURVEY)),
                 Some((service, "resolver")) => Some((service, schema::PROTOCOL_RESOLVER)),
                 Some((service, "settings")) => Some((service, schema::PROTOCOL_SETTINGS)),
                 _ => None,
