@@ -216,13 +216,17 @@ fn key(ssid: &Ssid) -> String {
 impl WifiPanel {
     /// Builds the panel in `parent`. `operations` is what the service's `Describe` says this radio does.
     pub fn build<B: Backend>(ui: &mut Ui<B>, parent: Id<Column>, operations: u32) -> Self {
+        Self::build_sized(ui, parent, operations, 0)
+    }
+    /// The same, with rows and buttons at least `row` high, for a touch screen.
+    pub fn build_sized<B: Backend>(ui: &mut Ui<B>, parent: Id<Column>, operations: u32, row: u32) -> Self {
         let page = ui.add(parent, Column::new().padding(8).gap(6));
         ui.set_flex(page, 1);
         let radio = (operations & capability::SET_RADIO != 0).then(|| ui.add(page, Checkbox::new(m::wifi_switch())));
         let line = ui.add(page, Label::plain(""));
         let view = ui.add(page, Scroll::new().background(ui.theme().paper));
         ui.set_flex(view, 1);
-        let list = ui.add(view, List::new().label(m::networks()).without_type_ahead());
+        let list = ui.add(view, List::new().label(m::networks()).without_type_ahead().row_least(row));
         let actions = ui.add(page, Row::new().gap(4).at_end());
         let forget = ui.add(actions, Button::new(m::forget()));
         let disconnect = ui.add(actions, Button::new(m::disconnect()));
@@ -234,6 +238,12 @@ impl WifiPanel {
         let buttons = ui.add(form, Row::new().gap(4).at_end());
         let form_cancel = ui.add(buttons, Button::new(m::cancel()).cancel());
         let form_join = ui.add(buttons, Button::new(m::join()));
+        for id in [forget, disconnect, join, form_cancel, form_join] {
+            ui.set_min_size(id, 0, row);
+        }
+        if let Some(radio) = radio {
+            ui.set_min_size(radio, 0, row);
+        }
         ui.set_visible(form, false);
         for id in [forget, disconnect, join] {
             ui.set_visible(id, false);
@@ -332,6 +342,11 @@ impl WifiPanel {
                 self.next_scan = now + RESCAN / 2;
             }
         }
+    }
+
+    /// Whether a scan or a join is under way, so that `refresh` is worth calling often.
+    pub fn busy(&self) -> bool {
+        self.scanning.is_some() || self.joining.is_some()
     }
 
     /// Whether `refresh` should run again at once, rather than at its usual time.

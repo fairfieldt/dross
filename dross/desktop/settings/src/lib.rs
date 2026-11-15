@@ -1,287 +1,662 @@
-//! The Settings window: one panel for each of the machine's shared services it can change. Bluetooth is the first:
-//! whether it is on, a button to turn it on or off, the paired devices with Connect and Forget, and a search for
-//! nearby devices, whose names are listed here and nowhere else, each with Pair where it can be paired. It offers only what the service's Describe says works now; a machine without Bluetooth, or a
-//! controller that cannot be had, shows it as unavailable. The program asks the service; this is the window alone.
+//! The Settings window (DESIGN.md): a search field over a list of pages, beside the page showing. Below
+//! `NARROW_BELOW` wide the list and the page take turns, with Back and Escape. A page is listed only when what it
+//! changes is here: Wi-Fi and Bluetooth when the program has their services, the rest when settingsd describes
+//! their keys. The program asks the services; this is the window alone, apart from the Wi-Fi panel, which asks its
+//! service itself through the `Wifi` the program passes to `handle`.
 #![no_std]
 
 extern crate alloc;
 
-use alloc::vec::Vec;
-use oscar_bluetooth_control::{
-    Description, Device, DeviceId, DiscoveryState, Pairing, PairingState, Power, Readiness, Status, flag, operation,
-};
+pub mod pages;
+
+use alloc::{format, string::String, vec::Vec};
+use oscar_bluetooth_control::{Description, Device, DeviceId, Pairing, Status};
+use oscar_intl::{Intl, Msg};
+use oscar_panels::wifi::Wifi;
+use oscar_settingsd::wire::Described;
 use oscar_ui::{
-    AnyId, Backend, Event, Id, Ui,
-    widgets::{Button, Column, Label, Row, Scroll},
+    AnyId, Backend, Event, Id, Key, Ui,
+    widgets::{Button, Column, List, ListRow, Row, Scroll, Split, Stack, TextArea},
 };
+use pages::{
+    about::About, all_settings::AllSettings, bluetooth::Bluetooth, date_time::DateTime, display::Display,
+    keyboard::Keyboard, permissions::Permissions, pointer::Pointer, sound::Sound, wifi::WifiPage, Frame,
+};
+pub use pages::{about::Machine, bluetooth::Search};
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
-pub const WIDTH: u32 = 340;
-pub const HEIGHT: u32 = 420;
+pub const WIDTH: u32 = 720;
+pub const HEIGHT: u32 = 480;
+/// The least the window can be made.
+pub const LEAST_WIDTH: u32 = 320;
+pub const LEAST_HEIGHT: u32 = 400;
+/// Below this width the list and the page take turns.
+pub const NARROW_BELOW: u32 = 520;
+/// The list's width beside the page.
+pub const LIST_WIDTH: u32 = 180;
 /// The least a button or a row is high: a finger's, as the touch shell's targets are. A mouse loses nothing.
 pub const ROW: u32 = 44;
-/// The least a button in a device's row is wide.
+/// The least a button in a row is wide.
 pub const ROW_BUTTON: u32 = 80;
-/// How often the program asks the service while something it started is under way, in milliseconds.
+/// How often the program asks a service while something the user started is under way on the page showing.
 pub const ASK_MS: u64 = 500;
+/// How often it looks otherwise, for changes made elsewhere.
+pub const LOOK_MS: u64 = 3000;
 
-/// What the window asks its program to ask the service.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the window asks its program to ask a service.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     /// Bluetooth on (true) or off.
     Power(bool),
-    /// A search for nearby devices.
+    /// A search for nearby Bluetooth devices.
     Search,
     Pair(DeviceId),
     Connect(DeviceId),
     Disconnect(DeviceId),
     Forget(DeviceId),
+    /// settingsd: a key to this value.
+    Set(String, String),
+    /// settingsd: a key back to its default.
+    Reset(String),
+    ResetAll,
+    /// settingsd: takes back a permission line, `shell microphone allow`.
+    Revoke(String),
 }
 
-/// Where a search is, as the program last read it.
+/// A page, in the list's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Search {
-    Running,
-    Complete,
-    Failed,
+pub enum Page {
+    Wifi,
+    Bluetooth,
+    Sound,
+    Display,
+    Keyboard,
+    Pointer,
+    DateTime,
+    Permissions,
+    About,
+    All,
 }
-impl From<DiscoveryState> for Search {
-    fn from(state: DiscoveryState) -> Self {
-        match state {
-            DiscoveryState::Idle | DiscoveryState::Running => Search::Running,
-            DiscoveryState::Complete => Search::Complete,
-            DiscoveryState::Failed => Search::Failed,
+pub const PAGES: [Page; 10] = [
+    Page::Wifi,
+    Page::Bluetooth,
+    Page::Sound,
+    Page::Display,
+    Page::Keyboard,
+    Page::Pointer,
+    Page::DateTime,
+    Page::Permissions,
+    Page::About,
+    Page::All,
+];
+
+impl Page {
+    pub fn key(self) -> &'static str {
+        match self {
+            Page::Wifi => "wifi",
+            Page::Bluetooth => "bluetooth",
+            Page::Sound => "sound",
+            Page::Display => "display",
+            Page::Keyboard => "keyboard",
+            Page::Pointer => "pointer",
+            Page::DateTime => "date-time",
+            Page::Permissions => "permissions",
+            Page::About => "about",
+            Page::All => "all",
+        }
+    }
+    pub fn name(self) -> Msg {
+        match self {
+            Page::Wifi => m::page_wifi(),
+            Page::Bluetooth => m::page_bluetooth(),
+            Page::Sound => m::page_sound(),
+            Page::Display => m::page_display(),
+            Page::Keyboard => m::page_keyboard(),
+            Page::Pointer => m::page_pointer(),
+            Page::DateTime => m::page_date_time(),
+            Page::Permissions => m::page_permissions(),
+            Page::About => m::page_about(),
+            Page::All => m::page_all(),
+        }
+    }
+    /// The page that shows a settingsd key.
+    pub fn of(key: &str) -> Page {
+        match key {
+            "volume" | "mute" => Page::Sound,
+            "brightness" | "display-off-battery" | "display-off-charger" => Page::Display,
+            "layout" | "key-repeat-delay" | "key-repeat-rate" => Page::Keyboard,
+            "pointer-speed" | "natural-scroll" => Page::Pointer,
+            "timezone" | "clock" => Page::DateTime,
+            "wifi" => Page::Wifi,
+            _ => Page::All,
+        }
+    }
+    /// The keys whose pages these are, any of which lists it.
+    fn keys(self) -> &'static [&'static str] {
+        match self {
+            Page::Sound => &["volume", "mute"],
+            Page::Display => &["brightness", "display-off-battery", "display-off-charger"],
+            Page::Keyboard => &["layout", "key-repeat-delay", "key-repeat-rate"],
+            Page::Pointer => &["pointer-speed", "natural-scroll"],
+            Page::DateTime => &["timezone", "clock"],
+            _ => &[],
         }
     }
 }
 
-/// The Bluetooth panel.
-struct Bluetooth {
-    state: Id<Label>,
-    power: Id<Button>,
-    search: Id<Button>,
-    note: Id<Label>,
-    list: Id<Column>,
-    rows: Vec<AnyId>,
-    /// The paired devices, under their heading.
-    paired_heading: Id<Label>,
-    paired: Id<Column>,
-    paired_rows: Vec<AnyId>,
-    /// Each row button and what it asks.
-    buttons: Vec<(Id<Button>, Request)>,
-    on: bool,
-    searching: bool,
-    /// What the service says works now (Describe's operations), while it answers.
-    operations: u32,
-    /// A pairing under way: no other may start.
-    pairing: bool,
+/// What a key's control is called on its page, for `Couldn't change {name}.`
+fn label_of(key: &str) -> Option<Msg> {
+    Some(match key {
+        "volume" => oscar_panels::m::volume_level(),
+        "mute" => oscar_panels::m::volume_mute(),
+        "brightness" => m::brightness(),
+        "display-off-battery" | "display-off-charger" => m::display_off(),
+        "layout" => m::layouts(),
+        "key-repeat-delay" => m::repeat_delay(),
+        "key-repeat-rate" => m::repeat_speed(),
+        "pointer-speed" => m::pointer_speed(),
+        "natural-scroll" => m::natural_scrolling(),
+        "timezone" => m::time_zone(),
+        "clock" => m::clock_24(),
+        "wifi" => oscar_panels::m::wifi_switch(),
+        _ => return None,
+    })
+}
+
+/// What the program has to show.
+#[derive(Clone, Debug, Default)]
+pub struct Given {
+    /// The Wi-Fi service's operations, from its Describe, if the program has the service.
+    pub wifi: Option<u32>,
+    /// Whether the program has the Bluetooth service.
+    pub bluetooth: bool,
+    /// Whether the program has settingsd.
+    pub settings: bool,
+    pub machine: Machine,
 }
 
 pub struct Settings {
-    bluetooth: Bluetooth,
     pub closed: bool,
+    width: u32,
+    nav: Id<Column>,
+    search: Id<TextArea>,
+    list: Id<List>,
+    pane: Id<Column>,
+    back_row: Id<Row>,
+    back: Id<Button>,
+    stack: Id<Stack>,
+    /// Where each page is in the stack, if it was built.
+    index: [Option<usize>; PAGES.len()],
+    showing: Page,
+    /// Narrow: whether the page shows, rather than the list.
+    open: bool,
+    /// Whether the user has chosen a page. Until then the first listed shows, as pages come and go.
+    chosen: bool,
+    wifi: Option<WifiPage>,
+    bluetooth: Option<Bluetooth>,
+    sound: Sound,
+    display: Display,
+    keyboard: Keyboard,
+    pointer: Pointer,
+    date_time: DateTime,
+    permissions: Permissions,
+    about: About,
+    all: AllSettings,
+    settings: bool,
+    /// What settingsd last described, kept while it doesn't answer.
+    known: Vec<Described>,
+    answering: bool,
+    answered: bool,
+    /// The page a refused change was made on, and what its line names.
+    notice: Option<(Page, String)>,
+    /// The page the last settingsd request came from.
+    asked_from: Option<Page>,
+    query: String,
+    /// What each search row for a setting opens: its page and its control.
+    results: Vec<(Page, AnyId)>,
 }
 
 impl Settings {
-    pub fn build<B: Backend>(ui: &mut Ui<B>) -> Self {
+    /// Builds the window at `width`.
+    pub fn build<B: Backend>(ui: &mut Ui<B>, given: Given, width: u32) -> Self {
         let root = ui.root();
-        let body = ui.add(root, Column::new().padding(12).gap(4));
-        ui.set_flex(body, 1);
-        let heading = ui.add(body, Row::new().gap(8));
-        ui.set_min_size(heading, 0, ROW);
-        let name = ui.add(heading, Label::new(m::bluetooth()));
-        ui.set_flex(name, 1);
-        let state = ui.add(heading, Label::plain(""));
-        let power = ui.add(body, Button::new(m::turn_on()));
-        ui.set_min_size(power, 0, ROW);
-        let search = ui.add(body, Button::new(m::search()));
+        let split = ui.add(root, Split::side_by_side(LIST_WIDTH).limits(140, 280));
+        ui.set_flex(split, 1);
+        let nav = ui.add(split, Column::new().padding(8).gap(6));
+        let search = ui.add(nav, TextArea::field().label(m::search_field()).placeholder(m::search_field()));
         ui.set_min_size(search, 0, ROW);
-        let scroll = ui.add(body, Scroll::new());
-        ui.set_flex(scroll, 1);
-        let content = ui.add(scroll, Column::new().gap(4));
-        let paired_heading = ui.add(content, Label::new(m::paired_devices()));
-        ui.set_min_size(paired_heading, 0, 24);
-        let paired = ui.add(content, Column::new());
-        let note = ui.add(content, Label::plain(""));
-        ui.set_min_size(note, 0, 24);
-        let list = ui.add(content, Column::new());
-        let bluetooth = Bluetooth {
-            state,
-            power,
-            search,
-            note,
-            list,
-            rows: Vec::new(),
-            paired_heading,
-            paired,
-            paired_rows: Vec::new(),
-            buttons: Vec::new(),
-            on: false,
-            searching: false,
-            operations: 0,
-            pairing: false,
+        let view = ui.add(nav, Scroll::new());
+        ui.set_flex(view, 1);
+        let list = ui.add(view, List::new().navigation().without_type_ahead().row_least(ROW).label(m::title()));
+        let pane = ui.add(split, Column::new());
+        let back_row = ui.add(pane, Row::new().padding(8));
+        let back = ui.add(back_row, Button::new(m::back()));
+        ui.set_min_size(back, ROW_BUTTON, ROW);
+        let stack = ui.add(pane, Stack::new());
+        ui.set_flex(stack, 1);
+
+        let mut index = [None; PAGES.len()];
+        let mut next = 0;
+        let mut built = |page: Page| {
+            index[page as usize] = Some(next);
+            next += 1;
         };
-        let mut settings = Self { bluetooth, closed: false };
-        settings.show_bluetooth(ui, None, None, false);
+        let wifi = given.wifi.map(|operations| {
+            built(Page::Wifi);
+            WifiPage::build(ui, stack, operations)
+        });
+        let bluetooth = given.bluetooth.then(|| {
+            built(Page::Bluetooth);
+            Bluetooth::build(ui, stack)
+        });
+        built(Page::Sound);
+        let sound = Sound::build(ui, stack);
+        built(Page::Display);
+        let display = Display::build(ui, stack);
+        built(Page::Keyboard);
+        let keyboard = Keyboard::build(ui, stack);
+        built(Page::Pointer);
+        let pointer = Pointer::build(ui, stack);
+        built(Page::DateTime);
+        let date_time = DateTime::build(ui, stack);
+        built(Page::Permissions);
+        let permissions = Permissions::build(ui, stack);
+        built(Page::About);
+        let about = About::build(ui, stack, &given.machine);
+        built(Page::All);
+        let all = AllSettings::build(ui, stack);
+
+        let mut settings = Self {
+            closed: false,
+            width,
+            nav,
+            search,
+            list,
+            pane,
+            back_row,
+            back,
+            stack,
+            index,
+            showing: Page::About,
+            open: false,
+            chosen: false,
+            wifi,
+            bluetooth,
+            sound,
+            display,
+            keyboard,
+            pointer,
+            date_time,
+            permissions,
+            about,
+            all,
+            settings: given.settings,
+            known: Vec::new(),
+            answering: false,
+            answered: false,
+            notice: None,
+            asked_from: None,
+            query: String::new(),
+            results: Vec::new(),
+        };
+        settings.showing = settings.listed().first().copied().unwrap_or(Page::About);
+        settings.show_pages(ui);
+        settings.show_page(ui);
+        settings.show_list(ui);
+        settings.lay_out(ui);
+        // The panels each take focus as they're built: the window starts on its list.
+        ui.focus(list);
         settings
     }
 
-    /// Shows what the Bluetooth service said: `None` is no service, or one that has stopped answering. While
-    /// `waiting` for a power change it asked for, its button can't be pressed again.
-    pub fn show_bluetooth<B: Backend>(
-        &mut self,
-        ui: &mut Ui<B>,
-        description: Option<Description>,
-        status: Option<Status>,
-        waiting: bool,
-    ) {
-        let panel = &mut self.bluetooth;
-        let ready = description.filter(|d| d.readiness == Readiness::Ready);
-        let (Some(description), Some(status)) = (ready, status) else {
-            panel.on = false;
-            panel.operations = 0;
-            ui.update(panel.state, |label, _| label.set_message(m::unavailable()));
-            for button in [panel.power, panel.search] {
-                ui.set_visible(button, false);
-            }
-            self.show_found(ui, None, &[]);
-            self.show_paired(ui, &[]);
+    /// The pages listed, in order.
+    pub fn listed(&self) -> Vec<Page> {
+        PAGES.into_iter().filter(|page| self.is_listed(*page)).collect()
+    }
+    fn is_listed(&self, page: Page) -> bool {
+        let has = |page: Page| page.keys().iter().any(|key| self.known.iter().any(|d| d.name == *key));
+        match page {
+            Page::Wifi => self.wifi.is_some(),
+            Page::Bluetooth => self.bluetooth.is_some(),
+            Page::Sound | Page::Display => self.settings && has(page),
+            // Until settingsd has answered, the window server's pages are assumed: it is always there.
+            Page::Keyboard | Page::Pointer | Page::DateTime => self.settings && (!self.answered || has(page)),
+            Page::Permissions | Page::All => self.settings,
+            Page::About => true,
+        }
+    }
+
+    /// The page showing: in a narrow window, none while the list does.
+    pub fn showing(&self) -> Option<Page> {
+        (!self.narrow() || self.open).then_some(self.showing)
+    }
+    fn narrow(&self) -> bool {
+        self.width < NARROW_BELOW
+    }
+
+    /// Opens a page, as choosing it in the list does.
+    pub fn open<B: Backend>(&mut self, ui: &mut Ui<B>, page: Page) {
+        if !self.is_listed(page) {
             return;
+        }
+        self.showing = page;
+        self.open = true;
+        self.chosen = true;
+        self.show_page(ui);
+        self.lay_out(ui);
+        if self.query.is_empty() {
+            ui.update(self.list, |list, _| list.select_key(page.key()));
+        }
+    }
+    fn go_back<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        self.open = false;
+        self.lay_out(ui);
+        ui.focus(self.list);
+    }
+    fn show_page<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if let Some(at) = self.index[self.showing as usize] {
+            ui.update(self.stack, |stack, cx| {
+                stack.show(at);
+                cx.relayout();
+            });
+        }
+    }
+    fn lay_out<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let narrow = self.narrow();
+        ui.set_visible(self.nav, !narrow || !self.open);
+        ui.set_visible(self.pane, !narrow || self.open);
+        ui.set_visible(self.back_row, narrow && self.open);
+    }
+
+    /// The list: every page listed, or what the search finds.
+    fn show_list<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let listed = self.listed();
+        let intl = ui.intl();
+        let query = intl.lowercase(self.query.trim());
+        let every = query.is_empty() || finds_app(intl, &query);
+        let mut rows = Vec::new();
+        self.results.clear();
+        for page in &listed {
+            let name = intl.format(&page.name());
+            if *page == Page::All && every {
+                rows.push(ListRow::heading("advanced", intl.format(&m::advanced())));
+            }
+            if every || intl.lowercase(&name).contains(query.as_str()) {
+                rows.push(ListRow::item(page.key(), name));
+            }
+        }
+        if !every {
+            for page in &listed {
+                for (label, control) in self.targets(*page) {
+                    let label = intl.format(&label);
+                    if intl.lowercase(&label).contains(query.as_str()) {
+                        let key = format!("s{}", self.results.len());
+                        self.results.push((*page, control));
+                        rows.push(ListRow::item(key, label).detail(intl.format(&page.name())));
+                    }
+                }
+            }
+        }
+        if rows.is_empty() {
+            rows.push(ListRow::message("none", intl.format(&m::no_results())));
+        }
+        let showing = self.showing.key();
+        ui.update(self.list, |list, cx| {
+            list.set_rows(cx, rows);
+            if every {
+                list.select_key(showing);
+            }
+        });
+    }
+
+    /// What the search finds on a page: its controls' labels.
+    fn targets(&self, page: Page) -> Vec<(Msg, AnyId)> {
+        match page {
+            Page::Sound => self.sound.targets(),
+            Page::Display => self.display.targets(),
+            Page::Keyboard => self.keyboard.targets(),
+            Page::Pointer => self.pointer.targets(),
+            Page::DateTime => self.date_time.targets(),
+            Page::About => self.about.targets(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn frame(&self, page: Page) -> Option<&Frame> {
+        Some(match page {
+            Page::Wifi => &self.wifi.as_ref()?.frame,
+            Page::Bluetooth => &self.bluetooth.as_ref()?.frame,
+            Page::Sound => &self.sound.frame,
+            Page::Display => &self.display.frame,
+            Page::Keyboard => &self.keyboard.frame,
+            Page::Pointer => &self.pointer.frame,
+            Page::DateTime => &self.date_time.frame,
+            Page::Permissions => &self.permissions.frame,
+            Page::About => &self.about.frame,
+            Page::All => &self.all.frame,
+        })
+    }
+
+    /// Shows settingsd's keys on every page that has them, or that it isn't answering.
+    fn show_pages<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if self.answering {
+            let known = &self.known;
+            self.sound.show(ui, known);
+            self.display.show(ui, known);
+            self.keyboard.show(ui, known);
+            self.pointer.show(ui, known);
+            self.date_time.show(ui, known);
+            self.all.show(ui, known);
+        }
+        for page in [Page::Sound, Page::Display, Page::Keyboard, Page::Pointer, Page::DateTime, Page::Permissions, Page::All] {
+            let Some(frame) = self.frame(page) else { continue };
+            let (body, answering) = (frame.body, self.answering);
+            let line = if !answering {
+                Some(m::not_responding(ui.intl().format(&page.name())))
+            } else {
+                self.notice.as_ref().filter(|(at, _)| *at == page).map(|(_, name)| m::not_changed(name.as_str()))
+            };
+            frame.say(ui, line);
+            // Disabled, not wrong, until it answers again.
+            ui.set_enabled(body, answering);
+        }
+    }
+
+    /// Shows what settingsd describes: `None` is a settingsd that has stopped answering, whose pages stay listed
+    /// with their controls disabled.
+    pub fn show_settings<B: Backend>(&mut self, ui: &mut Ui<B>, described: Option<&[Described]>) {
+        match described {
+            Some(described) => {
+                self.known = described.to_vec();
+                self.answering = true;
+                self.answered = true;
+            }
+            None => self.answering = false,
+        }
+        self.show_pages(ui);
+        if !self.is_listed(self.showing) || !self.chosen {
+            self.showing = self.listed().first().copied().unwrap_or(Page::About);
+            self.open &= self.chosen;
+            self.show_page(ui);
+            self.lay_out(ui);
+        }
+        self.show_list(ui);
+    }
+
+    /// Shows a key's new value, from a Watch event. False for a key not described yet: Describe again.
+    pub fn show_value<B: Backend>(&mut self, ui: &mut Ui<B>, key: &str, value: &str) -> bool {
+        let Some(known) = self.known.iter_mut().find(|d| d.name == key) else { return false };
+        known.value = String::from(value);
+        self.show_pages(ui);
+        true
+    }
+
+    /// A change asked for was made: `value` is the key's value now.
+    pub fn changed<B: Backend>(&mut self, ui: &mut Ui<B>, key: &str, value: &str) {
+        self.notice = None;
+        if !self.show_value(ui, key, value) {
+            self.show_pages(ui);
+        }
+    }
+
+    /// A change asked for was refused: the control goes back to `value`, settingsd's, with a line saying so.
+    pub fn refused<B: Backend>(&mut self, ui: &mut Ui<B>, key: &str, value: Option<&str>) {
+        let page = self.asked_from.unwrap_or_else(|| Page::of(key));
+        let name = match label_of(key) {
+            Some(label) if page != Page::All => ui.intl().format(&label),
+            _ => String::from(key),
         };
-        panel.on = status.power == Power::On;
-        panel.operations = description.operations;
-        ui.update(panel.state, |label, _| match status.power {
-            Power::On => label.set_message(m::on()),
-            Power::Off => label.set_message(m::off()),
-            Power::Unknown => label.set_plain(""),
-        });
-        let on = panel.on;
-        ui.set_visible(panel.power, description.operations & operation::POWER != 0);
-        ui.set_enabled(panel.power, !waiting);
-        ui.update(panel.power, |button, _| button.set_message(if on { m::turn_off() } else { m::turn_on() }));
-        ui.set_visible(panel.search, description.operations & operation::DISCOVER != 0);
-        ui.set_enabled(panel.search, on && !panel.searching && !waiting);
-        if !on {
-            // Off, the controller has no devices to show: what was found goes with it.
-            self.show_found(ui, None, &[]);
+        self.notice = Some((page, name));
+        if let Some(known) = value.and_then(|_| self.known.iter_mut().find(|d| d.name == key)) {
+            known.value = String::from(value.unwrap_or_default());
+        }
+        self.show_pages(ui);
+    }
+
+    /// Shows the permission lines settingsd keeps; `None` leaves them, as it isn't answering.
+    pub fn show_grants<B: Backend>(&mut self, ui: &mut Ui<B>, lines: Option<&[String]>) {
+        if let Some(lines) = lines {
+            self.permissions.show(ui, lines);
         }
     }
 
-    /// Shows the paired devices, each with Connect or Disconnect and Forget, where the service can.
+    pub fn show_bluetooth<B: Backend>(&mut self, ui: &mut Ui<B>, description: Option<Description>, status: Option<Status>, waiting: bool) {
+        if let Some(page) = &mut self.bluetooth {
+            page.show(ui, description, status, waiting);
+        }
+    }
     pub fn show_paired<B: Backend>(&mut self, ui: &mut Ui<B>, devices: &[Device]) {
-        let panel = &mut self.bluetooth;
-        let ids: Vec<AnyId> = panel.paired_rows.drain(..).collect();
-        for row in ids {
-            ui.remove(row);
-        }
-        panel.buttons.retain(|(_, r)| !matches!(r, Request::Connect(_) | Request::Disconnect(_) | Request::Forget(_)));
-        ui.set_visible(panel.paired_heading, !devices.is_empty());
-        for device in devices {
-            let row = ui.add(panel.paired, Row::new().gap(8).rule_top());
-            ui.set_min_size(row, 0, ROW);
-            let label = name(device);
-            let label = ui.add(row, label);
-            ui.set_flex(label, 1);
-            // Connect only for one disconnected on purpose: a keyboard or mouse otherwise comes back by itself.
-            let connected = device.flags & flag::CONNECTED != 0;
-            if panel.on && panel.operations & operation::CONNECT != 0 && (connected || device.flags & flag::RECONNECTS == 0) {
-                let (text, request) = if connected {
-                    (m::disconnect(), Request::Disconnect(device.id))
-                } else {
-                    (m::connect(), Request::Connect(device.id))
-                };
-                let button = ui.add(row, Button::new(text));
-                ui.set_min_size(button, ROW_BUTTON, ROW);
-                panel.buttons.push((button, request));
-            }
-            if panel.operations & operation::PAIR != 0 {
-                let forget = ui.add(row, Button::new(m::forget()));
-                ui.set_min_size(forget, ROW_BUTTON, ROW);
-                panel.buttons.push((forget, Request::Forget(device.id)));
-            }
-            panel.paired_rows.push(row.into());
+        if let Some(page) = &mut self.bluetooth {
+            page.show_paired(ui, devices);
         }
     }
-
-    /// Shows a pairing: what to do now, or how it ended. While one is under way no other can start.
     pub fn show_pairing<B: Backend>(&mut self, ui: &mut Ui<B>, pairing: Pairing) {
-        let panel = &mut self.bluetooth;
-        panel.pairing = matches!(pairing.state, PairingState::InProgress | PairingState::DisplayPasskey | PairingState::ConfirmPasskey);
-        let passkey = alloc::format!("{:06}", pairing.passkey.unwrap_or(0));
-        ui.update(panel.note, |note, _| match pairing.state {
-            PairingState::InProgress => note.set_message(m::pairing()),
-            PairingState::DisplayPasskey => note.set_message(m::type_passkey(passkey.as_str())),
-            PairingState::ConfirmPasskey => note.set_message(m::pairing()),
-            PairingState::Paired => note.set_message(m::paired()),
-            PairingState::Failed => note.set_message(m::pairing_failed()),
-            PairingState::Idle => {}
-        });
-        let pairing = panel.pairing;
-        for (button, request) in &panel.buttons {
-            if matches!(request, Request::Pair(_)) {
-                ui.set_enabled(*button, !pairing);
-            }
+        if let Some(page) = &mut self.bluetooth {
+            page.show_pairing(ui, pairing);
         }
     }
-
-    /// Shows a search and what it has found so far, in the service's order; `None` clears both. The names are
-    /// shown here only.
     pub fn show_found<B: Backend>(&mut self, ui: &mut Ui<B>, search: Option<Search>, devices: &[Device]) {
-        let panel = &mut self.bluetooth;
-        panel.searching = search == Some(Search::Running);
-        ui.set_enabled(panel.search, panel.on && !panel.searching);
-        ui.update(panel.note, |note, _| match search {
-            Some(Search::Running) => note.set_message(m::searching()),
-            Some(Search::Complete) if devices.is_empty() => note.set_message(m::none_found()),
-            Some(Search::Failed) => note.set_message(m::search_failed()),
-            _ => note.set_plain(""),
-        });
-        for row in panel.rows.drain(..) {
-            ui.remove(row);
-        }
-        panel.buttons.retain(|(_, r)| !matches!(r, Request::Pair(_)));
-        let may_pair = panel.on && panel.operations & operation::PAIR != 0;
-        for device in devices {
-            let row = ui.add(panel.list, Row::new().gap(8).rule_top());
-            ui.set_min_size(row, 0, ROW);
-            let label = ui.add(row, name(device));
-            ui.set_flex(label, 1);
-            if may_pair && device.flags & flag::CONNECTABLE != 0 && device.flags & flag::PAIRED == 0 {
-                let button = ui.add(row, Button::new(m::pair()));
-                ui.set_min_size(button, ROW_BUTTON, ROW);
-                ui.set_enabled(button, !panel.pairing);
-                panel.buttons.push((button, Request::Pair(device.id)));
-            }
-            panel.rows.push(row.into());
+        if let Some(page) = &mut self.bluetooth {
+            page.show_found(ui, search, devices);
         }
     }
-
-    /// Whether a search is under way, as last shown: the program asks again every `ASK_MS` while it is.
+    /// Whether a Bluetooth search is under way, as last shown: the program asks again every `ASK_MS` while it is.
     pub fn searching(&self) -> bool {
-        self.bluetooth.searching
+        self.bluetooth.as_ref().is_some_and(Bluetooth::searching)
     }
 
-    /// Responds to one event from `Ui::wait`.
-    pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) -> Option<Request> {
-        let panel = &self.bluetooth;
+    /// Asks the Wi-Fi service where things stand and shows it.
+    pub fn refresh_wifi<B: Backend>(&mut self, ui: &mut Ui<B>, wifi: &mut dyn Wifi, now: u64) {
+        if let Some(page) = &mut self.wifi {
+            page.refresh(ui, wifi, now);
+        }
+    }
+    /// Whether the Wi-Fi page wants refreshing at once, or soon: a join or a scan under way.
+    pub fn wifi_wants_refresh(&self) -> bool {
+        self.wifi.as_ref().is_some_and(|page| page.panel.wants_refresh())
+    }
+    pub fn wifi_busy(&self) -> bool {
+        self.wifi.as_ref().is_some_and(|page| page.panel.busy())
+    }
+
+    /// The Reset All question, while it's open, for tests.
+    pub fn reset_all_question(&self) -> Option<&oscar_ui::OpenDialog> {
+        self.all.asking()
+    }
+
+    /// Responds to one event from `Ui::wait`. The Wi-Fi page asks its service through `wifi`, the program's
+    /// connection, if it has one; `now` is the clock's.
+    pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event, wifi: Option<&mut dyn Wifi>, now: u64) -> Option<Request> {
         match event {
-            Event::Activated(id) if id == panel.power => {
-                ui.set_enabled(panel.power, false);
-                Some(Request::Power(!panel.on))
-            }
-            Event::Activated(id) if id == panel.search => Some(Request::Search),
-            Event::Activated(id) => panel.buttons.iter().find(|(b, _)| AnyId::from(*b) == id).map(|&(_, r)| r),
             Event::CloseRequested => {
                 self.closed = true;
-                None
+                return None;
             }
-            _ => None,
+            Event::Resized { width, .. } => {
+                self.width = width;
+                self.lay_out(ui);
+                return None;
+            }
+            Event::Changed(id) if id == self.search => {
+                self.query = ui.get(self.search).map(TextArea::text).unwrap_or_default();
+                self.show_list(ui);
+                return None;
+            }
+            Event::RowChosen(id, row) if id == self.list => {
+                // In a narrow window the arrow keys move along the list; Enter or a press opens the page.
+                let keyed = ui.get(self.list).is_some_and(List::chosen_by_key);
+                if !(self.narrow() && keyed) {
+                    self.choose(ui, row);
+                }
+                return None;
+            }
+            Event::RowActivated(id, row) if id == self.list => {
+                self.choose(ui, row);
+                return None;
+            }
+            Event::Activated(id) if id == self.back => {
+                self.go_back(ui);
+                return None;
+            }
+            Event::UnhandledKey { key: Key::Escape, .. } => {
+                if self.narrow() && self.open {
+                    self.go_back(ui);
+                } else if !self.query.is_empty() {
+                    ui.update(self.search, |field, cx| field.set_text(cx, ""));
+                    self.query.clear();
+                    self.show_list(ui);
+                }
+                return None;
+            }
+            Event::UnhandledKey { key: Key::Character('f' | 'F'), mods } if mods.shortcut() => {
+                if self.narrow() && self.open {
+                    self.go_back(ui);
+                }
+                ui.focus(self.search);
+                return None;
+            }
+            _ => {}
+        }
+        if let (Some(page), Some(wifi)) = (self.wifi.as_mut(), wifi) {
+            page.handle(ui, wifi, event, now);
+        }
+        self.about.handle(ui, event);
+        let asked = [
+            (Page::Bluetooth, self.bluetooth.as_mut().and_then(|page| page.handle(ui, event))),
+            (Page::Sound, self.sound.handle(ui, event)),
+            (Page::Display, self.display.handle(ui, event)),
+            (Page::Keyboard, self.keyboard.handle(ui, event)),
+            (Page::Pointer, self.pointer.handle(ui, event)),
+            (Page::DateTime, self.date_time.handle(ui, event)),
+            (Page::Permissions, self.permissions.handle(ui, event)),
+            (Page::All, self.all.handle(ui, event)),
+        ]
+        .into_iter()
+        .find_map(|(page, asked)| Some((page, asked?)));
+        let (page, asked) = asked?;
+        if matches!(asked, Request::Set(..) | Request::Reset(_) | Request::ResetAll) {
+            self.asked_from = Some(page);
+        }
+        Some(asked)
+    }
+
+    /// Opens what a row of the list stands for: a page, or a setting's control on its page.
+    fn choose<B: Backend>(&mut self, ui: &mut Ui<B>, row: usize) {
+        let Some(key) = ui.get(self.list).and_then(|list| list.key_of(row)).map(String::from) else { return };
+        if let Some(page) = PAGES.into_iter().find(|page| page.key() == key) {
+            self.open(ui, page);
+        } else if let Some(&(page, control)) = key.strip_prefix('s').and_then(|n| n.parse::<usize>().ok()).and_then(|n| self.results.get(n)) {
+            self.open(ui, page);
+            if !ui.focus_first_within(control) {
+                ui.focus(control);
+            }
         }
     }
 }
 
-fn name(device: &Device) -> Label {
-    let name = device.name.as_str();
-    if name.is_empty() { Label::new(m::unnamed()) } else { Label::plain(name) }
+/// Whether a search is for the app itself: "preferences" or "system preferences", or their start.
+fn finds_app(intl: &Intl, query: &str) -> bool {
+    query.chars().count() >= 4
+        && [m::match_preferences(), m::match_system_preferences()].iter().any(|word| intl.lowercase(&intl.format(word)).starts_with(query))
 }

@@ -17,9 +17,15 @@ pub struct VolumePanel {
 impl VolumePanel {
     /// Builds the panel in `parent`.
     pub fn build<B: Backend>(ui: &mut Ui<B>, parent: Id<Column>, volume: Volume) -> Self {
+        Self::build_sized(ui, parent, volume, 0)
+    }
+    /// The same, with controls at least `row` high, for a touch screen.
+    pub fn build_sized<B: Backend>(ui: &mut Ui<B>, parent: Id<Column>, volume: Volume, row: u32) -> Self {
         let page = ui.add(parent, Column::new().padding(10).gap(8));
         let level = ui.add(page, Slider::new(m::volume_level(), 0, 100).step(5).with_value(volume.level as i64));
         let mute = ui.add(page, Checkbox::new(m::volume_mute()).checked(volume.muted));
+        ui.set_min_size(level, 0, row);
+        ui.set_min_size(mute, 0, row);
         ui.focus(level);
         Self { level, mute, wanted: None }
     }
