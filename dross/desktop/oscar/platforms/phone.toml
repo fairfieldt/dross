@@ -69,3 +69,18 @@ services = ["service qcom-wland @resource/qcom-wlan-regs=resource/qcom-wlan-regs
 rules = "wifi/control:wifi"
 settingsd-rules = "wifi/control:wifi"
 add = { phone-modemd = "%modem-start=boot" }
+
+# Checks of the Wi-Fi service, as on hallow (shell_image.py --wifi-check): describe, scan, status and saved networks
+# (read), radio off and on with the rejoin timed (cycle, power), or `%minutes` with the radio off 20 s every 5 (soak).
+[features.wifi-check]
+requires = ["wifi"]
+channels = ["channel wificheck"]
+broker = "@wificheck=view/wificheck %rules/wificheck=wifi/control:wifi"
+services = ["native wifi-control-check @wificheck=view %mode={wifi_check}{soak_minutes}"]
+
+# With --wifi-check soak: back-to-back 100 MiB HTTPS downloads over Wi-Fi, one summary a minute, as on hallow.
+[features.soak]
+requires = ["wifi"]
+channels = ["channel soaknet", "channel soakresolver"]
+services = ["native tls-download-check @soaknet=network @soakresolver=resolver @module/tls-roots.pem=ca %epoch=$boot-epoch %host=proof.ovh.net %path=/files/100Mb.dat %bytes=104857600 %rounds=0 %start=60"]
+netd = "@soaknet=native/network @soakresolver=native/resolver"
