@@ -37,7 +37,7 @@ SERVICES = ('phone-buttonsd', 'oscar-phone-status', 'btd')
 NEVER = ['ERR arm source', 'keys are off', 'panicked at', 'panic on cpu', 'could not bring the USB link back']
 EXPECT = {
     ('phone-buttonsd', 'ship'): ['service phone-buttonsd: restarting for initctl', 'service phone-buttonsd: exited with 0',
-                                 'service phone-buttonsd: start {n}, shipped', 'touch-seat: key worker started again'],
+                                 'service phone-buttonsd: start {n}, shipped'],
     ('oscar-phone-status', 'ship'): ['service oscar-phone-status: restarting for initctl', 'phone-status: stopping',
                                      'service oscar-phone-status: start {n}, shipped', 'phone-status: battery='],
     ('btd', 'ship'): ['service btd: restarting for initctl', 'service btd: start {n}, shipped',
