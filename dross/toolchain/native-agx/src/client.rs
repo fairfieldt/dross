@@ -27,6 +27,11 @@ pub(crate) trait Transport: Send + Sync {
     }
     fn memory_size(&self, memory: &Self::Memory) -> Result<u64>;
     fn clock(&self) -> u64;
+    /// Whether the owner's end of the connection is closed: the owner closed it once the realm had retired, or the
+    /// owner's process has gone. A timeout or a malformed reply is not this. Never waits.
+    fn peer_closed(&self) -> bool {
+        false
+    }
 }
 
 const RPC_MARGIN_NS: u64 = 1_000_000_000;
@@ -152,6 +157,11 @@ impl<T: Transport> Connection<T> {
 
     pub fn poison(&self) {
         self.lost.store(true, Ordering::Release);
+    }
+
+    /// The owner's end is closed (`Transport::peer_closed`).
+    pub fn owner_gone(&self) -> bool {
+        self.transport.peer_closed()
     }
 
     fn request_inner(&self, request: Request, deadline: Option<u64>) -> Result<Reply> {

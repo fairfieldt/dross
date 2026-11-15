@@ -55,6 +55,16 @@ impl Transport for NativeTransport {
         memory.0.size().map_err(error)
     }
 
+    fn peer_closed(&self) -> bool {
+        // A watch reports the signal for as long as the channel shows it, so a peer closed earlier shows now.
+        let Ok(mut events) = Events::new(1) else { return false };
+        if events.watch(self.channel.as_handle(), event::PEER_CLOSED, 1).is_err() {
+            return false;
+        }
+        events
+            .wait(Deadline::IMMEDIATE)
+            .is_ok_and(|observed| observed.iter().any(|e| e.observed & event::PEER_CLOSED != 0))
+    }
     fn exchange(&self, packet: &Encoded, deadline_ns: u64) -> Result<Received<NativeMemory>> {
         self.send(packet, None, deadline_ns)
     }
