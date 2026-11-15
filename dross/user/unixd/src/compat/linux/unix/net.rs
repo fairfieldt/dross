@@ -205,7 +205,11 @@ impl Socket {
         if self.dead.load(Ordering::Acquire) {
             return Err(5);
         }
-        let deadline = time::tsc_at_ns(time::now_ns() + 2_000_000_000);
+        // No deadline: netd answers every request, if late on a busy machine, and a socket isn't lost for a slow one.
+        // Two seconds was the limit, and a UDP socket of tailscaled's that hit it under a console burst was dead for
+        // good, every send after it EIO, until tailscaled rebound: its TUN reads stalled meanwhile and MagicDNS lookups
+        // missed (results/net-dns-miss-final). A netd that has gone closes the channel, which ends the wait.
+        let deadline = u64::MAX;
         self.busy
             .wait_uninterruptible(deadline, |busy| {
                 if !*busy {
@@ -222,11 +226,12 @@ impl Socket {
         self.endpoint
             .write(Message::new(request, Vec::new()))
             .map_err(|_| EPIPE)?;
-        let reply = match self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, deadline) {
+        // Killable: the caller may be ended meanwhile. The reply then comes to no one, so the socket can't be used again.
+        let reply = match self.endpoint.read_transaction(dross_abi::MSG_BYTES, 1, deadline) {
             Ok(reply) => reply,
             Err(_) => {
                 self.dead.store(true, Ordering::Release);
-                return Err(ETIMEDOUT);
+                return Err(EIO);
             }
         };
         if reply.bytes.len() < 8 {
