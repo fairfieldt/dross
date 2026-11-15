@@ -51,8 +51,24 @@ class Bluetooth(unittest.TestCase):
         self.assertEqual(daemon.split()[2:], ['@resource/apple-bluetooth-cfg=cfg', '@resource/apple-bluetooth-bar2=bar2',
                                               '@resource/apple-bluetooth-bar0=bar0', '@resource/apple-bluetooth-data=data',
                                               '@btowner=owner', '@/usr/lib/dross/firmware/bluetooth-4387.bin=firmware',
-                                              '@btadmin=services', '@btstore=store'])
+                                              '@btadmin=services', '@btstore=store', '@seat=seat',
+                                              '%width=$display-width', '%height=$display-height'])
         self.assertNotIn('bluetooth-control-check', text)
+
+    def test_the_seat_has_one_sender_more_with_bluetooth_and_its_receiver_last(self):
+        text = configure()
+        self.assertIn('channel seat 4\n', text)
+        self.assertNotIn('channel seat +', text)
+        lines = text.splitlines()
+        self.assertEqual(len([w for l in lines for w in l.split() if w == '@seat=seat']), 4)
+        # The session takes the seat last: init gives the last taker the receiving end.
+        self.assertEqual([l.split()[1] for l in lines if '@seat=' in l][-1], 'oscar-session')
+        # A feature's `channel NAME +K` adds to the platform's line, and only to one that exists.
+        senders = desktop.desktop_graph.senders
+        self.assertEqual(senders(['channel seat 3', 'channel x', 'channel seat +1', 'channel x +2']), ['channel seat 4', 'channel x 3'])
+        self.assertEqual(senders(['channel seat 3']), ['channel seat 3'])
+        with self.assertRaises(ValueError):
+            senders(['channel seat +1'])
 
     def test_paired_devices_live_in_a_private_store_on_the_system_disk(self):
         text = configure()

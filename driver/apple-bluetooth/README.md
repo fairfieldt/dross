@@ -64,7 +64,14 @@ cargo xtask image hallow --out DIR --quake-data DIR_WITH_PAK0 -- \
   --address 192.168.0.206/24 --gateway 192.168.0.1 --wifi [--bluetooth-check]
 ```
 
-Bluetooth comes with `--wifi` (`--no-bluetooth` leaves it out). `--bluetooth-check` adds one read of the control service to the boot: describe,
+Bluetooth is in every hallow image. `--bluetooth-check` adds one read of the control service to the boot: describe,
 status, a discovery whose device list goes to the log, and the paired devices.
 It pairs with and connects to nothing. The short test packet takes the same
 option: `build-wifi-packet.py ... --bluetooth`.
+
+Paired devices are kept in the `bonds` file of fsd's private `bluetooth` store on dross-data
+(`user/bluetooth-control/src/store.rs`), read at the first session and written after each pairing
+or Forget; `test-virtio.py bonds` checks them across a reboot. A paired LE keyboard or mouse is
+read in HID boot protocol over GATT (`driver/bt-host/src/hid.rs`): once its link is encrypted,
+its boot input reports notify, and apple-bluetoothd hands them to the seat as a USB one's are.
+A device with only report-protocol reports is not used yet.

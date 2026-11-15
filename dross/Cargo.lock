@@ -115,6 +115,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "oscar-bluetooth-control",
+ "usbd",
 ]
 
 [[package]]

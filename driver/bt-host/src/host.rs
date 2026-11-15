@@ -151,6 +151,7 @@ pub enum Step {
     Connected,
     ExchangeMtu,
     ReadByType,
+    FindInformation,
     Read,
     Disconnect,
     DisconnectionComplete,
@@ -240,6 +241,8 @@ pub enum HostEvent {
         mtu: u16,
     },
     ReadByType(Vec<AttributeData>),
+    /// A Find Information Response: handles and their attribute types.
+    Information(Vec<(u16, Uuid)>),
     ReadValue {
         handle: u16,
         value: Vec<u8>,
@@ -682,6 +685,30 @@ impl Host {
             return Err(Error::InvalidParameter);
         }
         self.att_request(now, Step::ReadByType, 0, att::read_by_type_request(start, end, uuid))
+    }
+
+    /// Find Information Request over `start..=end` (Vol 3 Part F §3.4.3.1). Ends in [`HostEvent::Information`].
+    pub fn find_information(&mut self, now: Millis, start: u16, end: u16) -> Result<(), Error> {
+        if start == 0 || start > end {
+            return Err(Error::InvalidParameter);
+        }
+        self.att_request(now, Step::FindInformation, 0, att::find_information_request(start, end))
+    }
+
+    /// Write Command (Vol 3 Part F §3.4.5.3): no response, and none waited for; it may follow a pending request.
+    pub fn write_command(&mut self, handle: u16, value: &[u8]) -> Result<(), Error> {
+        if self.phase != Phase::Connected {
+            return Err(Error::NotConnected);
+        }
+        let mtu = self.link.as_ref().ok_or(Error::NotConnected)?.mtu as usize;
+        if handle == 0 || value.len() + 3 > mtu {
+            return Err(Error::InvalidParameter);
+        }
+        let mut pdu = alloc::vec![att::opcode::WRITE_CMD];
+        pdu.extend_from_slice(&handle.to_le_bytes());
+        pdu.extend_from_slice(value);
+        self.send_l2cap(l2cap::CID_ATT, &pdu);
+        Ok(())
     }
 
     /// Read Request (Vol 3 Part F §3.4.4.3).
@@ -1453,7 +1480,7 @@ impl Host {
                 }
                 _ => self.att_mismatch(),
             },
-            EXCHANGE_MTU_RSP | READ_BY_TYPE_RSP | READ_RSP | WRITE_RSP if outstanding.is_some_and(|r| r + 1 == op) => {
+            EXCHANGE_MTU_RSP | FIND_INFORMATION_RSP | READ_BY_TYPE_RSP | READ_RSP | WRITE_RSP if outstanding.is_some_and(|r| r + 1 == op) => {
                 let Some(a) = link.att.take() else { return };
                 let event = match op {
                     EXCHANGE_MTU_RSP => att::parse_mtu(pdu).map(|server| {
@@ -1464,6 +1491,7 @@ impl Host {
                         HostEvent::MtuExchanged { mtu }
                     }),
                     READ_BY_TYPE_RSP => att::parse_read_by_type_response(pdu).map(HostEvent::ReadByType),
+                    FIND_INFORMATION_RSP => att::parse_find_information_response(pdu).map(HostEvent::Information),
                     WRITE_RSP if pdu.len() == 1 => Ok(HostEvent::Written { handle: a.handle }),
                     WRITE_RSP => Err(Error::Malformed),
                     _ => Ok(HostEvent::ReadValue { handle: a.handle, value: pdu[1..].to_vec() }),

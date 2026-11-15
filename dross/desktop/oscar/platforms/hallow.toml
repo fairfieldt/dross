@@ -95,9 +95,10 @@ add = { apple-pmgr = "@pmgrwifi=wifi", apple-smc = "@smcradio=radio %radio-profi
 # Bluetooth control API.
 # Paired devices are kept in the private `bluetooth` store on dross-data (system-disk's fsd), beside Wi-Fi's networks.
 [features.bluetooth]
+# A paired keyboard's and mouse's reports go to the seat, as a USB one's do: one more sender on it.
 requires = ["system-disk"]
-channels = ["channel btowner", "channel btadmin", "channel btstore"]
-services = ["service apple-bluetoothd @resource/apple-bluetooth-cfg=cfg @resource/apple-bluetooth-bar2=bar2 @resource/apple-bluetooth-bar0=bar0 @resource/apple-bluetooth-data=data @btowner=owner @/usr/lib/dross/firmware/bluetooth-4387.bin=firmware @btadmin=services @btstore=store"]
+channels = ["channel btowner", "channel btadmin", "channel btstore", "channel seat +1"]
+services = ["service apple-bluetoothd @resource/apple-bluetooth-cfg=cfg @resource/apple-bluetooth-bar2=bar2 @resource/apple-bluetooth-bar0=bar0 @resource/apple-bluetooth-data=data @btowner=owner @/usr/lib/dross/firmware/bluetooth-4387.bin=firmware @btadmin=services @btstore=store @seat=seat %width=$display-width %height=$display-height"]
 broker = "@btadmin=admin/bluetooth @btstore=view/btstore %rules/btstore=bluetooth:files"
 # Programs whose catalog entry has `bluetooth` reach (Settings) get it through the launcher's view.
 rules = "bluetooth/control:bluetooth"

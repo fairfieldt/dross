@@ -16,6 +16,7 @@ pub mod opcode {
     pub const EXCHANGE_MTU_REQ: u8 = 0x02;
     pub const EXCHANGE_MTU_RSP: u8 = 0x03;
     pub const FIND_INFORMATION_REQ: u8 = 0x04;
+    pub const FIND_INFORMATION_RSP: u8 = 0x05;
     pub const FIND_BY_TYPE_VALUE_REQ: u8 = 0x06;
     pub const READ_BY_TYPE_REQ: u8 = 0x08;
     pub const READ_BY_TYPE_RSP: u8 = 0x09;
@@ -26,6 +27,7 @@ pub mod opcode {
     pub const READ_BY_GROUP_TYPE_REQ: u8 = 0x10;
     pub const WRITE_REQ: u8 = 0x12;
     pub const WRITE_RSP: u8 = 0x13;
+    pub const WRITE_CMD: u8 = 0x52;
     pub const PREPARE_WRITE_REQ: u8 = 0x16;
     pub const EXECUTE_WRITE_REQ: u8 = 0x18;
     pub const HANDLE_VALUE_NTF: u8 = 0x1B;
@@ -95,6 +97,36 @@ pub fn read_by_type_request(start: u16, end: u16, uuid: Uuid) -> Vec<u8> {
         Uuid::Uuid128(u) => p.extend_from_slice(&u.to_le_bytes()),
     }
     p
+}
+
+/// Find Information Request (§3.4.3.1): the types of the attributes in a handle range.
+pub fn find_information_request(start: u16, end: u16) -> Vec<u8> {
+    let (s, e) = (start.to_le_bytes(), end.to_le_bytes());
+    alloc::vec![opcode::FIND_INFORMATION_REQ, s[0], s[1], e[0], e[1]]
+}
+
+/// Find Information Response (§3.4.3.2): Format (1: 16-bit UUIDs, 2: 128-bit), then handle-type pairs filling the
+/// rest of the PDU exactly.
+pub fn parse_find_information_response(pdu: &[u8]) -> Result<Vec<(u16, Uuid)>, Error> {
+    if pdu.len() < 2 || pdu[0] != opcode::FIND_INFORMATION_RSP {
+        return Err(Error::Malformed);
+    }
+    let len = match pdu[1] {
+        1 => 4,
+        2 => 18,
+        _ => return Err(Error::Malformed),
+    };
+    let list = &pdu[2..];
+    if list.is_empty() || !list.len().is_multiple_of(len) {
+        return Err(Error::Malformed);
+    }
+    Ok(list
+        .chunks_exact(len)
+        .map(|c| {
+            let uuid = if len == 4 { Uuid::Uuid16(le16(c, 2)) } else { Uuid::Uuid128(u128::from_le_bytes(c[2..18].try_into().unwrap())) };
+            (le16(c, 0), uuid)
+        })
+        .collect())
 }
 
 /// Read Request (§3.4.4.3).

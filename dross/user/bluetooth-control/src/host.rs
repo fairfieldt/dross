@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use bt_host::{
     Address, AddressKind, ConnectConfig, Host, HostEvent, Peer,
     hci::PacketType,
+    hid::{self, Hid, Inputs, Outcome},
     host::{Config, DiscoveryConfig, Failure, FailureKind, State, Step},
     smp::Bond,
 };
@@ -30,6 +31,9 @@ pub trait Link {
 pub enum Notice {
     /// HCI start-up finished: versions and buffers as the controller reports them.
     Ready(bt_host::host::ControllerInfo),
+    /// A paired input device's boot reports are on (a keyboard's, a mouse's or both), or None: it has none this host
+    /// can read (report protocol only).
+    Input(Option<Inputs>),
     /// A discovery ended with this many LE and BR/EDR devices. `reports` counts its LE
     /// advertising reports, `rssi` their signal strength in bt-host's 5 dB bins, and
     /// `rssi_unavailable` the reports without one (see `bt_host::HostEvent::DiscoveryComplete`).
@@ -69,6 +73,17 @@ pub struct HostBackend<L: Link> {
     procedure: Option<Procedure>,
     /// The device the link is up to.
     connected: Option<DeviceId>,
+    /// HID over GATT being set up on the link, then the reports it delivers.
+    hid: Option<Hid>,
+    inputs: Inputs,
+    input: Vec<Input>,
+}
+
+/// One report from a paired keyboard or mouse, in boot layout (HID 1.11 Appendix B).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Input {
+    Keyboard([u8; 8]),
+    Mouse { buttons: u8, dx: i32, dy: i32, wheel: i32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +135,9 @@ impl<L: Link> HostBackend<L> {
             pairing: Pairing::IDLE,
             procedure: None,
             connected: None,
+            hid: None,
+            inputs: Inputs::default(),
+            input: Vec::new(),
         }
     }
     /// Discoveries run with `config` instead of [`DiscoveryConfig::new`] (an active LE scan,
@@ -134,6 +152,60 @@ impl<L: Link> HostBackend<L> {
     }
     pub fn notices(&mut self) -> Vec<Notice> {
         core::mem::take(&mut self.notices)
+    }
+    /// Reports from the connected keyboard or mouse since the last call, oldest first.
+    pub fn input(&mut self) -> Vec<Input> {
+        core::mem::take(&mut self.input)
+    }
+
+    /// Sets up the connected device's boot reports if it is a paired input device.
+    fn start_hid(&mut self, ms: u64) {
+        let Some(id) = self.connected else { return };
+        if self.hid.is_some() || !self.bonds.iter().any(|(d, _)| d.id == id && d.flags & flag::INPUT != 0) {
+            return;
+        }
+        let mut hid = Hid::new();
+        let first = hid.request();
+        self.hid = Some(hid);
+        self.hid_send(ms, first);
+    }
+    fn hid_step(&mut self, ms: u64, outcome: Outcome) {
+        match outcome {
+            Outcome::Send => {
+                let next = self.hid.as_mut().and_then(Hid::request);
+                self.hid_send(ms, next);
+            }
+            Outcome::Ready(inputs) => {
+                self.hid = None;
+                self.inputs = inputs;
+                self.notices.push(Notice::Input(Some(inputs)));
+            }
+            Outcome::Unsupported | Outcome::Malformed => {
+                self.hid = None;
+                self.notices.push(Notice::Input(None));
+            }
+        }
+    }
+    fn hid_send(&mut self, ms: u64, request: Option<hid::Request>) {
+        let sent = match request {
+            Some(hid::Request::ReadByType { start, end }) => {
+                self.host.read_by_type(ms, start, end, bt_host::att::Uuid::Uuid16(hid::CHARACTERISTIC))
+            }
+            Some(hid::Request::FindInformation { start, end }) => self.host.find_information(ms, start, end),
+            Some(hid::Request::Write { handle, value }) => self.host.write(ms, handle, &value),
+            Some(hid::Request::WriteCommand { handle, value }) => {
+                let queued = self.host.write_command(handle, &value);
+                if queued.is_ok() {
+                    let outcome = self.hid.as_mut().map_or(Outcome::Malformed, Hid::sent);
+                    return self.hid_step(ms, outcome);
+                }
+                queued
+            }
+            None => Err(bt_host::Error::InvalidState),
+        };
+        if sent.is_err() {
+            self.hid_step(ms, Outcome::Unsupported);
+        }
     }
     /// True while a procedure runs, so the owner polls sooner.
     pub fn busy(&self) -> bool {
@@ -225,6 +297,7 @@ impl<L: Link> HostBackend<L> {
                     self.bonds.push((device, bond));
                     self.bonds_changed = true;
                     self.pairing_ended(PairingState::Paired);
+                    self.start_hid(ms);
                 } else {
                     self.pairing_ended(PairingState::Failed);
                 }
@@ -233,7 +306,47 @@ impl<L: Link> HostBackend<L> {
                 self.pairing_ended(PairingState::Failed);
                 let _ = self.host.disconnect(ms);
             }
-            HostEvent::Disconnected { .. } => self.unlinked(),
+            // A reconnection's link is encrypted with the stored key: its reports may start.
+            HostEvent::Encrypted { enabled: true } if self.pairing.state != PairingState::InProgress => self.start_hid(ms),
+            HostEvent::ReadByType(list) if self.hid.is_some() => {
+                let outcome = self.hid.as_mut().map_or(Outcome::Malformed, |h| h.read_by_type(&list));
+                self.hid_step(ms, outcome);
+            }
+            HostEvent::Information(list) if self.hid.is_some() => {
+                let outcome = self.hid.as_mut().map_or(Outcome::Malformed, |h| h.information(&list));
+                self.hid_step(ms, outcome);
+            }
+            HostEvent::Written { .. } if self.hid.is_some() => {
+                let outcome = self.hid.as_mut().map_or(Outcome::Malformed, |h| h.written(true));
+                self.hid_step(ms, outcome);
+            }
+            HostEvent::AttError(error) if self.hid.is_some() => {
+                let outcome = self.hid.as_mut().map_or(Outcome::Malformed, |h| h.att_error(&error));
+                self.hid_step(ms, outcome);
+            }
+            HostEvent::Notification { handle, value } => {
+                if Some(handle) == self.inputs.keyboard {
+                    if let Some(report) = hid::keyboard(&value) {
+                        self.input.push(Input::Keyboard(report));
+                    }
+                } else if Some(handle) == self.inputs.mouse {
+                    if let Some((buttons, dx, dy, wheel)) = hid::mouse(&value) {
+                        self.input.push(Input::Mouse { buttons, dx, dy, wheel });
+                    }
+                }
+            }
+            HostEvent::Disconnected { .. } => {
+                // Keys still down are released: nothing more will come from it.
+                if self.inputs.keyboard.is_some() {
+                    self.input.push(Input::Keyboard([0; 8]));
+                }
+                if self.inputs.mouse.is_some() {
+                    self.input.push(Input::Mouse { buttons: 0, dx: 0, dy: 0, wheel: 0 });
+                }
+                self.hid = None;
+                self.inputs = Inputs::default();
+                self.unlinked();
+            }
             _ => {}
         }
     }
@@ -703,18 +816,55 @@ mod tests {
             linked: bool,
             /// The peer refuses pairing.
             refuse: bool,
+            /// The mouse's GATT: Protocol Mode at 0x11, Boot Mouse Input at 0x13 with its configuration at 0x14.
+            mode: Option<u8>,
+            notifying: bool,
         }
         impl Air {
             fn event(&mut self, e: Vec<u8>) {
                 self.to_host.push_back((PacketType::Event, e));
             }
             fn smp(&mut self, pdu: &[u8]) {
+                self.l2cap(6, pdu);
+            }
+            fn att(&mut self, pdu: &[u8]) {
+                self.l2cap(4, pdu);
+            }
+            fn l2cap(&mut self, cid: u16, pdu: &[u8]) {
                 let mut p = std::vec![0x40, 0x20];
                 p.extend_from_slice(&((pdu.len() + 4) as u16).to_le_bytes());
                 p.extend_from_slice(&(pdu.len() as u16).to_le_bytes());
-                p.extend_from_slice(&[0x06, 0x00]);
+                p.extend_from_slice(&cid.to_le_bytes());
                 p.extend_from_slice(pdu);
                 self.to_host.push_back((PacketType::Acl, p));
+            }
+            /// The mouse moves: a notification, if the host turned them on.
+            fn report(&mut self, report: &[u8]) {
+                if self.notifying {
+                    let mut pdu = std::vec![0x1B, 0x13, 0x00];
+                    pdu.extend_from_slice(report);
+                    self.att(&pdu);
+                }
+            }
+            fn gatt(&mut self, pdu: &[u8]) {
+                let start = || u16::from_le_bytes([pdu[1], pdu[2]]);
+                match pdu[0] {
+                    // Read By Type, characteristic declarations.
+                    0x08 if start() <= 0x15 => self.att(&[
+                        0x09, 7, 0x10, 0x00, 0x06, 0x11, 0x00, 0x4E, 0x2A, 0x12, 0x00, 0x12, 0x13, 0x00, 0x33, 0x2A,
+                        0x15, 0x00, 0x02, 0x16, 0x00, 0x4B, 0x2A,
+                    ]),
+                    0x08 => self.att(&[0x01, 0x08, pdu[1], pdu[2], 0x0A]),
+                    // Find Information: the input report's configuration.
+                    0x04 if start() == 0x14 => self.att(&[0x05, 1, 0x14, 0x00, 0x02, 0x29]),
+                    0x04 => self.att(&[0x01, 0x04, pdu[1], pdu[2], 0x0A]),
+                    0x12 if pdu[1..] == [0x14, 0x00, 1, 0] => {
+                        self.notifying = true;
+                        self.att(&[0x13]);
+                    }
+                    0x52 if pdu[1..3] == [0x11, 0x00] => self.mode = Some(pdu[3]),
+                    _ => {}
+                }
             }
         }
         impl Link for Air {
@@ -723,7 +873,12 @@ mod tests {
                     // Every packet's buffer comes back at once (E §7.7.19).
                     self.event(std::vec![0x13, 5, 1, 0x40, 0x00, 1, 0]);
                     let (cid, pdu) = (u16::from_le_bytes([p[6], p[7]]), &p[8..]);
-                    assert_eq!(cid, 6, "only SMP on this link");
+                    if cid == 4 {
+                        let pdu = pdu.to_vec();
+                        self.gatt(&pdu);
+                        return true;
+                    }
+                    assert_eq!(cid, 6, "SMP or ATT only on this link");
                     match pdu[0] {
                         0x01 if self.refuse => self.smp(&[0x05, 0x05]),
                         0x01 => {
@@ -901,6 +1056,32 @@ mod tests {
             settle(&mut c, &mut now, 200);
             c.handle(Authority::Manage, Request::Forget(mouse), now).unwrap();
             assert_eq!(c.backend().changed_bonds().map(|b| b.len()), Some(0));
+        }
+
+        #[test]
+        fn a_paired_mouse_sends_boot_reports_after_pairing_and_after_reconnecting() {
+            let (mut c, mut now, mouse) = ready(false);
+            c.handle(Authority::Manage, Request::Pair(mouse), now).unwrap();
+            settle(&mut c, &mut now, 500);
+            // Its notifications are on and it is in boot protocol.
+            assert!(c.backend().notices().contains(&Notice::Input(Some(Inputs { keyboard: None, mouse: Some(0x13) }))));
+            assert_eq!((c.backend().link().mode, c.backend().link().notifying), (Some(0), true));
+            c.backend().link().report(&[0x01, 0x05, 0xFD]);
+            settle(&mut c, &mut now, 20);
+            assert_eq!(c.backend().input(), std::vec![Input::Mouse { buttons: 1, dx: 5, dy: -3, wheel: 0 }]);
+
+            // Gone: the button is let go. Back, with the stored key: the reports start again.
+            c.handle(Authority::Manage, Request::Disconnect(mouse), now).unwrap();
+            settle(&mut c, &mut now, 200);
+            assert_eq!(c.backend().input(), std::vec![Input::Mouse { buttons: 0, dx: 0, dy: 0, wheel: 0 }]);
+            c.backend().link().notifying = false;
+            c.backend().link().mode = None;
+            c.handle(Authority::Manage, Request::Connect(mouse), now).unwrap();
+            settle(&mut c, &mut now, 300);
+            assert_eq!(c.backend().link().mode, Some(0));
+            c.backend().link().report(&[0x00, 0xFF, 0x01, 0x02]);
+            settle(&mut c, &mut now, 20);
+            assert_eq!(c.backend().input(), std::vec![Input::Mouse { buttons: 0, dx: -1, dy: 1, wheel: 2 }]);
         }
 
         #[test]

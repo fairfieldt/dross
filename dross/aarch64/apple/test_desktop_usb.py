@@ -58,9 +58,10 @@ class UsbPorts(unittest.TestCase):
         self.assertIn(' %idle=wait ', zero)
 
     def test_channels_have_an_end_for_each_user(self):
-        # Seat: both ports and the internal keyboard and trackpad write, the display server reads.
-        self.assertIn('channel seat 3\n', self.text)
-        self.assertEqual(self.text.count('@seat=seat'), 3)
+        # Seat: both ports, the internal keyboard and trackpad, and Bluetooth's keyboards and mice write; the display
+        # server reads.
+        self.assertIn('channel seat 4\n', self.text)
+        self.assertEqual(self.text.count('@seat=seat'), 4)
         for name in ('typec0', 'typec1'):
             self.assertIn(f'channel {name}\n', self.text)
             self.assertEqual(self.text.count(f'@{name}='), 2)
