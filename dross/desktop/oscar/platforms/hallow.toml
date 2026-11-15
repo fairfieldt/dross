@@ -170,9 +170,11 @@ late = ["check /bin/busybox 0 sleep 16", "check /bin/busybox 0 mkdir -p /tmp/ser
 
 # The internal display service.
 [features.dcp]
-# The display goes black with its backlight off, after Wi-Fi; it comes back first.
-channels = ["channel dcpsuspend"]
-add = { powerd = "@dcpsuspend=participant/display" }
+# The display goes black with its backlight off, after Wi-Fi; it comes back first. With no input for a while it dims
+# and then goes off the same way (powerd's display_idle): the window server reports input on `activity`.
+channels = ["channel dcpsuspend", "channel activity"]
+add = { powerd = "@dcpsuspend=participant/display @activity=activity" }
+session = "@activity=activity"
 late = ["service apple-dcpd @resource/apple-dcp-asc=asc %asc-base=$apple-dcp-asc-base %asc-size=$apple-dcp-asc-size @resource/apple-dcp-mailbox=mailbox %mailbox-base=$apple-dcp-mailbox-base %mailbox-size=$apple-dcp-mailbox-size @resource/apple-dcp-dma=dma %device=$apple-dcp-dma %iova=$apple-dcp-iova @resource/apple-dcp-display-dma=display-dma %display-device=$apple-dcp-display-dma @resource/apple-dcp-piodma-dma=piodma-dma %piodma-device=$apple-dcp-piodma-dma %boot-surface=$apple-dcp-boot-surface %display-width=$display-width %display-height=$display-height %display-stride=$display-stride %display-format=$display-format %disp-0-base=$apple-dcp-disp-0-base %disp-0-size=$apple-dcp-disp-0-size %disp-0-iova=$apple-dcp-disp-0-iova %disp-1-base=$apple-dcp-disp-1-base %disp-1-size=$apple-dcp-disp-1-size %disp-1-iova=$apple-dcp-disp-1-iova %disp-2-base=$apple-dcp-disp-2-base %disp-2-size=$apple-dcp-disp-2-size %disp-2-iova=$apple-dcp-disp-2-iova %disp-3-base=$apple-dcp-disp-3-base %disp-3-size=$apple-dcp-disp-3-size %disp-3-iova=$apple-dcp-disp-3-iova %disp-4-base=$apple-dcp-disp-4-base %disp-4-size=$apple-dcp-disp-4-size %disp-4-iova=$apple-dcp-disp-4-iova {dcp} @dcpsuspend=power-participant"]
 
 # The GPU compositor draws into DCP's surface; the session waits until DCP serves it.
