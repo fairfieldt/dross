@@ -5,7 +5,8 @@
     ssh6.py --host SERIAL      prints ADDRESS%INTERFACE for ssh or ship.py --host
 
 The phone is the Dross device (1209:0003) whose USB serial string is SERIAL; macOS makes an Ethernet interface for
-it, and the phone answers on fe80::64:72ff:fe6f:7373 there (phone/usb_host.py, which this uses to find it). KEY is
+it, and the phone answers there on its own link-local address, which follows from the interface's MAC (phone/usb_host.py
+`phone_address`, which this uses to find both). KEY is
 the image's phone-client key. Host keys are not checked or saved: every image build makes a new one.
 
 With --wait, it keeps looking for the device and retries while ssh itself fails to connect (exit 255), up to
@@ -28,9 +29,12 @@ import usb_host  # noqa: E402
 
 
 def interface(serial):
+    """(interface, the phone's address behind it), or None."""
     devices = usb_host.listing(usb_host.ioreg)
     found = usb_host.find(devices, serial) if devices is not None else None
-    return found[1][0] if found and found[1] else None
+    name = found[1][0] if found and found[1] else None
+    address = usb_host.phone_address(name) if name else None
+    return (name, address) if address else None
 
 
 def main(argv=None):
@@ -46,12 +50,13 @@ def main(argv=None):
     deadline = time.monotonic() + a.wait
     status = 2
     while True:
-        name = interface(a.serial)
-        if name:
+        found = interface(a.serial)
+        if found:
+            name, address = found
             if a.host:
-                print(f'{usb_host.PHONE_IP6}%{name}')
+                print(f'{address}%{name}')
                 return 0
-            command = usb_host.ssh_command(a.key, usb_host.PHONE_IP6, name, '-o', 'BatchMode=yes')
+            command = usb_host.ssh_command(a.key, address, name, '-o', 'BatchMode=yes')
             status = subprocess.run([*command, ' '.join(a.command)]).returncode
             if status != 255:
                 return status
