@@ -551,3 +551,27 @@ pub fn bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
     resources(fdt, &mut text, &mut handles);
     Message::new(text.into_bytes(), handles)
 }
+
+/// A platform grant collection (`hardware/apple-platform`, `hardware/qcom-platform`) as one channel init expands
+/// (user/init/src/platform.rs). The description names every grant in order and says how many there are
+/// (`platform-handles N`); the first message carries it with up to MSG_HANDLES of them, and continuation messages with
+/// no bytes carry the rest, MSG_HANDLES at a time. So a platform's grants are not limited to one message. The reader's end.
+pub(super) fn collection(
+    mut description: alloc::string::String,
+    mut grants: alloc::vec::Vec<crate::object::Entry>,
+) -> Result<alloc::sync::Arc<crate::ipc::ChannelEnd>, dross_abi::Error> {
+    use crate::ipc::{ChannelEnd, Message};
+    if grants.len() > dross_abi::MSG_HANDLES * dross_abi::CHANNEL_DEPTH {
+        return Err(dross_abi::Error::OutOfRange);
+    }
+    description.push_str(&alloc::format!("platform-handles {}\n", grants.len()));
+    let rest = grants.split_off(grants.len().min(dross_abi::MSG_HANDLES));
+    let (producer, consumer) = ChannelEnd::pair();
+    producer.write(Message::new(description.into_bytes(), grants)).map_err(|(e, _)| e)?;
+    let mut rest = rest;
+    while !rest.is_empty() {
+        let tail = rest.split_off(rest.len().min(dross_abi::MSG_HANDLES));
+        producer.write(Message::new(alloc::vec::Vec::new(), core::mem::replace(&mut rest, tail))).map_err(|(e, _)| e)?;
+    }
+    Ok(consumer)
+}

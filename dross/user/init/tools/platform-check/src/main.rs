@@ -177,6 +177,47 @@ fn direct_boundaries() {
     sys::log(
         "platform CPU: actual native per-message65-handle transfer rejected without consuming caller handles PASS",
     );
+    // A collection with more grants than one message carries: the description and 64 grants, then the rest in a
+    // continuation message with no bytes (kernel devices.rs `collection`). And one that promises more than arrive.
+    for (promised, sent) in [(100usize, 100usize), (100, 64)] {
+        let mut body = alloc::format!("qcom-platform-version 1\nplatform-handles {promised}\n");
+        let mut witnesses = Vec::new();
+        let mut children = Vec::new();
+        for i in 0..promised {
+            body.push_str(&format!("@resource/many-{i}\n"));
+            let (a, b) = sys::channel_create().unwrap();
+            witnesses.push(a);
+            children.push(b);
+        }
+        let (producer, consumer) = sys::channel_create().unwrap();
+        sys::channel_write(producer, body.as_bytes(), &children[..64]).unwrap();
+        if sent > 64 {
+            sys::channel_write(producer, &[], &children[64..sent]).unwrap();
+        }
+        sys::close(producer).unwrap();
+        for &unsent in &children[sent..] {
+            sys::close(unsent).unwrap();
+        }
+        let consumer = restrict(consumer, COLLECTION_RIGHTS);
+        let mut parent = Bootstrap { handles: vec![("hardware/qcom-platform".into(), consumer)], values: Vec::new() };
+        if promised == sent {
+            platform::expand(&mut parent).unwrap();
+            assert_eq!(parent.handles.len(), promised);
+            for i in 0..promised {
+                assert_eq!(info(parent.handle(&format!("resource/many-{i}")).unwrap())[0], 2);
+            }
+        } else {
+            assert!(platform::expand(&mut parent).is_err());
+            assert!(parent.handles.is_empty());
+        }
+        clear(&mut parent);
+        for witness in witnesses {
+            closed(witness);
+        }
+    }
+    sys::log(
+        "platform CPU: a 100-grant collection over two messages expands whole; one short of its count is refused with every attachment closed PASS",
+    );
 }
 fn grant_rights(index: usize) -> u32 {
     let base = rights::TRANSFER | rights::DUPLICATE;

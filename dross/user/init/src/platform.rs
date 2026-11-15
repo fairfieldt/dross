@@ -8,7 +8,10 @@ use dross_rt::{
     owned::{self, OwnedHandle},
 };
 const COLLECTIONS: [&str; 2] = ["hardware/apple-platform", "hardware/qcom-platform"];
-const MAX_LOCAL_HANDLES: usize = 128;
+/// init's whole bootstrap: its own modules and grants plus the platform's.
+const MAX_LOCAL_HANDLES: usize = 512;
+/// A platform's grants, over as many messages as they take (`platform-handles`, kernel devices.rs `collection`).
+const MAX_PLATFORM_HANDLES: usize = 384;
 
 fn name(value: &str) -> bool {
     !value.is_empty()
@@ -19,7 +22,7 @@ fn name(value: &str) -> bool {
 }
 fn description(parent: &Bootstrap, bytes: &[u8], count: usize) -> Result<Bootstrap, Error> {
     let text = core::str::from_utf8(bytes).map_err(|_| Error::InvalidArgs)?;
-    if count > dross_rt::abi::MSG_HANDLES
+    if count > MAX_PLATFORM_HANDLES
         || parent
             .handles
             .len()
@@ -64,6 +67,10 @@ fn description(parent: &Bootstrap, bytes: &[u8], count: usize) -> Result<Bootstr
         return Err(Error::InvalidArgs);
     }
     let parsed = Bootstrap::parse(bytes, &alloc::vec![Handle(0); count]);
+    // A collection that says how many grants it has must have exactly that many.
+    if parsed.value("platform-handles").is_some_and(|n| n.parse::<usize>().ok() != Some(count)) {
+        return Err(Error::InvalidArgs);
+    }
     if !matches!((parsed.value("apple-platform-version"), parsed.value("qcom-platform-version")),
         (Some("1"), None) | (None, Some("1"))) {
         return Err(Error::NotSupported);
@@ -87,11 +94,28 @@ pub fn expand(parent: &mut Bootstrap) -> Result<(), Error> {
     // SAFETY: init owns the uniquely transferred bootstrap slot and removes its
     // raw alias before wrapping. Message owns every child on validation failure.
     let collection: OwnedHandle = unsafe { OwnedHandle::from_raw(raw) };
-    let mut message = owned::receive(
-        collection.as_handle(),
-        Deadline::from_now(Duration::from_secs(2)),
-    )?;
-    let parsed = description(parent, message.bytes(), message.handle_count())?;
+    let deadline = Deadline::from_now(Duration::from_secs(2));
+    let mut message = owned::receive(collection.as_handle(), deadline)?;
+    // The description says how many grants follow when they take more than one message (`platform-handles N`):
+    // continuation messages carry no bytes and up to MSG_HANDLES grants each. Without it, the one message is all.
+    let total = core::str::from_utf8(message.bytes())
+        .ok()
+        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("platform-handles ")))
+        .map_or(Some(message.handle_count()), |n| n.parse::<usize>().ok())
+        .filter(|&n| n >= message.handle_count() && n <= MAX_PLATFORM_HANDLES)
+        .ok_or(Error::InvalidArgs)?;
+    let mut more = Vec::new();
+    let mut received = message.handle_count();
+    while received < total {
+        let next = owned::receive(collection.as_handle(), deadline)?;
+        if !next.bytes().is_empty() || next.handle_count() == 0 || received + next.handle_count() > total {
+            return Err(Error::InvalidArgs);
+        }
+        received += next.handle_count();
+        more.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        more.push(next);
+    }
+    let parsed = description(parent, message.bytes(), total)?;
     parent
         .handles
         .try_reserve(parsed.handles.len())
@@ -101,8 +125,24 @@ pub fn expand(parent: &mut Bootstrap) -> Result<(), Error> {
         .try_reserve(parsed.values.len())
         .map_err(|_| Error::NoMemory)?;
     // All shape/collision checks and fallible reservations precede transfers.
+    let first = message.handle_count();
     for (index, (name, _)) in parsed.handles.into_iter().enumerate() {
-        let handle = message.take_handle(index).ok_or(Error::InvalidArgs)?;
+        let handle = if index < first {
+            message.take_handle(index)
+        } else {
+            // Which continuation message, and where in it.
+            let mut at = index - first;
+            let mut found = None;
+            for next in more.iter_mut() {
+                if at < next.handle_count() {
+                    found = next.take_handle(at);
+                    break;
+                }
+                at -= next.handle_count();
+            }
+            found
+        }
+        .ok_or(Error::InvalidArgs)?;
         parent.handles.push((name, handle.into_raw()));
     }
     parent.values.extend(parsed.values);
@@ -133,8 +173,26 @@ mod tests {
                 .len(),
             30
         );
-        assert!(description(&parent(100), text.as_bytes(), 30).is_err());
-        assert!(description(&parent(0), text.as_bytes(), 65).is_err());
+        assert!(description(&parent(500), text.as_bytes(), 30).is_err());
+        assert!(description(&parent(0), text.as_bytes(), 31).is_err());
+    }
+    #[test]
+    fn a_collection_counts_its_grants_and_may_pass_one_message() {
+        let mut text = String::from("qcom-platform-version 1\nplatform-handles 70\n");
+        for i in 0..70 {
+            text.push_str(&alloc::format!("@resource/test-{i}\n"));
+        }
+        assert_eq!(description(&parent(45), text.as_bytes(), 70).unwrap().handles.len(), 70);
+        // The count must match what the description names.
+        let short = text.replacen("platform-handles 70", "platform-handles 69", 1);
+        assert!(description(&parent(45), short.as_bytes(), 70).is_err());
+        // Bounded: init's own bootstrap and the platform's together.
+        assert!(description(&parent(MAX_LOCAL_HANDLES - 69), text.as_bytes(), 70).is_err());
+        let mut many = String::from("qcom-platform-version 1\n");
+        for i in 0..=MAX_PLATFORM_HANDLES {
+            many.push_str(&alloc::format!("@resource/m-{i}\n"));
+        }
+        assert!(description(&parent(0), many.as_bytes(), MAX_PLATFORM_HANDLES + 1).is_err());
     }
     #[test]
     fn qualcomm_collection_is_bounded_and_cannot_mix_versions() {
