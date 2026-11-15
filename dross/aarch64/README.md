@@ -38,26 +38,25 @@ Build in a clean checkout with the prerequisites above, then copy the output dir
 
 ```sh
 DROSS_LINUX_ARCH=aarch64 sh desktop/gpu/build-mesa-rv64.sh /path/to/mesa
-export MESA=/path/to/mesa QUAKE_DATA=/path/to/id1
+export MESA=/path/to/mesa
 python3 aarch64/build-desktop.py --out /path/to/desktop --source-sha "$(git rev-parse HEAD)"
 python3 aarch64/run-desktop.py /path/to/desktop
 ```
 
-`QUAKE_DATA` holds your existing `pak0.pak`. The builder fetches the pinned Freedoom data itself. Mesa's cross-build
+The builder fetches the pinned Freedoom data itself. Mesa's cross-build
 also needs Ninja, flex, bison, llvm-strip and Python venv support, as its script documents.
 
 The VM uses four CPUs, 4 GiB RAM, hardware virtualization, a 1280×800 software display, and a persistent 1 GiB ext4
 data disk. Rebuilding preserves an existing `data.img`. Terminal opens first; Super-Space opens the launcher for
 the ten-app software catalog (including Notepad, Scrawl, Six, Every Control,
-Oscar, webb3, Python, Doom and classic Quake). On macOS, Option is the guest's Super key: Option-Space opens the launcher
+Oscar, webb3, Python and Doom). On macOS, Option is the guest's Super key: Option-Space opens the launcher
 and Option-S saves. Ctrl-Option-G grabs or releases input. Files saved through the apps live in `/disk/home` from the terminal. Run `sync`
 before closing QEMU. The root archive is temporary; keep your files on `/disk`.
 
 Outbound networking uses QEMU user networking with no incoming forwards. No audio device is connected. This is
-the software compositor; Quake uses Mesa softpipe on the CPU, without Radeon acceleration. The regular desktop does not include Git, Cargo or rust-analyzer.
+the software compositor, on the CPU. Quake is left out until the VM has a Vulkan driver (desktop/oscar/catalog.toml). The regular desktop does not include Git, Cargo or rust-analyzer.
 `--profile 6t` adds Git and the [on-disk development tools](TOOLS.md), with
-separate Cargo build/run and Six language-server acceptance gates. The hardware-only
-Quake wgpu entry is omitted. `manifest.json` identifies the source and immutable artifact hashes, checked at startup;
+separate Cargo build/run and Six language-server acceptance gates. `manifest.json` identifies the source and immutable artifact hashes, checked at startup;
 `serial.log` contains the guest's source marker. QMP and monitor sockets stay local to the output directory.
 
 File access goes through the service broker, giving each app start a fresh connection. Webb3 opens its Settings

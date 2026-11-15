@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Build the software desktop; MESA names its ARM install and QUAKE_DATA contains the user's pak0.pak."""
+"""Build the software desktop; MESA names its ARM install, and QUAKE_DATA the folder holding the user's pak0.pak where the
+platform ships Quake (desktop/oscar/catalog.toml)."""
 import argparse
 import hashlib
 import io
@@ -41,7 +42,6 @@ def main():
     parser.add_argument('--orientation', choices=['portrait', 'landscape'], default='portrait')
     parser.add_argument('--unix-ready', action='store_true', help='use this tree\'s completed Unix build')
     parser.add_argument('--browser', type=Path, help='Servo browser ELF from desktop/browser/tools/build-m2.py --bin oscar-browser-window')
-    parser.add_argument('--quake-timedemo', action='store_true', help='Quake runs `timedemo demo1` when it starts and logs the frame rate')
     args = parser.parse_args()
     # Every hallow image carries the whole catalog: its base is never built without the browser.
     if args.platform == 'hallow' and not args.browser:
@@ -49,15 +49,17 @@ def main():
                      '--bin oscar-browser-window)')
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
         parser.error('--source-sha must be a full lowercase Git SHA')
-    if not os.environ.get('MESA') or not os.environ.get('QUAKE_DATA'):
-        parser.error('set MESA to the AArch64 Mesa install and QUAKE_DATA to the folder containing pak0.pak')
-    for what, path in [('MESA', os.environ['MESA']), ('QUAKE_DATA', os.environ['QUAKE_DATA']), ('--browser', args.browser)]:
+    ships_quake = any(entry.id == 'quake' for entry in app_catalog.platform(args.platform, {'browser'} if args.browser else ()).entries)
+    if not os.environ.get('MESA') or ships_quake and not os.environ.get('QUAKE_DATA'):
+        parser.error('set MESA to the AArch64 Mesa install' + (' and QUAKE_DATA to the folder containing pak0.pak' if ships_quake else ''))
+    for what, path in [('MESA', os.environ['MESA']), ('QUAKE_DATA', os.environ.get('QUAKE_DATA') if ships_quake else None),
+                       ('--browser', args.browser)]:
         refuse_external(path, what)
     mesa = Path(os.environ['MESA']).resolve()
-    quake = Path(os.environ['QUAKE_DATA']).resolve()
-    for path in [mesa / 'usr/include/EGL/egl.h', mesa / 'usr/lib/libEGL.so.1', quake / 'pak0.pak']:
+    quake = Path(os.environ['QUAKE_DATA']).resolve() if ships_quake else None
+    for path in [mesa / 'usr/lib/libEGL.so.1', *([quake / 'pak0.pak'] if quake else [])]:
         if not path.is_file():
-            parser.error(f'missing game dependency: {path}')
+            parser.error(f'missing dependency: {path}')
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     if args.profile == '6t' and any(out.iterdir()):
@@ -85,11 +87,8 @@ def main():
         run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
              '--target', 'aarch64-unknown-none', '-p', 'oscar-keyboard', '--features', 'native', '--bins'])
     unix = ROOT / 'unix/target/aarch64/esp/modules'
-    loader = out / 'ld-musl-aarch64.so.1'
-    with tarfile.open(unix / 'rootfs.tar') as archive:
-        loader.write_bytes(archive.extractfile('lib/ld-musl-aarch64.so.1').read())
     inputs = {'oscar-browser-window': args.browser} if args.browser else {}
-    apps = app_catalog.build(args.platform, dict(MESA=str(mesa), MUSL=str(loader)), inputs)
+    apps = app_catalog.build(args.platform, inputs=inputs)
     apps_conf = out / 'apps.conf'
     apps_conf.write_bytes(app_catalog.apps_conf(args.platform, {'browser'} if args.browser else ()))
     shipped = app_catalog.platform(args.platform, {'browser'} if args.browser else ())
@@ -163,9 +162,9 @@ def main():
         state.linkname = desktop_graph.tailscale_state(args.platform)
         state.mode = 0o777
         archive.addfile(state)
-        for name in ['freedoom1.wad', 'COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
-            archive.add(ROOT / 'desktop/target/freedoom' / name,
-                        arcname=name if name.endswith('.wad') else 'usr/share/licenses/freedoom/' + name)
+        # Freedoom's notices; the IWAD itself is in the user's Doom folder (desktop_graph.DOOM_IWAD).
+        for name in ['COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
+            archive.add(ROOT / 'desktop/target/freedoom' / name, arcname='usr/share/licenses/freedoom/' + name)
         # The fonts, once: one pack the resource service, the launcher and the tray are given; and the resource
         # service's other files, the CA roots and the word list.
         for path, data in [(desktop_graph.FONTS_PACK, desktop_graph.fonts_pack()),
@@ -186,12 +185,6 @@ def main():
             alias.linkname = '/lib/ld-musl-aarch64.so.1'
             alias.mode = 0o777
             archive.addfile(alias)
-        archive.add(quake / 'pak0.pak', arcname='root/quake/id1/pak0.pak')
-        # Repeatable timedemo gain in the CPU VM: results/continuing-work-20261107/hallow-games/.
-        settings = b'r_scale 2\n' + (b'timedemo demo1\n' if args.quake_timedemo else b'')
-        config = tarfile.TarInfo('root/quake/id1/autoexec.cfg')
-        config.size = len(settings)
-        archive.addfile(config, io.BytesIO(settings))
         if (mesa / 'SOURCES').exists():
             archive.add(mesa / 'SOURCES', arcname='usr/share/licenses/mesa/SOURCES')
         if tools_manifest:
@@ -216,7 +209,7 @@ def main():
         tree = out / 'initial-data'
         (tree / 'home').mkdir(parents=True, exist_ok=True)
         # Each app's data, in its folder of the user's files (desktop/APPS.md).
-        app_catalog.install_data(args.platform, tree / 'home', {'quake-data': quake})
+        app_catalog.install_data(args.platform, tree / 'home', {'quake-data': quake} if quake else {})
         if display:
             shutil.copytree(ROOT.parent, tree / 'home/src',
                 ignore=shutil.ignore_patterns('target', 'results', '.git', '__pycache__'))

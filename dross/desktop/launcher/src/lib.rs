@@ -37,10 +37,7 @@ pub enum Reach {
     Files,
     /// The directory code is in, by the name `files`: what a code editor reaches rather than people's documents.
     Source,
-    /// Read-only application data, passed by the bootstrap name `files`.
-    Assets,
     Network,
-    Datagram,
     /// Microphone capture, passed as `microphone`. Nothing has it unless its line says so.
     Microphone,
     /// A fresh restricted renderer connection, passed as `gpu`.
@@ -107,9 +104,7 @@ fn reach(word: &str) -> Option<(Vec<Reach>, Option<String>)> {
         let one = match name {
             "files" => Reach::Files,
             "source" => Reach::Source,
-            "assets" => Reach::Assets,
             "network" => Reach::Network,
-            "datagram" => Reach::Datagram,
             "microphone" => Reach::Microphone,
             "gpu" => Reach::Gpu,
             "linux" => Reach::Linux,

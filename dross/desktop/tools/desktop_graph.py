@@ -62,6 +62,10 @@ GRAPH_FEATURES = {'gpu', 'gpu-session', 'vulkan-driver', 'touch'}
 GPU_KEYS = {'driver', 'driver-slot', 'channels', 'client', 'channel', 'serve', 'vulkan-driver', 'session', 'launcher'}
 
 
+# Doom's IWAD, in its folder of the user's files, as the catalog installs it.
+DOOM_IWAD = 'Doom/freedoom1.wad'
+
+
 # Packs (desktop/core pack): the image's catalog programs as one boot module, and its fonts as one file in its root, so
 # a bootstrap message carries one handle for each however many there are. The fonts pack is the only copy of the fonts
 # an image carries; the launcher and the tray are given it.
@@ -435,7 +439,8 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
                shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
                # No proxy: apps name hosts, tailnet ones among them, through netd's resolver, and reach them over tailscale0.
                f'%start={start}' if start else '', f'%source-path=/disk{files}', f'%image-commit={source_sha[:12]}',
-               '%epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake', words(selected, 'launcher', values),
+               # Doom's IWAD is in its folder of the user's files (catalog.toml's `data`), as Quake's paks are.
+               f'%epoch=$boot-epoch %iwad=/disk{files}/{DOOM_IWAD}', words(selected, 'launcher', values),
                launcher_extra)),
         *([joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray', image_time, '@tray=tray @trayview=services', fonts,
                words(selected, 'tray', values))] if tray else []),

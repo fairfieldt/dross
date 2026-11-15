@@ -29,8 +29,8 @@ const SURFACE: u64 = 0x05ca_0001;
 const SWAPCHAIN: u64 = 0x05ca_0002;
 
 unsafe extern "system" {
-    /// Natively there's no loader: the granted driver module's, once dross-native-vulkan has loaded and admitted it.
-    #[cfg_attr(target_os = "dross", link_name = "dross_native_vkGetInstanceProcAddr")]
+    /// There's no loader: the granted driver module's, once dross-native-vulkan has loaded and admitted it.
+    #[link_name = "dross_native_vkGetInstanceProcAddr"]
     fn vkGetInstanceProcAddr(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction;
 }
 unsafe extern "C" {
@@ -725,10 +725,8 @@ pub unsafe extern "system" fn oscar_quake_create_device(
                 names.push(wanted.as_ptr());
             }
         }
-        // The native Honeykrisp has no window system; the swapchain the engine asks for is this file's.
-        if cfg!(target_os = "dross") {
-            names.retain(|&name| !CStr::from_ptr(name).to_bytes().starts_with(b"VK_KHR_swapchain"));
-        }
+        // The driver modules have no window system; the swapchain the engine asks for is this file's.
+        names.retain(|&name| !CStr::from_ptr(name).to_bytes().starts_with(b"VK_KHR_swapchain"));
         info.enabled_extension_count = names.len() as u32;
         info.pp_enabled_extension_names = names.as_ptr();
         real(physical, &info, allocator, device)
