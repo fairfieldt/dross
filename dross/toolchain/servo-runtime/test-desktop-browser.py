@@ -241,6 +241,85 @@ def interactive(desktop, out, base, server_log):
             'passed': all(steps.get(k) for k in ['load', 'typing', 'scroll', 'new_tab', 'first_tab_again', 'scrolled_further', 'no_panic'])}
 
 
+def controls(desktop, out, base, server_log):
+    """One boot: a page's alert, confirm and prompt, its select, colour input and context menu, each answered in its
+    window over the browser's (desktop/browser/shell/src/page_control.rs), and what the page heard back."""
+    process = subprocess.Popen([sys.executable, str(RUN), str(desktop), '--headless'],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               start_new_session=True)
+    steps, run = {}, None
+    try:
+        for line in process.stdout:
+            if line.startswith('RUN_DIRECTORY='):
+                run = Path(line.split('=', 1)[1].strip())
+                break
+        command = json.loads((run/'run.json').read_text())['command']
+        serial = run/'serial.log'
+        wait_for(serial, r'launcher: \d+ programs', 120, 'launcher ready')
+        time.sleep(3)
+        qmp = Qmp(Path(command[command.index('-qmp') + 1].removeprefix('unix:').split(',')[0]))
+        width, height = 1280, 800
+        def point(x, y):
+            qmp.command('input-send-event', {'events': [
+                {'type': 'abs', 'data': {'axis': 'x', 'value': x * 32767 // width}},
+                {'type': 'abs', 'data': {'axis': 'y', 'value': y * 32767 // height}}]})
+            time.sleep(.1)
+        def click(x, y, button='left'):
+            point(x, y)
+            for down in [True, False]:
+                qmp.command('input-send-event', {'events': [{'type': 'btn', 'data': {'down': down, 'button': button}}]})
+                time.sleep(.1)
+        def shot(name):
+            qmp.command('screendump', {'filename': str(out/f'{name}.ppm')})
+        def control(kind):
+            wait_for(serial, rf'browser: control=\d+ tab=\d+ {kind}', 30, f'the page\'s {kind}')
+            time.sleep(1.5)
+            shot(kind)
+        qmp.key('meta_l', True); qmp.tap('spc'); qmp.key('meta_l', False)
+        time.sleep(1.5)
+        qmp.type('browser'); qmp.tap('ret')
+        wait_for(serial, r'browser: load=Complete', 90, 'Browser started from the launcher')
+        time.sleep(2)
+        qmp.tap('l', 'ctrl'); time.sleep(.5); qmp.type(f'{base}/dialogs'); qmp.tap('ret')
+        # alert: OK has the focus.
+        control('alert'); qmp.tap('ret')
+        control('confirm'); qmp.tap('ret')
+        steps['confirm'] = wait_report(server_log, 'confirm-true', 20, 'confirm answered OK')
+        # prompt: its field has the focus, with the page's text in it.
+        control('prompt'); qmp.type('abc'); qmp.tap('ret')
+        steps['prompt'] = wait_report(server_log, r'prompt-\w*abc\w*', 20, 'prompt answered with typed text')
+        qmp.tap('l', 'ctrl'); time.sleep(.5); qmp.type(f'{base}/controls'); qmp.tap('ret')
+        wait_report(server_log, 'controls-loaded', 30, 'controls page')
+        time.sleep(1.5)
+        # The select sits where /long's text field does; the colour input 80 px below it.
+        click(200, 215)
+        control('select'); qmp.tap('down')
+        steps['select'] = wait_report(server_log, 'select-b', 20, 'the next choice')
+        time.sleep(1)
+        click(200, 295)
+        control('color'); qmp.tap('a', 'ctrl'); qmp.type('ff0000'); qmp.tap('ret')
+        steps['color'] = wait_report(server_log, '(input|change)-color-(#|%23)ff0000', 20, 'the typed colour')
+        time.sleep(1)
+        click(600, 500, 'right')
+        control('menu'); qmp.tap('esc')
+        wait_for(serial, r'browser: control=\d+ tab=\d+ answered dismiss', 20, 'the menu dismissed')
+        steps['menu'] = True
+        shot('after')
+        qmp.command('quit')
+    finally:
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=30)
+        if run and (run/'serial.log').exists():
+            shutil.copyfile(run/'serial.log', out/'controls-serial.log')
+    text = (out/'controls-serial.log').read_text(errors='replace')
+    steps['no_panic'] = 'panicked at' not in text and 'panic on cpu' not in text
+    return {'name': 'controls', 'checks': steps,
+            'passed': all(steps.get(k) for k in ['confirm', 'prompt', 'select', 'color', 'menu', 'no_panic'])}
+
+
 def sites(desktop, out, urls, seconds=20):
     """One boot: open each real site in turn from the address bar, scroll it, and require the browser to live."""
     process = subprocess.Popen([sys.executable, str(RUN), str(desktop), '--headless'],
@@ -354,6 +433,7 @@ def main():
     parser.add_argument('--port', type=int, default=18090)
     parser.add_argument('--sites', nargs='+', metavar='URL', help='one boot: load each real site from the address bar, scroll, stay alive')
     parser.add_argument('--interactive', action='store_true', help='one boot: type into a page, scroll with the wheel, open and close a tab')
+    parser.add_argument('--controls', action='store_true', help="one boot: a page's dialogs, select, colour input and context menu")
     parser.add_argument('--session', type=int, help='instead of typing, open the page at start and end each boot by init after this many seconds, then fsck the disk')
     a = parser.parse_args()
     desktop, work, out = a.desktop.resolve(), a.work.resolve(), a.out.resolve()
@@ -374,6 +454,8 @@ def main():
             results = [sites(work, out, a.sites)]
         elif a.interactive:
             results = [interactive(work, out, f'http://10.0.2.2:{a.port}', server_log)]
+        elif a.controls:
+            results = [controls(work, out, f'http://10.0.2.2:{a.port}', server_log)]
         elif a.session:
             results = [timed(work, out, 'store', f'{base}?nonce={nonce}', f'Stored-{nonce}', a.session, server_log)]
             shutil.copyfile(desktop/'desktop.bundle', work/'desktop.bundle')
