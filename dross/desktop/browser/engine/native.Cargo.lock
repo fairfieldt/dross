@@ -6621,6 +6621,7 @@ dependencies = [
  "oscar-msgc",
  "oscar-text",
  "oscar-ui",
+ "oscar-ui-native",
 ]
 
 [[package]]
@@ -6685,6 +6686,19 @@ dependencies = [
  "oscar-intl",
  "oscar-msgc",
  "oscar-text",
+]
+
+[[package]]
+name = "oscar-ui-native"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-desktop",
+ "oscar-desktop-native",
+ "oscar-intl",
+ "oscar-text",
+ "oscar-ui",
 ]
 
 [[package]]
