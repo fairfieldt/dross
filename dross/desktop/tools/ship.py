@@ -85,11 +85,12 @@ def native_programs(arch):
             if name not in unbuilt and isinstance(recipe[0], tuple) and app_catalog.NATIVE_TARGET[arch] in recipe[0]}
 
 
-def image_apps(arch):
-    """For a boot image of a machine with no root to ship to yet (the phones, the catalog's `phone` platform): the
-    programs the launcher lists, in its order, their build recipes, the files the launcher grants them as
-    {module: (file, grant)}, and the build environment. The image carries the catalog's apps.conf for `phone` too."""
-    name = next(n for n, spec in app_catalog.load()['platforms'].items() if spec.get('image') and spec['arch'] == arch)
+def image_apps(name):
+    """For a boot image that carries its programs as modules, with no root to ship them to yet (the catalog's `phone`
+    platform: the phones and their QEMU twin): the programs the launcher lists, in its order, their build recipes, the
+    files the launcher grants them as {module: (file, grant)}, and the build environment. The image carries the
+    catalog's apps.conf for `name` too."""
+    arch = app_catalog.load()['platforms'][name]['arch']
     listed, carried = app_catalog.image_apps(name)
     programs = native_programs(arch)
     missing = set(carried) - programs.keys()

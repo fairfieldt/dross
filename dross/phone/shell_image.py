@@ -58,7 +58,7 @@ PANEL = {'enchilada': {'size': (1080, 2280), 'cutout': (330, 126)},
 SCALE = 3
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import ship  # noqa: E402
-APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('aarch64')
+APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('phone')
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
 # oscar-settingsd keeps the window server's settings (time zone, clock, layouts, key repeat, pointer), as on every desktop;
 # oscar-resourced serves the apps' fonts, CA roots and word list.

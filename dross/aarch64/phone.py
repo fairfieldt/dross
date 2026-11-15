@@ -33,7 +33,7 @@ DEVICES = {'6t': {'size': (1080, 2340), 'scale': 3, 'cutout': (150, 96), 'corner
 # network start without one.
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import ship  # noqa: E402
-APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('aarch64')
+APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('phone')
 # The check leaves this program out of the boot image and ships it to the running machine's disk instead, the way
 # tools/ship.py does over SSH: the launcher must find it there and Home must show it.
 SHIPPED = 'oscar-controls'

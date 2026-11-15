@@ -246,12 +246,11 @@ builder = "aarch64/apple/desktop.py"
 # Every hallow image is the whole machine (aarch64/apple/desktop.py has no option to leave a device out).
 provides = ["gpu", "vulkan", "gl", "network", "files", "linux", "audio", "microphone", "camera", "bluetooth"]
 
-# The OnePlus 6 and 6T touch shell (phone/shell_image.py) and its QEMU twin (aarch64/phone.py): not a cargo xtask
-# image. It carries native programs only, until the phone has a root to ship programs to.
+# The OnePlus 6 and 6T touch shell (cargo xtask image phone, which runs phone/shell_image.py) and its QEMU twin
+# (aarch64/phone.py). It carries native programs only, until the phone has a root to ship programs to.
 [platforms.phone]
 arch = "aarch64"
 builder = "phone/shell_image.py"
-image = "phone"
 provides = ["location", "files", "touch"]
 
 

@@ -32,7 +32,7 @@ DATA_INPUTS = ('quake-data',)
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'bluetooth', 'linux', 'touch')
 NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
 LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl'}
-PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'image', 'exceptions', 'ship-exception'}
+PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'exceptions', 'ship-exception'}
 TOOL_KEYS = {'builder', 'out', 'files', 'links'}
 APP_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'helpers', 'needs', 'uses', 'data', 'grants', 'values', 'listed', 'on'}
 HEADER = ('# What the launcher can start: COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...\n'
@@ -518,7 +518,7 @@ def bundle_entries(path):
 
 def image_entries(directory):
     directory = Path(directory)
-    for name in ['desktop.bundle', 'image/desktop.bundle', 'DROSS.EFI']:
+    for name in ['desktop.bundle', 'image/desktop.bundle', 'DROSS.EFI', 'image/native.bundle']:
         if (directory / name).is_file():
             return bundle_entries(directory / name)
     raise ValueError(f'{directory}: no desktop.bundle or DROSS.EFI')

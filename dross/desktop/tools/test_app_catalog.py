@@ -76,10 +76,7 @@ class Catalog(unittest.TestCase):
         body = body[:body.index('\n}\n')]
         named = set(re.findall(r'"([a-z0-9-]+)"', body.split('match o.platform')[1])) - {'--check', '--bench', '--s3-cycles'}
         platforms = app_catalog.load()['platforms']
-        self.assertEqual(named, {name for name, spec in platforms.items() if not spec.get('image')})
-        for name, spec in platforms.items():
-            if spec.get('image'):
-                self.assertTrue((DROSS / spec['builder']).is_file())
+        self.assertEqual(named, set(platforms))
 
     def test_every_platform_ships_every_app_or_says_why(self):
         catalog = app_catalog.load()
@@ -226,7 +223,7 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
 
     def test_phone_images_carry_native_apps_and_the_list(self):
         import ship
-        listed, recipes, grants, environment = ship.image_apps('aarch64')
+        listed, recipes, grants, environment = ship.image_apps('phone')
         self.assertEqual(listed, [e.program for e in app_catalog.platform('phone').entries if e.listed])
         self.assertIn('oscar-gps', listed)
         self.assertNotIn('six-run', recipes)  # Six's Linux helper: the phone has no Linux root

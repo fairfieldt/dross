@@ -22,6 +22,8 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   five     HiFive Unmatched desktop: kernel.Image and desktop.bundle. --test for the
            bundle with a seat on the serial console; ARGS go to rv64/build-desktop.py (--six-tools DIR)
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS
+  phone    OnePlus 6 or 6T touch shell, DIR/image/dross-BOARD.img: phone/shell_image.py with ARGS (--stock DTB
+           --mainline DTB --board-dir DIR; --probe MS for a test image, --bluetooth IMAGE)
   hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle, always the whole machine and the whole catalog: the
            AGX owner, the Honeykrisp driver module, the compositor on the GPU and the native vkQuake
            (desktop/gpu/build-m2.py --quake), Wi-Fi and Bluetooth, speaker audio (its safety model built from the
@@ -252,6 +254,7 @@ fn run(args: &[String]) -> Result<()> {
         "five" => five(&mut b)?,
         "aarch64" => aarch64(&mut b)?,
         "hallow" => hallow(&mut b)?,
+        "phone" => phone(&mut b)?,
         other => return Err(format!("unknown platform {other}\n\n{USAGE}")),
     };
     // Every image's init.conf (as a file, in a bundle or in the ESP) must fit init's fixed capacities: a channel's
@@ -281,7 +284,7 @@ fn desktop_image(o: &Options) -> bool {
     let checks = ["--check", "--bench", "--s3-cycles"];
     match o.platform.as_str() {
         "indite" | "deck" => !o.rest.iter().any(|a| checks.contains(&a.as_str())),
-        "five" | "aarch64" | "hallow" => true,
+        "five" | "aarch64" | "hallow" | "phone" => true,
         _ => false,
     }
 }
@@ -377,6 +380,32 @@ fn aarch64(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     b.run("python3", &args, &[("DROSS_SOURCE_SHA", &source), ("DROSS_BUILD_SHA", &source)])?;
     let image = b.o.out.join("image");
     Ok((json!("phone-boot"), ["kernel.Image", "desktop.bundle", "data.img", "manifest.json"].iter().map(|n| image.join(n)).collect()))
+}
+
+/// The OnePlus 6 or 6T touch shell (phone/shell_image.py): its boot image, with the native programs as modules, in
+/// DIR/image. The Unix side comes first (unix/build.py --arch aarch64); ARGS name the board's inputs.
+fn phone(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
+    b.run("python3", &["unix/build.py", "--arch", "aarch64"], &[])?;
+    let image = b.o.out.join("image");
+    let (out, record) = (image.display().to_string(), b.o.out.join("phone.json").display().to_string());
+    let mut args = vec!["phone/shell_image.py".to_string(), "--out".into(), out, "--record".into(), record];
+    args.extend(b.o.rest.iter().cloned());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let source = b.o.source.clone();
+    b.run("python3", &args, &[("DROSS_SOURCE_SHA", &source), ("DROSS_BUILD_SHA", &source)])?;
+    let mut artifacts = Vec::new();
+    for entry in fs::read_dir(&image).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let wanted = (name.starts_with("dross-") && (name.ends_with(".img") || name.ends_with(".dtb")))
+            || ["dross.Image", "native.bundle", "init.conf"].contains(&name);
+        if wanted {
+            artifacts.push(path);
+        }
+    }
+    artifacts.sort();
+    artifacts.push(b.o.out.join("phone.json"));
+    Ok((json!("phone-boot"), artifacts))
 }
 
 /// The AArch64 software desktop, then J413's drivers, powerd and network settings (aarch64/apple/desktop.py),
