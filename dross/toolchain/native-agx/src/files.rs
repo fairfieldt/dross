@@ -6,7 +6,7 @@ use crate::{
     client::{Connection, Transport},
     descriptors::Descriptors,
 };
-use apple_agx_service::wire::{Hello, Reply, Request};
+use apple_agx_service::wire::{self, Bind, Hello, Reply, Request};
 use std::{
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
@@ -82,6 +82,15 @@ struct State {
     in_flight: usize,
     next: u64,
     resources: Vec<Resource>,
+    held: Held,
+}
+/// Unbind-only VmBinds, and the BO closes that come with them, held to go to the owner together before this
+/// file's next other call (`Operation::flush`). Each VmBind change costs the owner a pass over the whole VM, so a
+/// program freeing its buffers one by one (Quake's vid_recreate frees about 1,100) paid that once per buffer.
+#[derive(Default)]
+struct Held {
+    unbinds: Vec<(u32, Bind)>,
+    closes: Vec<u32>,
 }
 #[derive(Clone, Copy)]
 enum Effect {
@@ -248,6 +257,7 @@ impl<T: Transport> File<T> {
                 in_flight: 0,
                 next: 1,
                 resources: Vec::new(),
+                held: Held::default(),
             }),
             changed: Condvar::new(),
         }
@@ -288,6 +298,7 @@ impl<T: Transport> File<T> {
         let mut state = self.state.lock().unwrap();
         state.phase = Phase::Closed;
         state.resources.clear();
+        state.held = Held::default();
         self.changed.notify_all();
     }
     fn retain(&self, error: Error) -> Error {
@@ -324,6 +335,9 @@ impl<T: Transport> File<T> {
                 let (next, _) = self.changed.wait_timeout(state, remaining).unwrap();
                 state = next;
             }
+            // Held unbinds need not go: destroying their VM removes every binding. Held closes are still
+            // recorded resources, destroyed below with the rest.
+            state.held = Held::default();
             drop(state);
             loop {
                 self.connection.live()?;
@@ -382,6 +396,105 @@ impl<T: Transport> Operation<T> {
     }
     pub fn request(&self, request: Request) -> Result<Reply> {
         self.file.connection.live()?;
+        if self.hold(&request)? {
+            return Ok(Reply::Empty);
+        }
+        self.flush()?;
+        self.send(request)
+    }
+    /// Holds an unbind-only VmBind, or a BO close while unbinds are held, once checked as `State::prepare` would.
+    /// It goes to the owner with the rest before this file's next other call or its close.
+    fn hold(&self, request: &Request) -> Result<bool> {
+        let mut state = self.file.state.lock().unwrap();
+        if self.file.anchor || state.phase != Phase::Open {
+            return Ok(false);
+        }
+        match request {
+            Request::VmBind { vm, binds }
+                if !binds.is_empty() && binds.iter().all(|bind| bind.flags & 1 != 0) =>
+            {
+                state.owns(Kind::Vm, *vm)?;
+                for bind in binds {
+                    if bind.bo != 0 {
+                        state.owns(Kind::Bo, bind.bo)?;
+                    }
+                }
+                if state.held.unbinds.len() + binds.len() > wire::MAX_ARRAY {
+                    return Ok(false);
+                }
+                state
+                    .held
+                    .unbinds
+                    .try_reserve(binds.len())
+                    .map_err(|_| Error::NO_MEMORY)?;
+                state
+                    .held
+                    .unbinds
+                    .extend(binds.iter().map(|bind| (*vm, bind.clone())));
+                Ok(true)
+            }
+            Request::BoClose { bo }
+                if !state.held.unbinds.is_empty() && state.held.closes.len() < wire::MAX_ARRAY =>
+            {
+                state.owns(Kind::Bo, *bo)?;
+                if state.held.closes.contains(bo) {
+                    return Err(Error::BAD_FD);
+                }
+                state
+                    .held
+                    .closes
+                    .try_reserve(1)
+                    .map_err(|_| Error::NO_MEMORY)?;
+                state.held.closes.push(*bo);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+    /// Sends what `hold` kept: one VmBind per VM with every held unbind, then the closes. If the owner refuses a
+    /// batch, its unbinds go one by one, as the program asked for them, and their errors are dropped as a held
+    /// call's would be. A lost connection is this caller's error.
+    fn flush(&self) -> Result<()> {
+        let held = core::mem::take(&mut self.file.state.lock().unwrap().held);
+        let mut vms: Vec<u32> = Vec::new();
+        for &(vm, _) in &held.unbinds {
+            if !vms.contains(&vm) {
+                vms.push(vm);
+            }
+        }
+        for vm in vms {
+            let binds: Vec<Bind> = held
+                .unbinds
+                .iter()
+                .filter(|(held_vm, _)| *held_vm == vm)
+                .map(|(_, bind)| bind.clone())
+                .collect();
+            for chunk in binds.chunks(wire::MAX_ARRAY) {
+                if self
+                    .send(Request::VmBind {
+                        vm,
+                        binds: chunk.to_vec(),
+                    })
+                    .is_err()
+                {
+                    self.file.connection.live()?;
+                    for bind in chunk {
+                        let _ = self.send(Request::VmBind {
+                            vm,
+                            binds: vec![bind.clone()],
+                        });
+                        self.file.connection.live()?;
+                    }
+                }
+            }
+        }
+        for bo in held.closes {
+            let _ = self.send(Request::BoClose { bo });
+            self.file.connection.live()?;
+        }
+        Ok(())
+    }
+    fn send(&self, request: Request) -> Result<Reply> {
         let effect = self
             .file
             .state
@@ -403,6 +516,7 @@ impl<T: Transport> Operation<T> {
     /// A BO over the caller's Memory, recorded in this file like a created BO.
     pub fn import(&self, memory: u32, offset: u64, size: u64, flags: u32, vm: u32) -> Result<u32> {
         self.file.connection.live()?;
+        self.flush()?;
         let request = Request::BoImport {
             offset,
             size,
@@ -440,6 +554,7 @@ impl<T: Transport> Operation<T> {
     }
     pub fn map_cookie(&self, bo: u32) -> Result<u64> {
         self.owns_bo(bo)?;
+        self.flush()?;
         self.file.connection.map_cookie(bo)
     }
     pub fn memory(&self, cookie: u64, bytes: u64) -> Result<(Arc<T::Memory>, u64)> {
