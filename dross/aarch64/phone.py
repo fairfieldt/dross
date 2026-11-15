@@ -527,7 +527,7 @@ def main():
                         'desktop/core/src/input.rs','desktop/core/src/server_input.rs','desktop/core/src/server_home.rs','desktop/core/src/status.rs','desktop/core/src/protocol.rs',
                         'desktop/keyboard/src/lib.rs','desktop/keyboard/src/bin/oscar-keyboard.rs',
                         'desktop/ui/src/ui.rs','desktop/ui/src/widgets/text_area_input.rs',
-                        'desktop/ui-native/src/bin/oscar-inputcheck.rs','user/virtiod/src/input.rs','user/usbd/src/seat.rs']
+                        'desktop/ui-native/src/bin/oscar-inputcheck.rs','user/virtiod/src/input.rs','user/rt/src/seat.rs']
         metadata['sources'] = {name: (ROOT / name).read_text() for name in source_files}
         metadata['boot_sha256'] = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
                                   for path in [ROOT / 'target/dross-aarch64.Image', NATIVE / 'init', NATIVE / 'virtiod',

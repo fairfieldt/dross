@@ -68,7 +68,7 @@ Taken from how Oscar's apps and services already work, not invented for this app
 | Scale, rotation | Session boot values `%scale` (1 to 4), `%rotation` |
 | Language | `%locale` boot value, set by no platform. Every app ships `en` only; `Intl` is fixed for the life of a process |
 | Clock format | Always 24-hour `HH:MM` (`core/src/server_desktop.rs`, `server_home.rs`) |
-| Key repeat | 500 ms, then every 33 ms (`user/usbd/src/seat.rs`), repeated in each seat provider |
+| Key repeat | 500 ms, then every 33 ms (`desktop/core/src/seat.rs`), repeated in each seat provider |
 | Pointer speed, scroll direction | Raw mouse motion; trackpad motion divided by 8, scroll direction fixed (`user/apple-mtp`) |
 | Theme, desktop background | One theme (`core/src/theme.rs`, `ui/src/theme.rs`); no wallpaper |
 | Shell shortcuts | Fixed in `core/src/server.rs` |

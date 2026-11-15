@@ -1541,6 +1541,7 @@ dependencies = [
 name = "oscar-desktop"
 version = "0.1.0"
 dependencies = [
+ "dross-rt",
  "noto-sans-mono-bitmap",
 ]
 

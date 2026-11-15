@@ -2,6 +2,7 @@
 //! render socket: only init's explicitly supplied channel may change scanout.
 use crate::{dcn::Scanout, hw::AmdgpuDevice, serve::Shared};
 use dross_rt::{Error, Handle, sys};
+use oscar_scanout as scanout;
 use std::{
     ffi::c_void,
     sync::{Arc, atomic::Ordering},
@@ -134,7 +135,7 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
         }
         let op = u32::from_le_bytes(request[..4].try_into().unwrap());
         let argument = u32::from_le_bytes(request[4..].try_into().unwrap());
-        if op == 2 {
+        if op == scanout::RELEASE {
             let index = owned;
             let result = release_session(&shared, &mut native, &mut owned, &mut pending);
             quarantined = result != 0;
@@ -152,7 +153,7 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
             break;
         }
         match op {
-            0 if owned.is_none() && !quarantined => {
+            scanout::ACQUIRE if owned.is_none() && !quarantined => {
                 native = match acquire_native(&shared) {
                     Ok(guard) => guard,
                     Err(status) => {
@@ -162,7 +163,7 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
                 };
                 let mut info = Info::default();
                 let found = (0..6).find(|&index| {
-                    (argument == u32::MAX || argument == index)
+                    (argument == scanout::ANY || argument == index)
                         && unsafe { gpud_display_info(shared.adev(), index, &mut info) } == 0
                         && info.flags & 3 == 3
                 });
@@ -216,7 +217,7 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
                     &format!("display {} acquired: {}x{}, pitch {}", info.index, info.width, info.height, info.pitch),
                 );
             }
-            1 if owned.is_some() && !quarantined => {
+            scanout::PRESENT if owned.is_some() && !quarantined => {
                 let index = owned.unwrap();
                 let mut ring = 0;
                 let mut sequence = 0;

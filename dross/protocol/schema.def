@@ -126,7 +126,14 @@ ORDINAL CAMERA STOP 4
 ORDINAL CAMERA CONTROLS 5
 ORDINAL CAMERA SET_CONTROLS 6
 # Microphone capture and its state-only monitor: audiod's version-2 capture messages (user/audiod/src/capture.rs).
-PROTOCOL MICROPHONE 0x43494d4f 1
+# Its own 32-byte framing, not the Oscar header; major is the wire's version field.
+PROTOCOL MICROPHONE 0x43494d4f 2
+ORDINAL MICROPHONE CAPTURE_START 8
+ORDINAL MICROPHONE CAPTURE_READ 9
+ORDINAL MICROPHONE CAPTURE_STOP 10
+# The monitor (`microphone/state`) accepts only these two.
+ORDINAL MICROPHONE CAPTURE_STATE 11
+ORDINAL MICROPHONE CAPTURE_WATCH 12
 # Bluetooth: discovery, pairing, connections and radio power; one protocol for every controller.
 PROTOCOL BLUETOOTH_CONTROL 0x54435442 1
 ORDINAL BLUETOOTH_CONTROL DESCRIBE 0
@@ -173,3 +180,49 @@ ORDINAL FILE RELEASE_SHARED 10
 ORDINAL FILES REMOVE_TREE 9
 # The desktop's settings (desktop/settingsd/PROTOCOL.md): its own framing, so no ordinals here.
 PROTOCOL SETTINGS 0x54544553 1
+# Playback: audiod's version-2 `factory`, `stream` and `control` endpoints (user/audiod/src/stream.rs).
+# Its own 32-byte framing, not the Oscar header; major is the wire's version field. Version 1's PLAY is not registered.
+PROTOCOL AUDIO 0x4455414f 2
+ORDINAL AUDIO CLOSE 2
+ORDINAL AUDIO INFO 3
+ORDINAL AUDIO STREAM_WRITE 4
+ORDINAL AUDIO STREAM_STATUS 5
+ORDINAL AUDIO VOLUME_GET 6
+ORDINAL AUDIO VOLUME_SET 7
+ORDINAL AUDIO STREAM_OPEN 8
+# The window server's exclusive scanout channel (crate oscar-scanout; gpud and apple-dcpd serve it).
+# 8-byte requests: op u32, argument u32. Replies start with an i64 status, zero or a negative errno. No version field.
+PROTOCOL SCANOUT 0x4e414353 1
+ORDINAL SCANOUT ACQUIRE 0
+ORDINAL SCANOUT PRESENT 1
+ORDINAL SCANOUT RELEASE 2
+# On the separate read-only view channel only.
+ORDINAL SCANOUT VIEW 3
+# Input on the window server's trusted seat channel (dross_rt::seat): desktop/core/src/protocol.rs's packets,
+# `OSCR` header, so major is that file's VERSION. Ordinals are its ops; a few share one and differ in length.
+PROTOCOL SEAT 0x54414553 3
+ORDINAL SEAT POINTER 10
+ORDINAL SEAT KEY 11
+ORDINAL SEAT KEYBOARD_STATE 16
+ORDINAL SEAT WHEEL 21
+# 8-byte body.
+ORDINAL SEAT SECONDARY_PRESS 25
+# 16-byte body.
+ORDINAL SEAT GAMEPAD 25
+ORDINAL SEAT SEAT_KEY 40
+ORDINAL SEAT SEAT_MOTION 50
+ORDINAL SEAT SEAT_WHEEL 51
+ORDINAL SEAT TOUCH_FRAME 105
+ORDINAL SEAT TOUCH 106
+# Ethernet frames between a NIC driver and netd (unix/ethernet/PROTOCOL.md, crate oscar-ethernet).
+# The ID is the wire's `OETH` tag; the 8-byte header carries version and opcode.
+PROTOCOL OETH 0x4854454f 1
+ORDINAL OETH INFO 1
+ORDINAL OETH FRAME 2
+ORDINAL OETH LINK 3
+# Raw IP links: cellular data and TUN (unix/ip-link/PROTOCOL.md, crate oscar-ip-link). The ID is the wire's `OIPL` tag.
+PROTOCOL OIPL 0x4c50494f 1
+ORDINAL OIPL INFO 1
+ORDINAL OIPL PACKET 2
+ORDINAL OIPL LINK 3
+ORDINAL OIPL COALESCED 4

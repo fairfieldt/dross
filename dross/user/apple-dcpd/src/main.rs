@@ -7,7 +7,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use apple_dcp::scanout;
+use oscar_scanout as scanout;
 use apple_rtkit::Rtkit;
 use dross_abi::{dma, io, vm};
 use dross_rt::{
