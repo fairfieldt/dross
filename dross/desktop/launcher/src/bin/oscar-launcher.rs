@@ -1119,8 +1119,13 @@ impl Desktop<'_> {
         }
         // CPU rendering only where the desktop configures it; a missing renderer is never a fallback.
         let software = b.value("gpu-software") == Some("1");
-        let supervisor = self.module("oscar-native-supervisor").ok_or(Error::NotFound)?;
-        // A shipped browser takes the place of the built-in one, as for the other programs.
+        // A shipped browser and supervisor take the place of the built-in ones, as for the other programs.
+        let shipped_supervisor: Option<OwnedHandle> =
+            self.shipped("oscar-native-supervisor").map(|memory| unsafe { OwnedHandle::from_raw(memory) });
+        let supervisor = match &shipped_supervisor {
+            Some(memory) => memory.as_handle().as_raw(),
+            None => self.module("oscar-native-supervisor").ok_or(Error::NotFound)?,
+        };
         let shipped: Option<OwnedHandle> = self.shipped("oscar-browser-window").map(|memory| unsafe { OwnedHandle::from_raw(memory) });
         let image = match &shipped {
             Some(memory) => memory.as_handle().as_raw(),
