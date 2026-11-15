@@ -115,6 +115,7 @@ fn run(
         }
     );
     let mut fired = false;
+    let mut measure_waits = (0u64, 0u64, 0u64, 0u64);
     let mut broker = Broker::new(hardware, Native { event }).map_err(|_| Error::NoMemory)?;
     let realm = broker
         .add_factory(endpoint)
@@ -298,6 +299,18 @@ fn run(
         };
         let bits = sys::notify_wait(event, sys::clock().saturating_add(wait)).unwrap_or(0);
         fired |= bits & MAILBOX_BIT != 0;
+        // Measurement only (m2/agxd-fence-measure): waits, and those the mailbox interrupt ended, per 5 s.
+        measure_waits.0 += 1;
+        measure_waits.1 += (bits & MAILBOX_BIT != 0) as u64;
+        measure_waits.2 += (bits == 0) as u64;
+        let at = sys::clock();
+        if at >= measure_waits.3 {
+            println!(
+                "agx measure: waits {} by mailbox {} timed out {}",
+                measure_waits.0, measure_waits.1, measure_waits.2
+            );
+            measure_waits = (0, 0, 0, at + 5_000_000_000);
+        }
     }
 }
 

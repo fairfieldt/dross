@@ -1131,6 +1131,8 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
         owner_use: None,
         retirement: Retirement::new(),
         faulted: false,
+        started: dross_rt::sys::clock(),
+        proven: 0,
     };
     run.images
         .try_reserve_exact(job.plan.commands().len())

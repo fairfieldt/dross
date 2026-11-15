@@ -326,6 +326,9 @@ struct Running {
     retirement: Retirement,
     /// Its work was ended by a fault and recovered; it finishes without a completion stamp.
     faulted: bool,
+    /// Measurement only (m2/agxd-fence-measure): when the job started and when its completion was proven.
+    started: u64,
+    proven: u64,
 }
 struct QueueRetirement {
     invalidation: Option<u32>,
@@ -427,6 +430,21 @@ pub(crate) struct Engine<'a> {
     faults: Vec<SlotFault>,
     /// The firmware halted on a fault or timeout: it must be resumed by this time (Aurora gpu.rs recover).
     halt: Option<u64>,
+    /// Measurement only (m2/agxd-fence-measure).
+    pub(crate) measure: Measure,
+}
+/// Measurement only (m2/agxd-fence-measure): per report interval, jobs completed, those whose metadata could not
+/// all go back to the pool (each such buffer is a firmware unmap), and the time from a job's start to its proven
+/// completion and from there to its end.
+#[derive(Default)]
+pub(crate) struct Measure {
+    pub jobs: u64,
+    pub unmapping: u64,
+    pub buffers: u64,
+    pub run_ns: u64,
+    pub retire_ns: u64,
+    pub max_run_ns: u64,
+    pub next_report: u64,
 }
 /// One faulted event slot. A channel error is recovered with RecoverChannel, sent by the slot's job; a fault or
 /// timeout by resuming the halted firmware.
@@ -464,6 +482,7 @@ impl<'a> Engine<'a> {
             grows: VecDeque::new(),
             faults: Vec::new(),
             halt: None,
+            measure: Measure::default(),
         }
     }
     /// What the next run must carry on from (RESTART.md): the id counter, which event and buffer slots are
