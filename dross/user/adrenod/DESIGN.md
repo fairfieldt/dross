@@ -81,6 +81,13 @@ to slumber, then passes its grants and power lease to the new process through in
 itself the way it does UFS, USB and Bluetooth). The new one starts the GMU from the beginning and resumes the ZAP.
 Clients reconnect through their factory.
 
+The GPU's SMMU domain goes with the grants, through the kernel's retained-bank mechanism (phone/driver-restart-2
+d7ac94b4, DRIVER-RESTART.md "Qualcomm SMMU (phones), retained bank"); there is no second one. A clean restart
+hands the domain handle itself to the next run (its §3), with the CP halted and the GMU in slumber, so the kernel
+changes nothing. Restarting after adrenod crashed needs the Adreno masters in smmu.rs `releasable`, with a
+`master_stopped` proof read only from registers the kernel trusts (GX/CX power state and a halted CP are the
+candidates); that comes after the clean handoff works on a phone.
+
 ## The GPU's power in the kernel
 
 `qcom_gpu_power.rs` (syscall 152) keeps the GX rail and the GPU clock controller's start-up in the kernel, as a
