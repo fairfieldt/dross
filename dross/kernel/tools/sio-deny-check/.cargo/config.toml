@@ -1,0 +1,4 @@
+# The tests share the kernel's process-wide DART group registry and SIO owner: run them on one thread, as
+# check.py does (--test-threads=1). Applies to `cargo test` run in this directory.
+[env]
+RUST_TEST_THREADS = "1"

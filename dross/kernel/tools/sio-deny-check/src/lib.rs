@@ -32,6 +32,9 @@ pub mod memory {
         pub fn writable(&self) -> bool {
             false
         }
+        pub fn is_normal_noncached(&self) -> bool {
+            false
+        }
     }
 }
 pub mod iommu {
@@ -271,3 +274,12 @@ pub mod native_bus {
     }
 }
 #[cfg(test)] mod native_fault_tests;
+
+/// J413's PCIe host as its device tree gives it (pcie-retained-check proves the tree yields exactly this).
+#[cfg(test)]
+pub(crate) fn j413_pcie() -> crate::board::pcie_inventory::layout::Geometry {
+    crate::board::pcie_inventory::layout::Geometry {
+        pmgr: 0x23b700000, ecam: 0x690000000, rc: 0x680000000, port: 0x681000000, dart: (0x681008000, 0x4000),
+        dart_irq: 782, port_irq: 781, msi: (793, 32), bus: 1,
+    }
+}

@@ -1,0 +1,4 @@
+# The tests share urgent.rs's process-wide observer statics and the CPU/clock/event adapters: run them on one
+# thread, as check.py does (--test-threads=1). Applies to `cargo test` run in this directory.
+[env]
+RUST_TEST_THREADS = "1"
