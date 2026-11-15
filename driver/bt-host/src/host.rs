@@ -32,6 +32,8 @@ pub type Millis = u64;
 /// Upper bound for every timeout and scan duration: the ATT transaction timeout (Vol 3 Part F
 /// §3.3.3).
 pub const MAX_TIMEOUT_MS: u32 = 30_000;
+/// The most devices [`Host::connect_any`] waits for: what small controllers' Filter Accept Lists hold.
+pub const MAX_ACCEPTED: usize = 8;
 
 /// Smallest LE ACL buffer a controller may report (Vol 4 Part E §7.8.2: 0x001B).
 pub const MIN_LE_ACL_LENGTH: u16 = 27;
@@ -152,6 +154,8 @@ pub enum Step {
     ExchangeMtu,
     ReadByType,
     FindInformation,
+    /// Filling the controller's Filter Accept List or resolving list for [`Host::connect_any`].
+    AcceptList,
     Read,
     Disconnect,
     DisconnectionComplete,
@@ -210,6 +214,8 @@ pub struct ControllerInfo {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Connection {
     pub handle: u16,
+    /// The device: the one asked for, or the one from the accept list that connected.
+    pub peer: Peer,
     /// 1.25 ms units.
     pub interval: u16,
     pub latency: u16,
@@ -383,6 +389,8 @@ struct AttPending {
 struct Link {
     handle: u16,
     peer: Peer,
+    /// The address this host connected with, which pairing binds the peer's keys to.
+    own: (AddressKind, Address),
     encrypted: bool,
     mtu: u16,
     mtu_exchanged: bool,
@@ -397,7 +405,9 @@ struct ScanRun {
 }
 
 struct ConnectRun {
-    peer: Peer,
+    /// None: any device on the Filter Accept List.
+    peer: Option<Peer>,
+    own: (AddressKind, Address),
     deadline: Millis,
 }
 
@@ -406,6 +416,7 @@ struct InitInfo {
     version: LocalVersion,
     buffer: BufferSize,
     public_address_set: bool,
+    public_address: Option<Address>,
 }
 
 pub struct Host {
@@ -647,23 +658,77 @@ impl Host {
         }
     }
 
-    /// Connects as central to the peer with own address type random; needs
-    /// [`Host::set_random_address`] first. Ends in [`HostEvent::Connected`] or a failure at
+    /// The address connections and pairings use: the controller's public address, which stays the same
+    /// across start-ups so a paired device knows this host again; the random one where there is none.
+    fn own_address(&self) -> Option<(AddressKind, Address)> {
+        match (self.info.as_ref().and(self.init.public_address), self.random_address) {
+            (Some(public), _) => Some((AddressKind::Public, public)),
+            (None, Some(random)) => Some((AddressKind::Random, random)),
+            (None, None) => None,
+        }
+    }
+
+    /// Connects as central to the peer, from [`Host::own_address`] (with no public address,
+    /// [`Host::set_random_address`] first). Ends in [`HostEvent::Connected`] or a failure at
     /// [`Step::ConnectionComplete`] (status, or timeout after LE_Create_Connection_Cancel).
     pub fn connect(&mut self, now: Millis, config: ConnectConfig) -> Result<(), Error> {
         self.require_ready()?;
-        if self.random_address.is_none() {
-            return Err(Error::InvalidState);
-        }
+        let own = self.own_address().ok_or(Error::InvalidState)?;
         if !(1..=MAX_TIMEOUT_MS).contains(&config.timeout_ms) {
             return Err(Error::InvalidParameter);
         }
-        let cmd = Command::LeCreateConnection { peer: config.peer, params: config.params };
+        let cmd = Command::LeCreateConnection { peer: config.peer, params: config.params, accept_list: false, own: own.0 };
         cmd.validate()?;
-        self.connect = Some(ConnectRun { peer: config.peer, deadline: now.saturating_add(config.timeout_ms as u64) });
+        self.connect = Some(ConnectRun { peer: Some(config.peer), own, deadline: now.saturating_add(config.timeout_ms as u64) });
         self.phase = Phase::Connect(ConnectPhase::Create);
         self.queue(now, Step::CreateConnection, cmd);
         Ok(())
+    }
+
+    /// Connects as central to whichever of `peers` advertises first, for up to `timeout_ms`: the
+    /// controller's Filter Accept List holds them, and those with an IRK go on its resolving list too, so a
+    /// device using private addresses is known by its identity. For paired devices coming back. Ends as
+    /// [`Host::connect`] does; [`Host::cancel_connect`] ends it early.
+    pub fn connect_any(&mut self, now: Millis, peers: &[(Peer, Option<[u8; 16]>)], params: ConnectionParameters, timeout_ms: u32) -> Result<(), Error> {
+        self.require_ready()?;
+        let own = self.own_address().ok_or(Error::InvalidState)?;
+        if peers.is_empty() || peers.len() > MAX_ACCEPTED || !(1..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
+            return Err(Error::InvalidParameter);
+        }
+        let any = Peer { kind: AddressKind::Public, address: Address([0; 6]) };
+        let cmd = Command::LeCreateConnection { peer: any, params, accept_list: true, own: own.0 };
+        cmd.validate()?;
+        self.connect = Some(ConnectRun { peer: None, own, deadline: now.saturating_add(timeout_ms as u64) });
+        self.phase = Phase::Connect(ConnectPhase::Create);
+        if peers.iter().any(|(_, irk)| irk.is_some()) {
+            self.queue(now, Step::AcceptList, Command::LeSetAddressResolutionEnable(false));
+            self.queue(now, Step::AcceptList, Command::LeClearResolvingList);
+            for (peer, irk) in peers {
+                if let Some(irk) = irk {
+                    self.queue(now, Step::AcceptList, Command::LeAddDeviceToResolvingList { peer: *peer, irk: *irk });
+                }
+            }
+            self.queue(now, Step::AcceptList, Command::LeSetAddressResolutionEnable(true));
+        }
+        self.queue(now, Step::AcceptList, Command::LeClearFilterAcceptList);
+        for (peer, _) in peers {
+            self.queue(now, Step::AcceptList, Command::LeAddDeviceToFilterAcceptList(*peer));
+        }
+        self.queue(now, Step::CreateConnection, cmd);
+        Ok(())
+    }
+
+    /// Ends a connection attempt now, as its timeout would: it completes as a failure at
+    /// [`Step::ConnectionComplete`] (Timeout), or connected if the device was faster.
+    pub fn cancel_connect(&mut self, now: Millis) -> Result<(), Error> {
+        match (self.phase, self.connect.as_mut()) {
+            (Phase::Connect(ConnectPhase::Create | ConnectPhase::Waiting), Some(run)) => {
+                run.deadline = run.deadline.min(now);
+                self.tick(now);
+                Ok(())
+            }
+            _ => Err(Error::InvalidState),
+        }
     }
 
     /// Exchange MTU Request with [`Config::att_mtu`] (Vol 3 Part F §3.4.2.1); once per connection.
@@ -742,9 +807,8 @@ impl Host {
         if self.pairing.is_some() {
             return Err(Error::Busy);
         }
-        let own = self.random_address.ok_or(Error::InvalidState)?;
         let link = self.link.as_ref().ok_or(Error::NotConnected)?;
-        let ends = smp::Ends { own: (AddressKind::Random, own), peer: (link.peer.kind, link.peer.address) };
+        let ends = smp::Ends { own: link.own, peer: (link.peer.kind, link.peer.address) };
         let (pairing, actions) = smp::Pairing::start(ends, random, passkey);
         self.pairing = Some((pairing, now.saturating_add(smp::TIMEOUT_MS as u64)));
         self.queue(now, Step::SecurityEventMask, Command::SetEventMask(hci::SECURITY_EVENT_MASK));
@@ -1287,6 +1351,15 @@ impl Host {
                 // Still scanning, as far as anyone knows.
                 Err(k) => self.broken(step, k),
             },
+            // A list the controller refused: the attempt ends before it starts.
+            Step::AcceptList => {
+                if let Err(k) = r {
+                    self.cmds.retain(|q| q.sent || !matches!(q.step, Step::AcceptList | Step::CreateConnection));
+                    self.connect = None;
+                    self.phase = Phase::Ready;
+                    self.fail(step, k);
+                }
+            }
             Step::CreateConnection => match r {
                 Ok(_) => {
                     if self.phase == Phase::Connect(ConnectPhase::Create) {
@@ -1336,7 +1409,9 @@ impl Host {
                 (Step::ReadBdAddr, Command::ReadBdAddr)
             }
             Step::ReadBdAddr => {
-                self.init.public_address_set = hci::parse_bd_addr(p).map_err(malformed)?.0 != [0; 6];
+                let address = hci::parse_bd_addr(p).map_err(malformed)?;
+                self.init.public_address_set = address.0 != [0; 6];
+                self.init.public_address = self.init.public_address_set.then_some(address);
                 (Step::ReadBufferSize, Command::ReadBufferSize)
             }
             Step::ReadBufferSize => {
@@ -1410,9 +1485,12 @@ impl Host {
                 next.since = now;
             }
         }
+        let kind = if c.peer_address_type & 1 != 0 { AddressKind::Random } else { AddressKind::Public };
+        let peer = run.peer.unwrap_or(Peer { kind, address: c.peer_address });
         self.link = Some(Link {
             handle: c.handle,
-            peer: run.peer,
+            peer,
+            own: run.own,
             encrypted: false,
             mtu: att::DEFAULT_MTU,
             mtu_exchanged: false,
@@ -1420,13 +1498,14 @@ impl Host {
             rx: Reassembler::new(self.config.att_mtu as usize),
         });
         self.phase = Phase::Connected;
-        if c.role != 0x00 || !run.peer.matches(c.peer_address_type, &c.peer_address.0) {
+        if c.role != 0x00 || !peer.matches(c.peer_address_type, &c.peer_address.0) {
             self.fail(Step::ConnectionComplete, FailureKind::UnexpectedPeer);
             self.start_disconnect(now);
             return;
         }
         self.events.push(HostEvent::Connected(Connection {
             handle: c.handle,
+            peer,
             interval: c.interval,
             latency: c.latency,
             supervision_timeout: c.supervision_timeout,

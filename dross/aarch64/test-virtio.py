@@ -1547,6 +1547,34 @@ def bonds(work, accel):
     print('ok bonds: the file is 0600 on the disk', flush=True)
 
 
+def reconnect(work, accel):
+    """A paired mouse coming back by itself after a reboot: bluetooth-reconnect-check runs the real host
+    (bluetooth-control's HostBackend over bt-host) and the real bond store (fsd's private `bluetooth` store), with a
+    simulated controller and mouse in place of the radio. The first boot pairs and saves; the second reads the bond,
+    waits while the mouse is away without connecting, and when it wakes, it connects, encrypts and reports with no
+    Connect from anyone. Needs bluetooth-reconnect-check built for aarch64-unknown-none (user/bluetooth-control,
+    --features native) beside init."""
+    image = disk(work)
+    fsd = 'native fsd @disk=block @root=service %writable=1 %private-only=1 %bluetooth-root=/bluetooth'
+    for phase in ['pair', 'return']:
+        conf = ('channel disk\nchannel fsadmin\nchannel fsready\nchannel store\nmount root /disk\n'
+                'broker @fsadmin=admin/files @store=view/bluetooth %rules/bluetooth=bluetooth:files\n'
+                + VIRTIOD.format(extra='@disk=disk') + fsd + ' @fsadmin=services @fsready=ready\n'
+                'require fsready 60000 7265616479\n'
+                f'native-check bluetooth-reconnect-check 0 @store=store %phase={phase}\nreboot\n')
+        guest = Guest(work, conf, disk=image, accel=accel,
+                      modules=[('serviced', NATIVE / 'serviced'), ('bluetooth-reconnect-check', NATIVE / 'bluetooth-reconnect-check')])
+        try:
+            guest.finish(120)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{phase}.log')
+        if b'bluetooth-reconnect-check: PASS' not in guest.output:
+            raise RuntimeError(f'reconnect {phase}: no PASS; see {work / (phase + ".log")}')
+        clean(image, f'reconnect {phase}')
+        print(f'ok reconnect {phase}', flush=True)
+
+
 def layout(work, accel):
     """Hallow's USB disk getting the layout every data disk shares (desktop/APPS.md), on a copy of its folders, with
     hallow's own fsd words (desktop/oscar/platforms/hallow.toml): links at the shared names, nothing moved. The Linux side
@@ -1729,7 +1757,7 @@ def main():
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
-             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'shipped-age': shipped_age}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

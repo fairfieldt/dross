@@ -74,4 +74,9 @@ Paired devices are kept in the `bonds` file of fsd's private `bluetooth` store o
 or Forget; `test-virtio.py bonds` checks them across a reboot. A paired LE keyboard or mouse is
 read in HID boot protocol over GATT (`driver/bt-host/src/hid.rs`): once its link is encrypted,
 its boot input reports notify, and apple-bluetoothd hands them to the seat as a USB one's are.
-A device with only report-protocol reports is not used yet.
+A device with only report-protocol reports is not used yet. Paired keyboards and mice connect again
+by themselves after a restart or when back in range: while nothing else runs, the host waits for them
+on the controller's Filter Accept List (with their IRKs on its resolving list), scanning a fifth of
+the time. Connections and pairing use the controller's public address, so a paired device knows this
+machine across restarts. A device disconnected on purpose waits for Connect; `test-virtio.py
+reconnect` checks the whole path across a VM reboot with a simulated controller and mouse.

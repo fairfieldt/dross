@@ -183,8 +183,10 @@ impl Settings {
             let label = name(device);
             let label = ui.add(row, label);
             ui.set_flex(label, 1);
-            if panel.on && panel.operations & operation::CONNECT != 0 {
-                let (text, request) = if device.flags & flag::CONNECTED != 0 {
+            // Connect only for one disconnected on purpose: a keyboard or mouse otherwise comes back by itself.
+            let connected = device.flags & flag::CONNECTED != 0;
+            if panel.on && panel.operations & operation::CONNECT != 0 && (connected || device.flags & flag::RECONNECTS == 0) {
+                let (text, request) = if connected {
                     (m::disconnect(), Request::Disconnect(device.id))
                 } else {
                     (m::connect(), Request::Connect(device.id))

@@ -180,7 +180,14 @@ fn pairing_shows_the_passkey_and_a_paired_device_can_be_connected_and_forgotten(
     let shown = words(&mut ui);
     assert_eq!(&shown[4..8], ["Paired Devices", "Fake Keyboard", "Disconnect", "Forget"]);
     assert!(shown.contains(&"Paired".to_string()));
+    // Away, it comes back by itself: nothing to press but Forget.
+    let mut away = paired;
+    away.flags = (away.flags & !oscar_bluetooth_control::flag::CONNECTED) | oscar_bluetooth_control::flag::RECONNECTS;
+    settings.show_paired(&mut ui, &[away]);
+    assert_eq!(&words(&mut ui)[4..7], ["Paired Devices", "Fake Keyboard", "Forget"]);
+    settings.show_paired(&mut ui, &[paired]);
     assert_eq!(press(&mut ui, &mut settings, "Disconnect"), Some(Request::Disconnect(keyboard)));
+    // Disconnected on purpose: Connect brings it back.
     paired.flags &= !oscar_bluetooth_control::flag::CONNECTED;
     settings.show_paired(&mut ui, &[paired]);
     assert_eq!(press(&mut ui, &mut settings, "Connect"), Some(Request::Connect(keyboard)));

@@ -38,7 +38,8 @@ u8 (LE: 0 public, 1 random, 2 and 3 resolved identities; BR/EDR: 0), transport
 u8 (1 LE, 2 BR/EDR).
 
 **Device**, 64 bytes: DeviceId, flags u8 (1 connectable, 2 input device,
-4 paired, 8 connected), signal i8 dBm (127 when not heard), GAP appearance u16,
+4 paired, 8 connected, 16 reconnects: a paired keyboard or mouse that connects
+again by itself whenever it comes back, until a Disconnect; Connect undoes that), signal i8 dBm (127 when not heard), GAP appearance u16,
 class of device u32 (top byte 0), name length u8, 3 zero bytes, name[44] UTF-8
 (cut at a character boundary, unused bytes zero).
 

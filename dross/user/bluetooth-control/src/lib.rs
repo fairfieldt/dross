@@ -11,6 +11,7 @@ pub mod fake;
 pub mod host;
 pub mod server;
 pub mod service;
+pub mod sim;
 pub mod store;
 pub mod wire;
 
@@ -86,7 +87,10 @@ pub mod flag {
     pub const INPUT: u8 = 2;
     pub const PAIRED: u8 = 4;
     pub const CONNECTED: u8 = 8;
-    pub const ALL: u8 = 15;
+    /// Paired, and connected again by itself whenever it comes back (a keyboard or mouse that was not
+    /// disconnected on purpose).
+    pub const RECONNECTS: u8 = 16;
+    pub const ALL: u8 = 31;
 }
 
 /// A device as discovered or as paired.
