@@ -18,6 +18,8 @@ struct Function {
     info: Info,
     /// The host window each BAR is in, as a physical-memory grant.
     resources: [Handle; 6],
+    /// The expansion ROM: CPU address, size and window.
+    rom: Option<(u64, u64, Handle)>,
     owner: Option<usize>,
     broker: Option<Broker<Bus>>,
 }
@@ -45,7 +47,17 @@ fn enumerate(bus: &mut Bus, windows: &[Window]) -> Vec<Function> {
                 let header = (bus.read32(bdf, 12) >> 16 & 0xff) as u8;
                 let mut bars = [Bar::default(); 6];
                 let mut resources = [Handle(0); 6];
+                let mut rom = None;
                 if header & 0x7f == 0 {
+                    // The ROM's size, with decoding off as for the BARs: what it reads back with all address bits set.
+                    let assigned = bus.read32(bdf, 0x30);
+                    bus.write32(bdf, 0x30, !1);
+                    let mask = bus.read32(bdf, 0x30) & !0x7ff;
+                    bus.write32(bdf, 0x30, assigned);
+                    let (address, bytes) = ((assigned & !0x7ff) as u64, (!mask as u64 & 0xffff_ffff) + 1);
+                    if mask != 0 && address != 0 {
+                        rom = windows.iter().find_map(|w| Some((designware::translate(w.bus, w.cpu, w.bytes, address, bytes)?, bytes, w.resource)));
+                    }
                     for (i, bar) in size_bars(bus, bdf).into_iter().enumerate() {
                         if bar.size == 0 || bar.flags & Bar::IO != 0 {
                             continue;
@@ -69,7 +81,7 @@ fn enumerate(bus: &mut Bus, windows: &[Window]) -> Vec<Function> {
                     }
                 }
                 let info = Info { bdf, vendor: id as u16, device: (id >> 16) as u16, class, bars };
-                functions.push(Function { info, resources, owner: None, broker: None });
+                functions.push(Function { info, resources, rom, owner: None, broker: None });
                 if function == 0 && header & 0x80 == 0 {
                     break;
                 }
@@ -145,7 +157,9 @@ impl Pcid {
                     _ => f.owner = Some(client),
                 }
                 if f.broker.is_none() {
-                    f.broker = Some(Broker::function(another, f.info, f.resources));
+                    let mut broker = Broker::function(another, f.info, f.resources);
+                    broker.rom = f.rom;
+                    f.broker = Some(broker);
                 }
                 (Ok(0), f.info.encode(), None)
             }

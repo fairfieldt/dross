@@ -293,17 +293,19 @@ pub struct Broker<C: ConfigSpace> {
     msix: Option<u16>,
     /// Serves the whole function (`function`), not BAR 0 and the command register alone (`new`).
     whole: bool,
+    /// The expansion ROM, as BAR 6: its CPU address, size and window.
+    pub rom: Option<(u64, u64, Handle)>,
 }
 
 impl<C: ConfigSpace> Broker<C> {
     pub fn new(config: C, bdf: u16, class: u32, info: Info, resource: Handle) -> Self {
-        Self { config, bdf, class, info, resource, bar_resources: [resource; 6], interrupts: None, msi_route: None, msi: None, msix: None, whole: false }
+        Self { config, bdf, class, info, resource, bar_resources: [resource; 6], interrupts: None, msi_route: None, msi: None, msix: None, whole: false, rom: None }
     }
     /// A broker for a whole function: every memory BAR, each in its own window, and configuration writes as pcid
     /// allows them (not the IDs, BARs, ROM, or the MSI and MSI-X capabilities).
     pub fn function(mut config: C, info: Info, bar_resources: [Handle; 6]) -> Self {
         let (msi, msix) = (capability(&mut config, info.bdf, 0x05), capability(&mut config, info.bdf, 0x11));
-        Self { bdf: info.bdf, class: info.class, resource: bar_resources[0], bar_resources, info, config, interrupts: None, msi_route: None, msi, msix, whole: true }
+        Self { bdf: info.bdf, class: info.class, resource: bar_resources[0], bar_resources, info, config, interrupts: None, msi_route: None, msi, msix, whole: true, rom: None }
     }
     /// What a driver may write, by pcid's rule (pcid main.rs `write_allowed`). A broker made with `new` takes only the
     /// command register's driver bits.
@@ -368,6 +370,13 @@ impl<C: ConfigSpace> Broker<C> {
                 self.config.write16(self.bdf, COMMAND, value as u16);
                 (Ok(0), Vec::new(), None)
             }
+            // The expansion ROM's decode enable, so a driver can read its card's ROM (Cedar's ATOM BIOS); its address
+            // stays where pcid placed it.
+            op::CONFIG_WRITE if own && self.whole && request.a == 0x30 && width == 4
+                && (request.c as u32 ^ self.config.read32(self.bdf, 0x30)) & !1 == 0 => {
+                self.config.write32(self.bdf, 0x30, request.c as u32);
+                (Ok(0), Vec::new(), None)
+            }
             op::CONFIG_WRITE if own && aligned && self.whole
                 && self.write_allowed(request.a as u16, width as u16) => {
                 let at = request.a as u16;
@@ -378,6 +387,13 @@ impl<C: ConfigSpace> Broker<C> {
                 }
                 (Ok(0), Vec::new(), None)
             }
+            op::MAP_BAR if own && self.whole && request.a == 6 => match self.rom {
+                Some((cpu, bytes, resource)) => match sys::mem_physical(resource, cpu, bytes) {
+                    Ok(memory) => (Ok(0), Vec::new(), Some(memory)),
+                    Err(error) => (Err(error), Vec::new(), None),
+                },
+                None => (Err(Error::NotFound), Vec::new(), None),
+            },
             op::MAP_BAR if own && (request.a == 0 || self.whole && request.a < 6) => {
                 let bar = self.info.bars[request.a as usize];
                 if bar.size == 0 || bar.flags & Bar::IO != 0 {
@@ -559,6 +575,11 @@ mod tests {
         assert_eq!(broker.config.words[0x44 / 4] & 0xffff, 0xbeef);
         let request = Request { op: op::CONFIG_WRITE, bdf: 0x100, a: 0x10, b: 4, c: 0 };
         assert_eq!(broker.answer(request).0, Err(Error::AccessDenied));
+        // The ROM's enable bit, and nothing else of its BAR.
+        broker.config.words[0x30 / 4] = 0xc000_0000;
+        assert!(broker.answer(Request { op: op::CONFIG_WRITE, bdf: 0x100, a: 0x30, b: 4, c: 0xc000_0001 }).0.is_ok());
+        assert_eq!(broker.config.words[0x30 / 4], 0xc000_0001);
+        assert_eq!(broker.answer(Request { op: op::CONFIG_WRITE, bdf: 0x100, a: 0x30, b: 4, c: 0xd000_0001 }).0, Err(Error::AccessDenied));
     }
     #[test]
     fn plain_msi_is_programmed_enabled_and_torn_down() {
