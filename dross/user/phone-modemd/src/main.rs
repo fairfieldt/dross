@@ -18,6 +18,8 @@ fn main(handle: Handle) -> i32 {
     use oscar_location_control::{fake::Fake, server::Server, service::Controller};
     use phone_modemd::modem::Modem;
     let Ok(boot) = Bootstrap::read(handle) else { return 1 };
+    // An init service: it stops when init asks (DRIVER-RESTART.md), and registers location/control again when started.
+    let service = dross_rt::service::Service::from(&boot);
     let services = boot.handle("services");
     let fake = boot.value("backend") == Some("fake");
     let modem = (!fake).then(|| Modem::new(boot));
@@ -33,13 +35,22 @@ fn main(handle: Handle) -> i32 {
     let Some(modem) = modem else {
         println!("modemd: serving the fake location backend");
         let mut controller = Controller::new(Fake::new(8_000_000_000, Some(40_000_000_000)));
-        loop {
+        while !service.stop_requested() {
             server.poll(&mut controller);
             thread::sleep(Duration::from_nanos(20_000_000));
         }
+        return 0;
     };
     let mut controller = Controller::new(modem);
     loop {
+        if service.stop_requested() {
+            if controller.backend().started() {
+                // TrustZone started the modem for this process's session, which can't be handed to another run yet:
+                // the modem and location stay down until the phone restarts.
+                println!("modemd: stopping with the modem started; its session can't pass to the next run");
+            }
+            return 0;
+        }
         server.poll(&mut controller);
         let busy = controller.backend().pump(sys::clock());
         // While a session runs or the modem starts, step about every 25 ms; an idle

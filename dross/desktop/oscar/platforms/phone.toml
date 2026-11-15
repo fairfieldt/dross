@@ -19,21 +19,25 @@ launcher = "%max-width={max_width} %max-height={max_height}"
 [base]
 channels = ["channel usbdone", "channel frames", "channel keys", "channel status", "channel seat", "channel locadmin",
             "channel ethernet", "channel tcp6", "channel diskadmin", "channel diskview", "channel modemstorage",
-            "channel bootgood"]
+            "channel bootslotview", "channel bootgood"]
 # GPS finds location/control, which phone-modemd registers and serves. ufsd registers the storage services: fsd's view
 # reaches the disk, phone-modemd's the modem partition (read-only) and the NV snapshot, and a root shell's the GPT survey
 # (`ufs-survey`, through unixd's /dev/storage-survey).
-broker = "@locadmin=admin/location @diskadmin=admin/storage @diskview=view/storage %rules/storage=block/userdata:block @modemstorage=view/modem-storage %rules/modem-storage=block/modem:block @unix-storage=view/unix-storage %rules/unix-storage=storage/survey:survey"
+broker = "@locadmin=admin/location @diskadmin=admin/storage @diskview=view/storage %rules/storage=block/userdata:block @modemstorage=view/modem-storage %rules/modem-storage=block/modem:block @unix-storage=view/unix-storage %rules/unix-storage=storage/survey:survey @bootslotview=view/boot-slots %rules/boot-slots=storage/boot-slot:boot-slot"
 rules = "location/control:location"
 drivers = [
     # The one owner of UFS (user/ufsd/src/phone.rs), before the console: it installs the Apps/UFS domain first thing,
-    # and the USB bank goes beside it. It serves the disk and the modem partition, and marks the bootloader's slot
-    # successful once init says the boot is good (`send bootgood good`, below). An init service: a stop, a crash or
-    # a shipped build restarts it, and the kernel passes its lease and domain to the next run once the controller
-    # is idle (DRIVER-RESTART.md).
-    "service ufsd {ufs} @diskadmin=storage-admin @bootgood=bootgood %boot-slot=$qcom-slot{disk_fresh}",
-    # The modem's owner, a client of ufsd: the firmware through block/modem, the NV snapshot from ufsd.
-    "native phone-modemd @locadmin=services {modem} @modemstorage=modem-storage",
+    # and the USB bank goes beside it. It serves the disk, the modem partition and the GPT survey, and marks the
+    # bootloader's slot (and no other) successful when boot-slots asks. An init service: a stop, a crash or a
+    # shipped build restarts it, and the kernel passes its lease and domain to the next run once the controller is
+    # idle (DRIVER-RESTART.md).
+    "service ufsd {ufs} @diskadmin=storage-admin %boot-slot=$qcom-slot{disk_fresh}",
+    # Marks the slot successful through ufsd once init says the boot is good (`send bootgood good`, below), so the
+    # bootloader stops counting its retries down.
+    "service boot-slots @bootgood=bootgood @bootslotview=boot-slot-view %slot=$qcom-slot",
+    # The modem's owner, a client of ufsd: the firmware through block/modem, the NV snapshot from ufsd. A restart
+    # before GPS has started the modem is clean; after, the modem stays down until the phone restarts.
+    "service phone-modemd @locadmin=services {modem} @modemstorage=modem-storage",
     # The USB console and network. In normal use an init service: a stop, a crash or a shipped build restarts it on
     # the running phone, and the kernel passes its SMMU bank to the next run (DRIVER-RESTART.md). A test image's
     # console ends the boot, so there it runs once.
@@ -55,7 +59,7 @@ after-session = [
     "native oscar-touch-seat @frames=frames @keys=keys @seat=seat",
     "service oscar-phone-status @status=status {battery}",
     # The boot is good: the shell is up and the disk has been waited for (not SSH or the network, which may never
-    # come). ufsd then marks the slot successful, so the bootloader stops counting its retries down.
+    # come). boot-slots then has ufsd mark the slot successful.
     "send bootgood good",
 ]
 end = ["{end}"]
