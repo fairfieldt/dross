@@ -1841,12 +1841,16 @@ version = "0.1.0"
 dependencies = [
  "dross-rt",
  "oscar-bluetooth-control",
+ "oscar-desktop",
  "oscar-intl",
  "oscar-msgc",
+ "oscar-panels",
+ "oscar-settingsd",
  "oscar-text",
  "oscar-text-native",
  "oscar-ui",
  "oscar-ui-native",
+ "oscar-wifi-control",
 ]
 
 [[package]]
