@@ -110,6 +110,7 @@ fn parse(args: &[String]) -> Result<Options> {
         i += 2;
     }
     let out = out.ok_or_else(|| format!("--out is required\n\n{USAGE}"))?;
+    local(&out, "--out")?;
     fs::create_dir_all(out.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     o.out = out.parent().map(|p| p.canonicalize()).transpose().map_err(|e| e.to_string())?.unwrap_or_default().join(out.file_name().ok_or("--out needs a name")?);
     if o.out.components().any(|c| c.as_os_str() == "target") {
@@ -126,7 +127,41 @@ fn parse(args: &[String]) -> Result<Options> {
 }
 
 fn absolute(path: &str) -> Result<PathBuf> {
+    local(Path::new(path), path)?;
     Path::new(path).canonicalize().map_err(|e| format!("{path}: {e}"))
+}
+
+/// Builds read their inputs only from the start-up disk. macOS asks the user to approve every program that touches a
+/// removable volume, so an input under /Volumes/ stops a build at a prompt nobody is watching (results/ links into
+/// /Volumes/Green, 2026-11-14). This follows links by reading them and never opens or stats anything under /Volumes/;
+/// desktop/tools/local_inputs.py is the same check for the Python builders.
+fn local(path: &Path, what: &str) -> Result<()> {
+    use std::path::Component;
+    let start = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map_err(|e| e.to_string())?.join(path) };
+    let mut parts: Vec<std::ffi::OsString> =
+        start.components().filter_map(|c| match c { Component::Normal(n) => Some(n.to_owned()), Component::ParentDir => Some("..".into()), _ => None }).collect();
+    parts.reverse();
+    let mut current = PathBuf::from("/");
+    for _ in 0..256 {
+        let Some(part) = parts.pop() else { return Ok(()) };
+        if part == ".." {
+            current.pop();
+            continue;
+        }
+        current.push(&part);
+        if current.starts_with("/Volumes") {
+            let mut place = current.clone();
+            place.extend(parts.iter().rev());
+            return Err(format!("{what} leads to {}, on an external volume: macOS asks for approval at every access there. \
+                                Copy it to the start-up disk and pass that copy.", place.display()));
+        }
+        if let Ok(target) = fs::read_link(&current) {
+            let target = if target.is_absolute() { target } else { current.parent().unwrap_or(Path::new("/")).join(target) };
+            parts.extend(target.components().filter_map(|c| match c { Component::Normal(n) => Some(n.to_owned()), Component::ParentDir => Some("..".into()), _ => None }).collect::<Vec<_>>().into_iter().rev());
+            current = PathBuf::from("/");
+        }
+    }
+    Ok(())
 }
 
 /// dross/, where the build steps run.
@@ -193,6 +228,11 @@ impl Build {
 
 fn run(args: &[String]) -> Result<()> {
     let o = parse(args)?;
+    for name in ["MESA", "QUAKE_DATA"] {
+        if let Some(value) = std::env::var_os(name) {
+            local(Path::new(&value), name)?;
+        }
+    }
     if o.out.exists() {
         return Err(format!("{} exists: each build gets a new directory", o.out.display()));
     }

@@ -24,6 +24,7 @@ from firmware import FIRMWARE_SHA256
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
 import desktop_graph
+from local_inputs import refuse_external
 
 
 def startup(value):
@@ -190,6 +191,9 @@ def main():
                              'line; "open COMMAND" starts a program instead (desktop/native/src/bin/oscar-screenshot.rs)')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
     args = parser.parse_args()
+    for name, value in vars(args).items():
+        if isinstance(value, Path):
+            refuse_external(value, '--' + name.replace('_', '-'))
     inputs, out = args.inputs.resolve(), args.out.resolve()
     if not inputs.is_relative_to(ROOT / 'target') or not out.is_relative_to(ROOT / 'target'):
         parser.error('Inputs and output must be under this checkout\'s target/.')

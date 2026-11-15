@@ -21,6 +21,7 @@ from fetch_git import fetch as fetch_git
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
 import desktop_graph
+from local_inputs import refuse_external
 # rv64 is on sys.path for the shared bundle packer, but has a different
 # fetch_tools module. Bind this profile to its own pinned architecture even if
 # another builder has already imported the unqualified module name.
@@ -53,6 +54,9 @@ def main():
         parser.error('--source-sha must be a full lowercase Git SHA')
     if not os.environ.get('MESA') or not os.environ.get('QUAKE_DATA'):
         parser.error('set MESA to the AArch64 Mesa install and QUAKE_DATA to the folder containing pak0.pak')
+    for what, path in [('MESA', os.environ['MESA']), ('QUAKE_DATA', os.environ['QUAKE_DATA']), ('--browser', args.browser),
+                       ('--browser-roots', args.browser_roots)]:
+        refuse_external(path, what)
     mesa = Path(os.environ['MESA']).resolve()
     quake = Path(os.environ['QUAKE_DATA']).resolve()
     for path in [mesa / 'usr/include/EGL/egl.h', mesa / 'usr/lib/libEGL.so.1', quake / 'pak0.pak']:

@@ -17,6 +17,7 @@ from build import ROOT, package, run, boot_return_policy
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
 import desktop_graph
+from local_inputs import refuse_external
 import package_apps
 import x86_tools
 import pi_runtime
@@ -481,6 +482,11 @@ def main(profile="deck"):
     parser.add_argument('--trashcan-in-place', action='store_true',
                         help='Mac Pro: start the verified server and models already installed on the data volume')
     args = parser.parse_args()
+    for name, value in vars(args).items():
+        if isinstance(value, Path):
+            refuse_external(value, '--' + name.replace('_', '-'))
+    for name in ('MESA', 'QUAKE_DATA'):
+        refuse_external(os.environ.get(name), name)
     args.profile = profile
     args.full_check = args.check and (args.data or args.sd_data) and args.quake_data is not None
     if args.s3_cycles is not None and (profile != 'deck' or not args.check or not args.display_core
