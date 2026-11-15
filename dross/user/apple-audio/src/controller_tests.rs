@@ -174,7 +174,7 @@ fn only_two_fixed_registers_and_source_reset_word_are_writable() {
     );
     assert_eq!(
         (Action::ResetFifos.offset(), Action::ResetFifos.value()),
-        (0x1c, 0xf0f)
+        (0x1c, 0xf04)
     );
     assert_eq!(STABLE_CONTROL, 0x9ff);
     assert_eq!(KNOWN_CONTROL, 0xfff);
@@ -190,7 +190,7 @@ fn actual_engine_configures_both_controllers_without_status_fifo_pin_or_clock_wr
         assert!(e.possibly_mutated());
         assert_eq!(e.custody().stores(), LEDGER);
         assert_eq!(p.before.map(|s| s.control), [0x904; 2]);
-        assert_eq!(p.after.map(|s| s.control), [0x90f | reset_bits; 2]);
+        assert_eq!(p.after.map(|s| s.control), [0x904 | reset_bits; 2]);
         assert_eq!(p.after.map(|s| s.status), [0x10106; 2]);
         assert_eq!(p.pins.raw[4], 0x76a02);
         for field in [

@@ -228,7 +228,7 @@ fn real_combined_reads_match_fixed_addresses_and_have_no_codec_data_write() {
 }
 #[test]
 fn fifo_reset_is_controller_only_and_is_recorded_after_idle_inspection() {
-    for (revision, value) in [(5, 0x70f), (6, 0xf0f)] {
+    for (revision, value) in [(5, 0x704), (6, 0xf04)] {
         let fake = Fake::new();
         fake.0.borrow_mut().revision = revision;
         let _c = ready(Bus::I2c1, fake.clone());

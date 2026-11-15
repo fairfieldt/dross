@@ -110,6 +110,19 @@ fn to_boot_state(admac: u64, mca: u64, nco: u64) {
     m(nco + sp::NCO_STRIDE * sp::FE as u64, 0, 1 << 31, 0);
 }
 
+/// A codec's settling delay inside the muted-init window, before the first renewal: spun, as the I2C polls
+/// are there, since a 2 ms sleep per amplifier woke about 3 ms late on a loaded boot and the four overran the
+/// window (results/apple-m2/session/run-301-efd35d62). Slept once the lease runs. Returns the time it took.
+fn window_delay(ms: u64) -> u64 {
+    let start = sys::clock();
+    if SLEEP_POLLS.load(core::sync::atomic::Ordering::Relaxed) {
+        sleep(ms);
+    } else {
+        spin(ms * 1_000_000);
+    }
+    sys::clock() - start
+}
+
 fn spin(ns: u64) {
     let until = sys::clock() + ns;
     while sys::clock() < until {
@@ -574,6 +587,7 @@ impl Owner {
         let high = sys::clock();
         dross_rt::println!("audio-lease: window deadline=+{}ns", deadline - high);
         sleep(2);
+        dross_rt::println!("audio-lease: window sleep(2) took {}ns", sys::clock() - high);
         let pins = match self.pin_snapshot() {
             Ok(p) => p,
             Err(()) => return say("pins unavailable in window"),
@@ -595,14 +609,15 @@ impl Owner {
             if !ready {
                 break;
             }
-            let mut delay = |ms: u64| sleep(ms);
+            let mut waited = 0u64;
+            let mut delay = |ms: u64| waited += window_delay(ms);
             let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) = (&mut self.controllers[bus], &mut delay);
             let id = crate::probe::codec(a.0, address).map(|c| c.revision_and_pg);
             let init = codec::muted_init(&mut a, address).map(|r| r.power_control);
             let tdm = codec::tdm_config(&mut a, address);
             let muted = codec::mute(&mut a, address);
             dross_rt::println!(
-                "audio-lease: +{}ns amp {address:#04x} id={id:x?} init={init:x?} tdm={tdm:x?} mute={muted:x?}",
+                "audio-lease: +{}ns amp {address:#04x} id={id:x?} init={init:x?} tdm={tdm:x?} mute={muted:x?} delays={waited}ns",
                 sys::clock() - high
             );
             ready &= id.is_ok() && init.is_ok() && tdm.is_ok() && muted.is_ok();
@@ -648,7 +663,9 @@ impl Owner {
             if !ready {
                 break;
             }
-            let mut delay = |ms: u64| sleep(ms);
+            let mut delay = |ms: u64| {
+                window_delay(ms);
+            };
             let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) = (&mut self.controllers[bus], &mut delay);
             let before = codec::latches(&mut a, address);
             let cleared = codec::clear_latches(&mut a, address).and_then(|()| codec::latches(&mut a, address));
