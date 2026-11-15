@@ -162,9 +162,9 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
 - **Broker connections.** A provider re-registers its names on each start through
   `directory::Client::resumed` on the admin view init kept; the broker replaces the old registration. Client
   channels that came from an offer die with the old provider: the client sees `PeerClosed` and must connect
-  again through its view, with bounded retries, and redo its session setup. Today no client does: fsd on a dead
-  block channel, netd on a dead link, Mesa's gpud_drm, windowd's present, touch-seat's keys and oscar-gps all
-  treat it as fatal. Each client of a restartable provider needs that reconnect.
+  again through its view, with bounded retries, and redo its session setup. fsd does for a block provider it reached
+  through a view (`%block-service`): it maps the new run's window and remounts. netd on a dead link, Mesa's
+  gpud_drm, windowd's present, touch-seat's keys and oscar-gps still treat it as fatal. Each client of a restartable provider needs that reconnect.
 - **netd's links** must re-attach a new OETH channel from a restarted NIC driver (unix/ethernet/PROTOCOL.md
   already says the supervisor gives a fresh capability).
 
@@ -306,8 +306,11 @@ as they are.
 
 Services in normal images: phone-buttonsd, oscar-phone-status, btd (phone/driver-restart), dwc3d
 (phone/driver-restart-2). The UFS, USB and BT power leases and the key sources' "armed" flags follow their
-grant to the next run. The USB SMMU bank is released and adopted as above. Still to do: ufsd taking UFS from
-phone-modemd, with the Apps/UFS domain's handover; qcom-touchd in userland as a service; the probe watchdog's
+grant to the next run. The USB SMMU bank is released and adopted as above. ufsd (phone/ufsd) is the one owner of
+UFS, a service: on stop it flushes the disk and leaves both lists stopped and both doorbells clear, and the next run
+takes the Apps/UFS domain once the kernel has read the controller quiescent (phone/ufsd-kernel). fsd connects again
+through the broker and remounts; phone-modemd reads the modem partition through it and connects again if it
+restarts mid-read. Still to do: qcom-touchd in userland as a service; the probe watchdog's
 once-per-boot flags dropped from normal images; fsd. Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno (adrenod).
 None of this has run on a phone yet. Owner: #2020.
 
