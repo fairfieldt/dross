@@ -17,7 +17,7 @@ from m1n1_installed import claim_proxy, installed_proxy
 
 # The installed system on the tailnet, and the test key its image authorizes.
 DROSS = 'root@hallow-dross'
-KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
+KEY = Path.home() / '.config/dross/hallow/root'
 PRIMARY = '/dev/cu.usbmodemRP40JV9R5W1'
 SECONDARY = '/dev/cu.usbmodemRP40JV9R5W3'
 

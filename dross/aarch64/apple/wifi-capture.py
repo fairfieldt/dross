@@ -61,7 +61,7 @@ def main():
     out.mkdir(parents=True)
     # The guest must feed the watchdog for --runtime; a 0 runtime keeps the loader's 60 s timer.
     tools = CHECKOUT / 'target/apple-m2'
-    credentials = Path.home() / '.config/dross/apple-m2-20261110/aarch64'
+    credentials = Path.home() / '.config/dross/hallow'
     ticket = str(a.ticket)
     command = ['gpuq', '--on', 'hallow', 'run', ticket, '--',
                str(tools / 'venv/bin/python'), '-u', str(ROOT / 'aarch64/apple/run.py'),
@@ -94,7 +94,7 @@ def main():
                    '-o', 'IdentityAgent=none', '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=3',
                    '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=hallow-m2-native',
                    '-o', 'UserKnownHostsFile=' + str(credentials / 'known_hosts'),
-                   '-i', str(credentials / 'test-client'), 'root@192.168.0.206', REMOTE.replace('INTERVAL', str(a.interval))]
+                   '-i', str(credentials / 'root'), 'root@192.168.0.206', REMOTE.replace('INTERVAL', str(a.interval))]
             started = time.monotonic()
             with stream.open('ab') as f:
                 f.write(f'\n### attempt {attempt} at +{started - armed:.1f}s\n'.encode())

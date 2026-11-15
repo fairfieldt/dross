@@ -43,6 +43,9 @@ def main():
     parser.add_argument('--orientation', choices=['portrait', 'landscape'], default='portrait')
     parser.add_argument('--unix-ready', action='store_true', help='use this tree\'s completed Unix build')
     browser_input.add_arguments(parser, 'aarch64')
+    parser.add_argument('--authorized-key', type=Path,
+                        help="root's SSH public key (default: the machine's own, desktop/tools/machine_keys.py: hallow's, "
+                             "or the AArch64 VM's); the machine makes its own host key")
     args = parser.parse_args()
     browser_input.resolve(parser, args, 'aarch64')
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
@@ -125,7 +128,9 @@ def main():
         # The desktop's Linux root, the same on every platform (desktop_graph.linux_root): the Unix side's base root,
         # the catalog's command-line tools, the shell's and SSH's scripts, logd, initctl and settings, /oscar, and the
         # apps' data. Then what is this platform's.
-        profile_loader = desktop_graph.linux_root(archive, args.platform, 'aarch64', out)
+        import machine_keys
+        authorized = (args.authorized_key or machine_keys.public(args.platform)).read_bytes()
+        profile_loader = desktop_graph.linux_root(archive, args.platform, 'aarch64', out, authorized)
         # Tailscale in /usr/bin, as on x86: /oscar is the programs folder.
         for program, path in tailnet.items():
             archive.add(path, arcname='usr/bin/' + program)

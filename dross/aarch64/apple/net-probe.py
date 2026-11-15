@@ -14,7 +14,7 @@ import socket
 import subprocess
 import time
 
-CREDENTIALS = Path.home() / '.config/dross/apple-m2-20261110/aarch64'
+CREDENTIALS = Path.home() / '.config/dross/hallow'
 
 
 def route(host):
@@ -56,7 +56,7 @@ def main():
             try:
                 ssh = subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3', '-o', 'IdentitiesOnly=yes',
                                   '-o', 'IdentityAgent=none', '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=hallow-m2-native',
-                                  '-o', 'UserKnownHostsFile=' + str(CREDENTIALS / 'known_hosts'), '-i', str(CREDENTIALS / 'test-client'),
+                                  '-o', 'UserKnownHostsFile=' + str(CREDENTIALS / 'known_hosts'), '-i', str(CREDENTIALS / 'root'),
                                   'root@' + a.host, 'true'], capture_output=True, text=True, timeout=8) if row.get('tcp_ms') else None
             except subprocess.TimeoutExpired:
                 ssh = None

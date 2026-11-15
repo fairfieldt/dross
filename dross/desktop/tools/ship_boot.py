@@ -21,7 +21,7 @@ import time
 import tomllib
 
 DESKTOP = Path(__file__).resolve().parents[1]
-KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
+KEY = Path.home() / '.config/dross/hallow/root'
 
 
 def ssh_argv(host, key, timeout=8):

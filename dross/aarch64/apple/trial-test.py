@@ -23,7 +23,7 @@ sys.path.insert(0, str(HERE))
 from hallow_gate import PRIMARY, proxy_up, claim_when_up, ensure_proxy
 
 ROOT = HERE.parents[1]
-KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
+KEY = Path.home() / '.config/dross/hallow/root'
 ADDRESS = '192.168.0.206'
 
 

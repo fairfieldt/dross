@@ -13,14 +13,14 @@ from pathlib import Path
 GUEST = '192.168.0.206'
 # The Wi-Fi address, which stays reachable while the wired link restarts.
 WIFI = '192.168.0.27'
-CREDENTIALS = Path.home() / '.config/dross/apple-m2-20261110/aarch64'
+CREDENTIALS = Path.home() / '.config/dross/hallow'
 
 
 def ssh(ticket, script, timeout, host=GUEST, stdin=None):
     command = ['gpuq', '--on', 'hallow', 'run', str(ticket), '--', 'ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
                '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-o', 'AddKeysToAgent=no', '-o', 'ServerAliveInterval=2',
                '-o', 'ServerAliveCountMax=4', '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=hallow-m2-native',
-               '-o', 'UserKnownHostsFile=' + str(CREDENTIALS / 'known_hosts'), '-i', str(CREDENTIALS / 'test-client'),
+               '-o', 'UserKnownHostsFile=' + str(CREDENTIALS / 'known_hosts'), '-i', str(CREDENTIALS / 'root'),
                f'root@{host}', script]
     if stdin is not None:
         return subprocess.run(command, input=stdin, capture_output=True, timeout=timeout)

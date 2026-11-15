@@ -188,7 +188,7 @@ def browser_words():
 # root's /etc/dropbear leads, so SSH needs no disk; once the disks are there, desktop/oscar/ssh-keys.sh puts the key
 # the machine keeps (`ssh-keys`, a feature group's, default on the data disk) in its place, or keeps the new one there.
 # The root authorizes the one key the Mac keeps for the machine (machine_keys.py). An image holds no secret.
-SSH_RAM = '/tmp/ssh'
+SSH_RAM = '/tmp'
 SSH_KEYS = '/disk/.ssh'
 
 
@@ -508,7 +508,6 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
             # SSH first, on every image: a root shell needs no data disk, so a disk that fails is one command to look
             # at. Dropbear is a service: init starts it again when it exits, as it does when it can't listen yet (no
             # network). It makes the machine's host key in SSH_RAM on its first connection (ssh_root).
-            f'check /bin/busybox 0 mkdir -p {SSH_RAM}',
             'service /usr/sbin/dropbear %unix=1 -F -s -p 22 -R',
             READY,
             # The folder ship.py writes programs and the app list to; the launcher's shipped build is read from it.

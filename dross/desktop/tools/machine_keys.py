@@ -19,6 +19,7 @@ ROOT = Path.home() / '.config/dross'
 KEYS = {
     'hallow': ROOT / 'hallow/root',
     'indite': ROOT / 'indite/root',
+    'enlight': ROOT / 'enlight/root',
     'deck': ROOT / 'deck/root',
     'five': ROOT / 'five/root',
     # The AArch64 QEMU desktop (aarch64/run-desktop.py) and the phones' QEMU twin keep theirs here too.

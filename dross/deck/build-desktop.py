@@ -455,8 +455,9 @@ def main(profile="deck"):
     global OUT
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--firmware', type=Path, required=True, help='captured firmware directory')
-    parser.add_argument('--host-key', type=Path, required=True, help='dedicated Dropbear host key')
-    parser.add_argument('--authorized-key', type=Path, required=True, help='development SSH public key')
+    parser.add_argument('--authorized-key', type=Path,
+                        help="root's SSH public key (default: the machine's own, desktop/tools/machine_keys.py); the "
+                             'machine makes its own host key')
     parser.add_argument('--address', type=ipaddress.IPv4Interface, required=True, help='reserved NIC IPv4/prefix')
     parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--check', action='store_true', help='bounded presentation checks, then reboot')
@@ -565,7 +566,10 @@ def main(profile="deck"):
         OUT.mkdir(parents=True, exist_ok=True, mode=0o700)
         OUT.chmod(0o700)
     firmware = [args.firmware / f'vangogh_{n}.bin' for n in FW_NAMES] if profile == 'deck' else mac_firmware(args.firmware)
-    for path in [args.host_key, args.authorized_key, *firmware]:
+    if args.authorized_key is None:
+        import machine_keys
+        args.authorized_key = machine_keys.public(profile)
+    for path in [args.authorized_key, *firmware]:
         if not path.is_file():
             parser.error(f'Missing input: {path}')
     if args.gateway not in args.address.network:
@@ -748,7 +752,7 @@ def deck_conf(args):
             f'%prefix={args.address.network.prefixlen} %gateway={args.gateway}',
         'wait netready 15000',
         'native deck-input @touch-i2c=i2c @touch-gpio=gpio @seat=seat',
-        f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p {args.address.ip}:22',
+        f'start busybox env /usr/sbin/dropbear -F -s -R -p {args.address.ip}:22',
         *(['native deck-watchdog @watchdog=resource/physical %seconds=390'] if args.check else []),
         f'native gpud @scanout=display {gpud_clients} {native_gpu_grants(args)} serve --discovery /discovery.bin'
             + (' --display-core' if args.display_core else '')
@@ -916,7 +920,7 @@ def stage_mac(args, mesa, target):
                 f'%ip={args.address.ip} %prefix={args.address.network.prefixlen} %gateway={args.gateway}',
             *(['require fsready 60000 7265616479'] if data else []), 'wait netready 15000',
             'check busybox 0 cat /etc/dross-build.json']
-    ssh = f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p {args.address.ip}:22'
+    ssh = f'start busybox env /usr/sbin/dropbear -F -s -R -p {args.address.ip}:22'
     gpuds = [f'native gpud serve 0000:02:00.0 {clients0} {native_gpu_grants(args)}',
              f'native gpud serve 0000:06:00.0 @scanout=display {clients1} {native_gpu_grants(args)}']
     if bench:
@@ -1007,8 +1011,13 @@ def runtime_root(args, mesa):
         tar.add(OUT / 'logdump', arcname='usr/bin/logdump')
         tar.add(unix / 'src/dropbear-2026.94/dropbear', arcname='usr/sbin/dropbear')
         tar.add(busybox / 'busybox', arcname='bin/busybox')
-        data('etc/dropbear/hostkey', args.host_key.read_bytes(), 0o600)
-        data('root/.ssh/authorized_keys', args.authorized_key.read_bytes(), 0o600)
+        # SSH with the machine's own host key, made at its first connection (and kept on its disk by a desktop's
+        # graph), and root's key: no secret in the image (desktop_graph.ssh_root).
+        def link(name, target):
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname, info.mode = tarfile.SYMTYPE, target, 0o777
+            tar.addfile(info)
+        desktop_graph.ssh_root(data, link, args.authorized_key.read_bytes())
         data('etc/passwd', b'root:x:0:0:root:/root:/bin/sh\n')
         data('etc/group', b'root:x:0:\n')
         # The catalog's command-line tools (curl, iperf3, ping...) in a desktop's root, in place of BusyBox's applets.

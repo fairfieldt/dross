@@ -325,7 +325,6 @@ only FIFO, so it shows only regressions that drop frames. Build it on Voyage, wh
 
 ```sh
 cargo xtask image indite --source SHA --out DIR -- --firmware /lib/firmware \
-  --host-key ~/.config/dross/deck-ssh/hostkey --authorized-key ~/.config/dross/deck-ssh/client.pub \
   --address 192.168.0.66/24 --gateway 192.168.0.1 --check --bench --quake-data /storage/results/hallow-games-20261107/data
 ```
 

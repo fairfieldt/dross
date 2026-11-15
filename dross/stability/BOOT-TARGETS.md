@@ -20,7 +20,7 @@ files outside `target/`. From `dross/`, pass the frozen module through xtask:
 
 ```sh
 cargo xtask image deck --out RESULTS/armed-deck --source SOURCE_COMMIT -- \
-  --firmware FIRMWARE_DIR --host-key HOST_KEY --authorized-key CLIENT_PUBLIC_KEY \
+  --firmware FIRMWARE_DIR \
   --address DECK_ADDRESS/PREFIX --gateway GATEWAY \
   --sd-data --six --quake-data QUAKE_DATA \
   --boot-return-policy RESULTS/frozen-return/boot.return

@@ -6,7 +6,7 @@ ans:    check, keeping the read-only apple-ans internal-SSD check.
 repair: fsd mounts it writable, which replays an outstanding ext4 journal; init then exits, so the kernel unmounts it
         cleanly before resetting through the watchdog.
 
-Both wait for the filesystem without stopping the boot, start dropbear with the RAM test key before that wait,
+Both wait for the filesystem without stopping the boot, start dropbear, which makes its host key in RAM, before that wait,
 and leave out apple-boot-state and apple-ans. fsd logs the superblock's state and feature flags first.
 """
 import argparse
@@ -20,8 +20,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'rv64'))
 from pack import encode, unpack
 
-SSH = ['check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
-       'start /usr/sbin/dropbear -F -s -p 22 -r /tmp/m2-hostkey']
+# hallow's own host key, made at the first connection (the root's /etc/dropbear leads to /tmp).
+SSH = ['start /usr/sbin/dropbear -F -s -p 22 -R']
 
 
 def variant(conf, mode):

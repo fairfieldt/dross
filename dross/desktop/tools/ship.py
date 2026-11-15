@@ -615,8 +615,9 @@ def main():
     parser.add_argument('program', nargs='?', choices=sorted(names))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
     parser.add_argument('--port', type=int, help='the SSH port, where it isn\'t 22 (a VM: aarch64/run-desktop.py --ssh PORT)')
-    parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers "
-                        "(a phone's: ~/.config/dross/oneplus-6{,t}/phone-client)")
+    parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers")
+    parser.add_argument('--machine', help="root's key is this machine's own (desktop/tools/machine_keys.py: hallow, indite, "
+                                          'enlight, deck, five, aarch64, fajita, enchilada)')
     what = parser.add_mutually_exclusive_group()
     what.add_argument('--rollback', action='store_true', help='back to the version before')
     what.add_argument('--remove', action='store_true', help='back to the one built into the image, if any')
@@ -644,6 +645,11 @@ def main():
         app_catalog.platform(args.platform)
     if not args.host:
         parser.error('set OSCAR_HOST or use --host')
+    if args.machine and not args.key:
+        import machine_keys
+        if args.machine not in machine_keys.KEYS:
+            parser.error(f'--machine: one of {", ".join(sorted(machine_keys.KEYS))}')
+        args.key = machine_keys.private(args.machine)
     if args.key:
         ssh_options.extend(['-i', str(args.key.resolve()), '-o', 'IdentitiesOnly=yes'])
         known_hosts[0] = args.key.resolve().with_name(args.key.name + '.known_hosts')

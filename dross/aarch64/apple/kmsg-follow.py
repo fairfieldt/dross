@@ -5,7 +5,7 @@ One SSH session runs `/usr/bin/kmsg` every second on the machine; each record (`
 OUT once, in order, and flushed at once, so the file holds everything up to the moment the machine stopped answering.
 Start it before the test and stop it (Ctrl-C or SIGTERM) after; it exits by itself when the connection drops.
 
-    kmsg-follow.py --host 192.168.0.206 --key ~/.config/dross/apple-m2-20261110/aarch64/test-client OUT
+    kmsg-follow.py --host 192.168.0.206 --key ~/.config/dross/hallow/root OUT
 """
 import argparse, re, signal, subprocess, sys, time
 from pathlib import Path

@@ -34,8 +34,8 @@ class Backend:
         self.native = ['ssh','-T','-F','/dev/null','-oIdentityAgent=none','-oIdentitiesOnly=yes',
             '-oStrictHostKeyChecking=yes','-oBatchMode=yes','-oConnectTimeout=3',
             '-oHostKeyAlias=[192.168.0.206]:2222',
-            '-oUserKnownHostsFile='+str(Path.home()/'.config/dross/deck-ssh/known_hosts'),
-            '-i',str(Path.home()/'.config/dross/deck-ssh/client'),'-p','22','root@'+ip]
+            '-oUserKnownHostsFile='+str(Path.home()/'.config/dross'/target/'known_hosts'),
+            '-i',str(Path.home()/'.config/dross'/target/'root'),'-p','22','root@'+ip]
 
     def action(self, action, config, image=None):
         remote = shlex.join(['sudo','-n','python3','-c',remote_program(),

@@ -17,7 +17,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
+KEY = Path.home() / '.config/dross/hallow/root'
 TARGET = ROOT / 'target/restart-now'
 
 

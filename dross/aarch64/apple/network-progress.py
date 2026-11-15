@@ -457,7 +457,7 @@ def main():
     if args.ticket <= 0 or out.exists() or 'results' not in out.parts or 'target' in out.parts:
         parser.error('Use a positive active ticket and a new results directory.')
     nonce = secrets.token_hex(16)
-    credentials = Path.home() / '.config/dross/apple-m2-20261110/aarch64'
+    credentials = Path.home() / '.config/dross/hallow'
     command = [
         'gpuq', '--on', 'hallow', 'run', str(args.ticket), '--',
         'ssh', '-vvv', '-E', str(out / 'ssh.debug.log'),
@@ -466,7 +466,7 @@ def main():
         '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=2',
         '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=hallow-m2-native',
         '-o', 'UserKnownHostsFile=' + str(credentials / 'known_hosts'),
-        '-i', str(credentials / 'test-client'), 'root@192.168.0.206',
+        '-i', str(credentials / 'root'), 'root@192.168.0.206',
         remote_script(nonce, args.kind),
     ]
     result = observe(command, out, nonce, args.kind)

@@ -474,17 +474,7 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     if !b.root.join("target/apple-m2-firmware/tpmtfw-j413.bin").exists() {
         b.run("python3", &["aarch64/apple/firmware.py"], &[])?;
     }
-    // The wired SSH test keys hallow's runners trust (capture-network.py), not a new pair per tree: unix/build.py
-    // keeps keys already in its output.
-    let keys = PathBuf::from(std::env::var("HOME").map_err(|e| e.to_string())?).join(".config/dross/apple-m2-20261110/aarch64");
-    if keys.join("test-hostkey").exists() {
-        let unix = b.root.join("unix/target/aarch64");
-        fs::create_dir_all(&unix).map_err(|e| e.to_string())?;
-        for name in ["test-hostkey", "test-hostkey.pub", "test-client", "test-client.pub", "test-stranger", "test-stranger.pub"] {
-            fs::copy(keys.join(name), unix.join(name)).map_err(|e| format!("{name}: {e}"))?;
-        }
-        b.steps.push(format!("test keys from {}", keys.display()));
-    }
+    // hallow's root authorizes hallow's own client key (desktop/tools/machine_keys.py), and hallow makes its own host key.
     // desktop.py takes its inputs and output under target/; both are rebuilt each time.
     let work = b.root.join("target/hallow-image");
     let _ = fs::remove_dir_all(&work);

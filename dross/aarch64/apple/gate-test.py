@@ -26,7 +26,7 @@ from m1n1_installed import PRODUCT, claim_proxy
 from m1n1_symbols import base_offsets, symbols, file_bytes
 
 ROOT = HERE.parents[1]
-KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
+KEY = Path.home() / '.config/dross/hallow/root'
 ADDRESS = '192.168.0.206'
 
 

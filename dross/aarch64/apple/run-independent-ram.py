@@ -24,7 +24,7 @@ from hallow_gate import ensure_proxy
 
 HERE = Path(__file__).resolve().parent
 ADDRESS = '192.168.0.206'
-KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
+KEY = Path.home() / '.config/dross/hallow/root'
 REMOTE = ('uname -a; echo UTC $(date -u +%s); ls -la /etc/dropbear /disk/dross-m2/keys; '
           'ls -la /disk/home/.dross-boot; od -x /disk/home/.dross-boot/bootstrap.state; '
           '/usr/bin/kmsg /tmp/kmsg.log; tail -c 60000 /tmp/kmsg.log')

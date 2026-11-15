@@ -70,7 +70,7 @@ def main():
     os.umask(0o077)
     out.mkdir(parents=True)
     tools = CHECKOUT / 'target/apple-m2'
-    credentials = Path.home() / '.config/dross/apple-m2-20261110/aarch64'
+    credentials = Path.home() / '.config/dross/hallow'
     ticket = str(args.ticket)
     command = [
         'gpuq', '--on', 'hallow', 'run', ticket, '--',
@@ -134,7 +134,7 @@ def main():
                     '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=2',
                     '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=hallow-m2-native',
                     '-o', 'UserKnownHostsFile=' + str(credentials / 'known_hosts'),
-                    '-i', str(credentials / 'test-client'), 'root@192.168.0.206', remote,
+                    '-i', str(credentials / 'root'), 'root@192.168.0.206', remote,
                 ]
                 start = time.monotonic()
                 result = transport.capture(observer, ssh, out / f'network-{index}', nonce)

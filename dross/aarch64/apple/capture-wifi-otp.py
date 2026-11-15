@@ -48,7 +48,7 @@ def main():
     os.umask(0o077)
     out.mkdir(parents=True, mode=0o700)
     os.chmod(out, 0o700)
-    credentials = Path.home() / '.config/dross/apple-m2-20261110/aarch64'
+    credentials = Path.home() / '.config/dross/hallow'
     tools = ROOT / 'target/apple-m2'
     command = [
         'gpuq', '--on', 'hallow', 'run', str(args.ticket), '--',
@@ -72,7 +72,7 @@ def main():
             '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=2',
             '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=hallow-m2-native',
             '-o', 'UserKnownHostsFile=' + str(credentials / 'known_hosts'),
-            '-i', str(credentials / 'test-client'), 'root@192.168.0.206', remote,
+            '-i', str(credentials / 'root'), 'root@192.168.0.206', remote,
         ]
         start = time.monotonic()
         result = observer.observe(ssh, out / name, '', 'raw', observer.Bounds(

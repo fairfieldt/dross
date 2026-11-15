@@ -16,7 +16,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
+KEY = Path.home() / '.config/dross/hallow/root'
 CONF = [
     ('SMC events route to powerd', lambda c: c.count('@smcevents=events') == 2),
     ('powerd registers its power service', lambda c: '@poweradmin=services/broker-admin' in c and '@poweradmin=admin/power' in c),
