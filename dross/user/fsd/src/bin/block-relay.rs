@@ -10,6 +10,9 @@
 //! each write that long first, so a test's restart lands while writes are in flight. `%mode=refuse` is apple-ans's
 //! restarted run: from the second run on it answers every request, INFO included, with ESTALE and touches nothing, so
 //! its client's disk stays failed until the machine resets.
+//! `@admin` and `%register=NAME` (instead of `@client`) register NAME as a block service on that broker admin
+//! connection and serve the first client the broker hands over, as ufsd serves block/userdata on the phones: the
+//! client's channel closes with each run, and the client connects again through its view.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -64,11 +67,41 @@ fn forward(up: &mut Upstream, request: &[u8]) -> i64 {
     }
 }
 
+/// Registers `%register` on `@admin` (resumed: init keeps the connection across runs) and waits for the broker to hand
+/// over the first client.
+fn accept(boot: &Bootstrap) -> Option<Handle> {
+    use dross_rt::{deadline::{Deadline, Duration}, owned::{self, Channel, OwnedHandle}, protocol::{directory, schema}};
+    let (admin, name) = (boot.handle("admin")?, boot.value("register")?);
+    // SAFETY: the bootstrap handed this process the handle; nothing else owns it.
+    let mut directory = directory::Client::resumed(unsafe { OwnedHandle::from_raw(admin) });
+    let (ours, theirs) = Channel::pair().ok()?;
+    directory
+        .register(name, schema::PROTOCOL_BLOCK, directory::ENDPOINT_RIGHTS, theirs.into_untyped(), Deadline::from_now(Duration::from_secs(10)))
+        .inspect_err(|e| println!("block-relay: {name} not registered: {e:?}"))
+        .ok()?;
+    core::mem::forget(directory);
+    let provider = ours.into_untyped();
+    loop {
+        let offer = directory::decode_offer(owned::receive(provider.as_handle(), Deadline::FOREVER).ok()?).ok()?;
+        let Ok(reply) = directory::offer_reply(offer.id, 0) else { continue };
+        if owned::try_send(provider.as_handle(), reply).is_ok() {
+            println!("block-relay: a client connected to {name}");
+            core::mem::forget(provider);
+            return Some(offer.endpoint.into_raw());
+        }
+    }
+}
+
 fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("block-relay bootstrap");
     let mut run = Service::from(&boot);
-    let (Some(client), Some(up)) = (boot.handle("client"), boot.handle("upstream")) else {
-        println!("block-relay: needs @client and @upstream");
+    let Some(up) = boot.handle("upstream") else {
+        println!("block-relay: needs @upstream");
+        return 1;
+    };
+    let brokered = boot.handle("client").is_none();
+    let Some(client) = boot.handle("client").or_else(|| accept(&boot)) else {
+        println!("block-relay: needs @client, or @admin and %register");
         return 1;
     };
     let handover = boot.value("mode") == Some("handover");
@@ -117,7 +150,8 @@ fn main(handle: Handle) -> i32 {
         },
     };
     let Some(window) = map(memory, WINDOW) else { return 1 };
-    let mut informed = informed;
+    // A client through the broker is a new connection every run: it gets the window with its INFO.
+    let mut informed = informed && !brokered;
     let generation = run.generation(1);
     println!("block-relay: run {} ({}), generation {generation:#x}, {} window", run.start(),
         if handover { "handover" } else { "fresh" }, if left.is_some() { "the last run's" } else { "a new" });

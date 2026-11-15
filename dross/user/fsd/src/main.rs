@@ -185,10 +185,10 @@ impl Disk {
                     req[9..13].copy_from_slice(&(count as u32).to_le_bytes());
                     self.cached = None;
                     self.settle().map_err(|e| -e)?;
-                    sys::channel_write(self.ch, &req, &[]).map_err(|_| -5)?;
+                    sys::channel_write(self.ch, &req, &[]).map_err(|e| -self.lost(e))?;
                     let mut reply = [0u8; 8];
                     sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER)
-                        .map_err(|_| -5)?;
+                        .map_err(|e| -self.lost(e))?;
                     let status = i64::from_le_bytes(reply);
                     if status < 0 {
                         self.stale |= status == ESTALE;
@@ -348,9 +348,19 @@ impl Disk {
             return false;
         }
         let Some(channel) = connect_view(Handle(view as u32), name, 2_000) else { return false };
+        let wake = BLOCK_WAKE.load(core::sync::atomic::Ordering::Acquire);
+        if wake != 0 && sys::channel_bind(channel, Handle(wake as u32), 1).is_err() {
+            println!("disk: {name}: the new channel can't wake the loop; not used");
+            let _ = sys::close(channel);
+            return false;
+        }
         println!("disk: {name} closed; connected to its new run");
         let _ = sys::close(core::mem::replace(&mut self.ch, channel));
-        self.flushing = false;
+        // A flush the old run never answered failed, as one it answered with ESTALE would have.
+        if self.flushing {
+            self.flushing = false;
+            let _ = self.flush_done(true, ESTALE.to_le_bytes());
+        }
         self.closed = false;
         self.stale = true;
         true
@@ -384,7 +394,8 @@ impl Disk {
         let mut reply = [0u8; 8];
         let read = sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER);
         self.flushing = false;
-        self.flush_done(matches!(read, Ok((8, _))), reply)
+        let framed = self.framed(read, &mut reply);
+        self.flush_done(framed, reply)
     }
     /// The outstanding flush, if it has finished. True if it just did.
     fn poll_flush(&mut self) -> bool {
@@ -397,8 +408,32 @@ impl Disk {
             return false;
         }
         self.flushing = false;
-        let _ = self.flush_done(matches!(read, Ok((8, _))), reply);
+        let framed = self.framed(read, &mut reply);
+        let _ = self.flush_done(framed, reply);
         true
+    }
+    /// A request whose provider closed its channel (a provider through the broker that stopped) is answered as a
+    /// stopped provider on a kept channel answers it, ESTALE, so the disk is asked for again, here by connecting again.
+    /// Other channel errors are EIO. Positive, as errno.
+    fn lost(&mut self, error: dross_rt::Error) -> i64 {
+        if error == dross_rt::Error::PeerClosed {
+            self.closed = true;
+            self.stale = true;
+            -ESTALE
+        } else {
+            5
+        }
+    }
+    /// Whether a flush's reply came whole; a closed channel's is ESTALE (`lost`).
+    fn framed(&mut self, read: Result<(usize, usize), dross_rt::Error>, reply: &mut [u8; 8]) -> bool {
+        match read {
+            Ok((8, _)) => true,
+            Err(e) if e == dross_rt::Error::PeerClosed => {
+                *reply = (-self.lost(e)).to_le_bytes();
+                true
+            }
+            _ => false,
+        }
     }
     fn flush_done(&mut self, framed: bool, reply: [u8; 8]) -> Result<(), i64> {
         self.flush_ended = sys::clock();
@@ -419,10 +454,10 @@ impl Disk {
             request.extend_from_slice(&lba.to_le_bytes());
             request.extend_from_slice(&count.to_le_bytes());
         }
-        sys::channel_write(self.ch, &request, &[]).map_err(|_| 5)?;
+        sys::channel_write(self.ch, &request, &[]).map_err(|e| self.lost(e))?;
         let mut reply = [0u8; 8];
         let (n, _) =
-            sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER).map_err(|_| 5)?;
+            sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER).map_err(|e| self.lost(e))?;
         if n != 8 {
             return Err(5);
         }
@@ -1702,6 +1737,8 @@ fn connect_block(b: &Bootstrap) -> Option<Handle> {
 /// The view and service name fsd connected through, to connect again when the provider restarts (its channel closes).
 static BLOCK_SERVICE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static BLOCK_NAME: dross_rt::sync::Mutex<Option<&'static str>> = dross_rt::sync::Mutex::new(None);
+/// The main loop's notification, which a flush's reply on the block channel wakes (bit 1): a new channel is bound too.
+static BLOCK_WAKE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 fn connect_view(view: Handle, name: &str, give_up_ms: u64) -> Option<Handle> {
     use dross_rt::deadline::{Deadline, Duration};
     use dross_rt::owned::OwnedHandle;
@@ -1885,6 +1922,7 @@ fn main(boot: Handle) -> i32 {
     if sys::channel_bind(block, ready, 1).is_err() {
         return 1;
     }
+    BLOCK_WAKE.store(ready.0 as u64, core::sync::atomic::Ordering::Release);
     if let Some(links) = b.value("link") {
         link_layout(links, readonly);
     }

@@ -1443,9 +1443,11 @@ def provider_restart(work, accel):
     remounting; writing from the old window would put the new run's memory on the disk. Either way a file copied after
     the restart reads back exactly at the next boot, and the host's e2fsck finds the disk clean. `fresh-read`: as
     `fresh`, read-only and idle, with only a file's data to read after the restart (its metadata cached before): the
-    ESTALE on a data read alone must make fsd ask again (hallow, usb-crash-274)."""
+    ESTALE on a data read alone must make fsd ask again (hallow, usb-crash-274). `broker`: as `fresh`, with the relay
+    registered as the broker service block/relayed and fsd connecting through a view, as ufsd and fsd do on the
+    phones: the restart closes fsd's channel, and fsd must connect again through its view."""
     sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
-    for mode in ('handover', 'fresh', 'fresh-read'):
+    for mode in ('handover', 'fresh', 'fresh-read', 'broker'):
         run = work / mode
         root = run / 'disk-root'
         (root / 'test').mkdir(parents=True)
@@ -1485,12 +1487,19 @@ echo relay-test: copied after the restart
         subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(root)], check=True,
                        stdout=subprocess.DEVNULL)
         start = 'channel disk\nchannel relayed\nchannel fsready\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+        plain = start
         relay = f'service block-relay @disk=upstream @relayed=client %mode={mode.removesuffix("-read")} %delay-ms=20\n'
-        modules = [('block-relay', NATIVE / 'block-relay')]
+        fsd_disk = '@relayed=block'
+        if mode == 'broker':
+            start = ('channel disk\nchannel relayadmin\nchannel relayview\nchannel fsready\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+                     + 'broker @relayadmin=admin/relay @relayview=view/relay %rules/relay=block/relayed:block\n')
+            relay = 'service block-relay @disk=upstream @relayadmin=admin %register=block/relayed %mode=fresh %delay-ms=20\n'
+            fsd_disk = '@relayview=disk-view %block-service=block/relayed'
+        modules = [('block-relay', NATIVE / 'block-relay'), *([('serviced', NATIVE / 'serviced')] if mode == 'broker' else [])]
         if mode == 'fresh-read':
             lines = 'native fsd @relayed=block @root=service @fsready=ready\nwait fsready 60000\ncheck /bin/busybox 0 sh /disk/test/restart-read.sh\nreboot\n'
         else:
-            lines = ('native fsd @relayed=block @root=service @fsready=ready %writable=1\nwait fsready 60000\n'
+            lines = (f'native fsd {fsd_disk} @root=service @fsready=ready %writable=1\nwait fsready 60000\n'
                      'start /bin/busybox sh /disk/test/writer.sh\ncheck /bin/busybox 0 sh /disk/test/restart.sh\nreboot\n')
         guest = Guest(run, start + relay + lines, disk=image, accel=accel, modules=modules)
         try:
@@ -1504,7 +1513,9 @@ echo relay-test: copied after the restart
         for needed in (b'relay-test: restarted', b'block-relay: run 2', b'relay-test: copied after the restart'):
             if needed not in output:
                 raise RuntimeError(f'{mode}: no {needed.decode()!r}; see {run}/restart.log')
-        if mode.startswith('fresh'):
+        if mode == 'broker' and b'connected to its new run' not in output:
+            raise RuntimeError(f'broker: fsd did not connect again through its view; see {run}/restart.log')
+        if mode.startswith('fresh') or mode == 'broker':
             if b'window asked for again, mounted again' not in output:
                 raise RuntimeError(f'fresh: fsd did not map the new window; see {run}/restart.log')
             if b'a new window' not in output.split(b'block-relay: run 2', 1)[1][:200]:
@@ -1513,7 +1524,7 @@ echo relay-test: copied after the restart
             if b"the last run's window" not in output.split(b'block-relay: run 2', 1)[1][:200]:
                 raise RuntimeError(f'handover: run 2 did not take the window over; see {run}/restart.log')
         print(f'ok provider-restart {mode}: written across the restart', flush=True)
-        guest = Guest(run, start + 'native fsd @disk=block @root=service @fsready=ready\nwait fsready 60000\ncheck /bin/busybox 0 sh /disk/test/read.sh\nreboot\n',
+        guest = Guest(run, plain + 'native fsd @disk=block @root=service @fsready=ready\nwait fsready 60000\ncheck /bin/busybox 0 sh /disk/test/read.sh\nreboot\n',
                       disk=image, accel=accel)
         try:
             guest.finish(120)
