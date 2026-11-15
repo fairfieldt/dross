@@ -64,13 +64,67 @@ fn forward(up: &mut Upstream, request: &[u8]) -> i64 {
     }
 }
 
+/// Registers `name` (the block protocol) on the broker admin view `services`; the provider end its offers come on.
+fn register(boot: &Bootstrap, name: &str) -> Option<dross_rt::owned::OwnedHandle> {
+    use dross_rt::{deadline::{Deadline, Duration}, owned::OwnedHandle, protocol::{directory, schema}};
+    let services = boot.handle("services")?;
+    // Resumed: a restarted run registers again on the same view (DRIVER-RESTART.md, "Clients reconnect").
+    // SAFETY: init gave this process the handle; nothing else owns it.
+    let mut admin = directory::Client::resumed(unsafe { OwnedHandle::from_raw(services) });
+    let (ours, theirs) = sys::channel_create().ok()?;
+    // SAFETY: just made; this process alone holds it.
+    let theirs = unsafe { OwnedHandle::from_raw(theirs) };
+    match admin.register(name, schema::PROTOCOL_BLOCK, directory::ENDPOINT_RIGHTS, theirs,
+        Deadline::from_now(Duration::from_secs(10))) {
+        Ok(()) => {
+            // The admin view stays open for as long as the registration does.
+            core::mem::forget(admin);
+            // SAFETY: just made; this process alone holds it.
+            Some(unsafe { OwnedHandle::from_raw(ours) })
+        }
+        Err(error) => {
+            println!("block-relay: register {name}: {error:?}");
+            None
+        }
+    }
+}
+
+/// The next client the broker offers, accepted. None if this run is asked to stop first.
+fn accept(provider: &dross_rt::owned::OwnedHandle, run: &Service) -> Option<Handle> {
+    use dross_rt::{deadline::Deadline, owned, protocol::directory};
+    loop {
+        if run.stop_requested() {
+            return None;
+        }
+        match owned::receive(provider.as_handle(), Deadline::from_now(dross_rt::deadline::Duration::from_millis(100))) {
+            Ok(message) => {
+                let Ok(offer) = directory::decode_offer(message) else { continue };
+                if let Ok(reply) = directory::offer_reply(offer.id, 0) {
+                    let _ = owned::try_send(provider.as_handle(), reply);
+                }
+                println!("block-relay: a client connected through the broker");
+                return Some(offer.endpoint.into_raw());
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("block-relay bootstrap");
     let mut run = Service::from(&boot);
-    let (Some(client), Some(up)) = (boot.handle("client"), boot.handle("upstream")) else {
-        println!("block-relay: needs @client and @upstream");
+    // `%register=NAME` serves through the broker instead, on the admin view `@x=services`: the client connects with
+    // its view, and its channel dies with this run, as fsd's on the phone does with its disk's provider.
+    let provider = boot.value("register").and_then(|name| register(&boot, name));
+    if boot.value("register").is_some() && provider.is_none() {
+        return 1;
+    }
+    let (Some(client), Some(up)) = (boot.handle("client").or_else(|| provider.as_ref().and_then(|p| accept(p, &run))),
+        boot.handle("upstream")) else {
+        println!("block-relay: needs @client (or %register and @services) and @upstream");
         return 1;
     };
+    let mut client = client;
     let handover = boot.value("mode") == Some("handover");
     if boot.value("mode") == Some("refuse") && run.start() > 1 {
         println!("block-relay: run {} refuses everything", run.start());
@@ -132,9 +186,21 @@ fn main(handle: Handle) -> i32 {
         if run.stop_requested() {
             break;
         }
-        let Ok((length, _)) = sys::channel_read(client, &mut request, &mut [], 0) else {
-            let _ = sys::notify_wait(wake, sys::after_ms(100));
-            continue;
+        let (length, _) = match sys::channel_read(client, &mut request, &mut [], 0) {
+            Ok(read) => read,
+            // A broker client that has gone: the next one connects through the broker, and gets a window first.
+            Err(dross_rt::Error::PeerClosed) if provider.is_some() => {
+                let _ = sys::close(client);
+                let Some(next) = provider.as_ref().and_then(|p| accept(p, &run)) else { break };
+                client = next;
+                let _ = sys::channel_bind(client, wake, 1);
+                informed = false;
+                continue;
+            }
+            Err(_) => {
+                let _ = sys::notify_wait(wake, sys::after_ms(100));
+                continue;
+            }
         };
         let request = &request[..length];
         let status = match (request.len(), request.first()) {

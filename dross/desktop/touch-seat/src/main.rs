@@ -14,7 +14,7 @@ extern crate alloc;
 mod touch;
 use dross_rt::{Error, FOREVER, Handle, bootstrap::Bootstrap, println, sys};
 use oscar_desktop::protocol::{Input, Message, Packet};
-use phone_buttons_bridge::{Pumped, pump};
+use phone_buttons_bridge::{PumpError, Pumped, pump};
 dross_rt::main!(main);
 
 /// How long the window server gets to take an input before its worker is given up.
@@ -113,16 +113,16 @@ fn main(bootstrap: Handle) -> i32 {
                     send(seat, input)
                 },
             );
+            // The channel is init's and outlives the worker: a run that ends or fails leaves it open for the next run,
+            // whose first record the bridge takes as a fresh start. Only a channel that has itself gone ends the keys.
             match pumped {
                 Ok(Pumped::Idle) => {}
-                Ok(Pumped::Ended) => {
-                    println!("touch-seat: key worker ended; keys are off");
-                    keys = None;
-                }
-                Err(error) => {
+                Ok(Pumped::Ended) => println!("touch-seat: key worker ended; keys wait for its next run"),
+                Err(PumpError::Read(error)) => {
                     println!("touch-seat: keys {error:?}; held keys released, keys are off");
                     keys = None;
                 }
+                Err(error) => println!("touch-seat: keys {error:?}; held keys released, keys wait for the worker's next run"),
             }
         }
         // With no worker left there is nothing to wake for; the seat is still held.

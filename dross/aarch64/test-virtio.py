@@ -244,6 +244,129 @@ def network(work, accel):
         guest.close()
 
 
+def network_restart(work, accel):
+    """netd across a restart of its link's driver (DRIVER-RESTART.md, "Clients reconnect"). eth-relay sits between
+    virtiod's NIC and netd as an init service and is restarted under a live SSH session: its next run takes the
+    driver's Info over and sends it to netd first, as a restarted NIC driver does. netd must take that as the same
+    link again rather than end, the open TCP connection must carry on, and a new one must work after."""
+    image = disk(work)
+    address = '127.0.0.1'
+    if shutil.which('tailscale'):
+        address = subprocess.check_output(['tailscale', 'ip', '-4'], text=True, timeout=10,
+                                         env={**os.environ, 'TAILSCALE_BE_CLI': '1'}).strip().splitlines()[0]
+    with socket.socket() as probe:
+        probe.bind((address, 0))
+        port = probe.getsockname()[1]
+    conf = ('channel disk\nchannel ethernet\nchannel relayed\nchannel netready\nmount root /disk\n'
+            'netservice netservice\n'
+            + VIRTIOD.format(extra='@disk=disk @ethernet=ethernet')
+            + 'native fsd @disk=block @root=service %writable=1\n'
+            'service eth-relay @ethernet=upstream @relayed=client\n'
+            'native unix-netd @relayed=ethernet @netservice=service @netready=ready\n'
+            'wait netready 60000\n'
+            'start /bin/busybox sh /disk/test/sshd.sh\n'
+            'sleep 3000000\nreboot\n')
+    guest = Guest(work, conf, disk=image, accel=accel,
+                  modules=[('unix-netd', UNIX / 'esp/modules/unix-netd'), ('eth-relay', NATIVE / 'eth-relay')],
+                  arguments=['-netdev', f'user,id=net,hostfwd=tcp:{address}:{port}-:22',
+                             '-device', 'virtio-net-device,netdev=net'])
+    try:
+        guest.wait_for(b'sshd: starting', 90)
+        known = work / 'known_hosts'
+        known.write_text(f'[{address}]:{port} ' + (UNIX / 'test-hostkey.pub').read_text())
+        ssh = ['ssh', '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
+               '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={known}', '-o', 'ConnectTimeout=30',
+               '-i', str(UNIX / 'test-client'), '-p', str(port), f'root@{address}']
+        def run(command, data=None):
+            result = subprocess.run(ssh + [command], input=data, capture_output=True, timeout=120)
+            if result.returncode != 0:
+                raise RuntimeError(f'ssh {command}: {result.returncode} {result.stderr.decode(errors="replace")}')
+            return result.stdout
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                run('true')
+                break
+            except (RuntimeError, subprocess.TimeoutExpired):
+                guest.check()
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(1)
+        # One connection open across the restart: it sends 16 MiB, the restart lands in the middle, and every byte
+        # must arrive.
+        payload = os.urandom(16 << 20)
+        upload = subprocess.Popen(ssh + ['cat > /disk/test/upload; sha256sum /disk/test/upload'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        sent = threading.Thread(target=lambda: (upload.stdin.write(payload), upload.stdin.close()))
+        sent.start()
+        time.sleep(0.5)
+        restart = run('/usr/bin/initctl restart eth-relay && echo restarted')
+        if b'restarted' not in restart:
+            raise RuntimeError(f'initctl: {restart!r}')
+        sent.join(120)
+        out, err = upload.communicate(timeout=120)
+        if upload.returncode != 0 or not out.startswith(hashlib.sha256(payload).hexdigest().encode()):
+            raise RuntimeError(f'upload across the restart: {upload.returncode} {out!r} {err!r}')
+        print('ok network-restart: 16 MiB sent over one connection across the link restart', flush=True)
+        payload = os.urandom(8 << 20)
+        result = run('cat > /disk/test/after; sha256sum /disk/test/after', payload)
+        if not result.startswith(hashlib.sha256(payload).hexdigest().encode()):
+            raise RuntimeError(result)
+        output = guest.output
+        for needed in (b'eth-relay: run 1: the driver', b'eth-relay: run 2: the last run', b'Info handed over'):
+            if needed not in output:
+                raise RuntimeError(f'no {needed.decode()!r}; see {work}/serial.log')
+        if b'netd: stopped' in output:
+            raise RuntimeError(f'netd ended; see {work}/serial.log')
+        print('ok network-restart: a new connection after it; netd kept running', flush=True)
+    finally:
+        guest.close()
+
+
+def location_restart(work, accel):
+    """A broker client across a restart of its service (DRIVER-RESTART.md, "Clients reconnect"). location-check asks
+    location/control's status every 100 ms through its view, with the reconnecting client oscar-gps uses; phone-modemd
+    (the fake backend, an init service here) is restarted under it. The client's channel dies with the old run: it
+    must connect again through its view to the new run, which registers again on init's admin view, and not miss an
+    answer. Needs `cargo build --release --target aarch64-unknown-none -p phone-modemd --features native --bin
+    phone-modemd` and `-p dross-serviced --bin serviced`."""
+    root = tree(work)
+    (root / 'test/restart.sh').write_text('''sleep 3
+/usr/bin/initctl restart phone-modemd && echo location-test: restarted
+''')
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(root)], check=True,
+                   stdout=subprocess.DEVNULL)
+    conf = ('channel disk\nchannel locadmin\nchannel locview\nchannel done\nmount root /disk\n'
+            + VIRTIOD.format(extra='@disk=disk')
+            + DISK_READY + served('native fsd @disk=block @root=service %writable=1')
+            + 'broker @locadmin=admin/location @locview=view/check %rules/check=location/control:location\n'
+            'service phone-modemd @locadmin=services %backend=fake\n'
+            'native location-check @locview=view %seconds=12\n'
+            'check /bin/busybox 0 sh /disk/test/restart.sh\n'
+            'check /bin/busybox 0 sleep 12\nreboot\n')
+    guest = Guest(work, conf, disk=image, accel=accel,
+                  modules=[('serviced', NATIVE / 'serviced'), ('phone-modemd', NATIVE / 'phone-modemd'),
+                           ('location-check', NATIVE / 'location-check')])
+    try:
+        guest.finish(120)
+    finally:
+        guest.close()
+    output = guest.output
+    for needed in (b'location-check: first status, receiver started true', b'location-test: restarted',
+                   b'modemd: fake backend stopped', b'fake location backend, run 2',
+                   b'connected again, to a new run of location/control'):
+        if needed not in output:
+            raise RuntimeError(f'no {needed.decode()!r}; see {work}')
+    summary = re.search(rb'location-check: (\d+) answered, (\d+) failed', output)
+    if not summary:
+        raise RuntimeError(f'location-check never finished; see {work}')
+    answered, failed = int(summary[1]), int(summary[2])
+    if failed or answered < 60:
+        raise RuntimeError(f'location-check: {answered} answered, {failed} failed; see {work}')
+    print(f'ok location-restart: the client connected again to the new run; {answered} answers, none failed', flush=True)
+
+
 NETSTACK = ROOT / 'netstack3/target/aarch64-unknown-none/release'
 
 
@@ -1443,9 +1566,11 @@ def provider_restart(work, accel):
     remounting; writing from the old window would put the new run's memory on the disk. Either way a file copied after
     the restart reads back exactly at the next boot, and the host's e2fsck finds the disk clean. `fresh-read`: as
     `fresh`, read-only and idle, with only a file's data to read after the restart (its metadata cached before): the
-    ESTALE on a data read alone must make fsd ask again (hallow, usb-crash-274)."""
+    ESTALE on a data read alone must make fsd ask again (hallow, usb-crash-274). `broker`: as `fresh`, but fsd reaches
+    block-relay through the broker, as on the phone: its channel dies with the old run, and it must connect again
+    through its view."""
     sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
-    for mode in ('handover', 'fresh', 'fresh-read'):
+    for mode in ('handover', 'fresh', 'fresh-read', 'broker'):
         run = work / mode
         root = run / 'disk-root'
         (root / 'test').mkdir(parents=True)
@@ -1487,7 +1612,15 @@ echo relay-test: copied after the restart
         start = 'channel disk\nchannel relayed\nchannel fsready\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
         relay = f'service block-relay @disk=upstream @relayed=client %mode={mode.removesuffix("-read")} %delay-ms=20\n'
         modules = [('block-relay', NATIVE / 'block-relay')]
-        if mode == 'fresh-read':
+        if mode == 'broker':
+            start = ('channel disk\nchannel relayadmin\nchannel relayview\nchannel fsready\nmount root /disk\n'
+                     + VIRTIOD.format(extra='@disk=disk')
+                     + 'broker @relayadmin=admin/storage @relayview=view/storage %rules/storage=block/relay:block\n')
+            relay = 'service block-relay @disk=upstream @relayadmin=services %register=block/relay %mode=fresh %delay-ms=20\n'
+            modules.append(('serviced', NATIVE / 'serviced'))
+            lines = ('native fsd @relayview=disk-view %block-service=block/relay @root=service @fsready=ready %writable=1\n'
+                     'wait fsready 60000\nstart /bin/busybox sh /disk/test/writer.sh\ncheck /bin/busybox 0 sh /disk/test/restart.sh\nreboot\n')
+        elif mode == 'fresh-read':
             lines = 'native fsd @relayed=block @root=service @fsready=ready\nwait fsready 60000\ncheck /bin/busybox 0 sh /disk/test/restart-read.sh\nreboot\n'
         else:
             lines = ('native fsd @relayed=block @root=service @fsready=ready %writable=1\nwait fsready 60000\n'
@@ -1504,7 +1637,9 @@ echo relay-test: copied after the restart
         for needed in (b'relay-test: restarted', b'block-relay: run 2', b'relay-test: copied after the restart'):
             if needed not in output:
                 raise RuntimeError(f'{mode}: no {needed.decode()!r}; see {run}/restart.log')
-        if mode.startswith('fresh'):
+        if mode == 'broker' and b"the disk's provider restarted: connected again" not in output:
+            raise RuntimeError(f'broker: fsd did not connect again; see {run}/restart.log')
+        if mode.startswith('fresh') or mode == 'broker':
             if b'window asked for again, mounted again' not in output:
                 raise RuntimeError(f'fresh: fsd did not map the new window; see {run}/restart.log')
             if b'a new window' not in output.split(b'block-relay: run 2', 1)[1][:200]:
@@ -1513,7 +1648,8 @@ echo relay-test: copied after the restart
             if b"the last run's window" not in output.split(b'block-relay: run 2', 1)[1][:200]:
                 raise RuntimeError(f'handover: run 2 did not take the window over; see {run}/restart.log')
         print(f'ok provider-restart {mode}: written across the restart', flush=True)
-        guest = Guest(run, start + 'native fsd @disk=block @root=service @fsready=ready\nwait fsready 60000\ncheck /bin/busybox 0 sh /disk/test/read.sh\nreboot\n',
+        plain = 'channel disk\nchannel fsready\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+        guest = Guest(run, plain + 'native fsd @disk=block @root=service @fsready=ready\nwait fsready 60000\ncheck /bin/busybox 0 sh /disk/test/read.sh\nreboot\n',
                       disk=image, accel=accel)
         try:
             guest.finish(120)
@@ -1827,7 +1963,7 @@ def main():
                 work = args.keep / name
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
-            {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'desktop': desktop,
+            {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
              'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
