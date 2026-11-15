@@ -17,6 +17,7 @@ name = "audiod"
 version = "0.1.0"
 dependencies = [
  "dross-abi",
+ "dross-rt",
 ]
 
 [[package]]
