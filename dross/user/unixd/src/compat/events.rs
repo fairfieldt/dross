@@ -36,6 +36,8 @@ static NATIVE_WATCH: Mutex<NativeWatch> = Mutex::new(NativeWatch {
     running: false,
     queue: None,
 });
+/// Times a native source's state was asked of the kernel (one capability query each), for /proc/syscalls.
+pub static NATIVE_QUERIES: AtomicU64 = AtomicU64::new(0);
 /// Whether the monitor has said it polls a source it can't subscribe to.
 static POLL_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The key of a post that only wakes the monitor.
@@ -71,6 +73,7 @@ impl Signals {
         result
     }
     fn native_bits(&self) -> u64 {
+        NATIVE_QUERIES.fetch_add(1, Ordering::Relaxed);
         // Drop the temporary capability reference before the monitor sleeps.
         self.native
             .as_ref()

@@ -501,10 +501,17 @@ fn clone(p: &Arc<Process>, f: &Frame, flags: u64, stack: u64, ptid: u64, ctid: u
     Ok(t.tid as u64)
 }
 
+/// How many times each Linux system call number (the guest's own numbering) was served, for /proc/syscalls: unixd's
+/// idle time is spent serving these, and the table says which calls they are.
+pub static SERVED: [core::sync::atomic::AtomicU32; 512] = [const { core::sync::atomic::AtomicU32::new(0) }; 512];
+
 /// Decode the guest ABI and execute one shared Unix operation.
 pub fn syscall(f: &mut Frame) -> u64 {
     let p = sched::current_process();
     let original = f.syscall_number();
+    if let Some(count) = SERVED.get(original as usize) {
+        count.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
     let Some((n, a)) = syscall::decode(original, f.syscall_args()) else {
         return (-ENOSYS) as u64;
     };

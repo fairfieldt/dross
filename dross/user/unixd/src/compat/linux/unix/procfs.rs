@@ -170,6 +170,20 @@ fn parent(p: &Process) -> u32 {
         0
     }
 }
+/// Not a Linux file: each system call number unixd has served and how often ("NR COUNT"), then how often it asked the
+/// kernel for a native descriptor's state. Two reads apart show what keeps unixd busy.
+fn served_text() -> String {
+    use core::fmt::Write;
+    let mut out = String::new();
+    for (nr, count) in super::super::SERVED.iter().enumerate() {
+        let count = count.load(Ordering::Relaxed);
+        if count != 0 {
+            let _ = writeln!(out, "{nr} {count}");
+        }
+    }
+    let _ = writeln!(out, "native-queries {}", crate::events::NATIVE_QUERIES.load(Ordering::Relaxed));
+    out
+}
 fn stat_text(p: &Process) -> String {
     let (vsize, rss) = p.aspace.sizes();
     let (group, session) = if is_linux(p) {
@@ -352,6 +366,7 @@ pub fn lookup(me: &Process, path: &str) -> Option<(String, Arc<Node>)> {
             }
             "meminfo" => return shown(file(meminfo_text())),
             "stat" => return shown(file(stat_all_text())),
+            "syscalls" => return shown(file(served_text())),
             "uptime" => {
                 let up = time::now_ns();
                 return shown(file(alloc::format!(
