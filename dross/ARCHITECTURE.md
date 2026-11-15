@@ -256,9 +256,11 @@ DRIVER-RESTART.md is the contract. Every platform must meet all of it.
    - Broker clients reconnect through `dross_rt::reconnect::Provider`, which honours a bound and the broker's
      `instance`, and never replays a request whose outcome it didn't learn.
    - Proven so far: netd across a NIC restart, fsd across a block-provider restart, oscar-gps across a location
-     restart, and touch-seat's keys (DRIVER-RESTART.md §4; `aarch64/test-virtio.py:247-367`).
-   - Still to do: gpud and Mesa (report device lost), windowd's seat (a closed seat ends windowd today,
-     `desktop/DESIGN.md:146`), and audio stream clients.
+     restart, touch-seat's keys, and audio stream clients through `audiod::playback` and the launcher's
+     `audio-view` (DRIVER-RESTART.md §4; `aarch64/test-virtio.py` `network-restart`, `location-restart`,
+     `audio-restart`).
+   - Still to do: gpud and Mesa (report device lost), and windowd's seat (a closed seat ends windowd today,
+     `desktop/DESIGN.md:146`).
 5. **Honest exceptions are the same everywhere.** The session roots cannot restart. The driver carrying the only
    link drops the SSH session that restarted it. Firmware one-shots restart only by handing over the session: the
    phones' modem, Wi-Fi and ZAP, the Deck's PSP and acpid's `_INI`, and hallow's DCP, SMC and AGX epoch.
