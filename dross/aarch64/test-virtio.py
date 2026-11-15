@@ -1470,9 +1470,11 @@ def shell_open(work, accel):
                                  '{ : < /dev/close/notepad/other; } 2>&1 | grep -q "nvalid argument" && echo shellopen: other refused\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    channel, resourced, admin, rule, resource_modules = resource_service(work)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel disk\nchannel fsadmin\nchannel fsready\n'
-            'mount root /disk\n'
-            'broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files,programs:files\n'
+            + channel + 'mount root /disk\n'
+            'broker @fsadmin=admin/files ' + admin + '@services=view/desktop %rules/desktop=files:files,programs:files' + rule + '\n'
+            + resourced
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home %programs-root=/oscar\n'
@@ -1481,7 +1483,7 @@ def shell_open(work, accel):
             f'native oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants @module/oscar-notepad=module/oscar-notepad {fonts}\n'
             'start /bin/busybox sh /disk/run.sh\n'
             'sleep 3000000\nreboot\n')
-    modules = [('serviced', NATIVE / 'serviced'),
+    modules = [('serviced', NATIVE / 'serviced'), *resource_modules,
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-notepad']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
     guest = Guest(work, conf, accel=accel, modules=modules, disk=image,
