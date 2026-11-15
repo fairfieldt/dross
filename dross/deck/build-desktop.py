@@ -193,8 +193,9 @@ def trashcan_line(environment, channels, address, data='/disk'):
             f'--mtp {data}/{TRASHCAN_MTP} --host {address} --port 8000')
 
 
-def session_check_line(geometry, values):
-    return (f'native-check oscar-sessioncheck 0 @display=display @+scanout=scanout @seat=input @gpu-sessioncheck=gpu '
+def session_check_line(geometry, values, retain_seat=False):
+    seat = '@+seat' if retain_seat else '@seat'
+    return (f'native-check oscar-sessioncheck 0 @display=display @+scanout=scanout {seat}=input @gpu-sessioncheck=gpu '
             '@module/oscar-session=session @module/oscar-terminal=terminal-image '
             '@module/oscar-windowd-gpu=windowd-gpu @module/unix-terminal-bridge=terminal-bridge '
             f'{font_grants()} {geometry} {values}')
@@ -302,11 +303,12 @@ done
 # (results/kernel-perf-20261109/mac-experiments/early-ssh-novsync). Quake must exit by itself before the reboot, as
 # init's graphics drain refuses to end a running graphics owner (the launcher's `custody retained`), which would keep
 # the machine in dross.
-BENCH_QUAKE_CFG = ('alias w10 "' + '; '.join(['wait'] * 10) + '"\n'
+QUAKE_TIMEDEMO_CFG = ('alias w10 "' + '; '.join(['wait'] * 10) + '"\n'
                    + 'alias w100 "' + '; '.join(['w10'] * 10) + '"\n'
                    + 'timedemo demo1\n' + 'w100\n' * 13 + 'quit\n')
-# Before the reboot: whether Quake ended by itself, which native Quake logs as it exits (`oscar-quake: quit`). A native
-# program isn't a Linux process, so nothing here can stop one that didn't; init's drain then reports it.
+# The Mac Pro benchmark, before the reboot: whether Quake ended by itself, which native Quake logs as it exits
+# (`oscar-quake: quit`). A native program isn't a Linux process, so nothing here can stop one that didn't; init's drain
+# then reports it.
 BENCH_QUAKE_DONE = '''#!/bin/sh
 kmsg /tmp/quake-done.log
 if grep -q 'oscar-quake: quit' /tmp/quake-done.log; then
@@ -317,16 +319,37 @@ fi
 '''
 
 
-def bench_quake_files(quake_data, out):
-    """The benchmark's user files, in RAM: Quake/id1 with the player's pak0.pak and the timedemo's autoexec.cfg, as an
-    ext4 image ram-assets serves read-only as `files`. No data volume is read or written."""
+# The Deck check's verdict on Quake, from its own log lines (desktop/quake/src/bin/oscar-quake/wsi.rs): the timedemo's
+# result, frames that reached the window, all of them copied on the GPU into its imported surface and none by the
+# CPU (the `oscar-quake: timing` lines count each 10 s on their own), and the quit it ends with.
+QUAKE_CHECK_SCRIPT = 'usr/share/dross/quake-check.sh'
+QUAKE_CHECK = '''#!/bin/sh
+log=/tmp/quake-check.log
+kmsg "$log"
+grep -E '[0-9]+ frames +[0-9.]+ seconds +[0-9.]+ fps' "$log" || { echo "quake check: no timedemo result"; exit 1; }
+awk '/oscar-quake: timing / {
+    lines++
+    for (i = 1; i <= NF; i++) { at = index($i, "="); if (at) sum[substr($i, 1, at - 1)] += substr($i, at + 1) }
+}
+END {
+    printf "quake check: timing lines=%d shown=%d dropped=%d gpu_copied=%d cpu_copied=%d\\n", lines, sum["shown"], sum["dropped"], sum["gpu_copied"], sum["cpu_copied"]
+    exit !(lines > 0 && sum["shown"] > 0 && sum["gpu_copied"] > 0 && sum["cpu_copied"] == 0)
+}' "$log" || { echo "quake check: no frames shown, or some copied by the CPU"; exit 1; }
+grep -q 'oscar-quake: quit' "$log" || { echo "quake check: Quake did not quit"; exit 1; }
+echo "quake check: PASS"
+'''
+
+
+def quake_timedemo_files(quake_data, out):
+    """The user's files for Quake's timedemo, in RAM: Quake/id1 with the player's pak0.pak and the timedemo's
+    autoexec.cfg, as an ext4 image ram-assets serves read-only as `files`. No data volume is read or written."""
     import tempfile
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as temporary:
         id1 = Path(temporary) / 'Quake/id1'
         id1.mkdir(parents=True)
         shutil.copyfile(quake_data / 'id1/pak0.pak', id1 / 'pak0.pak')
-        (id1 / 'autoexec.cfg').write_text(BENCH_QUAKE_CFG)
+        (id1 / 'autoexec.cfg').write_text(QUAKE_TIMEDEMO_CFG)
         mib = (id1 / 'pak0.pak').stat().st_size // (1 << 20) + 16
         out.unlink(missing_ok=True)
         subprocess.run(['mke2fs', '-q', '-F', '-t', 'ext4', '-b', '4096', '-O', '^has_journal,^orphan_file,^metadata_csum_seed',
@@ -338,8 +361,40 @@ BENCH_FORK_EXEC_N, BENCH_FORK_EXEC_REPS = 1000, 3
 BENCH_PIPE_MIB, BENCH_PIPE_REPS = 1024, 3
 # Each parallel shell's count, the repetitions, and the numbers of shells: one, the Mac Pro's 24 CPUs, and half again.
 BENCH_PARALLEL_ITERS, BENCH_PARALLEL_REPS, BENCH_PARALLEL_PROCS = 300000, 3, (1, 24, 36)
-# How long Quake has from the launcher's start to its quit, and the GPU clock samples (ms apart) over that time.
-BENCH_QUAKE_MS, BENCH_SENSOR_MS = 50000, 250
+# How long Quake has from the launcher's start to its quit, and the benchmark's GPU clock samples (ms apart) over that time.
+QUAKE_TIMEDEMO_MS, BENCH_SENSOR_MS = 50000, 250
+
+
+def quake_timedemo_lines(geometry, values, gpu, bus, control, before=()):
+    """Quake's timedemo through the desktop's own session and launcher: the user's files in RAM and read-only, with
+    Quake/id1 (quake_timedemo_files), which the launcher gives Quake as its folder; then `before`, the session on the
+    gpud connections `GPU-session` and `GPU-launcher`, and the time Quake has to quit by itself. `control` is
+    ram-assets' private stop channel."""
+    return [
+        f'native ram-assets @module/quake-files=image @module/fsd=fsd @fsadmin=admin @fsready=ready @{control}=control '
+            '%boot-epoch=$boot-epoch',
+        'require fsready 60000 7265616479',
+        'sleep 3000',
+        *before,
+        f'native oscar-session @display=display @seat=input @scanout=scanout @launch=launcher @{gpu}-session=gpu '
+            f'@module/oscar-windowd-gpu=module/oscar-windowd-gpu {font_grants()} %app=none {geometry} {values}',
+        'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps @module/oscar-quake=module/oscar-quake '
+            f'{font_grants()} %start=quake {values} @{gpu}-launcher=gpu %gpu-backend=vulkan %gpu-bus={bus}',
+        f'sleep {QUAKE_TIMEDEMO_MS}']
+
+
+def quake_check(args):
+    """Whether this image runs the Deck's Quake check: every Deck --check image but the S3 one."""
+    return args.profile == 'deck' and args.check and not getattr(args, 's3_cycles', None)
+
+
+def quake_check_lines(geometry, values):
+    """The Deck check's GPU game: Quake's timedemo on the RADV driver module (quake_timedemo_lines), with the broker
+    that gives the launcher the user's files, then QUAKE_CHECK's verdict from Quake's own log lines."""
+    return ['channel services', 'channel fsadmin', 'channel fsready', 'channel quakefiles', 'channel launch',
+            'broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files',
+            *quake_timedemo_lines(geometry, values, 'gpu-quake', 4, 'quakefiles'),
+            f'check busybox 0 sh /{QUAKE_CHECK_SCRIPT}']
 
 
 def bench_lines(environment, geometry, values, gpuds, ssh):
@@ -347,7 +402,7 @@ def bench_lines(environment, geometry, values, gpuds, ssh):
     the pipe, then both gpuds and Quake's timedemo through the desktop's own session and launcher, with D700 clock samples, and
     the CPU clocks again. SSH starts first so that a boot which resets midway leaves the runner its log; its polls
     showed no clear effect on the numbers (results/kernel-perf-20261109/mac-experiments/early-ssh-novsync)."""
-    sensors = BENCH_QUAKE_MS // BENCH_SENSOR_MS
+    sensors = QUAKE_TIMEDEMO_MS // BENCH_SENSOR_MS
     return [
         ssh,
         'native-check selftest-bench 0 %mode=bench %pass=1 %cpu=0',
@@ -356,21 +411,12 @@ def bench_lines(environment, geometry, values, gpuds, ssh):
         f'check busybox 0 sh /{BENCH_DIR}/parallel.sh {BENCH_PARALLEL_ITERS} {BENCH_PARALLEL_REPS} '
         + ' '.join(map(str, BENCH_PARALLEL_PROCS)),
         *gpuds,
-        # The user's files, in RAM and read-only, with Quake/id1 (bench_quake_files): the launcher gives Quake that folder.
-        'native ram-assets @module/quake-files=image @module/fsd=fsd @fsadmin=admin @fsready=ready @benchfiles=control '
-            '%boot-epoch=$boot-epoch',
-        'require fsready 60000 7265616479',
-        'sleep 3000',
         # A Linux program's lines carry the name of the image it started as, here busybox, so the D700s take turns:
         # 02:00.0 for a second before anything draws, then 06:00.0, where Quake runs, until Quake has quit.
-        f'start busybox @gpu0-sensors=gpu env {environment} /usr/bin/drminfo gpud sensors 4 {BENCH_SENSOR_MS}',
-        f'sleep {8 * BENCH_SENSOR_MS}',
-        f'start busybox @gpu1-sensors=gpu env {environment} /usr/bin/drminfo gpud sensors {sensors} {BENCH_SENSOR_MS}',
-        'native oscar-session @display=display @seat=input @scanout=scanout @launch=launcher @gpu1-session=gpu '
-            f'@module/oscar-windowd-gpu=module/oscar-windowd-gpu {font_grants()} %app=none {geometry} {values}',
-        'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps @module/oscar-quake=module/oscar-quake '
-            f'{font_grants()} %start=quake {values} @gpu1-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6',
-        f'sleep {BENCH_QUAKE_MS}',
+        *quake_timedemo_lines(geometry, values, 'gpu1', 6, 'benchfiles', before=[
+            f'start busybox @gpu0-sensors=gpu env {environment} /usr/bin/drminfo gpud sensors 4 {BENCH_SENSOR_MS}',
+            f'sleep {8 * BENCH_SENSOR_MS}',
+            f'start busybox @gpu1-sensors=gpu env {environment} /usr/bin/drminfo gpud sensors {sensors} {BENCH_SENSOR_MS}']),
         f'check busybox 0 sh /{BENCH_DIR}/quake-done.sh',
         'native-check selftest-bench 0 %mode=clock %pass=2 %cpu=0',
         # The runner polls the log over SSH every few seconds, so this gives it several polls.
@@ -449,6 +495,8 @@ def main(profile="deck"):
     if args.bench and (profile != 'indite' or not args.check or args.data or args.sd_data or not args.quake_data
                        or args.trashcan or args.trashcan_in_place or args.six or args.pi_runtime):
         parser.error('--bench is for a Mac --check image with --quake-data and no data volume')
+    if quake_check(args) and not args.quake_data:
+        parser.error('a Deck --check runs Quake\'s timedemo: give --quake-data DIR, holding id1/pak0.pak')
     if args.sd_data:
         args.data = True
         if profile != 'deck' or not re.fullmatch('[0-9a-f]{40}', args.source_sha or ''):
@@ -541,7 +589,8 @@ def main(profile="deck"):
          '--target', 'x86_64-unknown-none', '--target-dir', target])
     if args.bench:
         run(['cargo', 'build', '-p', 'selftest', '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
-        # The benchmark's user files in RAM (bench_quake_files).
+    if args.bench or quake_check(args):
+        # Quake's timedemo files in RAM (quake_timedemo_files).
         run(['cargo', 'build', '-p', 'rv-storage', '--bin', 'ram-assets', '--release', '--target', 'x86_64-unknown-none',
              '--target-dir', OUT / 'ram-assets-cargo'])
     if args.s3_cycles:
@@ -554,8 +603,8 @@ def main(profile="deck"):
         run(['cargo', 'build', '--manifest-path', ROOT / 'user/sdhcid/Cargo.toml', '--features', 'native',
              '--bin', 'sdhcid', '--release', '--target', 'x86_64-unknown-none', '--target-dir', OUT / 'sd-cargo'],
             env={**os.environ, 'DROSS_BUILD_SHA': args.source_sha, 'DROSS_SOURCE_SHA': args.source_sha})
-    # The Mac's network broker runs in its checks too.
-    if not args.check or profile == 'indite':
+    # The Mac's network broker runs in its checks too, and the Deck's Quake check has one.
+    if not args.check or profile == 'indite' or quake_check(args):
         run(['cargo', 'build', '-p', 'dross-serviced', '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '-p', 'deck-input', '-p', 'deck-power', '-p', 'acpid', '--features', 'native',
          '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
@@ -647,7 +696,8 @@ def deck_conf(args):
                 '%format=$display-format %offset=0 %rotation=90 %gpu-bus=4')
     gpu_channels, gpud_clients = gpu_clients(['gpu-vkcheck', 'gpu-vkshare', 'gpu-raycheck']
         + (['gpu-scanoutcheck', 'gpu-session'] if args.s3_cycles else
-           ['gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck'] if args.check else ['gpu-session', 'gpu-launcher']))
+           ['gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck', 'gpu-quake-session', 'gpu-quake-launcher']
+           if args.check else ['gpu-session', 'gpu-launcher']))
     conf = ['check-timeout 45000', 'channel acpi-ready', *gpu_channels]
     acpi_args = ['@acpi=firmware', '@acpi-ready=ready', '%stage=initialize', '%cpu=0', '%ecam=$ecam']
     for i, (address, size) in enumerate(ACPI_PORTS):
@@ -694,11 +744,24 @@ def deck_conf(args):
         for fixture in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
             conf.append(f'check {fixture} 0 @display=display @+scanout=scanout @gpu-{fixture[6:]}=gpu '
                         f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}')
-        conf += [session_check_line(geometry, values)]
+        # The session check leaves the seat to the Quake check's session.
+        conf += [session_check_line(geometry, values, retain_seat=True), *quake_check_lines(geometry, values)]
         conf += ['reboot', f'sleep {check_observation_ms(args)}']
     else:
         raise ValueError("a desktop image's init.conf is desktop_conf's")
     return conf
+
+
+def quake_files(args, binaries):
+    """What Quake's timedemo needs beside the session (quake_timedemo_lines): native Quake, the launcher and its list,
+    and its files in RAM with what serves them."""
+    native = ROOT / 'desktop/target/x86_64-unknown-none/release'
+    return {'oscar-quake': (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/oscar-quake').read_bytes(),
+            'oscar-launcher': (native / 'oscar-launcher').read_bytes(),
+            'apps.conf': app_catalog.apps_conf(args.profile),
+            'fsd': (binaries / 'fsd').read_bytes(), 'serviced': (binaries / 'serviced').read_bytes(),
+            'ram-assets': (OUT / 'ram-assets-cargo/x86_64-unknown-none/release/ram-assets').read_bytes(),
+            'quake-files': quake_timedemo_files(args.quake_data, OUT / 'quake-timedemo-files.ext4')}
 
 
 def stage(args, mesa, target):
@@ -732,6 +795,8 @@ def stage(args, mesa, target):
     if args.check:
         files['oscar-windowpowercheck'] = (gpu / 'oscar-windowpowercheck').read_bytes()
         files['oscar-sessioncheck'] = (desktop / 'target/x86_64-unknown-none/release/oscar-sessioncheck').read_bytes()
+    if quake_check(args):
+        files.update(quake_files(args, binaries))
     else:
         files['oscar-launcher'] = (desktop / 'target/x86_64-unknown-none/release/oscar-launcher').read_bytes()
         files['oscar-windowd'] = (desktop / 'target/x86_64-unknown-none/release/oscar-windowd').read_bytes()
@@ -778,12 +843,8 @@ def stage_mac(args, mesa, target):
                   'rootfs.tar': runtime_root(args, mesa)})
     if bench:
         files['selftest-bench'] = (binaries / 'selftest').read_bytes()
-        files['oscar-quake'] = (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/oscar-quake').read_bytes()
-        files['ram-assets'] = (OUT / 'ram-assets-cargo/x86_64-unknown-none/release/ram-assets').read_bytes()
-        files['quake-files'] = bench_quake_files(args.quake_data, OUT / 'bench-quake-files.ext4')
-        files['apps.conf'] = app_catalog.apps_conf(args.profile)
-        for name in ['oscar-session', 'oscar-launcher']:
-            files[name] = (native / name).read_bytes()
+        files.update(quake_files(args, binaries))
+        files['oscar-session'] = (native / 'oscar-session').read_bytes()
         for name in FONTS:
             files[name] = (desktop / 'fonts' / name).read_bytes()
     elif args.check:
@@ -939,6 +1000,8 @@ def runtime_root(args, mesa):
             info = tarfile.TarInfo(name.lstrip('/'))
             info.type, info.linkname, info.mode = tarfile.SYMTYPE, '/bin/busybox', 0o777
             tar.addfile(info)
+        if quake_check(args):
+            data(QUAKE_CHECK_SCRIPT, QUAKE_CHECK.encode(), 0o755)
         if args.check and args.data and args.profile == 'indite':
             data('usr/share/dross/trashcan-check.sh', TRASHCAN_CHECK.replace('ADDRESS', str(args.address.ip)).encode(), 0o755)
         if getattr(args, 'bench', False):

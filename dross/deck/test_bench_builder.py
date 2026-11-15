@@ -47,10 +47,10 @@ class BenchBuilder(unittest.TestCase):
         (count0, interval0), (count1, interval1) = [map(int, line.split()[-2:]) for line in sensors]
         pause = int(lines[at('@gpu0-sensors=gpu') + 1].split()[1])
         self.assertLess(count0 * interval0, pause)
-        self.assertLessEqual(count1 * interval1, desktop.BENCH_QUAKE_MS)
+        self.assertLessEqual(count1 * interval1, desktop.QUAKE_TIMEDEMO_MS)
 
     def test_quake_quits_well_after_the_timedemo(self):
-        cfg = desktop.BENCH_QUAKE_CFG.splitlines()
+        cfg = desktop.QUAKE_TIMEDEMO_CFG.splitlines()
         aliases = {line.split()[1]: line.split('"')[1] for line in cfg if line.startswith('alias ')}
         def frames(word):
             return 1 if word == 'wait' else sum(frames(w.strip()) for w in aliases[word].split(';'))
