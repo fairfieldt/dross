@@ -1197,27 +1197,30 @@ impl Desktop<'_> {
                 None => Some(self.resource(resource).ok_or(Error::NotFound)?),
             };
             let memory = fetched.as_ref().map_or_else(|| b.handle(role).ok_or(Error::NotFound), |m| Ok(m.as_handle().as_raw()))?;
-            if sys::mem_size(memory)? < bytes.parse::<u64>().unwrap().next_multiple_of(4096) {
+            // Each step says what failed, as a browser that doesn't start says only the error.
+            let failed = |what: &'static str| move |error: Error| { println!("launcher: browser {role}: {what}: {error:?}"); error };
+            if sys::mem_size(memory).map_err(failed("size"))? < bytes.parse::<u64>().unwrap().next_multiple_of(4096) {
                 return Err(Error::OutOfRange);
             }
             // Copy only the declared payload. The child never gets trailing
             // pages from a larger asset container or any writable alias.
             let span=bytes.parse::<u64>().unwrap().next_multiple_of(4096);
-            let raw=sys::dup(memory,rights::READ|rights::MAP)?;
-            let source=unsafe{OwnedHandle::from_raw(raw)}.try_into_memory().map_err(|e|e.error)?;
-            let copy=dross_rt::owned::Memory::create(span,0)?;
-            let from=source.map(0,span,dross_abi::vm::READ)?;
-            let to=copy.map(0,span,dross_abi::vm::READ|dross_abi::vm::WRITE)?;
+            let raw=sys::dup(memory,rights::READ|rights::MAP).map_err(failed("duplicate"))?;
+            let source=unsafe{OwnedHandle::from_raw(raw)}.try_into_memory().map_err(|e|e.error).map_err(failed("memory"))?;
+            let copy=dross_rt::owned::Memory::create(span,0).map_err(failed("copy"))?;
+            let from=source.map(0,span,dross_abi::vm::READ).map_err(failed("map"))?;
+            let to=copy.map(0,span,dross_abi::vm::READ|dross_abi::vm::WRITE).map_err(failed("map copy"))?;
             for offset in 0..bytes.parse::<usize>().unwrap() {
                 unsafe { core::ptr::write((to.address() as *mut u8).add(offset),
                     core::ptr::read_volatile((from.address() as *const u8).add(offset))); }
             }
             drop(from);drop(to);drop(source);
-            let grant=copy.as_handle().try_duplicate(rights::READ|rights::MAP|rights::TRANSFER)?;
+            let grant=copy.as_handle().try_duplicate(rights::READ|rights::MAP|rights::TRANSFER).map_err(failed("grant"))?;
             drop(copy);boot = boot.handle(role, grant.as_handle().as_raw()).value(length, bytes).value(digest, hash);
             owners.push(grant.into_untyped());
         }
-        let child = sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?;
+        let child = sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)
+            .map_err(|error| { println!("launcher: browser program: duplicate: {error:?}"); error })?;
         owners.push(unsafe { OwnedHandle::from_raw(child) });boot = boot.handle("child", child);
         // The GPU when the service gives a renderer; otherwise the CPU, so the browser still opens when the GPU is
         // down or lost (the page renders more slowly, nothing else changes).
