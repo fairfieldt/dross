@@ -1,5 +1,5 @@
 //! Private pointers identify open descriptions only within this process.
-use alloc::boxed::Box;
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use core::slice;
 use dross_rt::{
     deadline::{Deadline, Duration},
@@ -10,6 +10,11 @@ use dross_rt::{
 static ROOT: Mutex<Option<fs::Directory>> = Mutex::new(None);
 static PENDING: dross_rt::Lock<Option<dross_rt::Handle>> = dross_rt::Lock::new(None);
 static AVAILABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Files the system picker gave this process (oscar_file_chooser), by the path std opens them at, `picked/N/NAME`
+/// (`/picked/N/NAME` to the program), with whether it may write them. Every open of a path shares the one file, so its
+/// replies are read by one client at a time; nothing else is reachable under `picked/`.
+static PICKED: Mutex<Vec<(String, Arc<Mutex<fs::File>>, bool)>> = Mutex::new(Vec::new());
+const PICKED_PREFIX: &str = "picked/";
 pub fn initialize(handle: dross_rt::Handle) {
     PENDING.with(|slot| *slot = Some(handle));
     AVAILABLE.store(true, core::sync::atomic::Ordering::Release);
@@ -53,6 +58,25 @@ pub fn connection(deadline: Deadline) -> Result<fs::Directory, FileError> {
 }
 fn root<T>(f: impl FnOnce(&mut fs::Directory) -> Result<T, FileError>) -> Result<T, i32> {
     root_client(f).map_err(error)
+}
+/// Makes `file`, an endpoint the picker gave (PROTOCOL_FILE), readable at the path this returns, `/picked/N/NAME`, and
+/// writable there if `writable`. `name` is its file name: one component, not hidden.
+pub fn add_picked(file: OwnedHandle, name: &str, writable: bool) -> Result<String, FileError> {
+    if name.is_empty() || name.starts_with('.') || name.contains('/') || name.contains('\0') || name.len() > 255 {
+        return Err(FileError::Invalid);
+    }
+    let file = fs::File::new(file)?;
+    let mut picked = PICKED.lock();
+    let path = format!("{PICKED_PREFIX}{}/{name}", picked.len() + 1);
+    picked.push((path.clone(), Arc::new(Mutex::new(file)), writable));
+    Ok(format!("/{path}"))
+}
+/// A picked file at `path` (as std gives it, with no leading `/`): None for a path outside `picked/`, Err for one inside
+/// it that isn't a picked file.
+fn picked(path: &str) -> Option<Result<(Arc<Mutex<fs::File>>, bool), i32>> {
+    path.starts_with(PICKED_PREFIX).then(|| {
+        PICKED.lock().iter().find(|(at, ..)| at == path).map(|(_, file, writable)| (file.clone(), *writable)).ok_or(1)
+    })
 }
 fn native_error(code: i32) -> dross_rt::Error {
     use dross_rt::Error::*;
@@ -117,10 +141,41 @@ unsafe fn text<'a>(bytes: *const u8, len: usize) -> Result<&'a str, i32> {
     core::str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }).map_err(|_| 8)
 }
 struct Description {
-    file: fs::File,
+    file: Source,
     offset: u64,
     readable: bool,
     writable: bool,
+}
+/// An open description's file: its own, or a picked file it shares with every other open of that path.
+enum Source {
+    Own(fs::File),
+    Picked(Arc<Mutex<fs::File>>),
+}
+impl Source {
+    fn with<T>(&mut self, f: impl FnOnce(&mut fs::File) -> T) -> T {
+        match self {
+            Self::Own(file) => f(file),
+            Self::Picked(file) => f(&mut file.lock()),
+        }
+    }
+    fn read(&mut self, offset: u64, len: usize, deadline: Deadline) -> Result<Vec<u8>, FileError> {
+        self.with(|file| file.read(offset, len, deadline))
+    }
+    fn write(&mut self, offset: u64, bytes: &[u8], deadline: Deadline) -> Result<usize, FileError> {
+        self.with(|file| file.write(offset, bytes, deadline))
+    }
+    fn info(&mut self, deadline: Deadline) -> Result<fs::Info, FileError> {
+        self.with(|file| file.info(deadline))
+    }
+    fn sync(&mut self, deadline: Deadline) -> Result<(), FileError> {
+        self.with(|file| file.sync(deadline))
+    }
+    fn truncate(&mut self, size: u64, deadline: Deadline) -> Result<(), FileError> {
+        self.with(|file| file.truncate(size, deadline))
+    }
+    fn set_permissions(&mut self, bits: u32, deadline: Deadline) -> Result<(), FileError> {
+        self.with(|file| file.set_permissions(bits, deadline))
+    }
 }
 unsafe fn file<'a>(id: usize) -> &'a Mutex<Description> {
     unsafe { &*(id as *const Mutex<Description>) }
@@ -142,7 +197,19 @@ unsafe extern "C" fn dross_host_file_open(
 ) -> i32 {
     let result = (|| {
         let path = unsafe { text(path, len) }?;
-        let file = root(|root| root.open(path, flags, deadline()))?;
+        let file = match picked(path) {
+            // A picked file opens only as the picker gave it: never created, emptied or exclusive, and written only
+            // where it was given for writing.
+            Some(found) => {
+                let (file, writable) = found?;
+                let writing = flags & (fs::open_flags::WRITE | fs::open_flags::SHARED_WRITE) != 0;
+                if flags & (fs::open_flags::CREATE | fs::open_flags::TRUNCATE | fs::open_flags::EXCLUSIVE) != 0 || writing && !writable {
+                    return Err(3);
+                }
+                Source::Picked(file)
+            }
+            None => Source::Own(root(|root| root.open(path, flags, deadline()))?),
+        };
         unsafe {
             *out = Box::into_raw(Box::new(Mutex::new(Description {
                 file,
@@ -272,6 +339,17 @@ unsafe extern "C" fn dross_host_path_op(
 ) -> i32 {
     let result = (|| {
         let (path, to) = unsafe { (text(path, len)?, text(to, to_len)?) };
+        // A picked file can be looked at, not made, moved or removed; nor can anything else be under `picked/`.
+        if let Some(found) = picked(path) {
+            let (file, _) = found?;
+            return match op {
+                0 => file.lock().info(deadline()).map(|value| unsafe { info(out, value) }).map_err(error),
+                _ => Err(3),
+            };
+        }
+        if to.starts_with(PICKED_PREFIX) {
+            return Err(3);
+        }
         root(|root| match op {
             0 => root
                 .info(path, deadline())

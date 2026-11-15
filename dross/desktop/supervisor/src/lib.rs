@@ -149,7 +149,7 @@ fn memory_grant(name: &str) -> bool {
 fn channel_grant(name: &str) -> bool {
     matches!(
         name,
-        "window" | "files" | "network" | "network-tcp" | "resolver" | "console" | "gpu" | "microphone"
+        "window" | "files" | "network" | "network-tcp" | "resolver" | "console" | "gpu" | "microphone" | "picker"
     ) || name.strip_prefix("channel/").is_some_and(key)
 }
 

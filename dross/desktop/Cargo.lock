@@ -1545,6 +1545,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-file-chooser"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-intl",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
+]
+
+[[package]]
 name = "oscar-glwindow"
 version = "0.1.0"
 dependencies = [
@@ -1618,6 +1630,7 @@ dependencies = [
  "dross-rt",
  "oscar-desktop",
  "oscar-desktop-native",
+ "oscar-file-chooser",
  "oscar-intl",
  "oscar-msgc",
  "oscar-resources",

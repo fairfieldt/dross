@@ -59,11 +59,14 @@ pub enum Reach {
     Settings,
     /// The shared read-only files (oscar-resourced), as `resources`: the fonts, the CA roots, Scrawl's word list.
     Resources,
+    /// It may ask the user for one file to open or save, as `picker` (oscar_file_chooser): the launcher shows the
+    /// user's files and gives it only the file chosen.
+    Picker,
 }
 
 /// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
 /// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `audio`, `microphone`, `location`, `camera`, `bluetooth`,
-/// `wifi`, `settings`, `resources`, `folder:NAME`, any together, or `-` for nothing. `folder:NAME` is one folder at the root of the user's files, made if missing,
+/// `wifi`, `settings`, `resources`, `picker`, `folder:NAME`, any together, or `-` for nothing. `folder:NAME` is one folder at the root of the user's files, made if missing,
 /// passed alone as `files`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
@@ -116,6 +119,7 @@ fn reach(word: &str) -> Option<(Vec<Reach>, Option<String>)> {
             "wifi" => Reach::Wifi,
             "settings" => Reach::Settings,
             "resources" => Reach::Resources,
+            "picker" => Reach::Picker,
             _ => return None,
         };
         if reach.contains(&one) {

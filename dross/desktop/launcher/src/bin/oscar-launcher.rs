@@ -54,6 +54,10 @@ use oscar_ui_native::{WindowBackend, preferences};
 const LOOK_MS: u64 = 3000;
 const WINDOW_SERVER_BIT: u64 = 40;
 const CONTROL_BIT: u64 = 41;
+/// Every app's `picker` channel and the chooser's answer.
+const PICKER_BIT: u64 = 42;
+/// The file chooser's window, where the app's own doesn't bound it.
+const CHOOSER_SIZE: (u32, u32) = (560, 380);
 
 /// The broker service behind a reach: bootstrap name, service, protocol. One table for an application's
 /// catalog line and for a program started from a shell that asks for a reach.
@@ -69,7 +73,7 @@ fn reach_service(reach: &Reach) -> Option<(&'static str, &'static str, u32)> {
         Reach::Wifi => Some(WIFI),
         Reach::Settings => Some(SETTINGS),
         Reach::Resources => Some(RESOURCES),
-        Reach::Linux | Reach::Gpu | Reach::Audio => None,
+        Reach::Linux | Reach::Gpu | Reach::Audio | Reach::Picker => None,
     }
 }
 /// What a program started from a shell may ask the user for.
@@ -321,6 +325,8 @@ struct App {
     helper: Option<&'static str>,
     audio: bool,
     folder: Option<String>,
+    /// It may ask for a file through the system picker (oscar_file_chooser).
+    picker: bool,
 }
 impl App {
     fn from_entry(entry: &Entry, intl: &Intl) -> Self {
@@ -335,6 +341,7 @@ impl App {
             helper: entry.helper,
             audio: entry.audio,
             folder: entry.folder.map(String::from),
+            picker: false,
         }
     }
     fn from_line(line: oscar_launcher::AppLine) -> Self {
@@ -359,6 +366,7 @@ impl App {
             helper,
             audio: line.reach.contains(&Reach::Audio),
             folder: line.folder,
+            picker: line.reach.contains(&Reach::Picker),
         }
     }
 }
@@ -414,6 +422,13 @@ struct Desktop<'a> {
     shipped_source: Option<String>,
     /// The audio service's factory, served to each program with the `audio` reach as a view of its own.
     audio_views: Option<audiod::playback::Views>,
+    notify: Handle,
+    /// Each running app with `picker` reach: its channel, closed when its job ends.
+    pickers: Vec<PickerClient>,
+    /// The `picker` channel of the app being started, kept with its process once it runs.
+    new_picker: Option<Handle>,
+    /// The one request the chooser is showing.
+    picking: Option<Picking>,
 }
 impl Desktop<'_> {
     /// A program's view of the audio service's factory, through which it opens a new stream after the service
@@ -469,6 +484,9 @@ impl Desktop<'_> {
         // A graphics owner needs its ordinary close event while windowd can
         // still acknowledge its last frame. A process wait proves it finished.
         let _ = sys::channel_write(self.windowd, LAUNCHER_CLOSE_APPS, &[]);
+        if let Some(picking) = self.picking.take() {
+            self.end_chooser(picking, false);
+        }
         // A supervised app (the browser) owns processes of its own. Ask its
         // supervisor to close/reap them; never kill that ownership boundary.
         let managed_until = sys::after_ms(20_000);
@@ -842,6 +860,18 @@ impl Desktop<'_> {
     fn start(&mut self, entry: &App) -> Result<(), Error> {
         let before = self.running.len();
         let result = self.start_app(entry);
+        if let Some(channel) = self.new_picker.take() {
+            let leader = self.running.get(before).filter(|_| result.is_ok()).and_then(|process| sys::dup(*process, rights::ALL).ok());
+            match leader {
+                Some(leader) => {
+                    let _ = sys::channel_bind(channel, self.notify, 1 << PICKER_BIT);
+                    self.pickers.push(PickerClient { channel, leader, program: entry.program.clone() });
+                }
+                None => {
+                    let _ = sys::close(channel);
+                }
+            }
+        }
         for process in self.running[before.min(self.running.len())..].to_vec() {
             if let Ok(copy) = sys::dup(process, rights::ALL) {
                 self.named.push((copy, entry.program.clone()));
@@ -923,7 +953,7 @@ impl Desktop<'_> {
             break;
         }
         if entry.program == "oscar-browser-window" {
-            return self.start_browser();
+            return self.start_browser(entry.picker);
         }
         if graphics.native_agx && self.b.handles.iter().filter(|(name, _)| name == "gpu").count() != 1 {
             return Err(Error::NoResources);
@@ -1003,6 +1033,9 @@ impl Desktop<'_> {
             if let Some(driver) = self.vulkan_driver()? {
                 boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.into_raw());
             }
+        }
+        if entry.picker {
+            boot = self.picker_channel(boot)?;
         }
         let granted = format!("grant/{}/", entry.program);
         let mut used = Vec::new();
@@ -1125,7 +1158,7 @@ impl Desktop<'_> {
         self.resources.as_mut()?.memory(name).map(|(memory, _)| unsafe { OwnedHandle::from_raw(memory) })
     }
 
-    fn start_browser(&mut self) -> Result<(), Error> {
+    fn start_browser(&mut self, picker: bool) -> Result<(), Error> {
         let b = self.b;
         let fixture = match b.value("browser-page") {
             None => false, Some("fixture") => true, _ => return Err(Error::InvalidArgs),
@@ -1280,6 +1313,13 @@ impl Desktop<'_> {
         let control: OwnedHandle = unsafe { OwnedHandle::from_raw(control) };
         owners.push(unsafe { OwnedHandle::from_raw(child_control) });
         boot = boot.handle("session-control", child_control);
+        // The system picker, which its supervisor passes on: it asks for a file there, and gets only the one chosen.
+        if picker {
+            let (ours, theirs) = sys::channel_create()?;
+            owners.push(unsafe { OwnedHandle::from_raw(theirs) });
+            boot = boot.handle(oscar_file_chooser::BOOTSTRAP, theirs);
+            self.new_picker = Some(ours);
+        }
         let process = spawn::native(supervisor, "oscar-native-supervisor", boot, owners)?;
         self.managed.push((process, control.into_raw()));self.running.push(process);
         println!("launcher: started oscar-browser-window supervised");
@@ -1415,6 +1455,14 @@ impl Desktop<'_> {
             |handle| { let _ = sys::close(handle); });
         // An app whose first process has ended is over: anything it started that is still running ends with it.
         self.end_jobs(false);
+        // Its picker goes with it, and a chooser open for it closes.
+        for client in core::mem::take(&mut self.pickers) {
+            if sys::process_wait(client.leader, 0).is_ok() {
+                self.forget_picker(client);
+            } else {
+                self.pickers.push(client);
+            }
+        }
         if gpu_lost {
             self.restart_browser();
         }
@@ -1530,6 +1578,214 @@ impl Desktop<'_> {
         self.reap();
         println!("launcher: closed {program}");
         0
+    }
+
+    /// A `picker` channel for the app being started: its end goes in `boot`, this end is kept once the app runs.
+    fn picker_channel(&mut self, boot: Builder) -> Result<Builder, Error> {
+        let (ours, theirs) = sys::channel_create()?;
+        if let Some(earlier) = self.new_picker.replace(ours) {
+            let _ = sys::close(earlier);
+        }
+        Ok(boot.handle(oscar_file_chooser::BOOTSTRAP, theirs))
+    }
+
+    fn forget_picker(&mut self, client: PickerClient) {
+        if self.picking.as_ref().is_some_and(|picking| picking.channel == client.channel) {
+            let picking = self.picking.take().unwrap();
+            self.end_chooser(picking, false);
+        }
+        let _ = sys::close(client.channel);
+        let _ = sys::close(client.leader);
+    }
+
+    /// Answers the apps' `picker` requests, and the chooser's answer to the one it shows.
+    fn serve_pickers(&mut self) {
+        self.chooser_answered();
+        let mut closed = Vec::new();
+        for at in 0..self.pickers.len() {
+            loop {
+                let channel = self.pickers[at].channel;
+                let mut bytes = [0u8; 512];
+                let mut handles = [Handle(0); 2];
+                match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                    Ok((n, count)) => self.picker_request(at, &bytes[..n], &handles[..count]),
+                    Err(Error::PeerClosed) => {
+                        closed.push(at);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        for at in closed.into_iter().rev() {
+            let client = self.pickers.remove(at);
+            self.forget_picker(client);
+        }
+    }
+
+    fn picker_reply(channel: Handle, id: u64, status: i32, name: &str, file: Option<Handle>) {
+        let reply = oscar_file_chooser::Reply { id, status, name: String::from(name) };
+        let handles: Vec<Handle> = file.into_iter().collect();
+        if sys::channel_write(channel, &reply.encode(), &handles).is_err() {
+            for handle in handles {
+                let _ = sys::close(handle);
+            }
+        }
+    }
+
+    /// One request from app `at`: it starts the chooser, unless one is open already.
+    fn picker_request(&mut self, at: usize, bytes: &[u8], handles: &[Handle]) {
+        use oscar_file_chooser::{BAD_STATE, MALFORMED, Request, SAVE};
+        let channel = self.pickers[at].channel;
+        let program = self.pickers[at].program.clone();
+        let request = Request::decode(bytes);
+        let (Some(request), &[window]) = (request.clone(), handles) else {
+            for handle in handles {
+                let _ = sys::close(*handle);
+            }
+            println!("launcher: {program} sent the picker something it doesn't take");
+            Self::picker_reply(channel, request.map_or(0, |r| r.id), MALFORMED, "", None);
+            return;
+        };
+        if self.picking.is_some() {
+            let _ = sys::close(window);
+            Self::picker_reply(channel, request.id, BAD_STATE, "", None);
+            return;
+        }
+        let what = if request.op == SAVE { "save" } else { "open" };
+        match self.start_chooser(&request, window) {
+            Ok((chooser, answer)) => {
+                println!("launcher: {program} asks for a file to {what}");
+                self.picking = Some(Picking { channel, id: request.id, op: request.op, chooser, answer, program });
+            }
+            Err(status) => {
+                println!("launcher: {program} asked for a file to {what}; no chooser ({status})");
+                Self::picker_reply(channel, request.id, status, "", None);
+            }
+        }
+    }
+
+    /// Starts oscar-file-chooser in `window` over the user's files, read-only. Its process and the channel it answers on.
+    fn start_chooser(&mut self, request: &oscar_file_chooser::Request, window: Handle) -> Result<(Handle, Handle), i32> {
+        use oscar_file_chooser::{CHOOSER, SAVE, UNAVAILABLE};
+        let unavailable = |window: Handle| {
+            let _ = sys::close(window);
+            UNAVAILABLE
+        };
+        let shipped = self.shipped(CHOOSER);
+        let Some(image) = shipped.or_else(|| self.module(CHOOSER)) else { return Err(unavailable(window)) };
+        let until = Deadline::from_now(Duration::from_secs(10));
+        let files = self
+            .services
+            .as_mut()
+            .and_then(|broker| broker.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until).ok())
+            .and_then(|connection| Directory::new(connection.endpoint).ok())
+            .and_then(|mut root| root.open_directory_endpoint("", false, until).ok());
+        let Some(files) = files else {
+            if let Some(memory) = shipped {
+                let _ = sys::close(memory);
+            }
+            return Err(unavailable(window));
+        };
+        let (answer, theirs) = match sys::channel_create() {
+            Ok(pair) => pair,
+            Err(_) => return Err(unavailable(window)),
+        };
+        let (width, height) = self.fit(CHOOSER_SIZE);
+        let mut boot = Builder::default()
+            .handle("window", window)
+            .handle("files", files.into_raw())
+            .handle("answer", theirs)
+            .value("mode", if request.op == SAVE { "save" } else { "open" })
+            .value("extensions", &request.extensions.join(","))
+            .value("name", &request.name)
+            .value("width", &format!("{width}"))
+            .value("height", &format!("{height}"));
+        if let Some(locale) = self.b.value("locale") {
+            boot = boot.value("locale", locale);
+        }
+        // Its fonts, as the apps get theirs; or the launcher's own pack.
+        let resources = self.services.as_mut().and_then(|broker| view(broker, RESOURCES.1, RESOURCES.2, until));
+        match resources {
+            Some(view) => boot = boot.handle(RESOURCES.0, view.into_raw()),
+            None => {
+                if let Some(pack) = self.b.handle("fonts-pack").and_then(|pack| sys::dup(pack, rights::READ | rights::MAP | rights::TRANSFER).ok()) {
+                    boot = boot.handle("fonts-pack", pack);
+                }
+            }
+        }
+        let started = bootstrap::spawn(image, CHOOSER, boot, u64::MAX);
+        if let Some(memory) = shipped {
+            let _ = sys::close(memory);
+        }
+        match started {
+            Ok(process) => {
+                let _ = sys::channel_bind(answer, self.notify, 1 << PICKER_BIT);
+                Ok((process, answer))
+            }
+            Err(error) => {
+                println!("launcher: {CHOOSER}: {error:?}");
+                let _ = sys::close(answer);
+                Err(UNAVAILABLE)
+            }
+        }
+    }
+
+    /// The chooser's answer, if it has given one or ended: the app gets the file chosen, opened here, or a cancel.
+    fn chooser_answered(&mut self) {
+        use oscar_file_chooser::{Answer, CANCELED, MAX_PATH, OK};
+        let Some(picking) = &self.picking else { return };
+        let mut bytes = [0u8; 8 + MAX_PATH];
+        let answer = match sys::channel_read(picking.answer, &mut bytes, &mut [], 0) {
+            Ok((n, _)) => Answer::decode(&bytes[..n]),
+            Err(Error::PeerClosed) => None,
+            // Ended without a word: as if canceled.
+            Err(_) if sys::process_wait(picking.chooser, 0).is_ok() => None,
+            Err(_) => return,
+        };
+        let picking = self.picking.take().unwrap();
+        let picked = match answer {
+            Some(Answer { status: OK, path }) => self.open_picked(&path, picking.op).map(|file| (path, file)),
+            _ => None,
+        };
+        match picked {
+            Some((path, file)) => {
+                println!("launcher: {} was given the file it asked for", picking.program);
+                Self::picker_reply(picking.channel, picking.id, OK, oscar_file_chooser::leaf(&path), Some(file.into_raw()));
+            }
+            None => {
+                println!("launcher: {}'s file request ended with no file", picking.program);
+                Self::picker_reply(picking.channel, picking.id, CANCELED, "", None);
+            }
+        }
+        self.end_chooser(picking, true);
+    }
+
+    /// The file at `path` in the user's files, open as an app with `files` reach would open it: for reading, or for
+    /// SAVE written from empty. None for a path the picker can't give, or one that won't open.
+    fn open_picked(&mut self, path: &str, op: u32) -> Option<OwnedHandle> {
+        use dross_rt::protocol::filesystem::open_flags::{CREATE, READ, TRUNCATE, WRITE};
+        if !oscar_file_chooser::chosen(path) {
+            return None;
+        }
+        let flags = if op == oscar_file_chooser::SAVE { READ | WRITE | CREATE | TRUNCATE } else { READ };
+        let until = Deadline::from_now(Duration::from_secs(10));
+        let connection = self.services.as_mut()?.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until).ok()?;
+        let file = Directory::new(connection.endpoint)
+            .and_then(|mut root| root.open(path, flags, until))
+            .inspect_err(|error| println!("launcher: the picked file didn't open: {error:?}"))
+            .ok()?;
+        file.duplicate_endpoint().ok()
+    }
+
+    /// Lets the chooser go: it has answered (`answered`) and ends by itself, or is ended now.
+    fn end_chooser(&mut self, picking: Picking, answered: bool) {
+        let _ = sys::close(picking.answer);
+        if !answered || sys::process_wait(picking.chooser, sys::after_ms(2000)).is_err() {
+            let _ = sys::process_terminate(picking.chooser, -9);
+            let _ = sys::process_wait(picking.chooser, sys::after_ms(2000));
+        }
+        let _ = sys::close(picking.chooser);
     }
 
     fn programs(&self) -> Vec<Program> {
@@ -1778,6 +2034,23 @@ impl Desktop<'_> {
     }
 }
 
+/// A running app's `picker` channel (oscar_file_chooser), and its first process, whose end ends it.
+struct PickerClient {
+    channel: Handle,
+    leader: Handle,
+    program: String,
+}
+
+/// The request the chooser is showing: whose, and the chooser's process and answer channel.
+struct Picking {
+    channel: Handle,
+    id: u64,
+    op: u32,
+    chooser: Handle,
+    answer: Handle,
+    program: String,
+}
+
 /// A started process and the account it is charged to: its job (see the launcher's `jobs`).
 struct Job {
     leader: Handle,
@@ -1915,6 +2188,10 @@ fn main(bootstrap: Handle) -> i32 {
         audio_views: b.handle("audio").and_then(|factory| {
             audiod::playback::Views::start(factory).inspect_err(|error| println!("launcher: no audio views: {error:?}")).ok()
         }),
+        notify,
+        pickers: Vec::new(),
+        new_picker: None,
+        picking: None,
     };
     desktop.refresh();
     desktop.publish();
@@ -1939,6 +2216,7 @@ fn main(bootstrap: Handle) -> i32 {
         }
         desktop.reap();
         desktop.shell_grants(notify);
+        desktop.serve_pickers();
         // The disk may have come up since, or a program been shipped to it: Home shows it within a few seconds,
         // with no search opened first.
         if sys::clock() >= next_look {

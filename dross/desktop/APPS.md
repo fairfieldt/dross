@@ -51,6 +51,10 @@ The data goes in the same way everywhere:
 
 A launcher entry reaches its folder as `folder:NAME` (task #2056's launcher): that folder alone, created if missing.
 
+An app that needs one file the user chooses, and nothing else of theirs, reaches `picker` (the browser does). It asks the
+launcher, which shows the file chooser (`desktop/file-chooser`) over the user's files in a window over the app's, and
+gives the app that one file, open for reading, or for writing when saving. The app sees no folder and no path.
+
 Files every app shares read-only come from the resource service, `oscar-resourced`, which init runs on every platform:
 the fonts, the one bundle of CA roots (`resources/ca/roots.pem`, Mozilla's, refreshed with `resources/ca/update.py`) and
 Scrawl's word list. An app reaches it as `resources`; each file is one read-only memory, so every app maps the same
@@ -120,6 +124,7 @@ root and Linux programs, the browser and Python are on its disk (the catalog's `
 | Browser (`oscar-browser-window`) | native | native | no | native | no | native | native |
 | Tray (`oscar-tray`) | native | native | no | native | native | native | no |
 | Resource service (`oscar-resourced`) | native | native | native | native | native | native | native |
+| File chooser (`oscar-file-chooser`) | native | native | native | native | native | native | native |
 | Settings service (`oscar-settingsd`) | native | native | no | native | native | native | native |
 
 ## Before the catalog
