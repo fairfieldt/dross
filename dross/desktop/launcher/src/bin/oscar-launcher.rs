@@ -304,9 +304,9 @@ const ENTRIES: &[Entry] = &[
         folder: None,
     },
 ];
-/// The status a supervised app's supervisor ends with when the app lost its GPU and kept what it had open
-/// (oscar_native_supervisor::GPU_LOST): the launcher starts the app again.
-const GPU_LOST: i64 = 75;
+/// The status a supervised app's supervisor ends with when the app lost its GPU or died of a fault
+/// (oscar_native_supervisor::START_AGAIN): the launcher starts the app again, and it opens what it kept.
+const START_AGAIN: i64 = 75;
 
 /// A program that can be started, from either list.
 #[derive(Clone)]
@@ -1372,8 +1372,8 @@ impl Desktop<'_> {
                     let pid = sys::process_info(process).map(|info| info.pid).unwrap_or(0);
                     let name = names.iter().find(|(p, _)| *p == pid).map_or("a program", |(_, name)| name.as_str());
                     println!("launcher: {name} (pid {pid}) ended with status {status}");
-                    // Its supervisor passes on that it lost its GPU and kept its tabs (oscar_native_supervisor::GPU_LOST).
-                    gpu_lost |= name == "oscar-browser-window" && status == GPU_LOST;
+                    // Its supervisor says it lost its GPU or died of a fault (oscar_native_supervisor::START_AGAIN).
+                    gpu_lost |= name == "oscar-browser-window" && status == START_AGAIN;
                 }
                 Some(status)
             },
@@ -1392,13 +1392,13 @@ impl Desktop<'_> {
         });
     }
 
-    /// Starts the browser again after it lost its GPU (its owner restarted or failed): on a fresh connection from the
-    /// GPU's factory, it opens the tabs it kept. Not twice within 10 s, so a GPU that keeps failing doesn't keep it
-    /// starting; the next open does.
+    /// Starts the browser again after it lost its GPU (its owner restarted or failed) or died of a fault: on a fresh
+    /// connection from the GPU's factory, it opens the tabs it kept. Not twice within 10 s, so a GPU that keeps failing
+    /// doesn't keep it starting; the next open does.
     fn restart_browser(&mut self) {
         let now = sys::clock();
         if self.browser_gpu_restart.is_some_and(|then| now.saturating_sub(then) < 10_000_000_000) {
-            println!("launcher: the browser lost its GPU again within 10 s; not starting it again");
+            println!("launcher: the browser ended again within 10 s; not starting it again");
             return;
         }
         self.browser_gpu_restart = Some(now);
@@ -1406,7 +1406,7 @@ impl Desktop<'_> {
             return;
         };
         self.open_argument = None;
-        println!("launcher: the browser lost its GPU; starting it again");
+        println!("launcher: the browser lost its GPU or failed; starting it again");
         if let Err(error) = self.start(&entry) {
             println!("launcher: the browser didn't start again: {error:?}");
         }

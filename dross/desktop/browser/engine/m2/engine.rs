@@ -70,6 +70,7 @@ impl Worker {
                     snapshots: Vec::new(),
                     command_sequence: 0,
                     timings: Timings::default(),
+                    kept: crate::session::Keeper::default(),
                 };
                 let result = engine.run(&reader, &waker, &stop);
                 // A GPU lost under the browser (its owner restarted) can't be drained or released, so there is no
@@ -80,6 +81,12 @@ impl Worker {
                     crate::session::save(&urls);
                     println!("browser: GPU lost; keeping {} tabs and exiting to start again", urls.len());
                     std::process::exit(crate::session::GPU_LOST);
+                }
+                // Closed: nothing to open again.
+                crate::session::clear();
+                if engine.tabs.gpu_lost() {
+                    println!("browser: closed with its GPU lost; nothing to tear down");
+                    std::process::exit(0);
                 }
                 // Each shutdown step is logged, so a close that hangs shows where.
                 let stopping = Instant::now();
@@ -192,6 +199,8 @@ struct Engine<'a> {
     snapshots: Vec<EngineTab>,
     command_sequence: u64,
     timings: Timings,
+    /// The tabs, kept in the profile as they change, to open again if the browser ends without being closed.
+    kept: crate::session::Keeper,
 }
 
 impl Engine<'_> {
@@ -546,6 +555,9 @@ impl Engine<'_> {
             self.updates()?;
             self.timings.updates.record(started.elapsed());
             self.paint()?;
+            if self.kept.due() {
+                self.kept.keep(self.tabs.urls());
+            }
             waker.0.wait(Duration::from_millis(8));
         }
     }

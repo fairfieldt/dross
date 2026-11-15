@@ -1,8 +1,11 @@
-//! The tabs a browser that lost its GPU opens again. When the GPU's owner restarts or fails under the browser
-//! (apple-agxd RESTART.md), its contexts can't be made current again; the browser keeps its tabs' addresses in its
-//! profile and exits with GPU_LOST, and the launcher starts it again on a fresh GPU connection, which opens them.
+//! The tabs a browser that ended without being closed opens again. The browser keeps its tabs' addresses in its
+//! profile as they change, and removes them when it is closed. When the GPU's owner restarts or fails under it
+//! (apple-agxd RESTART.md), it exits with GPU_LOST; when the driver faults on the lost GPU, its supervisor says so
+//! (oscar_native_supervisor::START_AGAIN). Either way the launcher starts it again on a fresh GPU connection, and
+//! it opens the kept tabs.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use url::Url;
 
@@ -23,7 +26,39 @@ pub fn save(urls: &[String]) {
     }
 }
 
-/// The tabs a GPU loss kept, once: the file goes when read.
+/// Keeps the tabs whenever they change, at most once a second.
+#[derive(Default)]
+pub struct Keeper {
+    kept: Vec<String>,
+    looked: Option<Instant>,
+}
+
+impl Keeper {
+    /// Whether it is time to look at the tabs again.
+    pub fn due(&mut self) -> bool {
+        if self.looked.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return false;
+        }
+        self.looked = Some(Instant::now());
+        true
+    }
+
+    pub fn keep(&mut self, urls: Vec<String>) {
+        if urls != self.kept {
+            save(&urls);
+            self.kept = urls;
+        }
+    }
+}
+
+/// A closed browser keeps nothing to open again.
+pub fn clear() {
+    if dross_host::has_files() {
+        let _ = std::fs::remove_file(FILE);
+    }
+}
+
+/// The tabs kept, once: the file goes when read.
 pub fn take() -> Vec<Url> {
     if !dross_host::has_files() || !Path::new(FILE).exists() {
         return Vec::new();
