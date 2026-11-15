@@ -203,7 +203,9 @@ struct Opened {
 impl Opened {
     fn new() -> Self {
         let mut ui = window(300, 340);
-        let mut panel = WifiPanel::build(&mut ui, capability::ALL);
+        let root = ui.root();
+
+        let mut panel = WifiPanel::build(&mut ui, root, capability::ALL);
         let mut service = Service::new();
         panel.refresh(&mut ui, &mut service, SECOND);
         ui.frame().unwrap();
@@ -372,7 +374,9 @@ fn wifi_switch_turns_the_radio_off_and_on() {
 #[test]
 fn wifi_panel_without_a_radio_switch_or_a_service() {
     let mut ui = window(300, 340);
-    let mut panel = WifiPanel::build(&mut ui, capability::SCAN | capability::JOIN | capability::DISCONNECT);
+    let root = ui.root();
+
+    let mut panel = WifiPanel::build(&mut ui, root, capability::SCAN | capability::JOIN | capability::DISCONNECT);
     let mut service = Service::new();
     panel.refresh(&mut ui, &mut service, SECOND);
     panel.refresh(&mut ui, &mut service, 2 * SECOND);
@@ -448,7 +452,9 @@ fn settings_keep_what_they_do_not_know_and_refuse_a_zone_that_is_not_one() {
 #[test]
 fn zone_panel_starts_on_the_zone_in_use_and_sets_the_one_chosen() {
     let mut ui = window(280, 360);
-    let mut panel = ZonePanel::build(&mut ui, "America/Los_Angeles");
+    let root = ui.root();
+
+    let mut panel = ZonePanel::build(&mut ui, root, "America/Los_Angeles");
     ui.frame().unwrap();
     let list = described(&mut ui).into_iter().find(|i| i.role == Role::List && i.name == "Time zones").unwrap();
     assert!(list.items.len() > 400);
@@ -519,7 +525,9 @@ fn volume_icon_and_panel() {
     assert_eq!(at(60, true), at(0, false), "muted and zero are both silence");
     assert_ne!(at(60, true), at(60, false));
     let mut ui = window(240, 84);
-    let mut panel = VolumePanel::build(&mut ui, Volume { level: 50, muted: false });
+    let root = ui.root();
+
+    let mut panel = VolumePanel::build(&mut ui, root, Volume { level: 50, muted: false });
     ui.frame().unwrap();
     let find = |ui: &mut Ui<Headless>, role, name: &str| described(ui).into_iter().find(|i| i.role == role && i.name == name).unwrap();
     let settle = |ui: &mut Ui<Headless>, panel: &mut VolumePanel| loop {

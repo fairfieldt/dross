@@ -451,8 +451,10 @@ impl Tray {
         }
         let opened = match icon {
             WIFI_ICON => self.services.wifi.as_ref().map(|wifi| wifi.operations).and_then(|operations| {
-                let mut ui = self.window(WIFI_SIZE, m::wifi_title()).ok()?;
-                let panel = WifiPanel::build(&mut ui, operations);
+                let mut ui = self.window(WIFI_SIZE, oscar_panels::m::wifi_title()).ok()?;
+                let root = ui.root();
+
+                let panel = WifiPanel::build(&mut ui, root, operations);
                 Some(Open { icon, ui, panel: Panel::Wifi(panel) })
             }),
             BATTERY_ICON => self.battery.and_then(|_| {
@@ -462,14 +464,18 @@ impl Tray {
             }),
             CLOCK_PRESS => {
                 let current = self.settings.timezone.clone().unwrap_or_else(|| String::from(timezone::DEFAULT));
-                self.window(ZONE_SIZE, m::zone_title()).ok().map(|mut ui| {
-                    let panel = ZonePanel::build(&mut ui, &current);
+                self.window(ZONE_SIZE, oscar_panels::m::zone_title()).ok().map(|mut ui| {
+                    let root = ui.root();
+
+                    let panel = ZonePanel::build(&mut ui, root, &current);
                     Open { icon, ui, panel: Panel::Zone(panel) }
                 })
             }
             VOLUME_ICON => self.volume.and_then(|volume| {
-                let mut ui = self.window(VOLUME_SIZE, m::volume_title()).ok()?;
-                let panel = VolumePanel::build(&mut ui, volume);
+                let mut ui = self.window(VOLUME_SIZE, oscar_panels::m::volume_title()).ok()?;
+                let root = ui.root();
+
+                let panel = VolumePanel::build(&mut ui, root, volume);
                 Some(Open { icon, ui, panel: Panel::Volume(panel) })
             }),
             WIRED_ICON => self.wired.and_then(|_| {

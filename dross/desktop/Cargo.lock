@@ -1737,6 +1737,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-panels"
+version = "0.1.0"
+dependencies = [
+ "audiod",
+ "oscar-desktop",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-ui",
+ "oscar-wifi-control",
+]
+
+[[package]]
 name = "oscar-quake"
 version = "0.1.0"
 dependencies = [
@@ -1946,6 +1958,7 @@ dependencies = [
  "oscar-desktop",
  "oscar-intl",
  "oscar-msgc",
+ "oscar-panels",
  "oscar-text",
  "oscar-text-native",
  "oscar-ui",

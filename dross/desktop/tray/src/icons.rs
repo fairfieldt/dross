@@ -199,17 +199,3 @@ pub fn microphone() -> Pixels {
     layer(&mut pixels, &live, LOW);
     pixels
 }
-
-/// The bars alone, for a row of the network list.
-pub fn bars(count: u8) -> [u16; 16] {
-    let mut rows = [0; 16];
-    for bar in 0..(count.min(4) as usize) {
-        let height = 4 + bar * 3;
-        rect(&mut rows, 1 + bar * 4, 14 - height, 3, height);
-    }
-    rows
-}
-/// All four bars, drawn dim under `bars`.
-pub fn bars_room() -> [u16; 16] {
-    bars(4)
-}

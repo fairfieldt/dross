@@ -14,6 +14,7 @@ oscar-ui = { path = "../ui" }
 oscar-intl = { path = "../intl" }
 oscar-text = { path = "../text" }
 oscar-desktop = { path = "../core" }
+oscar-panels = { path = "../panels" }
 oscar-wifi-control = { path = "../../user/wifi-control" }
 powerd = { path = "../../user/powerd", default-features = false }
 audiod = { path = "../../user/audiod" }
