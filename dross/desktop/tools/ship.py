@@ -117,6 +117,8 @@ DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': de
 # in dross/) don't build them: the manifest, extra arguments and, if not NAME, the package and the binary.
 SERVICES = {
     'virtiod': (dross / 'Cargo.toml', ('--features', 'native')),
+    # The data disk's server (the one desktop graph's `service fsd`): a stop hands its open files to the new build.
+    'fsd': (dross / 'Cargo.toml', ()),
     'apple-pinctrl': (dross / 'user/apple-pinctrl/Cargo.toml', ('--features', 'native')),
     'apple-audio': (dross / 'Cargo.toml', ('--features', 'native,feedback-native')),
     'oscar-tray': (desktop / 'Cargo.toml', ('--features', 'native')),

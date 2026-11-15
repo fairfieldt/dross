@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT / 'aarch64'))
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import guest  # noqa: E402
 import desktop_graph  # noqa: E402
+import ship  # noqa: E402
 
 SBIN = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
 UUID = '0f5ca7d1-5c00-4d15-8000-70686f6e6521'
@@ -90,6 +91,10 @@ wait $M; say "mapper exit=$?"
 /usr/bin/restart-check verify /disk/home/t {RECORDS} /disk/home/t/mapped {ROUNDS}; say "verify exit=$?"
 initctl restart fsd; say "last restart exit=$?"
 /usr/bin/restart-check verify /disk/home/t {RECORDS} /disk/home/t/mapped {ROUNDS}; say "verify after restart exit=$?"
+# As tools/ship.py --restart fsd does: the build to /tmp/services/fsd, then initctl restart.
+mkdir -p /tmp/services && cat /ship/fsd > /tmp/services/.fsd.new && chmod 755 /tmp/services/.fsd.new && mv /tmp/services/.fsd.new /tmp/services/fsd
+initctl restart fsd; say "shipped restart exit=$?"
+/usr/bin/restart-check verify /disk/home/t {RECORDS} /disk/home/t/mapped {ROUNDS}; say "verify after shipping exit=$?"
 say "kernel.log has $(grep -c . /disk/log/kernel.log) lines"
 grep -c "logd: kernel.log" /disk/log/kernel.log >/dev/null
 initctl list
@@ -144,7 +149,9 @@ def run(case, work):
         subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(source), '-o', str(work / name)], env=env, check=True)
     with tarfile.open(rootfs, 'a', format=tarfile.USTAR_FORMAT) as archive:
         script = (PHONE if case == 'phone' else WIRED).encode()
-        for name, data in [('fsd-restart-test.sh', script), ('usr/bin/restart-check', (work / 'restart-check').read_bytes()),
+        # The build ship.py --restart fsd sends (built_service: compacted for this machine's loader).
+        shipped = ship.built_service('fsd', 'aarch64')
+        for name, data in [('fsd-restart-test.sh', script), ('ship/fsd', shipped), ('usr/bin/restart-check', (work / 'restart-check').read_bytes()),
                            ('usr/bin/logd', (work / 'logd').read_bytes())]:
             entry = tarfile.TarInfo(name)
             entry.mode, entry.size = 0o755, len(data)
@@ -182,7 +189,8 @@ def run(case, work):
         if log.count('without the last one\'s handoff') < kills:
             failures.append('the Unix server did not settle after every kill')
         for marker in ['fsd-restart-test: writer exit=0', 'fsd-restart-test: mapper exit=0', 'fsd-restart-test: verify exit=0',
-                       'fsd-restart-test: verify after restart exit=0', f'restart-check: writer done {RECORDS}',
+                       'fsd-restart-test: verify after restart exit=0', 'fsd-restart-test: shipped restart exit=0',
+                       'fsd-restart-test: verify after shipping exit=0', ', shipped', f'restart-check: writer done {RECORDS}',
                        f'restart-check: mapper done {ROUNDS}']:
             need(marker)
         if 'BAD' in ''.join(line for line in log.splitlines() if 'restart-check: round' in line):
