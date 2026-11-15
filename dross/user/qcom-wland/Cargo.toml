@@ -11,6 +11,7 @@ dross-abi = { path = "../../abi" }
 oscar-wifi-control = { path = "../wifi-control" }
 oscar-ethernet = { path = "../../unix/ethernet" }
 wcn3990 = { path = "../../../driver/wcn3990" }
+qcom-ipc = { path = "../../../driver/qcom-ipc" }
 wifi-supplicant = { path = "../../../driver/supplicant" }
 
 [features]

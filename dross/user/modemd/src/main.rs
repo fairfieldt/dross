@@ -6,7 +6,7 @@
 //! channel to the QRTR endpoint (`qcom_ipc::client`). `%backend=fake` serves the scripted fake instead, needing
 //! only `services`, so the GPS app runs where there is no modem.
 //!
-//! The modem starts the first time a location client asks. On `service/stop` a running modem is handed to the next
+//! The modem starts the first time a location client asks, or at once with `%modem-start=boot` (for Wi-Fi). On `service/stop` a running modem is handed to the next
 //! run (src/handoff.rs): the session, the SMEM windows, the link's state. A crash is a stop without a handoff: the
 //! modem is then lost until the device restarts, as TrustZone's assignments can't be taken back.
 #![no_std]
@@ -69,6 +69,11 @@ fn main(handle: Handle) -> i32 {
         (Some(_), None) => Modem::new(None),
     };
     let mut controller = Controller::new(modem);
+    // `%modem-start=boot`: the modem at once rather than at the first location client, for a QRTR client (Wi-Fi's
+    // WLFW). A run that took over a running modem has nothing to start.
+    if boot.value("modem-start") == Some("boot") {
+        controller.backend().power_on(sys::clock());
+    }
     // The QRTR endpoint's one client channel, if init gave one. Its first message is HELLO with this run's
     // generation, so a client that held ports knows they are gone.
     let qrtr = boot.handle("qrtr");

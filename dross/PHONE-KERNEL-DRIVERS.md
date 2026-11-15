@@ -55,9 +55,25 @@ Wi-Fi memory assignment and rails.
   `modem-files` (phone-modemd now; ufsd after 4.2): MBA, bundle and wlanmdsp sealed as before, the NV images
   published unsealed (`NvSnapshot::publish`).
 - **d. Deletions.** Done: `MODEM_SERVE` and `QRTR_OPEN/SEND/RECV` (132-135, retired), `qcom_modem_serve.rs`, the
-  probe guard's modem-serve session (`dross,modem-session-ms`). Left until 5.4 replaces the test images' Wi-Fi gate
-  (dwc3d, `ufsd::rfsa`): `MSS_START`, `WLFW_DISCOVER`, `WLAN_START`, `MEM_SEAL_FIRMWARE` (the files provider still
-  seals with it), `RMTFS_PUBLISHER_BIND/BACKING_SEAL`, and the kernel session, WLFW and RMTFS code behind them.
+  probe guard's modem-serve session (`dross,modem-session-ms`). With 5.4 (phone/wifi-wlfw): `MSS_START`,
+  `WLFW_DISCOVER`, `WLAN_START`, `RMTFS_PUBLISHER_BIND/BACKING_SEAL` (126, 127, 131, 153, 154 retired), the kernel
+  session, WLFW and RMTFS code behind them, and the test images' Wi-Fi gate (dwc3d, `ufsd::rfsa`). `MEM_SEAL_FIRMWARE`
+  stays (the files provider seals with it). Still dead in the kernel: the probe watchdog's MSS/WLFW/RMTFS/WLAN
+  windows and `qcom_mss_smem`'s GLINK/SMP2P.
+
+## 5.4 Wi-Fi (done in code, not yet run on a phone)
+
+- **Kernel:** WLAN's `SecureFirmware` resource (base `WLAN`): `WLAN_POWER` (the rails and reference clock, under the
+  modem's lease) and `WLAN_ASSIGN` (one WLFW MSA subregion, through the modem's assignment ledger), both on the
+  modem's session (`qcom_wlan.rs`); the WLAN block, its twelve CE interrupts and the stream-0x40 SMMU group, mapped
+  and made only once the rails are on.
+- **User space:** `user/qcom-wland`, a `service`: WLFW (`wcn3990::handshake`) as a client of modemd's QRTR endpoint
+  (`wlanqrtr`), then the copy engines and station (`wcn3990::radio`, `station`), the shared supplicant
+  (`driver/supplicant`), `wifi/control` with networks in fsd's private `wifi` store, OETH to netd (DHCP is netd's),
+  and a handoff of the running copy engines on stop. modemd starts the modem at boot (`%modem-start=boot`).
+- **Proof (to run):** `shell_image.py --wifi-check read` then `soak` (wifi-control-check and HTTPS downloads, as
+  hallow's), after saving a network with `desktop/tools/wifi-test-network.py`; `ship.py --restart qcom-wland` while
+  joined.
 - **Proof (to run):** RAM-boot the shell image; a GPS fix through `location/control`; `ship.py --restart modemd`
   during and after a session, with the modem still answering (its SMP2P bits, a second GPS session).
 

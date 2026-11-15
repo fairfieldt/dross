@@ -1,11 +1,14 @@
-//! qcom-wland: the phones' Wi-Fi owner, an init `service`. It waits until WLFW has WLAN in mission mode (the modem's
-//! start-up, phone-modemd), then runs WCN3990's copy engines and the station (`wcn3990::radio`), serves `wifi/control`
-//! on the broker, keeps saved networks in fsd's private `wifi` store and carries frames to netd on OETH.
+//! qcom-wland: the phones' Wi-Fi owner, an init `service`. It brings WLAN to mission mode over WLFW (`wlfw.rs`, a
+//! client of the modem service's QRTR endpoint), then runs WCN3990's copy engines and the station (`wcn3990::radio`),
+//! serves `wifi/control` on the broker, keeps saved networks in fsd's private `wifi` store and carries frames to netd
+//! on OETH.
 //!
-//! Bootstrap: `resource/qcom-wlan-regs` with `%regs-base`/`%regs-size`, `resource/qcom-wlan-irq` with `%irq` (the first
-//! of twelve CE interrupts), `resource/qcom-wlan-dma` with `%dma-group` (qcom.rs grants them); `ethernet` (netd's
-//! OETH), `services` (broker admin, for wifi/control), `store` (a broker view with `wifi:files`), and init's
-//! `service/stop` and `service/handoff`. Any of the last four may be missing; Wi-Fi then lacks that part only.
+//! Bootstrap: `resource/qcom-wlan-firmware` (WLAN's rails and MSA assignment), `resource/qcom-wlan-regs` with
+//! `%regs-base`, `resource/qcom-wlan-irq` with `%irq` (the first of twelve CE interrupts), `resource/qcom-wlan-dma`
+//! with `%dma-group` (qcom.rs grants them); `qrtr` (modemd's endpoint) and `board-data` (the bdwlan bundle);
+//! `ethernet` (netd's OETH), `services` (broker admin, for wifi/control), `store` (a broker view with `wifi:files`),
+//! and init's `service/stop` and `service/handoff`. Any of the last four may be missing; Wi-Fi then lacks that part
+//! only.
 //!
 //! The copy engines can't be stopped once WMI is up, so a stop leaves the network and hands the next run the DMA
 //! domain, every buffer and the radio's state (DRIVER-RESTART.md, section 2); the next run carries on without
@@ -32,13 +35,17 @@ mod native {
         sys,
     };
     use oscar_ethernet::{Info, Link as OLink, Packet, decode, encode};
+    use dross_abi::secure_firmware as sf;
     use oscar_wifi_control::{
         owner::{self, Store},
         server::Server,
         service::{Authority, Controller},
         wire::Request,
     };
-    use qcom_wland::backend::{Wlan, target};
+    use qcom_wland::{
+        backend::{Wlan, target},
+        wlfw::{self, Platform, Wlfw},
+    };
     use wcn3990::{
         copy_engine::{Arena, Registers},
         radio::{self, Dma, Radio},
@@ -47,8 +54,6 @@ mod native {
 
     /// Longest wait between rounds: bounds the control service's latency, which is polled.
     const ROUND_NS: u64 = 50_000_000;
-    /// Between tries to map the WLAN block while WLFW starts.
-    const MISSION_NS: u64 = 1_000_000_000;
     /// Between automatic join attempts while disconnected.
     const RETRY_NS: u64 = 10_000_000_000;
     /// How long a stop waits for the network to be left before handing over.
@@ -131,6 +136,102 @@ mod native {
             };
             self.made.push((buffer.mem, buffer.iova, buffer.len));
             Ok(Buffer(buffer.view()))
+        }
+    }
+
+    /// What WLFW needs of the kernel and the image (wlfw::Platform).
+    struct Kernel {
+        firmware: Handle,
+        board: Option<wcn3990::board_data::BoardData<Bundle>>,
+    }
+    /// The image's bdwlan bundle, mapped read-only.
+    struct Bundle(&'static [u8]);
+    // SAFETY: a boot module: immutable, mapped read-only for the life of the process.
+    unsafe impl wcn3990::wlan_asset::ImmutableSource for Bundle {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read(&self, offset: u64, bytes: &mut [u8]) -> wcn3990::Result<()> {
+            let at = usize::try_from(offset).map_err(|_| wcn3990::Error::Range)?;
+            bytes.copy_from_slice(self.0.get(at..at + bytes.len()).ok_or(wcn3990::Error::Range)?);
+            Ok(())
+        }
+    }
+    impl Platform for Kernel {
+        fn assign(&mut self, region: wcn3990::wlfw::MsaRegion) -> bool {
+            let secure = u64::from(region.secure);
+            sys::secure_firmware(self.firmware, sf::WLAN_ASSIGN, region.base, u64::from(region.size), secure, 0)
+                .inspect_err(|e| println!("qcom-wland: MSA {:#x}+{:#x} refused {e:?}", region.base, region.size))
+                .is_ok()
+        }
+        fn power(&mut self) -> bool {
+            sys::secure_firmware(self.firmware, sf::WLAN_POWER, 0, 0, 0, 0)
+                .inspect_err(|e| println!("qcom-wland: WLAN rails refused {e:?}"))
+                .is_ok()
+        }
+        fn board(&mut self, id: u32) -> Option<Vec<u8>> {
+            self.board.as_ref()?.select(id).ok()
+        }
+    }
+    fn board_data(boot: &Bootstrap) -> Option<wcn3990::board_data::BoardData<Bundle>> {
+        let module = boot.handle("board-data")?;
+        let bytes = sys::mem_size(module).ok()?;
+        let at = sys::vm_map(module, 0, bytes, 0, vm::READ).ok()?;
+        // SAFETY: the mapping above, read-only and never unmapped.
+        let slice = unsafe { core::slice::from_raw_parts(at as *const u8, bytes as usize) };
+        wcn3990::board_data::BoardData::verify(Bundle(slice))
+            .inspect_err(|e| println!("qcom-wland: board data refused {e:?}"))
+            .ok()
+    }
+
+    /// WLFW to mission mode over modemd's endpoint, answering wifi/control (Unavailable) meanwhile. True once WLAN is
+    /// in mission mode; false on a stop (the caller exits), or keeps serving if WLFW can't start this boot.
+    fn mission(boot: &Bootstrap, service: &Service, server: &mut Option<Server>, controller: &mut Controller<Wlan<Mmio, &'static mut Space>>) -> bool {
+        let (Some(channel), Some(firmware)) = (boot.handle("qrtr"), boot.handle("resource/qcom-wlan-firmware")) else {
+            println!("qcom-wland: no QRTR endpoint or WLAN firmware grant; no Wi-Fi");
+            return idle(service, server, controller);
+        };
+        let mut kernel = Kernel { firmware, board: board_data(boot) };
+        let mut wlfw = Wlfw::default();
+        let mut message = alloc::vec![0u8; wlfw::MESSAGE_MAX];
+        loop {
+            let now = sys::clock();
+            while let Ok((n, _)) = sys::channel_read(channel, &mut message, &mut [], 0) {
+                wlfw.message(&message[..n], now);
+            }
+            wlfw.poll(&mut kernel, now);
+            while let Some(out) = wlfw.take() {
+                let _ = sys::channel_write(channel, &out, &[]);
+            }
+            for line in wlfw.log.drain(..) {
+                println!("qcom-wland: {line}");
+            }
+            if wlfw.ready() {
+                return true;
+            }
+            if wlfw.failed() {
+                println!("qcom-wland: WLAN didn't reach mission mode; no Wi-Fi until restart");
+                return idle(service, server, controller);
+            }
+            if let Some(server) = server.as_mut() {
+                server.poll(controller);
+            }
+            if service.stop_requested() {
+                return false;
+            }
+            dross_rt::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// No Wi-Fi this run: answer wifi/control (Unavailable) until a stop.
+    fn idle(service: &Service, server: &mut Option<Server>, controller: &mut Controller<Wlan<Mmio, &'static mut Space>>) -> bool {
+        loop {
+            if service.stop_requested() {
+                return false;
+            }
+            if let Some(server) = server.as_mut() {
+                server.poll(controller);
+            }
+            dross_rt::thread::sleep(Duration::from_nanos(ROUND_NS * 4));
         }
     }
 
@@ -226,38 +327,19 @@ mod native {
                 saved = Some(words);
             }
             None => {
-                // Made once mission mode is on (the kernel refuses the domain before).
-                space = alloc::boxed::Box::leak(alloc::boxed::Box::new(Space {
-                    space: loop {
-                        if service.stop_requested() {
-                            return 0;
-                        }
-                        match DmaSpace::platform(dma, group, 4096) {
-                            Ok(space) => break space,
-                            Err(dross_rt::Error::ShouldWait) => {
-                                if let Some(server) = server.as_mut() {
-                                    server.poll(&mut controller);
-                                }
-                                dross_rt::thread::sleep(Duration::from_nanos(MISSION_NS));
-                            }
-                            Err(e) => {
-                                println!("qcom-wland: WLAN DMA domain refused {e:?}; no Wi-Fi");
-                                // Keep answering: the control API says Unavailable rather than vanishing.
-                                loop {
-                                    if service.stop_requested() {
-                                        return 0;
-                                    }
-                                    if let Some(server) = server.as_mut() {
-                                        server.poll(&mut controller);
-                                    }
-                                    dross_rt::thread::sleep(Duration::from_nanos(ROUND_NS * 4));
-                                }
-                            }
-                        }
-                    },
-                    made: Vec::new(),
-                    replay: VecDeque::new(),
-                }));
+                // WLFW first: the kernel refuses the domain and the block until WLAN's rails are on.
+                if !mission(&boot, &service, &mut server, &mut controller) {
+                    return 0;
+                }
+                let made = match DmaSpace::platform(dma, group, 4096) {
+                    Ok(space) => space,
+                    Err(e) => {
+                        println!("qcom-wland: WLAN DMA domain refused {e:?}; no Wi-Fi");
+                        idle(&service, &mut server, &mut controller);
+                        return 0;
+                    }
+                };
+                space = alloc::boxed::Box::leak(alloc::boxed::Box::new(Space { space: made, made: Vec::new(), replay: VecDeque::new() }));
             }
         }
         let mmio = match map(regs, base) {

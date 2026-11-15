@@ -893,6 +893,7 @@ dependencies = [
  "dross-rt",
  "oscar-ethernet",
  "oscar-wifi-control",
+ "qcom-ipc",
  "wcn3990",
  "wifi-supplicant",
 ]

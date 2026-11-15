@@ -42,11 +42,11 @@ Implemented:
 After mission mode, `radio.rs` runs the copy engines (rings, HTC, WMI, HTT) and `station.rs` the station (scans,
 open and WPA2-PSK joins, Ethernet frames both ways, leaving; the handshakes are the shared supplicant's,
 `driver/supplicant`, through the `Auth` trait) as pure state over two traits, the CE registers and
-device memory. The Wi-Fi owner `dross/user/qcom-wland` runs them in user space: it maps the WLAN block, binds the CE
-interrupts and makes the stream-0x40 SMMU domain from the kernel's grants once WLFW reports mission mode, serves
+device memory. The Wi-Fi owner `dross/user/qcom-wland` runs them in user space, and `handshake.rs` before them: WLFW
+over the modem service's QRTR endpoint (`qcom_ipc::client`), with the MSA assignment and the rails through WLAN's
+kernel resource. It then maps the WLAN block, binds the CE interrupts and makes the stream-0x40 SMMU domain, serves
 `wifi/control` with the shared owner store, and carries frames to netd on OETH (netd does DHCP). On a stop it hands
-the domain, buffers and `Radio::save` state to its next run. WLFW itself still runs in the kernel's modem session
-until the modem service's user-space QRTR exists; then `handshake.rs` moves into qcom-wland too.
+the domain, buffers and `Radio::save` state to its next run.
 
 The kernel's one-shot WLAN start-up (scan, association, 4-way, DHCP and ping with a host-derived PMK in the image)
 reached a ping on 2026-11-12 (results/oneplus-6/port-20261111/wlan-dhcp-4) and was removed with WLAN_START.
