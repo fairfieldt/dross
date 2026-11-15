@@ -1127,6 +1127,7 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
         vm_use: None,
         owner_use: None,
         retirement: Retirement::new(),
+        faulted: false,
     };
     run.images
         .try_reserve_exact(job.plan.commands().len())
