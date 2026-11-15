@@ -96,11 +96,6 @@ def sd_config(config, sd_image, source, finite, namespace=None):
                         ('%source-root=/src', '%source-root=/' + namespace + '/src'),
                         ('%source-path=/disk/src', '%source-path=/disk/' + namespace + '/src'),
                         ('%quake=/disk/quake', '%quake=/disk/' + namespace + '/quake')]
-        assets = [token for line in lines for token in line.split() if token.startswith('%assets-root=')]
-        if assets:
-            if assets != ['%assets-root=/quake']:
-                raise ValueError('expected one production Quake assets root')
-            replacements.append(('%assets-root=/quake', '%assets-root=/' + namespace + '/quake'))
         for before, after in replacements:
             if sum(line.count(before) for line in lines) != 1:
                 raise ValueError('desktop namespace field is missing or repeated: ' + before)

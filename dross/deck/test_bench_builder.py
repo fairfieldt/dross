@@ -113,7 +113,7 @@ class BenchBuilder(unittest.TestCase):
             put(target / 'x86_64-unknown-uefi/release/dross-boot.efi', b'fixture-loader')
             for path in desktop.mac_firmware(root / 'firmware'):
                 put(path)
-            args = types.SimpleNamespace(profile='indite', data=False, check=True, full_check=False, bench=True,
+            args = types.SimpleNamespace(profile='indite', data=False, check=True, bench=True,
                 source_sha='a' * 40, boot_return_data=None, trashcan=None, trashcan_in_place=False,
                 firmware=root / 'firmware', address=ipaddress.IPv4Interface('192.0.2.2/24'), quake_data=root / 'quake',
                 gateway=ipaddress.IPv4Address('192.0.2.1'))
@@ -131,7 +131,6 @@ class BenchBuilder(unittest.TestCase):
         conf = files['init.conf'].decode().splitlines()
         assets = [i for i, line in enumerate(conf) if line.startswith('native ram-assets ')]
         self.assertEqual(len(assets), 1)
-        self.assertIn('%serve=files', conf[assets[0]])
         self.assertIn('@module/quake-files=image', conf[assets[0]])
         self.assertEqual(conf[assets[0] + 1], 'require fsready 60000 7265616479')
         self.assertLess(assets[0], next(i for i, line in enumerate(conf) if line.startswith('native oscar-launcher ')))

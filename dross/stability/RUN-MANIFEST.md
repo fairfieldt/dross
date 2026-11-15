@@ -314,7 +314,7 @@ P-state), the self-test's null system call and cpu 0 <-> cpu 1 round trip timing
 (`user/selftest/src/bench.rs`), a BusyBox shell starting `/bin/true` 1000 times, three times, 1 GiB from `dd` through a pipe to `cat`, three times, 1, 24 and 36 BusyBox shells each counting to 300000 at once, three
 times each, then both gpuds and
 Quake's `timedemo demo1` (969 frames, the desktop's own session, launcher and native vkQuake on the RADV driver module; its
-Quake folder is a read-only RAM copy of the user's files that `ram-assets %serve=files` serves, so still no disk) while
+Quake folder is a read-only RAM copy of the user's files that `ram-assets` serves, so still no disk) while
 `drminfo gpud sensors` samples 06:00.0's clocks every 250 ms (02:00.0's, idle, for a second before), then the CPU
 clocks again. SSH starts first, so a boot that resets midway still leaves the
 runner its log (two of five boots of an image that started it last reset with nothing to show why); the runner's log

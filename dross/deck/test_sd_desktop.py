@@ -73,16 +73,6 @@ class ProductionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sd.sd_config(CONFIG, image, source, False)
 
-    def test_native_quake_assets_reach_the_preserved_namespace(self):
-        config = CONFIG.replace(b'%source-root=/src ', b'%source-root=/src %assets-root=/quake ')
-        output = sd.sd_config(config, IMAGE, SOURCE, False, sd.state.NAMESPACE).decode()
-        self.assertIn('%assets-root=/' + sd.state.NAMESPACE + '/quake ', output)
-        self.assertNotIn('%assets-root=/quake ', output)
-        for value in [b'/other', b'/quake-else', b'/quake %assets-root=/quake']:
-            with self.assertRaises(ValueError):
-                sd.sd_config(config.replace(b'%assets-root=/quake', b'%assets-root=' + value),
-                             IMAGE, SOURCE, False, sd.state.NAMESPACE)
-
     def test_competing_block_owner_and_fixture_input_rejected(self):
         for config in [CONFIG + b'native other @disk=block\n',
                        CONFIG + b'reboot\n',
