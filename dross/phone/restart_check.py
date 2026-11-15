@@ -108,6 +108,13 @@ def main(argv=None):
             return result.returncode, result.stdout + result.stderr
 
         def starts(name):
+            """How many runs the service has had: init's own count (`initctl list`), else the console's lines, which
+            start where this reader joined."""
+            status, listed = ssh('/usr/bin/initctl list', timeout=30)
+            for line in (listed or '').splitlines() if status == 0 else []:
+                fields = line.split()
+                if len(fields) >= 7 and fields[1] == 'service' and fields[6] == name and fields[4].isdigit():
+                    return int(fields[4])
             text = console_log.read_text(errors='replace')
             runs = [int(n) for n in re.findall(rf'service {re.escape(name)}: start (\d+)', text)]
             return max(runs, default=1)
@@ -117,6 +124,9 @@ def main(argv=None):
             n = starts(name) + 1
             began = time.monotonic()
             if how == 'ship':
+                # A build already shipped this boot (an earlier check) would be the same file: ship.py would see
+                # nothing to do. Take it away first; init leaves the running program alone when its file goes.
+                ssh(f'rm -f /tmp/services/{name}', timeout=30)
                 command = [sys.executable, str(SHIP), '--host', host() or '', '--key', str(key), '--restart', name,
                            '--file', str(a.image / f'{name}.elf')]
                 done = subprocess.run(command, capture_output=True, text=True, timeout=300)
