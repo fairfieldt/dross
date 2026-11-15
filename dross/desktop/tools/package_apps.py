@@ -95,15 +95,17 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=N
     return tree
 
 
-def add_root_assets(archive, packed_fonts=False):
+def add_root_assets(archive, packed_fonts=False, platform=None):
     """The runtime's own pinned fonts and freely distributable Doom data. A desktop's fonts are one pack
-    (desktop_graph.fonts_pack), beside the resource service's other files (desktop_graph.resources_pack); other images'
-    sessions are given the fonts one by one (font_grants)."""
+    (desktop_graph.fonts_pack), beside the resource service's other files (desktop_graph.resources_pack) and the
+    `platform`'s apps' data for its user's files (desktop_graph.user_data); other images' sessions are given the fonts
+    one by one (font_grants)."""
     if packed_fonts:
         import desktop_graph
-        # The fonts, and the resource service's other files: the CA roots and the word list.
+        # The fonts, the resource service's other files (the CA roots and the word list), and the apps' data.
         for path, data in [(desktop_graph.FONTS_PACK, desktop_graph.fonts_pack()),
-                           (desktop_graph.RESOURCES_PACK, desktop_graph.resources_pack())]:
+                           (desktop_graph.RESOURCES_PACK, desktop_graph.resources_pack()),
+                           *(desktop_graph.user_data(platform).items() if platform else [])]:
             entry = tarfile.TarInfo(path)
             entry.mode, entry.size = 0o644, len(data)
             archive.addfile(entry, io.BytesIO(data))

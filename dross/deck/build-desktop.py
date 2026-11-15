@@ -1013,7 +1013,7 @@ def runtime_root(args, mesa):
             # The source a check image reports, which the hardware runner requires (stability/deck_run.py).
             data('etc/dross-build.json', (json.dumps({'source_sha': args.source_sha, 'profile': args.profile, 'check': True}) + '\n').encode())
         if not args.check:
-            package_apps.add_root_assets(tar, packed_fonts=is_desktop(args))
+            package_apps.add_root_assets(tar, packed_fonts=is_desktop(args), platform=args.profile)
             record = json.loads((OUT / 'apps-manifest.json').read_text())
             if args.pi is not None:
                 record['pi_runtime'] = args.pi.record

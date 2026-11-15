@@ -60,6 +60,10 @@ GPU_KEYS = {'driver', 'driver-slot', 'channels', 'client', 'channel', 'serve', '
 
 # Doom's IWAD, in its folder of the user's files, as the catalog installs it.
 DOOM_IWAD = 'Doom/freedoom1.wad'
+# The apps' data from this tree (app_catalog.tree_data), in the root, for a data disk no builder filled (hallow's, the
+# Unmatched's): init copies what the user's files lack at every boot, and changes nothing that is there.
+USER_DATA = 'usr/share/dross/user-data'
+USER_DATA_SCRIPT = 'etc/user-data.sh'
 
 
 # Packs (desktop/core pack): the image's catalog programs as one boot module, and its fonts as one file in its root, so
@@ -138,6 +142,12 @@ def launcher_packs(name, modules, inputs=(), catalog=None):
     # The pack goes through the boot loader with the rest of the bundle, so it holds only what each program loads.
     modules[PROGRAMS_PACK] = pack({name: packed_program(data) for name, data in sorted(programs.items())})
     return modules
+
+
+def user_data(name, inputs=()):
+    """{path in the root: bytes} of the apps' data from this tree, under USER_DATA, and the script that copies it."""
+    return {USER_DATA_SCRIPT: (app_catalog.DESKTOP / 'oscar/user-data.sh').read_bytes(),
+            **{f'{USER_DATA}/{path}': source.read_bytes() for path, source in app_catalog.tree_data(name).items()}}
 
 
 def resources_pack():
@@ -400,6 +410,8 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
             READY,
             # The folder ship.py writes programs and the app list to; the launcher's shipped build is read from it.
             *([f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}'] if writable else []),
+            # The apps' data the user's files lack (USER_DATA), in the background; nothing there is overwritten.
+            *([f'start /bin/busybox sh /{USER_DATA_SCRIPT} /{USER_DATA} /disk{files}'] if writable else []),
             # The kernel log kept on the data disk across resets; init restarts it (a Unix program as a service).
             *([f'service /usr/bin/logd %unix=1 /disk{LOG_ROOT}'] if writable else []),
             *lines(selected, 'services', values),
