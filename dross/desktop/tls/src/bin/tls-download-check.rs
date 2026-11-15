@@ -1,6 +1,6 @@
 //! Measured HTTPS download through one network service: given a broker view
-//! with `net/connect` (or a `network` endpoint), a resolver, the `ca` PEM
-//! memory and `%epoch`, fetch `%bytes` from speed.cloudflare.com with
+//! with `net/connect` (or a `network` endpoint), a resolver, `resources` (the
+//! resource service, for the CA roots) and `%epoch`, fetch `%bytes` from speed.cloudflare.com with
 //! certificate checks on, and log the time to the response head and the body
 //! rate. Retries until the network is up (DHCP) or two minutes pass.
 //! `%rounds=0` downloads until stopped and logs one summary a minute: the soak.
@@ -11,7 +11,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::String};
 use core::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -36,18 +36,6 @@ fn now() -> Option<u64> {
 
 fn log(text: &str) {
     sys::log(&format!("tls-download: {text}"));
-}
-
-fn roots(memory: Handle) -> Option<Vec<u8>> {
-    let size = sys::mem_size(memory).ok()?;
-    if size > 1 << 20 {
-        return None;
-    }
-    let address = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ).ok()?;
-    // SAFETY: read-only mapping copied before unmapping.
-    let bytes = unsafe { core::slice::from_raw_parts(address as *const u8, size as usize) }.to_vec();
-    let _ = sys::vm_unmap(address, size);
-    Some(bytes.into_iter().take_while(|b| *b != 0).collect())
 }
 
 fn ms(from: u64, to: u64) -> u64 {
@@ -149,7 +137,7 @@ fn main(bootstrap: Handle) -> i32 {
         dross_rt::thread::sleep_until(Deadline::at_monotonic_ns(start * 1_000_000_000));
     }
     let result = (|| -> Result<(), String> {
-        let config = oscar_tls::config(&roots(b.handle("ca").ok_or("no ca")?).ok_or("ca memory")?, now)?;
+        let config = oscar_tls::config(oscar_resources::client::ca_roots(&b).ok_or("no CA roots")?, now)?;
         let network = match b.handle("network") {
             Some(network) => network,
             None => {

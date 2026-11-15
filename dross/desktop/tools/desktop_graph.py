@@ -147,21 +147,22 @@ def fonts_pack():
     return pack({path.name: path.read_bytes() for path in ship.FONTS})
 
 
-# What the browser is given besides its program: read-only assets the launcher hands it, checked against their lengths
-# and hashes. Module name -> (grant, key).
-BROWSER_ASSETS = {'tls-roots.pem': ('asset/tls-roots', 'tls-roots'), 'NotoSans-Regular.ttf': ('font/noto-sans', 'noto-sans'),
-                  'NotoSans-Bold.ttf': ('font/noto-sans-bold', 'noto-sans-bold')}
+# What the browser is given besides its program: read-only files the launcher takes from the resource service and hands
+# it, checked against their lengths and hashes. Grant -> (key, the file in this tree; the resource service has it too).
+BROWSER_ASSETS = {'asset/tls-roots': ('tls-roots', RESOURCES['ca/roots.pem']),
+                  'font/noto-sans': ('noto-sans', 'desktop/fonts/NotoSans-Regular.ttf'),
+                  'font/noto-sans-bold': ('noto-sans-bold', 'desktop/fonts/NotoSans-Bold.ttf')}
 
 
-def browser_words(assets):
-    """The launcher's words for the browser's assets, {module name: bytes}."""
+def browser_words():
+    """The launcher's words for the browser's assets: each one's length and hash."""
     words = []
-    for name, (role, key) in BROWSER_ASSETS.items():
-        data = assets[name]
+    for role, (key, path) in BROWSER_ASSETS.items():
+        data = (app_catalog.DROSS / path).read_bytes()
         if not 0 < len(data) <= 1 << 20:
-            raise ValueError(f'{name}: {len(data)} bytes')
+            raise ValueError(f'{path}: {len(data)} bytes')
         kind = 'asset' if role.startswith('asset/') else 'font'
-        words.append(f'@module/{name}={role} %{kind}-bytes/{key}={len(data)} %{kind}-sha256/{key}={hashlib.sha256(data).hexdigest()}')
+        words.append(f'%{kind}-bytes/{key}={len(data)} %{kind}-sha256/{key}={hashlib.sha256(data).hexdigest()}')
     return ' '.join(words)
 
 

@@ -91,10 +91,11 @@ class GpuCompositor(unittest.TestCase):
             self.assertTrue(desktop.carries({desktop.desktop_graph.PROGRAMS_PACK: pack}, 'oscar-browser-window'))
             pack.write_bytes(desktop.desktop_graph.pack({'oscar-notepad': b'\x7fELF'}))
             self.assertFalse(desktop.carries({desktop.desktop_graph.PROGRAMS_PACK: pack}, 'oscar-browser-window'))
-        # A launcher line with only the asset grants, as a real packed base has, renders.
+        # A launcher line with only the assets' checks, as a real packed base has, renders: the launcher takes the
+        # assets themselves from the resource service.
         base = BASE.replace(' @module/oscar-browser-window=module/oscar-browser-window',
-                            ' @module/tls-roots.pem=asset/tls-roots %asset-bytes/tls-roots=1 %asset-sha256/tls-roots=00')
-        self.assertIn('@module/tls-roots.pem=asset/tls-roots', desktop.configuration(
+                            ' %asset-bytes/tls-roots=1 %asset-sha256/tls-roots=00')
+        self.assertIn('%asset-bytes/tls-roots=1 %asset-sha256/tls-roots=00', desktop.configuration(
             base, ipaddress.IPv4Interface('192.168.0.206/24'), ipaddress.IPv4Address('192.168.0.1'),
             ipaddress.IPv4Address('192.168.0.1'), 'terminal'))
 

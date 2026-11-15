@@ -27,8 +27,7 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
            ~/dev/dross/results/apple-m2/20261110-preflight/audio/speaker-model-3d7093e7/dross-speaker-model),
            the microphones, the camera, the display service, and the Servo browser. --quake-data DIR (pak0.pak); --browser ELF
            (default desktop/browser/target/m2/oscar-browser-window, where desktop/browser/tools/build-m2.py --bin
-           oscar-browser-window leaves it) and
-           --browser-roots PEM (default desktop/resources/ca/roots.pem, every app's): the build fails without them. ARGS go to
+           oscar-browser-window leaves it): the build fails without it. ARGS go to
            aarch64/apple/desktop.py (--address IP/PREFIX --gateway IP, its storage options, --dcp-settings SETTINGS
            for the display service, its checks such as --mic-check [MS], --wifi-check, --camera-check); --gpu-check runs
            oscar-vkcheck at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake);
@@ -59,7 +58,6 @@ struct Options {
     init_conf: Option<PathBuf>,
     quake_data: Option<PathBuf>,
     browser: Option<PathBuf>,
-    browser_roots: Option<PathBuf>,
     speaker_model: Option<PathBuf>,
     gpu_check: bool,
     quake_timedemo: bool,
@@ -70,7 +68,7 @@ struct Options {
 fn parse(args: &[String]) -> Result<Options> {
     let (Some("image"), Some(platform)) = (args.first().map(String::as_str), args.get(1)) else { return Err(USAGE.into()) };
     let mut o = Options { platform: platform.clone(), out: PathBuf::new(), source: String::new(), init_conf: None,
-                          quake_data: None, browser: None, browser_roots: None, speaker_model: None, gpu_check: false, quake_timedemo: false, test: false,
+                          quake_data: None, browser: None, speaker_model: None, gpu_check: false, quake_timedemo: false, test: false,
                           rest: Vec::new() };
     let mut out = None;
     let mut source = None;
@@ -83,7 +81,6 @@ fn parse(args: &[String]) -> Result<Options> {
             "--init-conf" => o.init_conf = Some(absolute(&value(i)?)?),
             "--quake-data" => o.quake_data = Some(absolute(&value(i)?)?),
             "--browser" => o.browser = Some(absolute(&value(i)?)?),
-            "--browser-roots" => o.browser_roots = Some(absolute(&value(i)?)?),
             "--speaker-model" => o.speaker_model = Some(absolute(&value(i)?)?),
             "--test" => {
                 o.test = true;
@@ -395,14 +392,10 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     }
     // Every hallow image carries the whole catalog: the browser too, or no image.
     let browser = b.o.browser.clone().unwrap_or_else(|| b.root.join("desktop/browser/target/m2/oscar-browser-window"));
-    let roots = b.o.browser_roots.clone().unwrap_or_else(|| b.root.join("desktop/resources/ca/roots.pem"));
     if !browser.is_file() {
         return Err(format!("hallow images carry the whole catalog, and there is no browser at {}: build it with \
             python3 desktop/browser/tools/build-m2.py --bin oscar-browser-window --out NEW_DIR (it leaves it there), \
             or give --browser ELF", browser.display()));
-    }
-    if !roots.is_file() {
-        return Err(format!("no certificate roots for the browser at {}: give --browser-roots PEM", roots.display()));
     }
     // And the whole machine: the speakers' safety model, built outside the image (toolchain/speaker-safety/qualify.py).
     // By default the one the audio lane keeps for every build, which integration's apple-audio expects (#2024).
@@ -440,7 +433,7 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let env = [("MESA", mesa.as_str()), ("QUAKE_DATA", data.as_str()), ("DROSS_SOURCE_SHA", source.as_str()), ("DROSS_BUILD_SHA", source.as_str())];
     let mut desktop_args = vec!["aarch64/build-desktop.py".to_string(), "--platform".into(), "hallow".into(), "--out".into(), base.clone(),
                                 "--source-sha".into(), source.clone()];
-    desktop_args.extend(["--browser".into(), browser.display().to_string(), "--browser-roots".into(), roots.display().to_string()]);
+    desktop_args.extend(["--browser".into(), browser.display().to_string()]);
     if b.o.quake_timedemo {
         desktop_args.push("--quake-timedemo".into());
     }

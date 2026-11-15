@@ -127,10 +127,12 @@ channels = ["channel wificheck"]
 broker = "@wificheck=view/wificheck %rules/wificheck=wifi/control:wifi"
 services = ["native wifi-control-check @wificheck=view %mode={wifi_check}{soak_minutes}"]
 
-# Back-to-back 100 MiB HTTPS downloads over Wi-Fi, one summary a minute.
+# Back-to-back 100 MiB HTTPS downloads over Wi-Fi, one summary a minute, trusting the CA roots every app does (the
+# resource service's).
 [features.soak]
-channels = ["channel soaknet", "channel soakresolver"]
-services = ["native tls-download-check @soaknet=network @soakresolver=resolver @module/tls-roots.pem=ca %epoch=$boot-epoch %host=proof.ovh.net %path=/files/100Mb.dat %bytes=104857600 %rounds=0 %start=60"]
+channels = ["channel soaknet", "channel soakresolver", "channel soakresources"]
+broker = "@soakresources=view/soakresources %rules/soakresources=desktop/resources:resources"
+services = ["native tls-download-check @soaknet=network @soakresolver=resolver @soakresources=resources %epoch=$boot-epoch %host=proof.ovh.net %path=/files/100Mb.dat %bytes=104857600 %rounds=0 %start=60"]
 
 [features.soak-shared]
 netd = "@soaknet=native/network @soakresolver=native/resolver"

@@ -253,8 +253,8 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
 
 
 # What may still read data outside the file service. Remove a name when its app moves; never add one.
-# Scrawl's word list, the CA roots and the fonts went to the resource service (oscar-resourced).
-TRANSITIONAL = {'browser', 'doom', 'quake', 'quake-wgpu'}
+# Scrawl's word list, the CA roots and the fonts, the browser's among them, went to the resource service (oscar-resourced).
+TRANSITIONAL = {'doom', 'quake', 'quake-wgpu'}
 
 
 class Data(unittest.TestCase):

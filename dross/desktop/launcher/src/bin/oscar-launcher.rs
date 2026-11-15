@@ -408,6 +408,8 @@ struct Desktop<'a> {
     /// A channel serves one client, so it goes to the first; `services` is what gives every start its own.
     grants: Vec<(String, Handle)>,
     services: Option<Client>,
+    /// The resource service, for the browser's assets: made from a view of it the first time they're needed.
+    resources: Option<oscar_resources::client::Resources>,
     windowd: Handle,
     font_bytes: Vec<&'static [u8]>,
     tags: Vec<String>,
@@ -1150,6 +1152,16 @@ impl Desktop<'_> {
         }
     }
 
+    /// File `name` from the resource service, as a read-only memory.
+    fn resource(&mut self, name: &str) -> Option<OwnedHandle> {
+        if self.resources.is_none() {
+            let view = view(self.services.as_mut()?, RESOURCES.1, RESOURCES.2, Deadline::from_now(Duration::from_secs(10)))?;
+            self.resources = Some(oscar_resources::client::Resources::from_view(view));
+        }
+        // SAFETY: a memory handle the service gave this launcher alone.
+        self.resources.as_mut()?.memory(name).map(|(memory, _)| unsafe { OwnedHandle::from_raw(memory) })
+    }
+
     fn start_browser(&mut self) -> Result<(), Error> {
         let b = self.b;
         let fixture = match b.value("browser-page") {
@@ -1175,12 +1187,13 @@ impl Desktop<'_> {
         let mut boot = Builder::default().value("child-name", "oscar-browser-window")
             .value("run-ms", if fixture { "45000" } else { "0" })
             .value("boot-epoch", b.value("boot-epoch").ok_or(Error::InvalidArgs)?);
-        for (role, length, digest) in [
-            ("asset/tls-roots", "asset-bytes/tls-roots", "asset-sha256/tls-roots"),
-            ("font/noto-sans", "font-bytes/noto-sans", "font-sha256/noto-sans"),
-            ("font/noto-sans-bold", "font-bytes/noto-sans-bold", "font-sha256/noto-sans-bold"),
+        // Each from the resource service, or, from an image before it, the launcher's own grant of it.
+        for (role, length, digest, resource) in [
+            ("asset/tls-roots", "asset-bytes/tls-roots", "asset-sha256/tls-roots", oscar_resources::CA_ROOTS),
+            ("font/noto-sans", "font-bytes/noto-sans", "font-sha256/noto-sans", "fonts/NotoSans-Regular.ttf"),
+            ("font/noto-sans-bold", "font-bytes/noto-sans-bold", "font-sha256/noto-sans-bold", "fonts/NotoSans-Bold.ttf"),
         ] {
-            if b.handles.iter().filter(|(n,_)| n==role).count()!=1 ||
+            if b.handles.iter().filter(|(n,_)| n==role).count()>1 ||
                 b.values.iter().filter(|(n,_)| n==length).count()!=1 ||
                 b.values.iter().filter(|(n,_)| n==digest).count()!=1 {
                 return Err(Error::InvalidArgs);
@@ -1191,7 +1204,11 @@ impl Desktop<'_> {
                 hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
                 return Err(Error::InvalidArgs);
             }
-            let memory = b.handle(role).ok_or(Error::NotFound)?;
+            let fetched = match b.handle(role) {
+                Some(_) => None,
+                None => Some(self.resource(resource).ok_or(Error::NotFound)?),
+            };
+            let memory = fetched.as_ref().map_or_else(|| b.handle(role).ok_or(Error::NotFound), |m| Ok(m.as_handle().as_raw()))?;
             if sys::mem_size(memory)? < bytes.parse::<u64>().unwrap().next_multiple_of(4096) {
                 return Err(Error::OutOfRange);
             }
@@ -1312,7 +1329,7 @@ impl Desktop<'_> {
         if entry.command == "python" {
             let shipped = self.shipped("oscar-terminal");
             let terminal = shipped
-                .or(self.b.handle(TERMINAL))
+                .or_else(|| self.module("oscar-terminal"))
                 .ok_or(Error::InvalidArgs)?;
             let (stream, console) = sys::channel_create()?;
             let mut boot = boot.handle("terminal", stream).value("title", &entry.name);
@@ -1942,6 +1959,7 @@ fn main(bootstrap: Handle) -> i32 {
             let endpoint = unsafe { OwnedHandle::from_raw(h) };
             if dross_rt::service::Service::from(&b).supervised() { Client::resumed(endpoint) } else { Client::new(endpoint) }
         }),
+        resources: None,
         windowd,
         font_bytes,
         tags,

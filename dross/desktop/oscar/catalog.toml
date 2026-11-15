@@ -222,7 +222,6 @@ uses = { files = "keeps no settings", audio = "keeps no volume" }
 
 # What still reads data outside the file service, and why. Each goes when its app reads its folder instead.
 [transitional]
-browser = "Its CA roots and fonts are checked boot-image Memory grants; they move to a read-only resource service."
 doom = "Linux Doom reads the IWAD at /freedoom1.wad in the Linux root (%iwad), not from Doom/ in the user's files."
 quake-wgpu = "Its paks come through the `assets` service from a separate root (x86 /quake, the Unmatched's quake-assets disk)."
 
