@@ -112,6 +112,7 @@ typedef struct particle_s
 #define P_INVALID -1
 void PScript_InitParticles (void);
 void PScript_Shutdown (void);
+void PScript_ReleaseDevice (void); // oscar: a new GPU device
 void PScript_FlushDlightsTask (void *unused);				// serial: dlights queued by last frame's deferred effect spawns; must
 															// run before anything reads cl_dlights and before the next layout
 void PScript_UpdateParticlesSetupTask (void *unused);		// serial: frame time step, rain spawns, kill + flatten live particles
@@ -766,6 +767,8 @@ void GLMesh_UploadBuffers (
 	qmodel_t *mod, aliashdr_t *hdr, unsigned short *indexes, byte *vertexes, aliasmesh_t *desc, jointpose_t *joints, unsigned short *skeleton_indexes,
 	int num_skeleton_indexes);
 void GLMesh_DeleteAllMeshBuffers (void);
+void GLMesh_ReleaseDevice (void);
+void GLMesh_RecreateDevice (void);
 void R_AllocateEntityBLAS (entity_t *e);
 void R_FreeEntityBLAS (entity_t *e);
 void R_FreeAllEntityBLASes (void);
@@ -928,6 +931,12 @@ byte		 *R_UniformAllocate (int size, VkBuffer *buffer, uint32_t *buffer_offset, 
 byte		 *R_StorageAllocate (int size, VkBuffer *buffer, VkDeviceSize *buffer_offset, VkDeviceAddress *device_address);
 
 void R_AllocateLightmapComputeBuffers ();
+void R_ReleaseDevice (void); // oscar: a new GPU device (gl_rmisc.c)
+void R_InitParticleIndexBuffer (void);
+// oscar: a new GPU device (r_brush.c)
+void	 GL_SetMapBuilt (qboolean built);
+qboolean GL_ReleaseMapDevice (void);
+void	 GL_RebuildMap (void);
 
 void GL_SetObjectName (uint64_t object, VkObjectType object_type, const char *name);
 
