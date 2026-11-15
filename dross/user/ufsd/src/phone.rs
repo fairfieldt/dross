@@ -53,6 +53,8 @@ pub const SURVEY: &str = "storage/survey";
 pub const SURVEY_TEXT: u8 = b'T';
 pub const SURVEY_END: u8 = b'E';
 const SURVEY_CHUNK: usize = 4000;
+/// How long a run asks for the Apps/UFS domain while the kernel still holds it for the last run.
+const DOMAIN_BACK_NS: u64 = 10_000_000_000;
 
 /// A client's CPU window, shared between the owner (the disk copies into it) and the thread that hands it out.
 #[derive(Clone)]
@@ -335,11 +337,16 @@ pub fn run(boot: Bootstrap) -> i32 {
             return 1;
         }
     };
-    let mut space = match sdm845_dma(&boot) {
-        Ok(space) => space,
-        Err(e) => {
-            println!("ufsd: Apps/UFS domain {e:?}");
-            return 1;
+    // A restarted run: Busy until the last run has gone and the kernel has read the controller idle.
+    let asked = sys::clock();
+    let mut space = loop {
+        match sdm845_dma(&boot) {
+            Ok(space) => break space,
+            Err(dross_rt::Error::Busy) if sys::clock() - asked < DOMAIN_BACK_NS => dross_rt::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                println!("ufsd: Apps/UFS domain {e:?}");
+                return 1;
+            }
         }
     };
     let (Ok(control), Ok(data)) = (Buffer::new(&mut space, CONTROL_BYTES), Buffer::new(&mut space, WINDOW_BYTES)) else {
