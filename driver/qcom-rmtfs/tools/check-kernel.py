@@ -55,23 +55,25 @@ mod iommu{
  #[derive(Clone,Copy,Eq,PartialEq)]pub struct UfsScope{controller:u64,gcc:u64,smmu:u64,smmu_size:u64,stream:u32,mask:u32,irq:u32}
  #[derive(Clone,Copy,Eq,PartialEq)]enum Master{Ufs,Gpu}
  struct Group{master:Master,scope:UfsScope,words:[u32;4],failed:bool}
- pub static HEALTH_FAIL:AtomicBool=AtomicBool::new(false);pub struct Domain{group:Group,installed:AtomicBool}
+ pub static HEALTH_FAIL:AtomicBool=AtomicBool::new(false);pub static NOT_HELD:AtomicBool=AtomicBool::new(false);pub struct Domain{group:Group,installed:AtomicBool}
  fn master_quiescent(g:&Group)->Result<(),Error>{if g.words.iter().any(|w|*w!=0){Err(Error::Busy)}else{Ok(())}}
  impl Domain{
   pub fn fixture(gpu:bool,busy:bool)->Arc<Self>{Arc::new(Self{group:Group{master:if gpu{Master::Gpu}else{Master::Ufs},scope:UfsScope{controller:0x1d84000,gcc:0x100000,smmu:0x15000000,smmu_size:0x80000,stream:0x100,mask:15,irq:128},words:[busy as u32,0,0,0],failed:false},installed:AtomicBool::new(true)})}
+  pub(crate) fn held_by(&self,_:&crate::process::Process)->bool{!NOT_HELD.load(Ordering::Acquire)}
   fn healthy(&self)->Result<(),Error>{if self.group.failed||HEALTH_FAIL.load(Ordering::Acquire){Err(Error::AccessDenied)}else{Ok(())}}
 '''+scope.replace('pub(super)','pub(crate)')+'\n'+domain_verify.replace('pub(super)','pub(crate)')+'''\n }
 }
 mod board{
  pub mod qcom_adsp_prepare{pub struct InitializedSession;}
+ pub mod qcom_adsp_start{pub struct RunningSession;}
  @MSS_MODELS@
  pub mod qcom_power{
   use super::super::*;use alloc::sync::Weak;use crate::process::Process;
   pub type LeaseArc=Arc<Lease>;const UFS:u64=1;struct After{transfer_run:u32,task_run:u32}struct Stop{after:After}impl Stop{fn after(&self)->&After{&self.after}}struct Held(Stop);impl Held{fn receipt(&self)->&Stop{&self.0}}
-  enum Receipt{Ufs(Held),Other}pub struct Lease{owner:Weak<Process>,profile:u64,receipt:Receipt,current:bool}
+  enum Receipt{Ufs(Held),Other}pub struct Lease{owner:spin::Mutex<Weak<Process>>,profile:u64,receipt:Receipt,current:bool}
   struct Owner;impl Owner{fn verify(&self,l:&Lease)->Result<(),Error>{if l.current{Ok(())}else{Err(Error::Busy)}}}
   fn with_existing_owner<T>(f:impl FnOnce(&Owner)->Result<T,Error>)->Result<T,Error>{f(&Owner)}
-  impl Lease{pub fn fixture(p:&Arc<Process>,profile:u64,current:bool)->Arc<Self>{Arc::new(Self{owner:Arc::downgrade(p),profile,receipt:Receipt::Ufs(Held(Stop{after:After{transfer_run:0,task_run:0}})),current})}
+  impl Lease{pub fn fixture(p:&Arc<Process>,profile:u64,current:bool)->Arc<Self>{Arc::new(Self{owner:spin::Mutex::new(Arc::downgrade(p)),profile,receipt:Receipt::Ufs(Held(Stop{after:After{transfer_run:0,task_run:0}})),current})}
 '''+bound+'\n'+verify+'''\n }
  }
  pub mod qcom_watchdog_runtime{
@@ -99,8 +101,8 @@ assert tree.find('/').props['qcom,board-id']==bytes(8)
 tree.find('/').set('qcom,board-id',b'\0\0\0\x08'+bytes(4))
 runtime=out/'runtime-board8.dtb';runtime.write_bytes(tree.pack())
 env=dict(os.environ,RMTFS_DTB=str(runtime),RMTFS_PRELOADER_DTB=str(a.dtb.resolve()))
-for case in ['normal','bind-boundary','domain-busy','source-shape','guard-admission-fail','publish-timeout','rights','duplicates','cross-process','wrong-lease','wrong-domain','copy-timeout','too-late','allocation','guard-failure','foreign-publication','stale','observer','observer-failure','wlfw-boundary','claim-unready','claim-unsealed','claim-foreign','claim-no-budget','claim-once','claim-publish','claim-publish-fail','claim-cancel','claim-observer']:
+for case in ['normal','bind-boundary','domain-busy','source-shape','guard-admission-fail','publish-timeout','rights','duplicates','cross-process','wrong-lease','wrong-domain','copy-timeout','too-late','allocation','guard-failure','foreign-publication','stale','observer','observer-failure','wlfw-boundary','claim-unready','claim-unsealed','claim-other-process','domain-not-held','claim-no-budget','claim-once','claim-publish','claim-publish-fail','claim-cancel','claim-observer']:
  subprocess.run(['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'cargo'),'--','syscall::tests::model','--exact','--test-threads=1'],env=dict(env,RMTFS_CASE=case),check=True)
  print('PASS',case,flush=True)
 inputs=[board/'qcom_rmtfs.rs',k/'syscall/rmtfs.rs',k/'syscall.rs',k/'object.rs',k/'resource.rs',k/'account.rs',board/'qcom_power.rs',board/'smmu.rs',r/'driver/qcom-rmtfs/fixtures/kernel_models.rs',Path(__file__).resolve()]
-print(json.dumps({'hardware_operations':0,'cases':29,'runtime_board_fixture':'Observed8/0, all other properties retain preloader input','preloader_dtb_sha256':hashlib.sha256(preloader).hexdigest(),'runtime_fixture_sha256':hashlib.sha256(runtime.read_bytes()).hexdigest(),'boundary':__doc__,'source_sha256':{str(p.relative_to(r)):hashlib.sha256(p.read_bytes()).hexdigest()for p in inputs}},indent=2))
+print(json.dumps({'hardware_operations':0,'cases':30,'runtime_board_fixture':'Observed8/0, all other properties retain preloader input','preloader_dtb_sha256':hashlib.sha256(preloader).hexdigest(),'runtime_fixture_sha256':hashlib.sha256(runtime.read_bytes()).hexdigest(),'boundary':__doc__,'source_sha256':{str(p.relative_to(r)):hashlib.sha256(p.read_bytes()).hexdigest()for p in inputs}},indent=2))
