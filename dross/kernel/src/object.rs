@@ -62,7 +62,10 @@ impl Entry {
             #[cfg(target_arch="aarch64")]
             Object::AdspInitialized(_)|Object::AdspRunning(_)=>rights::READ|rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]
-            Object::RmtfsIssuer(_)|Object::RmtfsBacking(_)=>rights::READ|rights::WRITE|rights::DUPLICATE,
+            Object::RmtfsIssuer(_)=>rights::READ|rights::WRITE|rights::DUPLICATE,
+            // A sealed backing goes from the UFS owner that published it to the modem owner that starts WLFW with it.
+            #[cfg(target_arch = "aarch64")]
+            Object::RmtfsBacking(_)=>rights::READ|rights::WRITE|rights::DUPLICATE|rights::TRANSFER,
             #[cfg(target_arch = "aarch64")]
             Object::PowerLease(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]
