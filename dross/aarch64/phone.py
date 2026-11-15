@@ -139,9 +139,9 @@ class Shipping(threading.Thread):
     after the first boot from flash: once, which puts what the phone keeps on its disk there, then again, which must
     find all of it there already. Their output is ship-missing.log and ship-missing-again.log."""
 
-    def __init__(self, port, key, out):
+    def __init__(self, port, key, out, browser):
         super().__init__(daemon=True)
-        self.port, self.key, self.out = port, Path(key), out
+        self.port, self.key, self.out, self.browser = port, Path(key), out, Path(browser)
         self.error, self.logs = None, []
 
     def ssh(self, command, timeout=60):
@@ -160,7 +160,9 @@ class Shipping(threading.Thread):
             for name in ['ship-missing.log', 'ship-missing-again.log']:
                 with (self.out / name).open('w') as log:
                     done = subprocess.run([sys.executable, str(ROOT / 'desktop/tools/ship.py'), '--host', '127.0.0.1',
-                                           '--port', str(self.port), '--key', str(self.key), '--missing'],
+                                           '--port', str(self.port), '--key', str(self.key), '--missing',
+                                           # The check's own browser, not whatever this tree last built.
+                                           '--browser', str(self.browser)],
                                           cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, timeout=3600)
                 if done.returncode:
                     raise RuntimeError(f'ship.py --missing failed; see {self.out / name}')
@@ -677,7 +679,7 @@ def main():
                 # In the check, what is shipped once the machine is up isn't there yet.
                 wait_for(child, out / 'qemu.log', f'launcher: {len([a for a in APPS if not ((args.check and a == SHIPPED) or a in DISK)])} programs', 60)
                 qmp = Qmp(qmp_path)
-                shipping = Shipping(port, work / 'phone-client', out)
+                shipping = Shipping(port, work / 'phone-client', out, args.browser)
                 shipping.start()
                 if args.check:
                     check(qmp, out, dimensions, child,scale,cutout,panel,shipping)
