@@ -1,0 +1,31 @@
+# dross as a webb3 project: task VMs (docs/projects.md in webb3).
+os = "linux"
+
+[vm]
+arch = "x86_64"
+cpus = 16
+memory = "32G"
+disk = "64G"
+# Hardware runs go through gpuq and the lab machines (dross/stability/run_prepared.py): the lab profile and
+# an SSH key for VMs. Builds, host tests and QEMU boots need neither.
+network = "lab"
+secrets = ["lab-ssh"]
+setup = ".webb3/setup.sh"
+inputs = [".webb3/setup.sh", "dross/Cargo.lock", "dross/desktop/Cargo.lock", "driver/Cargo.lock", "dross/netstack3/rust-toolchain.toml"]
+
+# The inference engine: Oscar's trashcan builds and stages it (dross/README.md, "trashcan on Oscar").
+[[repos]]
+name = "trashcan"
+access = "read"
+
+[git]
+base = "main"
+flow = "pr"
+merge = "user"
+
+[checks]
+run = "scripts/host-tests.sh"
+
+[keep]
+# Logs and measurements (AGENTS.md: results/); images and bundles there are rebuildable and stay out.
+paths = ["results/**/*.log", "results/**/*.json", "results/**/*.txt", "results/**/*.md", "results/**/*.csv"]
