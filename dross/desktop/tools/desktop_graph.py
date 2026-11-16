@@ -458,8 +458,9 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
     # A launcher, tray, program or app list shipped before this image was built gives way to the image's own.
     when = build_time()
     image_time = f'%image-time={when}' if when else ''
-    # `without`: programs left out of the image, so the launcher finds them only where they are shipped (a check).
-    unlisted = init_parts(shipped) | set(without)
+    # `without`: programs left out of the image, so the launcher finds them only where they are shipped (a check); and
+    # those the platform keeps on its disk (the catalog's `disk`), which the launcher finds there.
+    unlisted = init_parts(shipped) | set(without) | shipped.disk_programs
     # The tray, where the catalog ships it (a phone's status bar is its own).
     tray = 'oscar-tray' in shipped.programs
     # The programs come in the launcher's pack (launcher_packs), unless a builder gives them one by one.
