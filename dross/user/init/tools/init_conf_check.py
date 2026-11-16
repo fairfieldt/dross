@@ -38,6 +38,14 @@ LAUNCH = ('start', 'native', 'check', 'native-check', 'service')
 INIT_CHANNELS = ('unix-power', 'unix-grants', 'unix-storage', 'initctl-power')
 
 
+def rule_kinds():
+    """The rule kinds init's start_broker maps to a protocol (user/init/src/main.rs), as `Some((service, "KIND"))`."""
+    source = (DROSS / 'user/init/src/main.rs').read_text()
+    body = source[source.index('fn start_broker'):]
+    body = body[:body.index('let Some((service, protocol)) = protocol')]
+    return set(re.findall(r'Some\(\(service, "([a-z-]+)"\)\)', body))
+
+
 def limits():
     abi = (DROSS / 'abi/src/lib.rs').read_text()
     found = {}
@@ -201,8 +209,15 @@ def check(text, name='init.conf', move_only=None):
             for _, entry in views:
                 if len(entry.encode()) > lim['MAX_NAME_BYTES']:
                     errors.append(f'{name}:{n}: broker entry name {entry} is over {lim["MAX_NAME_BYTES"]} bytes')
+            kinds = rule_kinds()
             for key, value in values:
                 rules = value.split(',')
+                for rule in rules:
+                    kind = rule.split(':', 1)[1] if ':' in rule else ''
+                    if kind not in kinds:
+                        # init refuses the whole broker line, and with it every service a program registers.
+                        errors.append(f'{name}:{n}: broker {key} rule {rule}: init knows no kind {kind!r} '
+                                      f'(start_broker: {", ".join(sorted(kinds))})')
                 encoded = 4 + sum(12 + len(rule.split(':', 1)[0].encode()) for rule in rules)
                 if len(rules) > lim['MAX_VIEW_NAMES']:
                     errors.append(f'{name}:{n}: broker {key} names {len(rules)} services; a view holds {lim["MAX_VIEW_NAMES"]}')
