@@ -126,7 +126,7 @@ def main():
     parser.add_argument('--hostname', type=desktop_graph.hostname, default='hallow',
                         help='the name the machine\'s DHCP requests carry, if it isn\'t hallow')
     parser.add_argument('--dns', type=ipaddress.IPv4Address,
-                        help='name server for Linux programs (/etc/resolv.conf); native programs use the DHCP lease\'s')
+                        help='name server for Linux programs instead of the DHCP lease\'s (/etc/resolv.conf)')
     parser.add_argument('--start', type=startup, default='terminal', help='application names, separated by commas')
     parser.add_argument('--filesystem-uuid', type=uuid.UUID, help='pin the data disk to this ext4 UUID as well as its DROSSDATA label')
     parser.add_argument('--writable-files-root', help='existing app directory within the data disk\'s filesystem')
@@ -413,7 +413,9 @@ def main():
     root = io.BytesIO()
     with tarfile.open(modules['rootfs.tar']) as old, tarfile.open(fileobj=root, mode='w', format=tarfile.USTAR_FORMAT) as new:
         for member in old:
-            if member.name.removeprefix('./') not in ('etc/dross-platform', 'var/lib/tailscale'):
+            # --dns replaces the root's link to the lease's name servers with a file of its own.
+            dropped = ('etc/dross-platform', 'var/lib/tailscale') + ((desktop_graph.RESOLV_CONF[0],) if args.dns else ())
+            if member.name.removeprefix('./') not in dropped:
                 new.addfile(member, old.extractfile(member) if member.isfile() else None)
         entry = tarfile.TarInfo('etc/dross-platform')
         entry.mode, entry.size = 0o644, len(identity)

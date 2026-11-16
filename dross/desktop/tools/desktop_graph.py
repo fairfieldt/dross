@@ -83,6 +83,9 @@ FONTS_GRANT = f'@/{FONTS_PACK}=fonts-pack'
 # The resource service's files besides the fonts (oscar_resources): the one bundle of CA roots and Scrawl's word list,
 # as one pack in the root, or a module where there is no root (the phones).
 RESOURCES_PACK = 'usr/share/dross/resources.pack'
+# Linux programs' name servers: unixd makes this file from netd's DNS server (a lease's) each time it is read, as
+# systemd-resolved keeps the file /etc/resolv.conf links to. tailscaled renames its own file over the link.
+RESOLV_CONF = ('etc/resolv.conf', '/proc/net/resolv.conf')
 RESOURCES_GRANT = f'@/{RESOURCES_PACK}=pack'
 RESOURCES = {'ca/roots.pem': 'desktop/resources/ca/roots.pem', 'words/en.txt': 'desktop/scrawl/data/en-words.txt'}
 
@@ -374,7 +377,7 @@ def linux_root(archive, name, arch, out):
     """Writes the desktop's Linux root, the same for every platform, into `archive` (an open tarfile): the Unix side's
     base root (unix/build.py: BusyBox, Dropbear, musl's loader and its libc names), the catalog's command-line tools in
     place of the base's at those places, the desktop's own scripts and programs (open, close, SSH's loop, logd,
-    initctl, settings), the programs folder's link (/oscar), and the apps' data for a data disk no builder filled.
+    initctl, settings), the programs folder's link (/oscar), /etc/resolv.conf's link, and the apps' data for a data disk no builder filled.
     A platform's image adds what is its own: what it is (/etc/dross-platform), Tailscale, Mesa, the fonts. `out` is
     a directory for what this builds. Returns the base root's musl loader."""
     import io
@@ -404,6 +407,7 @@ def linux_root(archive, name, arch, out):
         archive.addfile(entry)
     # tools/ship.py's side of the machine: the programs folder on the data disk at /oscar.
     link('oscar', '/disk' + PROGRAMS_ROOT)
+    link(*RESOLV_CONF)
     oscar = app_catalog.DESKTOP / 'oscar'
     # The shell's `open APP` and `close APP` (unixd's /dev/open/APP).
     for path, source, mode in [('usr/bin/open', 'open.sh', 0o755), ('usr/bin/close', 'close.sh', 0o755),
