@@ -21,15 +21,9 @@ const MIN_HZ: u64 = 31_000;
 const MARGIN_NS: u64 = 1_000_000_000;
 const POWER_BUDGET_NS: u64 = 5_000_000_000;
 const PAS_BUDGET_NS: u64 = 4_000_000_000;
-const MSS_BUDGET_NS: u64 = 12_000_000_000;
-const MSS_MIN_BUDGET_NS: u64 = 2_000_000_000;
 const ADSP_LIFECYCLE_BUDGET_NS:u64=12_000_000_000;
 const ADSP_LIFECYCLE_MIN_NS:u64=2_000_000_000;
 const UFS_HANDOFF_BUDGET_NS: u64 = 2_000_000_000;
-// WLFW discovery and start-up to FW_READY take whatever the boot guard has left
-// up to the maximum; admission still needs the original fixed 6 s window.
-const WLFW_DISCOVERY_BUDGET_NS: u64 = 10_000_000_000;
-const WLFW_DISCOVERY_MIN_NS: u64 = 6_000_000_000;
 const TOUCH_CONFIGURE_BUDGET_NS:u64=2_000_000_000;
 const TOUCH_POLL_BUDGET_NS:u64=1_000_000_000;
 /// One step of a bounded wait for a key press; same shape and pet window as a touch poll.
@@ -42,13 +36,11 @@ const TOUCH_DISCOVER_BUDGET_NS: u64 = 4_000_000_000;
 // that may pet, in three parts:
 //
 // - not before the part of its own window the kind was reserved with - two
-//   seconds for a touch poll, so anything that pets has spent most of its budget
-//   on the real work first, and no wait for a WLFW start-up, whose progress is
-//   an event rather than a duration;
+//   seconds for a touch poll or key wait, so anything that pets has spent most of
+//   its budget on the real work first;
 // - only inside the pet window the operation was reserved with, which is its own
-//   span from its own origin: a touch poll may pet for 60 s from arming, a
-//   WLFW start-up once for the same 60 s before the WLAN window opens, a USB
-//   session for its configured length from its first step, and every other kind
+//   span from its own origin: a touch poll or key wait may pet for 60 s from
+//   arming, a USB session for its configured length from its first step, and every other kind
 //   for none at all. When the span ends the pets stop and the boot ends
 //   under the watchdog as it does today;
 // - and only once a low counter proves the previous pet reset the timer, which
@@ -65,14 +57,6 @@ const USB_SESSION_BUDGET_NS: u64 = 1_000_000_000;
 pub(super) const USB_SESSION_MAX_NS: u64 = 600_000_000_000;
 // Counter ticks a fresh reset may show beyond the time since the pet.
 const PET_SLACK_TICKS: u64 = 64;
-// WLAN start-up after FW_READY (copy engines, HTC, WMI) needs more than what is
-// left of the boot guard. A healthily completed WLFW start-up is proven
-// progress; it pets once, within the same 60 s span, and one nonrenewable WLAN
-// start window of up to 10 s (at least 3 s) follows. Nothing else changes.
-const WLAN_START_BUDGET_NS: u64 = 10_000_000_000;
-const WLAN_START_MIN_NS: u64 = 3_000_000_000;
-const RMTFS_SNAPSHOT_BUDGET_NS:u64=4_000_000_000;
-const RMTFS_SNAPSHOT_MIN_NS:u64=2_000_000_000;
 const ADSP_INVENTORY_BUDGET_NS: u64 = 1_000_000_000;
 // Normal use (`dross,deadline-guard` in /chosen, instead of the probe request): the phone is a computer someone is
 // using, not a finite probe. The kernel reads the watchdog once, finds it off as the bootloader leaves it
@@ -80,8 +64,8 @@ const ADSP_INVENTORY_BUDGET_NS: u64 = 1_000_000_000;
 // never arms or writes it; it keeps only the reset route (`prepare_reset_admitted`). There is no guard state machine:
 // every borrow below is a plain deadline on the boot clock (`FiniteGuard::Deadline`), with no shared window (two
 // operations may run at once), no once-per-boot rule, no session and no fault. An operation that overruns its
-// deadline fails alone. Starting TrustZone-authenticated hardware twice is refused by its owner (qcom_mss_session,
-// qcom_adsp_prepare, qcom_rmtfs, qcom_wlfw, qcom_pas), not here. The way out of a hang is the PMIC's own power-key
+// deadline fails alone. Starting TrustZone-authenticated hardware twice is refused by its owner (qcom_secure_firmware,
+// qcom_adsp_prepare, qcom_pas), not here. The way out of a hang is the PMIC's own power-key
 // reset (hold power about 12 s: results/oneplus-6/port-20261111/buttons/resin-sources-1.md), which Dross never touches.
 static NORMAL: AtomicBool = AtomicBool::new(false);
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -91,17 +75,13 @@ static BOOT: Mutex<Slot> = Mutex::new(Slot::Empty);
 enum Kind {
     Power(u64),
     Pas,
-    Mss,
     AdspLifecycle,
     UfsHandoff,
-    WlfwDiscovery,
     AdspInventory,
-    RmtfsSnapshot,
     TouchDiscover,
     TouchConfigure,
     TouchPoll,
     KeyWait,
-    WlanStart,
     UsbSession,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -127,7 +107,7 @@ struct Core<R> {
     rearm: Option<u64>,
     /// The pet window of the operation in flight, as the rule above describes.
     /// A zero span means the kind in flight may not pet, which is every kind
-    /// except a touch poll, a WLFW start-up and a USB session step.
+    /// except a touch poll, a key wait and a USB session step.
     pet_after: u64,
     pet_origin: u64,
     pet_span: u64,
@@ -140,11 +120,7 @@ struct Core<R> {
     epoch: u64,
     next_id: u64,
     active: Option<Ticket>,
-    mss_used: bool,
     adsp_used:bool,
-    wlfw_used: bool,
-    wlan_start_used: bool,
-    rmtfs_used:bool,
     ready: bool,
     state: State,
 }
@@ -182,11 +158,7 @@ impl<R: Registers> Core<R> {
             epoch,
             next_id: 1,
             active: None,
-            mss_used: false,
             adsp_used:false,
-            wlfw_used: false,
-            wlan_start_used: false,
-            rmtfs_used:false,
             ready: false,
             state: State::Armed,
         })
@@ -263,17 +235,12 @@ impl<R: Registers> Core<R> {
         self.next_id = self.next_id.checked_add(1).ok_or(Error::OutOfRange)?;
         self.active = Some(ticket);
         // The pet window travels with the kind, so the rule in `pet_now` stays
-        // one rule and the difference between kinds is data: a touch poll for
-        // 60 s from arming after two seconds of its own window, a WLFW start-up
-        // for the same 60 s with no wait because FW_READY and mission mode are
-        // themselves the progress - and only while the WLAN start window, which
-        // must never pet, has not begun - a USB session step for the session
-        // length from its own first step, and nothing else at all.
+        // one rule and the difference between kinds is data: a touch poll or key
+        // wait for 60 s from arming after two seconds of its own window, a USB
+        // session step for the session length from its own first step, and
+        // nothing else at all.
         let (after, span) = match kind {
             Kind::TouchPoll | Kind::KeyWait => (PET_AFTER_NS, TOUCH_PET_SPAN_NS),
-            Kind::WlfwDiscovery => {
-                (0, if self.wlan_start_used { 0 } else { TOUCH_PET_SPAN_NS })
-            }
             Kind::UsbSession => (PET_AFTER_NS, self.usb_span),
             _ => (0, 0),
         };
@@ -335,37 +302,6 @@ impl<R: Registers> Core<R> {
         let remaining = self.health(now)?;
         self.reserve(kind, now, budget, remaining)
     }
-    fn borrow_mss(&mut self, now: u64) -> Result<Ticket, Error> {
-        if !self.ready {
-            return Err(Error::NotSupported);
-        }
-        if self.mss_used {
-            return Err(Error::AccessDenied);
-        }
-        if self.active.is_some() {
-            return Err(Error::Busy);
-        }
-        let remaining = self.health(now)?;
-        let budget = remaining
-            .checked_sub(MARGIN_NS)
-            .ok_or(Error::TimedOut)?
-            .min(MSS_BUDGET_NS);
-        if budget < MSS_MIN_BUDGET_NS {
-            return Err(Error::TimedOut);
-        }
-        let ticket = self.reserve(Kind::Mss, now, budget, remaining)?;
-        self.mss_used = true;
-        Ok(ticket)
-    }
-    fn borrow_rmtfs_snapshot(&mut self,now:u64)->Result<Ticket,Error>{
-        if !self.ready{return Err(Error::NotSupported)}
-        if self.rmtfs_used{return Err(Error::AccessDenied)}
-        if self.active.is_some(){return Err(Error::Busy)}
-        let remaining=self.health(now)?;
-        let budget=remaining.checked_sub(MARGIN_NS).ok_or(Error::TimedOut)?.min(RMTFS_SNAPSHOT_BUDGET_NS);
-        if budget<RMTFS_SNAPSHOT_MIN_NS{return Err(Error::TimedOut)}
-        let ticket=self.reserve(Kind::RmtfsSnapshot,now,budget,remaining)?;self.rmtfs_used=true;Ok(ticket)
-    }
     fn borrow_adsp_lifecycle(&mut self,now:u64)->Result<Ticket,Error>{
         if !self.ready{return Err(Error::NotSupported)}
         if self.adsp_used{return Err(Error::AccessDenied)}
@@ -375,51 +311,6 @@ impl<R: Registers> Core<R> {
         if budget<ADSP_LIFECYCLE_MIN_NS{return Err(Error::TimedOut)}
         let ticket=self.reserve(Kind::AdspLifecycle,now,budget,remaining)?;
         self.adsp_used=true;Ok(ticket)
-    }
-    fn borrow_wlfw_discovery(&mut self, now: u64) -> Result<Ticket, Error> {
-        if !self.ready {
-            return Err(Error::NotSupported);
-        }
-        if self.wlfw_used {
-            return Err(Error::AccessDenied);
-        }
-        if self.active.is_some() {
-            return Err(Error::Busy);
-        }
-        let remaining = self.health(now)?;
-        let budget = remaining
-            .checked_sub(MARGIN_NS)
-            .ok_or(Error::TimedOut)?
-            .min(WLFW_DISCOVERY_BUDGET_NS);
-        if budget < WLFW_DISCOVERY_MIN_NS {
-            return Err(Error::TimedOut);
-        }
-        let ticket = self.reserve(Kind::WlfwDiscovery, now, budget, remaining)?;
-        self.wlfw_used = true;
-        Ok(ticket)
-    }
-    /// One WLAN start window after the WLFW pet; ShouldWait while its reset is unseen.
-    fn borrow_wlan_start(&mut self, now: u64) -> Result<Ticket, Error> {
-        if !self.ready {
-            return Err(Error::NotSupported);
-        }
-        if self.wlan_start_used || !self.wlfw_used {
-            return Err(Error::AccessDenied);
-        }
-        if self.active.is_some() {
-            return Err(Error::Busy);
-        }
-        let remaining = self.health(now)?;
-        if self.rearm.is_some() {
-            return Err(Error::ShouldWait);
-        }
-        let budget = remaining.checked_sub(MARGIN_NS).ok_or(Error::TimedOut)?.min(WLAN_START_BUDGET_NS);
-        if budget < WLAN_START_MIN_NS {
-            return Err(Error::TimedOut);
-        }
-        let ticket = self.reserve(Kind::WlanStart, now, budget, remaining)?;
-        self.wlan_start_used = true;
-        Ok(ticket)
     }
     fn verify(&mut self, ticket: Ticket, now: u64, deadline: u64) -> Result<(), Error> {
         if self.active != Some(ticket) || ticket.epoch != self.epoch {
@@ -717,7 +608,7 @@ fn borrow(kind: Kind, budget: u64) -> Result<FiniteGuard, Error> {
     guarded(budget, |core, now| core.borrow(kind, now, budget))
 }
 impl FiniteGuard {
-    /// Fixed admission deadline, especially for the one nonrenewable MSS session.
+    /// Fixed admission deadline.
     pub(super) fn deadline(&self) -> u64 {
         self.expires
     }
@@ -809,9 +700,6 @@ unsafe impl super::qcom_pas::QualifiedWatchdogRecovery for FiniteGuard {
         self.complete_after_healthy_operation()
     }
 }
-pub(super) fn borrow_mss() -> Result<FiniteGuard, Error> {
-    guarded(MSS_BUDGET_NS, |core, now| core.borrow_mss(now))
-}
 /// One actual lifecycle ticket, retained across stopped-handle publication and
 /// any future approved stages. No fresh START borrow or user renewal exists.
 pub(super) fn borrow_adsp_lifecycle()->Result<FiniteGuard,Error>{
@@ -825,31 +713,6 @@ pub(super) fn borrow_ufs_handoff() -> Result<FiniteGuard, Error> {
     borrow(Kind::UfsHandoff, UFS_HANDOFF_BUDGET_NS)
 }
 
-/// One fixed discovery attempt per boot in a probe, only when the complete six-second
-/// window plus bark margin remains. No clipping, extension or renewal exists.
-pub(super) fn borrow_wlfw_discovery() -> Result<FiniteGuard, Error> {
-    guarded(WLFW_DISCOVERY_BUDGET_NS, |core, now| core.borrow_wlfw_discovery(now))
-}
-/// The one WLAN start window, after the healthy WLFW completion's pet is seen.
-/// Waits at most 200 ms (CPU counter only) for that reset to become visible.
-pub(super) fn borrow_wlan_start() -> Result<FiniteGuard, Error> {
-    if NORMAL.load(Ordering::Acquire) {
-        return FiniteGuard::plain(WLAN_START_BUDGET_NS);
-    }
-    let start = crate::time::now_ns();
-    for _ in 0..10_000_000u32 {
-        match with_core(|core| core.borrow_wlan_start(crate::time::now_ns())) {
-            Err(Error::ShouldWait) if crate::time::now_ns().saturating_sub(start) < 200_000_000 => core::hint::spin_loop(),
-            result => return result.map(FiniteGuard::probe),
-        }
-    }
-    Err(Error::TimedOut)
-}
-/// Fixed metadata-only operation; not ADSP power/PAS authority. The consumer
-/// retains this actual ticket through shared-lock release and page publication.
-pub(super) fn borrow_rmtfs_snapshot()->Result<FiniteGuard,Error>{
-    guarded(RMTFS_SNAPSHOT_BUDGET_NS,|c,now|c.borrow_rmtfs_snapshot(now))
-}
 /// One step of waiting for a key. Pets like a touch poll: not in the first two seconds, only inside the 60 s
 /// from arming, only after the previous pet's reset is proven. No other kind of wait may pet.
 pub(super) fn borrow_key_wait() -> Result<FiniteGuard, Error> {
