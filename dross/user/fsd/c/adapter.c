@@ -10,6 +10,9 @@
 #ifndef EMFILE
 #define EMFILE 24
 #endif
+#ifndef ESTALE
+#define ESTALE 116
+#endif
 extern int fsd_blocks(int write, uint64_t block, uint32_t count, void *buffer);
 /* A flush starts here and is waited for by the next device command, or by fsd_flush_wait. */
 extern int fsd_flush_begin(void),fsd_flush_wait(void);
@@ -706,6 +709,20 @@ int oscar_remount(uint32_t block_size,uint64_t blocks,int readonly) {
     for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)opened[i].used=0;
     fd_mount++;discarding=0;
     return e?e:oscar_mount(block_size,blocks,readonly);
+}
+/* A description of a regular file by its inode number, for a run of fsd taking over the open files of the run before
+ * it, which stopped and unmounted the disk cleanly: only a file that still has a name (one unlinked while open was
+ * reaped at that stop), so nothing here can bring back an inode that has been freed or reused. */
+int oscar_open_inode(uint32_t inode,int flags,int *fd){
+    struct ext4_mountpoint *mp=ext4_get_mount("/");if(!mp)return ENOENT;
+    if(inode<1 || inode>ext4_get32(&mp->fs.sb,inodes_count))return ESTALE;
+    struct oscar_info info;int e=inode_info(mp,inode,&info);if(e)return e;
+    if((info.mode&0xF000)!=0x8000 || !info.links)return ESTALE;
+    if(mp->fs.read_only && (flags&3))return EROFS;
+    for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(!opened[i].used){
+        opened[i].file=(ext4_file){.mp=mp,.inode=inode,.flags=(uint32_t)(flags&3),.fsize=info.size,.fpos=0};
+        opened[i].used=1;*fd=FD_OF(i);return 0;}
+    return EMFILE;
 }
 /* A second, read-write description of a file: fsd's own, for the memory it keeps of it. */
 int oscar_dup(int fd,int *copy){ext4_file *f=file_of(fd);if(!f)return EBADF;for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(!opened[i].used){opened[i].file=*f;opened[i].file.flags=O_RDWR;opened[i].used=1;*copy=FD_OF(i);return 0;}return EMFILE;}
