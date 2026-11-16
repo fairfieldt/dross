@@ -114,7 +114,9 @@ impl<H: Hardware, C: DmaMemory, W: ScratchWindow, D: DmaMemory> UserdataDisk<H, 
     }
     /// Flushes what was written, then stops the transfer list, so the controller can be handed to another user.
     /// The disk is gone afterwards; open it again to serve.
+    /// The stop has a request's bound of its own: the disk may have been idle for longer than its last request's.
     pub fn stop(mut self) -> core::result::Result<(), Error> {
+        self.renew();
         let flushed = if self.dirty { self.flush() } else { Ok(()) };
         let stopped = self.probe.finish();
         flushed.and(stopped)
