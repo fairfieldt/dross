@@ -1500,6 +1500,11 @@ pub unsafe fn run_mmio_cable(b: Bootstrap, mmio: Mmio, space: DmaSpace, irq: Irq
         x.storage_kept = Some((disk.window, identity));
         x.storage_generation = disk.generation;
         shared = disk.shared;
+        // The run before never sent this window to its client, which may still map an older one: stale until INFO.
+        if !shared {
+            println!("disk: the client never took this window from the run before: ESTALE until it asks for it");
+            x.storage_stale = true;
+        }
     }
     serve_shared(b, x, None, Some(cable), shared)
 }

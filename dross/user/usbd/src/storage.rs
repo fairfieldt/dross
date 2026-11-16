@@ -490,7 +490,7 @@ impl Xhci {
             self.storage=Some(s);return sys::channel_write(ch,&EINVAL.to_le_bytes(),&[]);
         }
         let r = match (n, req[0]) {
-            (13, 1 | 2) | (1, 3) if self.storage_stale => sys::channel_write(ch, &ESTALE.to_le_bytes(), &[]),
+            (13, 1 | 2) | (1, 3) if self.storage_stale || !*shared => sys::channel_write(ch, &ESTALE.to_le_bytes(), &[]),
             (1, 0) => {
                 let mut reply = alloc::vec::Vec::from(0i64.to_le_bytes());
                 reply.extend_from_slice(&s.block_size.to_le_bytes());
@@ -520,6 +520,8 @@ impl Xhci {
                 };
                 sys::channel_write(ch, &status.to_le_bytes(), &[])
             }
+            // GENERATION's number means the window the client holds (as block::Server): none before its INFO.
+            (1, 4) if self.storage_stale || !*shared => sys::channel_write(ch, &ESTALE.to_le_bytes(), &[]),
             (1, 4) => {
                 let mut reply = alloc::vec::Vec::from(0i64.to_le_bytes());
                 reply.extend_from_slice(&(self.run_generation | (self.storage_generation & 0xffff_ffff)).to_le_bytes());

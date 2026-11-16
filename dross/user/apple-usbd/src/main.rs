@@ -263,7 +263,10 @@ fn main(boot: Handle) -> i32 {
                         usbd::driver::DiskStart::Replaced
                     }
                 },
-                None if disk_unknown => usbd::driver::DiskStart::Replaced,
+                // Only a first start knows no client holds a window: any later run without one handed over may have a
+                // client that still maps an earlier run's (one before a run that never had a disk, say), so it is served
+                // only after its INFO. A `Fresh` start would serve its queued writes from new memory.
+                None if disk_unknown || !first => usbd::driver::DiskStart::Replaced,
                 None => usbd::driver::DiskStart::Fresh,
             };
             let run = port.service.generation(0);
