@@ -4,7 +4,7 @@
 //! As the shared block server (dross_rt::protocol::block::Server) answers them, though this library is built and tested
 //! without dross-rt and its devices move blocks through windows of their own: GENERATION is the run's
 //! (Service::generation), RESET is answered after everything before it and makes the next INFO carry the window again,
-//! and a run's window is new memory, so READ, WRITE and FLUSH answer ESTALE until the client asks INFO.
+//! and a run's window is new memory, so READ, WRITE, FLUSH and GENERATION answer ESTALE until the client asks INFO.
 use crate::Error;
 use crate::hci::Hardware;
 use crate::safety::{Disk, View};
@@ -126,7 +126,8 @@ impl Server {
                 self.shared = true;
                 reply
             }
-            (1, GENERATION) => Reply::words(0, self.generation),
+            // GENERATION's number means the window the client holds: none before its INFO.
+            (1, GENERATION) if self.shared => Reply::words(0, self.generation),
             (9, RESET) => {
                 // Everything sent before this has been answered: the client starts again, and its INFO gets the window.
                 self.shared = false;
