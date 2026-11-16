@@ -29,6 +29,15 @@ class Capacities(unittest.TestCase):
         self.assertEqual(checker.check(conf), [])
         self.assertTrue(checker.check(conf + 'reboot a\n'))
 
+    def test_broker_rule_kinds_are_inits(self):
+        # init refuses a broker line with a kind it doesn't map, and then no service registers: the phone's
+        # vibration/control rule did that from 6d33a07f6 until init learned the kind (results/phone-kernel-drivers/
+        # usb-fallback-20261115).
+        self.assertEqual(checker.check('broker @a=view/a %rules/a=location/control:location,files:files\n'), [])
+        errors = ' '.join(checker.check('broker @a=view/a %rules/a=thing/control:thing\n'))
+        self.assertIn("init knows no kind 'thing'", errors)
+        self.assertIn('location', errors)
+
     def test_broker_seed_limits(self):
         lim = checker.limits()
         many = ','.join(f's{i}:power' for i in range(lim['MAX_VIEW_NAMES'] + 1))
