@@ -326,7 +326,7 @@ only FIFO, so it shows only regressions that drop frames. Build it on Voyage, wh
 ```sh
 cargo xtask image indite --source SHA --out DIR -- --firmware /lib/firmware \
   --host-key ~/.config/dross/deck-ssh/hostkey --authorized-key ~/.config/dross/deck-ssh/client.pub \
-  --address 192.168.0.66/24 --gateway 192.168.0.1 --check --bench --quake-data /storage/results/hallow-games-20261107/data
+  --check --bench --quake-data /storage/results/hallow-games-20261107/data
 ```
 
 Voyage's `~/claude-work/dross-tools` has no `glslc`, which the Mac build needs: put one on `PATH` first (Debian's, unpacked without root: `apt download glslc libshaderc1 ...; dpkg -x`). After an

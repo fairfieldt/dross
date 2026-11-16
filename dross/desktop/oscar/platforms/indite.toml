@@ -34,7 +34,8 @@ drivers = ["ioport acpi-pm 0x400 0x80",
            "service usbd @seat=seat @disk=block %width=$display-width %height=$display-height"]
 session = "%offset=0"
 services = ["check busybox 0 cat /etc/dross-build.json"]
-netd = "%ip={ip} %prefix={prefix} %gateway={gateway}"
+# The wired address, router and DNS servers come from DHCP, asked for under the machine's name.
+netd = "%dhcp=1 %hostname={hostname}"
 # The volume keeps the source tree at its root; Tailscale's state was in var/lib/tailscale.
 fsd = "%source-root=/src %link=/.tailscale:/var/lib/tailscale"
 # gpud brings the second GPU's display up before the session takes it.
@@ -42,11 +43,11 @@ late = ["wait gpuready 45000"]
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
 launcher = "@powermenu=power-menu %LD_LIBRARY_PATH=/usr/lib:/lib %LD_PRELOAD=/usr/lib/libgpud_drm.so %VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json %source-path=/disk/src %webb3={webb3}"
 
-# trashcan on the second GPU's compute, answering on the network ({trashcan}: its line).
+# trashcan on the second GPU's compute, answering on every address ({trashcan}: its line); Oscar asks it on this machine.
 [features.trashcan]
 channels = ["channel gpu0-trash", "channel gpu1-trash"]
 late = ["{trashcan}"]
-launcher = "%server={ip}:8000"
+launcher = "%server=127.0.0.1:8000"
 
 # --browser-url: the page Browser opens instead of a blank one.
 [features.browser-url]

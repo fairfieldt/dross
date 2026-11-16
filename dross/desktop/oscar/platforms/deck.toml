@@ -34,7 +34,8 @@ drivers = [
 # The source this image reports, which the hardware runner reads (stability/deck_run.py).
 session = "%offset=0 %rotation=90"
 services = ["native deck-watchdog @watchdog=resource/physical", "check busybox 0 cat /etc/dross-build.json"]
-netd = "%ip={ip} %prefix={prefix} %gateway={gateway}"
+# The wired address, router and DNS servers come from DHCP, asked for under the machine's name.
+netd = "%dhcp=1 %hostname={hostname}"
 # The volume keeps the source tree at its root; Tailscale's state was in var/lib/tailscale.
 fsd = "%source-root=/src %link=/.tailscale:/var/lib/tailscale"
 # Linux programs reach the GPU through gpud (libgpud_drm.so, RADV).
