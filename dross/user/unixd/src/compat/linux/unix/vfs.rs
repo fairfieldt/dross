@@ -1177,7 +1177,21 @@ pub fn lookup_as(p: &Process, path: &str, follow: bool) -> Result<(String, Arc<N
             return Err(ENOENT);
         }
     }
-    let found = lookup_listing(Some(p), path, follow)?;
+    let found = match lookup_listing(Some(p), path, follow) {
+        Ok(found) => found,
+        // A link into /proc, which isn't in the tree, such as /etc/resolv.conf to /proc/net/resolv.conf.
+        Err(ENOENT) if follow => match lookup_listing(Some(p), path, false) {
+            Ok((_, node)) if node.attr.lock().mode & 0o170000 == LINK => {
+                let target = String::from_utf8_lossy(&node.data.lock()).into_owned();
+                if !normalize(&target).starts_with("/proc/") {
+                    return Err(ENOENT);
+                }
+                return lookup_as(p, &target, true);
+            }
+            _ => return Err(ENOENT),
+        },
+        Err(e) => return Err(e),
+    };
     found.1.refresh()?;
     Ok(found)
 }

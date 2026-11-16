@@ -4,8 +4,7 @@ under an active gpuq lease (aarch64/apple/capture-network.py), then looks at the
 oscar-screenshot on the wired network. Opens each icon's panel, and in the Wi-Fi panel disconnects from the joined
 network and joins it again (it's saved, so no password is typed). Pictures and the log go to --out.
 
-    cargo xtask image hallow --out DIR --quake-data DATA -- --address 192.168.0.206/24 --gateway 192.168.0.1 \\
-        --filesystem-uuid UUID --wifi --screenshot-port 5999
+    cargo xtask image hallow --out DIR --quake-data DATA -- --filesystem-uuid UUID --wifi --screenshot-port 5999
     desktop/tray/test-hallow.py --ticket N --inputs ../target/NAME --out ../results/NAME
 """
 import argparse

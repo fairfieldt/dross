@@ -153,6 +153,8 @@ struct Dhcp {
     source: [u8; 4],
     unicast: bool,
     requested: Option<[u8; 4]>,
+    /// The client's hardware address, as the request gives it.
+    mac: [u8; 6],
 }
 fn parse_dhcp(f: &[u8]) -> Option<Dhcp> {
     if f.len() < 42 + 244 || f[12..14] != [8, 0] || f[23] != 17 || f[36..38] != [0, 67] {
@@ -177,6 +179,7 @@ fn parse_dhcp(f: &[u8]) -> Option<Dhcp> {
         source: f[26..30].try_into().unwrap(),
         unicast: f[..6] != [255; 6],
         requested,
+        mac: p[28..34].try_into().unwrap(),
     })
 }
 /// Who the stack says it is, asking the link for a neighbor.
@@ -290,4 +293,76 @@ pub fn run(seed: &mut super::seed::Seed) -> Result<(), Failure> {
     check(unreachable(&mut network, Endpoint::v6(off_link, 0, 9)), "no route once the router has left")?;
     sys::log("native-net-test: IPv6 RS, RA, SLAAC, router route and withdrawal PASS");
     Ok(())
+}
+
+/// `mode=leases`: a DHCP server on the link for as long as the link is open, whose address keeps changing: each lease
+/// is six seconds, a renewal is refused, and the next lease is the other address. A program on the client's side that
+/// subscribes to address changes (rtnetlink, through unixd) hears one within seconds whenever it starts listening,
+/// which the Unix probe checks. No router or DNS server: the link is for its own subnet.
+pub fn leases(seed: &mut super::seed::Seed) -> Result<(), Failure> {
+    let link = Link { channel: seed.take("ethernet").ok_or(Error::BadHandle)?, solicited: false.into() };
+    let mut next = FIRST;
+    let mut bytes = [0u8; 2048];
+    loop {
+        // Until the link closes, at the end of the run.
+        let n = match sys::channel_read(link.channel.as_handle().as_raw(), &mut bytes, &mut [], dross_rt::FOREVER) {
+            Ok((n, 0)) => n,
+            Ok(_) => continue,
+            Err(_) => return Ok(()),
+        };
+        if n < 8 || bytes[..4] != *b"OETH" || bytes[6] != 2 {
+            continue;
+        }
+        let Some(request) = parse_dhcp(&bytes[8..n]) else { continue };
+        match request.kind {
+            1 => link.subnet_answer(&request, 2, next, 6)?,
+            3 if request.ciaddr != [0; 4] => {
+                // A renewal: refused, so the client starts again and gets the other address.
+                link.subnet_answer(&request, 6, request.ciaddr, 0)?;
+                next = if request.ciaddr == FIRST { SECOND } else { FIRST };
+            }
+            3 => link.subnet_answer(&request, 5, request.requested.unwrap_or(next), 6)?,
+            _ => {}
+        }
+    }
+}
+impl Link {
+    /// `answer` with no router or DNS server, renewal at half the lease and rebinding at three quarters.
+    fn subnet_answer(&self, request: &Dhcp, kind: u8, address: [u8; 4], lease: u32) -> Result<(), Failure> {
+        let mut b = alloc::vec![0u8; 42 + 240];
+        // Broadcast, so it reaches the client whatever its link's address.
+        b[..6].fill(255);
+        b[6..12].copy_from_slice(&THEIR_MAC);
+        b[12..14].copy_from_slice(&[8, 0]);
+        b[14] = 0x45;
+        b[22] = 64;
+        b[23] = 17;
+        b[26..30].copy_from_slice(&SERVER);
+        b[30..34].fill(255);
+        b[34..38].copy_from_slice(&[0, 67, 0, 68]);
+        b[42..46].copy_from_slice(&[2, 1, 6, 0]);
+        b[46..50].copy_from_slice(&request.xid.to_be_bytes());
+        b[70..76].copy_from_slice(&request.mac);
+        if kind != 6 {
+            b[58..62].copy_from_slice(&address);
+        }
+        b[278..282].copy_from_slice(&[99, 130, 83, 99]);
+        b.extend_from_slice(&[53, 1, kind, 54, 4]);
+        b.extend_from_slice(&SERVER);
+        if kind != 6 {
+            b.extend_from_slice(&[1, 4, 255, 255, 255, 0, 51, 4]);
+            b.extend_from_slice(&lease.to_be_bytes());
+            b.extend_from_slice(&[58, 4]);
+            b.extend_from_slice(&(lease / 2).to_be_bytes());
+            b.extend_from_slice(&[59, 4]);
+            b.extend_from_slice(&(lease * 3 / 4).to_be_bytes());
+        }
+        b.push(255);
+        let len = b.len();
+        b[16..18].copy_from_slice(&((len - 14) as u16).to_be_bytes());
+        b[38..40].copy_from_slice(&((len - 34) as u16).to_be_bytes());
+        let c = fold(sum(&b[14..34]));
+        b[24..26].copy_from_slice(&c.to_be_bytes());
+        self.send(&b)
+    }
 }

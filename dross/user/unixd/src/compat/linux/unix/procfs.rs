@@ -357,6 +357,9 @@ pub fn lookup(me: &Process, path: &str) -> Option<(String, Arc<Node>)> {
     if first.is_empty() {
         return shown(directory());
     }
+    if first == "net" && more == Some("resolv.conf") {
+        return shown(file(super::links::resolv_conf_text()));
+    }
     if more.is_none() {
         match first {
             "self" => {

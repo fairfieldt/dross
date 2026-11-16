@@ -523,7 +523,6 @@ python3 dross/deck/build-desktop.py \
   --firmware /path/to/captured-firmware \
   --host-key /path/to/dedicated-dropbear-hostkey \
   --authorized-key /path/to/development-client.pub \
-  --address 192.168.0.206/24 --gateway 192.168.0.1 \
   --data --quake-data /path/to/private-quake-data \
   --source-sha "$(git rev-parse HEAD)"
 ```
@@ -764,7 +763,7 @@ lines) and `oscar-quake: quit`. A pass logs `quake check: PASS` before init's
 ```sh
 cargo xtask image deck --out RESULTS/deck-check --source SHA -- \
   --firmware FIRMWARE_DIR --host-key HOST_KEY --authorized-key CLIENT_PUBLIC_KEY \
-  --address 192.168.0.206/24 --gateway 192.168.0.1 --check --quake-data QUAKE_DIR
+  --check --quake-data QUAKE_DIR
 echo '{"required": ["quake check: PASS", "all checks passed"]}' > RESULTS/deck-check-options.json
 python3 dross/stability/run_manifest.py prepare --target deck --source SHA \
   --profile deck-boot --seconds 300 --artifact HOST:RESULTS/deck-check/DROSS.EFI \
