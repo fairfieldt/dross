@@ -173,7 +173,9 @@ def main():
     packed = desktop_graph.launcher_packs(args.platform, modules, catalog='five')
     (out / desktop_graph.PROGRAMS_PACK).write_bytes(packed[desktop_graph.PROGRAMS_PACK])
     packed[desktop_graph.PROGRAMS_PACK] = out / desktop_graph.PROGRAMS_PACK
-    pack(out / 'desktop.bundle', list(packed.items()))
+    # The board's loader gives the kernel fresh entropy in the device tree, and refuses a bundle with a seed of its own;
+    # QEMU's virt gives none, so its bundle carries one.
+    pack(out / 'desktop.bundle', list(packed.items()), include_entropy=args.platform == 'five-vm')
     (out / 'kernel.Image').write_bytes((ROOT / 'target/dross-rv64-plain.Image').read_bytes())
     disk = out / 'data.img'
     # The board's data disk is its 600p, prepared once (rv64/make-desktop-fs.py); only the VM's is an image.
