@@ -614,7 +614,7 @@ fn ask(server: &mut Server, controller: &mut Controller<Fake>, view: &mut View, 
 fn the_block_protocol_checks_before_the_device_sees_anything() {
     let mut controller = running();
     let mut server = server(&controller, 1);
-    let mut view = View { writable: true, range: None, last_error: None };
+    let mut view = View { writable: true, range: None, last_error: None, slow: None };
     assert_eq!(ask(&mut server, &mut controller, &mut view, &request(1, 0, 1)).0, protocol::ESTALE, "before INFO");
     assert_eq!(ask(&mut server, &mut controller, &mut view, &[0]), (0, Some((512, BLOCKS))));
     for bad in [
@@ -643,7 +643,7 @@ fn the_block_protocol_checks_before_the_device_sees_anything() {
 #[test]
 fn generation_is_the_runs_and_reset_sends_the_window_again() {
     let mut controller = running();
-    let mut view = View { writable: false, range: None, last_error: None };
+    let mut view = View { writable: false, range: None, last_error: None, slow: None };
     let generation = |server: &mut Server, controller: &mut Controller<Fake>, view: &mut View| {
         let answer = server.answer(&mut view.on(controller), &[protocol::GENERATION]);
         assert_eq!(answer.bytes()[..8], [0; 8]);
@@ -666,7 +666,7 @@ fn generation_is_the_runs_and_reset_sends_the_window_again() {
 fn read_only_means_no_write_reaches_the_controller() {
     let mut controller = running();
     let mut server = server(&controller, 1);
-    let mut view = View { writable: false, range: None, last_error: None };
+    let mut view = View { writable: false, range: None, last_error: None, slow: None };
     ask(&mut server, &mut controller, &mut view, &[0]);
     assert_eq!(ask(&mut server, &mut controller, &mut view, &request(1, 0, 8)).0, 0);
     let commands = controller.hw.0.borrow().io_commands;
@@ -679,7 +679,7 @@ fn read_only_means_no_write_reaches_the_controller() {
     let mut protected = self::controller(fake);
     protected.start().unwrap();
     let mut server = self::server(&protected, 1);
-    let mut view = View { writable: true, range: None, last_error: None };
+    let mut view = View { writable: true, range: None, last_error: None, slow: None };
     ask(&mut server, &mut protected, &mut view, &[0]);
     assert_eq!(ask(&mut server, &mut protected, &mut view, &request(2, 0, 8)).0, EROFS);
 }
@@ -690,7 +690,7 @@ fn a_client_with_its_own_window_has_its_blocks_copied() {
     let own: &'static mut [u8] = vec![0u8; WINDOW].leak();
     let ours = own.as_mut_ptr();
     let mut server = Server::of_run(Window { memory: Handle(0), bytes: own }, 1, true);
-    let mut view = View { writable: true, range: None, last_error: None };
+    let mut view = View { writable: true, range: None, last_error: None, slow: None };
     // SAFETY: the leaked window, which the server touches only during `answer`.
     let own = unsafe { core::slice::from_raw_parts_mut(ours, WINDOW) };
     own[..2 * BLOCK].fill(0xa5);
@@ -756,7 +756,7 @@ fn a_bound_partition_is_the_whole_device() {
     use crate::partition::Range;
     let mut controller = running();
     let mut server = server(&controller, 1);
-    let mut view = View { writable: true, range: Some(Range { first: 1000, blocks: 2000 }), last_error: None };
+    let mut view = View { writable: true, range: Some(Range { first: 1000, blocks: 2000 }), last_error: None, slow: None };
     assert_eq!(ask(&mut server, &mut controller, &mut view, &[0]), (0, Some((BLOCK as u32, 2000))));
     let bytes = window(&controller, 2 * BLOCK);
     bytes.fill(0x5a);

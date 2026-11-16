@@ -512,7 +512,7 @@ fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handl
             memory.push((n as u64, buffer.mem, buffer.iova, buffer.len));
             (window_of(&buffer), handed_over)
         };
-        let view = View { writable: writable && range.is_some(), range, last_error: None };
+        let view = View { writable: writable && range.is_some(), range, last_error: None, slow: None };
         let server = Server::new(window, run, handed_over);
         println!("ans: {} run {}, generation {:#x}{}", key("block"), run.start(), server.generation(),
             if handed_over { ", window handed over" } else { "" });
