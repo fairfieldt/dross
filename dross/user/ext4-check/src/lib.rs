@@ -490,6 +490,9 @@ pub fn check<D: Device>(dev: &mut D) -> Report {
     let mut refs: BTreeMap<u64, u64> = BTreeMap::new();
     let mut parent: BTreeMap<u64, u64> = BTreeMap::new();
     parent.insert(2, 2);
+    // Each directory's path, for the words of a problem in it.
+    let mut paths: BTreeMap<u64, String> = BTreeMap::new();
+    paths.insert(2, String::from("/"));
     let mut queue = alloc::collections::VecDeque::from([2u64]);
     let mut seen = alloc::collections::BTreeSet::new();
     let dirs: BTreeMap<u64, Vec<(u64, u64, u64)>> = directories.into_iter().collect();
@@ -514,7 +517,10 @@ pub fn check<D: Device>(dev: &mut D) -> Report {
                     let name_len = b[at + 6] as usize;
                     let kind = b[at + 7];
                     if rec < 8 || rec % 4 != 0 || at + rec > b.len() || 8 + name_len > rec {
-                        fs.report.problem(format!("directory {dir}: bad entry at block {n} offset {at}"));
+                        let end = (at + 64).min(b.len());
+                        let bytes: String = b[at..end].iter().map(|x| format!("{x:02x}")).collect();
+                        fs.report.problem(format!("directory {dir} ({}): bad entry at block {n} offset {at} (rec_len {rec}, \
+                            name_len {name_len}): {bytes}", paths.get(&dir).map_or("?", |p| p.as_str())));
                         break;
                     }
                     let name = &b[at + 8..at + 8 + name_len];
@@ -542,11 +548,14 @@ pub fn check<D: Device>(dev: &mut D) -> Report {
                                 }
                             } else if mode & S_IFMT == S_IFDIR {
                                 parent.insert(ino, dir);
+                                let base = paths.get(&dir).cloned().unwrap_or_default();
+                                let name = core::str::from_utf8(name).unwrap_or("?");
+                                paths.insert(ino, if base == "/" { format!("/{name}") } else { format!("{base}/{name}") });
                                 queue.push_back(ino);
                             }
                         } else if ino >= first_ino || ino == 2 {
-                            fs.report.problem(format!("directory {dir}: entry {:?} names inode {ino}, which is marked free",
-                                core::str::from_utf8(name).unwrap_or("?")));
+                            fs.report.problem(format!("directory {dir} ({}): entry {:?} names inode {ino}, which is marked free",
+                                paths.get(&dir).map_or("?", |p| p.as_str()), core::str::from_utf8(name).unwrap_or("?")));
                         }
                     }
                     at += rec;

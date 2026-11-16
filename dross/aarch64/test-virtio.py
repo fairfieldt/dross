@@ -234,6 +234,59 @@ def disk_check(work, accel):
     print('ok disk-check: the damage was caught in the guest', flush=True)
 
 
+def lwext4_check(work, accel):
+    """fsd's %check=1 on folders lwext4 wrote: a script makes, deletes, renames and links many files and nested folders
+    through fsd (as Tailscale's state and the Wi-Fi store are written on /system), then the next boot checks the disk
+    before mounting, and the host's e2fsck checks it too. They must agree."""
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    root = work / 'disk-root'
+    (root / 'test').mkdir(parents=True)
+    (root / 'test/churn.sh').write_text('''set -e
+mkdir -p /disk/t
+cd /disk/t
+i=0
+while [ $i -lt 80 ]; do
+  mkdir -p d$i/x/y
+  echo $i > d$i/x/y/f
+  echo $i > f$i
+  i=$((i+1))
+done
+i=0
+while [ $i -lt 80 ]; do
+  if [ $((i % 3)) = 0 ]; then rm -r d$i; fi
+  if [ $((i % 4)) = 0 ]; then mv f$i g$i; fi
+  if [ $((i % 5)) = 0 ] && [ -e g$i ]; then ln g$i h$i; fi
+  if [ $((i % 7)) = 0 ] && [ -e d$i ]; then mv d$i e$i; fi
+  i=$((i+1))
+done
+dd if=/dev/urandom of=big bs=65536 count=64 2>/dev/null
+rm f1 f2
+sync
+echo churn: done
+''')
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(root)], check=True,
+                   stdout=subprocess.DEVNULL)
+    start = 'channel disk\n' + DISK_READY + 'mount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    for name, options, tail in [('write', ' %writable=1', 'check /bin/busybox 0 sh /disk/test/churn.sh\n'),
+                                ('check', ' %check=1', '')]:
+        guest = Guest(work, start + served('native fsd @disk=block @root=service' + options) + tail + 'reboot\n',
+                      disk=image, accel=accel)
+        try:
+            guest.finish(240)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{name}.log')
+    lines = [l for l in guest.output.decode(errors='replace').splitlines() if 'check:' in l]
+    fsck = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(image)], capture_output=True, text=True)
+    print('lwext4-check: e2fsck ' + ('clean' if fsck.returncode == 0 else 'NOT clean') + '; ' + '; '.join(lines[:6]), flush=True)
+    if fsck.returncode != 0:
+        raise RuntimeError('e2fsck: ' + fsck.stdout[-2000:])
+    if not any('check: clean' in l for l in lines):
+        raise RuntimeError('fsd\'s check disagrees with e2fsck: ' + repr(lines[:12]))
+    print('ok lwext4-check: folders lwext4 wrote check clean, as e2fsck finds them', flush=True)
+
+
 def network(work, accel):
     image = disk(work)
     address = '127.0.0.1'
@@ -2327,7 +2380,7 @@ def main():
                 work = args.keep / name
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
-            {'block': block, 'format': formatted, 'disk-check': disk_check, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
+            {'block': block, 'format': formatted, 'disk-check': disk_check, 'lwext4-check': lwext4_check, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
              'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
              'seat-restart': seat_restart}[name](work, args.accel)
