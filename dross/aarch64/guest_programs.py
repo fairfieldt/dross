@@ -29,7 +29,7 @@ NATIVE_PROGRAMS = {
     'job-test': ['-p', 'job-test'],
     **{name: ['-p', 'service-check'] for name in ['service-check', 'eth-relay', 'audio-fake', 'audio-check',
                                                   'location-check', 'zero-check', 'hung-fs', 'initctl-fixture',
-                                                  'seat-relay']},
+                                                  'seat-relay', 'files-check']},
     'virtiod': ['-p', 'virtiod', '--features', 'native'],
     'ramdiskd': ['-p', 'ramdiskd', '--features', 'native'],
     'powerd': ['-p', 'powerd', '--features', 'native'],
