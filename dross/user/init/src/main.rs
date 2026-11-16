@@ -531,9 +531,8 @@ fn main(boot: Handle) -> i32 {
                     let mut request = [0u8; 4];
                     let deadline=if terminal_retained::active()||terminal_observed::active(){sys::after_ms(5)}else{dross_rt::FOREVER};
                     let result = sys::channel_read(listener, &mut request, &mut [], deadline);
-                    if result != Ok((4, 0)) || &request != b"stop" { continue; }
-                    let status = if drain_graphics() { 0i64 } else { -16i64 };
-                    let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
+                    if result != Ok((4, 0)) { continue; }
+                    answer_shutdown(listener, &request);
                 }
             } else {
                 if terminal_retained::active()||terminal_observed::active(){loop {terminal_retained::drive(&b);terminal_observed::drive(&mut b);dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5));}}
@@ -931,13 +930,26 @@ fn read_serving_stop(end: Handle, buf: &mut [u8], deadline: u64) -> sys::Result<
     got
 }
 
+/// unixd's reset (compat/qemu.rs): `stop` drains the graphics before it unmounts the disks; `down`, after, stops the
+/// `%end-stop` services (a disk controller's own shutdown) before the machine resets. Each is answered with a status.
+fn answer_shutdown(listener: Handle, request: &[u8; 4]) {
+    let status = match request {
+        b"stop" => if drain_graphics() { 0i64 } else { -16 },
+        b"down" => {
+            service::halt_all();
+            if service::stop_for_end() { 0 } else { -5 }
+        }
+        _ => return,
+    };
+    let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
+}
+
 /// Answers one `stop` from unixd's reset if it comes by `deadline`; false if nothing more will (deadline or closed).
 fn serve_stop(listener: Handle, deadline: u64) -> bool {
     let mut request = [0u8; 4];
     match sys::channel_read(listener, &mut request, &mut [], deadline) {
-        Ok((4, 0)) if &request == b"stop" => {
-            let status = if drain_graphics() { 0i64 } else { -16i64 };
-            let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
+        Ok((4, 0)) => {
+            answer_shutdown(listener, &request);
             true
         }
         Ok(_) => true,
