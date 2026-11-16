@@ -153,9 +153,11 @@ impl Receiver {
             poisoned: false,
         })
     }
-    /// A qualified receiver's state, for the owner's next run; `resume` takes it back.
+    /// A qualified receiver's state, for the owner's next run; `resume` takes it back. `unpublished` only says how
+    /// the receiver qualified (the remote's item appeared after the baseline, as on every cold start), so it doesn't
+    /// stop a save; the 6T's boot 36 refused its handoff on exactly that.
     pub fn save(&self) -> Option<[u64; 4]> {
-        (self.qualified && !self.poisoned && !self.unpublished)
+        (self.qualified && !self.poisoned)
             .then(|| [self.epoch, self.last as u64, self.valid as u64 | (self.ack as u64) << 32, self.flags as u64])
     }
     /// # Safety

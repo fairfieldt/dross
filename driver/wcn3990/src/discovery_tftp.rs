@@ -270,6 +270,11 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         }
         Ok(link)
     }
+    /// Every port clients hold on this link's router (`QRTR_OPEN` holders, the endpoint's clients, location), for an
+    /// owner that resumed the link and has to give up the ones whose holders went with the last run.
+    pub fn client_ports(&self) -> Vec<u32> {
+        self.protocol.router.ports().iter().map(|p| p.number).collect()
+    }
     /// The file services, for the owner's handoff.
     pub fn files(&self) -> &F {
         &self.files

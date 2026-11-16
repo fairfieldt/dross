@@ -1,31 +1,40 @@
 //! What one run of modemd leaves the next, so that `ship.py --restart modemd` (init's `service/stop`) keeps the
 //! modem running (unified-architecture §2.6: firmware one-shots restart only by handing over the session).
 //!
-//! The bytes are [`MAGIC`] and the state's length; the handles, in [`HANDLES`] order: the SecureFirmware session,
-//! SMEM's header, table and pair windows, the watchdog and GLINK interrupt resources, the remote file service's
-//! shared buffer, the sealed wlanmdsp, and a Memory holding the state: the SMP2P edge and its receiver, the GLINK
+//! The bytes are [`MAGIC`], the state's length and whether the MSS lease follows; the handles, in [`HANDLES`] order:
+//! the SecureFirmware session, SMEM's header, table and pair windows, the watchdog and GLINK interrupt resources, the
+//! remote file service's shared buffer, the sealed wlanmdsp, a Memory holding the state, and the MSS lease when its
+//! handle can travel (leases that follow their handle, phone/lease-handles: the modem's lease passes to the next run
+//! only that way, which adopts it). The state: the SMP2P edge and its receiver, the GLINK
 //! FIFOs' indices, the link (channel, router, locator, finished transfers), the remote file service (handles,
 //! written sectors, per-port history) and the location ports. A stop waits, serving, until the link is between
 //! requests; a location session is closed first. A run that can't read the handoff can't serve the modem, and
 //! can't start it again either: it says so and serves location as unavailable.
 use alloc::vec::Vec;
 
-pub const MAGIC: &[u8; 8] = b"modemd 1";
-pub const HANDLES: [&str; 9] =
-    ["session", "smem-header", "smem-table", "smem-pair", "watchdog-irq", "glink-irq", "share", "wlanmdsp", "state"];
+pub const MAGIC: &[u8; 8] = b"modemd 2";
+pub const HANDLES: [&str; 10] = [
+    "session", "smem-header", "smem-table", "smem-pair", "watchdog-irq", "glink-irq", "share", "wlanmdsp", "state",
+    "mss-lease",
+];
 
-/// The handoff's bytes.
-pub fn bytes(state_len: u64) -> Vec<u8> {
+/// The handoff's bytes: the state's length and whether the lease (the last handle) follows.
+pub fn bytes(state_len: u64, lease: bool) -> Vec<u8> {
     let mut b = MAGIC.to_vec();
     b.extend_from_slice(&state_len.to_le_bytes());
+    b.push(lease as u8);
     b
 }
-/// The state's length, if `b` is this version's handoff with all its handles.
-pub fn parse(b: &[u8], handles: usize) -> Option<u64> {
-    if b.len() != 16 || &b[..8] != MAGIC || handles != HANDLES.len() {
+/// The state's length and whether the lease follows, if `b` is this version's handoff with all its handles.
+pub fn parse(b: &[u8], handles: usize) -> Option<(u64, bool)> {
+    if b.len() != 17 || &b[..8] != MAGIC || b[16] > 1 {
         return None;
     }
-    Some(u64::from_le_bytes(b[8..].try_into().ok()?))
+    let lease = b[16] == 1;
+    if handles != HANDLES.len() - 1 + lease as usize {
+        return None;
+    }
+    Some((u64::from_le_bytes(b[8..16].try_into().ok()?), lease))
 }
 
 #[cfg(all(feature = "native", target_arch = "aarch64"))]
@@ -148,7 +157,9 @@ mod native {
             }
         };
         let b = &up.running;
-        let handles = [
+        // Before lease-handles a lease handle can't be transferred (and the kernel keeps the lease for the boot).
+        let lease = transferable(b.lease);
+        let mut handles = alloc::vec![
             b.session,
             b.smem.memories[0],
             b.smem.memories[1],
@@ -159,10 +170,17 @@ mod native {
             up.link.wlan,
             memory,
         ];
+        if lease {
+            handles.push(b.lease);
+        }
         // The interrupts are bound again by the next run; ours go as this process exits.
-        match service.stopped(&bytes(state.len() as u64), &handles) {
+        match service.stopped(&bytes(state.len() as u64, lease), &handles) {
             Ok(()) => {
-                println!("modemd: running modem handed over ({} bytes of state)", state.len());
+                println!(
+                    "modemd: running modem handed over ({} bytes of state, lease {})",
+                    state.len(),
+                    if lease { "with it" } else { "kept by the kernel" }
+                );
                 0
             }
             Err(e) => {
@@ -170,6 +188,14 @@ mod native {
                 1
             }
         }
+    }
+
+    /// Whether `handle` carries TRANSFER (OBJECT_INFO), as `Service::stopped` requires of every handle.
+    fn transferable(handle: Handle) -> bool {
+        let mut words = [0u64; 6];
+        handle.0 != 0
+            && sys::raw(dross_abi::sys::OBJECT_INFO, [handle.0 as u64, words.as_mut_ptr() as u64, 0, 0, 0, 0]).is_ok()
+            && words[1] as u32 & dross_abi::rights::TRANSFER != 0
     }
 
     fn map(memory: Handle, offset: u64, bytes: u64, writable: bool) -> Result<Segment, &'static str> {
@@ -180,7 +206,7 @@ mod native {
 
     /// Take over the modem `left` describes. `ipc` is this run's IPC grant (its doorbell).
     pub fn resume(left: &Handoff, ipc: Handle) -> Result<Up, &'static str> {
-        let state_len = parse(&left.bytes, left.handles.len()).ok_or("not this version's handoff")?;
+        let (state_len, lease) = parse(&left.bytes, left.handles.len()).ok_or("not this version's handoff")?;
         let h = &left.handles;
         let segments = [
             map(h[1], sf::ipc::HEADER_OFFSET, 4096, false)?,
@@ -231,8 +257,29 @@ mod native {
         if !r.done() {
             return Err("state has more than this version writes");
         }
+        // The endpoint's clients go with the last run: they reconnect to this one (its HELLO) and open their ports
+        // again. Only location's ports, which this run serves itself, stay.
+        let mut protocol = protocol;
+        for number in protocol.client_ports() {
+            if ![port, dms].iter().flatten().any(|p| p.number == number) {
+                let _ = protocol.close_port(number);
+            }
+        }
+        // The lease: presented, it makes this run its holder (PLATFORM_POWER_ACQUIRE takes the handle in place of
+        // the grant). Without lease-handles it never travels and the kernel keeps it.
+        let held = if lease {
+            match sys::platform_power_acquire(h[9]) {
+                Ok(adopted) => adopted,
+                Err(e) => {
+                    println!("modemd: MSS lease not taken over {e:?}; keeping its handle");
+                    h[9]
+                }
+            }
+        } else {
+            Handle(0)
+        };
         let smem = Smem { window, part, memories: [h[1], h[2], h[3]] };
-        let running = Backend::resumed(h[0], smem, host, receiver, ipc, h[4], handover, proxy_released)?;
+        let running = Backend::resumed(h[0], held, smem, host, receiver, ipc, h[4], handover, proxy_released)?;
         let notification = sys::notify_create().map_err(|_| "notification")?;
         let binding = boot::bind_retrying(h[5], 481, notification, 1)?;
         let link = Link { edge, protocol, share, interrupt: [notification, binding, h[5]], wlan: h[7] };
@@ -247,11 +294,14 @@ mod tests {
     use super::*;
     #[test]
     fn bytes_round_trip_and_need_every_handle() {
-        let b = bytes(12345);
-        assert_eq!(parse(&b, HANDLES.len()), Some(12345));
-        assert_eq!(parse(&b, HANDLES.len() - 1), None);
+        let b = bytes(12345, false);
+        assert_eq!(parse(&b, HANDLES.len() - 1), Some((12345, false)));
+        assert_eq!(parse(&b, HANDLES.len()), None, "a lease that isn't announced is refused");
+        let with = bytes(7, true);
+        assert_eq!(parse(&with, HANDLES.len()), Some((7, true)));
+        assert_eq!(parse(&with, HANDLES.len() - 1), None, "an announced lease must come");
         let mut other = b.clone();
-        other[7] = b'2';
-        assert_eq!(parse(&other, HANDLES.len()), None);
+        other[7] = b'1';
+        assert_eq!(parse(&other, HANDLES.len() - 1), None, "the first version's handoff");
     }
 }
