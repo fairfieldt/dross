@@ -9,9 +9,8 @@
 //! does (DEVELOPMENT.md). If the submitted work doesn't finish, the run exits without stopping the engines, as a crash
 //! would, and pcid's release is what stops the device.
 //!
-//! A ring that stops finishing work (stall.rs) ends the run the same way, without waiting for that work, and sets the
-//! VBIOS's engine-hung flag: the next run resets the ASIC and initializes it from the VBIOS before it starts it, as
-//! Linux recovers an SI job timeout (shim/core/device.c, gpud_si_reset).
+//! A ring that stops finishing work (stall.rs) ends the run the same way, without waiting for that work: the next run
+//! finds the engines busy and soft-resets them before it starts the GPU (shim/core/device.c).
 use crate::serve::Shared;
 use dross_rt::{Error, sys};
 use std::sync::{Arc, atomic::Ordering};
@@ -19,7 +18,6 @@ use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     fn gpud_fence_read(adev: *mut crate::hw::AmdgpuDevice, ring: i32) -> u64;
-    fn gpud_mark_engine_hung(adev: *mut crate::hw::AmdgpuDevice);
 }
 
 pub fn start(shared: Arc<Shared>) {
@@ -100,8 +98,6 @@ pub fn hung(shared: &Shared, ring: i32) {
         return;
     }
     crate::hw::log("error", &format!("service run {}: ring key {ring} hung; ending this run for a reset", run.start()));
-    // SAFETY: adev is valid for the process; one register read and write.
-    unsafe { gpud_mark_engine_hung(shared.adev()) };
     shared.stopping.store(true, Ordering::Release);
     let until = Instant::now() + Duration::from_secs(1);
     while shared.display_live.load(Ordering::Acquire) && Instant::now() < until {
