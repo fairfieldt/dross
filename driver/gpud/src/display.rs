@@ -161,6 +161,11 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
             // endpoint. Init may give a fresh window server its retained copy.
             continue;
         }
+        // Once the service stops, the stop holds the request gate for good (stop.rs): answer without it.
+        if shared.stopping.load(Ordering::Acquire) {
+            if reply(channel, -libc::ESHUTDOWN as i64, &[], None).is_err() { break; }
+            continue;
+        }
         let access = shared.accepting.read().unwrap();
         if !*access {
             // Every request read gets its answer: the window server counts on one per request, and takes the next
