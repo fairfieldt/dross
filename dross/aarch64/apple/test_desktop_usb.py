@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """desktop.py's USB services: one watcher of the port controllers, and an owner for each USB-C port."""
 import importlib.util
-import ipaddress
 from pathlib import Path
 import sys
 import unittest
@@ -29,8 +28,7 @@ reboot
 
 class UsbPorts(unittest.TestCase):
     def setUp(self):
-        self.text = desktop.configuration(BASE, ipaddress.IPv4Interface('192.168.0.206/24'), ipaddress.IPv4Address('192.168.0.1'),
-                                          ipaddress.IPv4Address('192.168.0.1'), 'terminal')
+        self.text = desktop.configuration(BASE, 'terminal')
         self.usb = [l for l in self.text.splitlines() if l.startswith('service apple-usbd ')]
 
     def test_watcher_then_port_1_then_port_0(self):

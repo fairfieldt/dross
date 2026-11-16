@@ -41,7 +41,7 @@ CAMERA_CALIBRATION = '/usr/lib/dross/firmware/isp-imx558.dat'
 PROTOCOL_VERSION = re.search(r'pub const VERSION: u16 = (\d+);', (ROOT / 'desktop/core/src/protocol.rs').read_text())[1]
 
 
-def features_and_values(address, gateway, dns, start, filesystem_uuid=None, browser_url=None,
+def features_and_values(hostname, start, filesystem_uuid=None, browser_url=None,
                         wifi_check=False, dcp='', screenshot_port=None,
                         vkcheck=False, observe=0, mic_check=None, quake_demo=None,
                         wifi_netd='shared', soak_minutes=30, lid_suspend=True, mic_restart=False,
@@ -63,14 +63,14 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, brow
         ('mic-restart', mic_restart and mic_check is not None), ('camera', True),
         ('camera-check', camera_check is not None), ('boot-update', boot_update), ('tailscale', tailscale),
         ('bluetooth', True), ('bluetooth-check', bluetooth_check)] if on}
-    values = {'ip': address.ip, 'prefix': address.network.prefixlen, 'dns': dns,
+    values = {'hostname': hostname,
               # The data disk by its label, or, for --format-data-disk, partition 2: this one boot makes a new filesystem
               # there (fsd's %format, over the one named by %replace), and fsd's %label would refuse the old one, which
               # has no DROSSDATA label. The same image's next boot finds its own filesystem there and formats nothing.
               'data_disk': (f'%partition=2 %format=1 %replace={format_replace}' if format_replace else '%label=DROSSDATA')
                            + (f' %uuid={filesystem_uuid}' if filesystem_uuid else ''),
               # The soak's HTTPS leaves by Wi-Fi: wired keeps its subnet (SSH, logs) but no default route.
-              'via': '' if soak else f' %gateway={gateway}', 'wifi_check': wifi_check,
+              'via': ' %router=0' if soak else '', 'wifi_check': wifi_check,
               'soak_minutes': f' %minutes={soak_minutes}' if soak else '',
               'soak_separate': ' @soaknet=native/network @soakresolver=native/resolver' if soak and separate else '',
               # It first measures the microphones itself, then a client does through the service.
@@ -90,22 +90,22 @@ def carries(modules, program):
     return program in modules or (pack is not None and program in desktop_graph.unpack(Path(pack).read_bytes()))
 
 
-def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, browser_url=None,
+def configuration(base, start, writable_root=None, filesystem_uuid=None, browser_url=None,
                   wifi_check=False, dcp='', screenshot_port=None, vkcheck=False, observe=0,
                   mic_check=None, mic_restart=False, quake_demo=None, wifi_netd='shared', soak_minutes=30,
                   lid_suspend=True, tailscale=False, camera_check=None, camera_settings='',
                   boot_update=False, source_sha=None, read_only=False, format_replace=None, chosen_out=None,
-                  bluetooth_check=False):
+                  bluetooth_check=False, hostname='hallow'):
     """Hallow's init.conf: the one desktop graph (desktop/tools/desktop_graph.py) with this machine's devices. `base` is
     the AArch64 build's init.conf, read only for its browser grants and source; the graph is not edited from it. The
-    features it chose are added to `chosen_out`, if given."""
+    features it chose are added to `chosen_out`, if given. `hostname` is the name its DHCP requests carry."""
     if writable_root not in (None, desktop_graph.FILES_ROOT):
         raise ValueError(f'the user\'s files are at {desktop_graph.FILES_ROOT} on every data disk')
     launcher = next((line for line in base.splitlines() if line.split()[1:2] == ['oscar-launcher']), '')
     # The browser's checked asset grants come from the base's launcher line. Whether the base carries the browser at all
     # is main's check (carries: its own module or in the launcher's programs pack), not this line's words.
     extra = ' '.join(word for word in launcher.split() if word.startswith(('%asset-', '%font-')))
-    chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, browser_url,
+    chosen, values = features_and_values(hostname, start, filesystem_uuid, browser_url,
                                          wifi_check, dcp, screenshot_port, vkcheck, observe, mic_check,
                                          quake_demo, wifi_netd, soak_minutes, lid_suspend, mic_restart,
                                          camera_check, camera_settings, boot_update, tailscale, writable_root,
@@ -123,9 +123,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--inputs', type=Path, required=True, help='this checkout\'s completed aarch64/build-desktop.py output')
     parser.add_argument('--firmware', type=Path, required=True, help='J413 13.5 tpmtfw from apple/firmware.py')
-    parser.add_argument('--address', type=ipaddress.IPv4Interface, required=True, help='wired development address and prefix')
-    parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
-    parser.add_argument('--dns', type=ipaddress.IPv4Address)
+    parser.add_argument('--hostname', type=desktop_graph.hostname, default='hallow',
+                        help='the name the machine\'s DHCP requests carry, if it isn\'t hallow')
+    parser.add_argument('--dns', type=ipaddress.IPv4Address,
+                        help='name server for Linux programs (/etc/resolv.conf); native programs use the DHCP lease\'s')
     parser.add_argument('--start', type=startup, default='terminal', help='application names, separated by commas')
     parser.add_argument('--filesystem-uuid', type=uuid.UUID, help='pin the data disk to this ext4 UUID as well as its DROSSDATA label')
     parser.add_argument('--writable-files-root', help='existing app directory within the data disk\'s filesystem')
@@ -215,8 +216,6 @@ def main():
         parser.error('--mic-restart-check needs --mic-check')
     if args.mic_check is not None and not 100 <= args.mic_check <= 5000:
         parser.error('--mic-check takes 100 to 5000 ms')
-    if args.gateway not in args.address.network:
-        parser.error('Gateway must be on the selected wired subnet.')
     if args.writable_files_root is not None:
         parts = args.writable_files_root.split('/')[1:]
         if (not args.writable_files_root.startswith('/') or not parts
@@ -311,7 +310,7 @@ def main():
     mic = True
     # The graph's options, and the features it chooses from them: a system disk keeps Tailscale's state, else the
     # writable data disk must.
-    options = dict(address=args.address, gateway=args.gateway, dns=args.dns or args.gateway, start=args.start,
+    options = dict(hostname=args.hostname, start=args.start,
                    writable_root=args.writable_files_root, filesystem_uuid=args.filesystem_uuid,
                    browser_url=args.browser_url, wifi_check=args.wifi_check, dcp=args.dcp,
                    screenshot_port=args.screenshot_port,
@@ -429,10 +428,11 @@ def main():
             archive.add(path, arcname=name)
         if mic:
             archive.add(meter, arcname='usr/bin/mic-level')
-        resolv = f'nameserver {args.dns or args.gateway}\noptions timeout:2 attempts:2\n'.encode()
-        entry = tarfile.TarInfo('etc/resolv.conf')
-        entry.mode, entry.size = 0o644, len(resolv)
-        archive.addfile(entry, io.BytesIO(resolv))
+        if args.dns:
+            resolv = f'nameserver {args.dns}\noptions timeout:2 attempts:2\n'.encode()
+            entry = tarfile.TarInfo('etc/resolv.conf')
+            entry.mode, entry.size = 0o644, len(resolv)
+            archive.addfile(entry, io.BytesIO(resolv))
         if args.wifi:
             entry = tarfile.TarInfo('usr/lib/dross/firmware/wifi-4387.bin')
             entry.mode, entry.size = 0o444, len(wifi_firmware)
@@ -476,7 +476,7 @@ def main():
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
         'usb_format_replacing': str(args.format_data_disk) if args.format_data_disk else None,
-        'network': str(args.address), 'start': args.start, 'mic': mic, 'mic_check': args.mic_check, 'browser_url': args.browser_url, 'dcp': args.dcp,
+        'hostname': args.hostname, 'start': args.start, 'mic': mic, 'mic_check': args.mic_check, 'browser_url': args.browser_url, 'dcp': args.dcp,
         'bluetooth_firmware': bluetooth_record,
         'camera': args.camera, 'camera_check': args.camera_check,
         'camera_calibration': camera_record,

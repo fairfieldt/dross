@@ -36,7 +36,7 @@ touch it and the microphones stay off until the machine restarts.
 
 ```sh
 cargo xtask image hallow --out DIR --quake-data DIR_WITH_PAK0 -- \
-  --address 192.168.0.206/24 --gateway 192.168.0.1 --mic-check
+  --mic-check
 ```
 
 `--mic` starts the service; `--mic-restart-check` also restarts the owner once and measures through the service again. `--mic-check [MS]` also captures MS ms at startup twice, once in the owner and once through a client

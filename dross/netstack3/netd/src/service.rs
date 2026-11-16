@@ -458,7 +458,8 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     };
     let (mut engine, mut nic, mut manager) = match (ethernet, ip_link) {
         (Some(nic), None) => {
-            // `dhcp 1`: the address comes from a server for as long as the service runs. `gateway` still overrides the router.
+            // `dhcp 1`: the address comes from a server for as long as the service runs. `gateway` still overrides the router,
+            // and `router 0` leaves the link without one.
             if dhcp && seed.value("ip").is_some() {
                 return Err(Error::InvalidArgs);
             }
@@ -484,7 +485,13 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 .transpose()?;
             let manager = dhcp.then(|| {
                 let renew = seed.value("dhcp-renew-s").and_then(|s| s.parse::<u32>().ok());
-                crate::address::Manager::new(nic.info.mac, gateway, renew, 0, seed.value("hostname"))
+                let manager =
+                    crate::address::Manager::new(nic.info.mac, gateway, renew, 0, seed.value("hostname"));
+                if seed.value("router") == Some("0") {
+                    manager.without_router()
+                } else {
+                    manager
+                }
             });
             let mut engine = if dhcp {
                 Engine::without_address(nic.info.mac, nic.info.mtu as u32, sys::clock())

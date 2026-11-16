@@ -87,6 +87,15 @@ RESOURCES_GRANT = f'@/{RESOURCES_PACK}=pack'
 RESOURCES = {'ca/roots.pem': 'desktop/resources/ca/roots.pem', 'words/en.txt': 'desktop/scrawl/data/en-words.txt'}
 
 
+
+def hostname(name):
+    """NAME, if it can be the machine's name in its DHCP requests (netd's %hostname): an RFC 1123 label, 1 to 63
+    letters, digits and hyphens, not starting or ending with a hyphen, as netd sends nothing else."""
+    if not re.fullmatch(r'[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?', name):
+        raise ValueError(f'{name!r} is not a host name: 1 to 63 letters, digits and hyphens, not starting or ending with a hyphen')
+    return name
+
+
 def pack(files):
     """{name: bytes} as one pack: DROSSPK1, a u32 count, then each name's u32 length, the name, and its u64 offset and
     size; the files follow, in order."""
@@ -451,13 +460,13 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
               launcher_extra='', catalog=None, grant_prefix='@module/', read_only=False, packs=False, without=()):
     """The platform's init.conf. `fonts` are the font grants of the launcher, the tray and the resource service (the
     root's fonts pack); `resources` the resource service's pack (resources_pack); `values` fill {NAME} in the
-    platform's lines (an address, say); `launcher_extra` is what the image adds for build inputs (the browser's
-    checked assets)."""
+    platform's lines ({hostname}, the machine's name in its DHCP requests, is the platform's name unless given);
+    `launcher_extra` is what the image adds for build inputs (the browser's checked assets)."""
     data = platform_data(name)
     # A driver that isn't a `service` line is a warning until ARCHITECTURE.md's Phase 7 (init_conf_check.py).
     for warning in unsupervised(data, f'{name}.toml'):
         print('warning: ' + warning, file=sys.stderr)
-    values = dict(values or {})
+    values = {'hostname': hostname(name), **(values or {})}
     # A touch screen gets the on-screen keyboard (the catalog's `touch` capability).
     features = set(features) | ({'touch'} if 'touch' in app_catalog.load()['platforms'][catalog or name].get('provides', []) else set())
     selected = groups(data, features, values)

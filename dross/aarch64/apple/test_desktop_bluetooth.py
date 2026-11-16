@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """desktop.py --bluetooth: the Wi-Fi owner gets the Bluetooth firmware module; the module's layout."""
 import importlib.util
-import ipaddress
 from pathlib import Path
 import struct
 import sys
@@ -29,8 +28,7 @@ reboot
 
 
 def configure(**options):
-    return desktop.configuration(BASE, ipaddress.IPv4Interface('192.168.0.206/24'), ipaddress.IPv4Address('192.168.0.1'),
-                                 ipaddress.IPv4Address('192.168.0.1'), 'terminal', **options)
+    return desktop.configuration(BASE, 'terminal', **options)
 
 
 def line(text, prefix):

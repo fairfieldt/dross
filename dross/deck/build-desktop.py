@@ -169,7 +169,7 @@ TRASHCAN_CHECK = '''#!/bin/sh
 # connection returns at once; init's check-timeout bounds an answer that never comes.
 body='{"input":"Name three colours of the rainbow.","max_output_tokens":24}'
 for i in $(seq 1 90); do
-    for host in 127.0.0.1 ADDRESS; do
+    for host in 127.0.0.1; do
         reply=$(printf 'POST /v1/responses HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\n\\r\\n%s' "${#body}" "$body" | nc $host 8000 2>&1)
         code=$?
         case "$reply" in *output_text*)
@@ -185,13 +185,14 @@ exit 1
 '''
 
 
-def trashcan_line(environment, channels, address, data='/disk'):
-    """trashcan on both D700s with the image's Mesa, its Responses API on port 8000; `data`: where the volume is."""
+def trashcan_line(environment, channels, data='/disk'):
+    """trashcan on both D700s with the image's Mesa, its Responses API on port 8000 of every address the machine has
+    (the wired one is from DHCP); `data`: where the volume is."""
     # The SDK-aware engine consumes Bootstrap before DRM and retains its private
     # stop channel. Only legacy compatibility programs use the shim's reader.
     environment = ' '.join(word for word in environment.split() if word != 'GPUD_CHANNEL=bootstrap')
     return (f'start busybox {channels} %graphics-owner=trashcan env {environment} HOME=/root RUST_LOG=info {data}/{TRASHCAN} serve {data}/{TRASHCAN_MODEL} '
-            f'--mtp {data}/{TRASHCAN_MTP} --host {address} --port 8000')
+            f'--mtp {data}/{TRASHCAN_MTP} --host 0.0.0.0 --port 8000')
 
 
 def session_check_line(geometry, values, retain_seat=False):
@@ -457,8 +458,8 @@ def main(profile="deck"):
     parser.add_argument('--firmware', type=Path, required=True, help='captured firmware directory')
     parser.add_argument('--host-key', type=Path, required=True, help='dedicated Dropbear host key')
     parser.add_argument('--authorized-key', type=Path, required=True, help='development SSH public key')
-    parser.add_argument('--address', type=ipaddress.IPv4Interface, required=True, help='reserved NIC IPv4/prefix')
-    parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
+    parser.add_argument('--hostname', type=desktop_graph.hostname,
+                        help='the name the machine\'s DHCP requests carry, if it isn\'t the platform\'s (deck, indite)')
     parser.add_argument('--check', action='store_true', help='bounded presentation checks, then reboot')
     parser.add_argument('--power-off', action='store_true',
                         help='with --check: power the machine off (ACPI S5) at the end instead of rebooting')
@@ -570,8 +571,6 @@ def main(profile="deck"):
     for path in [args.host_key, args.authorized_key, *firmware]:
         if not path.is_file():
             parser.error(f'Missing input: {path}')
-    if args.gateway not in args.address.network:
-        parser.error('gateway must be on the NIC subnet')
     if args.wifi_credentials and not (args.firmware / 'rtw8822c_fw.bin').is_file():
         parser.error(f'Missing Wi-Fi firmware: {args.firmware / "rtw8822c_fw.bin"}')
     OUT.mkdir(parents=True, exist_ok=True)
@@ -674,12 +673,16 @@ def acpi_lines():
     return lines + ['native acpid ' + ' '.join(grants), 'require acpi-ready 15000 41435031000000000100000001000000']
 
 
+def machine_name(args):
+    """The name the machine's DHCP requests carry: --hostname, else the platform's."""
+    return getattr(args, 'hostname', None) or args.profile
+
+
 def desktop_conf(args):
     """A Deck or Mac Pro desktop's init.conf: the one desktop graph (desktop/tools/desktop_graph.py) with this machine's
     devices, from desktop/oscar/platforms/{deck,indite}.toml."""
     wifi = getattr(args, 'wifi_credentials', None) is not None
-    values = {'ip': args.address.ip, 'prefix': args.address.network.prefixlen, 'gateway': args.gateway,
-              'gpu_grants': native_gpu_grants(args), 'webb3': getattr(args, 'webb3', WEBB3_SERVER)}
+    values = {'hostname': machine_name(args), 'gpu_grants': native_gpu_grants(args), 'webb3': getattr(args, 'webb3', WEBB3_SERVER)}
     features = {'gpu', 'gpu-session', 'vulkan-driver'}
     browser_url = getattr(args, 'browser_url', None)
     start = getattr(args, 'start', 'terminal')
@@ -696,7 +699,7 @@ def desktop_conf(args):
         trashcan = mac_trashcan_enabled(args)
         values.update(gpu0_clients='@gpu0-trash=client' if trashcan else '', gpu1_clients='@gpu1-trash=client' if trashcan else '',
                       trashcan=trashcan_line(' '.join(f'{k}={v}' for k, v in GRAPHICS.items()) + ' GPUD_CHANNEL=bootstrap',
-                                             '@gpu0-trash=gpu @gpu1-trash=gpu', args.address.ip) if trashcan else '')
+                                             '@gpu0-trash=gpu @gpu1-trash=gpu') if trashcan else '')
         features |= {'trashcan'} if trashcan else set()
     launcher = ' '.join(word for word in [f'%webb3-at={args.webb3_at}' if getattr(args, 'webb3_at', None) else '',
                                           f'%proxy={args.proxy}' if getattr(args, 'proxy', None) else '',
@@ -746,11 +749,11 @@ def deck_conf(args):
         *network_driver_lines(args),
         'native usbd @seat=seat %controller=0x0404 %width=1280 %height=800',
         'native deck-power @i8042=i8042 @ec-mmio=ec-mmio',
-        f'native unix-netd @ethernet=ethernet @network=service @netready=ready ' + ('' if args.check else '@netadmin=services ') + f'%ip={args.address.ip} '
-            f'%prefix={args.address.network.prefixlen} %gateway={args.gateway}',
+        f'native unix-netd @ethernet=ethernet @network=service @netready=ready ' + ('' if args.check else '@netadmin=services ')
+            + f'%dhcp=1 %hostname={machine_name(args)}',
         'wait netready 15000',
         'native deck-input @touch-i2c=i2c @touch-gpio=gpio @seat=seat',
-        f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p {args.address.ip}:22',
+        f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p 22',
         *(['native deck-watchdog @watchdog=resource/physical %seconds=390'] if args.check else []),
         f'native gpud @scanout=display {gpud_clients} {native_gpu_grants(args)} serve --discovery /discovery.bin'
             + (' --display-core' if args.display_core else '')
@@ -925,10 +928,10 @@ def stage_mac(args, mesa, target):
             *(['native fsd @disk=block @data=service @fsready=ready @fsadmin=services '
                 '%files-root=/home %source-root=/src %writable=1 %epoch=$boot-epoch'] if data else []),
             f'native unix-netd @ethernet=ethernet @network=service @netadmin=services @netready=ready '
-                f'%ip={args.address.ip} %prefix={args.address.network.prefixlen} %gateway={args.gateway}',
+                f'%dhcp=1 %hostname={machine_name(args)}',
             *(['require fsready 60000 7265616479'] if data else []), 'wait netready 15000',
             'check busybox 0 cat /etc/dross-build.json']
-    ssh = f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p {args.address.ip}:22'
+    ssh = f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p 22'
     gpuds = [f'native gpud serve 0000:02:00.0 {clients0} {native_gpu_grants(args)}',
              f'native gpud serve 0000:06:00.0 @scanout=display {clients1} {native_gpu_grants(args)}']
     if bench:
@@ -936,7 +939,7 @@ def stage_mac(args, mesa, target):
     else:
         conf += [ssh, *gpuds]
     if trashcan:
-        conf.append(trashcan_line(environment, '@gpu0-trash=gpu @gpu1-trash=gpu', args.address.ip))
+        conf.append(trashcan_line(environment, '@gpu0-trash=gpu @gpu1-trash=gpu'))
     if args.check and not bench:
         conf += [f'check busybox 0 @gpu1-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 6',
                  f'check busybox 0 @gpu0-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 2',
@@ -1035,7 +1038,7 @@ def runtime_root(args, mesa):
         if quake_check(args):
             data(QUAKE_CHECK_SCRIPT, QUAKE_CHECK.encode(), 0o755)
         if args.check and args.data and args.profile == 'indite':
-            data('usr/share/dross/trashcan-check.sh', TRASHCAN_CHECK.replace('ADDRESS', str(args.address.ip)).encode(), 0o755)
+            data('usr/share/dross/trashcan-check.sh', TRASHCAN_CHECK.encode(), 0o755)
         if getattr(args, 'bench', False):
             data(f'{BENCH_DIR}/fork-exec.sh', BENCH_FORK_EXEC.encode(), 0o755)
             data(f'{BENCH_DIR}/pipe.sh', BENCH_PIPE.encode(), 0o755)

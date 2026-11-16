@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """What deck/build-desktop.py --six puts in init.conf and the root. test-qemu.py --six-deck boots the same names."""
 import importlib.util
-import ipaddress
 from pathlib import Path
 import types
 import unittest
@@ -14,8 +13,7 @@ spec.loader.exec_module(desktop)
 
 def desktop_lines(module, **options):
     """A desktop image's init.conf lines from desktop_conf, for a Deck unless `profile` says otherwise."""
-    fields = dict(profile='deck', address=ipaddress.IPv4Interface('192.168.0.206/24'), gateway=ipaddress.IPv4Address('192.168.0.1'),
-                  display_core=False, wifi_credentials=None, sd_data=False, source_sha='a' * 40, check=False, bench=False,
+    fields = dict(profile='deck', display_core=False, wifi_credentials=None, sd_data=False, source_sha='a' * 40, check=False, bench=False,
                   s3_cycles=None, webb3=module.WEBB3_SERVER, webb3_at=None, proxy=None, data=True, trashcan=None,
                   trashcan_in_place=False)
     fields.update(options)

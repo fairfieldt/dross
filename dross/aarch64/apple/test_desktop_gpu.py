@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """desktop.py --windowd-gpu: the session composes on the AGX, through DCP's scanout when --dcp is given."""
 import importlib.util
-import ipaddress
 from pathlib import Path
 import sys
 import unittest
@@ -25,9 +24,7 @@ reboot
 
 
 def configure(**options):
-    return desktop.configuration(BASE, ipaddress.IPv4Interface('192.168.0.206/24'),
-                                 ipaddress.IPv4Address('192.168.0.1'), ipaddress.IPv4Address('192.168.0.1'),
-                                 'terminal', **options)
+    return desktop.configuration(BASE, 'terminal', **options)
 
 
 def line(text, prefix):
@@ -96,8 +93,7 @@ class GpuCompositor(unittest.TestCase):
         base = BASE.replace(' @module/oscar-browser-window=module/oscar-browser-window',
                             ' %asset-bytes/tls-roots=1 %asset-sha256/tls-roots=00')
         self.assertIn('%asset-bytes/tls-roots=1 %asset-sha256/tls-roots=00', desktop.configuration(
-            base, ipaddress.IPv4Interface('192.168.0.206/24'), ipaddress.IPv4Address('192.168.0.1'),
-            ipaddress.IPv4Address('192.168.0.1'), 'terminal'))
+            base, 'terminal'))
 
     def test_vkcheck_runs_once_the_agx_owner_starts(self):
         text = configure(vkcheck=True)
