@@ -106,6 +106,8 @@ impl<H: Hw> Device for Disk<'_, H> {
         if !self.view.writable {
             return 0;
         }
+        // Experiment only (exp/slow-flush-x86vm): a disk whose flush takes 6 s, inside the guest.
+        let _ = dross_rt::sys::notify_wait(dross_rt::sys::notify_create().unwrap_or(dross_rt::Handle(0)), dross_rt::sys::after_ms(6000));
         let started = dross_rt::sys::clock();
         let result = self.controller.flush();
         self.slow("flush", 0, started);
