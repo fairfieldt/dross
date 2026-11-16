@@ -1,5 +1,6 @@
 //! Says when a ring with work on it stops finishing work, and what it was doing, while there's still a client alive to
-//! notice: windowd and the wait for ring space both give up after 500 ms. gpud has no reset, so a hung ring stays hung,
+//! notice: windowd and the wait for ring space both give up after 500 ms. A ring that counts as stalled ends a gpud run
+//! under an init `service` line, and the next run resets the GPU (stop.rs `hung`); elsewhere a hung ring stays hung,
 //! and these reports are how a hang shows up as a hang. A ring that recovers says after how long, which tells a long
 //! job from a stuck one.
 use std::collections::HashMap;

@@ -73,7 +73,7 @@ fn reach_service(reach: &Reach) -> Option<(&'static str, &'static str, u32)> {
         Reach::Wifi => Some(WIFI),
         Reach::Settings => Some(SETTINGS),
         Reach::Resources => Some(RESOURCES),
-        Reach::Linux | Reach::Gpu | Reach::Audio | Reach::Picker => None,
+        Reach::Linux | Reach::Gpu | Reach::Audio | Reach::Picker | Reach::Test => None,
     }
 }
 /// What a program started from a shell may ask the user for.
@@ -331,6 +331,8 @@ struct App {
     folder: Option<String>,
     /// It may ask for a file through the system picker (oscar_file_chooser).
     picker: bool,
+    /// A test program: started by `open`, not in the list shown (it comes after every shown one).
+    test: bool,
 }
 impl App {
     fn from_entry(entry: &Entry, intl: &Intl) -> Self {
@@ -346,6 +348,7 @@ impl App {
             audio: entry.audio,
             folder: entry.folder.map(String::from),
             picker: false,
+            test: false,
         }
     }
     fn from_line(line: oscar_launcher::AppLine) -> Self {
@@ -371,6 +374,7 @@ impl App {
             audio: line.reach.contains(&Reach::Audio),
             folder: line.folder,
             picker: line.reach.contains(&Reach::Picker),
+            test: line.reach.contains(&Reach::Test),
         }
     }
 }
@@ -890,6 +894,8 @@ impl Desktop<'_> {
             let programs: Vec<String> = listed.iter().map(|app| app.program.clone()).collect();
             let present = self.present(&programs);
             self.available = listed.into_iter().zip(present).filter(|(_, here)| *here).map(|(app, _)| app).collect();
+            // Test programs last, so the shown list's positions are the same in `available`.
+            self.available.sort_by_key(|app| app.test);
             return;
         }
         let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
@@ -1866,6 +1872,7 @@ impl Desktop<'_> {
     fn programs(&self) -> Vec<Program> {
         self.available
             .iter()
+            .filter(|e| !e.test)
             .map(|e| Program {
                 command: e.command.clone(),
                 name: e.name.clone(),
@@ -2088,7 +2095,7 @@ impl Desktop<'_> {
     /// Tells the window server what Home can show: this list, which is also what the window searches.
     fn publish(&mut self) {
         let mut message = LAUNCHER_APPS.to_vec();
-        for app in &self.available {
+        for app in self.available.iter().filter(|app| !app.test) {
             message.extend_from_slice(format!("{}\t{}\n", app.command, app.name).as_bytes());
         }
         if message != self.published && sys::channel_write(self.windowd, &message, &[]).is_ok() {

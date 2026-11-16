@@ -1,0 +1,12 @@
+#version 450
+// A dispatch that never ends: it waits for a word nothing writes (oscar-gpuhang). The atomic read keeps the
+// compiler from hoisting the load out of the loop.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Flag { uint words[]; } flag;
+
+void main()
+{
+    while (atomicAdd(flag.words[0], 0u) != 0x600df00du) {
+    }
+    flag.words[1] = 1u;
+}

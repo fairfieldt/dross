@@ -8,6 +8,9 @@
 //! off bus mastering and free the domain, and the next run's init starts the GPU again, as gpud-dev's replacement
 //! does (DEVELOPMENT.md). If the submitted work doesn't finish, the run exits without stopping the engines, as a crash
 //! would, and pcid's release is what stops the device.
+//!
+//! A ring that stops finishing work (stall.rs) ends the run the same way, without waiting for that work: the next run
+//! finds the engines busy and resets the GPU before it starts it (shim/core/device.c, gpud_si_reset).
 use crate::serve::Shared;
 use dross_rt::{Error, sys};
 use std::sync::{Arc, atomic::Ordering};
@@ -80,4 +83,25 @@ fn stop_now(shared: &Shared, start: u64, halt: bool) -> ! {
     crate::hw::log("info", &format!("service run {start}: engines stopped in {} ms; DMA allocations left {live}",
         began.elapsed().as_millis()));
     std::process::exit(if live == 0 { 0 } else { 1 });
+}
+
+/// A ring stopped finishing work (the stall watch's `stalled`). Under an init `service` line this run ends, scanout
+/// given back first, and the next run resets the GPU; its clients connect again through their factories. Elsewhere
+/// (a `native` line, gpud-dev) nothing restarts gpud, so it keeps serving and waits on that ring fail, as before.
+pub fn hung(shared: &Shared, ring: i32) {
+    if !gpud_platform::on_dross() {
+        return;
+    }
+    let Some(boot) = gpud_platform::dross::bootstrap() else { return };
+    let run = dross_rt::service::Service::from(boot);
+    if run.stop_channel().is_none() {
+        return;
+    }
+    crate::hw::log("error", &format!("service run {}: ring key {ring} hung; ending this run for a reset", run.start()));
+    shared.stopping.store(true, Ordering::Release);
+    let until = Instant::now() + Duration::from_secs(1);
+    while shared.display_live.load(Ordering::Acquire) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::process::exit(3);
 }

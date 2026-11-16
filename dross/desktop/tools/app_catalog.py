@@ -37,6 +37,7 @@ LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unkno
 LINUX_ROOT = 'linux-root'
 PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'exceptions', 'ship-exception', 'disk'}
 TOOL_KEYS = {'builder', 'out', 'files', 'links'}
+TEST_KEYS = {'name', 'program', 'runs', 'size', 'reach'}
 APP_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'helpers', 'needs', 'uses', 'data', 'grants', 'values', 'listed', 'on'}
 HEADER = ('# What the launcher can start: COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...\n'
           '# Generated from desktop/oscar/catalog.toml for this platform by desktop/tools/app_catalog.py; edit the catalog.\n')
@@ -192,6 +193,15 @@ def validate(catalog):
             problems.append(f'{app}: boot-image Memory grants are transitional; record why under [transitional]')
         if not spec.get('listed', True) and app not in DESKTOP_PARTS:
             problems.append(f'{app}: only desktop parts are unlisted')
+    for name, spec in catalog.get('tests', {}).items():
+        if set(spec) - TEST_KEYS or not all(isinstance(spec.get(k), str) for k in ('name', 'program', 'size')):
+            problems.append(f'test {name}: needs name, program and size; keys are {", ".join(sorted(TEST_KEYS))}')
+        if spec.get('runs') not in ('native', 'linux'):
+            problems.append(f'test {name}: runs is native or linux')
+        if set(spec.get('reach', [])) - set(REACH) or 'folder' in spec.get('reach', []):
+            problems.append(f'test {name}: reach is some of {", ".join(r for r in REACH if r != "folder")}')
+        if spec.get('program') in programs or name in apps:
+            problems.append(f'test {name}: its id and program are not an app\'s')
     for name, reason in catalog.get('transitional', {}).items():
         if (name not in apps and name != 'fonts') or not isinstance(reason, str) or len(reason) < 20:
             problems.append(f'transitional {name}: an app (or fonts) and why')
@@ -315,6 +325,14 @@ def apps_conf(name, inputs=(), catalog=None):
     """The launcher list for platform `name`: every listed app it ships."""
     shipped = platform(name, inputs, catalog)
     return (HEADER + ''.join(entry.line() + '\n' for entry in shipped.entries if entry.listed)).encode()
+
+
+def test_entry(name, catalog=None):
+    """A test program's line for the launcher's list: `test` keeps it off what the user sees."""
+    spec = (catalog or load()).get('tests', {}).get(name)
+    if spec is None:
+        raise ValueError(f'{name} is not a test in {CATALOG.name}')
+    return Entry(name, spec['name'], spec['program'], spec['runs'], spec['size'], (*spec.get('reach', []), 'test'), ())
 
 
 def entries(text):
@@ -458,6 +476,10 @@ def recipe(program, arch):
                       DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/oscar-quake')
     if program == 'oscar-browser-window':
         return None
+    if program == 'oscar-gpuhang':
+        # A native GPU program, built as the compositor is, for the platform's driver module.
+        return Recipe([sys.executable, 'toolchain/build.py', '--arch', arch, str(DESKTOP / 'gpu/Cargo.toml'), '--bin', program], {},
+                      DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/{program}')
     raise ValueError(f'no recipe builds {program} for {arch}')
 
 
@@ -495,6 +517,8 @@ def ship_programs(arch='x86_64'):
     # What a platform ships with its optional inputs too (hallow's native Quake with `agx`): ship.py may send any of it.
     inputs = {e['unless'] for spec in catalog['platforms'].values() for e in spec.get('exceptions', {}).values() if 'unless' in e}
     names = set().union(*[platform(n, inputs, catalog).programs for n, spec in catalog['platforms'].items() if spec['arch'] == arch])
+    # And the test programs (ship.py --test).
+    names |= {spec['program'] for spec in catalog.get('tests', {}).values()}
     for program in sorted(names):
         step = recipe(program, arch)
         if step is None:

@@ -18,6 +18,10 @@
 #include "gmc/gmc_6_0_sh_mask.h"
 #include "oss/oss_1_0_sh_mask.h"
 #include "bif/bif_3_0_d.h"
+#include "sid.h"
+#include "smu/smu_6_0_d.h"
+#include "smu/smu_6_0_sh_mask.h"
+#include "atom.h"
 #include <gpud_core.h>
 #include "amd_pcie.h"
 #include <linux/pci.h>
@@ -507,6 +511,107 @@ static int gpud_stop_smc(struct amdgpu_device *adev)
 	return amdgpu_si_is_smc_running(adev) ? -EBUSY : 0;
 }
 
+/*
+ * A GPU a previous run left hung: gpud's stall watch ends a run whose ring stopped (gpud/src/stall.rs), and the next
+ * run finds the engines still busy after its quiesce. Linux 7.3's SI recovery, si.c si_gpu_pci_config_reset: the
+ * VBIOS's engine-hung flag, clocks to bypass and the SPLL down (si_set_clk_bypass_mode, si_spll_powerdown, copied
+ * here as they are static there), bus mastering off, the config-space reset, then ASIC init from the VBIOS
+ * (amdgpu_device_asic_init). Linux waits for the ASIC by reading CONFIG_MEMSIZE every microsecond; on the Mac Pro a
+ * burst of reads the device doesn't answer ends in a slot power fault (gpud_device_lost), so this waits for config
+ * space to answer first, then reads CONFIG_MEMSIZE at most every 50 ms.
+ */
+#define GPUD_SI_CONFIG_RESET 0x7c
+#define GPUD_SI_CONFIG_RESET_DATA 0x39d5e86b
+
+static void gpud_si_clk_bypass(struct amdgpu_device *adev)
+{
+	u32 tmp, i;
+
+	tmp = RREG32(mmCG_SPLL_FUNC_CNTL);
+	tmp |= CG_SPLL_FUNC_CNTL__SPLL_BYPASS_EN_MASK;
+	WREG32(mmCG_SPLL_FUNC_CNTL, tmp);
+	tmp = RREG32(mmCG_SPLL_FUNC_CNTL_2);
+	tmp |= CG_SPLL_FUNC_CNTL_2__SPLL_CTLREQ_CHG_MASK;
+	WREG32(mmCG_SPLL_FUNC_CNTL_2, tmp);
+	for (i = 0; i < adev->usec_timeout; i++) {
+		if (RREG32(mmCG_SPLL_STATUS) & CG_SPLL_STATUS__SPLL_CHG_STATUS_MASK)
+			break;
+		udelay(1);
+	}
+	tmp = RREG32(mmCG_SPLL_FUNC_CNTL_2);
+	tmp &= ~(CG_SPLL_FUNC_CNTL_2__SPLL_CTLREQ_CHG_MASK | CG_SPLL_FUNC_CNTL_2__SCLK_MUX_UPDATE_MASK);
+	WREG32(mmCG_SPLL_FUNC_CNTL_2, tmp);
+	tmp = RREG32(MPLL_CNTL_MODE);
+	tmp &= ~MPLL_MCLK_SEL;
+	WREG32(MPLL_CNTL_MODE, tmp);
+}
+
+static void gpud_si_spll_powerdown(struct amdgpu_device *adev)
+{
+	u32 tmp;
+
+	tmp = RREG32(mmSPLL_CNTL_MODE);
+	tmp |= SPLL_CNTL_MODE__SPLL_SW_DIR_CONTROL_MASK;
+	WREG32(mmSPLL_CNTL_MODE, tmp);
+	tmp = RREG32(mmCG_SPLL_FUNC_CNTL);
+	tmp |= CG_SPLL_FUNC_CNTL__SPLL_RESET_MASK;
+	WREG32(mmCG_SPLL_FUNC_CNTL, tmp);
+	tmp = RREG32(mmCG_SPLL_FUNC_CNTL);
+	tmp |= CG_SPLL_FUNC_CNTL__SPLL_SLEEP_MASK;
+	WREG32(mmCG_SPLL_FUNC_CNTL, tmp);
+	tmp = RREG32(mmSPLL_CNTL_MODE);
+	tmp &= ~SPLL_CNTL_MODE__SPLL_SW_DIR_CONTROL_MASK;
+	WREG32(mmSPLL_CNTL_MODE, tmp);
+}
+
+static int gpud_si_reset(struct amdgpu_device *adev)
+{
+	u32 id = 0, now = ~0u, memsize = ~0u;
+	int i, r;
+
+	if (!adev->mode_info.atom_context) {
+		dev_err(adev->dev, "hung engines and no VBIOS to initialize the ASIC after a reset: leaving them\n");
+		return -ENODEV;
+	}
+	pci_read_config_dword(adev->pdev, PCI_VENDOR_ID, &id);
+	dev_info(adev->dev, "engines still busy after the stop (GRBM_STATUS %#x): PCI config reset, then ASIC init\n",
+		 RREG32(mmGRBM_STATUS));
+	amdgpu_atombios_scratch_regs_engine_hung(adev, true);
+	gpud_si_clk_bypass(adev);
+	gpud_si_spll_powerdown(adev);
+	pci_clear_master(adev->pdev);
+	r = pci_write_config_dword(adev->pdev, GPUD_SI_CONFIG_RESET, GPUD_SI_CONFIG_RESET_DATA);
+	if (r) {
+		dev_err(adev->dev, "config reset write refused: %d\n", r);
+		return r;
+	}
+	usleep(100000);
+	for (i = 0; i < 100 && now != id; i++) {
+		if (i)
+			usleep(10000);
+		pci_read_config_dword(adev->pdev, PCI_VENDOR_ID, &now);
+	}
+	if (now != id) {
+		dev_err(adev->dev, "config space did not answer after the reset (%#x)\n", now);
+		return -ETIMEDOUT;
+	}
+	for (i = 0; i < 20 && memsize == ~0u; i++) {
+		usleep(50000);
+		memsize = readl((u8 __iomem *)adev->rmmio + mmCONFIG_MEMSIZE * 4);
+	}
+	if (memsize == ~0u) {
+		dev_err(adev->dev, "the ASIC did not come out of reset (CONFIG_MEMSIZE all ones)\n");
+		return -ETIMEDOUT;
+	}
+	pci_set_master(adev->pdev);
+	adev->has_hw_reset = true;
+	amdgpu_atombios_scratch_regs_engine_hung(adev, false);
+	r = amdgpu_atom_asic_init(adev->mode_info.atom_context);
+	dev_info(adev->dev, "reset: config space after %d ms, CONFIG_MEMSIZE %u MiB, ASIC init %d, GRBM_STATUS %#x\n",
+		 100 + i * 50, memsize, r, RREG32(mmGRBM_STATUS));
+	return r;
+}
+
 /* amdgpu_device_ip_early_init + amdgpu_device_ip_init + amdgpu_device_ip_late_init for the blocks gpud runs. */
 int gpud_device_init(struct amdgpu_device *adev)
 {
@@ -545,6 +650,15 @@ int gpud_device_init(struct amdgpu_device *adev)
 			return r;
 		dev_info(adev->dev, "VBIOS clocks: reference %u0 kHz, default engine %u0 kHz, memory %u0 kHz\n",
 			 adev->clock.spll.reference_freq, adev->clock.default_sclk, adev->clock.default_mclk);
+	}
+	/* A hung GPU from a previous run: the soft reset first, the whole ASIC if the engines are still busy. */
+	if (RREG32(mmGRBM_STATUS) & GRBM_STATUS__GUI_ACTIVE_MASK) {
+		gpud_gfx_soft_reset(adev);
+		if (RREG32(mmGRBM_STATUS) & GRBM_STATUS__GUI_ACTIVE_MASK) {
+			r = gpud_si_reset(adev);
+			if (r)
+				return r;
+		}
 	}
 
 	r = gpud_stop_smc(adev);
