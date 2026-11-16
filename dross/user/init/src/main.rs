@@ -226,8 +226,9 @@ fn main(boot: Handle) -> i32 {
 
     // `broker @CHANNEL=admin/LABEL ... @CHANNEL=view/LABEL ... %rules/LABEL=NAME:KIND,...`: the service broker. A provider
     // holds an admin end and registers its services; a client holds a view and connects, a fresh channel each time, to
-    // the names its rules list. KIND is network, files, power, bluetooth, wifi, camera, microphone, location, block,
-    // resolver, settings or resources.
+    // the names its rules list. KIND is one of start_broker's (network, files, power, bluetooth, wifi, camera,
+    // microphone, location, block, survey, boot-slot, resolver, settings, resources, audio); init_conf_check.py reads
+    // the same list.
     for w in all.iter().filter(|w| w[0] == "broker") {
         ok &= start_broker(&mut b, &mut channels, &w[1..]);
     }
