@@ -39,13 +39,17 @@ pub fn handle_syscall(f: &mut Frame) {
     crate::board::pcie_dma::progress_fixture::svc();
     let number = f.syscall_number();
     crate::cpu::this().sched.last_syscall.store(number, Ordering::Relaxed);
-    // What this thread is doing, for a dump of blocked threads (sched::dump_blocked).
-    let me = crate::sched::current();
-    me.syscall.store(number.wrapping_add(1), Ordering::Relaxed);
-    me.syscall_arg.store(f.syscall_args()[0], Ordering::Relaxed);
-    let (pc, sp) = f.user_pc_sp();
-    me.syscall_pc.store(pc, Ordering::Relaxed);
-    me.syscall_sp.store(sp, Ordering::Relaxed);
+    // What this thread is doing, for a dump of blocked threads (sched::dump_blocked). The thread's reference is let go
+    // at once: an exit never comes back here, and one kept across the call would keep the dead thread (its stack and
+    // its account's charge) for good.
+    {
+        let me = crate::sched::current();
+        me.syscall.store(number.wrapping_add(1), Ordering::Relaxed);
+        me.syscall_arg.store(f.syscall_args()[0], Ordering::Relaxed);
+        let (pc, sp) = f.user_pc_sp();
+        me.syscall_pc.store(pc, Ordering::Relaxed);
+        me.syscall_sp.store(sp, Ordering::Relaxed);
+    }
     if number & dross_abi::NATIVE == 0 && crate::sched::current_process().supervisor.lock().is_some() {
         let value = crate::supervisor::syscall(f);
         f.set_return_value(value);
@@ -56,7 +60,7 @@ pub fn handle_syscall(f: &mut Frame) {
         };
         f.set_native_result(status, value);
     }
-    me.syscall.store(0, Ordering::Relaxed);
+    crate::sched::current().syscall.store(0, Ordering::Relaxed);
 }
 
 /// Everything between a trap from user mode and going back there.
