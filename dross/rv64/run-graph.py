@@ -107,6 +107,7 @@ def main():
     parser.add_argument('--step', action='append', default=[], help='restart:NAME, kill:NAME or files:NAME, in order')
     parser.add_argument('--screenshot', type=Path)
     parser.add_argument('--keep-disk', action='store_true')
+    parser.add_argument('--fsck', action='store_true', help='e2fsck -fn the data disk after the run: it must be clean')
     a = parser.parse_args()
     image = a.image.resolve()
     a.log.parent.mkdir(parents=True, exist_ok=True)
@@ -175,7 +176,22 @@ def main():
                 child.kill()
                 child.wait()
             shutil.rmtree(scratch, ignore_errors=True)
+    if a.fsck and not a.keep_disk:
+        raise SystemExit('--fsck checks the image\'s own disk: give --keep-disk')
     text = output.decode(errors='replace')
+    if a.fsck:
+        sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
+        # The run ended with QEMU stopped, not an unmount: replay the journal on a copy, as a mount would, then the
+        # read-only check must find nothing.
+        copy = image / 'data-fsck.img'
+        shutil.copyfile(image / 'data.img', copy)
+        subprocess.run([sbin / 'e2fsck', '-E', 'journal_only', '-y', str(copy)], capture_output=True)
+        checked = subprocess.run([sbin / 'e2fsck', '-fn', str(copy)], capture_output=True, text=True)
+        copy.unlink()
+        print(checked.stdout + checked.stderr, flush=True)
+        if checked.returncode != 0:
+            raise SystemExit(f'FAIL: e2fsck found the data disk damaged; see {a.log}')
+        print('e2fsck: the data disk is clean', flush=True)
     missing = [r for r in required if r not in text]
     failures = [f for f in ['panic on cpu', 'panicked at', 'halted (failure)', 'boot failure'] if f in text]
     for step in a.step:
