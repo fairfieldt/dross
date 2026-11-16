@@ -129,9 +129,15 @@ SERVICES = {
     'oscar-settingsd': (desktop / 'Cargo.toml', ('--features', 'native')),
     # The phones' touchscreen driver, key worker, battery reader and Bluetooth owner (desktop/oscar/platforms/phone.toml).
     'qcom-touchd': (dross / 'Cargo.toml', ('--features', 'native')),
-    'phone-buttonsd': (dross / 'phone/buttonsd/Cargo.toml', ()),
+    'phone-buttonsd': (dross / 'user/phone-buttonsd/Cargo.toml', ()),
     'oscar-phone-status': (desktop / 'Cargo.toml', (), 'oscar-touch-seat'),
-    'btd': (dross / 'phone/btcheck/Cargo.toml', (), 'phone-btcheck', 'phone-btd'),
+    'btd': (dross / 'user/phone-btd/Cargo.toml', (), 'phone-btd', 'phone-btd'),
+    # The phones' Wi-Fi owner, the modem's files and the vibration motor.
+    'qcom-wland': (dross / 'Cargo.toml', ('--features', 'native')),
+    'phone-modemd': (dross / 'Cargo.toml', ('--features', 'native')),
+    'ufsd': (dross / 'Cargo.toml', ('--features', 'native')),
+    'boot-slots': (dross / 'Cargo.toml', ('--features', 'native')),
+    'phone-vibrad': (dross / 'user/phone-vibrad/Cargo.toml', ('--features', 'native')),
     # The phones' USB console and network: restarting it drops the session that asked, and it comes back.
     'dwc3d': (dross / 'Cargo.toml', ('--features', 'native')),
 }
