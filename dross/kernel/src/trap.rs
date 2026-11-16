@@ -37,6 +37,10 @@ pub fn handle_syscall(f: &mut Frame) {
     crate::board::pcie_dma::progress_fixture::svc();
     let number = f.syscall_number();
     crate::cpu::this().sched.last_syscall.store(number, Ordering::Relaxed);
+    // What this thread is doing, for a dump of blocked threads (sched::dump_blocked).
+    let me = crate::sched::current();
+    me.syscall.store(number.wrapping_add(1), Ordering::Relaxed);
+    me.syscall_arg.store(f.syscall_args()[0], Ordering::Relaxed);
     if number & dross_abi::NATIVE == 0 && crate::sched::current_process().supervisor.lock().is_some() {
         let value = crate::supervisor::syscall(f);
         f.set_return_value(value);
@@ -47,6 +51,7 @@ pub fn handle_syscall(f: &mut Frame) {
         };
         f.set_native_result(status, value);
     }
+    me.syscall.store(0, Ordering::Relaxed);
 }
 
 /// Everything between a trap from user mode and going back there.

@@ -216,9 +216,20 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
         // the line is queued, not printed: printing waits for the console, which another CPU may hold for tens of ms.
         2 if from_user => {
             #[cfg(feature = "audit-test")]
-            let _ = AUDIT_NMI.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
+            let audit = AUDIT_NMI.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_ok();
+            #[cfg(not(feature = "audit-test"))]
+            let audit = false;
             crate::log_ring::queued_kernel_line(format_args!("cpu{}: NMI in user mode at {:#x}", cpu::index(), f.rip));
+            // One from outside (not the audit's): an idle CPU logs the blocked threads.
+            if !audit {
+                sched::DUMP_REQUESTED.store(true, core::sync::atomic::Ordering::Release);
+            }
             return;
+        }
+        // From outside, landing in the kernel (QEMU's monitor `nmi` on a machine that stopped making progress): an
+        // idle CPU logs the blocked threads. Nothing else here: GS may still be the user's.
+        2 => {
+            sched::DUMP_REQUESTED.store(true, core::sync::atomic::Ordering::Release);
         }
         18 => machine_check(f),
         14 if from_user && sched::current_process().aspace.fault(x86_64::registers::control::Cr2::read_raw(), f.error) => {}

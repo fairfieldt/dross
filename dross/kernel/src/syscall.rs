@@ -1707,6 +1707,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 .map_err(wait_err)?;
             Ok(code as u64)
         }
+        sys::SYSTEM_THREADS => {
+            let resource = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::READ)?;
+            resource.check(Kind::System, 0, 1)?;
+            crate::sched::dump_blocked();
+            Ok(0)
+        }
         sys::SYSTEM_MEMORY_INFO => {
             let resource = get_obj!(
                 p.handles.lock(),
