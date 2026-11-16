@@ -75,9 +75,13 @@ def main():
     if subprocess.run([sys.executable, HERE / 'power_checklist.py', '--bundle', args.inputs / 'desktop.bundle']).returncode:
         p.error('power_checklist.py refuses the bundle')
     conf = (args.inputs / 'init.conf').read_text()
-    if 'service boot-update' not in conf or '@sysdisk=block' not in conf:
+    services = [l.split()[1].rsplit('/', 1)[-1] for l in conf.splitlines() if l.startswith('service ') and len(l.split()) > 1]
+    if 'boot-update' not in services or '@sysdisk=block' not in conf:
         p.error('the image must serve both /system and DROSSBOOT (system-disk and --boot-update)')
-    user_fsd = next((l for l in conf.splitlines() if l.startswith(('native fsd @disk=', 'service fsd @disk='))), '')
+    user_fsd = next((l for l in conf.splitlines() if l.split()[:1] in (['native'], ['service'])
+                     and l.split()[1].rsplit('/', 1)[-1] == 'fsd' and '@disk=block' in l.split()), '')
+    if not user_fsd:
+        p.error("no fsd line for the USB data disk (@disk=block) in the image")
     if '%writable=1' in user_fsd.split():
         p.error('the USB data disk must be read-only for this test')
     args.out.mkdir(parents=True)
