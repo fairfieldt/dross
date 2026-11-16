@@ -88,6 +88,9 @@ struct Window {
     front: Canvas,
     /// Its client has given it a frame. Until then `front` isn't anything the client wrote, so the first is read whole.
     presented: bool,
+    /// Its last frames were read in place by the compositor (`present_direct`), so `front` is out of date until
+    /// `materialize` reads the client's surface into it.
+    direct: bool,
     pending: Option<Canvas>,
     /// The smallest size the user may choose, for a window that can be resized.
     min_size: Option<(u32, u32)>,
@@ -849,6 +852,7 @@ impl Server {
             y: placed.y,
             front,
             presented: false,
+            direct: false,
             pending: None,
             min_size: None,
             generation: 0,
@@ -1103,6 +1107,7 @@ impl Server {
                 },
                 front,
                 presented: false,
+            direct: false,
                 pending,
                 min_size: None,
                 generation: 0,
@@ -1182,6 +1187,7 @@ impl Server {
                 dest.copy_from_slice(&pixels);
             }
             Message::Present => {
+                w.direct = false;
                 w.front
                     .pixels_mut()
                     .copy_from_slice(w.pending.as_ref().ok_or(Fault::Unknown)?.pixels());
@@ -1311,11 +1317,58 @@ impl Server {
         window: u32,
         serial: u32,
         damage: &[Rect],
-        mut read: impl FnMut(usize, &mut [u32]),
+        read: impl FnMut(usize, &mut [u32]),
     ) -> Result<Delivery, Fault> {
         if self.text_seat.client == Some(client) {
             return self.panel_present(window, serial, read);
         }
+        self.present_into(client, window, serial, damage, Some(read))
+    }
+    /// Like `present_damage` for a window the compositor draws from the client's surface in place
+    /// (desktop/gpu/ZERO-COPY.md): only the damage is taken, nothing is read, and `front` is out of date until
+    /// `materialize`. The caller holds the FrameDone until the frame that reads the surface is done.
+    pub fn present_direct(
+        &mut self,
+        client: Client,
+        window: u32,
+        serial: u32,
+        damage: &[Rect],
+    ) -> Result<Delivery, Fault> {
+        if !self.can_present_direct(client, window) {
+            return Err(Fault::Ownership);
+        }
+        self.present_into(client, window, serial, damage, None::<fn(usize, &mut [u32])>)
+    }
+    /// Whether `present_direct` takes this window: an ordinary window of this client, not a popup (a replacing popup
+    /// shows its predecessor's `front`) and not the text panel.
+    pub fn can_present_direct(&self, client: Client, window: u32) -> bool {
+        self.text_seat.client != Some(client)
+            && self
+                .windows
+                .iter()
+                .any(|w| w.id == window && w.owner == client && !w.popup && w.pending.is_none())
+    }
+    /// Windows whose `front` is out of date (`present_direct`).
+    pub fn direct_windows(&self) -> impl Iterator<Item = u32> + '_ {
+        self.windows.iter().filter(|w| w.direct).map(|w| w.id)
+    }
+    /// Reads a direct window's client surface whole into `front`, as `read(at, pixels)` does for a present, so that
+    /// whatever reads `front` (the CPU compositor) shows its last frame; the window is no longer direct.
+    pub fn materialize(&mut self, window: u32, mut read: impl FnMut(usize, &mut [u32])) {
+        if let Some(w) = self.windows.iter_mut().find(|w| w.id == window && w.direct) {
+            let bounds = w.front.bounds();
+            w.read_frame([bounds].into_iter(), &mut read);
+            w.direct = false;
+        }
+    }
+    fn present_into(
+        &mut self,
+        client: Client,
+        window: u32,
+        serial: u32,
+        damage: &[Rect],
+        read: Option<impl FnMut(usize, &mut [u32])>,
+    ) -> Result<Delivery, Fault> {
         let w = self
             .windows
             .iter_mut()
@@ -1342,7 +1395,13 @@ impl Server {
             .iter()
             .map(|rect| rect.intersect(bounds))
             .filter(|rect| rect.w != 0 && rect.h != 0);
-        w.read_frame(clipped.clone(), &mut read);
+        match read {
+            Some(mut read) => {
+                w.read_frame(clipped.clone(), &mut read);
+                w.direct = false;
+            }
+            None => w.direct = true,
+        }
         let delivery = Self::delivery(w, serial, Message::FrameDone);
         let content = w.content();
         for rect in clipped {
@@ -1374,6 +1433,7 @@ impl Server {
         let before = w.area();
         w.front = front;
         w.presented = true;
+        w.direct = false;
         w.offered = None;
         if let Some(edge) = w.right_edge {
             w.x = edge - w.frame().w as i32;
@@ -2055,7 +2115,7 @@ impl Server {
                 continue;
             }
             if w.popup {
-                c.blit(&w.front, w.x, w.y);
+                c.window(w.id, &w.front, w.x, w.y);
                 continue;
             }
             c.fill(
@@ -2113,7 +2173,7 @@ impl Server {
             }
             bevel(c, w.close(), Theme::FACE, false);
             c.text(w.close().x + 4, w.close().y - 1, "x", Theme::INK, w.close());
-            c.blit(&w.front, w.content().x, w.content().y);
+            c.window(w.id, &w.front, w.content().x, w.content().y);
         }
         text_input::paint_shell(seat, windows, desktop.minute, c);
         desktop::paint(windows, focus, seat, desktop, c);

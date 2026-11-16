@@ -85,6 +85,8 @@ pub struct Frame {
     full_upload: bool,
     /// The imported client surfaces this frame's draws read, by the key the renderer imported them under.
     surfaces: Vec<u64>,
+    /// Windows drawn from an imported surface (`set_direct`): window, key, width, height.
+    direct: Vec<(u32, u64, u32, u32)>,
 }
 impl Frame {
     pub fn new(width: u32, height: u32) -> Result<Self> {
@@ -111,6 +113,7 @@ impl Frame {
             changed: Vec::new(),
             full_upload: false,
             surfaces: Vec::new(),
+            direct: Vec::new(),
         })
     }
     pub fn reset(&mut self) {
@@ -127,6 +130,14 @@ impl Frame {
         self.draws.clear();
         self.surfaces.clear();
         self.failed = false;
+    }
+    /// The windows the next paint draws from imported surfaces, as (window, key, width, height); every other window
+    /// is copied from its `front`. Kept until set again.
+    pub fn set_direct(&mut self, windows: &[(u32, u64, u32, u32)]) {
+        self.direct.clear();
+        if self.direct.try_reserve(windows.len()).is_ok() {
+            self.direct.extend_from_slice(windows);
+        }
     }
     /// Draws a window from a client surface the renderer has imported under `key` (`Renderer::import_surface`),
     /// `width` x `height` pixels at `x`, `y`, read in place by the GPU: no copy into this frame's words. The surface
@@ -267,6 +278,14 @@ impl Painter for Frame {
     }
     fn desktop(&mut self, color: u32) {
         self.draw(self.bounds(), self.bounds(), color, 3, 0, 0);
+    }
+    fn window(&mut self, id: u32, front: &Canvas, x: i32, y: i32) {
+        // A surface of another size is from before a resize: the window's `front` is what it shows.
+        let direct = self.direct.iter().find(|d| d.0 == id && (d.2, d.3) == (front.width(), front.height())).copied();
+        match direct {
+            Some((_, key, width, height)) => self.surface(key, width, height, x, y),
+            None => self.blit(front, x, y),
+        }
     }
     fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
         if let Some(offset) = self.window_words(source) {

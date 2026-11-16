@@ -4392,3 +4392,40 @@ fn an_honest_clients_rectangles_show_exactly_what_whole_frames_show() {
         run_twins(seed, 700);
     }
 }
+
+#[test]
+fn a_direct_present_reads_nothing_until_the_window_is_materialized() {
+    let (width, height) = (300, 200);
+    let mut s = Server::new(800, 600).unwrap();
+    let (id, mut surface) = window_under_a_child(&mut s, width, height);
+    // A first frame is copied, as any present.
+    surface.fill(0x112233);
+    s.present_damage(1, id, 1, &[], |at, pixels| pixels.copy_from_slice(&surface[at..at + pixels.len()])).unwrap();
+    s.render_damage();
+    assert!(s.can_present_direct(1, id));
+    assert!(!s.can_present_direct(2, id), "only the window's own client");
+    // Read in place: the frame is taken as damage only, and its FrameDone is the caller's to hold.
+    surface.fill(0x445566);
+    let cell = Rect::new(16, 32, 8, 16);
+    let done = s.present_direct(1, id, 2, &[cell]).unwrap();
+    assert_eq!(done.packet, Packet::new(2, id, Message::FrameDone));
+    assert_eq!(s.direct_windows().collect::<Vec<_>>(), [id]);
+    let content = content_of(&s, id, width, height);
+    let (screen, shown) = s.render_damage();
+    assert_eq!(shown, [Rect::new(content.x + 16, content.y + 32, 8, 16)]);
+    let at = (content.y + 32) as usize * 800 + (content.x + 16) as usize;
+    assert_eq!(screen.pixels()[at] & 0xffffff, 0x112233, "front is the last frame read, not the surface");
+    // Before a CPU composite, the surface is read whole into front.
+    let mut runs = 0;
+    s.materialize(id, |at, pixels| {
+        runs += 1;
+        pixels.copy_from_slice(&surface[at..at + pixels.len()]);
+    });
+    assert_eq!(runs, 1, "one read of the whole window");
+    assert_eq!(s.direct_windows().count(), 0);
+    s.damage_everything();
+    let (screen, _) = s.render_damage();
+    assert_eq!(screen.pixels()[at] & 0xffffff, 0x445566);
+    // A window that's no longer direct isn't read again.
+    s.materialize(id, |_, _| panic!("not direct"));
+}

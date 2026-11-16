@@ -64,6 +64,12 @@ pub trait Painter {
     fn fill(&mut self, rect: Rect, color: u32);
     fn text(&mut self, x: i32, y: i32, text: &str, color: u32, clip: Rect);
     fn blit(&mut self, source: &Canvas, x: i32, y: i32);
+    /// Draws window `id`'s contents, `front`, at `x`, `y`. A compositor that reads some windows' surfaces in place
+    /// (desktop/gpu/ZERO-COPY.md) draws those instead; every other painter copies `front`.
+    fn window(&mut self, id: u32, front: &Canvas, x: i32, y: i32) {
+        let _ = id;
+        self.blit(front, x, y);
+    }
     /// Blends `color` through 8-bit coverage, `width * height` bytes, top row first, within `clip`.
     #[allow(clippy::too_many_arguments)]
     fn mask(

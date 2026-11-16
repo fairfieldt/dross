@@ -54,7 +54,11 @@ FrameDones are windowd's. So the Display carries what read-in-place needs, switc
 
 - Renderer: `import_surface`, `forget_surface`, `Frame::surface` (draws bind the surface's own descriptor set; the
   shader is unchanged). Host test `a_surface_draw_reads_the_surface_in_place`. Branch m2/windowd-zero-copy-impl.
-- Not yet: the Painter hook, the Server's direct presents and `materialize`, the Display side, windowd-gpu's step.
+- Painter: `window(id, front, x, y)`, `blit(front)` by default; the server draws window contents through it.
+  windowd-gpu's `Frame` draws an imported surface for a window `set_direct` names (when its size is the window's).
+- Server: `present_direct` (damage only; not for popups or the text panel), `direct_windows`, `materialize`. Test
+  `a_direct_present_reads_nothing_until_the_window_is_materialized`.
+- Not yet: the Display side in windowd (held FrameDones, current and retired surfaces), windowd-gpu's step.
 
 ## Open questions
 
