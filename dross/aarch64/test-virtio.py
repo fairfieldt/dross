@@ -176,6 +176,10 @@ def relabelled(work, accel):
          b'replacing the one %replace named'),
         ('replace-again', f' %writable=1 %format=1 %uuid={new} %replace={old}', ['test ! -e /disk/old'],
          b'nothing to format'),
+        # A repair: the same UUID made again on purpose, %replace naming it. The files written before are gone.
+        ('remake-write', f' %writable=1 %uuid={new}', ['mkdir /disk/before'], b'ext4 ready'),
+        ('remake', f' %writable=1 %format=1 %uuid={new} %replace={new}', ['test ! -e /disk/before'],
+         b'replacing the one %replace named'),
     ]
     for phase, options, commands, expected in boots:
         before = hashlib.sha256(image.read_bytes()).hexdigest()

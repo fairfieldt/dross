@@ -2000,7 +2000,10 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
         let ext4 = |sb: &[u8]| sb[56..58] == [0x53, 0xef];
         let hex = |b: &[u8]| b.iter().map(|x| alloc::format!("{x:02x}")).collect::<alloc::string::String>();
         // Already the filesystem this would make: a later boot of the same image formats nothing.
-        let made = b.value("uuid").and_then(parse_uuid).is_some_and(|uuid| ext4(&superblock) && superblock[104..120] == uuid);
+        // `%replace` naming the very UUID `%uuid` names asks for that filesystem to be made again (a repair: the
+        // files are copied off first and put back after). Otherwise a device already holding it is left alone.
+        let again = replace.is_some_and(|r| b.value("uuid").and_then(parse_uuid) == Some(r));
+        let made = !again && b.value("uuid").and_then(parse_uuid).is_some_and(|uuid| ext4(&superblock) && superblock[104..120] == uuid);
         if made {
             println!("format: the device already holds the filesystem %uuid names; nothing to format");
         } else if let Some(replace) = replace {
