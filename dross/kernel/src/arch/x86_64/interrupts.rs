@@ -206,6 +206,14 @@ fn stray(vector: u8) {
     apic::eoi();
 }
 
+/// Whether an NMI came from the platform: system control port B (0x61) bit 7 (SERR: a memory or PCI error) or bit 6
+/// (IOCHK). Neither is set for an NMI sent from outside on purpose (QEMU's monitor `nmi`).
+fn nmi_has_reason() -> bool {
+    // SAFETY: reading port B has no side effects.
+    let b: u8 = unsafe { x86_64::instructions::port::Port::new(0x61).read() };
+    b & 0xc0 != 0
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn isr_dispatch(f: &mut Frame) {
     let from_user = f.cs & 3 != 0;
@@ -223,16 +231,18 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
             #[cfg(not(feature = "audit-test"))]
             let audit = false;
             crate::log_ring::queued_kernel_line(format_args!("cpu{}: NMI in user mode at {:#x}", cpu::index(), f.rip));
-            // One from outside (not the audit's): an idle CPU logs the blocked threads.
-            if !audit {
+            // One from outside with no hardware reason (not the audit's): an idle CPU logs the blocked threads.
+            if !audit && !nmi_has_reason() {
                 sched::DUMP_REQUESTED.store(true, core::sync::atomic::Ordering::Release);
             }
             return;
         }
-        // From outside, landing in the kernel (QEMU's monitor `nmi` on a machine that stopped making progress): an
-        // idle CPU logs the blocked threads. Nothing else here: GS may still be the user's.
-        2 => {
+        // From outside, landing in the kernel, with no hardware reason (QEMU's monitor `nmi` on a machine that stopped
+        // making progress): an idle CPU logs the blocked threads. Nothing else here, and no thread switch after it: GS
+        // may still be the user's, and this is the NMI stack. A memory, PCI or I/O check error stays fatal.
+        2 if !nmi_has_reason() => {
             sched::DUMP_REQUESTED.store(true, core::sync::atomic::Ordering::Release);
+            return;
         }
         18 => machine_check(f),
         14 if from_user && sched::current_process().aspace.fault(x86_64::registers::control::Cr2::read_raw(), f.error) => {}
