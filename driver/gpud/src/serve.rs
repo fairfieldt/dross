@@ -362,6 +362,10 @@ fn watch_rings(shared: Arc<Shared>) -> ! {
             if watch.stalled(ring) {
                 if stalled.insert(ring) {
                     crate::hw::log("error", &format!("ring key {ring}: stalled; waits on it now fail"));
+                    drop(stalled);
+                    drop(_access);
+                    crate::stop::hung(&shared, ring);
+                    break;
                 }
             } else {
                 stalled.remove(&ring);

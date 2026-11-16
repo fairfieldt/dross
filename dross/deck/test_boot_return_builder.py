@@ -70,7 +70,7 @@ class ReturnBuilderTests(unittest.TestCase):
             def put(path,data=b'fixture'):
                 path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data)
             native=target/'x86_64-unknown-none/release'
-            for name in ['init','dross','pcid','usbd','unixd','fsd','serviced','powerd']:
+            for name in ['init','dross','pcid','usbd','unixd','fsd','serviced','powerd','acpid']:
                 put(native/name,native_init() if name=='init' else b'fixture')
             for name in ['oscar-session','oscar-terminal','oscar-launcher','oscar-sessioncheck','oscar-windowd']:
                 put(root/'desktop/target/x86_64-unknown-none/release'/name)
@@ -85,7 +85,7 @@ class ReturnBuilderTests(unittest.TestCase):
             put(root/'unix/target/native/x86_64-unknown-none/release/unix-netd')
             put(root/'unix/target/native/x86_64-unknown-linux-musl/release/unix-terminal-bridge')
             put(root/'unix/target/src/busybox-1.37.0/busybox')
-            put(out/'driver-cargo/x86_64-unknown-linux-musl/release/ethd')
+            put(root/'toolchain/target/build/x86_64-unknown-dross/release/ethd')
             put(root/'target/deck-mesa/manifest.json',b'{}')
             put(target/'x86_64-unknown-uefi/release/dross-boot.efi',b'fixture-loader')
             for path in desktop.mac_firmware(root/'firmware'):put(path)

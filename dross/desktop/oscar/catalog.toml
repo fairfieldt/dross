@@ -217,6 +217,13 @@ uses = { files = "keeps no settings", audio = "keeps no volume" }
 # Programs that test the system on a running machine (DRIVER-RESTART.md and the like): tools/ship.py --test ID builds
 # one, sends it and puts it in the launcher's list without showing it, so `open ID` starts it as the launcher starts
 # an app. No image carries them, and ship.py --apps takes them off the list. Keys as for an app.
+[tests.gpu-hang]
+name = "GPU hang"
+program = "oscar-gpuhang"
+runs = "native"
+size = "320x200"
+reach = ["gpu"]
+
 # Plays a 1 kHz tone for 30 s through the `audio` service, as an app does, and says what reached it.
 [tests.audio-check]
 name = "Audio check"

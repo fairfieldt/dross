@@ -14,25 +14,20 @@ Usage: system-repair.py --ticket T --tools TOOLS --check-inputs DIR --remake-inp
 """
 import argparse
 import hashlib
-import io
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-import tarfile
 import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from hallow_gate import PRIMARY, KEY, claim_when_up, ensure_proxy, restart_dross
+from system_backup import back_up, compare, hashes
 
 ADDRESSES = ('192.168.0.27', '192.168.0.206')
 UUID = '70bccb5d-3c54-44cf-b96e-ce82d70d6244'
-BACKUP = Path.home() / '.config/dross/hallow-system-backup'
-# Every regular file under /system with its hash, one `HASH  ./path` line each; unreadable ones fail on stderr.
-HASHES = "cd /system && find . -xdev -type f | while IFS= read -r f; do sha256sum \"$f\"; done"
 
 
 def ssh(command, timeout=60, stdin=None, address=None):
@@ -47,19 +42,6 @@ def ssh(command, timeout=60, stdin=None, address=None):
         if result.returncode != 255:
             return host, result
     return None, None
-
-
-def hashes(host):
-    """{path: sha256} for every file sha256sum read on /system, and the stderr naming the ones it couldn't."""
-    _, out = ssh(HASHES, timeout=300, address=host)
-    if out is None:
-        raise RuntimeError('no answer listing /system')
-    found = {}
-    for line in out.stdout.decode(errors='replace').splitlines():
-        m = re.match(r'([0-9a-f]{64})\s+(\S.*)$', line)
-        if m:
-            found[os.path.normpath(m.group(2))] = m.group(1)
-    return found, out.stderr.decode(errors='replace')
 
 
 def boot(args, inputs, name):
@@ -97,12 +79,6 @@ def system_ready(host):
     return False
 
 
-def compare(expected, found):
-    """Paths whose hash differs or that are missing, and paths that weren't there before."""
-    wrong = sorted(p for p, h in expected.items() if found.get(p) != h)
-    return wrong, sorted(set(found) - set(expected))
-
-
 def reboot(proxyclient, host):
     restarted = restart_dross(target='root@' + host)
     claimed = claim_when_up(proxyclient, time.monotonic() + 720)
@@ -137,11 +113,7 @@ def main():
     sys.path.insert(0, str(proxyclient))
     record = {'inputs': {str(i): hashlib.sha256((i / 'desktop.bundle').read_bytes()).hexdigest()
                          for i in (args.check_inputs, args.remake_inputs)}}
-    BACKUP.mkdir(parents=True, exist_ok=True)
-    BACKUP.chmod(0o700)
-    stamp = time.strftime('%Y%m%dT%H%M%S')
-    tar_path, hash_path = BACKUP / f'system-{stamp}.tar', BACKUP / f'system-{stamp}.sha256.json'
-    expected = None
+    copy = None
     stream = None
     try:
         record['proxy'] = ensure_proxy(proxyclient)
@@ -150,28 +122,8 @@ def main():
         record['boot1_ready'] = system_ready(host)
         text = kmsg(host, args.out / 'boot1-kmsg.txt')
         record['boot1_check'] = [l for l in text.splitlines() if 'fsd: check:' in l][:20]
-        expected, unreadable = hashes(host)
-        record['files'] = sorted(expected)
-        record['unreadable'] = unreadable.strip().splitlines()[:40]
-        _, out = ssh('cd /system && tar -cf - .', timeout=600, address=host)
-        if out is None or not out.stdout:
-            raise RuntimeError("couldn't copy /system off")
-        record['tar_stderr'] = out.stderr.decode(errors='replace').strip().splitlines()[:40]
-        fd = os.open(tar_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'wb') as f:
-            f.write(out.stdout)
-        fd = os.open(hash_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'w') as f:
-            json.dump(expected, f, indent=1)
-        copied = {}
-        with tarfile.open(fileobj=io.BytesIO(out.stdout)) as tar:
-            for member in tar:
-                if member.isfile():
-                    copied[os.path.normpath(member.name)] = hashlib.sha256(tar.extractfile(member).read()).hexdigest()
-        wrong, extra = compare(expected, copied)
-        record['backup'] = {'files': len(copied), 'bytes': len(out.stdout), 'wrong_or_missing': wrong, 'extra': extra}
-        if wrong:
-            raise RuntimeError(f'the copy on this host differs from /system for {len(wrong)} files: nothing remade')
+        copy = back_up(ssh, host, record)
+        expected = copy.expected
         record['tailscale_files'] = sorted(p for p in expected if p.startswith('tailscale/'))
         record['boot1_end'] = reboot(proxyclient, host)
         # Boot 2: the filesystem made again; everything put back.
@@ -184,14 +136,13 @@ def main():
         record['remade'] = any('replacing the one %replace named' in l for l in record['boot2_format'])
         if not record['remade']:
             raise RuntimeError('fsd did not make /system again: nothing put back')
-        before, _ = hashes(host)
+        before, _ = hashes(ssh, host)
         record['boot2_before_restore'] = sorted(before)
-        _, put = ssh('cd /system && tar -xf - && sync', stdin=tar_path.read_bytes(), timeout=600, address=host)
-        record['restore'] = {'status': put.returncode if put else None,
-                             'stderr': put.stderr.decode(errors='replace').strip().splitlines()[:20] if put else None}
-        found, _ = hashes(host)
-        wrong, extra = compare(expected, found)
-        record['boot2_after_restore'] = {'wrong_or_missing': wrong, 'extra': extra}
+        wrong = copy.restore(ssh, host)
+        if wrong is None:
+            raise RuntimeError("couldn't put /system's files back; the copy stays on this host")
+        found, _ = hashes(ssh, host)
+        record['boot2_after_restore'] = {'wrong_or_missing': wrong, 'extra': compare(expected, found)[1]}
         record['boot2_end'] = reboot(proxyclient, host)
         time.sleep(5)
         stream.terminate()
@@ -208,7 +159,7 @@ def main():
         record['boot3_clean'] = (any('fsd: check: clean' in l for l in record['boot3_check'])
                                  and not any('PROBLEMS' in l for l in record['boot3_check'])
                                  and bool(states) and all(int(s, 16) == 1 and not int(i, 16) & 4 for s, i in states))
-        found, _ = hashes(host)
+        found, _ = hashes(ssh, host)
         wrong, extra = compare(expected, found)
         record['boot3_files'] = {'wrong_or_missing': wrong, 'extra': extra}
         record['tailscale_survived'] = bool(record['tailscale_files']) and not any(p.startswith('tailscale/') for p in wrong)
@@ -221,12 +172,11 @@ def main():
     record['passed'] = ('stopped' not in record and record.get('boot3_clean')
                         and not record.get('boot2_after_restore', {}).get('wrong_or_missing', [1])
                         and not record.get('boot3_files', {}).get('wrong_or_missing', [1]))
-    if record['passed']:
-        tar_path.unlink()
-        hash_path.unlink()
+    if copy and record['passed']:
+        copy.delete()
         record['backup_copy'] = 'deleted: boot 3 clean, every file as before'
-    elif tar_path.exists():
-        record['backup_copy'] = f'kept: {tar_path}'
+    elif copy:
+        record['backup_copy'] = f'kept: {copy.tar}'
     (args.out / 'record.json').write_text(json.dumps(record, indent=2) + '\n')
     print(json.dumps(record, indent=1), flush=True)
     sys.exit(0 if record['passed'] else 1)

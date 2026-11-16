@@ -150,18 +150,37 @@ impl Scanout {
             }
             Ok((n, lease))
         }
-        while self.owed > 0 {
-            let (_, lease) = read(self.channel, &mut reply, deadline)?;
-            self.owed -= 1;
-            // A late answer to an ACQUIRE: the service ends that lease at the RELEASE below.
-            if let Some(h) = lease { let _ = sys::close(h); }
-        }
         let mut released = false;
         loop {
+            while self.owed > 0 {
+                // A run that was killed may have read a request and never answered it: such a reply never comes.
+                let (_, lease) = match read(self.channel, &mut reply, deadline.min(sys::after_ms(3000))) {
+                    Ok(got) => got,
+                    Err(Error::TimedOut) => {
+                        self.owed = 0;
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
+                self.owed -= 1;
+                // A late answer to an ACQUIRE: the service ends that lease at the RELEASE below.
+                if let Some(h) = lease { let _ = sys::close(h); }
+            }
+            if sys::clock() >= deadline {
+                return Err(Error::TimedOut);
+            }
             let mut request = [0u8; 8];
             request[4..].copy_from_slice(&u32::MAX.to_le_bytes());
             sys::channel_write(self.channel, &request, &[])?;
-            let (n, lease) = read(self.channel, &mut reply, deadline).inspect_err(|_| self.owed += 1)?;
+            // An ACQUIRE that a stopping run read and couldn't answer is never answered: ask again.
+            let (n, lease) = match read(self.channel, &mut reply, deadline.min(sys::after_ms(3000))) {
+                Ok(got) => got,
+                Err(Error::TimedOut) => {
+                    self.owed += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
             if let Some(memory) = lease.filter(|_| status == 0) {
                 let (index, width, height, pitch, frame, bytes) = parse(&reply, n).inspect_err(|_| { let _ = sys::close(memory); })?;

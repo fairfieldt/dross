@@ -27,7 +27,10 @@ and keeps the frame going, and the engine then makes its Vulkan device and every
 `vid_recreate` does the same on a healthy device. Each change is marked `oscar` in the file.
 
 - `Quake/gl_vidsdl.c`: `VID_RecreateDevice`, which tears down and remakes the device and lists what is made again
-  from what; the `vid_recreate` command; the queue mutex is made once; a timestamp query pool that can't be made means
+  from what, and with a new Vulkan instance when the old physical device can make no device (RADV's, whose gpud
+  connection ended with a gpud restart), stopping where the new device is lost too (to start again from the release at
+  the next frame, rather than go on with memory that stands in for the device's, which RADV can't take in a buffer
+  view); the `vid_recreate` command; the queue mutex is made once; a timestamp query pool that can't be made means
   no GPU times rather than an error.
 - `Quake/gl_texmgr.c`, `gl_texmgr.h`: textures keep a copy of an in-memory source (`source_copy`), whose memory may not
   outlive loading, so that `TexMgr_ReloadImage` can read it; `TexMgr_ReleaseDevice` and `TexMgr_RecreateTextures`

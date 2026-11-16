@@ -269,6 +269,10 @@ impl IrqWait for Notification {
         }
     }
 
+    fn bind_channel(&self, channel: u32) -> Result<()> {
+        sys::channel_bind(Handle(channel), self.n, 1).map_err(os("channel bind"))
+    }
+
     fn raw_fd(&self) -> Option<i32> {
         use core::sync::atomic::Ordering;
         if !LINUX.load(Ordering::Relaxed) {
