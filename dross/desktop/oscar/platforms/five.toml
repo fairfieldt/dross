@@ -12,14 +12,14 @@ display = "scanout"
 # Cedar: gpud brings it up from reset (gpud_platform::cedar_bringup), serves the window server's scanout, and Mesa
 # r600 reaches it through libgpud_drm.so. It has no Vulkan driver.
 [gpu]
-driver = ["service gpud cedar @scanout=scanout @resource/dma-physical=resource/dma-physical %stop-ms=5000 {serve}"]
+driver = ["service gpud cedar @scanout=scanout @cursor=cursor @resource/dma-physical=resource/dma-physical %stop-ms=5000 {serve}"]
 channel = "channel gpu-{client}"
 serve = "@gpu-{client}=client"
 client = "@gpu-{client}=gpu"
 launcher = "%gpu-backend=gles %LD_PRELOAD=/usr/lib/libgpud_drm.so %EGL_PLATFORM=surfaceless %LD_LIBRARY_PATH=/usr/lib:/lib"
 
 [base]
-channels = ["channel scanout", "channel seat", "channel ethernet", "channel disk"]
+channels = ["channel scanout", "channel cursor", "channel seat", "channel ethernet", "channel disk"]
 drivers = [
     # The Intel 600p in the M.2 slot, the one drive here whose owner has said it may be written.
     "service nvmed @disk=block @resource/dma-physical=resource/dma-physical %writable=1",
@@ -28,6 +28,7 @@ drivers = [
     # The FU740's GEM Ethernet.
     "service rv-net @ethernet=ethernet @resource/gem=resource/gem @resource/gem-mgmt=resource/gem-mgmt @resource/gem-dma=resource/gem-dma @resource/gem-irq=resource/gem-irq %gem=$gem %gem-mgmt=$gem-mgmt %gem-pclk-hz=$gem-pclk-hz %gem-dma-coherent=$gem-dma-coherent %gem-irq=$gem-irq %mac=$mac",
 ]
-session = "@scanout=scanout"
+# The scanout, and Cedar's hardware cursor: the pointer moves without a frame.
+session = "@scanout=scanout @cursor=cursor"
 netd = "%dhcp=1"
 end = ["sleep 604800000", "reboot"]

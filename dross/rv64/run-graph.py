@@ -3,7 +3,8 @@
 the serial log: init's lines, pcid's functions, the drivers' services, the data disk and the session. Each --step
 ACTION:NAME then runs once the session is up, typed into the terminal the launcher opened (QEMU's USB keyboard,
 through usbd and the window server): `restart:NAME` (initctl restart: a stop request, then a new run), `kill:NAME`
-(initctl kill: ended as a crash would) and `files:NAME` (a file written to the data disk and read back). A restart or
+(initctl kill: ended as a crash would), `files:NAME` (a file written to the data disk and read back) and
+`read:NAME=TEXT` (a file an earlier boot of the same disk, --keep-disk, wrote). A restart or
 kill passes when init logs the service's next start and the step's own check line reaches the console.
 --screenshot FILE keeps a PPM of the display at the end (QEMU's screendump over QMP).
 
@@ -68,6 +69,10 @@ def command(step, number):
     mark = f'five-vm-step-{number}'
     if action in ('restart', 'kill'):
         return f'initctl {action} {name}; echo {mark} $? > /dev/console\n', f'{mark} 0'
+    if action == 'read':
+        # `read:NAME=TEXT`: a file an earlier boot wrote (--keep-disk), read from the disk.
+        name, _, text = name.partition('=')
+        return f'cat /disk/home/{name} > /dev/console\n', text
     if action == 'files':
         path = f'/disk/home/{name}'
         return (f'echo {mark} > {path}; sync; cat {path} > /dev/console\n', mark)

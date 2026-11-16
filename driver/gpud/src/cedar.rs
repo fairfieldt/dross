@@ -789,8 +789,8 @@ pub fn run() -> Result<()> {
             oscar_desktop::server::CURSOR_SHAPES,
         )
     };
-    let cursor_channel = handle("cursor")?;
-    std::thread::spawn(move || {
+    // Without a cursor channel the window server draws the pointer itself.
+    if let Some(cursor_channel) = boot.handle("cursor") { std::thread::spawn(move || {
         let mut bytes = [0; oscar_desktop_native::present::CURSOR_MESSAGE];
         let mut latest = None;
         loop {
@@ -815,7 +815,7 @@ pub fn run() -> Result<()> {
                 }
             }
         }
-    });
+    }); } else { cursor.stop(); }
     let mut gtt = Ranges::new(0, GART_PAGES as u64);
     // Staging pixels and the command stream pool are pinned for the process's life.
     let staging_bytes = grant.staging_bytes;

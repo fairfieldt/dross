@@ -202,6 +202,8 @@ fn run(boot: &Bootstrap) -> (i32, String) {
     (if stopped.clean && reclaimed { 0 } else { 1 }, line)
 }
 
+const ESTALE: i64 = -116;
+
 /// Answers requests until the client goes. A controller that fails meanwhile answers with errors, and shows in the stop.
 fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, window: Handle, writable: bool,
          supervisor: &dross_rt::service::Service) {
@@ -226,6 +228,23 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
             }
             Err(_) => return,
         };
+        // GENERATION (4): this run's, which a restarted run changes (user/fsd/README.md, "Block channel").
+        if length == 1 && request[0] == 4 {
+            let mut reply = [0u8; 16];
+            reply[8..].copy_from_slice(&supervisor.generation(0).to_le_bytes());
+            if sys::channel_write(block, &reply, &[]).is_err() {
+                return;
+            }
+            continue;
+        }
+        // This run's window is new memory: until the client has it (its INFO), a transfer would use the dead run's,
+        // and a write would put zeros on the disk. ESTALE makes the client ask again, and remount.
+        if !shared && length >= 1 && matches!(request[0], 1..=3) {
+            if sys::channel_write(block, &ESTALE.to_le_bytes(), &[]).is_err() {
+                return;
+            }
+            continue;
+        }
         let sent = match service.answer(controller, &request[..length]) {
             Reply::Info { block_bytes, blocks } => {
                 let mut reply = [0u8; 20];

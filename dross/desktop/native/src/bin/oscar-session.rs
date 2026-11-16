@@ -35,6 +35,10 @@ fn main(bootstrap: Handle) -> i32 {
             wb = wb.value(name, value);
         }
     }
+    // A display driver's hardware cursor (five's gpud), which the window server moves.
+    if let Some(cursor) = b.handle("cursor") {
+        wb = wb.handle("cursor", cursor);
+    }
     // The launcher's private channel to the window server.
     if let Some(launcher) = b.handle("launcher") {
         wb = wb.handle("launcher", launcher);
