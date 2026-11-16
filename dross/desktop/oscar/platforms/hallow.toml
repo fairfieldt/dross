@@ -62,7 +62,7 @@ tray-rules = "power:power"
 broker = "@poweradmin=admin/power"
 # Files and private machine state share the existing internal dross-data filesystem. /system is an alias
 # of /disk in the boot root; one fsd owns the filesystem and registers the private stores separately.
-fsd = "@sysfiles=files %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %check=1 %wifi-root=/wifi %bluetooth-root=/bluetooth"
+fsd = "@sysfiles=files %files-channel-root=/ %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %check=1 %wifi-root=/wifi %bluetooth-root=/bluetooth"
 # Wired and Wi-Fi addresses, routers and DNS servers come from DHCP, asked for under the machine's name.
 netd = "%dhcp=1 %hostname={hostname}{via}"
 late = ["check /usr/bin/kmsg 0 /tmp/boot.log"]

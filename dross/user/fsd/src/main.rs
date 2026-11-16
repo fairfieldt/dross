@@ -2364,7 +2364,7 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
     let private: Vec<(&'static str, String)> =
         [("wifi", "wifi-root"), ("bluetooth", "bluetooth-root"), ("settings", "settings-root")].into_iter().filter_map(|(service, value)| Some((service, root(value)?))).collect();
     let private: Vec<(&'static str, &str)> = private.iter().map(|(service, path)| (*service, path.as_str())).collect();
-    let mut native = match native::start(files, b.handle("services"), files_root.as_deref().unwrap_or("/"), programs_root.as_deref(), source_root.as_deref(), !readonly, &private, b.value("private-only") == Some("1"), ready, resumed) {
+    let mut native = match native::start(files, b.handle("services"), files_root.as_deref().unwrap_or("/"), b.value("files-channel-root"), programs_root.as_deref(), source_root.as_deref(), !readonly, &private, b.value("private-only") == Some("1"), ready, resumed) {
         Ok(native) => native,
         Err(e) => {
             println!("{e}");

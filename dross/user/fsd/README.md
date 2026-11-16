@@ -530,3 +530,8 @@ interruption tests stop between block writes. No throughput measurements were ta
 Wi-Fi's saved networks, Bluetooth's paired devices and the desktop's settings there, away from the user's files and
 data disk. Platforms with one disk give its fsd `%settings-root` alone. Each private root is hidden from every
 other service of the same fsd, the other private store included.
+
+`%files-channel-root=/` gives a directly granted `files` endpoint the filesystem
+root while the broker's public `files` service stays confined to `%files-root`.
+Hallow uses that private endpoint for boot updates beside `/home`; normal apps
+receive only their broker view.

@@ -121,7 +121,7 @@ class BootUpdate(unittest.TestCase):
         self.assertEqual(len(fsds), 1)
         system = fsds[0]
         for word in ('@sysdisk=block', '@sysfiles=files', '%writable=1', '%format=1',
-                     '%uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244', '%files-root=/home'):
+                     '%uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244', '%files-root=/home', '%files-channel-root=/'):
             self.assertIn(word, system)
         index = lambda prefix: next(i for i, l in enumerate(lines) if l.startswith(prefix))
         self.assertLess(index('service apple-ans '), index('service fsd '))

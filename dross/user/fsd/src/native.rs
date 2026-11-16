@@ -56,7 +56,6 @@ pub struct Objects {
     notify: Handle,
     /// The broker's control channels for each service, with what its clients reach and whether they may write.
     providers: Vec<(OwnedHandle, String, bool)>,
-    root: String,
     read_message: Vec<u8>,
     coordination: Coordination,
     closures: dross_rt::events::Events,
@@ -422,7 +421,6 @@ impl Objects {
             files: Vec::new(),
             notify,
             providers: Vec::new(),
-            root,
             read_message: alloc::vec![0; schema::MAX_MESSAGE_BYTES],
             coordination: Coordination::new(),
             closures,
@@ -759,6 +757,7 @@ impl Objects {
     fn register(
         &mut self,
         admin: Handle,
+        public_root: &str,
         writable: bool,
         programs: Option<&str>,
         source: Option<&str>,
@@ -771,7 +770,7 @@ impl Objects {
         // A later run of fsd as an init service registers again on the admin channel init kept: the broker replaces
         // the run before's names, and request numbers must not repeat that run's.
         let mut admin = if resumed { directory::Client::resumed(admin) } else { directory::Client::new(admin) };
-        let root = self.root.clone();
+        let root = String::from(public_root);
         let programs = programs.map(|programs| ("programs", programs.trim_end_matches('/'), false));
         // Private stores (Wi-Fi's saved networks, Bluetooth's paired devices),
         // outside the Files root; only their owner's broker rules name them. A
@@ -1177,6 +1176,7 @@ pub fn start(
     channel: Option<Handle>,
     services: Option<Handle>,
     root: &str,
+    channel_root: Option<&str>,
     programs: Option<&str>,
     source: Option<&str>,
     writable: bool,
@@ -1209,9 +1209,9 @@ pub fn start(
         return Err(format!("files-root {root} isn't a directory"));
     }
     let mut objects =
-        Objects::new(channel, root, writable, notify).map_err(|e| format!("files: {e}"))?;
+        Objects::new(channel, channel_root.unwrap_or(root), writable, notify).map_err(|e| format!("files: {e}"))?;
     if let Some(admin) = services {
-        objects.register(admin, writable, programs, source, private, private_only, resumed)?;
+        objects.register(admin, root, writable, programs, source, private, private_only, resumed)?;
     }
     Ok(Some(objects))
 }
