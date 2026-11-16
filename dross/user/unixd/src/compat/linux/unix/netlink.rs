@@ -138,23 +138,29 @@ const WATCHED: u32 = 1 << (RTNLGRP_LINK - 1)
 
 /// Whether any socket listens to a group `watch` serves.
 fn watched() -> bool {
-    LISTENERS.lock().iter().filter_map(Weak::upgrade).any(|n| n.groups.load(Ordering::Relaxed) & WATCHED != 0)
+    let listeners: Vec<Arc<Netlink>> = LISTENERS.lock().iter().filter_map(Weak::upgrade).collect();
+    listeners.iter().any(|n| n.groups.load(Ordering::Relaxed) & WATCHED != 0)
 }
 
-/// The watcher of netd's own changes: whether it runs, and its event queue, for a poke.
-struct Watcher {
-    running: bool,
-    queue: Option<dross_rt::Handle>,
-}
-static WATCHER: Mutex<Watcher> = Mutex::new(Watcher { running: false, queue: None });
+/// Whether the watcher of netd's own changes runs. Held while it decides to stop, so a socket that starts listening
+/// then finds it either still running or stopped.
+static WATCHER: Mutex<bool> = Mutex::new(false);
+/// The watcher's event queue, for a poke. Its own lock, taken where no socket can be dropped: a socket's `Drop` pokes,
+/// and may run where `WATCHER` is held (`watched` upgrades sockets under it).
+static WATCHER_QUEUE: Mutex<Option<dross_rt::Handle>> = Mutex::new(None);
 /// The watcher's event keys: a poke (a listener left), and its ONET 5 channel.
 const POKE: u64 = 1;
 const REPLY: u64 = 2;
 
 fn poke_watcher() {
-    if let Some(queue) = WATCHER.lock().queue {
+    if let Some(queue) = *WATCHER_QUEUE.lock() {
         let _ = dross_rt::sys::event_post(queue, POKE, 0);
     }
+}
+/// Closes the watcher's event queue once no poke can reach it.
+fn close_watcher_queue(queue: dross_rt::Handle) {
+    *WATCHER_QUEUE.lock() = None;
+    let _ = dross_rt::sys::close(queue);
 }
 
 /// What netd has that a listener hears about from `watch`: the external links (lo, eth0, eth1; links added at run time
@@ -203,21 +209,21 @@ fn announce_changes(before: &Seen, after: &Seen) {
 /// subscribes and before the watcher asks is announced too.
 fn watch() {
     {
-        let mut watcher = WATCHER.lock();
-        if watcher.running {
+        let mut running = WATCHER.lock();
+        if *running {
             return;
         }
-        watcher.running = true;
+        *running = true;
     }
     let Some(before) = seen() else {
-        WATCHER.lock().running = false;
+        *WATCHER.lock() = false;
         return;
     };
     match dross_rt::thread::spawn(u64::MAX, move || watcher(before)) {
         Ok(thread) => {
             let _ = dross_rt::sys::close(thread);
         }
-        Err(_) => WATCHER.lock().running = false,
+        Err(_) => *WATCHER.lock() = false,
     }
 }
 fn watcher(mut before: Seen) {
@@ -236,10 +242,10 @@ fn watcher(mut before: Seen) {
         Some((queue, endpoint, subscription))
     })();
     let Some((queue, endpoint, subscription)) = started else {
-        WATCHER.lock().running = false;
+        *WATCHER.lock() = false;
         return;
     };
-    WATCHER.lock().queue = Some(queue);
+    *WATCHER_QUEUE.lock() = Some(queue);
     let mut seen_id = 0u64;
     let mut events = [Event::default(); 4];
     let mut rearm: Vec<u64> = Vec::new();
@@ -260,13 +266,12 @@ fn watcher(mut before: Seen) {
             }
             {
                 // Under the watcher's lock, so a listener that comes now finds it either running or stopped.
-                let mut watcher = WATCHER.lock();
+                let mut running = WATCHER.lock();
                 if !watched() {
-                    watcher.running = false;
-                    watcher.queue = None;
-                    drop(watcher);
-                    let _ = sys::close(queue);
-                    // Closing the channel ends netd's wait.
+                    *running = false;
+                    drop(running);
+                    close_watcher_queue(queue);
+                    // Closing the channel, as this returns, ends netd's wait.
                     return;
                 }
             }
@@ -289,12 +294,8 @@ fn watcher(mut before: Seen) {
             before = after;
         }
     }
-    {
-        let mut watcher = WATCHER.lock();
-        watcher.running = false;
-        watcher.queue = None;
-    }
-    let _ = sys::close(queue);
+    *WATCHER.lock() = false;
+    close_watcher_queue(queue);
 }
 
 /// Announces a link's present state, by its index.
