@@ -49,6 +49,12 @@ struct Disk {
     /// The disk's part of the last GENERATION (its low half): a provider's new run with the same one serves the same
     /// disk, so what its last run lost is sent again (`recover`) instead of failing and mounting again.
     disk_generation: Option<u32>,
+    /// The provider's GENERATION confirmed for the window this holds, asked right after the INFO that gave it. Without
+    /// one nothing is written: a provider that can't say which run's window this is (one without the handshake, or a
+    /// new run that refuses with ESTALE) would put the dead run's window's bytes, zeros, on the disk.
+    window_generation: Option<u64>,
+    /// The refusal above has been logged.
+    unconfirmed_logged: bool,
     /// A flush the provider's dead run lost: `recover` sends it again.
     reflush: bool,
     recovering: bool,
@@ -173,6 +179,8 @@ impl Disk {
             failed: false,
             stale: false,
             disk_generation: None,
+            window_generation: None,
+            unconfirmed_logged: false,
             reflush: false,
             recovering: false,
             superblock: None,
@@ -211,6 +219,7 @@ impl Disk {
         self.cached = None;
         self.cache = cache::Cache::new();
         self.stale = false;
+        self.window_generation = self.generation();
         Ok(())
     }
     /// Bytes from the disk (not the partition) at `at`.
@@ -593,6 +602,9 @@ impl Disk {
     }
     fn command(&mut self, op: u8, lba: u64, count: u32) -> Result<(), i64> {
         self.settle()?;
+        if op == 2 && !self.confirmed() {
+            return Err(30);
+        }
         self.commanded = sys::clock();
         let mut request = alloc::vec![op];
         if op != 3 {
@@ -602,7 +614,25 @@ impl Disk {
         sys::channel_write(self.ch, &request, &[]).map_err(|_| 5)?;
         let e = self.status(dross_rt::FOREVER).map_err(|_| 5)?;
         self.stale |= e == ESTALE;
+        if e == ESTALE {
+            self.window_generation = None;
+        }
         if e < 0 { Err(-e) } else { Ok(()) }
+    }
+    /// Whether the window held is confirmed as the provider's current one (`window_generation`), asking GENERATION once
+    /// if it isn't yet. A write needs it.
+    fn confirmed(&mut self) -> bool {
+        if self.stale {
+            self.window_generation = None;
+        }
+        if self.window_generation.is_none() && !self.stale {
+            self.window_generation = self.generation();
+        }
+        if self.window_generation.is_none() && !self.unconfirmed_logged {
+            self.unconfirmed_logged = true;
+            println!("the disk's provider has not confirmed its window (no GENERATION): writing nothing until it does");
+        }
+        self.window_generation.is_some()
     }
     fn blocks(
         &mut self,

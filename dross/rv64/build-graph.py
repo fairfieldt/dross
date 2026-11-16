@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
 import desktop_graph
 from local_inputs import refuse_external
+import browser_input
 
 TARGET = 'riscv64gc-unknown-none-elf'
 NATIVE = ROOT / 'target' / TARGET / 'release'
@@ -125,14 +126,16 @@ def main():
     parser.add_argument('--source-sha', required=True)
     parser.add_argument('--check', type=Path, help='a batch image: this shell script runs once the session is up, '
                         'as /etc/batch-check.sh (rv64/checks/)')
+    browser_input.add_arguments(parser, 'riscv64')
     parser.add_argument('--unix-ready', action='store_true', help='use this tree\'s completed unix/build.py --arch riscv64')
     args = parser.parse_args()
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
         parser.error('--source-sha must be a full lowercase Git SHA')
     if not os.environ.get('MESA') or not os.environ.get('QUAKE_DATA'):
         parser.error('set MESA to the RISC-V Mesa install and QUAKE_DATA to the folder containing pak0.pak')
-    for what in ['MESA', 'QUAKE_DATA']:
-        refuse_external(os.environ[what], what)
+    browser_input.resolve(parser, args, 'riscv64')
+    for what, path in [('MESA', os.environ['MESA']), ('QUAKE_DATA', os.environ['QUAKE_DATA']), ('--browser', args.browser)]:
+        refuse_external(path, what)
     mesa, quake = Path(os.environ['MESA']).resolve(), Path(os.environ['QUAKE_DATA']).resolve()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -154,12 +157,13 @@ def main():
     loader = out / 'ld-musl-riscv64.so.1'
     with tarfile.open(STAGE / 'rootfs.tar') as archive:
         loader.write_bytes(archive.extractfile('lib/ld-musl-riscv64.so.1').read())
-    apps = app_catalog.build('five', dict(MESA=str(mesa), MUSL=str(loader), DROSS_MUSL_LIBC=str(loader)))
+    apps = app_catalog.build('five', dict(MESA=str(mesa), MUSL=str(loader), DROSS_MUSL_LIBC=str(loader)),
+                             {'oscar-browser-window': args.browser})
     shipped = app_catalog.platform('five')
     modules.update(apps)
     modules.update(shipped.grant_files)
     conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog='five', packs=True,
-                                   features=FEATURES[args.platform])
+                                   features=FEATURES[args.platform], launcher_extra=browser_input.launcher_words())
     if args.check:
         # Before the session's end lines: a test image's check, never a normal one's.
         lines = conf.splitlines()
