@@ -637,3 +637,20 @@ fn sends_the_host_name() {
         assert_eq!(client_option(&frame, 12).is_some(), sent, "{name:?}");
     }
 }
+#[test]
+fn takes_a_reply_with_dont_fragment_set() {
+    // A Linux server's plain UDP socket sets DF; dnsmasq and most routers clear it. Both are replies.
+    let mut b = answer(Answer { kind: 2, xid: 3, address: ADDRESS, server: SERVER, options: &[] });
+    b[20] |= 0x40;
+    finish(&mut b);
+    assert!(wire::is_client_frame(&b), "DF set is still a reply to us");
+    assert!(parse(&b, MAC, 3).unwrap().is_some());
+    // A fragment is not.
+    b[20] = 0x20;
+    finish(&mut b);
+    assert!(!wire::is_client_frame(&b), "more fragments");
+    b[20] = 0;
+    b[21] = 1;
+    finish(&mut b);
+    assert!(!wire::is_client_frame(&b), "a later fragment");
+}

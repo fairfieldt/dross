@@ -153,7 +153,8 @@ pub fn is_client_frame(b: &[u8]) -> bool {
         && b[12..14] == [8, 0]
         && b[14] == 0x45
         && b[23] == 17
-        && b[20..22] == [0, 0]
+        // Not a fragment; don't-fragment may be set, as a Linux server's plain UDP socket sets it.
+        && u16::from_be_bytes([b[20], b[21]]) & 0x3fff == 0
         && b[36..38] == [0, 68]
 }
 /// Options from one region. `overload` is what option 52 said, if this region is where it was.
