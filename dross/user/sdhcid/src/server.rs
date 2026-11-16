@@ -16,7 +16,7 @@ fn worker(b:&Bootstrap)->Result<()> {
  let scr=o.controller.allow_writes(&o.identity,view.start,view.blocks).map_err(|_|Error::AccessDenied)?;
  println!("sdhcid: permit fixed data start={} blocks={} SCR={scr:02x?}",view.start,view.blocks);
  let O2{controller,device,saved,..}=o;
- let mut service=sdhcid::service::Service::new(controller,required(b,"block")?,Some((view.start,view.blocks)),dross_rt::service::Service::from(b).start())?;
+ let run=dross_rt::service::Service::from(b);let mut service=sdhcid::service::Service::new(controller,required(b,"block")?,Some((view.start,view.blocks)),run.start())?.with_stop(&run)?;
  service.serve()?;
  let mmio=&service.controller.host().0;
  if mmio.read32(reg::SIGNAL_ENABLE)!=0 || mmio.read16(reg::CLOCK)!=0 || mmio.read8(reg::POWER)!=0{return Err(Error::Busy);}
