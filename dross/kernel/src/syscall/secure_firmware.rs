@@ -47,8 +47,8 @@ pub(super) fn secure_firmware(p: &Arc<Process>, incoming: &mut IncomingHandles, 
     let session = get_obj!(p.handles.lock(), handle(a[0])?, SecureFirmware, need)?;
     let unused = |from: usize| if a[from..].iter().any(|&n| n != 0) { Err(Error::InvalidArgs) } else { Ok(()) };
     match operation {
-        sf::POWER => unused(3).and_then(|_| session.power(a[2])),
-        sf::RESET => unused(3).and_then(|_| session.reset(a[2])),
+        sf::POWER => unused(3).and_then(|_| session.power(p, a[2])),
+        sf::RESET => unused(3).and_then(|_| session.reset(p, a[2])),
         sf::CONFIRM => unused(2).and_then(|_| session.confirm()),
         sf::ASSIGN => unused(4).and_then(|_| session.assign(a[2], a[3])),
         sf::STAGE => {

@@ -417,6 +417,10 @@ impl Lease {
         if self.profile!=ADSP{return Err(Error::WrongType);}
         with_existing_owner(|owner|owner.verify(self))
     }
+    /// The process holding it now, if one does and has threads left.
+    pub fn holder(&self) -> Option<Arc<Process>> {
+        self.holder.lock().upgrade().filter(|process| !process.is_dying())
+    }
     /// The handle every holder of this lease shares, made anew if none is open.
     pub fn handle(self: &Arc<Self>) -> Arc<LeaseHandle> {
         let mut slot = self.handle.lock();

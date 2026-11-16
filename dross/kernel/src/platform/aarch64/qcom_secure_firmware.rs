@@ -8,8 +8,10 @@
 //! the SMEM hardware lock. The boot handshake (`qcom_mss::startup`), SMP2P, GLINK and everything above them run in
 //! the service, which reaches the modem's own register pages and interrupts through what the session hands out.
 //!
-//! The session is the authority and is what a service hands to its next run. It keeps the process that opened it,
-//! because the MSS lease is checked against that process; an op works for whoever holds the session. Once a reset
+//! The session is the authority and is what a service hands to its next run, with the MSS lease's handle: the clock
+//! and reset steps are checked against the lease's current holder (qcom_power: a run that presents the handle holds
+//! it), never the process that opened the session, so a resumed service's steps work and its stopped predecessor's
+//! don't. The opener is kept only as the account the session's memory is charged to. Once a reset
 //! or an assignment happened the session is never dropped: TrustZone's ownership changes can't be undone, so the
 //! regions stay pinned until the device restarts. The SMC itself is the same fixed descriptor `qcom_mss_assign`
 //! has always issued, under the SCM serialization lane.
@@ -198,7 +200,9 @@ fn running_mss() -> Result<Arc<Session>, Error> {
 pub(super) fn wlan_rails() -> Result<(), Error> {
     let session = running_mss()?;
     let inner = session.inner.lock();
-    at("WLAN rails", power::mss_wlan_rails(&inner.process, &inner.power))
+    // On behalf of whoever holds the modem's lease now; with none (between two runs) the caller asks again.
+    let holder = inner.power.holder().ok_or(Error::ShouldWait)?;
+    at("WLAN rails", power::mss_wlan_rails(&holder, &inner.power))
 }
 /// One WLFW MSA subregion from HLOS to MSS_MSA+WLAN (secure) or also WLAN_CE, as ath10k_qmi_map_msa_permission.
 pub(super) fn wlan_assign(base: u64, bytes: u64, secure: bool) -> Result<(), Error> {
@@ -227,9 +231,10 @@ impl Session {
         self.touched.store(true, Ordering::Release);
     }
 
-    pub(crate) fn power(&self, step: u64) -> Result<u64, Error> {
+    /// One clock step, for `caller`, who must hold the MSS lease now.
+    pub(crate) fn power(&self, caller: &Arc<Process>, step: u64) -> Result<u64, Error> {
         let inner = self.inner.lock();
-        let (process, lease) = (&inner.process, &inner.power);
+        let (process, lease) = (caller, &inner.power);
         match step {
             sf::PROXY_CLOCKS => at("proxy clocks", power::mss_proxy_clocks(process, lease)),
             sf::RESET_CLOCKS => at("reset clocks", power::mss_reset_clocks(process, lease)),
@@ -271,7 +276,8 @@ impl Session {
         Err(Error::TimedOut)
     }
 
-    pub(crate) fn reset(&self, phase: u64) -> Result<u64, Error> {
+    /// A reset phase, for `caller`, who must hold the MSS lease now.
+    pub(crate) fn reset(&self, caller: &Arc<Process>, phase: u64) -> Result<u64, Error> {
         let mut inner = self.inner.lock();
         let inner = &mut *inner;
         match phase {
@@ -279,7 +285,7 @@ impl Session {
                 if inner.reset.is_some() {
                     return Err(Error::Busy);
                 }
-                at("MSS owner", inner.power.verify_mss_owner(&inner.process))?;
+                at("MSS owner", inner.power.verify_mss_owner(caller))?;
                 // SAFETY: the actual lease holds the rails, proxy and reset clocks (MssHeld refuses the receipt
                 // below otherwise); the registers are the admitted stock ones.
                 inner.reset = Some(unsafe { reset::Reset::new() });
@@ -293,7 +299,7 @@ impl Session {
                 }
                 at("reset release", Self::reset_to(inner, reset::Phase::Complete))?;
                 // SAFETY: the stock PDC/ALT/MSS reset sequence above completed under this session's lease.
-                at("reset receipt", unsafe { power::mss_reset_completed(&inner.process, &inner.power) })?;
+                at("reset receipt", unsafe { power::mss_reset_completed(caller, &inner.power) })?;
                 inner.reset_done = true;
                 crate::println!("secure-firmware: MSS reset complete");
             }

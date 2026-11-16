@@ -26,9 +26,12 @@ pub const WLAN: u64 = 2;
 /// sizes the private buffer the boot authenticator reads the firmware's signed headers from. Busy once a session
 /// was opened and touched this boot.
 pub const OPEN: u64 = 0;
-/// (session WRITE, POWER, step) -> 0. One clock step of the boot sequence under the session's lease.
+/// (session WRITE, POWER, step) -> 0. One clock step of the boot sequence under the session's lease, by the lease's
+/// current holder (the process that last presented its handle: a resumed service presents the handle its
+/// predecessor handed over); AccessDenied for anyone else, the session's opener included.
 pub const POWER: u64 = 1;
-/// (session WRITE, RESET, phase) -> 0. The reset sequence (PDC sync bit, alternate reset, MSS restart), split
+/// (session WRITE, RESET, phase) -> 0. As `POWER`, by the lease's current holder. The reset sequence (PDC sync bit,
+/// alternate reset, MSS restart), split
 /// where the host publishes its SMP2P item: `ASSERT` holds the remote in reset; `RELEASE` lets it go and records
 /// the reset as done.
 pub const RESET: u64 = 2;

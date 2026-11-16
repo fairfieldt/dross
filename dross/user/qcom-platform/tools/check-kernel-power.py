@@ -30,7 +30,9 @@ once its holder has stopped, with no write (touch-restart). Touch takes no watch
 refuses profile 4, and touch-no-guard installs none.
 Leases follow the handle: a holder that closes its last handle releases the lease, power as it was, and the next
 process with the grant takes it; a gone holder's lease passes to whoever presents its handle (usb-close), and the
-modem's passes only that way, never with the grant (mss-handoff). With no probe guard installed, as in a normal image,
+modem's passes only that way, never with the grant (mss-handoff); the modem's clock and reset steps (the
+SecureFirmware session's) are then carried out for the run that presented the handle, and refused to the run that
+opened the session (mss-takeover). With no probe guard installed, as in a normal image,
 a power acquisition takes its own deadline, and one that fails leaves only its own profile refused (bt-alone).
 The native AOP mapping boundary is
 redirected to this instrumented address map; no host physical mapping exists.
@@ -111,7 +113,8 @@ pub mod platform{
   pub fn borrow_usb_session()->Result<Guard,Error>{Err(Error::NotSupported)}
   pub fn allow_usb_session(_:u64)->Result<(),Error>{Err(Error::NotSupported)}
  }
- pub mod qcom_wlfw{pub fn kernel_mmio_owned(_:u64,_:u64)->bool{false}}
+ // The WCN3990 block's window (qcom_wlan.rs): outside what these cases map.
+ pub mod qcom_wlan{pub fn wlan_window(_:u64,_:u64)->bool{false}pub fn wlan_ready()->Result<(),crate::Error>{Err(crate::Error::NotSupported)}}
  pub mod qcom_speaker_amp{pub fn kernel_mmio_owned(_:u64,_:u64)->bool{false}}
  pub mod qcom_gpu_power{
   use crate::Error;use qcom_platform::{Registers,rpmh::Rsc,cmd_db::Database};
@@ -652,7 +655,23 @@ fn adsp_database()->Vec<u8> {
   if case=="mss-holder-stopped"{
    // The modem's lease never follows the grant: TZ started the modem for its holder, so only a handoff passes it.
    stop(&process);assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));assert_eq!(model().lock().unwrap().writes.len(),writes);
-   assert!(p::require_mss_owner(&other).is_err());return;
+   assert!(p::mss_lease_for(&other).is_err());return;
+  }
+  if case=="mss-takeover"{
+   // The SecureFirmware session's clock and reset steps (qcom_secure_firmware Session::power/reset) run these
+   // operations for the caller, checked against the MSS lease's current holder. Run 1 opened the session and holds
+   // the lease; it stops and run 2 presents the lease handle from its handoff. Run 2's step goes; run 1's is refused
+   // before anything is written.
+   p::mss_resources(&process,&lease).unwrap();p::mss_proxy_clocks(&process,&lease).unwrap();
+   stop(&process);p::process_gone(&process);
+   let writes=model().lock().unwrap().writes.len();
+   assert_eq!(p::mss_reset_clocks(&process,&lease),Err(Error::AccessDenied),"the opener no longer holds the lease");
+   assert_eq!(model().lock().unwrap().writes.len(),writes);
+   p::adopt(&other,&handle).unwrap();
+   p::mss_reset_clocks(&other,&lease).unwrap();assert!(model().lock().unwrap().writes.len()>writes,"run 2's step was carried out");
+   let writes=model().lock().unwrap().writes.len();
+   assert_eq!(p::mss_proxy_clocks(&process,&lease),Err(Error::AccessDenied));assert_eq!(model().lock().unwrap().writes.len(),writes);
+   assert!(lease.holder().is_some_and(|h|Arc::ptr_eq(&h,&other)));return;
   }
   if case=="mss-handoff"{
    // The grant never passes the modem's lease on; its handle, in modemd's service handoff, does, once the run
@@ -680,7 +699,7 @@ with (out/'qcom_power.rs').open('a')as f:f.write('''\n#[cfg(test)] pub(crate) fn
 command=['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'target')]
 subprocess.run(command,check=True)
 import os
-for case in ['partial-power','abandon','guard-fail','mss-holder-stopped','mss-handoff','adsp','adsp-partial-power','adsp-abandon','adsp-guard-fail','adsp-coexist','adsp-coexist-link-fail','usb','usb-restart','usb-close']:
+for case in ['partial-power','abandon','guard-fail','mss-holder-stopped','mss-handoff','mss-takeover','adsp','adsp-partial-power','adsp-abandon','adsp-guard-fail','adsp-coexist','adsp-coexist-link-fail','usb','usb-restart','usb-close']:
  print('Scenario:',case,flush=True)
  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
 if a.overlay_dtb:
