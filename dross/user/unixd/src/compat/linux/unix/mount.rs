@@ -499,20 +499,9 @@ impl Mount {
                 .wait_uninterruptible(u64::MAX, |v| (!*v).then(|| *v = true))
                 .map_err(|_| EINTR)?;
             let _guard = Guard(&self.busy);
-            let op = request.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
             self.endpoint.write(Message::new(request, handles)).map_err(write_error)?;
             // Lost with the run of fsd that read it: whether it was done, nobody can say.
-            let mut waited = 0;
-            let reply = loop {
-                match self.answer(time::now_ns().saturating_add(10_000_000_000)) {
-                    Err(EAGAIN) => {
-                        waited += 10;
-                        crate::println!("DEBUG-2121 mount {} op {op:?} unanswered for {waited} s", self.device);
-                    }
-                    other => break other,
-                }
-            };
-            status(reply?.ok_or(EIO)?)
+            status(self.answer(u64::MAX)?.ok_or(EIO)?)
         })
     }
     /// The reply to the request outstanding on the mount channel, by `deadline` (EAGAIN), with `busy` held. None if
