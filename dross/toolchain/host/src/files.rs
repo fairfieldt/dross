@@ -2,7 +2,7 @@
 use alloc::boxed::Box;
 use core::slice;
 use dross_rt::{
-    deadline::{Deadline, Duration},
+    deadline::Deadline,
     owned::OwnedHandle,
     protocol::filesystem::{self as fs, FileError},
     sync::Mutex,
@@ -17,8 +17,10 @@ pub fn initialize(handle: dross_rt::Handle) {
 pub fn available() -> bool {
     AVAILABLE.load(core::sync::atomic::Ordering::Acquire)
 }
+/// A file call waits as long as the file service is there: a disk can take seconds to answer (a QEMU flush on a busy
+/// host took 4.95 s, results/sqlite-lock-x86vm), and a service that has gone closes the channel, which ends the call.
 fn deadline() -> Deadline {
-    Deadline::from_now(Duration::from_millis(5000))
+    Deadline::FOREVER
 }
 fn error(error: FileError) -> i32 {
     match error {
