@@ -13,6 +13,8 @@ MSI off and read back, the IOMMU domain freed) before the next run takes the dev
          which needs fsd's recovery). After each restart a 3 MiB file is
          copied and checked; the next boot reads it back and the host's e2fsck finds the disk clean.
 - usb:   usbd (xHCI) serving fsd a USB stick, the same checks as nvme, with a keyboard on the bus.
+- sd:    sdhcid's block service (sdhci-qemu-server, QEMU's SDHCI and an SD card) serving fsd, the same checks as nvme:
+         the Deck's SD data line as a service.
 - audio: audiod (HDA) with a client that keeps playing 0.1 s blocks on one init-wired channel; it must be
          playing again after both, and to the end.
 
@@ -20,6 +22,8 @@ MSI off and read back, the IOMMU domain freed) before the next run takes the dev
   python3 unix/build.py                  (the Unix root with initctl and BusyBox; unix-nic, unix-netd)
   cargo build --release --target x86_64-unknown-none -p fsd -p nvmed -p audiod --features nvmed/native,audiod/native \\
       --bin fsd --bin nvmed --bin audiod --bin audio-restart-client
+  DROSS_BUILD_SHA=service-check cargo build --release --manifest-path user/sdhcid/Cargo.toml --features native \\
+      --target x86_64-unknown-none --bin sdhci-qemu-server
 The kernel, init, pcid, usbd and unixd are built by stage-image.py. Logs go to --work.
 """
 import argparse
@@ -264,8 +268,8 @@ wget -q -O - http://{address}:{port}/small | grep -q small && echo nic-test: a n
 
 
 def disk(work, iommu, case):
-    """nvme or usb: fsd's root disk from a restarted provider, under a writer."""
-    name = 'nvmed' if case == 'nvme' else 'usbd'
+    """nvme, usb or sd: fsd's root disk from a restarted provider, under a writer."""
+    name = {'nvme': 'nvmed', 'usb': 'usbd', 'sd': 'sdhci-qemu-server'}[case]
     root = work / 'disk-root'
     (root / 'test').mkdir(parents=True)
     payload = os.urandom(3 << 20)
@@ -303,6 +307,20 @@ done
         devices = ['-drive', f'if=none,id=disk,format=raw,file={image}', '-device', 'nvme,drive=disk,serial=dross-restart']
         provider = 'nvmed @disk=block %writable=1'
         modules = {'nvmed': NATIVE / 'nvmed'}
+    elif case == 'sd':
+        # The card at 00:04.0, the one function the QEMU server takes; its owner checks its own image's hash.
+        # Stripped here as stage-image.py strips modules, so the owner's hash of its own image is of these bytes.
+        server = work / 'sdhci-qemu-server'
+        shutil.copy2(DROSS / 'user/sdhcid/target/x86_64-unknown-none/release/sdhci-qemu-server', server)
+        sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
+        run(next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy')), '--strip-all', server)
+        program = server.read_bytes()
+        devices = ['-device', 'sdhci-pci,addr=04.0', '-drive', f'if=none,id=card,format=raw,file={image}',
+                   '-device', 'sd-card,drive=card']
+        provider = (f'sdhci-qemu-server @disk=block @module/sdhci-qemu-server=self-image %source=service-check '
+                    f'%module-sha={hashlib.sha256(program).hexdigest()} %module-bytes={len(program)} '
+                    f'%blocks={image.stat().st_size // 512}')
+        modules = {'sdhci-qemu-server': server}
     else:
         devices = ['-device', 'qemu-xhci,id=xhci', '-drive', f'if=none,id=stick,format=raw,file={image}',
                    '-device', 'usb-storage,bus=xhci.0,drive=stick', '-device', 'usb-kbd,bus=xhci.0']
@@ -319,7 +337,7 @@ done
     finally:
         machine.close()
     text = machine.text()
-    stopped = 'nvmed: stop requested' if case == 'nvme' else 'USB: stopping (run 1)'
+    stopped = {'nvme': 'nvmed: stop requested', 'usb': 'USB: stopping (run 1)', 'sd': 'stopping for init'}[case]
     # The copies themselves are checked at the next boot: the guest's last lines can miss the log.
     need(text, ['disk-test: restarted', stopped] + (['disk-test: killed', f'service {name}: ended for initctl'] if crash else []),
          machine.log)
@@ -393,7 +411,8 @@ def wired(work, iommu):
     print(f'ok irq ({iommu}): the keyboard and the SCI by I/O APIC interrupts; level masked until acked', flush=True)
 
 
-CASES = {'nic': nic, 'irq': wired, 'nvme': lambda w, i: disk(w, i, 'nvme'), 'usb': lambda w, i: disk(w, i, 'usb'), 'audio': audio}
+CASES = {'nic': nic, 'irq': wired, 'nvme': lambda w, i: disk(w, i, 'nvme'), 'usb': lambda w, i: disk(w, i, 'usb'),
+         'sd': lambda w, i: disk(w, i, 'sd'), 'audio': audio}
 
 
 def main():

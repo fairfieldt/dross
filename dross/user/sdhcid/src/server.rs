@@ -37,12 +37,21 @@ fn owner(b:&Bootstrap)->Result<()> {
  let account=sys::account_child(Handle(0),32<<20)?;
  let seed=Builder::default().handle("pci",sys::dup(peer,dross_rt::abi::rights::ALL)?)
   .handle("block",required(b,"block")?).value("source",SOURCE).value("role","block");
+    // Under an init `service` line, the run's stop channel and number go to the worker, which serves the card and stops it
+    // when init asks (sdhcid::service::Service::with_stop).
+    let run=dross_rt::service::Service::from(b);
+    let seed=match run.stop_channel(){Some(stop)=>seed.handle("service/stop",sys::dup(stop,dross_rt::abi::rights::ALL)?).value("service-start",&format!("{}",run.start())),None=>seed};
  let child=dross_rt::bootstrap::spawn_in(account,image,"sd-data-block",seed,u64::MAX)?;
  if sys::process_wait(child,dross_rt::FOREVER)?!=0{return Err(Error::Busy);}
  pci.release(0x0200,child)?;sys::close(child)?;
  let until=sys::after_ms(1_000);let charged=loop{let n=sys::account_info(account)?[0];if n==0 || sys::clock()>=until{break n;}sys::yield_now();};
- if charged!=0{return Err(Error::Busy);}sys::close(account)?;
- println!("sdhcid: stopped child0/released/process-closed/account0 PASS source={SOURCE} uuid={}",layout::FS_UUID);Ok(())
+ if charged!=0{
+        // Under a service stop fsd still maps the block window this run made until it reaches the next run:
+        // that memory, and only that, can remain charged.
+        if !run.supervised(){return Err(Error::Busy);}
+        println!("sdhcid: {charged} bytes still charged at the service stop (the block window the client maps)");
+    }sys::close(account)?;
+ println!("sdhcid: stopped child0/released/process-closed/account {charged} PASS source={SOURCE} uuid={}",layout::FS_UUID);Ok(())
 }
 fn main(h:Handle)->i32{
  let b=Bootstrap::read(h).expect("SD bootstrap");let _=sys::close(h);
