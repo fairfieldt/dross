@@ -423,6 +423,10 @@ impl<P: Platform> Connection<P> {
         if owner.quiesced() {
             return Reply::status(ESTALE);
         }
+        // GENERATION's number means the window the client holds (as block::Server): none before its INFO.
+        if (length, request[0]) == (1, GENERATION) && !self.server.holds_window() {
+            return Reply::status(ESTALE);
+        }
         if (length, request[0]) == (1, GENERATION) {
             let mut reply = Reply::status(0);
             reply.bytes[8..16].copy_from_slice(&owner.generation().to_le_bytes());

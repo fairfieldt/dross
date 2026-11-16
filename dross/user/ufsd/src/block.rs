@@ -102,6 +102,10 @@ impl Server {
         Server { shared: false, generation: run << 32 | 1 }
     }
 
+    /// Whether the client holds this run's window (it has asked INFO since the run began or since its RESET).
+    pub fn holds_window(&self) -> bool {
+        self.shared
+    }
     /// What GENERATION answers.
     pub fn generation(&self) -> u64 {
         self.generation
