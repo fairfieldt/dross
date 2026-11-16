@@ -151,6 +151,8 @@ class Capacities(unittest.TestCase):
         self.assertIn('it is powerd\'s', ' '.join(checker.check(HALLOW.replace(powerd, powerd + ' @initctl-power=system'))))
         self.assertIn('no `smc-system` route', ' '.join(checker.check('service powerd @initctl-power=system/initctl\n')))
         self.assertEqual(checker.check('channel s\nservice powerd @s=smc-system @initctl-power=system/initctl\n'), [])
+        # Or the kernel's restart, where no platform owner has one (x86).
+        self.assertEqual(checker.check('service powerd @resource/system=system-reset @initctl-power=system/initctl\n'), [])
         # init makes it: a `channel` line of the same name would be another channel.
         self.assertIn('init makes this channel itself', ' '.join(checker.check('channel initctl-power\n' + wired)))
 

@@ -257,8 +257,9 @@ def init_channels(lines, ends, name):
             program = w[1].rsplit('/', 1)[-1] if w[0] != 'broker' else 'broker'
             if program != 'powerd' or given != 'system/initctl':
                 errors.append(f'{name}:{n}: @initctl-power={given} on {program}: it is powerd\'s `system/initctl`')
-            elif 'smc-system' not in {v for _, v in _pairs(w[2:], '@')}:
-                errors.append(f'{name}:{n}: powerd has `system/initctl` but no `smc-system` route to the platform owner')
+            elif not {'smc-system', 'system-reset'} & {v for _, v in _pairs(w[2:], '@')}:
+                errors.append(f'{name}:{n}: powerd has `system/initctl` but no `smc-system` route to the platform owner '
+                              'or `system-reset` grant for the kernel')
     return errors
 
 
