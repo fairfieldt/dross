@@ -15,6 +15,7 @@ fn reach_name(reach: &str) -> Option<Msg> {
         "microphone" => Some(m::microphone()),
         "bluetooth" => Some(m::bluetooth()),
         "settings" => Some(m::title()),
+        "wifi" => Some(m::page_wifi()),
         _ => None,
     }
 }

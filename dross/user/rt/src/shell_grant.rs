@@ -13,6 +13,11 @@
 //! `OPEN`, id, status, with no handle. `open NAME ARGUMENT` adds, after the command, a u16 length and the argument (an
 //! app that takes one: the browser's start page); a request without one ends at the command, as before. A close may
 //! carry one too: `force` (the shell's `close -f`), to end the app at once rather than ask its windows.
+//! A grant may carry one too: where the program came from, for the question put to the user, as `KIND ADDRESS CHAIN`:
+//! KIND `ssh` (an SSH login; ADDRESS is where it came from), `terminal` (the desktop's terminal) or `other`, ADDRESS `-`
+//! when there is none, and CHAIN the program's name and its parents', nearest first, joined by commas
+//! (`ssh 192.168.0.12 wifi,sh,dropbear`). unixd says this from what it knows of its processes; it is shown, never
+//! trusted. A grant without one ends at the command, as before.
 //! The id pairs a reply with its request: a reply to an abandoned request is discarded by its id.
 extern crate alloc;
 use alloc::{string::String, vec::Vec};
@@ -47,7 +52,8 @@ pub struct Request {
     pub reach: String,
     /// What the program calls itself: shown to the user, never trusted.
     pub command: String,
-    /// For an `open`: what the app is given to start with; for a `close`, `force`; or empty.
+    /// For an `open`: what the app is given to start with; for a `close`, `force`; for a grant, where the program came
+    /// from (`Origin`); or empty.
     pub argument: String,
 }
 impl Request {
@@ -89,8 +95,13 @@ impl Request {
         let mut argument = String::new();
         if at < bytes.len() {
             let length = u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().unwrap()) as usize;
-            let value = bytes.get(at + 2..at + 2 + length).filter(|_| kind != Kind::Grant && (1..=MAX_ARGUMENT).contains(&length))?;
-            argument = value.iter().all(|b| (0x21..0x7f).contains(b)).then(|| String::from_utf8_lossy(value).into_owned())?;
+            let value = bytes.get(at + 2..at + 2 + length).filter(|_| (1..=MAX_ARGUMENT).contains(&length))?;
+            // An origin has its three words; an argument has no spaces.
+            let first = if kind == Kind::Grant { 0x20 } else { 0x21 };
+            argument = value.iter().all(|b| (first..0x7f).contains(b)).then(|| String::from_utf8_lossy(value).into_owned())?;
+            if kind == Kind::Grant && Origin::parse(&argument).is_none() {
+                return None;
+            }
             at += 2 + length;
         }
         (at == bytes.len() && !reach.is_empty()).then(|| Self {
@@ -101,6 +112,47 @@ impl Request {
             command,
             argument,
         })
+    }
+}
+
+/// Where a program asking for a grant came from, as unixd says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub kind: OriginKind,
+    /// Where an SSH login came from.
+    pub address: Option<String>,
+    /// The program's name and its parents', nearest first.
+    pub chain: Vec<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OriginKind {
+    Ssh,
+    Terminal,
+    Other,
+}
+impl Origin {
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut words = text.split(' ');
+        let kind = match words.next()? {
+            "ssh" => OriginKind::Ssh,
+            "terminal" => OriginKind::Terminal,
+            "other" => OriginKind::Other,
+            _ => return None,
+        };
+        let address = match words.next()? {
+            "-" => None,
+            address => Some(String::from(address)),
+        };
+        let chain: Vec<String> = words.next()?.split(',').map(String::from).collect();
+        (words.next().is_none() && chain.iter().all(|name| !name.is_empty())).then_some(Self { kind, address, chain })
+    }
+    pub fn text(&self) -> String {
+        let kind = match self.kind {
+            OriginKind::Ssh => "ssh",
+            OriginKind::Terminal => "terminal",
+            OriginKind::Other => "other",
+        };
+        alloc::format!("{kind} {} {}", self.address.as_deref().unwrap_or("-"), self.chain.join(","))
     }
 }
 
@@ -144,6 +196,7 @@ pub mod standing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     #[test]
     fn requests_round_trip_and_reject_what_cannot_be_shown() {
         let request = Request { kind: Kind::Grant, id: 7, pid: 412, reach: "microphone".into(), command: "mic-level".into(), argument: String::new() };
@@ -179,7 +232,7 @@ mod tests {
         // Without one the request is as before, so a launcher that doesn't know arguments still reads it.
         let plain = Request { argument: String::new(), ..request.clone() }.encode();
         assert_eq!(&bytes[..plain.len()], &plain[..]);
-        // A close carries one too (`force`); a grant carries none; spaces, controls, an empty or cut-off argument are
+        // A close carries one too (`force`); a grant only its origin; spaces, controls, an empty or cut-off argument are
         // refused.
         let close = Request { kind: Kind::Close, argument: "force".into(), ..request.clone() };
         assert_eq!(Request::decode(&close.encode()), Some(close));
@@ -192,6 +245,21 @@ mod tests {
         empty.extend_from_slice(&0u16.to_le_bytes());
         assert_eq!(Request::decode(&empty), None);
         assert_eq!(Request::decode(&bytes[..bytes.len() - 1]), None);
+    }
+    #[test]
+    fn a_grant_may_say_where_it_came_from() {
+        let origin = Origin { kind: OriginKind::Ssh, address: Some("192.168.0.12".into()), chain: vec!["wifi".into(), "sh".into(), "dropbear".into()] };
+        assert_eq!(origin.text(), "ssh 192.168.0.12 wifi,sh,dropbear");
+        assert_eq!(Origin::parse(&origin.text()), Some(origin.clone()));
+        let request = Request { kind: Kind::Grant, id: 5, pid: 9, reach: "wifi".into(), command: "wifi".into(), argument: origin.text() };
+        let decoded = Request::decode(&request.encode()).unwrap();
+        assert_eq!(Origin::parse(&decoded.argument), Some(origin));
+        let terminal = Origin::parse("terminal - mic-level,sh").unwrap();
+        assert_eq!((terminal.kind, terminal.address, terminal.chain.len()), (OriginKind::Terminal, None, 2));
+        for bad in ["", "ssh", "ssh -", "web - a", "ssh - a,,b", "ssh - a b", "other - a\nb"] {
+            let request = Request { argument: bad.into(), ..request.clone() };
+            assert_eq!(Request::decode(&request.encode()).filter(|r| !r.argument.is_empty()), None, "{bad:?}");
+        }
     }
     #[test]
     fn replies_carry_the_request_id() {

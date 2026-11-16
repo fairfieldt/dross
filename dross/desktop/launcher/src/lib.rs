@@ -14,6 +14,8 @@ use oscar_ui::{
     widgets::{Column, TextArea},
 };
 
+pub use dross_rt::shell_grant::{Origin, OriginKind};
+
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
 pub const WIDTH: u32 = 420;
@@ -151,18 +153,19 @@ pub enum Decision {
 }
 
 pub const PERMISSION_WIDTH: u32 = 420;
-pub const PERMISSION_HEIGHT: u32 = 120;
+pub const PERMISSION_HEIGHT: u32 = 200;
 
-/// The question a program started from a shell puts to the user. No button is the default: Enter in a
-/// window that just appeared must not grant anything. Escape and the close box refuse.
+/// The question a program started from a shell puts to the user: what it may do, where it came from, and Allow Once,
+/// the default, first. Always Allow is a button of its own; Escape and the close box refuse.
 pub struct Permission {
     deny: oscar_ui::Id<oscar_ui::widgets::Button>,
     once: oscar_ui::Id<oscar_ui::widgets::Button>,
     always: oscar_ui::Id<oscar_ui::widgets::Button>,
 }
 impl Permission {
-    /// `command` is what the program calls itself. None for a reach the user can't be asked about.
-    pub fn build<B: Backend>(ui: &mut Ui<B>, reach: &Reach, command: &str) -> Option<Self> {
+    /// `command` is what the program calls itself, and `origin` where unixd says it came from (`shell_grant::Origin`).
+    /// None for a reach the user can't be asked about.
+    pub fn build<B: Backend>(ui: &mut Ui<B>, reach: &Reach, command: &str, origin: Option<&Origin>) -> Option<Self> {
         use oscar_ui::widgets::{Button, Column, Label, Row};
         let message = match reach {
             Reach::Microphone => m::permission_microphone(command),
@@ -174,10 +177,14 @@ impl Permission {
         let root = ui.root();
         let page = ui.add(root, Column::new().padding(12).gap(12));
         ui.add(page, Label::new(message));
+        if let Some(origin) = origin {
+            ui.add(page, Label::new(started(origin)));
+        }
+        ui.add(page, Label::new(m::always_until_removed()));
         let row = ui.add(page, Row::new().gap(8).at_end());
-        let deny = ui.add(row, Button::new(m::dont_allow()).cancel());
-        let once = ui.add(row, Button::new(m::allow_once()));
+        let once = ui.add(row, Button::new(m::allow_once()).default());
         let always = ui.add(row, Button::new(m::allow_always()));
+        let deny = ui.add(row, Button::new(m::dont_allow()).cancel());
         Some(Self { deny, once, always })
     }
     pub fn handle(&self, event: &Event) -> Option<Decision> {
@@ -188,6 +195,17 @@ impl Permission {
             Event::CloseRequested => Some(Decision::Deny),
             _ => None,
         }
+    }
+}
+
+/// Where a program came from, as the prompt says it: its name and its parents' (`wifi ← sh ← dropbear`) and how it
+/// was started.
+pub fn started(origin: &Origin) -> oscar_intl::Msg {
+    let chain = origin.chain.join(" \u{2190} ");
+    match (origin.kind, origin.address.as_deref()) {
+        (OriginKind::Ssh, Some(address)) => m::started_ssh(address, &chain),
+        (OriginKind::Terminal, _) => m::started_terminal(&chain),
+        _ => m::started_other(&chain),
     }
 }
 

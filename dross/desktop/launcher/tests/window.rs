@@ -256,8 +256,8 @@ fn a_touch_session_gets_a_field_and_rows_a_finger_can_hit() {
 }
 
 #[test]
-fn a_shell_program_gets_the_microphone_only_by_a_button() {
-    use oscar_launcher::{Decision, Permission, Reach, reach_word};
+fn a_shell_program_is_asked_what_it_may_do_and_where_it_came_from_with_once_first() {
+    use oscar_launcher::{Decision, Origin, PERMISSION_HEIGHT, Permission, Reach, reach_word};
     use oscar_ui::{Action, BackendEvent, Role};
     let fonts = || {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -269,9 +269,10 @@ fn a_shell_program_gets_the_microphone_only_by_a_button() {
     assert_eq!(reach_word("files,microphone"), None);
     assert_eq!(reach_word("-"), None);
     let open = || {
-        let options = UiOptions { width: 420, height: 120, scale: 1, text: fonts(), intl: Intl::new(&["en"]) };
+        let options = UiOptions { width: 420, height: PERMISSION_HEIGHT, scale: 1, text: fonts(), intl: Intl::new(&["en"]) };
         let mut ui = Ui::open(Headless::default(), options).unwrap();
-        let prompt = Permission::build(&mut ui, &Reach::Microphone, "mic-level").unwrap();
+        let origin = Origin::parse("ssh 192.168.0.12 mic-level,sh,dropbear").unwrap();
+        let prompt = Permission::build(&mut ui, &Reach::Microphone, "mic-level", Some(&origin)).unwrap();
         ui.frame().unwrap();
         (ui, prompt)
     };
@@ -288,26 +289,43 @@ fn a_shell_program_gets_the_microphone_only_by_a_button() {
             }
         }
     };
-    let (mut ui, prompt) = open();
-    assert!(ui.find(Role::Label, "A program started from a shell (mic-level) wants to use the microphone.").is_some());
-    {
-        let options = UiOptions { width: 420, height: 120, scale: 1, text: fonts(), intl: Intl::new(&["en"]) };
-        let mut ui = Ui::open(Headless::default(), options).unwrap();
-        assert!(Permission::build(&mut ui, &Reach::Bluetooth, "bluetooth-scan").is_some());
-        ui.frame().unwrap();
-        assert!(ui.find(Role::Label, "A program started from a shell (bluetooth-scan) wants to search for Bluetooth devices.").is_some());
+    let (mut ui, _) = open();
+    // What it may do, where it came from, and how long Always lasts.
+    assert!(ui.find(Role::Label, "mic-level wants to listen to the microphone.").is_some());
+    assert!(ui.find(Role::Label, "Started over SSH from 192.168.0.12: mic-level \u{2190} sh \u{2190} dropbear").is_some());
+    assert!(ui.find(Role::Label, "Always Allow lasts until you remove it in Settings, Permissions.").is_some());
+    // Every line and button fits the window, the buttons in a row below the text.
+    for name in ["Allow Once", "Always Allow", "Don't Allow"] {
+        let r = ui.find(Role::Button, name).unwrap().rect;
+        assert!(r.x >= 0 && r.x + r.w as i32 <= 420 && r.y + r.h as i32 <= PERMISSION_HEIGHT as i32, "{name} at {r:?}");
     }
-    // Enter in the window that just appeared grants nothing.
+    let once = ui.find(Role::Button, "Allow Once").unwrap().rect;
+    assert!(once.x < ui.find(Role::Button, "Always Allow").unwrap().rect.x, "Allow Once is first");
+    for (origin, said) in [("terminal - wifi,sh,unix-terminal-bridge", Some("Started in Terminal: wifi \u{2190} sh \u{2190} unix-terminal-bridge")),
+                           ("other - wifi,init", Some("Started by: wifi \u{2190} init")), ("", None)] {
+        let options = UiOptions { width: 420, height: PERMISSION_HEIGHT, scale: 1, text: fonts(), intl: Intl::new(&["en"]) };
+        let mut ui = Ui::open(Headless::default(), options).unwrap();
+        assert!(Permission::build(&mut ui, &Reach::Wifi, "wifi", Origin::parse(origin).as_ref()).is_some());
+        ui.frame().unwrap();
+        assert!(ui.find(Role::Label, "wifi wants to join and change Wi-Fi networks and turn Wi-Fi on or off.").is_some());
+        if let Some(said) = said {
+            assert!(ui.find(Role::Label, said).is_some(), "{said}");
+        } else {
+            assert!(ui.find(Role::Label, "Started by: wifi").is_none());
+        }
+    }
+    // Allow Once is the default: Enter takes it.
+    let (mut ui, prompt) = open();
     press(&mut ui, Key::Enter);
-    assert_eq!(decide(&mut ui, &prompt), None);
+    assert_eq!(decide(&mut ui, &prompt), Some(Decision::Once));
     for (button, decision) in [("Allow Once", Decision::Once), ("Always Allow", Decision::Always), ("Don't Allow", Decision::Deny)] {
         let (mut ui, prompt) = open();
         let id = ui.find(Role::Button, button).unwrap().id;
         ui.invoke(id, Action::Activate);
         assert_eq!(decide(&mut ui, &prompt), Some(decision));
     }
-    // From the keyboard: Tab to a button, Space to press it. Escape refuses.
-    for (tabs, decision) in [(1, Decision::Deny), (2, Decision::Once), (3, Decision::Always)] {
+    // From the keyboard: Tab to a button, Space to press it, in the order shown. Escape refuses.
+    for (tabs, decision) in [(1, Decision::Once), (2, Decision::Always), (3, Decision::Deny)] {
         let (mut ui, prompt) = open();
         for _ in 0..tabs {
             press(&mut ui, Key::Tab);
@@ -322,7 +340,7 @@ fn a_shell_program_gets_the_microphone_only_by_a_button() {
     ui.backend_mut().pending.push_back(BackendEvent::CloseRequested);
     assert_eq!(decide(&mut ui, &prompt), Some(Decision::Deny));
     // There is no question to put for a reach a shell can't ask for.
-    let options = UiOptions { width: 420, height: 120, scale: 1, text: fonts(), intl: Intl::new(&["en"]) };
+    let options = UiOptions { width: 420, height: PERMISSION_HEIGHT, scale: 1, text: fonts(), intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
-    assert!(Permission::build(&mut ui, &Reach::Files, "x").is_none());
+    assert!(Permission::build(&mut ui, &Reach::Files, "x", None).is_none());
 }

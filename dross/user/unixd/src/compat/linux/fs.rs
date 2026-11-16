@@ -999,7 +999,8 @@ pub(super) fn statx(p: &Process, f: &File, ptr: u64) -> R {
 /// Without the user's yes it is EACCES.
 pub(super) fn granted(p: &Process, reach: &str, flags: u32) -> Result<Arc<File>, Errno> {
     let command = super::unix::procfs::comm(p);
-    let handle = crate::qemu::request_grant(reach, &command, p.pid()).ok_or(EACCES)?;
+    let origin = super::unix::origin(p);
+    let handle = crate::qemu::request_grant(reach, &command, p.pid(), &origin.text()).ok_or(EACCES)?;
     match crate::object::Object::adopt(handle) {
         Ok(crate::object::Object::Channel(end)) => {
             Ok(File::new(Kind::Channel(Arc::new(super::unix::channel::Stream::new(end))), flags & !O_CLOEXEC))

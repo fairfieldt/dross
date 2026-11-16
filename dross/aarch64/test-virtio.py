@@ -1603,9 +1603,10 @@ def shell_mic(work, accel):
                   arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
                              '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
     # What the user does at each prompt, and what the launcher then logs.
-    answers = [(['esc'], b'asked for microphone: Deny'), (['tab', 'tab', 'spc'], b'asked for microphone: Once'),
-               (['tab', 'tab', 'tab', 'spc'], b'asked for microphone: Always'), ([], b'has microphone by the standing grant'),
-               (['tab', 'tab', 'tab', 'spc'], b'asked for settings: Always'), ([], b'has settings by the standing grant'),
+    # Allow Once is first and the default (Enter), Always Allow second, Don't Allow third; Escape refuses.
+    answers = [(['esc'], b'asked for microphone: Deny'), (['ret'], b'asked for microphone: Once'),
+               (['tab', 'tab', 'spc'], b'asked for microphone: Always'), ([], b'has microphone by the standing grant'),
+               (['tab', 'tab', 'spc'], b'asked for settings: Always'), ([], b'has settings by the standing grant'),
                ([], b'has settings by the standing grant')]
     try:
         guest.wait_for(b'mic-fake: serving microphone and microphone/state', 90)
@@ -1675,7 +1676,8 @@ def shell_wifi(work, accel):
                    env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     command.chmod(0o755)
     secret = 'correct horse 42'
-    runs = ['/disk/bin/wifi saved', f'echo "{secret}" | /disk/bin/wifi save Home', '/disk/bin/wifi join Home',
+    # The first, which is asked, runs as an SSH login's would: with SSH_CLIENT, which the question shows.
+    runs = ['SSH_CLIENT="192.0.2.7 51234 22" /disk/bin/wifi saved', f'echo "{secret}" | /disk/bin/wifi save Home', '/disk/bin/wifi join Home',
             '/disk/bin/wifi wait 10', '/disk/bin/wifi saved', 'cat /disk/wifi/networks', 'echo short1 | /disk/bin/wifi save Cafe2']
     (home / 'run.sh').write_text(''.join(
         f'echo shellwifi: asking {n}\n{line} > /disk/out{n} 2>&1\necho shellwifi: {n} exit=$?\nsync\n'
@@ -1704,7 +1706,7 @@ def shell_wifi(work, accel):
     guest = Guest(work, conf, accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
                   arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
                              '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
-    # Only the first run is asked: Always Allow (the third button).
+    # Only the first run is asked: Always Allow (the second button).
     exits = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 1, 7: 2}
     try:
         guest.wait_for(b'wifi-fake: serving wifi/control', 90)
@@ -1713,10 +1715,13 @@ def shell_wifi(work, accel):
             if run == 1:
                 # The prompt's window, opened and drawn.
                 time.sleep(4)
-                for key in ['tab', 'tab', 'tab', 'spc']:
+                for key in ['tab', 'tab', 'spc']:
                     monitor_command(socket_path, f'sendkey {key}')
                     time.sleep(.3)
                 guest.wait_for(b'asked for wifi: Always', 30)
+                # unixd said where it came from: SSH, from the address in SSH_CLIENT.
+                if b'(pid ' not in guest.output or b', ssh 192.0.2.7 wifi,' not in guest.output:
+                    raise RuntimeError(f'the request did not say where it came from; see {guest.log}')
             if run == 3:
                 guest.wait_for(b'wifi-fake: saved networks written', 30)
             guest.wait_for(f'shellwifi: {run} exit={exits[run]}'.encode(), 30)

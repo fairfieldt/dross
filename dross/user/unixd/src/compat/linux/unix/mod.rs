@@ -59,6 +59,9 @@ pub struct State {
     pub cpu_timers: Mutex<[signals::CpuTimer; 2]>,
     /// What it was started as, for /proc: NUL-separated arguments, and the program's path.
     pub cmdline: Mutex<Vec<u8>>,
+    /// Where its SSH login came from: SSH_CLIENT's address in the environment of its last exec, or its parent's. Only
+    /// for the question a grant puts to the user (`origin`), never trusted.
+    pub ssh_from: Mutex<Option<String>>,
     /// The exact auxiliary vector installed by exec, including AT_NULL.
     pub auxv: Mutex<Vec<u8>>,
     pub exe: Mutex<String>,
@@ -103,6 +106,7 @@ impl State {
             cpu_timers: Mutex::new([signals::CpuTimer::new(), signals::CpuTimer::new()]),
             cmdline: Mutex::new(Vec::new()),
             auxv: Mutex::new(Vec::new()),
+            ssh_from: Mutex::new(None),
             exe: Mutex::new(String::new()),
             nice: core::sync::atomic::AtomicI32::new(0),
             syscalls: core::sync::atomic::AtomicU64::new(0),
@@ -112,6 +116,39 @@ impl State {
 
 pub fn state(p: &Process) -> &State {
     &linux(p).unix
+}
+/// Where a program asking for a grant came from, for the question the user is asked (dross_rt::shell_grant::Origin):
+/// an SSH login and its address, the desktop's terminal (a controlling terminal without SSH), or neither, with the
+/// program's name and its parents', nearest first, at most eight.
+pub fn origin(p: &Process) -> dross_rt::shell_grant::Origin {
+    use dross_rt::shell_grant::{Origin, OriginKind};
+    let address = state(p).ssh_from.lock().clone();
+    let kind = if address.is_some() {
+        OriginKind::Ssh
+    } else if state(p).ctty.lock().is_some() {
+        OriginKind::Terminal
+    } else {
+        OriginKind::Other
+    };
+    // Each name as one word of the list.
+    let name = |q: &Process| -> String {
+        let name: String = procfs::comm(q).chars().map(|c| if c.is_ascii_graphic() && c != ',' { c } else { '_' }).collect();
+        if name.is_empty() { String::from("?") } else { name }
+    };
+    let mut chain = alloc::vec![name(p)];
+    let mut at = state(p).parent.lock().upgrade();
+    while let Some(q) = at.filter(|_| chain.len() < 8) {
+        chain.push(name(&q));
+        at = q.linux.is_some().then(|| state(&q).parent.lock().upgrade()).flatten();
+    }
+    Origin { kind, address, chain }
+}
+/// SSH_CLIENT's address (`ADDRESS PORT PORT`) in an exec's environment, NUL-separated `NAME=VALUE`s.
+pub fn ssh_client(envp: &[u8]) -> Option<String> {
+    let value = envp.split(|&b| b == 0).find_map(|entry| entry.strip_prefix(b"SSH_CLIENT="))?;
+    let address = value.split(|&b| b == b' ').next()?;
+    (!address.is_empty() && address.len() <= 64 && address.iter().all(|b| b.is_ascii_graphic() && *b != b','))
+        .then(|| String::from_utf8_lossy(address).into_owned())
 }
 pub fn dispatch(p: &Arc<Process>, frame: &mut Frame, n: u64, a: [u64; 6]) -> Option<R> {
     processes::track(p);
@@ -176,4 +213,16 @@ pub fn pgid(p: &Process) -> u32 {
 pub fn sid(p: &Process) -> u32 {
     let value = state(p).sid.load(Ordering::Relaxed);
     if value == 0 { p.pid() } else { value }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ssh_client_gives_the_address_it_came_from() {
+        assert_eq!(super::ssh_client(b"HOME=/root\0SSH_CLIENT=fe80::1%en5 51234 22\0TERM=xterm\0").as_deref(), Some("fe80::1%en5"));
+        assert_eq!(super::ssh_client(b"SSH_CLIENT=192.168.0.12 4 22"), Some("192.168.0.12".into()));
+        for none in [&b"HOME=/root\0"[..], b"SSH_CLIENT=\0", b"SSH_CLIENT= 1 2\0", b"XSSH_CLIENT=1.2.3.4 1 2\0", b"SSH_CLIENT=a,b 1 2"] {
+            assert_eq!(super::ssh_client(none), None, "{:?}", core::str::from_utf8(none));
+        }
+    }
 }
