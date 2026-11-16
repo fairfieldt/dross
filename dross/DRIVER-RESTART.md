@@ -175,8 +175,11 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     and mounts afresh (aarch64/test-virtio.py `provider-restart`, mode `broker`).
   - `location/control`: oscar-gps uses `oscar_location_control::client::Client::reconnecting` on a view the
     launcher gives it as `location-view` (test-virtio `location-restart`: a status every 100 ms across a restart
-    of phone-modemd's fake backend, none failed). The broker serves 32 views in all (`schema::MAX_VIEWS`), so the
-    launcher gives an app a view only for a reach whose client reconnects.
+    of phone-modemd's fake backend, none failed).
+  - `files` (and the other file-protocol reaches): an app's `filesystem::Directory::from_bootstrap` connects again
+    through the `files-view` the launcher gives beside the connection, after fsd restarts.
+  - The launcher gives an app a view for each reach whose client reconnects (settings, location, files). The broker
+    serves 256 views in all (`schema::MAX_VIEWS`, 32 until 2026-11-15).
 - **Audio streams** are made by the provider's run and die with it. The provider registers `audio` on the broker
   (`audiod::factory`), and the launcher has the broker make each program with the `audio` reach an `audio-view`, a
   view of that service alone; the program connects through it, and each connection is a factory of its own
@@ -258,8 +261,9 @@ native program and resets the guest through powerd's route and the kernel while 
   for the device to come back (`--rejoin`), find its port and interface again, and carry on; ship.py follows the
   phone to its new interface by USB serial.
 - **Session roots.** init itself, unixd (every Unix process, the root mounts and SSH) and the broker carry the
-  restart path and cannot restart through it. fsd and nvmed carry the root filesystem on some machines; until
-  fsd can hand over open files, restarting them means remounting.
+  restart path and cannot restart through it. The data disk's fsd is a `service` in the one desktop graph and hands
+  its open files and mapped memory to its next run (user/fsd/README.md, "Restarting"); an fsd serving the root
+  (`root` line) or hallow's system disk is still `native`.
 - **Deadlines.** The Deck watchdog must be fed within 120 s, the M2 loader watchdog within 60 s: their restart
   must complete well inside that, which a five-second stop allows.
 - **Firmware one-shots with no stop.** The phones' modem and Wi-Fi (TZ-authenticated, cannot be stopped), the
@@ -272,7 +276,7 @@ hallow, integration ab8ab407 (2026-11-14, `initctl list` and the kernel log, run
 - Started as `service` lines: apple-watchdog, apple-smc, powerd, apple-pmgr, apple-pinctrl, dross-speaker-model,
   apple-audio, logd, apple-pcie-link (Wi-Fi), apple-aop, apple-agxd, apple-dcpd, apple-isp, apple-ans,
   camera-check, oscar-launcher, oscar-tray, boot-update. Still `native`: apple-usbd (waits for `%service=`
-  lines), apple-mtp, fsd, unix-netd, oscar-session.
+  lines), apple-mtp, fsd (a `service` in the graph since phone/fsd-restart), unix-netd, oscar-session.
 - Every capsule was replayable: no "cannot duplicate" line at boot.
 - Proven on hardware: apple-dcpd handing its session to a shipped build three times (results/driver-restart/
   hallow-dcpd-1); logd keeping the previous boots (kernel.1.log held the last boot from record 0 to its end);

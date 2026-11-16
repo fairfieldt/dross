@@ -170,6 +170,29 @@ int main(int argc,char **argv){
         struct oscar_stat gone;assert(oscar_stat("/left/child",&gone)==ENOENT);
         ok(oscar_sync());ok(oscar_unmount());puts("directory rename: payload and new parent intact");return 0;
     }
+    /* A restarted fsd taking over open files (README.md, "Restarting"): after a clean unmount and a new mount, a named
+     * regular file opens by its inode and reads and writes as before; a directory, a freed inode and one out of range
+     * are refused. */
+    if(!strcmp(argv[2],"open-inode")){
+        extern int oscar_open_inode(uint32_t,int,int*),oscar_inode_info(uint32_t,struct oscar_info*);
+        ok(e);ok(oscar_create("/kept",0100644,0,0));ok(oscar_create("/gone",0100644,0,0));ok(oscar_create("/dir",0040755,0,0));
+        int fd;ok(oscar_open("/kept",2,&fd));size_t n;uint64_t end;ok(oscar_fd_write(fd,0,"before",6,&n,&end));
+        struct oscar_info kept,gone,dir;ok(oscar_fd_info(fd,&kept));ok(oscar_close(fd));
+        ok(oscar_open("/gone",0,&fd));ok(oscar_fd_info(fd,&gone));ok(oscar_close(fd));
+        ok(oscar_open("/dir",0,&fd));ok(oscar_fd_info(fd,&dir));ok(oscar_close(fd));
+        ok(oscar_remove("/gone",0));ok(oscar_sync());ok(oscar_unmount());
+        /* A new process starts with no device registered. */
+        extern int ext4_device_unregister(const char*);ok(ext4_device_unregister("disk"));
+        ok(oscar_mount(512,st.st_size/512,0));
+        ok(oscar_open_inode((uint32_t)kept.inode,2,&fd));char data[16];
+        ok(oscar_fd_read(fd,0,data,sizeof data,&n));assert(n==6 && !memcmp(data,"before",6));
+        ok(oscar_fd_write(fd,6," after",6,&n,&end));assert(end==12);ok(oscar_close(fd));
+        ok(oscar_read("/kept",0,data,sizeof data,&n));assert(n==12 && !memcmp(data,"before after",12));
+        assert(oscar_open_inode((uint32_t)gone.inode,0,&fd)==116);
+        assert(oscar_open_inode((uint32_t)dir.inode,0,&fd)==116);
+        assert(oscar_open_inode(0,0,&fd)==116 && oscar_open_inode(UINT32_MAX,0,&fd)==116);
+        ok(oscar_sync());ok(oscar_unmount());puts("open by inode: a named file again after a remount; others refused");return 0;
+    }
     if(!strcmp(argv[2],"integrity")){if(!e){char data[16];size_t n;assert(oscar_read("/many/file-0",0,data,sizeof data,&n)==EIO);}else assert(e==EIO);assert(oscar_error()==EIO);puts("detected metadata checksum failure: EIO");return 0;}
     if(!strcmp(argv[2],"runs")){ok(e);runs_model(strtoul(argv[3],0,10));ok(oscar_unmount());fflush(stdout);return 0;}
     if(!strcmp(argv[2],"run-insert")){ok(e);run_insert_fails();ok(oscar_unmount());fflush(stdout);return 0;}
