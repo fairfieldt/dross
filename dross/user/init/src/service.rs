@@ -30,6 +30,10 @@
 //! A root shell's `initctl stop NAME` stops a service the same way and keeps it stopped until `initctl start` or
 //! `initctl restart`; `restart` stops it and starts it at once (control.rs). A handoff given at that stop goes to
 //! the next start, as for a shipped build.
+//!
+//! With `%end-stop=1` (not passed on) the service is stopped the same way at the session's end, once the disks have
+//! finished and before the machine resets, and init waits for it within `%stop-ms`, logging how it went: a disk
+//! controller's driver (nvmed) gets to flush and shut the drive down rather than have it lose power mid-write.
 use alloc::{format, string::String, vec::Vec};
 use dross_abi::rights;
 use dross_rt::{Handle, bootstrap::Builder, println, sys};
@@ -73,6 +77,46 @@ pub fn running(program: &str) -> Vec<String> {
 /// The disks are being finished for the machine's end: no service is started again, so none (logd, say) restarts
 /// into a disk that is going away.
 static ALL_HALTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// At the session's end, after the disks have finished: each `%end-stop` service is asked to stop, and each is waited
+/// for within its stop_ms. Logs each outcome; false if one didn't stop (a disk then left without its controller's own
+/// shutdown, which the log says).
+pub fn stop_for_end() -> bool {
+    let ids: Vec<(usize, String, u64)> = TABLE.with(|table| table.iter().enumerate()
+        .filter(|(_, s)| s.end_stop && matches!(s.state, State::Running | State::Waiting))
+        .map(|(id, s)| (id, s.name.clone(), s.stop_ms)).collect());
+    for &(id, ..) in &ids {
+        TABLE.with(|table| if let Some(entry) = table.get_mut(id) {
+            entry.held = true;
+            entry.order = Order::Stop;
+            let _ = sys::notify_signal(entry.pause, 1);
+            if let Some(queue) = entry.queue { let _ = sys::event_post(queue, ORDER_KEY, 0); }
+        });
+    }
+    let started = sys::clock();
+    let mut all = true;
+    for (id, name, stop_ms) in ids {
+        // The supervisor ends the run after stop_ms; a little more for it to say so.
+        let end = started + (stop_ms + 1_000) * 1_000_000;
+        loop {
+            let state = TABLE.with(|table| table.get(id).map(|s| (s.state, s.last)));
+            match state {
+                Some((State::Stopped | State::Halted, last)) => {
+                    println!("power: {name} stopped for the session's end ({} ms, exit {last:?})", (sys::clock() - started) / 1_000_000);
+                    all &= last == Some(0);
+                    break;
+                }
+                _ if sys::clock() >= end => {
+                    println!("power: {name} did not stop for the session's end within {stop_ms} ms");
+                    all = false;
+                    break;
+                }
+                _ => dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(20)),
+            }
+        }
+    }
+    all
+}
 
 /// Ends every service's restarts. Runs already going go on until the machine resets.
 pub fn halt_all() {
@@ -123,6 +167,9 @@ pub struct Status {
     /// Kept stopped by initctl.
     pub held: bool,
     pub stop_ms: u64,
+    /// `%end-stop=1`: stopped (its stop request, within stop_ms) once the disks have finished at the session's end, so a
+    /// disk's controller gets its own shutdown before the machine resets (nvmed: flush, then the NVMe shutdown).
+    pub end_stop: bool,
     order: Order,
     /// The supervisor waits on this between runs; initctl signals it.
     pause: Handle,
@@ -278,6 +325,8 @@ pub struct Service {
     pub image_time: Option<u64>,
     /// The shipped build last retired, so the log says so once.
     pub retired: Option<Build>,
+    /// `%end-stop=1` (Status::end_stop).
+    pub end_stop: bool,
 }
 // SAFETY: handles are plain numbers of this process, and the supervising thread is their only user.
 unsafe impl Send for Service {}
@@ -666,7 +715,7 @@ pub fn start(service: Service) -> Option<usize> {
     let queue = sys::event_queue_create(4).ok();
     let id = TABLE.with(|table| {
         table.push(Status { name: name.clone(), program: service.program.clone(), state: State::Waiting, starts: 0, shipped: false, pid: 0, last: None, held: false,
-            stop_ms: service.stop_ms, order: Order::None, pause, queue });
+            stop_ms: service.stop_ms, end_stop: service.end_stop, order: Order::None, pause, queue });
         table.len() - 1
     });
     match dross_rt::thread::spawn(u64::MAX, move || service.supervise(id, pause, queue)) {

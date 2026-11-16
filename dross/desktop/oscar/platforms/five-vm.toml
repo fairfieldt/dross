@@ -12,7 +12,7 @@ display = "scanout"
 channels = ["channel scanout", "channel seat", "channel ethernet", "channel disk"]
 drivers = [
     "service vm-display @scanout=scanout",
-    "service nvmed @disk=block @resource/dma-physical=resource/dma-physical %writable=1",
+    "service nvmed @disk=block @resource/dma-physical=resource/dma-physical %writable=1 %end-stop=1",
     "service usbd @seat=seat @resource/dma-physical=resource/dma-physical",
 ]
 session = "@scanout=scanout"

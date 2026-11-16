@@ -197,7 +197,12 @@ fn run(boot: &Bootstrap) -> (i32, String) {
     }
     // SAFETY: only when shown quiescent. Otherwise the kernel holds this memory until reboot, which is the safe failure.
     let reclaimed = stopped.quiescent && unsafe { reclaim(&mut space, [&control, &window]) };
-    let line = format!("stopped clean={} quiescent={} reclaimed={}", stopped.clean as u8, stopped.quiescent as u8, reclaimed as u8);
+    let shutdown = match controller.shutdown_took_ms {
+        Some((ms, true)) => format!(" shutdown={ms}ms"),
+        Some((ms, false)) => format!(" shutdown=unfinished after {ms}ms"),
+        None => String::new(),
+    };
+    let line = format!("stopped clean={} quiescent={} reclaimed={}{shutdown}", stopped.clean as u8, stopped.quiescent as u8, reclaimed as u8);
     if let Err(error) = started {
         return (1, format!("{error:?}; {line}"));
     }

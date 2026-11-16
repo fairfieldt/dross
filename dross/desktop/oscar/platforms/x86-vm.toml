@@ -15,7 +15,7 @@ drivers = [
     # The e1000.
     "service unix-nic @ethernet=ethernet",
     # The data disk, which fsd serves as the graph's /disk.
-    "service nvmed @disk=block %writable=1",
+    "service nvmed @disk=block %writable=1 %end-stop=1",
     # The keyboard and mouse.
     "service usbd @seat=seat %width=$display-width %height=$display-height",
     # HDA. audiod serves one client, not the stream factory the launcher asks for programs' audio (ARCHITECTURE.md

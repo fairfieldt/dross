@@ -566,6 +566,11 @@ fn finish_disks(why: &str) -> bool {
         Ok(()) => {
             println!("power: disks finished in {} ms", (sys::clock() - started) / 1_000_000);
             DISKS_FINISHED.store(true, Ordering::Relaxed);
+            // Their controllers' own shutdown, before the reset: nvmed's flush and NVMe shutdown, which the drive counts
+            // as safe. A controller that doesn't stop is reported; what fsd wrote was already flushed.
+            if !service::stop_for_end() {
+                println!("power: a disk's controller did not stop cleanly before the reset (see above)");
+            }
             true
         }
         Err(e) => {
@@ -835,6 +840,8 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
     let stop_ms = args.values.iter().position(|(key, _)| key == "stop-ms").map(|at| args.values.remove(at).1)
         .and_then(|ms| ms.parse::<u64>().ok()).map_or(service::STOP_MS, |ms| ms.clamp(1, service::MAX_STOP_MS));
     let cpu = args.values.iter().find(|(key, _)| key == "cpu").and_then(|(_, v)| v.parse::<u64>().ok()).unwrap_or(u64::MAX);
+    // `%end-stop=1` (not passed on): stopped once the disks have finished at the session's end (service::stop_for_end).
+    let end_stop = args.values.iter().position(|(key, value)| key == "end-stop" && value == "1").map(|at| args.values.remove(at)).is_some();
     let image_time = args.values.iter().find(|(key, _)| key == "image-time").and_then(|(_, v)| v.parse::<u64>().ok());
     let unix = args.values.iter().position(|(key, value)| key == "unix" && value == "1").map(|at| {
         args.values.remove(at);
@@ -876,7 +883,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
         }
     }
     let id = service::start(service::Service { name, program, built_in, shipped, system, handles, capsules, pci, stop_ms, failed: None,
-        values: core::mem::take(&mut args.values), cpu, unix, image_time, retired: None });
+        values: core::mem::take(&mut args.values), cpu, unix, image_time, retired: None, end_stop });
     id.map(control::record_service).is_some()
 }
 
