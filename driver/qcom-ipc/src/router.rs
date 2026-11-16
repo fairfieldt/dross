@@ -33,8 +33,9 @@ pub const SERVER_LIMIT: usize = 128;
 /// response is never dropped, and at most one request can be outstanding, so a
 /// queue holds at most one frame more than this.
 pub const QUEUE_LIMIT: usize = 8;
-/// The largest QRTR v1 body. Longer datagrams are refused, never truncated.
-pub const DATAGRAM_MAX: usize = 4096;
+/// The largest QRTR v1 body. Longer datagrams are refused, never truncated. WLFW's board-data download is the largest
+/// the phone sends: 6144 bytes of data (wcn3990::wlfw::BOARD_CHUNK) and its QMI header and TLVs in one request.
+pub const DATAGRAM_MAX: usize = 8192;
 
 /// One announced server. `instance` carries the QMI version in its low byte, as
 /// `qrtr::Server::is_wlfw` already assumes; `version` reads it back.

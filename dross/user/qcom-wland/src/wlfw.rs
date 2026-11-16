@@ -76,8 +76,9 @@ impl Wlfw {
         if self.out.is_empty() { None } else { Some(self.out.remove(0)) }
     }
     fn send(&mut self, request: Request<'_>) {
-        if let Ok(bytes) = request.encode() {
-            self.out.push(bytes);
+        match request.encode() {
+            Ok(bytes) => self.out.push(bytes),
+            Err(e) => self.log.push(alloc::format!("wlfw: a request the endpoint can't take ({e:?})")),
         }
     }
     fn retry(&mut self, why: &str, now: u64) {

@@ -366,6 +366,9 @@ mod tests {
         }
         assert!(Request::Send { port: 1, body: &[] }.encode().is_err());
         assert!(Request::Send { port: 1, body: &[0; DATAGRAM_MAX + 1] }.encode().is_err());
+        // WLFW's board-data request: a 6144-byte chunk and its QMI header and TLVs (OnePlus 6T boot 18 timed out at
+        // BoardData when the limit was 4096).
+        assert!(Request::Send { port: 1, body: &[0; 6144 + 64] }.encode().is_ok());
         assert_eq!(Request::parse(&words(OPEN, &[1], &[])), Err(Error::Length));
         assert_eq!(Request::parse(&words(9, &[], &[])), Err(Error::Unsupported));
         assert_eq!(Reply::parse(&words(REFUSED, &[1, 99], &[])), Err(Error::Malformed));

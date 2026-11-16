@@ -65,6 +65,11 @@ pub(super) fn prepare_wlan(group: &Group, base: u64, geometry: model::Geometry) 
         // A user-owned bank: the caller holds the USB lease and the controller
         // is halted; the Apps/UFS domain may belong to any process.
         master_quiescent(group)?;
+    } else if group.master == Master::Wlan {
+        // The Wi-Fi owner's bank, made once WLFW has WLAN in mission mode: WLAN's rails are on (only its
+        // SecureFirmware grant's holder turns them on). Before binding no host CE ring exists, so stream 0x40 can't
+        // address host memory; the Apps/UFS domain may belong to any process (ufsd).
+        crate::board::qcom_wlan::wlan_ready()?;
     } else {
         // Same caller custody as the Apps/UFS handoff: the current process owns the UFS lease.
         apps_profile_owner(peer)?;

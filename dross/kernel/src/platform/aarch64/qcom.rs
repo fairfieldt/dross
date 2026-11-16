@@ -86,6 +86,7 @@ fn wlan(description:&mut String, grants:&mut Vec<Entry>, ufs_dma_admitted:bool) 
     };
     description.push_str("@resource/qcom-wlan-firmware\n");
     grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::SecureFirmware,base:dross_abi::secure_firmware::WLAN,size:1}))));
+    super::devices::delegate_mmio_window(MEMBASE,MEMBASE_BYTES);
     description.push_str(&format!("@resource/qcom-wlan-regs\nqcom-wlan-regs-base {MEMBASE}\nqcom-wlan-regs-size {MEMBASE_BYTES}\n"));
     grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::Physical,base:MEMBASE,size:MEMBASE_BYTES}))));
     for intid in CE_IRQ..CE_IRQ+12 {
