@@ -233,6 +233,9 @@ fn run(boot: Handle) -> Result<(), Failure> {
     if seed.value("mode") == Some("address") {
         return address::run(&mut seed);
     }
+    if seed.value("mode") == Some("leases") {
+        return address::leases(&mut seed);
+    }
     let connect_cap = seed.take("connect").ok_or(Error::BadHandle)?;
     // This alias has no concurrent reader. At the final raw-wire test the SDK
     // owner is dropped first, then a terminal high request ID avoids reuse.

@@ -177,6 +177,32 @@ static int netlink_dump(int s,int type,int want,const char *needle,int needle_le
   }
  }
 }
+/* What netd changes by itself is announced (netd/LINKS.md, opcode 10): eth1's address comes from a fake DHCP server
+   whose lease keeps changing (unix/init, native-net-test mode=leases), so a socket subscribed now hears RTM_NEWADDR
+   for it, with no change asked for through rtnetlink. */
+static void netlink_lease_checks(void){
+ int s=socket(AF_NETLINK,SOCK_RAW|SOCK_CLOEXEC,NETLINK_ROUTE);
+ struct sockaddr_nl group={.nl_family=AF_NETLINK,.nl_groups=RTMGRP_IPV4_IFADDR};
+ int ok=s>=0&&bind(s,(struct sockaddr*)&group,sizeof(group))==0,added=0,removed=0;
+ struct timespec start,now;clock_gettime(CLOCK_MONOTONIC,&start);
+ char buffer[4096];
+ while(ok&&!added){
+  clock_gettime(CLOCK_MONOTONIC,&now);
+  int left=20000-(int)((now.tv_sec-start.tv_sec)*1000+(now.tv_nsec-start.tv_nsec)/1000000);
+  struct pollfd p={s,POLLIN,0};
+  if(left<=0||poll(&p,1,left)!=1)break;
+  int n=recv(s,buffer,sizeof buffer,0);if(n<=0)break;
+  for(struct nlmsghdr *h=(void*)buffer;NLMSG_OK(h,(unsigned)n);h=NLMSG_NEXT(h,n)){
+   struct ifaddrmsg *a=NLMSG_DATA(h);
+   if(h->nlmsg_type==RTM_NEWADDR&&a->ifa_family==AF_INET&&a->ifa_index==3)added=1;
+   if(h->nlmsg_type==RTM_DELADDR&&a->ifa_family==AF_INET&&a->ifa_index==3)removed=1;
+  }
+ }
+ clock_gettime(CLOCK_MONOTONIC,&now);
+ printf("netlink lease detail: added %d removed %d after %ld ms\n",added,removed,(long)((now.tv_sec-start.tv_sec)*1000+(now.tv_nsec-start.tv_nsec)/1000000));
+ check("netlink announces an address netd gained by itself",ok&&added);
+ if(s>=0)close(s);
+}
 static void netlink_checks(void){
  int s=socket(AF_NETLINK,SOCK_RAW|SOCK_CLOEXEC,NETLINK_ROUTE),found=0;
  struct sockaddr_nl name={.nl_family=AF_NETLINK};socklen_t length=sizeof(name);
@@ -199,6 +225,7 @@ static void netlink_checks(void){
  check("netlink listens for changes",s>=0&&bind(s,(struct sockaddr*)&group,sizeof(group))==0&&getsockname(s,(struct sockaddr*)&group,&named)==0&&group.nl_groups==(RTMGRP_LINK|RTMGRP_IPV4_RULE));
  int member=RTNLGRP_IPV4_ROUTE;check("netlink joins a group",setsockopt(s,SOL_NETLINK,NETLINK_ADD_MEMBERSHIP,&member,sizeof member)==0);close(s);
  check("netlink is route only",socket(AF_NETLINK,SOCK_RAW,NETLINK_GENERIC)==-1&&errno==EPROTONOSUPPORT);
+ netlink_lease_checks();
 }
 static void many_messages_checks(void){
  int a=socket(AF_INET,SOCK_DGRAM,0),b=socket(AF_INET,SOCK_DGRAM,0);
