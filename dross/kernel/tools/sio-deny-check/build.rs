@@ -70,8 +70,7 @@ fn main() {
  pub mod board{{
   pub mod pcie_inventory{{#[path={layout:?}]pub mod layout;}}
   pub mod qcom_power{{pub struct Lease;}}
-  pub mod qcom_wlfw{{pub struct Session;}}
-  pub mod qcom_rmtfs{{pub struct Issuer;pub struct Backing;}}
+  pub mod qcom_secure_firmware{{pub struct Session;}}
   pub mod qcom_adsp_prepare{{pub struct InitializedSession;}}
   pub mod qcom_adsp_start{{pub struct RunningSession;}}
  }}

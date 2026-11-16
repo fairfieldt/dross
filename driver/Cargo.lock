@@ -426,6 +426,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "qcom-ipc"
+version = "0.1.0"
+
+[[package]]
 name = "qcom-mdt"
 version = "0.1.0"
 
@@ -593,6 +597,7 @@ dependencies = [
 name = "wcn3990"
 version = "0.1.0"
 dependencies = [
+ "qcom-ipc",
  "sha2",
 ]
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The key worker's logic, free of hardware: raw key levels and slider pin levels in, `ipc::Record`s out. The binary
-//! (`phone/buttonsd`) reads the hardware and sends what this produces; the supervisor's `ipc::Receiver` is its peer.
+//! (`user/phone-buttonsd`) reads the hardware and sends what this produces; the supervisor's `ipc::Receiver` is its peer.
 //!
 //! - Keys are debounced (`Keys`); a key already held when the worker starts produces no press, and its first release is
 //!   swallowed, because the receiver refuses a release of a key it never saw go down.

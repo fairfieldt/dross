@@ -38,8 +38,8 @@ use dma_memory::DmaMemory;
 
 /// The block protocol's GENERATION request: status 0, then the provider's generation, as u64s.
 pub const GENERATION: u8 = 4;
-/// `block/modem` only: the modem's NV snapshot sealed as RMTFS backing, the handle with the reply (phone.rs).
-pub const NV_BACKING: u8 = 5;
+/// `block/modem` only: the modem's NV snapshot as four images, the handles with the reply (phone.rs).
+pub const NV_IMAGES: u8 = 5;
 pub const ESTALE: i64 = -116;
 const EIO: i64 = -5;
 const EINVAL: i64 = -22;
@@ -429,7 +429,7 @@ impl<P: Platform> Connection<P> {
             reply.length = 16;
             return reply;
         }
-        if request[0] == NV_BACKING {
+        if request[0] == NV_IMAGES {
             return Reply::status(EINVAL);
         }
         let served = match self.view {

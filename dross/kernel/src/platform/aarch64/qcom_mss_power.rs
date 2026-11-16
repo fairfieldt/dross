@@ -31,6 +31,10 @@ pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     *slot = Some(resources);
     Ok(())
 }
+/// The admitted stock MSS resources, once metadata admission passed.
+pub(super) fn resources() -> Option<Resources> {
+    *RESOURCES.lock()
+}
 /// Actual acknowledged QMP/ARC state retained by the opaque kernel lease.
 pub(super) struct MssHeld {
     aop: qcom_aop::Receipt,

@@ -2,18 +2,18 @@
 //! Kernel owner of the SDM845 SPMI PMIC arbiter. The engine and the named control sequences are driver/qcom-spmi; this
 //! file admits the exact stock node, maps the blocks a read needs (core, ownership table, EE 0 observer), probes lazily
 //! on the first call (after the finite probe watchdog is armed) and answers `PMIC` read calls against fixed ranges.
-//! `PMIC_CONTROL` calls (key interrupts, vibration) additionally map the 4 KiB write-channel page of each
-//! channel a profile needs and the EE 0 accumulated-status page; every write still goes through the crate's
-//! per-profile write list, with read-back. Key pins on the TLMM are handled here with the qcom-tlmm table.
+//! `PMIC_CONTROL` calls additionally map the 4 KiB write-channel page of each channel a control profile reaches and
+//! the EE 0 accumulated-status page, and answer reads, writes and interrupt-channel requests inside the grant's
+//! profile (`qcom_spmi::controls::serve`). The key interrupt and vibration sequences run in the grant's holder; the
+//! kernel runs only the restart reason. TLMM pins are not handled here: their owners map their pages.
 //! Sources: driver/qcom-spmi/PROVENANCE.md; node /soc/qcom,spmi@c440000 in
 //! results/oneplus-6/port-20261111/wifi/rfsa-inputs/stock-input.dtb.
-use alloc::{boxed::Box, sync::{Arc, Weak}};
+use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU64, Ordering};
 use dross_abi::{Error, io, pmic};
 use qcom_spmi::{Arbiter, Regs, SDM845, controls, inventory};
 use spin::Mutex;
-use crate::{process::Process, resource::{Kind, Resource}};
-use super::qcom_custody::{Arm, Refusal, Sources};
+use crate::resource::{Kind, Resource};
 
 /// Windows mapped for reads: (physical base, length). Each lies inside a block named by the stock node.
 const WINDOWS: [(u64, u64); 3] = [(SDM845.core, 0x2000), (SDM845.cnfg, 0x1000), (SDM845.obsrvr, 0x10000)];
@@ -246,23 +246,8 @@ pub(crate) fn kernel_mmio_owned(base: u64, bytes: u64) -> bool {
 
 // ------------------------------------------------------------------------------------------------ PMIC_CONTROL
 
-const SOURCES: usize = 7;
-const PINS: [u8; 4] = [24, 52, 124, 126];
-/// Spacing required between two vibration pulses.
-const VIBRA_GAP_NS: u64 = 500_000_000;
-
-struct Control {
-    mapped: bool,
-    /// Each source's arming process. A source follows the grant: once that process stops, the next one with the
-    /// grant takes it over (a restarted phone-buttonsd).
-    armed: Sources<Weak<Process>, SOURCES>,
-    counts: [u32; SOURCES],
-    stray: [u32; 2],
-    pins: [u64; 4],
-    last_pulse_end: u64,
-}
-static CONTROL: Mutex<Control> =
-    Mutex::new(Control { mapped: false, armed: Sources::new(), counts: [0; SOURCES], stray: [0; 2], pins: [0; 4], last_pulse_end: 0 });
+/// Whether the control windows are mapped.
+static CONTROL: Mutex<bool> = Mutex::new(false);
 
 pub(crate) fn control_admitted() -> bool {
     SERVICE.lock().state != State::Absent
@@ -287,10 +272,10 @@ fn ctl_failure(e: controls::CtlError) -> Error {
     }
 }
 
-/// Map what controls need once: the write-channel page of every channel the two profiles use (never more), the
-/// accumulated-status page of EE 0, and the four slider and hall pin pages.
-fn map_control(service: &mut Service, control: &mut Control) -> Result<(), Error> {
-    if control.mapped {
+/// Map what controls need once: the write-channel page of every channel the profiles reach (never more) and the
+/// accumulated-status page of EE 0.
+fn map_control(service: &mut Service, mapped: &mut bool) -> Result<(), Error> {
+    if *mapped {
         return Ok(());
     }
     let arbiter = service.arbiter.as_mut().ok_or(Error::NotSupported)?;
@@ -303,96 +288,8 @@ fn map_control(service: &mut Service, control: &mut Control) -> Result<(), Error
     for apid in apids {
         mmio.map(SDM845.chnls + qcom_spmi::CHNL_APID_STRIDE * apid as u64, 0x1000);
     }
-    for (slot, pin) in control.pins.iter_mut().zip(PINS) {
-        let page = qcom_tlmm::address(pin, qcom_tlmm::CTL).map_err(|_| Error::AccessDenied)?;
-        *slot = crate::mem::map_mmio(page, 0x1000);
-    }
-    control.mapped = true;
+    *mapped = true;
     Ok(())
-}
-
-fn tlmm_read(control: &Control, i: usize, register: u64) -> u32 {
-    io::device_fence();
-    let v = io::read32(control.pins[i] + register);
-    io::device_fence();
-    v
-}
-fn tlmm_write(control: &Control, i: usize, register: u64, value: u32) {
-    io::write32(control.pins[i] + register, value);
-    io::device_fence();
-}
-
-fn tlmm_arm(control: &mut Control, i: usize) -> Result<(), Error> {
-    let ctl = tlmm_read(control, i, qcom_tlmm::CTL);
-    let cfg = tlmm_read(control, i, qcom_tlmm::INTR_CFG);
-    qcom_tlmm::may_take_over(ctl, cfg).map_err(|_| Error::Busy)?;
-    // `msm_gpio_irq_set_type` for both edges with the interrupt still off, then clear the status, then enable.
-    let configured = qcom_tlmm::both_edge_config(cfg);
-    tlmm_write(control, i, qcom_tlmm::INTR_CFG, configured);
-    let status = tlmm_read(control, i, qcom_tlmm::INTR_STATUS);
-    tlmm_write(control, i, qcom_tlmm::INTR_STATUS, status & !1);
-    let enabled = qcom_tlmm::enabled(configured);
-    tlmm_write(control, i, qcom_tlmm::INTR_CFG, enabled);
-    if tlmm_read(control, i, qcom_tlmm::INTR_CFG) != enabled {
-        tlmm_write(control, i, qcom_tlmm::INTR_CFG, qcom_tlmm::disabled(cfg));
-        return Err(Error::Busy);
-    }
-    Ok(())
-}
-fn tlmm_disarm(control: &mut Control, i: usize) -> Result<(), Error> {
-    let cfg = tlmm_read(control, i, qcom_tlmm::INTR_CFG);
-    tlmm_write(control, i, qcom_tlmm::INTR_CFG, qcom_tlmm::disabled(cfg));
-    let status = tlmm_read(control, i, qcom_tlmm::INTR_STATUS);
-    tlmm_write(control, i, qcom_tlmm::INTR_STATUS, status & !1);
-    if tlmm_read(control, i, qcom_tlmm::INTR_CFG) & 1 != 0 {
-        return Err(Error::Busy);
-    }
-    Ok(())
-}
-
-fn refused(why: Refusal) -> Error {
-    match why {
-        Refusal::Invalid => Error::InvalidArgs,
-        Refusal::Busy => Error::Busy,
-        Refusal::NotOwner => Error::AccessDenied,
-    }
-}
-
-/// Disable source `i` at the device and clear anything latched.
-fn disarm(arbiter: &mut Arbiter<Mmio>, control: &mut Control, i: usize) -> Result<(), Error> {
-    if i < 3 { controls::irq_disarm(arbiter, i).map_err(ctl_failure) } else { tlmm_disarm(control, i - 3) }
-}
-
-fn service_pmic(arbiter: &mut Arbiter<Mmio>, control: &mut Control) -> u64 {
-    let mut counts = controls::IrqCounts { edges: [control.counts[0], control.counts[1], control.counts[2]], stray: 0, last_stray: 0 };
-    let armed = [control.armed.is_armed(0), control.armed.is_armed(1), control.armed.is_armed(2)];
-    let r = controls::irq_service(arbiter, armed, &mut counts);
-    control.counts[..3].copy_from_slice(&counts.edges);
-    control.stray[0] += counts.stray;
-    if counts.stray != 0 {
-        crate::println!("qcom-pmic: stray spmi interrupt, channel {} (65535 = nothing pending)", counts.last_stray);
-    }
-    r.edges as u64 | if r.stray { 1 << 31 } else { 0 }
-}
-
-fn service_tlmm(control: &mut Control) -> u64 {
-    let mut serviced = 0u32;
-    for i in 0..4 {
-        if !control.armed.is_armed(3 + i) {
-            continue;
-        }
-        let status = tlmm_read(control, i, qcom_tlmm::INTR_STATUS);
-        if status & 1 != 0 {
-            control.counts[3 + i] = control.counts[3 + i].wrapping_add(1);
-            serviced += 1;
-            tlmm_write(control, i, qcom_tlmm::INTR_STATUS, status & !1);
-        }
-    }
-    let stray = serviced == 0;
-    if stray {
-        control.stray[1] += 1;
-    }
-    serviced as u64 | if stray { 1 << 31 } else { 0 }
 }
 
 /// Sets the restart reason the bootloader reads (PON `SOFT_RB_SPARE`), for `SYSTEM_RESET`. Logs what the register
@@ -400,92 +297,60 @@ fn service_tlmm(control: &mut Control) -> u64 {
 pub(crate) fn restart_reason(reason: u8) -> Result<(), Error> {
     let mut service = SERVICE.lock();
     ensure(&mut service)?;
-    let mut control = CONTROL.lock();
-    map_control(&mut service, &mut control)?;
+    map_control(&mut service, &mut CONTROL.lock())?;
     let arbiter = service.arbiter.as_mut().ok_or(Error::NotSupported)?;
-    let (before, after) = controls::reboot_reason(arbiter, reason).map_err(ctl_failure)?;
+    let (before, after) = controls::reboot_reason(&mut **arbiter, reason).map_err(ctl_failure)?;
     crate::println!("qcom-pmic: restart reason {reason}: PON spare {before:#04x} -> {after:#04x}");
     Ok(())
 }
 
-/// `PMIC_CONTROL (authority WRITE, op, a, b)`: see `dross_abi::pmic::control`.
-pub(crate) fn control(authority: &Resource, process: &Arc<Process>, op: u64, a: u64, b: u64) -> Result<u64, Error> {
+/// The request an operation and its two operands name; see `dross_abi::pmic::control`.
+fn request(op: u64, a: u64, b: u64) -> Result<controls::Request, Error> {
+    use controls::Request;
     use dross_abi::pmic::control as c;
+    // (slave << 16 | address) | bytes << 32.
+    let place = |a: u64| {
+        if a >> 36 != 0 || (a >> 20) & 0xfff != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        Ok(((a >> 16) as u8 & 0xf, a as u16, (a >> 32) as usize))
+    };
+    let ppid = |a: u64| if a <= 0xfff { Ok(a as u16) } else { Err(Error::InvalidArgs) };
+    Ok(match op {
+        c::READ if b == 0 => {
+            let (slave, address, len) = place(a)?;
+            Request::Read { slave, address, len }
+        }
+        c::WRITE => {
+            let (slave, address, len) = place(a)?;
+            if len < 8 && b >> (8 * len) != 0 {
+                return Err(Error::InvalidArgs);
+            }
+            Request::Write { slave, address, data: b.to_le_bytes(), len }
+        }
+        c::IRQ_ENABLE if b <= 1 => Request::IrqEnable { ppid: ppid(a)?, on: b == 1 },
+        c::IRQ_STATUS if b == 0 => Request::IrqStatus { ppid: ppid(a)? },
+        c::IRQ_CLEAR if b <= 0xff => Request::IrqClear { ppid: ppid(a)?, bits: b as u8 },
+        c::IRQ_FOREIGN if a == 0 && b == 0 => Request::Foreign,
+        _ => return Err(Error::InvalidArgs),
+    })
+}
+
+/// `PMIC_CONTROL (authority WRITE, op, a, b)`: see `dross_abi::pmic::control`.
+pub(crate) fn control(authority: &Resource, op: u64, a: u64, b: u64) -> Result<u64, Error> {
     if authority.kind != Kind::PmicControl {
         return Err(Error::WrongType);
     }
     if authority.size != 1 {
         return Err(Error::AccessDenied);
     }
-    let profile = authority.base;
+    let profile = controls::profile(authority.base).ok_or(Error::AccessDenied)?;
+    let request = request(op, a, b)?;
     let mut service = SERVICE.lock();
     ensure(&mut service)?;
-    let mut control = CONTROL.lock();
-    map_control(&mut service, &mut control)?;
+    map_control(&mut service, &mut CONTROL.lock())?;
     let arbiter = service.arbiter.as_mut().ok_or(Error::NotSupported)?;
-    let result = match (profile, op) {
-        (c::PROFILE_KEYS_IRQ, c::IRQ_ARM) => {
-            let i = a as usize;
-            if b != 0 {
-                return Err(Error::InvalidArgs);
-            }
-            let caller = Arc::downgrade(process);
-            if control.armed.arm(i, &caller).map_err(refused)? == Arm::Again {
-                // Its last owner stopped with it armed: put the pin back first, as `may_take_over` wants it.
-                crate::println!("qcom-pmic: key source {i} taken over from a stopped process");
-                disarm(arbiter, &mut control, i)?;
-                control.armed.disarmed(i);
-            }
-            if i < 3 {
-                controls::irq_arm(arbiter, i).map_err(ctl_failure)?;
-            } else {
-                tlmm_arm(&mut control, i - 3)?;
-            }
-            control.armed.armed(i, caller);
-            Ok(0)
-        }
-        (c::PROFILE_KEYS_IRQ, c::IRQ_DISARM) => {
-            let i = a as usize;
-            if b != 0 {
-                return Err(Error::InvalidArgs);
-            }
-            if control.armed.disarm(i, &Arc::downgrade(process)).map_err(refused)? {
-                disarm(arbiter, &mut control, i)?;
-                control.armed.disarmed(i);
-            }
-            Ok(0)
-        }
-        (c::PROFILE_KEYS_IRQ, c::IRQ_SERVICE) => match a {
-            0 => Ok(service_pmic(arbiter, &mut control)),
-            1 => Ok(service_tlmm(&mut control)),
-            _ => Err(Error::InvalidArgs),
-        },
-        (c::PROFILE_KEYS_IRQ, c::IRQ_COUNT) => {
-            control.counts.get(a as usize).map(|&n| n as u64).ok_or(Error::InvalidArgs)
-        }
-        (c::PROFILE_KEYS_IRQ, c::IRQ_STRAY) => control.stray.get(a as usize).map(|&n| n as u64).ok_or(Error::InvalidArgs),
-        (c::PROFILE_VIBRA, c::VIBRA_PULSE) => {
-            if a > 0xff || b == 0 || b > controls::HAP_MAX_MS as u64 {
-                return Err(Error::InvalidArgs);
-            }
-            let now = crate::time::now_ns();
-            if control.last_pulse_end != 0 && now < control.last_pulse_end + VIBRA_GAP_NS {
-                return Err(Error::Busy);
-            }
-            let started = controls::vibra_start(arbiter, a as u8, b as u32).map_err(ctl_failure)?;
-            // The kernel owns the whole pulse: wait here, then stop whatever happened, inside this call.
-            let end = crate::time::now_ns() + b * 1_000_000;
-            while crate::time::now_ns() < end {
-                core::hint::spin_loop();
-            }
-            let report = controls::vibra_stop(arbiter);
-            control.last_pulse_end = crate::time::now_ns();
-            let r = report.map_err(ctl_failure)?;
-            Ok(r.status as u64 | (r.enable as u64) << 8 | (r.play as u64) << 16
-                | (started.status as u64) << 24 | (started.enable as u64) << 32 | (started.play as u64) << 40)
-        }
-        _ => Err(Error::InvalidArgs),
-    };
+    let result = controls::serve(&mut **arbiter, profile, request).map_err(ctl_failure);
     if let Err(Error::TimedOut) = result {
         service.state = State::Faulted;
     }

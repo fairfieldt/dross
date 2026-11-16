@@ -1,0 +1,25 @@
+[package]
+name = "qcom-wland"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "The phones' Wi-Fi owner: WCN3990's copy engines, the station, wifi/control and the OETH link to netd"
+
+[dependencies]
+dross-rt = { path = "../rt", default-features = false }
+dross-abi = { path = "../../abi" }
+oscar-wifi-control = { path = "../wifi-control" }
+oscar-ethernet = { path = "../../unix/ethernet" }
+wcn3990 = { path = "../../../driver/wcn3990" }
+qcom-ipc = { path = "../../../driver/qcom-ipc" }
+wifi-supplicant = { path = "../../../driver/supplicant" }
+
+[features]
+native = ["dross-rt/runtime", "oscar-wifi-control/native"]
+
+[[bin]]
+name = "qcom-wland"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false

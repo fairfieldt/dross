@@ -20,7 +20,7 @@ const CONNECT_MS: u64 = 10_000;
 /// The block protocol's requests (user/fsd/README.md) and ufsd's own.
 const INFO: u8 = 0;
 const READ: u8 = 1;
-pub const NV_BACKING: u8 = crate::service::NV_BACKING;
+pub const NV_IMAGES: u8 = crate::service::NV_IMAGES;
 
 fn connect(view: Handle, name: &str, protocol: u32) -> Result<Handle, Error> {
     let give_up = sys::after_ms(CONNECT_MS);
@@ -131,15 +131,15 @@ impl BlockClient {
         }
         Err(-5)
     }
-    /// The modem's NV snapshot sealed as RMTFS backing (phone.rs): the handle, or ufsd's status.
-    pub fn nv_backing(&mut self) -> Result<Handle, i64> {
-        sys::channel_write(self.channel, &[NV_BACKING], &[]).map_err(|_| -5i64)?;
+    /// The modem's NV snapshot as four images (modemst1, modemst2, fsg, fsc; phone.rs): the handles, or ufsd's status.
+    pub fn nv_images(&mut self) -> Result<[Handle; 4], i64> {
+        sys::channel_write(self.channel, &[NV_IMAGES], &[]).map_err(|_| -5i64)?;
         let mut reply = [0u8; 8];
-        let mut handles = [Handle(0); 1];
+        let mut handles = [Handle(0); 4];
         let (n, nh) = sys::channel_read(self.channel, &mut reply, &mut handles, FOREVER).map_err(|_| -5i64)?;
         let status = if n == 8 { i64::from_le_bytes(reply) } else { -5 };
         match (status, nh) {
-            (0, 1) => Ok(handles[0]),
+            (0, 4) => Ok(handles),
             (status, _) => {
                 for &h in &handles[..nh] {
                     let _ = sys::close(h);

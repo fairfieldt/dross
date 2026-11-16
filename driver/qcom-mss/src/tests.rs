@@ -302,93 +302,6 @@ fn reset_uses_actual_stock_pdc_bit_and_minimum_settle() {
 }
 
 #[test]
-fn smp2p_wire_and_bounds_match_modem_edge() {
-    use crate::smp2p::*;
-    let mut b = outbound_image();
-    b[8..12].copy_from_slice(&1u32.to_le_bytes()); // remote1 -> APPS0
-    b[20..36].fill(0);
-    b[20..32].copy_from_slice(b"slave-kernel");
-    b[36..40].copy_from_slice(&6u32.to_le_bytes());
-    let s = Snapshot::parse(&b).unwrap().unwrap();
-    assert_eq!(s.slave_kernel, Some(6));
-    b[14..16].copy_from_slice(&17u16.to_le_bytes());
-    assert_eq!(Snapshot::parse(&b), Err(Error::Range));
-    b[14..16].copy_from_slice(&1u16.to_le_bytes());
-    b[20..36].fill(b'x');
-    assert_eq!(Snapshot::parse(&b), Err(Error::Format));
-    b[4] = 0;
-    assert_eq!(Snapshot::parse(&b), Ok(None));
-}
-
-#[test]
-fn stale_smp2p_ready_is_not_a_fresh_irq() {
-    use crate::smp2p::*;
-    let ready = Snapshot { features: 1, flags: 0, valid_entries: 1, slave_kernel: Some(6) };
-    let mut receiver = unsafe { Receiver::before_boot(7, Some(ready)) }.unwrap();
-    let e = receiver.observe(7, Some(ready), 0).unwrap();
-    assert!(!e.qualified);
-    assert_eq!(e.rising, 0);
-    receiver.observe(7, None, 0).unwrap(); // actual publication withdrawal observed
-    let e = receiver.observe(7, Some(ready), 0).unwrap();
-    assert!(e.qualified);
-    assert_eq!(e.rising, 6);
-    assert_eq!(e.events()[1], Some(Event::Ready));
-    assert_eq!(e.events()[2], Some(Event::Handover));
-    let reboot = Snapshot { flags: 1, ..ready };
-    let e = receiver.observe(7, Some(reboot), 0).unwrap();
-    assert!(e.restart);
-    assert_eq!(e.rising, 0);
-    assert_eq!(receiver.observe(7, Some(reboot), 0), Err(Error::Uncertain));
-}
-
-#[test]
-fn proven_absent_smp2p_baseline_and_ssr_ack_are_bounded() {
-    use crate::smp2p::*;
-    let ready = Snapshot { features: 1, flags: 1, valid_entries: 1, slave_kernel: Some(2) };
-    let mut receiver = unsafe { Receiver::before_boot(7, None) }.unwrap();
-    assert_eq!(receiver.observe(8, Some(ready), 0), Err(Error::Epoch));
-    let e = receiver.observe(7, Some(ready), 0x80).unwrap();
-    assert!(e.qualified);
-    assert_eq!(e.rising, 2);
-    assert_eq!(e.ack_flags, Some(0x82));
-    assert_eq!(receiver.observe(7, Some(ready), 0x82).unwrap().ack_flags, None);
-}
-
-#[test]
-fn volatile_smp2p_scopes_publish_version_last_and_never_write_remote() {
-    use crate::{
-        smp2p::*,
-        smp2p_volatile::{Local, Remote, State},
-    };
-    #[repr(align(4))]
-    struct Backing([u8; ITEM_BYTES]);
-    let mut bytes = Backing([0x5a; ITEM_BYTES]);
-    let pointer = bytes.0.as_mut_ptr();
-    let mut local = unsafe { Local::new(pointer, ITEM_BYTES, &bytes, 7) }.unwrap();
-    assert_eq!(local.publish_initial(), Ok(true));
-    assert_eq!(local.state(), State::Published);
-    let readback: Vec<u8> = (0..ITEM_BYTES).map(|i| unsafe { pointer.add(i).read_volatile() }).collect();
-    assert_eq!(readback, outbound_image());
-    assert_eq!(local.publish_initial(), Err(Error::State));
-    assert_eq!(local.negotiate_features(0), Ok(true));
-    assert_eq!(local.negotiate_features(0), Ok(false));
-    assert_eq!(local.acknowledge_restart(true), Ok(true));
-    assert_eq!(local.acknowledge_restart(true), Ok(false));
-    assert_eq!(unsafe { pointer.add(16).cast::<u32>().read_volatile() }, 2);
-    drop(local);
-    // Emulate remote firmware-owned allocation in ordinary host test memory.
-    bytes.0 = outbound_image();
-    bytes.0[8..12].copy_from_slice(&1u32.to_le_bytes());
-    bytes.0[20..36].fill(0);
-    bytes.0[20..32].copy_from_slice(b"slave-kernel");
-    bytes.0[36..40].copy_from_slice(&2u32.to_le_bytes());
-    let before = bytes.0;
-    let remote = unsafe { Remote::new(bytes.0.as_ptr(), ITEM_BYTES, &bytes, 7) }.unwrap();
-    assert_eq!(remote.snapshot().unwrap().unwrap().slave_kernel, Some(2));
-    assert_eq!(bytes.0, before);
-}
-
-#[test]
 fn prepared_epoch_skips_already_completed_reset_and_requires_real_auth_ready() {
     let f = Rc::new(RefCell::new(Fake::default()));
     f.borrow_mut().status = 1;
@@ -414,4 +327,6 @@ fn prepared_epoch_skips_already_completed_reset_and_requires_real_auth_ready() {
     s.signal(7, Event::Ready).unwrap();
     reach(&mut s, Phase::Running, &mut now);
     s.complete_running().unwrap();
+    // The owner then keeps the backend alone (the modem service's link and handoff).
+    assert!(s.into_backend().is_ok());
 }

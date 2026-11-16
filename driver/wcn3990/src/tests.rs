@@ -20,21 +20,6 @@ fn response(transaction: u16, id: u16) -> Vec<u8> {
     packet(&b.finish())
 }
 #[test]
-fn qrtr_padding_lengths_and_legacy_control_port() {
-    let bytes = packet(b"abc");
-    assert_eq!(bytes.len(), 36);
-    assert_eq!(Packet::parse(&bytes).unwrap().body, b"abc");
-    for n in 0..bytes.len() {
-        assert!(Packet::parse(&bytes[..n]).is_err());
-    }
-    let mut control = qrtr::lookup(LOCAL, 3).unwrap();
-    control[28..32].copy_from_slice(&0xffffu32.to_le_bytes());
-    assert_eq!(Packet::parse(&control).unwrap().destination.port, qrtr::CONTROL_PORT);
-    let mut extra = bytes;
-    extra.extend_from_slice(&[0; 4]);
-    assert_eq!(Packet::parse(&extra), Err(Error::Length));
-}
-#[test]
 fn qrtr_discovery_filters_service_version() {
     let mut body = vec![];
     for x in [4u32, 0x45, 0x101, 3, 0x123] {
@@ -58,18 +43,6 @@ fn qrtr_discovery_filters_service_version() {
     let p = Packet::parse(&resume).unwrap();
     assert_eq!(p.kind, 7);
     assert_eq!(&p.body[4..12], &[1, 0, 0, 0, 0, 0x40, 0, 0]);
-}
-#[test]
-fn qmi_rejects_truncated_duplicate_and_overlength_fields() {
-    let mut b = Builder::new(Kind::Response, 1, 0x24);
-    b.field(2, &[0; 4]).unwrap();
-    assert_eq!(b.field(2, &[0]), Err(Error::Duplicate));
-    let mut raw = b.finish();
-    raw.extend_from_slice(&[2, 0, 0]);
-    raw[5..7].copy_from_slice(&10u16.to_le_bytes());
-    assert_eq!(Message::parse(&raw), Err(Error::Duplicate));
-    raw[7..10].copy_from_slice(&[2, 255, 255]);
-    assert_eq!(Message::parse(&raw), Err(Error::Length));
 }
 #[test]
 fn source_bound_and_transaction_must_all_match() {
@@ -169,47 +142,6 @@ fn remote_error_is_not_success() {
     let raw = b.finish();
     assert_eq!(Message::parse(&raw).unwrap().status(), Err(Error::Remote { result: 1, error: 94 }));
 }
-
-#[test]
-fn fifo_rejects_remote_corruption_and_ownership_changes() {
-    use crate::fifo::{Fifo, Role, Shared};
-    let mut memory = vec![0u32; 18];
-    let region = unsafe { Shared::new(memory.as_mut_ptr().cast(), memory.len() * 4) }.unwrap();
-    let mut fifo = Fifo::new(region, 8, 64, 0, 4, Role::Transmit).unwrap();
-    assert_eq!(fifo.available().unwrap(), 48);
-    fifo.write(&[1; 48]).unwrap();
-    assert_eq!(fifo.available().unwrap(), 0);
-    assert_eq!(fifo.write(&[2; 8]), Err(Error::Busy));
-    fifo.read_notification().unwrap();
-    assert_eq!(memory[0], 56);
-    assert_eq!(fifo.read_notification(), Err(Error::Busy));
-    memory[1] = 64;
-    assert_eq!(fifo.available(), Err(Error::Range));
-    memory[1] = 0;
-    memory[0] = 0;
-    assert_eq!(fifo.available(), Err(Error::Uncertain));
-}
-#[test]
-fn fifo_rx_peek_wrap_does_not_advance_and_consume_is_bounded() {
-    use crate::fifo::{Fifo, Role, Shared};
-    let mut memory = vec![0u32; 18];
-    memory[0] = 8;
-    memory[1] = 56;
-    for n in 0..16 {
-        memory[n + 2] = (n as u32).to_le();
-    }
-    let region = unsafe { Shared::new(memory.as_mut_ptr().cast(), memory.len() * 4) }.unwrap();
-    let mut fifo = Fifo::new(region, 8, 64, 0, 4, Role::Receive).unwrap();
-    assert_eq!(fifo.available().unwrap(), 16);
-    let peek = fifo.peek(0, 16).unwrap();
-    let expected: Vec<_> = [14u32, 15, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
-    assert_eq!(peek, expected);
-    assert_eq!(memory[1], 56);
-    assert_eq!(fifo.consume(24), Err(Error::Length));
-    fifo.consume(16).unwrap();
-    assert_eq!(memory[1], 8);
-    assert_eq!(fifo.available().unwrap(), 0);
-}
 fn glink_control(command: u16, channel: u16, value: u32) -> Vec<u8> {
     crate::glink::Header { command, channel, value }.encode()
 }
@@ -233,44 +165,6 @@ fn glink_data(command: u16, intent: u32, chunk: &[u8], left: usize) -> Vec<u8> {
     b.extend_from_slice(chunk);
     b.resize((b.len() + 7) & !7, 0);
     b
-}
-#[test]
-fn glink_intents_are_reusable_only_after_matching_completion() {
-    use crate::glink::{Event, Header};
-    let mut ep = glink_opened();
-    assert_eq!(ep.send(b"packet"), Err(Error::Busy));
-    let mut intent = glink_control(5, 7, 1);
-    intent.extend_from_slice(&8192u32.to_le_bytes());
-    intent.extend_from_slice(&99u32.to_le_bytes());
-    ep.receive(&intent).unwrap();
-    assert!(ep.tx_drained());
-    let frames = ep.send(b"packet").unwrap();
-    assert!(!ep.tx_drained());
-    assert_eq!(Header::parse(&frames[0]).unwrap().value, 99);
-    assert_eq!(ep.send(b"packet"), Err(Error::Busy));
-    assert!(ep.receive(&glink_control(14, 8, 99)).is_err());
-    assert!(ep.receive(&glink_control(14, 7, 98)).is_err());
-    assert!(!ep.tx_drained());
-    ep.receive(&glink_control(14, 7, 99)).unwrap();
-    assert!(ep.tx_drained());
-    assert!(ep.receive(&glink_control(14, 7, 99)).is_err());
-    assert!(ep.send(b"packet").is_ok());
-    let done = ep.receive(&glink_data(9, 1, b"first", 4)).unwrap();
-    assert_eq!(done.event, Event::None);
-    assert!(ep.receive(&glink_data(12, 1, b"bad", 0)).is_err());
-    let packet = ep.receive(&glink_data(12, 1, b"last", 0)).unwrap();
-    assert_eq!(packet.event, Event::Packet(b"firstlast".to_vec()));
-    assert_eq!(Header::parse(&packet.transmit[0]).unwrap().command, 14);
-}
-#[test]
-fn glink_rejects_unbounded_count_and_unsolicited_intent_ack() {
-    let mut ep = glink_opened();
-    assert!(ep.receive(&glink_control(5, 7, u32::MAX)).is_err());
-    assert!(ep.receive(&glink_control(8, 7, 1)).is_err());
-    ep.request_intent(8192).unwrap();
-    assert_eq!(ep.request_intent(8192), Err(Error::Busy));
-    ep.receive(&glink_control(8, 7, 1)).unwrap();
-    assert!(ep.request_intent(8192).is_ok());
 }
 #[test]
 fn glink_qrtr_wlfw_discovery_and_request_round_trip() {
@@ -314,82 +208,6 @@ fn glink_qrtr_wlfw_discovery_and_request_round_trip() {
     assert_eq!(qmi.state(), State::Idle);
 }
 
-fn remote_fifo_write(memory: &mut [u32], frame: &[u8]) {
-    let length = (memory.len() - 2) * 4;
-    let head = memory[0] as usize;
-    assert_eq!(frame.len() & 7, 0);
-    let p = memory.as_mut_ptr().cast::<u8>();
-    for (n, b) in frame.iter().enumerate() {
-        unsafe {
-            p.add(8 + (head + n) % length).write_volatile(*b);
-        }
-    }
-    memory[0] = ((head + frame.len()) % length) as u32;
-}
-#[test]
-fn transport_fifo_backpressure_preserves_control_frames_and_indices() {
-    use crate::{
-        fifo::{Fifo, Role, Shared},
-        glink::{Event, State},
-        transport::Transport,
-    };
-    let mut tx = vec![0u32; 18];
-    let mut rx = vec![0u32; 66];
-    let tx_shared = unsafe { Shared::new(tx.as_mut_ptr().cast(), tx.len() * 4) }.unwrap();
-    let rx_shared = unsafe { Shared::new(rx.as_mut_ptr().cast(), rx.len() * 4) }.unwrap();
-    let tx_fifo = Fifo::new(tx_shared, 8, 64, 0, 4, Role::Transmit).unwrap();
-    let rx_fifo = Fifo::new(rx_shared, 8, 256, 0, 4, Role::Receive).unwrap();
-    let mut transport = Transport::new(tx_fifo, rx_fifo, 1).unwrap();
-    let mut kicks = 0;
-    let mut kick = || {
-        kicks += 1;
-        Ok(())
-    };
-    transport.begin().unwrap();
-    assert_eq!(transport.poll(&mut kick).unwrap(), None);
-    tx[1] = tx[0];
-    remote_fifo_write(&mut rx, &glink_control(1, 1, 1));
-    transport.poll(&mut kick).unwrap();
-    tx[1] = tx[0];
-    let mut open = glink_control(2, 7, 7);
-    open.extend_from_slice(b"IPCRTR\0");
-    open.resize(16, 0);
-    remote_fifo_write(&mut rx, &open);
-    transport.poll(&mut kick).unwrap();
-    tx[1] = tx[0];
-    remote_fifo_write(&mut rx, &glink_control(4, 1, 0));
-    assert_eq!(transport.poll(&mut kick).unwrap(), Some(Event::Opened));
-    assert_eq!(transport.state(), State::Open);
-    // Three intent advertisements fit; READ_NOTIF uses its dedicated reserve.
-    let published_head = tx[0];
-    assert_ne!(published_head, tx[1]);
-    tx[1] = published_head;
-    assert_eq!(transport.poll(&mut kick).unwrap(), None);
-    assert_eq!((tx[0] as usize + 64 - published_head as usize) % 64, 32, "remaining two advertisements only");
-    assert_eq!(rx[1], rx[0]);
-    assert!(kicks >= 8);
-}
-#[test]
-fn transport_keeps_partial_data_command_unconsumed() {
-    use crate::{
-        fifo::{Fifo, Role, Shared},
-        transport::Transport,
-    };
-    let mut tx = vec![0u32; 66];
-    let mut rx = vec![0u32; 66];
-    let tx_shared = unsafe { Shared::new(tx.as_mut_ptr().cast(), tx.len() * 4) }.unwrap();
-    let rx_shared = unsafe { Shared::new(rx.as_mut_ptr().cast(), rx.len() * 4) }.unwrap();
-    let mut transport = Transport::new(
-        Fifo::new(tx_shared, 8, 256, 0, 4, Role::Transmit).unwrap(),
-        Fifo::new(rx_shared, 8, 256, 0, 4, Role::Receive).unwrap(),
-        1,
-    )
-    .unwrap();
-    remote_fifo_write(&mut rx, &glink_control(9, 7, 1));
-    assert_eq!(transport.poll(&mut || Ok(())).unwrap(), None);
-    assert_eq!(rx[1], 0);
-}
-
 #[test]
 fn ce_ownership_survives_deadline_and_rejects_unpublished_completion() {
     use crate::ce::SourceRing;
@@ -424,51 +242,4 @@ fn ce_receive_does_not_trust_early_index_or_foreign_address() {
     assert_eq!(ce::completed_receive(&descriptor, 0x1234000, 32), Err(Error::Range));
     assert!(ce::transmit(1 << 35, 1024, 0).is_err());
     assert!(ce::transmit(0x1000, 1024, 0x1000).is_err());
-}
-
-/// Item 421, the modem's crash text, is in the partition all hosts share.
-#[test]
-fn global_partition_holds_host_any_items_beside_pair_partition() {
-    use crate::smem::{Item, Partition, Smem};
-    let mut b = vec![0u8; 0x10000];
-    let w32 = |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
-    let w16 = |b: &mut Vec<u8>, at: usize, v: u16| b[at..at + 2].copy_from_slice(&v.to_le_bytes());
-    w32(&mut b, 192, 1);
-    w32(&mut b, 64 + 7 * 4, 12 << 16);
-    let toc = b.len() - 4096;
-    b[toc..toc + 4].copy_from_slice(b"$TOC");
-    w32(&mut b, toc + 4, 1);
-    w32(&mut b, toc + 8, 2);
-    for (n, (offset, size, h0, h1)) in [(0x1000, 0x1000, 0, 1), (0x4000, 0x2000, 0xfffe, 0xfffe)].into_iter().enumerate() {
-        let e = toc + 32 + n * 48;
-        w32(&mut b, e, offset);
-        w32(&mut b, e + 4, size);
-        w16(&mut b, e + 12, h0);
-        w16(&mut b, e + 14, h1);
-        w32(&mut b, e + 16, 64);
-    }
-    let p = 0x4000;
-    b[p..p + 4].copy_from_slice(b"$PRT");
-    w16(&mut b, p + 4, 0xfffe);
-    w16(&mut b, p + 6, 0xfffe);
-    w32(&mut b, p + 8, 0x2000);
-    w32(&mut b, p + 12, 0x40);
-    w32(&mut b, p + 16, 0x2000);
-    w16(&mut b, p + 32, 0xa5a5);
-    w16(&mut b, p + 34, 421);
-    w32(&mut b, p + 36, 16);
-    w16(&mut b, p + 40, 5);
-    b[p + 48..p + 59].copy_from_slice(b"mss: fatal\0");
-    let header = [0..208, toc..b.len()];
-    let smem = Smem::parse_sparse(&b, &header).unwrap();
-    let global = Partition { offset: 0x4000, size: 0x2000, host0: 0xfffe, host1: 0xfffe, cacheline: 64 };
-    assert_eq!(smem.global_geometry().unwrap(), Some(global));
-    assert_eq!(smem.partition_geometry(1).unwrap().unwrap().offset, 0x1000);
-    assert_eq!(smem.partition_geometry(5).unwrap(), Some(global));
-    let valid = [0..208, 0x4000..0x6000, toc..b.len()];
-    let item = global.item_sparse(&b, &valid, 421).unwrap().unwrap();
-    assert_eq!(item, Item { offset: p + 48, size: 11, cached: false });
-    assert_eq!(&b[item.offset..item.offset + item.size], b"mss: fatal\0");
-    assert_eq!(global.item_sparse(&b, &header, 421), Err(Error::Missing));
-    assert_eq!(global.item_ids_sparse(&b, &valid).unwrap(), vec![(421, false)]);
 }

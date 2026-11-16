@@ -34,9 +34,11 @@ class Capacities(unittest.TestCase):
         # vibration/control rule did that from 6d33a07f6 until init learned the kind (results/phone-kernel-drivers/
         # usb-fallback-20261115).
         self.assertEqual(checker.check('broker @a=view/a %rules/a=location/control:location,files:files\n'), [])
+        self.assertEqual(checker.check('broker @a=view/a %rules/a=vibration/control:vibration,files:files\n'), [])
         errors = ' '.join(checker.check('broker @a=view/a %rules/a=thing/control:thing\n'))
         self.assertIn("init knows no kind 'thing'", errors)
         self.assertIn('location', errors)
+        self.assertIn('vibration', errors)
 
     def test_broker_seed_limits(self):
         lim = checker.limits()

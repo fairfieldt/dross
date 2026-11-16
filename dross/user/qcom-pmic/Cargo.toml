@@ -1,0 +1,12 @@
+[package]
+name = "qcom-pmic"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "qcom_spmi's control sequences over a PmicControl grant: the bus a PMIC driver process uses"
+
+[workspace]
+
+[dependencies]
+dross-rt = { path = "../rt" }
+qcom-spmi = { path = "../../../driver/qcom-spmi" }

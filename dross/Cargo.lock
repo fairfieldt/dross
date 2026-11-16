@@ -648,6 +648,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "modemd"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-location-control",
+ "qcom-ipc",
+ "qcom-loc",
+ "qcom-mdt",
+ "qcom-mss",
+ "qcom-rmtfs",
+ "wcn3990",
+]
+
+[[package]]
 name = "noto-sans-mono-bitmap"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -761,10 +776,8 @@ name = "phone-modemd"
 version = "0.1.0"
 dependencies = [
  "dross-rt",
- "oscar-location-control",
- "qcom-loc",
+ "modemd",
  "ufsd",
- "wcn3990",
 ]
 
 [[package]]
@@ -843,6 +856,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "qcom-ipc"
+version = "0.1.0"
+
+[[package]]
 name = "qcom-loc"
 version = "0.1.0"
 dependencies = [
@@ -857,6 +874,7 @@ version = "0.1.0"
 name = "qcom-mss"
 version = "0.1.0"
 dependencies = [
+ "qcom-ipc",
  "qcom-mdt",
  "sha2",
 ]
@@ -892,6 +910,19 @@ dependencies = [
  "dross-rt",
  "oscar-desktop",
  "qcom-geni",
+]
+
+[[package]]
+name = "qcom-wland"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-ethernet",
+ "oscar-wifi-control",
+ "qcom-ipc",
+ "wcn3990",
+ "wifi-supplicant",
 ]
 
 [[package]]
@@ -1313,7 +1344,15 @@ checksum = "442887c63f2c839b346c192d047a7c87e73d0689c9157b00b53dcc27dd5ea793"
 name = "wcn3990"
 version = "0.1.0"
 dependencies = [
+ "qcom-ipc",
  "sha2",
+]
+
+[[package]]
+name = "wifi-supplicant"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
 ]
 
 [[package]]

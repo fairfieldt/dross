@@ -431,13 +431,13 @@ def network_restart(work, accel):
 
 def location_restart(work, accel):
     """A broker client across a restart of its service (DRIVER-RESTART.md, "Clients reconnect"). location-check asks
-    location/control's status every 100 ms through its view, with the reconnecting client oscar-gps uses; phone-modemd
+    location/control's status every 100 ms through its view, with the reconnecting client oscar-gps uses; modemd
     (the fake backend, an init service here) is restarted under it. The client's channel dies with the old run: it
     must connect again through its view to the new run, which registers again on init's admin view, and not miss an
     answer."""
     root = tree(work)
     (root / 'test/restart.sh').write_text('''sleep 3
-/usr/bin/initctl restart phone-modemd && echo location-test: restarted
+/usr/bin/initctl restart modemd && echo location-test: restarted
 ''')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(root)], check=True,
@@ -446,12 +446,12 @@ def location_restart(work, accel):
             + VIRTIOD.format(extra='@disk=disk')
             + DISK_READY + served('native fsd @disk=block @root=service %writable=1')
             + 'broker @locadmin=admin/location @locview=view/check %rules/check=location/control:location\n'
-            'service phone-modemd @locadmin=services %backend=fake\n'
+            'service modemd @locadmin=services %backend=fake\n'
             'native location-check @locview=view %seconds=12\n'
             'check /bin/busybox 0 sh /disk/test/restart.sh\n'
             'check /bin/busybox 0 sleep 12\nreboot\n')
     guest = Guest(work, conf, disk=image, accel=accel,
-                  modules=[('serviced', NATIVE / 'serviced'), ('phone-modemd', NATIVE / 'phone-modemd'),
+                  modules=[('serviced', NATIVE / 'serviced'), ('modemd', NATIVE / 'modemd'),
                            ('location-check', NATIVE / 'location-check')])
     try:
         guest.finish(120)
@@ -1658,6 +1658,99 @@ def shell_mic(work, accel):
     print('ok the settings command: asked once, it lists the keys, sets one and refuses a value out of range', flush=True)
 
 
+def shell_wifi(work, accel):
+    """The `wifi` command (unix/probe/wifi.c, /dev/wifi), as desktop/tools/wifi-test-network.py drives it: the launcher
+    asks once and is allowed always; a WPA2 network is saved with its passphrase on standard input, joined and waited
+    for, and listed; the Wi-Fi owner (wifi-fake here, with the shared owner store) keeps it in fsd's private `wifi`
+    store, which the shell can't read. The passphrase appears in no output and in no log."""
+    socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
+    socket_path.unlink(missing_ok=True)
+    session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    home = work / 'disk-root'
+    (home / 'home').mkdir(parents=True)
+    (home / 'bin').mkdir()
+    command = home / 'bin/wifi'
+    subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/wifi.c'), '-o', str(command)],
+                   env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    command.chmod(0o755)
+    secret = 'correct horse 42'
+    runs = ['/disk/bin/wifi saved', f'echo "{secret}" | /disk/bin/wifi save Home', '/disk/bin/wifi join Home',
+            '/disk/bin/wifi wait 10', '/disk/bin/wifi saved', 'cat /disk/wifi/networks', 'echo short1 | /disk/bin/wifi save Cafe2']
+    (home / 'run.sh').write_text(''.join(
+        f'echo shellwifi: asking {n}\n{line} > /disk/out{n} 2>&1\necho shellwifi: {n} exit=$?\nsync\n'
+        for n, line in enumerate(runs, 1)) + 'echo shellwifi: all written\n')
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel wifiadmin\nchannel wifistore\nchannel disk\nchannel fsadmin\n'
+            'channel fsready\nchannel settings\nchannel settingsadmin\nchannel settingsview\nmount root /disk\n'
+            'broker @wifiadmin=admin/wifi @wifistore=view/wifi %rules/wifi=wifi:files @fsadmin=admin/files @services=view/desktop '
+            '%rules/desktop=wifi/control:wifi,files:files,desktop/settings:settings '
+            '@settingsadmin=admin/settings @settingsview=view/settingsd %rules/settingsd=settings:files,files:files\n'
+            + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
+                                   '%width=$display-width %height=$display-height %stride=$display-stride')
+            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home '
+            '%settings-root=/settings %wifi-root=/wifi\n'
+            'require fsready 60000 7265616479\n'
+            'native wifi-fake @wifiadmin=services @wifistore=store\n'
+            'service oscar-settingsd @settings=window @settingsadmin=admin @settingsview=services\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @settings=settings %app=none {session}\n'
+            f'native oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants {fonts}\n'
+            'start /bin/busybox sh /disk/run.sh\n'
+            'sleep 3000000\nreboot\n')
+    modules = [('serviced', NATIVE / 'serviced'), ('wifi-fake', NATIVE / 'wifi-fake'),
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-settingsd']],
+               *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
+    guest = Guest(work, conf, accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
+                  arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
+                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
+    # Only the first run is asked: Always Allow (the third button).
+    exits = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 1, 7: 2}
+    try:
+        guest.wait_for(b'wifi-fake: serving wifi/control', 90)
+        for run in range(1, len(runs) + 1):
+            guest.wait_for(f'shellwifi: asking {run}'.encode(), 60)
+            if run == 1:
+                # The prompt's window, opened and drawn.
+                time.sleep(4)
+                for key in ['tab', 'tab', 'tab', 'spc']:
+                    monitor_command(socket_path, f'sendkey {key}')
+                    time.sleep(.3)
+                guest.wait_for(b'asked for wifi: Always', 30)
+            if run == 3:
+                guest.wait_for(b'wifi-fake: saved networks written', 30)
+            guest.wait_for(f'shellwifi: {run} exit={exits[run]}'.encode(), 30)
+            print(f'ok run {run}: {runs[run - 1].replace(secret, "PASSPHRASE")}', flush=True)
+        guest.wait_for(b'shellwifi: all written', 30)
+        time.sleep(1)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
+        socket_path.unlink(missing_ok=True)
+    tools = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    replay = subprocess.run([str(tools / 'e2fsck'), '-fy', str(image)], capture_output=True, text=True)
+    if replay.returncode not in (0, 1):
+        raise RuntimeError(f'the disk does not check clean after its journal:\n{replay.stdout[-2000:]}')
+    def cat(path):
+        return subprocess.run([str(tools / 'debugfs'), '-R', f'cat {path}', str(image)], capture_output=True, text=True).stdout
+    outputs = {n: cat(f'/out{n}') for n in range(1, len(runs) + 1)}
+    if any(secret in text for text in outputs.values()) or secret.encode() in guest.output:
+        raise RuntimeError('the passphrase appears in an output or the log')
+    if outputs[2] != 'saved Home\n' or 'connected to Home' not in outputs[3] or 'connected to Home' not in outputs[4]:
+        raise RuntimeError(f'save, join and wait said {outputs[2]!r}, {outputs[3]!r}, {outputs[4]!r}')
+    if not re.search(r'^Home +WPA2$', outputs[5], re.M) or not outputs[6].startswith('cat:'):
+        raise RuntimeError(f'saved said {outputs[5]!r}; reading the store from the shell said {outputs[6]!r}')
+    if '8 to 63 characters' not in outputs[7]:
+        raise RuntimeError(f'a short passphrase said {outputs[7]!r}')
+    stored = cat('/wifi/networks')
+    if stored != f'dross-wifi-networks 1\nwpa2 {b"Home".hex()} {secret.encode().hex()}\n':
+        raise RuntimeError(f'the private store holds {len(stored)} bytes, not the saved network')
+    if cat('/settings/permissions') != 'shell wifi allow\n':
+        raise RuntimeError(f'settingsd\'s permissions hold: {cat("/settings/permissions")!r}')
+    print('ok the wifi command: asked once, saves a network into the private store, joins it and lists it; the '
+          'passphrase is in no output or log', flush=True)
+
+
 def shell_open(work, accel):
     """The shell's `open APP` (desktop/oscar/open.sh): unixd's /dev/open/APP asks the launcher on `unix-grants`, and the
     launcher starts the app in the session as a click would. `open notepad` starts Notepad and exits 0; an app not in
@@ -2414,7 +2507,7 @@ def main():
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'disk-check': disk_check, 'lwext4-check': lwext4_check, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
-             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
+             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-wifi': shell_wifi, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
              'seat-restart': seat_restart}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 

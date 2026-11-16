@@ -27,7 +27,12 @@ SaveNetwork and ForgetNetwork need the management connection. Saving a network
 whose SSID is already saved replaces it (unless it is the joined one). A list
 entry is ProfileId u64, security u8, SSID length u8, reserved 6 zero bytes,
 SSID[32]; no reply ever carries a passphrase. The Wi-Fi owner keeps saved
-networks in its private store on the device (`store.rs`).
+networks in fsd's private `wifi` store on the device (`store.rs` is the file,
+`owner.rs` reads and writes it and picks the next network to join; every owner
+uses it). Networks are saved through this protocol only: from Settings, or
+from a shell with the `wifi` command (`unix/probe/wifi.c`, `/dev/wifi`, which
+asks the user once). No image carries a network. Tests save theirs with
+`desktop/tools/wifi-test-network.py`, from `~/.config/dross/wifi-test-networks.conf`.
 
 Services offer this protocol through the broker as `wifi/control`; a client
 gets it with a rule `wifi/control:wifi`. `client.rs` is a blocking client,
@@ -53,7 +58,7 @@ are retained; secrets have no Debug/Clone and are erased on retirement. There is
 no secret-read operation. Profiles initially express open or WPA2 personal CCMP;
 this does not assert that a particular radio/firmware supports either.
 
-Description is 12 bytes: backend u8 (RTL8822CE=1, Apple brcmfmac=2), readiness
+Description is 12 bytes: backend u8 (RTL8822CE=1, Apple brcmfmac=2, Qualcomm WCN3990=3), readiness
 u8 (Unavailable=0, Ready=1, Uncertain=2), reserved u16=0, actual operations u32
 (scan=1, join=2, disconnect=4, set-radio=8), actual security u32 (open=1,
 WPA2-personal-CCMP=2). These are admitted backend observations, never a list of

@@ -152,6 +152,88 @@ fn clone_segments(segments: &[Segment]) -> Result<Vec<Segment>> {
     Ok(out)
 }
 impl Model {
+    /// For a handoff, idle only: the open handles, each client port's transaction history and the images.
+    pub fn save(&self, w: &mut wcn3990::save::Writer) -> Result<()> {
+        if self.phase != Phase::Idle {
+            return Err(Error::Busy);
+        }
+        w.u32(self.node).u32(self.geometry.base()).u64(self.serial).u64(self.writes);
+        w.u32(self.callers.len() as u32);
+        for c in &self.callers {
+            w.u32(c.token.id).u64(c.token.generation).u8(c.token.path.index() as u8).bool(c.live);
+        }
+        w.u32(self.clients.len() as u32);
+        for c in &self.clients {
+            w.u32(c.port).bytes(&c.seen).u64(c.used);
+            w.option(c.last.as_ref(), |w, l| {
+                w.u16(l.transaction).bytes(&l.request).bytes(&l.response).u8(l.replies);
+                w.option(l.dependency, |w, t| {
+                    w.u32(t.id).u64(t.generation).u8(t.path.index() as u8);
+                });
+                w.u32(l.reads.len() as u32);
+                for seg in &l.reads {
+                    w.u64(seg.offset as u64).bytes(&seg.bytes);
+                }
+            });
+        }
+        self.images.save(w);
+        Ok(())
+    }
+    pub fn load(r: &mut wcn3990::save::Reader<'_>) -> Result<Self> {
+        let m = |_| Error::Malformed;
+        let path = |v: u8| Path::ALL.get(v as usize).copied().ok_or(Error::Malformed);
+        let node = r.u32().map_err(m)?;
+        let geometry = Geometry::new(u64::from(r.u32().map_err(m)?))?;
+        let (serial, writes) = (r.u64().map_err(m)?, r.u64().map_err(m)?);
+        let mut callers = Vec::new();
+        for _ in 0..r.count(CALLERS).map_err(m)? {
+            let token = Token { id: r.u32().map_err(m)?, generation: r.u64().map_err(m)?, path: path(r.u8().map_err(m)?)? };
+            callers.push(Caller { token, live: r.bool().map_err(m)? });
+        }
+        let mut clients = Vec::new();
+        for _ in 0..r.count(CLIENTS).map_err(m)? {
+            let port = r.u32().map_err(m)?;
+            let seen = r.bytes().map_err(m)?;
+            if seen.len() != SEEN_BYTES {
+                return Err(Error::Malformed);
+            }
+            let used = r.u64().map_err(m)?;
+            let last = r
+                .option(|r| {
+                    let transaction = r.u16()?;
+                    let request = r.bytes()?.to_vec();
+                    let response = r.bytes()?.to_vec();
+                    let replies = r.u8()?;
+                    let dependency = r.option(|r| Ok((r.u32()?, r.u64()?, r.u8()?)))?;
+                    let mut reads = Vec::new();
+                    for _ in 0..r.count(64)? {
+                        reads.push((r.usize()?, r.bytes()?.to_vec()));
+                    }
+                    Ok((transaction, request, response, replies, dependency, reads))
+                })
+                .map_err(m)?;
+            let last = match last {
+                None => None,
+                Some((transaction, request, response, replies, dependency, reads)) => Some(Last {
+                    transaction,
+                    request,
+                    response,
+                    replies,
+                    dependency: match dependency {
+                        Some((id, generation, p)) => Some(Token { id, generation, path: path(p)? }),
+                        None => None,
+                    },
+                    reads: reads.into_iter().map(|(offset, bytes)| Segment { offset, bytes }).collect(),
+                }),
+            };
+            clients.push(Client { port, seen: seen.to_vec(), last, used });
+        }
+        let images = Images::load(r)?;
+        let identity = NEXT_MODEL
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Bounds)?;
+        Ok(Self { identity, node, geometry, images, callers, phase: Phase::Idle, serial, clients, writes, refused_alloc: None })
+    }
     /// Admits `peer`'s node. Later requests may come from any valid port on it.
     pub fn new(peer: Address, geometry: Geometry, images: Images) -> Result<Self> {
         Self::port(peer.node, peer)?;

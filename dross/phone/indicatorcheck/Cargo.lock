@@ -37,7 +37,21 @@ name = "phone-indicatorcheck"
 version = "0.1.0"
 dependencies = [
  "dross-rt",
+ "qcom-pmic",
+ "qcom-spmi",
 ]
+
+[[package]]
+name = "qcom-pmic"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "qcom-spmi",
+]
+
+[[package]]
+name = "qcom-spmi"
+version = "0.1.0"
 
 [[package]]
 name = "scopeguard"

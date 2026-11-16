@@ -11,7 +11,8 @@ use core::{
 };
 #[path = "rsn_keys.rs"]
 mod keys;
-#[path = "rsn_os.rs"]
+// The OS adapter hostap calls, shared with the Wi-Fi supplicant crate (driver/supplicant).
+#[path = "../../supplicant/src/os.rs"]
 mod os;
 const MAX_EVENTS: usize = 32;
 const MAX_TIMERS: usize = 32;
