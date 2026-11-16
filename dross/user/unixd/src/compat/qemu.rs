@@ -206,18 +206,6 @@ pub fn reset(reason: &str, restart: u64) -> ! {
         }
     }
     crate::linux::unix::vfs::unmount_all();
-    if channel != 0 {
-        // The disks are unmounted: init stops the services that shut a disk's controller down (`%end-stop`, nvmed's
-        // flush and NVMe shutdown) and answers once they have, or their stop bounds have passed.
-        let channel = dross_rt::Handle(channel);
-        let mut reply = [0u8; 8];
-        let stopped = dross_rt::sys::channel_write(channel, b"down", &[]).is_ok()
-            && dross_rt::sys::channel_read(channel, &mut reply, &mut [], dross_rt::sys::after_ms(65_000)) == Ok((8, 0))
-            && i64::from_le_bytes(reply) == 0;
-        if !stopped {
-            crate::println!("{reason}: a disk controller did not stop cleanly before the reset");
-        }
-    }
     if let Some(h) = crate::mem::system_handle() {
         // As Linux, a reason the machine can't carry still restarts it, as usual.
         if let Err(error) = dross_rt::sys::system_reset(h, restart) {
