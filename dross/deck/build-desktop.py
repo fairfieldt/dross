@@ -614,7 +614,7 @@ def main(profile="deck"):
         run(['cargo', 'build', '-p', 'deck-park', '--features', 'native', '--release',
              '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '-p', 'deck-watchdog', '-p', 'dross-unixd', '-p', 'fsd',
-         '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
+         '-p', 'powerd', '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
     if args.sd_data:
         run(['cargo', 'build', '--manifest-path', ROOT / 'user/sdhcid/Cargo.toml', '--features', 'native',
              '--bin', 'sdhcid', '--release', '--target', 'x86_64-unknown-none', '--target-dir', OUT / 'sd-cargo'],
@@ -865,6 +865,9 @@ def stage_mac(args, mesa, target):
     gpu = desktop / 'target/gpu-musl/bin'
     native = desktop / 'target/x86_64-unknown-none/release'
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'fsd', 'unixd', 'serviced']}
+    # The desktop's session end and restart (desktop/oscar/platforms/indite.toml).
+    if is_desktop(args):
+        files['powerd'] = (binaries / 'powerd').read_bytes()
     files.update({'dross.elf': (binaries / 'dross').read_bytes(),
                   'gpud': (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/gpud').read_bytes(),
                   'ethd': (OUT / 'driver-cargo/x86_64-unknown-linux-musl/release/ethd').read_bytes(),

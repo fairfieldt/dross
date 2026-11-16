@@ -116,13 +116,48 @@ impl Backend for Native {
     }
 }
 
+/// Where no platform owner restarts or powers off the machine (x86 today; its ACPI owner is to come), the kernel
+/// does, through a System grant (`system-reset`): the same calls unixd's reboot made before powerd. They return only
+/// if refused.
+pub struct Kernel {
+    system: Handle,
+}
+impl Backend for Kernel {
+    fn now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn call(&mut self, action: Action, _request: Request) -> Result<Reply, Error> {
+        receipt(format_args!("powerd: {action:?} through the kernel"));
+        match action {
+            Action::Restart => sys::system_reset(self.system, dross_rt::abi::restart::NORMAL).and(Err(Error::NoResources)),
+            Action::PowerOff => sys::system_power_off(self.system),
+        }
+    }
+}
+/// The platform backend a Service asks.
+enum Platform {
+    Native(Native),
+    Kernel(Kernel),
+}
+impl Backend for Platform {
+    fn now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn call(&mut self, action: Action, request: Request) -> Result<Reply, Error> {
+        match self {
+            Self::Native(native) => native.call(action, request),
+            Self::Kernel(kernel) => kernel.call(action, request),
+        }
+    }
+}
+
 /// How long init has, from powerd ending the session, to finish it and ask for the platform action.
 pub const SESSION_END_NS: u64 = 60_000_000_000;
 pub struct Service {
     control: Option<Handle>,
     /// `system/initctl`: init's control thread, for `initctl reset`.
     forced: Option<Handle>,
-    backend: Native,
+    backend: Platform,
     engine: Engine,
     chosen: Option<Action>,
     /// When powerd stops waiting for init and acts itself.
@@ -131,13 +166,20 @@ pub struct Service {
 impl Service {
     /// At least one of `control` (the session end's) and `forced` (`initctl reset`'s) is given.
     pub fn new(control: Option<Handle>, forced: Option<Handle>, smc: Handle) -> Result<Self, Error> {
+        Self::with(control, forced, Platform::Native(Native::new(smc)?))
+    }
+    /// The same, with the kernel restarting or powering off (`system`: a System grant).
+    pub fn with_kernel(control: Option<Handle>, forced: Option<Handle>, system: Handle) -> Result<Self, Error> {
+        Self::with(control, forced, Platform::Kernel(Kernel { system }))
+    }
+    fn with(control: Option<Handle>, forced: Option<Handle>, backend: Platform) -> Result<Self, Error> {
         if control.is_none() && forced.is_none() {
             return Err(Error::InvalidArgs);
         }
         for channel in control.iter().chain(forced.iter()) {
             check_channel(*channel)?;
         }
-        Ok(Self { control, forced, backend: Native::new(smc)?, engine: Engine::new(), chosen: None, overdue: None })
+        Ok(Self { control, forced, backend, engine: Engine::new(), chosen: None, overdue: None })
     }
     /// The user's choice as powerd ends the session; it replaces init's configured action (not a forced one), and
     /// starts the SESSION_END_NS bound.
