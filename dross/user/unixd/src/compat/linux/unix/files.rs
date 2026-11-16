@@ -51,6 +51,9 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
     if path == "/dev/settings" {
         return fs::granted(p, "settings", flags);
     }
+    if path == "/dev/wifi" {
+        return fs::granted(p, "wifi", flags);
+    }
     // init's control, for root only: the open file is a connection to init's control thread.
     if path == "/dev/initctl" {
         return fs::initctl(p, flags);
@@ -106,6 +109,9 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
             return Err(EISDIR);
         }
         vfs::check(p, &node, 5)?;
+        // A mount point whose server has never answered: EAGAIN at once, as its listing would be (a reader such as
+        // busybox's ls takes a failed readdir for the end of the directory, and would show it empty).
+        node.mount_answered()?;
         return Ok(File::new(
             Kind::Dir(String::from(resolved.trim_start_matches('/'))),
             flags & !0x80000,
@@ -365,7 +371,8 @@ fn flock(p: &Arc<Process>, fd: i32, operation: u64) -> R {
 
 /// `msync(2)`: with MS_SYNC, what the range maps is on the disk when this returns. Otherwise the server writes it back
 /// within seconds, and read(2) sees it already. A mapping's memory, as the kernel hands it back, doesn't say which file
-/// it holds, so this syncs every mount; on one, fsd's sync of a file is already a sync of everything mapped.
+/// it holds, so this syncs every mount; on one, fsd's sync of a file is already a sync of everything mapped. A mapping
+/// whose pager has gone (a crashed run of fsd) fails with EIO.
 fn msync(p: &Process, addr: u64, len: u64, flags: u64) -> R {
     const MS_ASYNC: u64 = 1;
     const MS_INVALIDATE: u64 = 2;
@@ -382,11 +389,18 @@ fn msync(p: &Process, addr: u64, len: u64, flags: u64) -> R {
         .ok_or(ENOMEM)?
         & !4095;
     let mut at = addr;
-    let mut shared = false;
+    let (mut shared, mut gone) = (false, false);
     while at < end {
-        let (_, _, mapping, rest) = p.aspace.lookup_mapping(at).ok_or(ENOMEM)?;
+        let (memory, _, mapping, rest) = p.aspace.lookup_mapping(at).ok_or(ENOMEM)?;
         at = at.saturating_add(rest.max(4096));
-        shared |= mapping & crate::paging::FORK_SHARED != 0;
+        let mapped_shared = mapping & crate::paging::FORK_SHARED != 0;
+        shared |= mapped_shared;
+        // A file's memory from a run of fsd that crashed: stores in it since that run's last write-back are lost, and
+        // later ones go nowhere. The program must map the file again (user/fsd/README.md, "Restarting").
+        gone |= mapped_shared && memory.pager_gone();
+    }
+    if gone {
+        return Err(EIO);
     }
     if shared && flags & MS_SYNC != 0 {
         vfs::sync_mounts()?;

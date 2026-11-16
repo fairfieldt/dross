@@ -44,8 +44,8 @@ pub enum Reach {
     Gpu,
     /// It may start Linux programs of its own, through a helper the launcher gives it.
     Linux,
-    /// Its own playback stream from the shared audio service, passed as `audio`, and its own view of the service's
-    /// factory as `audio-view`, through which it opens another when the service restarts (audiod::playback).
+    /// Its own view of the playback service, as `audio-view`: the broker's, so it outlives the launcher and the
+    /// service's restarts; the program opens its streams through it (audiod::playback).
     Audio,
     /// The location service's control, as `location`: start, stop and state of the receiver, never a position.
     Location,
@@ -59,11 +59,17 @@ pub enum Reach {
     Settings,
     /// The shared read-only files (oscar-resourced), as `resources`: the fonts, the CA roots, Scrawl's word list.
     Resources,
+    /// It may ask the user for one file to open or save, as `picker` (oscar_file_chooser): the launcher shows the
+    /// user's files and gives it only the file chosen.
+    Picker,
+    /// A test program (the catalog's [tests], tools/ship.py --test): `open` starts it, and it isn't in the list the
+    /// user sees.
+    Test,
 }
 
 /// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
 /// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `audio`, `microphone`, `location`, `camera`, `bluetooth`,
-/// `wifi`, `settings`, `resources`, `folder:NAME`, any together, or `-` for nothing. `folder:NAME` is one folder at the root of the user's files, made if missing,
+/// `wifi`, `settings`, `resources`, `picker`, `test`, `folder:NAME`, any together, or `-` for nothing. `folder:NAME` is one folder at the root of the user's files, made if missing,
 /// passed alone as `files`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
@@ -116,6 +122,8 @@ fn reach(word: &str) -> Option<(Vec<Reach>, Option<String>)> {
             "wifi" => Reach::Wifi,
             "settings" => Reach::Settings,
             "resources" => Reach::Resources,
+            "picker" => Reach::Picker,
+            "test" => Reach::Test,
             _ => return None,
         };
         if reach.contains(&one) {
@@ -160,6 +168,7 @@ impl Permission {
             Reach::Microphone => m::permission_microphone(command),
             Reach::Bluetooth => m::permission_bluetooth(command),
             Reach::Settings => m::permission_settings(command),
+            Reach::Wifi => m::permission_wifi(command),
             _ => return None,
         };
         let root = ui.root();

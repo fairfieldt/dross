@@ -257,8 +257,8 @@ DRIVER-RESTART.md is the contract. Every platform must meet all of it.
      `instance`, and never replays a request whose outcome it didn't learn.
    - Proven so far: netd across a NIC restart, fsd across a block-provider restart, oscar-gps across a location
      restart, touch-seat's keys, windowd across a seat writer's restart, and audio stream clients through
-     `audiod::playback` and the launcher's `audio-view` (DRIVER-RESTART.md §4; `aarch64/test-virtio.py`
-     `network-restart`, `location-restart`, `seat-restart`, `audio-restart`).
+     `audiod::playback` and their broker `audio-view`, across provider and launcher restarts (DRIVER-RESTART.md §4;
+     `aarch64/test-virtio.py` `network-restart`, `location-restart`, `seat-restart`, `audio-restart`).
    - Still to do: gpud and Mesa (report device lost).
 5. **Honest exceptions are the same everywhere.** The session roots cannot restart. The driver carrying the only
    link drops the SSH session that restarted it. Firmware one-shots restart only by handing over the session: the
@@ -459,8 +459,8 @@ User-space reorganisation on the phones:
   - `modemd` serves location and later CELL;
   - `boot-slots` marks the slot good.
 - **dwc3d** stops installing the UFS domain itself and stops running ufsd's checks (`user/dwc3d/src/native.rs:4-10`).
-- **Every phone driver becomes a `service` line.** oscar-phone-status's battery reading moves into powerd's PMI8998
-  adapter (`desktop/touch-seat/src/status.rs:1`).
+- **Every phone driver becomes a `service` line.** The battery reading is powerd's PMI8998 adapter
+  (`user/powerd/src/qcom.rs`), and the shared tray shows it; oscar-phone-status is gone.
 - **GPU.** Ship the GPU as a platform `[gpu]` group, as `hallow.toml:11-17` does. `phone.toml` has none today, and the
   shell image says "No GPU" (`phone/shell_image.py:294-295`).
 

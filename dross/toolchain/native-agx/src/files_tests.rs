@@ -33,6 +33,8 @@ struct Server {
     expire_after: Mutex<Option<Op>>,
     block: Mutex<Block>,
     changed: Condvar,
+    /// The owner's end of the connection is closed (it exited, or retired the realm and closed it).
+    closed: std::sync::atomic::AtomicBool,
 }
 impl Server {
     fn create(&self, kind: Kind, vm: u32) -> u32 {
@@ -95,6 +97,9 @@ impl Transport for Owner {
     }
     fn memory_size(&self, memory: &Memory) -> Result<u64> {
         Ok(memory.bytes)
+    }
+    fn peer_closed(&self) -> bool {
+        self.0.closed.load(Ordering::SeqCst)
     }
     fn exchange(&self, packet: &Encoded, deadline: u64) -> Result<Received<Memory>> {
         assert!(deadline > self.clock());
@@ -744,4 +749,61 @@ fn a_destroy_slower_than_one_rpc_margin_still_closes_inside_the_close_window() {
     vm(&files, fd);
     *server.slow.lock().unwrap() = Some((Op::VmDestroy, CLOSE_NS + 1));
     assert_eq!(close(&files, fd), Err(Error::NO_DEVICE));
+}
+
+#[test]
+fn a_lost_file_closes_once_its_owner_has_gone_and_an_owner_answers_again() {
+    // #2056: vkQuake destroyed its lost VkDevice after an agxd restart, and the close parked its main thread.
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    vm(&files, fd);
+    *server.fail.lock().unwrap() = Some((Op::GetTime, Error::NO_DEVICE));
+    assert_eq!(call(&files, fd, Request::GetTime), Err(Error::NO_DEVICE));
+    server.closed.store(true, Ordering::SeqCst);
+    let restarted = Arc::new(Server::default());
+    let factory = restarted.clone();
+    files.lock().unwrap().set_reconnect(Box::new(move || Connection::admit(Owner(factory.clone()))));
+    let lost = files.lock().unwrap().close(fd).unwrap().unwrap();
+    assert_eq!(lost.finish_close(), Err(Error::NO_DEVICE));
+    assert!(lost.owner_gone());
+    // An owner answers through the factory, and the anchor is now its connection.
+    assert_eq!(files.lock().unwrap().reach_owner(), Ok(true));
+    assert_eq!(restarted.count(Op::Hello), 1);
+    lost.abandon();
+    assert_eq!(lost.state.lock().unwrap().phase, Phase::Closed);
+    assert!(lost.state.lock().unwrap().resources.is_empty());
+    // Nothing was sent to either owner for it, and the program goes on with the new one.
+    assert_eq!(server.count(Op::VmDestroy), 0);
+    assert_eq!(restarted.count(Op::VmDestroy), 0);
+    let fresh = files.lock().unwrap().open(anchor).unwrap();
+    assert_eq!(call(&files, fresh, Request::GetTime), Ok(Reply::Time(19)));
+    // A live anchor is reached without another connection.
+    assert_eq!(files.lock().unwrap().reach_owner(), Ok(true));
+    assert_eq!(restarted.count(Op::Hello), 1);
+}
+
+#[test]
+fn a_lost_file_whose_owner_is_still_there_is_not_known_retired() {
+    // A reply that never came, or a malformed one, with the owner's end open: the realm may still run.
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    vm(&files, fd);
+    *server.fail.lock().unwrap() = Some((Op::GetTime, Error::NO_DEVICE));
+    assert_eq!(call(&files, fd, Request::GetTime), Err(Error::NO_DEVICE));
+    let lost = files.lock().unwrap().close(fd).unwrap().unwrap();
+    assert_eq!(lost.finish_close(), Err(Error::NO_DEVICE));
+    assert!(!lost.owner_gone());
+}
+
+#[test]
+fn without_a_factory_no_owner_is_reached_and_a_failed_reconnect_is_an_error() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    *server.fail.lock().unwrap() = Some((Op::GetTime, Error::NO_DEVICE));
+    assert_eq!(call(&files, fd, Request::GetTime), Err(Error::NO_DEVICE));
+    server.closed.store(true, Ordering::SeqCst);
+    assert_eq!(files.lock().unwrap().reach_owner(), Ok(false));
+    // The next run isn't up yet: the caller tries again, and parks once its bound has passed.
+    files.lock().unwrap().set_reconnect(Box::new(|| Err(Error::NO_DEVICE)));
+    assert_eq!(files.lock().unwrap().reach_owner(), Err(Error::NO_DEVICE));
 }

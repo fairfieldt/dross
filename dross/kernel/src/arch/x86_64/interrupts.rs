@@ -152,6 +152,9 @@ impl crate::trap::UserFrame for Frame {
     fn syscall_args(&self) -> [u64; 6] {
         [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
     }
+    fn user_pc_sp(&self) -> (u64, u64) {
+        (self.rip, self.rsp)
+    }
     fn set_native_result(&mut self, status: u64, value: u64) {
         self.rax = status;
         self.rdx = value;
@@ -203,6 +206,14 @@ fn stray(vector: u8) {
     apic::eoi();
 }
 
+/// Whether an NMI came from the platform: system control port B (0x61) bit 7 (SERR: a memory or PCI error) or bit 6
+/// (IOCHK). Neither is set for an NMI sent from outside on purpose (QEMU's monitor `nmi`).
+fn nmi_has_reason() -> bool {
+    // SAFETY: reading port B has no side effects.
+    let b: u8 = unsafe { x86_64::instructions::port::Port::new(0x61).read() };
+    b & 0xc0 != 0
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn isr_dispatch(f: &mut Frame) {
     let from_user = f.cs & 3 != 0;
@@ -216,8 +227,21 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
         // the line is queued, not printed: printing waits for the console, which another CPU may hold for tens of ms.
         2 if from_user => {
             #[cfg(feature = "audit-test")]
-            let _ = AUDIT_NMI.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
+            let audit = AUDIT_NMI.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_ok();
+            #[cfg(not(feature = "audit-test"))]
+            let audit = false;
             crate::log_ring::queued_kernel_line(format_args!("cpu{}: NMI in user mode at {:#x}", cpu::index(), f.rip));
+            // One from outside with no hardware reason (not the audit's): an idle CPU logs the blocked threads.
+            if !audit && !nmi_has_reason() {
+                sched::DUMP_REQUESTED.store(true, core::sync::atomic::Ordering::Release);
+            }
+            return;
+        }
+        // From outside, landing in the kernel, with no hardware reason (QEMU's monitor `nmi` on a machine that stopped
+        // making progress): an idle CPU logs the blocked threads. Nothing else here, and no thread switch after it: GS
+        // may still be the user's, and this is the NMI stack. A memory, PCI or I/O check error stays fatal.
+        2 if !nmi_has_reason() => {
+            sched::DUMP_REQUESTED.store(true, core::sync::atomic::Ordering::Release);
             return;
         }
         18 => machine_check(f),

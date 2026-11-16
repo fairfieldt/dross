@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Polled keys and alert slider (plan buttons-vibration-led.md stage 3). Reads only: PMIC reads of the power key
-//! (PON 0x0810), PM8998 GPIO5/6 levels and four TLMM pin pages through read-only mappings; no PMIC or pin write.
+//! (PON 0x0810), PM8998 GPIO5/6 levels and four TLMM pin pages; no PMIC or pin write.
 //! Mode `unattended`: one bounded wait with no press. Mode `keys`: a person presses volume down, volume up and
 //! power (each under 2 s, up to 15 s per prompt). Mode `slider`: the person moves the slider to top, middle and
 //! bottom (15 s per prompt). Each wait steps the kernel's KeyWait guard, which is the only thing allowed to feed
 //! the watchdog, and ends at its own deadline.
-//! Modes `irq-quiet`, `irq-keys` and `irq-slider` are the same checks with the key and pin interrupts armed: the
-//! kernel counts edges per source, and the polled events are compared with them. Always exits 0 so the image reboots.
+//! Modes `irq-quiet`, `irq-keys` and `irq-slider` are the same checks with the key and pin interrupts armed and their
+//! edges counted here: the PMIC keys' with `qcom_spmi::controls` over the key interrupt grant (the kernel checks every
+//! register against the grant), the pins' with `qcom_tlmm` on this program's pin pages. The polled events are
+//! compared with them. Always exits 0 so the image reboots.
 #![no_std]
 #![no_main]
 use core::fmt::Write;
-use dross_rt::{Error, Handle, abi::{pmic, pmic::control as ctl, vm}, bootstrap::Bootstrap, sys};
+use dross_rt::{Error, Handle, abi::{io, pmic, vm}, bootstrap::Bootstrap, sys};
+use qcom_pmic::Control;
+use qcom_spmi::controls::{self, IrqCounts};
 use qcom_buttons::{Edge, Key, Keys, Position, Raw, decode_slider};
 dross_rt::main!(run);
 
@@ -40,13 +44,36 @@ const SLIDER_WAIT_MS: u32 = 15000;
 const POLL_MS: u64 = 10;
 const STEP_EVERY_MS: u32 = 100;
 
-/// Interrupt custody: the control resource, one notification, the two bound interrupts.
+/// A mapped pin page.
+struct Pin(u64);
+impl qcom_tlmm::PinPage for Pin {
+    fn read(&mut self, register: u64) -> u32 {
+        io::device_fence();
+        // SAFETY: a device mapping of the whole page, kept until exit; the registers are 32-bit words inside it.
+        let value = unsafe { core::ptr::read_volatile((self.0 + register) as *const u32) };
+        io::device_fence();
+        value
+    }
+    fn write(&mut self, register: u64, value: u32) {
+        // SAFETY: as in `read`.
+        unsafe { core::ptr::write_volatile((self.0 + register) as *mut u32, value) };
+        io::device_fence();
+    }
+}
+
+/// Interrupt custody: the key interrupt grant with the PMIC sources' counts, one notification, the two bound
+/// interrupts, and the four pins (sources 3 to 6) with their edge counts and the summary interrupts none of them
+/// explained.
 struct Irq {
-    control: Handle,
+    control: Control,
+    counts: IrqCounts,
     notify: Handle,
     bound: [Handle; 2],
     wakes: [u32; 2],
     masked: [bool; 2],
+    pins: [Pin; 4],
+    pin_edges: [u32; 4],
+    pin_strays: u32,
 }
 struct Hw {
     irq: Option<Irq>,
@@ -111,8 +138,22 @@ impl Hw {
                 continue;
             }
             irq.wakes[which] += 1;
-            let r = sys::pmic_control(irq.control, ctl::IRQ_SERVICE, which as u64, 0).unwrap_or(1 << 31);
-            if r & (1 << 31) != 0 {
+            let unexplained = if which == 0 {
+                controls::irq_service(&mut irq.control, [true; 3], &mut irq.counts).stray
+            } else {
+                let mut serviced = 0;
+                for (pin, edges) in irq.pins.iter_mut().zip(irq.pin_edges.iter_mut()) {
+                    if qcom_tlmm::service(pin) {
+                        *edges += 1;
+                        serviced += 1;
+                    }
+                }
+                if serviced == 0 {
+                    irq.pin_strays += 1;
+                }
+                serviced == 0
+            };
+            if unexplained {
                 // Unexplained: leave the line masked and fall back to polling, as the plan says.
                 irq.masked[which] = true;
             } else {
@@ -245,7 +286,7 @@ fn run(handle: Handle) -> i32 {
             name[n] = b'0' + d;
             n += 1;
         }
-        match boot.handle(core::str::from_utf8(&name[..n]).unwrap_or("")).map(|h| sys::vm_map(h, 0, 4096, 0, vm::READ)) {
+        match boot.handle(core::str::from_utf8(&name[..n]).unwrap_or("")).map(|h| sys::vm_map(h, 0, 4096, 0, vm::READ | vm::WRITE)) {
             Some(Ok(at)) => pages[i] = at,
             _ => {
                 out!("buttons: gpio{pin} page unavailable");
@@ -259,7 +300,7 @@ fn run(handle: Handle) -> i32 {
     let irq_mode = mode.starts_with("irq-");
     let mode = if irq_mode { &mode[4..] } else { mode };
     if irq_mode {
-        hw.irq = irq_setup(&boot);
+        hw.irq = irq_setup(&boot, &pages);
         if hw.irq.is_none() {
             hw.failed = true;
         }
@@ -359,19 +400,33 @@ const SOURCE_NAMES: [&str; 7] = ["power", "voldown", "volup", "g24", "g52", "g12
 
 /// Bind both interrupts to one notification, then arm the three PMIC sources and four pins. None of it is left
 /// armed on an error.
-fn irq_setup(boot: &Bootstrap) -> Option<Irq> {
-    let control = boot.handle("resource/qcom-keys-irq-control")?;
+fn irq_setup(boot: &Bootstrap, pages: &[u64; 4]) -> Option<Irq> {
+    let mut control = Control(boot.handle("resource/qcom-keys-irq-control")?);
     let (spmi, tlmm) = (boot.handle("resource/qcom-spmi-irq")?, boot.handle("resource/qcom-tlmm-irq")?);
     let notify = sys::notify_create().ok()?;
     let b0 = sys::irq_bind(spmi, 513, notify, 1, 0).map_err(|e| out!("ERR bind 513 {e:?}")).ok()?;
     let b1 = sys::irq_bind(tlmm, 240, notify, 2, 0).map_err(|e| out!("ERR bind 240 {e:?}")).ok()?;
-    let irq = Irq { control, notify, bound: [b0, b1], wakes: [0; 2], masked: [false; 2] };
-    for src in 0..7u64 {
-        if let Err(e) = sys::pmic_control(control, ctl::IRQ_ARM, src, 0) {
-            let last = sys::pmic(boot.handle("resource/qcom-pmic-pon-read")?, pmic::LAST_FAILURE_OP, 0, 0).unwrap_or(0);
-            out!("ERR arm {} {e:?} k{} s{:x}", SOURCE_NAMES[src as usize], last >> 32, last as u32);
+    for src in 0..3 {
+        if let Err(e) = controls::irq_arm(&mut control, src) {
+            out!("ERR arm {} {e:?}", SOURCE_NAMES[src]);
             for undo in 0..src {
-                let _ = sys::pmic_control(control, ctl::IRQ_DISARM, undo, 0);
+                let _ = controls::irq_disarm(&mut control, undo);
+            }
+            return None;
+        }
+    }
+    let mut irq = Irq {
+        control, counts: IrqCounts::default(), notify, bound: [b0, b1], wakes: [0; 2], masked: [false; 2],
+        pins: core::array::from_fn(|i| Pin(pages[i])), pin_edges: [0; 4], pin_strays: 0,
+    };
+    for i in 0..4 {
+        if let Err(e) = qcom_tlmm::arm(&mut irq.pins[i]) {
+            out!("ERR arm {} {e:?}", SOURCE_NAMES[3 + i]);
+            for src in 0..3 {
+                let _ = controls::irq_disarm(&mut irq.control, src);
+            }
+            for pin in irq.pins.iter_mut().take(i) {
+                let _ = qcom_tlmm::disarm(pin);
             }
             return None;
         }
@@ -387,19 +442,24 @@ fn irq_finish(hw: &mut Hw, run: &Run) -> Option<bool> {
     for _ in 0..3 {
         hw.pause();
     }
-    let irq = hw.irq.take()?;
+    let mut irq = hw.irq.take()?;
     let mut ok = true;
     let mut edges = [0u32; 7];
-    for src in 0..7u64 {
-        edges[src as usize] = sys::pmic_control(irq.control, ctl::IRQ_COUNT, src, 0).unwrap_or(u64::MAX) as u32;
-    }
-    for src in 0..7u64 {
-        if sys::pmic_control(irq.control, ctl::IRQ_DISARM, src, 0).is_err() {
-            out!("ERR disarm {}", SOURCE_NAMES[src as usize]);
+    edges[..3].copy_from_slice(&irq.counts.edges);
+    edges[3..].copy_from_slice(&irq.pin_edges);
+    for src in 0..3 {
+        if controls::irq_disarm(&mut irq.control, src).is_err() {
+            out!("ERR disarm {}", SOURCE_NAMES[src]);
             ok = false;
         }
     }
-    let strays = [0u64, 1].map(|w| sys::pmic_control(irq.control, ctl::IRQ_STRAY, w, 0).unwrap_or(u64::MAX));
+    for i in 0..4 {
+        if qcom_tlmm::disarm(&mut irq.pins[i]).is_err() {
+            out!("ERR disarm {}", SOURCE_NAMES[3 + i]);
+            ok = false;
+        }
+    }
+    let strays = [irq.counts.stray as u64, irq.pin_strays as u64];
     // Polled events per source: debounced presses and releases for the keys, raw level changes for the pins.
     let polled: [u32; 7] = [
         run.keys.presses[0] + run.keys.releases[0],

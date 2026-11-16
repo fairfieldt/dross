@@ -100,6 +100,11 @@ pub struct SystemMemoryInfo {
     pub reclaim_pending: bool,
 }
 /// Supervisor-only global counters. Fields are sequential samples, not an atomic snapshot.
+/// The kernel logs every thread that isn't running: its system call and where it waits (System READ).
+pub fn system_threads(system: Handle) -> Result<()> {
+    syscall(n::SYSTEM_THREADS, [system.0 as u64, 0, 0, 0, 0, 0]).map(|_| ())
+}
+
 pub fn system_memory_info(system: Handle) -> Result<SystemMemoryInfo> {
     let mut values = [0u64; 5];
     syscall(n::SYSTEM_MEMORY_INFO, [system.0 as u64, values.as_mut_ptr() as u64, 0, 0, 0, 0])?;
@@ -438,47 +443,12 @@ pub fn gpu_gx_control(lease:Handle)->Result<()>{
     syscall(n::GPU_GX_CONTROL,[lease.0 as u64,0,0,0,0,0]).map(|_|())
 }
 
-/// Start the board's one fixed MSS firmware session under this process's held
-/// profile3 power lease. No transport handle, epoch or physical address returns.
-pub fn mss_start(authority: Handle, immutable_mba: Handle, immutable_bundle: Handle) -> Result<()> {
-    syscall(n::MSS_START,[authority.0 as u64,immutable_mba.0 as u64,immutable_bundle.0 as u64,0,0,0]).map(|_|())
-}
 
-/// Discover WLFW through this process's actual retained modem session.
-/// No caller packet, node, epoch, address or deadline is accepted.
-pub fn wlfw_discover(authority:Handle,wlan:Handle,backing:Handle,board:Handle)->Result<Handle>{
-    syscall(n::WLFW_DISCOVER,[authority.0 as u64,wlan.0 as u64,backing.0 as u64,board.0 as u64,0,0]).map(|h|Handle(h as u32))
-}
-/// WLAN start-up after mission mode on a ready WLFW session; returns the WMI ready status.
-pub fn wlan_start(session:Handle)->Result<u64>{
-    syscall(n::WLAN_START,[session.0 as u64,0,0,0,0,0])
-}
-/// As wlan_start, with the read-only network key boot module (SSID + PMK) for
-/// the WPA2 handshake after association.
-pub fn wlan_start_with_key(session:Handle,key:Handle)->Result<u64>{
-    syscall(n::WLAN_START,[session.0 as u64,1,key.0 as u64,0,0,0])
-}
 /// Copy `length` bytes of `source` into a never-writable Memory, kept only if it is a
 /// pinned modem firmware file (abi MEM_SEAL_FIRMWARE). `authority` is the modem-start
-/// authority MSS_START takes.
+/// authority (`resource/qcom-mss-start`).
 pub fn mem_seal_firmware(authority: Handle, source: Handle, length: u64) -> Result<Handle> {
     syscall(n::MEM_SEAL_FIRMWARE, [authority.0 as u64, source.0 as u64, length, 0, 0, 0]).map(|h| Handle(h as u32))
-}
-/// One bounded modem serve step on a WLFW session: datagrams delivered to ports.
-pub fn modem_serve(session: Handle, bound_ns: u64) -> Result<u64> {
-    syscall(n::MODEM_SERVE, [session.0 as u64, bound_ns, 0, 0, 0, 0])
-}
-/// A local port on the WLFW session's router, bound to an announced service.
-pub fn qrtr_open(session: Handle, service: u32) -> Result<u32> {
-    syscall(n::QRTR_OPEN, [session.0 as u64, service as u64, 0, 0, 0, 0]).map(|p| p as u32)
-}
-/// Queue the first `length` bytes of `request` as one datagram from `port`.
-pub fn qrtr_send(session: Handle, port: u32, request: Handle, length: usize) -> Result<u64> {
-    syscall(n::QRTR_SEND, [session.0 as u64, port as u64, request.0 as u64, length as u64, 0, 0])
-}
-/// The oldest datagram for `port`, written at offset 0 of `out` (4096 bytes or more); 0 when none.
-pub fn qrtr_recv(session: Handle, port: u32, out: Handle) -> Result<usize> {
-    syscall(n::QRTR_RECV, [session.0 as u64, port as u64, out.0 as u64, 0, 0, 0]).map(|n| n as usize)
 }
 /// One fixed readonly CMDDB/APPS-ADSP SMEM metadata copy. No hardware mapping,
 /// power/PAS, shared-memory write, payload or caller-selected range returns.
@@ -490,6 +460,15 @@ pub fn pmic(authority: Handle, op: u64, a: u64, b: u64) -> Result<u64> {
     syscall(n::PMIC, [authority.0 as u64, op, a, b, 0, 0])
 }
 /// One named PMIC or pin control operation (`dross_abi::pmic::control`) on a `PmicControl` resource.
+/// One `SECURE_FIRMWARE` operation (`dross_abi::secure_firmware`) on a SecureFirmware resource (OPEN) or a session.
+/// Operations that hand out a handle return it as the value.
+pub fn secure_firmware(handle: Handle, op: u64, a: u64, b: u64, c: u64, d: u64) -> Result<u64> {
+    syscall(n::SECURE_FIRMWARE, [handle.0 as u64, op, a, b, c, d])
+}
+/// One `QCOM_IPC` operation (`dross_abi::secure_firmware::ipc`) on a QcomIpc resource.
+pub fn qcom_ipc(authority: Handle, op: u64, a: u64) -> Result<u64> {
+    syscall(n::QCOM_IPC, [authority.0 as u64, op, a, 0, 0, 0])
+}
 pub fn pmic_control(authority: Handle, op: u64, a: u64, b: u64) -> Result<u64> {
     syscall(n::PMIC_CONTROL, [authority.0 as u64, op, a, b, 0, 0])
 }
@@ -550,15 +529,6 @@ pub fn uart_counters(lease: Handle) -> Result<u64> {
     syscall(n::UART_RECV, [lease.0 as u64, 0, 0, 0, 0, 0])
 }
 
-/// Bind a transferable one-shot publisher grant to this process's actual owners.
-pub fn rmtfs_publisher_bind(grant:Handle,lease:Handle,domain:Handle)->Result<Handle>{
-    syscall(n::RMTFS_PUBLISHER_BIND,[grant.0 as u64,lease.0 as u64,domain.0 as u64,0,0,0]).map(|h|Handle(h as u32))
-}
-/// Consume issuer/source views into opaque private backing. No transfer, mapping,
-/// payload output, media writes or per-CDB provenance is granted.
-pub fn rmtfs_backing_seal(issuer:Handle,images:[Handle;4])->Result<Handle>{
-    syscall(n::RMTFS_BACKING_SEAL,[issuer.0 as u64,images[0].0 as u64,images[1].0 as u64,images[2].0 as u64,images[3].0 as u64,0]).map(|h|Handle(h as u32))
-}
 
 /// Kernel-owned Normal-NC backing for shared device control structures. No cacheable fallback.
 pub fn dma_memory_nc_create(domain: Handle, bytes: u64) -> Result<Handle> {
@@ -607,6 +577,13 @@ pub fn system_reset(system: Handle, reason: u64) -> Result<()> {
 pub fn system_exit(system: Handle, code: u64) -> ! {
     let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, code, 0, 0, 0, 0]);
     exit(code as i64)
+}
+
+/// Powers the machine off, once the disks are finished: ACPI S5 on a PC; where the platform has no power-off of its
+/// own (or under the restart qualification build), the same end as `system_exit` with code 0.
+pub fn system_power_off(system: Handle) -> ! {
+    let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 2, 0, 0, 0]);
+    system_exit(system, 0)
 }
 
 /// Deadline `ms` milliseconds from now.
@@ -725,6 +702,10 @@ fn syscall(nr: u64, a: [u64; 6]) -> Result<u64> {
 /// Bind a device's wired interrupt capability to a notification.
 pub fn irq_bind(resource:Handle,source:u32,notification:Handle,bits:u64,cpu:u32)->Result<Handle> {
     syscall(n::IRQ_BIND,[resource.0 as u64,source as u64,notification.0 as u64,bits,cpu as u64,0]).map(|h|Handle(h as u32))
+}
+/// x86: GSI `source` (resource/gsi), signalling as `flags` says (dross_abi::irq::*; 0: as the firmware says).
+pub fn irq_bind_flags(resource:Handle,source:u32,notification:Handle,bits:u64,cpu:u32,flags:u64)->Result<Handle> {
+    syscall(n::IRQ_BIND,[resource.0 as u64,source as u64,notification.0 as u64,bits,cpu as u64,flags]).map(|h|Handle(h as u32))
 }
 pub fn irq_ack(irq:Handle)->Result<()> {syscall(n::IRQ_ACK,[irq.0 as u64,0,0,0,0,0]).map(|_|())}
 

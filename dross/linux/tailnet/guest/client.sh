@@ -19,6 +19,9 @@ $TS ip -4
 [ -f /etc/tailnet-tun ] && echo TAILNET-TUN $($TS status --json | grep '"TUN"') && cat /etc/resolv.conf
 sees() { $TS status 2>/dev/null | grep -q sbx-peer; }
 await sees && echo TAILNET-CLIENT-SEES-PEER
+# Under console stress this script's own lines go to a file until the stress ends, then to the console: in the meantime
+# the console's queue overflows and drops lines, and these are what the test reads.
+[ -f /etc/tailnet-stress ] && exec 3>&1 > /tmp/client.out 2>&1
 # With a TUN link, MagicDNS once a second through it, from now until the restart below, through all the transfers.
 if [ -f /etc/tailnet-tun ]; then
     sbx dnsloop 100.100.100.100:53 sbx-peer.sandbox.ts.net /tmp/dns-stop \
@@ -27,9 +30,24 @@ if [ -f /etc/tailnet-tun ]; then
     ln -sf /usr/local/bin/netbox /tmp/ping
     ( until [ -f /tmp/dns-stop ]; do
         /tmp/ping -c 1 -W 1 sbx-peer > /tmp/ping-out 2>&1
-        grep -q "bad address" /tmp/ping-out && echo "TAILNET-DNS-MISS libc lookup of sbx-peer failed"
+        grep -q "bad address" /tmp/ping-out && echo "TAILNET-DNS-MISS libc lookup of sbx-peer failed at $(cut -d' ' -f1 /proc/uptime) s"
         sleep 1
     done ) &
+    # Console stress: every 20 s, eight writers of 256 KiB of lines each (a program's whole burst allowance), far more
+    # than the serial console takes in that time, and a goroutine dump.
+    if [ -f /etc/tailnet-stress ]; then
+        # The console drops lines under the load, so the kernel log's copy keeps any crash for the end.
+        ( grep -a -E -A 80 ": panic:|fatal error:" /dev/kmsg > /tmp/kmsg-catch ) &
+        ( n=0; until [ -f /tmp/dns-stop ]; do
+            n=$((n + 1)); echo "TAILNET-STRESS burst $n at $(cut -d' ' -f1 /proc/uptime) s"
+            for w in 1 2 3 4 5 6 7 8; do
+                awk -v id=$n.$w 'BEGIN { for (i = 0; i < 2600; i++) print "TAILNET-STRESS " id " " i " console load: the quick brown fox jumps over the lazy dog 0123456789" }' >&3 &
+            done
+            $TS debug daemon-goroutines >&3 2>&1
+            i=0; while [ $i -lt 20 ] && [ ! -f /tmp/dns-stop ]; do sleep 1; i=$((i + 1)); done
+        done ) &
+        stress=$!
+    fi
 fi
 $TS status
 LIMIT=30 bounded $TS ping -c 5 --until-direct=false sbx-peer
@@ -81,6 +99,13 @@ sample() {
 sample A; sleep 20; sample B
 node > /var/lib/tailscale/test-node
 touch /tmp/dns-stop; sleep 3
+if [ -n "${stress:-}" ]; then
+    # The stress ends, the console works off what it queued, and this script's lines go to it.
+    i=0; while kill -0 $stress 2>/dev/null && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
+    sleep 60
+    exec 1>&3 2>&3; cat /tmp/client.out
+    sed 's/^/TAILNET-KMSG /' /tmp/kmsg-catch | head -400
+fi
 kill -9 $(cat /run/tailscale/tailscaled.pid)
 sleep 1
 TRIES=60 await running && [ "$(node)" = "$(cat /var/lib/tailscale/test-node)" ] && echo "TAILNET-RESTART same node, running" || echo "TAILNET FAIL after a restart"

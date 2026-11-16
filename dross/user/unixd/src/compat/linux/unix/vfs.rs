@@ -287,8 +287,22 @@ impl Node {
             ctime: info.ctime,
         };
     }
+    /// For a mount's own root: whether its server has answered yet, waiting a moment (EAGAIN if not: it may not have
+    /// started). Anything else is answered: Ok.
+    pub fn mount_answered(&self) -> Result<(), Errno> {
+        match &self.remote {
+            Some(r) if r.path.lock().as_str() == "/" => r.mount.answered(),
+            _ => Ok(()),
+        }
+    }
     pub fn refresh(&self) -> Result<(), Errno> {
         let Some(r) = &self.remote else { return Ok(()) };
+        // A mount's own root keeps the details it was mounted with: a stat of a mount point, as `ls /` and a login
+        // do, must not wait on the mount's server, which may be stuck (#296: apple-ans hung serving /system, and SSH
+        // logins with it). Looking inside the mount still asks the server, and only its callers wait.
+        if r.path.lock().as_str() == "/" {
+            return Ok(());
+        }
         // Read before asking: a change finishing during the question is asked about again next time.
         let changes = r.mount.changes();
         if r.asked.load(Ordering::Acquire) == changes {
@@ -938,6 +952,12 @@ fn list(dir: &Arc<Node>, at: &str) -> Result<bool, Errno> {
     let removals = r.mount.removals();
     let path = r.path.lock().clone();
     let entries = r.mount.list(&path)?;
+    // Whether anything here changed during the question, asked before the tree's lock: `changes` may ask the server
+    // (`ask_native`), which lets the namespace go and waits for it again, and a thread holding the namespace may be
+    // spinning on the tree's lock meanwhile; held across it, the two wait on each other for good (x86 QEMU, 1 boot in
+    // 10-20 under load: every Linux path call stopped). The namespace is this thread's again here, so nothing Unix-side
+    // changes before the lock; a native change after it is caught by `listed_at` on the next lookup.
+    let current = r.mount.changes() == changes;
     let mut tree = TREE.lock();
     // The namespace was free while the server listed. A name removed or renamed meanwhile may be in the listing, and
     // the directory itself may have moved: then nothing is kept, and the lookup that asked lists it again.
@@ -949,7 +969,6 @@ fn list(dir: &Arc<Node>, at: &str) -> Result<bool, Errno> {
     }
     let prefix = if at == "/" { String::from("/") } else { alloc::format!("{at}/") };
     // Only if nothing here changed during the question, or a file created since would look removed; next time, if so.
-    let current = r.mount.changes() == changes;
     if again && current {
         let gone: Vec<String> = tree
             .nodes
@@ -1668,6 +1687,21 @@ pub fn rename(p: &Process, old: &str, new: &str) -> R {
 }
 /// Takes a name on `mount` and what is below it on the same mount out of the tree, for a listing of its directory to
 /// bring back: for when the tree may no longer say what the server holds there.
+/// A run of the file server behind `mount` went without handing over (fsd's RESET): its last writes and namespace
+/// changes since its last commit may be gone, so no name it served is known any more. Every name of the mount but its
+/// root leaves the tree, and the root is listed again from the new run. Kept, a name the dead run had renamed a file
+/// to would still resolve, to the inode the file now has under its old name, and renaming it there again would look
+/// done and send nothing (test-restart-vm.py `rename`).
+pub fn forget_mount(mount: &super::mount::Mount) {
+    let ours = |node: &Node| node.remote.as_ref().is_some_and(|r| core::ptr::eq(Arc::as_ptr(&r.mount), mount));
+    let mut tree = TREE.lock();
+    tree.nodes.retain(|_, node| !ours(node) || node.mount_root());
+    for node in tree.nodes.values().filter(|n| ours(n)) {
+        if let Some(r) = &node.remote {
+            r.listed.store(false, Ordering::Release);
+        }
+    }
+}
 fn forget_name(tree: &mut Tree, name: &str, mount: &Arc<super::mount::Mount>) {
     let below = alloc::format!("{name}/");
     let ours = |node: &Node| node.remote.as_ref().is_some_and(|r| Arc::ptr_eq(&r.mount, mount));

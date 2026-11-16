@@ -4,30 +4,38 @@ arch = "x86_64"
 # deck/build-desktop.py's --host-key is Dropbear's own.
 ssh-hostkey = "dropbear:/etc/dropbear/hostkey"
 
-# Two D700s: gpud on the first (02:00.0) for compute, on the second (06:00.0) for the display and the desktop.
+# Two D700s: gpud on the first (02:00.0) for compute, on the second (06:00.0) for the display and the desktop. The
+# second is a service (`initctl restart gpud1`): its clients get a factory init keeps, and connect again through it.
 [gpu]
-channels = ["channel scanout"]
+channels = ["channel scanout", "channel gpuready"]
 driver = ["native gpud serve 0000:02:00.0 {gpu0_clients} {gpu_grants}",
-          "native gpud serve 0000:06:00.0 @scanout=display {serve} {gpu1_clients} {gpu_grants}"]
+          "service gpud %service=gpud1 serve 0000:06:00.0 @scanout=display @gpuready=ready {serve} {gpu1_clients} {gpu_grants}"]
 channel = "channel gpu-{client}"
-serve = "@gpu-{client}=client"
-client = "@gpu-{client}=gpu"
+serve = "@gpu-{client}=factory"
+client = "@+gpu-{client}=gpu"
 vulkan-driver = "vulkan-radv"
 session = "@scanout=scanout %gpu-bus=6"
 launcher = "%gpu-backend=vulkan %gpu-bus=6"
 
 [base]
-channels = ["channel seat", "channel ethernet", "channel disk"]
-drivers = ["start ethd serve 0000:0c:00.0 @ethernet=ethernet",
-           "native usbd @seat=seat @disk=block %width=$display-width %height=$display-height"]
+channels = ["channel seat", "channel ethernet", "channel disk",
+            "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready"]
+# powerd ends the session from the launcher's Restart and Shut Down and from a shell's reboot and poweroff, as on hallow,
+# then the kernel restarts or powers off (`@resource/system=system-reset`; no ACPI owner yet). A session end that
+# doesn't finish in 60 s restarts anyway.
+drivers = ["service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl",
+           "require powerready 5000 7265616479",
+           "service ethd serve 0000:0c:00.0 @ethernet=ethernet",
+           "service usbd @seat=seat @disk=block %width=$display-width %height=$display-height"]
 session = "%offset=0"
 services = ["check busybox 0 cat /etc/dross-build.json"]
 netd = "%ip={ip} %prefix={prefix} %gateway={gateway}"
 # The volume keeps the source tree at its root; Tailscale's state was in var/lib/tailscale.
 fsd = "%source-root=/src %link=/.tailscale:/var/lib/tailscale"
 # gpud brings the second GPU's display up before the session takes it.
-late = ["sleep 3000"]
-launcher = "%LD_LIBRARY_PATH=/usr/lib:/lib %LD_PRELOAD=/usr/lib/libgpud_drm.so %VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json %source-path=/disk/src %webb3={webb3}"
+late = ["wait gpuready 45000"]
+end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
+launcher = "@powermenu=power-menu %LD_LIBRARY_PATH=/usr/lib:/lib %LD_PRELOAD=/usr/lib/libgpud_drm.so %VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json %source-path=/disk/src %webb3={webb3}"
 
 # trashcan on the second GPU's compute, answering on the network ({trashcan}: its line).
 [features.trashcan]

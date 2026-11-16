@@ -9,6 +9,14 @@ pub const EIO: i64 = -5;
 pub const EINVAL: i64 = -22;
 pub const EROFS: i64 = -30;
 
+/// Whether a provider's first client may use the controller's own window. Only when it is the sole client: the
+/// controller's window is also the staging for every other client's copy, and a client may read and write its window
+/// whenever it has nothing outstanding, so a shared one can be overwritten under it by another client's transfer
+/// (hallow, 2026-11-15: boot-update read /system's bytes as DROSSBOOT's, and fsd could write DROSSBOOT's to /system).
+pub fn shares_controller_window(clients: usize) -> bool {
+    clients == 1
+}
+
 /// What one client may reach.
 pub struct View {
     pub writable: bool,
@@ -16,6 +24,9 @@ pub struct View {
     pub range: Option<Range>,
     /// The last failure, for the log.
     pub last_error: Option<Error>,
+    /// The last command that took a second or more, for the log: what it was, its blocks, its milliseconds. Every
+    /// program using the disk waited on it (fsd waits on one request at a time).
+    pub slow: Option<(&'static str, u32, u64)>,
 }
 
 impl View {
@@ -57,6 +68,16 @@ impl<H: Hw> Disk<'_, H> {
     }
 }
 
+impl<H: Hw> Disk<'_, H> {
+    /// A command that keeps fsd, and every program using the disk, waiting a second or more says so.
+    fn slow(&mut self, what: &'static str, blocks: u32, started: u64) {
+        let took = dross_rt::sys::clock().saturating_sub(started) / 1_000_000;
+        if took >= 1000 {
+            self.view.slow = Some((what, blocks, took));
+        }
+    }
+}
+
 impl<H: Hw> Device for Disk<'_, H> {
     fn geometry(&mut self) -> Result<Geometry, i64> {
         let blocks = self.view.range.map_or(self.controller.identity.blocks, |range| range.blocks);
@@ -64,7 +85,9 @@ impl<H: Hw> Device for Disk<'_, H> {
     }
     fn read(&mut self, lba: u64, window: &mut [u8]) -> i64 {
         let (Some(first), Some(count)) = (self.first(), self.blocks(window.len())) else { return EINVAL };
+        let started = dross_rt::sys::clock();
         let result = self.controller.read(first + lba, count);
+        self.slow("read", count, started);
         if result.is_ok() && self.own(window) {
             // SAFETY: the controller's window is at least this long (`blocks`), and it has finished writing it.
             let data = unsafe { core::slice::from_raw_parts(self.controller.window().cpu, window.len()) };
@@ -81,7 +104,9 @@ impl<H: Hw> Device for Disk<'_, H> {
             // SAFETY: as in `read`; no command is using the controller's window between requests.
             unsafe { core::ptr::copy_nonoverlapping(window.as_ptr(), self.controller.window().cpu, window.len()) };
         }
+        let started = dross_rt::sys::clock();
         let result = self.controller.write(first + lba, count);
+        self.slow("write", count, started);
         self.status(result)
     }
     fn flush(&mut self) -> i64 {
@@ -89,7 +114,9 @@ impl<H: Hw> Device for Disk<'_, H> {
         if !self.view.writable {
             return 0;
         }
+        let started = dross_rt::sys::clock();
         let result = self.controller.flush();
+        self.slow("flush", 0, started);
         self.status(result)
     }
 }

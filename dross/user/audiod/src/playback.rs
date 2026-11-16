@@ -3,13 +3,16 @@
 //!
 //! A `stream` endpoint is made by the provider's run, so it dies with that run: the program sees `PeerClosed`, or,
 //! when a run hands its endpoints to the next one, the next run may not know the stream and refuses its writes
-//! (`NotFound`). `Playback` then drops the old stream and asks for a new one on the endpoint it opens streams with
-//! (an init-wired `factory`, or the launcher's `audio-view`, which the launcher serves from its own factory). The
-//! request waits there for the provider's next run; meanwhile each write looks for the answer without waiting (but
-//! for `QUICK_WAIT` right after asking, which covers a quick restart) and returns its frames as `Wrote::Dropped`:
-//! the program hears a gap and goes on writing. An unanswered request is asked again, within
-//! `reconnect::Policy`'s bound. Only when the bound has passed, or there is nothing to open streams with, does a
-//! write fail. A call waits at most `WRITE_WAIT` and a little for a write's answer, or `QUICK_WAIT` for an open's.
+//! (`NotFound`). `Playback` then drops the old stream and asks for a new one on its factory: a connection to the
+//! `audio` service (audiod::factory) made through the program's `audio-view`, the view of that service alone the
+//! launcher has the broker make for it. The factory connection ends with the provider's run too; the program then
+//! connects through its view again, which the broker answers UNAVAILABLE until the next run has registered. The
+//! view is the broker's, so it outlives the launcher's runs as well as the provider's. Meanwhile each write looks
+//! for the answer without waiting (but for `QUICK_WAIT` right after asking, which covers a quick restart) and
+//! returns its frames as `Wrote::Dropped`: the program hears a gap and goes on writing. An unanswered request is
+//! asked again, within `reconnect::Policy`'s bound. Only when the bound has passed, or the view itself has gone,
+//! does a write fail. A call waits at most `WRITE_WAIT` and a little for a write's answer, `QUICK_WAIT` for an
+//! open's, and `CONNECT_WAIT` for the broker to answer a connection (at once, but for a provider slow to take it).
 //!
 //! The core is generic over a `Transport` so the reconnect logic is tested on the host; `Channels` is the real one.
 use crate::stream::MAX_WRITE_FRAMES;
@@ -17,8 +20,7 @@ use alloc::format;
 use dross_abi::Error;
 use dross_rt::reconnect::Policy;
 
-/// The deadline a STREAM_OPEN carries. A provider that is between runs leaves the request queued on an init-wired
-/// factory; its next run answers it if it comes within this, and otherwise it is asked again.
+/// The deadline a STREAM_OPEN carries; an unanswered one is asked again on a new connection.
 pub const OPEN_WAIT: u64 = 1_000_000_000;
 /// How long past its deadline an open's answer is still looked for.
 pub const OPEN_GRACE: u64 = 250_000_000;
@@ -26,6 +28,9 @@ pub const OPEN_GRACE: u64 = 250_000_000;
 pub const QUICK_WAIT: u64 = 50_000_000;
 /// The deadline a STREAM_WRITE carries; its answer is waited for until 100 ms after.
 pub const WRITE_WAIT: u64 = 1_000_000_000;
+/// How long a connection through the view may wait: past the broker's own bound on a provider taking a connection
+/// (2 s), so the broker always answers first. A view whose answer never came is one the broker has retired.
+pub const CONNECT_WAIT: u64 = 3_000_000_000;
 
 /// What became of the frames given to `Playback::write`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,81 +238,86 @@ impl<T: Transport> Playback<T> {
 }
 
 
-/// The launcher's side of `audio-view`: what it forwards to its factory. Only STREAM_OPEN, checked as the factory
-/// would check it; the reply's handle (the new stream) goes back with the program's own request ID.
-pub fn view_request(bytes: &[u8], handles: usize, now: u64) -> Result<crate::stream::Request, Error> {
-    use crate::stream::{Endpoint, Request, STREAM_OPEN};
-    let request = Request::check(bytes, handles, Endpoint::Factory, now)?;
-    if request.op != STREAM_OPEN {
-        return Err(Error::InvalidArgs);
-    }
-    Ok(request)
-}
-
-/// A factory's 32-byte reply, with `id` in place of the request ID it carried, or None if it isn't one.
-pub fn view_reply(reply: &[u8], id: u64) -> Option<[u8; crate::stream::MESSAGE_BYTES]> {
-    let mut out: [u8; crate::stream::MESSAGE_BYTES] = reply.try_into().ok()?;
-    if u32::from_le_bytes(out[0..4].try_into().ok()?) != crate::stream::VERSION {
-        return None;
-    }
-    out[8..16].copy_from_slice(&id.to_le_bytes());
-    Some(out)
-}
-
 /// The request ID a 32-byte reply answers.
 pub fn reply_id(reply: &[u8]) -> Option<u64> {
     (reply.len() == crate::stream::MESSAGE_BYTES).then(|| u64::from_le_bytes(reply[8..16].try_into().unwrap()))
 }
 
 #[cfg(any(feature = "client", feature = "native"))]
-pub use system::{Channels, Views, from_bootstrap};
+pub use system::{Channels, from_bootstrap};
 
 #[cfg(any(feature = "client", feature = "native"))]
 mod system {
     use super::*;
     use crate::stream::{self as st, Request};
-    use alloc::vec::Vec;
     use dross_abi::vm;
     use dross_rt::{
         Handle,
         bootstrap::Bootstrap,
         deadline::Deadline,
         owned::{self, BorrowedHandle, Message, OwnedHandle},
-        sys,
+        protocol::{
+            directory::{self, ClientError},
+            schema,
+        },
+        reconnect, sys,
     };
 
-    /// A stream and its opener over the system's channels.
+    /// A program's view of the `audio` service, and its factory connection through it, over the system's channels.
     pub struct Channels {
-        opener: Option<OwnedHandle>,
+        /// None once the broker has retired it: nothing can be opened any more.
+        view: Option<directory::Client>,
+        /// None until connected, and again once the provider's run it reached has gone.
+        factory: Option<OwnedHandle>,
     }
     impl Channels {
-        /// `opener`: a `factory` endpoint, or the launcher's `audio-view`.
-        pub fn new(opener: Option<OwnedHandle>) -> Self {
-            Self { opener }
+        /// `view`: the program's `audio-view`.
+        pub fn new(view: Option<OwnedHandle>) -> Self {
+            Self { view: view.map(directory::Client::new), factory: None }
+        }
+
+        /// The factory, connecting through the view if there is none. `ShouldWait`: no provider to reach yet (between
+        /// runs, or slow to take the connection); `PeerClosed`: the view has gone.
+        fn factory(&mut self) -> Result<Handle, Error> {
+            if let Some(factory) = &self.factory {
+                return Ok(factory.as_handle().as_raw());
+            }
+            let view = self.view.as_mut().ok_or(Error::PeerClosed)?;
+            let until = Deadline::from_now(dross_rt::deadline::Duration::from_nanos(CONNECT_WAIT));
+            match view.connect(crate::factory::NAME, schema::PROTOCOL_AUDIO, directory::ENDPOINT_RIGHTS, until) {
+                Ok(connection) => {
+                    let raw = connection.endpoint.as_handle().as_raw();
+                    self.factory = Some(connection.endpoint);
+                    Ok(raw)
+                }
+                Err(error) if reconnect::retryable(&error) => Err(Error::ShouldWait),
+                // Refused for now (the provider is full or timed out taking it): another try, within the bound.
+                Err(ClientError::Status(_)) => Err(Error::ShouldWait),
+                Err(error) => {
+                    sys::log(&alloc::format!("audio stream: the view has gone: {error:?}"));
+                    self.view = None;
+                    Err(Error::PeerClosed)
+                }
+            }
         }
     }
 
-    /// The `audio` stream and `audio-view` opener the launcher gives a program, taken from its bootstrap. None if
-    /// it has neither. The handles become the `Playback`'s.
+    /// A playback through the `audio-view` the launcher gives a program, taken from its bootstrap, or None if it has
+    /// none. The view becomes the `Playback`'s.
     pub fn from_bootstrap(b: &Bootstrap) -> Option<Playback<Channels>> {
-        let (stream, view) = (b.handle("audio"), b.handle("audio-view"));
-        if stream.is_none() && view.is_none() {
-            return None;
-        }
-        // SAFETY: the launcher moved these to this program, and only this takes them.
-        Some(unsafe { Playback::from_handles(stream, view) })
+        // SAFETY: the launcher moved the view to this program, and only this takes it.
+        b.handle("audio-view").map(|view| unsafe { Playback::from_view(view) })
     }
 
     impl Playback<Channels> {
-        /// A playback over a `stream` and an `opener` (a factory, or the launcher's `audio-view`), with the
-        /// default bound. For a program that keeps the raw handles until the thread that plays takes them.
+        /// A playback through the `audio-view` `view`, with the default bound. For a program that keeps the raw
+        /// handle until the thread that plays takes it.
         ///
         /// # Safety
-        /// Each handle must be a channel this process owns and nothing else uses or closes.
-        pub unsafe fn from_handles(stream: Option<Handle>, opener: Option<Handle>) -> Self {
+        /// `view` must be a channel this process owns and nothing else uses or closes.
+        pub unsafe fn from_view(view: Handle) -> Self {
             // SAFETY: the caller's.
-            let own = |h: Option<Handle>| h.map(|h| unsafe { OwnedHandle::from_raw(h) });
-            Playback::new(Channels::new(own(opener)), own(stream), Policy::default())
+            Playback::new(Channels::new(Some(unsafe { OwnedHandle::from_raw(view) })), None, Policy::default())
         }
     }
 
@@ -329,18 +339,29 @@ mod system {
             sys::clock()
         }
         fn can_open(&self) -> bool {
-            self.opener.is_some()
+            self.view.is_some()
         }
         fn ask_open(&mut self, id: u64, deadline: u64) -> Result<(), Error> {
-            let opener = self.opener.as_ref().ok_or(Error::BadHandle)?.as_handle().as_raw();
             let request = Request { op: st::STREAM_OPEN, id, deadline, value: 0, flag: 0 };
-            sys::channel_write(opener, &request.encode(), &[])
+            // A factory whose run has gone is dropped, and one more connection made at once.
+            for _ in 0..2 {
+                match sys::channel_write(self.factory()?, &request.encode(), &[]) {
+                    Err(Error::PeerClosed | Error::BadHandle) => self.factory = None,
+                    sent => return sent,
+                }
+            }
+            Err(Error::ShouldWait)
         }
         fn opened(&mut self, id: u64, until: u64) -> Result<Option<OwnedHandle>, Error> {
-            let opener = self.opener.as_ref().ok_or(Error::BadHandle)?.as_handle().as_raw();
-            let mut reply = match answer(opener, id, until) {
+            let Some(factory) = &self.factory else { return Err(Error::ShouldWait) };
+            let mut reply = match answer(factory.as_handle().as_raw(), id, until) {
                 Ok(reply) => reply,
                 Err(Error::TimedOut | Error::ShouldWait) => return Ok(None),
+                // The run it reached has gone: the next try connects again.
+                Err(Error::PeerClosed | Error::BadHandle) => {
+                    self.factory = None;
+                    return Err(Error::ShouldWait);
+                }
                 Err(error) => return Err(error),
             };
             let status = i32::from_le_bytes(reply.bytes()[4..8].try_into().unwrap());
@@ -369,122 +390,6 @@ mod system {
         fn log(&mut self, line: &str) {
             sys::log(line);
         }
-    }
-
-    /// Up to this many programs hold an `audio-view` at once.
-    pub const MAX_VIEWS: usize = 32;
-    const CONTROL_BIT: u64 = 1;
-    const VIEW_BIT: u64 = 2;
-
-    /// The launcher's views of its audio factory: one channel per program, served on a thread of their own, so a
-    /// program can open a new stream after the provider restarts (its old one dies with the provider's run). A
-    /// view answers STREAM_OPEN alone, one request at a time, each bounded by its own deadline.
-    pub struct Views {
-        control: Handle,
-    }
-    impl Views {
-        /// Serves views of `factory`, which the thread takes over: nothing else may read it.
-        pub fn start(factory: Handle) -> Result<Self, Error> {
-            let (control, theirs) = sys::channel_create()?;
-            let notify = sys::notify_create()?;
-            sys::channel_bind(theirs, notify, CONTROL_BIT)?;
-            dross_rt::thread::spawn(dross_rt::thread::ANY_CPU, move || serve(factory, theirs, notify))
-                .map(|thread| {
-                    let _ = sys::close(thread);
-                })?;
-            Ok(Self { control })
-        }
-        /// A new view, for one program: the end to give it.
-        pub fn view(&self) -> Result<Handle, Error> {
-            let (ours, theirs) = sys::channel_create()?;
-            if let Err(error) = sys::channel_write(self.control, b"view", &[ours]) {
-                let _ = sys::close(ours);
-                let _ = sys::close(theirs);
-                return Err(error);
-            }
-            Ok(theirs)
-        }
-    }
-
-    fn serve(factory: Handle, control: Handle, notify: Handle) {
-        let mut views: Vec<Handle> = Vec::new();
-        let mut next = 1u64;
-        loop {
-            let _ = sys::notify_wait(notify, dross_abi::FOREVER);
-            let mut handles = [Handle(0); 1];
-            loop {
-                match sys::channel_read(control, &mut [0u8; 8], &mut handles, 0) {
-                    Ok((_, 1)) if views.len() < MAX_VIEWS && sys::channel_bind(handles[0], notify, VIEW_BIT).is_ok() => {
-                        views.push(handles[0]);
-                    }
-                    Ok((_, 1)) => {
-                        let _ = sys::close(handles[0]);
-                    }
-                    Ok(_) => {}
-                    Err(Error::PeerClosed) => return,
-                    Err(_) => break,
-                }
-            }
-            views.retain(|&view| {
-                let open = answer_view(factory, view, &mut next);
-                if !open {
-                    let _ = sys::close(view);
-                }
-                open
-            });
-        }
-    }
-
-    /// Answers what one view has asked; false once its program has gone.
-    fn answer_view(factory: Handle, view: Handle, next: &mut u64) -> bool {
-        loop {
-            let mut bytes = [0u8; 64];
-            let mut handles = [Handle(0); 1];
-            let (n, count) = match sys::channel_read(view, &mut bytes, &mut handles, 0) {
-                Ok(read) => read,
-                Err(Error::PeerClosed | Error::BadHandle) => return false,
-                Err(_) => return true,
-            };
-            for handle in &handles[..count] {
-                let _ = sys::close(*handle);
-            }
-            let theirs = reply_id(&bytes[..n]).unwrap_or(0);
-            let now = sys::clock();
-            let reply = match view_request(&bytes[..n], count, now) {
-                Err(error) => Err(error),
-                Ok(request) => {
-                    let id = *next;
-                    *next += 1;
-                    let forwarded = Request { id, ..request };
-                    sys::channel_write(factory, &forwarded.encode(), &[])
-                        .and_then(|()| answer(factory, id, request.deadline.saturating_add(OPEN_GRACE)))
-                }
-            };
-            let sent = match reply {
-                Ok(mut message) => match view_reply(message.bytes(), theirs) {
-                    Some(bytes) => {
-                        let stream = message.take_handle(0);
-                        let raw: Vec<Handle> = stream.into_iter().map(OwnedHandle::into_raw).collect();
-                        let sent = sys::channel_write(view, &bytes, &raw);
-                        if sent.is_err() {
-                            for &handle in &raw {
-                                let _ = sys::close(handle);
-                            }
-                        }
-                        sent
-                    }
-                    None => refuse(view, theirs, Error::InvalidArgs),
-                },
-                Err(error) => refuse(view, theirs, error),
-            };
-            if matches!(sent, Err(Error::PeerClosed | Error::BadHandle)) {
-                return false;
-            }
-        }
-    }
-
-    fn refuse(view: Handle, id: u64, error: Error) -> Result<(), Error> {
-        sys::channel_write(view, &st::reply(id, error as i32, 0, st::Volume::DEFAULT), &[])
     }
 }
 
@@ -735,23 +640,5 @@ mod tests {
         assert_eq!(p.write(&[]), Err(Error::InvalidArgs));
         assert_eq!(p.write(&alloc::vec![0; 4 * 48_001]), Err(Error::InvalidArgs));
         assert!(p.transport.logs.is_empty());
-    }
-
-    #[test]
-    fn a_view_forwards_stream_open_alone_and_answers_with_the_programs_id() {
-        use crate::stream::{Request, STREAM_OPEN, STREAM_WRITE, VOLUME_SET};
-        let now = 1_000;
-        let ask = |op, value| Request { op, id: 77, deadline: now + 500_000_000, value, flag: 0 }.encode();
-        assert_eq!(view_request(&ask(STREAM_OPEN, 0), 0, now).map(|r| r.id), Ok(77));
-        assert_eq!(view_request(&ask(STREAM_OPEN, 0), 1, now), Err(Error::InvalidArgs));
-        assert_eq!(view_request(&ask(STREAM_WRITE, 480), 1, now), Err(Error::InvalidArgs));
-        assert_eq!(view_request(&ask(VOLUME_SET, 10), 0, now), Err(Error::InvalidArgs));
-        assert_eq!(view_request(&crate::stream::reply(5, 0, 0, crate::stream::Volume::DEFAULT), 0, now).ok(), None);
-        let reply = crate::stream::reply(9001, 0, 0, crate::stream::Volume::DEFAULT);
-        let forwarded = view_reply(&reply, 77).unwrap();
-        assert_eq!(reply_id(&forwarded), Some(77));
-        assert_eq!(forwarded[..8], reply[..8]);
-        assert_eq!(forwarded[16..], reply[16..]);
-        assert_eq!(view_reply(&reply[..31], 77), None);
     }
 }

@@ -11,18 +11,11 @@ dross-rt = { path = "../../user/rt" }
 qca-bt = { path = "../../../driver/qca-bt" }
 bt-host = { path = "../../../driver/bt-host" }
 oscar-bluetooth-control = { path = "../../user/bluetooth-control" }
-phone-bt-owner = { path = "../bt-owner" }
+phone-bt-owner = { path = "../../user/bt-owner" }
 
 [[bin]]
 name = "phone-btcheck"
 path = "src/main.rs"
-test = false
-bench = false
-
-# The long-lived owner for a session; shares src/phone.rs with btcheck.
-[[bin]]
-name = "phone-btd"
-path = "src/btd.rs"
 test = false
 bench = false
 

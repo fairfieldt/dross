@@ -1,0 +1,26 @@
+[package]
+name = "phone-btd"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "The OnePlus 6 and 6T Bluetooth owner: serves bluetooth/control, the controller powered only while Bluetooth is on"
+
+[workspace]
+
+[dependencies]
+dross-rt = { path = "../rt" }
+qca-bt = { path = "../../../driver/qca-bt" }
+bt-host = { path = "../../../driver/bt-host" }
+oscar-bluetooth-control = { path = "../bluetooth-control" }
+phone-bt-owner = { path = "../bt-owner" }
+
+[[bin]]
+name = "phone-btd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

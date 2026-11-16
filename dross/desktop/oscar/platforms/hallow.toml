@@ -52,7 +52,7 @@ drivers = [
     "require smcready 5000 7265616479",
     "service powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events @sessiondone=session @watchdogend=watchdog @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin @unix-power=power-menu/unix @initctl-power=system/initctl",
     "require powerready 5000 7265616479",
-    "native apple-mtp @resource/apple-mtp-asc=asc %asc-base=$apple-mtp-asc-base %asc-size=$apple-mtp-asc-size @resource/apple-mtp-mailbox=mailbox %mailbox-base=$apple-mtp-mailbox-base %mailbox-size=$apple-mtp-mailbox-size @resource/apple-mtp-dockirq=dockirq %dockirq-base=$apple-mtp-dockirq-base %dockirq-size=$apple-mtp-dockirq-size @resource/apple-mtp-fifo=fifo %fifo-base=$apple-mtp-fifo-base %fifo-size=$apple-mtp-fifo-size @resource/apple-mtp-dma=dma @resource/apple-mtp-irq=irq %device=$apple-mtp-dma %irq=$apple-mtp-irq %sram-base=$apple-mtp-sram-base %sram-size=$apple-mtp-sram-size @resource/apple-mtp-mailbox-irq=mailbox-irq %mailbox-irq=$apple-mtp-mailbox-irq @smc=gpio @module/tpmtfw-j413.bin=firmware @seat=seat %width=$display-width %height=$display-height",
+    "service apple-mtp @resource/apple-mtp-asc=asc %asc-base=$apple-mtp-asc-base %asc-size=$apple-mtp-asc-size @resource/apple-mtp-mailbox=mailbox %mailbox-base=$apple-mtp-mailbox-base %mailbox-size=$apple-mtp-mailbox-size @resource/apple-mtp-dockirq=dockirq %dockirq-base=$apple-mtp-dockirq-base %dockirq-size=$apple-mtp-dockirq-size @resource/apple-mtp-fifo=fifo %fifo-base=$apple-mtp-fifo-base %fifo-size=$apple-mtp-fifo-size @resource/apple-mtp-dma=dma @resource/apple-mtp-irq=irq %device=$apple-mtp-dma %irq=$apple-mtp-irq %sram-base=$apple-mtp-sram-base %sram-size=$apple-mtp-sram-size @resource/apple-mtp-mailbox-irq=mailbox-irq %mailbox-irq=$apple-mtp-mailbox-irq @smc=gpio @module/tpmtfw-j413.bin=firmware @seat=seat %width=$display-width %height=$display-height",
 ]
 # powerd registers the read-only `power` service: the tray's battery, never control.
 rules = "power:power"
@@ -138,13 +138,15 @@ services = ["native tls-download-check @soaknet=network @soakresolver=resolver @
 netd = "@soaknet=native/network @soakresolver=native/resolver"
 
 # Speakers: apple-audio owns the amplifiers, MCA/ADMAC and the AP88 lease; the pinned Asahi thermal model runs as
-# its own process. Applications get streams from the launcher's factory; settingsd holds the volume control.
+# its own process. apple-audio registers `audio`, and applications reach it through the views the launcher has the
+# broker make (audiod::factory); settingsd holds the volume control.
 [features.audio]
 requires = ["pmgr"]
-channels = ["channel pmgraudio", "channel speakermodel", "channel audiofactory", "channel audiocontrol"]
+channels = ["channel pmgraudio", "channel speakermodel", "channel audioadmin", "channel audiocontrol"]
 drivers = ["service dross-speaker-model @speakermodel=feedback",
-           "service apple-audio @hardware/apple-audio=hardware @pmgraudio=power @hardware/apple-audio-muted-init=cutoff @hardware/apple-audio-playback=playback @hardware/apple-audio-jack=jack @speakermodel=model @audiofactory=factory @audiocontrol=control %cpu=0"]
-launcher = "@audiofactory=audio"
+           "service apple-audio @hardware/apple-audio=hardware @pmgraudio=power @hardware/apple-audio-muted-init=cutoff @hardware/apple-audio-playback=playback @hardware/apple-audio-jack=jack @speakermodel=model @audioadmin=services @audiocontrol=control %cpu=0"]
+rules = "audio:audio"
+broker = "@audioadmin=admin/audio"
 settingsd = "@audiocontrol=volume"
 add = { apple-pmgr = "@pmgraudio=audio" }
 
@@ -184,7 +186,7 @@ channels = ["channel dcpsuspend", "channel activity", "channel dcpsettings", "ch
 add = { powerd = "@dcpsuspend=participant/display @activity=activity @powerdisplay=display-settings" }
 session = "@activity=activity"
 settingsd = "@dcpsettings=display-brightness @powerdisplay=power-display"
-late = ["service apple-dcpd @resource/apple-dcp-asc=asc %asc-base=$apple-dcp-asc-base %asc-size=$apple-dcp-asc-size @resource/apple-dcp-mailbox=mailbox %mailbox-base=$apple-dcp-mailbox-base %mailbox-size=$apple-dcp-mailbox-size @resource/apple-dcp-dma=dma %device=$apple-dcp-dma %iova=$apple-dcp-iova @resource/apple-dcp-display-dma=display-dma %display-device=$apple-dcp-display-dma @resource/apple-dcp-piodma-dma=piodma-dma %piodma-device=$apple-dcp-piodma-dma %boot-surface=$apple-dcp-boot-surface %display-width=$display-width %display-height=$display-height %display-stride=$display-stride %display-format=$display-format %disp-0-base=$apple-dcp-disp-0-base %disp-0-size=$apple-dcp-disp-0-size %disp-0-iova=$apple-dcp-disp-0-iova %disp-1-base=$apple-dcp-disp-1-base %disp-1-size=$apple-dcp-disp-1-size %disp-1-iova=$apple-dcp-disp-1-iova %disp-2-base=$apple-dcp-disp-2-base %disp-2-size=$apple-dcp-disp-2-size %disp-2-iova=$apple-dcp-disp-2-iova %disp-3-base=$apple-dcp-disp-3-base %disp-3-size=$apple-dcp-disp-3-size %disp-3-iova=$apple-dcp-disp-3-iova %disp-4-base=$apple-dcp-disp-4-base %disp-4-size=$apple-dcp-disp-4-size %disp-4-iova=$apple-dcp-disp-4-iova {dcp} @dcpsuspend=power-participant @dcpsettings=settings"]
+late = ["service apple-dcpd @resource/apple-dcp-asc=asc %asc-base=$apple-dcp-asc-base %asc-size=$apple-dcp-asc-size @resource/apple-dcp-mailbox=mailbox %mailbox-base=$apple-dcp-mailbox-base %mailbox-size=$apple-dcp-mailbox-size @resource/apple-dcp-mailbox-irq=mailbox-irq %mailbox-irq=$apple-dcp-mailbox-irq @resource/apple-dcp-dma=dma %device=$apple-dcp-dma %iova=$apple-dcp-iova @resource/apple-dcp-display-dma=display-dma %display-device=$apple-dcp-display-dma @resource/apple-dcp-piodma-dma=piodma-dma %piodma-device=$apple-dcp-piodma-dma %boot-surface=$apple-dcp-boot-surface %display-width=$display-width %display-height=$display-height %display-stride=$display-stride %display-format=$display-format %disp-0-base=$apple-dcp-disp-0-base %disp-0-size=$apple-dcp-disp-0-size %disp-0-iova=$apple-dcp-disp-0-iova %disp-1-base=$apple-dcp-disp-1-base %disp-1-size=$apple-dcp-disp-1-size %disp-1-iova=$apple-dcp-disp-1-iova %disp-2-base=$apple-dcp-disp-2-base %disp-2-size=$apple-dcp-disp-2-size %disp-2-iova=$apple-dcp-disp-2-iova %disp-3-base=$apple-dcp-disp-3-base %disp-3-size=$apple-dcp-disp-3-size %disp-3-iova=$apple-dcp-disp-3-iova %disp-4-base=$apple-dcp-disp-4-base %disp-4-size=$apple-dcp-disp-4-size %disp-4-iova=$apple-dcp-disp-4-iova {dcp} @dcpsuspend=power-participant @dcpsettings=settings"]
 
 # The GPU compositor draws into DCP's surface; the session waits until DCP serves it.
 [features.dcp-scanout]
@@ -224,7 +226,7 @@ drivers = [
 # unserved mount held up init's own file lookups for 150 s in #264). Only the bounded wait comes later, before the
 # services that read it (the Wi-Fi owner's saved networks).
 disks = [
-    "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready @sysadmin=services %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %private-only=1 %wifi-root=/wifi %bluetooth-root=/bluetooth %settings-root=/settings %epoch=$boot-epoch",
+    "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready @sysadmin=services %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %check=1 %private-only=1 %wifi-root=/wifi %bluetooth-root=/bluetooth %settings-root=/settings %epoch=$boot-epoch",
 ]
 services = ["wait sysready 60000"]
 

@@ -413,6 +413,8 @@ fn report(now: u64) {
     {
         return;
     }
+    // The PMGR survey rides on this half-minute report: once, after the machine has settled.
+    super::pmgr_survey::maybe_log();
     for (slot, cluster) in CLUSTERS.iter().enumerate() {
         if cluster.count.load(Ordering::Relaxed) == 0 {
             continue;

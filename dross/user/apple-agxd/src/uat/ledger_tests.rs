@@ -369,3 +369,57 @@ fn exhausted_nonce_never_replaces_retired_vm_history_or_allocates_new_private_pa
     assert_eq!(clients.vms[0].id, id);
     assert_eq!(tables.memory.pages.len(), before);
 }
+
+#[test]
+fn a_retired_vms_tables_and_dummy_page_serve_the_next_vm() {
+    let mut clients = Clients::new();
+    let mut tables = Tables::new(Ram::new()).unwrap();
+    let config = VmConfig::new(0x3000000000, 0x3020000000).unwrap();
+    let mut allocated = Vec::new();
+    for round in 0..64 {
+        let id = clients.prepare_vm(&mut tables, config, false).unwrap();
+        let lower = clients.vm(id).unwrap().lower;
+        // A mapping away from the dummy's: its own level-2 and level-3 tables.
+        tables
+            .map_with(
+                GpuVa::new(0x3000000000).unwrap(),
+                0xc00000000,
+                PAGE,
+                Protection::GpuRead,
+                MemoryAttr::Shared,
+                lower,
+            )
+            .unwrap();
+        assert_ne!(tables.lookup_with(GpuVa::new(UNKNOWN_PAGE).unwrap(), lower).unwrap(), 0);
+        clients.vm_mut(id).unwrap().phase = VmPhase::Retired;
+        // The root, two level-2 and two level-3 tables, and the dummy page.
+        assert_eq!(tables.release_vm(lower), Ok(6), "round {round}");
+        assert!(!tables.owns_table(lower, 1), "a released root is no table");
+        assert_eq!(tables.lookup_with(GpuVa::new(0x3000000000).unwrap(), lower), Err(Error::AccessDenied));
+        allocated.push(tables.memory.pages.len());
+    }
+    assert!(allocated.windows(2).all(|pair| pair[0] == pair[1]), "a new VM allocates nothing once one has retired: {allocated:?}");
+    // A page taken again is zeroed before it is named.
+    let id = clients.prepare_vm(&mut tables, config, false).unwrap();
+    let lower = clients.vm(id).unwrap().lower;
+    let words: Vec<u64> = (0..PAGE / 8).map(|i| tables.memory.read64(lower, i * 8).unwrap()).collect();
+    assert_eq!(words.iter().filter(|&&w| w != 0).count(), 1, "the new root names only the dummy's table");
+}
+
+#[test]
+fn an_adopted_owner_frees_the_tables_no_root_reaches() {
+    let mut clients = Clients::new();
+    let mut tables = Tables::new(Ram::new()).unwrap();
+    let config = VmConfig::new(0x3000000000, 0x3020000000).unwrap();
+    let id = clients.prepare_vm(&mut tables, config, false).unwrap();
+    let lower = clients.vm(id).unwrap().lower;
+    let owner = tables.pages.len();
+    // The VM's root and the dummy's two tables were the last made; the owner's own two reach none of them.
+    let freed = tables.reclaim_unreachable(&[(tables.lower, 1), (tables.upper_l2, 2)]).unwrap();
+    assert_eq!(freed, 3);
+    assert_eq!(tables.free.len(), 3);
+    assert!(!tables.owns_table(lower, 1));
+    assert_eq!(tables.pages.len(), owner, "kept in the record, at level 0");
+    let reused = tables.new_table(2).unwrap();
+    assert!(tables.free.len() == 2 && tables.owns_table(reused, 2));
+}

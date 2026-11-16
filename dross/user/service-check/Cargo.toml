@@ -33,6 +33,11 @@ path = "src/bin/location-check.rs"
 test = false
 bench = false
 [[bin]]
+name = "files-check"
+path = "src/bin/files-check.rs"
+test = false
+bench = false
+[[bin]]
 name = "seat-relay"
 path = "src/bin/seat-relay.rs"
 test = false
@@ -53,3 +58,8 @@ dross-abi = {path="../../abi"}
 powerd = {path="../powerd", default-features=false}
 oscar-location-control = {path="../location-control", features=["native"]}
 audiod = {path="../audiod", features=["client"]}
+
+[[bin]]
+name = "irq-check"
+path = "src/bin/irq-check.rs"
+test = false

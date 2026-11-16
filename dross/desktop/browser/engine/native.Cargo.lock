@@ -6599,6 +6599,7 @@ dependencies = [
  "oscar-browser-shell",
  "oscar-desktop",
  "oscar-desktop-native",
+ "oscar-file-chooser",
  "oscar-intl",
  "oscar-native-supervisor",
  "oscar-text",
@@ -6621,6 +6622,7 @@ dependencies = [
  "oscar-msgc",
  "oscar-text",
  "oscar-ui",
+ "oscar-ui-native",
 ]
 
 [[package]]
@@ -6638,6 +6640,13 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
+]
+
+[[package]]
+name = "oscar-file-chooser"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
 ]
 
 [[package]]
@@ -6685,6 +6694,19 @@ dependencies = [
  "oscar-intl",
  "oscar-msgc",
  "oscar-text",
+]
+
+[[package]]
+name = "oscar-ui-native"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-desktop",
+ "oscar-desktop-native",
+ "oscar-intl",
+ "oscar-text",
+ "oscar-ui",
 ]
 
 [[package]]

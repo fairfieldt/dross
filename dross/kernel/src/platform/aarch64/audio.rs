@@ -32,7 +32,7 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
         return;
     }
     let mut description = format!(
-        "chip 33042\nboard apple,j413\nprofile {}\nref-clock-hz 24000000\nbus-clock-hz 100000\ncodec-address-provenance pinned-j413-dts\n",
+        "chip 33042\nboard apple,j413\nprofile {}\nref-clock-hz 24000000\nbus-clock-hz 400000\ncodec-address-provenance pinned-j413-dts\n",
         inventory::PROFILE
     );
     let mut grants = Vec::new();

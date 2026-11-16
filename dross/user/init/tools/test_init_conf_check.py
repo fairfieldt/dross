@@ -29,6 +29,17 @@ class Capacities(unittest.TestCase):
         self.assertEqual(checker.check(conf), [])
         self.assertTrue(checker.check(conf + 'reboot a\n'))
 
+    def test_broker_rule_kinds_are_inits(self):
+        # init refuses a broker line with a kind it doesn't map, and then no service registers: the phone's
+        # vibration/control rule did that from 6d33a07f6 until init learned the kind (results/phone-kernel-drivers/
+        # usb-fallback-20261115).
+        self.assertEqual(checker.check('broker @a=view/a %rules/a=location/control:location,files:files\n'), [])
+        self.assertEqual(checker.check('broker @a=view/a %rules/a=vibration/control:vibration,files:files\n'), [])
+        errors = ' '.join(checker.check('broker @a=view/a %rules/a=thing/control:thing\n'))
+        self.assertIn("init knows no kind 'thing'", errors)
+        self.assertIn('location', errors)
+        self.assertIn('vibration', errors)
+
     def test_broker_seed_limits(self):
         lim = checker.limits()
         many = ','.join(f's{i}:power' for i in range(lim['MAX_VIEW_NAMES'] + 1))
@@ -142,6 +153,8 @@ class Capacities(unittest.TestCase):
         self.assertIn('it is powerd\'s', ' '.join(checker.check(HALLOW.replace(powerd, powerd + ' @initctl-power=system'))))
         self.assertIn('no `smc-system` route', ' '.join(checker.check('service powerd @initctl-power=system/initctl\n')))
         self.assertEqual(checker.check('channel s\nservice powerd @s=smc-system @initctl-power=system/initctl\n'), [])
+        # Or the kernel's restart, where no platform owner has one (x86).
+        self.assertEqual(checker.check('service powerd @resource/system=system-reset @initctl-power=system/initctl\n'), [])
         # init makes it: a `channel` line of the same name would be another channel.
         self.assertIn('init makes this channel itself', ' '.join(checker.check('channel initctl-power\n' + wired)))
 

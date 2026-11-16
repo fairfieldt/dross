@@ -16,9 +16,8 @@ use crate::sched::{self, WaitError};
 use crate::{mem, println, time};
 
 mod task;
-mod mss;
-mod wlfw;
-#[cfg(target_arch="aarch64")]mod rmtfs;
+#[cfg(target_arch = "aarch64")]
+mod secure_firmware;
 
 type R = Result<u64, Error>;
 
@@ -130,20 +129,6 @@ impl IncomingHandles {
             return Err(error);
         }
         Ok(id as u64)
-    }
-    /// Atomic fixed publisher input consumption and output install. Rights and
-    /// distinct input identities were validated before reservation/effects.
-    #[cfg(target_arch="aarch64")]
-    fn one_guarded_consuming(&mut self,entry:Entry,inputs:&mut rmtfs::ReservedInputs,complete:impl FnOnce()->Result<(),Error>)->R{
-        let index=self.ids.iter().position(|h|*h!=0).ok_or(Error::NoResources)?;let id=self.ids[index];
-        let mut table=self.process.handles.lock();
-        if !inputs.belongs(&self.process)||!table.reserved(id,self.token)||!inputs.valid(&table){return Err(Error::PeerClosed)}
-        assert!(table.finish_transfer(id,self.token,Some(entry)).is_none());self.ids[index]=0;
-        inputs.consume_locked(&mut table);
-        if let Err(error)=complete(){
-            inputs.restore_consumed_locked(&mut table);let closed=table.remove(id);drop(table);drop(closed);return Err(error)
-        }
-        inputs.consumed();drop(table);Ok(id as u64)
     }
 
 }
@@ -647,10 +632,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::IRQ_BIND
         | sys::DMA_DOMAIN_CREATE
         | sys::DMA_MEMORY_NC_CREATE
-        | sys::PLATFORM_POWER_ACQUIRE | sys::WLFW_DISCOVER | sys::ADSP_INVENTORY
-        | sys::RMTFS_PUBLISHER_BIND | sys::RMTFS_BACKING_SEAL | sys::ADSP_PREPARE | sys::ADSP_START
+        | sys::PLATFORM_POWER_ACQUIRE | sys::ADSP_INVENTORY
+        | sys::ADSP_PREPARE | sys::ADSP_START
         | sys::MEM_SEAL_FIRMWARE => 1,
         sys::DMA_BUFFER if matches!(a[1], dma::physical::ALLOCATE | dma::private::ALLOCATE_16K) => 1,
+        #[cfg(target_arch = "aarch64")]
+        sys::SECURE_FIRMWARE | sys::QCOM_IPC => secure_firmware::outputs(n, a[1]),
         _ => 0,
     };
     let mut incoming = IncomingHandles::new(p.clone(), outputs)?;
@@ -674,7 +661,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             crate::power::reset();
             #[cfg(not(feature = "apple-restart-qualification"))]
             {
-                crate::log_ring::flush();
+                crate::log_ring::finish();
                 crate::power::reset();
             }
         }
@@ -804,8 +791,13 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let notification=get_obj!(t,a[2] as u32,Notification,rights::SIGNAL)?;
             drop(t);
             if !crate::irq::WIRED { return Err(Error::NotSupported); }
-            resource.check(Kind::Irq,a[1],1)?;
-            let irq=Interrupt::bind(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?,notification,a[3])?;
+            resource.check(crate::irq::WIRED_KIND,a[1],1)?;
+            let (source,cpu)=(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?);
+            // x86: a[5] says how the line signals (irq.rs FLAG_*); elsewhere it must be zero.
+            #[cfg(target_arch="x86_64")]
+            let irq=Interrupt::bind(source,cpu,notification,a[3],a[5])?;
+            #[cfg(not(target_arch="x86_64"))]
+            let irq={ if a[5]!=0 { return Err(Error::InvalidArgs); } Interrupt::bind(source,cpu,notification,a[3])? };
             insert(&mut incoming,Object::Interrupt(Arc::new(irq)))
         }
         sys::IRQ_ACK => {
@@ -1707,6 +1699,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 .map_err(wait_err)?;
             Ok(code as u64)
         }
+        sys::SYSTEM_THREADS => {
+            let resource = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::READ)?;
+            resource.check(Kind::System, 0, 1)?;
+            crate::sched::dump_blocked();
+            Ok(0)
+        }
         sys::SYSTEM_MEMORY_INFO => {
             let resource = get_obj!(
                 p.handles.lock(),
@@ -1948,7 +1946,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             if a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
                 let authority=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::WRITE)?;
-                crate::board::qcom_pmic::control(&authority,&p,a[1],a[2],a[3])
+                crate::board::qcom_pmic::control(&authority,a[1],a[2],a[3])
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
@@ -1976,7 +1974,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     let authority=get_obj!(table,authority_handle,Resource,rights::WRITE)?;
                     if authority.kind!=Kind::AdspPrepare{return Err(Error::WrongType);}
                     if authority.base!=1||authority.size!=1{return Err(Error::AccessDenied);}
-                    let power=get_obj!(table,power_handle,PowerLease,rights::WRITE)?;
+                    let power=get_obj!(table,power_handle,PowerLease,rights::WRITE)?.present(&p)?;
                     let metadata=get_obj!(table,metadata_handle,Memory,rights::READ)?;
                     (authority,power,metadata)
                 };
@@ -1985,28 +1983,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
-        sys::RMTFS_PUBLISHER_BIND=>{
-            #[cfg(target_arch="aarch64")]{
-                let mut input=rmtfs::bind(&p,a)?;
-                let mut pending=crate::board::qcom_rmtfs::bind(&p,&input.authority,input.lease,input.domain)?;
-                incoming.one_guarded_consuming(Entry::new(Object::RmtfsIssuer(pending.issuer())),&mut input.reserved,||pending.complete_after_install())
-            }
-            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
-        },
-        sys::RMTFS_BACKING_SEAL=>{
-            #[cfg(target_arch="aarch64")]{
-                let mut input=rmtfs::seal(&p,a)?;
-                let mut pending=crate::board::qcom_rmtfs::seal(&p,input.issuer,input.images)?;
-                incoming.one_guarded_consuming(Entry::new(Object::RmtfsBacking(pending.backing())),&mut input.reserved,||pending.complete_after_install())
-            }
-            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
-        },
         // Bluetooth UART (phone/plans/bluetooth.md, stage 3), each a bounded
         // step under the caller's held profile 8 lease (qcom_bt_uart.rs).
         sys::UART_ATTACH=>{
             if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
-                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?.present(&p)?;
                 crate::board::qcom_bt_uart::attach(&p,&lease)
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
@@ -2014,7 +1996,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::UART_LINE=>{
             if a[2..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
-                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?.present(&p)?;
                 crate::board::qcom_bt_uart::line(&p,&lease,a[1])
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
@@ -2022,7 +2004,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::UART_SEND=>{
             if a[3]>1||a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
-                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?.present(&p)?;
                 let bytes=copy_in(&p,a[1],a[2].min(crate::board::qcom_bt_uart::SEND_MAX as u64))?;
                 crate::board::qcom_bt_uart::send(&p,&lease,&bytes,a[3]==1)
             }
@@ -2031,7 +2013,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::UART_RECV=>{
             if a[3..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
-                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?.present(&p)?;
                 let mut buffer=[0u8;crate::board::qcom_bt_uart::RECV_MAX];
                 let want=a[2].min(buffer.len() as u64) as usize;
                 let value=crate::board::qcom_bt_uart::recv(&p,&lease,&mut buffer[..want])?;
@@ -2040,70 +2022,13 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
-        sys::WLAN_START => {
-            // a[1] = 1: a[2] is the read-only network key module (SSID + PMK).
-            if a[3..].iter().any(|&n| n != 0) || a[1] > 1 || (a[1] == 0 && a[2] != 0) {
-                return Err(Error::InvalidArgs);
-            }
-            #[cfg(target_arch="aarch64")]
-            {
-                let (session,key)={
-                    let t=p.handles.lock();
-                    let session=get_obj!(t,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
-                    let key=if a[1]==1 {
-                        let id=u32::try_from(a[2]).map_err(|_|Error::BadHandle)?;
-                        let m=get_obj!(t,id,Memory,rights::READ)?;
-                        if t.get(id)?.rights&rights::WRITE!=0||!m.is_immutable()||m.writable(){return Err(Error::AccessDenied);}
-                        Some(m)
-                    } else { None };
-                    (session,key)
-                };
-                crate::board::qcom_wlfw::wlan_start(&session,&p,key)
-            }
-            #[cfg(not(target_arch="aarch64"))]
-            {Err(Error::NotSupported)}
-        },
-        // Modem serve step and QRTR client ports on the WLFW session (abi 132-135).
-        sys::MODEM_SERVE | sys::QRTR_OPEN => {
-            if a[2..].iter().any(|&n| n != 0) {
-                return Err(Error::InvalidArgs);
-            }
-            #[cfg(target_arch="aarch64")]
-            {
-                let session=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
-                if n==sys::MODEM_SERVE {
-                    crate::board::qcom_wlfw::modem_serve(&session,&p,a[1])
-                } else {
-                    crate::board::qcom_wlfw::qrtr_open(&session,&p,a[1])
-                }
-            }
-            #[cfg(not(target_arch="aarch64"))]
-            {Err(Error::NotSupported)}
-        },
-        sys::QRTR_SEND => {
-            if a[4..].iter().any(|&n| n != 0) {
-                return Err(Error::InvalidArgs);
-            }
-            #[cfg(target_arch="aarch64")]
-            {
-                let (session,request)={
-                    let t=p.handles.lock();
-                    let session=get_obj!(t,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
-                    let request=get_obj!(t,u32::try_from(a[2]).map_err(|_|Error::BadHandle)?,Memory,rights::READ)?;
-                    (session,request)
-                };
-                crate::board::qcom_wlfw::qrtr_send(&session,&p,a[1],&request,a[3])
-            }
-            #[cfg(not(target_arch="aarch64"))]
-            {Err(Error::NotSupported)}
-        },
         sys::MEM_SEAL_FIRMWARE => {
             if a[3..].iter().any(|&n| n != 0) {
                 return Err(Error::InvalidArgs);
             }
             #[cfg(target_arch="aarch64")]
             {
-                // The modem-start authority, as MSS_START takes it: only the process that may start the modem seals
+                // The modem-start authority: only the process that may start the modem seals
                 // its firmware, so no other process can spend the caller's work or memory on it.
                 let (authority,source)={
                     let t=p.handles.lock();
@@ -2124,36 +2049,15 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch="aarch64"))]
             {Err(Error::NotSupported)}
         },
-        sys::QRTR_RECV => {
-            if a[3..].iter().any(|&n| n != 0) {
-                return Err(Error::InvalidArgs);
-            }
+        sys::SECURE_FIRMWARE => {
             #[cfg(target_arch="aarch64")]
-            {
-                let (session,out)={
-                    let t=p.handles.lock();
-                    let session=get_obj!(t,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
-                    let out=get_obj!(t,u32::try_from(a[2]).map_err(|_|Error::BadHandle)?,Memory,rights::WRITE)?;
-                    (session,out)
-                };
-                crate::board::qcom_wlfw::qrtr_receive(&session,&p,a[1],&out)
-            }
+            { secure_firmware::secure_firmware(&p, &mut incoming, a) }
             #[cfg(not(target_arch="aarch64"))]
-            {Err(Error::NotSupported)}
+            { Err(Error::NotSupported) }
         },
-        sys::WLFW_DISCOVER => {
-            let mut inputs=wlfw::inputs(&p,a)?;
+        sys::QCOM_IPC => {
             #[cfg(target_arch="aarch64")]
-            {
-                let acquisition=crate::board::qcom_wlfw::acquire(&p,&inputs.authority,inputs.wlan,inputs.board,inputs.backing)?;
-                incoming.one_guarded_consuming(Entry::new(Object::WlfwSession(acquisition.session())),&mut inputs.reserved,||acquisition.complete_after_install())
-            }
-            #[cfg(not(target_arch="aarch64"))]
-            {let _=inputs;Err(Error::NotSupported)}
-        },
-        sys::MSS_START => {
-            #[cfg(target_arch="aarch64")]
-            { mss::start(&p,a,crate::board::mss_start) }
+            { secure_firmware::qcom_ipc(&p, &mut incoming, a) }
             #[cfg(not(target_arch="aarch64"))]
             { Err(Error::NotSupported) }
         },
@@ -2161,7 +2065,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]
             {
-                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?.present(&p)?;
                 crate::board::qcom_power::ensure_gx_retention(&lease,&p).map(|_|0)
             }
             #[cfg(not(target_arch="aarch64"))]
@@ -2170,11 +2074,17 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::PLATFORM_POWER_ACQUIRE => {
             if a[1..].iter().any(|&v|v!=0){return Err(Error::InvalidArgs);}
             let handle=u32::try_from(a[0]).map_err(|_|Error::BadHandle)?;
+            // A handle to the lease itself (a driver's handoff) is authority too: the caller holds the lease from now on.
+            #[cfg(target_arch = "aarch64")]
+            if let Ok(lease)=get_obj!(p.handles.lock(),handle,PowerLease,rights::WRITE) {
+                crate::board::qcom_power::adopt(&p,&lease)?;
+                return insert(&mut incoming,Object::PowerLease(lease));
+            }
             let authority=get_obj!(p.handles.lock(),handle,Resource,rights::WRITE)?;
             #[cfg(target_arch = "aarch64")]
             {
                 let acquisition=crate::board::qcom_power::acquire(&p,&authority)?;
-                let handle=insert(&mut incoming,Object::PowerLease(acquisition.lease()))?;
+                let handle=insert(&mut incoming,Object::PowerLease(acquisition.handle()))?;
                 if let Err(error)=acquisition.complete_after_install(){
                     let closed=p.handles.lock().remove(handle as u32);drop(closed);
                     return Err(error);
@@ -2234,6 +2144,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     Some(crate::iommu::PlatformPowerProfile::Ufs)=>crate::board::qcom_power::require_ufs_owner(&p)?,
                     Some(crate::iommu::PlatformPowerProfile::Gpu)=>crate::board::qcom_power::require_gpu_owner(&p)?,
                     Some(crate::iommu::PlatformPowerProfile::Usb)=>crate::board::qcom_power::require_usb_owner(&p)?,
+                    Some(crate::iommu::PlatformPowerProfile::Wlan)=>crate::board::qcom_wlan::wlan_ready()?,
                     None=>{},
                 }
                 let domain=Domain::platform_for(&p,a[1])?;
@@ -2421,25 +2332,31 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::SYSTEM_EXIT => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::System, 0, 1)?;
-            if a[2] > 1 {
+            // a[2]: 0 ends the run (a test machine returns to its boot loader), 1 only finishes the disks, 2 powers off.
+            if a[2] > 2 {
                 return Err(Error::InvalidArgs);
             }
             #[cfg(feature = "apple-restart-qualification")]
             {
-                if a[2] == 1 {
+                if a[2] != 0 {
                     return Err(Error::NotSupported);
                 }
                 crate::power::off(a[1] == 0);
             }
             #[cfg(not(feature = "apple-restart-qualification"))]
             {
-                crate::log_ring::flush();
+                crate::log_ring::finish();
                 // Prepare only: the disks finish, and the caller asks a platform service to restart or power off.
                 if a[2] == 1 {
                     println!("system: {} finished the disks before a platform power action", p.name);
                     crate::supervisor::unmount();
-                    crate::log_ring::flush();
+                    crate::log_ring::finish();
                     return Ok(0);
+                }
+                if a[2] == 2 {
+                    println!("system: power off requested by {}", p.name);
+                    crate::supervisor::unmount();
+                    crate::power::soft_off();
                 }
                 println!("system: exit requested by {} with code {}", p.name, a[1]);
                 crate::supervisor::unmount();

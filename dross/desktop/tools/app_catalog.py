@@ -26,7 +26,7 @@ CATALOG = DESKTOP / 'oscar/catalog.toml'
 ARCHES = ('x86_64', 'aarch64', 'riscv64')
 # `folder` is the app's own data folder, written `folder:NAME` with NAME its data folder (a launcher from task #2056).
 REACH = ('files', 'source', 'network', 'gpu', 'linux', 'audio', 'location', 'microphone', 'camera', 'bluetooth', 'wifi',
-         'settings', 'resources', 'folder')
+         'settings', 'resources', 'picker', 'folder')
 # Build inputs app data can come from: the player's own Quake id1 directory.
 DATA_INPUTS = ('quake-data',)
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'bluetooth', 'linux', 'touch')
@@ -37,6 +37,7 @@ LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unkno
 LINUX_ROOT = 'linux-root'
 PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'exceptions', 'ship-exception', 'disk'}
 TOOL_KEYS = {'builder', 'out', 'files', 'links'}
+TEST_KEYS = {'name', 'program', 'runs', 'size', 'reach'}
 APP_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'helpers', 'needs', 'uses', 'data', 'grants', 'values', 'listed', 'on'}
 HEADER = ('# What the launcher can start: COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...\n'
           '# Generated from desktop/oscar/catalog.toml for this platform by desktop/tools/app_catalog.py; edit the catalog.\n')
@@ -138,7 +139,9 @@ def load(path=CATALOG):
 
 
 # The desktop's own parts, which init runs as services and the launcher doesn't list.
-DESKTOP_PARTS = ('tray', 'settingsd', 'resources')
+DESKTOP_PARTS = ('tray', 'settingsd', 'resources', 'file-chooser')
+# Of those, the ones the launcher starts itself, from its programs pack (desktop_graph.launcher_packs), not init.
+LAUNCHER_PARTS = ('file-chooser',)
 
 
 def validate(catalog):
@@ -190,6 +193,15 @@ def validate(catalog):
             problems.append(f'{app}: boot-image Memory grants are transitional; record why under [transitional]')
         if not spec.get('listed', True) and app not in DESKTOP_PARTS:
             problems.append(f'{app}: only desktop parts are unlisted')
+    for name, spec in catalog.get('tests', {}).items():
+        if set(spec) - TEST_KEYS or not all(isinstance(spec.get(k), str) for k in ('name', 'program', 'size')):
+            problems.append(f'test {name}: needs name, program and size; keys are {", ".join(sorted(TEST_KEYS))}')
+        if spec.get('runs') not in ('native', 'linux'):
+            problems.append(f'test {name}: runs is native or linux')
+        if set(spec.get('reach', [])) - set(REACH) or 'folder' in spec.get('reach', []):
+            problems.append(f'test {name}: reach is some of {", ".join(r for r in REACH if r != "folder")}')
+        if spec.get('program') in programs or name in apps:
+            problems.append(f'test {name}: its id and program are not an app\'s')
     for name, reason in catalog.get('transitional', {}).items():
         if (name not in apps and name != 'fonts') or not isinstance(reason, str) or len(reason) < 20:
             problems.append(f'transitional {name}: an app (or fonts) and why')
@@ -315,6 +327,14 @@ def apps_conf(name, inputs=(), catalog=None):
     return (HEADER + ''.join(entry.line() + '\n' for entry in shipped.entries if entry.listed)).encode()
 
 
+def test_entry(name, catalog=None):
+    """A test program's line for the launcher's list: `test` keeps it off what the user sees."""
+    spec = (catalog or load()).get('tests', {}).get(name)
+    if spec is None:
+        raise ValueError(f'{name} is not a test in {CATALOG.name}')
+    return Entry(name, spec['name'], spec['program'], spec['runs'], spec['size'], (*spec.get('reach', []), 'test'), ())
+
+
 def entries(text):
     return [line.split() for line in text.decode().splitlines() if line and not line.startswith('#')]
 
@@ -388,6 +408,7 @@ NATIVE_CARGO = {
     'oscar-tray': ['-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray'],
     'oscar-settingsd': ['-p', 'oscar-settingsd', '--features', 'native', '--bin', 'oscar-settingsd'],
     'oscar-resourced': ['-p', 'oscar-resources', '--features', 'native', '--bin', 'oscar-resourced'],
+    'oscar-file-chooser': ['-p', 'oscar-file-chooser', '--features', 'native', '--bin', 'oscar-file-chooser'],
     'oscar-native-supervisor': ['-p', 'oscar-native-supervisor', '--features', 'native', '--bin', 'oscar-native-supervisor'],
     'oscar-gps': ['-p', 'oscar-gps', '--features', 'app', '--bin', 'oscar-gps'],
     'oscar-camera-view': ['-p', 'oscar-camera-view', '--features', 'app', '--bin', 'oscar-camera-view'],
@@ -455,6 +476,10 @@ def recipe(program, arch):
                       DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/oscar-quake')
     if program == 'oscar-browser-window':
         return None
+    if program == 'oscar-gpuhang':
+        # A native GPU program, built as the compositor is, for the platform's driver module.
+        return Recipe([sys.executable, 'toolchain/build.py', '--arch', arch, str(DESKTOP / 'gpu/Cargo.toml'), '--bin', program], {},
+                      DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/{program}')
     raise ValueError(f'no recipe builds {program} for {arch}')
 
 
@@ -492,6 +517,8 @@ def ship_programs(arch='x86_64'):
     # What a platform ships with its optional inputs too (hallow's native Quake with `agx`): ship.py may send any of it.
     inputs = {e['unless'] for spec in catalog['platforms'].values() for e in spec.get('exceptions', {}).values() if 'unless' in e}
     names = set().union(*[platform(n, inputs, catalog).programs for n, spec in catalog['platforms'].items() if spec['arch'] == arch])
+    # And the test programs (ship.py --test).
+    names |= {spec['program'] for spec in catalog.get('tests', {}).values()}
     for program in sorted(names):
         step = recipe(program, arch)
         if step is None:
@@ -629,7 +656,7 @@ def ship_problems(modules):
     launcher as a service a shipped build replaces, SSH, and the root's /oscar and /etc/dross-platform."""
     conf = [line.split() for line in modules.get('init.conf', b'').decode(errors='replace').splitlines() if line.strip()]
     problems = []
-    if not any(w[:2] == ['native', 'fsd'] and any(x.startswith('%programs-root=') for x in w) for w in conf):
+    if not any(w[:2] in (['native', 'fsd'], ['service', 'fsd']) and any(x.startswith('%programs-root=') for x in w) for w in conf):
         problems.append('fsd serves no programs folder (%programs-root)')
     if not any(w[0] == 'broker' and any(x.startswith('%rules/desktop=') and 'programs:' in x for x in w) for w in conf):
         problems.append('the desktop view has no `programs` rule')
@@ -646,6 +673,24 @@ def ship_problems(modules):
             if not any(m.name.removeprefix('./') == 'oscar' for m in archive):
                 problems.append('the root has no /oscar')
     return [f'ship.py: {problem}' for problem in problems]
+
+
+# What an image without a resource service adds to the launcher's grants for the browser (rv64/build-desktop.py): its
+# assets, their lengths and hashes, CPU rendering, and the apps and page it opens at start.
+BROWSER_GRANT_VALUES = ('asset-bytes/', 'asset-sha256/', 'font-bytes/', 'font-sha256/', 'gpu-software', 'start',
+                        'browser-url')
+
+
+def browser_grants_extend(found, expected):
+    """Whether `found` is the catalog's launcher grants, `expected`, and only the browser's lines after them."""
+    if not found.startswith(expected):
+        return False
+    for line in found[len(expected):].decode(errors='replace').splitlines():
+        words = line.split()
+        if not (len(words) == 3 and (words[0] == 'grant' and words[1].startswith('browser-')
+                                     or words[0] == 'value' and words[1].startswith(BROWSER_GRANT_VALUES))):
+            return False
+    return True
 
 
 def check(name, modules):
@@ -698,7 +743,8 @@ def check(name, modules):
             member = members.get(place)
             if member is None or (target is None and not member.isfile()) or (target and member.linkname != target):
                 problems.append(f'the root lacks the tool /{place}' + (f' (a link to {target})' if target else ''))
-    if 'launcher-grants' in modules and modules['launcher-grants'].rstrip(b'\0') != shipped.launcher_conf():
+    if 'launcher-grants' in modules and not browser_grants_extend(modules['launcher-grants'].rstrip(b'\0'),
+                                                                   shipped.launcher_conf()):
         problems.append('launcher-grants differs from the catalog\'s')
     # Programs of apps the catalog leaves out here mustn't ride along.
     catalog_programs = {spec['program'] for spec in load()['apps'].values()}

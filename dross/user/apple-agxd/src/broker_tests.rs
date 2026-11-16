@@ -342,8 +342,16 @@ fn blocked_reply_rotates_while_independent_endpoints_make_progress_and_deadline_
     );
     assert_eq!(b.admitted(), 2);
     assert_eq!(b.owner_release_after_quiescence(realm), Err(-16));
+    // A lost realm's endpoint stays open until its retirement: its peer closing means the realm retired.
+    let open = |b: &Broker<Cpu, Io>| {
+        b.peers
+            .iter()
+            .any(|p| p.endpoint.as_ref().is_some_and(|e| e.0 == ep))
+    };
+    assert!(open(&b));
     b.backend.quiescent = true;
     assert_eq!(b.owner_release_after_quiescence(realm), Ok(()));
+    assert!(!open(&b));
 }
 #[test]
 fn connect_backpressure_never_publishes_or_receives_child_early_and_failure_requires_proof() {

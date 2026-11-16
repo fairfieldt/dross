@@ -85,7 +85,7 @@ readback was replaced with report-based verification.
 
 ## Station security source
 
-`vendor/hostap2.12` contains selected unchanged source/header files from
+`../supplicant/vendor/hostap2.12` (shared with the Wi-Fi supplicant crate, `driver/supplicant`) contains selected unchanged source/header files from
 the official [wpa_supplicant2.12 archive](https://w1.fi/releases/wpa_supplicant-2.12.tar.gz),
 released2026-08-07. Archive SHA256:
 `08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6`.
@@ -95,7 +95,7 @@ unchanged BSD [wlantest CCMP routines](https://w1.fi/cgit/hostap/plain/wlantest/
 from tag `hostap_2_12`. The upstream license is in `README.upstream`; every
 imported input is recorded in `vendor/hostap2.12/SHA256SUMS`.
 
-`vendor/nanoprintf/nanoprintf.h` is unchanged from upstream commit
+`../supplicant/vendor/nanoprintf/nanoprintf.h` is unchanged from upstream commit
 `bebaecbeaf430e36a2d30d31a2fed4e098388c93`, SHA256
 `e9c82abd6a9448745ba38cd1aa02fb9d71430ef13d35d9384c54fc1a9f88a86d`.
 Its 0BSD license option is selected. It provides bounded integer/string
@@ -115,7 +115,7 @@ using the rate-report interface;6Mbps indices80/82 and54Mbps84/86 matched the
 captured efuse calculation. All RF queues remained paused,168 beacons validated
 and shutdown exited0. Evidence: `results/deck-20261104/boot65/native-after-dock-log.txt`.
 
-`shim/rsn/entry.c` configures only RSN/PSK/CCMP and bridges the unchanged hostap
+`../supplicant/shim/entry.c` configures only RSN/PSK/CCMP and bridges the unchanged hostap
 RSN state machine. Native OS callbacks provide kernel random bytes, clocks,
 bounded timers and erased-on-free allocation. `rsn_keys.rs` supplies the driver
 key lifecycle and packet-number/replay rules around unchanged hostap CCMP

@@ -842,6 +842,14 @@ impl Memory {
         Ok(Memory { paged:false,depth:0,_metadata:None,_lease:None,size:bytes,
             kind:Kind::FirmwareNoncached(physical),writable:false,_charge:None,retirement:None })
     }
+    /// As `firmware_noncached`, writable when asked: SMEM's pair partition, which its service writes.
+    /// # Safety
+    /// As `firmware_noncached`.
+    pub unsafe fn firmware_noncached_with(physical: u64, bytes: u64, writable: bool) -> Result<Memory, Error> {
+        let mut memory = unsafe { Self::firmware_noncached(physical, bytes) }?;
+        memory.writable = writable;
+        Ok(memory)
+    }
     pub fn anonymous(size: u64, contiguous: bool, below_4g: bool) -> Result<Memory, Error> {
         Self::anonymous_in(size, contiguous, below_4g, crate::account::current())
     }
@@ -1521,6 +1529,17 @@ impl Memory {
             Kind::Paged(_) => true,
             Kind::Slice(source, _) => source.has_pager(),
             Kind::View(parts) => parts.iter().any(|part| part.has_pager()),
+            _ => false,
+        }
+    }
+
+    /// Whether a pager that filled any of it has gone (the end it read requests on is closed): what is stored here
+    /// now reaches no file. A pager that hands its end on to a new run of itself has not gone.
+    pub fn pager_gone(&self) -> bool {
+        match &self.kind {
+            Kind::Paged(paged) => paged.pager.peer_closed(),
+            Kind::Slice(source, _) => source.pager_gone(),
+            Kind::View(parts) => parts.iter().any(|part| part.pager_gone()),
             _ => false,
         }
     }

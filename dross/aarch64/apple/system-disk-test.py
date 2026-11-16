@@ -121,9 +121,10 @@ def first_boot(out, record):
     record['ans_lines'] = [line for line in log.splitlines() if 'ans: ' in line and 'serves partition' in line]
     record['format_lines'] = [line for line in log.splitlines() if 'format:' in line]
     record['data_partition_named'] = any(DATA_GUID in line and 'writable' in line for line in record['ans_lines'])
-    listing = text(ssh('mount | grep -i system; ls -la /system /system/wifi; df -k /system', timeout=20))
+    listing = text(ssh('mount | grep -i system; ls -la /system; df -k /system', timeout=20))
     (out / 'boot1-system.txt').write_text(listing)
-    record['system_mounted'] = ssh('test -d /system/wifi', timeout=15).returncode == 0
+    # The private stores (wifi, bluetooth, settings) are hidden from Linux programs: the mount table says it instead.
+    record['system_mounted'] = ssh('mount | grep -q " /system "', timeout=15).returncode == 0
     record['status_before'] = status_line(log)
     if args_data_uuid:
         record['data_lines'] = [line for line in log.splitlines()
@@ -166,7 +167,7 @@ def second_boot(out, record):
     log = settled(record, 'boot2')
     (out / 'boot2-kmsg.txt').write_text(log)
     record['boot2_format_lines'] = [line for line in log.splitlines() if 'format:' in line]
-    record['boot2_system_mounted'] = ssh('test -d /system/wifi', timeout=15).returncode == 0
+    record['boot2_system_mounted'] = ssh('mount | grep -q " /system "', timeout=15).returncode == 0
     record['boot2_refused_write_absent'] = ssh('test ! -e /system/after-restart', timeout=15).returncode == 0
     record['boot2_status'] = status_line(log)
     if args_data_uuid:

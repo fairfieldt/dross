@@ -159,12 +159,14 @@ class Catalog(unittest.TestCase):
 
     def test_phone_keeps_the_browser_on_its_disk(self):
         phone = app_catalog.platform('phone')
-        # The browser and the helper only it uses, Python and its terminal, and with the Linux root on the disk every
-        # Linux program; its image lists the apps but carries none of them.
+        # The browser and the helper only it uses, Python and its terminal, the large network apps and Six, and with
+        # the Linux root on the disk every Linux program; its image lists the apps but carries none of them.
         self.assertEqual(phone.disk_programs, {'oscar-browser-window', 'oscar-native-supervisor', 'oscar-python',
-                                               'oscar-terminal', 'oscar-term', 'oscar-doom', 'six-run'})
+                                               'oscar-terminal', 'oscar-term', 'oscar-doom', 'six-run',
+                                               'oscar-webb3', 'oscar-lichess', 'oscar-rag', 'oscar-six'})
         self.assertTrue(phone.linux_on_disk)
-        self.assertIn('oscar-six', app_catalog.image_apps('phone')[1])
+        self.assertNotIn('oscar-six', app_catalog.image_apps('phone')[1])
+        self.assertIn('oscar-scrawl', app_catalog.image_apps('phone')[1])
         listed, carried = app_catalog.image_apps('phone')
         self.assertIn('oscar-browser-window', listed)
         self.assertFalse(phone.disk_programs & set(carried))
@@ -271,9 +273,19 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
 
     def test_ship_table_is_the_catalog(self):
         import ship
-        # Besides the apps, the machine's Vulkan driver module (toolchain/driver-module).
-        apps = {name for name in ship.PROGRAMS if not name.startswith('vulkan-')}
+        # Besides the apps, the machine's Vulkan driver module (toolchain/driver-module) and the test programs.
+        tests = {spec['program'] for spec in app_catalog.load().get('tests', {}).values()}
+        apps = {name for name in ship.PROGRAMS if not name.startswith('vulkan-') and name not in tests}
         self.assertEqual(apps, app_catalog.platform('indite').programs)
+
+    def test_tests_are_never_listed_or_in_an_image(self):
+        entry = app_catalog.test_entry('gpu-hang')
+        self.assertIn('test', entry.reach)
+        for name in app_catalog.load()['platforms']:
+            self.assertNotIn(entry.program, app_catalog.platform(name).programs)
+        catalog = copy.deepcopy(app_catalog.load())
+        catalog['tests']['quake'] = dict(catalog['tests']['gpu-hang'])
+        self.assertTrue(any('not an app' in p for p in app_catalog.validate(catalog)))
 
 
 # What may still read data outside the file service. Remove a name when its app moves; never add one.
@@ -533,6 +545,56 @@ class Packs(unittest.TestCase):
         import desktop_graph
         for data in [b'\x7fELF', b'# apps.conf\n', bytes(100)]:
             self.assertEqual(desktop_graph.packed_program(data), data)
+
+
+class LinuxRootArchive(unittest.TestCase):
+    def test_two_builds_at_once_each_get_a_whole_root(self):
+        # Two phone twin checks on one checkout each build the phone's Linux root (ship.py --missing) into the same
+        # folder. A stand-in for the root's contents writes a file of its own beside the archive, as unix_tools does,
+        # and takes a while; it fails if another build is inside it at the same time.
+        import subprocess
+        import textwrap
+        build = textwrap.dedent('''
+            import hashlib, io, os, sys, tarfile, time
+            from pathlib import Path
+            sys.path.insert(0, sys.argv[1])
+            import desktop_graph
+            out, me = Path(sys.argv[2]), sys.argv[3]
+            def root(archive, name, arch, private):
+                inside = out / 'inside'
+                try:
+                    os.close(os.open(inside, os.O_CREAT | os.O_EXCL))
+                except FileExistsError:
+                    sys.exit('two builds wrote the root at once')
+                try:
+                    for i in range(20):
+                        (Path(private) / 'logd').write_text(me)
+                        time.sleep(0.01)
+                        data = (Path(private) / 'logd').read_bytes() * 1000
+                        entry = tarfile.TarInfo(f'usr/bin/tool{i}')
+                        entry.size = len(data)
+                        archive.addfile(entry, io.BytesIO(data))
+                finally:
+                    inside.unlink()
+                return b''
+            desktop_graph.linux_root = root
+            path = desktop_graph.linux_root_archive('phone', out)
+            content = path.read_bytes()
+            with tarfile.open(fileobj=io.BytesIO(content)) as tar:
+                builders = {tar.extractfile(m).read()[:20] for m in tar}
+                assert len(tar.getmembers()) == 20 and len(builders) == 1, builders
+            print(hashlib.sha256(content).hexdigest())
+        ''')
+        with tempfile.TemporaryDirectory() as out:
+            runs = [subprocess.Popen([sys.executable, '-c', build, str(Path(__file__).resolve().parent), out, f'build {n:<14}'],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for n in range(2)]
+            results = [run.communicate(timeout=60) + (run.returncode,) for run in runs]
+            for stdout, stderr, code in results:
+                self.assertEqual(code, 0, stderr)
+            # Nothing of a build is left behind but the archive and the lock.
+            self.assertEqual(sorted(p.name for p in Path(out).iterdir()), ['.lock', 'linux-root.tar'])
+            with tarfile.open(Path(out) / 'linux-root.tar') as tar:
+                self.assertEqual(len(tar.getmembers()), 20)
 
 
 if __name__ == '__main__':

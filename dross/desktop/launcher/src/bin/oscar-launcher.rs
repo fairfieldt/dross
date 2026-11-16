@@ -54,6 +54,10 @@ use oscar_ui_native::{WindowBackend, preferences};
 const LOOK_MS: u64 = 3000;
 const WINDOW_SERVER_BIT: u64 = 40;
 const CONTROL_BIT: u64 = 41;
+/// Every app's `picker` channel and the chooser's answer.
+const PICKER_BIT: u64 = 42;
+/// The file chooser's window, where the app's own doesn't bound it.
+const CHOOSER_SIZE: (u32, u32) = (560, 380);
 
 /// The broker service behind a reach: bootstrap name, service, protocol. One table for an application's
 /// catalog line and for a program started from a shell that asks for a reach.
@@ -69,11 +73,11 @@ fn reach_service(reach: &Reach) -> Option<(&'static str, &'static str, u32)> {
         Reach::Wifi => Some(WIFI),
         Reach::Settings => Some(SETTINGS),
         Reach::Resources => Some(RESOURCES),
-        Reach::Linux | Reach::Gpu | Reach::Audio => None,
+        Reach::Linux | Reach::Gpu | Reach::Audio | Reach::Picker | Reach::Test => None,
     }
 }
 /// What a program started from a shell may ask the user for.
-const SHELL_REACHES: &[Reach] = &[Reach::Microphone, Reach::Bluetooth, Reach::Settings];
+const SHELL_REACHES: &[Reach] = &[Reach::Microphone, Reach::Bluetooth, Reach::Settings, Reach::Wifi];
 
 /// What it takes to start one program.
 struct Entry {
@@ -87,7 +91,7 @@ struct Entry {
     services: &'static [(&'static str, &'static str, u32)],
     /// The Linux helper it starts programs through, by the module it's in.
     helper: Option<&'static str>,
-    /// It gets its own playback stream, when the launcher has the audio service.
+    /// It gets a view of the playback service (`audio-view`), when the launcher's view has the service.
     audio: bool,
     /// Its folder at the root of the user's files, passed alone as `files` (`folder:NAME` in apps.conf).
     folder: Option<&'static str>,
@@ -99,6 +103,8 @@ const LOCATION: (&str, &str, u32) = ("location", "location/control", PROTOCOL_LO
 const BLUETOOTH: (&str, &str, u32) = ("bluetooth", "bluetooth/control", PROTOCOL_BLUETOOTH_CONTROL);
 const WIFI: (&str, &str, u32) = ("wifi", "wifi/control", dross_rt::protocol::schema::PROTOCOL_WIFI_CONTROL);
 const SETTINGS: (&str, &str, u32) = ("settings", "desktop/settings", dross_rt::protocol::schema::PROTOCOL_SETTINGS);
+/// The playback service (audiod::factory), as a view: `audio-view`.
+const AUDIO: (&str, &str, u32) = ("audio-view", "audio", dross_rt::protocol::schema::PROTOCOL_AUDIO);
 /// The shared read-only files: fonts, CA roots, word lists (oscar-resourced).
 const RESOURCES: (&str, &str, u32) = (oscar_resources::client::BOOTSTRAP, oscar_resources::SERVICE, dross_rt::protocol::schema::PROTOCOL_RESOURCES);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
@@ -108,6 +114,8 @@ const MICROPHONE: (&str, &str, u32) = ("microphone", "microphone", dross_rt::pro
 const CAMERA: (&str, &str, u32) = ("camera", "camera", PROTOCOL_CAMERA);
 /// The largest program it reads from the disk.
 const MAX_PROGRAM: usize = 256 << 20;
+/// The layout of the programs one run hands the next (`Desktop::hand_over`), so a run never reads another build's.
+const LAUNCHER_HANDOFF: u64 = 1;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Environment {
     Linux,
@@ -321,6 +329,10 @@ struct App {
     helper: Option<&'static str>,
     audio: bool,
     folder: Option<String>,
+    /// It may ask for a file through the system picker (oscar_file_chooser).
+    picker: bool,
+    /// A test program: started by `open`, not in the list shown (it comes after every shown one).
+    test: bool,
 }
 impl App {
     fn from_entry(entry: &Entry, intl: &Intl) -> Self {
@@ -335,6 +347,8 @@ impl App {
             helper: entry.helper,
             audio: entry.audio,
             folder: entry.folder.map(String::from),
+            picker: false,
+            test: false,
         }
     }
     fn from_line(line: oscar_launcher::AppLine) -> Self {
@@ -359,6 +373,8 @@ impl App {
             helper,
             audio: line.reach.contains(&Reach::Audio),
             folder: line.folder,
+            picker: line.reach.contains(&Reach::Picker),
+            test: line.reach.contains(&Reach::Test),
         }
     }
 }
@@ -377,6 +393,9 @@ struct Desktop<'a> {
     /// The window server tells a client that asks what it adjusted (LAUNCHER_ADJUSTS); programs get `window-adjusted`.
     window_adjusts: bool,
     stopping: bool,
+    /// Init asked this run to stop with a next run to follow (a restart, a shipped build): the programs go on, handed
+    /// to that run (`hand_over`), rather than being ended.
+    restarting: bool,
     b: &'a Bootstrap,
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
     /// A channel serves one client, so it goes to the first; `services` is what gives every start its own.
@@ -412,55 +431,99 @@ struct Desktop<'a> {
     retired: Vec<String>,
     /// What the last shipped program read from disk was: its record and size, for the `started` line.
     shipped_source: Option<String>,
-    /// The audio service's factory, served to each program with the `audio` reach as a view of its own.
-    audio_views: Option<audiod::playback::Views>,
+    notify: Handle,
+    /// Each running app with `picker` reach: its channel, closed when its job ends.
+    pickers: Vec<PickerClient>,
+    /// The `picker` channel of the app being started, kept with its process once it runs.
+    new_picker: Option<Handle>,
+    /// The one request the chooser is showing.
+    picking: Option<Picking>,
 }
 impl Desktop<'_> {
-    /// A program's view of the audio service's factory, through which it opens a new stream after the service
-    /// restarts (its stream dies with the service's run; audiod::playback), and a first stream opened through it,
-    /// or none: the program then opens one itself, or runs silent. Bounded by the request's own deadline.
-    fn audio(&self) -> Option<(Handle, Option<Handle>)> {
-        use audiod::stream::{self as st, Request};
-        let view = match self.audio_views.as_ref()?.view() {
-            Ok(view) => view,
-            Err(error) => {
-                println!("launcher: no audio view: {error:?}");
-                return None;
-            }
-        };
-        let deadline = sys::clock() + 1_000_000_000;
-        let request = Request { op: st::STREAM_OPEN, id: 1, deadline, value: 0, flag: 0 };
-        if sys::channel_write(view, &request.encode(), &[]).is_err() {
-            return Some((view, None));
-        }
-        let mut bytes = [0u8; st::MESSAGE_BYTES];
-        let mut handles = [Handle(0); 1];
-        let Ok((n, count)) = sys::channel_read(view, &mut bytes, &mut handles, deadline + 250_000_000) else {
-            return Some((view, None));
-        };
-        let status = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        if n != st::MESSAGE_BYTES || count != 1 || status != 0 {
-            if count == 1 {
-                let _ = sys::close(handles[0]);
-            }
-            return Some((view, None));
-        }
-        Some((view, Some(handles[0])))
-    }
     fn stop_requested(&mut self) -> bool {
-        // Init's `service` line: a shipped launcher is replacing this one (dross_rt::service).
-        if self.service.stop_requested() {
-            self.stopping = true;
+        // Init's `service` line: a shipped launcher is replacing this one (dross_rt::service), or, with HALT, the
+        // session is ending.
+        match self.service.stop_kind() {
+            Some(dross_rt::service::Stop::Next) => (self.stopping, self.restarting) = (true, true),
+            Some(dross_rt::service::Stop::Halt) => (self.stopping, self.restarting) = (true, false),
+            None => {}
         }
         if let Some(control) = self.b.handle("control") {
             let mut bytes = [0; 16];
             match sys::channel_read(control, &mut bytes, &mut [], 0) {
-                Ok((4, 0)) if &bytes[..4] == b"stop" => self.stopping = true,
-                Err(Error::PeerClosed) => self.stopping = true,
+                Ok((4, 0)) if &bytes[..4] == b"stop" => (self.stopping, self.restarting) = (true, false),
+                Err(Error::PeerClosed) => (self.stopping, self.restarting) = (true, false),
                 _ => {}
             }
         }
         self.stopping
+    }
+
+    /// For a restart: every running program, with what this run knows of it, goes to the next run, which ends them at
+    /// the session's end; none is stopped. Their windows are windowd's, their services their own connections and
+    /// views, so they go on as they were. False if init refused the handoff (the caller then ends them).
+    fn hand_over(&mut self) -> bool {
+        let mut w = dross_rt::service::Writer::default();
+        w.u64(LAUNCHER_HANDOFF).u64(self.running.len() as u64);
+        let pid = |process: Handle| sys::process_info(process).map(|info| info.pid).ok();
+        for &process in &self.running {
+            let control = self.managed.iter().find(|(p, _)| *p == process).map(|(_, control)| *control);
+            let name = self.named.iter().find(|(copy, _)| pid(*copy) == pid(process)).map_or("", |(_, name)| name.as_str());
+            w.handle(process).u64(self.graphics_owned.contains(&process) as u64).u64(control.is_some() as u64);
+            if let Some(control) = control {
+                w.handle(control);
+            }
+            w.bytes(name.as_bytes());
+        }
+        if let Err(error) = self.service.stopped(&w.bytes, &w.handles) {
+            println!("launcher: the programs could not be handed to the next run ({error:?}); ending them");
+            return false;
+        }
+        // The handles went with the handoff; what this run kept besides (names, jobs) is its own to close.
+        println!("launcher: {} programs handed to the next run", self.running.len());
+        self.running.clear();
+        self.managed.clear();
+        self.graphics_owned.clear();
+        for (copy, _) in core::mem::take(&mut self.named) {
+            let _ = sys::close(copy);
+        }
+        for job in core::mem::take(&mut self.jobs) {
+            let _ = sys::close(job.leader);
+            let _ = sys::close(job.account);
+        }
+        true
+    }
+
+    /// The programs the last run handed over (`hand_over`), taken on as if this run had started them.
+    fn take_over(&mut self) {
+        let Some(handoff) = self.service.handoff() else { return };
+        let mut r = dross_rt::service::Reader::new(&handoff);
+        if r.u64() != Some(LAUNCHER_HANDOFF) {
+            println!("launcher: the last run's handoff is not one this build reads; its programs go on untracked");
+            return;
+        }
+        let count = r.u64().unwrap_or(0);
+        let mut taken = 0;
+        for _ in 0..count {
+            let (Some(process), Some(graphics), Some(managed)) = (r.handle(), r.u64(), r.u64()) else { break };
+            let control = if managed != 0 { r.handle() } else { None };
+            let name = r.bytes().and_then(|b| core::str::from_utf8(b).ok()).map(String::from).unwrap_or_default();
+            self.running.push(process);
+            if graphics != 0 {
+                self.graphics_owned.push(process);
+            }
+            if let Some(control) = control {
+                self.managed.push((process, control));
+            }
+            if let Ok(copy) = sys::dup(process, rights::ALL) {
+                self.named.push((copy, name.clone()));
+            }
+            if let (Ok(leader), Ok(account)) = (sys::dup(process, rights::ALL), sys::process_account(process)) {
+                self.jobs.push(Job { leader, account, program: name });
+            }
+            taken += 1;
+        }
+        println!("launcher: run {} took over {taken} programs from the last run", self.service.start());
     }
 
     /// These are owned process capabilities, including Python's interpreter
@@ -469,6 +532,9 @@ impl Desktop<'_> {
         // A graphics owner needs its ordinary close event while windowd can
         // still acknowledge its last frame. A process wait proves it finished.
         let _ = sys::channel_write(self.windowd, LAUNCHER_CLOSE_APPS, &[]);
+        if let Some(picking) = self.picking.take() {
+            self.end_chooser(picking, false);
+        }
         // A supervised app (the browser) owns processes of its own. Ask its
         // supervisor to close/reap them; never kill that ownership boundary.
         let managed_until = sys::after_ms(20_000);
@@ -578,6 +644,8 @@ impl Desktop<'_> {
                 }
                 continue;
             }
+            // The service the connection is to, for its view.
+            let mut reached = *service;
             let connection = match broker.connect(service, *protocol, ENDPOINT_RIGHTS, until) {
                 Ok(connection) => {
                     // Where it is, for what it starts on the Linux side, which goes by paths.
@@ -590,6 +658,7 @@ impl Desktop<'_> {
                 }
                 // A boot image from before there was `source`.
                 Err(_) if *service == SOURCE.1 => {
+                    reached = FILES.1;
                     broker.connect(FILES.1, *protocol, ENDPOINT_RIGHTS, until)
                 }
                 Err(error) => Err(error),
@@ -620,9 +689,22 @@ impl Desktop<'_> {
                 }
             };
             boot = boot.handle(name, connection.endpoint.into_raw());
+            // A view of its own for each files reach, through which the app's Directory connects again when fsd
+            // restarts (filesystem::Directory::from_bootstrap; DRIVER-RESTART.md, "Clients reconnect").
+            if *protocol == PROTOCOL_FILES {
+                let rule = directory::Rule { name: String::from(reached), protocol: *protocol, rights: ENDPOINT_RIGHTS };
+                match broker.delegate(&[rule], until).ok().and_then(Client::into_endpoint) {
+                    Some(view) => {
+                        boot = boot.handle(&format!("{name}-view"), view.into_raw());
+                        if reached != *name {
+                            boot = boot.value(&format!("{name}-service"), reached);
+                        }
+                    }
+                    None => println!("launcher: no view of {reached}"),
+                }
+            }
             // A view of its own for location, through which the app connects again when the service restarts
-            // (DRIVER-RESTART.md, "Clients reconnect"; oscar_location_control::client::Client::reconnecting). Only
-            // location's for now: the broker serves 32 views in all, and each open window of such an app holds one.
+            // (DRIVER-RESTART.md, "Clients reconnect"; oscar_location_control::client::Client::reconnecting).
             if *service == LOCATION.1 {
                 let until = Deadline::from_now(Duration::from_secs(5));
                 let rule = broker.list(until).ok().and_then(|rules| rules.into_iter().find(|r| r.name == LOCATION.1));
@@ -812,6 +894,8 @@ impl Desktop<'_> {
             let programs: Vec<String> = listed.iter().map(|app| app.program.clone()).collect();
             let present = self.present(&programs);
             self.available = listed.into_iter().zip(present).filter(|(_, here)| *here).map(|(app, _)| app).collect();
+            // Test programs last, so the shown list's positions are the same in `available`.
+            self.available.sort_by_key(|app| app.test);
             return;
         }
         let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
@@ -842,6 +926,18 @@ impl Desktop<'_> {
     fn start(&mut self, entry: &App) -> Result<(), Error> {
         let before = self.running.len();
         let result = self.start_app(entry);
+        if let Some(channel) = self.new_picker.take() {
+            let leader = self.running.get(before).filter(|_| result.is_ok()).and_then(|process| sys::dup(*process, rights::ALL).ok());
+            match leader {
+                Some(leader) => {
+                    let _ = sys::channel_bind(channel, self.notify, 1 << PICKER_BIT);
+                    self.pickers.push(PickerClient { channel, leader, program: entry.program.clone() });
+                }
+                None => {
+                    let _ = sys::close(channel);
+                }
+            }
+        }
         for process in self.running[before.min(self.running.len())..].to_vec() {
             if let Ok(copy) = sys::dup(process, rights::ALL) {
                 self.named.push((copy, entry.program.clone()));
@@ -923,7 +1019,7 @@ impl Desktop<'_> {
             break;
         }
         if entry.program == "oscar-browser-window" {
-            return self.start_browser();
+            return self.start_browser(entry.picker);
         }
         if graphics.native_agx && self.b.handles.iter().filter(|(name, _)| name == "gpu").count() != 1 {
             return Err(Error::NoResources);
@@ -951,13 +1047,13 @@ impl Desktop<'_> {
         if self.window_adjusts {
             boot = boot.value("window-adjusted", "1");
         }
-        if entry.audio
-            && let Some((view, stream)) = self.audio()
-        {
-            if let Some(stream) = stream {
-                boot = boot.handle("audio", stream);
+        // A view of the audio service alone, through which the program connects for its streams, and again after the
+        // service restarts (audiod::playback). The broker holds it, so it outlives this launcher's run too.
+        if entry.audio {
+            match self.services.as_mut().and_then(|broker| view(broker, AUDIO.1, AUDIO.2, Deadline::from_now(Duration::from_secs(5)))) {
+                Some(view) => boot = boot.handle(AUDIO.0, view.into_raw()),
+                None => println!("launcher: no view of {}: the program runs silent", AUDIO.1),
             }
-            boot = boot.handle("audio-view", view);
         }
         for name in [
             "server",
@@ -1000,9 +1096,18 @@ impl Desktop<'_> {
         // The native Quake supervisor mints a separate connection for its hosted renderer.
         if graphics.fresh_connection && !graphics.native_agx {
             boot = dross_rt::protocol::gpu::renderers(self.b, boot)?;
+            // The factory too, as with apple-agxd below: the program's driver connects again when gpud restarts.
+            if let [(_, gpu)] = self.b.handles.iter().filter(|(name, _)| name == "gpu").collect::<Vec<_>>()[..]
+                && let Ok(copy) = sys::dup(*gpu, rights::ALL)
+            {
+                boot = boot.handle(dross_rt::protocol::gpu::FACTORY, copy);
+            }
             if let Some(driver) = self.vulkan_driver()? {
                 boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.into_raw());
             }
+        }
+        if entry.picker {
+            boot = self.picker_channel(boot)?;
         }
         let granted = format!("grant/{}/", entry.program);
         let mut used = Vec::new();
@@ -1125,7 +1230,7 @@ impl Desktop<'_> {
         self.resources.as_mut()?.memory(name).map(|(memory, _)| unsafe { OwnedHandle::from_raw(memory) })
     }
 
-    fn start_browser(&mut self) -> Result<(), Error> {
+    fn start_browser(&mut self, picker: bool) -> Result<(), Error> {
         let b = self.b;
         let fixture = match b.value("browser-page") {
             None => false, Some("fixture") => true, _ => return Err(Error::InvalidArgs),
@@ -1155,22 +1260,28 @@ impl Desktop<'_> {
         let mut owners: Vec<OwnedHandle> = Vec::new();
         let mut boot = Builder::default().value("child-name", "oscar-browser-window")
             .value("run-ms", if fixture { "45000" } else { "0" })
-            .value("boot-epoch", b.value("boot-epoch").ok_or(Error::InvalidArgs)?);
+            .value("boot-epoch", b.value("boot-epoch").ok_or_else(|| {
+                println!("launcher: browser: no boot-epoch to give it");
+                Error::InvalidArgs
+            })?);
         // Each from the resource service, or, from an image before it, the launcher's own grant of it.
         for (role, length, digest, resource) in [
             ("asset/tls-roots", "asset-bytes/tls-roots", "asset-sha256/tls-roots", oscar_resources::CA_ROOTS),
             ("font/noto-sans", "font-bytes/noto-sans", "font-sha256/noto-sans", "fonts/NotoSans-Regular.ttf"),
             ("font/noto-sans-bold", "font-bytes/noto-sans-bold", "font-sha256/noto-sans-bold", "fonts/NotoSans-Bold.ttf"),
         ] {
-            if b.handles.iter().filter(|(n,_)| n==role).count()>1 ||
-                b.values.iter().filter(|(n,_)| n==length).count()!=1 ||
-                b.values.iter().filter(|(n,_)| n==digest).count()!=1 {
+            let handles = b.handles.iter().filter(|(n,_)| n==role).count();
+            let lengths = b.values.iter().filter(|(n,_)| n==length).count();
+            let digests = b.values.iter().filter(|(n,_)| n==digest).count();
+            if handles > 1 || lengths != 1 || digests != 1 {
+                println!("launcher: browser {role}: {handles} grants, {lengths} {length}, {digests} {digest}; one each needed");
                 return Err(Error::InvalidArgs);
             }
             let bytes = b.value(length).ok_or(Error::InvalidArgs)?;
             let hash = b.value(digest).ok_or(Error::InvalidArgs)?;
             if bytes.parse::<u64>().ok().is_none_or(|n| n == 0 || n > 1<<20) ||
                 hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+                println!("launcher: browser {role}: {length}={bytes} {digest}={hash} aren't a length and a SHA-256");
                 return Err(Error::InvalidArgs);
             }
             let fetched = match b.handle(role) {
@@ -1178,27 +1289,30 @@ impl Desktop<'_> {
                 None => Some(self.resource(resource).ok_or(Error::NotFound)?),
             };
             let memory = fetched.as_ref().map_or_else(|| b.handle(role).ok_or(Error::NotFound), |m| Ok(m.as_handle().as_raw()))?;
-            if sys::mem_size(memory)? < bytes.parse::<u64>().unwrap().next_multiple_of(4096) {
+            // Each step says what failed, as a browser that doesn't start says only the error.
+            let failed = |what: &'static str| move |error: Error| { println!("launcher: browser {role}: {what}: {error:?}"); error };
+            if sys::mem_size(memory).map_err(failed("size"))? < bytes.parse::<u64>().unwrap().next_multiple_of(4096) {
                 return Err(Error::OutOfRange);
             }
             // Copy only the declared payload. The child never gets trailing
             // pages from a larger asset container or any writable alias.
             let span=bytes.parse::<u64>().unwrap().next_multiple_of(4096);
-            let raw=sys::dup(memory,rights::READ|rights::MAP)?;
-            let source=unsafe{OwnedHandle::from_raw(raw)}.try_into_memory().map_err(|e|e.error)?;
-            let copy=dross_rt::owned::Memory::create(span,0)?;
-            let from=source.map(0,span,dross_abi::vm::READ)?;
-            let to=copy.map(0,span,dross_abi::vm::READ|dross_abi::vm::WRITE)?;
+            let raw=sys::dup(memory,rights::READ|rights::MAP).map_err(failed("duplicate"))?;
+            let source=unsafe{OwnedHandle::from_raw(raw)}.try_into_memory().map_err(|e|e.error).map_err(failed("memory"))?;
+            let copy=dross_rt::owned::Memory::create(span,0).map_err(failed("copy"))?;
+            let from=source.map(0,span,dross_abi::vm::READ).map_err(failed("map"))?;
+            let to=copy.map(0,span,dross_abi::vm::READ|dross_abi::vm::WRITE).map_err(failed("map copy"))?;
             for offset in 0..bytes.parse::<usize>().unwrap() {
                 unsafe { core::ptr::write((to.address() as *mut u8).add(offset),
                     core::ptr::read_volatile((from.address() as *const u8).add(offset))); }
             }
             drop(from);drop(to);drop(source);
-            let grant=copy.as_handle().try_duplicate(rights::READ|rights::MAP|rights::TRANSFER)?;
+            let grant=copy.as_handle().try_duplicate(rights::READ|rights::MAP|rights::TRANSFER).map_err(failed("grant"))?;
             drop(copy);boot = boot.handle(role, grant.as_handle().as_raw()).value(length, bytes).value(digest, hash);
             owners.push(grant.into_untyped());
         }
-        let child = sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?;
+        let child = sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)
+            .map_err(|error| { println!("launcher: browser program: duplicate: {error:?}"); error })?;
         owners.push(unsafe { OwnedHandle::from_raw(child) });boot = boot.handle("child", child);
         // The GPU when the service gives a renderer; otherwise the CPU, so the browser still opens when the GPU is
         // down or lost (the page renders more slowly, nothing else changes).
@@ -1280,6 +1394,13 @@ impl Desktop<'_> {
         let control: OwnedHandle = unsafe { OwnedHandle::from_raw(control) };
         owners.push(unsafe { OwnedHandle::from_raw(child_control) });
         boot = boot.handle("session-control", child_control);
+        // The system picker, which its supervisor passes on: it asks for a file there, and gets only the one chosen.
+        if picker {
+            let (ours, theirs) = sys::channel_create()?;
+            owners.push(unsafe { OwnedHandle::from_raw(theirs) });
+            boot = boot.handle(oscar_file_chooser::BOOTSTRAP, theirs);
+            self.new_picker = Some(ours);
+        }
         let process = spawn::native(supervisor, "oscar-native-supervisor", boot, owners)?;
         self.managed.push((process, control.into_raw()));self.running.push(process);
         println!("launcher: started oscar-browser-window supervised");
@@ -1415,6 +1536,14 @@ impl Desktop<'_> {
             |handle| { let _ = sys::close(handle); });
         // An app whose first process has ended is over: anything it started that is still running ends with it.
         self.end_jobs(false);
+        // Its picker goes with it, and a chooser open for it closes.
+        for client in core::mem::take(&mut self.pickers) {
+            if sys::process_wait(client.leader, 0).is_ok() {
+                self.forget_picker(client);
+            } else {
+                self.pickers.push(client);
+            }
+        }
         if gpu_lost {
             self.restart_browser();
         }
@@ -1532,9 +1661,218 @@ impl Desktop<'_> {
         0
     }
 
+    /// A `picker` channel for the app being started: its end goes in `boot`, this end is kept once the app runs.
+    fn picker_channel(&mut self, boot: Builder) -> Result<Builder, Error> {
+        let (ours, theirs) = sys::channel_create()?;
+        if let Some(earlier) = self.new_picker.replace(ours) {
+            let _ = sys::close(earlier);
+        }
+        Ok(boot.handle(oscar_file_chooser::BOOTSTRAP, theirs))
+    }
+
+    fn forget_picker(&mut self, client: PickerClient) {
+        if self.picking.as_ref().is_some_and(|picking| picking.channel == client.channel) {
+            let picking = self.picking.take().unwrap();
+            self.end_chooser(picking, false);
+        }
+        let _ = sys::close(client.channel);
+        let _ = sys::close(client.leader);
+    }
+
+    /// Answers the apps' `picker` requests, and the chooser's answer to the one it shows.
+    fn serve_pickers(&mut self) {
+        self.chooser_answered();
+        let mut closed = Vec::new();
+        for at in 0..self.pickers.len() {
+            loop {
+                let channel = self.pickers[at].channel;
+                let mut bytes = [0u8; 512];
+                let mut handles = [Handle(0); 2];
+                match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                    Ok((n, count)) => self.picker_request(at, &bytes[..n], &handles[..count]),
+                    Err(Error::PeerClosed) => {
+                        closed.push(at);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        for at in closed.into_iter().rev() {
+            let client = self.pickers.remove(at);
+            self.forget_picker(client);
+        }
+    }
+
+    fn picker_reply(channel: Handle, id: u64, status: i32, name: &str, file: Option<Handle>) {
+        let reply = oscar_file_chooser::Reply { id, status, name: String::from(name) };
+        let handles: Vec<Handle> = file.into_iter().collect();
+        if sys::channel_write(channel, &reply.encode(), &handles).is_err() {
+            for handle in handles {
+                let _ = sys::close(handle);
+            }
+        }
+    }
+
+    /// One request from app `at`: it starts the chooser, unless one is open already.
+    fn picker_request(&mut self, at: usize, bytes: &[u8], handles: &[Handle]) {
+        use oscar_file_chooser::{BAD_STATE, MALFORMED, Request, SAVE};
+        let channel = self.pickers[at].channel;
+        let program = self.pickers[at].program.clone();
+        let request = Request::decode(bytes);
+        let (Some(request), &[window]) = (request.clone(), handles) else {
+            for handle in handles {
+                let _ = sys::close(*handle);
+            }
+            println!("launcher: {program} sent the picker something it doesn't take");
+            Self::picker_reply(channel, request.map_or(0, |r| r.id), MALFORMED, "", None);
+            return;
+        };
+        if self.picking.is_some() {
+            let _ = sys::close(window);
+            Self::picker_reply(channel, request.id, BAD_STATE, "", None);
+            return;
+        }
+        let what = if request.op == SAVE { "save" } else { "open" };
+        match self.start_chooser(&request, window) {
+            Ok((chooser, answer)) => {
+                println!("launcher: {program} asks for a file to {what}");
+                self.picking = Some(Picking { channel, id: request.id, op: request.op, chooser, answer, program });
+            }
+            Err(status) => {
+                println!("launcher: {program} asked for a file to {what}; no chooser ({status})");
+                Self::picker_reply(channel, request.id, status, "", None);
+            }
+        }
+    }
+
+    /// Starts oscar-file-chooser in `window` over the user's files, read-only. Its process and the channel it answers on.
+    fn start_chooser(&mut self, request: &oscar_file_chooser::Request, window: Handle) -> Result<(Handle, Handle), i32> {
+        use oscar_file_chooser::{CHOOSER, SAVE, UNAVAILABLE};
+        let unavailable = |window: Handle| {
+            let _ = sys::close(window);
+            UNAVAILABLE
+        };
+        let shipped = self.shipped(CHOOSER);
+        let Some(image) = shipped.or_else(|| self.module(CHOOSER)) else { return Err(unavailable(window)) };
+        let until = Deadline::from_now(Duration::from_secs(10));
+        let files = self
+            .services
+            .as_mut()
+            .and_then(|broker| broker.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until).ok())
+            .and_then(|connection| Directory::new(connection.endpoint).ok())
+            .and_then(|mut root| root.open_directory_endpoint("", false, until).ok());
+        let Some(files) = files else {
+            if let Some(memory) = shipped {
+                let _ = sys::close(memory);
+            }
+            return Err(unavailable(window));
+        };
+        let (answer, theirs) = match sys::channel_create() {
+            Ok(pair) => pair,
+            Err(_) => return Err(unavailable(window)),
+        };
+        let (width, height) = self.fit(CHOOSER_SIZE);
+        let mut boot = Builder::default()
+            .handle("window", window)
+            .handle("files", files.into_raw())
+            .handle("answer", theirs)
+            .value("mode", if request.op == SAVE { "save" } else { "open" })
+            .value("extensions", &request.extensions.join(","))
+            .value("name", &request.name)
+            .value("width", &format!("{width}"))
+            .value("height", &format!("{height}"));
+        if let Some(locale) = self.b.value("locale") {
+            boot = boot.value("locale", locale);
+        }
+        // Its fonts, as the apps get theirs; or the launcher's own pack.
+        let resources = self.services.as_mut().and_then(|broker| view(broker, RESOURCES.1, RESOURCES.2, until));
+        match resources {
+            Some(view) => boot = boot.handle(RESOURCES.0, view.into_raw()),
+            None => {
+                if let Some(pack) = self.b.handle("fonts-pack").and_then(|pack| sys::dup(pack, rights::READ | rights::MAP | rights::TRANSFER).ok()) {
+                    boot = boot.handle("fonts-pack", pack);
+                }
+            }
+        }
+        let started = bootstrap::spawn(image, CHOOSER, boot, u64::MAX);
+        if let Some(memory) = shipped {
+            let _ = sys::close(memory);
+        }
+        match started {
+            Ok(process) => {
+                let _ = sys::channel_bind(answer, self.notify, 1 << PICKER_BIT);
+                Ok((process, answer))
+            }
+            Err(error) => {
+                println!("launcher: {CHOOSER}: {error:?}");
+                let _ = sys::close(answer);
+                Err(UNAVAILABLE)
+            }
+        }
+    }
+
+    /// The chooser's answer, if it has given one or ended: the app gets the file chosen, opened here, or a cancel.
+    fn chooser_answered(&mut self) {
+        use oscar_file_chooser::{Answer, CANCELED, MAX_PATH, OK};
+        let Some(picking) = &self.picking else { return };
+        let mut bytes = [0u8; 8 + MAX_PATH];
+        let answer = match sys::channel_read(picking.answer, &mut bytes, &mut [], 0) {
+            Ok((n, _)) => Answer::decode(&bytes[..n]),
+            Err(Error::PeerClosed) => None,
+            // Ended without a word: as if canceled.
+            Err(_) if sys::process_wait(picking.chooser, 0).is_ok() => None,
+            Err(_) => return,
+        };
+        let picking = self.picking.take().unwrap();
+        let picked = match answer {
+            Some(Answer { status: OK, path }) => self.open_picked(&path, picking.op).map(|file| (path, file)),
+            _ => None,
+        };
+        match picked {
+            Some((path, file)) => {
+                println!("launcher: {} was given the file it asked for", picking.program);
+                Self::picker_reply(picking.channel, picking.id, OK, oscar_file_chooser::leaf(&path), Some(file.into_raw()));
+            }
+            None => {
+                println!("launcher: {}'s file request ended with no file", picking.program);
+                Self::picker_reply(picking.channel, picking.id, CANCELED, "", None);
+            }
+        }
+        self.end_chooser(picking, true);
+    }
+
+    /// The file at `path` in the user's files, open as an app with `files` reach would open it: for reading, or for
+    /// SAVE written from empty. None for a path the picker can't give, or one that won't open.
+    fn open_picked(&mut self, path: &str, op: u32) -> Option<OwnedHandle> {
+        use dross_rt::protocol::filesystem::open_flags::{CREATE, READ, TRUNCATE, WRITE};
+        if !oscar_file_chooser::chosen(path) {
+            return None;
+        }
+        let flags = if op == oscar_file_chooser::SAVE { READ | WRITE | CREATE | TRUNCATE } else { READ };
+        let until = Deadline::from_now(Duration::from_secs(10));
+        let connection = self.services.as_mut()?.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until).ok()?;
+        let file = Directory::new(connection.endpoint)
+            .and_then(|mut root| root.open(path, flags, until))
+            .inspect_err(|error| println!("launcher: the picked file didn't open: {error:?}"))
+            .ok()?;
+        file.duplicate_endpoint().ok()
+    }
+
+    /// Lets the chooser go: it has answered (`answered`) and ends by itself, or is ended now.
+    fn end_chooser(&mut self, picking: Picking, answered: bool) {
+        let _ = sys::close(picking.answer);
+        if !answered || sys::process_wait(picking.chooser, sys::after_ms(2000)).is_err() {
+            let _ = sys::process_terminate(picking.chooser, -9);
+            let _ = sys::process_wait(picking.chooser, sys::after_ms(2000));
+        }
+        let _ = sys::close(picking.chooser);
+    }
+
     fn programs(&self) -> Vec<Program> {
         self.available
             .iter()
+            .filter(|e| !e.test)
             .map(|e| Program {
                 command: e.command.clone(),
                 name: e.name.clone(),
@@ -1757,7 +2095,7 @@ impl Desktop<'_> {
     /// Tells the window server what Home can show: this list, which is also what the window searches.
     fn publish(&mut self) {
         let mut message = LAUNCHER_APPS.to_vec();
-        for app in &self.available {
+        for app in self.available.iter().filter(|app| !app.test) {
             message.extend_from_slice(format!("{}\t{}\n", app.command, app.name).as_bytes());
         }
         if message != self.published && sys::channel_write(self.windowd, &message, &[]).is_ok() {
@@ -1776,6 +2114,23 @@ impl Desktop<'_> {
             }
         }
     }
+}
+
+/// A running app's `picker` channel (oscar_file_chooser), and its first process, whose end ends it.
+struct PickerClient {
+    channel: Handle,
+    leader: Handle,
+    program: String,
+}
+
+/// The request the chooser is showing: whose, and the chooser's process and answer channel.
+struct Picking {
+    channel: Handle,
+    id: u64,
+    op: u32,
+    chooser: Handle,
+    answer: Handle,
+    program: String,
 }
 
 /// A started process and the account it is charged to: its job (see the launcher's `jobs`).
@@ -1910,12 +2265,15 @@ fn main(bootstrap: Handle) -> i32 {
         checked_exits: CheckedExits::default(),
         listed: String::new(),
         service: dross_rt::service::Service::from(&b),
+        restarting: false,
         retired: Vec::new(),
         shipped_source: None,
-        audio_views: b.handle("audio").and_then(|factory| {
-            audiod::playback::Views::start(factory).inspect_err(|error| println!("launcher: no audio views: {error:?}")).ok()
-        }),
+        notify,
+        pickers: Vec::new(),
+        new_picker: None,
+        picking: None,
     };
+    desktop.take_over();
     desktop.refresh();
     desktop.publish();
     println!("launcher: {} programs", desktop.available.len());
@@ -1939,6 +2297,7 @@ fn main(bootstrap: Handle) -> i32 {
         }
         desktop.reap();
         desktop.shell_grants(notify);
+        desktop.serve_pickers();
         // The disk may have come up since, or a program been shipped to it: Home shows it within a few seconds,
         // with no search opened first.
         if sys::clock() >= next_look {
@@ -1965,6 +2324,9 @@ fn main(bootstrap: Handle) -> i32 {
             }
         }
     };
+    if desktop.restarting && desktop.hand_over() {
+        return exit;
+    }
     if !desktop.stop_children() {
         return 1;
     }

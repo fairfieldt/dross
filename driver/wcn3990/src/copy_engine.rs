@@ -85,6 +85,10 @@ impl Ring {
     fn mask(&self) -> u32 {
         self.entries - 1
     }
+    /// Nothing posted that the device hasn't given back.
+    fn idle(&self) -> bool {
+        self.sw_index == self.write_index
+    }
     /// ce.h CE_RING_DELTA(mask, from, to) = (to - from) & mask.
     fn delta(&self, from: u32, to: u32) -> u32 {
         to.wrapping_sub(from) & self.mask()
@@ -315,8 +319,69 @@ impl Engine {
         self.counters.sent += 1;
         Ok(())
     }
+    /// The rings' software state, for a restarted owner that keeps the running copy engines (`restore`). The
+    /// layout itself follows from the arena size and is not saved.
+    pub fn save(&self, out: &mut Vec<u64>) {
+        out.push(self.started as u64);
+        for pipe in &self.pipes {
+            for ring in [&pipe.src, &pipe.dest].into_iter().flatten() {
+                out.extend([ring.sw_index, ring.write_index, ring.hw_index].map(u64::from));
+                out.push(ring.buffers.len() as u64);
+                out.extend(ring.buffers.iter().map(|b| b.map_or(u64::MAX, |o| o as u64)));
+            }
+            out.push(pipe.spare.len() as u64);
+            out.extend(pipe.spare.iter().map(|&o| o as u64));
+        }
+    }
+    /// An engine laid out for `arena_bytes` with the state `save` wrote; None if it doesn't fit that layout.
+    pub fn restore(arena_bytes: usize, words: &mut impl Iterator<Item = u64>) -> Option<Self> {
+        let mut engine = Self::new(arena_bytes).ok()?;
+        engine.started = words.next()? == 1;
+        let bytes = engine.bytes;
+        for pipe in engine.pipes.iter_mut() {
+            for ring in [&mut pipe.src, &mut pipe.dest].into_iter().flatten() {
+                let mask = ring.mask();
+                let mut index = || words.next().and_then(|w| u32::try_from(w).ok()).filter(|w| *w <= mask);
+                (ring.sw_index, ring.write_index, ring.hw_index) = (index()?, index()?, index()?);
+                if words.next()? != ring.buffers.len() as u64 {
+                    return None;
+                }
+                for b in ring.buffers.iter_mut() {
+                    *b = match words.next()? {
+                        u64::MAX => None,
+                        o if (o as usize) < bytes => Some(o as usize),
+                        _ => return None,
+                    };
+                }
+            }
+            let spare = words.next()? as usize;
+            if spare > 64 {
+                return None;
+            }
+            pipe.spare = (0..spare).map(|_| words.next().map(|o| o as usize).filter(|o| *o < bytes)).collect::<Option<_>>()?;
+        }
+        Some(engine)
+    }
+    /// Whether `send` on pipe `id` would find room now (no slot is taken by asking).
+    pub fn has_room<A: Arena>(&self, arena: &mut A, id: usize) -> bool {
+        if !self.started || !TX_PIPES.contains(&id) {
+            return false;
+        }
+        let sw = self.rri_word(arena, id) & RRI_MASK;
+        let Some(ring) = self.pipes[id].src.as_ref() else { return false };
+        let pool = TX_POOL.min(ring.entries as usize);
+        ring.delta(ring.write_index, sw.wrapping_sub(1)) != 0 && (ring.delta(ring.sw_index, ring.write_index) as usize) < pool
+    }
     /// _ath10k_ce_completed_send_next_nolock_64, repeated: retired send count.
+    ///
+    /// With nothing in flight it touches no register: Linux reads the index only when the CE's interrupt says the
+    /// target has finished something, and an idle WCN3990 power-collapses its CE block, so a read then is an external
+    /// abort, or a reset of the whole phone (results/phone-combined-modem-wifi/boot-26..29: the idle owner's
+    /// 50 ms poll died about 15 s after the copy engines started).
     pub fn completed_sends<R: Registers, A: Arena>(&mut self, r: &mut R, arena: &mut A, id: usize) -> Result<u32> {
+        if self.pipes[id].src.as_ref().ok_or(Error::Missing)?.idle() {
+            return Ok(0);
+        }
         let mut done = 0;
         loop {
             let (mask, sw, hw) = {
@@ -579,11 +644,41 @@ mod tests {
         assert!(matches!(e.send(&mut r, &mut m, 0, 0, &[0; 2049]), Err(Error::Length)));
     }
     #[test]
+    fn completed_sends_reads_no_register_with_nothing_in_flight() {
+        let (mut e, mut r, mut m) = started();
+        r.reads.clear();
+        for ce in TX_PIPES {
+            assert_eq!(e.completed_sends(&mut r, &mut m, ce).unwrap(), 0);
+        }
+        assert!(r.reads.is_empty(), "{:x?}", r.reads);
+        e.send(&mut r, &mut m, 3, 2, &[1]).unwrap();
+        r.values.insert(regs::ce(3) + regs::CURRENT_SRRI, 1);
+        m.write(3 * 4, &1u32.to_le_bytes());
+        assert_eq!(e.completed_sends(&mut r, &mut m, 3).unwrap(), 1);
+        r.reads.clear();
+        assert_eq!(e.completed_sends(&mut r, &mut m, 3).unwrap(), 0);
+        assert!(r.reads.is_empty(), "all retired: idle again");
+    }
+    #[test]
     fn interrupt_clear_writes_only_host_is() {
         let (e, mut r, _) = started();
         r.writes.clear();
         e.clear_interrupt(&mut r, 2);
         assert_eq!(r.writes, [(regs::ce(2) + regs::HOST_IS, 0x1f)]);
         assert_eq!(Engine::receive_pipes().collect::<Vec<_>>(), [1, 2, 5, 9, 10, 11]);
+    }
+
+    #[test]
+    fn saved_ring_state_restores_exactly() {
+        let (mut e, mut r, mut m) = started();
+        e.send(&mut r, &mut m, 3, 1, b"one").unwrap();
+        e.send(&mut r, &mut m, 4, 2, b"two").unwrap();
+        let mut words = Vec::new();
+        e.save(&mut words);
+        let back = Engine::restore(m.bytes.len(), &mut words.iter().copied()).unwrap();
+        let mut again = Vec::new();
+        back.save(&mut again);
+        assert_eq!(words, again);
+        assert!(Engine::restore(m.bytes.len(), &mut words[..words.len() - 1].iter().copied()).is_none());
     }
 }

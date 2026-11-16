@@ -1,0 +1,32 @@
+[package]
+name = "phone-vibrad"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "The OnePlus 6 and 6T vibration service: serves vibration/control, one bounded pulse per request"
+
+[workspace]
+
+[lib]
+name = "phone_vibrad"
+path = "src/lib.rs"
+
+[[bin]]
+name = "phone-vibrad"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[features]
+native = ["dep:dross-rt", "dep:qcom-pmic", "dep:qcom-spmi"]
+
+[dependencies]
+dross-rt = { path = "../rt", optional = true }
+qcom-pmic = { path = "../qcom-pmic", optional = true }
+qcom-spmi = { path = "../../../driver/qcom-spmi", optional = true }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

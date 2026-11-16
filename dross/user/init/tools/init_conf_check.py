@@ -38,6 +38,14 @@ LAUNCH = ('start', 'native', 'check', 'native-check', 'service')
 INIT_CHANNELS = ('unix-power', 'unix-grants', 'unix-storage', 'initctl-power')
 
 
+def rule_kinds():
+    """The rule kinds init's start_broker maps to a protocol (user/init/src/main.rs), as `Some((service, "KIND"))`."""
+    source = (DROSS / 'user/init/src/main.rs').read_text()
+    body = source[source.index('fn start_broker'):]
+    body = body[:body.index('let Some((service, protocol)) = protocol')]
+    return set(re.findall(r'Some\(\(service, "([a-z-]+)"\)\)', body))
+
+
 def limits():
     abi = (DROSS / 'abi/src/lib.rs').read_text()
     found = {}
@@ -201,8 +209,15 @@ def check(text, name='init.conf', move_only=None):
             for _, entry in views:
                 if len(entry.encode()) > lim['MAX_NAME_BYTES']:
                     errors.append(f'{name}:{n}: broker entry name {entry} is over {lim["MAX_NAME_BYTES"]} bytes')
+            kinds = rule_kinds()
             for key, value in values:
                 rules = value.split(',')
+                for rule in rules:
+                    kind = rule.split(':', 1)[1] if ':' in rule else ''
+                    if kind not in kinds:
+                        # init refuses the whole broker line, and with it every service a program registers.
+                        errors.append(f'{name}:{n}: broker {key} rule {rule}: init knows no kind {kind!r} '
+                                      f'(start_broker: {", ".join(sorted(kinds))})')
                 encoded = 4 + sum(12 + len(rule.split(':', 1)[0].encode()) for rule in rules)
                 if len(rules) > lim['MAX_VIEW_NAMES']:
                     errors.append(f'{name}:{n}: broker {key} names {len(rules)} services; a view holds {lim["MAX_VIEW_NAMES"]}')
@@ -242,8 +257,9 @@ def init_channels(lines, ends, name):
             program = w[1].rsplit('/', 1)[-1] if w[0] != 'broker' else 'broker'
             if program != 'powerd' or given != 'system/initctl':
                 errors.append(f'{name}:{n}: @initctl-power={given} on {program}: it is powerd\'s `system/initctl`')
-            elif 'smc-system' not in {v for _, v in _pairs(w[2:], '@')}:
-                errors.append(f'{name}:{n}: powerd has `system/initctl` but no `smc-system` route to the platform owner')
+            elif not {'smc-system', 'system-reset'} & {v for _, v in _pairs(w[2:], '@')}:
+                errors.append(f'{name}:{n}: powerd has `system/initctl` but no `smc-system` route to the platform owner '
+                              'or `system-reset` grant for the kernel')
     return errors
 
 

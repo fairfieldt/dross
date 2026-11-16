@@ -80,6 +80,12 @@ mod board {
             if crate::hooks().lock().unwrap().deny_usb_owner { Err(dross_abi::Error::AccessDenied) } else { Ok(()) }
         }
     }
+    // WLAN's rails are on (the Wi-Fi owner's SecureFirmware grant turned them on): smmu_wlan's precondition.
+    pub mod qcom_wlan {
+        pub fn wlan_ready() -> Result<(), dross_abi::Error> {
+            Ok(())
+        }
+    }
     pub struct UfsHandoffGuard;
     pub fn borrow_ufs_handoff() -> Result<UfsHandoffGuard, dross_abi::Error> {
         crate::hooks().lock().unwrap().events.push(crate::Event::GuardBorrow);
@@ -772,63 +778,16 @@ fn apps_explicit_zero_hint_is_exact_and_failed_required_bit_readback_never_rebin
     drop(d);
 }
 #[test]
-fn apps_inventory_is_two_read_only_public_snapshots_with_a_use_summary() {
-    let _guard = setup();
-    assert_eq!(smmu::apps_inventory_report(|| {}), Err(Error::NotSupported));
-    let d = open().unwrap();
-    hooks().lock().unwrap().events.clear();
-    CONSOLE.lock().unwrap().clear();
-    let mut pauses = 0;
-    assert_eq!(smmu::apps_inventory_report(|| pauses += 1), Ok(true));
-    let events = hooks().lock().unwrap().events.clone();
-    let mut reads = 0;
-    for e in &events {
-        match e {
-            Event::Read(p) if *p >= 0x15000000 => {
-                reads += 1;
-                let offset = p - 0x15000000;
-                // Global words, SMR/S2CR, CBAR/CBA2R and SCTLR only: never a
-                // context TTBR, CONTEXTIDR or fault register.
-                assert!(
-                    [0, 0x20, 0x24, 0x28].contains(&offset)
-                        || (0x800..0x800 + 76 * 4).contains(&offset)
-                        || (0xc00..0xc00 + 76 * 4).contains(&offset)
-                        || (0x1000..0x1000 + 45 * 4).contains(&offset)
-                        || (0x1800..0x1800 + 45 * 4).contains(&offset)
-                        || (offset >= 0x40000 && offset % 4096 == 0 && offset < 0x40000 + 45 * 4096),
-                    "read {offset:#x}"
-                );
-            }
-            // The GCC branch power check precedes any SMMU access.
-            Event::Read(_) => {}
-            other => panic!("not read-only: {other:?}"),
-        }
-    }
-    // Two complete snapshots: 4 + 2x76 + 3x45 words each.
-    assert_eq!(reads, 2 * (4 + 2 * 76 + 3 * 45));
-    let console = CONSOLE.lock().unwrap().clone();
-    assert_eq!(console[0], "ns: inventory stable=true");
-    assert!(console.iter().all(|l| l.starts_with("ns: ")), "{console:?}");
-    let tail = &console[console.len() - 3..];
-    assert_eq!(tail[0], "ns: vmid:banks/enabled 03:1/0 00:44/1");
-    assert_eq!(tail[1], "ns: enabled banks 3");
-    assert_eq!(tail[2], "ns: referenced banks 0 1 2 3");
-    assert_eq!(console[1], "ns: page 1; S=SMR/S2CR B=CBAR/CBA2R/SCTLR");
-    assert!(console.contains(&"ns: B03-03 0001f300 00000001 000000e7".to_string()));
-    assert_eq!(pauses, 0, "this small namespace fits one 25-row page");
-    drop(d);
-}
-#[test]
 fn wlan_bank_gets_a_free_bank_unused_vmid_and_its_smr_last() {
     let _guard = setup();
     // Metadata needs the Apps/UFS group; configuration needs it installed.
     assert_eq!(smmu::register_wlan().err(), Some(Error::NotSupported));
     smmu::register_ufs(scope()).unwrap();
-    smmu::register_wlan().unwrap();
-    assert!(matches!(smmu::Domain::new_wlan(), Err(Error::Busy)));
+    let wlan_group = smmu::register_wlan().unwrap();
+    assert!(matches!(smmu::Domain::new_platform(wlan_group & !(1 << 63)), Err(Error::Busy)));
     let ufs = open().unwrap();
     hooks().lock().unwrap().events.clear();
-    let wlan = smmu::Domain::new_wlan().unwrap();
+    let wlan = smmu::Domain::new_platform(wlan_group & !(1 << 63)).unwrap();
     let events = trace();
     let writes: Vec<(u64, u64)> =
         events.iter().filter_map(|e| if let Event::Write(p, v) = e { Some((*p, *v)) } else { None }).collect();
@@ -862,11 +821,11 @@ fn wlan_bank_uses_the_apps_sctlr_that_reads_back_without_asidpne() {
     // read 000000e7 (storage/ufs7-asidpne-policy-proposal.json). Model that.
     let _guard = setup();
     smmu::register_ufs(scope()).unwrap();
-    smmu::register_wlan().unwrap();
+    let wlan_group = smmu::register_wlan().unwrap();
     let ufs = open().unwrap();
     hooks().lock().unwrap().force_write = Some((0x15044000, 0xe7));
     hooks().lock().unwrap().events.clear();
-    let wlan = smmu::Domain::new_wlan().unwrap();
+    let wlan = smmu::Domain::new_platform(wlan_group & !(1 << 63)).unwrap();
     assert!(trace().contains(&Event::Write(0x15044000, 0xe7)), "Apps SCTLR policy, no bit 12");
     assert!(!trace().iter().any(|e| matches!(e, Event::Write(0x15044000, v) if v & (1 << 12) != 0)));
     assert_eq!(read(0x15000818), 0x80010040, "SMR published");
@@ -877,12 +836,12 @@ fn wlan_bank_uses_the_apps_sctlr_that_reads_back_without_asidpne() {
 fn wlan_bank_refuses_overlap_or_no_free_bank_without_writing() {
     let _guard = setup();
     smmu::register_ufs(scope()).unwrap();
-    smmu::register_wlan().unwrap();
+    let wlan_group = smmu::register_wlan().unwrap();
     let ufs = open().unwrap();
     // A valid SMR already matching 0x40/1 refuses before any write.
     write(0x15000818, (1 << 31) | 0x41);
     hooks().lock().unwrap().events.clear();
-    assert!(smmu::Domain::new_wlan().is_err());
+    assert!(smmu::Domain::new_platform(wlan_group & !(1 << 63)).is_err());
     assert!(trace().iter().all(|e| !matches!(e, Event::Write(..))));
     write(0x15000818, 0);
     // No free bank: every bank 4..44 carries a CBAR.
@@ -890,7 +849,7 @@ fn wlan_bank_refuses_overlap_or_no_free_bank_without_writing() {
         write(0x15001000 + b * 4, 0x10000 | b as u32);
     }
     hooks().lock().unwrap().events.clear();
-    assert!(smmu::Domain::new_wlan().is_err());
+    assert!(smmu::Domain::new_platform(wlan_group & !(1 << 63)).is_err());
     assert!(trace().iter().all(|e| !matches!(e, Event::Write(..))));
     drop(ufs);
 }

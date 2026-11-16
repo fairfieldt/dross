@@ -1,7 +1,8 @@
 //! audio-fake: a playback provider for VM tests of stream clients across its restart (aarch64/test-virtio.py
-//! `audio-restart`). It serves audiod's version 2 wire on an init-wired `factory` (STREAM_OPEN, then STREAM_WRITE on
-//! each stream), plays each stream's queue at 48 kHz into nothing, and logs what each run received. Run it as an
-//! init `service`; `%start-ms=N` makes each later run wait N ms before it serves, as a slow device reset would.
+//! `audio-restart`). It registers the `audio` broker service on `@x=services` (audiod::factory) and serves audiod's
+//! version 2 wire on each program's connection (STREAM_OPEN, then STREAM_WRITE on each stream), plays each stream's
+//! queue at 48 kHz into nothing, and logs what each run received. Run it as an init `service`; `%start-ms=N` makes
+//! each later run wait N ms before it registers, as a slow device reset would. Connections end with each run.
 //!
 //! The two ways a stream ends with its provider's run take turns, so one test sees both: an odd run's streams close
 //! with it (the client sees PeerClosed); an even run hands its stream endpoints to the next run, which doesn't know
@@ -10,6 +11,7 @@
 #![no_main]
 extern crate alloc;
 use alloc::vec::Vec;
+use audiod::factory::Registration;
 use audiod::stream::{self as st, Endpoint, Mixer, Request};
 use dross_abi::{Error, vm};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, service::Service, sys};
@@ -27,14 +29,13 @@ struct Client {
 
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("audio-fake bootstrap");
-    let Some(factory) = b.handle("factory") else {
-        println!("audio-fake: needs @x=factory");
+    let Some(admin) = b.handle("services") else {
+        println!("audio-fake: needs @x=services (a broker admin connection)");
         return 1;
     };
     let mut service = Service::from(&b);
     let run = service.start();
     let notify = sys::notify_create().expect("notification");
-    sys::channel_bind(factory, notify, FACTORY_BIT).expect("bind factory");
     if let Some(stop) = service.stop_channel() {
         sys::channel_bind(stop, notify, STOP_BIT).expect("bind stop");
     }
@@ -52,6 +53,16 @@ fn main(boot: Handle) -> i32 {
     {
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(ms));
     }
+    let registration = match Registration::register(admin, run > 1) {
+        Ok(registration) => registration,
+        Err(error) => {
+            println!("audio-fake: run {run}: no registration: {error:?}");
+            return 1;
+        }
+    };
+    sys::channel_bind(registration.handle(), notify, FACTORY_BIT).expect("bind the registration");
+    // Each program's connection, served as a factory.
+    let mut factories: Vec<Handle> = Vec::new();
     println!("audio-fake: run {run} serving");
     let mut mixer = Mixer::new();
     let (mut next_key, mut frames, mut writes) = (1u64, 0u64, 0u64);
@@ -80,35 +91,14 @@ fn main(boot: Handle) -> i32 {
             mixer.mix(&mut scratch[..n]);
             due -= n;
         }
-        // New streams.
-        let mut bytes = [0u8; 64];
-        let mut handles = [Handle(0); 1];
-        while let Ok((n, count)) = sys::channel_read(factory, &mut bytes, &mut handles, 0) {
-            for handle in &handles[..count] {
-                let _ = sys::close(*handle);
-            }
-            let id = if n >= 16 { u64::from_le_bytes(bytes[8..16].try_into().unwrap()) } else { 0 };
-            let mut handed = Vec::new();
-            let status = match Request::check(&bytes[..n], count, Endpoint::Factory, sys::clock()) {
-                Ok(r) if r.op == st::STREAM_OPEN => match mixer.open(next_key).and_then(|()| sys::channel_create()) {
-                    Ok((ours, theirs)) => {
-                        let _ = sys::channel_bind(ours, notify, STREAM_BIT);
-                        clients.push(Client { channel: ours, key: Some(next_key) });
-                        println!("audio-fake: run {run}: stream {next_key} opened");
-                        next_key += 1;
-                        handed.push(theirs);
-                        0
-                    }
-                    Err(error) => {
-                        mixer.close(next_key);
-                        error as i32
-                    }
-                },
-                Ok(_) => 0,
-                Err(error) => error as i32,
-            };
-            let _ = sys::channel_write(factory, &st::reply(id, status, 0, mixer.volume), &handed);
+        // New connections, then new streams on each.
+        for connection in registration.accept(16usize.saturating_sub(factories.len())) {
+            let factory = connection.into_raw();
+            let _ = sys::channel_bind(factory, notify, FACTORY_BIT);
+            println!("audio-fake: run {run}: a program connected");
+            factories.push(factory);
         }
+        factories.retain(|&factory| serve_factory(factory, run, notify, &mut mixer, &mut clients, &mut next_key));
         // Writes on each stream.
         clients.retain(|client| {
             loop {
@@ -153,6 +143,46 @@ fn main(boot: Handle) -> i32 {
             report = now + 1_000_000_000;
             println!("audio-fake: run {run}: {frames} frames in {writes} writes, {} streams", mixer.streams());
         }
+    }
+}
+
+/// Answers what one program asked on its connection. False once the program has gone.
+fn serve_factory(factory: Handle, run: u64, notify: Handle, mixer: &mut Mixer, clients: &mut Vec<Client>, next_key: &mut u64) -> bool {
+    let mut bytes = [0u8; 64];
+    let mut handles = [Handle(0); 1];
+    loop {
+        let (n, count) = match sys::channel_read(factory, &mut bytes, &mut handles, 0) {
+            Ok(read) => read,
+            Err(Error::ShouldWait | Error::TimedOut) => return true,
+            Err(_) => {
+                let _ = sys::close(factory);
+                return false;
+            }
+        };
+        for handle in &handles[..count] {
+            let _ = sys::close(*handle);
+        }
+        let id = if n >= 16 { u64::from_le_bytes(bytes[8..16].try_into().unwrap()) } else { 0 };
+        let mut handed = Vec::new();
+        let status = match Request::check(&bytes[..n], count, Endpoint::Factory, sys::clock()) {
+            Ok(r) if r.op == st::STREAM_OPEN => match mixer.open(*next_key).and_then(|()| sys::channel_create()) {
+                Ok((ours, theirs)) => {
+                    let _ = sys::channel_bind(ours, notify, STREAM_BIT);
+                    clients.push(Client { channel: ours, key: Some(*next_key) });
+                    println!("audio-fake: run {run}: stream {next_key} opened");
+                    *next_key += 1;
+                    handed.push(theirs);
+                    0
+                }
+                Err(error) => {
+                    mixer.close(*next_key);
+                    error as i32
+                }
+            },
+            Ok(_) => 0,
+            Err(error) => error as i32,
+        };
+        let _ = sys::channel_write(factory, &st::reply(id, status, 0, mixer.volume), &handed);
     }
 }
 

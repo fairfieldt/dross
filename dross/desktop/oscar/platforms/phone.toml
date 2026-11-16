@@ -19,13 +19,14 @@ launcher = "%max-width={max_width} %max-height={max_height}"
 [base]
 channels = ["channel usbdone", "channel keys", "channel seat", "channel locadmin",
             "channel ethernet", "channel tcp6", "channel diskadmin", "channel diskview", "channel modemstorage",
-            "channel bootslotview", "channel bootgood", "channel sessiondone", "channel poweradmin", "channel powerready"]
-# GPS finds location/control, which phone-modemd registers and serves. ufsd registers the storage services: fsd's view
+            "channel bootslotview", "channel bootgood", "channel vibadmin", "channel modemfiles", "channel sessiondone",
+            "channel poweradmin", "channel powerready"]
+# GPS finds location/control, which modemd registers and serves. ufsd registers the storage services: fsd's view
 # reaches the disk, phone-modemd's the modem partition (read-only) and the NV snapshot, and a root shell's the GPT survey
-# (`ufs-survey`, through unixd's /dev/storage-survey).
-broker = "@poweradmin=admin/power @locadmin=admin/location @diskadmin=admin/storage @diskview=view/storage %rules/storage=block/userdata:block @modemstorage=view/modem-storage %rules/modem-storage=block/modem:block @unix-storage=view/unix-storage %rules/unix-storage=storage/survey:survey @bootslotview=view/boot-slots %rules/boot-slots=storage/boot-slot:boot-slot"
+# (`ufs-survey`, through unixd's /dev/storage-survey). phone-vibrad serves vibration/control.
+broker = "@poweradmin=admin/power @locadmin=admin/location @diskadmin=admin/storage @diskview=view/storage %rules/storage=block/userdata:block @modemstorage=view/modem-storage %rules/modem-storage=block/modem:block @unix-storage=view/unix-storage %rules/unix-storage=storage/survey:survey @bootslotview=view/boot-slots %rules/boot-slots=storage/boot-slot:boot-slot @vibadmin=admin/vibration"
 # powerd registers the read-only `power` service: the tray's battery, never control.
-rules = "location/control:location power:power"
+rules = "location/control:location vibration/control:vibration power:power"
 tray-rules = "power:power"
 drivers = [
     # powerd reads the battery from the PMI8998 through the PMIC's read-only grants and ends the session: when the host
@@ -42,9 +43,12 @@ drivers = [
     # Marks the slot successful through ufsd once init says the boot is good (`send bootgood good`, below), so the
     # bootloader stops counting its retries down.
     "service boot-slots @bootgood=bootgood @bootslotview=boot-slot-view %slot=$qcom-slot",
-    # The modem's owner, a client of ufsd: the firmware through block/modem, the NV snapshot from ufsd. A restart
-    # before GPS has started the modem is clean; after, the modem stays down until the phone restarts.
-    "service phone-modemd @locadmin=services {modem} @modemstorage=modem-storage",
+    # The modem's files for modemd, a client of ufsd: the firmware through block/modem, sealed here, and the NV
+    # snapshot from ufsd.
+    "service phone-modemd {modem_files} @modemstorage=modem-storage @modemfiles=modem-files",
+    # The modem: booted on the first location request, served from then on; a stop hands the running modem to
+    # the next run (user/modemd/src/handoff.rs), after letting a start-up finish (up to 45 s) and the link settle.
+    "service modemd @locadmin=services @modemfiles=files {modem} %stop-ms=60000",
     # The USB console and network. In normal use an init service: a stop, a crash or a shipped build restarts it on
     # the running phone, and the kernel passes its SMMU bank to the next run (DRIVER-RESTART.md). A test image's
     # console ends the boot, so there it runs once.
@@ -68,19 +72,54 @@ after-session = [
     # starts it again if it exits.
     "service phone-buttonsd @keys=keys {keys} %session-ms={session_ms} %guard-steps=0",
     "native oscar-touch-seat @keys=keys @seat=seat",
+    # The vibration motor, for whoever asks; it never vibrates on its own.
+    "service phone-vibrad @vibadmin=services @resource/qcom-vibra-control=resource/qcom-vibra-control",
     # The boot is good: the shell is up and the disk has been waited for (not SSH or the network, which may never
     # come). boot-slots then has ufsd mark the slot successful.
     "send bootgood good",
 ]
 end = ["{end}"]
 
-# Bluetooth's owner (phone/btcheck/src/btd.rs): off until something asks for power. An init service, like the
-# key worker.
+# Bluetooth's owner (user/phone-btd): off until something asks for power. An init service, like the key worker.
 [features.bluetooth]
 channels = ["channel btadmin", "channel btdone"]
 broker = "@btadmin=admin/bluetooth"
 rules = "bluetooth/control:bluetooth"
 drivers = ["service btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes={bt_patch_bytes} %bt-nvm-bytes={bt_nvm_bytes} %session-ms={session_ms}"]
+
+# Wi-Fi: qcom-wland brings WLAN to mission mode over WLFW, a client of modemd's QRTR endpoint (`wlanqrtr`; modemd now
+# starts the modem at boot), with WLAN's rails and MSA assignment on its kernel resource and the image's board data;
+# then it owns WCN3990's copy engines. It serves wifi/control (Settings, the `wifi` command) and joins networks saved in the
+# private `wifi` store on the data disk (fsd's %wifi-root), as every machine's Wi-Fi owner does. netd's second link,
+# with DHCP; the cable's link-local network stays the first. A `service`: init restarts it, and a stop hands the running
+# copy engines to the next run.
+[features.wifi]
+channels = ["channel wifiethernet", "channel wifistore", "channel wifiadmin", "channel wlanqrtr"]
+broker = "@wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wifi"
+fsd = "%wifi-root=/wifi"
+netd = "@wifiethernet=ethernet2 %dhcp2=1"
+services = ["service qcom-wland @resource/qcom-wlan-firmware=resource/qcom-wlan-firmware @wlanqrtr=qrtr @module/bdwlan=board-data @resource/qcom-wlan-regs=resource/qcom-wlan-regs %regs-base=$qcom-wlan-regs-base @resource/qcom-wlan-irq=resource/qcom-wlan-irq %irq=$qcom-wlan-irq @resource/qcom-wlan-dma=resource/qcom-wlan-dma %dma-group=$qcom-wlan-dma-group @wifiethernet=ethernet @wifistore=store @wifiadmin=services"]
+# Settings (the `wifi` reach), the status tray's Wi-Fi icon and panel, and settingsd, which keeps the radio's on or
+# off across restarts.
+rules = "wifi/control:wifi"
+tray-rules = "wifi/control:wifi"
+settingsd-rules = "wifi/control:wifi"
+add = { modemd = "@wlanqrtr=qrtr %modem-start=boot" }
+
+# Checks of the Wi-Fi service, as on hallow (shell_image.py --wifi-check): describe, scan, status and saved networks
+# (read), radio off and on with the rejoin timed (cycle, power), or `%minutes` with the radio off 20 s every 5 (soak).
+[features.wifi-check]
+requires = ["wifi"]
+channels = ["channel wificheck"]
+broker = "@wificheck=view/wificheck %rules/wificheck=wifi/control:wifi"
+services = ["native wifi-control-check @wificheck=view %mode={wifi_check}{soak_minutes}"]
+
+# With --wifi-check soak: back-to-back 100 MiB HTTPS downloads over Wi-Fi, one summary a minute, as on hallow.
+[features.soak]
+requires = ["wifi"]
+channels = ["channel soaknet", "channel soakresolver"]
+services = ["native tls-download-check @soaknet=network @soakresolver=resolver @module/tls-roots.pem=ca %epoch=$boot-epoch %host=proof.ovh.net %path=/files/100Mb.dat %bytes=104857600 %rounds=0 %start=60"]
+netd = "@soaknet=native/network @soakresolver=native/resolver"
 
 [features.browser]
 # No GPU for programs here: the Servo browser renders on the CPU.

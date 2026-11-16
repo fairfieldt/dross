@@ -11,4 +11,9 @@ clap = { version = "4.6.7", features = ["derive"] }
 gpud-platform = { path = "../platform", features = ["dross"] }
 dross-rt = { path = "../../dross/user/rt", default-features = false }
 oscar-ethernet = { path = "../../dross/unix/ethernet" }
+
+[target.'cfg(not(target_os = "dross"))'.dependencies]
 libc = "0.2"
+[target.'cfg(target_os = "dross")'.dependencies]
+dross-c-runtime = { path = "../../dross/toolchain/c-runtime" }
+dross-host = { path = "../../dross/toolchain/host" }

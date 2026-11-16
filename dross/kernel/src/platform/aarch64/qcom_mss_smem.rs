@@ -177,7 +177,7 @@ impl Session {
                 epoch,
             )
         }?;
-        view.snapshot()
+        Ok(view.snapshot()?)
     }
     /// The modem's crash text: SMEM item 421, which Linux qcom_q6v5 prints after
     /// the fatal SMP2P bit, from the global partition or else the APPS-MSS pair.
@@ -244,6 +244,33 @@ impl Session {
             remote,
             _mapping: self.mapping.clone(),
         })
+    }
+    /// QCOM_IPC ALLOCATE: one host item of the modem pair, found or allocated under the hardware lock, as
+    /// `allocate` does for the kernel's own session. Returns its SMEM offset; an item that exists is returned as is.
+    pub(super) fn ensure(&self, kind: HostItem) -> wlan::Result<usize> {
+        let lock = Lock::take(self.mapping.clone())?;
+        let released = lock.released.clone();
+        let mut data = vec![0; 0x200000];
+        for r in [0..208, 0x1ff000..0x200000] {
+            for o in r.step_by(4) {
+                data[o..o + 4].copy_from_slice(&self.mapping.read(o)?.to_le_bytes())
+            }
+        }
+        let valid = [0..208, 0x1ff000..0x200000];
+        let p = Smem::parse_sparse(&data, &valid)?.partition_geometry(1)?.ok_or(wlan::Error::Missing)?;
+        // The epoch names which items the owner may allocate; the service, not this call, keeps the remote's order.
+        // SAFETY: a fixed nonzero id, as an Epoch carries no authority beyond choosing the item set.
+        let epoch = unsafe {
+            if kind == HostItem::Smp2p428 { Epoch::mss_preparation(1) } else { Epoch::authenticated_glink(1) }
+        }?;
+        // SAFETY: the lock is held from here to `finish`; Access is this session's fixed mapping.
+        let mut owner = unsafe { LockedPartition::new(Access(self.mapping.clone()), lock, p, epoch) }?;
+        owner.ensure(kind)?;
+        let host = owner.finish()?;
+        if !released.load(Ordering::Acquire) {
+            return Err(wlan::Error::Uncertain);
+        }
+        host.iter().find(|h| h.kind() == kind).map(|h| h.offset()).ok_or(wlan::Error::Missing)
     }
     pub(super) fn allocate(&self, epoch: Epoch) -> wlan::Result<Allocated> {
         let lock = Lock::take(self.mapping.clone())?;
@@ -353,6 +380,14 @@ impl Smp2p {
         }
         Ok(effects)
     }
+}
+/// One ring of the APCS IPC register (QCOM_IPC RING): the bits a caller may name are checked by the caller.
+pub(super) fn ring(mask: u32) {
+    barrier();
+    let address = crate::mem::map_mmio(0x17990000, 4096) + 12;
+    dross_abi::io::write32(address, mask);
+    dross_abi::io::write32(address, 0);
+    barrier()
 }
 fn kick_smp2p() {
     barrier();

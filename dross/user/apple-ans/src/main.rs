@@ -459,9 +459,10 @@ fn shut_down(controller: &mut Controller<Ans>, coprocessor: u64) -> (bool, Strin
         stopped.quiescent as u8, controller.tcb_failures, slept.as_ref().map_or_else(|e| e.as_str(), |()| "ok")))
 }
 
-/// One client: its channel, the partition it may reach, and the server that answers it with its window. The first
-/// client's window is the controller's own; the others get their own, copied to and from the controller's around each
-/// transfer (nvmed::service), so no client can see or change another's data.
+/// One client: its channel, the partition it may reach, and the server that answers it with its window. A sole client
+/// may use the controller's own window; with more than one, each has its own, copied to and from the controller's
+/// (private) window around each transfer (nvmed::service::shares_controller_window), so no client can see or change
+/// another's data, even while it uses its window between requests.
 struct Client {
     channel: Handle,
     view: View,
@@ -482,8 +483,12 @@ fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handl
             taken: &mut Vec<(u64, DmaBuffer)>, memory: &mut Vec<(u64, Handle, u64, usize)>, run: &Service)
     -> Result<Vec<Client>, String> {
     let mut clients = Vec::new();
+    let key_of = |n: usize, name: &str| if n == 1 { String::from(name) } else { format!("{name}{n}") };
+    // With more than one client, none gets the controller's own window: it is every copy's staging (nvmed::service).
+    let bound = (1..=4).filter(|&n| boot.handle(&key_of(n, "block")).is_some()).count();
+    let share = nvmed::service::shares_controller_window(bound);
     for n in 1..=4 {
-        let key = |name: &str| if n == 1 { String::from(name) } else { format!("{name}{n}") };
+        let key = |name: &str| key_of(n, name);
         let Some(channel) = boot.handle(&key("block")) else { continue };
         let writable = boot.value(&key("writable")) == Some("1");
         let text = boot.value(&key("partition"));
@@ -501,7 +506,7 @@ fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handl
         }
         // A restarted run only gets here with the last run's handoff: the controller's window is the one client 1
         // already holds, and so is any client window handed over.
-        let (window, handed_over) = if n == 1 {
+        let (window, handed_over) = if n == 1 && share {
             (window_of(window), run.start() > 1)
         } else {
             // The last run's window for this client, which it may still have mapped, else a new one.
@@ -512,8 +517,10 @@ fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handl
             memory.push((n as u64, buffer.mem, buffer.iova, buffer.len));
             (window_of(&buffer), handed_over)
         };
-        let view = View { writable: writable && range.is_some(), range, last_error: None };
+        let view = View { writable: writable && range.is_some(), range, last_error: None, slow: None };
         let server = Server::new(window, run, handed_over);
+        // After a crash: ESTALE unasked, for a client waiting on an answer the dead run never sent.
+        let _ = server.announce(channel);
         println!("ans: {} run {}, generation {:#x}{}", key("block"), run.start(), server.generation(),
             if handed_over { ", window handed over" } else { "" });
         clients.push(Client { channel, view, server, gone: false });
@@ -603,7 +610,10 @@ fn refuse(boot: &Bootstrap, run: &Service) -> (i32, String) {
             Err(error) => return (1, format!("ans: window: {error:?}")),
         };
         let _ = sys::channel_bind(channel, wake, n);
-        clients.push((channel, Server::new(window, run, false)));
+        let server = Server::new(window, run, false);
+        // A client may be waiting on an answer the dead run never sent.
+        let _ = server.announce(channel);
+        clients.push((channel, server));
     }
     if let Some(stop) = run.stop_channel() {
         let _ = sys::channel_bind(stop, wake, 0);

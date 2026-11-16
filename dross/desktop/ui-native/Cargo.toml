@@ -6,7 +6,8 @@ license = "MIT"
 description = "oscar-ui on the dross window server"
 
 [features]
-native = ["dross-rt/runtime"]
+# The demo and check programs; the library (WindowBackend) needs none of what they add.
+native = ["dross-rt/runtime", "dep:oscar-text-native", "dep:oscar-ui-gallery", "dep:oscar-chat-window"]
 
 [dependencies]
 oscar-ui = { path = "../ui" }
@@ -14,9 +15,9 @@ oscar-intl = { path = "../intl" }
 oscar-text = { path = "../text" }
 oscar-desktop = { path = "../core" }
 oscar-desktop-native = { path = "../native" }
-oscar-text-native = { path = "../text-native" }
-oscar-ui-gallery = { path = "../ui-gallery" }
-oscar-chat-window = { path = "../chat-window" }
+oscar-text-native = { path = "../text-native", optional = true }
+oscar-ui-gallery = { path = "../ui-gallery", optional = true }
+oscar-chat-window = { path = "../chat-window", optional = true }
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi" }
 

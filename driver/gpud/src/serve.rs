@@ -97,6 +97,8 @@ pub(crate) struct Shared {
     pub(crate) accepting: RwLock<bool>,
     pub(crate) submitted: Mutex<LastUse>,
     pub(crate) display_live: AtomicBool,
+    /// An init service stop has begun (stop.rs): the display gives its scanout back, nothing new is acquired.
+    pub(crate) stopping: AtomicBool,
     /// Rings `stall::Watch` has given up on, until they progress. A wait on one fails rather than times out.
     stalled: Mutex<HashSet<i32>>,
     power_state: power_gate::State,
@@ -261,6 +263,7 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
         accepting: RwLock::new(true),
         submitted: Mutex::new(LastUse::default()),
         display_live: AtomicBool::new(false),
+        stopping: AtomicBool::new(false),
         stalled: Mutex::new(HashSet::new()),
         power_state: power_gate::State::new(),
     });
@@ -310,7 +313,12 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
 
     }
     crate::supervisor::start(shared.clone());
+    crate::stop::start(shared.clone());
     eprintln!("[info] gpud serving {} pid={}", shared.pci.address(), std::process::id());
+    // Under an init `service` line: serving, for a `wait` line (the session takes the scanout after this).
+    if let Some(ready) = gpud_platform::on_dross().then(|| gpud_platform::dross::bootstrap_handle("ready")).flatten() {
+        let _ = dross_rt::sys::channel_write(ready, b"ready", &[]);
+    }
     let spawn = Spawn::new(move |conn, spawn| {
         let shared = shared.clone();
         std::thread::spawn(move || {
@@ -320,7 +328,8 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
         });
     });
     let clients = if gpud_platform::on_dross() {
-        transport::Clients::Channels(gpud_platform::dross::bootstrap_handles("client"))
+        transport::Clients::Channels(gpud_platform::dross::bootstrap_handles("client"),
+            gpud_platform::dross::bootstrap_handles("factory"))
     } else {
         transport::Clients::Socket(socket)
     };
@@ -353,6 +362,10 @@ fn watch_rings(shared: Arc<Shared>) -> ! {
             if watch.stalled(ring) {
                 if stalled.insert(ring) {
                     crate::hw::log("error", &format!("ring key {ring}: stalled; waits on it now fail"));
+                    drop(stalled);
+                    drop(_access);
+                    crate::stop::hung(&shared, ring);
+                    break;
                 }
             } else {
                 stalled.remove(&ring);

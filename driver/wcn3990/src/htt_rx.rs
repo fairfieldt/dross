@@ -151,6 +151,14 @@ impl RxRing {
             iova: None,
         })
     }
+    /// A ring a previous run of the owner filled in the same arena at `iova`: every buffer is posted (a pop
+    /// re-posts at once), and the alloc index is in the arena.
+    pub fn adopt(index_offset: usize, ring_offset: usize, buffers_offset: usize, count: usize, arena_len: usize, iova: u64) -> Result<Self> {
+        let mut ring = Self::new(index_offset, ring_offset, buffers_offset, count, arena_len)?;
+        ring.pool.iter_mut().for_each(|(_, owned)| *owned = true);
+        ring.iova = Some(iova);
+        Ok(ring)
+    }
     /// Device address of the alloc index word (fw_idx_shadow_reg_paddr), once filled.
     pub fn alloc_index_address(&self) -> Result<u64> {
         Ok(self.iova.ok_or(Error::Uncertain)? + self.index_offset as u64)

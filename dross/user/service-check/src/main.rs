@@ -28,14 +28,23 @@ fn main(boot: Handle) -> i32 {
             // Read back through the typed Reader: words, then each page, checked against what was written.
             let mut r = dross_rt::service::Reader::new(&handoff);
             let words = r.bytes().map(|w| alloc::string::String::from(core::str::from_utf8(w).unwrap_or("?")));
+            // `%handoff-bytes=N`: a second byte string of N bytes, to cross one message's byte limit.
+            let filler = b.value_u64("handoff-bytes").map(|n| {
+                r.bytes().is_some_and(|got| got.len() as u64 == n && got.iter().enumerate().all(|(i, &v)| v == i as u8))
+            });
             let mut pages = alloc::vec::Vec::new();
             while let Some(page) = r.handle() { pages.push(page); }
             let page = !pages.is_empty() && r.done() && pages.iter().all(|&memory| holds_mark(memory));
             println!(
-                "service-check: start {start}, handoff {:?} with {} handles, page {}",
+                "service-check: start {start}, handoff {:?} with {} handles, page {}{}",
                 words.as_deref().unwrap_or("?"),
                 pages.len(),
-                if page { "intact" } else { "missing" }
+                if page { "intact" } else { "missing" },
+                match filler {
+                    Some(true) => ", bytes intact",
+                    Some(false) => ", bytes missing",
+                    None => "",
+                }
             );
         }
         None => println!("service-check: start {start}, no handoff"),
@@ -63,6 +72,9 @@ fn main(boot: Handle) -> i32 {
             let pages = b.value_u64("handoff-pages").unwrap_or(1).max(1);
             let mut w = dross_rt::service::Writer::default();
             w.bytes(alloc::format!("from start {start}").as_bytes());
+            if let Some(n) = b.value_u64("handoff-bytes") {
+                w.bytes(&(0..n).map(|i| i as u8).collect::<alloc::vec::Vec<u8>>());
+            }
             for _ in 0..pages { w.handle(marked()); }
             // `%handoff-bad=N`: run N puts in a handle it cannot transfer; the handoff must be refused whole.
             if b.value_u64("handoff-bad") == Some(start) {

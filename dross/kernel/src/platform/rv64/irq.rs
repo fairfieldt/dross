@@ -94,6 +94,8 @@ pub struct Interrupt {
 }
 /// Whether `IRQ_BIND` and `IRQ_ACK` have wired lines to work on.
 pub const WIRED: bool = true;
+/// The resource kind `IRQ_BIND` takes: the platform's interrupt sources.
+pub const WIRED_KIND: crate::resource::Kind = crate::resource::Kind::Irq;
 impl Interrupt {
     pub fn msi(_: u32, _: Arc<Notification>, _: u64, _: Option<u16>) -> Result<Self, Error> {
         Err(Error::NotFound)

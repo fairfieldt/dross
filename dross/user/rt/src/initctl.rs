@@ -53,6 +53,8 @@ pub enum Op {
     /// A service's run ends at once, with no stop request, as if it had crashed; init starts it again as after a
     /// crash. Any other program ends as with Stop. For testing that a crash restart is safe (DRIVER-RESTART.md).
     Kill = 6,
+    /// The kernel logs every thread that isn't running and what it waits on (SYSTEM_THREADS).
+    Threads = 7,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -75,6 +77,7 @@ impl Request {
             4 => Op::Start,
             5 => Op::Reset,
             6 => Op::Kill,
+            7 => Op::Threads,
             _ => return None,
         };
         let flags = word(8);

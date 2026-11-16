@@ -16,8 +16,9 @@
 #   runs      native: a Dross program; linux: a Linux program, under the compatibility layer
 #   size      the window the launcher asks for
 #   reach     what the launcher gives it: files, source, network, gpu, linux, audio, location, microphone, camera,
-#             bluetooth, wifi, settings, resources (the shared read-only files: fonts, CA roots, word lists), folder (its
-#             data folder)
+#             bluetooth, wifi, settings, resources (the shared read-only files: fonts, CA roots, word lists), picker
+#             (it may ask the user for one file to open or save, through the system picker; an app with files needs
+#             none), folder (its data folder)
 #   helpers   other programs it starts, which ship with it
 #   needs     capabilities it can't run without
 #   uses      capabilities it uses when the platform has them, and what it does without
@@ -26,7 +27,7 @@
 #   grants    transitional: files it gets as boot-image Memory, grant/PROGRAM/NAME: NAME = { module, file }
 #   values    launcher values it needs, given to the launcher on every platform
 #   listed    false for a desktop part that ships with the apps but isn't listed (the tray and settingsd, which init runs
-#             as services)
+#             as services; the file chooser, which the launcher starts)
 #   on.ARCH   where one architecture builds the same source differently: only `runs`, `reach` and `helpers` change
 #
 # Capabilities: gpu (a hardware 3D GPU for programs), vulkan (a Vulkan driver for programs: hardware, or lavapipe on
@@ -176,7 +177,7 @@ name = "Browser"
 program = "oscar-browser-window"
 runs = "native"
 size = "800x600"
-reach = ["gpu"]
+reach = ["gpu", "picker"]
 helpers = ["oscar-native-supervisor"]
 uses = { gpu = "renders on the CPU", network = "opens no pages from the network" }
 
@@ -195,6 +196,14 @@ program = "oscar-resourced"
 runs = "native"
 listed = false
 
+# The system file picker's window (desktop/file-chooser): the launcher starts it when an app with `picker` reach asks
+# for a file, over the user's files, and gives the app only the file the user chose.
+[apps.file-chooser]
+name = "File chooser"
+program = "oscar-file-chooser"
+runs = "native"
+listed = false
+
 # The one keeper of the desktop's settings (desktop/settings/DESIGN.md 7): Settings, the tray and the launcher change
 # them through it, and it gives each to its owner.
 [apps.settingsd]
@@ -204,6 +213,16 @@ runs = "native"
 listed = false
 uses = { files = "keeps no settings", audio = "keeps no volume" }
 
+
+# Programs that test the system on a running machine (DRIVER-RESTART.md and the like): tools/ship.py --test ID builds
+# one, sends it and puts it in the launcher's list without showing it, so `open ID` starts it as the launcher starts
+# an app. No image carries them, and ship.py --apps takes them off the list. Keys as for an app.
+[tests.gpu-hang]
+name = "GPU hang"
+program = "oscar-gpuhang"
+runs = "native"
+size = "320x200"
+reach = ["gpu"]
 
 # What still reads data outside the file service, and why. Each goes when its app reads its folder instead.
 [transitional]
@@ -257,9 +276,10 @@ arch = "aarch64"
 builder = "phone/shell_image.py"
 provides = ["location", "files", "touch", "linux"]
 # Too big for the boot partition with the rest (64 MiB): the image lists them and ship.py --missing, run by the
-# install after the first boot from flash, puts them on the disk. `linux-root`: the Linux root, at /disk/linux, and
-# with it the Linux programs (Terminal, Doom, Six's six-run).
-disk = ["browser", "python", "linux-root"]
+# install after the first boot from flash, puts them on the disk. What the image keeps is what reaches the shell, the
+# disk and the USB console, and the small apps. `linux-root`: the Linux root, at /disk/linux, and with it the Linux
+# programs (Terminal, Doom, Six's six-run). The network apps and Six are the largest native programs (7-10 MB each).
+disk = ["browser", "python", "linux-root", "webb3", "lichess", "rag", "six"]
 
 
 # Quake: one engine, oscar-quake (vkQuake), on each platform's Vulkan driver module.
@@ -272,12 +292,7 @@ reason = "No Vulkan driver here yet: QEMU virt has no GPU, and the pinned AArch6
 [platforms.x86-vm.exceptions.quake]
 reason = "Needs a Vulkan driver: QEMU gives programs no GPU, and the x86 image carries only RADV, for AMD hardware."
 
-[platforms.x86-vm.exceptions.browser]
-reason = "desktop/tools/build-x86-vm.py takes no browser input yet."
-
 # Browser: Servo, one program per architecture, built outside the image (desktop/tools/browser_input.py).
-[platforms.five.exceptions.browser]
-reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build.py --arch)."
 
 [platforms.phone.exceptions.quake]
 reason = "Needs a Vulkan driver module, and the phone's Turnip is still linked into programs rather than a module."

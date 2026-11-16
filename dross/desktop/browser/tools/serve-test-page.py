@@ -46,6 +46,26 @@ def main():
     # /long: a text field and a tall page. It reports typed-TEXT once five characters are in
     # the field and scrolled-Y after scrolling stops. /second reports second-loaded.
     report = b'const report = s => fetch("/report?state=" + encodeURIComponent(s));'
+    # /locking?n=N: N rounds of a localStorage write and read and an IndexedDB put, each its own transaction, so the
+    # browser's SQLite takes and gives back its locks N times; it reports locking-ok-N-COUNT (COUNT "none" where the
+    # engine has no IndexedDB) or locking-failed-WHY. /locking?check reports locking-kept-LAST-COUNT: what is still
+    # there after the browser started again.
+    locking = (b'<!doctype html><meta charset="utf-8"><title>Locking</title><body><script>' + report +
+               b'const q = new URLSearchParams(location.search), n = +(q.get("n") || 200);'
+               b'const idb = () => new Promise((ok, no) => { const r = indexedDB.open("locking", 1);'
+               b' r.onupgradeneeded = () => r.result.createObjectStore("s"); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });'
+               b'const tx = (db, mode, f) => new Promise((ok, no) => { const t = db.transaction("s", mode), r = f(t.objectStore("s"));'
+               b' t.oncomplete = () => ok(r && r.result); t.onerror = () => no(t.error); });'
+               b'(async () => { try {'
+               b' const db = window.indexedDB ? await idb() : null;'
+               b' if (q.has("check")) { const count = db ? await tx(db, "readonly", s => s.count()) : "none";'
+               b'  report("locking-kept-" + localStorage.getItem("locking-last") + "-" + count); return; }'
+               b' for (let i = 0; i < n; i++) { localStorage.setItem("locking-" + (i % 16), String(i));'
+               b'  if (localStorage.getItem("locking-" + (i % 16)) !== String(i)) throw "localStorage read back";'
+               b'  if (db) await tx(db, "readwrite", s => s.put(i, i)); }'
+               b' localStorage.setItem("locking-last", String(n));'
+               b' report("locking-ok-" + n + "-" + (db ? await tx(db, "readonly", s => s.count()) : "none"));'
+               b'} catch (e) { report("locking-failed-" + e); } })();</script>')
     long = (b'<!doctype html><meta charset="utf-8"><title>Long page</title>'
             b'<body style="margin:0;font:24px sans-serif"><input id="text" style="font-size:24px;margin:16px">'
             b'<div style="height:6000px;background:linear-gradient(#fff,#36c)"></div><script>' + report +
@@ -66,6 +86,25 @@ def main():
             b' box.style.left = (200 + 150 * Math.sin(t * 2)) + "px"; box.style.top = (150 + 100 * Math.cos(t * 3)) + "px";'
             b' if (now - last > 5000) { report("frames-" + frames); last = now; } requestAnimationFrame(step); }'
             b'requestAnimationFrame(step);</script>')
+    # /dialogs: alert, confirm and prompt in turn; it reports confirm-RESULT and prompt-RESULT. /controls: a select,
+    # a colour input, a file input and the page's context menu, each placed where the controls check clicks; it reports
+    # select-VALUE, color-VALUE, file-NAME-TEXT (the picked file's name and first line) and menu-opened.
+    dialogs = (b'<!doctype html><meta charset="utf-8"><title>Dialogs</title><body><script>' + report +
+               b'setTimeout(() => { alert("one"); report("confirm-" + confirm("two"));'
+               b' report("prompt-" + prompt("three", "x")); }, 500);</script>')
+    controls = (b'<!doctype html><meta charset="utf-8"><title>Controls</title><body style="margin:0;font:24px sans-serif">'
+                b'<select id="s" style="position:absolute;left:16px;top:16px;width:300px;height:40px;font-size:24px">'
+                b'<option value="a">A</option><option value="b">B</option><optgroup label="More">'
+                b'<option value="c">C</option></optgroup></select>'
+                b'<input id="c" type="color" value="#000000" style="position:absolute;left:16px;top:96px;width:300px;height:40px">'
+                b'<input id="f" type="file" accept=".txt" style="position:absolute;left:16px;top:176px;width:300px;height:40px">'
+                b'<script>' + report +
+                b'const s = document.getElementById("s"); s.addEventListener("change", () => report("select-" + s.value));'
+                b'const c = document.getElementById("c"); for (const kind of ["input", "change"]) c.addEventListener(kind, () => report(kind + "-color-" + c.value));'
+                b'const f = document.getElementById("f"); f.addEventListener("change", async () => {'
+                b' const file = f.files[0]; report("file-" + (file ? file.name + "-" + (await file.text()).split("\\n")[0] : "none")); });'
+                b'addEventListener("contextmenu", () => report("menu-opened"));'
+                b'report("controls-loaded");</script>')
     second = (b'<!doctype html><meta charset="utf-8"><title>Second page</title><h1>Second page</h1><script>'
               + report + b'report("second-loaded");</script>')
 
@@ -75,7 +114,7 @@ def main():
         def do_GET(self):
             path = self.path.split('?')[0]
             data = {'/page': body, '/storage': storage, '/long': long, '/second': second, '/anim': anim,
-                    '/report': b'ok\n'}.get(path)
+                    '/dialogs': dialogs, '/controls': controls, '/locking': locking, '/report': b'ok\n'}.get(path)
             status = 200 if data else 404
             data = data or b'not found\n'
             self.send_response(status)

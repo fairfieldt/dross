@@ -225,7 +225,7 @@ fn actual_initialized_session_backend_custody_and_publication() {
         let lease = process
             .handles
             .lock()
-            .insert(Entry::new(Object::PowerLease(power.clone())))
+            .insert(Entry::new(Object::PowerLease(power.handle())))
             .unwrap() as u64;
         let mdt = process
             .handles
@@ -275,7 +275,7 @@ fn actual_initialized_session_backend_custody_and_publication() {
             .handles
             .lock()
             .insert(Entry::with_rights(
-                Object::PowerLease(power.clone()),
+                Object::PowerLease(power.handle()),
                 rights::READ,
             ))
             .unwrap() as u64;

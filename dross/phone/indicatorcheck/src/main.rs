@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Vibration motor check (plan buttons-vibration-led.md stage 6). Mode `vibra`: three short pulses (50 ms, 100 ms, 100 ms), each started, timed and stopped inside the kernel call, with the
-//! busy bit, module enable and play bit read afterwards. All writes are the kernel's named operations, each read
-//! back there. The whole run is a few seconds, well inside the 15 s boot watchdog. Exits 0.
+//! Vibration motor check (plan buttons-vibration-led.md stage 6). Mode `vibra`: three short pulses (50 ms, 100 ms,
+//! 100 ms), each started, timed and stopped here with `qcom_spmi::controls::vibra_pulse` over the vibration grant
+//! (the kernel checks every register against the grant's profile), with the busy bit, module enable and play bit read
+//! afterwards. The whole run is a few seconds, well inside the 15 s boot watchdog. Exits 0.
 #![no_std]
 #![no_main]
 use core::fmt::Write;
-use dross_rt::{Error, Handle, abi::{pmic, pmic::control as ctl}, bootstrap::Bootstrap, sys};
+use dross_rt::{Error, Handle, abi::pmic, bootstrap::Bootstrap, sys};
+use qcom_spmi::controls;
 dross_rt::main!(run);
 
 fn line(args: core::fmt::Arguments<'_>) {
@@ -48,12 +50,12 @@ fn vibra(boot: &Bootstrap, control: Handle, n: Handle) -> bool {
     // (sample byte, milliseconds): amplitude 10 of 31 for the first two, stock 20 of 31 for the last.
     for (sample, ms) in [(0x14u64, 50u64), (0x14, 100), (0x28, 100)] {
         let t = boot_ms();
-        match sys::pmic_control(control, ctl::VIBRA_PULSE, sample, ms) {
-            Ok(r) => {
-                let (status, enable, play) = (r & 0xff, (r >> 8) & 0xff, (r >> 16) & 0xff);
+        match controls::vibra_pulse(&mut qcom_pmic::Control(control), sample as u8, ms as u32, |ms| sleep_ms(n, ms as u64)) {
+            Ok((started, r)) => {
+                let (status, enable, play) = (r.status, r.enable, r.play);
                 let clean = status & 0x0a == 0 && enable == 0 && play == 0;
                 out!("pulse {ms} ms amp {sample:#04x} t={t}: status {status:02x} enable {enable:02x} play {play:02x} {}", if clean { "ok" } else { "NOT CLEAN" });
-                out!("  after start: status {:02x} enable {:02x} play {:02x}", (r >> 24) & 0xff, (r >> 32) & 0xff, (r >> 40) & 0xff);
+                out!("  after start: status {:02x} enable {:02x} play {:02x}", started.status, started.enable, started.play);
                 ok &= clean;
             }
             Err(e) => {

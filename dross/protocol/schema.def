@@ -32,7 +32,9 @@ LIMIT NAME_BYTES 64
 LIMIT VALUE_BYTES 1024
 LIMIT BOOTSTRAP_ENTRIES 32
 LIMIT VIEW_NAMES 16
-LIMIT VIEWS 32
+# Views the broker serves at once: init's seeds, plus each running program's delegated views (settings, location,
+# files), through which it connects again after a provider restarts (DRIVER-RESTART.md, "Clients reconnect").
+LIMIT VIEWS 256
 LIMIT CLIENT_PENDING 8
 LIMIT PENDING_SETUPS 32
 LIMIT PENDING_REPLIES 8
@@ -156,6 +158,9 @@ ORDINAL LOCATION_CONTROL DESCRIBE 0
 ORDINAL LOCATION_CONTROL STATUS 1
 ORDINAL LOCATION_CONTROL START 2
 ORDINAL LOCATION_CONTROL STOP 3
+# Vibration (user/phone-vibrad): one bounded pulse of the motor per request; phone_vibrad's fixed 8-byte request and
+# reply.
+PROTOCOL VIBRATION_CONTROL 0x54434256 1
 # Block device: one client, one shared window, user/fsd/README.md's block protocol (INFO, READ, WRITE, FLUSH).
 # A provider gets a fresh endpoint per connection, so a restarted client connects again.
 PROTOCOL BLOCK 0x4b4c4250 1
@@ -187,6 +192,8 @@ ORDINAL FILES REMOVE_TREE 9
 PROTOCOL SETTINGS 0x54544553 1
 # The read-only resource service (desktop/resources): `RSRC`.
 PROTOCOL RESOURCES 0x43525352 1
+# The system file picker (desktop/file-chooser): an app's `picker` channel to the launcher, `PICK`. Its own framing.
+PROTOCOL PICKER 0x4b434950 1
 # Playback: audiod's version-2 `factory`, `stream` and `control` endpoints (user/audiod/src/stream.rs).
 # Its own 32-byte framing, not the Oscar header; major is the wire's version field. Version 1's PLAY is not registered.
 PROTOCOL AUDIO 0x4455414f 2

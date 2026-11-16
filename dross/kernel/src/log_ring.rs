@@ -159,6 +159,15 @@ impl Pending {
     fn at(&self, position: u64) -> usize {
         (position % PENDING_BYTES as u64) as usize
     }
+    /// Drops the oldest queued line. False if there was none.
+    fn skip(&mut self) -> bool {
+        if self.tail == self.head {
+            return false;
+        }
+        let length = u16::from_le_bytes([self.buf[self.at(self.head + 8)], self.buf[self.at(self.head + 9)]]);
+        self.head += 10 + u64::from(length);
+        true
+    }
     fn push(&mut self, us: u64, line: &[u8]) -> bool {
         let need = 10 + line.len() as u64;
         if self.tail - self.head + need > PENDING_BYTES as u64 {
@@ -242,39 +251,34 @@ pub fn user_line(name: &str, text: &[u8]) {
         if pending.dropped != 0 || !pending.push(us, line.as_bytes()) {
             pending.dropped += 1;
         }
-        let stale = pending.oldest_us().is_some_and(|at| us.saturating_sub(at) >= STALE_US);
-        stale.then_some(pending.tail)
+        pending.oldest_us().is_some_and(|at| us.saturating_sub(at) >= STALE_US)
     };
-    if let Some(through) = stale {
-        write_through(through);
+    if stale {
+        write_some();
     }
 }
 
-/// A `LOG` that finds the queue stale writes it out as far as its own line, as a slow console makes a program wait,
-/// but `STALE_SLICES` at a time with the CPU's other threads let run between. Holding the CPU for all of it starved
-/// them for as long as the UART took, seconds after a goroutine dump: unixd's readiness monitor among them, so a TUN
-/// packet sat unread and MagicDNS lookups timed out (results/net-tun-unixd/dns-miss: "cpu10 rescheduled 1952.9 ms after
-/// its timer", last system call LOG). Gives up after `WAIT_MS`, as `wait_written` does, so a stuck console can't hold
-/// the caller.
-fn write_through(target: u64) {
-    const WAIT_MS: u64 = 1000;
-    let end = crate::time::now_ns().saturating_add(WAIT_MS * 1_000_000);
-    loop {
-        // Not waiting for the console: another CPU's kernel line holds it, interrupts off, for as long as it writes the
-        // whole queue, and this CPU's threads would wait that long too. This one yields instead and tries again. Only
+/// A `LOG` that finds the queue stale writes out about `STALE_NS` of it and goes on; idle CPUs write the rest. It used
+/// to write the queue as far as its own line, so that kernel lines, which wrote everything queued before themselves,
+/// found little; kernel lines now queue behind it instead (`queue_kernel_line`), and the wait only slowed the caller:
+/// netd's report every 5 s held its one thread for up to a second under a console burst, and every fifth MagicDNS
+/// lookup waited for it (results/net-dns-miss-final). Before that, writing the whole queue held the CPU for as long as
+/// the UART took and its other threads waited (results/net-tun-unixd/dns-miss).
+fn write_some() {
+    let budget = crate::time::ns_to_ticks(SLICE_US * 1000).max(1);
+    let end = crate::time::now_ns().saturating_add(STALE_NS);
+    while crate::time::now_ns() < end {
+        // Not waiting for the console: another CPU's kernel line may hold it, interrupts off, while it writes. Only
         // here: with the idle loop's slices skipping too, the x86 NMI selftest's kernel line took 48 ms to write two
         // queued lines, its CPU's program stood still, and the test failed (results/kernel-log-drain/nmi-everywhere).
-        drain_with(STALE_SLICES, false);
-        let done = PENDING.lock().head >= target && !PARTIAL.load(core::sync::atomic::Ordering::Relaxed);
-        // Only a program's thread switches here: the idle loop finishing a line keeps to its own slices.
-        if done || crate::time::now_ns() > end || crate::sched::try_current_process().is_none() {
-            return;
+        match crate::log::console(false, &mut |write| write_out(Some(budget), write)) {
+            Some(true) => crate::sched::preemption_window(),
+            Some(false) | None => return,
         }
-        crate::sched::request_resched();
-        crate::sched::preempt_point();
     }
 }
-const STALE_SLICES: usize = 50;
+/// How long a `LOG` that finds the queue stale spends writing it.
+const STALE_NS: u64 = 1_000_000;
 
 /// A kernel line from where nothing may wait for the console (an NMI): into the ring, and queued for the console like
 /// a program's line, for the idle loop to write out. An NMI that printed waited for the console lock, and for a line
@@ -289,7 +293,13 @@ pub fn queued_kernel_line(args: fmt::Arguments) {
     let us = crate::time::now_ns() / 1000;
     add(us, format_args!("{}", core::str::from_utf8(line).unwrap_or("(a kernel line that isn't text)")));
     let mut pending = PENDING.lock();
-    if pending.dropped != 0 || !pending.push(us, line) {
+    // A full queue gives up its oldest program lines for it, as `queue_kernel_line`'s does, rather than lose it: under a
+    // console burst the queue is full most of the time.
+    while !pending.push(us, line) {
+        if !pending.skip() {
+            pending.dropped += 1;
+            break;
+        }
         pending.dropped += 1;
     }
 }
@@ -300,7 +310,11 @@ struct Cursor<'a> {
 }
 impl Write for Cursor<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let n = s.len().min(self.buf.len() - self.len);
+        let mut n = s.len().min(self.buf.len() - self.len);
+        // Cut only between characters, so what is kept stays UTF-8.
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
         self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
         self.len += n;
         Ok(())
@@ -357,20 +371,13 @@ fn write_out(budget: Option<u64>, write: Piece) -> bool {
 
 /// Writes queued program lines to the console for up to `slices` of `SLICE_US`, taking interrupts between them.
 pub fn drain(slices: usize) {
-    drain_with(slices, true);
-}
-/// As `drain`, but unless `wait`, stops at once if another CPU holds the console. False if it did.
-fn drain_with(slices: usize, wait: bool) -> bool {
     let budget = crate::time::ns_to_ticks(SLICE_US * 1000).max(1);
     for _ in 0..slices {
-        match crate::log::console(wait, &mut |write| write_out(Some(budget), write)) {
-            Some(true) => {}
-            Some(false) => return true,
-            None => return false,
+        if crate::log::console(true, &mut |write| write_out(Some(budget), write)) != Some(true) {
+            return;
         }
         crate::sched::preemption_window();
     }
-    true
 }
 
 pub fn pending() -> bool {
@@ -404,8 +411,67 @@ pub fn flush() {
     }
 }
 
+/// Set once the machine is ending (`finish`): kernel lines are written at once again, every queued line first.
+static ENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// How long `finish` waits for a CPU in the middle of writing, which one that has stopped never ends.
+const FINISH_NS: u64 = 1_000_000_000;
+
+/// For every exit, reset and power-off, before the machine stops: everything queued is written now, in full, and every
+/// kernel line after this is written when it is said, the queue before it, as a panic's is. Queued, the last lines
+/// (a disk's "unmounted", "aarch64: shutdown (success)", which harnesses wait for) went with the machine
+/// (results/net-dns-miss-final). Waits up to `FINISH_NS` for another CPU holding the console or the queue.
+pub fn finish() {
+    use core::sync::atomic::Ordering;
+    ENDING.store(true, Ordering::Release);
+    let end = crate::time::now_ns().saturating_add(FINISH_NS);
+    loop {
+        let waiting = match PENDING.try_lock() {
+            Some(pending) => pending.tail != pending.head || PARTIAL.load(Ordering::Relaxed),
+            None => true,
+        };
+        if !waiting {
+            return;
+        }
+        // Writes all that is queued unless another CPU holds the console or is writing it out itself.
+        let _ = crate::log::console(false, &mut |write| write_out(None, write));
+        if crate::time::now_ns() > end {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// For a kernel line about to be written, or a panic: every queued program line first, through `write` (the caller
 /// holds the console).
+/// A kernel line said while programs' lines wait for the console goes in behind them, in its turn, as theirs do: written
+/// at once it would have to write every line before it first, with this CPU's interrupts off for as long as the UART
+/// took. Under a burst of program output that was seconds, and an NMI's line held its CPU long enough for the selftest
+/// to see its program stop. True if queued; false if nothing waits, or the queue is held (an interrupted holder on this
+/// CPU), and the caller writes it now as before; false too once the machine is ending (`finish`). Records nothing in
+/// the ring: the caller does.
+pub fn queue_kernel_line(us: u64, args: fmt::Arguments) -> bool {
+    if ENDING.load(core::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let mut text = [0u8; KERNEL_LINE];
+    let mut cursor = Cursor { buf: &mut text, len: 0 };
+    let _ = cursor.write_fmt(args);
+    let len = cursor.len;
+    let Some(mut pending) = PENDING.try_lock() else { return false };
+    if pending.tail == pending.head {
+        return false;
+    }
+    // A full queue gives up its oldest program lines for it, counted as dropped as theirs are when it is full.
+    while !pending.push(us, &text[..len]) {
+        if !pending.skip() {
+            return false;
+        }
+        pending.dropped += 1;
+    }
+    true
+}
+/// The most of a kernel line `queue_kernel_line` keeps.
+const KERNEL_LINE: usize = 512;
 pub fn before_kernel_line(write: Piece) {
     write_out(None, write);
 }

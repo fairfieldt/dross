@@ -34,7 +34,9 @@ class Webb3BuilderTests(unittest.TestCase):
         self.assertNotIn('%webb3-at=', line)
         # No proxy: netd resolves the name and tailscale0 reaches it.
         self.assertNotIn('%proxy=', line)
-        self.assertIn('grant/oscar-webb3/ca', line)
+        # The CA roots come from the resource service (its tls-roots asset), not a grant.
+        self.assertNotIn('grant/oscar-webb3/ca', line)
+        self.assertIn('%asset-sha256/tls-roots=', line)
         self.assertNotIn('grant/oscar-webb3/key', line)
 
     def test_explicit_listener_and_proxy_overrides_are_preserved(self):

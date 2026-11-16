@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
-use oscar_browser_shell::chrome::{Action, PageEvent};
+use oscar_browser_shell::chrome::{Action, PageEvent, TabId};
 use servo::{
     DeviceIntPoint, DeviceIntRect, DeviceIntSize, Preferences, RenderingContext, Servo,
     ServoBuilder, ShutdownState,
@@ -71,6 +71,8 @@ impl Worker {
                     command_sequence: 0,
                     timings: Timings::default(),
                     kept: crate::session::Keeper::default(),
+                    controls: Vec::new(),
+                    next_control: 0,
                 };
                 let result = engine.run(&reader, &waker, &stop);
                 // A GPU lost under the browser (its owner restarted) can't be drained or released, so there is no
@@ -201,6 +203,9 @@ struct Engine<'a> {
     timings: Timings,
     /// The tabs, kept in the profile as they change, to open again if the browser ends without being closed.
     kept: crate::session::Keeper,
+    /// The pages' controls the UI shows, by the id it answers with, until it answers or they go.
+    controls: Vec<(u64, TabId, servo::EmbedderControl)>,
+    next_control: u64,
 }
 
 impl Engine<'_> {
@@ -381,6 +386,17 @@ impl Engine<'_> {
             Command::ClipboardReply { id, owner, result } => {
                 self.clipboard.reply(id, owner, result)
             }
+            Command::ControlAnswer { id, answer } => {
+                match self.controls.iter().position(|(open, ..)| *open == id) {
+                    Some(at) => {
+                        let (_, tab, control) = self.controls.remove(at);
+                        println!("browser: control={id} tab={} answered {}", tab.0, crate::controls::kind(&answer));
+                        crate::controls::resolve(control, answer);
+                    }
+                    // It went before the answer came: nothing to give it.
+                    None => handled = false,
+                }
+            }
         }
         self.focus();
         if let Some(tab) = self.tabs.active() {
@@ -408,9 +424,33 @@ impl Engine<'_> {
             }
         }
         for id in self.tabs.closed() {
+            // Its controls go with it: each tells the page it was dismissed as it drops.
+            while let Some(at) = self.controls.iter().position(|(_, tab, _)| *tab == id) {
+                let (control, ..) = self.controls.remove(at);
+                self.events.emit(Event::ControlGone(control)).map_err(str::to_owned)?;
+            }
             self.clipboard.close(id);
             self.tabs.close(id, &self.state.seat);
             self.events.emit(Event::Closed(id)).map_err(str::to_owned)?;
+        }
+        let (new, hidden) = self.tabs.take_controls();
+        for (tab, origin, control) in new {
+            let Some(prompt) = crate::controls::describe(&control) else {
+                continue;
+            };
+            self.next_control += 1;
+            let id = self.next_control;
+            println!("browser: control={id} tab={} {}", tab.0, crate::controls::name(&prompt));
+            self.controls.push((id, tab, control));
+            self.events
+                .emit(Event::Control { id, tab, origin, prompt })
+                .map_err(str::to_owned)?;
+        }
+        for gone in hidden {
+            if let Some(at) = self.controls.iter().position(|(_, _, control)| control.id() == gone) {
+                let (id, ..) = self.controls.remove(at);
+                self.events.emit(Event::ControlGone(id)).map_err(str::to_owned)?;
+            }
         }
         let navigation_updates = self.tabs.navigation_updates()?;
         let snapshots = self.tabs.metadata();
