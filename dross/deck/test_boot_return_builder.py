@@ -70,7 +70,7 @@ class ReturnBuilderTests(unittest.TestCase):
             def put(path,data=b'fixture'):
                 path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data)
             native=target/'x86_64-unknown-none/release'
-            for name in ['init','dross','pcid','usbd','unixd','fsd','serviced','powerd']:
+            for name in ['init','dross','pcid','usbd','unixd','fsd','serviced','powerd','acpid']:
                 put(native/name,native_init() if name=='init' else b'fixture')
             for name in ['oscar-session','oscar-terminal','oscar-launcher','oscar-sessioncheck','oscar-windowd']:
                 put(root/'desktop/target/x86_64-unknown-none/release'/name)
