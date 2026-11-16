@@ -4,7 +4,8 @@ the serial log: init's lines, pcid's functions, the drivers' services, the data 
 ACTION:NAME then runs once the session is up, typed into the terminal the launcher opened (QEMU's USB keyboard,
 through usbd and the window server): `restart:NAME` (initctl restart: a stop request, then a new run), `kill:NAME`
 (initctl kill: ended as a crash would), `files:NAME` (a file written to the data disk and read back) and
-`read:NAME=TEXT` (a file an earlier boot of the same disk, --keep-disk, wrote). A restart or
+`read:NAME=TEXT` (a file an earlier boot of the same disk, --keep-disk, wrote) and `end:NAME` (`reboot`: the session
+ends, and init must stop the %end-stop service NAME cleanly before the reset; give it last). A restart or
 kill passes when init logs the service's next start and the step's own check line reaches the console.
 --screenshot FILE keeps a PPM of the display at the end (QEMU's screendump over QMP).
 
@@ -73,6 +74,8 @@ def command(step, number):
         # `read:NAME=TEXT`: a file an earlier boot wrote (--keep-disk), read from the disk.
         name, _, text = name.partition('=')
         return f'cat /disk/home/{name} > /dev/console\n', text
+    if action == 'end':
+        return 'reboot\n', f"power: {name} stopped for the session's end ("
     if action == 'files':
         path = f'/disk/home/{name}'
         return (f'echo {mark} > {path}; sync; cat {path} > /dev/console\n', mark)
@@ -171,6 +174,8 @@ def main():
             if a.screenshot and child.poll() is None:
                 a.screenshot.parent.mkdir(parents=True, exist_ok=True)
                 print(qmp(monitor, 'screendump', filename=str(a.screenshot.resolve())), flush=True)
+            if waiting:
+                raise SystemExit(f'FAIL: step {waiting[0]} gave no {waiting[1]!r} before QEMU ended; see {a.log}')
         finally:
             if child.poll() is None:
                 child.kill()
@@ -193,7 +198,8 @@ def main():
             raise SystemExit(f'FAIL: e2fsck found the data disk damaged; see {a.log}')
         print('e2fsck: the data disk is clean', flush=True)
     missing = [r for r in required if r not in text]
-    failures = [f for f in ['panic on cpu', 'panicked at', 'halted (failure)', 'boot failure'] if f in text]
+    failures = [f for f in ['panic on cpu', 'panicked at', 'halted (failure)', 'boot failure',
+                            "power: a disk's controller did not stop cleanly"] if f in text]
     for step in a.step:
         action, name = step.split(':', 1)
         if action in ('restart', 'kill') and len(re.findall(rf'service {re.escape(name)}: start \d+'.encode(), output)) < 2:
