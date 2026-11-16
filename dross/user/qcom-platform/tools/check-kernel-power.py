@@ -28,6 +28,12 @@ the three QUP1/SE12 GCC votes besides RPMh, refuses with no write when SE12's DF
 (touch-not-cxo), that I2C12's registers map only for the lease's holder, and that the lease passes to the next run
 once its holder has stopped, with no write (touch-restart). Touch takes no watchdog borrow: the model's provider
 refuses profile 4, and touch-no-guard installs none.
+Leases follow the handle: a holder that closes its last handle releases the lease, power as it was, and the next
+process with the grant takes it; a gone holder's lease passes to whoever presents its handle (usb-close), and the
+modem's passes only that way, never with the grant (mss-handoff); the modem's clock and reset steps (the
+SecureFirmware session's) are then carried out for the run that presented the handle, and refused to the run that
+opened the session (mss-takeover). With no probe guard installed, as in a normal image,
+a power acquisition takes its own deadline, and one that fails leaves only its own profile refused (bt-alone).
 The native AOP mapping boundary is
 redirected to this instrumented address map; no host physical mapping exists.
 No hardware power authority is published and no physical operation occurs.
@@ -107,7 +113,8 @@ pub mod platform{
   pub fn borrow_usb_session()->Result<Guard,Error>{Err(Error::NotSupported)}
   pub fn allow_usb_session(_:u64)->Result<(),Error>{Err(Error::NotSupported)}
  }
- pub mod qcom_wlfw{pub fn kernel_mmio_owned(_:u64,_:u64)->bool{false}}
+ // The WCN3990 block's window (qcom_wlan.rs): outside what these cases map.
+ pub mod qcom_wlan{pub fn wlan_window(_:u64,_:u64)->bool{false}pub fn wlan_ready()->Result<(),crate::Error>{Err(crate::Error::NotSupported)}}
  pub mod qcom_speaker_amp{pub fn kernel_mmio_owned(_:u64,_:u64)->bool{false}}
  pub mod qcom_gpu_power{
   use crate::Error;use qcom_platform::{Registers,rpmh::Rsc,cmd_db::Database};
@@ -168,8 +175,8 @@ fn adsp_database()->Vec<u8> {
   assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());
   let bytes=adsp_database();p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
   let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();p::register_optional_mss(&tree).unwrap();p::register_optional_adsp(&tree).unwrap();
-  assert!(model().lock().unwrap().writes.is_empty());hardware();unsafe{p::install_operation_guard_provider(provider)}.unwrap();
   let case=std::env::var("MSS_CASE").unwrap();
+  assert!(model().lock().unwrap().writes.is_empty());hardware();unsafe{p::install_operation_guard_provider(provider)}.unwrap();
   let modem=if case.contains("coexist") {let pending=p::acquire(&process,&Resource{kind:Kind::PlatformPower,base:p::MSS,size:1}).unwrap();let lease=pending.lease();pending.complete_after_install().unwrap();lease.verify_mss_owner(&process).unwrap();Some(lease)} else {None};
   if case=="adsp-partial-power" {model().lock().unwrap().fail_arc=true;assert!(p::acquire(&process,&authority).is_err());let writes=model().lock().unwrap().writes.len();assert!(p::acquire(&process,&authority).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),0);return;}
   let pending=p::acquire(&process,&authority).unwrap();let lease=pending.lease();
@@ -268,7 +275,19 @@ fn adsp_database()->Vec<u8> {
   p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
   let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();
   p::register_optional_mss(&tree).unwrap();p::register_optional_bt(&tree).unwrap();
-  assert!(model().lock().unwrap().writes.is_empty());hardware();unsafe{p::install_operation_guard_provider(provider)}.unwrap();
+  assert!(model().lock().unwrap().writes.is_empty());hardware();
+  if std::env::var("MSS_CASE").as_deref()==Ok("bt-alone"){
+   // A normal image (no probe guard): Bluetooth's acquisition fails on its own clock, after its two GCC votes and
+   // before any rail. That profile stays refused, with no write; the modem's acquisition goes on.
+   model().lock().unwrap().words.insert(0x117750,1<<31);
+   let bt=Resource{kind:Kind::PlatformPower,base:p::BT,size:1};
+   assert!(p::acquire(&process,&bt).is_err());
+   let mss=p::acquire(&process,&Resource{kind:Kind::PlatformPower,base:p::MSS,size:1}).unwrap();let modem=mss.lease();mss.complete_after_install().unwrap();
+   modem.verify_mss_owner(&process).unwrap();
+   let writes=model().lock().unwrap().writes.len();assert!(p::acquire(&process,&bt).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);
+   modem.verify_mss_owner(&process).unwrap();return;
+  }
+  unsafe{p::install_operation_guard_provider(provider)}.unwrap();
   let mss=p::acquire(&process,&Resource{kind:Kind::PlatformPower,base:p::MSS,size:1}).unwrap();let modem=mss.lease();mss.complete_after_install().unwrap();
   // Wi-Fi's plan is in the frozen policy: refused for the modem's state, not
   // as missing ("rail plan not in the frozen RPMh policy"), with no write.
@@ -489,8 +508,9 @@ fn adsp_database()->Vec<u8> {
   // Mapping any window, even read-only, needs the lease.
   for (base,size) in [(0x0a600000,0x1000),(0x0a6f8000,0x1000),(0x088e2000,0x1000)] {assert!(p::authorize_mmio(&process,base,size,false).is_err());}
   assert!(p::require_usb_owner(&process).is_err());
-  hardware();unsafe{p::install_operation_guard_provider(provider)}.unwrap();
-  let pending=p::acquire(&process,&authority).unwrap();let lease=pending.lease();
+  // usb-close: a normal image, with no probe guard installed; the acquisition takes its own deadline.
+  hardware();if case!="usb-close"{unsafe{p::install_operation_guard_provider(provider)}.unwrap();}
+  let pending=p::acquire(&process,&authority).unwrap();let lease=pending.lease();let handle=pending.handle();
   assert!(p::require_usb_owner(&process).is_err(),"not ready before publication");
   pending.complete_after_install().unwrap();
   p::require_usb_owner(&process).unwrap();assert!(p::require_usb_owner(&other).is_err());
@@ -519,6 +539,20 @@ fn adsp_database()->Vec<u8> {
    let third=Arc::new(process::Process);assert!(matches!(p::acquire(&third,&authority),Err(Error::Busy)));
    assert!(p::require_usb_owner(&third).is_err());
   }
+  if case=="usb-close"{
+   // The holder closes its last handle while it runs: the lease is released, the power as it was.
+   drop(handle);
+   assert!(p::require_usb_owner(&process).is_err());assert!(p::authorize_mmio(&process,0x0a600000,0x1000,false).is_err());
+   let next=p::acquire(&other,&authority).unwrap();assert!(Arc::ptr_eq(&next.lease(),&lease));let passed=next.handle();next.complete_after_install().unwrap();
+   assert_eq!(model().lock().unwrap().writes.len(),count,"a released lease taken again writes nothing");
+   p::require_usb_owner(&other).unwrap();
+   // Its handle, in the driver's handoff, is authority too: a live holder keeps it, a gone one lets it pass.
+   let third=Arc::new(process::Process);assert_eq!(p::adopt(&third,&passed),Err(Error::Busy));
+   stop(&other);p::process_gone(&other);assert!(p::require_usb_owner(&other).is_err(),"released when its holder has gone");
+   p::adopt(&third,&passed).unwrap();p::require_usb_owner(&third).unwrap();
+   assert!(matches!(p::acquire(&Arc::new(process::Process),&authority),Err(Error::Busy)));
+   assert_eq!(model().lock().unwrap().writes.len(),count);
+  }else{drop(handle);}
   drop(lease);
  }
 
@@ -595,7 +629,7 @@ fn adsp_database()->Vec<u8> {
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("usb"){usb_case();return;}
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("touch"){touch_case();return;}
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("adsp"){adsp_case();return;}
-  if std::env::var("MSS_CASE").as_deref()==Ok("bt-wifi"){bt_wifi_case();return;}
+  if matches!(std::env::var("MSS_CASE").as_deref(),Ok("bt-wifi"|"bt-alone")){bt_wifi_case();return;}
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("bt"){bt_case();return;}
   let process=Arc::new(process::Process);let other=Arc::new(process::Process);let authority=Resource{kind:Kind::PlatformPower,base:p::MSS,size:1};
   // Optional absence cannot consume the provider or mutate any MMIO.
@@ -611,7 +645,7 @@ fn adsp_database()->Vec<u8> {
    model().lock().unwrap().fail_arc=true;assert!(p::acquire(&process,&authority).is_err());
    let writes=model().lock().unwrap().writes.len();assert!(p::acquire(&process,&authority).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),0);return;
   }
-  let acquire=p::acquire(&process,&authority).unwrap();let lease=acquire.lease();
+  let acquire=p::acquire(&process,&authority).unwrap();let lease=acquire.lease();let handle=acquire.handle();
   if case=="abandon" {drop(acquire);assert!(lease.verify_mss_owner(&process).is_err());let writes=model().lock().unwrap().writes.len();assert!(p::acquire(&process,&authority).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),0);return;}
   if case=="guard-fail" {assert!(acquire.complete_after_install().is_err());assert!(lease.verify_mss_owner(&process).is_err());assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),0);return;}
   assert_eq!(lease.verify_mss_owner(&process),Err(Error::Busy));assert_eq!(lease.verify_mss_owner(&other),Err(Error::AccessDenied));
@@ -621,7 +655,34 @@ fn adsp_database()->Vec<u8> {
   if case=="mss-holder-stopped"{
    // The modem's lease never follows the grant: TZ started the modem for its holder, so only a handoff passes it.
    stop(&process);assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));assert_eq!(model().lock().unwrap().writes.len(),writes);
-   assert!(p::require_mss_owner(&other).is_err());return;
+   assert!(p::mss_lease_for(&other).is_err());return;
+  }
+  if case=="mss-takeover"{
+   // The SecureFirmware session's clock and reset steps (qcom_secure_firmware Session::power/reset) run these
+   // operations for the caller, checked against the MSS lease's current holder. Run 1 opened the session and holds
+   // the lease; it stops and run 2 presents the lease handle from its handoff. Run 2's step goes; run 1's is refused
+   // before anything is written.
+   p::mss_resources(&process,&lease).unwrap();p::mss_proxy_clocks(&process,&lease).unwrap();
+   stop(&process);p::process_gone(&process);
+   let writes=model().lock().unwrap().writes.len();
+   assert_eq!(p::mss_reset_clocks(&process,&lease),Err(Error::AccessDenied),"the opener no longer holds the lease");
+   assert_eq!(model().lock().unwrap().writes.len(),writes);
+   p::adopt(&other,&handle).unwrap();
+   p::mss_reset_clocks(&other,&lease).unwrap();assert!(model().lock().unwrap().writes.len()>writes,"run 2's step was carried out");
+   let writes=model().lock().unwrap().writes.len();
+   assert_eq!(p::mss_proxy_clocks(&process,&lease),Err(Error::AccessDenied));assert_eq!(model().lock().unwrap().writes.len(),writes);
+   assert!(lease.holder().is_some_and(|h|Arc::ptr_eq(&h,&other)));return;
+  }
+  if case=="mss-handoff"{
+   // The grant never passes the modem's lease on; its handle, in modemd's service handoff, does, once the run
+   // that held it has gone. The modem stays as TZ started it: nothing is written.
+   stop(&process);p::process_gone(&process);
+   assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));
+   p::adopt(&other,&handle).unwrap();lease.verify_mss_owner(&other).unwrap();assert!(lease.verify_mss_owner(&process).is_err());
+   let third=Arc::new(process::Process);assert_eq!(p::adopt(&third,&handle),Err(Error::Busy));
+   // With every handle closed nothing can pass it on: the grant still can't.
+   drop(handle);assert!(lease.verify_mss_owner(&other).is_err());assert!(matches!(p::acquire(&third,&authority),Err(Error::Busy)));
+   assert_eq!(model().lock().unwrap().writes.len(),writes);return;
   }
   p::mss_resources(&process,&lease).unwrap();p::mss_proxy_clocks(&process,&lease).unwrap();p::mss_reset_clocks(&process,&lease).unwrap();
   unsafe{p::mss_reset_completed(&process,&lease)}.unwrap();p::mss_active_clocks(&process,&lease).unwrap();unsafe{p::mss_transfer_proxy(&process,&lease)}.unwrap();
@@ -638,13 +699,13 @@ with (out/'qcom_power.rs').open('a')as f:f.write('''\n#[cfg(test)] pub(crate) fn
 command=['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'target')]
 subprocess.run(command,check=True)
 import os
-for case in ['partial-power','abandon','guard-fail','mss-holder-stopped','adsp','adsp-partial-power','adsp-abandon','adsp-guard-fail','adsp-coexist','adsp-coexist-link-fail','usb','usb-restart']:
+for case in ['partial-power','abandon','guard-fail','mss-holder-stopped','mss-handoff','mss-takeover','adsp','adsp-partial-power','adsp-abandon','adsp-guard-fail','adsp-coexist','adsp-coexist-link-fail','usb','usb-restart','usb-close']:
  print('Scenario:',case,flush=True)
  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
 if a.overlay_dtb:
  (out/'current.dtb').write_bytes(a.overlay_dtb.read_bytes())
  # The Bluetooth cases need the overlaid tree; without --overlay-dtb they do not run.
- for case in ['bt','bt-clock-off','bt-stopped','bt-wifi','bt-rx-stuck','bt-guard-busy','bt-restart','touch','touch-not-cxo','touch-restart','touch-no-guard']:
+ for case in ['bt','bt-clock-off','bt-stopped','bt-wifi','bt-alone','bt-rx-stuck','bt-guard-busy','bt-restart','touch','touch-not-cxo','touch-restart','touch-no-guard']:
   print('Scenario:',case,flush=True)
   subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
  print('Scenario: usb-overlay',flush=True)

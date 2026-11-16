@@ -52,6 +52,8 @@ pub struct Coordinator<R: Registers> {
     states: [State; 7],
     poisoned: bool,
     attempted: bool,
+    /// A failed profile poisons only itself unless the RSC itself failed (`isolate_failures`).
+    isolate: bool,
 }
 impl<R: Registers> Coordinator<R> {
     /// Claim and freeze every source-qualified floor before the first hardware mutation.
@@ -68,7 +70,21 @@ impl<R: Registers> Coordinator<R> {
             states: [State::Prepared; 7],
             poisoned: false,
             attempted: false,
+            isolate: false,
         })
+    }
+    /// From now on a profile whose acquisition or retained operation fails is left Uncertain, never acquired or used
+    /// again, while the others go on. The RSC failing (a command set that never completed) still poisons everything,
+    /// since every profile sends through it. Normal images ask for this; a probe keeps the boot-wide rule.
+    pub fn isolate_failures(&mut self) {
+        self.isolate = true;
+    }
+    /// The failure of `profile`: it is Uncertain for good, and so is everything unless failures are isolated.
+    fn failed(&mut self, profile: Profile) {
+        self.states[profile as usize] = State::Uncertain;
+        if !self.isolate || self.rsc.poisoned() {
+            self.poisoned = true;
+        }
     }
     pub fn epoch(&self) -> u64 {
         self.epoch
@@ -117,13 +133,11 @@ impl<R: Registers> Coordinator<R> {
                 })
             }
             Ok(_) => {
-                self.states[profile as usize] = State::Uncertain;
-                self.poisoned = true;
+                self.failed(profile);
                 Err(Error::Poisoned)
             }
             Err(error) => {
-                self.states[profile as usize] = State::Uncertain;
-                self.poisoned = true;
+                self.failed(profile);
                 Err(error)
             }
         }
@@ -145,8 +159,7 @@ impl<R: Registers> Coordinator<R> {
         match apply(&mut self.io, &mut self.rsc) {
             Ok(v) => Ok(v),
             Err(e) => {
-                self.poisoned = true;
-                self.states[profile as usize] = State::Uncertain;
+                self.failed(profile);
                 Err(e)
             }
         }
@@ -287,5 +300,32 @@ mod tests {
             Err(Error::Poisoned)
         ));
         assert_eq!(o.observe(|io| Ok(io.trace.len())).unwrap(), writes);
+    }
+    #[test]
+    fn isolated_failure_poisons_only_its_profile() {
+        let mut o = owner();
+        o.isolate_failures();
+        let c = Command {
+            address: 0x30000,
+            data: 7,
+        };
+        assert!(matches!(
+            unsafe {
+                o.acquire::<()>(Profile::Ufs, |io, rsc| {
+                    rsc.send(io, &[c])?;
+                    Err(Error::HandoffChanged)
+                })
+            },
+            Err(Error::HandoffChanged)
+        ));
+        assert!(!o.poisoned());
+        assert_eq!(o.state(Profile::Ufs), State::Uncertain);
+        // The failed profile is never acquired again; another is.
+        assert!(matches!(unsafe { o.acquire(Profile::Ufs, |_, _| Ok(())) }, Err(Error::Busy)));
+        unsafe { o.acquire(Profile::Adreno, |_, _| Ok(())) }.unwrap();
+        // A failed retained operation is its profile's alone too.
+        assert!(unsafe { o.retained_operation::<()>(Profile::Adreno, |_, _| Err(Error::Mapping)) }.is_err());
+        assert!(!o.poisoned());
+        assert_eq!(o.state(Profile::Adreno), State::Uncertain);
     }
 }

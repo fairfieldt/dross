@@ -81,7 +81,7 @@ fn late_admission_and_deadline_extension_are_refused() {
 fn wrong_epoch_abandoned_borrow_and_counter_reset_stay_faulted() {
     let (mut c, m) = fixture();
     at(&m, 10_000_000);
-    let t = c.borrow(Kind::Mss, 10_000_000, MSS_BUDGET_NS).unwrap();
+    let t = c.borrow(Kind::AdspLifecycle, 10_000_000, ADSP_LIFECYCLE_BUDGET_NS).unwrap();
     let mut wrong = t;
     wrong.epoch += 1;
     assert_eq!(
@@ -141,34 +141,11 @@ fn expired_completion_keeps_hardware_armed_and_custody_faulted() {
 }
 
 #[test]
-fn mss_is_one_shot_clips_to_remaining_bark_and_refuses_late_window() {
-    let (mut c, m) = fixture();
-    at(&m, 10_000_000);
-    let t = c.borrow_mss(10_000_000).unwrap();
-    assert_eq!(t.expires, 12_010_000_000);
-    c.complete(t, 10_000_000).unwrap();
-    assert_eq!(c.borrow_mss(10_000_000), Err(Error::AccessDenied));
-    let (mut c, m) = fixture();
-    at(&m, 11_000_000_000);
-    let t = c.borrow_mss(11_000_000_000).unwrap();
-    let bark = u64::from(c.profile.bark_ticks()) * 1_000_000_000 / MAX_HZ;
-    assert_eq!(t.expires, bark - MARGIN_NS);
-    assert!(t.expires - 11_000_000_000 >= MSS_MIN_BUDGET_NS);
-    assert_eq!(c.borrow_mss(11_000_000_000), Err(Error::AccessDenied));
-    let (mut c, m) = fixture();
-    at(&m, 11_500_000_000);
-    assert_eq!(c.borrow_mss(11_500_000_000), Err(Error::TimedOut));
-    assert!(c.active.is_none());
-    assert_eq!(m.borrow().words[2], 1);
-}
-
-#[test]
 fn adsp_lifecycle_is_distinct_one_shot_clipped_and_never_pets_or_renews() {
     let (mut c,m)=fixture();let writes=m.borrow().writes.clone();at(&m,10_000_000);
     let t=c.borrow_adsp_lifecycle(10_000_000).unwrap();
     assert_eq!(t.kind,Kind::AdspLifecycle);assert_eq!(t.expires,12_010_000_000);
-    assert_eq!(c.borrow_mss(10_000_000),Err(Error::Busy));assert!(!c.mss_used);
-    assert_eq!(c.borrow_rmtfs_snapshot(10_000_000),Err(Error::Busy));assert!(!c.rmtfs_used);
+    assert_eq!(c.borrow(Kind::Pas,10_000_000,PAS_BUDGET_NS),Err(Error::Busy));
     assert_eq!(c.borrow_adsp_lifecycle(10_000_000),Err(Error::AccessDenied));
     at(&m,20_000_000);c.verify(t,20_000_000,t.expires).unwrap();
     assert_eq!(m.borrow().writes,writes);assert_eq!(m.borrow().words[2],1);
@@ -222,39 +199,6 @@ fn ufs_handoff_has_exclusive_fixed_deadline_and_never_pets_the_watchdog() {
     let t = c.borrow(Kind::UfsHandoff, 10_000_000, UFS_HANDOFF_BUDGET_NS).unwrap();
     c.abandon(t);
     assert_eq!(c.complete(t, 10_000_000), Err(Error::AccessDenied));
-    assert_eq!(m.borrow().words[2], 1);
-}
-
-#[test]
-fn wlfw_window_is_one_shot_needs_six_seconds_and_takes_what_is_left_up_to_ten() {
-    let (mut c, m) = fixture();
-    let writes = m.borrow().writes.clone();
-    at(&m, 2_000_000_000);
-    let t = c.borrow_wlfw_discovery(2_000_000_000).unwrap();
-    assert_eq!(t.kind, Kind::WlfwDiscovery);
-    assert_eq!(t.expires, 12_000_000_000, "capped at the maximum budget");
-    assert_eq!(c.borrow(Kind::UfsHandoff, 2_000_000_000, UFS_HANDOFF_BUDGET_NS), Err(Error::Busy));
-    c.verify(t, 2_000_000_000, t.expires).unwrap();
-    c.complete(t, 2_000_000_000).unwrap();
-    assert_eq!(c.borrow_wlfw_discovery(2_000_000_000), Err(Error::AccessDenied));
-    assert_eq!(m.borrow().words[2], 1);
-    // Its healthy completion is the one WLFW pet (see the WLAN start tests).
-    assert_eq!(m.borrow().writes.len(), writes.len() + 1);
-    assert_eq!(m.borrow().writes[writes.len()].0, wdt::RESET);
-
-    // Later, the window ends one margin before the boot guard's bark.
-    let (mut c, m) = fixture();
-    at(&m, 6_000_000_000);
-    let t = c.borrow_wlfw_discovery(6_000_000_000).unwrap();
-    let bark = u64::from(Profile::source_millis(BARK_MS, BITE_MS).unwrap().bark_ticks()) * 1_000_000_000 / MAX_HZ;
-    assert_eq!(t.expires, bark - MARGIN_NS);
-    c.verify(t, 6_000_000_000, t.expires).unwrap();
-
-    let (mut c, m) = fixture();
-    at(&m, 8_000_000_000);
-    assert_eq!(c.borrow_wlfw_discovery(8_000_000_000), Err(Error::TimedOut));
-    assert!(!c.wlfw_used);
-    assert!(c.active.is_none());
     assert_eq!(m.borrow().words[2], 1);
 }
 
@@ -318,17 +262,6 @@ fn adsp_power_is_exclusive_five_seconds_without_pet_or_disarm() {
     let(mut c,m)=fixture();at(&m,10_000_000_000);
     assert_eq!(c.borrow(Kind::Power(6),10_000_000_000,POWER_BUDGET_NS),Err(Error::TimedOut));assert!(c.active.is_none());
 }
-#[test]
-fn rmtfs_snapshot_is_distinct_one_shot_clipped_and_never_renews_or_pets(){
-    let(mut c,m)=fixture();let writes=m.borrow().writes.clone();at(&m,10_000_000);
-    let t=c.borrow_rmtfs_snapshot(10_000_000).unwrap();assert_eq!(t.kind,Kind::RmtfsSnapshot);assert_eq!(t.expires,4_010_000_000);
-    assert_eq!(c.borrow(Kind::UfsHandoff,10_000_000,UFS_HANDOFF_BUDGET_NS),Err(Error::Busy));
-    c.complete(t,10_000_000).unwrap();assert_eq!(c.borrow_rmtfs_snapshot(10_000_000),Err(Error::AccessDenied));assert_eq!(m.borrow().writes,writes);
-    let(mut c,m)=fixture();at(&m,11_000_000_000);let t=c.borrow_rmtfs_snapshot(11_000_000_000).unwrap();let bark=u64::from(c.profile.bark_ticks())*1_000_000_000/MAX_HZ;
-    assert_eq!(t.expires,bark-MARGIN_NS);assert!(t.expires-11_000_000_000>=RMTFS_SNAPSHOT_MIN_NS);assert_eq!(c.borrow_rmtfs_snapshot(11_000_000_000),Err(Error::AccessDenied));
-    let(mut c,m)=fixture();at(&m,11_500_000_000);assert_eq!(c.borrow_rmtfs_snapshot(11_500_000_000),Err(Error::TimedOut));assert!(!c.rmtfs_used);assert!(c.active.is_none());
-}
-
 fn ticks(m: &Rc<RefCell<Model>>, ns: u64) {
     m.borrow_mut().words[3] = ((ns * 32765 / 1_000_000_000) as u32) << 1;
 }
@@ -436,48 +369,6 @@ fn touch_pets_stop_sixty_seconds_after_arming() {
 }
 
 #[test]
-fn a_healthy_wlfw_completion_pets_once_for_one_wlan_start_window() {
-    let (mut c, m) = fixture();
-    let armed = resets(&m);
-    assert_eq!(c.borrow_wlan_start(1_000_000_000), Err(Error::AccessDenied), "only after WLFW");
-    at(&m, 6_000_000_000);
-    let t = c.borrow_wlfw_discovery(6_000_000_000).unwrap();
-    at(&m, 11_000_000_000);
-    c.complete(t, 11_000_000_000).unwrap();
-    assert_eq!(resets(&m), armed + 1);
-    assert_eq!(c.armed_at, 11_000_000_000);
-    ticks(&m, 1_000_000);
-    let w = c.borrow_wlan_start(11_001_000_000).unwrap();
-    assert_eq!((w.kind, w.expires), (Kind::WlanStart, 21_001_000_000));
-    // The WLAN window itself never pets and is one-shot.
-    ticks(&m, 5_000_000_000);
-    c.complete(w, 16_000_000_000).unwrap();
-    assert_eq!(resets(&m), armed + 1);
-    assert_eq!(c.borrow_wlan_start(16_000_000_000), Err(Error::AccessDenied));
-}
-#[test]
-fn wlan_start_waits_for_the_pet_to_be_seen_and_needs_three_seconds() {
-    let (mut c, m) = fixture();
-    m.borrow_mut().delay_reset = true;
-    at(&m, 6_000_000_000);
-    let t = c.borrow_wlfw_discovery(6_000_000_000).unwrap();
-    at(&m, 11_000_000_000);
-    c.complete(t, 11_000_000_000).unwrap();
-    assert_eq!(c.borrow_wlan_start(11_000_000_000), Err(Error::ShouldWait));
-    assert!(!c.wlan_start_used);
-    ticks(&m, 2_000_000);
-    assert!(c.borrow_wlan_start(11_002_000_000).is_ok());
-    // An abandoned (failed) WLFW start-up never pets: little is left at 11 s.
-    let (mut c, m) = fixture();
-    let armed = resets(&m);
-    at(&m, 6_000_000_000);
-    let t = c.borrow_wlfw_discovery(6_000_000_000).unwrap();
-    c.abandon(t);
-    assert_eq!(resets(&m), armed);
-    at(&m, 11_000_000_000);
-    assert!(c.borrow_wlan_start(11_000_000_000).is_err());
-}
-#[test]
 fn a_usb_session_is_allowed_once_up_to_ten_minutes_and_not_before() {
     let (mut c, m) = fixture();
     assert_eq!(c.borrow_usb_session(1_000_000_000), Err(Error::NotSupported));
@@ -490,6 +381,10 @@ fn a_usb_session_is_allowed_once_up_to_ten_minutes_and_not_before() {
     assert!(c.borrow_usb_session(1_000_000_000).is_ok());
     // One kind at a time: a step in flight excludes any other borrow.
     assert_eq!(c.borrow(Kind::Pas, 1_000_000_000, PAS_BUDGET_NS), Err(Error::Busy));
+}
+fn usb_step(c: &mut Core<Rc<RefCell<Model>>>, now: u64, live: bool) -> Result<(), Error> {
+    let t = c.borrow_usb_session(now)?;
+    if live { c.complete(t, now + 1_000_000) } else { c.complete_without_progress(t, now + 1_000_000) }
 }
 #[test]
 fn usb_steps_pet_only_when_the_host_frames_move() {
@@ -540,91 +435,4 @@ fn usb_pets_stop_at_the_session_span_counted_from_the_first_step() {
     assert!(c.armed_at >= span, "the session petted for its whole length");
     assert!(c.armed_at < span + 3_000_000_000, "pets stop at the span");
     assert!(now < span + 3_000_000_000 + 16_000_000_000, "the boot still ends under the watchdog");
-}
-
-#[test]
-fn in_normal_use_the_kernel_feeds_for_as_long_as_the_guard_is_healthy() {
-    let (mut c, m) = fixture();
-    c.kernel_feeds = true;
-    // Arming writes RESET once itself.
-    let pets = |m: &Rc<RefCell<Model>>| m.borrow().writes.iter().filter(|w| w.0 == wdt::RESET).count() - 1;
-    // Not within two seconds of arming or of the last pet.
-    at(&m, 1_000_000_000);
-    c.feed(1_000_000_000).unwrap();
-    assert_eq!(pets(&m), 0);
-    // Ten minutes with no operation and no cable: a look a second, a pet every other look.
-    let mut since = 0u64;
-    for second in 2..600u64 {
-        let now = second * 1_000_000_000;
-        m.borrow_mut().words[3] = (((now - since) * 32765 / 1_000_000_000) as u32) << 1;
-        let before = pets(&m);
-        c.feed(now).unwrap();
-        if pets(&m) != before {
-            since = now;
-        }
-        // An operation's budget is always there: it never sees less than the bark less two seconds.
-        assert!(c.health(now).unwrap() > 10_000_000_000, "second {second}");
-    }
-    assert!(pets(&m) >= 290);
-    // A touch poll long after its own 60 s pet window is admitted and completes.
-    let now = 600 * 1_000_000_000;
-    m.borrow_mut().words[3] = (((now - since) * 32765 / 1_000_000_000) as u32) << 1;
-    let t = c.borrow(Kind::TouchPoll, now, TOUCH_POLL_BUDGET_NS).unwrap();
-    // The interrupt's feed lands between the caller reading the clock and completing: no fault.
-    c.feed(now + 3_000_000).unwrap();
-    c.complete(t, now + 1_000_000).unwrap();
-    assert_eq!(c.state, State::Armed);
-}
-
-#[test]
-fn a_faulted_guard_is_not_fed_and_a_probe_is_never_fed() {
-    let (mut c, m) = fixture();
-    c.kernel_feeds = true;
-    at(&m, 3_000_000_000);
-    c.state = State::Faulted;
-    assert!(c.feed(3_000_000_000).is_err());
-    assert_eq!(m.borrow().writes.iter().filter(|w| w.0 == wdt::RESET).count(), 1);
-    // A changed register is a fault, as for an operation, and nothing is written after it.
-    let (mut c, m) = fixture();
-    c.kernel_feeds = true;
-    at(&m, 3_000_000_000);
-    m.borrow_mut().words[5] += 1;
-    assert!(c.feed(3_000_000_000).is_err());
-    assert_eq!(c.state, State::Faulted);
-    assert_eq!(m.borrow().writes.iter().filter(|w| w.0 == wdt::RESET).count(), 1);
-    // Without the image's request the interrupt hook does nothing: the probe rule stands.
-    assert_eq!(kernel_feed_due(), u64::MAX);
-}
-
-#[test]
-fn in_normal_use_only_the_wlan_start_is_once_per_boot() {
-    let (mut c, m) = fixture();
-    c.kernel_feeds = true;
-    at(&m, 10_000_000);
-    // The probe's once-per-boot rules are not the guard's in normal use: each is admitted again, and a second start
-    // of the hardware is refused by its owner (qcom_mss_session, qcom_adsp_prepare, qcom_rmtfs, qcom_wlfw).
-    for _ in 0..2 {
-        for kind in [Kind::Mss, Kind::AdspLifecycle, Kind::RmtfsSnapshot, Kind::WlfwDiscovery] {
-            let t = match kind {
-                Kind::Mss => c.borrow_mss(10_000_000),
-                Kind::AdspLifecycle => c.borrow_adsp_lifecycle(10_000_000),
-                Kind::RmtfsSnapshot => c.borrow_rmtfs_snapshot(10_000_000),
-                _ => c.borrow_wlfw_discovery(10_000_000),
-            }
-            .unwrap();
-            assert_eq!(t.kind, kind);
-            c.complete(t, 10_000_000).unwrap();
-        }
-    }
-    // The WLAN start still follows a discovery and is refused before a second ticket is taken.
-    let w = c.borrow_wlan_start(10_000_000).unwrap();
-    c.complete(w, 10_000_000).unwrap();
-    assert_eq!(c.borrow_wlan_start(10_000_000), Err(Error::AccessDenied));
-    assert_eq!((c.state, c.active), (State::Armed, None));
-    // A probe keeps every rule.
-    let (mut c, m) = fixture();
-    at(&m, 10_000_000);
-    let t = c.borrow_mss(10_000_000).unwrap();
-    c.complete(t, 10_000_000).unwrap();
-    assert_eq!(c.borrow_mss(10_000_000), Err(Error::AccessDenied));
 }

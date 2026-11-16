@@ -1974,7 +1974,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     let authority=get_obj!(table,authority_handle,Resource,rights::WRITE)?;
                     if authority.kind!=Kind::AdspPrepare{return Err(Error::WrongType);}
                     if authority.base!=1||authority.size!=1{return Err(Error::AccessDenied);}
-                    let power=get_obj!(table,power_handle,PowerLease,rights::WRITE)?;
+                    let power=get_obj!(table,power_handle,PowerLease,rights::WRITE)?.present(&p)?;
                     let metadata=get_obj!(table,metadata_handle,Memory,rights::READ)?;
                     (authority,power,metadata)
                 };
@@ -1988,7 +1988,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::UART_ATTACH=>{
             if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
-                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?.present(&p)?;
                 crate::board::qcom_bt_uart::attach(&p,&lease)
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
@@ -1996,7 +1996,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::UART_LINE=>{
             if a[2..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
-                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?.present(&p)?;
                 crate::board::qcom_bt_uart::line(&p,&lease,a[1])
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
@@ -2004,7 +2004,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::UART_SEND=>{
             if a[3]>1||a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
-                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?.present(&p)?;
                 let bytes=copy_in(&p,a[1],a[2].min(crate::board::qcom_bt_uart::SEND_MAX as u64))?;
                 crate::board::qcom_bt_uart::send(&p,&lease,&bytes,a[3]==1)
             }
@@ -2013,7 +2013,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::UART_RECV=>{
             if a[3..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
-                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?.present(&p)?;
                 let mut buffer=[0u8;crate::board::qcom_bt_uart::RECV_MAX];
                 let want=a[2].min(buffer.len() as u64) as usize;
                 let value=crate::board::qcom_bt_uart::recv(&p,&lease,&mut buffer[..want])?;
@@ -2065,7 +2065,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]
             {
-                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?.present(&p)?;
                 crate::board::qcom_power::ensure_gx_retention(&lease,&p).map(|_|0)
             }
             #[cfg(not(target_arch="aarch64"))]
@@ -2074,11 +2074,17 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::PLATFORM_POWER_ACQUIRE => {
             if a[1..].iter().any(|&v|v!=0){return Err(Error::InvalidArgs);}
             let handle=u32::try_from(a[0]).map_err(|_|Error::BadHandle)?;
+            // A handle to the lease itself (a driver's handoff) is authority too: the caller holds the lease from now on.
+            #[cfg(target_arch = "aarch64")]
+            if let Ok(lease)=get_obj!(p.handles.lock(),handle,PowerLease,rights::WRITE) {
+                crate::board::qcom_power::adopt(&p,&lease)?;
+                return insert(&mut incoming,Object::PowerLease(lease));
+            }
             let authority=get_obj!(p.handles.lock(),handle,Resource,rights::WRITE)?;
             #[cfg(target_arch = "aarch64")]
             {
                 let acquisition=crate::board::qcom_power::acquire(&p,&authority)?;
-                let handle=insert(&mut incoming,Object::PowerLease(acquisition.lease()))?;
+                let handle=insert(&mut incoming,Object::PowerLease(acquisition.handle()))?;
                 if let Err(error)=acquisition.complete_after_install(){
                     let closed=p.handles.lock().remove(handle as u32);drop(closed);
                     return Err(error);

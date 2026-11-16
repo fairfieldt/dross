@@ -31,7 +31,7 @@ pub enum Object {
     Interrupt(Arc<Interrupt>),
     Domain(Arc<Domain>),
     #[cfg(target_arch = "aarch64")]
-    PowerLease(Arc<crate::board::qcom_power::Lease>),
+    PowerLease(Arc<crate::board::qcom_power::LeaseHandle>),
     #[cfg(target_arch = "aarch64")]
     SecureFirmware(Arc<crate::board::qcom_secure_firmware::Session>),
     #[cfg(target_arch="aarch64")]
@@ -58,7 +58,8 @@ impl Entry {
             #[cfg(target_arch="aarch64")]
             Object::AdspInitialized(_)|Object::AdspRunning(_)=>rights::READ|rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]
-            Object::PowerLease(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
+            // TRANSFER: a driver hands its lease to its next run (DRIVER-RESTART.md section 2).
+            Object::PowerLease(_) => rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER,
             // A service hands its session to its next run.
             #[cfg(target_arch = "aarch64")]
             Object::SecureFirmware(_) => rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER,
