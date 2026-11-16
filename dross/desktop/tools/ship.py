@@ -267,8 +267,10 @@ def ship_linux_root(host):
     apps' data into the user's files (desktop/oscar/linux-root.sh), as it does at each boot."""
     import desktop_graph
     archive = desktop_graph.linux_root_archive(PLATFORM, dross / f'target/linux-root/{PLATFORM}')
+    # Read once: another build may put a new archive in its place while this one is shipped.
+    content = archive.read_bytes()
     top = desktop_graph.LINUX_ROOT_DIR
-    with tarfile.open(archive) as tar:
+    with tarfile.open(fileobj=io.BytesIO(content)) as tar:
         members = list(tar)
         if any(m.islnk() or not (m.isfile() or m.isdir() or m.issym()) for m in members):
             sys.exit(f'{archive}: only files, directories and symbolic links can be shipped')
@@ -281,7 +283,8 @@ def ship_linux_root(host):
     if differing:
         receiver = subprocess.Popen(ssh_command(host, f'tar -xf - -C {top}'), stdin=subprocess.PIPE)
         sent = 0
-        with tarfile.open(archive) as tar, tarfile.open(fileobj=receiver.stdin, mode='w|', format=tarfile.PAX_FORMAT) as out:
+        with tarfile.open(fileobj=io.BytesIO(content)) as tar, \
+                tarfile.open(fileobj=receiver.stdin, mode='w|', format=tarfile.PAX_FORMAT) as out:
             for member in tar:
                 if member.isfile() and member.name not in differing:
                     continue
