@@ -523,3 +523,21 @@ and the expected stop in interrupt initialization. The firmware surface uses
 readback tests. Subsequent runs established AIC/FIQ, high MMIO, spin-table SMP and userspace
 display, full application batches and owner-tested input, as recorded above.
 The hardware checklist distinguishes those results from remaining acceptance.
+
+## Standalone desktop storage
+
+Hallow's normal desktop uses the internal `dross-data` partition (GPT GUID
+`25F00017-230B-4A7B-8726-AF814DDFAA01`, ext4 UUID
+`70bccb5d-3c54-44cf-b96e-ce82d70d6244`). One restartable fsd serves
+`/disk/home`, `/disk/oscar`, and the private Wi-Fi, Bluetooth and settings stores.
+The boot archive links `/system` to `/disk`, preserving existing machine state
+and update staging paths. No existing filesystem is reformatted. macOS and
+Recovery remain separate. USB storage is no longer a startup dependency.
+
+The private direct Files endpoint for boot-update is rooted at `/`; the public
+broker service remains confined to `/home`. Updates still use the existing
+DROSSBOOT slots and rollback mechanism. Installed images have zero session
+lifetime, so the RAM-test remote reach and silence resets do not apply.
+
+Old USB UUID and formatting selectors are refused. Files left on the USB disk
+are retained there; they are not silently moved or overwritten.

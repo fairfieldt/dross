@@ -180,7 +180,7 @@ def main():
                              'ext4 filesystem whose UUID is OLD_UUID (fsd %%replace; it checks and logs what it overwrites); '
                              'for a data disk its owner has given up. Needs --writable-files-root')
     parser.add_argument('--read-only-disk', action='store_true',
-                        help='mount the USB data disk read-only and write nothing to it (no logd, no links, no Tailscale '
+                        help='mount the internal data filesystem read-only and write nothing to it (no logd, no links, no Tailscale '
                              'state, no shipped programs): for a disk that must not change until it is understood')
     parser.add_argument('--tailscale', action='store_true',
                         help='run tailscaled (state in the writable files root\'s .tailscale; enroll once with tailscale up) '
@@ -481,10 +481,9 @@ def main():
         'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
         'dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True)),
         'application_source': manifest['source_sha'], 'board': 'apple,j413',
-        'usb_label': None if args.format_data_disk else 'DROSSDATA', 'usb_partition': 2 if args.format_data_disk else None,
-        'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
-        'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
-        'usb_format_replacing': str(args.format_data_disk) if args.format_data_disk else None,
+        'data_partition': '25F00017-230B-4A7B-8726-AF814DDFAA01',
+        'data_filesystem_uuid': '70bccb5d-3c54-44cf-b96e-ce82d70d6244',
+        'data_writable': not args.read_only_disk, 'data_files_root': '/home',
         'hostname': args.hostname, 'start': args.start, 'mic': mic, 'mic_check': args.mic_check, 'browser_url': args.browser_url, 'dcp': args.dcp,
         'bluetooth_firmware': bluetooth_record,
         'camera': args.camera, 'camera_check': args.camera_check,
