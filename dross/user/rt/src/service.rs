@@ -30,6 +30,12 @@ pub const STOPPED: &[u8; 7] = b"stopped";
 /// bytes, and the message's one handle is a channel holding the handles in messages of up to MSG_HANDLES.
 /// Init passes the message on as it is.
 const SPLIT: &[u8; 8] = b"handoff+";
+/// After STOPPED, marks a handoff whose bytes do not fit one message: a handle count and a byte count follow, and
+/// the message's one handle is a channel holding the bytes in messages of up to MSG_BYTES, then the handles in
+/// messages of up to MSG_HANDLES. Only a handoff that needs it is sent this way. agxd's grows with every restart
+/// (each pinned block is a typed handle) and passed MSG_BYTES at the fifth on hallow
+/// (results/apple-m2/m2-gpu/agxd-fence/slot-20261115-1528-resume, kmsg-6.log).
+const LARGE: &[u8; 8] = b"handoff>";
 
 /// `Service::generation` for run `start` (from 1).
 pub const fn generation(start: u64, local: u32) -> u64 {
@@ -97,6 +103,12 @@ impl Service {
         let _ = sys::close(channel);
         let (n, nh) = result.ok()?;
         bytes.truncate(n);
+        let large = n == LARGE.len() + 16 && bytes[..LARGE.len()] == *LARGE && nh == 1;
+        if large {
+            let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+            let (count, length) = (word(LARGE.len()), word(LARGE.len() + 8));
+            return large_handoff(handles[0], count, length);
+        }
         let split = n >= SPLIT.len() + 8 && bytes[..SPLIT.len()] == *SPLIT && nh == 1;
         if !split {
             return Some(Handoff { bytes, handles: handles[..nh].to_vec() });
@@ -123,7 +135,8 @@ impl Service {
     /// Tell init this run has stopped and leave `bytes` and `handles` for the next one. Call it after the
     /// device is quiesced, then exit. The handles are moved: they must carry TRANSFER. Up to
     /// CHANNEL_DEPTH x MSG_HANDLES of them (16384); beyond one message's MSG_HANDLES they travel on a channel
-    /// of their own, which `handoff` reads back.
+    /// of their own, which `handoff` reads back. Bytes beyond one message go the same way, ahead of the handles,
+    /// up to CHANNEL_DEPTH messages in all.
     ///
     /// Strict: every handle must be one this process can transfer, or nothing is sent and this fails (the caller
     /// then exits without a handoff and the next run starts cold).
@@ -137,10 +150,11 @@ impl Service {
         }
         let split = handles.len() > dross_abi::MSG_HANDLES;
         let header = STOPPED.len() + if split { SPLIT.len() + 8 } else { 0 };
-        if header + bytes.len() > dross_abi::MSG_BYTES
-            || handles.len() > dross_abi::CHANNEL_DEPTH * dross_abi::MSG_HANDLES
-        {
+        if handles.len() > dross_abi::CHANNEL_DEPTH * dross_abi::MSG_HANDLES {
             return Err(dross_abi::Error::InvalidArgs);
+        }
+        if header + bytes.len() > dross_abi::MSG_BYTES {
+            return stopped_large(stop, bytes, handles);
         }
         let mut message = Vec::with_capacity(header + bytes.len());
         message.extend_from_slice(STOPPED);
@@ -165,6 +179,75 @@ impl Service {
             let _ = sys::close(theirs);
         })
     }
+}
+
+/// `Service::stopped` for bytes beyond one message (LARGE): the bytes, then the handles, on a channel of their own.
+fn stopped_large(stop: Handle, bytes: &[u8], handles: &[Handle]) -> Result<(), dross_abi::Error> {
+    let messages = bytes.len().div_ceil(dross_abi::MSG_BYTES) + handles.len().div_ceil(dross_abi::MSG_HANDLES);
+    if messages > dross_abi::CHANNEL_DEPTH {
+        return Err(dross_abi::Error::InvalidArgs);
+    }
+    let (ours, theirs) = sys::channel_create()?;
+    let sent = (|| {
+        for chunk in bytes.chunks(dross_abi::MSG_BYTES) {
+            sys::channel_write(ours, chunk, &[])?;
+        }
+        for group in handles.chunks(dross_abi::MSG_HANDLES) {
+            sys::channel_write(ours, &[], group)?;
+        }
+        Ok(())
+    })();
+    // What was written stays readable once this end is gone.
+    let _ = sys::close(ours);
+    if let Err(error) = sent {
+        let _ = sys::close(theirs);
+        return Err(error);
+    }
+    let mut message = Vec::with_capacity(STOPPED.len() + LARGE.len() + 16);
+    message.extend_from_slice(STOPPED);
+    message.extend_from_slice(LARGE);
+    message.extend_from_slice(&(handles.len() as u64).to_le_bytes());
+    message.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    sys::channel_write(stop, &message, &[theirs]).inspect_err(|_| {
+        let _ = sys::close(theirs);
+    })
+}
+
+/// `Service::handoff` for a LARGE handoff: `length` bytes, then `count` handles, from `rest`. Whole or nothing.
+fn large_handoff(rest: Handle, count: usize, length: usize) -> Option<Handoff> {
+    let limit = dross_abi::CHANNEL_DEPTH * dross_abi::MSG_BYTES;
+    let mut bytes = Vec::with_capacity(length.min(limit));
+    let mut all = Vec::with_capacity(count.min(dross_abi::CHANNEL_DEPTH * dross_abi::MSG_HANDLES));
+    let mut chunk = alloc::vec![0u8; dross_abi::MSG_BYTES];
+    let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+    let mut whole = length <= limit;
+    while whole && (bytes.len() < length || all.len() < count) {
+        match sys::channel_read(rest, &mut chunk, &mut handles, 0) {
+            Ok((n, 0)) if bytes.len() < length && n > 0 && bytes.len() + n <= length => {
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            Ok((0, got)) if bytes.len() == length && got > 0 && all.len() + got <= count => {
+                all.extend_from_slice(&handles[..got]);
+            }
+            Ok((_, got)) => {
+                for &handle in &handles[..got] { let _ = sys::close(handle); }
+                whole = false;
+            }
+            Err(_) => whole = false,
+        }
+    }
+    let _ = sys::close(rest);
+    if !whole {
+        // Never a partial handoff: the next run would take a wrong handle for a missing one.
+        println!(
+            "service: handoff refused: {} of its {length} bytes and {} of its {count} handles arrived; starting cold",
+            bytes.len(),
+            all.len()
+        );
+        for handle in all { let _ = sys::close(handle); }
+        return None;
+    }
+    Some(Handoff { bytes, handles: all })
 }
 
 /// A handoff built in order: numbers, byte strings and handles. `Reader` takes them back in the same order. Each
