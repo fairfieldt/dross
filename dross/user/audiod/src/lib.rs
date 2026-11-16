@@ -9,6 +9,9 @@ pub mod protection;
 pub mod capture;
 #[cfg(any(feature = "client", feature = "native", test))]
 pub mod playback;
+/// A playback provider's side of the `audio` broker service.
+#[cfg(any(feature = "client", feature = "native"))]
+pub mod factory;
 pub mod stream;
 
 pub const RATE: u32 = 48_000;

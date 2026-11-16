@@ -123,6 +123,8 @@ SERVICES = {
     'virtiod': (dross / 'Cargo.toml', ('--features', 'native')),
     # The phone's modem service: `ship.py --restart modemd` hands the running modem to the new build.
     'modemd': (dross / 'Cargo.toml', ('--features', 'native')),
+    # The data disk's server (the one desktop graph's `service fsd`): a stop hands its open files to the new build.
+    'fsd': (dross / 'Cargo.toml', ()),
     'apple-pinctrl': (dross / 'user/apple-pinctrl/Cargo.toml', ('--features', 'native')),
     'apple-audio': (dross / 'Cargo.toml', ('--features', 'native,feedback-native')),
     'oscar-tray': (desktop / 'Cargo.toml', ('--features', 'native')),

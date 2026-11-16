@@ -289,7 +289,8 @@ void TexMgr_UpdateTextureDescriptorSets (void)
 	SDL_LockMutex (texmgr_mutex);
 
 	for (glt = active_gltextures; glt; glt = glt->next)
-		TexMgr_SetFilterModes (glt);
+		if (glt->descriptor_set != VK_NULL_HANDLE) // oscar: not yet made again on a new device
+			TexMgr_SetFilterModes (glt);
 
 	SDL_UnlockMutex (texmgr_mutex);
 }
@@ -446,6 +447,7 @@ gltexture_t *TexMgr_NewTexture (void)
 }
 
 static void GL_DeleteTexture (gltexture_t *texture);
+static void GL_DestroyTextureObjects (gltexture_t *texture);
 
 /*
 ================
@@ -470,6 +472,7 @@ void TexMgr_FreeTexture (gltexture_t *kill)
 		free_gltextures = kill;
 
 		GL_DeleteTexture (kill);
+		SAFE_FREE (kill->source_copy);
 		numgltextures--;
 		goto unlock_mutex;
 	}
@@ -483,6 +486,7 @@ void TexMgr_FreeTexture (gltexture_t *kill)
 			free_gltextures = kill;
 
 			GL_DeleteTexture (kill);
+			SAFE_FREE (kill->source_copy);
 			numgltextures--;
 			goto unlock_mutex;
 		}
@@ -1469,6 +1473,27 @@ static void TexMgr_LoadImage8Valve (gltexture_t *glt, byte *data)
 
 /*
 ================
+TexMgr_KeepSource -- oscar: copies an in-memory source before loading changes it, for TexMgr_ReloadImage. Many such
+sources are freed after loading (sky layers, generated particle and menu art), and one names other data (bluenoise).
+Lightmaps are rebuilt from the map instead, and warp images have no source.
+================
+*/
+static void TexMgr_KeepSource (gltexture_t *glt, const byte *data)
+{
+	SAFE_FREE (glt->source_copy);
+	if (glt->source_file[0] || !glt->source_offset || !data)
+		return;
+	size_t size = (size_t)glt->source_width * glt->source_height;
+	if (glt->source_format == SRC_RGBA)
+		size *= 4;
+	else if (glt->source_format != SRC_INDEXED)
+		return;
+	glt->source_copy = (byte *)Mem_AllocNonZero (size);
+	memcpy (glt->source_copy, data, size);
+}
+
+/*
+================
 TexMgr_LoadImage -- the one entry point for loading all textures
 ================
 */
@@ -1522,6 +1547,7 @@ gltexture_t *TexMgr_LoadImage (
 	glt->source_width = width;
 	glt->source_height = height;
 	glt->source_crc = crc;
+	TexMgr_KeepSource (glt, data);
 
 	// upload it
 	switch (glt->source_format)
@@ -1594,6 +1620,13 @@ void TexMgr_ReloadImage (gltexture_t *glt, int shirt, int pants)
 	{
 		allocated = data =
 			Image_LoadImage (glt->source_file, (int *)&glt->source_width, (int *)&glt->source_height, &glt->source_format, glt->path_id); // simple file
+	}
+	else if (!glt->source_file[0] && glt->source_copy)
+	{
+		// oscar: the copy kept at load, which loading must not change
+		size = glt->source_width * glt->source_height * (glt->source_format == SRC_RGBA ? 4 : 1);
+		allocated = data = (byte *)Mem_AllocNonZero (size);
+		memcpy (data, glt->source_copy, size);
 	}
 	else if (!glt->source_file[0] && glt->source_offset)
 	{
@@ -1754,14 +1787,34 @@ void TexMgr_CollectGarbage (void)
 		vkDestroyImageView (vulkan_globals.device, garbage->image_view, NULL);
 		vkDestroyImage (vulkan_globals.device, garbage->image, NULL);
 		R_FreeDescriptorSet (garbage->descriptor_set, &vulkan_globals.single_texture_set_layout);
-		if (garbage->storage_descriptor_set)
-			R_FreeDescriptorSet (garbage->descriptor_set, &vulkan_globals.single_texture_cs_write_set_layout);
+		if (garbage->storage_descriptor_set) // oscar: was garbage->descriptor_set, freeing that twice
+			R_FreeDescriptorSet (garbage->storage_descriptor_set, &vulkan_globals.single_texture_cs_write_set_layout);
 
 		GL_HeapFree (texmgr_heap, garbage->allocation, &num_vulkan_tex_allocations);
 	}
 	num_garbage_textures[current_garbage_index] = 0;
 
 	SDL_UnlockMutex (texmgr_mutex);
+}
+
+/*
+================
+GL_DestroyTextureObjects -- a texture's objects, destroyed now: the device is idle
+================
+*/
+static void GL_DestroyTextureObjects (gltexture_t *texture)
+{
+	if (texture->frame_buffer != VK_NULL_HANDLE)
+		vkDestroyFramebuffer (vulkan_globals.device, texture->frame_buffer, NULL);
+	if (texture->target_image_view)
+		vkDestroyImageView (vulkan_globals.device, texture->target_image_view, NULL);
+	vkDestroyImageView (vulkan_globals.device, texture->image_view, NULL);
+	vkDestroyImage (vulkan_globals.device, texture->image, NULL);
+	R_FreeDescriptorSet (texture->descriptor_set, &vulkan_globals.single_texture_set_layout);
+	if (texture->storage_descriptor_set)
+		R_FreeDescriptorSet (texture->storage_descriptor_set, &vulkan_globals.single_texture_cs_write_set_layout);
+
+	GL_HeapFree (texmgr_heap, texture->allocation, &num_vulkan_tex_allocations);
 }
 
 /*
@@ -1794,18 +1847,7 @@ static void GL_DeleteTexture (gltexture_t *texture)
 	else
 	{
 		GL_WaitForDeviceIdle ();
-
-		if (texture->frame_buffer != VK_NULL_HANDLE)
-			vkDestroyFramebuffer (vulkan_globals.device, texture->frame_buffer, NULL);
-		if (texture->target_image_view)
-			vkDestroyImageView (vulkan_globals.device, texture->target_image_view, NULL);
-		vkDestroyImageView (vulkan_globals.device, texture->image_view, NULL);
-		vkDestroyImage (vulkan_globals.device, texture->image, NULL);
-		R_FreeDescriptorSet (texture->descriptor_set, &vulkan_globals.single_texture_set_layout);
-		if (texture->storage_descriptor_set)
-			R_FreeDescriptorSet (texture->storage_descriptor_set, &vulkan_globals.single_texture_cs_write_set_layout);
-
-		GL_HeapFree (texmgr_heap, texture->allocation, &num_vulkan_tex_allocations);
+		GL_DestroyTextureObjects (texture);
 	}
 
 	texture->frame_buffer = VK_NULL_HANDLE;
@@ -1815,6 +1857,125 @@ static void GL_DeleteTexture (gltexture_t *texture)
 	texture->allocation = NULL;
 
 mutex_unlock:
+	SDL_UnlockMutex (texmgr_mutex);
+}
+
+/*
+================
+TexMgr_ReleaseDevice -- oscar: the GPU device is going (lost, or vid_recreate). Every texture's objects are destroyed
+now, on the old device, and the handles cleared so that nothing destroys them again; the textures stay, to be made
+again by TexMgr_RecreateTextures.
+================
+*/
+void TexMgr_ReleaseDevice (void)
+{
+	SDL_LockMutex (texmgr_mutex);
+	for (gltexture_t *glt = active_gltextures; glt; glt = glt->next)
+	{
+		if (glt->image_view != VK_NULL_HANDLE)
+			GL_DestroyTextureObjects (glt);
+		glt->image = VK_NULL_HANDLE;
+		glt->image_view = VK_NULL_HANDLE;
+		glt->target_image_view = VK_NULL_HANDLE;
+		glt->frame_buffer = VK_NULL_HANDLE;
+		glt->descriptor_set = VK_NULL_HANDLE;
+		glt->storage_descriptor_set = VK_NULL_HANDLE;
+		glt->allocation = NULL;
+	}
+	// both frames' garbage
+	TexMgr_CollectGarbage ();
+	TexMgr_CollectGarbage ();
+	if (texmgr_heap)
+	{
+		GL_HeapDestroy (texmgr_heap, &num_vulkan_tex_allocations);
+		Mem_Free (texmgr_heap);
+		texmgr_heap = NULL;
+	}
+	SDL_UnlockMutex (texmgr_mutex);
+}
+
+/*
+================
+TexMgr_ReloadCubemap -- oscar: a skybox cubemap's faces, from the files Sky_LoadSkyBox read ("gfx/env/<name>cube"
+names them)
+================
+*/
+static void TexMgr_ReloadCubemap (gltexture_t *glt)
+{
+	static const char *const suffixes[6] = {"rt", "bk", "lf", "ft", "up", "dn"};
+	char					 base[MAX_QPATH], name[MAX_OSPATH];
+	byte					*faces[6] = {NULL};
+	q_strlcpy (base, glt->source_file, sizeof (base));
+	const size_t length = strlen (base);
+	qboolean	 complete = length > 4 && !strcmp (base + length - 4, "cube");
+	if (complete)
+		base[length - 4] = 0;
+	for (int i = 0; complete && i < 6; i++)
+	{
+		int			   width, height;
+		enum srcformat format;
+		q_snprintf (name, sizeof (name), "%s%s", base, suffixes[i]);
+		faces[i] = Image_LoadImage (name, &width, &height, &format, 0);
+		complete = faces[i] && width == (int)glt->source_width && height == (int)glt->source_height && format == SRC_RGBA;
+	}
+	if (complete)
+	{
+		glt->width = glt->source_width;
+		glt->height = glt->source_height;
+		TexMgr_LoadImage32 (glt, (unsigned *)faces);
+	}
+	for (int i = 0; i < 6; i++)
+		Mem_Free (faces[i]);
+}
+
+/*
+================
+TexMgr_RecreateTextures -- oscar: makes every texture again on a new GPU device, from its source as
+TexMgr_ReloadImage reads it (a file, or the copy TexMgr_KeepSource kept). Warp images are made empty, as at load; the
+renderer draws them. A texture whose source is gone is made black, at its size, so that it can still be drawn.
+================
+*/
+void TexMgr_RecreateTextures (void)
+{
+	SDL_LockMutex (texmgr_mutex);
+	for (gltexture_t *glt = active_gltextures; glt; glt = glt->next)
+	{
+		if (glt->image_view != VK_NULL_HANDLE)
+			continue;
+		if (glt->flags & TEXPREF_WARPIMAGE)
+		{
+			glt->width = glt->source_width;
+			glt->height = glt->source_height;
+			TexMgr_LoadImage32 (glt, NULL);
+			continue;
+		}
+		if (glt->source_format == SRC_RGBA_CUBEMAP)
+			TexMgr_ReloadCubemap (glt);
+		else
+			TexMgr_ReloadImage (glt, -1, -1);
+		if (glt->image_view != VK_NULL_HANDLE)
+			continue;
+
+		Con_Printf ("TexMgr_RecreateTextures: %s made black\n", glt->name);
+		glt->width = glt->source_width;
+		glt->height = glt->source_height;
+		const size_t size = (size_t)glt->width * glt->height * 4;
+		byte		*black = (byte *)Mem_Alloc (size);
+		if (glt->source_format == SRC_RGBA_CUBEMAP)
+		{
+			byte *faces[6] = {black, black, black, black, black, black};
+			TexMgr_LoadImage32 (glt, (unsigned *)faces);
+		}
+		else
+		{
+			const enum srcformat format = glt->source_format;
+			if (format != SRC_LIGHTMAP && format != SRC_SURF_INDICES)
+				glt->source_format = SRC_RGBA;
+			TexMgr_LoadImage32 (glt, (unsigned *)black);
+			glt->source_format = format;
+		}
+		Mem_Free (black);
+	}
 	SDL_UnlockMutex (texmgr_mutex);
 }
 

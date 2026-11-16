@@ -12,6 +12,7 @@
 #include <sys/ioctl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -223,6 +224,7 @@ static void splice_checks(void){
  close(s);close(p[0]);close(p[1]);
 }
 #include "tcp-info.c"
+#include "write-counts.c"
 static void network_checks(void) {
  netlink_checks();many_messages_checks();splice_checks();
  struct sockaddr_in address = {.sin_family=AF_INET, .sin_port=htons(2345), .sin_addr={.s_addr=htonl(INADDR_ANY)}};
@@ -245,7 +247,7 @@ static void network_checks(void) {
   struct iovec iov[3]={{0,0},{buf,2},{buf+2,2}};struct msghdr msg={.msg_iov=iov,.msg_iovlen=3};
   good=a>=0&&write(c,"ping",4)==4&&recvmsg(a,&msg,0)==4&&!memcmp(buf,"ping",4)&&write(a,"pong",4)==4&&read(c,buf,4)==4&&!memcmp(buf,"pong",4);
   (void)one;check("TCP over loopback",good);if(a>=0)close(a);close(c);close(l);}
- socket_timeout_checks();tcp_info_checks();
+ socket_timeout_checks();tcp_info_checks();write_count_checks();
  pid_t child=fork();if(!child){setgid(1000);setuid(1000);int fd=socket(AF_INET,SOCK_STREAM,0);address.sin_port=htons(22);_exit(fd>=0&&bind(fd,(struct sockaddr*)&address,sizeof(address))==-1&&errno==EACCES?0:1);}int status=0;waitpid(child,&status,0);
  check("privileged port permission",WIFEXITED(status)&&WEXITSTATUS(status)==0);
 }

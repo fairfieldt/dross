@@ -175,17 +175,21 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     and mounts afresh (aarch64/test-virtio.py `provider-restart`, mode `broker`).
   - `location/control`: oscar-gps uses `oscar_location_control::client::Client::reconnecting` on a view the
     launcher gives it as `location-view` (test-virtio `location-restart`: a status every 100 ms across a restart
-    of phone-modemd's fake backend, none failed). The broker serves 32 views in all (`schema::MAX_VIEWS`), so the
-    launcher gives an app a view only for a reach whose client reconnects: location so far.
-- **Audio streams** are made by the provider's run and die with it, though the factory is init-wired. The client
-  (`audiod::playback::Playback`) drops a stream that closed (PeerClosed) or that a new run refuses (NotFound), and
-  opens another through its opener: an init-wired `factory`, or the `audio-view` the launcher gives each program with
-  the `audio` reach (the launcher serves its own wired factory to these views on a thread, STREAM_OPEN only). It
-  retries within `reconnect::Policy`'s bound, at most one open (1 s) per write, and returns the frames written
-  meanwhile as dropped: the program hears a gap, not an error. oscar-quake uses it. Test-virtio `audio-restart`: two
-  `initctl restart`s of audio-fake under a streaming app, one closing its streams and one handing them to a run
-  that refuses them. A launcher restart ends its views: a program then keeps its stream, but not past the
-  provider's next restart.
+    of phone-modemd's fake backend, none failed).
+  - `files` (and the other file-protocol reaches): an app's `filesystem::Directory::from_bootstrap` connects again
+    through the `files-view` the launcher gives beside the connection, after fsd restarts.
+  - The launcher gives an app a view for each reach whose client reconnects (settings, location, files). The broker
+    serves 256 views in all (`schema::MAX_VIEWS`, 32 until 2026-11-15).
+- **Audio streams** are made by the provider's run and die with it. The provider registers `audio` on the broker
+  (`audiod::factory`), and the launcher has the broker make each program with the `audio` reach an `audio-view`, a
+  view of that service alone; the program connects through it, and each connection is a factory of its own
+  (STREAM_OPEN). The client (`audiod::playback::Playback`) drops a stream that closed (PeerClosed) or that a new run
+  refuses (NotFound) and opens another on its factory, connecting through the view again when the factory's run has
+  gone too (the broker answers UNAVAILABLE until the next run registers). It retries within `reconnect::Policy`'s
+  bound, at most one open (1 s) per write, and returns the frames written meanwhile as dropped: the program hears a
+  gap, not an error. The view is the broker's, so it outlives the launcher's runs as well. oscar-quake uses it.
+  Test-virtio `audio-restart`: two `initctl restart`s of audio-fake under a streaming app, one closing its streams
+  and one handing them to a run that refuses them, with a launcher restart between them.
 - **Init-wired clients** need no reconnect, only the new run's first message:
   - netd: a restarted NIC driver sends its Info first, and netd takes the same MAC and MTU as the same link again
     (test-virtio `network-restart`: 16 MiB over one TCP connection across a restart of the link's provider, and
@@ -257,8 +261,9 @@ native program and resets the guest through powerd's route and the kernel while 
   for the device to come back (`--rejoin`), find its port and interface again, and carry on; ship.py follows the
   phone to its new interface by USB serial.
 - **Session roots.** init itself, unixd (every Unix process, the root mounts and SSH) and the broker carry the
-  restart path and cannot restart through it. fsd and nvmed carry the root filesystem on some machines; until
-  fsd can hand over open files, restarting them means remounting.
+  restart path and cannot restart through it. The data disk's fsd is a `service` in the one desktop graph and hands
+  its open files and mapped memory to its next run (user/fsd/README.md, "Restarting"); an fsd serving the root
+  (`root` line) or hallow's system disk is still `native`.
 - **Deadlines.** The Deck watchdog must be fed within 120 s, the M2 loader watchdog within 60 s: their restart
   must complete well inside that, which a five-second stop allows.
 - **Firmware one-shots with no stop.** The phones' modem and Wi-Fi (TZ-authenticated, cannot be stopped), the
@@ -271,7 +276,7 @@ hallow, integration ab8ab407 (2026-11-14, `initctl list` and the kernel log, run
 - Started as `service` lines: apple-watchdog, apple-smc, powerd, apple-pmgr, apple-pinctrl, dross-speaker-model,
   apple-audio, logd, apple-pcie-link (Wi-Fi), apple-aop, apple-agxd, apple-dcpd, apple-isp, apple-ans,
   camera-check, oscar-launcher, oscar-tray, boot-update. Still `native`: apple-usbd (waits for `%service=`
-  lines), apple-mtp, fsd, unix-netd, oscar-session.
+  lines), apple-mtp (a `service` line since, with a handoff: two restarts on hallow #297), fsd (a `service` in the graph since phone/fsd-restart), unix-netd, oscar-session.
 - Every capsule was replayable: no "cannot duplicate" line at boot.
 - Proven on hardware: apple-dcpd handing its session to a shipped build three times (results/driver-restart/
   hallow-dcpd-1); logd keeping the previous boots (kernel.1.log held the last boot from record 0 to its end);
@@ -299,7 +304,7 @@ its own `service`.
 | apple-bluetoothd (m2/bluetooth) | duplicable `resource/apple-bluetooth-*` grants, init-wired owner channel | DMA region lent by apple-pcie-link (MAP on each start) | broker `bluetooth/control`, re-registered with `Client::resumed` | converted on m2/bluetooth 0f7b0992: `service` line, stop = bus mastering off, next run resets the function and boots firmware again; not yet run on hallow | #2051 |
 | apple-smc | mailbox, SRAM, SPMI windows | iBoot's running SMC, endpoint 0x20 | powerd, apple-mtp, Wi-Fi radio rail | re-waking a started endpoint never run; critical path for restart and power | #2025 |
 | apple-usbd | USB MMIO, IRQ, USB DART group | xHCI rings | **SSH link**, `/disk`, USB input | group stays busy; carries the link | #2050 |
-| apple-mtp (keyboard, trackpad) | ASC, mailbox, FIFO, DART, IRQ | coprocessor started by us, HID firmware | seat | "no retained-session contract"; group stays busy | #2034 after the reference |
+| apple-mtp (keyboard, trackpad) | ASC, mailbox, FIFO, DART, IRQ | coprocessor started by us, HID firmware | seat (same init channel each run) | converted: `service` line; a stop waits for no command or frame in flight, lets go of every key and button, and hands over the DART domain, RTKit state and buffers, the interfaces and the trackpad firmware's storage; the next run sends the MTP nothing. A run that finds the MTP running with no handoff (after a crash) exits: no cold restart. Two restarts handed over and resumed on hallow #297; input after a restart not yet checked by hand | Settings lane (#2019) |
 | apple-audio (speakers) | `hardware/apple-audio`, duplicable `hardware/apple-audio-playback` | amplifiers, MCA/ADMAC rings | audio leases | restarts with a handoff; after a crash the kernel stops ADMAC and the next run takes the stream back (hallow, 8eb7016a) | #2024 |
 | apple-pmgr | PMGR capsule | hardware power states only | pinctrl, audio, Wi-Fi | kernel binds the PMGR page to one process | #2025 |
 | apple-pinctrl | pinctrl capsule (GPIO166) | one pin | Wi-Fi reset | capsule exported once | #2023 |

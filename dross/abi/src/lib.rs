@@ -133,6 +133,9 @@ pub mod sys {
     pub const ACCOUNT_TERMINATE: u64 = 157;
     /// (account READ): how many processes, started or not, that haven't exited are charged to the account or one below it.
     pub const ACCOUNT_PROCESSES: u64 = 158;
+    /// (system resource with READ): logs every thread not running, the system call it is in and where in the kernel it
+    /// waits (a machine that stopped making progress; `initctl threads`). Also on an NMI from outside.
+    pub const SYSTEM_THREADS: u64 = 160;
     /// (0,0,0,0,0,0) -> live | DSTS << 32. One step of a USB session, by the process holding the USB power lease, after a
     /// completed poll pass. The kernel reads the controller's DSTS itself and feeds the probe watchdog only if the core runs,
     /// the link is on and the host's start-of-frame number moves, within the session span the image's `/chosen`
@@ -148,10 +151,10 @@ pub mod sys {
     pub const PMIC_CONTROL: u64 = 146;
     /// (SecureFirmware resource or session, operation, a, b, c, d) -> value; operations in `secure_firmware`.
     /// A remote processor's TrustZone assignments, clocks and reset, for the service that boots and serves it.
-    pub const SECURE_FIRMWARE: u64 = 160;
+    pub const SECURE_FIRMWARE: u64 = 162;
     /// (QcomIpc resource WRITE, operation, a, 0, 0, 0) -> value; operations in `secure_firmware::ipc`.
     /// The SoC-global parts of Qualcomm IPC: ring the shared doorbell, allocate an SMEM item under the hardware lock.
-    pub const QCOM_IPC: u64 = 161;
+    pub const QCOM_IPC: u64 = 163;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.
@@ -490,6 +493,11 @@ pub mod irq {
     /// `IRQ_MSI`'s last argument: `REQUESTER | bdf` names the PCI function that will send the MSI (needed when
     /// the IOMMU remaps interrupts; then the returned data only works from that function). 0: none.
     pub const REQUESTER: u64 = 1 << 16;
+    /// `IRQ_BIND`'s last argument on x86 (a GSI through the I/O APIC): `GIVEN` says the two bits below are how the
+    /// line signals (its `_CRS`); without it the kernel uses the firmware's (MADT overrides, ISA, the SCI, PCI).
+    pub const GIVEN: u64 = 1;
+    pub const LEVEL: u64 = 2;
+    pub const ACTIVE_LOW: u64 = 4;
 }
 
 pub mod dma {

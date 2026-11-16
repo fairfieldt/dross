@@ -8,7 +8,8 @@
 # tailscaled run only in those guests, and nothing can reach a real control server, relay or tailnet. `derp` makes both ends
 # relay everything. On dross it then kills tailscaled, reboots, and fetches over TLS from a native program through the proxy.
 # Needs a Linux machine with KVM, cpio, its own /boot kernel and e1000 module, and what build-linux.sh and unix/build.sh leave.
-# Logs: target/tailnet/MODE-CLIENT-{peer,client,reboot}.log. Exits 0 if all held.
+# Logs: target/tailnet/MODE-CLIENT-{peer,client,reboot}.log. Exits 0 if all held. With `tun`, STRESS=1 keeps the console
+# loaded throughout the lookups: a lookup may be late while it is, but must not be lost.
 set -u
 mode=${1:-direct}; client=${2:-dross}; link=${3:-proxy}
 cd "$(dirname "$0")/../.."
@@ -103,6 +104,8 @@ else
     resolver=
     if [ "$link" = tun ]; then
         touch "$source_root/etc/tailnet-tun"
+        # STRESS=1: bursts of console output, megabytes at a time, and goroutine dumps, all through the lookups below.
+        [ "${STRESS:-0}" = 1 ] && touch "$source_root/etc/tailnet-stress"
         # tailscaled keeps the resolver it finds as MagicDNS's upstream, and won't take over a missing resolv.conf.
         printf 'nameserver 10.0.2.2\n' > "$source_root/etc/resolv.conf"
         cp "$nettools/curl" "$nettools/iperf3" "$nettools/netbox" "$source_root/usr/local/bin/"
@@ -163,6 +166,13 @@ if [ "$link" = tun ]; then
     held "ping a peer by name" "$c" 'TAILNET-PING .* 0% packet loss'
     held "curl a peer by name" "$c" 'TAILNET-CURL 200 1048576'
     held "MagicDNS once a second throughout, no misses" "$c" 'SBX RESULT dns-loop n=[1-9][0-9]+ miss=0 '
+    [ "${STRESS:-0}" = 1 ] && held "console stress throughout" "$c" 'TAILNET-STRESS burst [2-9]'
+    # Only the test's own kill -9 (status 137) may end tailscaled.
+    if grep -a "tailscaled exited with status" "$c" | grep -qv "status 137"; then
+        echo "FAIL tailscaled ended by itself: $(grep -a 'tailscaled exited with status' "$c" | grep -v 'status 137' | head -1 | cut -c1-120)"; failed=$((failed+1))
+    else
+        echo "PASS tailscaled ran until the test ended it"
+    fi
     if grep -aq "TAILNET-DNS-MISS" "$c"; then
         echo "FAIL C library lookups of a peer by name: $(grep -ac TAILNET-DNS-MISS "$c") missed"; failed=$((failed+1))
     else

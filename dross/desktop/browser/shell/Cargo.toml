@@ -16,6 +16,7 @@ oscar-msgc = { path = "../../msgc" }
 [target.'cfg(target_os = "dross")'.dependencies]
 dross-rt = { path = "../../../user/rt", default-features = false }
 oscar-desktop-native = { path = "../../native" }
+oscar-ui-native = { path = "../../ui-native" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }

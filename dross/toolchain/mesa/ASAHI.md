@@ -44,7 +44,11 @@ contiguous 16 KiB granules; `minImportedHostPointerAlignment` is 16384). Display
 KMS are not enabled. `mesa-26.1.6-asahi-batch.patch` submits up to 64
 commands per ioctl on dross (Linux keeps `HK_PERFTEST=batch` opt-in): agxd runs
 a submission's render commands one at a time and compute in ring order, as it
-does separate submits, so batching only removes per-command owner round trips.
+does separate submits, so batching only removes per-command owner round trips. `mesa-26.1.6-asahi-lost-device.patch` lets a command
+buffer keep recording after the GPU owner restarts or faults: when no upload BO
+can be made or mapped, the command buffer is put in error and recording goes on
+into host memory that never runs, instead of through a null pointer, until the
+application makes a new device.
 Native device admission accepts Asahi; virtio's socket
 transport is unavailable. GPU-owned staging readback followed by a CPU copy
 into Oscar Memory is the first presentation path. Wait for successful GPU

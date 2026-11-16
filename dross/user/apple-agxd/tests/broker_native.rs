@@ -428,10 +428,13 @@ fn connect_failure_and_roles() {
         .try_send(Message::try_from_bytes(&[11, 0, 0, 0, 0, 0, 0, 0]).unwrap())
         .unwrap();
     pump(&mut b, 1);
+    // A lost realm's endpoint stays open until the realm retires: its peer closing then tells the client that
+    // the realm retired (native-agx completes a lost file's close).
     assert_eq!(
         renderer.receive(Deadline::IMMEDIATE).err(),
-        Some(Error::PeerClosed)
+        Some(Error::TimedOut)
     );
+    // A call the owner read and refused closes its reply channel at once.
     let wrong = send(&factory, 2, Request::Hello);
     pump(&mut b, 1);
     assert_eq!(
@@ -439,6 +442,10 @@ fn connect_failure_and_roles() {
         Some(Error::PeerClosed)
     );
     cleanup(&mut b);
+    assert_eq!(
+        renderer.receive(Deadline::IMMEDIATE).err(),
+        Some(Error::PeerClosed)
+    );
     let (mut b, factory) = setup();
     let renderer = connect(&mut b, &factory);
     b.backend_mut().unknown_create = true;

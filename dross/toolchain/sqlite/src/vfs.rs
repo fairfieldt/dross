@@ -2,7 +2,7 @@
 //! exposed only as raw pointers; their synchronization is SQLite's WAL protocol.
 use crate::{Config, InitError, ffi, locks, paths};
 use dross_rt::abi::vm;
-use dross_rt::deadline::{Deadline, Duration as NativeDuration};
+use dross_rt::deadline::Deadline;
 use dross_rt::owned::{Mapping, Memory};
 use dross_rt::protocol::filesystem::{self as fs, Directory, File, FileError, LockMode};
 use dross_rt::sys;
@@ -14,7 +14,6 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 const VFS_NAME: &[u8] = b"dross\0";
 const JULIAN_UNIX_MILLIS: u64 = 210_866_760_000_000;
-const RPC_TIMEOUT_MS: u64 = 5000;
 
 struct Namespace {
     root: Mutex<Directory>,
@@ -32,8 +31,10 @@ unsafe extern "C" {
     fn dross_random_bytes(output: *mut c_void, length: usize) -> c_int;
 }
 
+/// As dross_host's file calls: as long as the file service is there. A lock that another holds is BUSY at once, so
+/// this waits only for the disk, not for another program.
 fn deadline() -> Deadline {
-    Deadline::from_now(NativeDuration::from_millis(RPC_TIMEOUT_MS))
+    Deadline::FOREVER
 }
 fn namespace() -> Result<&'static Namespace, c_int> {
     match BACKEND.get() {
@@ -549,15 +550,23 @@ unsafe extern "C" fn file_sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_
 
 fn replace_database(file: &mut OpenFile, state: c_int, pending: bool) -> c_int {
     let ranges = locks::database(state, pending);
-    match file
-        .file
-        .set_locks(fs::lock_domain::FILE, &ranges, deadline())
-    {
+    let started = std::time::Instant::now();
+    let result = file.file.set_locks(fs::lock_domain::FILE, &ranges, deadline());
+    let took = started.elapsed().as_millis();
+    match result {
         Ok(()) => {
+            if took >= 500 {
+                eprintln!("sqlite: lock {state} took {took} ms");
+            }
             file.state = state;
             ffi::SQLITE_OK
         }
-        Err(error) => file_error(error, ffi::SQLITE_IOERR_LOCK),
+        Err(FileError::Busy) => ffi::SQLITE_BUSY,
+        Err(error) => {
+            // Which call failed and how: SQLite itself reports only IOERR_LOCK.
+            eprintln!("sqlite: lock {state} failed after {took} ms: {error:?}");
+            file_error(error, ffi::SQLITE_IOERR_LOCK)
+        }
     }
 }
 unsafe extern "C" fn file_lock(file: *mut ffi::sqlite3_file, requested: c_int) -> c_int {
@@ -582,6 +591,7 @@ unsafe extern "C" fn file_lock(file: *mut ffi::sqlite3_file, requested: c_int) -
     }
     if file.state == ffi::SQLITE_LOCK_NONE {
         if requested != ffi::SQLITE_LOCK_SHARED {
+            eprintln!("sqlite: lock {requested} asked for with no lock held");
             return ffi::SQLITE_IOERR_LOCK;
         }
         let result = replace_database(&mut file, ffi::SQLITE_LOCK_SHARED, true);

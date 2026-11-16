@@ -24,12 +24,16 @@ pub(crate) struct PreservedBind {
     pub bytes: u64,
 }
 struct Current {
+    /// Its row in the ledger's bindings, which never move, so a later check finds it without a search.
+    row: usize,
     mapping: MappingId,
     backing: BackingId,
     runs: Vec<PteRun>,
 }
 struct Wanted {
     bind: DesiredBind,
+    /// The backing's row in the client ledger, so validate and verify check it without a search.
+    backing_row: usize,
     runs: Vec<PteRun>,
 }
 /// No hardware state is changed by constructing or dropping this ticket.
@@ -46,6 +50,8 @@ pub(crate) struct BindSet {
     preserved: Vec<PreservedBind>,
     removals: Vec<BindRange>,
     additions: Vec<DesiredBind>,
+    /// Every backing's row when prepared (`backing_rows`), for finding a binding's backing without a search.
+    backing_rows: Vec<(BackingId, usize)>,
 }
 impl BindSet {
     pub fn vm(&self) -> VmId {
@@ -222,12 +228,21 @@ fn plan_diff(
 }
 
 impl Uat {
-    fn application_binding(&self, binding: &Binding, vm: VmId) -> bool {
+    /// `rows` is a `backing_rows` index, possibly older than the ledger: a row that no longer holds the backing
+    /// falls back to a search.
+    fn application_binding(
+        &self,
+        binding: &Binding,
+        vm: VmId,
+        rows: &[(BackingId, usize)],
+    ) -> bool {
         binding.realm == Realm::Vm(vm)
-            && self
-                .clients
-                .backing(binding.backing)
-                .is_ok_and(|backing| !backing.owner_only)
+            && Self::backing_row(rows, binding.backing)
+                .ok()
+                .and_then(|row| self.clients.backings.get(row))
+                .filter(|backing| backing.id == binding.backing)
+                .or_else(|| self.clients.backing(binding.backing).ok())
+                .is_some_and(|backing| !backing.owner_only)
     }
     fn verify_application_leaves(&self, vm: VmId, runs: &[PteRun]) -> Result<(), Error> {
         let state = self.clients.vm(vm)?;
@@ -261,12 +276,14 @@ impl Uat {
         wanted
             .try_reserve_exact(desired.len())
             .map_err(|_| Error::NoMemory)?;
+        let rows = self.backing_rows()?;
         for bind in desired {
             state
                 .config
                 .application_range(bind.request.address, bind.request.bytes)?;
-            self.ordinary_memory(bind.backing)?;
-            let backing = self.clients.backing(bind.backing)?;
+            let backing_row = Self::backing_row(&rows, bind.backing)?;
+            self.ordinary_memory_at(backing_row, bind.backing)?;
+            let backing = &self.clients.backings[backing_row];
             if backing.owner_only {
                 return Err(Error::AccessDenied);
             }
@@ -284,7 +301,11 @@ impl Uat {
                 .try_reserve(runs.len())
                 .map_err(|_| Error::NoMemory)?;
             wanted_runs.extend_from_slice(&runs);
-            wanted.push(Wanted { bind: *bind, runs });
+            wanted.push(Wanted {
+                bind: *bind,
+                backing_row,
+                runs,
+            });
         }
         wanted.sort_unstable_by_key(|wanted| wanted.bind.request.address);
         if wanted.windows(2).any(|pair| {
@@ -295,11 +316,12 @@ impl Uat {
         wanted_runs.sort_unstable_by_key(|run| run.address.raw());
         let mut current = Vec::new();
         let mut current_runs = Vec::new();
-        for binding in self
+        for (row, binding) in self
             .clients
             .bindings
             .iter()
-            .filter(|binding| self.application_binding(binding, vm))
+            .enumerate()
+            .filter(|(_, binding)| self.application_binding(binding, vm, &rows))
         {
             if binding.uncertain {
                 return Err(Error::Busy);
@@ -307,7 +329,7 @@ impl Uat {
             if binding.runs.is_empty() {
                 continue;
             }
-            self.ordinary_memory(binding.backing)?;
+            self.ordinary_memory_at(Self::backing_row(&rows, binding.backing)?, binding.backing)?;
             let runs = copy_runs(&binding.runs)?;
             current_runs
                 .try_reserve(runs.len())
@@ -315,11 +337,14 @@ impl Uat {
             current_runs.extend_from_slice(&runs);
             current.try_reserve(1).map_err(|_| Error::NoMemory)?;
             current.push(Current {
+                row,
                 mapping: binding.id,
                 backing: binding.backing,
                 runs,
             });
         }
+        // The leaf proof looks runs up by address.
+        current_runs.sort_unstable_by_key(|run| run.address.raw());
         self.verify_application_leaves(vm, &current_runs)?;
         let (preserved, removals, additions) = plan_diff(&current, &wanted)?;
         Ok(BindSet {
@@ -332,6 +357,7 @@ impl Uat {
             preserved,
             removals,
             additions,
+            backing_rows: rows,
         })
     }
     /// Call immediately before the first mutation while retaining the Backend's
@@ -344,14 +370,15 @@ impl Uat {
             return Err(Error::Busy);
         }
         for wanted in &plan.wanted {
-            self.ordinary_memory(wanted.bind.backing)?;
+            self.ordinary_memory_at(wanted.backing_row, wanted.bind.backing)?;
         }
         let count = self
             .clients
             .bindings
             .iter()
             .filter(|binding| {
-                self.application_binding(binding, plan.vm) && !binding.runs.is_empty()
+                self.application_binding(binding, plan.vm, &plan.backing_rows)
+                    && !binding.runs.is_empty()
             })
             .count();
         if count != plan.current.len() {
@@ -361,10 +388,10 @@ impl Uat {
             let actual = self
                 .clients
                 .bindings
-                .iter()
-                .find(|binding| binding.id == expected.mapping)
+                .get(expected.row)
+                .filter(|binding| binding.id == expected.mapping)
                 .ok_or(Error::Busy)?;
-            if !self.application_binding(actual, plan.vm)
+            if !self.application_binding(actual, plan.vm, &plan.backing_rows)
                 || actual.uncertain
                 || actual.backing != expected.backing
                 || actual.runs != expected.runs
@@ -381,10 +408,11 @@ impl Uat {
         self.clients.realm_available(Realm::Vm(plan.vm))?;
         self.clients.idle(Realm::Vm(plan.vm))?;
         for wanted in &plan.wanted {
-            self.ordinary_memory(wanted.bind.backing)?;
+            self.ordinary_memory_at(wanted.backing_row, wanted.bind.backing)?;
         }
         for actual in self.clients.bindings.iter().filter(|binding| {
-            self.application_binding(binding, plan.vm) && !binding.runs.is_empty()
+            self.application_binding(binding, plan.vm, &plan.backing_rows)
+                && !binding.runs.is_empty()
         }) {
             if actual.uncertain {
                 return Err(Error::Busy);
@@ -393,13 +421,13 @@ impl Uat {
                 let mut at = run.address.raw();
                 let end = at + run.bytes;
                 while at < end {
+                    // Wanted is sorted by address and disjoint (prepare_bind_set).
                     let wanted = plan
                         .wanted
-                        .iter()
-                        .find(|wanted| {
-                            at >= wanted.bind.request.address
-                                && at < wanted.bind.request.address + wanted.bind.request.bytes
-                        })
+                        .get(plan.wanted.partition_point(|wanted| {
+                            wanted.bind.request.address + wanted.bind.request.bytes <= at
+                        }))
+                        .filter(|wanted| at >= wanted.bind.request.address)
                         .ok_or(Error::AccessDenied)?;
                     if wanted.bind.backing != actual.backing {
                         return Err(Error::AccessDenied);

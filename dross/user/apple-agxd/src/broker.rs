@@ -439,7 +439,11 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
         }
         peer.state = State::Quarantined;
         peer.connection.disconnect(errno);
-        peer.endpoint.take();
+        // The endpoint stays open, unread, until the realm retires (owner_release_after_quiescence drops it with
+        // the peer) or this process exits: a client seeing its channel's peer closed may then take its realm as
+        // retired and complete a lost file's close (native-agx), where closing it here, before the quiescence
+        // proof, would let it do so while the realm still had jobs in flight. Calls sent to it meanwhile wait
+        // until then or their own deadline; their reply channels close with it.
         while let Some(reply) = peer.replies.pop_front() {
             let _ = peer.connection.finish_reply(reply.token, false);
         }

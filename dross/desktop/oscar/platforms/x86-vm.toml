@@ -4,23 +4,28 @@
 #
 # pcid has no line here: init starts it as the PCI root whenever the image carries it (user/init/src/main.rs), with the
 # ECAM and the IOMMU, and gives each driver line below its connection to it (`pci`). Each driver takes its function
-# from pcid and its DMA goes through the IOMMU. The driver lines are written as on indite and the Deck, and stay
-# `native` until Phase 2 of ARCHITECTURE.md makes them `service` lines (proven here first).
+# from pcid and its DMA goes through the IOMMU. Every driver is a `service` line: init restarts it after a crash or for
+# `initctl restart` / `ship.py --restart`, and between runs has pcid turn off the function's bus mastering and MSI and
+# free its domain (DRIVER-RESTART.md; user/service-check/test-x86-vm.py proves each under a client).
 arch = "x86_64"
 
 [base]
 channels = ["channel seat", "channel ethernet", "channel disk", "channel audio"]
 drivers = [
     # The e1000.
-    "native unix-nic @ethernet=ethernet",
+    "service unix-nic @ethernet=ethernet",
     # The data disk, which fsd serves as the graph's /disk.
-    "native nvmed @disk=block %writable=1",
+    "service nvmed @disk=block %writable=1",
     # The keyboard and mouse.
-    "native usbd @seat=seat %width=$display-width %height=$display-height",
+    "service usbd @seat=seat %width=$display-width %height=$display-height",
     # HDA. audiod serves one client, not the stream factory the launcher asks for programs' audio (ARCHITECTURE.md
     # 4.2, Audio), so nothing takes the channel's other end and programs run silent.
-    "native audiod @audio=service",
+    "service audiod @audio=service",
 ]
 # QEMU's user network answers DNS at 10.0.2.3: netd's resolver, which every app with network reach is given, asks it.
 netd = "%dns-server=10.0.2.3"
 end = ["sleep 604800000", "reboot"]
+
+[features.browser]
+# QEMU gives programs no GPU: the Servo browser renders on the CPU.
+launcher = "%gpu-software=1"

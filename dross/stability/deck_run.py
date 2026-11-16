@@ -70,6 +70,10 @@ class Backend:
         if r.returncode == 255: raise RemoteUncertain(action+' SSH disconnected; state is unknown')
         if r.returncode: raise RuntimeError(action+' failed; see '+action+'.stderr')
         return json.loads(r.stdout)
+    def power_cycle(self):
+        # The charger's plug: AC attach starts a Deck after a clean shutdown (deck/README.md).
+        return plug_cycle('computer2poweroff', 'computer2poweron', 15, self.out)
+
     def reboot(self):
         try:
             r = subprocess.run(STEAMOS+['sudo -n systemctl reboot'], capture_output=True, timeout=12)
@@ -127,6 +131,23 @@ def boot_current(before):
     return match.group(1).upper() if match else None
 
 
+def plug_cycle(off, on, wait_s, out):
+    """Turns a machine's smart plug off and on again (macOS Shortcuts on the controller, stability/HARDWARE.md): the way
+    back from a power-off. Each shortcut is bounded and tried twice."""
+    steps = []
+    for name in (off, on):
+        for attempt in (1, 2):
+            try:
+                r = subprocess.run(['shortcuts', 'run', name], capture_output=True, text=True, timeout=30)
+                steps.append({'shortcut': name, 'attempt': attempt, 'exit_code': r.returncode})
+                if r.returncode == 0: break
+            except subprocess.TimeoutExpired:
+                steps.append({'shortcut': name, 'attempt': attempt, 'timeout': True})
+        if name == off: time.sleep(wait_s)
+    (out/'plug-cycle.json').write_text(json.dumps(steps, indent=2)+'\n')
+    return {'steps': steps, 'ok': all(any(s.get('exit_code') == 0 for s in steps if s['shortcut'] == n) for n in (off, on))}
+
+
 def choose_entry(raw):
     for value in range(0xD030, 0xD100):
         number = f'{value:04X}'
@@ -140,6 +161,9 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
     profile = manifest.get('profile', target+'-boot')
     observational = profile == 'deck-observe-return'
     if observational and target != 'deck': raise ValueError('return-only profile is Deck-specific')
+    # TARGET-power-off: the image powers the machine off at its end (ACPI S5); it must stay off until its plug is
+    # cycled, then the usual return and restoration follow.
+    power_off = profile.endswith('-power-off')
     observation_budget = manifest['duration_seconds'] if observational else manifest['duration_seconds']+(600 if profile=='indite-installed' else 360)
     if profile=='indite-installed' and getattr(backend,'qualify',None): observation_budget += 240
     evidence = {'native_entry': 'unproved', 'native_ssh': 'unproved', 'guest_source': 'unproved', 'apps': 'unproved', 'full_boot_acceptance': 'unproved'}
@@ -152,7 +176,8 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
     config = {'target': manifest.get('target', 'deck'), 'token': secrets.token_hex(16), 'size': manifest['artifacts'][0]['size'],
               'sha256': manifest['artifacts'][0]['sha256']}
     if target in ('indite','enlight'):
-        config['return_policy'] = 'current-kernel-one-shot' if target=='indite' or profile=='enlight-boot-current' else 'normal-default'
+        config['return_policy'] = ('current-kernel-one-shot' if target=='indite' or profile in ('enlight-boot-current', 'enlight-power-off')
+                                   else 'normal-default')
     mutated = False; rebooted = False; before = None; problem = None; observation = None
     def update(**values): state.update(values); save(out/'result.json', state)
     update()
@@ -174,6 +199,20 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
         observation = backend.observe(before['boot_id'], manifest['source_commit_claimed'],
                                       observation_budget, interrupted, **armed_return)
         save(out/'observation.json', observation)
+        if power_off:
+            if observation['returned']:
+                raise RuntimeError('the machine came back by itself: it reset instead of powering off')
+            if not observation.get('native_seen'):
+                raise RuntimeError('native SSH never answered: no proof the image ran to its power-off')
+            update(phase='power-cycle', held_off_seconds=observation_budget)
+            cycled = backend.power_cycle()
+            save(out/'power-cycle.json', cycled)
+            if not cycled['ok']: raise RuntimeError('the plug cycle did not complete')
+            back = backend.observe(before['boot_id'], manifest['source_commit_claimed'], 600, interrupted, **armed_return)
+            save(out/'observation-after-cycle.json', back)
+            observation = {**observation, 'returned': back['returned'], 'boot_id': back.get('boot_id'),
+                           'old_linux_responsive': back.get('old_linux_responsive'), 'power_off_held': True}
+            evidence = {**evidence, 'power_off': 'held off until the plug cycle'}
         if observation.get('armed_return_reboot'): update(armed_return_reboot=observation['armed_return_reboot'])
         # The manifest's `required` lines (a check image's "all checks passed"), in anything native SSH captured.
         captured = ''.join(p.read_text(errors='replace') for p in sorted(out.glob('native-*.log')))

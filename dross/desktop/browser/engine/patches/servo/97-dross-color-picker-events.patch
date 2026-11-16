@@ -1,0 +1,31 @@
+--- a/components/script/dom/html/form_controls/input_type/color_input_type.rs
++++ b/components/script/dom/html/form_controls/input_type/color_input_type.rs
+@@ -22,7 +22,7 @@
+ use crate::dom::document_embedder_controls::ControlElement;
+ use crate::dom::element::attributes::storage::AttrRef;
+ use crate::dom::element::{AttributeMutation, Element};
+-use crate::dom::event::Event;
++use crate::dom::event::{Event, EventBubbles, EventCancelable, EventComposed};
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
+ use crate::dom::html::form_controls::input_type::{SpecificInputActivationType, SpecificInputType};
+@@ -57,7 +57,19 @@
+             "#{:0>2x}{:0>2x}{:0>2x}",
+             selected_color.red, selected_color.green, selected_color.blue
+         );
++        let changed = input.Value().str() != formatted_color.as_str();
+         let _ = input.SetValue(cx, formatted_color.into());
++        // The user chose a colour: the page hears input, then change, as for a select.
++        if changed {
++            input.upcast::<EventTarget>().fire_event_with_params(
++                cx,
++                atom!("input"),
++                EventBubbles::Bubbles,
++                EventCancelable::NotCancelable,
++                EventComposed::Composed,
++            );
++            input.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("change"));
++        }
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#update-a-color-well-control-color>

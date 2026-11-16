@@ -1911,7 +1911,8 @@ void GL_BuildLightmaps (void)
 	for (i = 0; i < lightmap_count; i++)
 	{
 		Mem_Free (lightmaps[i].data);
-		R_FreeDescriptorSet (lightmaps[i].descriptor_set, &vulkan_globals.lightmap_compute_set_layout);
+		if (lightmaps[i].descriptor_set != VK_NULL_HANDLE) // oscar: none after a new GPU device
+			R_FreeDescriptorSet (lightmaps[i].descriptor_set, &vulkan_globals.lightmap_compute_set_layout);
 		if (lightmaps[i].workgroup_bounds_buffer != VK_NULL_HANDLE)
 			vkDestroyBuffer (vulkan_globals.device, lightmaps[i].workgroup_bounds_buffer, NULL);
 	}
@@ -2339,8 +2340,9 @@ void GL_SetupLightmapCompute (void)
 				if (size_w < LMBLOCK_WIDTH) // this is not common and is easier than handling variable strides in TexMgr_LoadImage
 					for (int row = 1; row < size_h; row++)
 						memmove (lm->lightstyle_data[j] + size_w * row * 4, lm->lightstyle_data[j] + LMBLOCK_WIDTH * row * 4, size_w * 4);
+				// oscar: no source (was lm->data, not theirs): a new GPU device rebuilds them with the map
 				lm->lightstyle_textures[j] = TexMgr_LoadImage (
-					cl.worldmodel, name, size_w, size_h, SRC_RGBA, lm->lightstyle_data[j], "", (src_offset_t)lm->data, TEXPREF_NEAREST | TEXPREF_NOPICMIP);
+					cl.worldmodel, name, size_w, size_h, SRC_RGBA, lm->lightstyle_data[j], "", 0, TEXPREF_NEAREST | TEXPREF_NOPICMIP);
 			}
 			SAFE_FREE (lm->lightstyle_data[j]);
 		}
@@ -2461,6 +2463,133 @@ void GL_DeleteBModelAccelerationStructures (void)
 	bmodel_indices_buffer = VK_NULL_HANDLE;
 	bmodel_indices_device_address = 0;
 	TEMP_FREE (buffers);
+}
+
+/*
+=============================================================
+
+	oscar: a new GPU device
+
+=============================================================
+*/
+
+static qboolean map_built; // R_NewMap made the GPU data of the map in cl.model_precache
+
+void GL_SetMapBuilt (qboolean built)
+{
+	map_built = built;
+}
+
+/*
+==================
+GL_ReleaseMapDevice -- the GPU device is going (lost, or vid_recreate). The map's buffers, lightmap textures and
+descriptor sets are destroyed now, on the old device, and the frame upload buffers with them (R_Init made those).
+Returns whether there is a map for GL_RebuildMap to make again.
+==================
+*/
+qboolean GL_ReleaseMapDevice (void)
+{
+	const qboolean rebuild = map_built && cl.worldmodel;
+	for (int i = 0; i < lightmap_count; i++)
+	{
+		struct lightmap_s *lm = &lightmaps[i];
+		// Without the map its textures went with it (Mod_ClearAll).
+		if (rebuild)
+		{
+			if (lm->texture)
+				TexMgr_FreeTexture (lm->texture);
+			if (lm->surface_indices_texture)
+				TexMgr_FreeTexture (lm->surface_indices_texture);
+			for (int j = 0; j < MAXLIGHTMAPS * 3 / 4; ++j)
+				if (lm->lightstyle_textures[j] && lm->lightstyle_textures[j] != nulltexture)
+					TexMgr_FreeTexture (lm->lightstyle_textures[j]);
+		}
+		lm->texture = lm->surface_indices_texture = NULL;
+		for (int j = 0; j < MAXLIGHTMAPS * 3 / 4; ++j)
+			lm->lightstyle_textures[j] = NULL;
+		if (lm->descriptor_set != VK_NULL_HANDLE)
+			R_FreeDescriptorSet (lm->descriptor_set, &vulkan_globals.lightmap_compute_set_layout);
+		lm->descriptor_set = VK_NULL_HANDLE;
+		if (lm->workgroup_bounds_buffer != VK_NULL_HANDLE)
+			vkDestroyBuffer (vulkan_globals.device, lm->workgroup_bounds_buffer, NULL);
+		lm->workgroup_bounds_buffer = VK_NULL_HANDLE;
+	}
+	if (workgroup_bounds_buffer_memory.handle != VK_NULL_HANDLE)
+		R_FreeVulkanMemory (&workgroup_bounds_buffer_memory, &num_vulkan_bmodel_allocations);
+
+	R_FreeBuffer (surface_data_buffer, &surface_data_buffer_memory, &num_vulkan_bmodel_allocations);
+	R_FreeBuffer (surface_submodels_buffer, &surface_submodels_buffer_memory, &num_vulkan_bmodel_allocations);
+	R_FreeBuffer (indirect_buffer, &indirect_buffer_memory, &num_vulkan_bmodel_allocations);
+	R_FreeBuffer (indirect_index_buffer, &indirect_index_buffer_memory, &num_vulkan_bmodel_allocations);
+	R_FreeBuffer (dyn_visibility_buffer, &dyn_visibility_buffer_memory, &num_vulkan_bmodel_allocations);
+	R_FreeBuffer (bmodel_vertex_buffer, &bmodel_memory, &num_vulkan_bmodel_allocations);
+	R_FreeBuffer (vertex_submodels_buffer, &vertex_submodels_buffer_memory, &num_vulkan_bmodel_allocations);
+	surface_data_buffer = surface_submodels_buffer = indirect_buffer = indirect_index_buffer = dyn_visibility_buffer = VK_NULL_HANDLE;
+	bmodel_vertex_buffer = vertex_submodels_buffer = VK_NULL_HANDLE;
+	bmodel_vertex_buffer_device_address = 0;
+	dyn_visibility_view = NULL;
+
+	VkBuffer frame_upload_buffers[] = {lightstyles_scales_buffer, lights_buffer, submodel_transforms_buffer, bmodel_instances_buffer};
+	R_FreeBuffers (countof (frame_upload_buffers), frame_upload_buffers, &frame_upload_buffers_memory, &num_vulkan_bmodel_allocations);
+	lightstyles_scales_buffer = lights_buffer = submodel_transforms_buffer = bmodel_instances_buffer = VK_NULL_HANDLE;
+	lightstyles_scales_buffer_mapped = NULL;
+	lights_buffer_mapped = NULL;
+	submodel_transforms_buffer_mapped = NULL;
+	bmodel_instances_buffer_mapped = NULL;
+
+	if (vulkan_globals.indirect_compute_desc_set != VK_NULL_HANDLE)
+		R_FreeDescriptorSet (vulkan_globals.indirect_compute_desc_set, &vulkan_globals.indirect_compute_set_layout);
+	vulkan_globals.indirect_compute_desc_set = VK_NULL_HANDLE;
+	if (vulkan_globals.bmodel_instances_desc_set != VK_NULL_HANDLE)
+		R_FreeDescriptorSet (vulkan_globals.bmodel_instances_desc_set, &vulkan_globals.bmodel_instances_set_layout);
+	vulkan_globals.bmodel_instances_desc_set = VK_NULL_HANDLE;
+
+	GL_DeleteBModelAccelerationStructures ();
+	R_FreeASScratchBuffer ();
+	for (int i = 0; i < TLAS_GARBAGE_FRAME_COUNT; ++i)
+		R_CollectTLASGarbage ();
+	return rebuild;
+}
+
+/*
+==================
+GL_RebuildMap -- the map's GPU data again, on a new GPU device, as R_NewMap makes it (after
+R_AllocateLightmapComputeBuffers and TexMgr_RecreateTextures). The lightmaps are built again from the map's own data.
+==================
+*/
+void GL_RebuildMap (void)
+{
+	// BuildSurfaceDisplayList makes the polygons of lightmapped surfaces again; the others' are the model's
+	for (int j = 1; j < MAX_MODELS; j++)
+	{
+		qmodel_t *m = cl.model_precache[j];
+		if (!m)
+			break;
+		if (m->name[0] == '*')
+			continue;
+		for (int i = 0; i < m->numsurfaces; i++)
+		{
+			msurface_t *surf = &m->surfaces[i];
+			if (surf->flags & SURF_DRAWTILED)
+				continue;
+			while (surf->polys)
+			{
+				glpoly_t *next = surf->polys->next;
+				Mem_Free (surf->polys);
+				surf->polys = next;
+			}
+		}
+	}
+
+	const int framecount = r_framecount;
+	GL_BuildLightmaps ();
+	GL_BuildBModelVertexBuffer ();
+	GL_BuildBModelAccelerationStructures ();
+	GL_SetupIndirectDraws ();
+	GL_SetupLightmapCompute ();
+	GL_UpdateLightmapDescriptorSets ();
+	r_framecount = framecount;
+	map_built = true;
 }
 
 /*

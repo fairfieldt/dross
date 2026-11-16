@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 sys.path.insert(0, str(ROOT / 'deck'))
 import app_catalog
+import browser_input
 import desktop_graph
 from build import package
 
@@ -64,8 +65,8 @@ def root_archive(path, tailnet):
         link('oscar', '/disk' + desktop_graph.PROGRAMS_ROOT)
         link('var/lib/tailscale', desktop_graph.tailscale_state(PLATFORM))
         data('etc/dross-platform', desktop_graph.record(PLATFORM))
-        for source, name in [('open.sh', 'usr/bin/open'), ('sshd-loop.sh', 'etc/sshd-loop.sh'),
-                             ('booted-ok.sh', 'etc/booted-ok.sh'), ('close.sh', 'usr/bin/close')]:
+        for source, name in [('open.sh', 'usr/bin/open'), ('booted-ok.sh', 'etc/booted-ok.sh'),
+                             ('close.sh', 'usr/bin/close')]:
             data(name, (ROOT / 'desktop/oscar' / source).read_bytes(), 0o755)
         for name, binary in desktop_graph.unix_tools('x86_64', WORK).items():
             data(name, binary.read_bytes(), 0o755)
@@ -73,6 +74,7 @@ def root_archive(path, tailnet):
             archive.add(ROOT / 'desktop/target/freedoom' / name,
                         arcname=name if name.endswith('.wad') else 'usr/share/licenses/freedoom/' + name)
         data(desktop_graph.FONTS_PACK, desktop_graph.fonts_pack())
+        data(desktop_graph.RESOURCES_PACK, desktop_graph.resources_pack())
         for name in ['libc.so', 'libc.musl-x86_64.so.1']:
             link('lib/' + name, '/lib/ld-musl-x86_64.so.1')
 
@@ -81,7 +83,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--source-sha', required=True)
+    browser_input.add_arguments(parser, 'x86_64')
     args = parser.parse_args()
+    browser_input.resolve(parser, args, 'x86_64')
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
         parser.error('--source-sha must be a full lowercase Git SHA')
     out = args.out.resolve()
@@ -100,7 +104,8 @@ def main():
     loader = WORK / 'ld-musl-x86_64.so.1'
     with tarfile.open(UNIX / 'esp/modules/rootfs.tar') as base:
         loader.write_bytes(base.extractfile('lib/ld-musl-x86_64.so.1').read())
-    apps = app_catalog.build(PLATFORM, dict(DROSS_MUSL_LIBC=str(loader), MUSL=str(loader)))
+    apps = app_catalog.build(PLATFORM, dict(DROSS_MUSL_LIBC=str(loader), MUSL=str(loader)),
+                             {'oscar-browser-window': args.browser})
     shipped = app_catalog.platform(PLATFORM)
     spec = importlib.util.spec_from_file_location('tailnet_fetch', ROOT / 'linux/tailnet/fetch.py')
     tailnet_fetch = importlib.util.module_from_spec(spec)
@@ -108,7 +113,8 @@ def main():
     tailnet = tailnet_fetch.fetch('x86_64', WORK / 'tailnet')
 
     # The one desktop graph, with this platform's devices.
-    conf = desktop_graph.init_conf(PLATFORM, source_sha=args.source_sha, packs=True)
+    conf = desktop_graph.init_conf(PLATFORM, source_sha=args.source_sha, packs=True, features={'browser'},
+                                   launcher_extra=browser_input.launcher_words())
     (out / 'init.conf').write_text(conf)
     rootfs = WORK / 'rootfs.tar'
     root_archive(rootfs, tailnet)

@@ -35,6 +35,9 @@ LOG_ROOT = '/log'
 READY = 'wait fsready 60000'
 # A launcher stop waits up to 20 s for a Quake session's supervisor; init gives it this long.
 LAUNCHER_STOP_MS = 25000
+# fsd's stop finishes what was asked (up to 8 s), writes back mapped files and unmounts: as long as the kernel gives the
+# disks at the machine's end.
+FSD_STOP_MS = 20000
 # Words a platform or feature group may add to the graph's lines, and its own lines by where they go.
 WORDS = ('broker', 'rules', 'tray-rules', 'settingsd-rules', 'fsd', 'netd', 'session', 'launcher', 'tray', 'settingsd')
 # drivers: before the disk and network; disks: right after the data disk's fsd, before SSH, for another disk's server
@@ -130,6 +133,12 @@ def packed_program(data):
         return data
 
 
+def init_parts(shipped):
+    """The unlisted desktop parts init runs: all but those the launcher starts itself (app_catalog.LAUNCHER_PARTS),
+    which are its programs like the apps."""
+    return {e.program for e in shipped.entries if not e.listed and e.id not in app_catalog.LAUNCHER_PARTS}
+
+
 def launcher_packs(name, modules, inputs=(), catalog=None):
     """An image's modules with the launcher's programs pack: every catalog program it lists for `name` (and its helpers)
     moved from its own module into launcher-programs.pack. `modules` maps a module name to its bytes or a path; a pack
@@ -139,7 +148,7 @@ def launcher_packs(name, modules, inputs=(), catalog=None):
     modules = dict(modules)
     programs = unpack(content(modules.pop(PROGRAMS_PACK))) if PROGRAMS_PACK in modules else {}
     shipped = app_catalog.platform(catalog or name, inputs)
-    unlisted = {e.program for e in shipped.entries if not e.listed}
+    unlisted = init_parts(shipped)
     for program in sorted(shipped.programs - unlisted):
         if program in modules:
             programs[program] = content(modules.pop(program))
@@ -450,7 +459,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
     when = build_time()
     image_time = f'%image-time={when}' if when else ''
     # `without`: programs left out of the image, so the launcher finds them only where they are shipped (a check).
-    unlisted = {e.program for e in shipped.entries if not e.listed} | set(without)
+    unlisted = init_parts(shipped) | set(without)
     # The tray, where the catalog ships it (a phone's status bar is its own).
     tray = 'oscar-tray' in shipped.programs
     # The programs come in the launcher's pack (launcher_packs), unless a builder gives them one by one.
@@ -479,7 +488,10 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
                    words(selected, 'broker', values)),
             *lines(selected, 'drivers', values),
             # The disk's blocks: a block device's channel (`disk`), or a service a platform's storage owner registers.
-            overriding(joined('native fsd', data.get('disk', '@disk=block'), '@root=service @fsadmin=services @fsready=ready',
+            # A service: `initctl restart fsd` or a shipped build stops it (it unmounts clean and hands its open files
+            # to the next run) and starts it again; init keeps the mount channel open meanwhile (user/fsd/README.md,
+            # "Restarting"). The stop gets FSD_STOP_MS for its unmount.
+            overriding(joined(f'service fsd %stop-ms={FSD_STOP_MS}', data.get('disk', '@disk=block'), '@root=service @fsadmin=services @fsready=ready',
                               f'%files-root={files} %source-root={files} %programs-root={programs} %epoch=$boot-epoch',
                               settings_root,
                               # A read-only disk gets no links made (fsd still serves a root an existing link leads to).

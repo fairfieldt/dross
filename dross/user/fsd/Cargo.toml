@@ -12,6 +12,7 @@ bench = false
 [dependencies]
 dross-rt = { path = "../rt" }
 dross-abi = { path = "../../abi" }
+ext4-check = { path = "../ext4-check" }
 
 [[bin]]
 name = "block-boundary-test"
