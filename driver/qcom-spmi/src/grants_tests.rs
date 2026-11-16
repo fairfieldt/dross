@@ -19,7 +19,7 @@ fn every_grant_carries_the_right_its_call_checks() {
         match row.kind {
             Kind::PmicRead { .. } => assert!(row.rights & READ != 0, "{}", row.name),
             Kind::Control { .. } | Kind::Irq { .. } => assert!(row.rights & WRITE != 0, "{}", row.name),
-            Kind::PinPage { .. } => assert!(row.rights & (READ | MAP) == READ | MAP && row.rights & WRITE == 0, "{}", row.name),
+            Kind::PinPage { .. } => assert!(row.rights & (READ | WRITE | MAP) == READ | WRITE | MAP, "{}", row.name),
         }
     }
 }

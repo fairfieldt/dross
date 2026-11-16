@@ -477,70 +477,6 @@ fn wlan_start_waits_for_the_pet_to_be_seen_and_needs_three_seconds() {
     at(&m, 11_000_000_000);
     assert!(c.borrow_wlan_start(11_000_000_000).is_err());
 }
-fn serve(c: &mut Core<Rc<RefCell<Model>>>, now: u64) -> Result<(), Error> {
-    let t = c.borrow_modem_service(now)?;
-    c.complete(t, now + 1_000_000)
-}
-#[test]
-fn a_modem_session_is_allowed_once_with_a_bounded_length_and_not_before() {
-    let (mut c, m) = fixture();
-    assert_eq!(c.borrow_modem_service(1_000_000_000), Err(Error::NotSupported));
-    assert_eq!(c.allow_modem_service(0), Err(Error::InvalidArgs));
-    assert_eq!(c.allow_modem_service(MODEM_SESSION_MAX_NS + 1), Err(Error::InvalidArgs));
-    c.allow_modem_service(120_000_000_000).unwrap();
-    assert_eq!(c.allow_modem_service(120_000_000_000), Err(Error::InvalidArgs));
-    at(&m, 1_000_000_000);
-    assert!(c.borrow_modem_service(1_000_000_000).is_ok());
-}
-#[test]
-fn modem_serve_steps_pet_after_two_seconds_and_hold_the_window_as_touch_polls_do() {
-    let (mut c, m) = fixture();
-    c.allow_modem_service(120_000_000_000).unwrap();
-    let armed = resets(&m);
-    at(&m, 1_000_000_000);
-    serve(&mut c, 1_000_000_000).unwrap();
-    assert_eq!(resets(&m), armed, "no pet in the first two seconds");
-    at(&m, 3_000_000_000);
-    serve(&mut c, 3_000_000_000).unwrap();
-    assert_eq!(resets(&m), armed + 1);
-    assert_eq!(c.armed_at, 3_001_000_000);
-    // The same proof of reset is required before a second pet: an unproven pet
-    // leaves the old countdown standing, exactly as a touch poll does.
-    let (mut c, m) = fixture();
-    c.allow_modem_service(120_000_000_000).unwrap();
-    m.borrow_mut().delay_reset = true;
-    at(&m, 3_000_000_000);
-    serve(&mut c, 3_000_000_000).unwrap();
-    assert_eq!(c.rearm, Some(3_001_000_000));
-    assert_eq!(c.armed_at, 0);
-    at(&m, 5_000_000_000);
-    serve(&mut c, 5_000_000_000).unwrap();
-    assert_eq!(c.rearm, Some(3_001_000_000), "an unproven pet is not repeated");
-}
-#[test]
-fn modem_pets_stop_at_the_session_cap_counted_from_the_first_step() {
-    let (mut c, m) = fixture();
-    let span = 20_000_000_000;
-    c.allow_modem_service(span).unwrap();
-    let mut now = 3_000_000_000;
-    while now < 90_000_000_000 {
-        ticks(&m, now - c.armed_at);
-        if serve(&mut c, now).is_err() {
-            break;
-        }
-        now += 2_500_000_000;
-    }
-    // The cap counts from the first step at 3 s, not from arming: a session
-    // that starts late does not lose half of it, and does not run past it.
-    assert!(c.armed_at >= span, "the session petted for its whole length");
-    assert!(c.armed_at < span + 3_000_000_000, "pets stop at the cap");
-    assert!(now < span + 3_000_000_000 + 16_000_000_000, "the boot still ends under the watchdog");
-}
-
-fn usb_step(c: &mut Core<Rc<RefCell<Model>>>, now: u64, live: bool) -> Result<(), Error> {
-    let t = c.borrow_usb_session(now)?;
-    if live { c.complete(t, now + 1_000_000) } else { c.complete_without_progress(t, now + 1_000_000) }
-}
 #[test]
 fn a_usb_session_is_allowed_once_up_to_ten_minutes_and_not_before() {
     let (mut c, m) = fixture();
@@ -604,11 +540,4 @@ fn usb_pets_stop_at_the_session_span_counted_from_the_first_step() {
     assert!(c.armed_at >= span, "the session petted for its whole length");
     assert!(c.armed_at < span + 3_000_000_000, "pets stop at the span");
     assert!(now < span + 3_000_000_000 + 16_000_000_000, "the boot still ends under the watchdog");
-}
-#[test]
-fn usb_and_modem_sessions_keep_their_own_spans() {
-    let (mut c, _m) = fixture();
-    c.allow_modem_service(30_000_000_000).unwrap();
-    c.allow_usb_session(60_000_000_000).unwrap();
-    assert_eq!((c.modem_span, c.usb_span), (30_000_000_000, 60_000_000_000));
 }

@@ -406,3 +406,21 @@ fn diagnostic_service_cache_is_bounded_and_never_changes_ready_selection(){
     );
     assert!(o.named.iter().all(|server| server.unwrap().instance == 2));
 }
+/// The modem service's handoff (5.3): a link saved between frames resumes in the next run with its open channel,
+/// the modem's node and its announced server, and goes on routing the modem's records.
+#[test]
+fn a_saved_link_resumes_with_its_channel_router_and_server() {
+    let (d, mut p, s) = ready();
+    let mut w = save::Writer::new();
+    d.save(&mut w).unwrap();
+    let saved = w.finish();
+    let mut r = save::Reader::new(&saved);
+    let mut again = Discovery::load(&mut r).unwrap();
+    assert!(r.done());
+    assert_eq!(again.state(), State::Found);
+    assert_eq!(again.server(), Some(s));
+    data(&mut p, packet(5, s.service, s.instance));
+    assert!(pump(&mut again, &mut p).unwrap().is_none());
+    assert_eq!(again.server(), None, "the resumed router still follows the modem's records");
+    assert!(Discovery::load(&mut save::Reader::new(&saved[..saved.len() - 2])).is_err());
+}

@@ -7,12 +7,12 @@ use apple_wifi::pcie::{self, Bus};
 use oscar_wifi_control::{
     Description, Error as WError, Link, Radio, Readiness, Result as WResult, ScanPage, ScanRequest, ScanState,
     Ssid, Status, capability, fake::Snapshot,
+    owner,
     profile::{Profile, ProfileId, Secret},
     server::Server,
     service::{Backend, Controller},
     store,
 };
-use dross_rt::protocol::{directory, filesystem::{Directory, open_flags}, schema::PROTOCOL_FILES};
 
 /// Wait between automatic join attempts while disconnected.
 const RETRY_NS: u64 = 10_000_000_000;
@@ -178,10 +178,10 @@ impl<B: Bus> Backend for AppleBackend<B> {
     }
 }
 
-/// Saved networks on the device, read and written through fsd's private
-/// `wifi` service.
+/// Saved networks on the device (oscar_wifi_control::owner, fsd's private `wifi` store), and powerd's status through
+/// the same broker view.
 pub(super) struct Store {
-    broker: Option<directory::Client>,
+    saved: owner::Store,
     power: Option<powerd::client::Client>,
 }
 impl Store {
@@ -191,12 +191,12 @@ impl Store {
     pub fn on_ac(&mut self) -> Option<bool> {
         let deadline = Deadline::from_now(Duration::from_secs(1));
         if self.power.as_ref().is_none_or(|p| p.retired()) {
-            self.power = powerd::client::Client::connect(self.broker.as_mut()?, deadline).ok();
+            self.power = powerd::client::Client::connect(self.saved.broker()?, deadline).ok();
         }
         let s = match self.power.as_mut()?.state(deadline) {
             Ok(s) => s,
             Err(_) => {
-                self.power = powerd::client::Client::connect(self.broker.as_mut()?, deadline).ok();
+                self.power = powerd::client::Client::connect(self.saved.broker()?, deadline).ok();
                 self.power.as_mut()?.state(deadline).ok()?
             }
         };
@@ -205,67 +205,19 @@ impl Store {
     }
     /// `resumed`: a later run of the service on the same view, whose request IDs continue.
     pub fn new(view: Option<OwnedHandle>, resumed: bool) -> Self {
-        Self { broker: view.map(if resumed { directory::Client::resumed } else { directory::Client::new }), power: None }
-    }
-    fn directory(&mut self) -> Result<Directory, alloc::string::String> {
-        let broker = self.broker.as_mut().ok_or("no store")?;
-        let deadline = Deadline::from_now(Duration::from_secs(10));
-        let c = broker
-            .connect("wifi", PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, deadline)
-            .map_err(|e| alloc::format!("broker {e:?}"))?;
-        Directory::new(c.endpoint).map_err(|e| alloc::format!("directory {e:?}"))
+        Self { saved: owner::Store::new(view, resumed), power: None }
     }
     pub fn load(&mut self) -> Result<Vec<store::Network>, alloc::string::String> {
-        let deadline = Deadline::from_now(Duration::from_secs(10));
-        let mut d = self.directory()?;
-        let mut f = d.open(store::FILE, open_flags::READ, deadline).map_err(|e| alloc::format!("open {e:?}"))?;
-        let bytes = f.read_to_end(store::MAX_BYTES, deadline).map_err(|e| alloc::format!("read {e:?}"))?;
-        store::decode(&bytes).map_err(|e| alloc::format!("decode {e:?}"))
+        self.saved.load()
     }
     pub fn save<B: Backend>(&mut self, controller: &Controller<B>) -> Result<(), alloc::string::String> {
-        let networks: Vec<store::Network> = controller
-            .profiles()
-            .filter_map(|(_, p)| match p.secret() {
-                None => Some(store::Network { kind: store::Kind::Open, ssid: p.ssid().as_bytes().to_vec(), secret: Vec::new() }),
-                Some(Secret::Passphrase(s)) => {
-                    Some(store::Network { kind: store::Kind::Wpa2, ssid: p.ssid().as_bytes().to_vec(), secret: s.to_vec() })
-                }
-                Some(Secret::Pmk(_)) => None,
-            })
-            .collect();
-        let mut bytes = store::encode(&networks).map_err(|e| alloc::format!("encode {e:?}"))?;
-        let deadline = Deadline::from_now(Duration::from_secs(10));
-        let mut d = self.directory()?;
-        const PENDING: &str = "networks.pending";
-        let result = (|| {
-            let _ = d.remove(PENDING, deadline);
-            let mut f = d
-                .open(PENDING, open_flags::WRITE | open_flags::CREATE | open_flags::EXCLUSIVE, deadline)
-                .map_err(|e| alloc::format!("create {e:?}"))?;
-            let _ = f.set_permissions(0o600, deadline);
-            f.write_all(0, &bytes, deadline).map_err(|e| alloc::format!("write {e:?}"))?;
-            f.sync(deadline).map_err(|e| alloc::format!("sync {e:?}"))?;
-            drop(f);
-            d.rename(PENDING, store::FILE, deadline).map_err(|e| alloc::format!("rename {e:?}"))?;
-            d.sync(deadline).map_err(|e| alloc::format!("sync {e:?}"))
-        })();
-        bytes.fill(0);
-        result
+        self.saved.save(controller)
     }
 }
 
 /// Load saved networks into the controller.
 pub(super) fn provision<B: Backend>(controller: &mut Controller<B>, networks: &[store::Network]) {
-    for n in networks {
-        let profile = match n.kind {
-            store::Kind::Open => Profile::open(&n.ssid, None),
-            store::Kind::Wpa2 => Profile::wpa2_personal(&n.ssid, None, Secret::Passphrase(&n.secret)),
-            store::Kind::Wpa3 => continue,
-        };
-        if let Ok(profile) = profile {
-            let _ = controller.provision(profile);
-        }
-    }
+    owner::provision(controller, networks)
 }
 
 /// Longest wait between rounds: bounds the control service's latency, which is polled.
@@ -540,18 +492,11 @@ pub(super) fn run<B: Bus>(
             }
             let has_saved = controller.profiles().next().is_some();
             if has_saved && controller.backend_mut().rescan().is_ok() {
-                let candidates: Vec<(i16, ProfileId)> = {
+                let candidates = {
                     let b = controller.backend();
-                    controller
-                        .profiles()
-                        .filter_map(|(id, p)| {
-                            b.seen.iter().filter(|s| s.ssid == p.ssid().as_bytes()).map(|s| s.rssi).max().map(|r| (r, id))
-                        })
-                        .collect()
+                    owner::candidates(&controller, |ssid| b.seen.iter().filter(|s| s.ssid == ssid).map(|s| s.rssi).max())
                 };
-                let mut candidates = candidates;
-                candidates.sort_by(|a, b| b.0.cmp(&a.0));
-                for (_, id) in candidates {
+                for id in candidates {
                     // The controller lends the profile; join through its public path.
                     if controller
                         .handle(oscar_wifi_control::service::Authority::ManageProfilesAndRadio,

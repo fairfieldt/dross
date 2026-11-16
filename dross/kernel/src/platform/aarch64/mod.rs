@@ -9,9 +9,7 @@ pub(crate) mod pmgr_survey;
 mod restart_qualification;
 mod qcom;
 pub(crate) mod qcom_power;
-pub(crate) mod qcom_rmtfs;
 mod qcom_mss_io;
-mod qcom_mss_irq;
 mod qcom_mss_power;
 mod qcom_aop;
 mod qcom_adsp_power;
@@ -34,13 +32,8 @@ pub(crate) fn adsp_inventory_mmio_owned(base: u64, bytes: u64) -> bool {
 pub(crate) mod qcom_pmic;
 pub(crate) mod qcom_custody;
 mod qcom_mss_staging;
-mod qcom_mss_session;
-pub(crate) use qcom_mss_session::wlfw as qcom_wlfw;
-pub(crate) fn mss_start(process:&alloc::sync::Arc<crate::process::Process>,
-    authority:&crate::resource::Resource,mba:alloc::sync::Arc<crate::memory::Memory>,
-    bundle:alloc::sync::Arc<crate::memory::Memory>)->Result<(),dross_abi::Error>{
-    qcom_mss_session::start(process,authority,mba,bundle)
-}
+pub(crate) mod qcom_secure_firmware;
+pub(crate) mod qcom_wlan;
 mod qcom_gpu_power;
 mod qcom_touch_power;
 pub(crate) mod qcom_tlmm_irq;

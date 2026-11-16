@@ -51,6 +51,9 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
     if path == "/dev/settings" {
         return fs::granted(p, "settings", flags);
     }
+    if path == "/dev/wifi" {
+        return fs::granted(p, "wifi", flags);
+    }
     // init's control, for root only: the open file is a connection to init's control thread.
     if path == "/dev/initctl" {
         return fs::initctl(p, flags);

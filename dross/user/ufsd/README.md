@@ -41,7 +41,7 @@ beside that domain), then registers on the broker:
 | Name | Protocol | What |
 | --- | --- | --- |
 | `block/userdata` | block | LUN 0's `userdata` partition whole, read-write, for fsd (`UserdataDisk`) |
-| `block/modem` | block | `modem_<active slot>` on LUN 4, read-only (`ModemFirmware`), for phone-modemd; its `NV_BACKING` request (5) answers with LUN 5's NV snapshot sealed as RMTFS backing, which only the UFS lease and domain holder may publish |
+| `block/modem` | block | `modem_<active slot>` on LUN 4, read-only (`ModemFirmware`), for phone-modemd; its `NV_IMAGES` request (5) answers with LUN 5's NV snapshot as four images (modemst1, modemst2, fsg, fsc), captured on the controller lent for it |
 | `storage/survey` | survey | every LUN's GPT as text (`gpt_survey.rs`), read-only |
 
 and marks the boot slot successful once init sends `good` on `@bootgood` (`slot_update.rs`, the only GPT writer: the

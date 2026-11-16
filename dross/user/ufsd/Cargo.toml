@@ -84,12 +84,6 @@ required-features = ["native"]
 test = false
 bench = false
 
-[[bin]]
-name = "ufsd-sdm845-rmtfs-seal-check"
-path = "src/bin/ufsd-sdm845-rmtfs-seal-check.rs"
-required-features = ["native"]
-test = false
-bench = false
 
 [[bin]]
 name = "ufsd-sdm845-os-inventory"
@@ -126,9 +120,3 @@ required-features = ["native"]
 test = false
 bench = false
 
-[[bin]]
-name = "ufsd-sdm845-rmtfs-wlfw-check"
-path = "src/bin/ufsd-sdm845-rmtfs-wlfw-check.rs"
-required-features = ["native"]
-test = false
-bench = false

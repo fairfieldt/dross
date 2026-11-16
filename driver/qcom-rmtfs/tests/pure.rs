@@ -384,3 +384,35 @@ fn oversized_allocation_is_answered_with_an_error_and_service_continues() {
     }
     assert!(matches!(m.prepare(peer(), &alloc(5, 4096), &shared), Ok(_)));
 }
+
+/// The modem service's handoff (5.3): a model saved between requests and loaded in the next run keeps its open
+/// handles, what was written and each port's transaction history.
+#[test]
+fn a_model_saved_between_requests_resumes_handles_writes_and_history() {
+    let mut m = model();
+    let mut shared = vec![0x5a; BUFFER_BYTES];
+    let fs1 = caller_id(&execute(&mut m, &open(1, Path::Fs1), &mut shared));
+    let write = io(2, fs1, true, &[Entry { sector: 3, address: geometry().base(), sectors: 1 }], true);
+    execute(&mut m, &write, &mut shared);
+    let mut w = wcn3990::save::Writer::new();
+    m.save(&mut w).unwrap();
+    let saved = w.finish();
+    let mut r = wcn3990::save::Reader::new(&saved);
+    let mut again = Model::load(&mut r).unwrap();
+    assert!(r.done());
+    assert_eq!(again.committed_writes(), 1);
+    let mut sector = [0; 512];
+    again.read_image(Path::Fs1, 3 * 512, &mut sector).unwrap();
+    assert_eq!(sector, [0x5a; 512]);
+    let mut first = [0; 512];
+    again.read_image(Path::Fs1, 0, &mut first).unwrap();
+    assert_eq!(&first[..], &baselines()[0][..512]);
+    // The handle opened before still serves; transaction 2 is still this port's last and is not re-executed.
+    let mut fresh = vec![0; BUFFER_BYTES];
+    let read = io(3, fs1, false, &[Entry { sector: 3, address: geometry().base(), sectors: 1 }], false);
+    let out = execute(&mut again, &read, &mut fresh);
+    assert_eq!(Message::parse(&out).unwrap().status(), Ok(()));
+    assert_eq!(&fresh[..512], &[0x5a; 512]);
+    assert!(again.prepare(peer(), &open(1, Path::Fs1), &fresh).is_err(), "a retired transaction stays retired");
+    assert!(Model::load(&mut wcn3990::save::Reader::new(&saved[..saved.len() - 1])).is_err());
+}

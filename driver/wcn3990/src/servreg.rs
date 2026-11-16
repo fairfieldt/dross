@@ -150,6 +150,20 @@ pub struct Ledger {
     last_query: Option<(Ticket, QueryObserved)>,
 }
 impl Ledger {
+    /// A drained ledger's state for the owner's next run: the peer and the ticket count (answered queries'
+    /// responses are not kept: the modem doesn't repeat a query it has had answered).
+    pub fn save(&self, w: &mut crate::save::Writer) -> Result<()> {
+        if !self.drained() {
+            return Err(Error::Busy);
+        }
+        w.u32(self.peer).u64(self.serial);
+        Ok(())
+    }
+    pub fn load(r: &mut crate::save::Reader<'_>) -> Result<Self> {
+        let mut ledger = Self::new(r.u32()?);
+        ledger.serial = r.u64()?;
+        Ok(ledger)
+    }
     pub fn new(peer: u32) -> Self {
         Self { peer, serial: 0, slots: Vec::new(), faulted: false, last_query: None }
     }

@@ -33,11 +33,7 @@ pub enum Object {
     #[cfg(target_arch = "aarch64")]
     PowerLease(Arc<crate::board::qcom_power::LeaseHandle>),
     #[cfg(target_arch = "aarch64")]
-    WlfwSession(Arc<crate::board::qcom_wlfw::Session>),
-    #[cfg(target_arch="aarch64")]
-    RmtfsIssuer(Arc<crate::board::qcom_rmtfs::Issuer>),
-    #[cfg(target_arch="aarch64")]
-    RmtfsBacking(Arc<crate::board::qcom_rmtfs::Backing>),
+    SecureFirmware(Arc<crate::board::qcom_secure_firmware::Session>),
     #[cfg(target_arch="aarch64")]
     AdspInitialized(Arc<crate::board::qcom_adsp_prepare::InitializedSession>),
     #[cfg(target_arch="aarch64")]
@@ -62,15 +58,11 @@ impl Entry {
             #[cfg(target_arch="aarch64")]
             Object::AdspInitialized(_)|Object::AdspRunning(_)=>rights::READ|rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]
-            Object::RmtfsIssuer(_)=>rights::READ|rights::WRITE|rights::DUPLICATE,
-            // A sealed backing goes from the UFS owner that published it to the modem owner that starts WLFW with it.
-            #[cfg(target_arch = "aarch64")]
-            Object::RmtfsBacking(_)=>rights::READ|rights::WRITE|rights::DUPLICATE|rights::TRANSFER,
-            #[cfg(target_arch = "aarch64")]
             // TRANSFER: a driver hands its lease to its next run (DRIVER-RESTART.md section 2).
             Object::PowerLease(_) => rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER,
+            // A service hands its session to its next run.
             #[cfg(target_arch = "aarch64")]
-            Object::WlfwSession(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
+            Object::SecureFirmware(_) => rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER,
             Object::Memory(m) if m.is_normal_noncached() => rights::ALL & !rights::EXECUTE
                 & if m.writable() { rights::ALL } else { !rights::WRITE },
             Object::Memory(m) if !m.writable() => rights::ALL & !rights::WRITE,

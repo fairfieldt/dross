@@ -649,7 +649,7 @@ Exit: the done-item-2 line. If the known peer is missing with reports present, t
 problem; with zero reports in a room that has devices, the radio or its clock is.
 
 Built for image bt-discover-1 (not yet booted): btcheck stage 4, the Bluetooth owner
-(`dross/phone/bt-owner`). After the stage 3 start-up it runs the shared service of
+(`dross/user/bt-owner`). After the stage 3 start-up it runs the shared service of
 `dross/user/bluetooth-control` (from the M2 lane, #2051): `HostBackend` over bt-host on the qca-bt
 link, configured for a passive LE-only discovery (`HostBackend::with_discovery`; the default is an
 active scan and an inquiry). Through the service: power on (bt-host's start-up, a random static
@@ -706,7 +706,7 @@ reboot
 init waits for btcheck (the owner), not for the client, so the chip is shut down before
 `reboot`. Worst case: about 0.3 s before the first UART byte, 8.5 s of session, 1 s forced
 power-off, 2 s shutdown bound, 1 s sleep: under 13 s, inside the 15 s probe watchdog. The
-expected run is about 7 s. Host tests (`dross/phone/bt-owner`): the client's session through
+expected run is about 7 s. Host tests (`dross/user/bt-owner`): the client's session through
 the protocol codec and the server's dispatch (`server::answer`, what `Server::poll` sends) against
 qca-bt's fake chip and scripted controller; the refusals of pairing and connections; active
 scanning and inquiry refused at the link; a client that leaves the radio on; and that neither
@@ -759,10 +759,10 @@ freshness is the loader's.
 ### The long-lived owner (btd; image bt-shell-1, not yet booted)
 
 For a phone shell session, so a Settings panel can turn Bluetooth on and off and scan through
-`bluetooth/control`. One process, **btd** (`dross/phone/btcheck/src/btd.rs`, the package's second
-binary `phone-btd`), serves the service for the whole session; `bt_owner::radio` is its owner.
-It reuses what stage 5 tested on the phone: btcheck's UART port (moved to
-`dross/phone/btcheck/src/phone.rs`, shared by both binaries), qca-bt's start-up and shutdown,
+`bluetooth/control`. One process, **btd** (`dross/user/phone-btd`, binary
+`phone-btd`), serves the service for the whole session; `bt_owner::radio` is its owner.
+It reuses what stage 5 tested on the phone: btcheck's UART port (now
+`dross/user/phone-btd/src/phone.rs`, which btcheck includes), qca-bt's start-up and shutdown,
 `bt_owner::Phone` (bt-host over the receive-only `PhoneLink`, passive LE-only discovery, Denied
 pairing and connections) and bluetooth-control's server. What is new is the power cycle:
 
@@ -889,7 +889,7 @@ host, link, receive-only rule, random address, no advertising report, scan, uart
 off, shutdown, overrun, uart counters) and `btclient: FAIL at STEP` (as stage 5). The first
 power-on includes the acquisition; the client allows 2 s from SetPower(true) to On.
 
-Host tests (`dross/phone/bt-owner`, `src/tests/radio.rs`), against qca-bt's fake chip and the
+Host tests (`dross/user/bt-owner`, `src/tests/radio.rs`), against qca-bt's fake chip and the
 scripted room, clients through the codec and the server's dispatch: two counts sessions with a
 pause, each power-on the whole start-up and each power-off the shutdown, the controller
 unpowered and the UART quiet between; five on/off cycles; off during a start-up and during a
@@ -918,7 +918,7 @@ Exit: the done-item-3 line on 5 boots in a row, and the peer's own log showing o
 | Host unit | UART register model, refusals, counters | `cargo test -p qcom-geni --lib` (from `driver/`) |
 | Host unit | Start-up against the fake controller, IBS, TLV | `cargo test --manifest-path driver/qca-bt/Cargo.toml` |
 | Host unit | HCI, L2CAP, ATT against scripted traces | `cargo test --manifest-path driver/bt-host/Cargo.toml` |
-| Host unit | The owner, alone and served to a client through the codec; the long-lived owner's power cycles; refusals; no address or name in output | `cargo test --manifest-path dross/phone/bt-owner/Cargo.toml` |
+| Host unit | The owner, alone and served to a client through the codec; the long-lived owner's power cycles; refusals; no address or name in output | `cargo test --manifest-path dross/user/bt-owner/Cargo.toml` |
 | Source comparison | Segments and configuration edit vs pinned Linux C | `python3 driver/qca-bt/tools/check-source.py` |
 | Cross build | All three crates, `btcheck` and `btd` | `cargo build --release --target aarch64-unknown-none` |
 | Kernel host harness | New profile in the power coordinator: missing metadata, partial acknowledgement, quarantine | extend `dross/user/qcom-platform/tools/check-kernel-power.py` |

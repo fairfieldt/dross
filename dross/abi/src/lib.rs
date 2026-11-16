@@ -14,6 +14,7 @@ pub mod sio_admac_guard;
 pub mod pcie_cold_deny;
 pub mod pcie_dependent;
 pub mod pmic;
+pub mod secure_firmware;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
@@ -47,22 +48,14 @@ pub mod sys {
     /// (opaque GPU PowerLease WRITE, ENSURE_GX_RETENTION=0, 0,0,0,0).
     /// Fixed retention-bit operation; no arbitrary clock register/power value.
     pub const GPU_GX_CONTROL:u64=152;
-    /// (fixed MssStart authority WRITE, immutable MBA READ, immutable modem bundle READ,0,0,0).
-    /// Status only; the authenticated session remains kernel-owned until reset.
-    pub const MSS_START: u64 = 153;
-    /// (exact WlfwDiscovery WRITE, immutable exact OEM wlanmdsp READ/noWRITE, sealedBacking READ|WRITE,0,0,0) -> session.
-    /// Only actual0x45/v1 advertisement after retained MSS startup; no raw protocol/ranges.
-    pub const WLFW_DISCOVER:u64=154;
+    // 153 and 154 were the kernel's own modem start and WLFW discovery (MSS_START, WLFW_DISCOVER): the modem service
+    // boots the modem on its SecureFirmware session and the Wi-Fi service drives WLFW itself. Not reused.
     /// (exact AdspInventory resource READ,0,0,0,0,0) -> one readonly copied page.
     /// Fixed CMDDB/host0-2 SMEM headers only; no power, PAS or payload authority.
     pub const ADSP_INVENTORY: u64 = 124;
     // 125 was TOUCH_SESSION, the kernel's touchscreen session, removed: the driver is userland's qcom-touchd.
-    /// (one-shot transferable publisher grant WRITE, actual UFS PowerLease WRITE,
-    /// actual UFS Domain WRITE,0,0,0) -> process-bound nontransferable issuer.
-    pub const RMTFS_PUBLISHER_BIND:u64=126;
-    /// (issuer WRITE,fs1 READ/noWRITE,fs2 READ/noWRITE,fsg READ/noWRITE,fsc READ/noWRITE,0).
-    /// Trusted finite user-driver attestation; kernel private copy, no media-read proof.
-    pub const RMTFS_BACKING_SEAL:u64=127;
+    // 126 and 127 were the kernel's RMTFS publisher and sealed NV backing (RMTFS_PUBLISHER_BIND,
+    // RMTFS_BACKING_SEAL): the modem service serves the modem's files itself. Not reused.
     /// (exact AdspPrepare WRITE, actual profile6 PowerLease WRITE, immutable MDT READ,0,0,0).
     /// Fixed cold PAS1 InitImage+MemSetup -> opaque process/epoch-bound initialized session.
     /// No DSP LOAD/Auth/SMEM mapping, IRQ, raw SMC/address or timer operand.
@@ -75,31 +68,11 @@ pub mod sys {
     /// LPASS GLINK edge, open apr_audio_svc and send one read-only GET_STATE.
     /// No packet, service, address or timing operand; any failure quarantines.
     pub const ADSP_CORE_STATE:u64=130;
-    /// (ready WlfwSession WRITE,0,0,0,0,0) -> WMI ready status. One bounded attempt per
-    /// boot after mission mode: own SMMU bank, copy engines, HTC, WMI. No operands.
-    pub const WLAN_START:u64=131;
-    /// (ready WlfwSession WRITE, step bound in ns,0,0,0,0) -> datagrams delivered to ports.
-    /// One bounded pass over the session WLFW discovery returned: serve the
-    /// modem's RMTFS, RFSA, TFTP and locator requests, route datagrams to held
-    /// ports, check the modem is alive. The bound is at most 50 ms and is cut to
-    /// the step's watchdog window. Refused NotSupported unless the image allows a
-    /// modem session (`dross,modem-session-ms`); completed steps may pet the
-    /// watchdog for that span only. The caller sleeps between steps.
-    pub const MODEM_SERVE: u64 = 132;
-    /// (ready WlfwSession WRITE, service number,0,0,0,0) -> local port number.
-    /// A local port bound to a service the modem has announced; NotFound until it
-    /// has. At most four ports.
-    pub const QRTR_OPEN: u64 = 133;
-    /// (ready WlfwSession WRITE, local port, request Memory READ, length,0,0).
-    /// Copy `length` bytes (1..=4096) from the start of the Memory and queue them as
-    /// one datagram to the port's service; the next MODEM_SERVE writes it. The
-    /// router answers the modem's flow control; the caller never does.
-    pub const QRTR_SEND: u64 = 134;
-    /// (ready WlfwSession WRITE, local port, output Memory WRITE of at least 4096 bytes,0,0,0) -> bytes.
-    /// The oldest datagram queued for the port, written at offset 0; zero when none.
-    /// A response to the port's outstanding request is never dropped; the oldest
-    /// indication is when the queue is full. The sender is the port's service.
-    pub const QRTR_RECV: u64 = 135;
+    /// Retired (WLAN start-up in the kernel, with an image's network key): the Wi-Fi owner, user/qcom-wland, drives
+    /// the copy engines itself. The number stays taken so an old program gets NotSupported, never another call.
+    pub const WLAN_START_RETIRED:u64=131;
+    // 132 to 135 were the kernel's modem serve loop and its QRTR ports (MODEM_SERVE, QRTR_OPEN, QRTR_SEND,
+    // QRTR_RECV); the modem service serves the link in user space (`secure_firmware`, user/modemd). Not reused.
     /// (fixed MssStart authority WRITE, source Memory READ, length,0,0,0) -> Memory (READ|MAP|DUPLICATE|TRANSFER).
     /// Copy the first `length` bytes of ordinary RAM Memory into fresh frames
     /// charged to the caller and keep the copy only if its length and SHA-256 are
@@ -107,8 +80,8 @@ pub mod sys {
     /// 6 or 6T, OxygenOS 11.1.2.2; `qcom_mss::seal::PINS`). The copy is hashed,
     /// not the source, so a writable alias of the source changes nothing; the
     /// result can never be written and is accepted where a boot module is
-    /// (MSS_START, WLFW_DISCOVER). Only the holder of the modem-start authority
-    /// may seal; it may seal again (MSS_START is once per boot by itself).
+    /// (the modem service's start-up). Only the holder of the modem-start authority
+    /// may seal; it may seal again.
     /// AccessDenied: not a pinned file. InvalidArgs: no pin has this length, or
     /// the source is not RAM.
     pub const MEM_SEAL_FIRMWARE: u64 = 136;
@@ -180,6 +153,12 @@ pub mod sys {
     /// (exact PmicControl resource WRITE, operation, a, b, 0, 0) -> value; operations in `pmic::control`.
     /// Named PMIC and pin control (key interrupts, vibration); no register address or value operand.
     pub const PMIC_CONTROL: u64 = 146;
+    /// (SecureFirmware resource or session, operation, a, b, c, d) -> value; operations in `secure_firmware`.
+    /// A remote processor's TrustZone assignments, clocks and reset, for the service that boots and serves it.
+    pub const SECURE_FIRMWARE: u64 = 162;
+    /// (QcomIpc resource WRITE, operation, a, 0, 0, 0) -> value; operations in `secure_firmware::ipc`.
+    /// The SoC-global parts of Qualcomm IPC: ring the shared doorbell, allocate an SMEM item under the hardware lock.
+    pub const QCOM_IPC: u64 = 163;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

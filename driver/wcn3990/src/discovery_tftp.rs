@@ -194,6 +194,90 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
     pub fn receive_port(&mut self, port: u32) -> Result<Option<Vec<u8>>> {
         Ok(self.protocol.router.receive(port)?.map(|(_, body)| body))
     }
+    /// The link's state for the owner's next run (the modem service's handoff). Only between requests: nothing
+    /// queued or half published, every file transfer finished, the file and locator services drained, and no
+    /// WLFW handshake in this link (that client is the Wi-Fi service's). Busy otherwise; the owner serves on and
+    /// asks again. The files' own state is the caller's to save (`files`).
+    pub fn save(&self, w: &mut crate::save::Writer) -> Result<()> {
+        if !self.messages.is_empty()
+            || !self.frames.is_empty()
+            || self.control.is_some()
+            || self.intent_at.is_some()
+            || !self.files.drained()
+            || self.locator.as_ref().is_some_and(|l| !l.drained())
+            || !self.protocol.endpoint.tx_drained()
+            || self.transfers.iter().any(|t| !t.done || !t.incoming.is_empty() || !t.plans.is_empty())
+        {
+            return Err(Error::Busy);
+        }
+        self.protocol.save(w)?;
+        w.option(self.peer, |w, p| {
+            w.u32(p);
+        });
+        match &self.locator {
+            Some(l) => {
+                w.u8(1);
+                l.save(w)?;
+            }
+            None => {
+                w.u8(0);
+            }
+        }
+        let o = &self.observed;
+        w.bool(self.advertisement_queued)
+            .bool(o.advertised)
+            .bool(o.locator_advertised)
+            .bool(o.rmtfs_advertised)
+            .bool(o.rfsa_advertised);
+        w.u32(self.transfers.len() as u32);
+        for t in &self.transfers {
+            w.u32(t.peer.node).u32(t.peer.port).u32(t.local);
+        }
+        Ok(())
+    }
+    /// The link `save` wrote, with the same wlanmdsp and the files service restored by the caller.
+    pub fn load(r: &mut crate::save::Reader<'_>, asset: Verified<S>, files: F) -> Result<Self> {
+        let protocol = Discovery::load(r)?;
+        let mut link = Self::new(asset, files)?;
+        link.protocol = protocol;
+        link.peer = r.option(|r| r.u32())?;
+        link.locator = match r.u8()? {
+            0 => None,
+            1 => Some(servreg::Ledger::load(r)?),
+            _ => return Err(Error::Malformed),
+        };
+        link.advertisement_queued = r.bool()?;
+        link.observed.advertised = r.bool()?;
+        link.observed.locator_advertised = r.bool()?;
+        link.observed.rmtfs_advertised = r.bool()?;
+        link.observed.rfsa_advertised = r.bool()?;
+        for _ in 0..r.count(TRANSFER_LIMIT)? {
+            let peer = Address { node: r.u32()?, port: r.u32()? };
+            let local = r.u32()?;
+            // A finished transfer: its port stays taken, and anything more on it is refused as before.
+            link.transfers.push(Transfer {
+                peer,
+                local,
+                reader: None,
+                writer: None,
+                plans: VecDeque::new(),
+                incoming: VecDeque::new(),
+                done: true,
+                sent_at: 0,
+                ack_at: None,
+                answer_from: None,
+            });
+        }
+        Ok(link)
+    }
+    /// The file services, for the owner's handoff.
+    pub fn files(&self) -> &F {
+        &self.files
+    }
+    /// Give up a held port and what is queued for it.
+    pub fn close_port(&mut self, port: u32) -> Result<()> {
+        self.protocol.router.close(port)
+    }
     /// Indications dropped from a held port's full queue.
     pub fn port_dropped(&self, port: u32) -> u64 {
         self.protocol.router.port(port).map_or(0, |p| p.dropped_indications)
@@ -901,5 +985,27 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             }
         }
         result
+    }
+}
+
+/// The modem service's QRTR endpoint serves clients' ports from this link's router.
+impl<S: ImmutableSource, F: Services> qcom_ipc::client::Ports for FirmwareDiscovery<S, F> {
+    fn open(&mut self, service: u32) -> Result<u32> {
+        self.open_port(service)
+    }
+    fn version(&self, service: u32) -> Option<u32> {
+        self.protocol.router.find(service).map(|a| u32::from(a.version()))
+    }
+    fn send(&mut self, port: u32, body: &[u8]) -> Result<()> {
+        self.send_port(port, body)
+    }
+    fn receive(&mut self, port: u32) -> Result<Option<Vec<u8>>> {
+        self.receive_port(port)
+    }
+    fn close(&mut self, port: u32) -> Result<()> {
+        self.close_port(port)
+    }
+    fn bound(&self, port: u32) -> bool {
+        self.protocol.router.port(port).is_some_and(|p| p.peer.is_some())
     }
 }
