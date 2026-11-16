@@ -70,7 +70,7 @@ fn child(b:&Bootstrap)->Result<()> {
     if bar.len()!=0x100{return Err(Error::InvalidArgs);}
     println!("sdhci-fs: controller bdf={bdf:04x} version={:04x} caps={:08x} BMEoff",bar.read16(reg::VERSION),bar.read32(reg::CAPABILITIES));
     let mut controller=Controller::new(Registers(bar));
-    let identity=controller.initialize().map_err(|e|{println!("sdhci-fs: initialize {e:?}");Error::InvalidArgs})?;
+    let identity=controller.initialize().map_err(|e|{println!("sdhci-fs: initialize {e:?} at CMD{}",controller.last_command());Error::InvalidArgs})?;
     println!("sdhci-fs: identity cid={:02x?} csd={:02x?} blocks={} block_addressed={}",identity.cid,identity.csd,identity.blocks,identity.block_addressed);
     if identity.blocks!=blocks{return Err(Error::InvalidArgs);}
     let scr=controller.allow_writes(&identity,0,blocks).map_err(|e|{println!("sdhci-fs: permit {e:?}");Error::AccessDenied})?;

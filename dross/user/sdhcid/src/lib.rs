@@ -114,9 +114,11 @@ pub fn divisor(version: u8, base_hz: u32, maximum_hz: u32) -> Result<(u16, u32)>
 }
 
 enum State { New, Ready(Identity), Failed }
-pub struct Controller<H> { host: H, state: State, version: u8, base_hz: u32, writes: Option<(u64,u64)> }
+pub struct Controller<H> { host: H, state: State, version: u8, base_hz: u32, writes: Option<(u64,u64)>, last: u8 }
 impl<H: Host> Controller<H> {
-    pub fn new(host: H) -> Self { Self { host, state: State::New, version: 0, base_hz: 0, writes: None } }
+    pub fn new(host: H) -> Self { Self { host, state: State::New, version: 0, base_hz: 0, writes: None, last: 0 } }
+    /// The index of the last command sent, to say which one an error came from.
+    pub fn last_command(&self) -> u8 { self.last }
     pub fn host(&self) -> &H { &self.host }
     fn card_present(&mut self) -> Result<()> {
         let state = self.host.read32(reg::PRESENT);
@@ -156,6 +158,7 @@ impl<H: Host> Controller<H> {
     }
     // Private transport: no arbitrary command submission is exposed.
     fn command(&mut self, index: u8, arg: u32, response: u16, transfer: Option<u16>) -> Result<[u32; 4]> {
+        self.last = index;
         let end = self.deadline(500);
         while self.host.read32(reg::PRESENT) & 3 != 0 {
             self.card_present()?;
