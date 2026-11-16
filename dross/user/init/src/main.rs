@@ -211,7 +211,8 @@ fn main(boot: Handle) -> i32 {
 
     // `broker @CHANNEL=admin/LABEL ... @CHANNEL=view/LABEL ... %rules/LABEL=NAME:KIND,...`: the service broker. A provider
     // holds an admin end and registers its services; a client holds a view and connects, a fresh channel each time, to
-    // the names its rules list. KIND is network, files, power, bluetooth, wifi, location, block or resolver.
+    // the names its rules list. KIND is one of start_broker's (network, files, power, bluetooth, wifi, camera,
+    // microphone, location, vibration, block, resolver, settings); init_conf_check.py reads the same list.
     for w in all.iter().filter(|w| w[0] == "broker") {
         ok &= start_broker(&mut b, &mut channels, &w[1..]);
     }
@@ -1057,6 +1058,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "camera")) => Some((service, schema::PROTOCOL_CAMERA)),
                 Some((service, "microphone")) => Some((service, schema::PROTOCOL_MICROPHONE)),
                 Some((service, "location")) => Some((service, schema::PROTOCOL_LOCATION_CONTROL)),
+                Some((service, "vibration")) => Some((service, schema::PROTOCOL_VIBRATION_CONTROL)),
                 Some((service, "block")) => Some((service, schema::PROTOCOL_BLOCK)),
                 Some((service, "resolver")) => Some((service, schema::PROTOCOL_RESOLVER)),
                 Some((service, "settings")) => Some((service, schema::PROTOCOL_SETTINGS)),
