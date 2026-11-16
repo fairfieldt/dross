@@ -123,6 +123,8 @@ def main():
     parser.add_argument('--platform', choices=sorted(SERVICES), required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--source-sha', required=True)
+    parser.add_argument('--check', type=Path, help='a batch image: this shell script runs once the session is up, '
+                        'as /etc/batch-check.sh (rv64/checks/)')
     parser.add_argument('--unix-ready', action='store_true', help='use this tree\'s completed unix/build.py --arch riscv64')
     args = parser.parse_args()
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
@@ -158,6 +160,13 @@ def main():
     modules.update(shipped.grant_files)
     conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog='five', packs=True,
                                    features=FEATURES[args.platform])
+    if args.check:
+        # Before the session's end lines: a test image's check, never a normal one's.
+        lines = conf.splitlines()
+        at = next(i for i, line in enumerate(lines) if line.startswith('sleep '))
+        lines.insert(at, 'start /bin/busybox sh /etc/batch-check.sh')
+        conf = '\n'.join(lines) + '\n'
+        extra.append((args.check.resolve(), 'etc/batch-check.sh'))
     (out / 'init.conf').write_text(conf)
     (out / 'apps.conf').write_bytes(app_catalog.apps_conf('five'))
     modules.update({'init.conf': out / 'init.conf', 'apps.conf': out / 'apps.conf', 'rootfs.tar': root(out, args.platform, mesa, quake, extra)})
