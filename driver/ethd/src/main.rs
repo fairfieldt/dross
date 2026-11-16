@@ -2,8 +2,10 @@
 //! one port through VFIO and gives the host a TAP interface on it, or runs a bounded self-test against a peer.
 //! See driver/ethd/README.md.
 
-// Off Linux only the chip logic and its tests build.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// Off Linux and Dross only the chip logic and its tests build; native Dross runs `serve` alone.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+#[cfg(target_os = "dross")]
+extern crate dross_c_runtime as libc;
 
 mod arp;
 mod hw;
@@ -114,22 +116,29 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "dross")]
+    {
+        libc::link();
+        gpud_platform::dross::install_bootstrap(dross_host::take_bootstrap().expect("native driver bootstrap"));
+    }
     let cli = Cli::parse();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "dross"))]
     return linux::main(cli);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "dross")))]
     {
         let _ = cli.command;
         anyhow::bail!("ethd drives hardware through VFIO, which needs Linux")
     }
 }
 
-#[cfg(target_os = "linux")]
+/// The driver on a host: Linux (VFIO), or Dross natively (`serve` only: an init `service` line).
+#[cfg(any(target_os = "linux", target_os = "dross"))]
 mod linux {
     use super::*;
     use crate::hw::{Hw, PciHw};
     use crate::nic::{self, Nic, Options, fmt_mac, parse_mac};
     use crate::phy;
+    #[cfg(target_os = "linux")]
     use crate::tap::Tap;
     use anyhow::{Context, bail, ensure};
     use gpud_platform::{DmaSpace, IrqEvent};
@@ -139,10 +148,12 @@ mod linux {
 
     static STOP: AtomicBool = AtomicBool::new(false);
 
+    #[cfg(target_os = "linux")]
     extern "C" fn on_signal(_: libc::c_int) {
         STOP.store(true, Ordering::SeqCst);
     }
 
+    #[cfg(target_os = "linux")]
     fn catch_signals() {
         // SAFETY: the handler only stores to an atomic.
         unsafe {
@@ -173,6 +184,16 @@ mod linux {
         Ok((nic, irq))
     }
 
+    #[cfg(target_os = "dross")]
+    pub fn main(cli: Cli) -> Result<()> {
+        match cli.command {
+            Command::Serve { address, .. } => serve(&address),
+            Command::Probe { address } => probe(&address),
+            _ => bail!("natively ethd serves the network stack (`serve`) or probes; the rest needs Linux"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn main(cli: Cli) -> Result<()> {
         match cli.command {
             Command::Probe { address } => probe(&address),
@@ -188,7 +209,7 @@ mod linux {
             }
             Command::Run { address, expect_mac, tap, all_multi } => run(&address, &expect_mac, &tap, all_multi),
             Command::Netlog { address, ip, to, to_mac, port } => netlog(&address, ip, to, &to_mac, port),
-            Command::Serve { address, netlog_to, netlog_mac, netlog_ip, netlog_port } => serve(&address, netlog_to.map(|to| (to, netlog_mac, netlog_ip, netlog_port))),
+            Command::Serve { address, netlog_to, netlog_mac, netlog_ip, netlog_port } => serve_linux(&address, netlog_to.map(|to| (to, netlog_mac, netlog_ip, netlog_port))),
             Command::OethArp { ip, target } => oeth_arp(ip, target),
         }
     }
@@ -202,6 +223,7 @@ mod linux {
     }
 
     /// Waits until `irq` fires, the channel has a message (its bound notification's fd `n_fd`), or `ms` pass.
+    #[cfg(target_os = "linux")]
     fn wait_either(irq: &IrqEvent, n_fd: i32, ms: i32) {
         let mut fds = [
             libc::pollfd { fd: n_fd, events: libc::POLLIN, revents: 0 },
@@ -213,12 +235,62 @@ mod linux {
 
     type NetlogTo = (std::net::Ipv4Addr, String, std::net::Ipv4Addr, u16);
 
-    fn serve(address: &str, netlog: Option<NetlogTo>) -> Result<()> {
+    /// Natively, under an init `service` line: until init asks this run to stop. The interrupt's notification also
+    /// wakes for the stack's frames and for the stop; at the stop the chip is halted (no DMA, no interrupts) before
+    /// the run ends, and the next run starts it again, the stack keeping its end of the channel.
+    #[cfg(target_os = "dross")]
+    fn serve(address: &str) -> Result<()> {
+        let run = dross_rt::service::Service::from(gpud_platform::dross::bootstrap().context("bootstrap")?);
+        serve_until(address, None, &|irq, eth| {
+            irq.bind_channel(eth.0).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if let Some(stop) = run.stop_channel() {
+                irq.bind_channel(stop.0).map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            Ok(())
+        }, &|irq| {
+            let _ = irq.wait(Some(Duration::from_millis(20)));
+            run.stop_requested()
+        })
+    }
+
+    /// Under Linux (or a Linux program on Dross): until SIGINT or SIGTERM, with the kernel log out of the port if asked.
+    #[cfg(target_os = "linux")]
+    fn serve_linux(address: &str, netlog: Option<NetlogTo>) -> Result<()> {
+        use dross_rt::sys;
+        catch_signals();
+        let fd = std::cell::Cell::new(-1);
+        serve_until(address, netlog, &|_, eth| {
+            let n = sys::notify_create().map_err(os)?;
+            sys::channel_bind(eth, n, 1).map_err(os)?;
+            fd.set(sys::handle_fd(n).map_err(os)?);
+            Ok(())
+        }, &|irq| {
+            let n_fd = fd.get();
+            wait_either(irq, n_fd, 20);
+            // Drain the notification's fd so it polls quiet until the next message.
+            let mut pf = libc::pollfd { fd: n_fd, events: libc::POLLIN, revents: 0 };
+            let mut b8 = [0u8; 8];
+            // SAFETY: poll and read on our own descriptor; the read only happens when it is readable.
+            unsafe {
+                if libc::poll(&mut pf, 1, 0) > 0 {
+                    libc::read(n_fd, b8.as_mut_ptr().cast(), 8);
+                }
+            }
+            STOP.load(Ordering::SeqCst)
+        })
+    }
+
+    /// Frames between the port and the stack's OETH channel. `setup` arranges for `wait` to wake on the channel;
+    /// `wait` waits for the interrupt, a frame or 20 ms, and says whether to stop.
+    fn serve_until(
+        address: &str,
+        netlog: Option<NetlogTo>,
+        setup: &dyn Fn(&IrqEvent, dross_rt::Handle) -> Result<()>,
+        wait: &dyn Fn(&IrqEvent) -> bool,
+    ) -> Result<()> {
         use oscar_ethernet::{self as oeth, Info, Link, Packet};
         use dross_rt::sys;
         use std::collections::VecDeque;
-        use std::io::Read;
-        catch_signals();
         let eth = ethernet_channel()?;
         let port = open_port(address)?;
         let mac = nic::station_address(&*port.hw)?;
@@ -226,16 +298,16 @@ mod linux {
         let (nic, irq) = start(&port, &fmt_mac(&mac), opts)?;
         let mut link = nic.link();
         eprintln!("serve: {} ({}) for the network stack", fmt_mac(&mac), link);
-        let n = sys::notify_create().map_err(os)?;
-        sys::channel_bind(eth, n, 1).map_err(os)?;
-        let n_fd = sys::handle_fd(n).map_err(os)?;
+        setup(&irq, eth)?;
         let send = |m: &[u8]| sys::channel_write(eth, m, &[]);
         let info = Info { mac, mtu: 1500, link: Link { up: link.up, mbps: link.speed } };
         send(&oeth::encode(Packet::Info(info)).map_err(|_| anyhow::anyhow!("OETH info"))?).map_err(os)?;
 
-        // The kernel log, if asked for, read by a thread as in `netlog`.
-        let log = match netlog {
+        // The kernel log, if asked for, read by a thread as in `netlog` (a Linux program only: /dev/kmsg).
+        let log: Option<(std::sync::mpsc::Receiver<Vec<u8>>, ([u8; 6], [u8; 4]), std::net::Ipv4Addr, u16)> = match netlog {
+            #[cfg(target_os = "linux")]
             Some((to, to_mac, ip, port)) => {
+                use std::io::Read;
                 let dst = (parse_mac(&to_mac)?, to.octets());
                 let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
                 std::thread::spawn(move || {
@@ -249,7 +321,7 @@ mod linux {
                 });
                 Some((rx, dst, ip, port))
             }
-            None => None,
+            _ => None,
         };
         let mut log_id = 0u16;
 
@@ -262,23 +334,16 @@ mod linux {
         let mut last_link_check = Instant::now();
         let mut last_report = Instant::now();
         let mut loops = 0u64;
-        'outer: while !STOP.load(Ordering::SeqCst) {
+        'outer: loop {
             loops += 1;
             if last_report.elapsed() > Duration::from_secs(2) {
                 last_report = Instant::now();
                 eprintln!("serve: {loops} loops, {up} frames to the stack, {down} to the wire, {} and {} queued", to_stack.len(), to_wire.len());
             }
-            wait_either(&irq, n_fd, 20);
-            let _ = irq.take();
-            // Drain the notification's fd so it polls quiet until the next message.
-            let mut pf = libc::pollfd { fd: n_fd, events: libc::POLLIN, revents: 0 };
-            let mut b8 = [0u8; 8];
-            // SAFETY: poll and read on our own descriptor; the read only happens when it is readable.
-            unsafe {
-                if libc::poll(&mut pf, 1, 0) > 0 {
-                    libc::read(n_fd, b8.as_mut_ptr().cast(), 8);
-                }
+            if wait(&irq) {
+                break;
             }
+            let _ = irq.take();
             // From the stack.
             loop {
                 match sys::channel_read(eth, &mut buf, &mut hs, 0) {
@@ -365,6 +430,7 @@ mod linux {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     fn oeth_arp(ip: std::net::Ipv4Addr, target: std::net::Ipv4Addr) -> Result<()> {
         use crate::arp;
         use oscar_ethernet::{self as oeth, Info, Link, Packet};
@@ -397,6 +463,7 @@ mod linux {
         bail!("no ARP reply from {target}")
     }
 
+    #[cfg(target_os = "linux")]
     fn netlog(
         address: &str,
         ip: std::net::Ipv4Addr,
@@ -453,6 +520,7 @@ mod linux {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(target_os = "linux")]
     fn flush(
         nic: &Nic,
         mac: &[u8; 6],
@@ -511,6 +579,7 @@ mod linux {
 
     const ETHERTYPE: [u8; 2] = [0x88, 0xb5];
 
+    #[cfg(target_os = "linux")]
     fn selftest(
         address: &str,
         expect_mac: &str,
@@ -620,6 +689,7 @@ mod linux {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     fn run(address: &str, expect_mac: &str, tap_name: &str, all_multi: bool) -> Result<()> {
         catch_signals();
         let port = open_port(address)?;

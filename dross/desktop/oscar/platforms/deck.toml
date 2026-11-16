@@ -27,7 +27,7 @@ drivers = [
     "{acpi}",
     "physical watchdog 0xfed80000 4096", "physical touch-i2c 0xfedc3000 4096", "physical touch-gpio 0xfed81000 4096",
     "ioport i8042 0x60 5", "physical ec-mmio 0xfe700000 4096",
-    "native usbd @seat=seat %controller=0x0404 %width=1280 %height=800",
+    "service usbd %service=usbd-seat @seat=seat %controller=0x0404 %width=1280 %height=800",
     "native deck-power @i8042=i8042 @ec-mmio=ec-mmio",
     "native deck-input @touch-i2c=i2c @touch-gpio=gpio @seat=seat",
 ]
@@ -42,12 +42,12 @@ launcher = "%LD_LIBRARY_PATH=/usr/lib:/lib %LD_PRELOAD=/usr/lib/libgpud_drm.so %
 
 # The data volume on the USB stick, through the hub's controller, with the wired network.
 [features.usb-data]
-drivers = ["native usbd @disk=block @ethernet=ethernet @seat=seat %width=1280 %height=800"]
+drivers = ["service usbd %service=usbd-data @disk=block @ethernet=ethernet @seat=seat %width=1280 %height=800"]
 
 # The data partition on the prepared microSD card, its loader checked against this image.
 [features.sd-data]
-drivers = ["native sdhcid @disk=block @module/sdhcid=self-image %source={source_sha} %module-sha={sd_module_sha} %module-bytes={sd_module_bytes}",
-           "native usbd @ethernet=ethernet @seat=seat %width=1280 %height=800"]
+drivers = ["service sdhcid @disk=block @module/sdhcid=self-image %source={source_sha} %module-sha={sd_module_sha} %module-bytes={sd_module_bytes}",
+           "service usbd %service=usbd-data @ethernet=ethernet @seat=seat %width=1280 %height=800"]
 fsd = "%uuid=ea51d279-682c-45ac-bc9f-e19915151515"
 
 # Wi-Fi in place of the wired network.

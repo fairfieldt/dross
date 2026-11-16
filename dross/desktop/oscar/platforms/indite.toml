@@ -25,8 +25,8 @@ channels = ["channel seat", "channel ethernet", "channel disk",
 # doesn't finish in 60 s restarts anyway.
 drivers = ["service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl",
            "require powerready 5000 7265616479",
-           "start ethd serve 0000:0c:00.0 @ethernet=ethernet",
-           "native usbd @seat=seat @disk=block %width=$display-width %height=$display-height"]
+           "service ethd serve 0000:0c:00.0 @ethernet=ethernet",
+           "service usbd @seat=seat @disk=block %width=$display-width %height=$display-height"]
 session = "%offset=0"
 services = ["check busybox 0 cat /etc/dross-build.json"]
 netd = "%ip={ip} %prefix={prefix} %gateway={gateway}"
