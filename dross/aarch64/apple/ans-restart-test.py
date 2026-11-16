@@ -7,9 +7,9 @@ file of known bytes; `initctl restart apple-ans` lands among those writes. Then:
 run's memory over (`ans: run 2 took over`), the writer goes on with no I/O error, a second 2 MiB copy made after the
 restart reads back exactly, and both copies' SHA-256 match. Then one shell `reboot`. Boot 2: fsd's `ext4: state` for
 /system says clean (0x1, no recover bit) and both copies read back.
-Before the restart, /system's Wi-Fi network and Tailscale enrollment are copied to a 0600 file under
-~/.config/dross/hallow-system-backup/ (never into results or a log): put back on boot 2 if /system isn't clean or the
-copies don't read back, deleted once boot 2 checks clean.
+Before any write, every file on /system is copied with its hash to ~/.config/dross/hallow-system-backup/ (0600,
+never into results or a log; system_backup.py): put back on boot 2 if /system isn't clean or a file other than this
+test's own differs, deleted once boot 2 checks clean with every file as before.
 Usage: ans-restart-test.py --ticket T --tools TOOLS --inputs DIR --out results/...
 """
 import argparse
@@ -25,29 +25,10 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from hallow_gate import PRIMARY, KEY, claim_when_up, ensure_proxy, restart_dross
+from system_backup import back_up, compare, hashes
 
 ADDRESSES = ('192.168.0.27', '192.168.0.206')
 DIR = '/system/ans-restart'
-BACKUP = Path.home() / '.config/dross/hallow-system-backup'
-
-
-def back_up(host):
-    """/system's tailscale and wifi folders as a tar on this host, 0600 in a 0700 folder. The path, or None."""
-    BACKUP.mkdir(parents=True, exist_ok=True)
-    BACKUP.chmod(0o700)
-    path = BACKUP / f'system-{time.strftime("%Y%m%dT%H%M%S")}.tar'
-    _, out = ssh('cd /system && tar -cf - $(ls -d tailscale wifi 2>/dev/null)', timeout=120, address=host)
-    if out is None or out.returncode != 0 or not out.stdout:
-        return None
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, 'wb') as f:
-        f.write(out.stdout)
-    return path
-
-
-def restore(host, path):
-    _, out = ssh('cd /system && tar -xf - && sync', stdin=path.read_bytes(), timeout=120, address=host)
-    return out is not None and out.returncode == 0
 
 
 def ssh(command, timeout=60, stdin=None, address=None):
@@ -120,18 +101,14 @@ def main():
         while time.monotonic() < until and 'wait sysready' not in streamed():
             time.sleep(10)
         record['system_ready'] = 'wait sysready 60000: Ok' in streamed()
-        ssh(f'mkdir -p {DIR} && rm -f {DIR}/*', address=host)
+        ssh(f'mkdir -p {DIR} && rm -f {DIR}/* && sync', address=host)
+        backup = back_up(ssh, host, record)
         _, put = ssh(f'cat > {DIR}/first && sync && sha256sum {DIR}/first', stdin=first, timeout=120, address=host)
         record['first_written'] = put is not None and record['first_sha256'] in put.stdout.decode()
         # The writer: one block and a sync every 100 ms, until told to stop; any failure is written down.
         ssh(f'(i=0; while [ ! -e {DIR}/stop ]; do dd if=/dev/urandom of={DIR}/log bs=4096 count=1 seek=$i conv=notrunc '
             f'2>/dev/null && sync || echo "fail at $i" >> {DIR}/failures; i=$((i+1)); sleep 0.1; done; echo $i > {DIR}/count) '
             '>/dev/null 2>&1 &', address=host, timeout=20)
-        backup = back_up(host)
-        record['backup'] = 'kept' if backup else 'failed'
-        if backup is None:
-            raise RuntimeError("couldn't copy /system's tailscale and wifi first: no restart")
-        record['backup_bytes'] = backup.stat().st_size
         time.sleep(5)
         before = len(streamed().splitlines())
         _, restarted = ssh('initctl restart apple-ans', timeout=60, address=host)
@@ -168,11 +145,16 @@ def main():
         _, back = ssh(f'sha256sum {DIR}/first {DIR}/second', address=host)
         record['boot2_read_back'] = back is not None and all(h in back.stdout.decode()
                                                              for h in (record['first_sha256'], record['second_sha256']))
-        if backup and record['boot2_clean'] and record['boot2_read_back']:
-            backup.unlink()
-            record['backup'] = 'deleted: boot 2 clean'
-        elif backup:
-            record['backup'] = 'restored' if restore(host, backup) else 'restore failed; kept on pinkerton'
+        found, _ = hashes(ssh, host)
+        wrong, _ = compare({p: h for p, h in backup.expected.items() if not p.startswith('ans-restart/')}, found)
+        record['boot2_other_files_wrong'] = wrong
+        if record['boot2_clean'] and record['boot2_read_back'] and not wrong:
+            backup.delete()
+            record['backup_copy'] = 'deleted: boot 2 clean, every other file as before'
+        else:
+            wrong = backup.restore(ssh, host)
+            record['backup_copy'] = (f'restored; kept at {backup.tar}' if wrong == [] else
+                                     f'restore incomplete ({wrong}); kept at {backup.tar}')
         record['boot2_restart'] = restart_dross(target='root@' + host)
         record['boot2_claimed'] = claim_when_up(proxyclient, time.monotonic() + 720)
     except Exception as error:
