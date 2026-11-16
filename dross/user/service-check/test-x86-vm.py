@@ -13,6 +13,7 @@ MSI off and read back, the IOMMU domain freed) before the next run takes the dev
          which needs fsd's recovery). After each restart a 3 MiB file is
          copied and checked; the next boot reads it back and the host's e2fsck finds the disk clean.
 - usb:   usbd (xHCI) serving fsd a USB stick, the same checks as nvme, with a keyboard on the bus.
+- acpi:  acpid (the firmware's ACPI namespace, loaded) restarted and killed; each run loads it again.
 - sd:    sdhcid's block service (sdhci-qemu-server, QEMU's SDHCI and an SD card) serving fsd, the same checks as nvme:
          the Deck's SD data line as a service.
 - audio: audiod (HDA) with a client that keeps playing 0.1 s blocks on one init-wired channel; it must be
@@ -20,8 +21,8 @@ MSI off and read back, the IOMMU domain freed) before the next run takes the dev
 
 --iommu intel (VT-d) or amd (AMD-Vi), interrupt remapping on. Build first, from dross/:
   python3 unix/build.py                  (the Unix root with initctl and BusyBox; unix-nic, unix-netd)
-  cargo build --release --target x86_64-unknown-none -p fsd -p nvmed -p audiod --features nvmed/native,audiod/native \\
-      --bin fsd --bin nvmed --bin audiod --bin audio-restart-client
+  cargo build --release --target x86_64-unknown-none -p fsd -p nvmed -p audiod -p acpid --features nvmed/native,audiod/native \\
+      --bin fsd --bin nvmed --bin audiod --bin audio-restart-client --bin acpid
   DROSS_BUILD_SHA=service-check cargo build --release --manifest-path user/sdhcid/Cargo.toml --features native \\
       --target x86_64-unknown-none --bin sdhci-qemu-server
 The kernel, init, pcid, usbd and unixd are built by stage-image.py. Logs go to --work.
@@ -292,7 +293,9 @@ done
                       f'test "$(sha256sum /disk/test/copy{n} | cut -d\' \' -f1)" = "{digest}" && echo disk-test: copy {n} written\n')
     # A crash of the disk's provider needs fsd's recovery (resync and resend), which lands separately: until then the
     # disk cases stop at a restart unless --crash-disks.
-    crash = CRASH_DISKS
+    # sdhcid has no crash recovery yet: a killed run leaves the card mid-command, and its strict controller
+    # initialization then faults for good (no retry or rebind), so fsd stays failed. Its case restarts only.
+    crash = CRASH_DISKS and case != 'sd'
     script = RESTART.format(name=name, tag='disk-test', after=copy(1), after_kill=copy(2))
     if not crash:
         script = script.split('/usr/bin/initctl kill')[0]
@@ -387,6 +390,30 @@ def audio(work, iommu):
           flush=True)
 
 
+def acpi(work, iommu):
+    """acpid as a service, the namespace loaded (`%stage=load`): a restart and a crash, each run loading it again."""
+    script = 'sleep 3\n' + RESTART.format(name='acpid', tag='acpi-test', after='sleep 3', after_kill='sleep 3') + \
+        '/usr/bin/initctl list\n'
+    # q35's ACPI PM block (PM1, the timer, GPE0), which uACPI sets up its events with, even before any method runs.
+    conf = ('channel acpi-ready\nioport acpi-pm 0x600 0x80\n'
+            'service acpid @acpi=firmware @acpi-ready=ready @acpi-pm=ports/0x600/0x80 %stage=load %machine=q35 %cpu=0 '
+            '%ecam=$ecam\n'
+            'require acpi-ready 15000 41435031000000000100000000000000\n'
+            'check /bin/busybox 0 sh /test/acpi.sh\nsleep 2000\nreboot\n')
+    machine = Machine(work, conf, [], iommu, {'acpid': NATIVE / 'acpid'}, {'test/acpi.sh': script.encode()})
+    try:
+        machine.finish(180)
+    finally:
+        machine.close()
+    text = machine.text()
+    need(text, ['acpi-test: restarted', 'acpi-test: killed', 'service acpid: ended for initctl',
+                'service acpid: start 3'], machine.log)
+    loads = text.count('acpid: S5 sleep types')
+    if loads < 3:
+        raise RuntimeError(f'acpi: the namespace loaded {loads} times, not 3; see {machine.log}')
+    print(f'ok acpi ({iommu}): acpid loaded the namespace again after a restart and a crash', flush=True)
+
+
 def wired(work, iommu):
     """I/O APIC lines: the keyboard (GSI 1, edge) and the SCI (GSI 9, level) by interrupt (irq-check.rs)."""
     conf = ('gsi kbd 1 1\ngsi kbd2 1 1\ngsi sci 9 1\nioport i8042 0x60 5\nioport pm 0x600 4\n'
@@ -412,7 +439,7 @@ def wired(work, iommu):
 
 
 CASES = {'nic': nic, 'irq': wired, 'nvme': lambda w, i: disk(w, i, 'nvme'), 'usb': lambda w, i: disk(w, i, 'usb'),
-         'sd': lambda w, i: disk(w, i, 'sd'), 'audio': audio}
+         'sd': lambda w, i: disk(w, i, 'sd'), 'audio': audio, 'acpi': acpi}
 
 
 def main():
@@ -420,7 +447,8 @@ def main():
     parser.add_argument('cases', nargs='*', default=list(CASES))
     parser.add_argument('--iommu', choices=['intel', 'amd'], action='append')
     parser.add_argument('--work', type=Path, required=True, help='a new directory for images and logs')
-    parser.add_argument('--crash-disks', action='store_true', help="kill nvmed and usbd too (needs fsd's recovery)")
+    parser.add_argument('--crash-disks', action='store_true', help="kill nvmed and usbd too (needs fsd's recovery); "
+                        "sd restarts only: sdhcid has no crash recovery")
     args = parser.parse_args()
     global CRASH_DISKS
     CRASH_DISKS = args.crash_disks

@@ -864,9 +864,10 @@ def stage_mac(args, mesa, target):
     gpu = desktop / 'target/gpu-musl/bin'
     native = desktop / 'target/x86_64-unknown-none/release'
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'fsd', 'unixd', 'serviced']}
-    # The desktop's session end and restart (desktop/oscar/platforms/indite.toml).
+    # The desktop's session end and restart, and the firmware's ACPI namespace (desktop/oscar/platforms/indite.toml).
     if is_desktop(args):
         files['powerd'] = (binaries / 'powerd').read_bytes()
+        files['acpid'] = (binaries / 'acpid').read_bytes()
     files.update({'dross.elf': (binaries / 'dross').read_bytes(),
                   'gpud': (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/gpud').read_bytes(),
                   'ethd': (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/ethd').read_bytes(),
