@@ -165,6 +165,17 @@ fn run(boot: Handle) -> Result<(), String> {
     };
     let wired = ipv4(wired)?;
 
+    if seed.value("late-wired") == Some("1") {
+        let mut wifi_stream = from(&mut net, target, wifi, 90)?;
+        echo(&mut wifi_stream, 10)?;
+        lookup(&mut dns, name)?;
+        log("STEP wifi-before-wired");
+        let mut wired_stream = from(&mut net, target, wired, 90)?;
+        echo(&mut wired_stream, 11)?;
+        echo(&mut wifi_stream, 12)?;
+        lookup(&mut dns, name)?;
+        return Ok(());
+    }
     let mut a = from(&mut net, target, wired, 90)?;
     echo(&mut a, 1)?;
     log(&format!("wired connection from {}", dotted(wired)));

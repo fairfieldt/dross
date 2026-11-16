@@ -411,6 +411,7 @@ impl Engine {
     pub fn links_info(&self) -> Vec<LinkInfo> {
         let mut out = Vec::new();
         for k in 0..self.links() {
+            if k == 0 && !self.primary_present { continue; }
             let l = self.link_state(k);
             let mut addresses = Vec::new();
             if l.config.address != [0; 4] {

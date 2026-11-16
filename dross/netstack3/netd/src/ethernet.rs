@@ -41,14 +41,6 @@ fn addresses(frame: &[u8]) -> Option<([u8; 4], Option<[u8; 4]>)> {
 }
 const REPORT_NS: u64 = 5_000_000_000;
 impl Ethernet {
-    pub fn new(channel: OwnedHandle) -> Result<Self, Error> {
-        let mut bytes = [0u8; MAX_PACKET];
-        let n = receive(&channel, &mut bytes, sys::after_ms(15000))?;
-        let Packet::Info(info) = decode(&bytes[..n]).map_err(|_| Error::InvalidArgs)? else {
-            return Err(Error::InvalidArgs);
-        };
-        Self::with_info(channel, info, 0)
-    }
     /// The driver's first message, if it has sent it: ShouldWait until then.
     pub fn info(channel: &OwnedHandle) -> Result<Info, Error> {
         let mut bytes = [0u8; MAX_PACKET];

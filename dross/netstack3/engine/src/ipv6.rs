@@ -114,6 +114,9 @@ impl Engine {
             if raw && device == ethernet {
                 continue;
             }
+            if device == lo && self.ipv6_loopback {
+                continue;
+            }
             self.api()
                 .device_ip::<Ipv6>()
                 .add_ip_addr_subnet(
@@ -136,6 +139,7 @@ impl Engine {
                 .add_ip_addr_subnet(&lo, AddrSubnet::new(addr, 128).unwrap())
                 .map_err(|_| Error::AddressUnavailable)?;
         }
+        self.ipv6_loopback = true;
         self.ipv6 = Some(config);
         self.set_routes6();
         Ok(())

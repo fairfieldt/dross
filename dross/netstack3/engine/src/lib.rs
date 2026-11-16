@@ -342,6 +342,7 @@ pub struct Engine {
     core: StackState<Bindings>,
     bindings: Bindings,
     external: Option<External>,
+    primary_present: bool,
     /// A second Ethernet link, IPv4 only.
     second: Option<second::Second>,
     /// A link new connections should leave by only when the other can't take them: netd's health probe found it
@@ -355,6 +356,7 @@ pub struct Engine {
     /// ICMP echo sockets.
     echoes: Vec<icmp::EchoSocket>,
     ipv6: Option<Ipv6Config>,
+    ipv6_loopback: bool,
     link_local: [u8; 16],
     /// From router advertisements. Plain data: the routing table is built from it, for the one device with neighbors.
     discovered_routes: Vec<(Subnet<Ipv6Addr>, Option<SpecifiedAddr<Ipv6Addr>>)>,
@@ -407,7 +409,46 @@ impl Engine {
         let mut engine = Self::without_address([2, 0, 0, 0, 0, 1], 1500, now_ns)?;
         engine.configure_ipv6(Ipv6Config { address: None, prefix: 64, gateway: None })?;
         engine.set_link(false);
+        engine.primary_present = false;
         Ok(engine)
+    }
+    /// Attach the first real adapter to an unaddressed, offline engine. Loopback and other links keep their sockets.
+    pub fn attach_ethernet(&mut self, mac: [u8; 6], mtu: u32) -> Result<(), Error> {
+        if self.primary_present || self.link || self.config.address != [0; 4] || self.raw_ip()
+            || self.second.as_ref().is_some_and(|s| s.config.mac == mac)
+            || !(1280..=2000).contains(&mtu) {
+            return Err(Error::WrongState);
+        }
+        let mac_address = UnicastAddr::new(Mac::new(mac)).ok_or(Error::Invalid)?;
+        let device = self.api().device::<EthernetLinkDevice>().add_device(
+            Identifier(NonZeroU64::new(1).unwrap()),
+            EthernetCreationProperties {
+                mac: mac_address,
+                max_frame_size: MaxEthernetFrameSize::from_mtu(Mtu::new(mtu)).ok_or(Error::Invalid)?,
+                tx_offload_spec: Default::default(),
+            }, RawMetric(100), DeviceState, TxAllocator,
+        );
+        let id: DeviceId<Bindings> = device.clone().into();
+        if self.api().device_ip::<Ipv4>().update_configuration(&id,
+            IpDeviceConfigurationUpdate { ip_enabled: Some(true), ..Default::default() }.into()
+        ).is_err() {
+            drop(id);
+            let _ = self.api().device::<EthernetLinkDevice>().remove_device(device);
+            return Err(Error::Invalid);
+        }
+        drop(id);
+        let old = self.external.replace(External::Ethernet(device));
+        self.primary_present = true;
+        self.config.mac = mac;
+        self.config.mtu = mtu;
+        self.ipv6 = None;
+        self.link_local = [0; 16];
+        self.set_routes4();
+        if let Some(External::Ethernet(old)) = old {
+            let _ = self.api().device::<EthernetLinkDevice>().remove_device(old);
+        }
+        self.all_changed = true;
+        Ok(())
     }
     pub fn new_ip(config: IpConfig, now_ns: u64) -> Result<Self, Error> {
         if (config.address.is_none() && config.address6.is_none()) || config.address == Some([0; 4]) {
@@ -530,6 +571,7 @@ impl Engine {
             core,
             bindings,
             external: Some(external),
+            primary_present: true,
             second: None,
             avoid: None,
             tuns: Default::default(),
@@ -538,6 +580,7 @@ impl Engine {
             datagrams: Vec::new(),
             echoes: Vec::new(),
             ipv6: None,
+            ipv6_loopback: false,
             link_local: [0; 16],
             discovered_routes: Vec::new(),
             discovered_addresses: Vec::new(),

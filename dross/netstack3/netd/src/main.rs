@@ -16,6 +16,7 @@ mod observer;
 mod query;
 mod links;
 mod second;
+mod primary;
 mod seed;
 mod service;
 mod wait;

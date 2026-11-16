@@ -42,9 +42,6 @@ impl Manager {
     pub fn dns(&self) -> [Option<[u8; 4]>; 2] {
         self.client.lease().filter(|_| self.applied.is_some()).map_or([None; 2], |l| l.dns)
     }
-    pub fn is_bound(&self) -> bool {
-        self.client.is_bound()
-    }
     /// True if the stack has no business seeing it.
     pub fn takes(frame: &[u8]) -> bool {
         oscar_dhcp::is_client_frame(frame)

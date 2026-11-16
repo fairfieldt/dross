@@ -76,7 +76,7 @@ impl Engine {
         if self.second.is_some()
             || !matches!(self.external, Some(External::Ethernet(_)))
             || !(576..=2000).contains(&mtu)
-            || mac == self.config.mac
+            || (self.primary_present && mac == self.config.mac)
         {
             return Err(Error::Invalid);
         }

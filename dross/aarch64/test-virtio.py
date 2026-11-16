@@ -555,7 +555,47 @@ def two_links(work, accel):
         server.shutdown()
 
 
-def wifi_only(work, accel):
+def late_wired(work, accel):
+    server = echo_server()
+    address, port = server.server_address
+    conf = ('channel ethernet\nchannel ethernet2\nchannel relayed\nchannel netready\nchannel network\nchannel resolver\n'
+            + VIRTIOD.format(extra='@ethernet=ethernet @ethernet2=ethernet2')
+            + 'native unix-netd @relayed=ethernet @ethernet2=ethernet2 @netready=ready @network=native/connect '
+              '@resolver=native/resolver %dhcp=1 %dhcp2=1\nwait netready 1000\n'
+              f'native two-link-check @network=network @resolver=resolver %target={address}:{port} '
+              '%wired=10.0.2.15 %wifi=10.0.3.15 %late-wired=1\n'
+              'sleep 16000\nservice eth-relay @ethernet=upstream @relayed=client\nsleep 3000000\nreboot\n')
+    guest = Guest(work, conf, accel=accel, rootfs=False,
+                  modules=[('unix-netd', NETSTACK / 'unix-netd'), ('two-link-check', NETSTACK / 'two-link-check'),
+                           ('eth-relay', NATIVE / 'eth-relay')],
+                  arguments=['-netdev', 'user,id=wifi,net=10.0.3.0/24',
+                             '-device', 'virtio-net-device,netdev=wifi,mac=52:54:00:00:00:02',
+                             '-netdev', 'user,id=wired',
+                             '-device', 'virtio-net-device,netdev=wired,mac=52:54:00:00:00:01'])
+    try:
+        step = stepper(guest)
+        step(b'two-link-check: STEP wifi-before-wired')
+        step(b'two-link-check: PASS')
+        print('ok late first adapter: wired connects, existing Wi-Fi TCP and DNS continue', flush=True)
+    finally:
+        guest.close()
+        server.shutdown()
+
+
+def offline_adapters(work, accel):
+    conf = ('native-check loopback-net-test 0 @module/unix-netd=netd-image\nreboot\n')
+    guest = Guest(work, conf, accel=accel, rootfs=False,
+                  modules=[('unix-netd', NETSTACK / 'unix-netd'), ('loopback-net-test', NETSTACK / 'loopback-net-test')])
+    try:
+        guest.finish(60)
+        if b'loopback-net-test: ALL PASSED' not in guest.output:
+            raise RuntimeError(f'offline adapter checks failed; see {guest.log}')
+        print('ok absent, down, malformed and silent adapters; loopback survives late adapter discovery', flush=True)
+    finally:
+        guest.close()
+
+
+def wifi_only(work, accel, silent_first=False):
     """No wired NIC: virtiod closes the wired channel, as usbd does with no USB Ethernet, and the second link alone
     carries connections and DNS from its lease, through its link going down and coming back."""
     server = echo_server()
@@ -569,6 +609,10 @@ def wifi_only(work, accel):
               'wait netready 60000\n'
               f'native two-link-check @network=network @resolver=resolver %target={address}:{port} %wifi=10.0.3.15\n'
               'sleep 3000000\nreboot\n')
+    if silent_first:
+        # The missing USB adapter keeps its channel open for hotplug. It never sends Info or closes the endpoint.
+        conf = conf.replace('@ethernet2=ethernet @ethernet=ethernet2', '@ethernet2=ethernet')
+
     guest = Guest(work, conf, accel=accel, rootfs=False, monitor=f'unix:{monitor},server,nowait',
                   modules=[('unix-netd', NETSTACK / 'unix-netd'), ('two-link-check', NETSTACK / 'two-link-check')],
                   arguments=['-netdev', 'user,id=wifi,net=10.0.3.0/24',
@@ -576,9 +620,11 @@ def wifi_only(work, accel):
     step = stepper(guest)
     try:
         step(b'two-link-check: STEP wifi-only')
-        if b'netd: no Ethernet driver; local sockets until link 2 comes' not in guest.output or b'netd: DNS server 10.0.3.3' not in guest.output:
+        if (not silent_first and b'first adapter stopped: PeerClosed' not in guest.output) or b'netd: DNS server 10.0.3.3' not in guest.output:
             raise RuntimeError(f'netd did not start without wired and take DNS from the lease; see {guest.log}')
         print('ok no wired link: the second link carries connections and DNS', flush=True)
+        if silent_first:
+            time.sleep(16)  # Past the primary adapter's former 15-second startup timeout.
         monitor_command(monitor, 'set_link wifi off')
         step(b'two-link-check: STEP wifi-down')
         monitor_command(monitor, 'set_link wifi on')
@@ -2547,7 +2593,7 @@ def main():
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'disk-check': disk_check, 'lwext4-check': lwext4_check, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
-             'two-links': two_links, 'wifi-only': wifi_only, 'wired-no-router': wired_no_router, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-wifi': shell_wifi, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
+             'late-wired': late_wired, 'offline-adapters': offline_adapters, 'two-links': two_links, 'wifi-only': wifi_only, 'silent-wired': lambda w, a: wifi_only(w, a, silent_first=True), 'wired-no-router': wired_no_router, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-wifi': shell_wifi, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
              'seat-restart': seat_restart}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 

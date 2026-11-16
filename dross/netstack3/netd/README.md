@@ -165,3 +165,15 @@ already under way keeps its server. With a resolver grant, `dns-server` is requi
 only when no link uses DHCP or has `dns-server2`. A graph with only `ethernet` behaves
 as before, except that DHCP now asks for DNS servers and uses the lease's when
 `dns-server` is not set.
+
+### Adapter discovery
+
+Network service readiness means local sockets and service endpoints are available; it does not require a NIC,
+a carrier, DHCP or DNS. Both Ethernet channels are observed without waiting for an initial Info message.
+Each valid adapter is attached when it appears; the absent first adapter no longer prevents the second one
+from running. Losing an adapter closes that link's flows while loopback and other links continue.
+The engine's private offline backing device is omitted from interface listings until real hardware appears.
+Malformed initial OETH remains an admission error.
+
+`aarch64/test-virtio.py offline-adapters silent-wired wifi-only two-links late-wired` covers silent channels, an absent
+adapter, late discovery, local IPv4/IPv6 sockets, DNS, and link loss/recovery.

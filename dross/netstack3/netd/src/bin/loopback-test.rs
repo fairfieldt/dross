@@ -39,7 +39,7 @@ fn udp(network: &mut Network, local: Endpoint) -> Result<(), Failure> {
     }
     Ok(())
 }
-fn tcp(network: &mut Network) -> Result<(), Failure> {
+fn tcp(network: &mut Network) -> Result<(dross_rt::protocol::network::TcpStream, dross_rt::protocol::network::TcpStream), Failure> {
     let d = Deadline::from_now(Duration::from_secs(5));
     let mut listener = network.listen_tcp(Endpoint::v4([127, 0, 0, 1], 0), lr::ALL, sr::ALL, 4, d)?;
     let address = listener.info(d)?.local.ok_or(Failure::Check("TCP address"))?;
@@ -51,14 +51,14 @@ fn tcp(network: &mut Network) -> Result<(), Failure> {
         ReadResult::Data(data) => check(data.bytes() == payload, "TCP exact bytes")?,
         ReadResult::Eof => return Err(Failure::Check("TCP premature EOF")),
     }
-    Ok(())
+    Ok((client, server))
 }
 fn one(image: Handle, mode: u8) -> Result<(), Failure> {
     let (driver, nic) = sys::channel_create()?;
     let mut driver = Some(own(driver));
     if mode == 0 {
         drop(driver.take());
-    } else {
+    } else if mode < 3 {
         let bytes: &[u8] = if mode == 1 {
             &[b'O', b'E', b'T', b'H', 1, 0, 1, 0, 2, 0, 0, 0, 0, 2, 220, 5, 0, 0, 0, 0, 0, 0, 0, 0]
         } else { b"OETH\x01\0\x02\0not-an-info" };
@@ -70,8 +70,10 @@ fn one(image: Handle, mode: u8) -> Result<(), Failure> {
     let (network, network_factory) = sys::channel_create()?;
     let mut datagram = Network::new(own(datagram))?;
     let mut network = Network::new(own(network))?;
+    let (second_driver, second_nic) = sys::channel_create()?;
+    let second_driver = own(second_driver);
     let process = bootstrap::spawn(image, "loopback-netd",
-        Builder::default().handle("ethernet", nic).handle("ready", report)
+        Builder::default().handle("ethernet", nic).handle("ethernet2", second_nic).value("dhcp2", "1").handle("ready", report)
             .handle("native/datagram", datagram_factory).handle("native/network", network_factory)
             .value("ip", "192.168.0.206").value("prefix", "24").value("gateway", "192.168.0.1"),
         u64::MAX)?;
@@ -89,7 +91,20 @@ fn one(image: Handle, mode: u8) -> Result<(), Failure> {
         udp(&mut datagram, Endpoint::v4([127, 0, 0, 1], 0))?;
         let mut v6 = [0; 16]; v6[15] = 1;
         udp(&mut datagram, Endpoint::v6(v6, 0, 0))?;
-        tcp(&mut network)?;
+        let (mut held_client, mut held_server) = tcp(&mut network)?;
+        if mode == 4 {
+            let info = [b'O', b'E', b'T', b'H', 1, 0, 1, 0, 2, 0, 0, 0, 0, 2, 220, 5, 0, 0, 0, 0, 0, 0, 0, 0];
+            sys::channel_write(driver.as_ref().unwrap().as_handle().as_raw(), &info, &[])?;
+            dross_rt::thread::sleep(Duration::from_millis(50));
+            udp(&mut datagram, Endpoint::v4([127, 0, 0, 1], 0))?;
+            udp(&mut datagram, Endpoint::v6(v6, 0, 0))?;
+            tcp(&mut network)?;
+            held_client.write(b"after discovery", Deadline::from_now(Duration::from_secs(5)))?;
+            match held_server.read_wait(256, Deadline::from_now(Duration::from_secs(5)))? {
+                ReadResult::Data(data) => check(data.bytes() == b"after discovery", "existing TCP survives discovery")?,
+                _ => return Err(Failure::Check("existing TCP closed on discovery")),
+            }
+        }
         Ok(())
     })();
     drop(network); drop(datagram); drop(ready);
@@ -107,6 +122,7 @@ fn one(image: Handle, mode: u8) -> Result<(), Failure> {
     };
     sys::close(process)?;
     drop(driver);
+    drop(second_driver);
     result?;
     check(code == if mode == 2 { 1 } else { 0 }, "service expected exit and cleanup")?;
     dross_rt::println!("loopback-net-test: mode={mode} PASS child_reaped=1");
@@ -123,7 +139,7 @@ fn main(handle: Handle) -> i32 {
         return 0;
     }
     let image = boot.handle("netd-image").expect("netd module");
-    for mode in 0..3 {
+    for mode in 0..5 {
         if let Err(error) = one(image, mode) {
             dross_rt::println!("loopback-net-test: FAILED mode={mode}: {error:?}");
             return 1;
