@@ -31,6 +31,31 @@ windowd-gpu already imports the scanout (`import_output`, `NativeMapping::alias`
   cleared; `read_frame` then runs as today. `front` stays the CPU path's only source, and is also what a window
   that replaces another shows until its first frame.
 
+## The window server's side (design, 2026-11-15)
+
+windowd-gpu's step runs inside windowd's loop and sees only the Server and the Display; the surfaces and the
+FrameDones are windowd's. So the Display carries what read-in-place needs, switched on by windowd-gpu:
+
+- `Display::read_in_place()`: from then on, a present on a window whose surface is contiguous skips `read_frame`
+  (`Server::present_direct`, which only takes the damage) and records the surface as the window's current one:
+  key (connection, window, generation, index), pointer, bytes, width, height.
+- The present's FrameDone, and a `PresentSurface`'s SurfaceReleased for the surface it replaces, are held with the
+  number of the next frame to be submitted, and go out once windowd-gpu reports that frame done
+  (`Display::frame_done(number)`), so a client never writes a surface the GPU may still read.
+- windowd-gpu, before `server.paint`: imports each current surface (`Renderer::import_surface`); one that fails is
+  given back (`Display::not_in_place(window)`), which reads it whole into `front` and clears the mark. The frame is
+  told which windows draw from which key (`Frame::surface` through `Painter::window`).
+- A surface windowd drops (its window closed, a newer generation taken) is listed as retired; windowd-gpu forgets it
+  (`Renderer::forget_surface`) after the next completed frame. The renderer's alias keeps the memory until then.
+- Everything else that reads `front` (CPU composition after a lost GPU, a window replacing another) first reads every
+  direct window's surface whole into `front` (`Server::materialize`).
+
+## Status
+
+- Renderer: `import_surface`, `forget_surface`, `Frame::surface` (draws bind the surface's own descriptor set; the
+  shader is unchanged). Host test `a_surface_draw_reads_the_surface_in_place`. Branch m2/windowd-zero-copy-impl.
+- Not yet: the Painter hook, the Server's direct presents and `materialize`, the Display side, windowd-gpu's step.
+
 ## Open questions
 
 - Which surface a present names when a client has more than one (`AddSurface`); `PresentShared` reads the oldest.

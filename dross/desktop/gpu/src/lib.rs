@@ -17,6 +17,8 @@ pub use oscar_desktop::server::TOTAL_PIXELS;
 const MAX_WORDS: usize = TOTAL_PIXELS + 1024 * 1024;
 const MAX_DRAWS: usize = 8192;
 const MAX_UPLOAD_RANGES: usize = MAX_DRAWS;
+/// Client surfaces the renderer reads in place at once (desktop/gpu/ZERO-COPY.md): one per window's surface.
+pub const MAX_SURFACES: usize = 64;
 /// A bounded upload allocation, independent of output dimensions. The actual
 /// frame owns these words; no client mapping is aliased into GPU memory.
 fn upload_capacity(words: usize) -> Result<u64> {
@@ -43,6 +45,8 @@ pub enum Progress {
 struct Draw {
     push: [u32; 12],
     clip: Rect,
+    /// 0: the frame's own words; n: the client surface `Frame::surfaces[n - 1]`, read in place.
+    set: u32,
 }
 #[derive(Clone, Copy)]
 struct WindowWords {
@@ -79,6 +83,8 @@ pub struct Frame {
     cache_recording: bool,
     changed: Vec<Range<usize>>,
     full_upload: bool,
+    /// The imported client surfaces this frame's draws read, by the key the renderer imported them under.
+    surfaces: Vec<u64>,
 }
 impl Frame {
     pub fn new(width: u32, height: u32) -> Result<Self> {
@@ -104,6 +110,7 @@ impl Frame {
             cache_recording: true,
             changed: Vec::new(),
             full_upload: false,
+            surfaces: Vec::new(),
         })
     }
     pub fn reset(&mut self) {
@@ -118,7 +125,29 @@ impl Frame {
         self.changed.clear();
         self.full_upload = false;
         self.draws.clear();
+        self.surfaces.clear();
         self.failed = false;
+    }
+    /// Draws a window from a client surface the renderer has imported under `key` (`Renderer::import_surface`),
+    /// `width` x `height` pixels at `x`, `y`, read in place by the GPU: no copy into this frame's words. The surface
+    /// must stay as it is until the frame is done.
+    pub fn surface(&mut self, key: u64, width: u32, height: u32, x: i32, y: i32) {
+        let index = match self.surfaces.iter().position(|&k| k == key) {
+            Some(index) => index,
+            None if self.surfaces.len() < MAX_SURFACES && self.surfaces.try_reserve(1).is_ok() => {
+                self.surfaces.push(key);
+                self.surfaces.len() - 1
+            }
+            None => {
+                self.failed = true;
+                return;
+            }
+        };
+        let before = self.draws.len();
+        self.draw(Rect::new(x, y, width, height), self.bounds(), 0, 1, 0, width);
+        if self.draws.len() > before {
+            self.draws.last_mut().unwrap().set = index as u32 + 1;
+        }
     }
     pub fn check(&self) -> Result<()> {
         ensure!(
@@ -225,6 +254,7 @@ impl Frame {
                 0,
             ],
             clip,
+            set: 0,
         });
     }
 }
@@ -397,6 +427,14 @@ pub struct Renderer {
     /// Output pixels per logical pixel in each direction (integer replication).
     scale: u32,
     upload_state: UploadState,
+    /// Client surfaces imported for reading in place, each with its own descriptor set.
+    surfaces: Vec<ImportedSurface>,
+    surface_pool: vk::DescriptorPool,
+}
+struct ImportedSurface {
+    key: u64,
+    buffer: Buffer,
+    set: vk::DescriptorSet,
 }
 impl Renderer {
     /// library is only a loader location (e.g. MoltenVK for host correctness tests).
@@ -572,6 +610,8 @@ impl Renderer {
             clockwise,
             scale,
             upload_state: UploadState::default(),
+            surfaces: Vec::new(),
+            surface_pool: vk::DescriptorPool::null(),
         };
         r.initialize(pdev, qfi)?;
         Ok(r)
@@ -666,6 +706,26 @@ impl Renderer {
                 && bytes >= pitch as u64 * height as u64 * 4,
             "output mapping too small"
         );
+        let (replacement, align) = unsafe { self.import_host(pointer, bytes, vk::BufferUsageFlags::TRANSFER_DST)? };
+        let old = core::mem::replace(&mut self.readback, replacement);
+        let d = &self.device;
+        unsafe {
+            if !old.imported && !old.mapped.is_null() {
+                d.unmap_memory(old.memory);
+            }
+            d.destroy_buffer(old.handle, None);
+            d.free_memory(old.memory, None);
+        }
+        self.output_pitch = pitch;
+        self.imported_alignment = align;
+        Ok(())
+    }
+    /// A buffer over native Memory mapped at `pointer`, imported as host memory: a granule-aligned alias of the
+    /// mapping, which the buffer keeps. Shared by the scanout (`import_output`) and client surfaces.
+    ///
+    /// # Safety
+    /// As `import_output`: `pointer..pointer+bytes` must be a native Memory mapping during this call.
+    unsafe fn import_host(&self, pointer: *mut u8, bytes: u64, usage: vk::BufferUsageFlags) -> Result<(Buffer, u64)> {
         let mapping = NativeMapping::alias(pointer, bytes)?;
         let pointer = mapping.at as *mut u8;
         let mut props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
@@ -687,7 +747,7 @@ impl Renderer {
             d.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size(bytes)
-                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                    .usage(usage)
                     .sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .push_next(&mut external),
                 None,
@@ -749,17 +809,77 @@ impl Renderer {
             }
             return Err(error);
         }
-        let old = core::mem::replace(&mut self.readback, replacement);
-        unsafe {
-            if !old.imported && !old.mapped.is_null() {
-                d.unmap_memory(old.memory);
-            }
-            d.destroy_buffer(old.handle, None);
-            d.free_memory(old.memory, None);
+        Ok((replacement, align))
+    }
+    /// Imports a client surface to be read in place (desktop/gpu/ZERO-COPY.md) under `key`, which `Frame::surface`
+    /// names. Fails, leaving the window to be copied as before, where the memory can't be imported (not contiguous,
+    /// or not granule-aligned) or `MAX_SURFACES` are imported. A key already imported stays as it is.
+    ///
+    /// # Safety
+    /// `pointer..pointer+bytes` must be a mapping of the surface's native Memory during this call. The renderer then
+    /// holds its own alias, which a frame may read until it is done; `forget_surface` lets it go.
+    pub unsafe fn import_surface(&mut self, key: u64, pointer: *mut u8, bytes: u64) -> Result<()> {
+        ensure!(!self.poisoned && self.external_host, "external host memory unsupported");
+        if self.surfaces.iter().any(|s| s.key == key) {
+            return Ok(());
         }
-        self.output_pitch = pitch;
-        self.imported_alignment = align;
+        ensure!(self.surfaces.len() < MAX_SURFACES, "too many imported surfaces");
+        self.surfaces.try_reserve(1)?;
+        let (buffer, _) = unsafe { self.import_host(pointer, bytes, vk::BufferUsageFlags::STORAGE_BUFFER)? };
+        let d = &self.device;
+        let set = match unsafe {
+            d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(self.surface_pool)
+                    .set_layouts(&[self.descriptor_layout]),
+            )
+        } {
+            Ok(sets) => sets[0],
+            Err(error) => {
+                unsafe { self.destroy_buffer(buffer) };
+                return Err(error.into());
+            }
+        };
+        let info = [vk::DescriptorBufferInfo::default().buffer(buffer.handle).range(buffer.bytes)];
+        unsafe {
+            d.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&info)],
+                &[],
+            );
+        }
+        self.surfaces.push(ImportedSurface { key, buffer, set });
         Ok(())
+    }
+    /// Lets go of an imported surface. Only between frames: one in flight may still read it.
+    pub fn forget_surface(&mut self, key: u64) -> Result<()> {
+        ensure!(!self.in_flight, "a frame is in flight");
+        if let Some(index) = self.surfaces.iter().position(|s| s.key == key) {
+            let surface = self.surfaces.swap_remove(index);
+            unsafe {
+                let _ = self.device.free_descriptor_sets(self.surface_pool, &[surface.set]);
+                self.destroy_buffer(surface.buffer);
+            }
+        }
+        Ok(())
+    }
+    /// Whether a surface is imported under `key`.
+    pub fn has_surface(&self, key: u64) -> bool {
+        self.surfaces.iter().any(|s| s.key == key)
+    }
+    unsafe fn destroy_buffer(&self, buffer: Buffer) {
+        let d = &self.device;
+        unsafe {
+            if !buffer.imported && !buffer.mapped.is_null() {
+                d.unmap_memory(buffer.memory);
+            }
+            d.destroy_buffer(buffer.handle, None);
+            d.free_memory(buffer.memory, None);
+        }
+        drop(buffer.native);
     }
     fn initialize(&mut self, pdev: vk::PhysicalDevice, qfi: u32) -> Result<()> {
         let (output_width, output_height) = self.output_dimensions();
@@ -832,6 +952,18 @@ impl Renderer {
                 &[],
             );
         }
+        let sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(MAX_SURFACES as u32)];
+        self.surface_pool = unsafe {
+            d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+                    .max_sets(MAX_SURFACES as u32)
+                    .pool_sizes(&sizes),
+                None,
+            )?
+        };
         let range = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             .size(48)];
@@ -1191,6 +1323,16 @@ impl Renderer {
             "frame dimensions differ"
         );
         self.ensure_upload(frame.used)?;
+        // Every surface a draw reads is imported, and holds what the draw reads.
+        let mut sets = [vk::DescriptorSet::null(); MAX_SURFACES];
+        for (index, key) in frame.surfaces.iter().enumerate() {
+            let surface = self.surfaces.iter().find(|s| s.key == *key).context("surface not imported")?;
+            sets[index] = surface.set;
+            let needed = frame.draws.iter().filter(|d| d.set == index as u32 + 1).map(|d| {
+                d.push[9] as u64 * d.push[3] as u64 * 4
+            }).max().unwrap_or(0);
+            ensure!(needed <= surface.buffer.bytes, "a draw reads past its surface");
+        }
         let (output_width, output_height) = self.output_dimensions();
         let d = &self.device;
         // SAFETY: recording owns upload words; no preceding submission remains in flight.
@@ -1262,7 +1404,13 @@ impl Renderer {
                     max_depth: 1.,
                 }],
             );
+            let mut bound = 0;
             for draw in &frame.draws {
+                if draw.set != bound {
+                    let set = if draw.set == 0 { self.descriptor } else { sets[draw.set as usize - 1] };
+                    d.cmd_bind_descriptor_sets(self.cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[set], &[]);
+                    bound = draw.set;
+                }
                 let clip = if self.clockwise {
                     Rect::new(self.height as i32 - draw.clip.y - draw.clip.h as i32,
                         draw.clip.x, draw.clip.h, draw.clip.w)
@@ -1400,6 +1548,11 @@ impl Drop for Renderer {
             if let Some(mapping) = self.readback.native.take() {
                 core::mem::forget(mapping);
             }
+            for surface in &mut self.surfaces {
+                if let Some(mapping) = surface.buffer.native.take() {
+                    core::mem::forget(mapping);
+                }
+            }
             // The leaked Vulkan objects may still have driver worker threads.
             // Keep their dynamic library loaded until process exit as well.
             if let Some(entry) = self.entry.take() {
@@ -1435,6 +1588,12 @@ impl Drop for Renderer {
             }
             if self.descriptor_pool != vk::DescriptorPool::null() {
                 d.destroy_descriptor_pool(self.descriptor_pool, None);
+            }
+            for surface in std::mem::take(&mut self.surfaces) {
+                self.destroy_buffer(surface.buffer);
+            }
+            if self.surface_pool != vk::DescriptorPool::null() {
+                d.destroy_descriptor_pool(self.surface_pool, None);
             }
             if self.descriptor_layout != vk::DescriptorSetLayout::null() {
                 d.destroy_descriptor_set_layout(self.descriptor_layout, None);
@@ -1477,9 +1636,17 @@ mod tests {
         replay_words(frame, &frame.words)
     }
     fn replay_words(frame: &Frame, words: &[u32]) -> Canvas {
+        replay_surfaces(frame, words, &[])
+    }
+    /// As `replay_words`, with what each imported surface holds, by key.
+    fn replay_surfaces(frame: &Frame, own: &[u32], surfaces: &[(u64, &[u32])]) -> Canvas {
         let mut out = Canvas::new(frame.width, frame.height).unwrap();
         for draw in &frame.draws {
             let [x, y, _, _, _, _, color, mode, offset, stride, ..] = draw.push;
+            let words = match draw.set {
+                0 => own,
+                n => surfaces.iter().find(|(key, _)| *key == frame.surfaces[n as usize - 1]).unwrap().1,
+            };
             let (x, y) = (x as i32, y as i32);
             for py in draw.clip.y..draw.clip.y + draw.clip.h as i32 {
                 for px in draw.clip.x..draw.clip.x + draw.clip.w as i32 {
@@ -1500,6 +1667,32 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn a_surface_draw_reads_the_surface_in_place() {
+        let mut frame = Frame::new(64, 48).unwrap();
+        frame.fill(Rect::new(0, 0, 64, 48), 0x102030);
+        let surface: Vec<u32> = (0..20 * 10).map(|i| 0x010101 * (i % 200) as u32).collect();
+        frame.surface(7, 20, 10, 5, 6);
+        // Clipped at the frame's edge, reading the same surface.
+        frame.surface(7, 20, 10, 50, 40);
+        frame.check().unwrap();
+        // Nothing of the surface is copied into the frame's own words.
+        assert_eq!(frame.used, 0);
+        assert_eq!(frame.surfaces, [7]);
+        let drawn = replay_surfaces(&frame, &frame.words, &[(7, &surface)]);
+        for (x, y) in [(5, 6), (24, 15), (10, 9)] {
+            assert_eq!(drawn.pixels()[y * 64 + x], surface[(y - 6) * 20 + (x - 5)]);
+        }
+        assert_eq!(drawn.pixels()[47 * 64 + 63], surface[7 * 20 + 13]);
+        assert_eq!(drawn.pixels()[0], 0x102030);
+        // A frame names at most MAX_SURFACES surfaces.
+        frame.reset();
+        for key in 0..=MAX_SURFACES as u64 {
+            frame.surface(key, 1, 1, 0, 0);
+        }
+        assert!(frame.check().is_err());
     }
 
     fn matches_the_cpu(server: &mut Server, what: &str) {
