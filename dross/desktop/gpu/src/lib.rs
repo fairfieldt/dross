@@ -885,6 +885,14 @@ impl Renderer {
         }
         Ok(())
     }
+    /// Whether this device imports host memory, which reading surfaces in place needs.
+    pub fn imports_host_memory(&self) -> bool {
+        self.external_host && !self.poisoned
+    }
+    /// The keys of the surfaces imported now.
+    pub fn surface_keys(&self) -> Vec<u64> {
+        self.surfaces.iter().map(|s| s.key).collect()
+    }
     /// Whether a surface is imported under `key`.
     pub fn has_surface(&self, key: u64) -> bool {
         self.surfaces.iter().any(|s| s.key == key)

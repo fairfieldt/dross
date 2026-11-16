@@ -27,6 +27,7 @@ pub fn run(sizes: &[(u32, u32)], clock: impl Fn() -> u64, mut say: impl FnMut(&s
             let mut client = vec![0u32; width as usize * height as usize];
             // Not dropped: it was never mapped, and has no capability to close.
             let surface = ManuallyDrop::new(Surface {
+                key: 0,
                 window: id,
                 generation: 0,
                 index: 0,
@@ -41,6 +42,7 @@ pub fn run(sizes: &[(u32, u32)], clock: impl Fn() -> u64, mut say: impl FnMut(&s
             let mut display = Display {
                 notify: Handle(0),
                 frames: HeldFrames::default(),
+                in_place: InPlace::default(),
                 present: None,
                 offset: 0,
                 bytes,

@@ -120,6 +120,10 @@ fn main() {
     // Once no GPU comes back, the scene is composed on the CPU into the same scanout, and the desktop stays.
     #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
     let mut cpu_composing = false;
+    // Windows presented through their surfaces are read in place, not copied (desktop/gpu/ZERO-COPY.md): the frame
+    // in flight's number, whose answers wait for it.
+    #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
+    let mut in_place = (false, None::<u64>);
     let code = oscar_desktop_native::windowd::run_with_dimensions_step(b, TOTAL_PIXELS, (logical_width, logical_height), |server, display| {
         #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
         if cpu_composing {
@@ -154,7 +158,34 @@ fn main() {
             output.present_ready()?;
             return Ok(());
         }
+        #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
+        {
+            if !in_place.0 && renderer.imports_host_memory() {
+                display.read_in_place();
+                in_place.0 = true;
+            }
+            if in_place.0 && !renderer.in_flight() {
+                let mut direct = Vec::new();
+                for surface in display.in_place_surfaces().to_vec() {
+                    // SAFETY: windowd keeps the surface mapped while it is current, as it is now.
+                    let imported = renderer.has_surface(surface.key)
+                        || unsafe { renderer.import_surface(surface.key, surface.pointer, surface.bytes) }
+                            .inspect_err(|error| eprintln!("windowd graphics: surface not read in place: {error:#}"))
+                            .is_ok();
+                    if imported {
+                        direct.push((surface.window, surface.key, surface.width, surface.height));
+                    } else {
+                        display.not_in_place(server, surface.window);
+                    }
+                }
+                frame.set_direct(&direct);
+            }
+        }
+        #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
+        let was_in_flight = renderer.in_flight();
+        let mut finished = false;
         let result = turns.run(&mut renderer, &mut frame, server, |pixels| {
+            finished = true;
             if let Some(output) = &mut scanout {
                 output.present_ready()?;
             } else {
@@ -173,6 +204,24 @@ fn main() {
             }
             Ok(())
         });
+        #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
+        if in_place.0 {
+            if !was_in_flight && (finished || renderer.in_flight()) {
+                in_place.1 = Some(display.frame_submitted());
+            }
+            // A lost frame is over too: the old device keeps what it may still read until the process ends.
+            if finished || result.is_err() {
+                if let Some(number) = in_place.1.take() {
+                    display.frame_done(number);
+                }
+            }
+            if finished {
+                let current: Vec<u64> = display.in_place_surfaces().iter().map(|s| s.key).collect();
+                for key in renderer.surface_keys().into_iter().filter(|key| !current.contains(key)) {
+                    let _ = renderer.forget_surface(key);
+                }
+            }
+        }
         #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
         if result.is_err() {
             // The GPU went away, as when its owner restarts (apple-agxd RESTART.md): start again on a new device
@@ -213,6 +262,9 @@ fn main() {
                 }
                 eprintln!("windowd graphics: no GPU; composing on the CPU");
                 cpu_composing = true;
+                // The CPU composes from the windows: each one read in place takes its surface first.
+                display.materialize_all(server);
+                in_place.0 = false;
                 server.damage_everything();
                 return Ok(());
             };

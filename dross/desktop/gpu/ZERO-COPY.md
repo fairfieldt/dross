@@ -58,7 +58,15 @@ FrameDones are windowd's. So the Display carries what read-in-place needs, switc
   windowd-gpu's `Frame` draws an imported surface for a window `set_direct` names (when its size is the window's).
 - Server: `present_direct` (damage only; not for popups or the text panel), `direct_windows`, `materialize`. Test
   `a_direct_present_reads_nothing_until_the_window_is_materialized`.
-- Not yet: the Display side in windowd (held FrameDones, current and retired surfaces), windowd-gpu's step.
+- windowd: `Display::read_in_place`, `in_place_surfaces`, `frame_submitted`/`frame_done`, `not_in_place`,
+  `materialize_all`. Only `PresentSurface` from a window with two surfaces or more is read in place (oscar-quake's
+  WSI): a single surface would never be released. Its FrameDone waits for the next frame; the surface it replaces
+  goes back once the last frame submitted is done. `PresentShared`/`PresentConfigured` read a direct window back
+  first. Surfaces are mapped writable in windowd for the import. Test
+  `answers_for_a_surface_read_in_place_wait_for_the_frames_that_may_read_it`.
+- windowd-gpu: imports current surfaces before painting, hands back those that fail, numbers frames, forgets
+  surfaces no longer current after a completed frame, materializes all before composing on the CPU.
+- Built for hallow (`desktop/gpu/build-m2.py`); not yet run on hardware.
 
 ## Open questions
 

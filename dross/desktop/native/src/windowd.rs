@@ -1,6 +1,6 @@
 use crate::{idle, read};
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sync::Mutex, sys};
 use oscar_desktop::{
     canvas::{Canvas, Rect},
@@ -22,7 +22,10 @@ impl Drop for Pending {
         }
     }
 }
+/// Names each surface for as long as this server runs, for a compositor that imports it (ZERO-COPY.md).
+static NEXT_SURFACE: AtomicU64 = AtomicU64::new(1);
 struct Surface {
+    key: u64,
     window: u32,
     /// Which `Configure` it was made for; the first is 0.
     generation: u32,
@@ -43,7 +46,9 @@ impl Surface {
         // back to ordinary pages, which a GPU can't import. Clients take a surface from the pixels' size up to this.
         let size = (width as u64 * height as u64 * 4).next_multiple_of(16384);
         let memory = sys::mem_create(size, dross_abi::vm::CONTIGUOUS).or_else(|_| sys::mem_create(size, 0))?;
-        let at = match sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ) {
+        // Writable, though this server never writes it: a GPU compositor imports the surface through this mapping
+        // (desktop/gpu/ZERO-COPY.md), and an import takes the mapping's rights.
+        let at = match sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) {
             Ok(at) => at,
             Err(e) => {
                 let _ = sys::close(memory);
@@ -51,6 +56,7 @@ impl Surface {
             }
         };
         let surface = Self {
+            key: NEXT_SURFACE.fetch_add(1, Ordering::Relaxed),
             window,
             generation,
             index,
@@ -849,6 +855,27 @@ fn spawn_thread(work: Box<dyn FnOnce() + Send>) {
     }
 }
 
+/// Stops reading `window`'s surface in place: reads it whole into the window's `front` first, and lets the surface go
+/// back to its client once no frame may read it.
+fn materialize(in_place: &mut InPlace, server: &mut Server, window: u32, out: &mut Vec<Delivery>) {
+    let Some(at) = in_place.current.iter().position(|c| c.window == window) else {
+        return;
+    };
+    let entry = in_place.current.swap_remove(at);
+    server.materialize(window, |start, pixels| read_pointer(entry.pointer, entry.bytes, start, pixels));
+    in_place.release(entry, out);
+}
+/// As `Surface::read`, from a surface's mapping.
+fn read_pointer(pointer: *mut u8, bytes: u64, at: usize, pixels: &mut [u32]) {
+    for (j, pixel) in pixels.iter_mut().enumerate() {
+        let j = at + j;
+        if j as u64 * 4 >= bytes {
+            break;
+        }
+        // SAFETY: inside the surface's mapping, which lasts while it is current; volatile as the client may write it.
+        *pixel = unsafe { (pointer as *const u32).add(j).read_volatile() };
+    }
+}
 /// FrameDones held back for a renderer on its own thread, where nothing else limits how fast presents are read.
 /// A renderer that blocks the main loop on the flip is paced by that, and they go straight out: holding them across
 /// the flip would run the client's frame, the composite and the flip one after another, and miss every other vblank
@@ -912,10 +939,58 @@ fn request_present(present: Option<Handle>, request: &crate::present::Request) {
     );
 }
 
+/// A client surface a GPU compositor reads in place (desktop/gpu/ZERO-COPY.md): the one its window last presented.
+#[derive(Clone, Copy, Debug)]
+pub struct InPlaceSurface {
+    pub window: u32,
+    pub key: u64,
+    pub pointer: *mut u8,
+    pub bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    client: Client,
+    index: u32,
+}
+/// What reading surfaces in place keeps: each direct window's current surface, and the answers that wait for the
+/// frame that read a surface to be done (FrameDone, and a replaced surface's SurfaceReleased).
+#[derive(Default)]
+struct InPlace {
+    on: bool,
+    current: Vec<InPlaceSurface>,
+    /// (frame number, answer): goes out once that frame is done.
+    held: Vec<(u64, Delivery)>,
+    /// The number the next submitted frame gets.
+    next: u64,
+    /// The last frame done; none before the first.
+    done: Option<u64>,
+}
+impl InPlace {
+    /// Holds `answer` until frame `number` is done, or queues it now if that frame is.
+    fn hold(&mut self, number: u64, answer: Delivery, out: &mut Vec<Delivery>) {
+        if self.done.is_some_and(|done| number <= done) {
+            out.push(answer);
+        } else {
+            self.held.push((number, answer));
+        }
+    }
+    /// A window's surface stops being read in place: every frame submitted so far may still read it, so its
+    /// release waits for the last of them.
+    fn release(&mut self, entry: InPlaceSurface, out: &mut Vec<Delivery>) {
+        let answer = Delivery {
+            client: entry.client,
+            packet: Packet::new(0, entry.window, Message::SurfaceReleased { index: entry.index }),
+        };
+        match self.next.checked_sub(1) {
+            Some(last) => self.hold(last, answer, out),
+            None => out.push(answer),
+        }
+    }
+}
 pub struct Display {
     present: Option<Handle>,
     notify: Handle,
     frames: HeldFrames,
+    in_place: InPlace,
     offset: u64,
     bytes: u64,
     at: *mut u32,
@@ -1007,6 +1082,45 @@ impl Display {
     /// Everything read so far is in the scene the renderer just took.
     pub fn scene_taken(&mut self) {
         self.frames.scene_taken();
+    }
+    /// From now on a window presented through its surfaces (`PresentSurface`) is read in place by the compositor
+    /// (desktop/gpu/ZERO-COPY.md): `in_place_surfaces` lists them, and their answers wait for `frame_done`.
+    pub fn read_in_place(&mut self) {
+        self.in_place.on = true;
+    }
+    /// The surfaces read in place now, one per direct window.
+    pub fn in_place_surfaces(&self) -> &[InPlaceSurface] {
+        &self.in_place.current
+    }
+    /// The compositor took a scene: it is frame number N, reading what was presented before. Returns N.
+    pub fn frame_submitted(&mut self) -> u64 {
+        let number = self.in_place.next;
+        self.in_place.next += 1;
+        number
+    }
+    /// Frame `number` is done: what waited for it goes out.
+    pub fn frame_done(&mut self, number: u64) {
+        let p = &mut self.in_place;
+        p.done = Some(p.done.map_or(number, |done| done.max(number)));
+        let (ready, held): (Vec<_>, Vec<_>) = core::mem::take(&mut p.held).into_iter().partition(|(n, _)| *n <= number);
+        p.held = held;
+        self.frames.done.extend(ready.into_iter().map(|(_, answer)| answer));
+    }
+    /// The compositor can't read this window's surface in place (its import failed): the surface is read whole into
+    /// the window, which is then copied as before.
+    pub fn not_in_place(&mut self, server: &mut Server, window: u32) {
+        let mut out = Vec::new();
+        materialize(&mut self.in_place, server, window, &mut out);
+        self.frames.done.extend(out);
+    }
+    /// Reads every direct window's surface whole into it, before something composes from the windows themselves (the
+    /// CPU compositor once the GPU is gone).
+    pub fn materialize_all(&mut self, server: &mut Server) {
+        let windows: Vec<u32> = self.in_place.current.iter().map(|c| c.window).collect();
+        for window in windows {
+            self.not_in_place(server, window);
+        }
+        self.in_place.on = false;
     }
     /// What a renderer on its own thread needs to show its surfaces.
     pub fn flipper(&self) -> Flipper {
@@ -1187,6 +1301,7 @@ fn run_common(
         present: b.handle("present"),
         notify,
         frames: HeldFrames::default(),
+        in_place: InPlace::default(),
         offset,
         bytes: len,
         at: (at + offset) as *mut u32,
@@ -1540,6 +1655,12 @@ fn run_common(
                             let surfaces = &mut connections[i].surfaces;
                             let out = match p.message {
                                 Message::PresentShared { damage } => {
+                                    // A window read in place until now is copied again: its front first takes the
+                                    // surface whole.
+                                    let mut released = Vec::new();
+                                    materialize(&mut display.in_place, &mut server, p.window, &mut released);
+                                    queue(&mut connections, released);
+                                    let surfaces = &mut connections[i].surfaces;
                                     // The oldest, as a newer one waits for the client to take it.
                                     let result = surfaces
                                         .iter()
@@ -1575,9 +1696,59 @@ fn run_common(
                                         None => failed(p.serial, p.window, Fault::Ownership),
                                     }
                                 }
+                                // With two surfaces at least: the current one is the client's again only when
+                                // another replaces it.
+                                Message::PresentSurface { index, damage } if display.in_place.on
+                                    && server.can_present_direct(id, p.window)
+                                    && surfaces.iter().filter(|s| s.window == p.window).count() >= 2 =>
+                                {
+                                    // Read in place by the compositor (desktop/gpu/ZERO-COPY.md): the surface becomes
+                                    // the window's current one, its FrameDone waits for the next frame to be done, and
+                                    // the surface it replaces goes back once no frame may read it. It is the client's
+                                    // again only when another replaces it.
+                                    let oldest = surfaces.iter().filter(|s| s.window == p.window).map(|s| s.generation).min();
+                                    let entry = surfaces
+                                        .iter()
+                                        .find(|s| s.window == p.window && Some(s.generation) == oldest && s.index == index)
+                                        .map(|s| InPlaceSurface {
+                                            window: s.window,
+                                            key: s.key,
+                                            pointer: s.at as *mut u8,
+                                            bytes: s.size,
+                                            width: s.width,
+                                            height: s.height,
+                                            client: id,
+                                            index,
+                                        });
+                                    match entry.ok_or(Fault::Ownership).and_then(|entry| {
+                                        server.present_direct(id, p.window, p.serial, &damage).map(|d| (entry, d))
+                                    }) {
+                                        Ok((entry, d)) => {
+                                            let mut out = Vec::new();
+                                            let place = &mut display.in_place;
+                                            match place.current.iter().position(|c| c.window == entry.window) {
+                                                Some(at) => {
+                                                    let previous = core::mem::replace(&mut place.current[at], entry);
+                                                    if previous.key != entry.key {
+                                                        place.release(previous, &mut out);
+                                                    }
+                                                }
+                                                None => place.current.push(entry),
+                                            }
+                                            let next = place.next;
+                                            place.hold(next, d, &mut out);
+                                            out
+                                        }
+                                        Err(e) => failed(p.serial, p.window, e),
+                                    }
+                                }
                                 Message::PresentSurface { index, damage } => {
                                     // As PresentShared, from that surface of the oldest generation; then, as the copy
                                     // is done, the surface is the client's again.
+                                    let mut released = Vec::new();
+                                    materialize(&mut display.in_place, &mut server, p.window, &mut released);
+                                    queue(&mut connections, released);
+                                    let surfaces = &mut connections[i].surfaces;
                                     let oldest = surfaces.iter().filter(|s| s.window == p.window).map(|s| s.generation).min();
                                     let result = surfaces
                                         .iter()
@@ -1600,6 +1771,11 @@ fn run_common(
                                     }
                                 }
                                 Message::PresentConfigured { generation } => {
+                                    // A new size is copied once, whole; the surface of the old one is let go.
+                                    let mut released = Vec::new();
+                                    materialize(&mut display.in_place, &mut server, p.window, &mut released);
+                                    queue(&mut connections, released);
+                                    let surfaces = &mut connections[i].surfaces;
                                     let result = surfaces
                                         .iter()
                                         .find(|s| {
@@ -1792,6 +1968,13 @@ fn run_common(
                 Err(_) => settings = None,
             }
         }
+        // A surface read in place lasts no longer than its client's surface (its window closed, a new size taken,
+        // the client gone).
+        if !display.in_place.current.is_empty() {
+            display.in_place.current.retain(|c| {
+                connections.iter().any(|conn| conn.id == c.client && conn.surfaces.iter().any(|s| s.key == c.key))
+            });
+        }
         let first = server.is_dirty() && !presented;
         if render(&mut server, &mut display).is_err() {
             dross_rt::println!("windowd: a frame failed; ending");
@@ -1869,6 +2052,7 @@ mod seat_tests {
         let mut display = Display {
             notify: Handle(0),
             frames: HeldFrames::default(),
+            in_place: InPlace::default(),
             present: None,
             offset: 0,
             bytes: (pixels.len() * 4) as u64,
@@ -1895,10 +2079,51 @@ mod seat_tests {
     }
 
     #[test]
+    fn answers_for_a_surface_read_in_place_wait_for_the_frames_that_may_read_it() {
+        let mut pixels = [0u32; 4];
+        let mut display = Display {
+            notify: Handle(0), frames: HeldFrames::default(), in_place: InPlace::default(), present: None,
+            offset: 0, bytes: 16, at: pixels.as_mut_ptr(), stride: 4,
+            format: bootinfo::PixelFormat::Bgr, width: 4, height: 1, scale: 1,
+        };
+        let surface = |index| InPlaceSurface {
+            window: 5, key: 10 + index as u64, pointer: core::ptr::null_mut(), bytes: 0, width: 4, height: 1,
+            client: 2, index,
+        };
+        let answer = |serial| Delivery { client: 2, packet: Packet::new(serial, 5, Message::FrameDone) };
+        let mut out = Vec::new();
+        // No frame has been submitted: nothing can read a replaced surface, so it goes back at once.
+        display.in_place.release(surface(0), &mut out);
+        assert!(matches!(out[0].packet.message, Message::SurfaceReleased { index: 0 }));
+        // A present's FrameDone waits for the next frame to be done.
+        out.clear();
+        let next = display.in_place.next;
+        display.in_place.hold(next, answer(1), &mut out);
+        assert!(out.is_empty());
+        let first = display.frame_submitted();
+        assert_eq!(first, next);
+        // Replacing the surface while that frame is in flight: its release waits for it too.
+        display.in_place.release(surface(1), &mut out);
+        let second = display.frame_submitted();
+        display.in_place.hold(second, answer(2), &mut out);
+        assert!(out.is_empty());
+        display.frame_done(first);
+        let done = core::mem::take(&mut display.frames.done);
+        assert_eq!(done.len(), 2);
+        assert!(done.iter().any(|d| d.packet == Packet::new(1, 5, Message::FrameDone)));
+        assert!(done.iter().any(|d| matches!(d.packet.message, Message::SurfaceReleased { index: 1 })));
+        display.frame_done(second);
+        assert_eq!(core::mem::take(&mut display.frames.done)[0].packet.serial, 2);
+        // An answer for a frame already done goes at once.
+        display.in_place.hold(first, answer(3), &mut out);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
     fn ten_bit_scanout_preserves_channel_order_and_stride_padding() {
         let mut pixels = [0xdead_beef; 4];
         let mut display = Display {
-            notify: Handle(0), frames: HeldFrames::default(), present: None,
+            notify: Handle(0), frames: HeldFrames::default(), in_place: InPlace::default(), present: None,
             offset: 0, bytes: 16, at: pixels.as_mut_ptr(), stride: 4,
             format: bootinfo::PixelFormat::Bgr10, width: 3, height: 1, scale: 1,
         };
@@ -1988,6 +2213,7 @@ mod seat_tests {
     fn a_surface_is_only_read_inside_its_mapping() {
         let client: Vec<u32> = (0..8).collect();
         let surface = core::mem::ManuallyDrop::new(Surface {
+            key: 0,
             window: 1,
             generation: 0,
             index: 0,
