@@ -456,6 +456,11 @@ impl Mount {
     fn ready_soon(&self) -> Result<(), Errno> {
         self.ready(time::now_ns().saturating_add(FIRST_ANSWER_NS))
     }
+    /// Whether the server has answered its first question, waiting no longer than FIRST_ANSWER_NS (EAGAIN). A server
+    /// that answered and later stopped is answered: only what asks it waits.
+    pub fn answered(&self) -> Result<(), Errno> {
+        self.ready_soon()
+    }
 
     /// One request and its reply; one at a time per mount, and never holding the namespace.
     fn rpc(&self, request: Vec<u8>) -> Result<Message, Errno> {
