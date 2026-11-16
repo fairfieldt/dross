@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Validate the exact fixed PMGR dependency closure before exporting its page.
-use bootinfo::apple_pmgr::{BASE, NODES};
+use bootinfo::apple_pmgr::{BASE, GATED, NODES};
 use fdt::{Fdt, node::FdtNode};
 
 fn compatible(node: &FdtNode<'_, '_>, expected: &str) -> bool {
@@ -84,6 +84,38 @@ pub(super) fn validate(fdt: &Fdt<'_>) -> Result<(), &'static str> {
         for (cell, &parent) in parents.chunks_exact(4).zip(expected.parents) {
             if u32::from_be_bytes(cell.try_into().unwrap()) != phandles[parent] {
                 return Err("unexpected power parent");
+            }
+        }
+    }
+    // The domains apple-pmgr powers off: each named once at its offset, never always-on, and powered off after
+    // every device-tree child it has (each of which must be gated too), and never one of NODES.
+    for (i, gated) in GATED.iter().enumerate() {
+        let mut matches = controller
+            .children()
+            .filter(|n| n.property("label").and_then(|p| p.as_str()) == Some(gated.label));
+        let node = matches.next().ok_or("missing gated domain")?;
+        if matches.next().is_some()
+            || !enabled(&node)
+            || !compatible(&node, "apple,pmgr-pwrstate")
+            || node.property("apple,always-on").is_some()
+            || NODES.iter().any(|n| n.offset == gated.offset)
+        {
+            return Err("unexpected gated domain");
+        }
+        let mut regs = node.reg().ok_or("missing gated register")?;
+        let reg = regs.next().ok_or("empty gated register")?;
+        if reg.starting_address as u64 != gated.offset as u64 || reg.size != Some(4) {
+            return Err("unexpected gated register");
+        }
+        if let Some(phandle) = cell(&node, "phandle") {
+            for child in controller.children() {
+                let parents = child.property("power-domains").map(|p| p.value).unwrap_or(&[]);
+                if parents.chunks_exact(4).any(|c| u32::from_be_bytes(c.try_into().unwrap()) == phandle) {
+                    let label = child.property("label").and_then(|p| p.as_str());
+                    if !GATED[..i].iter().any(|g| Some(g.label) == label) {
+                        return Err("gated domain has a child that stays on");
+                    }
+                }
             }
         }
     }
