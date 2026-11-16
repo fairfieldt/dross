@@ -38,6 +38,16 @@ length, 2 reserved zero bytes, 16 address bytes (IPv4 in the first four).
 | 7, set link | name, `u32` up (0 or 1), `u32` MTU or 0 | 0; only ONET 4 links; an MTU other than the link's is EINVAL |
 | 9, DNS server | empty | count (0 or 1), then an address (20): netd's default DNS server, from a lease or the configuration, if it listens on port 53 |
 | 8, DNS for domains | name, server address, `u32` count, then count NUL-terminated domain suffixes (`.`, the root, is every name) | 0; replaces what that link set before; count 0 clears it |
+| 10, wait for change | `u64` state id last seen, 0 for none | the state id now (positive): at once if it differs from the one sent, otherwise when something changes |
+
+Opcode 10 is how a client hears what netd changes by itself: a DHCP lease bound, renewed with other settings or
+lost, a link going up or down, a default route. The state id is a digest of the links (opcode 1's fields), their
+addresses (opcode 2's) and each external link's default route; it is not a counter, and only equality means anything.
+netd compares it at the end of each service pass and before it sleeps, so it answers a waiting request in the pass
+that made the change, and sets no timer of its own. A channel holds one waiting request; anything else sent on it
+ends the wait, which is answered first, with the id it was sent. Closing the channel ends it too. A client keeps one
+channel for opcode 10 alone: the request may wait for hours, and other requests on that channel would have to wait
+behind it.
 
 Index 1 is loopback and 2 the first external link, as unixd's dumps already say, 3 the second external link, and
 ONET 4 links 4 to 7.
@@ -63,6 +73,12 @@ What unixd answers, from ONET 5:
 - RTM_GETROUTE dumps: the routes ONET 5 added. RTM_GETRULE, RTM_NEWRULE: EOPNOTSUPP.
 - Binding to RTNLGRP_LINK, RTNLGRP_IPV4_IFADDR or RTNLGRP_IPV4_ROUTE succeeds; change notices for what the socket's
   own process changed are sent to it, which is what tailscaled's monitor waits for.
+- What netd changes by itself is announced too. While any socket listens to a link, address or route group, unixd
+  keeps one opcode 10 out on a channel of its own; when netd answers it lists links and addresses again and sends
+  RTM_NEWLINK or RTM_DELLINK, RTM_NEWADDR or RTM_DELADDR, and RTM_NEWROUTE or RTM_DELROUTE (the default route and
+  the prefix route dumps show) for what differs on lo, eth0 and eth1; links added at run time are announced as they
+  are changed through unixd. tailscaled started before a DHCP lease hears of it this way and brings itself up. When
+  the last such socket closes or leaves its groups, unixd closes the channel.
 
 `/dev/net/tun`: open, then TUNSETIFF with IFF_TUN and IFF_NO_PI makes the ONET 4 link of that name (MTU 1280 until
 RTM_NEWLINK or SIOCSIFMTU sets another); read returns one IP packet, write sends one. TUNGETIFF reports it.

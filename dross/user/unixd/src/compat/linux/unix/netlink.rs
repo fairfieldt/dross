@@ -1,6 +1,6 @@
 //! rtnetlink over netd's links (links.rs): dumps of links, addresses and routes, and root's changes to the links added at
-//! run time (TUN devices) as netd/LINKS.md describes. Changes made here are announced to sockets bound to their groups;
-//! what netd changes by itself (DHCP) isn't.
+//! run time (TUN devices) as netd/LINKS.md describes. Changes made here are announced to sockets bound to their groups,
+//! and so is what netd changes by itself (a DHCP lease, a link going up or down), which `watch` waits for.
 use super::links::{
     self, ARPHRD_NONE, Address, Assigned, Backend, EOPNOTSUPP, ENODEV, ESRCH, IFF_UP, Link, MTU_RANGE, Netd, Route,
 };
@@ -120,6 +120,183 @@ pub fn announce(group: u32, message: &[u8]) {
     }
 }
 
+impl Drop for Netlink {
+    fn drop(&mut self) {
+        // Gone from the listeners already (they hold it weakly): the watcher looks again, and ends if it was the last.
+        if self.groups.load(Ordering::Relaxed) & WATCHED != 0 {
+            poke_watcher();
+        }
+    }
+}
+
+/// The groups whose notices `watch` makes: links, IPv4 and IPv6 addresses and routes.
+const WATCHED: u32 = 1 << (RTNLGRP_LINK - 1)
+    | 1 << (RTNLGRP_IPV4_IFADDR - 1)
+    | 1 << (RTNLGRP_IPV4_ROUTE - 1)
+    | 1 << (RTNLGRP_IPV6_IFADDR - 1)
+    | 1 << (RTNLGRP_IPV6_ROUTE - 1);
+
+/// Whether any socket listens to a group `watch` serves.
+fn watched() -> bool {
+    LISTENERS.lock().iter().filter_map(Weak::upgrade).any(|n| n.groups.load(Ordering::Relaxed) & WATCHED != 0)
+}
+
+/// The watcher of netd's own changes: whether it runs, and its event queue, for a poke.
+struct Watcher {
+    running: bool,
+    queue: Option<dross_rt::Handle>,
+}
+static WATCHER: Mutex<Watcher> = Mutex::new(Watcher { running: false, queue: None });
+/// The watcher's event keys: a poke (a listener left), and its ONET 5 channel.
+const POKE: u64 = 1;
+const REPLY: u64 = 2;
+
+fn poke_watcher() {
+    if let Some(queue) = WATCHER.lock().queue {
+        let _ = dross_rt::sys::event_post(queue, POKE, 0);
+    }
+}
+
+/// What netd has that a listener hears about from `watch`: the external links (lo, eth0, eth1; links added at run time
+/// are announced as they are changed here), their addresses, and the system routes dumps show.
+#[derive(Default)]
+struct Seen {
+    links: Vec<Link>,
+    addresses: Vec<Assigned>,
+    routes: Vec<Route>,
+}
+fn seen() -> Option<Seen> {
+    let links: Vec<Link> = Netd.links().ok()?.into_iter().filter(|l| l.index <= 3).collect();
+    let addresses = Netd.addresses().ok()?.into_iter().filter(|a| a.index <= 3).collect();
+    Some(Seen { links, addresses, routes: Netd.system_routes() })
+}
+/// Notices for what is different in `after`, as Linux sends them when its own state changes.
+fn announce_changes(before: &Seen, after: &Seen) {
+    for link in &after.links {
+        if before.links.iter().find(|l| l.index == link.index) != Some(link) {
+            announce(RTNLGRP_LINK, &message(RTM_NEWLINK, 0, 0, 0, &link_body(link)));
+        }
+    }
+    for link in before.links.iter().filter(|l| !after.links.iter().any(|a| a.index == l.index)) {
+        link_removed(link);
+    }
+    let group = |family: u8| if family == 4 { RTNLGRP_IPV4_IFADDR } else { RTNLGRP_IPV6_IFADDR };
+    for gone in before.addresses.iter().filter(|a| !after.addresses.contains(a)) {
+        announce(group(gone.address.family), &message(RTM_DELADDR, 0, 0, 0, &address_body(gone, &before.links)));
+    }
+    for new in after.addresses.iter().filter(|a| !before.addresses.contains(a)) {
+        announce(group(new.address.family), &message(RTM_NEWADDR, 0, 0, 0, &address_body(new, &after.links)));
+    }
+    let group = |family: u8| if family == 4 { RTNLGRP_IPV4_ROUTE } else { RTNLGRP_IPV6_ROUTE };
+    for gone in before.routes.iter().filter(|r| !after.routes.contains(r)) {
+        announce(group(gone.destination.family), &message(RTM_DELROUTE, 0, 0, 0, &route_body(gone)));
+    }
+    for new in after.routes.iter().filter(|r| !before.routes.contains(r)) {
+        announce(group(new.destination.family), &message(RTM_NEWROUTE, 0, 0, 0, &route_body(new)));
+    }
+}
+
+/// Starts the watcher of netd's own changes if it isn't running. While any socket listens to a group it serves, it
+/// keeps one ONET 5 opcode 10 out on its own channel (the shared configuration channel takes one request at a time,
+/// and this one may wait for hours), and when netd answers it announces what changed. Nothing runs on a timer: a
+/// laptop sleeps through it. What netd has now is noted before the caller goes on, so a change after a program
+/// subscribes and before the watcher asks is announced too.
+fn watch() {
+    {
+        let mut watcher = WATCHER.lock();
+        if watcher.running {
+            return;
+        }
+        watcher.running = true;
+    }
+    let Some(before) = seen() else {
+        WATCHER.lock().running = false;
+        return;
+    };
+    match dross_rt::thread::spawn(u64::MAX, move || watcher(before)) {
+        Ok(thread) => {
+            let _ = dross_rt::sys::close(thread);
+        }
+        Err(_) => WATCHER.lock().running = false,
+    }
+}
+fn watcher(mut before: Seen) {
+    use dross_abi::event::{Event, PEER_CLOSED, READABLE};
+    use dross_rt::sys;
+    let started = (|| {
+        let queue = sys::event_queue_create(4).ok()?;
+        let Some(endpoint) = super::net::open(5, &[]).ok() else {
+            let _ = sys::close(queue);
+            return None;
+        };
+        let Some(subscription) = endpoint.handle().ok().and_then(|h| sys::object_subscribe(queue, h, READABLE | PEER_CLOSED, REPLY).ok()) else {
+            let _ = sys::close(queue);
+            return None;
+        };
+        Some((queue, endpoint, subscription))
+    })();
+    let Some((queue, endpoint, subscription)) = started else {
+        WATCHER.lock().running = false;
+        return;
+    };
+    WATCHER.lock().queue = Some(queue);
+    let mut seen_id = 0u64;
+    let mut events = [Event::default(); 4];
+    let mut rearm: Vec<u64> = Vec::new();
+    let mut bytes = [0u8; 64];
+    'requests: loop {
+        let mut request = 10u32.to_le_bytes().to_vec();
+        request.extend_from_slice(&seen_id.to_le_bytes());
+        if endpoint.write(crate::ipc::Message::new(request, Vec::new())).is_err() {
+            break;
+        }
+        // The answer, or a poke to look at the listeners again.
+        let answer = loop {
+            match endpoint.handle().map(|h| sys::channel_read(h, &mut bytes, &mut [], 0)) {
+                Ok(Ok((n, _))) if n >= 8 => break i64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                Ok(Ok(_)) => break 'requests,
+                Ok(Err(dross_abi::Error::ShouldWait | dross_abi::Error::TimedOut)) => {}
+                _ => break 'requests,
+            }
+            {
+                // Under the watcher's lock, so a listener that comes now finds it either running or stopped.
+                let mut watcher = WATCHER.lock();
+                if !watched() {
+                    watcher.running = false;
+                    watcher.queue = None;
+                    drop(watcher);
+                    let _ = sys::close(queue);
+                    // Closing the channel ends netd's wait.
+                    return;
+                }
+            }
+            match sys::event_wait(queue, &rearm, &mut events, dross_rt::FOREVER) {
+                Ok(count) => {
+                    rearm.clear();
+                    if events[..count].iter().any(|e| e.subscription == subscription) {
+                        rearm.push(subscription);
+                    }
+                }
+                Err(_) => break 'requests,
+            }
+        };
+        if answer <= 0 {
+            break;
+        }
+        seen_id = answer as u64;
+        if let Some(after) = seen() {
+            announce_changes(&before, &after);
+            before = after;
+        }
+    }
+    {
+        let mut watcher = WATCHER.lock();
+        watcher.running = false;
+        watcher.queue = None;
+    }
+    let _ = sys::close(queue);
+}
+
 /// Announces a link's present state, by its index.
 pub fn link_changed(backend: &dyn Backend, index: u32) {
     if let Some(link) = backend.links().ok().and_then(|links| links.into_iter().find(|l| l.index == index)) {
@@ -136,6 +313,11 @@ impl Netlink {
         let before = self.groups.swap(groups, Ordering::Relaxed);
         if before == 0 && groups != 0 {
             LISTENERS.lock().push(Arc::downgrade(self));
+        }
+        if groups & WATCHED != 0 {
+            watch();
+        } else if before & WATCHED != 0 {
+            poke_watcher();
         }
     }
     pub fn poll(&self, me: &Arc<dyn sched::Waiter>, events: u16) -> u16 {

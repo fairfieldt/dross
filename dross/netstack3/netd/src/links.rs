@@ -1,6 +1,6 @@
 //! Links added at run time and their configuration, for unixd's /dev/net/tun and rtnetlink (LINKS.md): ONET 4
 //! channels are raw-IP links that speak OIPL with unixd as the driver; ONET 5 channels change addresses, routes and
-//! DNS domains, and list what there is.
+//! DNS domains, list what there is, and wait for what netd changes by itself (opcode 10).
 use crate::service::Daemon;
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use dross_rt::{
@@ -51,6 +51,8 @@ pub struct Tun {
 pub struct Config {
     endpoint: OwnedHandle,
     wait: Option<crate::wait::Registration>,
+    /// An opcode 10 waiting for a change: the state it has seen (`state_id`).
+    waiting: Option<u64>,
 }
 #[derive(Default)]
 pub struct Links {
@@ -171,7 +173,7 @@ pub fn admit_config(d: &mut Daemon, mut m: Message0) -> Result<(), Error> {
     if d.links.configs.len() >= MAX_CONFIGS || d.links.configs.try_reserve(1).is_err() {
         return Ok(());
     }
-    d.links.configs.push(Config { endpoint, wait: None });
+    d.links.configs.push(Config { endpoint, wait: None, waiting: None });
     Ok(())
 }
 
@@ -300,7 +302,34 @@ pub fn service(d: &mut Daemon) -> bool {
         for _ in 0..8 {
             match owned::receive(d.links.configs[c].endpoint.as_handle(), Deadline::IMMEDIATE) {
                 Ok(m) => {
-                    let reply = handle(d, m.bytes());
+                    // Anything sent while an opcode 10 waits ends the wait, which is answered first, unchanged.
+                    if let Some(seen) = d.links.configs[c].waiting.take() {
+                        if sys::channel_write(d.links.configs[c].endpoint.as_handle().as_raw(), &reply(seen as i64, &[]), &[]).is_err() {
+                            keep = false;
+                            break;
+                        }
+                    }
+                    let bytes = m.bytes();
+                    if bytes.get(..4) == Some(&10u32.to_le_bytes()[..]) {
+                        let Some(seen) = bytes.get(4..12).map(|b| u64::from_le_bytes(b.try_into().unwrap())) else {
+                            if sys::channel_write(d.links.configs[c].endpoint.as_handle().as_raw(), &reply(-EINVAL, &[]), &[]).is_err() {
+                                keep = false;
+                                break;
+                            }
+                            continue;
+                        };
+                        let now = state_id(d);
+                        if now == seen {
+                            d.links.configs[c].waiting = Some(seen);
+                            continue;
+                        }
+                        if sys::channel_write(d.links.configs[c].endpoint.as_handle().as_raw(), &reply(now as i64, &[]), &[]).is_err() {
+                            keep = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    let reply = handle(d, bytes);
                     if sys::channel_write(d.links.configs[c].endpoint.as_handle().as_raw(), &reply, &[]).is_err() {
                         keep = false;
                         break;
@@ -319,7 +348,54 @@ pub fn service(d: &mut Daemon) -> bool {
             d.links.configs.remove(c);
         }
     }
+    answer_waiters(d);
     more
+}
+
+/// What opcode 10 compares: links, their addresses and the default routes, as one number (FNV-1a, nonzero, 63 bits so
+/// that it fits a reply's i64). Changes that netd makes itself, DHCP and links going up or down among them, change it.
+fn state_id(d: &Daemon) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut add = |bytes: &[u8]| {
+        for &b in bytes {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for info in d.engine.links_info() {
+        add(&info.index.to_le_bytes());
+        add(&[u8::from(info.up), u8::from(info.raw)]);
+        add(&info.mtu.to_le_bytes());
+        add(&info.mac);
+        for a in &info.addresses {
+            add(&address_bytes(*a));
+        }
+        add(&[0xff]);
+    }
+    for t in &d.links.tuns {
+        add(&[4 + t.slot as u8, u8::from(t.admin)]);
+    }
+    for k in 0..d.engine.links() {
+        if let Some(interface) = d.engine.interface_on(k) {
+            add(&interface.gateway.unwrap_or([0; 4]));
+        }
+    }
+    (hash & i64::MAX as u64).max(1)
+}
+
+/// Answers every opcode 10 whose state has changed. Runs at the end of each service pass and before netd waits, so a
+/// change is never left unsaid while netd sleeps; with no waiter it costs nothing.
+pub fn answer_waiters(d: &mut Daemon) {
+    if d.links.configs.iter().all(|c| c.waiting.is_none()) {
+        return;
+    }
+    let now = state_id(d);
+    d.links.configs.retain_mut(|c| match c.waiting {
+        Some(seen) if seen != now => {
+            c.waiting = None;
+            sys::channel_write(c.endpoint.as_handle().as_raw(), &reply(now as i64, &[]), &[]).is_ok()
+        }
+        _ => true,
+    });
 }
 
 fn reply(code: i64, body: &[u8]) -> Vec<u8> {
@@ -485,6 +561,7 @@ fn handle(d: &mut Daemon, request: &[u8]) -> Vec<u8> {
 /// Registrations for the links' and configuration channels' events, as the service waits.
 pub fn wait(d: &mut Daemon, queue: Handle, delivered: &[u64], rearm: &mut Vec<u64>) -> Result<(), Error> {
     use dross_abi::event::{PEER_CLOSED, READABLE, WRITABLE};
+    answer_waiters(d);
     for t in &mut d.links.tuns {
         let signals = READABLE | PEER_CLOSED | if t.tx.is_empty() { 0 } else { WRITABLE };
         crate::wait::Registration::update(&mut t.wait, queue, t.channel.as_handle(), signals, delivered, rearm)?;
