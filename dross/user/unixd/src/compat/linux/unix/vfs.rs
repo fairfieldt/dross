@@ -1682,6 +1682,21 @@ pub fn rename(p: &Process, old: &str, new: &str) -> R {
 }
 /// Takes a name on `mount` and what is below it on the same mount out of the tree, for a listing of its directory to
 /// bring back: for when the tree may no longer say what the server holds there.
+/// A run of the file server behind `mount` went without handing over (fsd's RESET): its last writes and namespace
+/// changes since its last commit may be gone, so no name it served is known any more. Every name of the mount but its
+/// root leaves the tree, and the root is listed again from the new run. Kept, a name the dead run had renamed a file
+/// to would still resolve, to the inode the file now has under its old name, and renaming it there again would look
+/// done and send nothing (test-restart-vm.py `rename`).
+pub fn forget_mount(mount: &super::mount::Mount) {
+    let ours = |node: &Node| node.remote.as_ref().is_some_and(|r| core::ptr::eq(Arc::as_ptr(&r.mount), mount));
+    let mut tree = TREE.lock();
+    tree.nodes.retain(|_, node| !ours(node) || node.mount_root());
+    for node in tree.nodes.values().filter(|n| ours(n)) {
+        if let Some(r) = &node.remote {
+            r.listed.store(false, Ordering::Release);
+        }
+    }
+}
 fn forget_name(tree: &mut Tree, name: &str, mount: &Arc<super::mount::Mount>) {
     let below = alloc::format!("{name}/");
     let ours = |node: &Node| node.remote.as_ref().is_some_and(|r| Arc::ptr_eq(&r.mount, mount));

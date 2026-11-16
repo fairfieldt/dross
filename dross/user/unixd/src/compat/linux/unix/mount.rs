@@ -6,6 +6,12 @@
 //! before crashed) writes RESET on the mount channel first: what was kept from the old run is dropped, and BARRIER
 //! tells whether the request outstanding then was answered or lost with the run that read it (EIO). An open file or a
 //! mapping from a run that has gone answers ESTALE.
+//!
+//! Changes the dead run answered but hadn't committed may be gone, as at a power cut, but the programs that made them
+//! are still running and must hear of it, as fsync tells of a failed write-back: each process with such a change gets
+//! EIO from its next sync on the mount, and a sync whose answer comes from a run after a RESET it waited across gets EIO
+//! too (`Changed`). Otherwise a sync answered by the next run, which has nothing of the dead run's to write, would say
+//! all was on the disk (#2121: renamed records lost, test-restart-vm.py `phone`).
 use super::*;
 use crate::{
     ipc::{ChannelEnd, Message},
@@ -36,6 +42,8 @@ pub struct Mount {
     served: core::sync::atomic::AtomicBool,
     /// BARRIER's numbers, never repeated on this mount.
     barriers: AtomicU64,
+    /// Changes not yet synced, and who made them (`Changed`); shared with the mount's open files.
+    changed: Arc<Mutex<Changed>>,
 }
 /// fsd's RESET (user/fsd/src/restart.rs), first on the mount channel from a run that started without the last one's
 /// handoff, and BARRIER's answer: `i64` marker (a reply's status is never positive), `u64`.
@@ -67,6 +75,66 @@ fn status(reply: Message) -> Result<Message, Errno> {
 /// while it waits (`rpc` reads the reply uninterruptibly). Anything looking at the mount point, as `ls /` does, gets
 /// EAGAIN until then.
 const FIRST_ANSWER_NS: u64 = 50_000_000;
+/// What the mount's current run of fsd has answered as changed and not yet synced, and who changed it, so a RESET can
+/// tell each of those processes that their changes may be lost. fsd's sync is of the whole filesystem, so a sync covers
+/// every change answered before it was asked.
+#[derive(Default)]
+struct Changed {
+    /// Changes answered, numbered on this mount from 1.
+    count: u64,
+    /// The changes the last successful sync covered.
+    synced: u64,
+    /// Each process's last change, while it isn't covered by a sync.
+    by: alloc::collections::BTreeMap<u32, u64>,
+    /// Processes whose unsynced changes a dead run took with it: their next sync fails with EIO.
+    lost: alloc::collections::BTreeSet<u32>,
+    /// RESETs settled on this mount, so a sync can tell that its answer came from a later run than the one asked.
+    runs: u64,
+}
+impl Changed {
+    fn caller() -> Option<u32> {
+        crate::sched::try_current().and_then(|t| t.process.as_ref().map(|p| p.pid()))
+    }
+    /// A change the current run answered, made by process `pid` (None: not a Unix process's).
+    fn changed(&mut self, pid: Option<u32>) {
+        self.count += 1;
+        if let Some(pid) = pid {
+            self.by.insert(pid, self.count);
+        }
+    }
+    /// What a sync asked now must cover: (changes so far, runs so far).
+    fn asking(&self) -> (u64, u64) {
+        (self.count, self.runs)
+    }
+    /// A sync asked at `asked` succeeded. EIO if a RESET came between asking and the answer (the answer is the next
+    /// run's, which had nothing of the dead one's to write) or the caller's changes went with a run.
+    fn synced(&mut self, asked: (u64, u64), caller: Option<u32>) -> Result<(), Errno> {
+        if self.runs != asked.1 {
+            if let Some(pid) = caller {
+                self.lost.remove(&pid);
+            }
+            return Err(EIO);
+        }
+        self.synced = self.synced.max(asked.0);
+        let synced = self.synced;
+        self.by.retain(|_, last| *last > synced);
+        if caller.is_some_and(|pid| self.lost.remove(&pid)) {
+            return Err(EIO);
+        }
+        Ok(())
+    }
+    /// A run went without handing over: whoever had a change it hadn't synced may have lost it.
+    fn reset(&mut self) {
+        let synced = self.synced;
+        for (pid, last) in core::mem::take(&mut self.by) {
+            if last > synced {
+                self.lost.insert(pid);
+            }
+        }
+        self.synced = self.count;
+        self.runs += 1;
+    }
+}
 /// Goes up after anything that may have changed a file's bytes: its inode's count (some share one), or for a change
 /// that doesn't say which, all of them.
 struct Contents {
@@ -131,6 +199,7 @@ pub struct OpenFile {
     endpoint: Arc<ChannelEnd>,
     busy: WaitCell<bool>,
     changes: Arc<AtomicU64>,
+    changed: Arc<Mutex<Changed>>,
     contents: Arc<Contents>,
     /// Known from the first `info`, which opening asks.
     inode: AtomicU64,
@@ -171,6 +240,9 @@ impl OpenFile {
         let reply = rpc(&self.endpoint, &self.busy, request, Vec::new());
         if reply.as_ref().err() == Some(&ESTALE) {
             self.contents.suspect.store(true, Ordering::Release);
+        }
+        if change && reply.is_ok() {
+            self.changed.lock().changed(Changed::caller());
         }
         if change {
             self.changes.fetch_add(1, Ordering::Release);
@@ -327,7 +399,9 @@ impl OpenFile {
         self.rpc(r).map(|_| ())
     }
     pub fn sync(&self) -> Result<(), Errno> {
-        self.rpc(7u32.to_le_bytes().to_vec()).map(|_| ())
+        let asked = self.changed.lock().asking();
+        self.rpc(7u32.to_le_bytes().to_vec())?;
+        self.changed.lock().synced(asked, Changed::caller())
     }
     /// This file's memory, of at least `need` bytes. Reading a large file takes as long as the disk does, so the reply
     /// comes on a channel of its own, which stays open as long as anything uses the memory.
@@ -381,6 +455,7 @@ impl OpenFile {
                     endpoint,
                     busy: WaitCell::new(false),
                     changes: self.changes.clone(),
+                    changed: self.changed.clone(),
                     contents: self.contents.clone(),
                     inode: AtomicU64::new(0),
                     ahead: Mutex::new(ReadAhead::default()),
@@ -455,6 +530,7 @@ impl Mount {
             mapped_writable: Mutex::new(alloc::collections::BTreeSet::new()),
             served: core::sync::atomic::AtomicBool::new(false),
             barriers: AtomicU64::new(1),
+            changed: Arc::new(Mutex::new(Changed::default())),
         });
         // Asked now, whether it writes, so the answer is waiting by the time anything looks. Unasked, requests report
         // the channel's error as they always have.
@@ -524,6 +600,7 @@ impl Mount {
         let mut answer = None;
         'run: loop {
             crate::println!("vfs: device {}: fsd run {} started without the last one's handoff; dropping what it served", self.device, generation >> 32);
+            self.changed.lock().reset();
             self.forget();
             let nonce = self.barriers.fetch_add(1, Ordering::Relaxed);
             let mut request = BARRIER_OP.to_le_bytes().to_vec();
@@ -543,14 +620,16 @@ impl Mount {
             }
         }
     }
-    /// What was kept from a run of fsd that has gone: counts move on, views go, the native count is asked for again
-    /// (the dead run's page stays mapped and counts no more).
+    /// What was kept from a run of fsd that has gone: counts move on, views and names go, the native count is asked
+    /// for again (the dead run's page stays mapped and counts no more).
     fn forget(&self) {
         self.changes.fetch_add(1, Ordering::Release);
         self.removals.fetch_add(1, Ordering::Release);
         self.contents.changed(0);
         self.asked_native.store(false, Ordering::Release);
         self.views.lock().clear();
+        // And every name: the dead run's last changes may not have reached the disk (vfs `forget_mount`).
+        super::vfs::forget_mount(self);
     }
     /// After a file's channel was found closed: one question on the mount, which finds a RESET if there is one.
     fn check_run(&self) {
@@ -576,6 +655,9 @@ impl Mount {
         let removal = matches!(request.get(..4), Some([6 | 7, 0, 0, 0]));
         self.ready_soon()?;
         let reply = self.call(request, Vec::new());
+        if change && reply.is_ok() {
+            self.changed.lock().changed(Changed::caller());
+        }
         if change {
             self.changes.fetch_add(1, Ordering::Release);
         }
@@ -625,6 +707,7 @@ impl Mount {
             endpoint,
             busy: WaitCell::new(false),
             changes: self.changes.clone(),
+            changed: self.changed.clone(),
             contents: self.contents.clone(),
             inode: AtomicU64::new(0),
             ahead: Mutex::new(ReadAhead::default()),
@@ -830,11 +913,15 @@ impl Mount {
                 return Ok(());
             }
             let (endpoint, server) = ChannelEnd::try_pair().map_err(|_| 12)?;
+            let asked = self.changed.lock().asking();
             match self.call(21u32.to_le_bytes().to_vec(), alloc::vec![Entry::new(Object::Channel(server))]) {
                 // As SYNC did, through rpc.
                 Ok(_) => self.changes.fetch_add(1, Ordering::Release),
                 // An fsd from before this request: the sync holds up the mount.
-                Err(22) => return self.rpc(9u32.to_le_bytes().to_vec()).map(|_| ()),
+                Err(22) => {
+                    self.rpc(9u32.to_le_bytes().to_vec())?;
+                    return self.changed.lock().synced(asked, Changed::caller());
+                }
                 Err(e) => return Err(e),
             };
             let reply = endpoint
@@ -845,7 +932,10 @@ impl Mount {
                 .get(..8)
                 .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
                 .ok_or(5)?;
-            if status < 0 { Err(-status) } else { Ok(()) }
+            if status < 0 {
+                return Err(-status);
+            }
+            self.changed.lock().synced(asked, Changed::caller())
         })
     }
     /// Asks the server to finish and mark its disk clean, by `deadline` (TSC). It serves nothing afterwards.
@@ -990,5 +1080,65 @@ impl Mount {
                 memory_reply(reply)
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_reset_reports_each_process_unsynced_changes_once_at_its_next_sync() {
+        let (writer, logger, reader) = (Some(10), Some(11), Some(12));
+        let mut c = Changed::default();
+        // The writer's changes are synced; the logger's last one isn't.
+        c.changed(writer);
+        c.changed(logger);
+        let asked = c.asking();
+        assert_eq!(c.synced(asked, writer), Ok(()));
+        c.changed(logger);
+        c.changed(writer);
+        // A run dies: both had unsynced changes (the writer's last rename, the logger's last write).
+        c.reset();
+        // Each learns at its next sync, once, even a sync asked and answered wholly on the next run.
+        let asked = c.asking();
+        assert_eq!(c.synced(asked, writer), Err(EIO));
+        let asked = c.asking();
+        assert_eq!(c.synced(asked, writer), Ok(()));
+        let asked = c.asking();
+        assert_eq!(c.synced(asked, logger), Err(EIO));
+        // A process that changed nothing, or whose changes were synced, hears nothing.
+        let asked = c.asking();
+        assert_eq!(c.synced(asked, reader), Ok(()));
+        let asked = c.asking();
+        assert_eq!(c.synced(asked, logger), Ok(()));
+    }
+    #[test]
+    fn a_sync_answered_after_a_reset_it_waited_across_fails() {
+        let mut c = Changed::default();
+        // Nothing changed at all: still, the answer is the next run's, which says nothing of the run that was asked.
+        let asked = c.asking();
+        c.reset();
+        assert_eq!(c.synced(asked, Some(1)), Err(EIO));
+        let asked = c.asking();
+        assert_eq!(c.synced(asked, Some(1)), Ok(()));
+    }
+    #[test]
+    fn synced_changes_are_not_reported_and_later_ones_are() {
+        let mut c = Changed::default();
+        c.changed(Some(5));
+        let asked = c.asking();
+        // A change after the sync was asked isn't covered by it.
+        c.changed(Some(5));
+        assert_eq!(c.synced(asked, Some(5)), Ok(()));
+        c.reset();
+        let asked = c.asking();
+        assert_eq!(c.synced(asked, Some(5)), Err(EIO));
+        // Covered by a sync before the reset: nothing to report.
+        c.changed(Some(6));
+        let asked = c.asking();
+        assert_eq!(c.synced(asked, Some(6)), Ok(()));
+        c.reset();
+        let asked = c.asking();
+        assert_eq!(c.synced(asked, Some(6)), Ok(()));
     }
 }

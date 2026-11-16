@@ -3,10 +3,13 @@
  *
  *   writer DIR N   writes DIR/w-1 .. DIR/w-N (64 KiB each, a pattern of its number) through one open file at a time,
  *                  syncing each; a call that fails (ESTALE: fsd's run went, EIO: a request went with it) is retried on
- *                  a new open, up to 50 times. "acked I" once w-I's fsync returned 0.
+ *                  a new open, up to 50 times. "acked I" once w-I's fsync, its rename and its directory's fsync
+ *                  all returned 0: only then is the name on the disk (a crash between the rename and the directory's
+ *                  fsync may undo the rename, and the fsync then fails, as fsync must).
  *   mapper FILE N  maps FILE (1 MiB, shared) and fills it with round R's pattern for R = 1..N, msync each round, and
  *                  reads it back through a new descriptor. An msync that fails (the mapping's run went) maps the file
- *                  again and does the round over. "round R ok" or "round R BAD".
+ *                  again and does the round over. "round R ok", or "round R BAD" when what was read back whole
+ *                  differs; a read that fails (the run that answered it went) is read again.
  *   verify DIR N FILE ROUND   every w-I and the mapped file hold their patterns. "verified" or what is wrong. */
 #include <errno.h>
 #include <fcntl.h>
@@ -50,9 +53,14 @@ static int write_record(const char *dir, int i, const unsigned char *data) {
         close(fd);
         if (ok && rename(tmp, path) != 0) { printf("restart-check: w-%d rename: %s (try %d)\n", i, strerror(errno), attempt); ok = 0; }
         if (ok) {
+            /* The rename is durable only once the directory's fsync says so. */
             int d = open(dir, O_RDONLY);
-            if (d >= 0) { fsync(d); close(d); }
-            return 0;
+            if (d < 0) { printf("restart-check: w-%d directory open: %s (try %d)\n", i, strerror(errno), attempt); ok = 0; }
+            else {
+                if (fsync(d) != 0) { printf("restart-check: w-%d directory fsync: %s (try %d)\n", i, strerror(errno), attempt); ok = 0; }
+                close(d);
+            }
+            if (ok) return 0;
         }
         fflush(stdout);
         pause_ms(200);
@@ -88,17 +96,21 @@ static unsigned char *map_file(const char *file, int *fd) {
     return NULL;
 }
 
+/* 0: the file holds `want`; 1: it differs (or is short); -1: it couldn't be read (open or a read failed: say which),
+ * so nothing is known of its bytes. */
 static int read_back(const char *file, const unsigned char *want) {
     unsigned char *got = malloc(MAPPED);
     int fd = open(file, O_RDONLY), result = -1;
+    if (fd < 0) printf("restart-check: read back %s: open: %s\n", file, strerror(errno));
     if (fd >= 0) {
         size_t at = 0;
         while (at < MAPPED) {
             ssize_t n = pread(fd, got + at, MAPPED - at, (off_t)at);
-            if (n <= 0) break;
+            if (n < 0) { printf("restart-check: read back %s at %zu: %s\n", file, at, strerror(errno)); break; }
+            if (n == 0) { printf("restart-check: read back %s: ends at %zu\n", file, at); result = 1; break; }
             at += (size_t)n;
         }
-        result = at == MAPPED && !memcmp(got, want, MAPPED) ? 0 : 1;
+        if (at == MAPPED) result = memcmp(got, want, MAPPED) ? 1 : 0;
         close(fd);
     }
     free(got);
