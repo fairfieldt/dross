@@ -145,9 +145,47 @@ impl Answer {
     }
 }
 
-/// One provider run's side of the block channel.
-pub struct Server {
-    window: Window,
+/// A device that moves blocks between the disk and the shared window itself (by DMA, at its own address of the window),
+/// for `Handshake::answer_dma`. Requests reach it checked as for `Device`.
+pub trait DmaDevice {
+    fn geometry(&mut self) -> Result<Geometry, i64>;
+    /// `count` blocks from `lba` into the window's start.
+    fn read(&mut self, lba: u64, count: u32) -> i64;
+    /// `count` blocks from the window's start to `lba`.
+    fn write(&mut self, lba: u64, count: u32) -> i64;
+    fn flush(&mut self) -> i64;
+}
+
+/// A `Device` and the window it copies through, as a `DmaDevice`.
+struct Through<'a, D> {
+    device: &'a mut D,
+    window: &'a mut [u8],
+    block_size: usize,
+}
+
+impl<D: Device> DmaDevice for Through<'_, D> {
+    fn geometry(&mut self) -> Result<Geometry, i64> {
+        let geometry = self.device.geometry()?;
+        self.block_size = geometry.block_size as usize;
+        Ok(geometry)
+    }
+    fn read(&mut self, lba: u64, count: u32) -> i64 {
+        self.device.read(lba, &mut self.window[..count as usize * self.block_size])
+    }
+    fn write(&mut self, lba: u64, count: u32) -> i64 {
+        self.device.write(lba, &self.window[..count as usize * self.block_size])
+    }
+    fn flush(&mut self) -> i64 {
+        self.device.flush()
+    }
+}
+
+/// The protocol's rules for one provider run, apart from the window's memory: whether the client holds this run's
+/// window, the run's generation, and what each request is answered. `Server` is this with a window of its own; a
+/// provider whose window is device memory (usbd's DMA buffer, ufsd's) keeps a `Handshake` and its own window, and
+/// answers with `answer_dma` and `send_with`. Every block provider answers through one of the two.
+#[derive(Clone, Copy, Debug)]
+pub struct Handshake {
     /// The client holds this window: it got it from INFO, or from the last run, which handed it over.
     informed: bool,
     run: u64,
@@ -156,40 +194,29 @@ pub struct Server {
     owed: bool,
 }
 
-impl Server {
-    /// A run with a window of its own, which the client doesn't hold: READ, WRITE, FLUSH and GENERATION answer ESTALE
-    /// until it asks INFO, which carries the window.
-    pub fn new(window: Window, run: &Service) -> Self {
-        Self::of_run(window, run.start())
+impl Handshake {
+    /// Run `run` (`Service::start`) with a window the client doesn't hold: READ, WRITE, FLUSH and GENERATION answer
+    /// ESTALE until it asks INFO, which carries the window.
+    pub fn of_run(run: u64) -> Self {
+        Self { informed: false, run, disk: 1, owed: run > 1 }
     }
-    /// As `new`, for run `run` (`Service::start`) of a provider that holds the number rather than the `Service`.
-    pub fn of_run(window: Window, run: u64) -> Self {
-        Self { window, informed: false, run, disk: 1, owed: run > 1 }
-    }
-    /// A run that took the last run's window over, with `state`: what that run's `handoff_state` wrote. The client is
-    /// served at once only if it held the window then; with no state, or another kind, it asks INFO first, and maps the
-    /// same memory again.
-    pub fn resumed(window: Window, run: &Service, state: &[u8]) -> Self {
-        Self::resumed_of_run(window, run.start(), state)
-    }
-    /// As `resumed`, for run `run`.
-    pub fn resumed_of_run(window: Window, run: u64, state: &[u8]) -> Self {
+    /// Run `run`, which took the last run's window over with `state` (`handoff_state`): the client is served at once
+    /// only if it held the window then.
+    pub fn resumed_of_run(run: u64, state: &[u8]) -> Self {
         // A clean stop answered everything it read: nothing is owed, whatever the client held.
-        Self { window, informed: state == HANDOFF_INFORMED, run, disk: 1, owed: false }
+        Self { informed: state == HANDOFF_INFORMED, run, disk: 1, owed: false }
     }
-    /// What the next run takes with this run's window (`resumed`): whether the client holds it. Written at the stop, after
-    /// the last answer.
+    /// What the next run takes with this run's window: whether the client holds it. Written at the stop.
     pub fn handoff_state(&self) -> [u8; 8] {
         if self.informed { HANDOFF_INFORMED } else { HANDOFF_UNINFORMED }
     }
-    /// Call once, right after making the server and before the first read: on a run that started after a crash with
-    /// a fresh window it writes one ESTALE unasked (see the module's doc), so a client waiting for an answer the dead
-    /// run never sent goes on. Otherwise nothing.
-    pub fn announce(&self, channel: Handle) -> Result<(), Error> {
-        if !self.owed {
-            return Ok(());
-        }
-        sys::channel_write(channel, &ESTALE.to_le_bytes(), &[])
+    /// Whether the client holds this run's window.
+    pub fn holds_window(&self) -> bool {
+        self.informed
+    }
+    /// The run started after a crash with a fresh window: `Server::announce`'s unasked ESTALE is owed.
+    pub fn owed(&self) -> bool {
+        self.owed
     }
     /// What GENERATION answers: this run's (`Service::generation`), so a client never mistakes it for the last run.
     pub fn generation(&self) -> u64 {
@@ -197,13 +224,34 @@ impl Server {
     }
     /// The disk left and is back: the client must drop what it read.
     pub fn disk_changed(&mut self) {
-        self.disk += 1;
+        self.disk = self.disk.wrapping_add(1).max(1);
     }
-    pub fn window(&self) -> &Window {
-        &self.window
+    /// For a provider that counts its disks' returns itself (usbd, which hands the count to its next run): GENERATION's
+    /// low half.
+    pub fn set_disk(&mut self, disk: u32) {
+        self.disk = disk;
     }
-    /// The answer to one request. Never touches the window or the device for a malformed or stale request.
-    pub fn answer<D: Device>(&mut self, device: &mut D, request: &[u8]) -> Answer {
+    /// Another client took the channel's place (a broker offer): its INFO gets the window.
+    pub fn new_client(&mut self) {
+        self.informed = false;
+    }
+    /// GENERATION's whole number, for a provider that has it from elsewhere (ufsd's owner, shared by its views).
+    pub fn set_generation(&mut self, generation: u64) {
+        (self.run, self.disk) = (generation >> 32, generation as u32);
+    }
+    /// A client may still wait on a request a run before this took and never answered, though this is the provider's
+    /// first run or it was handed a window (apple-usbd's `Replaced`): `announce`'s ESTALE is owed.
+    pub fn owe(&mut self) {
+        self.owed = true;
+    }
+    /// The answer to one request, `window` being the shared window. Never touches the window or the device for a
+    /// malformed or stale request.
+    pub fn answer<D: Device>(&mut self, device: &mut D, request: &[u8], window: &mut [u8]) -> Answer {
+        let bytes = window.len();
+        self.answer_dma(&mut Through { device, window, block_size: 0 }, request, bytes)
+    }
+    /// As `answer`, for a device that moves blocks through a window of `window_bytes` itself.
+    pub fn answer_dma<D: DmaDevice>(&mut self, device: &mut D, request: &[u8], window_bytes: usize) -> Answer {
         if let Some(nonce) = reset_nonce(request) {
             // Everything sent before this has been answered: the client starts again, and its INFO gets the window.
             self.informed = false;
@@ -231,29 +279,108 @@ impl Server {
                     Err(status) => return Answer::status(status),
                 };
                 let lba = u64::from_le_bytes(rest[..8].try_into().unwrap());
-                let count = u32::from_le_bytes(rest[8..].try_into().unwrap()) as u64;
-                let bytes = count.checked_mul(geometry.block_size as u64);
+                let count = u32::from_le_bytes(rest[8..].try_into().unwrap());
+                let bytes = (count as u64).checked_mul(geometry.block_size as u64);
                 if count == 0
-                    || bytes.is_none_or(|bytes| bytes > self.window.bytes.len() as u64)
-                    || lba.checked_add(count).is_none_or(|end| end > geometry.blocks)
+                    || bytes.is_none_or(|bytes| bytes > window_bytes as u64)
+                    || lba.checked_add(count as u64).is_none_or(|end| end > geometry.blocks)
                 {
                     return Answer::status(EINVAL);
                 }
-                let window = &mut self.window.bytes[..bytes.unwrap() as usize];
-                Answer::status(if *op == READ { device.read(lba, window) } else { device.write(lba, window) })
+                Answer::status(if *op == READ { device.read(lba, count) } else { device.write(lba, count) })
             }
             _ => Answer::status(EINVAL),
         }
     }
+}
+
+/// Sends `answer` on `channel`, with a duplicate of `memory`, the shared window, if it carries one.
+pub fn send_with(channel: Handle, answer: &Answer, memory: Handle) -> Result<(), Error> {
+    if !answer.window() {
+        return sys::channel_write(channel, answer.bytes(), &[]);
+    }
+    let theirs = sys::dup(memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER)?;
+    sys::channel_write(channel, answer.bytes(), &[theirs]).inspect_err(|_| {
+        let _ = sys::close(theirs);
+    })
+}
+
+/// A handoff state (`Handshake::handoff_state`) for a provider whose own handoff records only whether the client held
+/// the window (apple-usbd's), and back.
+pub fn handoff_state_of(held: bool) -> [u8; 8] {
+    if held { HANDOFF_INFORMED } else { HANDOFF_UNINFORMED }
+}
+pub fn handoff_held(state: &[u8]) -> bool {
+    state == HANDOFF_INFORMED
+}
+
+/// Writes `announce`'s unasked ESTALE on `channel` if `handshake` owes it (`Server::announce`).
+pub fn announce_with(handshake: &Handshake, channel: Handle) -> Result<(), Error> {
+    if !handshake.owed() {
+        return Ok(());
+    }
+    sys::channel_write(channel, &ESTALE.to_le_bytes(), &[])
+}
+
+/// One provider run's side of the block channel: a `Handshake` and a window of its own.
+pub struct Server {
+    window: Window,
+    handshake: Handshake,
+}
+
+impl Server {
+    /// A run with a window of its own, which the client doesn't hold: READ, WRITE, FLUSH and GENERATION answer ESTALE
+    /// until it asks INFO, which carries the window.
+    pub fn new(window: Window, run: &Service) -> Self {
+        Self::of_run(window, run.start())
+    }
+    /// As `new`, for run `run` (`Service::start`) of a provider that holds the number rather than the `Service`.
+    pub fn of_run(window: Window, run: u64) -> Self {
+        Self { window, handshake: Handshake::of_run(run) }
+    }
+    /// A run that took the last run's window over, with `state`: what that run's `handoff_state` wrote. The client is
+    /// served at once only if it held the window then; with no state, or another kind, it asks INFO first, and maps the
+    /// same memory again.
+    pub fn resumed(window: Window, run: &Service, state: &[u8]) -> Self {
+        Self::resumed_of_run(window, run.start(), state)
+    }
+    /// As `resumed`, for run `run`.
+    pub fn resumed_of_run(window: Window, run: u64, state: &[u8]) -> Self {
+        Self { window, handshake: Handshake::resumed_of_run(run, state) }
+    }
+    /// What the next run takes with this run's window (`resumed`): whether the client holds it. Written at the stop, after
+    /// the last answer.
+    pub fn handoff_state(&self) -> [u8; 8] {
+        self.handshake.handoff_state()
+    }
+    /// Call once, right after making the server and before the first read: on a run that started after a crash with
+    /// a fresh window it writes one ESTALE unasked (see the module's doc), so a client waiting for an answer the dead
+    /// run never sent goes on. Otherwise nothing.
+    pub fn announce(&self, channel: Handle) -> Result<(), Error> {
+        announce_with(&self.handshake, channel)
+    }
+    /// What GENERATION answers: this run's (`Service::generation`), so a client never mistakes it for the last run.
+    pub fn generation(&self) -> u64 {
+        self.handshake.generation()
+    }
+    /// The disk left and is back: the client must drop what it read.
+    pub fn disk_changed(&mut self) {
+        self.handshake.disk_changed();
+    }
+    pub fn window(&self) -> &Window {
+        &self.window
+    }
+    /// Another client took the channel's place (a broker offer): its INFO gets the window.
+    pub fn new_client(&mut self) {
+        self.handshake.new_client();
+    }
+    /// The answer to one request. Never touches the window or the device for a malformed or stale request.
+    pub fn answer<D: Device>(&mut self, device: &mut D, request: &[u8]) -> Answer {
+        self.handshake.answer(device, request, self.window.bytes)
+    }
     /// Sends `answer` on `channel`, with a duplicate of the window if it carries one.
     pub fn send(&self, channel: Handle, answer: Answer) -> Result<(), Error> {
-        if !answer.window() {
-            return sys::channel_write(channel, answer.bytes(), &[]);
-        }
-        let theirs = sys::dup(self.window.memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER)?;
-        sys::channel_write(channel, answer.bytes(), &[theirs]).inspect_err(|_| {
-            let _ = sys::close(theirs);
-        })
+        send_with(channel, &answer, self.window.memory)
     }
     /// Answers the next request waiting on `channel`. Ok(false) if none is waiting; an error if the channel failed. For
     /// a provider with a loop of its own: several clients, or idle work between requests.

@@ -2,27 +2,25 @@
 """Every block-channel server (user/fsd/README.md, "Block channel") answers through the restart handshake.
 
 A provider that serves without it lets a client write from a dead run's window, and the disk gets zeros: apple-usbd did
-on hallow (2026-11-14) and nvmed on five (2026-11-15). The handshake is implemented once, in
-dross_rt::protocol::block::Server. This finds every source in dross/ and driver/ that answers GENERATION, the request
-only a block server answers, and fails for one that isn't the shared server or one of the copies listed below. Each copy
-must refuse GENERATION until its client holds the run's window, as the shared server does: a copy is checked for a
-guard on its GENERATION arm. To serve the block channel, use the shared server; a new copy needs a reason here, and the
-same guard."""
+on hallow (2026-11-14) and nvmed on five (2026-11-15), which had no handshake at all. The handshake is implemented once,
+dross_rt::protocol::block::Handshake, which Server wraps with a window of its own. Two checks:
+
+- every source in dross/ and driver/ that answers GENERATION, the request only a block server answers, is the shared
+  one: a copy of the rules fails here;
+- every program the platform graphs wire as a disk's provider (a `@disk=`, `@sysdisk=` or `@block=` handle on a line
+  other than fsd's), and every program that registers the block protocol with the broker, serves through
+  Server or Handshake, in its own crate or a path dependency's: a provider without the handshake fails here."""
 from pathlib import Path
 import re
 import sys
+import tomllib
 import unittest
 
 REPO = Path(__file__).resolve().parents[4]
 SHARED = 'dross/user/rt/src/protocol/block.rs'
-# Copies that predate the shared server or sit below it, each keeping its rules. The value: what proves the guard.
-COPIES = {
-    'dross/user/usbd/src/storage.rs': 'self.storage_stale || !*shared',
-    'dross/user/ufsd/src/block.rs': 'if self.shared',
-    'dross/user/ufsd/src/service.rs': '!self.server.holds_window()',
-    # The VM tests' relay, which models a provider of each kind.
-    'dross/user/fsd/src/bin/block-relay.rs': 'if informed',
-}
+# A source that serves through the shared handshake.
+USES_SHARED = re.compile(r'block::(Server|Handshake)\b|protocol::block::\{[^}]*\b(Server|Handshake)\b')
+PROVIDER_HANDLE = re.compile(r'@(disk|sysdisk|block)=')
 # A match arm, or a test, answering GENERATION (op 4) of a one-byte request.
 ANSWERS = re.compile(r'\(1, ?(Some\()?(4|GENERATION|block::GENERATION|protocol::GENERATION)\)?\)( if [^=]*)? *=>'
                      r'|\[(block::|protocol::)?GENERATION\]( if [^=]*)? *=>|== \(1, ?GENERATION\)'
@@ -51,16 +49,74 @@ def servers():
     return found
 
 
+def strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item)
+
+
+def crate(program):
+    """The crate directory a program's line names, or None."""
+    for top in ['dross/user', 'driver', 'dross/desktop']:
+        if (REPO / top / program / 'Cargo.toml').is_file():
+            return REPO / top / program
+    return None
+
+
+def path_dependencies(directory):
+    text = (directory / 'Cargo.toml').read_text()
+    for match in re.finditer(r'path = "([^"]+)"', text):
+        dependency = (directory / match.group(1)).resolve()
+        if (dependency / 'Cargo.toml').is_file() and dependency.name not in ('rt', 'abi'):
+            yield dependency
+
+
+def serves_shared(directory):
+    for place in [directory, *path_dependencies(directory)]:
+        for path in (place / 'src').rglob('*.rs'):
+            if USES_SHARED.search(path.read_text(errors='replace')):
+                return True
+    return False
+
+
+def providers():
+    """{program: [where it is wired as a block provider]}."""
+    found = {}
+    for path in sorted((REPO / 'dross/desktop/oscar/platforms').glob('*.toml')):
+        for line in strings(tomllib.loads(path.read_text())):
+            words = line.split()
+            if len(words) > 1 and words[0] in ('service', 'native', 'start') and words[1] != 'fsd' \
+                    and PROVIDER_HANDLE.search(line):
+                found.setdefault(words[1], []).append(path.name)
+    for path in sources():
+        text = path.read_text(errors='replace')
+        if 'PROTOCOL_BLOCK' in text and re.search(r'register\([^)]*PROTOCOL_BLOCK', text):
+            parts = path.relative_to(REPO).parts
+            found.setdefault(parts[parts.index('src') - 1], []).append(str(path.relative_to(REPO)))
+    return found
+
+
 class BlockServers(unittest.TestCase):
-    def test_every_server_is_the_shared_one_or_a_guarded_copy(self):
+    def test_every_server_is_the_shared_one(self):
         found = servers()
         self.assertIn(SHARED, found, 'the shared server should answer GENERATION')
-        unknown = sorted(set(found) - {SHARED} - set(COPIES))
-        self.assertFalse(unknown, f'block servers outside dross_rt::protocol::block::Server: {unknown}; serve through '
-                                  'it (or list a reason in COPIES, with the same GENERATION guard)')
-        for path, guard in COPIES.items():
-            text = (REPO / path).read_text()
-            self.assertIn(guard, text, f'{path}: its handshake guard ({guard}) is gone')
+        others = sorted(set(found) - {SHARED})
+        self.assertFalse(others, f'block servers outside dross_rt::protocol::block: {others}; answer through '
+                                 'block::Server or block::Handshake')
+
+    def test_every_wired_provider_serves_through_the_handshake(self):
+        found = providers()
+        self.assertTrue({'nvmed', 'usbd', 'apple-ans', 'ufsd'} <= set(found), sorted(found))
+        for program, where in sorted(found.items()):
+            directory = crate(program)
+            self.assertIsNotNone(directory, f'{program} ({where}): no crate of that name')
+            self.assertTrue(serves_shared(directory), f'{program} ({where}) serves a disk without '
+                            'dross_rt::protocol::block::Server or Handshake')
 
     def test_the_shared_server_refuses_generation_before_info(self):
         text = (REPO / SHARED).read_text()
