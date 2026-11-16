@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""apple-ans restarted mid-write on hallow, with only the internal dross-data partition writable (the image's USB data
-disk read-only). Two boots of one image under a hallow lease, the kernel log streamed (kmsg-follow.py) through boot 1.
+"""apple-ans restarted (default) or killed (--kill) under writes on hallow, with only the internal dross-data partition
+writable (the image's USB data disk read-only). One image under a hallow lease, the kernel log streamed through boot 1.
 
-Boot 1: a writer appends a 4 KiB block to /system/ans-restart/log and syncs, every 100 ms, and also copies a 2 MiB
-file of known bytes; `initctl restart apple-ans` lands among those writes. Then: the new run says it took the last
-run's memory over (`ans: run 2 took over`), the writer goes on with no I/O error, a second 2 MiB copy made after the
-restart reads back exactly, and both copies' SHA-256 match. Then one shell `reboot`. Boot 2: fsd's `ext4: state` for
-/system says clean (0x1, no recover bit) and both copies read back.
-Before the restart, /system's Wi-Fi network and Tailscale enrollment are copied to a 0600 file under
-~/.config/dross/hallow-system-backup/ (never into results or a log): put back on boot 2 if /system isn't clean or the
-copies don't read back, deleted once boot 2 checks clean.
-Usage: ans-restart-test.py --ticket T --tools TOOLS --inputs DIR --out results/...
+Boot 1: every file on /system is copied with its hash to ~/.config/dross/hallow-system-backup/ (0600, never into
+results or a log; system_backup.py). A 2 MiB file of known bytes is written and synced. A writer then writes block i
+of /system/ans-restart/log from a known 8 MiB pattern (pinkerton's, sent to /tmp), syncs, and only then appends i to
+/system/ans-restart/synced and syncs, every 100 ms; `initctl restart apple-ans` (or `initctl kill apple-ans`) lands
+among those writes. Then one shell `reboot`.
+Restart: the new run takes the running controller over, the writer goes on with no I/O error, a second 2 MiB copy
+made after the restart reads back exactly; boot 2 has /system clean (state 0x1, no recover bit) and fsd's check clean.
+Kill: the new run serves nothing (a stopped ANS never wakes), so writes after the kill fail and the session ends with
+/system unclean; boot 2 replays its journal, and a boot 3 after boot 2's clean end must have fsd's check clean.
+Both: on the boot after the step, the first copy reads back, every block i named in `synced` matches the pattern, no
+block of the log is anything but its pattern or zeros, and every other /system file is as copied. The copy is put back
+if any of that fails, and deleted once it all holds.
+Usage: ans-restart-test.py --ticket T --tools TOOLS --inputs DIR --out results/... [--kill]
 """
 import argparse
 import hashlib
@@ -25,29 +29,57 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from hallow_gate import PRIMARY, KEY, claim_when_up, ensure_proxy, restart_dross
+from system_backup import back_up, compare, hashes
 
 ADDRESSES = ('192.168.0.27', '192.168.0.206')
 DIR = '/system/ans-restart'
-BACKUP = Path.home() / '.config/dross/hallow-system-backup'
 
 
-def back_up(host):
-    """/system's tailscale and wifi folders as a tar on this host, 0600 in a 0700 folder. The path, or None."""
-    BACKUP.mkdir(parents=True, exist_ok=True)
-    BACKUP.chmod(0o700)
-    path = BACKUP / f'system-{time.strftime("%Y%m%dT%H%M%S")}.tar'
-    _, out = ssh('cd /system && tar -cf - $(ls -d tailscale wifi 2>/dev/null)', timeout=120, address=host)
-    if out is None or out.returncode != 0 or not out.stdout:
-        return None
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, 'wb') as f:
-        f.write(out.stdout)
-    return path
+BLOCKS = 2048
+# Block i of the log comes from block i of /tmp/pattern; i goes into `synced` only after the block's sync returned.
+WRITER = (f'(i=0; while [ ! -e /tmp/ans-stop ]; do b=$((i % {BLOCKS})); '
+          f'if dd if=/tmp/pattern of={DIR}/log bs=4096 count=1 skip=$b seek=$b conv=notrunc 2>/dev/null && sync; '
+          f'then echo $b >> {DIR}/synced && sync || echo "fail synced at $i" >> /tmp/ans-failures; '
+          f'else echo "fail at $i" >> /tmp/ans-failures; fi; i=$((i+1)); sleep 0.1; done; echo $i > /tmp/ans-count) '
+          '>/dev/null 2>&1 &')
 
 
-def restore(host, path):
-    _, out = ssh('cd /system && tar -xf - && sync', stdin=path.read_bytes(), timeout=120, address=host)
-    return out is not None and out.returncode == 0
+def kernel_log(host, path):
+    _, out = ssh('/usr/bin/kmsg /tmp/k.log >/dev/null 2>&1; cat /tmp/k.log', timeout=60, address=host)
+    text = out.stdout.decode(errors='replace') if out else ''
+    path.write_text(text)
+    return text
+
+
+def check_clean(check, states):
+    """fsd's check of /system said clean, and every filesystem mounted clean (state 0x1, no recover bit)."""
+    return (any('fsd: check: clean' in l for l in check) and not any('PROBLEMS' in l for l in check)
+            and bool(states) and all(int(s, 16) == 1 and not int(i, 16) & 4 for s, i in states))
+
+
+def read_back(host, record, pattern, backup):
+    """The copies, the log's blocks against the pattern, and every other /system file against the copy."""
+    result = {}
+    _, back = ssh(f'sha256sum {DIR}/first {DIR}/second 2>/dev/null', address=host)
+    text = back.stdout.decode() if back else ''
+    result['first_read_back'] = record['first_sha256'] in text
+    result['second_read_back'] = record['second_sha256'] in text
+    _, synced = ssh(f'cat {DIR}/synced 2>/dev/null', address=host)
+    names = {int(w) for w in synced.stdout.decode().split() if w.isdigit()} if synced else set()
+    _, log = ssh(f'cat {DIR}/log 2>/dev/null', address=host, timeout=120)
+    data = log.stdout if log else b''
+    blocks = [data[n * 4096:(n + 1) * 4096] for n in range(len(data) // 4096)]
+    expect = lambda n: pattern[n * 4096:(n + 1) * 4096]
+    result['synced_blocks'] = len(names)
+    result['log_blocks'] = len(blocks)
+    result['synced_blocks_wrong'] = sorted(n for n in names if n >= len(blocks) or blocks[n] != expect(n))[:40]
+    result['synced_blocks_match'] = bool(names) and not result['synced_blocks_wrong']
+    result['zero_blocks'] = sum(1 for n, b in enumerate(blocks) if b != expect(n) and not any(b))
+    result['foreign_blocks'] = sorted(n for n, b in enumerate(blocks) if b != expect(n) and any(b))[:40]
+    found, _ = hashes(ssh, host)
+    result['other_files_wrong'] = compare({p: h for p, h in backup.expected.items() if not p.startswith('ans-restart/')},
+                                          found)[0]
+    return result
 
 
 def ssh(command, timeout=60, stdin=None, address=None):
@@ -91,20 +123,23 @@ def main():
     p.add_argument('--tools', type=Path, required=True)
     p.add_argument('--inputs', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--kill', action='store_true', help='initctl kill apple-ans rather than restart')
     args = p.parse_args()
     if args.out.exists() or 'results' not in args.out.parts:
         p.error('--out must be a new directory under results/')
     if subprocess.run([sys.executable, HERE / 'power_checklist.py', '--bundle', args.inputs / 'desktop.bundle']).returncode:
         p.error('power_checklist.py refuses the bundle')
     conf = (args.inputs / 'init.conf').read_text()
-    user_fsd = next((l for l in conf.splitlines() if l.startswith('native fsd @disk=')), '')
-    if '%writable=1' in user_fsd.split():
+    user_fsd = next((l for l in conf.splitlines() if l.split()[:2] in (['service', 'fsd'], ['native', 'fsd'])
+                     and '@disk=block' in l.split()), '')
+    if not user_fsd or '%writable=1' in user_fsd.split():
         p.error('the USB data disk must be read-only for this test (only dross-data writable)')
     args.out.mkdir(parents=True)
     proxyclient = args.tools / 'vendor/m1n1/proxyclient'
     sys.path.insert(0, str(proxyclient))
-    first, second = os.urandom(2 << 20), os.urandom(2 << 20)
+    first, second, pattern = os.urandom(2 << 20), os.urandom(2 << 20), os.urandom(BLOCKS * 4096)
     record = {'inputs': {n: hashlib.sha256((args.inputs / n).read_bytes()).hexdigest() for n in ('kernel.Image', 'desktop.bundle')},
+              'step': 'kill' if args.kill else 'restart',
               'first_sha256': hashlib.sha256(first).hexdigest(), 'second_sha256': hashlib.sha256(second).hexdigest()}
     stream = None
     backup = None
@@ -120,33 +155,29 @@ def main():
         while time.monotonic() < until and 'wait sysready' not in streamed():
             time.sleep(10)
         record['system_ready'] = 'wait sysready 60000: Ok' in streamed()
-        ssh(f'mkdir -p {DIR} && rm -f {DIR}/*', address=host)
+        ssh(f'mkdir -p {DIR} && rm -f {DIR}/* && sync', address=host)
+        backup = back_up(ssh, host, record)
         _, put = ssh(f'cat > {DIR}/first && sync && sha256sum {DIR}/first', stdin=first, timeout=120, address=host)
         record['first_written'] = put is not None and record['first_sha256'] in put.stdout.decode()
-        # The writer: one block and a sync every 100 ms, until told to stop; any failure is written down.
-        ssh(f'(i=0; while [ ! -e {DIR}/stop ]; do dd if=/dev/urandom of={DIR}/log bs=4096 count=1 seek=$i conv=notrunc '
-            f'2>/dev/null && sync || echo "fail at $i" >> {DIR}/failures; i=$((i+1)); sleep 0.1; done; echo $i > {DIR}/count) '
-            '>/dev/null 2>&1 &', address=host, timeout=20)
-        backup = back_up(host)
-        record['backup'] = 'kept' if backup else 'failed'
-        if backup is None:
-            raise RuntimeError("couldn't copy /system's tailscale and wifi first: no restart")
-        record['backup_bytes'] = backup.stat().st_size
+        _, put = ssh('cat > /tmp/pattern && sha256sum /tmp/pattern', stdin=pattern, timeout=120, address=host)
+        if put is None or hashlib.sha256(pattern).hexdigest() not in put.stdout.decode():
+            raise RuntimeError("couldn't send the pattern")
+        ssh(WRITER, address=host, timeout=20)
         time.sleep(5)
         before = len(streamed().splitlines())
-        _, restarted = ssh('initctl restart apple-ans', timeout=60, address=host)
-        record['restart'] = restarted.stdout.decode().strip() if restarted else None
+        step = 'kill' if args.kill else 'restart'
+        _, done = ssh(f'initctl {step} apple-ans', timeout=60, address=host)
+        record['step_answer'] = done.stdout.decode().strip() if done else None
         time.sleep(10)
-        _, put = ssh(f'cat > {DIR}/second && sync && sha256sum {DIR}/second', stdin=second, timeout=120, address=host)
-        record['second_written'] = put is not None and record['second_sha256'] in put.stdout.decode()
+        if not args.kill:
+            _, put = ssh(f'cat > {DIR}/second && sync && sha256sum {DIR}/second', stdin=second, timeout=120, address=host)
+            record['second_written'] = put is not None and record['second_sha256'] in put.stdout.decode()
         time.sleep(5)
-        ssh(f'touch {DIR}/stop', address=host)
+        ssh(f'touch /tmp/ans-stop', address=host)
         time.sleep(2)
-        _, state = ssh(f'cat {DIR}/count {DIR}/failures 2>/dev/null; sha256sum {DIR}/first {DIR}/second', address=host)
-        record['after_restart'] = state.stdout.decode() if state else None
-        record['writer_failures'] = 'fail at' in (record['after_restart'] or '')
-        record['both_copies'] = bool(record['after_restart']) and all(h in record['after_restart']
-                                                                      for h in (record['first_sha256'], record['second_sha256']))
+        _, state = ssh(f'cat /tmp/ans-count /tmp/ans-failures 2>/dev/null', address=host, timeout=30)
+        record['writer'] = state.stdout.decode().split('\n')[:20] if state else None
+        record['writer_failures'] = any('fail' in l for l in record['writer'] or [])
         log = streamed().splitlines()[before:]
         record['ans_lines'] = [l for l in log if 'apple-ans' in l or 'ans:' in l or 'fsd:' in l][:40]
         record['took_over'] = any('took over the running controller' in l for l in log)
@@ -159,29 +190,45 @@ def main():
         end = streamed()
         record['boot1_end'] = [l for l in end.splitlines() if any(w in l for w in ('power:', 'vfs:', 'session ending'))][-12:]
         host = boot(args, 'boot2')
-        _, out = ssh('/usr/bin/kmsg /tmp/k.log >/dev/null 2>&1; cat /tmp/k.log', timeout=60, address=host)
-        text = out.stdout.decode(errors='replace') if out else ''
-        (args.out / 'boot2-kmsg.txt').write_text(text)
+        text = kernel_log(host, args.out / 'boot2-kmsg.txt')
+        record['boot2_check'] = [l for l in text.splitlines() if 'fsd: check:' in l][:20]
         states = re.findall(r'fsd: ext4: state (0x[0-9a-f]+) .*?incompat (0x[0-9a-f]+)', text)
         record['boot2_states'] = [f'state {s} incompat {i}' for s, i in states]
-        record['boot2_clean'] = bool(states) and all(int(s, 16) == 1 and not int(i, 16) & 4 for s, i in states)
-        _, back = ssh(f'sha256sum {DIR}/first {DIR}/second', address=host)
-        record['boot2_read_back'] = back is not None and all(h in back.stdout.decode()
-                                                             for h in (record['first_sha256'], record['second_sha256']))
-        if backup and record['boot2_clean'] and record['boot2_read_back']:
-            backup.unlink()
-            record['backup'] = 'deleted: boot 2 clean'
-        elif backup:
-            record['backup'] = 'restored' if restore(host, backup) else 'restore failed; kept on pinkerton'
-        record['boot2_restart'] = restart_dross(target='root@' + host)
-        record['boot2_claimed'] = claim_when_up(proxyclient, time.monotonic() + 720)
+        record['boot2_clean'] = check_clean(record['boot2_check'], states)
+        record.update(read_back(host, record, pattern, backup))
+        if args.kill:
+            record['boot2_restart'] = restart_dross(target='root@' + host)
+            record['boot2_claimed'] = claim_when_up(proxyclient, time.monotonic() + 720)
+            host = boot(args, 'boot3')
+            text = kernel_log(host, args.out / 'boot3-kmsg.txt')
+            record['boot3_check'] = [l for l in text.splitlines() if 'fsd: check:' in l][:20]
+            states = re.findall(r'fsd: ext4: state (0x[0-9a-f]+) .*?incompat (0x[0-9a-f]+)', text)
+            record['boot3_states'] = [f'state {s} incompat {i}' for s, i in states]
+            record['boot3_clean'] = check_clean(record['boot3_check'], states)
+        if args.kill:
+            checks = ('system_ready', 'first_written', 'refused', 'first_read_back', 'synced_blocks_match', 'boot3_clean')
+        else:
+            checks = ('system_ready', 'first_written', 'took_over', 'second_written', 'first_read_back', 'second_read_back',
+                      'synced_blocks_match', 'boot2_clean')
+        record['passed'] = (all(record.get(c) for c in checks) and not record.get('foreign_blocks')
+                            and not record.get('other_files_wrong') and (args.kill or not record.get('writer_failures')))
+        if record['passed']:
+            backup.delete()
+            record['backup_copy'] = 'deleted: every check held'
+        else:
+            wrong = backup.restore(ssh, host)
+            record['backup_copy'] = (f'restored; kept at {backup.tar}' if wrong == [] else
+                                     f'restore incomplete ({wrong}); kept at {backup.tar}')
+        record['last_restart'] = restart_dross(target='root@' + host)
+        record['last_claimed'] = claim_when_up(proxyclient, time.monotonic() + 720)
     except Exception as error:
         record['stopped'] = f'{type(error).__name__}: {error}'
+        if backup:
+            record['backup_copy'] = f'kept at {backup.tar}: the run stopped before its checks'
     finally:
         if stream:
             stream.terminate()
-    checks = ('system_ready', 'first_written', 'took_over', 'second_written', 'both_copies', 'boot2_clean', 'boot2_read_back')
-    record['passed'] = 'stopped' not in record and all(record.get(c) for c in checks) and not record.get('writer_failures')
+    record['passed'] = 'stopped' not in record and bool(record.get('passed'))
     (args.out / 'record.json').write_text(json.dumps(record, indent=2) + '\n')
     print(json.dumps(record, indent=1), flush=True)
     sys.exit(0 if record['passed'] else 1)
