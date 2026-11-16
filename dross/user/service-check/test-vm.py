@@ -26,7 +26,7 @@ CONF = '''channel hardware/check
 channel done
 native service-check %write-capsule=1 @hardware/check=capsule @done=done
 wait done 10000
-service service-check %exit-first=1 %handoff-pages=100 %handoff-bad=4 @hardware/check=capsule
+service service-check %exit-first=1 %handoff-pages=100 %handoff-bytes=100000 %handoff-bad=4 @hardware/check=capsule
 service boot-shipped %exit-first=1 %shipped=/service-check.shipped
 service pair %service=pair-a
 service pair %service=pair-b
@@ -89,13 +89,13 @@ def main():
         'service service-check: restarting for initctl',
         'initctl: Restart service-check: done',
         'service-check: stopped, handing over',
-        # 100 pages are more than one message carries: they follow on a channel of their own. A typed handoff: its
-        # header, the words, and each page's recorded kind and rights.
+        # 100 pages and 100,000 bytes are more than one message carries: they follow on a channel of their own. A
+        # typed handoff: its header, the words, the bytes, and each page's recorded kind and rights.
         'service-check: stopped, handing over',
         'service service-check: start 3, shipped',
-        'service-check: start 3, handoff "from start 2" with 100 handles, page intact',
+        'service-check: start 3, handoff "from start 2" with 100 handles, page intact, bytes intact',
         'service service-check: start 4, shipped',
-        'service-check: start 4, handoff "from start 3" with 100 handles, page intact',
+        'service-check: start 4, handoff "from start 3" with 100 handles, page intact, bytes intact',
         # Run 4 puts in a handle it cannot transfer: nothing is handed over, and run 5 starts cold.
         'service: handoff refused: handle 100 of 101 cannot be transferred',
         'service-check: could not hand over: AccessDenied',
