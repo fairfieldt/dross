@@ -76,6 +76,43 @@ fn main() -> Result<()> {
     }
     compare(gpu.render(&frame)?, expected.pixels(), 0)?;
     println!("ok: exact solid, clipped texture and desktop pattern pixels");
+    // A client surface drawn in place (desktop/gpu/ZERO-COPY.md): native contiguous Memory imported as host memory,
+    // read by the frame's draws with no copy, so a change to it shows in the next render of the same recording.
+    #[cfg(target_os = "dross")]
+    if gpu.imports_host_memory() {
+        use dross_abi::vm;
+        use dross_rt::sys;
+        let (w, h) = (100u32, 60u32);
+        let bytes = (w as u64 * h as u64 * 4).next_multiple_of(16384);
+        let memory = sys::mem_create(bytes, vm::CONTIGUOUS).map_err(|e| anyhow::anyhow!("surface memory: {e:?}"))?;
+        let at = sys::vm_map(memory, 0, bytes, 0, vm::READ | vm::WRITE).map_err(|e| anyhow::anyhow!("surface map: {e:?}"))?;
+        // SAFETY: mapped just now, writable, at least w * h words.
+        let surface = unsafe { core::slice::from_raw_parts_mut(at as *mut u32, (w * h) as usize) };
+        let mut shown = Canvas::new(w, h).unwrap();
+        for round in 0..2u32 {
+            for (i, p) in surface.iter_mut().enumerate() {
+                *p = ((i as u32).wrapping_mul(2654435761).wrapping_add(round * 0x10101)) & 0xffffff;
+            }
+            shown.pixels_mut().copy_from_slice(surface);
+            if round == 0 {
+                // SAFETY: the mapping lasts until after forget_surface below.
+                unsafe { gpu.import_surface(1, at as *mut u8, bytes)? };
+                frame.reset();
+                frame.desktop(0x5b6469);
+                frame.surface(1, w, h, 200, 100);
+                frame.surface(1, w, h, 590, 450);
+            }
+            let mut expected = Canvas::new(width, height).unwrap();
+            expected.desktop(0x5b6469);
+            expected.blit(&shown, 200, 100);
+            expected.blit(&shown, 590, 450);
+            compare(gpu.render(&frame)?, expected.pixels(), 0)?;
+        }
+        gpu.forget_surface(1)?;
+        let _ = sys::vm_unmap(at, bytes);
+        let _ = sys::close(memory);
+        println!("ok: a client surface drawn in place, clipped, and read again after it changed");
+    }
     // Actual GPU readback, independent of the renderer's cached CPU words.
     // Both blits of the same canvas must update, including the clipped one.
     for round in 0..20u32 {

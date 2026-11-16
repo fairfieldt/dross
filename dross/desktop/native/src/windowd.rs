@@ -865,6 +865,38 @@ fn materialize(in_place: &mut InPlace, server: &mut Server, window: u32, out: &m
     server.materialize(window, |start, pixels| read_pointer(entry.pointer, entry.bytes, start, pixels));
     in_place.release(entry, out);
 }
+/// A picture of the screen (the screenshot channel) that draws windows read in place from their surfaces.
+struct InPlaceReference<'a> {
+    canvas: &'a mut Canvas,
+    current: &'a [InPlaceSurface],
+}
+impl oscar_desktop::canvas::Painter for InPlaceReference<'_> {
+    fn bounds(&self) -> Rect {
+        self.canvas.bounds()
+    }
+    fn fill(&mut self, rect: Rect, color: u32) {
+        self.canvas.fill(rect, color);
+    }
+    fn text(&mut self, x: i32, y: i32, text: &str, color: u32, clip: Rect) {
+        self.canvas.text(x, y, text, color, clip);
+    }
+    fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
+        self.canvas.blit(source, x, y);
+    }
+    fn mask(&mut self, x: i32, y: i32, width: u32, height: u32, coverage: &[u8], color: u32, clip: Rect) {
+        self.canvas.mask(x, y, width, height, coverage, color, clip);
+    }
+    fn window(&mut self, id: u32, front: &Canvas, x: i32, y: i32) {
+        let surface = self.current.iter().find(|c| c.window == id && (c.width, c.height) == (front.width(), front.height()));
+        match surface.and_then(|c| Canvas::new(c.width, c.height).ok().map(|mut pixels| {
+            read_pointer(c.pointer, c.bytes, 0, pixels.pixels_mut());
+            pixels
+        })) {
+            Some(pixels) => self.canvas.blit(&pixels, x, y),
+            None => self.canvas.blit(front, x, y),
+        }
+    }
+}
 /// As `Surface::read`, from a surface's mapping.
 fn read_pointer(pointer: *mut u8, bytes: u64, at: usize, pixels: &mut [u32]) {
     for (j, pixel) in pixels.iter_mut().enumerate() {
@@ -1549,7 +1581,8 @@ fn run_common(
         {
             let (width, height) = server.dimensions();
             if let Ok(mut scene) = Canvas::new(width, height) {
-                server.paint_reference(&mut scene);
+                // Windows read in place are drawn from their surfaces, as the compositor shows them.
+                server.paint_reference_with(&mut InPlaceReference { canvas: &mut scene, current: &display.in_place.current });
                 let pixels = scene.pixels();
                 // SAFETY: a u32 slice read as the same memory's bytes.
                 let raw = unsafe { core::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) };

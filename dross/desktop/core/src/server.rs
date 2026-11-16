@@ -1958,6 +1958,11 @@ impl Server {
     }
     /// Paints the whole scene into `target` without disturbing this server's state.
     pub fn paint_reference(&self, target: &mut Canvas) {
+        self.paint_reference_with(target);
+    }
+    /// As `paint_reference`, through any painter: one that draws direct windows from their surfaces
+    /// (`present_direct`) shows what the compositor does, not their out-of-date `front`.
+    pub fn paint_reference_with(&self, target: &mut impl Painter) {
         Self::paint_scene(
             &self.windows,
             self.focus,
