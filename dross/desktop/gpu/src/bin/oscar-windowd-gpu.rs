@@ -178,6 +178,16 @@ fn main() {
             // The GPU went away, as when its owner restarts (apple-agxd RESTART.md): start again on a new device
             // and draw everything, keeping every window. Without a GPU in time, it composes on the CPU instead.
             eprintln!("windowd graphics: the GPU was lost; starting again");
+            // Where gpud serves the display too, its restart ended the scanout lease: take a new one.
+            if let Some(output) = &mut scanout
+                && let Err(dross_rt::Error::NoResources | dross_rt::Error::TimedOut | dross_rt::Error::PeerClosed) =
+                    output.present_ready()
+            {
+                match output.reacquire(20_000) {
+                    Ok(()) => eprintln!("windowd scanout: CRTC{} again at frame{}", output.index, output.frame),
+                    Err(error) => eprintln!("windowd scanout: no new lease: {error:?}"),
+                }
+            }
             let deadline = Instant::now() + Duration::from_secs(10);
             let fresh = loop {
                 let attempt = if clockwise { Renderer::new_rotated(logical_width, logical_height, bus, None) }

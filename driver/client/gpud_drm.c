@@ -260,6 +260,10 @@ static int rpc_att(struct gdev *g, long att_in, uint32_t op, const void *req, ui
 				 att_in >= 0, 0, &got)) {
 			if (att_in >= 0)
 				native_close((uint32_t)att_in);
+			/* gpud has gone (it stopped or restarted): this connection is over. */
+			fprintf(stderr, "gpud_drm: gpud took no request %u\n", op);
+			native_close(g->chan);
+			g->chan = 0;
 			pthread_mutex_unlock(&g->conn_lock);
 			return -EIO;
 		}
@@ -2155,17 +2159,85 @@ static drmDevicePtr new_device(struct gdev *g)
 
 static bool ours(drmDevicePtr dev) { return dev && ((struct gpud_device *)dev)->magic == GPUD_DEVICE_MAGIC; }
 
+#ifdef DROSS_NATIVE_CLIENT
+/* The GPU service's factory (dross_mesa_gpud_hold_factory), or 0. */
+static uint32_t factory_channel;
+static pthread_mutex_t factory_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* When every connection is lost, as when gpud restarts: a new one through the factory, as a new device. A lost
+ * device stays, failing every request, for whatever still names it. */
+static void reconnect(void)
+{
+	struct gpud_req req = { GPUD_CONNECT, 0 };
+	char buf[sizeof(struct gpud_rep) + 8];
+	uint32_t handles[NATIVE_MSG_HANDLES];
+	uint64_t now, got;
+	int live = 0;
+
+	pthread_mutex_lock(&factory_lock);
+	for (int i = 0; i < ndevs; i++)
+		live += devs[i].chan != 0;
+	if (live || !factory_channel || ndevs == GPUD_MAX_DEVICES) {
+		pthread_mutex_unlock(&factory_lock);
+		return;
+	}
+	/* gpud answers once it has the GPU up again. */
+	native_call(NATIVE_CLOCK, 0, 0, &now);
+	if (native_call6(NATIVE_CHANNEL_WRITE, factory_channel, (uintptr_t)&req, sizeof(req), 0, 0, 0, &got) ||
+	    native_call6(NATIVE_CHANNEL_READ, factory_channel, (uintptr_t)buf, sizeof(buf), (uintptr_t)handles,
+			 NATIVE_MSG_HANDLES, now + 10ull * 1000000000ull, &got)) {
+		fprintf(stderr, "gpud_drm: no new connection from the GPU factory\n");
+	} else {
+		struct gpud_rep *rep = (struct gpud_rep *)buf;
+		uint32_t count = (uint32_t)(got >> 32);
+
+		for (uint32_t i = 1; i < count; i++)
+			native_close(handles[i]);
+		if ((got & 0xffffffff) < sizeof(*rep) || rep->status || count != 1) {
+			fprintf(stderr, "gpud_drm: the GPU factory refused a connection: %d\n", rep->status);
+			if (count)
+				native_close(handles[0]);
+		} else if (connect_channel(&devs[ndevs], handles[0])) {
+			__atomic_store_n(&ndevs, ndevs + 1, __ATOMIC_RELEASE);
+			fprintf(stderr, "gpud_drm: connected to gpud again\n");
+		}
+	}
+	pthread_mutex_unlock(&factory_lock);
+}
+
+/* Keeps the factory: a program's devices can be made again after gpud restarts. */
+int dross_mesa_gpud_hold_factory(uint32_t channel)
+{
+	if (!channel || factory_channel)
+		return -EINVAL;
+	factory_channel = channel;
+	return 0;
+}
+#endif
+
 int drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max_devices)
 {
+	int n = 0;
+
 	(void)flags;
+#ifdef DROSS_NATIVE_CLIENT
+	if (connected())
+		reconnect();
+#endif
 	if (!connected())
 		return -ENODEV;
-	for (int i = 0; devices && i < ndevs && i < max_devices; i++) {
-		devices[i] = new_device(&devs[i]);
-		if (!devices[i])
-			return -ENOMEM;
+	/* Only devices still connected: a lost one can't be opened again. */
+	for (int i = 0; i < ndevs; i++) {
+		if (!devs[i].chan && devs[i].sock < 0)
+			continue;
+		if (devices && n < max_devices) {
+			devices[n] = new_device(&devs[i]);
+			if (!devices[n])
+				return -ENOMEM;
+		}
+		n++;
 	}
-	return ndevs;
+	return n ? n : -ENODEV;
 }
 
 int drmGetDevices(drmDevicePtr devices[], int max_devices) { return drmGetDevices2(0, devices, max_devices); }

@@ -38,6 +38,30 @@ pub struct Scanout {
     pub index: u32,
     released: bool,
     release_pending: bool,
+    /// Requests whose replies timed out: the display service still owes them, in order.
+    owed: u32,
+}
+/// What a reply to ACQUIRE holds: the lease's description and its memory.
+const ACQUIRED: usize = 48;
+/// gpud's answer to ACQUIRE while its service stops (Linux errno).
+const ESHUTDOWN: i64 = 108;
+/// A successful ACQUIRE reply's CRTC, width, height, pitch, frame and memory size.
+fn parse(reply: &[u8; ACQUIRED], n: usize) -> Result<(u32, u32, u32, u32, u32, u64), Error> {
+    let word = |at| u32::from_le_bytes(reply[at..at + 4].try_into().unwrap());
+    let (index, width, height, pitch, frame) = (word(8), word(12), word(16), word(20), word(32));
+    let bytes = u64::from_le_bytes(reply[40..48].try_into().unwrap());
+    if n != ACQUIRED
+        || width == 0
+        || height == 0
+        || pitch < width
+        || width > 4096
+        || height > 4096
+        || bytes < pitch as u64 * height as u64 * 4
+        || bytes > 64 << 20
+    {
+        return Err(Error::InvalidArgs);
+    }
+    Ok((index, width, height, pitch, frame, bytes))
 }
 impl Scanout {
     pub fn acquire(channel: Handle) -> Result<Self, Error> {
@@ -61,21 +85,13 @@ impl Scanout {
             }
             return Err(Error::NoResources);
         }
-        let word = |at| u32::from_le_bytes(reply[at..at + 4].try_into().unwrap());
-        let (index, width, height, pitch, frame) =
-            (word(8), word(12), word(16), word(20), word(32));
-        let bytes = u64::from_le_bytes(reply[40..48].try_into().unwrap());
-        if width == 0
-            || height == 0
-            || pitch < width
-            || width > 4096
-            || height > 4096
-            || bytes < pitch as u64 * height as u64 * 4
-            || bytes > 64 << 20
-        {
-            let _ = sys::close(handles[0]);
-            return Err(Error::InvalidArgs);
-        }
+        let (index, width, height, pitch, frame, bytes) = match parse(&reply, n) {
+            Ok(lease) => lease,
+            Err(error) => {
+                let _ = sys::close(handles[0]);
+                return Err(error);
+            }
+        };
         let memory = handles[0];
         let at = match sys::vm_map(memory, 0, bytes, 0, 3) {
             Ok(at) => at,
@@ -97,7 +113,69 @@ impl Scanout {
             released: false,
             release_pending: false,
             presents: 0,
+            owed: 0,
         })
+    }
+    /// A new lease on the same channel, after the display service restarted (its gpud service stopped and started
+    /// again, which ends every lease): the replies still owed first, then ACQUIRE again, ending first a lease the
+    /// service still holds. The dimensions must not change. Waits up to `ms` for the service.
+    pub fn reacquire(&mut self, ms: u64) -> Result<(), Error> {
+        let deadline = sys::after_ms(ms);
+        let mut reply = [0u8; ACQUIRED];
+        let mut handles = [Handle(0); 64];
+        // One reply; a lease it carries (ACQUIRE's) is returned, other handles closed.
+        let mut read = |channel| -> Result<(usize, Option<Handle>), Error> {
+            let (n, nh) = sys::channel_read(channel, &mut reply, &mut handles, deadline)?;
+            let lease = (n == ACQUIRED && nh == 1).then_some(handles[0]);
+            for &h in &handles[..nh] {
+                if Some(h) != lease { let _ = sys::close(h); }
+            }
+            Ok((n, lease))
+        };
+        while self.owed > 0 {
+            let (_, lease) = read(self.channel)?;
+            self.owed -= 1;
+            // A late answer to an ACQUIRE: the service ends that lease at the RELEASE below.
+            if let Some(h) = lease { let _ = sys::close(h); }
+        }
+        let mut released = false;
+        loop {
+            let mut request = [0u8; 8];
+            request[4..].copy_from_slice(&u32::MAX.to_le_bytes());
+            sys::channel_write(self.channel, &request, &[])?;
+            let (n, lease) = read(self.channel).inspect_err(|_| self.owed += 1)?;
+            let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
+            if let Some(memory) = lease.filter(|_| status == 0) {
+                let (index, width, height, pitch, frame, bytes) = parse(&reply, n).inspect_err(|_| { let _ = sys::close(memory); })?;
+                if (width, height) != self.dimensions() {
+                    let _ = sys::close(memory);
+                    return Err(Error::InvalidArgs);
+                }
+                let at = sys::vm_map(memory, 0, bytes, 0, 3).inspect_err(|_| { let _ = sys::close(memory); })?;
+                let _ = sys::vm_unmap(self.at, self.bytes);
+                let _ = sys::close(self.memory);
+                (self.memory, self.at, self.bytes, self.pitch, self.frame, self.index) = (memory, at, bytes, pitch, frame, index);
+                (self.released, self.release_pending) = (false, false);
+                return Ok(());
+            }
+            if let Some(h) = lease { let _ = sys::close(h); }
+            if status == -ESHUTDOWN {
+                // The old run is still stopping.
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(100));
+            } else if !released {
+                // The service still holds a lease, the one this owner had: end it, then take a new one.
+                released = true;
+                let mut request = [0u8; 8];
+                request[..4].copy_from_slice(&2u32.to_le_bytes());
+                sys::channel_write(self.channel, &request, &[])?;
+                read(self.channel).inspect_err(|_| self.owed += 1)?;
+            } else {
+                return Err(Error::NoResources);
+            }
+            if sys::clock() >= deadline {
+                return Err(Error::TimedOut);
+            }
+        }
     }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
@@ -118,8 +196,8 @@ impl Scanout {
         sys::channel_write(self.channel, &request, &[])?;
         let mut reply = [0u8; 12];
         let mut handles = [Handle(0); 64];
-        let (n, nh) =
-            sys::channel_read(self.channel, &mut reply, &mut handles, sys::after_ms(1000))?;
+        let (n, nh) = sys::channel_read(self.channel, &mut reply, &mut handles, sys::after_ms(1000))
+            .inspect_err(|_| self.owed += 1)?;
         for &h in &handles[..nh] {
             let _ = sys::close(h);
         }

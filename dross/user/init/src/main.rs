@@ -817,6 +817,13 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
         args.values.remove(at);
         service::Unix { argv: core::mem::take(&mut args.argv), personality: b.handle("personality") }
     });
+    // A native program's arguments, as a `native` line passes them (`gpud serve 0000:06:00.0`).
+    if unix.is_none() && args.argv.len() > 1 {
+        if !args.values.iter().any(|(key, _)| key == "arg") {
+            for arg in &args.argv[1..] { args.values.push(("arg".into(), arg.clone())); }
+        }
+        args.values.push(("args".into(), args.argv[1..].join(" ")));
+    }
     let built_in = if name.starts_with('/') { from_file(b, &name) } else { b.handle(&alloc::format!("module/{name}")) };
     let program: alloc::string::String = name.rsplit('/').next().unwrap_or(&name).into();
     // `%service=NAME` (not passed on) names the service, where one program runs on several lines; it defaults to
