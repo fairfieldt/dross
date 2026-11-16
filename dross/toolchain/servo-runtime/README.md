@@ -160,9 +160,9 @@ grant, URL, script title/flow and optional roots bundle.
 
 ## Desktop Browser and profile
 
-`aarch64/build-desktop.py --browser ELF --browser-roots PEM` (through `cargo
-xtask image aarch64 --out DIR -- ...`) adds Browser to the full desktop's
-launcher. In the VM it renders on the CPU (`%gpu-software=1`); `apple/desktop.py`
+Every desktop carries Browser: `aarch64/build-desktop.py --browser ELF` (through
+`cargo xtask image aarch64 --out DIR`, which passes the one
+`desktop/browser/tools/build.py --arch aarch64` left) adds it to the launcher. In the VM it renders on the CPU (`%gpu-software=1`); `apple/desktop.py`
 drops that for the M2, whose hardware desktop adds the AGX grant. The launcher
 lists Browser only with a gpu grant or configured CPU rendering.
 

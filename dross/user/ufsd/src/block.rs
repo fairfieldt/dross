@@ -1,5 +1,10 @@
 //! The block protocol of user/fsd/README.md, over `Disk`: one client, one shared window, requests served in order.
-//! INFO=0, READ=1, WRITE=2, FLUSH=3. Replies start with a negative errno or zero.
+//! INFO=0, READ=1, WRITE=2, FLUSH=3, GENERATION=4, RESET=5. Replies start with a negative errno or zero.
+//!
+//! As the shared block server (dross_rt::protocol::block::Server) answers them, though this library is built and tested
+//! without dross-rt and its devices move blocks through windows of their own: GENERATION is the run's
+//! (Service::generation), RESET is answered after everything before it and makes the next INFO carry the window again,
+//! and a run's window is new memory, so READ, WRITE and FLUSH answer ESTALE until the client asks INFO.
 use crate::Error;
 use crate::hci::Hardware;
 use crate::safety::{Disk, View};
@@ -12,6 +17,11 @@ const INFO: u8 = 0;
 const READ: u8 = 1;
 const WRITE: u8 = 2;
 const FLUSH: u8 = 3;
+const GENERATION: u8 = 4;
+const RESET: u8 = 5;
+const ESTALE: i64 = -116;
+/// The first word of RESET's reply (dross_rt::protocol::block::RESET_REPLY), then the nonce.
+const RESET_REPLY: i64 = i64::from_le_bytes(*b"blkreset");
 
 pub const REQUEST_BYTES: usize = 16;
 
@@ -51,6 +61,12 @@ impl Reply {
         bytes[..8].copy_from_slice(&status.to_le_bytes());
         Reply { bytes, length: 8, window: false }
     }
+    fn words(status: i64, value: u64) -> Reply {
+        let mut reply = Reply::status(status);
+        reply.bytes[8..16].copy_from_slice(&value.to_le_bytes());
+        reply.length = 16;
+        reply
+    }
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.length]
     }
@@ -69,13 +85,26 @@ fn errno(result: crate::Result<()>) -> i64 {
 }
 
 pub struct Server {
-    /// The client has the window: it goes out once.
+    /// The client has the window: it goes out once, and again after RESET.
     shared: bool,
+    generation: u64,
 }
 
 impl Server {
+    /// For the program's first run.
     pub fn new() -> Server {
-        Server { shared: false }
+        Server::of_run(1)
+    }
+
+    /// For run `run` of the program (`Service::start`, from 1).
+    pub fn of_run(run: u64) -> Server {
+        // Service::generation(1): the run above, this run's one disk below.
+        Server { shared: false, generation: run << 32 | 1 }
+    }
+
+    /// What GENERATION answers.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Serves one request of the given length, which may be longer than the array holds. Nothing in a request reaches
@@ -97,6 +126,13 @@ impl Server {
                 self.shared = true;
                 reply
             }
+            (1, GENERATION) => Reply::words(0, self.generation),
+            (9, RESET) => {
+                // Everything sent before this has been answered: the client starts again, and its INFO gets the window.
+                self.shared = false;
+                Reply::words(RESET_REPLY, u64::from_le_bytes(request[1..9].try_into().unwrap()))
+            }
+            _ if !self.shared => Reply::status(ESTALE),
             (13, operation @ (READ | WRITE)) => {
                 let lba = u64::from_le_bytes(request[1..9].try_into().unwrap());
                 let count = u32::from_le_bytes(request[9..13].try_into().unwrap());

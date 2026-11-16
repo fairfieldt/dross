@@ -55,7 +55,7 @@ struct Mtp {
     irq: IrqEvent,
     session: Session,
     receive: Vec<u8>,
-    seat: Option<usbd::seat::Seat>,
+    seat: Option<dross_rt::seat::Seat>,
     keyboard: [u8; 8],
     pending: Vec<(u8, Vec<u8>)>,
     command: Option<Command>,
@@ -357,7 +357,7 @@ fn main(boot: Handle) -> i32 {
     .unwrap();
     write32(irq_regs, 0);
     write32(irq_regs + 4, 12);
-    let seat = b.handle("seat").map(usbd::seat::Seat::new);
+    let seat = dross_rt::seat::Seat::from_bootstrap(&b, "apple-mtp");
     let resumed = match handoff.filter(|_| running) {
         Some(handoff) => match resume(&handoff, mailbox, sram) {
             Some(resumed) => Some(resumed),

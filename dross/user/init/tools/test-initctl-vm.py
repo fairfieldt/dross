@@ -7,7 +7,8 @@ acknowledges a restart and does nothing), a service (service-check) and a native
 `oscar-session`: a graphics owner that never answers init's drain. init's `reboot` line then ends the session with no
 platform reset pending, so the drain fails and init's main thread waits for good, as hallow's did. A root script
 started before that (a `start` line: a `check` would hold the main thread itself) waits for the wedge, then lists,
-stops and restarts the service, ends the native program, checks a non-root user is refused, and runs `initctl reset`.
+stops, restarts and kills the service (a crash: started again cold),
+ends the native program, checks a non-root user is refused, and runs `initctl reset`.
 It passes only if the guest then resets through that path (powerd asked, the model SMC acknowledging, the kernel
 reset after 2 s, QEMU exiting) while the session end is still stuck. Build first, from dross/:
   python3 unix/build.py --arch aarch64       (the Unix root, with /usr/bin/initctl)
@@ -59,6 +60,7 @@ initctl stop service-check; say stop service exit=$?
 sleep 8
 initctl list; say list after stop exit=$?
 initctl restart service-check; say restart service exit=$?
+initctl kill service-check; say kill service exit=$?
 initctl stop initctl-idle; say stop native exit=$?
 initctl restart initctl-idle; say restart native exit=$?
 initctl stop no-such-program; say stop missing exit=$?
@@ -188,6 +190,9 @@ def run(case, work):
     started_again = need('service-check: start 2, handoff "from start 1" with 1 handles, page intact')
     if 0 <= started_again and 'service-check: start 2' in log[:log.index('initctl: Restart service-check requested')]:
         failures.append('service-check started again before initctl restart')
+    need('service service-check: ended for initctl with no stop request, as a crash')
+    need('initctl-test: kill service exit=0')
+    need('service-check: start 3, no handoff')
     need('initctl-test: stop native exit=0')
     need('initctl-test: restart native exit=1')
     need('initctl: not a service')
@@ -198,8 +203,8 @@ def run(case, work):
         if not row or row[0] != kind or row[2] != state:
             failures.append(f'last list: {name} {row}, expected {state}')
     row = listed(log, 'initctl-test: stop missing exit=', 'service-check') if 'initctl-test: stop missing exit=' in log else None
-    if row and (row[3] != 2 or row[4] != '0'):
-        failures.append(f'last list: service-check {row}, expected start 2 after an exit of 0')
+    if row and (row[3] != 3 or row[4] != '-9'):
+        failures.append(f'last list: service-check {row}, expected start 3 after the kill (-9)')
     need('/dev/initctl: Permission denied')
     need('initctl-test: nobody exit=1')
     need('initctl-test: usage exit=2')
@@ -238,7 +243,7 @@ def main():
             failed.append(case)
     if failed:
         raise SystemExit(f'initctl: {len(failed)} case(s) failed: {", ".join(failed)}')
-    print('initctl list, stop, restart, native end and forced reset under a wedged session end: pass')
+    print('initctl list, stop, restart, kill, native end and forced reset under a wedged session end: pass')
 
 
 if __name__ == '__main__':

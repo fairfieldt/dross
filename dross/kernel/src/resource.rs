@@ -19,6 +19,8 @@ pub enum Kind {
     IoPort,
     /// Platform interrupt sources (wired), or MSI allocation authority on x86.
     Irq,
+    /// x86 wired interrupt lines: the I/O APICs' GSIs (`IRQ_BIND`).
+    Gsi,
     /// The IOMMU: attaching devices to DMA domains.
     Iommu,
     /// A device/stream group on an SoC, without a PCI BDF namespace.

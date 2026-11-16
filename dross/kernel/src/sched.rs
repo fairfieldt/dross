@@ -56,6 +56,8 @@ impl Drop for UserStack {
 }
 
 mod affinity;
+mod placement;
+pub use placement::MOVES as PLACEMENT_MOVES;
 pub use affinity::{online_mask, set_thread_affinity, thread_affinity};
 
 pub struct Thread {
@@ -70,6 +72,10 @@ pub struct Thread {
     kernel_charge: Mutex<Option<crate::account::Charge>>,
     /// How long this thread has run, as of its last switch (platform ticks).
     pub cpu_ticks: AtomicU64,
+    /// Its recent share of a CPU (1/1024ths), and the time and `cpu_ticks` its next sample counts from (`placement`).
+    util: AtomicU32,
+    util_since: AtomicU64,
+    util_base: AtomicU64,
     /// User TLS base; RV64 live TP is observed at each user trap.
     pub tls: AtomicU64,
     #[cfg(not(target_arch = "x86_64"))]
@@ -246,6 +252,18 @@ fn lock_queue_of(t: &Thread) -> (&'static PerCpu, MutexGuard<'static, RunQueue>)
     }
 }
 
+/// For a kernel stack fault's report: the thread this CPU thinks it runs, and its own stack.
+pub fn stack_diagnostic() {
+    match cpu::this().sched.rq.try_lock() {
+        Some(rq) => match rq.current.as_ref() {
+            Some(t) => crate::println!("stack fault diagnostic: current tid {} kstack {:#x}..{:#x} ksp {:#x} state {:?}", t.tid,
+                t.kstack.load(Ordering::Relaxed), t.kstack_top(), unsafe { *t.ksp.get() }, t.state()),
+            None => crate::println!("stack fault diagnostic: no current thread"),
+        },
+        None => crate::println!("stack fault diagnostic: run queue held"),
+    }
+}
+
 /// The thread running on this CPU.
 pub fn current() -> Arc<Thread> {
     cpu::this()
@@ -334,6 +352,9 @@ pub fn prepare_cpu(pc: &cpu::PerCpu) {
         stack_bounds: None,
         kernel_charge: Mutex::new(None),
         cpu_ticks: AtomicU64::new(0),
+        util: AtomicU32::new(0),
+        util_since: AtomicU64::new(0),
+        util_base: AtomicU64::new(0),
         tls: AtomicU64::new(0),
         #[cfg(not(target_arch = "x86_64"))]
         pending_tls: Mutex::new(None),
@@ -535,6 +556,9 @@ fn spawn_with_stack(
         stack_bounds,
         kernel_charge: Mutex::new(Some(kernel_charge)),
         cpu_ticks: AtomicU64::new(0),
+        util: AtomicU32::new(0),
+        util_since: AtomicU64::new(0),
+        util_base: AtomicU64::new(0),
         tls: AtomicU64::new(tls),
         #[cfg(not(target_arch = "x86_64"))]
         pending_tls: Mutex::new(None),
@@ -962,6 +986,7 @@ fn after_switch() {
     };
     if let Some(prev) = prev {
         prev.on_cpu.store(false, Ordering::Release);
+        placement::after_run(&prev);
         affinity::finish(&prev);
         // Left waiting for this CPU: a halted one can take it.
         if prev.preempted.load(Ordering::Relaxed) && prev.state() == State::Runnable {

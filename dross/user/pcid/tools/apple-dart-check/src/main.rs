@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// no_std like pcid's own apple-pcie-link binary, so native.rs's `use super::*`
+// reaches dross_rt's println! without colliding with std's prelude macro.
+#![no_std]
 extern crate alloc;
+extern crate std;
+use std::{println, vec::Vec};
 #[cfg(test)]
 #[path = "../../../src/apple/link/native.rs"]
 #[allow(dead_code)]

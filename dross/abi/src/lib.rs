@@ -13,7 +13,6 @@ pub mod sio_admac_deny;
 pub mod sio_admac_guard;
 pub mod pcie_cold_deny;
 pub mod pcie_dependent;
-pub mod touch;
 pub mod pmic;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
@@ -54,10 +53,7 @@ pub mod sys {
     /// (exact AdspInventory resource READ,0,0,0,0,0) -> one readonly copied page.
     /// Fixed CMDDB/host0-2 SMEM headers only; no power, PAS or payload authority.
     pub const ADSP_INVENTORY: u64 = 124;
-    /// (actual current-process Cold5 PowerLease WRITE, fixed operation,
-    /// exact4096B ordinary private output Memory WRITE,0,0,0). Status only.
-    /// DISCOVER0, CONFIGURE1 or POLL2 only; no caller I2C/MMIO/value/timing operands.
-    pub const TOUCH_SESSION: u64 = 125;
+    // 125 was TOUCH_SESSION, the kernel's touchscreen session, removed: the driver is userland's qcom-touchd.
     /// (one-shot transferable publisher grant WRITE, actual UFS PowerLease WRITE,
     /// actual UFS Domain WRITE,0,0,0) -> process-bound nontransferable issuer.
     pub const RMTFS_PUBLISHER_BIND:u64=126;
@@ -515,6 +511,11 @@ pub mod irq {
     /// `IRQ_MSI`'s last argument: `REQUESTER | bdf` names the PCI function that will send the MSI (needed when
     /// the IOMMU remaps interrupts; then the returned data only works from that function). 0: none.
     pub const REQUESTER: u64 = 1 << 16;
+    /// `IRQ_BIND`'s last argument on x86 (a GSI through the I/O APIC): `GIVEN` says the two bits below are how the
+    /// line signals (its `_CRS`); without it the kernel uses the firmware's (MADT overrides, ISA, the SCI, PCI).
+    pub const GIVEN: u64 = 1;
+    pub const LEVEL: u64 = 2;
+    pub const ACTIVE_LOW: u64 = 4;
 }
 
 pub mod dma {

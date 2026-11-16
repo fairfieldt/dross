@@ -7,10 +7,17 @@ interface an IPv4 address, which nothing waits for.
 
 Needs no administrator rights and changes no settings. Run it before the boot, beside usb_console.py:
 
-    python3 dross/phone/usb_host.py --key target/IMAGE/phone-client --out results/.../usb/network-N.json
+    python3 dross/phone/usb_host.py --key ~/.config/dross/oneplus-6t/phone-client --out results/.../usb/network-N.json
+
+The key is the one the Mac keeps for that phone (~/.config/dross/oneplus-6 for the 6), or a loopback check image's
+own (its --out/phone-client).
 
 With --shell (a dev session image) it prints the ssh command and opens an interactive shell on the phone instead of
 the scripted session; the shell ends when you leave it or when the phone's session ends.
+
+When the device leaves the bus and comes back within --rejoin seconds (dwc3d restarted on the running phone: a stop,
+a crash or a shipped build), it finds the interface again, perhaps under another name, and carries on: the session
+is tried again until one runs to its end. Each return is recorded as a rejoin.
 
 Exit status: 0 if the session ran to its end, 1 if frames moved but the session didn't, 2 if the device or its
 interface never appeared, 3 if no frame came back. Only the Dross device and its interface are recorded.
@@ -28,10 +35,45 @@ from pathlib import Path
 VENDOR = 0x1209
 PRODUCT = 0x0003
 PHONE_IP = '169.254.64.2'
-# EUI-64 of the phone's 02:64:72:6f:73:73 (descriptors.rs DEVICE_MAC), as netd forms its link-local address.
-PHONE_IP6 = 'fe80::64:72ff:fe6f:7373'
-HOST_MAC = '06:64:72:6f:73:73'
 KEPT = ['idVendor', 'idProduct', 'Device Speed', 'locationID', 'USB Product Name', 'USB Serial Number']
+# The address pair every image before per-phone addresses used (descriptors.rs DEVICE_MAC 02:64:72:6f:73:73).
+FIXED_PHONE_IP6 = 'fe80::64:72ff:fe6f:7373'
+
+
+def link_local(mac):
+    """The IPv6 link-local address netd forms from a MAC (EUI-64, the universal/local bit flipped)."""
+    b = [int(part, 16) for part in mac.split(':')]
+    words = [(b[0] ^ 0x02) << 8 | b[1], b[2] << 8 | 0xff, 0xfe << 8 | b[3], b[4] << 8 | b[5]]
+    return 'fe80::' + ':'.join(f'{w:x}' for w in words)
+
+
+def phone_mac(serial):
+    """The phone's own MAC as dwc3d derives it from its serial number (descriptors.rs `Macs::from_serial`): 02 and the
+    first five bytes of the serial's FNV-1a hash. None for a serial a USB descriptor can't carry."""
+    if not serial or not 1 <= len(serial) <= 32 or not serial.isascii() or not serial.isalnum():
+        return None
+    h = 0xcbf29ce484222325
+    for byte in serial.encode():
+        h = ((h ^ byte) * 0x100000001b3) & (2 ** 64 - 1)
+    return '02:' + ':'.join(f'{b:02x}' for b in h.to_bytes(8, 'big')[:5])
+
+
+def phone_ip6(serial):
+    """The link-local address of the phone with this USB serial string, or None."""
+    mac = phone_mac(serial)
+    return link_local(mac) if mac else None
+
+
+def phone_address(name, serial=None, runner=None):
+    """The phone's link-local address behind interface `name`: its own one, derived from its serial number, or the
+    fixed one an older image uses, whichever answers a ping. macOS does not take the host MAC the phone offers (the
+    interface reads 02:00:00:00:00:00), so the address can't come from the interface. None if neither answers."""
+    candidates = [address for address in [phone_ip6(serial), FIXED_PHONE_IP6] if address]
+    for address in candidates:
+        status, _ = (runner or run)(['ping6', '-c', '1', '-i', '0.2', f'{address}%{name}'], 3)
+        if status == 0:
+            return address
+    return None
 
 
 def ioreg():
@@ -111,7 +153,7 @@ def ssh_command(key, target, name, *extra):
 def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sleep, shell=subprocess.call):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', type=Path, required=True, help='new JSON record')
-    p.add_argument('--key', type=Path, required=True, help="the image's phone-client key")
+    p.add_argument('--key', type=Path, required=True, help="root's key: ~/.config/dross/oneplus-6{,t}/phone-client, or a check image's own")
     p.add_argument('--wait', type=float, default=180, help='seconds to wait for the device')
     p.add_argument('--hold', type=float, default=60, help='seconds to keep the ssh session open')
     p.add_argument('--every', type=float, default=5, help='seconds between commands in the session')
@@ -119,6 +161,8 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
     p.add_argument('--serial', help="only the phone with this USB serial string, as adb and fastboot show it. With two "
                    "phones attached, name one")
     p.add_argument('--for', dest='duration', type=float, help='seconds to keep trying once it appears (default hold + 60)')
+    p.add_argument('--rejoin', type=float, default=60, help='seconds to wait for a device that left the bus to come back '
+                   '(a restarted dwc3d); 0 ends at the first departure')
     a = p.parse_args(argv)
     if a.duration is None:
         a.duration = a.hold + 60
@@ -127,7 +171,7 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         p.error(f'{out} exists; give a new name')
     began = now()
     stamp = lambda: round(now() - began, 3)
-    record = {'vendor': f'{VENDOR:04x}', 'product': f'{PRODUCT:04x}', 'phone_ip': PHONE_IP, 'phone_ip6': PHONE_IP6,
+    record = {'vendor': f'{VENDOR:04x}', 'product': f'{PRODUCT:04x}', 'phone_ip': PHONE_IP,
               'started_unix': time.time(), 'events': []}
     lock = threading.Lock()
 
@@ -161,23 +205,43 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
     record['device'] = found[0]
     note('device')
     seen = now()
-    name = None
-    while now() - seen < a.duration:
-        devices = look()
-        if devices is None:
+
+    def interface(until):
+        """The device's Ethernet interface once macOS has made it; None if the device left first or `until` passed."""
+        while now() < until:
+            devices = look()
+            if devices is None:
+                sleep(0.1)
+                continue
+            found = find(devices, a.serial)
+            if found is None:
+                return None
+            if found[1]:
+                return found[1][0]
             sleep(0.1)
-            continue
-        found = find(devices, a.serial)
-        if found is None:
-            return finish(2, 'the device left before macOS made its interface')
-        if found[1]:
-            name = found[1][0]
-            break
-        sleep(0.1)
+        return None
+
+    name = interface(seen + a.duration)
     if not name:
-        return finish(2, 'macOS made no Ethernet interface for the device')
+        return finish(2, 'the device left before macOS made its interface' if find(look() or [], a.serial) is None
+                      else 'macOS made no Ethernet interface for the device')
     record['interface'] = name
     note('interface', name=name)
+    # The interface as it is now and how long to keep at it, which a rejoin renews; the workers read both each try.
+    link = {'name': name, 'until': seen + a.duration}
+
+    def rejoin():
+        """Waits up to --rejoin for the device to come back with an interface. Its name, or None."""
+        gone_at = now()
+        while now() - gone_at < a.rejoin:
+            devices = look()
+            found = find(devices, a.serial) if devices is not None else None
+            if found:
+                name = interface(gone_at + a.rejoin)
+                if name:
+                    return name
+            sleep(0.2)
+        return None
 
     results = {'ping6': None, 'ssh': None, 'ssh_partial': None, 'phone': None}
     session = []
@@ -190,14 +254,18 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         # Frames both ways with no IPv4 at all: the phone answers on its MAC-derived link-local address.
         # If netd's address isn't the EUI-64 one, all-nodes still finds it: any reply from an address that isn't ours.
         tries = 0
-        while not gone.is_set() and now() - seen < a.duration:
-            target = PHONE_IP6 if tries % 2 == 0 else 'ff02::1'
+        while not gone.is_set() and now() < link['until']:
+            # The phone's address follows from the interface's MAC; if that can't be read yet, all-nodes finds it.
+            expected = phone_address(link['name'], (record.get('device') or {}).get('USB Serial Number') or a.serial, runner)
+            if expected:
+                record['phone_ip6'] = expected
+            target = expected if tries % 2 == 0 and expected else 'ff02::1'
             tries += 1
-            status, text = runner(['ping6', '-c', '2', f'{target}%{name}'], 5)
+            status, text = runner(['ping6', '-c', '2', f'{target}%{link["name"]}'], 5)
             others = set(re.findall(r'bytes from (fe80::[0-9a-f:]+)', text)) - own
-            if status == 0 and (target == PHONE_IP6 or others):
+            if status == 0 and (target == expected or others):
                 results['ping6'] = text
-                phone = PHONE_IP6 if target == PHONE_IP6 else sorted(others)[0]
+                phone = expected if target == expected else sorted(others)[0]
                 note('ping6 replied', target=target, phone=phone)
                 results['phone'] = phone
                 if not a.shell:
@@ -213,9 +281,9 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         rounds = max(1, int(a.hold / a.every))
         script = (f'uname -a; i=0; while [ $i -lt {rounds} ]; do echo "tick $i $(cat /proc/uptime 2>/dev/null || date)"; '
                   f'i=$((i+1)); sleep {a.every:g}; done; uname -a; echo ssh-ok')
-        command = ssh_command(a.key, target, name, '-o', 'BatchMode=yes') + [script]
-        while not gone.is_set() and now() - seen < a.duration:
+        while not gone.is_set() and now() < link['until']:
             begun = stamp()
+            command = ssh_command(a.key, target, link['name'], '-o', 'BatchMode=yes') + [script]
             status, text = runner(command, a.hold + 30)
             if status == 0 and 'ssh-ok' in text:
                 results['ssh'] = text
@@ -224,16 +292,25 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
             note('ssh try', began=begun, status=status, output=text.strip()[-300:])
             if text.count('tick') > 0:
                 results['ssh_partial'] = text
-                return
+                # The link dropped under the session; with a rejoin to wait for, try a whole session again.
+                if a.rejoin <= 0:
+                    return
             sleep(0.5)
 
     workers = [threading.Thread(target=ping6, daemon=True)]
     workers[0].start()
-    while now() - seen < a.duration:
+    while now() < link['until']:
+        name = link['name']
         status, text = runner(['ifconfig', name], 5)
         if status != 0:
             note('interface gone')
-            break
+            back = rejoin() if a.rejoin > 0 else None
+            if not back:
+                break
+            link.update(name=back, until=max(link['until'], now() + a.duration))
+            record['rejoins'] = record.get('rejoins', 0) + 1
+            note('rejoined', name=back)
+            continue
         state = interface_state(text)
         own.update(re.findall(r'inet6 (fe80::[0-9a-f:]+)%', text))
         record['ether'] = state['ether']
@@ -255,7 +332,7 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
             break
         sleep(0.1)
     if a.shell and results['phone']:
-        command = ssh_command(a.key, results['phone'], name, '-t')
+        command = ssh_command(a.key, results['phone'], link['name'], '-t')
         print('\nThe phone is up. To connect from another terminal:\n  ' + ' '.join(command) + '\n'
               "Opening a shell now. It ends when you leave it or when the phone's session ends.\n", file=sys.stderr, flush=True)
         note('shell opened')
@@ -265,14 +342,14 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         for worker in workers:
             worker.join(timeout=10)
         record.update(first_active_s=first['active'], first_inet_s=first['inet'], traffic=traffic, ping6=results['ping6'],
-                      shell_status=status, ether_matches=record.get('ether') == HOST_MAC)
+                      shell_status=status)
         return finish(0, f'interactive shell ended with status {status}')
     gone.set()
     for worker in workers + session:
         worker.join(timeout=a.hold + 40)
     record.update(first_active_s=first['active'], first_inet_s=first['inet'], traffic=traffic,
                   ping6=results['ping6'], ssh=results['ssh'], ssh_partial=results['ssh_partial'],
-                  ether_matches=record.get('ether') == HOST_MAC)
+                  )
     if results['ssh']:
         return finish(0, f'ssh session of {a.hold:g} s ran on the phone')
     if results['ping6']:

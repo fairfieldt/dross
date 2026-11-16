@@ -19,7 +19,6 @@ mod task;
 mod mss;
 mod wlfw;
 #[cfg(target_arch="aarch64")]mod rmtfs;
-mod touch;
 
 type R = Result<u64, Error>;
 
@@ -805,8 +804,13 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let notification=get_obj!(t,a[2] as u32,Notification,rights::SIGNAL)?;
             drop(t);
             if !crate::irq::WIRED { return Err(Error::NotSupported); }
-            resource.check(Kind::Irq,a[1],1)?;
-            let irq=Interrupt::bind(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?,notification,a[3])?;
+            resource.check(crate::irq::WIRED_KIND,a[1],1)?;
+            let (source,cpu)=(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?);
+            // x86: a[5] says how the line signals (irq.rs FLAG_*); elsewhere it must be zero.
+            #[cfg(target_arch="x86_64")]
+            let irq=Interrupt::bind(source,cpu,notification,a[3],a[5])?;
+            #[cfg(not(target_arch="x86_64"))]
+            let irq={ if a[5]!=0 { return Err(Error::InvalidArgs); } Interrupt::bind(source,cpu,notification,a[3])? };
             insert(&mut incoming,Object::Interrupt(Arc::new(irq)))
         }
         sys::IRQ_ACK => {
@@ -1891,26 +1895,6 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             insert(&mut incoming, Object::Interrupt(irq))
         }
         sys::DMA_BUFFER => dma_buffer(&p, &mut incoming, a),
-        sys::TOUCH_SESSION => {
-            let (lease_handle,output_handle)=touch::arguments(a)?;
-            #[cfg(target_arch="aarch64")]
-            {
-                let (lease,output) = {
-                    let handles = p.handles.lock();
-                    let lease = get_obj!(handles,lease_handle,PowerLease,rights::WRITE)?;
-                    let output = get_obj!(handles,output_handle,Memory,rights::WRITE)?;
-                    if !output.is_private_output(dross_abi::touch::SNAPSHOT_BYTES) { return Err(Error::AccessDenied); }
-                    (lease,output)
-                };
-                lease.touch_preflight(&p)?;
-                let bytes = lease.touch_session(&p,a[1])?;
-                // Fixed copied record after actual healthy guard completion.
-                output.write(0,&bytes)?;
-                Ok(0)
-            }
-            #[cfg(not(target_arch="aarch64"))]
-            { let _=(lease_handle,output_handle);Err(Error::NotSupported) }
-        },
         sys::ADSP_INVENTORY => {
             if a[1..].iter().any(|&n| n != 0) { return Err(Error::InvalidArgs); }
             let authority = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::READ)?;
@@ -1969,7 +1953,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             if a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
                 let authority=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::WRITE)?;
-                crate::board::qcom_pmic::control(&authority,a[1],a[2],a[3])
+                crate::board::qcom_pmic::control(&authority,&p,a[1],a[2],a[3])
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
@@ -2257,9 +2241,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     Some(crate::iommu::PlatformPowerProfile::Usb)=>crate::board::qcom_power::require_usb_owner(&p)?,
                     None=>{},
                 }
-                let domain=Domain::new_platform_for(&p,a[1])?;
+                let domain=Domain::platform_for(&p,a[1])?;
                 let restricted=domain.retained_pcie();
-                let object=Object::Domain(Arc::new(domain));
+                let object=Object::Domain(domain);
                 // TRANSFER lets a driver hand the view to its next run (owner.rs `adopt`); one handle, never duplicated.
                 return if restricted {incoming.one(Entry::with_rights(object,rights::READ|rights::WRITE|rights::MAP|rights::TRANSFER))}
                     else {insert(&mut incoming,object)};
@@ -2285,6 +2269,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::DMA_MAP => {
             let t = p.handles.lock();
             let d = get_obj!(t, a[0] as u32, Domain, rights::MAP)?;
+            // The Apps/UFS domain outlives its holder: only the process holding it now maps into it.
+            #[cfg(target_arch = "aarch64")]
+            if !d.held_by(&p) {
+                return Err(Error::AccessDenied);
+            }
             let e = t.get(a[1] as u32)?;
             let Object::Memory(m) = &e.object else {
                 return Err(Error::WrongType);
@@ -2322,6 +2311,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::DMA_UNMAP => {
             let d = get_obj!(p.handles.lock(), a[0] as u32, Domain, rights::MAP)?;
+            #[cfg(target_arch = "aarch64")]
+            if !d.held_by(&p) {
+                return Err(Error::AccessDenied);
+            }
             d.unmap(a[1], a[2]).map(|_| 0)
         }
         sys::SPAWN_LINUX | sys::SPAWN_LINUX_IN | sys::SPAWN_LINUX_SERVED => {
@@ -2433,12 +2426,13 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::SYSTEM_EXIT => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::System, 0, 1)?;
-            if a[2] > 1 {
+            // a[2]: 0 ends the run (a test machine returns to its boot loader), 1 only finishes the disks, 2 powers off.
+            if a[2] > 2 {
                 return Err(Error::InvalidArgs);
             }
             #[cfg(feature = "apple-restart-qualification")]
             {
-                if a[2] == 1 {
+                if a[2] != 0 {
                     return Err(Error::NotSupported);
                 }
                 crate::power::off(a[1] == 0);
@@ -2452,6 +2446,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     crate::supervisor::unmount();
                     crate::log_ring::flush();
                     return Ok(0);
+                }
+                if a[2] == 2 {
+                    println!("system: power off requested by {}", p.name);
+                    crate::supervisor::unmount();
+                    crate::log_ring::flush();
+                    crate::power::soft_off();
                 }
                 println!("system: exit requested by {} with code {}", p.name, a[1]);
                 crate::supervisor::unmount();

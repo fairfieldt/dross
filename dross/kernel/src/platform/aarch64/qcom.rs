@@ -3,7 +3,7 @@
 //! is a bounded command DB copy after validating its live SRAM pointer.
 //! Stock tree evidence: results/oneplus-6/port-20261111/.
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use crate::{ipc::{ChannelEnd, Message}, memory::Memory,
+use crate::{memory::Memory,
     object::{Entry, Object}, resource::{Kind, Resource}};
 use dross_abi::rights;
 
@@ -204,12 +204,31 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 grants.push(Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::RmtfsPublisher,base:1,size:1})),rights::READ|rights::WRITE|rights::DUPLICATE|rights::TRANSFER));
             }
             if gpu_admitted{power_authority(&mut description,&mut grants,"qcom-gpu-power",super::qcom_power::GPU);}
+            // The touchscreen's mechanism for userland's qcom-touchd (qcom_touch_power.rs): its power profile, I2C12's
+            // registers (mapped only under that lease), its interrupt and the sensor's five pins, read and write.
             match super::qcom_power::register_optional_touch(fdt) {
                 Ok(())=>{
+                    use super::qcom_touch_power::{ATTENTION,ATTENTION_SOURCE,PINS,SE};
                     power_authority(&mut description,&mut grants,"qcom-touch-power",super::qcom_power::TOUCH);
-                    if super::qcom_power::touch_cold_available(){power_authority(&mut description,&mut grants,"qcom-touch-cold-power",super::qcom_power::TOUCH_COLD);}
+                    physical(&mut description,&mut grants,"qcom-touch-se",SE.0,SE.1);
+                    // The attention line, a pin of the TLMM summary interrupt the kernel now holds as a cascade
+                    // (qcom_tlmm_irq.rs); phone-buttonsd's bind of the summary keeps its slider pins.
+                    let attention=PINS.iter().find(|(pin,_)|*pin==ATTENTION).map(|&(pin,page)|(pin,page));
+                    match attention.map(|pin|super::qcom_tlmm_irq::register(&[pin])) {
+                        Some(Ok(()))=>{
+                            description.push_str(&format!("@resource/qcom-touch-irq\nqcom-touch-irq-source {ATTENTION_SOURCE}\n"));
+                            grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::Irq,base:ATTENTION_SOURCE as u64,size:1}))));
+                        },
+                        other=>crate::println!("qcom-touch: no attention interrupt {:?}",other.map(|r|r.err())),
+                    }
+                    for (pin,page) in PINS {
+                        super::devices::delegate_mmio_window(page,4096);
+                        description.push_str(&format!("@hardware/qcom-tlmm-gpio{pin}\n"));
+                        grants.push(Entry::with_rights(Object::Memory(Arc::new(Memory::device(page,4096))),
+                            rights::READ|rights::WRITE|rights::MAP|rights::TRANSFER|rights::DUPLICATE));
+                    }
                 },
-                Err(error)=>crate::println!("qcom-geni: optional controller metadata/policy refused {error:?}"),
+                Err(error)=>crate::println!("qcom-touch: metadata/policy refused {error:?}"),
             }
             match super::qcom_power::register_optional_mss(fdt) {
                 Ok(()) => {
@@ -360,10 +379,8 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
         crate::println!("qcom-probe-guard: refusing finite boot: {}", error);
         super::power::psci_reset();
     }
-    // The message carries at most MSG_HANDLES handles and init reads that many; a grant past it would be silently missing.
-    crate::println!("qcom: bootstrap handles {}/{}",grants.len(),dross_abi::MSG_HANDLES);
-    let (producer,consumer)=ChannelEnd::pair();
-    producer.write(Message::new(description.into_bytes(),grants)).unwrap_or_else(|_| panic!("Qualcomm bootstrap descriptor"));
+    // As many messages as the grants need (devices::collection); init reads every one the description names.
+    crate::println!("qcom: platform collection holds {} grants",grants.len());
     text.push_str("@hardware/qcom-platform\n");
-    handles.push(Entry::with_rights(Object::Channel(consumer),rights::READ | rights::WAIT | rights::TRANSFER));
+    handles.push(super::devices::collection(description,grants,"Qualcomm"));
 }

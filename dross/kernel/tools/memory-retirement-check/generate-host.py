@@ -60,7 +60,9 @@ const WINDOW_PAGES:usize=512;
 struct Channel;
 impl Channel{fn release(&self){}}
 struct Paged{frames:Vec<AtomicU64>,pager:Arc<Channel>}
-enum Kind{Pages(Vec<u64>),Contiguous(u64),Paged(Paged),Slice(Arc<Memory>,u64),SharedPages(()),Module(u64),Borrowed(u64),Device(u64),Display(u64),View(Vec<Arc<Memory>>)}
+enum Kind{Pages(Vec<u64>),Sealed(Vec<u64>),Contiguous(u64),DmaNoncached(u64),FirmwareNoncached(u64),Paged(Paged),Slice(Arc<Memory>,u64),SharedPages(()),Module(u64),Borrowed(u64),Device(u64),Display(u64),View(Vec<Arc<Memory>>)}
+// The Normal-NC pool is never created by this model; reaching its release fails loudly.
+mod dma_noncached{pub fn release(_:u64,_:u64){unreachable!("Normal-NC memory in the retirement model")}}
 struct Memory{paged:bool,depth:u8,_metadata:Option<Charge>,retirement:Option<retirement::Reserve>,_lease:Option<Arc<Channel>>,size:u64,kind:Kind,writable:bool,_charge:Option<Charge>}
 mod heap{pub fn drain_classes(){}}
 mod ipc{pub fn collect_cycles()->usize{0}}

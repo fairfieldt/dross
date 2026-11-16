@@ -1,8 +1,9 @@
 //! Finite CPU-only controller and two real shared-window OSCR connections.
 //! The separate windowd process receives the sole GPU/display authority.
+// The host builds only the relay and admission tests.
+#![cfg_attr(not(target_os = "dross"), allow(dead_code))]
 extern crate alloc;
 mod touch;
-#[path = "../../../user/qcom-platform/src/touch_cue.rs"]
 mod touch_cue;
 const TOUCH_WIDTH: usize = 480;
 const TOUCH_HEIGHT: usize = 960;
@@ -52,6 +53,20 @@ const FORWARD_HANDLES: &[&str] = &[
     "zap",
     "display",
 ];
+/// qcom-touchd's grants (phone/shell_image.py TOUCH), moved to it once the compositor has presented.
+const TOUCH_HANDLES: &[&str] = &[
+    "resource/qcom-touch-power",
+    "resource/qcom-touch-se",
+    "resource/qcom-touch-irq",
+    "hardware/qcom-tlmm-gpio49",
+    "hardware/qcom-tlmm-gpio50",
+    "hardware/qcom-tlmm-gpio88",
+    "hardware/qcom-tlmm-gpio99",
+    "hardware/qcom-tlmm-gpio125",
+];
+/// Its values, as the driver names them, from the kernel's.
+const TOUCH_VALUES: &[(&str, &str)] =
+    &[("se-base", "qcom-touch-se-base"), ("se-size", "qcom-touch-se-size"), ("irq", "qcom-touch-irq-source")];
 const FORWARD_VALUES: &[&str] = &[
     "gmu-bytes",
     "sqe-bytes",
@@ -74,9 +89,12 @@ fn admission(boot: &dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
         let handle = boot.handle(name).ok_or_else(|| anyhow!("missing {name}"))?;
         ensure!(handles.insert(handle.0), "aliased bootstrap handles");
     }
-    for name in ["windowd", "touchd", "resource/qcom-touch-cold-power"] {
+    for name in ["windowd", "touchd"].iter().chain(TOUCH_HANDLES) {
         let h = boot.handle(name).ok_or_else(|| anyhow!("missing {name}"))?;
         ensure!(handles.insert(h.0), "aliased bootstrap handles");
+    }
+    for (_, key) in TOUCH_VALUES {
+        ensure!(boot.value(key).is_some(), "missing {key}");
     }
     for key in FORWARD_VALUES {
         ensure!(boot.value(key).is_some(), "missing {key}");
@@ -105,7 +123,10 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
     let (second, client2) = sys::channel_create().map_err(native)?;
     let (report, report_sender) = sys::channel_create().map_err(native)?;
     let (ready, ready_sender) = sys::channel_create().map_err(native)?;
+    // qcom-touchd's seat is this end's peer: the check passes each input on to the window server's seat.
     let (frames, frame_sender) = sys::channel_create().map_err(native)?;
+    // Its stop channel, as init would give a service run: "stop" asks it to quiesce and exit.
+    let (stop, stop_receiver) = sys::channel_create().map_err(native)?;
     let mut child = Builder::default()
         .handle("input", seat)
         .handle("control", lifetime)
@@ -152,8 +173,8 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
     .ok_or_else(|| anyhow!("touch window layout"))?
     .paint(|at, pixel| cue[at] = pixel);
     let mut touch_worker = None;
-    let mut bridge = touch::Bridge::default();
-    let mut pending_cancel = None;
+    let mut relay = touch::Relay::default();
+    let mut lift_seen = false;
     // Separate bounded readiness and worker phases; the independent hardware
     // watchdog is unchanged and neither phase can repeat or renew it.
     let mut until = std::time::Instant::now() + std::time::Duration::from_secs(4);
@@ -193,8 +214,8 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
     };
     let mut frame = 0;
     let outcome = (|| -> anyhow::Result<()> {
-        // The worker's terminal record ends the test early, after a lift.
-        while std::time::Instant::now() < until && !(touch_worker.is_some() && bridge.cancelled()) {
+        // Half a second after the first lift that follows contact, the check ends early.
+        while std::time::Instant::now() < until {
             for (index, window, width, height, color) in [
                 (0, &mut *a, TOUCH_WIDTH, TOUCH_HEIGHT, 0x2468ac),
                 (1, &mut *b, 160, 96, 0xb86b32),
@@ -289,25 +310,27 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
                         qcom_platform::touch_ipc::accept_ready(&bytes[..n], count)
                             .map_err(native)?;
                         // The child must close this one-shot channel. A duplicate,
-                        // extra handle or missing close cannot authorize Cold5.
+                        // extra handle or missing close cannot start touch.
                         ensure!(
                             sys::channel_read(ready, &mut bytes, &mut handles, sys::after_ms(500))
                                 == Err(dross_rt::Error::PeerClosed),
                             "compositor readiness was not one-shot"
                         );
                         sys::close(ready).map_err(native)?;
-                        // No Cold5 call can occur until the sole GPU child sent
-                        // its private actual completed-presentation receipt.
-                        let worker = bootstrap::spawn(
-                            boot.handle("touchd").unwrap(),
-                            "qcom-touchd",
-                            Builder::default().handle("frames", frame_sender).handle(
-                                "resource/qcom-touch-cold-power",
-                                boot.handle("resource/qcom-touch-cold-power").unwrap(),
-                            ),
-                            u64::MAX,
-                        )
-                        .map_err(native)?;
+                        // No touch authority moves until the sole GPU child sent its private actual
+                        // completed-presentation receipt.
+                        let mut grants = Builder::default()
+                            .handle("seat", frame_sender)
+                            .handle("service/stop", stop_receiver);
+                        for name in TOUCH_HANDLES {
+                            grants = grants.handle(name, boot.handle(name).unwrap());
+                        }
+                        for (name, key) in TOUCH_VALUES {
+                            grants = grants.value(name, boot.value(key).unwrap());
+                        }
+                        let worker =
+                            bootstrap::spawn(boot.handle("touchd").unwrap(), "qcom-touchd", grants, u64::MAX)
+                                .map_err(native)?;
                         touch_worker = Some(worker);
                         until = std::time::Instant::now() + std::time::Duration::from_secs(32);
                     }
@@ -315,25 +338,19 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
                     Err(e) => return Err(native(e)),
                 }
             }
-            if touch_worker.is_some() && !bridge.cancelled() {
+            if touch_worker.is_some() {
                 loop {
-                    let mut bytes = [0; qcom_platform::touch_ipc::BYTES];
+                    let mut bytes = [0; 1024];
                     let mut handles = [dross_rt::Handle(0); 1];
                     match sys::channel_read(frames, &mut bytes, &mut handles, 0) {
-                        Ok((n, count)) => {
-                            let event = bridge.accept(&bytes[..n], count).map_err(native)?;
-                            if matches!(event, Input::TouchFrame { cancel: true, .. }) {
-                                pending_cancel = Some(event);
-                            }
-                            send_seat(event)?;
-                            pending_cancel = None;
-                        }
+                        Ok((n, count)) => send_seat(relay.accept(&bytes[..n], count).map_err(native)?)?,
                         Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => break,
                         Err(e) => return Err(native(e)),
                     }
-                    if bridge.cancelled() {
-                        break;
-                    }
+                }
+                if relay.lifted() && !lift_seen {
+                    lift_seen = true;
+                    until = until.min(std::time::Instant::now() + std::time::Duration::from_millis(500));
                 }
             }
             frame += 1;
@@ -345,39 +362,43 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
         );
         let worker = touch_worker
             .ok_or_else(|| anyhow!("no actual compositor-ready receipt; touch never started"))?;
-        ensure!(
-            bridge.cancelled(),
-            "touch worker omitted complete seed/terminal receipt"
-        );
-        let worker_status = sys::process_wait(worker, sys::after_ms(500)).map_err(native)?;
+        ensure!(relay.frames >= 1, "touch worker sent no seed frame");
+        // Stop it as init stops a service: it quiesces the sensor and engine, cancels contacts still down and exits.
+        sys::channel_write(stop, b"stop", &[]).map_err(native)?;
+        let worker_status = sys::process_wait(worker, sys::after_ms(5000)).map_err(native)?;
         ensure!(worker_status == 0, "touch worker exited {worker_status}");
-        let mut trailing = [0; qcom_platform::touch_ipc::BYTES];
-        let mut extra_handles = [dross_rt::Handle(0); 1];
-        ensure!(
-            sys::channel_read(
-                frames,
-                &mut trailing,
-                &mut extra_handles,
-                sys::after_ms(500)
-            ) == Err(dross_rt::Error::PeerClosed),
-            "touch worker sent data after terminal cancellation"
-        );
+        loop {
+            let mut bytes = [0; 1024];
+            let mut handles = [dross_rt::Handle(0); 1];
+            match sys::channel_read(frames, &mut bytes, &mut handles, sys::after_ms(500)) {
+                Ok((n, count)) => send_seat(relay.accept(&bytes[..n], count).map_err(native)?)?,
+                Err(dross_rt::Error::PeerClosed) => break,
+                Err(e) => return Err(anyhow!("touch worker's seat after its exit: {e:?}")),
+            }
+        }
+        ensure!(!relay.down(), "touch worker exited with contacts down and no cancel");
         sys::close(worker).map_err(native)?;
         sys::close(frames).map_err(native)?;
+        sys::close(stop).map_err(native)?;
         Ok(())
     })();
     if let Err(error) = outcome {
         // All loop errors, including window protocol and seat backpressure,
         // converge here. Retain a rejected terminal cancellation for one bounded
         // prioritized send; then end the GUI lifetime even if its queue failed.
-        let cancel = if touch_worker.is_some() {
-            pending_cancel
-                .take()
-                .or_else(|| bridge.cancel(sys::clock()))
-        } else {
-            None
-        };
-        let (cancel_error, stopped) = touch::end_on_error(cancel, send_seat, stop_compositor);
+        // The driver's contacts are dropped at the seat, and the driver is asked to stop.
+        let cancel = touch_worker.is_some().then(|| Input::TouchFrame {
+            device: touch::DEVICE,
+            time: sys::clock(),
+            count: 0,
+            contacts: [oscar_desktop::protocol::TouchPoint::default(); 16],
+            cancel: true,
+        });
+        if touch_worker.is_some() {
+            let _ = sys::channel_write(stop, b"stop", &[]);
+        }
+        let cancel_error = cancel.and_then(|input| send_seat(input).err());
+        let stopped = stop_compositor();
         if let Some(cancel_error) = cancel_error {
             dross_rt::println!(
                 "phone-windowcheck: cancel delivery failed {cancel_error:#}; ending GUI lifetime"
@@ -404,7 +425,8 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
     let _ = sys::close(process);
     let _ = sys::close(input);
     dross_rt::println!(
-        "phone-windowcheck: separate windowd + actual touch worker; primary down{pointer_down}/move{pointer_move}/up{pointer_up} cancel{touch_cancel}; FrameDone {completed:?}/{sent:?}; {presents} actual GPU presents, clean CP/GMU stop and exit0"
+        "phone-windowcheck: separate windowd + actual touch worker; primary down{pointer_down}/move{pointer_move}/up{pointer_up} cancel{touch_cancel}; touch frames {} contacts {} lifts {} cancels {}; FrameDone {completed:?}/{sent:?}; {presents} actual GPU presents, clean CP/GMU stop and exit0",
+        relay.frames, relay.contacts, relay.lifts, relay.cancels
     );
     Ok(())
 }

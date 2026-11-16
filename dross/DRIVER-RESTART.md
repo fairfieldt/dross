@@ -7,6 +7,7 @@ than fail.
 
 This document is the one contract for that, the audit of every driver against it (2026-11-13, integration
 branch `webb3/8feddf3cda` plus the lane and phone branches named below), and who converts what.
+ARCHITECTURE.md places it in the platform contract (§2.6) and plans the conversions per platform (§5).
 
 ## The contract
 
@@ -93,11 +94,32 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     master has stopped, using registers only the kernel trusts, then disables the streams, frees the tables and
     pinned pages and clears `busy`. The proof for the ISP is its power domains reading off (#2052, 68bff254);
     for a plain ASC coprocessor, its CPU run bit clear after the kernel halts it; for USB, the controller halted
-    and powered as at creation; for ADMAC, its power off. If the proof fails, the group stays reserved and the
+    and powered as at creation; for ADMAC, its power off or, powered, every channel stopped by the kernel with an empty descriptor ring. If the proof fails, the group stays reserved and the
     kernel says so: no driver ever gets a group whose master might still write. In dart.rs (`master_stopped`)
-    today: ADMAC is turned off by the kernel and must read off; an ASC's CPU must read stopped (a running one
+    today: ADMAC must read off, or on, in which case the kernel stops every channel and resets its rings while
+    the old pages are still mapped, then reads each descriptor ring empty (`dart_admac.rs`); an ASC's CPU must read stopped (a running one
     stays reserved; the kernel does not halt it); USB is released when unpowered, or once the kernel has
     cleared xHCI Run/Stop and read HCHalted. The streams are disabled first in every case.
+  - *Qualcomm SMMU (phones), kept domain.* An Apps SMMU context is never disabled and an SMR never invalidated:
+    either may fall back to firmware bypass, so a bank once dropped could never be installed again. The kernel
+    keeps the Apps/UFS and USB domains for the boot instead (iommu.rs `platform_for`, smmu.rs `kept`) and records
+    the process that made each as its holder. Only the holder maps, unmaps or publishes into it. A later
+    DMA_DOMAIN_CREATE by a process holding the master's power lease, which passes to the next holder of the
+    grant (qcom_power.rs), gets the same domain (`take_over`) once the holder is dying or gone and the kernel
+    reads the master quiescent (`master_quiescent`): for UFS, the transfer and task lists stopped and both
+    doorbells zero; for USB, the core powered and clocked as at creation and DSTS.DEVCTRLHLT set (the next dwc3d
+    run halts the core itself first and points its event buffer away). The kernel then zeroes every leaf the old
+    holder mapped, cleans the tables, invalidates the bank's own TLB and lets the pages go. SCTLR, SMR, S2CR and
+    GR1 are not written, so the banks beside the Apps/UFS one keep their aperture. A live holder keeps the domain
+    (Busy). A master that may still move data, or a bank that faulted, keeps everything pinned.
+    The release does not wait for a next holder: when the holder has no threads left (process.rs, the same place
+    the PCIe view's death is seen), `holder_gone` reads a proof that needs no holder (`master_stopped`) and, if it
+    holds, clears the mappings at once and leaves the domain holderless. For UFS the proof is the lists and
+    doorbells read stopped; for USB the kernel stops the core itself as dwc3d's stop does (Run/Stop cleared,
+    DSTS.DEVCTRLHLT within 100 ms, as dart.rs gives xHCI, events off, event buffer pointed away). Without the
+    proof everything stays pinned and the next holder's `take_over` retries with its own. Host tests:
+    driver/adreno630/tests/smmu.rs (the UFS and USB take-over cases). To add a master (adrenod's GPU), give it
+    a quiescence proof in `master_quiescent` that reads only registers the kernel trusts, and name it in `kept`.
   - *Handed-over domain.* Where the master cannot be stopped (DCP and SMC run iBoot's firmware; AGX's firmware
     epoch), the driver puts its domain handle in its handoff. The domain never closes, nothing is released,
     and the next run maps into it. It must also hand over which device addresses are in use, because the next
@@ -139,7 +161,9 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
 - **Channels init wired** (`@x=channel`) stay open across a restart, because init holds the original end. The
   peer sees no disconnect. Protocols must therefore let a new run reset its peer: the provider sends a reset
   (its `service-start` or an equivalent) first on each start, and the client drops state tied to the old run
-  (in-flight requests, cached objects). #2046's tray does this ("clear" on each start).
+  (in-flight requests, cached objects). #2046's tray does this ("clear" on each start). The seat's writers do too:
+  each run's first record is `SeatReset`, and windowd releases what that writer's earlier runs held
+  (`aarch64/test-virtio.py seat-restart`).
 - **Broker connections.** A provider re-registers its names on each start through
   `directory::Client::resumed` on the admin view init kept; the broker replaces the old registration. Client
   channels that came from an offer die with the old provider: the client sees `PeerClosed` and connects again
@@ -151,8 +175,21 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     and mounts afresh (aarch64/test-virtio.py `provider-restart`, mode `broker`).
   - `location/control`: oscar-gps uses `oscar_location_control::client::Client::reconnecting` on a view the
     launcher gives it as `location-view` (test-virtio `location-restart`: a status every 100 ms across a restart
-    of phone-modemd's fake backend, none failed). The broker serves 32 views in all (`schema::MAX_VIEWS`), so the
-    launcher gives an app a view only for a reach whose client reconnects: location so far.
+    of phone-modemd's fake backend, none failed).
+  - `files` (and the other file-protocol reaches): an app's `filesystem::Directory::from_bootstrap` connects again
+    through the `files-view` the launcher gives beside the connection, after fsd restarts.
+  - The launcher gives an app a view for each reach whose client reconnects (settings, location, files). The broker
+    serves 256 views in all (`schema::MAX_VIEWS`, 32 until 2026-11-15).
+- **Audio streams** are made by the provider's run and die with it. The provider registers `audio` on the broker
+  (`audiod::factory`), and the launcher has the broker make each program with the `audio` reach an `audio-view`, a
+  view of that service alone; the program connects through it, and each connection is a factory of its own
+  (STREAM_OPEN). The client (`audiod::playback::Playback`) drops a stream that closed (PeerClosed) or that a new run
+  refuses (NotFound) and opens another on its factory, connecting through the view again when the factory's run has
+  gone too (the broker answers UNAVAILABLE until the next run registers). It retries within `reconnect::Policy`'s
+  bound, at most one open (1 s) per write, and returns the frames written meanwhile as dropped: the program hears a
+  gap, not an error. The view is the broker's, so it outlives the launcher's runs as well. oscar-quake uses it.
+  Test-virtio `audio-restart`: two `initctl restart`s of audio-fake under a streaming app, one closing its streams
+  and one handing them to a run that refuses them, with a launcher restart between them.
 - **Init-wired clients** need no reconnect, only the new run's first message:
   - netd: a restarted NIC driver sends its Info first, and netd takes the same MAC and MTU as the same link again
     (test-virtio `network-restart`: 16 MiB over one TCP connection across a restart of the link's provider, and
@@ -215,9 +252,18 @@ native program and resets the guest through powerd's route and the kernel while 
   file, disconnects, and waits for SSH to come back, which needs netd to re-attach the new link (section 4) and
   the driver to restart within the link's tolerance. A machine with a second link (wired plus Wi-Fi) keeps the
   session.
+  dwc3d is the phones' only way in, so it has a lifeline. A restarted run that cannot bring the link back
+  writes `fail` on `usbdone`, and init restarts the phone, which also brings back the image's own build (a
+  shipped build lives in /tmp). That covers a bank the kernel would not release and a build that never comes up.
+  The same happens when a host had configured the previous run and none configures the new run within 30 s,
+  which covers a build that runs but never enumerates. A first run that fails waits instead of exiting, so a
+  phone whose console failed at boot does not restart in a loop. On the Mac, usb_console.py and usb_host.py wait
+  for the device to come back (`--rejoin`), find its port and interface again, and carry on; ship.py follows the
+  phone to its new interface by USB serial.
 - **Session roots.** init itself, unixd (every Unix process, the root mounts and SSH) and the broker carry the
-  restart path and cannot restart through it. fsd and nvmed carry the root filesystem on some machines; until
-  fsd can hand over open files, restarting them means remounting.
+  restart path and cannot restart through it. The data disk's fsd is a `service` in the one desktop graph and hands
+  its open files and mapped memory to its next run (user/fsd/README.md, "Restarting"); an fsd serving the root
+  (`root` line) or hallow's system disk is still `native`.
 - **Deadlines.** The Deck watchdog must be fed within 120 s, the M2 loader watchdog within 60 s: their restart
   must complete well inside that, which a five-second stop allows.
 - **Firmware one-shots with no stop.** The phones' modem and Wi-Fi (TZ-authenticated, cannot be stopped), the
@@ -230,13 +276,14 @@ hallow, integration ab8ab407 (2026-11-14, `initctl list` and the kernel log, run
 - Started as `service` lines: apple-watchdog, apple-smc, powerd, apple-pmgr, apple-pinctrl, dross-speaker-model,
   apple-audio, logd, apple-pcie-link (Wi-Fi), apple-aop, apple-agxd, apple-dcpd, apple-isp, apple-ans,
   camera-check, oscar-launcher, oscar-tray, boot-update. Still `native`: apple-usbd (waits for `%service=`
-  lines), apple-mtp (a `service` line since, with a handoff, not yet run on hallow), fsd, unix-netd, oscar-session.
+  lines), apple-mtp (a `service` line since, with a handoff: two restarts on hallow #297), fsd (a `service` in the graph since phone/fsd-restart), unix-netd, oscar-session.
 - Every capsule was replayable: no "cannot duplicate" line at boot.
 - Proven on hardware: apple-dcpd handing its session to a shipped build three times (results/driver-restart/
   hallow-dcpd-1); logd keeping the previous boots (kernel.1.log held the last boot from record 0 to its end);
   the batched PCIe DMA checks (Wi-Fi's DMA CREATE 64 ms to 14 ms).
-- Not yet proven on hardware: a crash restart with no handoff of a DMA master (the PCIe view's release is
-  #2023's next test), `initctl reset` through the real SMC, pcid's release between runs (x86).
+- Proven on hardware: a crash restart with no handoff of a DMA master, apple-audio's ADMAC: the next start took
+  SIO DART stream 2 back and served (results/apple-m2/20261110-preflight/audio/sio-reclaim-8eb7016a-1).
+- Not yet proven on hardware: the PCIe view's release after a crash (#2023's next test), `initctl reset` through the real SMC, pcid's release between runs (x86).
 
 ## The audit
 
@@ -257,8 +304,8 @@ its own `service`.
 | apple-bluetoothd (m2/bluetooth) | duplicable `resource/apple-bluetooth-*` grants, init-wired owner channel | DMA region lent by apple-pcie-link (MAP on each start) | broker `bluetooth/control`, re-registered with `Client::resumed` | converted on m2/bluetooth 0f7b0992: `service` line, stop = bus mastering off, next run resets the function and boots firmware again; not yet run on hallow | #2051 |
 | apple-smc | mailbox, SRAM, SPMI windows | iBoot's running SMC, endpoint 0x20 | powerd, apple-mtp, Wi-Fi radio rail | re-waking a started endpoint never run; critical path for restart and power | #2025 |
 | apple-usbd | USB MMIO, IRQ, USB DART group | xHCI rings | **SSH link**, `/disk`, USB input | group stays busy; carries the link | #2050 |
-| apple-mtp (keyboard, trackpad) | ASC, mailbox, FIFO, DART, IRQ | coprocessor started by us, HID firmware | seat (same init channel each run) | converted: `service` line; a stop waits for no command or frame in flight, lets go of every key and button, and hands over the DART domain, RTKit state and buffers, the interfaces and the trackpad firmware's storage; the next run sends the MTP nothing. A run that finds the MTP running with no handoff (after a crash) exits: no cold restart. Not yet run on hallow | Settings lane (#2019) |
-| apple-audio (speakers) | `hardware/apple-audio`, `@!apple-audio-playback` | amplifiers, MCA/ADMAC rings | audio leases | cutoff claim once per boot; move-only grant | #2024 |
+| apple-mtp (keyboard, trackpad) | ASC, mailbox, FIFO, DART, IRQ | coprocessor started by us, HID firmware | seat (same init channel each run) | converted: `service` line; a stop waits for no command or frame in flight, lets go of every key and button, and hands over the DART domain, RTKit state and buffers, the interfaces and the trackpad firmware's storage; the next run sends the MTP nothing. A run that finds the MTP running with no handoff (after a crash) exits: no cold restart. Two restarts handed over and resumed on hallow #297; input after a restart not yet checked by hand | Settings lane (#2019) |
+| apple-audio (speakers) | `hardware/apple-audio`, duplicable `hardware/apple-audio-playback` | amplifiers, MCA/ADMAC rings | audio leases | restarts with a handoff; after a crash the kernel stops ADMAC and the next run takes the stream back (hallow, 8eb7016a) | #2024 |
 | apple-pmgr | PMGR capsule | hardware power states only | pinctrl, audio, Wi-Fi | kernel binds the PMGR page to one process | #2025 |
 | apple-pinctrl | pinctrl capsule (GPIO166) | one pin | Wi-Fi reset | capsule exported once | #2023 |
 | apple-watchdog | watchdog MMIO | session deadline | none | 60 s deadline | #2025 |
@@ -294,12 +341,20 @@ as they are.
 
 ### Phones (OnePlus 6/6T, branches oscar/phone-shell, phone/gpu-shell)
 
-The kernel binds every power lease, SMMU domain, modem/WLFW session and ZAP slot to the first process and keeps
-it until reset, with once-per-boot flags (MSS start, WLAN start, RMTFS, UART attach, PAS slot, watchdog
-`*_used`). USB and WLAN SMMU banks depend on phone-modemd's UFS domain, and dwc3d carries the console and SSH.
-Ready now: oscar-phone-status (pmi8998, read-only) and phone-buttonsd once the slider "armed" flag follows its
-owner. Need lease and domain re-binding: ufsd, dwc3d, btd. Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno.
-Owner: #2020.
+Services in normal images: phone-buttonsd, oscar-phone-status, btd (phone/driver-restart), dwc3d
+(phone/driver-restart-2), qcom-touchd (phone/touchd-userland). The UFS, USB, BT and touch power leases and the key
+sources' "armed" flags follow their grant to the next run. The Apps/UFS and USB SMMU domains pass to the next holder
+as above. qcom-touchd: the kernel grants power profile 4 (clocks and rails only), I2C12's registers, the touch
+interrupt (pin 125 through the kernel's TLMM cascade) and the five touch pins; each run starts the sensor from reset
+and writes the seat itself, sending a cancel first (driver/qcom-geni/COLD-PROBE.md). Normal-use images carry no
+probe watchdog: the guard's own `*_used` flags apply only to probe images, except the WLAN start's
+(phone/WATCHDOG.md, "Normal use"). The owners' own once-per-boot flags (MSS start, WLAN start, RMTFS, PAS slot)
+stay: TZ starts that hardware once. ufsd (phone/ufsd) is the one owner of UFS, a service: on stop it flushes the disk
+and leaves both lists stopped and both doorbells clear, and the next run takes the Apps/UFS domain. fsd connects
+again through the broker and remounts; phone-modemd reads the modem partition through it and connects again if it
+restarts mid-read; boot-slots asks it to mark the booted slot. Still to do: leases that follow the handle and no
+guard in normal images (Phase 4.1). Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno (adrenod).
+None of this has run on a phone yet. Owner: #2020.
 
 ## Adoption list
 

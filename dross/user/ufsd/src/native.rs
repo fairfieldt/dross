@@ -92,6 +92,10 @@ impl Buffer {
     pub fn handle(&self) -> Handle {
         self.0.mem
     }
+    /// The same memory again, owning nothing: for users of the controller that take turns with one buffer.
+    pub fn view(&self) -> Buffer {
+        Buffer(self.0.view())
+    }
 }
 
 impl DmaMemory for Buffer {

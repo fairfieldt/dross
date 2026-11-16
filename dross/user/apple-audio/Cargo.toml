@@ -30,7 +30,8 @@ test = false
 bench = false
 
 [dependencies]
-audiod = { path = "../audiod", default-features = false }
+# `client`: the `audio` broker registration (audiod::factory).
+audiod = { path = "../audiod", default-features = false, features = ["client"] }
 sha2 = { version = "0.10.9", default-features = false }
 dross-abi = { path = "../../abi" }
 dross-rt = { path = "../rt", default-features = false, optional = true }

@@ -19,6 +19,9 @@ use dross_abi::Error;
 mod context;
 #[path = "execution/encode.rs"]
 mod encode;
+#[cfg(feature = "inject-fault")]
+#[path = "execution/inject.rs"]
+mod inject;
 #[path = "execution/progress.rs"]
 mod progress;
 #[cfg(test)]
@@ -77,6 +80,9 @@ pub(crate) enum ResolvedCommandTimes {
 pub(crate) struct CompletionProof {
     queue: QueueRef,
     ticket: u64,
+    /// The job's work was ended by a GPU fault, timeout or channel error, and the firmware recovered: its realm
+    /// must go, while every other realm carries on.
+    pub faulted: bool,
 }
 
 pub(crate) struct Queue {
@@ -318,6 +324,8 @@ struct Running {
     vm_use: Option<UseLease>,
     owner_use: Option<OwnerUseLease>,
     retirement: Retirement,
+    /// Its work was ended by a fault and recovered; it finishes without a completion stamp.
+    faulted: bool,
 }
 struct QueueRetirement {
     invalidation: Option<u32>,
@@ -414,7 +422,25 @@ pub(crate) struct Engine<'a> {
     fired: [u64; 128],
     /// TVB growth requests (context, buffer slot, counter) awaiting their job.
     grows: VecDeque<(apple_agx::uat::ContextId, u32, u32)>,
+    /// Event slots whose work a GPU fault, timeout or channel error ended (Aurora gpu.rs mark_pending_events and
+    /// handle_channel_error). The job on the slot ends its work and fails only its own realm.
+    faults: Vec<SlotFault>,
+    /// The firmware halted on a fault or timeout: it must be resumed by this time (Aurora gpu.rs recover).
+    halt: Option<u64>,
 }
+/// One faulted event slot. A channel error is recovered with RecoverChannel, sent by the slot's job; a fault or
+/// timeout by resuming the halted firmware.
+struct SlotFault {
+    slot: u32,
+    value: u32,
+    channel: Option<QueueKind>,
+    token: Option<u32>,
+    since: u64,
+}
+/// How long the firmware may take to report itself halted after a fault event (Aurora HALT_ENTER_TIMEOUT).
+const HALT_NS: u64 = 100_000_000;
+/// A faulted slot that no job claims within this time is dropped.
+const FAULT_CLAIM_NS: u64 = 2_000_000_000;
 impl<'a> Engine<'a> {
     pub fn new(
         preflight: &'a Preflight,
@@ -436,6 +462,8 @@ impl<'a> Engine<'a> {
             buffer_slots: [false; 127],
             fired: [0; 128],
             grows: VecDeque::new(),
+            faults: Vec::new(),
+            halt: None,
         }
     }
     /// What the next run must carry on from (RESTART.md): the id counter, which event and buffer slots are
@@ -501,7 +529,11 @@ impl<'a> Engine<'a> {
     }
     /// Whether an exclusive operation must wait: jobs or another operation run.
     pub fn busy(&self) -> bool {
-        self.failed.is_some() || self.active.is_some() || !self.jobs.is_empty()
+        self.failed.is_some()
+            || self.active.is_some()
+            || !self.jobs.is_empty()
+            || !self.faults.is_empty()
+            || self.halt.is_some()
     }
     /// Whether a job on VM `slot` may be published now; `publish` applies the per-queue rule.
     pub fn can_publish(&self, slot: u8) -> bool {

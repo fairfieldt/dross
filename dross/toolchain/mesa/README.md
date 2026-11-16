@@ -5,7 +5,7 @@ The x86_64 desktop builder selects native gpud, the static RADV compositor and n
 | Component | Implemented and checked | Remaining |
 | --- | --- | --- |
 | gpud | Full native executable and explicit firmware/PCI/DMA/IRQ grants; both D700 drivers serve the full desktop and pass checked shutdown at source `e3134d3c` | Broader GPU/architecture validation |
-| Mesa | Mesa 26.1.6 RADV/ACO static build, initialized native C++ runtime, native Memory import, physical compositor presentation and direct native wgpu Quake pass the full D700 image gate at source `e3134d3c` | Deck, native r600, broader architectures and conformance |
+| Mesa | Mesa 26.1.6 RADV/ACO static build, initialized native C++ runtime, native Memory import, physical compositor presentation and direct native wgpu Quake (since retired) pass the full D700 image gate at source `e3134d3c` | Deck, native r600, broader architectures and conformance |
 
 The Mesa fixture checks deterministic machine code, changed code for changed shader operations, and generated diagnostic text. It also checks C++ global constructors/destructors, strings/vectors, and contended static initialization. It compiles shader parts; it neither executes those shaders on a GPU nor renders a frame. RADV's static-library build alone does not prove that every Vulkan runtime path has its C dependencies implemented.
 
@@ -52,9 +52,9 @@ The physical frame checker verified 1,012 interior pixels and 2,796 clear pixels
 
 `desktop/tools/build-mac-desktop.py` and `deck/build-desktop.py` build the native
 `gpud` and `oscar-windowd-gpu` executables through `toolchain/build.py`.
-`desktop/quake-wgpu/build-native.py` links native x86 Quake directly against
-wgpu and static RADV, with its own gpud connection. The x86 app manifest contains
-no graphics service executable and the session creates no graphics RPC channel. `toolchain/native-mesa` owns the shared
+Native Quake (`desktop/quake/build-native.py`) links no driver and loads the platform's
+Vulkan driver module, with its own gpud connection. The x86 app manifest contains
+no graphics service executable. `toolchain/native-mesa` owns the shared
 static RADV/Memory adapter; the retained frame fixture imports its descriptor
 implementation. The vendored wgpu patches enable dross Vulkan and use static
 RADV entrypoints, without a dynamic loader or software fallback.

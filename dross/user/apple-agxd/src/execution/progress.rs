@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 use super::*;
 use crate::uat::UnmapProgress;
-use apple_agx::{event::Event, mailbox};
+use apple_agx::{bootstrap as wire, event::Event, mailbox};
 
 fn doorbell(engine: &Engine<'_>, message: mailbox::Message) {
     engine.kit.send(message.endpoint(), message.word());
@@ -29,6 +29,29 @@ fn pump(engine: &mut Engine<'_>) -> Result<[Option<Event>; 32], Error> {
 /// for its job, anything else fails. Growth needs a running job.
 fn drain(engine: &mut Engine<'_>) -> Result<(), Error> {
     for event in pump(engine)?.into_iter().flatten() {
+        // A fault, timeout or channel error ends the work on some event slots; the firmware recovers and only
+        // those slots' realms go (Aurora gpu.rs handle_fault, handle_timeout, handle_channel_error).
+        match event {
+            Event::ChannelError {
+                error,
+                pipe,
+                slot,
+                value,
+            } => {
+                dross_rt::println!(
+                    "agx execution: channel error {error:?} on {pipe:?} slot {} at {:#x}",
+                    slot.number(),
+                    value.raw()
+                );
+                fault_slot(engine, slot.number(), value.raw(), Some(pipe));
+                continue;
+            }
+            Event::Fault { .. } | Event::Timeout { .. } => {
+                halted(engine, &event)?;
+                continue;
+            }
+            _ => {}
+        }
         if let Some(error) = event_error(event) {
             return Err(error);
         }
@@ -59,6 +82,166 @@ fn drain(engine: &mut Engine<'_>) -> Result<(), Error> {
     }
     Ok(())
 }
+fn fault_slot(engine: &mut Engine<'_>, slot: u32, value: u32, channel: Option<QueueKind>) {
+    if engine.faults.iter().any(|f| f.slot == slot) || engine.faults.try_reserve(1).is_err() {
+        return;
+    }
+    engine.faults.push(SlotFault {
+        slot,
+        value,
+        channel,
+        token: None,
+        since: dross_rt::sys::clock(),
+    });
+}
+/// The firmware stopped on a fault or timeout: every stamp it was waiting on is failed and cleared, and it is to
+/// be resumed (Aurora gpu.rs mark_pending_events, recover). Its fault record names the queue it blamed.
+fn halted(engine: &mut Engine<'_>, event: &Event) -> Result<(), Error> {
+    let globals = engine.graph.globals();
+    let mut memory = engine.space.borrow_mut();
+    let mut info = [0u32; wire::FAULT_INFO_BYTES / 4];
+    for (n, word) in info.iter_mut().enumerate() {
+        *word = memory.read32(globals, (wire::GLOBALS_FAULT_INFO + n * 4) as u64)?;
+    }
+    let mut failed = Vec::new();
+    for n in 0..wire::PENDING_STAMPS {
+        let at = (wire::GLOBALS_PENDING_STAMPS + n * 8) as u64;
+        let stamp = memory.read32(globals, at)?;
+        if let Some(slot) = wire::pending_stamp_slot(stamp) {
+            let value = memory.read32(globals, at + 4)?;
+            failed.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            failed.push((slot, value));
+            memory.write32(globals, at, 0)?;
+            memory.write32(globals, at + 4, 0)?;
+        }
+    }
+    memory.publish_buffer(
+        globals,
+        wire::GLOBALS_PENDING_STAMPS as u64,
+        (wire::PENDING_STAMPS * 8) as u64,
+    )?;
+    drop(memory);
+    dross_rt::println!(
+        "agx execution: firmware halted on {event:?}; fault info {info:x?}; pending stamps (slot, value) {failed:x?}"
+    );
+    for (slot, value) in failed {
+        fault_slot(engine, slot, value, None);
+    }
+    if engine.halt.is_none() {
+        engine.halt = Some(dross_rt::sys::clock().saturating_add(HALT_NS));
+    }
+    Ok(())
+}
+/// Resume a halted firmware once it says it has halted (Aurora gpu.rs recover); drop faults no job claimed.
+fn recover(engine: &mut Engine<'_>, now: u64) -> Result<(), Error> {
+    if let Some(deadline) = engine.halt {
+        let status = engine.graph.firmware_status();
+        let mut memory = engine.space.borrow_mut();
+        if memory.read32(status, wire::FW_STATUS_HALTED as u64)? != 0 {
+            memory.write32(status, wire::FW_STATUS_HALTED as u64, 0)?;
+            memory.write32(status, wire::FW_STATUS_RESUME as u64, 1)?;
+            memory.publish_buffer(status, wire::FW_STATUS_HALTED as u64, 0x14)?;
+            drop(memory);
+            engine.halt = None;
+            dross_rt::println!("agx execution: firmware resumed after its halt");
+        } else if now >= deadline {
+            dross_rt::println!(
+                "agx execution: firmware did not halt after a fault; cannot recover"
+            );
+            return Err(Error::TimedOut);
+        }
+    }
+    let before = engine.faults.len();
+    engine
+        .faults
+        .retain(|f| f.token.is_some() || now.saturating_sub(f.since) < FAULT_CLAIM_NS);
+    if engine.faults.len() != before {
+        dross_rt::println!(
+            "agx execution: {} faulted slots had no job",
+            before - engine.faults.len()
+        );
+    }
+    Ok(())
+}
+/// Whether this job's work was ended by a fault, and then whether its recovery is done: Some(false) to wait,
+/// Some(true) once nothing of it runs and its ring entries are given back.
+fn faulted(engine: &mut Engine<'_>, job: &mut Job) -> Result<Option<bool>, Error> {
+    let found = {
+        let q = job.queue.borrow();
+        let data = q.memory.as_ref().ok_or(Error::Busy)?;
+        engine
+            .faults
+            .iter()
+            .position(|f| data.pipes.iter().any(|p| p.slot.number() == f.slot))
+            .map(|index| {
+                let pipe = data
+                    .pipes
+                    .iter()
+                    .position(|p| p.slot.number() == engine.faults[index].slot)
+                    .unwrap();
+                (index, pipe, data.pipes[pipe].info, data.pipes[pipe].kind)
+            })
+    };
+    let Some((index, pipe, info, kind)) = found else {
+        return Ok(None);
+    };
+    if engine.halt.is_some() {
+        return Ok(Some(false));
+    }
+    if engine.faults[index].channel.is_some() {
+        match engine.faults[index].token {
+            None => {
+                let token = {
+                    let mut memory = engine.space.borrow_mut();
+                    engine.graph.queue_channel_recovery(
+                        &mut memory,
+                        kind,
+                        info.region()?,
+                        engine.faults[index].value,
+                    )?
+                };
+                engine.faults[index].token = Some(token);
+                doorbell(engine, mailbox::device_control());
+                doorbell(engine, mailbox::kick_firmware());
+                dross_rt::println!(
+                    "agx execution: recovering {kind:?} channel of job {}",
+                    job.ticket
+                );
+                return Ok(Some(false));
+            }
+            Some(token) => {
+                if !engine
+                    .graph
+                    .device_control_consumed(&engine.space.borrow(), token)?
+                {
+                    return Ok(Some(false));
+                }
+            }
+        }
+    }
+    // Nothing of the job runs any more: give back its exposed ring entries, as completion would.
+    let run = job.running.as_ref().ok_or(Error::Busy)?;
+    let (first, last) = if run.batched {
+        (0, run.next)
+    } else {
+        (run.next, run.next)
+    };
+    if run.next < run.images.len() {
+        for index in first..=last {
+            job.running.as_mut().unwrap().next = index;
+            detach_image(engine, job)?;
+        }
+    }
+    let run = job.running.as_mut().unwrap();
+    run.next = run.images.len();
+    run.faulted = true;
+    engine.faults.swap_remove(index);
+    dross_rt::println!(
+        "agx execution: job {} ended by a fault on pipe {pipe}",
+        job.ticket
+    );
+    Ok(Some(true))
+}
 pub(super) fn owner_step(engine: &mut Engine<'_>, now: u64) -> Result<(), Failure> {
     if let Some(error) = engine.failed {
         return Err(Failure::Unknown(error));
@@ -71,7 +254,8 @@ pub(super) fn owner_step(engine: &mut Engine<'_>, now: u64) -> Result<(), Failur
     {
         return Err(engine.unknown(Error::TimedOut));
     }
-    drain(engine).map_err(|error| engine.unknown(error))
+    drain(engine).map_err(|error| engine.unknown(error))?;
+    recover(engine, now).map_err(|error| engine.unknown(error))
 }
 fn control_events(engine: &mut Engine<'_>) -> Result<(), Error> {
     drain(engine)?;
@@ -349,13 +533,21 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
             })?;
         step = "events";
         job_events(engine, job)?;
+        step = "fault";
+        let ended = match faulted(engine, job)? {
+            Some(false) => return Ok(None),
+            Some(true) => true,
+            None => job.running.as_ref().is_some_and(|run| run.faulted),
+        };
         if job.phase == JobPhase::Running {
             step = "image-completed";
-            if !image_completed(engine, job)? {
+            if !ended && !image_completed(engine, job)? {
                 return Ok(None);
             }
             step = "detach";
-            if job.running.as_ref().unwrap().batched {
+            if ended {
+                // Its ring entries were given back when its fault was recovered.
+            } else if job.running.as_ref().unwrap().batched {
                 // The last image's exact stamp and read pointer cover every
                 // earlier one on the same pipe: detach them all, in order.
                 let last = job.running.as_ref().unwrap().next;
@@ -416,6 +608,7 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
             Ok(JobProgress::Complete(CompletionProof {
                 queue: job.queue.clone(),
                 ticket: job.ticket,
+                faulted: job.running.as_ref().is_some_and(|run| run.faulted),
             }))
         }
         Err(error) => {

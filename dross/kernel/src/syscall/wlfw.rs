@@ -1,4 +1,4 @@
-//! Mandatory immutable assets (wlanmdsp, board data) +same-process sealed backing, no raw operands.
+//! Mandatory immutable assets (wlanmdsp, board data) + a sealed backing (its publisher may be another process), no raw operands.
 use crate::{memory::Memory, process::Process, resource::Resource};
 use alloc::sync::Arc;
 use dross_abi::Error;

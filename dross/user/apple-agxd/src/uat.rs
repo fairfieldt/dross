@@ -476,12 +476,21 @@ impl<M: Memory> Tables<M> {
     /// Walk only allocated subtrees, so removing a mostly empty user VA range
     /// does not scan hundreds of GiB page by page. Every nonzero target leaf
     /// must belong to the exact retirement plan; unknown words are preserved.
+    /// `runs` must be sorted by address and disjoint: each mapped page finds its run by binary search, where a
+    /// scan of every run made a bind change against a VM of 1,100 bindings cost milliseconds per stage
+    /// (results/apple-m2/m2-gpu/agxd-bind-cost/host-timing.txt).
     fn check_range_ledger(
         &self,
         range: PageRange,
         runs: &[PteRun],
         lower: u64,
     ) -> Result<(), Error> {
+        if runs
+            .windows(2)
+            .any(|pair| pair[0].address.raw() + pair[0].bytes > pair[1].address.raw())
+        {
+            return Err(Error::InvalidArgs);
+        }
         let mut at = range.start().raw();
         while at < range.end_raw() {
             let va = protocol(GpuVa::new(at))?;
@@ -504,8 +513,8 @@ impl<M: Memory> Tables<M> {
                 let word = self.memory.read64(leaf, index)?;
                 if word != 0 {
                     let run = runs
-                        .iter()
-                        .find(|run| at >= run.address.raw() && at < run.address.raw() + run.bytes)
+                        .get(runs.partition_point(|run| run.address.raw() + run.bytes <= at))
+                        .filter(|run| at >= run.address.raw())
                         .ok_or(Error::AccessDenied)?;
                     let expected = protocol(Leaf::new(
                         run.physical_at(at - run.address.raw()),

@@ -61,7 +61,7 @@ manifest = ROOT / 'dross/user/init/tools/platform-check/Cargo.toml'
 cargo = ['cargo', 'build', '--offline', '--locked', '--release', '--config', 'profile.release.debug=0',
          '--target-dir', work / 'cargo']
 run('host', ['cargo', 'test', '--offline', '--locked', '--manifest-path', manifest,
-             '--target-dir', work / 'host', '--lib'], marker='5 passed; 0 failed')
+             '--target-dir', work / 'host', '--lib'], marker='test result: ok.')
 for label, target in [('a64', 'aarch64-unknown-none'), ('rv', 'riscv64gc-unknown-none-elf'), ('x86', 'x86_64-unknown-none')]:
     run('init-' + label, cargo + ['--manifest-path', ROOT / 'dross/Cargo.toml', '-p', 'init',
                                  '--bin', 'init', '--target', target])

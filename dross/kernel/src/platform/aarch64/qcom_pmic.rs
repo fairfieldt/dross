@@ -7,12 +7,13 @@
 //! per-profile write list, with read-back. Key pins on the TLMM are handled here with the qcom-tlmm table.
 //! Sources: driver/qcom-spmi/PROVENANCE.md; node /soc/qcom,spmi@c440000 in
 //! results/oneplus-6/port-20261111/wifi/rfsa-inputs/stock-input.dtb.
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::{Arc, Weak}};
 use core::sync::atomic::{AtomicU64, Ordering};
 use dross_abi::{Error, io, pmic};
 use qcom_spmi::{Arbiter, Regs, SDM845, controls, inventory};
 use spin::Mutex;
-use crate::resource::{Kind, Resource};
+use crate::{process::Process, resource::{Kind, Resource}};
+use super::qcom_custody::{Arm, Refusal, Sources};
 
 /// Windows mapped for reads: (physical base, length). Each lies inside a block named by the stock node.
 const WINDOWS: [(u64, u64); 3] = [(SDM845.core, 0x2000), (SDM845.cnfg, 0x1000), (SDM845.obsrvr, 0x10000)];
@@ -100,9 +101,12 @@ fn cells(n: &fdt::node::FdtNode<'_, '_>, name: &str, values: &[u32]) -> bool {
         && p.value.chunks_exact(4).zip(values).all(|(a, b)| a == b.to_be_bytes()))
 }
 
-/// Metadata only. Admits the exact stock node in a finite probe boot; maps and reads nothing.
+/// Metadata only. Admits the exact stock node in a phone image, a finite probe or one for normal use; maps and
+/// reads nothing.
 pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
-    if !tree.find_node("/chosen").is_some_and(|c| c.property("dross,native-probe-watchdog").is_some()) {
+    if !tree.find_node("/chosen").is_some_and(|c| {
+        c.property("dross,native-probe-watchdog").is_some() || c.property("dross,deadline-guard").is_some()
+    }) {
         return Err(Error::NotSupported);
     }
     let node = tree.find_node("/soc/qcom,spmi@c440000").ok_or(Error::NotSupported)?;
@@ -249,14 +253,16 @@ const VIBRA_GAP_NS: u64 = 500_000_000;
 
 struct Control {
     mapped: bool,
-    armed: [bool; SOURCES],
+    /// Each source's arming process. A source follows the grant: once that process stops, the next one with the
+    /// grant takes it over (a restarted phone-buttonsd).
+    armed: Sources<Weak<Process>, SOURCES>,
     counts: [u32; SOURCES],
     stray: [u32; 2],
     pins: [u64; 4],
     last_pulse_end: u64,
 }
 static CONTROL: Mutex<Control> =
-    Mutex::new(Control { mapped: false, armed: [false; SOURCES], counts: [0; SOURCES], stray: [0; 2], pins: [0; 4], last_pulse_end: 0 });
+    Mutex::new(Control { mapped: false, armed: Sources::new(), counts: [0; SOURCES], stray: [0; 2], pins: [0; 4], last_pulse_end: 0 });
 
 pub(crate) fn control_admitted() -> bool {
     SERVICE.lock().state != State::Absent
@@ -344,9 +350,22 @@ fn tlmm_disarm(control: &mut Control, i: usize) -> Result<(), Error> {
     Ok(())
 }
 
+fn refused(why: Refusal) -> Error {
+    match why {
+        Refusal::Invalid => Error::InvalidArgs,
+        Refusal::Busy => Error::Busy,
+        Refusal::NotOwner => Error::AccessDenied,
+    }
+}
+
+/// Disable source `i` at the device and clear anything latched.
+fn disarm(arbiter: &mut Arbiter<Mmio>, control: &mut Control, i: usize) -> Result<(), Error> {
+    if i < 3 { controls::irq_disarm(arbiter, i).map_err(ctl_failure) } else { tlmm_disarm(control, i - 3) }
+}
+
 fn service_pmic(arbiter: &mut Arbiter<Mmio>, control: &mut Control) -> u64 {
     let mut counts = controls::IrqCounts { edges: [control.counts[0], control.counts[1], control.counts[2]], stray: 0, last_stray: 0 };
-    let armed = [control.armed[0], control.armed[1], control.armed[2]];
+    let armed = [control.armed.is_armed(0), control.armed.is_armed(1), control.armed.is_armed(2)];
     let r = controls::irq_service(arbiter, armed, &mut counts);
     control.counts[..3].copy_from_slice(&counts.edges);
     control.stray[0] += counts.stray;
@@ -359,7 +378,7 @@ fn service_pmic(arbiter: &mut Arbiter<Mmio>, control: &mut Control) -> u64 {
 fn service_tlmm(control: &mut Control) -> u64 {
     let mut serviced = 0u32;
     for i in 0..4 {
-        if !control.armed[3 + i] {
+        if !control.armed.is_armed(3 + i) {
             continue;
         }
         let status = tlmm_read(control, i, qcom_tlmm::INTR_STATUS);
@@ -390,7 +409,7 @@ pub(crate) fn restart_reason(reason: u8) -> Result<(), Error> {
 }
 
 /// `PMIC_CONTROL (authority WRITE, op, a, b)`: see `dross_abi::pmic::control`.
-pub(crate) fn control(authority: &Resource, op: u64, a: u64, b: u64) -> Result<u64, Error> {
+pub(crate) fn control(authority: &Resource, process: &Arc<Process>, op: u64, a: u64, b: u64) -> Result<u64, Error> {
     use dross_abi::pmic::control as c;
     if authority.kind != Kind::PmicControl {
         return Err(Error::WrongType);
@@ -407,30 +426,32 @@ pub(crate) fn control(authority: &Resource, op: u64, a: u64, b: u64) -> Result<u
     let result = match (profile, op) {
         (c::PROFILE_KEYS_IRQ, c::IRQ_ARM) => {
             let i = a as usize;
-            if i >= SOURCES || b != 0 || control.armed[i] {
-                return Err(if i >= SOURCES || b != 0 { Error::InvalidArgs } else { Error::Busy });
+            if b != 0 {
+                return Err(Error::InvalidArgs);
+            }
+            let caller = Arc::downgrade(process);
+            if control.armed.arm(i, &caller).map_err(refused)? == Arm::Again {
+                // Its last owner stopped with it armed: put the pin back first, as `may_take_over` wants it.
+                crate::println!("qcom-pmic: key source {i} taken over from a stopped process");
+                disarm(arbiter, &mut control, i)?;
+                control.armed.disarmed(i);
             }
             if i < 3 {
                 controls::irq_arm(arbiter, i).map_err(ctl_failure)?;
             } else {
                 tlmm_arm(&mut control, i - 3)?;
             }
-            control.armed[i] = true;
+            control.armed.armed(i, caller);
             Ok(0)
         }
         (c::PROFILE_KEYS_IRQ, c::IRQ_DISARM) => {
             let i = a as usize;
-            if i >= SOURCES || b != 0 {
+            if b != 0 {
                 return Err(Error::InvalidArgs);
             }
-            if !control.armed[i] {
-                return Ok(0);
-            }
-            control.armed[i] = false;
-            if i < 3 {
-                controls::irq_disarm(arbiter, i).map_err(ctl_failure)?;
-            } else {
-                tlmm_disarm(&mut control, i - 3)?;
+            if control.armed.disarm(i, &Arc::downgrade(process)).map_err(refused)? {
+                disarm(arbiter, &mut control, i)?;
+                control.armed.disarmed(i);
             }
             Ok(0)
         }

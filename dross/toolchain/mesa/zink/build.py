@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Prepare a coherent native AArch64 GL/Zink/Honeykrisp archive closure.
+"""Prepare a coherent native GL/Zink archive closure: with Honeykrisp on AArch64, and on every architecture
+for programs whose Vulkan driver is the platform's module.
 
 Only the dedicated target prefix is writable. Qualified Mesa inputs, shader
 tools, libdrm/C++ archives and SDK remain read-only; this never prepares an SDK.
@@ -40,7 +41,8 @@ def prepare_source(root, qualified, original, out):
              'mesa/patches/mesa-26.1.6-asahi-host-tools.patch',
              'mesa/patches/mesa-26.1.6-asahi-native.patch',
              'mesa/patches/mesa-26.1.6-asahi-host-memory.patch',
-             'mesa/patches/mesa-26.1.6-asahi-batch.patch']
+             'mesa/patches/mesa-26.1.6-asahi-batch.patch',
+             'mesa/patches/mesa-26.1.6-asahi-lost-device.patch']
     patches = [SDK / p for p in order]
     for name, path in zip(order, patches):
         if tools.sha(path) != mesa['patches'][name]:
@@ -120,14 +122,18 @@ def main():
     parser.add_argument('--build-root', required=True, type=Path)
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--jobs', type=int, default=4)
+    parser.add_argument('--arch', choices=['aarch64', 'x86_64', 'riscv64'], default='aarch64')
     args = parser.parse_args()
+    asahi = args.arch == 'aarch64'
     root, qualified, out = args.build_root.resolve(), args.mesa_root.resolve(), args.out.resolve()
-    allowed = (REPO / 'target/apple-m2/native-zink').resolve()
-    if not root.is_relative_to(allowed) or root.is_relative_to(qualified) or 'target' in out.parts or args.jobs < 1:
-        parser.error('use the dedicated target/apple-m2/native-zink prefix and persistent new evidence')
+    allowed = [(REPO / 'target/apple-m2/native-zink').resolve(), (REPO / 'target/native-zink').resolve()]
+    if not any(root.is_relative_to(a) for a in allowed) or root.is_relative_to(qualified) or 'target' in out.parts or args.jobs < 1:
+        parser.error('use a dedicated target/native-zink (or target/apple-m2/native-zink) prefix and persistent new evidence')
     out.mkdir(parents=True, exist_ok=False)
     root.mkdir(parents=True, exist_ok=True)
     original = json.loads(args.mesa_record.read_text())
+    if original.get('arch', 'aarch64') != args.arch:
+        raise ValueError('the Mesa base was built for ' + original.get('arch', 'aarch64'))
     # Check the active inputs without configuring/building/installing in them.
     runtime = Path(original['runtime_archive'])
     if tools.sha(runtime) != original['runtime_archive_sha256']:
@@ -143,7 +149,7 @@ def main():
     for path, sha in original['host_dependencies']['files'].items():
         if tools.sha(Path(path)) != sha:
             raise ValueError('qualified host shader-tool dependency changed: ' + path)
-    record = {'hardware_operations': 0, 'sdk_preparation': False, 'complete': False,
+    record = {'hardware_operations': 0, 'sdk_preparation': False, 'complete': False, 'arch': args.arch,
               'build_root': str(root), 'qualified_root': str(qualified),
               'qualified_record_sha256': tools.sha(args.mesa_record),
               'runtime_archive_sha256': tools.sha(runtime), 'drm_libraries': original['drm_libraries'],
@@ -176,7 +182,7 @@ def main():
         compiler = MESA_TOOLS / 'compiler.py'
         mapping = SDK / 'native-gpu/symbols.map'
         objcopy = Path('/opt/homebrew/opt/llvm@20/bin/llvm-objcopy')
-        command = [str(compiler), '--dross-arch=aarch64', '--dross-runtime-archive=' + str(runtime),
+        command = [str(compiler), f'--dross-arch={args.arch}', '--dross-runtime-archive=' + str(runtime),
                    '--dross-gpu-namespace=' + str(mapping), '--dross-gpu-objcopy=' + str(objcopy)]
         compiler_identity = {'compiler_sha256': tools.sha(compiler),
                              'namespace_sha256': tools.sha(MESA_TOOLS / 'gpu_namespace.py'),
@@ -193,8 +199,8 @@ strip = ['{objcopy}']
 pkg-config = ['pkg-config']
 [host_machine]
 system = 'dross'
-cpu_family = 'aarch64'
-cpu = 'aarch64'
+cpu_family = '{args.arch}'
+cpu = '{args.arch}'
 endian = 'little'
 [properties]
 needs_exe_wrapper = true
@@ -205,12 +211,12 @@ default_library = 'static'
 ''')
         compiler_identity['cross_sha256'] = tools.sha(cross)
         options = ['b_ndebug=true', 'b_lto=false', 'llvm=disabled', 'gallium-drivers=softpipe,zink',
-                   'vulkan-drivers=asahi', 'platforms=[]', 'egl=disabled', 'gbm=disabled', 'glx=disabled',
+                   'vulkan-drivers=' + ('asahi' if asahi else '[]'), 'platforms=[]', 'egl=disabled', 'gbm=disabled', 'glx=disabled',
                    'opengl=true', 'gles1=disabled', 'gles2=enabled', 'shared-glapi=disabled',
                    'xmlconfig=disabled', 'zstd=disabled', 'zlib=disabled', 'expat=disabled',
                    'valgrind=disabled', 'libunwind=disabled', 'lmsensors=disabled', 'build-tests=false',
                    'video-codecs=[]', 'tools=[]', 'shader-cache=disabled', 'gallium-va=disabled',
-                   'vulkan-layers=[]', 'mesa-clc=system', 'precomp-compiler=system']
+                   'vulkan-layers=[]', *(['mesa-clc=system', 'precomp-compiler=system'] if asahi else [])]
         identity = {**compiler_identity, 'mesa': record['mesa'], 'frontend': record['frontend'],
                     'host_tools': record['host_tools'], 'options': options,
                     'cxx_archive': record['cxx_archive'], 'runtime_sha256': tools.sha(runtime)}
@@ -233,7 +239,7 @@ default_library = 'static'
                                         'src/asahi/', 'src/poly/', 'src/vulkan/', 'src/virtio/'))
                      or Path(target).name in gallium)):
                 targets.append(target)
-        if not {'libmesa.a', 'libzink.a', 'libhk.a', 'libsoftpipe.a'} <= {Path(t).name for t in targets}:
+        if not {'libmesa.a', 'libzink.a', 'libsoftpipe.a', *(['libhk.a'] if asahi else [])} <= {Path(t).name for t in targets}:
             raise ValueError('configured graph lacks real GL/Zink/Honeykrisp closure')
         record['targets'] = targets
         tools.run(out, 'mesa-build', ['ninja', '-j', args.jobs, '-C', build, *targets], env=env)
@@ -249,11 +255,14 @@ default_library = 'static'
         library = generated / 'libdross_gl_frontend.a'
         library.unlink(missing_ok=True)
         tools.run(out, 'frontend-archive', ['zig', 'ar', 'crs', library, *objects], env=env)
-        tools.run(out, 'carrier-compile', [*invocation, '-c', HERE / 'carrier.c',
-                  '-o', generated / 'carrier.o'], env=env, cwd=cwd)
+        if asahi:
+            # The AGX check program's carrier (test.py).
+            tools.run(out, 'carrier-compile', [*invocation, '-c', HERE / 'carrier.c',
+                      '-o', generated / 'carrier.o'], env=env, cwd=cwd)
         record['libraries'] = {t: tools.archive_identity(build / t, root) for t in targets}
         record['frontend_archive'] = tools.archive_identity(library, root)
-        record['carrier_object_sha256'] = tools.sha(generated / 'carrier.o')
+        if asahi:
+            record['carrier_object_sha256'] = tools.sha(generated / 'carrier.o')
         record['compile_commands_sha256'] = tools.sha(build / 'compile_commands.json')
         nm = objcopy.with_name('llvm-nm')
         symbols = subprocess.check_output([str(nm), '--format=posix',

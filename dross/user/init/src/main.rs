@@ -47,6 +47,8 @@ static GRAPHICS: dross_rt::Lock<alloc::vec::Vec<(&'static str, Handle, Handle)>>
 static RESTART_REASON: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(dross_rt::abi::restart::NORMAL);
 /// `reboot CHANNEL` / `poweroff CHANNEL`: init's end of powerd's `system` route, used once the disks finish.
 static PLATFORM_POWER: dross_rt::Lock<Option<(powerd::system::Action, Handle)>> = dross_rt::Lock::new(None);
+/// `poweroff` with no powerd channel: the kernel powers the machine off at the end (ACPI S5 on a PC).
+static KERNEL_POWER_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The system resource, for finishing the disks partway through a session end (finish_disks).
 static SYSTEM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// The disks have been finished for this session end: nothing more is written, and they are marked clean.
@@ -104,6 +106,10 @@ fn main(boot: Handle) -> i32 {
     // the other end as `grant-request` (dross_rt::shell_grant).
     let unix_grants = (b.handle("module/unixd").is_some() && conf.contains("@unix-grants="))
         .then(|| sys::channel_create().expect("unix grant request channel"));
+    // A root shell's view of storage services (`ufs-survey`, /dev/storage-survey), when init.conf gives the broker
+    // that view (`@unix-storage=view/NAME`): unixd holds the other end as `storage-view`.
+    let unix_storage = (b.handle("module/unixd").is_some() && conf.contains("@unix-storage="))
+        .then(|| sys::channel_create().expect("unix storage view channel"));
     // A root shell's control of what init started (control.rs): unixd serves the other end as /dev/initctl.
     let initctl = b.handle("module/unixd").is_some().then(|| sys::channel_create().expect("initctl channel"));
     // ...and powerd's forced restart for it, when init.conf gives powerd that channel (`@initctl-power=system/initctl`).
@@ -133,6 +139,9 @@ fn main(boot: Handle) -> i32 {
         if let Some((_, theirs)) = initctl {
             seed = seed.handle("initctl", theirs);
         }
+        if let Some((_, theirs)) = unix_storage {
+            seed = seed.handle("storage-view", theirs);
+        }
         if let Some(rootfs) = b.handle("module/rootfs.tar") {
             let grant = sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs");
             terminal_observed::note_special_grant("unixd", "rootfs", grant);
@@ -154,6 +163,9 @@ fn main(boot: Handle) -> i32 {
     if let Some((ours, _)) = unix_grants {
         channels.push(("unix-grants", alloc::vec![ours]));
     }
+    if let Some((ours, _)) = unix_storage {
+        channels.push(("unix-storage", alloc::vec![ours]));
+    }
     if let Some((_, theirs)) = initctl_power {
         channels.push(("initctl-power", alloc::vec![theirs]));
     }
@@ -169,14 +181,17 @@ fn main(boot: Handle) -> i32 {
     }
     // Delegate only the explicitly configured physical range to a fixed-MMIO
     // driver (for example, the EFCH watchdog), rather than all physical memory.
-    for w in all.iter().filter(|w| matches!(w[0], "physical" | "ioport") && w.len() == 4) {
+    // `gsi NAME FIRST COUNT`: wired interrupt lines (x86 GSIs) for IRQ_BIND.
+    for w in all.iter().filter(|w| matches!(w[0], "physical" | "ioport" | "gsi") && w.len() == 4) {
         let number = |s: &str| s.strip_prefix("0x").map_or_else(|| s.parse::<u64>(), |s| u64::from_str_radix(s, 16));
         let range = number(w[2]).ok().zip(number(w[3]).ok());
-        let physical = w[0] == "physical";
-        let cap = range.filter(|(base, size)| *size != 0 && if physical {
-                base % 4096 == 0 && size % 4096 == 0
-            } else { base.checked_add(*size).is_some_and(|end| end <= 65536) })
-            .and_then(|(base, size)| sys::resource_sub(b.handle(if physical { "resource/physical" } else { "resource/ioport" })?, base, size).ok());
+        let root = match w[0] { "physical" => "resource/physical", "ioport" => "resource/ioport", _ => "resource/gsi" };
+        let cap = range.filter(|(base, size)| *size != 0 && match w[0] {
+                "physical" => base % 4096 == 0 && size % 4096 == 0,
+                "ioport" => base.checked_add(*size).is_some_and(|end| end <= 65536),
+                _ => base.checked_add(*size).is_some(),
+            })
+            .and_then(|(base, size)| sys::resource_sub(b.handle(root)?, base, size).ok());
         match cap {
             Some(cap) => channels.push((w[1], alloc::vec![cap])),
             None => { println!("init.conf: invalid {} resource {}", w[0], w[1]); ok = false; }
@@ -211,7 +226,8 @@ fn main(boot: Handle) -> i32 {
 
     // `broker @CHANNEL=admin/LABEL ... @CHANNEL=view/LABEL ... %rules/LABEL=NAME:KIND,...`: the service broker. A provider
     // holds an admin end and registers its services; a client holds a view and connects, a fresh channel each time, to
-    // the names its rules list. KIND is network, files, power, bluetooth, wifi, location, block or resolver.
+    // the names its rules list. KIND is network, files, power, bluetooth, wifi, camera, microphone, location, block,
+    // resolver, settings or resources.
     for w in all.iter().filter(|w| w[0] == "broker") {
         ok &= start_broker(&mut b, &mut channels, &w[1..]);
     }
@@ -237,8 +253,9 @@ fn main(boot: Handle) -> i32 {
         pb=pb.handle("power",end);
     }
     if let Some(owned)=b.value("kernel-owned-bdfs") {pb=pb.value("kernel-owned-bdfs",owned);}
-    // QEMU's edu device only exists under QEMU; init.conf can start usbd itself (`native usbd @seat=input`).
-    let conf_usbd = lines.iter().any(|w| w[0] == "native" && w.get(1) == Some(&"usbd"));
+    // QEMU's edu device only exists under QEMU; init.conf can start usbd itself (`native usbd @seat=input`, or a
+    // `service usbd` line).
+    let conf_usbd = lines.iter().any(|w| matches!(w[0], "native" | "service") && w.get(1) == Some(&"usbd"));
     drivers = ["edutest", "usbd"].into_iter().filter(|&d| (d != "edutest" || test) && (d != "usbd" || !conf_usbd)).collect();
     for &d in &drivers {
         let (mine, theirs) = sys::channel_create().unwrap();
@@ -432,8 +449,7 @@ fn main(boot: Handle) -> i32 {
                         None => { println!("init.conf: {}: no free end of channel {name}", words[0]); ok = false; }
                     }
                 } else if words[0] == "poweroff" {
-                    println!("init.conf: poweroff needs powerd's system channel");
-                    ok = false;
+                    KERNEL_POWER_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
                 }
                 // Keep network/log access alive through the configured final
                 // observation sleep, after the graphics drain proof exists.
@@ -445,7 +461,7 @@ fn main(boot: Handle) -> i32 {
             // `include PATH`: more lines from a file on the root, run here. They can be `channel`, `start`, `native`,
             // `sleep` and `wait`, and what they start has no PCI, as pcid has its connections by then.
             "include" if words.len() == 2 => ok &= include(&mut b, &mut channels, words[1]),
-            "channel" | "netservice" | "mount" | "physical" | "ioport" | "root" | "broker" => {}
+            "channel" | "netservice" | "mount" | "physical" | "ioport" | "gsi" | "root" | "broker" => {}
             "start" | "native" | "service" => li += 1,
             "check" | "native-check" => {
                 let end = ends[li].take();
@@ -576,11 +592,12 @@ fn drain_graphics_once() -> bool {
         // stops its DMA with everything else. Without one, its custody is kept until reset, as before.
         let mut undrained = false;
         // A launcher run as a `service` (the one desktop graph) is stopped the same way, through its service stop:
-        // it ends its programs, waits for them, and exits 0. It is not started again.
+        // it ends its programs, waits for them, and exits 0. It is not started again, and HALT says so: a launcher
+        // asked to STOP hands its programs to its next run instead.
         if !owners.iter().any(|(name, process, _)| *name == "oscar-launcher" && process.0 != 0)
             && let Some((process, stop)) = service::halt("oscar-launcher")
         {
-            let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
+            let _ = sys::channel_write(stop, dross_rt::service::HALT, &[]);
             let status = sys::process_wait(process, within(40_000));
             let _ = sys::close(stop);
             let _ = sys::close(process);
@@ -668,6 +685,10 @@ fn checked_exit(system: Handle, status: u64) -> ! {
     let platform = PLATFORM_POWER.with(|p| p.take());
     if let Some((action, channel)) = platform {
         platform_power(system, action, channel);
+    }
+    if KERNEL_POWER_OFF.load(core::sync::atomic::Ordering::Relaxed) {
+        println!("power: the kernel powers the machine off");
+        sys::system_power_off(system);
     }
     sys::system_exit(system, status)
 }
@@ -1058,8 +1079,12 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "microphone")) => Some((service, schema::PROTOCOL_MICROPHONE)),
                 Some((service, "location")) => Some((service, schema::PROTOCOL_LOCATION_CONTROL)),
                 Some((service, "block")) => Some((service, schema::PROTOCOL_BLOCK)),
+                Some((service, "survey")) => Some((service, schema::PROTOCOL_STORAGE_SURVEY)),
+                Some((service, "boot-slot")) => Some((service, schema::PROTOCOL_BOOT_SLOT)),
                 Some((service, "resolver")) => Some((service, schema::PROTOCOL_RESOLVER)),
                 Some((service, "settings")) => Some((service, schema::PROTOCOL_SETTINGS)),
+                Some((service, "resources")) => Some((service, schema::PROTOCOL_RESOURCES)),
+                Some((service, "audio")) => Some((service, schema::PROTOCOL_AUDIO)),
                 _ => None,
             };
             let Some((service, protocol)) = protocol else {

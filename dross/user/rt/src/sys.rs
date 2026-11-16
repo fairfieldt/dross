@@ -609,6 +609,13 @@ pub fn system_exit(system: Handle, code: u64) -> ! {
     exit(code as i64)
 }
 
+/// Powers the machine off, once the disks are finished: ACPI S5 on a PC; where the platform has no power-off of its
+/// own (or under the restart qualification build), the same end as `system_exit` with code 0.
+pub fn system_power_off(system: Handle) -> ! {
+    let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 2, 0, 0, 0]);
+    system_exit(system, 0)
+}
+
 /// Deadline `ms` milliseconds from now.
 pub fn after_ms(ms: u64) -> u64 {
     clock().saturating_add(ms.saturating_mul(1_000_000))
@@ -725,6 +732,10 @@ fn syscall(nr: u64, a: [u64; 6]) -> Result<u64> {
 /// Bind a device's wired interrupt capability to a notification.
 pub fn irq_bind(resource:Handle,source:u32,notification:Handle,bits:u64,cpu:u32)->Result<Handle> {
     syscall(n::IRQ_BIND,[resource.0 as u64,source as u64,notification.0 as u64,bits,cpu as u64,0]).map(|h|Handle(h as u32))
+}
+/// x86: GSI `source` (resource/gsi), signalling as `flags` says (dross_abi::irq::*; 0: as the firmware says).
+pub fn irq_bind_flags(resource:Handle,source:u32,notification:Handle,bits:u64,cpu:u32,flags:u64)->Result<Handle> {
+    syscall(n::IRQ_BIND,[resource.0 as u64,source as u64,notification.0 as u64,bits,cpu as u64,flags]).map(|h|Handle(h as u32))
 }
 pub fn irq_ack(irq:Handle)->Result<()> {syscall(n::IRQ_ACK,[irq.0 as u64,0,0,0,0,0]).map(|_|())}
 
@@ -885,15 +896,3 @@ pub fn sio_admac_deny_query(h:Handle,epoch:u64)->Result<dross_abi::sio_admac_den
  syscall(n::SIO_ADMAC_DENY,[h.0 as u64,2,epoch,&mut s as*mut _ as u64,dross_abi::sio_admac_deny::Snapshot::BYTES as u64,0])?;Ok(s)
 }
 
-/// Fixed read-only descriptor discovery through the actual retained Cold5 owner.
-pub fn touch_discover(lease: Handle, output: Handle) -> Result<()> {
-    syscall(n::TOUCH_SESSION, [lease.0 as u64, dross_abi::touch::DISCOVER,
-        output.0 as u64, 0, 0, 0]).map(|_| ())
-}
-
-pub fn touch_configure(lease:Handle,output:Handle)->Result<()>{
-    syscall(n::TOUCH_SESSION,[lease.0 as u64,dross_abi::touch::CONFIGURE,output.0 as u64,0,0,0]).map(|_|())
-}
-pub fn touch_poll(lease:Handle,output:Handle)->Result<()>{
-    syscall(n::TOUCH_SESSION,[lease.0 as u64,dross_abi::touch::POLL,output.0 as u64,0,0,0]).map(|_|())
-}

@@ -601,6 +601,13 @@ mod tests {
         assert!(config(b"not a certificate", june_2030).is_err());
     }
 
+    /// The one bundle every image's apps trust (desktop/resources/ca/roots.pem), whole.
+    #[test]
+    fn the_shared_roots_load() {
+        let roots = include_bytes!("../../resources/ca/roots.pem");
+        assert!(config(roots, june_2030).is_ok());
+    }
+
     /// A proxy that connects to the port it's asked for, whatever the name, and says what name that was.
     fn socks_proxy() -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -67,6 +67,7 @@ pub(super) fn run_if_requested(fdt: &fdt::Fdt<'_>) {
     if ![1,2].contains(&phase)
         || chosen.property("dross,recovery-inventory").is_some()
         || chosen.property("dross,native-probe-watchdog").is_some()
+        || chosen.property("dross,deadline-guard").is_some()
         || !wdt::admitted(fdt) {
         crate::println!("qcom-wdt-test: unsupported qualification request");
         return;

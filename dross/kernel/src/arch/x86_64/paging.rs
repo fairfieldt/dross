@@ -21,6 +21,8 @@ const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
 /// The user half: 256 PML4 entries of 512 GiB each.
 pub const USER_ROOT_ENTRIES: usize = 256;
+/// No kernel mapping among the user's root entries here (RV64 has one).
+pub const KERNEL_ROOT_ENTRY: Option<usize> = None;
 pub const ROOT_SHIFT: u32 = 39;
 pub const ROOT_LEVEL: u32 = 4;
 /// Internal mapping metadata; never installed as a hardware permission.

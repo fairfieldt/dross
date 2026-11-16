@@ -366,7 +366,7 @@ fn sprite(command: &str) -> &'static Sprite {
         "settings" => &GEAR,
         "oscar-chat" | "oscar chat" => &BUBBLE,
         "lichess" => &PAWN,
-        "doom" | "quake" | "quake-wgpu" => &JOYSTICK,
+        "doom" | "quake" => &JOYSTICK,
         _ => &WINDOW,
     }
 }

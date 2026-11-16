@@ -12,3 +12,10 @@ dross-abi={path="../../../../abi"}
 apple-pmgr={path="../../../apple-pmgr",default-features=false}
 apple-pinctrl={path="../../../apple-pinctrl",default-features=false}
 apple-smc={path="../../../apple-smc",default-features=false}
+# pcid's native.rs (included by lib.rs) uses these; pcid itself gets them only
+# for aarch64-none targets, with the same paths and features.
+apple-wifi={path="../../../../../driver/apple-wifi"}
+apple-bluetooth={path="../../../../../driver/apple-bluetooth"}
+oscar-ethernet={path="../../../../unix/ethernet"}
+oscar-wifi-control={path="../../../wifi-control"}
+powerd={path="../../../powerd",default-features=false}

@@ -48,6 +48,11 @@ impl BrowserWindow {
         self.window.request_clipboard()
     }
 
+    /// A connection to the window server for a window modal over this one: a page's control (page_control.rs).
+    pub fn modal_connection(&self) -> Result<Handle, Error> {
+        self.window.child_connection(true, true)
+    }
+
     pub fn send_message(&mut self, message: Message) -> Result<(), Error> {
         self.window.send_message(message)
     }

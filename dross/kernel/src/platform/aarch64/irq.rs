@@ -12,6 +12,8 @@ use dross_abi::Error;
 
 static APPLE: AtomicBool = AtomicBool::new(false);
 pub const WIRED: bool = true;
+/// The resource kind `IRQ_BIND` takes: the platform's interrupt sources.
+pub const WIRED_KIND: crate::resource::Kind = crate::resource::Kind::Irq;
 
 pub fn init(fdt: &fdt::Fdt<'_>) {
     if let Some(node) = fdt.find_compatible(&["apple,aic2"]) {
@@ -59,6 +61,19 @@ pub fn enable_iommu_irq(source: u32) -> Result<(), Error> {
     }
 }
 
+/// A cascaded controller's parent line (qcom_tlmm_irq.rs). GIC boards only.
+pub(crate) fn cascade_route(source: u32) -> Result<(), Error> {
+    if APPLE.load(Ordering::Acquire) {
+        return Err(Error::NotSupported);
+    }
+    gic::cascade_route(source)
+}
+pub(crate) fn cascade_line(source: u32, on: bool) {
+    if !APPLE.load(Ordering::Acquire) {
+        gic::cascade_line(source, on)
+    }
+}
+
 pub fn dispatch() {
     if APPLE.load(Ordering::Acquire) {
         aic::dispatch()
@@ -86,6 +101,8 @@ pub fn send_ipi(affinity: u32, sgi: u64) {
 enum Binding {
     Gic(gic::Interrupt),
     Aic(aic::Interrupt),
+    /// A pin of, or the whole of, a cascaded controller's line.
+    Cascade(crate::board::qcom_tlmm_irq::Binding),
 }
 
 pub struct Interrupt {
@@ -105,7 +122,14 @@ impl Interrupt {
         notification: Arc<Notification>,
         bits: u64,
     ) -> Result<Self, Error> {
-        let binding = if APPLE.load(Ordering::Acquire) {
+        let cascade = if APPLE.load(Ordering::Acquire) {
+            None
+        } else {
+            crate::board::qcom_tlmm_irq::bind(source, &notification, bits)
+        };
+        let binding = if let Some(cascade) = cascade {
+            Binding::Cascade(cascade?)
+        } else if APPLE.load(Ordering::Acquire) {
             Binding::Aic(aic::Interrupt::bind(source, cpu, notification, bits)?)
         } else {
             Binding::Gic(gic::Interrupt::bind(source, cpu, notification, bits)?)
@@ -122,13 +146,14 @@ impl Interrupt {
     pub(crate) fn pending(&self) -> Result<bool, Error> {
         match &self.binding {
             Binding::Gic(irq) => irq.pending(),
-            Binding::Aic(_) => Err(Error::NotSupported),
+            Binding::Aic(_) | Binding::Cascade(_) => Err(Error::NotSupported),
         }
     }
     pub fn ack(&self) {
         match &self.binding {
             Binding::Gic(irq) => irq.ack(),
             Binding::Aic(irq) => irq.ack(),
+            Binding::Cascade(irq) => irq.ack(),
         }
     }
 }
