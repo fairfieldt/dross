@@ -13,6 +13,14 @@
 //! finishes writes already issued), then answers RESET with `RESET_REPLY` and the nonce, and takes the client as new:
 //! its next INFO carries the window again. The client discards every reply until that one, and touches the window only
 //! after it.
+//!
+//! A provider's run that starts after a crash (a `service` run after the first, with no handoff) can't know whether
+//! the dead run took a request and never answered it; the client, on a channel init holds open, would wait for that
+//! answer for good. So such a run first writes one ESTALE unasked (`Server::announce`). An ESTALE nobody asked for
+//! means a run of the provider has gone: a client blocked on a lost request takes it as that request's answer, and an
+//! idle one finds it as the answer to its next request. Either way the client then resynchronises with RESET (its
+//! answers up to RESET_REPLY are dropped, the dead run's late ones and the new run's ESTALEs among them) and asks INFO
+//! for the new window (fsd `Disk::refresh`).
 use crate::{Handle, service::Service, sys};
 use dross_abi::{Error, FOREVER, rights, vm};
 
@@ -134,6 +142,8 @@ pub struct Server {
     informed: bool,
     run: u64,
     disk: u32,
+    /// This run started after a crash with a fresh window: `announce` owes the client one ESTALE.
+    owed: bool,
 }
 
 impl Server {
@@ -144,7 +154,16 @@ impl Server {
     }
     /// As `new`, for run `run` (`Service::start`) of a provider that holds the number rather than the `Service`.
     pub fn of_run(window: Window, run: u64, handed_over: bool) -> Self {
-        Self { window, informed: handed_over, run, disk: 1 }
+        Self { window, informed: handed_over, run, disk: 1, owed: run > 1 && !handed_over }
+    }
+    /// Call once, right after making the server and before the first read: on a run that started after a crash with
+    /// a fresh window it writes one ESTALE unasked (see the module's doc), so a client waiting for an answer the dead
+    /// run never sent goes on. Otherwise nothing.
+    pub fn announce(&self, channel: Handle) -> Result<(), Error> {
+        if !self.owed {
+            return Ok(());
+        }
+        sys::channel_write(channel, &ESTALE.to_le_bytes(), &[])
     }
     /// What GENERATION answers: this run's (`Service::generation`), so a client never mistakes it for the last run.
     pub fn generation(&self) -> u64 {

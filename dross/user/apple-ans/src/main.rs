@@ -519,6 +519,8 @@ fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handl
         };
         let view = View { writable: writable && range.is_some(), range, last_error: None, slow: None };
         let server = Server::new(window, run, handed_over);
+        // After a crash: ESTALE unasked, for a client waiting on an answer the dead run never sent.
+        let _ = server.announce(channel);
         println!("ans: {} run {}, generation {:#x}{}", key("block"), run.start(), server.generation(),
             if handed_over { ", window handed over" } else { "" });
         clients.push(Client { channel, view, server, gone: false });
@@ -608,7 +610,10 @@ fn refuse(boot: &Bootstrap, run: &Service) -> (i32, String) {
             Err(error) => return (1, format!("ans: window: {error:?}")),
         };
         let _ = sys::channel_bind(channel, wake, n);
-        clients.push((channel, Server::new(window, run, false)));
+        let server = Server::new(window, run, false);
+        // A client may be waiting on an answer the dead run never sent.
+        let _ = server.announce(channel);
+        clients.push((channel, server));
     }
     if let Some(stop) = run.stop_channel() {
         let _ = sys::channel_bind(stop, wake, 0);

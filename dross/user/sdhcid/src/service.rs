@@ -34,7 +34,10 @@ impl<H:Host> Service<H>{
   if let Err(e)=sys::channel_bind(channel,wake,1){let _=sys::close(wake);return Err(e);}
   // CPU-only shared window: no DMA pin or physical address is handed out.
   let window=match Window::new(WINDOW){Ok(w)=>w,Err(e)=>{let _=sys::close(wake);return Err(e)}};
-  Ok(Self{controller,channel,wake,server:Server::of_run(window,run,false),view,faulted:false})
+  let server=Server::of_run(window,run,false);
+  // After a crash: ESTALE unasked, for a client waiting on an answer the dead run never sent.
+  let _=server.announce(channel);
+  Ok(Self{controller,channel,wake,server,view,faulted:false})
  }
  pub fn generation(&self)->u64{self.server.generation()}
  pub fn serve(&mut self)->Result<(),Error>{
