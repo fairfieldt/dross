@@ -576,12 +576,10 @@ impl Clients {
         let result = (|| {
             let lower = tables.new_table(1)?;
             self.vm_mut(id)?.lower = lower;
-            let block = tables.memory.allocate(PAGE)?;
-            tables.memory.publish(block.physical, 0, PAGE)?;
-            tables.memory.barrier();
+            let dummy = tables.new_dummy()?;
             tables.map_with(
                 protocol(GpuVa::new(UNKNOWN_PAGE))?,
-                block.physical,
+                dummy,
                 PAGE,
                 Protection::GpuReadWrite,
                 MemoryAttr::Shared,
@@ -1351,6 +1349,8 @@ impl Uat {
         if self.clients.vm(id)?.phase == VmPhase::Prepared {
             self.clients.va.retire_vm(id)?;
             self.clients.vm_mut(id)?.phase = VmPhase::Retired;
+            // Never published: no context or TTBAT ever named its tables.
+            self.release_retired_vm(id);
             return Ok(());
         }
         let (root, expected) = self.client_identity()?;
@@ -1388,7 +1388,27 @@ impl Uat {
             self.diagnose_client_identity(root);
             return Err(error);
         }
+        // Retired: its contexts destroyed, its TTBAT pair cleared and the TLB invalidated under the AP lock above.
+        self.release_retired_vm(id);
         Ok(())
+    }
+    /// A retired VM's tables and dummy page go back to the pool for later VMs (`Tables::release_vm`). One that
+    /// can't be walked keeps them pinned, as before; the retirement stands either way.
+    fn release_retired_vm(&mut self, id: VmId) {
+        let Ok(lower) = self.clients.vm(id).map(|vm| vm.lower) else {
+            return;
+        };
+        if lower == 0 {
+            return;
+        }
+        match self.tables.release_vm(lower) {
+            Ok(_) => {
+                if let Ok(vm) = self.clients.vm_mut(id) {
+                    vm.lower = 0;
+                }
+            }
+            Err(error) => println!("agx uat: vm slot={} keeps its tables pinned: {error:?}", id.slot),
+        }
     }
 
     /// Transfer a freshly prepared BO's complete private custody. No caller can
