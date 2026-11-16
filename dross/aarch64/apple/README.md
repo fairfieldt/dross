@@ -327,6 +327,11 @@ Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton
 `hallow-1.camel-vibes.ts.net`; `hallow.tdf.sh` resolved to an offline identity.
 Recheck the online node and machine model before using it.
 
+Dross on hallow takes its wired and Wi-Fi addresses by DHCP. Reach it by name: `hallow-dross-1` on the tailnet once
+tailscaled is up, or the router's DHCP name `hallow` (ask 192.168.0.1; pinkerton's own resolver sends a bare `hallow`
+to MagicDNS). Scripts use `hallow_host.py`; run it to see what answers, or `hallow_host.py host|wired|wifi` for one
+name or address. `HALLOW_HOST` overrides it.
+
 The [plan](../APPLE-M2-PLAN.md) and [companion](../APPLE-M2-QUESTIONS.md) describe
 the acceptance gates. The initial two probes stopped at the then-unsupported
 AIC diagnostic; the platform, desktop and peripheral work above supersedes that

@@ -24,14 +24,14 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from hallow_gate import PRIMARY, KEY, claim_when_up, ensure_proxy, restart_dross
+import hallow_host
 from system_backup import back_up, compare, hashes
 
-ADDRESSES = ('192.168.0.27', '192.168.0.206')
 UUID = '70bccb5d-3c54-44cf-b96e-ce82d70d6244'
 
 
 def ssh(command, timeout=60, stdin=None, address=None):
-    for host in (address,) if address else ADDRESSES:
+    for host in (address,) if address else hallow_host.names():
         argv = ['/usr/bin/ssh', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
                 '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
                 'root@' + host, command]

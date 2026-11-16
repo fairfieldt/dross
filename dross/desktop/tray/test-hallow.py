@@ -18,6 +18,8 @@ import time
 import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'aarch64/apple'))
+import hallow_host
 FACE = bytes([0xaa]) * 3
 
 
@@ -57,11 +59,13 @@ def main():
     parser.add_argument('--ticket', type=int, required=True)
     parser.add_argument('--inputs', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--address', default='192.168.0.206')
+    parser.add_argument('--address', help="default: the image's pinned wired address, else hallow's wired one once "
+                        'it answers (hallow_host): the Wi-Fi steps take Wi-Fi down')
     parser.add_argument('--port', type=int, default=5999)
     parser.add_argument('--runtime', type=int, default=300)
     args = parser.parse_args()
     out = args.out.resolve()
+    args.address = args.address or hallow_host.pinned((args.inputs / 'init.conf').read_text())
     capture = subprocess.Popen([sys.executable, str(ROOT / 'aarch64/apple/capture-network.py'), '--ticket', str(args.ticket),
                                 '--inputs', str(args.inputs.resolve()), '--out', str(out), '--runtime', str(args.runtime),
                                 '--no-camera', '--smc-session'], cwd=ROOT.parent)
@@ -109,10 +113,13 @@ def main():
                 say('FAIL: the screenshot service never answered')
                 return
             try:
-                ask(args.address, args.port, timeout=4)
-                break
+                args.address = args.address or hallow_host.wired()
+                if args.address:
+                    ask(args.address, args.port, timeout=4)
+                    break
             except (OSError, RuntimeError, ValueError):
-                time.sleep(2)
+                pass
+            time.sleep(2)
         say(f'screen reachable {time.monotonic() - started:.0f} s after start')
         # Wi-Fi joins a few seconds after the desktop appears.
         time.sleep(15)

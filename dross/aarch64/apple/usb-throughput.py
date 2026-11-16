@@ -10,18 +10,29 @@ for the length of the run."""
 import argparse, functools, http.server, json, re, socket, subprocess, threading, time
 from pathlib import Path
 
-GUEST = '192.168.0.206'
-# The Wi-Fi address, which stays reachable while the wired link restarts.
-WIFI = '192.168.0.27'
+import hallow_host
+
 CREDENTIALS = Path.home() / '.config/dross/apple-m2-20261110/aarch64'
 
 
-def ssh(ticket, script, timeout, host=GUEST, stdin=None):
-    command = ['gpuq', '--on', 'hallow', 'run', str(ticket), '--', 'ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
-               '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-o', 'AddKeysToAgent=no', '-o', 'ServerAliveInterval=2',
-               '-o', 'ServerAliveCountMax=4', '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=hallow-m2-native',
-               '-o', 'UserKnownHostsFile=' + str(CREDENTIALS / 'known_hosts'), '-i', str(CREDENTIALS / 'test-client'),
-               f'root@{host}', script]
+def ssh_prefix(ticket):
+    return ['gpuq', '--on', 'hallow', 'run', str(ticket), '--', 'ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
+            '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-o', 'AddKeysToAgent=no', '-o', 'ServerAliveInterval=2',
+            '-o', 'ServerAliveCountMax=4', '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=hallow-m2-native',
+            '-o', 'UserKnownHostsFile=' + str(CREDENTIALS / 'known_hosts'), '-i', str(CREDENTIALS / 'test-client')]
+
+
+def address(ticket, wifi=False):
+    """The wired link's address, which is what this measures; or with `wifi`, Wi-Fi's, which stays reachable while
+    the wired link restarts. Read from hallow over SSH (hallow_host), as both come by DHCP."""
+    found = (hallow_host.wifi if wifi else hallow_host.wired)(ssh=ssh_prefix(ticket))
+    if not found:
+        raise SystemExit(f'usb-throughput: hallow did not say its {"Wi-Fi" if wifi else "wired"} address')
+    return found
+
+
+def ssh(ticket, script, timeout, host, stdin=None):
+    command = [*ssh_prefix(ticket), f'root@{host}', script]
     if stdin is not None:
         return subprocess.run(command, input=stdin, capture_output=True, timeout=timeout)
     return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
@@ -72,18 +83,19 @@ def main():
                      '/bin/busybox mv /tmp/services/apple-usbd.new /tmp/services/apple-usbd && /bin/busybox ls -l /tmp/services && '
                      # init restarts a service only when asked (initctl); over the wired link this session ends with it.
                      '{ [ -x /usr/bin/initctl ] && /usr/bin/initctl restart apple-usbd; true; }',
-                     60, WIFI if args.wifi else GUEST, args.ship.read_bytes())
+                     60, address(args.ticket, args.wifi), args.ship.read_bytes())
         print(result.stdout.decode(errors='replace'), result.stderr.decode(errors='replace')[-500:], end='')
         raise SystemExit(result.returncode)
     if args.command:
-        result = ssh(args.ticket, args.command, 60, WIFI if args.wifi else GUEST)
+        result = ssh(args.ticket, args.command, 60, address(args.ticket, args.wifi))
         print(result.stdout, end='')
         raise SystemExit(result.returncode)
     if not args.out or args.out.exists() or 'results' not in args.out.resolve().parts:
         parser.error('--out must be a new file under results/')
+    guest = address(args.ticket)
     # The address this host uses to reach the guest; the guest has no other way to us.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        probe.connect((GUEST, 9))
+        probe.connect((guest, 9))
         host = probe.getsockname()[0]
     download = args.download_megabytes or args.megabytes
     size = download << 20
@@ -106,10 +118,10 @@ printf 'USBT net-status %s\\n' $?
 stamp net1
 '''
     # Round trips from this host first: a receive or transmit path that waits on a timer shows here at once.
-    ping = subprocess.run(['gpuq', '--on', 'hallow', 'run', str(args.ticket), '--', 'ping', '-c', '20', '-i', '0.2', '-W', '2000', GUEST],
+    ping = subprocess.run(['gpuq', '--on', 'hallow', 'run', str(args.ticket), '--', 'ping', '-c', '20', '-i', '0.2', '-W', '2000', guest],
                           capture_output=True, text=True, timeout=120).stdout
     started = time.time()
-    result = ssh(args.ticket, script, 300)
+    result = ssh(args.ticket, script, 300, guest)
     server.shutdown()
     text = result.stdout
     record = {'megabytes': args.megabytes, 'host_seconds': time.time() - started, 'ssh_status': result.returncode,

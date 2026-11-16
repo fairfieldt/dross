@@ -2,7 +2,7 @@
 """Check a hallow desktop's power wiring before it is installed: its init.conf and, if it is running, its log.
 
   power_checklist.py --init-conf PATH            the image's init.conf (cargo xtask image hallow output)
-  power_checklist.py --host root@hallow-dross    the running system's kernel log over SSH (read-only)
+  power_checklist.py --host root@hallow-dross-1  the running system's kernel log over SSH (read-only)
   power_checklist.py --bundle PATH               a built desktop.bundle, before it is booted: its init.conf and the
                                                  safety nets in its programs (runners refuse to boot without them)
 
@@ -93,7 +93,7 @@ def report(name, checks, text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--init-conf', type=Path)
-    parser.add_argument('--host', help='e.g. root@hallow-dross')
+    parser.add_argument('--host', help='e.g. root@hallow-dross-1')
     parser.add_argument('--bundle', type=Path, help='a built desktop.bundle')
     args = parser.parse_args()
     if not args.init_conf and not args.host and not args.bundle:

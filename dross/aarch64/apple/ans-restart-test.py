@@ -29,9 +29,9 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from hallow_gate import PRIMARY, KEY, claim_when_up, ensure_proxy, restart_dross
+import hallow_host
 from system_backup import back_up, compare, hashes
 
-ADDRESSES = ('192.168.0.27', '192.168.0.206')
 DIR = '/system/ans-restart'
 
 
@@ -83,7 +83,7 @@ def read_back(host, record, pattern, backup):
 
 
 def ssh(command, timeout=60, stdin=None, address=None):
-    for host in (address,) if address else ADDRESSES:
+    for host in (address,) if address else hallow_host.names():
         argv = ['/usr/bin/ssh', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
                 '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
                 'root@' + host, command]

@@ -12,6 +12,8 @@ import sys
 import threading
 import time
 
+import hallow_host
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -63,6 +65,9 @@ def main():
                              stderr=subprocess.STDOUT, text=True)
     errors, captures = [], []
 
+    # The packet's init.conf pins its wired address.
+    target = hallow_host.names((inputs / 'init.conf').read_text())[0]
+
     def capture(name, remote, armed):
         ssh = [
             'gpuq', '--on', 'hallow', 'run', str(args.ticket), '--', 'ssh', '-vvv',
@@ -72,7 +77,7 @@ def main():
             '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=2',
             '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=hallow-m2-native',
             '-o', 'UserKnownHostsFile=' + str(credentials / 'known_hosts'),
-            '-i', str(credentials / 'test-client'), 'root@192.168.0.206', remote,
+            '-i', str(credentials / 'test-client'), 'root@' + target, remote,
         ]
         start = time.monotonic()
         result = observer.observe(ssh, out / name, '', 'raw', observer.Bounds(

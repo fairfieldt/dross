@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a Hallow packet and stream the guest kernel log over wired SSH.
+"""Run a Hallow packet and stream the guest kernel log over SSH: wired when the packet pins its address.
 
 One SSH session re-snapshots kmsg every two seconds for as long as the guest
 runs, reconnecting if the session drops, so a stall or reset still leaves the
@@ -15,6 +15,8 @@ import re
 import subprocess
 import threading
 import time
+
+import hallow_host
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKOUT = ROOT.parent
@@ -86,15 +88,19 @@ def main():
             return
         while child.poll() is None and time.monotonic() < armed + a.start:
             time.sleep(.1)
+        # The packet's own wired address when its init.conf pins one (the cohort recipe does), else hallow's names.
+        conf = (inputs / 'init.conf').read_text() if (inputs / 'init.conf').exists() else None
         attempt = 0
         while child.poll() is None:
             attempt += 1
+            names = hallow_host.names(conf)
+            target = names[(attempt - 1) % len(names)]
             ssh = ['gpuq', '--on', 'hallow', 'run', ticket, '--', 'ssh', '-T',
                    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'IdentitiesOnly=yes',
                    '-o', 'IdentityAgent=none', '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=3',
                    '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=hallow-m2-native',
                    '-o', 'UserKnownHostsFile=' + str(credentials / 'known_hosts'),
-                   '-i', str(credentials / 'test-client'), 'root@192.168.0.206', REMOTE.replace('INTERVAL', str(a.interval))]
+                   '-i', str(credentials / 'test-client'), 'root@' + target, REMOTE.replace('INTERVAL', str(a.interval))]
             started = time.monotonic()
             with stream.open('ab') as f:
                 f.write(f'\n### attempt {attempt} at +{started - armed:.1f}s\n'.encode())
