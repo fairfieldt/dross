@@ -76,6 +76,17 @@ impl Address {
     pub fn len(&self) -> usize {
         if self.family == 4 { 4 } else { 16 }
     }
+    /// As resolv.conf and the like write it: dotted IPv4, IPv6 as eight hex groups.
+    pub fn text(&self) -> alloc::string::String {
+        if self.family == 4 {
+            let b = &self.bytes;
+            alloc::format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
+        } else {
+            let groups: Vec<alloc::string::String> =
+                self.bytes.chunks(2).map(|g| alloc::format!("{:x}", u16::from_be_bytes([g[0], g[1]]))).collect();
+            groups.join(":")
+        }
+    }
     pub fn octets(&self) -> &[u8] {
         &self.bytes[..self.len()]
     }
@@ -180,6 +191,24 @@ fn request(op: u32, payload: &[u8]) -> Result<crate::ipc::Message, Errno> {
         }
         result => result,
     }
+}
+
+/// /proc/net/resolv.conf: netd's default DNS server now (a lease's or the configuration's), for Linux programs. Images
+/// link /etc/resolv.conf to it, as Linux's systemd-resolved links it to a file it keeps current; a program that takes
+/// /etc/resolv.conf over (tailscaled) renames its own file over the link.
+pub fn resolv_conf_text() -> alloc::string::String {
+    let mut text = alloc::string::String::from("# netd's DNS server now, from a DHCP lease or the configuration.\n");
+    match request(9, &[]).and_then(|reply| {
+        records(&reply.bytes, 20, 20)?.into_iter().map(|r| Address::parse(r).ok_or(EIO)).collect::<Result<Vec<_>, _>>()
+    }) {
+        Ok(servers) => {
+            for server in servers {
+                text.push_str(&alloc::format!("nameserver {}\n", server.text()));
+            }
+        }
+        Err(_) => text.push_str("# netd doesn't say (no ONET 5).\n"),
+    }
+    text
 }
 
 /// netd's half of the network, through ONET 5 where it has that.

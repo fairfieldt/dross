@@ -9,7 +9,8 @@ platform's boot-update service and its slot backend do the platform part (hallow
    and writes .dross-boot/update/result. A machine without initctl installs it at its next start instead.
 4. Reads the result and, if it installed, restarts dross once into the new image.
 boot-staging comes from the platform's graph data (desktop/oscar/platforms/PLATFORM.toml).
-Usage: ship_boot.py --host root@hallow-dross --platform hallow IMAGE [--trial] [--no-restart]
+Usage: ship_boot.py [--host root@HOST] --platform hallow IMAGE [--trial] [--no-restart]
+On hallow, --host defaults to root at the name aarch64/apple/hallow_host.py finds.
 """
 import argparse
 import hashlib
@@ -105,11 +106,17 @@ def ship_boot(host, platform, image, trial=False, restart=True, key=KEY, log=pri
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('image', type=Path)
-    p.add_argument('--host', default='root@hallow-dross')
+    p.add_argument('--host', help='default for hallow: root at the name aarch64/apple/hallow_host.py finds')
     p.add_argument('--platform', default='hallow')
     p.add_argument('--trial', action='store_true')
     p.add_argument('--no-restart', action='store_true', help='only stage the image')
     a = p.parse_args()
+    if not a.host:
+        if a.platform != 'hallow':
+            p.error('--host is needed for ' + a.platform)
+        sys.path.insert(0, str(DESKTOP.parent / 'aarch64/apple'))
+        import hallow_host
+        a.host = 'root@' + hallow_host.host()
     try:
         ship_boot(a.host, a.platform, a.image, a.trial, not a.no_restart)
     except Exception as error:

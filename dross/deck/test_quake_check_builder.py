@@ -4,7 +4,6 @@ verdict its script draws from Quake's own log lines."""
 import contextlib
 import importlib.util
 import io
-import ipaddress
 from pathlib import Path
 import struct
 import subprocess
@@ -45,7 +44,6 @@ def args(firmware, **overrides):
     return types.SimpleNamespace(**{**dict(
         profile='deck', firmware=firmware, check=True, s3_cycles=None, display_core=False, data=False, sd_data=False,
         wifi_credentials=None, six=False, quake_data=None, proxy=None, webb3_at=None, webb3=desktop.WEBB3_SERVER,
-        address=ipaddress.IPv4Interface('192.168.0.206/24'), gateway=ipaddress.IPv4Address('192.168.0.1'),
         source_sha='0' * 40, boot_return_data=None), **overrides})
 
 

@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -307,6 +308,80 @@ func main() {
 		sshTest(os.Args[2], os.Args[3], os.Args[4], os.Args[5])
 	case "dnsloop":
 		dnsLoop(os.Args[2], os.Args[3], os.Args[4], os.Args[5:])
+	case "dhcpd":
+		delay, _ := time.ParseDuration(os.Args[5])
+		dhcpServe(os.Args[2], os.Args[3], os.Args[4], delay)
+	}
+}
+
+// dhcpServe is a DHCP server for one client on this machine's link, which starts answering only DELAY after it starts:
+// the client boots, and starts its programs, before it has an address. It offers ADDRESS/24 with ROUTER as the router
+// and DNS as the name server, for a day, to whoever asks.
+func dhcpServe(address, router, dns string, delay time.Duration) {
+	ip := func(s string) []byte { return net.ParseIP(s).To4() }
+	time.Sleep(delay)
+	// Bound to eth0: with no default route, the broadcast answers have nowhere else to go. Without don't-fragment, as
+	// dnsmasq sends them: netd's DHCP client passes over a frame that has it.
+	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+		var err error
+		c.Control(func(fd uintptr) {
+			err = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, "eth0")
+			if err == nil {
+				err = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_MTU_DISCOVER, syscall.IP_PMTUDISC_DONT)
+			}
+		})
+		return err
+	}}
+	pc, err := lc.ListenPacket(context.Background(), "udp4", ":67")
+	if err != nil {
+		die("dhcpd", err)
+	}
+	conn := pc.(*net.UDPConn)
+	fmt.Println("SBX DHCP serving", address, "after", delay)
+	buf := make([]byte, 1500)
+	for {
+		n, _, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			die("dhcpd", err)
+		}
+		p := buf[:n]
+		if n < 240 || p[0] != 1 || binary.BigEndian.Uint32(p[236:240]) != 0x63825363 {
+			continue
+		}
+		kind := byte(0)
+		for i := 240; i+1 < n && p[i] != 255; i += 2 + int(p[i+1]) {
+			if p[i] == 53 && i+2 < n {
+				kind = p[i+2]
+			}
+		}
+		var answer byte
+		switch kind {
+		case 1:
+			answer = 2 // DISCOVER: OFFER
+		case 3:
+			answer = 5 // REQUEST: ACK
+		default:
+			continue
+		}
+		out := make([]byte, 240, 300)
+		out[0], out[1], out[2] = 2, 1, 6
+		copy(out[4:8], p[4:8])     // xid
+		copy(out[10:12], p[10:12]) // flags
+		copy(out[16:20], ip(address))
+		copy(out[20:24], ip(router))
+		copy(out[28:44], p[28:44]) // chaddr
+		binary.BigEndian.PutUint32(out[236:240], 0x63825363)
+		out = append(out, 53, 1, answer, 54, 4)
+		out = append(out, ip(router)...)
+		out = append(out, 1, 4, 255, 255, 255, 0, 3, 4)
+		out = append(out, ip(router)...)
+		out = append(out, 6, 4)
+		out = append(out, ip(dns)...)
+		out = append(out, 51, 4, 0, 1, 0x51, 0x80, 255)
+		if _, err := conn.WriteToUDP(out, &net.UDPAddr{IP: net.IPv4bcast, Port: 68}); err != nil {
+			die("dhcpd", err)
+		}
+		fmt.Println("SBX DHCP", map[byte]string{2: "offered", 5: "acknowledged"}[answer], address)
 	}
 }
 

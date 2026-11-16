@@ -31,7 +31,7 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
            (desktop/gpu/build-m2.py --quake), Wi-Fi and Bluetooth, speaker audio (its safety model built from the
            pinned speakersafetyd by toolchain/speaker-safety/build-native.py),
            the microphones, the camera, the display service, and the Servo browser. --quake-data DIR (pak0.pak). ARGS go to
-           aarch64/apple/desktop.py (--address IP/PREFIX --gateway IP, its storage options, --dcp-settings SETTINGS
+           aarch64/apple/desktop.py (--hostname NAME if not hallow, its storage options, --dcp-settings SETTINGS
            for the display service, its checks such as --mic-check [MS], --wifi-check, --camera-check); --gpu-check runs
            oscar-vkcheck at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake);
            camera checks run through the camera service (--camera-check [SETTINGS])

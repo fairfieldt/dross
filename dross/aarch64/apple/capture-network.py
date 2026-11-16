@@ -12,6 +12,8 @@ import subprocess
 import sys
 import threading
 import time
+
+import hallow_host
 from held_observation import admit as admit_observed, receipts as held_receipts
 from observed_reset_qualification import admit as admit_observed_reset
 from urgent_low_qualification import admit as admit_urgent
@@ -126,6 +128,8 @@ def main():
                     return
                 nonce = secrets.token_hex(16)
                 remote = transport.remote_script(nonce)
+                # The packet's pinned wired address, or the router's name for hallow (hallow_host).
+                target = hallow_host.names((inputs / 'init.conf').read_text())[0]
                 ssh = [
                     'gpuq', '--on', 'hallow', 'run', ticket, '--', 'ssh', '-T', '-vvv',
                     '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
@@ -134,7 +138,7 @@ def main():
                     '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=2',
                     '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=hallow-m2-native',
                     '-o', 'UserKnownHostsFile=' + str(credentials / 'known_hosts'),
-                    '-i', str(credentials / 'test-client'), 'root@192.168.0.206', remote,
+                    '-i', str(credentials / 'test-client'), 'root@' + target, remote,
                 ]
                 start = time.monotonic()
                 result = transport.capture(observer, ssh, out / f'network-{index}', nonce)

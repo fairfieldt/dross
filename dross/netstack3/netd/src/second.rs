@@ -11,6 +11,7 @@ pub struct Settings {
     dhcp: bool,
     gateway: Option<[u8; 4]>,
     renew: Option<u32>,
+    hostname: Option<alloc::string::String>,
 }
 impl Settings {
     pub fn read(seed: &Seed) -> Result<Self, Error> {
@@ -31,6 +32,7 @@ impl Settings {
             dhcp,
             gateway,
             renew,
+            hostname: seed.value("hostname").map(alloc::string::String::from),
         })
     }
     /// Names that belong to the second link, which mean nothing without one.
@@ -80,7 +82,7 @@ impl Second {
                         }
                     }
                     if self.settings.dhcp {
-                        self.manager = Some(Manager::new(info.mac, self.settings.gateway, self.settings.renew, 1));
+                        self.manager = Some(Manager::new(info.mac, self.settings.gateway, self.settings.renew, 1, self.settings.hostname.as_deref()));
                     }
                     let State::Waiting(channel) = core::mem::replace(&mut self.state, State::Gone) else {
                         unreachable!()

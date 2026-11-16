@@ -29,17 +29,31 @@ fn ready(b: &Bootstrap, status: i32, loaded: bool, initialized: bool) {
 fn main(handle: Handle) -> i32 {
     let b = Bootstrap::read(handle).expect("ACPI bootstrap");
     let _ = sys::close(handle);
+    // The machine whose firmware the line's grants describe (`%machine`): its identity checked over PCI first, and
+    // its embedded controller's namespace path and GPE.
     let pci = Pci::new(b.handle("pci").expect("ACPI platform identity"));
-    assert_eq!(
-        pci.find(0x1002, 0x163f, 0),
-        Ok(0x0400),
-        "not the LCD Deck GPU"
-    );
-    assert_eq!(
-        pci.find(0x1022, 0x790b, 0),
-        Ok(0x00a0),
-        "not the EFCH SMBus"
-    );
+    let machine = b.value("machine").unwrap_or("deck");
+    let ec: Option<(&core::ffi::CStr, u16)> = match machine {
+        "deck" => {
+            assert_eq!(pci.find(0x1002, 0x163f, 0), Ok(0x0400), "not the LCD Deck GPU");
+            assert_eq!(pci.find(0x1022, 0x790b, 0), Ok(0x00a0), "not the EFCH SMBus");
+            Some((c"\\_SB.PCI0.LPC0.EC0", 0x0a))
+        }
+        "mac-pro-6-1" => {
+            // Its first FirePro D700, at 02:00.0.
+            assert_eq!(pci.find(0x1002, 0x6798, 0), Ok(0x0200), "not the Mac Pro 6,1's first D700");
+            Some((c"\\_SB.PCI0.LPCB.EC__", 0x17))
+        }
+        // QEMU's q35 (the x86 VM, user/service-check/test-x86-vm.py): its host bridge; no embedded controller.
+        "q35" => {
+            assert_eq!(pci.find(0x8086, 0x29c0, 0), Ok(0x0000), "not QEMU's q35");
+            None
+        }
+        _ => {
+            ready(&b, acpi_runtime::INVALID_ARGUMENT, false, false);
+            return 1;
+        }
+    };
     let initialize = match b.value("stage").unwrap_or("load") {
         "load" => false,
         "initialize" => true,
@@ -71,8 +85,10 @@ fn main(handle: Handle) -> i32 {
             println!("acpid: S{state} sleep types {types:?}");
         }
         if initialize {
-            runtime.install_ec(c"\\_SB.PCI0.LPC0.EC0", 0x0a)?;
-            println!("acpid: EC owner registered");
+            if let Some((path, gpe)) = ec {
+                runtime.install_ec(path, gpe)?;
+                println!("acpid: EC owner registered");
+            }
             runtime.set_ioapic_interrupt_model()?;
             println!("acpid: IOAPIC firmware model selected");
             host.enable_polling();
@@ -103,7 +119,18 @@ fn main(handle: Handle) -> i32 {
         runtime.namespace_initialized()
     );
     let wake = sys::notify_create().expect("ACPI idle timer");
+    // Under an init `service` line, init's stop wakes the loop. With the namespace only loaded there is nothing to hand
+    // over: the next run loads it again. A run that initialized the namespace keeps running: its firmware state
+    // (_INI, the EC's ownership) is the boot's, and a next run can't take it over yet.
+    let run = dross_rt::service::Service::from(&b);
+    if let Some(stop) = run.stop_channel() {
+        let _ = sys::channel_bind(stop, wake, 1);
+    }
     loop {
+        if !initialize && run.stop_requested() {
+            println!("acpid: stopping for init (run {}); nothing to hand over", run.start());
+            return 0;
+        }
         if let Some(control) = &mut control {
             control.step(&mut runtime);
         }

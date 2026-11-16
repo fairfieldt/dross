@@ -164,3 +164,9 @@ fn an_app_line_may_ask_for_the_system_picker() {
     assert_eq!(oscar_launcher::reach_word("picker"), Some(Reach::Picker));
     assert!(app_line("browser oscar-browser-window native 800x600 picker,picker Browser").is_none());
 }
+#[test]
+fn a_test_program_line_says_test() {
+    // The catalog's [tests] (tools/ship.py --test): started by `open`, kept out of the list the user sees.
+    let line = app_line("gpu-hang oscar-gpuhang native 320x200 gpu,test GPU hang").unwrap();
+    assert_eq!(line.reach, [Reach::Gpu, Reach::Test]);
+}

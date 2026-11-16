@@ -89,6 +89,9 @@ static void VID_Restart_f (void);
 static void ClearAllStates (void);
 static void GL_InitInstance (void);
 static void GL_InitDevice (void);
+// During a device recreation, GL_InitDevice leaves vulkan_globals.device null when vkCreateDevice fails, rather than
+// ending the program: the physical device may have gone with its driver's connection (VID_RecreateDevice).
+static qboolean device_create_may_fail;
 static void GL_CreateFrameBuffers (void);
 static void GL_CreateOITBuffers (void);
 static void GL_DestroyOITBuffers (void);
@@ -1479,6 +1482,11 @@ static void GL_InitDevice (void)
 	device_create_info.pEnabledFeatures = &device_features;
 
 	err = vkCreateDevice (vulkan_physical_device, &device_create_info, NULL, &vulkan_globals.device);
+	if (err != VK_SUCCESS && device_create_may_fail)
+	{
+		vulkan_globals.device = VK_NULL_HANDLE;
+		return;
+	}
 	if (err != VK_SUCCESS)
 		Sys_Error ("Couldn't create Vulkan device with code %i", (int)err);
 
@@ -3246,6 +3254,20 @@ static void VID_RecreateDevice (void)
 		mark = now; \
 	} while (0)
 
+	// The new device can be lost too while this makes everything on it (its driver's GPU hung again, or restarted):
+	// a step after that would use memory that stands in for the device's (platform/native.c), and the driver can't take
+	// that everywhere. So it stops there, and the next frame starts again from the release below, which takes what was
+	// made so far as it takes a whole device.
+#define RECREATE_LOST(step) \
+	do \
+	{ \
+		if (oscar_vulkan_device_lost ()) \
+		{ \
+			printf ("oscar-quake: the new GPU device was lost too, after %s; making it again\n", step); \
+			vid_recreating = false; \
+			return; \
+		} \
+	} while (0)
 	// The old device: nothing is rendering, and on a lost device waits are over at once.
 	GL_SynchronizeEndRenderingTask ();
 	GL_WaitForDeviceIdle ();
@@ -3270,33 +3292,68 @@ static void VID_RecreateDevice (void)
 	vulkan_globals.device_idle = true;
 
 	// The new device, as VID_Init and R_Init made the old one
+	device_create_may_fail = true;
 	GL_InitDevice ();
+	device_create_may_fail = false;
+	if (vulkan_globals.device == VK_NULL_HANDLE)
+	{
+		// The physical device went with its driver's connection, as RADV's does when gpud restarts: a new instance
+		// finds the GPU again, through the connection the driver made anew.
+		printf ("oscar-quake: the GPU's driver started again; a new Vulkan instance\n");
+		PFN_vkDestroyInstance destroy_instance = (PFN_vkDestroyInstance)fpGetInstanceProcAddr (vulkan_instance, "vkDestroyInstance");
+		fpDestroySurfaceKHR (vulkan_instance, vulkan_surface, NULL);
+		vulkan_surface = VK_NULL_HANDLE;
+		if (destroy_instance)
+			destroy_instance (vulkan_instance, NULL);
+		vulkan_instance = VK_NULL_HANDLE;
+		GL_InitInstance ();
+		GL_InitDevice ();
+		RECREATE_STEP ("new instance");
+	}
+	RECREATE_LOST ("GL_InitDevice");
 	GL_InitCommandBuffers ();
+	RECREATE_LOST ("GL_InitCommandBuffers");
 	R_InitStagingBuffers ();
+	RECREATE_LOST ("R_InitStagingBuffers");
 	R_CreateDescriptorSetLayouts ();
+	RECREATE_LOST ("R_CreateDescriptorSetLayouts");
 	R_CreateDescriptorPool ();
+	RECREATE_LOST ("R_CreateDescriptorPool");
 	R_InitGPUBuffers ();
+	RECREATE_LOST ("R_InitGPUBuffers");
 	R_InitMeshHeap ();
+	RECREATE_LOST ("R_InitMeshHeap");
 	TexMgr_InitHeap ();
+	RECREATE_LOST ("TexMgr_InitHeap");
 	R_InitSamplers ();
+	RECREATE_LOST ("R_InitSamplers");
 	R_CreatePipelineLayouts ();
+	RECREATE_LOST ("R_CreatePipelineLayouts");
 	R_CreatePaletteOctreeBuffers (palette_octree_colors, NUM_PALETTE_OCTREE_COLORS, palette_octree_nodes, NUM_PALETTE_OCTREE_NODES);
+	RECREATE_LOST ("R_CreatePaletteOctreeBuffers");
 	R_AllocateLightmapComputeBuffers ();
+	RECREATE_LOST ("R_AllocateLightmapComputeBuffers");
 	R_InitParticleIndexBuffer ();
+	RECREATE_LOST ("R_InitParticleIndexBuffer");
 	R_CreateWarpRenderPass ();
+	RECREATE_LOST ("R_CreateWarpRenderPass");
 	RECREATE_STEP ("new device setup");
 	TexMgr_RecreateTextures ();
+	RECREATE_LOST ("TexMgr_RecreateTextures");
 	RECREATE_STEP ("textures");
 	GLMesh_RecreateDevice ();
+	RECREATE_LOST ("GLMesh_RecreateDevice");
 	RECREATE_STEP ("meshes");
 	if (map)
 		GL_RebuildMap ();
+	RECREATE_LOST ("GL_RebuildMap");
 	RECREATE_STEP ("map rebuild");
 	GL_WaitForDeviceIdle ();
 
 	vid_recreating = false;
 	printf ("oscar-quake: GPU device recreated (%u objects released) in %.0f ms\n", released, (Sys_DoubleTime () - start) * 1000.0);
 #undef RECREATE_STEP
+#undef RECREATE_LOST
 }
 
 qboolean GL_BeginRendering (qboolean use_tasks, task_handle_t *begin_rendering_task, int *width, int *height)

@@ -29,16 +29,16 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from hallow_gate import PRIMARY, KEY, claim_when_up, ensure_proxy, restart_dross
+import hallow_host
 
 ROOT = HERE.parents[1]
 args_data_uuid = None
-ADDRESSES = ('192.168.0.206', '192.168.0.27', '100.127.3.7')
 DATA_GUID = '25F00017-230B-4A7B-8726-AF814DDFAA01'
 
 
 def ssh(command, timeout=30, stdin=None):
     last = None
-    for address in ADDRESSES:
+    for address in hallow_host.names():
         argv = ['/usr/bin/ssh', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3',
                 '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
                 'root@' + address, command]

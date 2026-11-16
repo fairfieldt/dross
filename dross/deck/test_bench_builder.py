@@ -3,7 +3,6 @@
 import contextlib
 import importlib.util
 import io
-import ipaddress
 from pathlib import Path
 import struct
 import subprocess
@@ -108,15 +107,14 @@ class BenchBuilder(unittest.TestCase):
             put(root / 'unix/target/native/x86_64-unknown-none/release/unix-netd')
             put(root / 'unix/target/native/x86_64-unknown-linux-musl/release/unix-terminal-bridge')
             put(root / 'unix/target/src/busybox-1.37.0/busybox')
-            put(out / 'driver-cargo/x86_64-unknown-linux-musl/release/ethd')
+            put(root / 'toolchain/target/build/x86_64-unknown-dross/release/ethd')
             put(root / 'target/deck-mesa/manifest.json', b'{}')
             put(target / 'x86_64-unknown-uefi/release/dross-boot.efi', b'fixture-loader')
             for path in desktop.mac_firmware(root / 'firmware'):
                 put(path)
             args = types.SimpleNamespace(profile='indite', data=False, check=True, bench=True,
                 source_sha='a' * 40, boot_return_data=None, trashcan=None, trashcan_in_place=False,
-                firmware=root / 'firmware', address=ipaddress.IPv4Interface('192.0.2.2/24'), quake_data=root / 'quake',
-                gateway=ipaddress.IPv4Address('192.0.2.1'))
+                firmware=root / 'firmware', quake_data=root / 'quake')
             with patch.object(desktop, 'ROOT', root), patch.object(desktop, 'OUT', out), \
                  patch.object(desktop, 'runtime_root', return_value=b'rootfs'), patch.object(build, 'run'), \
                  contextlib.redirect_stdout(io.StringIO()):
@@ -147,6 +145,8 @@ class BenchBuilder(unittest.TestCase):
         # One SSH server, before the workloads; the boot is still a bounded check.
         ssh = [i for i, line in enumerate(conf) if 'dropbear' in line]
         self.assertEqual(len(ssh), 1)
+        [netd] = [line for line in conf if line.startswith('native unix-netd ')]
+        self.assertTrue(netd.endswith(' %dhcp=1 %hostname=indite'), netd)
         self.assertLess(ssh[0], conf.index('native-check selftest-bench 0 %mode=bench %pass=1 %cpu=0'))
         self.assertEqual(conf[0], 'check-timeout 240000')
         self.assertIn('boot.trace', files)

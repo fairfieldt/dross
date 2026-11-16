@@ -14,9 +14,9 @@ import sys
 import time
 
 from m1n1_installed import claim_proxy, installed_proxy
+import hallow_host
 
-# The installed system on the tailnet, and the test key its image authorizes.
-DROSS = 'root@hallow-dross'
+# The test key hallow's images authorize. The running system is found by hallow_host when no target is given.
 KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
 PRIMARY = '/dev/cu.usbmodemRP40JV9R5W1'
 SECONDARY = '/dev/cu.usbmodemRP40JV9R5W3'
@@ -46,10 +46,11 @@ def claim_when_up(proxyclient, deadline, primary=PRIMARY, secondary=SECONDARY, p
     return False
 
 
-def restart_dross(target=DROSS, key=KEY, primary=PRIMARY, secondary=SECONDARY, patience=120):
+def restart_dross(target=None, key=KEY, primary=PRIMARY, secondary=SECONDARY, patience=120):
     """Asks the running dross to restart: one `reboot`, which powerd ends cleanly (about 70 s on hallow). Only if the
     session is still up after `patience` s, the SMC restart remote-restart.py ships (images from 71361045 on). Never
     sends `reboot` twice: a slow one is already ending the session. True if a restart is under way."""
+    target = target or 'root@' + hallow_host.host()
     before = uptime(target, key)
     request_reboot(target, key)
     deadline = time.monotonic() + patience
@@ -89,11 +90,12 @@ def request_reboot(target, key):
         pass
 
 
-def ensure_proxy(proxyclient, primary=PRIMARY, secondary=SECONDARY, timeout=240, target=DROSS, key=KEY, log=print):
+def ensure_proxy(proxyclient, primary=PRIMARY, secondary=SECONDARY, timeout=240, target=None, key=KEY, log=print):
     """The installed proxy, claimed: 'up' if it already was, 'restarted' if the running dross had to restart."""
     if proxy_up(primary, secondary):
         claim_proxy(proxyclient, primary)
         return 'up'
+    target = target or 'root@' + hallow_host.host()
     log(f'hallow is not at the proxy; restarting dross at {target} and claiming the gate')
     if not restart_dross(target, key):
         raise RuntimeError(f'could not ask {target} to restart, and the proxy is not up')

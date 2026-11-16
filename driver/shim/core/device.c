@@ -546,6 +546,17 @@ int gpud_device_init(struct amdgpu_device *adev)
 		dev_info(adev->dev, "VBIOS clocks: reference %u0 kHz, default engine %u0 kHz, memory %u0 kHz\n",
 			 adev->clock.spll.reference_freq, adev->clock.default_sclk, adev->clock.default_mclk);
 	}
+	/*
+	 * A hung GPU from a previous run (gpud/src/stop.rs `hung`): the GFX soft reset, which ends a shader that never
+	 * finishes (results/x86-supervision-2121/gpud-service run-8). Linux's next step, the config reset and ASIC init
+	 * from the VBIOS, brings the engines back but not the firmware's display, which gpud can't set up again on
+	 * Tahiti, and leaves the SMC running for si_dpm to refuse (runs 9 and 10): it isn't taken until both are solved.
+	 */
+	if (RREG32(mmGRBM_STATUS) & GRBM_STATUS__GUI_ACTIVE_MASK) {
+		gpud_gfx_soft_reset(adev);
+		if (RREG32(mmGRBM_STATUS) & GRBM_STATUS__GUI_ACTIVE_MASK)
+			dev_err(adev->dev, "engines still busy after the soft reset (GRBM_STATUS %#x)\n", RREG32(mmGRBM_STATUS));
+	}
 
 	r = gpud_stop_smc(adev);
 	if (r)

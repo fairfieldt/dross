@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """The --s3-cycles builder against the current Deck check config: every power channel lands on its one line."""
 import importlib.util
-import ipaddress
 from pathlib import Path
 import tempfile
 import types
@@ -16,8 +15,7 @@ def args(firmware, s3_cycles=None):
     return types.SimpleNamespace(
         profile='deck', firmware=firmware, check=True, s3_cycles=s3_cycles, display_core=True,
         data=False, sd_data=False, wifi_credentials=None, six=False, quake_data=None, proxy=None, webb3_at=None,
-        webb3=desktop.WEBB3_SERVER, address=ipaddress.IPv4Interface('192.168.0.206/24'),
-        gateway=ipaddress.IPv4Address('192.168.0.1'), source_sha='0' * 40)
+        webb3=desktop.WEBB3_SERVER, source_sha='0' * 40)
 
 
 class S3BuilderTests(unittest.TestCase):
@@ -54,6 +52,11 @@ class S3BuilderTests(unittest.TestCase):
         conf = '\n'.join(desktop.deck_conf(args(self.firmware)))
         for absent in ['-power=', 'supervisor', 'system-pmcheck', 'deck-park', 'pcid-power']:
             self.assertNotIn(absent, conf)
+
+    def test_check_image_takes_dhcp_under_the_machine_name(self):
+        [netd] = [line for line in desktop.deck_conf(args(self.firmware)) if line.startswith('native unix-netd ')]
+        self.assertTrue(netd.endswith(' %dhcp=1 %hostname=deck'), netd)
+        self.assertIn('dropbear -F -s -r /etc/dropbear/hostkey -p 22', '\n'.join(desktop.deck_conf(args(self.firmware))))
 
 
 if __name__ == '__main__':

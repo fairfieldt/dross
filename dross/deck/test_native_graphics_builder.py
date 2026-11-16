@@ -1,6 +1,5 @@
 """Explicit native GPU authority and ordinary full-app check closure."""
 import importlib.util
-import ipaddress
 from pathlib import Path
 import sys
 import tempfile
@@ -16,8 +15,7 @@ spec.loader.exec_module(builder)
 
 def desktop_lines(module, **options):
     """A desktop image's init.conf lines from desktop_conf, for a Deck unless `profile` says otherwise."""
-    fields = dict(profile='deck', address=ipaddress.IPv4Interface('192.168.0.206/24'), gateway=ipaddress.IPv4Address('192.168.0.1'),
-                  display_core=False, wifi_credentials=None, sd_data=False, source_sha='a' * 40, check=False, bench=False,
+    fields = dict(profile='deck', display_core=False, wifi_credentials=None, sd_data=False, source_sha='a' * 40, check=False, bench=False,
                   s3_cycles=None, webb3=module.WEBB3_SERVER, webb3_at=None, proxy=None, data=True, trashcan=None,
                   trashcan_in_place=False)
     fields.update(options)
@@ -58,19 +56,26 @@ class NativeGraphicsBuilder(unittest.TestCase):
                          [False, True, True, True, True, False, False, False, False])
         self.assertTrue(granted[2].endswith(grant + ' %vulkan-driver=vulkan-radv'))
 
+    def test_wired_link_takes_dhcp_under_the_machine_name(self):
+        for profile, options, name in [('deck', {}, 'deck'), ('indite', {}, 'indite'), ('indite', {'hostname': 'enlight'}, 'enlight')]:
+            [netd] = [line for line in desktop_lines(builder, profile=profile, **options) if ' unix-netd ' in f' {line}']
+            self.assertIn(f' %dhcp=1 %hostname={name}', netd)
+            for word in ('%ip=', '%prefix=', '%gateway=', '%dns-server='):
+                self.assertNotIn(word, netd)
+
     def test_model_server_owns_its_bootstrap_and_private_stop_contract(self):
         environment = 'LD_LIBRARY_PATH=/usr/lib LD_PRELOAD=/usr/lib/libgpud_drm.so GPUD_CHANNEL=bootstrap'
-        line = builder.trashcan_line(environment, '@gpu0-trash=gpu @gpu1-trash=gpu', '192.168.0.66')
+        line = builder.trashcan_line(environment, '@gpu0-trash=gpu @gpu1-trash=gpu')
         self.assertIn('%graphics-owner=trashcan', line)
         self.assertIn('@gpu0-trash=gpu @gpu1-trash=gpu', line)
         self.assertIn('LD_PRELOAD=/usr/lib/libgpud_drm.so', line)
         self.assertNotIn('GPUD_CHANNEL=bootstrap', line)
         self.assertIn('GPUD_CHANNEL=bootstrap', environment)
-        self.assertIn('--host 192.168.0.66 --port 8000', line)
-        lines = desktop_lines(builder, profile='indite', trashcan_in_place=True,
-                              address=ipaddress.IPv4Interface('192.168.0.66/24'))
+        # Every address: the wired one is from DHCP, and Oscar asks it on the machine itself.
+        self.assertIn('--host 0.0.0.0 --port 8000', line)
+        lines = desktop_lines(builder, profile='indite', trashcan_in_place=True)
         line = next(line for line in lines if line.startswith('service oscar-launcher '))
-        self.assertIn('%server=192.168.0.66:8000', line.split())
+        self.assertIn('%server=127.0.0.1:8000', line.split())
         trashcan = next(line for line in lines if 'trashcan' in line and line.startswith('start busybox'))
         self.assertIn('/disk/' + builder.TRASHCAN, trashcan)
 

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """desktop.py --camera: apple-isp serves the camera; only the launcher's view and the check's can reach it."""
 import importlib.util
-import ipaddress
 from pathlib import Path
 import sys
 import unittest
@@ -26,9 +25,7 @@ reboot
 
 
 def configure(**options):
-    return desktop.configuration(BASE, ipaddress.IPv4Interface('192.168.0.206/24'),
-                                 ipaddress.IPv4Address('192.168.0.1'), ipaddress.IPv4Address('192.168.0.1'),
-                                 'terminal', **options)
+    return desktop.configuration(BASE, 'terminal', **options)
 
 
 def line(text, prefix):

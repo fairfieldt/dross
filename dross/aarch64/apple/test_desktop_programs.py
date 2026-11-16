@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """desktop.py with a writable disk: shipped programs live there, served as `programs` and made before the launcher looks."""
 import importlib.util
-import ipaddress
 from pathlib import Path
 import sys
 import unittest
@@ -32,9 +31,7 @@ FSD = ('service fsd ', 'native fsd ')
 
 
 def configure(**options):
-    return desktop.configuration(BASE, ipaddress.IPv4Interface('192.168.0.206/24'),
-                                 ipaddress.IPv4Address('192.168.0.1'), ipaddress.IPv4Address('192.168.0.1'),
-                                 'terminal', **options)
+    return desktop.configuration(BASE, 'terminal', **options)
 
 
 class Programs(unittest.TestCase):

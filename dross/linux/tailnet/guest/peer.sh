@@ -2,6 +2,8 @@
 # The Linux guest: the private control server, relay and STUN, a tailnet peer, and what's to reach on it.
 . /test/common.sh
 ctrl 10.0.2.2 /etc/tailnet-authkey 2>&1 &
+# run.sh DHCP_DELAY=...: the client's address, from here, late.
+[ -f /etc/tailnet-dhcp ] && sbx dhcpd 10.0.2.15 10.0.2.2 10.0.2.2 "$(cat /etc/tailnet-dhcp)" &
 sleep 1
 sbx serve 127.0.0.1:5000 &
 # For a TUN client's iperf3 (run.sh ... tun), when the network tools were built.

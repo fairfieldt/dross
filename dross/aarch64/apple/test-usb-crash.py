@@ -23,6 +23,8 @@ throughput = importlib.import_module('usb-throughput')
 from module import compact
 
 CASES = ('crash', 'drop-handoff')
+# hallow's wired and Wi-Fi addresses, read from it at the start (both come by DHCP).
+ADDRESS = {}
 
 
 def build(feature):
@@ -38,12 +40,12 @@ def ship(ticket, elf):
     """Puts ELF where init starts apple-usbd from and restarts it, over Wi-Fi."""
     script = ('/bin/busybox mkdir -p /tmp/services && /bin/busybox cat > /tmp/services/apple-usbd.new && '
               '/bin/busybox mv /tmp/services/apple-usbd.new /tmp/services/apple-usbd && /usr/bin/initctl restart apple-usbd')
-    return throughput.ssh(ticket, script, 60, throughput.WIFI, elf).returncode
+    return throughput.ssh(ticket, script, 60, ADDRESS['wifi'], elf).returncode
 
 
 def wired(ticket):
     try:
-        return throughput.ssh(ticket, 'true', 15).returncode == 0
+        return throughput.ssh(ticket, 'true', 15, ADDRESS['wired']).returncode == 0
     except subprocess.TimeoutExpired:
         return False
 
@@ -60,7 +62,7 @@ def back(ticket, limit):
 
 def files(ticket):
     """The regular files under /disk, listed only: their data stays unread, out of fsd's cache."""
-    result = throughput.ssh(ticket, '/bin/busybox find /disk -type f | /bin/busybox sort', 60, throughput.WIFI)
+    result = throughput.ssh(ticket, '/bin/busybox find /disk -type f | /bin/busybox sort', 60, ADDRESS['wifi'])
     return [line for line in result.stdout.split('\n') if line]
 
 
@@ -69,7 +71,7 @@ def sha256(ticket, path):
     new window and mount again; the second attempt is the one that counts."""
     for attempt in range(2):
         try:
-            result = throughput.ssh(ticket, f"/bin/busybox sha256sum '{path}'", 120, throughput.WIFI)
+            result = throughput.ssh(ticket, f"/bin/busybox sha256sum '{path}'", 120, ADDRESS['wifi'])
         except subprocess.TimeoutExpired:
             continue
         if result.returncode == 0 and result.stdout.split():
@@ -89,8 +91,9 @@ def main():
     if args.out.exists() or 'results' not in args.out.resolve().parts:
         parser.error('--out must be a new directory under results/')
     builds = {None: build(None), **{case: build(case) for case in args.cases}}
+    ADDRESS.update(wired=throughput.address(args.ticket), wifi=throughput.address(args.ticket, wifi=True))
     args.out.mkdir(parents=True)
-    stream = subprocess.Popen([sys.executable, HERE / 'kmsg-follow.py', '--host', throughput.WIFI, '--key',
+    stream = subprocess.Popen([sys.executable, HERE / 'kmsg-follow.py', '--host', ADDRESS['wifi'], '--key',
                                throughput.CREDENTIALS / 'test-client', args.out / 'kmsg.log'])
     record = {'cases': {}}
     try:

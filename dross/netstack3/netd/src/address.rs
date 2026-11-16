@@ -10,6 +10,8 @@ pub struct Manager {
     client: Client,
     /// Replaces what the lease says, for a network whose router isn't the way out.
     gateway: Option<[u8; 4]>,
+    /// False: the link keeps its subnet but no router, so traffic for elsewhere leaves by the other link (`%router=0`).
+    router: bool,
     applied: Option<Ipv4Settings>,
     link: bool,
     /// Which of the engine's links it keeps an address for.
@@ -22,8 +24,19 @@ fn entropy() -> u64 {
     u64::from_le_bytes(bytes)
 }
 impl Manager {
-    pub fn new(mac: [u8; 6], gateway: Option<[u8; 4]>, renew_after_seconds: Option<u32>, index: usize) -> Self {
-        Self { client: Client::new(mac, renew_after_seconds), gateway, applied: None, link: false, index }
+    /// `hostname`: the machine's name, which its DHCP requests carry so the network can name it.
+    pub fn new(mac: [u8; 6], gateway: Option<[u8; 4]>, renew_after_seconds: Option<u32>, index: usize, hostname: Option<&str>) -> Self {
+        let client = Client::new(mac, renew_after_seconds);
+        let client = match hostname {
+            Some(name) => client.with_hostname(name),
+            None => client,
+        };
+        Self { client, gateway, router: true, applied: None, link: false, index }
+    }
+    /// The lease's router, and `gateway`, go unused: the link is for its own subnet only.
+    pub fn without_router(mut self) -> Self {
+        self.router = false;
+        self
     }
     /// The DNS servers the lease names, while there is one.
     pub fn dns(&self) -> [Option<[u8; 4]>; 2] {
@@ -55,7 +68,7 @@ impl Manager {
         let settings = Ipv4Settings {
             address: lease.address,
             prefix: lease.prefix,
-            gateway: self.gateway.or(lease.gateway),
+            gateway: self.gateway.or(lease.gateway).filter(|_| self.router),
         };
         let a = lease.address;
         let s = lease.server;
@@ -72,8 +85,9 @@ impl Manager {
         }
         self.applied = Some(settings);
         sys::log(&format!(
-            "netd: DHCP bound {}.{}.{}.{}/{} from {}.{}.{}.{} for {} s{}",
-            a[0], a[1], a[2], a[3], lease.prefix, s[0], s[1], s[2], s[3], lease.seconds, self.on()
+            "netd: DHCP bound {}.{}.{}.{}/{} from {}.{}.{}.{} for {} s{}{}",
+            a[0], a[1], a[2], a[3], lease.prefix, s[0], s[1], s[2], s[3], lease.seconds, self.on(),
+            if self.router { "" } else { ", no router" }
         ));
     }
     /// The first link's messages read as they always have.

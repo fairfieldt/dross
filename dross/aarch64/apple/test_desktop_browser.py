@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """desktop.py turns the VM desktop's Browser into the M2's: AGX grant, wired DNS, no CPU rendering."""
 import importlib.util
-import ipaddress
 from pathlib import Path
 import sys
 import unittest
@@ -26,9 +25,7 @@ reboot
 
 
 def configure(**options):
-    return desktop.configuration(BASE, ipaddress.IPv4Interface('192.168.0.206/24'),
-                                 ipaddress.IPv4Address('192.168.0.1'), ipaddress.IPv4Address('192.168.0.1'),
-                                 'terminal,browser', '/home', '5427c868-97ce-40d8-8ada-0cab94b35735', **options)
+    return desktop.configuration(BASE, 'terminal,browser', '/home', '5427c868-97ce-40d8-8ada-0cab94b35735', **options)
 
 
 def line(text, prefix):
@@ -51,10 +48,16 @@ class Browser(unittest.TestCase):
         self.assertLess(text.index('check /bin/busybox 0 sleep 10'), text.index('native oscar-session '))
         self.assertIn('\nreboot powersystem\n', text)
 
-    def test_wired_resolver_replaces_the_vm_one(self):
+    def test_wired_link_takes_dhcp_under_the_machine_name(self):
         netd = line(configure(), 'native unix-netd ')
-        self.assertEqual(netd.count('%dns-server='), 1)
-        self.assertIn('%dns-server=192.168.0.1', netd)
+        # The address, router and DNS servers come from the leases: the image carries none.
+        self.assertIn(' %dhcp=1 %hostname=hallow ', netd + ' ')
+        self.assertIn(' %dhcp2=1', netd)
+        for word in ('%ip=', '%prefix=', '%gateway=', '%dns-server=', '%router='):
+            self.assertNotIn(word, netd)
+        self.assertIn(' %hostname=hallow2', line(configure(hostname='hallow2'), 'native unix-netd '))
+        # The soak's downloads leave by Wi-Fi: the wired lease's router goes unused.
+        self.assertIn(' %router=0', line(configure(wifi_check='soak'), 'native unix-netd '))
         # The browser asks netd's net/resolve through the launcher, as every app does: no resolver of its own.
         self.assertNotIn('@resolver=native/resolver', netd)
         self.assertNotIn('grant/oscar-browser-window/resolver', line(configure(), 'service oscar-launcher '))

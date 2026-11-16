@@ -21,8 +21,8 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from hallow_gate import PRIMARY, KEY, claim_when_up, ensure_proxy, restart_dross
+import hallow_host
 
-ADDRESSES = ('192.168.0.27', '192.168.0.206')
 DIR = '/system/two-client'
 # The writer: block i is 64 KiB of /dev/urandom; written, synced, read back and compared until told to stop.
 WRITER = (f'(i=0; while [ ! -e {DIR}/stop ]; do dd if=/dev/urandom of={DIR}/b bs=65536 count=1 2>/dev/null && '
@@ -32,7 +32,7 @@ WRITER = (f'(i=0; while [ ! -e {DIR}/stop ]; do dd if=/dev/urandom of={DIR}/b bs
 
 
 def ssh(command, timeout=60, address=None):
-    for host in (address,) if address else ADDRESSES:
+    for host in (address,) if address else hallow_host.names():
         argv = ['/usr/bin/ssh', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
                 '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
                 'root@' + host, command]

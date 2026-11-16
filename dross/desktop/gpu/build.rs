@@ -1,7 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for shader in ["quad.vert", "quad.frag", "clockcheck.comp"] {
+    for shader in ["quad.vert", "quad.frag", "clockcheck.comp", "hang.comp"] {
         let source = format!("shaders/{shader}");
         assert!(
             Command::new("glslc")

@@ -68,6 +68,8 @@ pub struct Client {
     state: State,
     lease: Option<Lease>,
     link: bool,
+    /// The machine's name, sent with each request.
+    hostname: Option<Vec<u8>>,
 }
 
 impl Client {
@@ -78,7 +80,19 @@ impl Client {
             state: State::Link,
             lease: None,
             link: false,
+            hostname: None,
         }
+    }
+    /// Sends `name` with each request, as the machine's host name: 1 to 63 letters, digits and hyphens, not starting
+    /// or ending with a hyphen (RFC 1123). Anything else isn't sent.
+    pub fn with_hostname(mut self, name: &str) -> Self {
+        let b = name.as_bytes();
+        let valid = (1..=63).contains(&b.len())
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+            && b[0] != b'-'
+            && b[b.len() - 1] != b'-';
+        self.hostname = valid.then(|| b.to_vec());
+        self
     }
     pub fn lease(&self) -> Option<&Lease> {
         self.lease.as_ref()
@@ -121,7 +135,7 @@ impl Client {
     pub fn receive(&mut self, frame: &[u8], now: u64, entropy: u64) -> (Option<Event>, Option<Vec<u8>>) {
         if let State::Probing { xid, lease, .. } = self.state {
             if wire::claims(frame, self.mac, lease.address) {
-                let decline = wire::build(self.mac, &Request {
+                let decline = wire::build(self.mac, self.hostname.as_deref(), &Request {
                     xid,
                     message: Message::Decline,
                     seconds: 0,
@@ -261,7 +275,7 @@ impl Client {
                     wait: (wait * 2).min(64 * SECOND),
                     resend: now + wait - SECOND + jitter,
                 };
-                (None, Some(wire::build(self.mac, &Request {
+                (None, Some(wire::build(self.mac, self.hostname.as_deref(), &Request {
                     xid,
                     message: Message::Discover,
                     seconds: elapsed(now, started),
@@ -283,7 +297,7 @@ impl Client {
                     tries: tries + 1,
                     resend: now + (2 * SECOND << tries),
                 };
-                (None, Some(wire::build(self.mac, &Request {
+                (None, Some(wire::build(self.mac, self.hostname.as_deref(), &Request {
                     xid,
                     message: Message::Request,
                     seconds: elapsed(now, started),
@@ -315,7 +329,7 @@ impl Client {
                     started,
                     resend: now + ((lease.rebind_at - now) / 2).max(MIN_RETRANSMIT),
                 };
-                (None, Some(wire::build(self.mac, &Request {
+                (None, Some(wire::build(self.mac, self.hostname.as_deref(), &Request {
                     xid,
                     message: Message::Request,
                     seconds: elapsed(now, started),
@@ -335,7 +349,7 @@ impl Client {
                     started,
                     resend: now + ((lease.expires_at - now) / 2).max(MIN_RETRANSMIT),
                 };
-                (None, Some(wire::build(self.mac, &Request {
+                (None, Some(wire::build(self.mac, self.hostname.as_deref(), &Request {
                     xid,
                     message: Message::Request,
                     seconds: elapsed(now, started),
@@ -356,7 +370,7 @@ impl Client {
                     return (None, None);
                 }
                 self.state = State::Rebooting { xid, started, tries: tries + 1, resend: now + REBOOT_WAIT };
-                (None, Some(wire::build(self.mac, &Request {
+                (None, Some(wire::build(self.mac, self.hostname.as_deref(), &Request {
                     xid,
                     message: Message::Request,
                     seconds: elapsed(now, started),

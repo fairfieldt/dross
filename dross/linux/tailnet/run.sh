@@ -10,6 +10,9 @@
 # Needs a Linux machine with KVM, cpio, its own /boot kernel and e1000 module, and what build-linux.sh and unix/build.sh leave.
 # Logs: target/tailnet/MODE-CLIENT-{peer,client,reboot}.log. Exits 0 if all held. With `tun`, STRESS=1 keeps the console
 # loaded throughout the lookups: a lookup may be late while it is, but must not be lost.
+# DHCP_DELAY=SECONDS: dross takes its address by DHCP from the peer, which starts answering only that long after it boots,
+# so tailscaled starts with no address and no route, as on a laptop whose network comes late; it must come up when the
+# lease does (netd/LINKS.md, opcode 10). Logs are MODE-dross-LINK-dhcp-*.
 set -u
 mode=${1:-direct}; client=${2:-dross}; link=${3:-proxy}
 cd "$(dirname "$0")/../.."
@@ -75,6 +78,7 @@ linux_root() { # DIR ADDRESS SCRIPT
     cp "$keys/leaf.pem" "$keys/leaf.key" "$r/etc/" ; mv "$r/etc/leaf.pem" "$r/etc/tailnet-leaf.pem"; mv "$r/etc/leaf.key" "$r/etc/tailnet-leaf.key"
     [ -e "$r/bin/sh" ] || ln -s busybox "$r/bin/sh"
     cp "linux/tailnet/guest/$3" "$r/test/suite.sh"
+    [ -z "${DHCP_DELAY:-}" ] || [ "$3" != peer.sh ] || echo "${DHCP_DELAY}s" > "$r/etc/tailnet-dhcp"
     chmod 600 "$r/etc/tailnet-client-key" "$r/etc/hostkey.pem" "$r/root/.ssh/authorized_keys"
     chmod 700 "$r/root" "$r/root/.ssh"
     (cd "$r" && find . | cpio -o -H newc --quiet --owner=0:0 | gzip -1)
@@ -86,6 +90,7 @@ linux_guest() { # IMAGE SMP MEMORY NETDEV [MAC]
         -serial stdio -display none -no-reboot -netdev "socket,id=net0,$4" -device "e1000,netdev=net0$mac"
 }
 tag=$mode-$client; [ "$link" = proxy ] || tag=$tag-$link
+[ -z "${DHCP_DELAY:-}" ] || tag=$tag-dhcp
 started=$(date +%s)
 port=$((47200 + RANDOM % 500))
 linux_root "$d/root-peer" 10.0.2.2 peer.sh > "$d/root-peer.cpio.gz"
@@ -100,6 +105,12 @@ if [ "$client" = linux ]; then
 else
     source_root=$d/extra
     rm -rf "$source_root"; common_files "$source_root"
+    lease=
+    if [ -n "${DHCP_DELAY:-}" ]; then
+        lease=' %dhcp=1'
+        # As on a laptop: tailscaled finds out when the network is up, rather than being told it always is.
+        sed -i 's/ TS_ASSUME_NETWORK_UP_FOR_TEST=1//' "$source_root/etc/tailscale.env"
+    fi
     netcheck='native-check oscar-webb3-netcheck 0 @tailnetfetch=network @module/tailnet-ca=ca %epoch=$boot-epoch %proxy=127.0.0.1:1055 %webb3=webb3.tdf.sh:8443 %webb3-at=sbx-peer.sandbox.ts.net:8443 %fetch=/big'
     resolver=
     if [ "$link" = tun ]; then
@@ -128,7 +139,7 @@ channel tailnetfetch
 channel tailnetresolve
 netservice net
 native unix-nic @ethernet=ethernet
-native unix-netd @ethernet=ethernet @net=service @netready=ready @tailnetfetch=native/connect$resolver
+native unix-netd @ethernet=ethernet @net=service @netready=ready @tailnetfetch=native/connect$resolver$lease
 native usbd @disk=block
 native fsd @disk=block @rootfs=service @rootup=ready %writable=1 %epoch=\$boot-epoch
 root rootfs rootup 60000
@@ -157,6 +168,11 @@ c=$tag-client.log p=$tag-peer.log
 held login "$c" 'control: RegisterReq: got response; nodeKeyExpired=false, machineAuthorized=true'
 held map "$c" 'TAILNET-CLIENT-SEES-PEER'
 held DERP "$c" 'magicsock: derp-1 connected|via DERP\(sandbox\)'
+if [ -n "${DHCP_DELAY:-}" ]; then
+    held "tailscaled started before the lease" "$c" 'link state: interfaces\.State\{defaultRoute= ifs=\{\}'
+    held "DHCP lease" "$c" 'netd: DHCP bound 10\.0\.2\.15'
+    held "tailscaled heard of the lease" "$c" 'State\{defaultRoute=eth0'
+fi
 if [ "$mode" = derp ]; then held "relayed" "$c" 'pong from sbx-peer .* via DERP\(sandbox\)'; else held "WireGuard, direct" "$c" 'pong from sbx-peer .* via 10\.0\.2\.2:41641'; fi
 held "active path" "$c" 'sbx-peer .*active; (direct|relay)'
 if [ "$link" = tun ]; then

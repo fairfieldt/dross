@@ -14,6 +14,8 @@ import socket
 import subprocess
 import time
 
+import hallow_host
+
 CREDENTIALS = Path.home() / '.config/dross/apple-m2-20261110/aarch64'
 
 
@@ -36,10 +38,11 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--seconds', type=int, required=True)
     parser.add_argument('--every', type=float, default=3)
-    parser.add_argument('--host', default='192.168.0.206')
+    parser.add_argument('--host', help="default: hallow's wired address (hallow_host), or its name if hallow isn't up yet")
     parser.add_argument('--pull', type=int, default=0, metavar='BYTES', help='also time `head -c BYTES /dev/zero` over SSH')
     parser.add_argument('--ping', action='append', default=[], metavar='HOST', help='also ping this address (repeatable)')
     a = parser.parse_args()
+    a.host = a.host or hallow_host.wired() or hallow_host.host()
     end = time.monotonic() + a.seconds
     with a.out.open('a', buffering=1) as log:
         while time.monotonic() < end:

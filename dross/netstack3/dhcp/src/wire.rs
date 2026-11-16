@@ -72,7 +72,8 @@ fn option(bytes: &mut Vec<u8>, tag: u8, value: &[u8]) {
     bytes.push(value.len() as u8);
     bytes.extend_from_slice(value);
 }
-pub fn build(mac: [u8; 6], r: &Request) -> Vec<u8> {
+/// `hostname`: the machine's name, sent as option 12 (RFC 2132) so the network can name it in turn.
+pub fn build(mac: [u8; 6], hostname: Option<&[u8]>, r: &Request) -> Vec<u8> {
     let mut b = alloc::vec![0; 42 + 240];
     match r.destination {
         Some((destination_mac, _)) => b[..6].copy_from_slice(&destination_mac),
@@ -111,6 +112,9 @@ pub fn build(mac: [u8; 6], r: &Request) -> Vec<u8> {
         option(&mut b, 54, &server);
     }
     if r.message != Message::Decline {
+        if let Some(name) = hostname {
+            option(&mut b, 12, name);
+        }
         option(&mut b, 55, &[1, 3, 6, 51, 58, 59]);
         option(&mut b, 57, &576u16.to_be_bytes());
     }
@@ -149,7 +153,8 @@ pub fn is_client_frame(b: &[u8]) -> bool {
         && b[12..14] == [8, 0]
         && b[14] == 0x45
         && b[23] == 17
-        && b[20..22] == [0, 0]
+        // Not a fragment; don't-fragment may be set, as a Linux server's plain UDP socket sets it.
+        && u16::from_be_bytes([b[20], b[21]]) & 0x3fff == 0
         && b[36..38] == [0, 68]
 }
 /// Options from one region. `overload` is what option 52 said, if this region is where it was.

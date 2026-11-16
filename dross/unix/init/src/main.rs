@@ -101,8 +101,21 @@ fn main(handle: Handle) -> i32 {
         sys::channel_write(driver, &info, &[]).unwrap();
         Some(driver)
     };
+    // A second link, eth1, whose address comes from a fake DHCP server and keeps changing (native-net-test
+    // mode=leases): what netd changes by itself, which the probe checks rtnetlink announces (netd/LINKS.md, opcode 10).
+    let (lease_driver, lease_link) = sys::channel_create().unwrap();
+    let info2 = [b'O', b'E', b'T', b'H', 1, 0, 1, 0, 2, 0, 0, 0, 0, 3, 220, 5, 1, 0, 0, 0, 232, 3, 0, 0];
+    sys::channel_write(lease_driver, &info2, &[]).unwrap();
+    bootstrap::spawn(
+        b.handle("module/native-net-test").expect("native network test"),
+        "lease-server",
+        Builder::default().handle("ethernet", lease_driver).value("mode", "leases"),
+        u64::MAX,
+    )
+    .expect("lease server");
     let nb = Builder::default()
         .handle("ethernet", ethernet)
+        .handle("ethernet2", lease_link)
         .handle("service", daemon)
         .handle("ready", ready)
         .handle("native/connect", connect_factory)
@@ -110,6 +123,7 @@ fn main(handle: Handle) -> i32 {
         .handle("native/listen", listen_factory)
         .handle("native/datagram", datagram_factory)
         .handle("native/resolver", resolver_factory)
+        .value("dhcp2", "1")
         .value("dns-server", "127.0.0.1")
         .value("dns-port", "53053");
     bootstrap::spawn(b.handle("module/unix-netd").unwrap(), "netd", nb, u64::MAX).unwrap();
