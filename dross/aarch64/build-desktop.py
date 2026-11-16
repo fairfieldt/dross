@@ -77,7 +77,7 @@ def main():
     if not args.unix_ready:
         run([sys.executable, 'unix/build.py', '--arch', 'aarch64'])
     run(['sh', 'aarch64/build.sh', 'virtio'])
-    run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '-p', 'dross-serviced'])
+    run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '-p', 'dross-serviced', '-p', 'powerd'])
     # The desktop itself; the apps come from the catalog, below.
     run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
          '--target', 'aarch64-unknown-none', '-p', 'oscar-launcher', '--features', 'native', '--bins'])
@@ -106,7 +106,7 @@ def main():
                             'check /bin/busybox 0 mkdir -p /disk/.cargo /disk/.cache /disk/.tmp-tools\n'
                             'check /bin/busybox 0 chmod 700 /disk/.cargo /disk/.cache /disk/.tmp-tools\n')
     (out / 'init.conf').write_text(conf)
-    modules = [(n, native / n) for n in ['init', 'unixd', 'virtiod', 'fsd', 'serviced']]
+    modules = [(n, native / n) for n in ['init', 'unixd', 'virtiod', 'fsd', 'serviced', 'powerd']]
     modules += [(n, desktop / n) for n in ['oscar-session', 'oscar-windowd', 'oscar-launcher']]
     if display:
         modules += [('oscar-keyboard', desktop / 'oscar-keyboard')]

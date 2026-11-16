@@ -10,8 +10,14 @@
 arch = "x86_64"
 
 [base]
-channels = ["channel seat", "channel ethernet", "channel disk", "channel audio"]
+channels = ["channel seat", "channel ethernet", "channel disk", "channel audio", "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready"]
 drivers = [
+    # powerd ends the session from the launcher's Restart and Shut Down and from a shell's reboot and poweroff, as on every
+    # platform; with no platform owner the kernel restarts or powers off (`@resource/system=system-reset`). init's bounded
+    # drain before it finishes the disks and stops the `%end-stop` services. A session end that doesn't finish in 60 s
+    # restarts anyway.
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl",
+    "require powerready 5000 7265616479",
     # The e1000.
     "service unix-nic @ethernet=ethernet",
     # The data disk, which fsd serves as the graph's /disk.
@@ -24,7 +30,8 @@ drivers = [
 ]
 # QEMU's user network answers DNS at 10.0.2.3: netd's resolver, which every app with network reach is given, asks it.
 netd = "%dns-server=10.0.2.3"
-end = ["sleep 604800000", "reboot"]
+end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
+launcher = "@powermenu=power-menu"
 
 [features.browser]
 # QEMU gives programs no GPU: the Servo browser renders on the CPU.

@@ -32,10 +32,10 @@ UNIX = ROOT / 'unix/target/riscv64'
 STAGE = UNIX / 'esp/modules'
 # The drivers and services each platform's lines start, built here: (cargo package, features, binary).
 SERVICES = {'five-vm': [('init', '', 'init'), ('pcid', 'native', 'pcid'), ('vm-display', '', 'vm-display'), ('nvmed', 'native', 'nvmed'), ('usbd', '', 'usbd'),
-                        ('fsd', '', 'fsd'), ('dross-serviced', '', 'serviced')],
+                        ('fsd', '', 'fsd'), ('dross-serviced', '', 'serviced'), ('powerd', '', 'powerd')],
             'five': [('init', '', 'init'), ('pcid', 'native', 'pcid'), ('nvmed', 'native', 'nvmed'), ('usbd', '', 'usbd'),
                      ('rv-net', 'native', 'rv-net'), ('audiod', 'native', 'audiod'), ('fsd', '', 'fsd'),
-                     ('dross-serviced', '', 'serviced')]}
+                     ('dross-serviced', '', 'serviced'), ('powerd', '', 'powerd')]}
 # The graph's features each platform's image has: five's Cedar is the platform's [gpu].
 FEATURES = {'five-vm': set(), 'five': {'gpu'}}
 DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar-desktop-native', 'native', 'oscar-windowd'),
