@@ -1,7 +1,7 @@
 //! block-relay: a block protocol provider (user/fsd/README.md, "Block channel") in front of another, run as an init
 //! `service`, for VM tests of what a client does when its provider restarts (DRIVER-RESTART.md, "Clients reconnect").
-//! It forwards each request from `@client` to `@upstream` through its own 1 MiB window, and answers GENERATION with
-//! this run's generation (Service::generation), so every run is new to the client.
+//! It forwards each request from `@client` to `@upstream` through its own 1 MiB window, served by the shared block server
+//! (dross_rt::protocol::block::Server), so GENERATION is this run's and every run is new to the client.
 //!
 //! `%mode=handover` leaves its window to the next run, which serves the client at once, as apple-usbd's disk does.
 //! `%mode=fresh` keeps nothing of its own: the next run makes a new window and answers ESTALE to reads, writes and
@@ -13,8 +13,8 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use dross_abi::{rights, vm};
-use dross_rt::{Handle, bootstrap::Bootstrap, println, service::{Reader, Service, Writer}, sys};
+use dross_abi::vm;
+use dross_rt::{Handle, bootstrap::Bootstrap, println, protocol::block, service::{Reader, Service, Writer}, sys};
 dross_rt::main!(main);
 
 const WINDOW: u64 = 1 << 20;
@@ -51,6 +51,53 @@ fn upstream(channel: Handle, kept: Option<Handle>) -> Option<(Upstream, Handle)>
         block_size: u32::from_le_bytes(reply[8..12].try_into().unwrap()),
         blocks: u64::from_le_bytes(reply[12..20].try_into().unwrap()),
     }, memory))
+}
+
+/// The provider behind, as the shared server's device: blocks copied between this run's window and its.
+struct Relayed<'a> {
+    up: &'a mut Upstream,
+    delay: u64,
+    served: u64,
+}
+
+impl Relayed<'_> {
+    fn transfer(&mut self, op: u8, lba: u64, bytes: usize) -> i64 {
+        if bytes > self.up.window.len() {
+            return EINVAL;
+        }
+        let mut request = [0u8; 13];
+        request[0] = op;
+        request[1..9].copy_from_slice(&lba.to_le_bytes());
+        request[9..].copy_from_slice(&((bytes / self.up.block_size as usize) as u32).to_le_bytes());
+        self.served += 1;
+        forward(self.up, &request)
+    }
+}
+
+impl block::Device for Relayed<'_> {
+    fn geometry(&mut self) -> Result<block::Geometry, i64> {
+        Ok(block::Geometry { block_size: self.up.block_size, blocks: self.up.blocks })
+    }
+    fn read(&mut self, lba: u64, window: &mut [u8]) -> i64 {
+        let status = self.transfer(block::READ, lba, window.len());
+        if status == 0 {
+            window.copy_from_slice(&self.up.window[..window.len()]);
+        }
+        status
+    }
+    fn write(&mut self, lba: u64, window: &[u8]) -> i64 {
+        if window.len() > self.up.window.len() {
+            return EINVAL;
+        }
+        if self.delay > 0 {
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(self.delay));
+        }
+        self.up.window[..window.len()].copy_from_slice(window);
+        self.transfer(block::WRITE, lba, window.len())
+    }
+    fn flush(&mut self) -> i64 {
+        forward(self.up, &[block::FLUSH])
+    }
 }
 
 fn forward(up: &mut Upstream, request: &[u8]) -> i64 {
@@ -149,46 +196,48 @@ fn main(handle: Handle) -> i32 {
     // handed its own window over, the window of the provider behind, then its own.
     let handoff = run.handoff();
     let mut reader = handoff.as_ref().map(Reader::new);
-    let (kept_up, kept_own) = match reader.as_mut() {
+    // Bit 0: the last run left its own window; bit 1: its client held that window (block::Server::handoff_state).
+    let (kept_up, kept_own, held) = match reader.as_mut() {
         Some(reader) => {
-            let own = reader.u64() == Some(1);
+            let flags = reader.u64().unwrap_or(0);
             let up = reader.handle();
-            (up, if own { reader.handle() } else { None })
+            (up, if flags & 1 != 0 { reader.handle() } else { None }, flags & 2 != 0)
         }
-        None => (None, None),
+        None => (None, None, false),
     };
     let Some((mut up, up_memory)) = upstream(up, kept_up) else {
         println!("block-relay: the provider behind gave no window");
         return 1;
     };
     let left = kept_own.filter(|_| handover);
-    let (memory, informed) = match left {
-        Some(memory) => (memory, true),
-        None => match sys::mem_create(WINDOW, 0) {
-            Ok(memory) => (memory, false),
-            Err(error) => {
-                println!("block-relay: window: {error:?}");
-                return 1;
-            }
-        },
+    // The shared server's rules (dross_rt::protocol::block::Server), as every provider's: a window taken over is served
+    // at once only if the client held it, and GENERATION and transfers answer ESTALE until it does.
+    let window = match left {
+        Some(memory) => block::Window::adopt(memory),
+        None => block::Window::new(WINDOW as usize),
     };
-    let Some(window) = map(memory, WINDOW) else { return 1 };
-    let mut informed = informed;
-    let generation = run.generation(1);
-    println!("block-relay: run {} ({}), generation {generation:#x}, {} window", run.start(),
-        if handover { "handover" } else { "fresh" }, if left.is_some() { "the last run's" } else { "a new" });
-    // As a block server's announce: a later run with a fresh window owes a client that may be waiting on the dead
-    // run's answer one ESTALE.
-    if run.start() > 1 && !informed {
-        let _ = sys::channel_write(client, &ESTALE.to_le_bytes(), &[]);
-    }
+    let window = match window {
+        Ok(window) => window,
+        Err(error) => {
+            println!("block-relay: window: {error:?}");
+            return 1;
+        }
+    };
+    let mut server = match left {
+        Some(_) => block::Server::resumed(window, &run, &block::handoff_state_of(held)),
+        None => block::Server::new(window, &run),
+    };
+    println!("block-relay: run {} ({}), generation {:#x}, {} window", run.start(),
+        if handover { "handover" } else { "fresh" }, server.generation(), if left.is_some() { "the last run's" } else { "a new" });
+    let _ = server.announce(client);
     let Ok(wake) = sys::notify_create() else { return 1 };
     let _ = sys::channel_bind(client, wake, 1);
     if let Some(stop) = run.stop_channel() {
         let _ = sys::channel_bind(stop, wake, 0);
     }
+    let mut device = Relayed { up: &mut up, delay, served: 0 };
     let mut request = [0u8; 16];
-    let (mut served, mut refused) = (0u64, 0u64);
+    let mut refused = 0u64;
     loop {
         if run.stop_requested() {
             break;
@@ -201,7 +250,7 @@ fn main(handle: Handle) -> i32 {
                 let Some(next) = provider.as_ref().and_then(|p| accept(p, &run)) else { break };
                 client = next;
                 let _ = sys::channel_bind(client, wake, 1);
-                informed = false;
+                server.new_client();
                 continue;
             }
             Err(_) => {
@@ -210,66 +259,23 @@ fn main(handle: Handle) -> i32 {
             }
         };
         let request = &request[..length];
-        // A new run of the client (fsd after a crash): answer RESET after what came before it, and send the window
-        // again with the next INFO.
-        if let Some(nonce) = dross_rt::protocol::block::reset_nonce(request) {
-            informed = false;
+        if block::reset_nonce(request).is_some() {
             println!("block-relay: the client started again (RESET); its next INFO gets the window");
-            let _ = sys::channel_write(client, &dross_rt::protocol::block::reset_reply(nonce), &[]);
-            continue;
         }
-        let status = match (request.len(), request.first()) {
-            (1, Some(0)) => {
-                let mut reply = [0u8; 20];
-                reply[8..12].copy_from_slice(&up.block_size.to_le_bytes());
-                reply[12..20].copy_from_slice(&up.blocks.to_le_bytes());
-                // As usbd: the window goes only to a client that doesn't hold it.
-                let copy = if informed { None } else { sys::dup(memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER).ok() };
-                let _ = sys::channel_write(client, &reply, copy.as_slice());
-                informed = true;
-                continue;
-            }
-            (1, Some(4)) => {
-                let mut reply = [0u8; 16];
-                reply[8..].copy_from_slice(&generation.to_le_bytes());
-                let _ = sys::channel_write(client, &reply, &[]);
-                continue;
-            }
-            _ if !informed => {
-                refused += 1;
-                ESTALE
-            }
-            (13, Some(&op @ (1 | 2))) => {
-                let count = u32::from_le_bytes(request[9..13].try_into().unwrap()) as usize;
-                let bytes = count * up.block_size as usize;
-                if bytes > window.len() || bytes > up.window.len() {
-                    EINVAL
-                } else {
-                    if op == 2 {
-                        if delay > 0 {
-                            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(delay));
-                        }
-                        up.window[..bytes].copy_from_slice(&window[..bytes]);
-                    }
-                    let status = forward(&mut up, request);
-                    if op == 1 && status == 0 {
-                        window[..bytes].copy_from_slice(&up.window[..bytes]);
-                    }
-                    served += 1;
-                    status
-                }
-            }
-            (1, Some(3)) => forward(&mut up, request),
-            _ => EINVAL,
-        };
-        let _ = sys::channel_write(client, &status.to_le_bytes(), &[]);
+        let answer = server.answer(&mut device, request);
+        if answer.bytes()[..8] == block::ESTALE.to_le_bytes() {
+            refused += 1;
+        }
+        let _ = server.send(client, answer);
     }
+    let served = device.served;
     println!("block-relay: run {} stopping: served {served}, refused {refused}", run.start());
     // Moved, not copied: the provider behind sent its window without the right to duplicate it.
     let mut writer = Writer::default();
-    writer.u64(handover as u64).handle(up_memory);
+    let held = block::handoff_held(&server.handoff_state());
+    writer.u64(handover as u64 | ((handover && held) as u64) << 1).handle(up_memory);
     if handover {
-        writer.handle(memory);
+        writer.handle(server.window().memory);
     }
     if let Err(error) = run.stopped(&writer.bytes, &writer.handles) {
         println!("block-relay: no handoff ({error:?}); the next run starts cold");

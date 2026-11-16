@@ -31,7 +31,7 @@ UNIX = ROOT / 'unix/target'
 NATIVE = ROOT / 'target/x86_64-unknown-none/release'
 DESKTOP = ROOT / 'desktop/target/x86_64-unknown-none/release'
 # Programs init starts from the graph, and pcid, which init starts itself as the PCI root.
-DRIVERS = ['init', 'pcid', 'usbd', 'fsd', 'nvmed', 'audiod']
+DRIVERS = ['init', 'pcid', 'usbd', 'fsd', 'nvmed', 'audiod', 'powerd']
 
 
 def run(command, **kwargs):
@@ -94,7 +94,7 @@ def main():
     # BusyBox, Dropbear, the kernel, unixd, serviced, unix-netd and unix-nic, staged in unix/target/esp.
     run([sys.executable, 'unix/build.py'])
     release = ['--release', '--target', 'x86_64-unknown-none']
-    run(['cargo', 'build', '--locked', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '-p', 'fsd', *release])
+    run(['cargo', 'build', '--locked', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '-p', 'fsd', '-p', 'powerd', *release])
     for driver in ['nvmed', 'audiod']:
         run(['cargo', 'build', '--locked', '-p', driver, '--features', 'native', '--bin', driver, *release])
     for package_name in ['oscar-desktop-native', 'oscar-launcher']:

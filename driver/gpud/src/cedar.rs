@@ -622,8 +622,151 @@ fn serve_present(device: Arc<Device>, channel: Handle, staging_gpu: u64, staging
     }
 }
 
+/// SCANOUT for the window server: ACQUIRE hands over the staging surface, PRESENT copies all of it to the scanned-out
+/// surface on the DMA ring and answers when the copy is done, RELEASE ends the lease.
+#[allow(clippy::too_many_arguments)]
+fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_gpu: u64, staging_bytes: u64, scanout_gpu: u64,
+                 width: u32, height: u32, pitch: u32) {
+    use oscar_scanout::{self as scanout, Info, Session, Step};
+    let mut session = Session::default();
+    let mut bytes = [0u8; 8];
+    loop {
+        let Ok((n, nh)) = sys::channel_read(channel, &mut bytes, &mut [], dross_rt::FOREVER) else { return };
+        let Some(request) = (nh == 0).then(|| scanout::decode(&bytes[..n])).flatten() else {
+            if sys::channel_write(channel, &scanout::status_reply(scanout::EINVAL), &[]).is_err() { return }
+            continue;
+        };
+        let sent = match session.step(request) {
+            Step::Refuse(status) if request == scanout::Request::Present =>
+                sys::channel_write(channel, &scanout::present_reply(status, session.frame()), &[]),
+            Step::Refuse(status) => sys::channel_write(channel, &scanout::status_reply(status), &[]),
+            Step::Acquire => match sys::dup(staging, dross_abi::rights::READ | dross_abi::rights::WRITE | dross_abi::rights::MAP | dross_abi::rights::TRANSFER) {
+                Ok(surface) => {
+                    session.acquired();
+                    let info = Info { width, height, pitch, frame: session.frame(), bytes: staging_bytes };
+                    sys::channel_write(channel, &scanout::acquire_reply(&info), &[surface])
+                }
+                Err(_) => sys::channel_write(channel, &scanout::status_reply(scanout::EIO), &[]),
+            },
+            Step::Present => {
+                let pages = (staging_bytes >> 12) as u32;
+                let mut status = 0;
+                let mut last = None;
+                let mut page = 0;
+                while page < pages && status == 0 {
+                    let count = (pages - page).min(256);
+                    let offset = page as u64 * 4096;
+                    if device.stalled.load(Ordering::Acquire) {
+                        status = -libc::ECANCELED;
+                        break;
+                    }
+                    match device.engine.lock().unwrap().dma_submit(staging_gpu + offset, scanout_gpu + offset, count) {
+                        Ok(seq) => {
+                            device.submitted.lock().unwrap()[DMA] = seq;
+                            last = Some(seq);
+                        }
+                        Err(error) => status = error.0,
+                    }
+                    page += count;
+                }
+                if let (0, Some(seq)) = (status, last) {
+                    let gfx = device.completed(GFX);
+                    if let Err(errno) = device.wait_out([gfx, seq]) { status = -errno; }
+                }
+                let result = session.presented(status == 0);
+                sys::channel_write(channel, &scanout::present_reply(result.err().unwrap_or(0), session.frame()), &[])
+            }
+            Step::Release => sys::channel_write(channel, &scanout::status_reply(session.released(true)), &[]),
+            Step::Released => sys::channel_write(channel, &scanout::status_reply(0), &[]),
+        };
+        if sent.is_err() { return }
+    }
+}
+
 /// Point CRTC0 at a surface and wait for the vblank that latches it. Each flip
 /// is one register write; the wait sleeps, within two frames at any mode here.
+/// Cedar's registers for the ATOM and AFMT code, in dwords within the register BAR.
+struct AtomRegisters(u64);
+
+impl gpud_platform::atom::execute::Hardware for AtomRegisters {
+    fn read(&mut self, register: u32) -> gpud_platform::Result<u32> {
+        if register as u64 * 4 >= gpud_platform::cedar::REGISTER_BYTES {
+            return Err(gpud_platform::Error::Invalid(format!("register {register:#x}")));
+        }
+        dross_rt::io::device_fence();
+        // SAFETY: within the register BAR's mapping, which lives as long as the process.
+        let value = unsafe { ((self.0 + register as u64 * 4) as *const u32).read_volatile() };
+        dross_rt::io::device_fence();
+        Ok(value)
+    }
+    fn write(&mut self, register: u32, value: u32) -> gpud_platform::Result<()> {
+        if register as u64 * 4 >= gpud_platform::cedar::REGISTER_BYTES {
+            return Err(gpud_platform::Error::Invalid(format!("register {register:#x}")));
+        }
+        dross_rt::io::device_fence();
+        // SAFETY: as above.
+        unsafe { ((self.0 + register as u64 * 4) as *mut u32).write_volatile(value) };
+        dross_rt::io::device_fence();
+        Ok(())
+    }
+    fn now_ns(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn delay_us(&mut self, us: u32) -> gpud_platform::Result<()> {
+        std::thread::sleep(std::time::Duration::from_micros(us as u64));
+        Ok(())
+    }
+}
+
+/// Answers audiod's START and STOP (audiod::afmt) on `channel` for as long as it is open. The encoder's audio, once on,
+/// stays on across audiod's runs: a later run's START finds it so. Register work holds the engine's lock, so it never
+/// meets a flip or the engine's own register use.
+fn serve_hdmi(device: Arc<Device>, channel: Handle, mmio: u64, mut audio: Option<gpud_platform::atom::audio::HdmiAudio>) {
+    use audiod::afmt;
+    let mut request = [0u8; 8];
+    loop {
+        let n = match sys::channel_read(channel, &mut request, &mut [], dross_rt::FOREVER) {
+            Ok((n, _)) => n,
+            Err(dross_abi::Error::ShouldWait | dross_abi::Error::TimedOut) => continue,
+            Err(_) => return,
+        };
+        let mut reply = Vec::with_capacity(4 + afmt::CTA_BYTES);
+        let status = match (n, request[0], audio.as_mut()) {
+            (1, _, None) => afmt::ENODEV,
+            (1, afmt::START, Some(audio)) => {
+                let _engine = device.engine.lock().unwrap();
+                let started = if audio.active() { Ok(()) } else { audio.start(&mut AtomRegisters(mmio)) };
+                match started {
+                    Ok(()) => {
+                        eprintln!("[cedar] HDMI audio on (DIG {}, {} kHz)", audio.dig(), audio.clock_khz());
+                        reply.extend_from_slice(&0i32.to_le_bytes());
+                        reply.extend_from_slice(&audio.cta());
+                        let _ = sys::channel_write(channel, &reply, &[]);
+                        continue;
+                    }
+                    Err(error) => {
+                        eprintln!("[cedar] HDMI audio did not start: {error}");
+                        afmt::EIO
+                    }
+                }
+            }
+            (1, afmt::STOP, Some(audio)) => {
+                let _engine = device.engine.lock().unwrap();
+                match audio.stop(&mut AtomRegisters(mmio)) {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("[cedar] HDMI audio did not stop: {error}");
+                        afmt::EIO
+                    }
+                }
+            }
+            _ => -22,
+        };
+        reply.extend_from_slice(&status.to_le_bytes());
+        let _ = sys::channel_write(channel, &reply, &[]);
+    }
+}
+
 fn flip(device: &Device, address: u64) -> i32 {
     let start = Instant::now();
     device.engine.lock().unwrap().flip_start(address);
@@ -653,16 +796,33 @@ pub fn run() -> Result<()> {
     let boot = gpud_platform::dross::bootstrap().context("native Cedar bootstrap")?;
     let handle = |name: &str| boot.handle(name).with_context(|| format!("bootstrap handle {name}"));
     let value = |name: &str| boot.value_u64(name).with_context(|| format!("bootstrap value {name}"));
-    let mmio = map(handle("mmio")?, value("mmio-bytes")?)?;
-    let vram_cpu = value("vram-cpu")?;
-    let vram_visible = value("vram-visible")?;
-    let vram_gpu = value("vram-gpu")?;
-    let vram_bytes = value("vram-bytes")?;
-    let vram_resource = handle("vram-resource")?;
-    let interrupt = handle("interrupt")?;
-    let dma_authority = handle("dma")?;
-    let scanout_offset = value("scanout-offset")?;
-    let scanout_bytes = value("scanout-bytes")?;
+    // As a service line, with a pcid connection, this process brings the card up itself (five's graph); otherwise a
+    // display supervisor (rv-desktop) did, and hands over what it made.
+    #[cfg(target_os = "dross")]
+    let pcid = boot.handle("pci").is_some();
+    #[cfg(not(target_os = "dross"))]
+    let pcid = false;
+    let mut grant = if pcid {
+        #[cfg(target_os = "dross")]
+        { crate::cedar_pcid::bring_up(&boot)? }
+        #[cfg(not(target_os = "dross"))]
+        unreachable!()
+    } else {
+        crate::cedar_pcid::Grant {
+            mmio: map(handle("mmio")?, value("mmio-bytes")?)?,
+            vram_cpu: value("vram-cpu")?, vram_visible: value("vram-visible")?, vram_gpu: value("vram-gpu")?,
+            vram_bytes: value("vram-bytes")?, vram_resource: handle("vram-resource")?, interrupt: handle("interrupt")?,
+            dma_authority: handle("dma")?, scanout_offset: value("scanout-offset")?, scanout_bytes: value("scanout-bytes")?,
+            staging_bytes: value("staging-bytes")?, width: value("width")? as u32, height: value("height")? as u32,
+            pitch: (value("width")? as u32 + 63) & !63, sclk_khz: value("sclk-khz")? as u32,
+            scanout_token: value("scanout-token")?,
+            audio: None,
+        }
+    };
+    let mmio = grant.mmio;
+    let (vram_cpu, vram_visible, vram_gpu, vram_bytes) = (grant.vram_cpu, grant.vram_visible, grant.vram_gpu, grant.vram_bytes);
+    let (vram_resource, interrupt, dma_authority) = (grant.vram_resource, grant.interrupt, grant.dma_authority);
+    let (scanout_offset, scanout_bytes) = (grant.scanout_offset, grant.scanout_bytes);
     let reserved = scanout_offset + 2 * scanout_bytes;
     let window = |offset: u64, len: u64| -> Result<u64> {
         let memory = sys::mem_physical(vram_resource, vram_cpu + offset, len).map_err(|e| anyhow!("VRAM capability: {e:?}"))?;
@@ -712,8 +872,8 @@ pub fn run() -> Result<()> {
             oscar_desktop::server::CURSOR_SHAPES,
         )
     };
-    let cursor_channel = handle("cursor")?;
-    std::thread::spawn(move || {
+    // Without a cursor channel the window server draws the pointer itself.
+    if let Some(cursor_channel) = boot.handle("cursor") { std::thread::spawn(move || {
         let mut bytes = [0; oscar_desktop_native::present::CURSOR_MESSAGE];
         let mut latest = None;
         loop {
@@ -738,10 +898,10 @@ pub fn run() -> Result<()> {
                 }
             }
         }
-    });
+    }); } else { cursor.stop(); }
     let mut gtt = Ranges::new(0, GART_PAGES as u64);
     // Staging pixels and the command stream pool are pinned for the process's life.
-    let staging_bytes = value("staging-bytes")?;
+    let staging_bytes = grant.staging_bytes;
     let (staging, staging_bus) = sys::dma_buffer_create(dma_authority, staging_bytes).map_err(|e| anyhow!("staging: {e:?}"))?;
     let staging_page = gtt.take(staging_bytes >> 12, 1).context("GTT space for staging")? as u32;
     let (ib_pool, ib_bus) = sys::dma_buffer_create(dma_authority, IB_POOL_BYTES).map_err(|e| anyhow!("IB pool: {e:?}"))?;
@@ -780,8 +940,8 @@ pub fn run() -> Result<()> {
         info,
         submitted: Mutex::new([0; 2]),
         stalled: AtomicBool::new(false),
-        sclk_khz: value("sclk-khz")? as u32,
-        scanout_token: value("scanout-token")?,
+        sclk_khz: grant.sclk_khz,
+        scanout_token: grant.scanout_token,
         scanout_offsets: [scanout_offset, scanout_offset + scanout_bytes],
         scanout_bytes,
     });
@@ -808,16 +968,45 @@ pub fn run() -> Result<()> {
         });
     }
     // Tell the supervisor the driver is up and give it the staging RAM for the compositor.
-    let control = handle("control")?;
-    let staging_share = sys::dup(staging, dross_abi::rights::READ | dross_abi::rights::WRITE | dross_abi::rights::MAP | dross_abi::rights::TRANSFER | dross_abi::rights::DUPLICATE)
-        .map_err(|e| anyhow!("staging handle: {e:?}"))?;
-    sys::channel_write(control, &0i64.to_le_bytes(), &[staging_share]).map_err(|e| anyhow!("ready message: {e:?}"))?;
+    if let Some(control) = boot.handle("control") {
+        let staging_share = sys::dup(staging, dross_abi::rights::READ | dross_abi::rights::WRITE | dross_abi::rights::MAP | dross_abi::rights::TRANSFER | dross_abi::rights::DUPLICATE)
+            .map_err(|e| anyhow!("staging handle: {e:?}"))?;
+        sys::channel_write(control, &0i64.to_le_bytes(), &[staging_share]).map_err(|e| anyhow!("ready message: {e:?}"))?;
+    }
+    let scanout_gpu = vram_gpu + scanout_offset;
+    let staging_gpu = gtt_gpu + ((staging_page as u64) << 12);
+    let (width, height) = (grant.width, grant.height);
     if let Some(present) = boot.handle("present") {
         let device = device.clone();
-        let scanout_gpu = vram_gpu + scanout_offset;
-        let staging_gpu = gtt_gpu + ((staging_page as u64) << 12);
-        let (width, height) = (value("width")? as u32, value("height")? as u32);
         std::thread::spawn(move || serve_present(device, present, staging_gpu, staging_bytes, scanout_gpu, width, height));
+    }
+    // The window server's scanout (SCANOUT): the staging RAM is its surface, and each PRESENT copies it to the
+    // scanned-out VRAM.
+    if let Some(scanout) = boot.handle("scanout") {
+        let device = device.clone();
+        let pitch = grant.pitch;
+        std::thread::spawn(move || serve_scanout(device, scanout, staging, staging_gpu, staging_bytes, scanout_gpu, width, height, pitch));
+    }
+    // HDMI audio's display side for audiod (audiod::afmt): the encoder's audio packets for the attached sink.
+    if let Some(channel) = boot.handle("hdmi") {
+        let device = device.clone();
+        let audio = grant.audio.take();
+        std::thread::spawn(move || serve_hdmi(device, channel, mmio, audio));
+    }
+    // init's stop request (a `service` line): the engine stops as for the display supervisor's Stop, and the run ends.
+    // The next run brings the card up again from what this one left.
+    if let Some(stop) = boot.handle("service/stop") {
+        let device = device.clone();
+        std::thread::spawn(move || {
+            let mut bytes = [0u8; 8];
+            if let Ok((4, 0)) = sys::channel_read(stop, &mut bytes, &mut [], dross_rt::FOREVER) {
+                let mut engine = device.engine.lock().unwrap();
+                engine.flip_start(device.vram_gpu + device.scanout_offsets[0]);
+                let stopped = engine.stop();
+                eprintln!("[cedar] stop requested; stopped: {stopped:?}");
+                std::process::exit(if stopped.is_ok() { 0 } else { 1 });
+            }
+        });
     }
     let clients = boot.handles.iter().filter(|(name, _)| name == "client").map(|(_, h)| *h).collect();
     let spawn = Spawn::new(move |connection, spawn| {

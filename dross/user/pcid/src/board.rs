@@ -1,0 +1,288 @@
+//! pcid on a device-tree board (riscv64): the FU740's DesignWare host on the Unmatched, or QEMU virt's ECAM. The kernel
+//! describes the host to init (`platform fu740-pcie` or `pci-ecam`, the config grants, the memory windows, the MSI
+//! receiver's PLIC source and physical DMA), and init hands that here. Each client opens functions as on x86, with the
+//! same protocol, and gets their configuration (filtered as pcid filters it), every memory BAR and an MSI-X vector routed
+//! through the host's receiver. These boards have no IOMMU: there are no domains, and drivers use physical DMA, which
+//! init grants them itself. When a client goes, or init releases a run that ended, its functions stop mastering the bus
+//! and their vectors are freed before another run can open them.
+use alloc::{format, string::String, vec::Vec};
+use dross_abi::Error;
+use dross_rt::bootstrap::Bootstrap;
+use dross_rt::pci::{self, Bar, Info, Request, op};
+use dross_rt::{FOREVER, Handle, println, sys};
+use pcid::designware;
+use pcid::fu740::Bus;
+use pcid::function::{Broker, ConfigSpace, Window, size_bars, windows};
+
+struct Function {
+    info: Info,
+    /// The host window each BAR is in, as a physical-memory grant.
+    resources: [Handle; 6],
+    /// The expansion ROM: CPU address, size and window.
+    rom: Option<(u64, u64, Handle)>,
+    owner: Option<usize>,
+    broker: Option<Broker<Bus>>,
+}
+
+/// Every function on the buses firmware (or the assignment above) numbered, with its BARs as CPU addresses.
+fn enumerate(bus: &mut Bus, windows: &[Window]) -> Vec<Function> {
+    let mut functions = Vec::new();
+    let mut buses = [false; 256];
+    buses[0] = true;
+    for number in 0..256u16 {
+        if !buses[number as usize] {
+            continue;
+        }
+        for device in 0..32u16 {
+            for function in 0..8u16 {
+                let bdf = number << 8 | device << 3 | function;
+                let id = bus.read32(bdf, 0);
+                if id & 0xffff == 0xffff {
+                    if function == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let class = bus.read32(bdf, 8) >> 8;
+                let header = (bus.read32(bdf, 12) >> 16 & 0xff) as u8;
+                let mut bars = [Bar::default(); 6];
+                let mut resources = [Handle(0); 6];
+                let mut rom = None;
+                if header & 0x7f == 0 {
+                    // The ROM's size, with decoding off as for the BARs: what it reads back with all address bits set.
+                    let assigned = bus.read32(bdf, 0x30);
+                    bus.write32(bdf, 0x30, !1);
+                    let mask = bus.read32(bdf, 0x30) & !0x7ff;
+                    bus.write32(bdf, 0x30, assigned);
+                    let (address, bytes) = ((assigned & !0x7ff) as u64, (!mask as u64 & 0xffff_ffff) + 1);
+                    if mask != 0 && address != 0 {
+                        rom = windows.iter().find_map(|w| Some((designware::translate(w.bus, w.cpu, w.bytes, address, bytes)?, bytes, w.resource)));
+                    }
+                    for (i, bar) in size_bars(bus, bdf).into_iter().enumerate() {
+                        if bar.size == 0 || bar.flags & Bar::IO != 0 {
+                            continue;
+                        }
+                        match windows.iter().find_map(|w| Some((designware::translate(w.bus, w.cpu, w.bytes, bar.phys, bar.size)?, w.resource))) {
+                            Some((cpu, resource)) => {
+                                bars[i] = Bar { phys: cpu, ..bar };
+                                resources[i] = resource;
+                            }
+                            None => println!("pcid: {} BAR {i} {:#x}+{:#x} is outside the host's windows", pci::bdf_string(bdf), bar.phys, bar.size),
+                        }
+                    }
+                } else if class >> 8 == 0x0604 {
+                    let routing = bus.read32(bdf, 0x18);
+                    let (secondary, subordinate) = ((routing >> 8 & 0xff) as u16, (routing >> 16 & 0xff) as u16);
+                    if let Some(port) = pcid::port::read(|at| bus.read32(bdf, at)) {
+                        println!("pcid: {} {port}, to bus {secondary:02x}", pci::bdf_string(bdf));
+                    }
+                    if secondary > number && secondary <= subordinate {
+                        buses[secondary as usize] = true;
+                    }
+                }
+                let info = Info { bdf, vendor: id as u16, device: (id >> 16) as u16, class, bars };
+                functions.push(Function { info, resources, rom, owner: None, broker: None });
+                if function == 0 && header & 0x80 == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    functions
+}
+
+struct Pcid {
+    bus: Bus,
+    functions: Vec<Function>,
+}
+
+/// The bridges between the root and `bdf`, nearest the root first.
+fn ancestors(functions: &[Function], bus: &mut Bus, bdf: u16) -> Vec<u16> {
+    let mut found: Vec<(u16, u32)> = functions.iter().filter(|f| f.info.class >> 8 == 0x0604).filter_map(|f| {
+        let routing = bus.read32(f.info.bdf, 0x18);
+        let (secondary, subordinate) = (routing >> 8 & 0xff, routing >> 16 & 0xff);
+        ((secondary..=subordinate).contains(&((bdf >> 8) as u32))).then_some((f.info.bdf, secondary))
+    }).collect();
+    found.sort_by_key(|&(_, secondary)| secondary);
+    found.into_iter().map(|(bridge, _)| bridge).collect()
+}
+
+impl Pcid {
+    fn find(&self, bdf: u32) -> Result<usize, Error> {
+        self.functions.iter().position(|f| f.info.bdf as u32 == bdf).ok_or(Error::NotFound)
+    }
+    /// Stops one function: no bus mastering, no MSI-X, its vector freed. A function that doesn't read back stopped
+    /// stays with its owner, quarantined, so no other run gets it.
+    fn release_function(&mut self, i: usize) -> Result<(), Error> {
+        let f = &mut self.functions[i];
+        if let Some(broker) = f.broker.as_mut() {
+            broker.stop()?;
+            let command = broker.config.read32(f.info.bdf, pcid::function::COMMAND);
+            if command & pcid::function::COMMAND_MASTER != 0 && command != u32::MAX {
+                return Err(Error::Busy);
+            }
+        }
+        f.broker = None;
+        f.owner = None;
+        println!("pcid: {} released", pci::bdf_string(f.info.bdf));
+        Ok(())
+    }
+    fn release(&mut self, client: usize) -> (u64, bool) {
+        let (mut released, mut quarantined) = (0, false);
+        for i in 0..self.functions.len() {
+            if self.functions[i].owner == Some(client) {
+                match self.release_function(i) {
+                    Ok(()) => released += 1,
+                    Err(error) => {
+                        println!("pcid: {} remains quarantined: {error:?}", pci::bdf_string(self.functions[i].info.bdf));
+                        quarantined = true;
+                    }
+                }
+            }
+        }
+        (released, quarantined)
+    }
+    fn handle(&mut self, client: usize, r: Request, sent: &[Handle]) -> (Result<u64, Error>, Vec<u8>, Option<Handle>) {
+        let close = |sent: &[Handle]| for &h in sent { let _ = sys::close(h); };
+        match r.op {
+            op::LIST => {
+                close(sent);
+                (Ok(self.functions.len() as u64), self.functions.iter().flat_map(|f| f.info.encode()).collect(), None)
+            }
+            op::FIND => {
+                close(sent);
+                let found = self.functions.iter().filter(|f| if r.a >> 63 != 0 {
+                    f.info.class == r.a as u32 & 0xff_ffff
+                } else {
+                    (f.info.vendor as u64) << 16 | f.info.device as u64 == r.a
+                }).nth(r.b as usize);
+                (found.map(|f| f.info.bdf as u64).ok_or(Error::NotFound), Vec::new(), None)
+            }
+            op::OPEN => {
+                close(sent);
+                let i = match self.find(r.bdf) { Ok(i) => i, Err(e) => return (Err(e), Vec::new(), None) };
+                let another = self.bus.another();
+                let f = &mut self.functions[i];
+                match f.owner {
+                    Some(owner) if owner != client => return (Err(Error::Busy), Vec::new(), None),
+                    _ => f.owner = Some(client),
+                }
+                if f.broker.is_none() {
+                    // The path to the function forwards memory and its DMA, as Linux's pci_set_master leaves bridges.
+                    // Bridges stay so: other functions behind them may be running.
+                    let bdf = self.functions[i].info.bdf;
+                    for bridge in ancestors(&self.functions, &mut self.bus, bdf) {
+                        let command = self.bus.read32(bridge, pcid::function::COMMAND) & 0xffff;
+                        if command & 6 != 6 {
+                            self.bus.write16(bridge, pcid::function::COMMAND, (command | 6) as u16);
+                            println!("pcid: bridge {} forwards memory and bus mastering", pci::bdf_string(bridge));
+                        }
+                    }
+                }
+                let f = &mut self.functions[i];
+                if f.broker.is_none() {
+                    let mut broker = Broker::function(another, f.info, f.resources);
+                    broker.rom = f.rom;
+                    f.broker = Some(broker);
+                }
+                (Ok(0), f.info.encode(), None)
+            }
+            op::RELEASE_ALL => {
+                // init's proof that the run ended: any exit status, as a crash is the usual reason.
+                let ended = sent.len() == 1 && sys::process_wait(sent[0], sys::clock()).is_ok();
+                close(sent);
+                if !ended {
+                    return (Err(Error::InvalidArgs), Vec::new(), None);
+                }
+                match self.release(client) {
+                    (count, false) => (Ok(op::RELEASED | count), Vec::new(), None),
+                    (_, true) => (Err(Error::Busy), Vec::new(), None),
+                }
+            }
+            op::RELEASE => {
+                let result = (|| {
+                    let i = self.find(r.bdf)?;
+                    if self.functions[i].owner != Some(client) { return Err(Error::AccessDenied); }
+                    if sent.len() != 1 || sys::process_wait(sent[0], sys::clock())? != 0 { return Err(Error::Busy); }
+                    self.release_function(i).map(|()| 0)
+                })();
+                close(sent);
+                (result, Vec::new(), None)
+            }
+            _ => {
+                let owned = self.find(r.bdf).ok().filter(|&i| self.functions[i].owner == Some(client));
+                match owned.and_then(|i| self.functions[i].broker.as_mut()) {
+                    Some(broker) => broker.request(r, sent),
+                    None => {
+                        close(sent);
+                        (Err(Error::AccessDenied), Vec::new(), None)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn main(b: Bootstrap) -> i32 {
+    let mut bus = Bus::claim(&b).expect("pcid: the board's PCIe host");
+    let windows = windows(&b);
+    // The FU740's owner assigns what U-Boot left unassigned when it claims the host. QEMU's ECAM has nothing assigned.
+    if let Bus::Ecam(ecam) = &mut bus {
+        let spans: Vec<(u64, u64)> = windows.iter().map(|w| (w.bus, w.bytes)).collect();
+        match pcid::assign::assign_missing(ecam, &spans) {
+            Ok(assigned) => println!("pcid: ECAM BARs {}", if assigned { "assigned" } else { "already assigned" }),
+            Err(error) => println!("pcid: ECAM BAR assignment failed: {error:?}"),
+        }
+    }
+    let t0 = sys::clock();
+    let mut p = Pcid { functions: enumerate(&mut bus, &windows), bus };
+    println!("pcid: {} functions on {} in {} us", p.functions.len(), b.value("platform").unwrap_or("?"), (sys::clock() - t0) / 1000);
+    for f in &p.functions {
+        let mut bars = String::new();
+        for (i, bar) in f.info.bars.iter().enumerate().filter(|(_, b)| b.size != 0) {
+            bars.push_str(&format!(" bar{i} {:#x}+{:#x}", bar.phys, bar.size));
+        }
+        println!("pcid: {} {:04x}:{:04x} class {:06x}{bars}", pci::bdf_string(f.info.bdf), f.info.vendor, f.info.device, f.info.class);
+    }
+    let clients: Vec<Handle> = b.handles.iter().filter(|(n, _)| n.starts_with("client/")).map(|(_, h)| *h).collect();
+    assert!(clients.len() <= 64, "pcid client notification bits");
+    let n = sys::notify_create().unwrap();
+    for (i, &c) in clients.iter().enumerate() {
+        sys::channel_bind(c, n, 1 << i).unwrap();
+    }
+    let mut live: u64 = if clients.len() == 64 { u64::MAX } else { (1 << clients.len()) - 1 };
+    let mut buf = [0u8; 256];
+    let mut hs = [Handle(0); 4];
+    while live != 0 {
+        let bits = sys::notify_wait(n, FOREVER).unwrap();
+        for (i, &c) in clients.iter().enumerate() {
+            if bits & live & 1 << i == 0 {
+                continue;
+            }
+            loop {
+                match sys::channel_read(c, &mut buf, &mut hs, 0) {
+                    Ok((nb, nh)) => {
+                        let (status, payload, handle) = match Request::decode(&buf[..nb]) {
+                            Some(r) => p.handle(i, r, &hs[..nh]),
+                            None => {
+                                for &h in &hs[..nh] { let _ = sys::close(h); }
+                                (Err(Error::InvalidArgs), Vec::new(), None)
+                            }
+                        };
+                        if sys::channel_write(c, &pci::reply(status, &payload), handle.as_slice()).is_err()
+                            && let Some(handle) = handle {
+                            let _ = sys::close(handle);
+                        }
+                    }
+                    Err(Error::PeerClosed) => {
+                        p.release(i);
+                        live &= !(1 << i);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    0
+}

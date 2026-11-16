@@ -6,7 +6,6 @@
 //! leaving nothing to flush. See user/fsd/README.md for the full block contract.
 
 use super::*;
-use dross_abi::rights;
 
 /// The DMA buffer reads land in, shared with the client.
 pub const WINDOW: usize = 1 << 20;
@@ -14,7 +13,6 @@ const CBW_SIGNATURE: u32 = 0x4342_5355;
 const CSW_SIGNATURE: u32 = 0x5342_5355;
 const EIO: i64 = -5;
 const EINVAL: i64 = -22;
-pub(crate) const ESTALE: i64 = -116;
 /// The most one command carries below USB 3, Linux's limit for USB storage. Old sticks write far more slowly above it.
 const USB2_TRANSFER: usize = 120 << 10;
 /// How long one command may take, all its phases together, before it is reset and sent again: Linux sd's
@@ -422,7 +420,7 @@ impl Xhci {
         }
         0
     }
-    fn storage_sync(&mut self,s:&mut Storage)->i64 {
+    pub(crate) fn storage_sync(&mut self,s:&mut Storage)->i64 {
         if s.poisoned {return EIO;}
         if s.no_flush || self.scsi(s, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0).is_some() {
                     0i64
@@ -467,71 +465,92 @@ impl Xhci {
         match status {0=>Ok(()),EINVAL=>Err(StorageError::InvalidRange),_=>Err(StorageError::Transport)}
     }
 
-    /// Serves the block protocol: one request from the client, if there is one.
-    pub(crate) fn storage_serve(&mut self, ch: Handle, shared: &mut bool, view: Option<(u64,u64)>) -> Result<(), dross_rt::Error> {
+    /// Serves the block protocol: one request from the client, if there is one. The rules are the shared handshake's
+    /// (dross_rt::protocol::block::Handshake, in `self.block`); this moves the blocks.
+    pub(crate) fn storage_serve(&mut self, ch: Handle, view: Option<(u64,u64)>) -> Result<(), dross_rt::Error> {
+        use dross_rt::protocol::block;
         let mut req = [0u8; 16];
         let (n, _) = match sys::channel_read(ch, &mut req, &mut [], 0) {
             Ok(r) => r,
             Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => return Ok(()),
             Err(e) => return Err(e),
         };
-        // A new run of the client (fsd after a crash): what was queued before this has been answered in order, so
-        // answer RESET, and send the window again with its next INFO.
-        if let Some(nonce) = dross_rt::protocol::block::reset_nonce(&req[..n]) {
-            *shared = false;
-            println!("disk: the client started again (RESET); its next INFO gets the window");
-            return sys::channel_write(ch, &dross_rt::protocol::block::reset_reply(nonce), &[]);
-        }
+        let request = &req[..n];
+        let mut handshake = self.block;
         let Some(mut s) = self.storage.take() else {
-            return sys::channel_write(ch, &(-19i64).to_le_bytes(), &[]);
+            if block::reset_nonce(request).is_none() {
+                return sys::channel_write(ch, &(-19i64).to_le_bytes(), &[]);
+            }
+            // No disk: the RESET is still answered (the client's next INFO waits for one).
+            let answer = handshake.answer_dma(&mut NoDisk, request, WINDOW);
+            self.block = handshake;
+            return sys::channel_write(ch, answer.bytes(), &[]);
         };
+        if block::reset_nonce(request).is_some() {
+            println!("disk: the client started again (RESET); its next INFO gets the window");
+        }
         let (base,blocks)=view.unwrap_or((0,s.blocks));
         if blocks==0 || base.checked_add(blocks).is_none_or(|end|end>s.blocks){
             self.storage=Some(s);return sys::channel_write(ch,&EINVAL.to_le_bytes(),&[]);
         }
-        let r = match (n, req[0]) {
-            (13, 1 | 2) | (1, 3) if self.storage_stale => sys::channel_write(ch, &ESTALE.to_le_bytes(), &[]),
-            (1, 0) => {
-                let mut reply = alloc::vec::Vec::from(0i64.to_le_bytes());
-                reply.extend_from_slice(&s.block_size.to_le_bytes());
-                reply.extend_from_slice(&blocks.to_le_bytes());
-                if *shared {sys::channel_write(ch,&reply,&[])}else{
-                    match sys::dup(s.window.mem,rights::READ|rights::WRITE|rights::MAP|rights::TRANSFER){
-                        Ok(window)=>{let result=sys::channel_write(ch,&reply,&[window]);if result.is_ok(){*shared=true;self.storage_stale=false}else{let _=sys::close(window);}result}
-                        Err(_)=>sys::channel_write(ch,&(-12i64).to_le_bytes(),&[]),
-                    }
-                }
-            }
-            (13, op @ (1 | 2)) => {
-                let lba = u64::from_le_bytes(req[1..9].try_into().unwrap());
-                let count = u32::from_le_bytes(req[9..13].try_into().unwrap());
-                let len = count as u64 * s.block_size as u64;
-                let status = if count == 0 || len > WINDOW as u64 || lba.checked_add(count as u64).is_none_or(|e| e > blocks) {
-                    EINVAL
-                } else {
-                    let started = sys::clock();
-                    let status = self.storage_rw(&mut s,base+lba,count,op==1);
-                    let took = sys::clock().saturating_sub(started);
-                    // The network is served only between disk requests.
-                    if took > 250_000_000 {
-                        println!("disk: {} of {count} blocks took {} ms", if op==1 {"read"} else {"write"}, took/1_000_000);
-                    }
-                    status
-                };
-                sys::channel_write(ch, &status.to_le_bytes(), &[])
-            }
-            (1, 4) => {
-                let mut reply = alloc::vec::Vec::from(0i64.to_le_bytes());
-                reply.extend_from_slice(&(self.run_generation | (self.storage_generation & 0xffff_ffff)).to_le_bytes());
-                sys::channel_write(ch, &reply, &[])
-            }
-            (1, 3) => {
-                let status=self.storage_sync(&mut s);
-                sys::channel_write(ch, &status.to_le_bytes(), &[])
-            }
-            _ => sys::channel_write(ch, &EINVAL.to_le_bytes(), &[]),
-        };
+        handshake.set_disk(self.storage_generation as u32);
+        let memory = s.window.mem;
+        let answer = handshake.answer_dma(&mut Disk { x: self, s: &mut s, base, blocks }, request, WINDOW);
+        self.block = handshake;
         self.storage = Some(s);
-        r
+        block::send_with(ch, &answer, memory)
+    }
+}
+
+/// The disk behind `storage_serve`, at `base` of `blocks` (a `block-start`/`block-count` view, or all of it).
+struct Disk<'a> {
+    x: &'a mut Xhci,
+    s: &'a mut Storage,
+    base: u64,
+    blocks: u64,
+}
+
+impl Disk<'_> {
+    fn transfer(&mut self, lba: u64, count: u32, input: bool) -> i64 {
+        let started = sys::clock();
+        let status = self.x.storage_rw(self.s, self.base + lba, count, input);
+        let took = sys::clock().saturating_sub(started);
+        // The network is served only between disk requests.
+        if took > 250_000_000 {
+            println!("disk: {} of {count} blocks took {} ms", if input {"read"} else {"write"}, took/1_000_000);
+        }
+        status
+    }
+}
+
+impl dross_rt::protocol::block::DmaDevice for Disk<'_> {
+    fn geometry(&mut self) -> Result<dross_rt::protocol::block::Geometry, i64> {
+        Ok(dross_rt::protocol::block::Geometry { block_size: self.s.block_size, blocks: self.blocks })
+    }
+    fn read(&mut self, lba: u64, count: u32) -> i64 {
+        self.transfer(lba, count, true)
+    }
+    fn write(&mut self, lba: u64, count: u32) -> i64 {
+        self.transfer(lba, count, false)
+    }
+    fn flush(&mut self) -> i64 {
+        self.x.storage_sync(self.s)
+    }
+}
+
+struct NoDisk;
+
+impl dross_rt::protocol::block::DmaDevice for NoDisk {
+    fn geometry(&mut self) -> Result<dross_rt::protocol::block::Geometry, i64> {
+        Err(-19)
+    }
+    fn read(&mut self, _: u64, _: u32) -> i64 {
+        -19
+    }
+    fn write(&mut self, _: u64, _: u32) -> i64 {
+        -19
+    }
+    fn flush(&mut self) -> i64 {
+        -19
     }
 }

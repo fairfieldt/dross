@@ -224,6 +224,14 @@ runs = "native"
 size = "320x200"
 reach = ["gpu"]
 
+# Plays a 1 kHz tone for 30 s through the `audio` service, as an app does, and says what reached it.
+[tests.audio-check]
+name = "Audio check"
+program = "audio-check"
+runs = "native"
+size = "320x132"
+reach = ["audio"]
+
 # What still reads data outside the file service, and why. Each goes when its app reads its folder instead.
 [transitional]
 doom = "On five, which doesn't run the desktop graph yet, rv-desktop gives Linux Doom /freedoom1.wad in the Linux root (%iwad), not Doom/ in the user's files."
@@ -251,7 +259,7 @@ provides = ["gpu", "vulkan", "network", "files", "linux"]
 ship-exception = "rv-desktop builds its graph in code and starts the launcher itself; it moves to the one desktop graph (desktop/tools/desktop_graph.py)."
 arch = "riscv64"
 builder = "rv64/build-desktop.py"
-provides = ["gpu", "gl", "network", "files", "linux"]
+provides = ["gpu", "gl", "network", "files", "linux", "audio"]
 
 [platforms.aarch64]
 arch = "aarch64"

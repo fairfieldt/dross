@@ -279,12 +279,13 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
         self.assertEqual(apps, app_catalog.platform('indite').programs)
 
     def test_tests_are_never_listed_or_in_an_image(self):
-        entry = app_catalog.test_entry('gpu-hang')
+        test = next(iter(app_catalog.load()['tests']))
+        entry = app_catalog.test_entry(test)
         self.assertIn('test', entry.reach)
         for name in app_catalog.load()['platforms']:
             self.assertNotIn(entry.program, app_catalog.platform(name).programs)
         catalog = copy.deepcopy(app_catalog.load())
-        catalog['tests']['quake'] = dict(catalog['tests']['gpu-hang'])
+        catalog['tests']['quake'] = dict(catalog['tests'][test])
         self.assertTrue(any('not an app' in p for p in app_catalog.validate(catalog)))
 
 

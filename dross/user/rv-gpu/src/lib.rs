@@ -4,15 +4,14 @@ extern crate alloc;
 use alloc::{format, vec::Vec};
 use dross_abi::vm;
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
-use gpud_platform::{atom, cedar};
+use gpud_platform::{atom, cedar, cedar_bringup};
 use pcid::designware::{self, Host};
 mod scanout;
 mod acceleration;
 mod presenter;
-mod pci_broker;
 mod clocks;
 pub use clocks::ClockSampler;
-pub use pci_broker::{PciBroker, MsiConfig};
+pub use pcid::fu740::{PciBroker, MsiConfig, MsiVector};
 pub use presenter::Presenter;
 mod usb;
 mod usb_host;
@@ -93,32 +92,30 @@ fn bar_address(host: &mut Host, bdf: u16, bar: u16) -> u64 {
     };
     ((hi as u64) << 32) | (lo as u64 & !15)
 }
-struct Rom<'a> {
+/// The card as bring-up reaches it, through the host this process owns.
+struct HostCard<'a> {
     host: &'a mut Host,
     bdf: u16,
     mmio: &'a Mapping,
     rom: &'a Mapping,
+    vram: &'a Mapping,
 }
-impl cedar::RomAccess for Rom<'_> {
+impl cedar_bringup::Card for HostCard<'_> {
     fn config_read(&mut self, offset: u16) -> gpud_platform::Result<u32> {
-        self.host
-            .read32(self.bdf, offset)
-            .map_err(|e| gpud_platform::Error::Invalid(format!("PCI read: {e:?}")))
+        self.host.read32(self.bdf, offset).map_err(|e| gpud_platform::Error::Invalid(format!("PCI read: {e:?}")))
     }
     fn config_write(&mut self, offset: u16, value: u32) -> gpud_platform::Result<()> {
-        self.host
-            .write32(self.bdf, offset, value)
-            .map_err(|e| gpud_platform::Error::Invalid(format!("PCI write: {e:?}")))
+        let written = if offset == 4 { self.host.write16(self.bdf, 4, value as u16) } else { self.host.write32(self.bdf, offset, value) };
+        written.map_err(|e| gpud_platform::Error::Invalid(format!("PCI write: {e:?}")))
     }
-    fn register_read(&mut self, offset: u32) -> u32 {
-        self.mmio.read(offset)
-    }
-    fn register_write(&mut self, offset: u32, value: u32) {
-        self.mmio.write(offset, value);
-    }
-    fn rom_byte(&mut self, offset: usize) -> u8 {
-        self.rom.byte(offset)
-    }
+    fn register_read(&mut self, offset: u32) -> u32 { self.mmio.read(offset) }
+    fn register_write(&mut self, offset: u32, value: u32) { self.mmio.write(offset, value) }
+    fn rom_byte(&mut self, offset: usize) -> u8 { self.rom.byte(offset) }
+    fn vram_read(&mut self, offset: u64) -> u32 { self.vram.read(offset as u32) }
+    fn vram_write(&mut self, offset: u64, value: u32) { self.vram.write(offset as u32, value) }
+    fn now_ns(&mut self) -> u64 { sys::clock() }
+    fn sleep_us(&mut self, us: u64) { dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(us * 1000)) }
+    fn log(&mut self, line: &str) { println!("rv-gpu: {line}") }
 }
 struct AtomCard<'a> {
     mmio: &'a Mapping,
@@ -163,29 +160,14 @@ impl atom::execute::Hardware for AtomCard<'_> {
     }
 }
 fn probe(boot: &Bootstrap) -> Framebuffer {
-    let (dbi_phys, dbi_len) = pair(boot, "dbi");
-    let (config_phys, config_len) = pair(boot, "config");
-    let dbi = Mapping::new(
-        boot.handle("resource/dbi").unwrap(),
-        dbi_phys,
-        dbi_len,
-        true,
-    );
-    let config = Mapping::new(
-        boot.handle("resource/config").unwrap(),
-        config_phys,
-        config_len,
-        true,
-    );
-    let mut host = unsafe { Host::claim(dbi.base, config.base, config_phys) }
-        .expect("firmware PCIe link/iATU; run pci enum in U-Boot before booti");
+    let (mut host, dbi, config) = pcid::fu740::claim_host(boot);
     let link = dbi.read(0x80);
     println!(
         "rv-gpu: firmware PCIe link gen{} x{}",
         (link >> 16) & 15,
         (link >> 20) & 63
     );
-    pci_broker::assign_windows(boot, &mut host);
+    pcid::fu740::assign_windows(boot, &mut host);
     let count = boot.value_u64("windows").unwrap() as usize;
     let mut windows = Vec::new();
     for i in 0..count {
@@ -301,198 +283,30 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
     let vram_bus = bar_address(&mut host, bdf, 0);
     println!("rv-gpu: Cedar register BAR {mmio_bus:#x}, VRAM BAR {vram_bus:#x}");
     let mmio = mapping(mmio_bus, cedar::REGISTER_BYTES, true);
-    let state = cedar::snapshot(|offset| mmio.read(offset));
-    assert_ne!(state.vram_mib, u32::MAX, "registers not reachable");
-    println!(
-        "rv-gpu: Cedar VRAM {} MiB, MC framebuffer {:#010x}",
-        state.vram_mib, state.framebuffer_location
-    );
-    for (i, display) in state.displays.iter().enumerate() {
-        println!(
-            "rv-gpu: CRTC{i} control {:#010x}, graphics {}, format {:#010x}, surface {:#x}, pitch {}",
-            display.control,
-            display.graphics_enable,
-            display.format,
-            display.surface,
-            display.pitch
-        );
-    }
     let (vram_cpu, vram_resource) = windows
         .iter()
         .find_map(|&(bus, cpu, size, resource)| {
             designware::translate(bus, cpu, size, vram_bus, VRAM_APERTURE).map(|phys| (phys, resource))
         })
         .expect("VRAM BAR outside delegated PCI memory windows");
-    let vram = mapping(vram_bus, 4096, false);
-    println!("rv-gpu: VRAM aperture first dword {:#010x}", vram.read(0));
-    println!("rv-gpu: native PCIe and Cedar register probe PASS");
     let rom_bar = host.read32(bdf, 0x30).unwrap();
     assert_ne!(rom_bar & !0x7ff, 0, "ROM BAR not assigned by firmware");
-    let rom_map = mapping((rom_bar & !0x7ff) as u64, 128 * 1024, false);
-    let rom_bytes = cedar::read_rom(&mut Rom {
-        host: &mut host,
-        bdf,
-        mmio: &mmio,
-        rom: &rom_map,
-    })
-    .expect("read Cedar ROM");
-    assert_eq!(
-        host.read32(bdf, 0x30).unwrap(),
-        rom_bar,
-        "ROM decoding restoration"
-    );
-    assert_eq!(
-        cedar::snapshot(|offset| mmio.read(offset)),
-        state,
-        "GPU probe state restoration"
-    );
-    println!("rv-gpu: ROM {} bytes, CRC32 {:08x}", rom_bytes.len(), atom::crc32(&rom_bytes));
-    let image = atom::Image::parse(&rom_bytes, 0x1002, 0x68f9).expect("validate this card's ROM");
-    let info = gpud_platform::vbios::atom_info(image.bytes()).unwrap();
-    println!("rv-gpu: ATOM BIOS {}", info.part_number);
-    let clocks = image.default_clocks().expect("ATOM default clocks");
-    println!(
-        "rv-gpu: ATOM default engine {} kHz, memory {} kHz",
-        clocks.engine_10khz as u64 * 10,
-        clocks.memory_10khz as u64 * 10
-    );
-    let init = image.command(0).unwrap().expect("ASIC_Init table");
-    println!(
-        "rv-gpu: ASIC_Init {}.{}, {} bytes, workspace {} dwords, parameters {} bytes",
-        init.table.format,
-        init.table.revision,
-        init.table.bytes.len(),
-        init.workspace_dwords,
-        init.parameter_bytes
-    );
-    println!("rv-gpu: native PCIe and Cedar ROM probe PASS");
-    let plan = atom::execute::Plan::compile(&image, 0).expect("ATOM command preflight");
-    plan.validate_parameters(16).expect("ATOM frame preflight");
-    println!(
-        "rv-gpu: ATOM preflight passed for {} tables",
-        plan.table_count()
-    );
-    let command = host.read32(bdf, 4).unwrap() as u16;
-    host.write16(bdf, 4, command & !4)
-        .expect("disable PCI bus mastering");
-    let mut params = [0u32; 16];
-    params[0] = clocks.engine_10khz;
-    params[1] = clocks.memory_10khz;
-    let mut hardware = AtomCard {
-        mmio: &mmio,
-        table: 0,
-        offset: 0,
-    };
-    println!("rv-gpu: running ASIC_Init with PCI bus mastering disabled");
-    let result = plan.execute(&mut hardware, &mut params);
-    if let Err(e) = &result {
-        println!(
-            "rv-gpu: ATOM failed in table {} at {:#x}: {e}",
-            hardware.table, hardware.offset
-        );
-    }
-    host.write16(bdf, 4, command & !4)
-        .expect("keep PCI bus mastering disabled");
-    let stats = result.expect("ASIC_Init");
-    println!(
-        "rv-gpu: ASIC_Init completed: {} instructions, {} register writes, {} ms",
-        stats.instructions,
-        stats.writes,
-        stats.elapsed_ns / 1_000_000
-    );
-    let after = cedar::snapshot(|offset| mmio.read(offset));
-    println!(
-        "rv-gpu: initialized VRAM {} MiB, MC framebuffer {:#010x}",
-        after.vram_mib, after.framebuffer_location
-    );
-    assert!(
-        after.vram_mib >= 32 && after.vram_mib <= 8192,
-        "Cedar memory size after initialization"
-    );
-    let test = mapping(vram_bus + 16 * 1024 * 1024, 4096, true);
-    let saved: Vec<u32> = (0..1024).map(|i| test.read(i * 4)).collect();
-    for i in 0..1024 {
-        test.write(i * 4, 0xa5c30000u32 ^ i);
-    }
-    let passed = (0..1024).all(|i| test.read(i * 4) == 0xa5c30000u32 ^ i);
-    for (i, &value) in saved.iter().enumerate() {
-        test.write(i as u32 * 4, value);
-    }
-    assert!(passed, "Cedar VRAM CPU write/readback");
-    println!("rv-gpu: Cedar ASIC initialization and VRAM readback PASS");
-    let connectors = atom::display::connectors(&image).expect("ATOM connector wiring");
-    for c in &connectors {
-        println!(
-            "rv-gpu: connector {:#06x}, encoder {:#06x}, device {:#x}, DDC {:?}, HPD {:?}",
-            c.object, c.encoder, c.device, c.i2c, c.hpd
-        );
-    }
-    let hdmi = connectors
-        .iter()
-        .find(|c| c.hdmi())
-        .expect("HDMI connector in ROM");
-    let line = hdmi
-        .i2c
-        .filter(|v| v & 0x80 != 0)
-        .expect("hardware HDMI DDC");
-    let i2c = image
-        .command(54)
-        .unwrap()
-        .expect("ProcessI2cChannelTransaction");
-    assert_eq!(
-        (i2c.table.format, i2c.table.revision),
-        (1, 1),
-        "I2C command ABI"
-    );
-    let i2c = atom::execute::Plan::compile(&image, 54).expect("I2C command preflight");
-    let edid = read_edid(&i2c, &mut hardware, line);
-    let cta = if edid.is_some_and(|edid| edid[126] > 0) {
-        match atom::ddc::read_cta_extension(&i2c, &mut hardware, line) {
-            Ok(cta) => {
-                for (i, chunk) in cta.chunks_exact(16).enumerate() {
-                    println!("rv-gpu: CTA {:02x} {:02x?}", i * 16, chunk);
-                }
-                Some(cta)
-            }
-            Err(error) => { println!("rv-gpu: CTA read unavailable: {error:?}"); None }
-        }
-    } else { None };
-    let mode = edid
-        .and_then(|edid| atom::display::Timing::preferred(&edid).ok())
-        .filter(|&mode| scanout::supports(&image, mode))
-        .unwrap_or_else(|| {
-            println!("rv-gpu: no usable EDID; using the default display mode");
-            atom::display::Timing::fallback()
-        });
-    let audio = cta.and_then(|cta| match atom::audio::HdmiAudio::new(
-        &rom_bytes, 0x1002, 0x68f9, hdmi, mode, &cta,
-    ) {
-        Ok(audio) => Some(audio),
-        Err(error) => { println!("rv-gpu: HDMI audio unavailable: {error:?}"); None }
-    });
-    let pitch = (mode.width as u32 + 63) & !63;
-    let bytes = (pitch as u64 * mode.height as u64 * 4 + 4095) & !4095;
-    assert!(bytes <= 16 * 1024 * 1024, "bounded scanout allocation");
-    let offset = 32 * 1024 * 1024;
-    assert!(
-        offset + bytes <= after.vram_mib as u64 * 1024 * 1024,
-        "scanout within detected VRAM"
-    );
+    let rom = mapping((rom_bar & !0x7ff) as u64, 128 * 1024, false);
+    let vram = mapping(vram_bus, VRAM_APERTURE, true);
+    let lit = gpud_platform::cedar_bringup::bring_up(&mut HostCard { host: &mut host, bdf, mmio: &mmio, rom: &rom, vram: &vram })
+        .unwrap_or_else(|error| panic!("Cedar bring-up: {error}"));
+    drop((rom, vram));
+    println!("rv-gpu: Cedar ASIC initialization and native scanout PASS");
+    let (mode, pitch, offset, bytes) = (lit.mode, lit.pitch, cedar_bringup::SCANOUT_OFFSET, lit.surface_bytes);
+    let audio = lit.audio;
+    let rom_bytes = lit.rom;
     let surface = mapping(vram_bus + offset, bytes, true);
-    let gpu_address = ((after.framebuffer_location as u64 & 0xffff) << 24) + offset;
-    scanout::start(
-        &image,
-        &mut hardware,
-        hdmi,
-        mode,
-        &surface,
-        gpu_address,
-        pitch,
-    );
+    let gpu_address = lit.vram_gpu + offset;
+    let after_vram_mib = lit.vram_bytes >> 20;
     let ancestors = bridges.into_iter().filter(|&(_,s,e)|s <= (bdf>>8) as usize && (bdf>>8) as usize <= e)
         .map(|(bridge,_,_)|(bridge,host.read32(bridge,4).unwrap() as u16)).collect();
     let acceleration = acceleration::Acceleration::start(
-        mmio, gpu_address - offset, after.vram_mib as u64 * 1024 * 1024, mapping, vram_bus,
+        mmio, gpu_address - offset, after_vram_mib * 1024 * 1024, mapping, vram_bus,
     );
     let clocks=acceleration.clock_sampler(rom_bytes);
     Framebuffer {
@@ -505,56 +319,13 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         vram_resource,
         vram_cpu,
         gpu_base: gpu_address - offset,
-        vram_bytes: after.vram_mib as u64 * 1024 * 1024,
+        vram_bytes: after_vram_mib * 1024 * 1024,
         acceleration,
         surface,
         width: mode.width as u32,
         height: mode.height as u32,
         pitch,
     }
-}
-
-/// The sink's EDID base block, or None when nothing answers on DDC or the block
-/// is invalid. A missing monitor is a normal state for this board.
-fn read_edid(
-    i2c: &atom::execute::Plan<'_>,
-    hardware: &mut AtomCard<'_>,
-    line: u8,
-) -> Option<[u8; 128]> {
-    let mut args = [0; 16];
-    // One-byte write sets the display's EDID address pointer to zero.
-    args[0] = 50;
-    args[1] = 1 | (0xa0 << 16) | ((line as u32) << 24);
-    if let Err(error) = i2c.execute(hardware, &mut args) {
-        println!("rv-gpu: HDMI DDC offset failed: {error}");
-        return None;
-    }
-    println!("rv-gpu: HDMI DDC offset status {}", (args[0] >> 8) & 255);
-    if (args[0] >> 8) & 255 != 1 {
-        return None;
-    }
-    args.fill(0);
-    args[0] = 50;
-    args[1] = (128 << 8) | (0xa0 << 16) | ((line as u32) << 24);
-    let mut edid = [0; 128];
-    if let Err(error) = i2c.execute_scratch(hardware, &mut args, &mut edid) {
-        println!("rv-gpu: HDMI DDC read failed: {error}");
-        return None;
-    }
-    println!("rv-gpu: HDMI DDC read status {}", (args[0] >> 8) & 255);
-    if (args[0] >> 8) & 255 != 1 {
-        return None;
-    }
-    for (i, chunk) in edid.chunks_exact(16).enumerate() {
-        println!("rv-gpu: EDID {:02x} {:02x?}", i * 16, chunk);
-    }
-    if edid[..8] != [0, 255, 255, 255, 255, 255, 255, 0]
-        || edid.iter().fold(0u8, |s, &v| s.wrapping_add(v)) != 0
-    {
-        return None;
-    }
-    println!("rv-gpu: native HDMI EDID read PASS");
-    Some(edid)
 }
 
 /// Cedar's VRAM BAR; only this much of VRAM can be mapped by the CPU.
@@ -580,7 +351,7 @@ pub struct Framebuffer {
     bus:acceleration::BusAuthority,
     staging:Option<acceleration::PinnedMapping>,
     quarantined:bool,
-    interrupt:Option<(pci_broker::MsiVector,Handle,u16,u16)>,
+    interrupt:Option<(MsiVector,Handle,u16,u16)>,
     vram_resource:Handle,
     vram_cpu:u64,
     gpu_base:u64,

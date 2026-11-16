@@ -480,6 +480,10 @@ def recipe(program, arch):
         # A native GPU program, built as the compositor is, for the platform's driver module.
         return Recipe([sys.executable, 'toolchain/build.py', '--arch', arch, str(DESKTOP / 'gpu/Cargo.toml'), '--bin', program], {},
                       DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/{program}')
+    if program == 'audio-check':
+        # A test program of the system's own workspace (user/service-check).
+        return Recipe(['cargo', 'build', '--locked', '--release', *debug, '--target', NATIVE_TARGET[arch], '-p', 'service-check',
+                       '--bin', program], native_environment(arch), DROSS / 'target' / NATIVE_TARGET[arch] / 'release' / program)
     raise ValueError(f'no recipe builds {program} for {arch}')
 
 

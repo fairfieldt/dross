@@ -18,6 +18,7 @@ use dross_rt::pci::{self, op, Bar, Info, Request};
 use dross_rt::{println, sys, Handle, FOREVER};
 
 dross_rt::main!(main);
+mod board;
 
 struct Function {
     info: Info,
@@ -557,6 +558,10 @@ fn class_name(class: u32) -> &'static str {
 
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
+    // A device-tree board's host, as its kernel describes it (kernel/src/platform/rv64/devices.rs).
+    if matches!(b.value("platform"), Some("fu740-pcie" | "pci-ecam")) {
+        return board::main(b);
+    }
     let ecam_res = b.handle("resource/ecam").expect("ecam");
     let base = b.value_u64("ecam").expect("ecam base");
     let buses: Vec<u8> = b.value("ecam-buses").unwrap_or("0 0").split(' ').filter_map(|v| v.parse().ok()).collect();

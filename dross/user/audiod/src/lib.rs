@@ -136,6 +136,27 @@ pub fn connections(raw: &[u16], long: bool) -> Option<alloc::vec::Vec<u8>> {
 pub mod hda;
 #[cfg(all(feature = "native",target_arch="riscv64"))]
 pub mod native;
+/// A playback provider's serving of the `audio` service, apart from its device.
+#[cfg(feature = "native")]
+pub mod provider;
+/// Cedar's HDMI audio on five: the HDA function from pcid, the display side from gpud (`afmt`).
+#[cfg(all(feature = "native",target_arch="riscv64"))]
+pub mod cedar;
+
+/// The channel between audiod and the display driver that owns an HDMI encoder's audio packets (gpud's Cedar AFMT):
+/// one-byte requests, each answered with a little-endian i32 status (0, or a negative errno) and START's sink data.
+pub mod afmt {
+    /// Programs the encoder's audio (48 kHz stereo PCM, infoframes, clock regeneration) for the attached sink, or keeps
+    /// it as it is if it already is. Reply: status, then the sink's 128-byte EDID CTA extension.
+    pub const START: u8 = 1;
+    /// Stops the encoder's audio and restores the display's mode. Only once HDA has stopped and its bus mastering is
+    /// off. Reply: status.
+    pub const STOP: u8 = 2;
+    /// No attached sink takes audio.
+    pub const ENODEV: i32 = -19;
+    pub const EIO: i32 = -5;
+    pub const CTA_BYTES: usize = 128;
+}
 
 #[cfg(test)]
 mod tests {

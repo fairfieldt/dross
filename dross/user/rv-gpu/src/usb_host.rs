@@ -1,7 +1,7 @@
 //! FU740 host for the existing native USB engine. Exclusive platform ownership
 //! and explicit physical-DMA authority; no IOMMU fallback or storage service.
 use super::*;
-use pci_broker::MsiVector;
+use pcid::fu740::MsiVector;
 use dross_rt::pci::{DmaSpace,IrqEvent,Info,Mmio};
 use usbd::driver::{Attached,Native,Place,StorageError,Usage};
 pub struct UsbHost {

@@ -4,7 +4,10 @@
 The image must print `rv-desktop: build SOURCE` and halt. A desktop that runs until Ctrl-D takes the manifest's
 options: `expect`, the UART line to boot to (default the build line); `type`, lines `TEXT=>MARKER` to type at the
 serial console after it, each waited for, then Ctrl-D and the halt; `required` and `failures`, UART lines the run
-must and must not have (failures default to panics, kernel faults and checks FAILED)."""
+must and must not have (failures default to panics, kernel faults and checks FAILED). A graph image (user/init with
+desktop_graph's lines, rv64/build-graph.py) sets `graph`, whose build line is init's `DROSS_SOURCE_SHA=SOURCE`, and
+`live`: it doesn't halt, so the run ends at `expect` and the warm reset after it stops the system. `build-line` names
+another image's build line before the source (`rv-nvme: build ` for rv64/build.sh rv-nvme's images)."""
 import fcntl
 import importlib.util
 import json
@@ -81,11 +84,16 @@ class Backend:
         old_server = runner.netboot.ImageServer if session is not None else None
         try:
             options = self.manifest.get('options') or {}
+            # A standalone acceptance image carries its programs: no bundle.
+            bundle = self.out/'artifacts/desktop.bundle'
             sys.argv = [str(RV64/'run-unmatched.py'), str(self.out/'artifacts/kernel.Image'),
-                        '--initrd', str(self.out/'artifacts/desktop.bundle'), '--port', '/dev/cu.usbserial-211201',
+                        *(['--initrd', str(bundle)] if bundle.exists() else []), '--port', '/dev/cu.usbserial-211201',
                         '--log', str(self.out/'uart.log'), '--expect', options.get('expect', build_marker(self.manifest)),
                         '--timeout', str(self.manifest['duration_seconds'])]
             for line in options.get('type', []): sys.argv += ['--type', line]
+            # A graph image (user/init's desktop) doesn't halt on Ctrl-D: the run ends at `expect`, and the warm
+            # reset after it stops the system.
+            if options.get('live'): sys.argv += ['--live']
             if session is not None:
                 import five_desktop
                 sys.argv[sys.argv.index('--expect')+1] = five_desktop.READY_MARKER
@@ -127,7 +135,13 @@ class Backend:
 
 
 def build_marker(manifest):
-    return 'rv-desktop: build '+manifest['source_commit_claimed']
+    """The line saying which build ran: rv-desktop's, or for a graph image (`graph` option) the one init's
+    `check /bin/busybox 0 echo DROSS_SOURCE_SHA=...` line prints."""
+    options = manifest.get('options') or {}
+    if options.get('graph'):
+        return 'DROSS_SOURCE_SHA='+manifest['source_commit_claimed']
+    # A standalone acceptance image's own build line (`rv-nvme: build `, say).
+    return options.get('build-line', 'rv-desktop: build ')+manifest['source_commit_claimed']
 
 
 DEFAULT_FAILURES = ['panic', 'kernel fault', 'checks FAILED']

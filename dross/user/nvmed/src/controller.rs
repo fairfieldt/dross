@@ -177,6 +177,8 @@ pub struct Controller<H: Hw> {
     stride: usize,
     ready_ms: u64,
     shutdown_ms: u64,
+    /// The last shutdown's duration and whether it finished within `shutdown_ms`.
+    pub shutdown_took_ms: Option<(u64, bool)>,
     next_id: u16,
     pub identity: Identity,
     running: bool,
@@ -215,6 +217,7 @@ impl<H: Hw> Controller<H> {
             stride: 4,
             ready_ms: 30_000,
             shutdown_ms: SHUTDOWN_DEFAULT_MS,
+            shutdown_took_ms: None,
             next_id: 0,
             identity: Identity::EMPTY,
             running: false,
@@ -377,7 +380,9 @@ impl<H: Hw> Controller<H> {
         let transfer = if mdts == 0 || mdts >= 16 { self.window.bytes } else { self.window.bytes.min(PAGE << mdts) };
         let rtd3e = self.data32(88) as u64;
         if rtd3e != 0 {
-            self.shutdown_ms = rtd3e.div_ceil(1000).clamp(1000, SHUTDOWN_MOST_MS);
+            // RTD3E is the drive's typical worst; after a long burst of writes the 600p took longer than its own
+            // (results/five-phase3-20261115/board/install: not done in time). Never less than the default.
+            self.shutdown_ms = rtd3e.div_ceil(1000).clamp(SHUTDOWN_DEFAULT_MS, SHUTDOWN_MOST_MS);
         }
         if self.data8(512) & 0xf > 6 || self.data8(513) & 0xf > 4 {
             return Err(Error::Unsupported("queue entry sizes"));
@@ -618,8 +623,10 @@ impl<H: Hw> Controller<H> {
             let queues = self.admin_command(ADMIN_DELETE_SQ, 0, 0, [self.io.id as u32, 0]).and_then(|_| self.admin_command(ADMIN_DELETE_CQ, 0, 0, [self.io.id as u32, 0]));
             if queues.is_ok() {
                 let control = self.hw.read32(CC);
+                let started = self.hw.now_ms();
                 self.hw.write32(CC, control & !CC_SHUTDOWN_MASK | CC_SHUTDOWN_NORMAL);
                 clean = self.wait_state(CSTS_SHUTDOWN_MASK, CSTS_SHUTDOWN_DONE, self.shutdown_ms).is_ok();
+                self.shutdown_took_ms = Some((self.hw.now_ms().saturating_sub(started), clean));
             }
         }
         let mut stopped = self.quiesce();

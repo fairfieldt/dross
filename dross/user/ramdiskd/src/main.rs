@@ -22,15 +22,17 @@ fn mapped(memory: Handle) -> Result<&'static mut [u8], Error> {
     Ok(unsafe { core::slice::from_raw_parts_mut(at as *mut u8, size as usize) })
 }
 
-/// The disk and window the last run left: its size, then both handles.
-fn adopt(handoff: &Handoff) -> Option<(Handle, Window)> {
+/// The disk and window the last run left: its size, both handles, then the block server's handoff state (whether the
+/// client held that window: `Server::handoff_state`).
+fn adopt(handoff: &Handoff) -> Option<(Handle, Window, [u8; 8])> {
     let mut reader = Reader::new(handoff);
     let size = reader.u64()?;
     let (disk, window) = (reader.handle()?, reader.handle()?);
+    let state = reader.u64()?.to_le_bytes();
     if !reader.done() || sys::mem_size(disk).ok()? != size {
         return None;
     }
-    Some((disk, Window::adopt(window).ok()?))
+    Some((disk, Window::adopt(window).ok()?, state))
 }
 
 fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(), Error> {
@@ -42,12 +44,11 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
         left.handles.iter().for_each(|&h| { let _ = sys::close(h); });
     }
     let handed_over = adopted.is_some();
-    let (disk_memory, window) = match adopted {
-        Some(kept) => kept,
-        None => (sys::mem_create(megabytes << 20, 0)?, Window::new(WINDOW)?),
+    let (disk_memory, mut server) = match adopted {
+        Some((disk, window, state)) => (disk, Server::resumed(window, service, &state)),
+        None => (sys::mem_create(megabytes << 20, 0)?, Server::new(Window::new(WINDOW)?, service)),
     };
     let bytes = mapped(disk_memory)?;
-    let mut server = Server::new(window, service, handed_over);
     // A run with nothing handed over has a new, empty disk: GENERATION says so, so no client takes it for the last.
     if !handed_over && service.start() > 1 {
         server.disk_changed();
@@ -60,7 +61,7 @@ fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(),
     server.serve(&mut RamDisk { bytes }, channel, service)?;
     // Nothing is in flight between requests: hand the disk and the window to the next run.
     let mut writer = Writer::default();
-    writer.u64(size).handle(disk_memory).handle(server.window().memory);
+    writer.u64(size).handle(disk_memory).handle(server.window().memory).u64(u64::from_le_bytes(server.handoff_state()));
     match service.stopped(&writer.bytes, &writer.handles) {
         Ok(()) => println!("ramdiskd: run {} stopped; the disk goes to the next run", service.start()),
         Err(error) => println!("ramdiskd: run {} stopped without a handoff ({error:?}); the disk is lost", service.start()),

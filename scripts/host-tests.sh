@@ -22,6 +22,7 @@ in_dir() {
     (cd "$1" && shift && "$@")
 }
 step "dross: acpi-tables, pmm" in_dir dross cargo test --locked -p acpi-tables -p pmm
+step "dross: every block server keeps the restart handshake" python3 -B dross/user/rt/tools/test_block_servers.py
 step "driver workspace" in_dir driver cargo test --locked
 for tool in dross/kernel/tools/*/ dross/user/pcid/tools/*/; do
     [ -f "$tool/Cargo.toml" ] || continue

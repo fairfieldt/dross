@@ -77,19 +77,24 @@ fn parse(reply: &[u8; ACQUIRED], n: usize) -> Result<(u32, u32, u32, u32, u32, u
 }
 impl Scanout {
     pub fn acquire(channel: Handle) -> Result<Self, Error> {
-        let result = Self::acquire_inner(channel);
+        Self::acquire_within(channel, 2000)
+    }
+    /// As `acquire`, waiting up to `ms` for the driver's answer: one that brings its display up from reset first (five's
+    /// gpud runs Cedar's ASIC init) answers its first request only once that is done.
+    pub fn acquire_within(channel: Handle, ms: u64) -> Result<Self, Error> {
+        let result = Self::acquire_inner(channel, ms);
         if result.is_err() {
             let _ = sys::close(channel);
         }
         result
     }
-    fn acquire_inner(channel: Handle) -> Result<Self, Error> {
+    fn acquire_inner(channel: Handle, ms: u64) -> Result<Self, Error> {
         let mut request = [0u8; 8];
         request[4..].copy_from_slice(&u32::MAX.to_le_bytes());
         sys::channel_write(channel, &request, &[])?;
         let mut bytes = [0u8; ACQUIRED];
         let mut handles = [Handle(0); 64];
-        let (n, nh) = reply(channel, &mut bytes, &mut handles, sys::after_ms(2000))?;
+        let (n, nh) = reply(channel, &mut bytes, &mut handles, sys::after_ms(ms))?;
         let reply = bytes;
         let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
         if status != 0 || n != 48 || nh != 1 {

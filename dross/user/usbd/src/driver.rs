@@ -198,9 +198,10 @@ struct Xhci {
     storage_kept: Option<(DmaBuffer, Option<storage::Identity>)>,
     /// How many times a disk has come up, so a client can tell it came back (block protocol GENERATION).
     storage_generation: u64,
-    /// This run's part of GENERATION (dross_rt::service::Service::generation): a restarted driver's numbers never repeat
-    /// one an earlier run gave, so its client mounts again even when the disk count starts over.
-    run_generation: u64,
+    /// The block channel's handshake (dross_rt::protocol::block::Handshake): whether the client holds this run's
+    /// window, and this run's GENERATION, whose run half a restarted driver never repeats, so its client mounts again
+    /// even when the disk count starts over.
+    pub(crate) block: dross_rt::protocol::block::Handshake,
     ethernet: Option<Handle>,
     network: Option<ethernet::Network>,
     /// Keep exact hub/port ancestry, which a route-string nibble can lose for
@@ -231,9 +232,6 @@ struct Xhci {
     idle_reports: u8,
     /// Native platforms can enable disks independently of networking.
     storage_enabled: bool,
-    /// The client may still map an earlier run's window: READ, WRITE and FLUSH get ESTALE until its INFO takes the
-    /// new one (fsd README, "Clients reconnect").
-    pub(crate) storage_stale: bool,
 }
 
 struct Ep0Host<'a> { x: &'a mut Xhci, slot: u8, end: u64 }
@@ -394,7 +392,8 @@ impl Xhci {
         self.try_wait_event(end,|e| trb_type(e)==EV_COMMAND && (e[0] as u64 |(e[1] as u64)<<32)==addr)
     }
 
-    fn init(pci: &Pci, bdf: u16) -> Xhci {
+    /// `physical`: a board with no IOMMU (riscv64) grants physical DMA itself; there is no domain to ask pcid for.
+    fn init(pci: &Pci, bdf: u16, physical: Option<Handle>) -> Xhci {
         let dev = pci.open(bdf).expect("open");
         // Enable MMIO, keeping firmware DMA stopped until our domain and rings exist.
         // Linux pci_enable_device also leaves bus mastering for the later host start.
@@ -402,6 +401,20 @@ impl Xhci {
         dev.config_write(4, 2, (command | 2) & !4).expect("enable MMIO");
         let m = dev.map_bar(0).expect("bar 0");
         let xh = Self::init_host(Some(dev.info),m,|| {
+            #[cfg(target_arch="riscv64")]
+            if let Some(authority) = physical {
+                // SAFETY: this run owns the controller's bus mastering through pcid; a crash leaves its pins in the
+                // kernel, and the next run resets the controller before it enables DMA (ARCHITECTURE.md, five).
+                let space = unsafe { DmaSpace::trusted_physical(authority) };
+                let n = sys::notify_create().unwrap();
+                // QEMU's ECAM has no MSI receiver: the main loop's bounded waits poll instead.
+                let irq = dev.enable_msi(n,1).or_else(|error| {
+                    println!("xhci: no MSI ({error:?}); polling");
+                    IrqEvent::demultiplexed(n,1)
+                }).expect("interrupt");
+                return (space, irq);
+            }
+            let _ = physical;
             let space = dev.dma_space().expect("dma space");
             println!("xhci: DMA domain ready");
             let n = sys::notify_create().unwrap();
@@ -490,7 +503,7 @@ impl Xhci {
             storage: None,
             storage_kept: None,
             storage_generation: 0,
-            run_generation: 0,
+            block: dross_rt::protocol::block::Handshake::of_run(0),
             ethernet: None,
             network: None,
             devices: (0..=max_slots).map(|_| None).collect(),
@@ -506,7 +519,6 @@ impl Xhci {
             input_only: false,
             idle_reports: 0,
             storage_enabled: true,
-            storage_stale: false,
             resume_scratch: None,
         };
 
@@ -573,6 +585,16 @@ impl Xhci {
     }
 
     /// For a restart: no device left, and a reset controller that holds no pointer into this run's memory.
+    /// A disk's cache to its medium (SYNCHRONIZE CACHE) before a stop takes the controller down: what the client
+    /// wrote and didn't flush is on the disk even if the next thing is the machine's reset. Logged.
+    fn flush_disk_for_stop(&mut self) {
+        if let Some(mut s) = self.storage.take() {
+            let status = self.storage_sync(&mut s);
+            self.storage = Some(s);
+            println!("disk: flushed for the stop ({})", if status == 0 { "ok" } else { "failed" });
+        }
+    }
+
     fn quiesce(&mut self) -> Result<(), Error> {
         self.empty_and_halt();
         self.opw(USBCMD, CMD_RESET);
@@ -1387,15 +1409,14 @@ pub fn run(boot: Handle) -> i32 {
         };
         bdf
     };
-    let mut x = Xhci::init(&pci, bdf);
+    let mut x = Xhci::init(&pci, bdf, b.handle("resource/dma-physical"));
     // Under a `service` line each run numbers its disk above every earlier run's, and a client that may still map an
     // earlier run's window gets ESTALE until it takes this run's (as `DiskStart::Replaced`): pcid released the old
     // domain, so nothing of that window reaches the disk.
     let run = dross_rt::service::Service::from(&b);
-    x.run_generation = run.generation(0);
+    x.block = dross_rt::protocol::block::Handshake::of_run(run.start());
     if run.start() > 1 {
         println!("disk: an earlier run's client gets ESTALE until it asks for this run's window");
-        x.storage_stale = true;
     }
     let power=b.handle("power").map(|ch|power::Power::new(ch,pci.open(bdf).expect("power PCI owner")));
     serve(b, x, power, None)
@@ -1437,8 +1458,8 @@ pub struct DiskHandover {
     pub len: usize,
     /// The block protocol's GENERATION so far; the disk's return in the next run makes it one more.
     pub generation: u64,
-    /// The client already holds the window (it is not sent again).
-    pub shared: bool,
+    /// Whether the client holds the window (dross_rt::protocol::block::Handshake::handoff_state).
+    pub state: [u8; 8],
     /// The disk the client mounted, so the next run refuses another (storage::Identity::encode).
     pub identity: Option<Vec<u8>>,
 }
@@ -1460,7 +1481,7 @@ pub enum DiskStart {
 pub struct KeptDisk {
     pub window: DmaBuffer,
     pub generation: u64,
-    pub shared: bool,
+    pub state: [u8; 8],
     pub identity: Option<Vec<u8>>,
 }
 pub const CABLE_EVENT: u64 = 1 << 59;
@@ -1471,29 +1492,29 @@ const STOP_EVENT: u64 = 1 << 58;
 /// # Safety
 /// As `run_mmio`; `cable` touches only what belongs to this controller.
 pub unsafe fn run_mmio_cable(b: Bootstrap, mmio: Mmio, space: DmaSpace, irq: IrqEvent, cable: &mut dyn Cable,
-    disk: DiskStart, run_generation: u64) -> i32 {
+    disk: DiskStart, run: u64) -> i32 {
+    use dross_rt::protocol::block::Handshake;
     let mut x = Xhci::init_host(None, mmio, || (space, irq), || {});
-    x.run_generation = run_generation;
-    let mut shared = false;
+    x.block = Handshake::of_run(run);
     if let DiskStart::Replaced = disk {
         println!("disk: a client may still map an earlier run's window, which this run does not have: ESTALE until it asks for the new one");
-        x.storage_stale = true;
+        x.block.owe();
     }
     if let DiskStart::Kept(disk) = disk {
         let identity = disk.identity.as_deref().and_then(storage::Identity::decode);
         println!("disk: taking over the window at {:#x} from the run before (generation {})", disk.window.iova, disk.generation);
         x.storage_kept = Some((disk.window, identity));
         x.storage_generation = disk.generation;
-        shared = disk.shared;
+        // Served at once only if the run before's client held this window; otherwise ESTALE until it asks for it.
+        x.block = Handshake::resumed_of_run(run, &disk.state);
+        if !x.block.holds_window() {
+            println!("disk: the client never took this window from the run before: ESTALE until it asks for it");
+        }
     }
-    serve_shared(b, x, None, Some(cable), shared)
+    serve(b, x, None, Some(cable))
 }
 
-fn serve(b: Bootstrap, x: Xhci, power: Option<power::Power>, cable: Option<&mut dyn Cable>) -> i32 {
-    serve_shared(b, x, power, cable, false)
-}
-
-fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut cable: Option<&mut dyn Cable>, shared: bool) -> i32 {
+fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut cable: Option<&mut dyn Cable>) -> i32 {
     let report = b.handle("report");
     let block_view=match(b.value("block-start"),b.value("block-count")){
         (None,None)=>None,
@@ -1512,9 +1533,8 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
         let _ = sys::channel_bind(ch, x.irq.notification, 1 << 62);
         // The last run may have taken a request and never answered it (a crash): ESTALE unasked, so a client waiting
         // for that answer goes on. One that wasn't waiting takes it as a stray before its next request (fsd `strays`).
-        if x.storage_stale { let _ = sys::channel_write(ch, &storage::ESTALE.to_le_bytes(), &[]); }
+        let _ = dross_rt::protocol::block::announce_with(&x.block, ch);
     }
-    let mut window_shared = shared;
     // Under a `service` line on PCI (x86), init's stop request: the controller is halted and reset, and the run
     // ends without a handoff; pcid then turns off bus mastering and releases the domain. (A `Cable` owner hands over
     // instead, below.)
@@ -1565,18 +1585,27 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
         }
         if stop_here && supervisor.stop_requested() {
             println!("USB: stopping (run {})", supervisor.start());
-            if let Err(e) = x.quiesce() { println!("USB: controller did not reset: {e:?}"); }
+            x.flush_disk_for_stop();
+            match x.quiesce() {
+                // No IOMMU on riscv64: the controller is reset, so its physical buffers can go back.
+                #[cfg(target_arch = "riscv64")]
+                Ok(()) => if let Err(e) = unsafe { x.space.reclaim_physical_quiescent() } { println!("USB: DMA kept: {e:?}"); },
+                #[cfg(not(target_arch = "riscv64"))]
+                Ok(()) => {}
+                Err(e) => println!("USB: controller did not reset: {e:?}"),
+            }
             return 0;
         }
         #[cfg(target_arch = "aarch64")]
         if let Some(cable) = cable.as_deref_mut() && cable.stop_requested() {
             println!("USB: stopping for a restart");
+            x.flush_disk_for_stop();
             if let Err(e) = x.quiesce() { println!("USB: controller did not reset: {e:?}"); }
             // Every device has left, so a disk's window is in storage_kept; its client keeps mapping it.
             let disk = x.storage_kept.as_ref().and_then(|(window, identity)| {
                 let handle = sys::dup(window.mem, dross_abi::rights::ALL).ok()?;
                 Some(DiskHandover { window: handle, iova: window.iova, len: window.len, generation: x.storage_generation,
-                    shared: window_shared, identity: identity.as_ref().map(storage::Identity::encode) })
+                    state: x.block.handoff_state(), identity: identity.as_ref().map(storage::Identity::encode) })
             });
             cable.stopped(x.space.domain(), x.space.next(), disk);
             return 0;
@@ -1596,7 +1625,7 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             reported = true;
         }
         if let Some(ch) = block {
-            if let Err(e) = x.storage_serve(ch, &mut window_shared, block_view) {
+            if let Err(e) = x.storage_serve(ch, block_view) {
                 println!("block: {e:?}; closing");
                 block = None;
             }
@@ -1728,8 +1757,8 @@ impl Native {
         sys::channel_bind(ch,self.x.irq.notification,1<<62)
     }
     /// The delegated view is checked before translating any client LBA.
-    pub fn storage_serve(&mut self,ch:Handle,shared:&mut bool,view:Option<(u64,u64)>)->Result<(),Error> {
-        self.x.storage_serve(ch,shared,view)
+    pub fn storage_serve(&mut self,ch:Handle,view:Option<(u64,u64)>)->Result<(),Error> {
+        self.x.storage_serve(ch,view)
     }
     pub fn stop(mut self,disable:impl FnOnce()) {
         self.x.opw(USBCMD,0);

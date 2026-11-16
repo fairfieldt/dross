@@ -28,6 +28,7 @@ mod prelude {
 
 pub mod dma;
 pub mod cedar;
+pub mod cedar_bringup;
 pub mod atom;
 pub mod discovery;
 pub mod error;

@@ -238,7 +238,30 @@ fn main(boot: Handle) -> i32 {
     let mut drivers: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
     let mut driver_ends = alloc::vec::Vec::new();
     let mut conf_ends = alloc::vec::Vec::new();
-    if let (Some(pcid), Some(ecam)) = (b.handle("module/pcid"), b.value_u64("ecam")) {
+    let board = matches!(b.value("platform"), Some("fu740-pcie" | "pci-ecam"));
+    if let (Some(pcid), true) = (b.handle("module/pcid"), board) {
+    // A device-tree board (riscv64): the host's grants and descriptors as the kernel gave them, duplicated, as drivers
+    // keep using the same physical DMA grant (pcid/src/board.rs).
+    let mut pb = Builder::default();
+    for (name, handle) in &b.handles {
+        if ["resource/dbi", "resource/config", "resource/ecam", "resource/pcie-msi", "resource/dma-physical"].contains(&name.as_str())
+            || name.starts_with("resource/window/") {
+            pb = pb.handle(name, sys::dup(*handle, rights::ALL).expect("PCI host grant"));
+        }
+    }
+    for (name, value) in &b.values {
+        if ["platform", "dbi", "config", "ecam", "windows", "pcie-msi", "dma"].contains(&name.as_str())
+            || name.starts_with("window/") || name.starts_with("bus-window/") {
+            pb = pb.value(name, value);
+        }
+    }
+    for (i, _) in lines.iter().enumerate() {
+        let (mine, theirs) = sys::channel_create().unwrap();
+        pb = pb.handle(&alloc::format!("client/conf{i}"), mine);
+        conf_ends.push(Some(theirs));
+    }
+    bootstrap::spawn(pcid, "pcid", pb, u64::MAX).expect("spawn pcid");
+    } else if let (Some(pcid), Some(ecam)) = (b.handle("module/pcid"), b.value_u64("ecam")) {
     let buses = b.value("ecam-buses").unwrap_or("0 0");
     let last: u64 = buses.split(' ').nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
     let physical = b.handle("resource/physical").unwrap();
@@ -543,6 +566,11 @@ fn finish_disks(why: &str) -> bool {
         Ok(()) => {
             println!("power: disks finished in {} ms", (sys::clock() - started) / 1_000_000);
             DISKS_FINISHED.store(true, Ordering::Relaxed);
+            // Their controllers' own shutdown, before the reset: nvmed's flush and NVMe shutdown, which the drive counts
+            // as safe. A controller that doesn't stop is reported; what fsd wrote was already flushed.
+            if !service::stop_for_end() {
+                println!("power: a disk's controller did not stop cleanly before the reset (see above)");
+            }
             true
         }
         Err(e) => {
@@ -812,6 +840,8 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
     let stop_ms = args.values.iter().position(|(key, _)| key == "stop-ms").map(|at| args.values.remove(at).1)
         .and_then(|ms| ms.parse::<u64>().ok()).map_or(service::STOP_MS, |ms| ms.clamp(1, service::MAX_STOP_MS));
     let cpu = args.values.iter().find(|(key, _)| key == "cpu").and_then(|(_, v)| v.parse::<u64>().ok()).unwrap_or(u64::MAX);
+    // `%end-stop=1` (not passed on): stopped once the disks have finished at the session's end (service::stop_for_end).
+    let end_stop = args.values.iter().position(|(key, value)| key == "end-stop" && value == "1").map(|at| args.values.remove(at)).is_some();
     let image_time = args.values.iter().find(|(key, _)| key == "image-time").and_then(|(_, v)| v.parse::<u64>().ok());
     let unix = args.values.iter().position(|(key, value)| key == "unix" && value == "1").map(|at| {
         args.values.remove(at);
@@ -853,7 +883,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
         }
     }
     let id = service::start(service::Service { name, program, built_in, shipped, system, handles, capsules, pci, stop_ms, failed: None,
-        values: core::mem::take(&mut args.values), cpu, unix, image_time, retired: None });
+        values: core::mem::take(&mut args.values), cpu, unix, image_time, retired: None, end_stop });
     id.map(control::record_service).is_some()
 }
 

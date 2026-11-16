@@ -42,6 +42,7 @@ pub fn run(sizes: &[(u32, u32)], clock: impl Fn() -> u64, mut say: impl FnMut(&s
                 notify: Handle(0),
                 frames: HeldFrames::default(),
                 present: None,
+                scanout: None,
                 offset: 0,
                 bytes,
                 at: framebuffer.as_mut_ptr(),

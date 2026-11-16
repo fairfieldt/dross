@@ -1437,15 +1437,16 @@ mod protocol {
         let rig = Rig::phone();
         let mut reset = vec![5];
         reset.extend_from_slice(&0x1234u64.to_le_bytes());
-        let replies = run(&rig, vec![vec![4], rw(1, 0, 1), vec![3], vec![0], rw(1, 0, 1), reset, rw(1, 0, 1), vec![0]], false);
-        assert_eq!(replies[0], ([0u64.to_le_bytes(), (1u64 << 32 | 1).to_le_bytes()].concat(), false));
+        let replies = run(&rig, vec![vec![4], rw(1, 0, 1), vec![3], vec![0], vec![4], rw(1, 0, 1), reset, rw(1, 0, 1), vec![0]], false);
+        assert_eq!(status(&replies[0].0), -116, "GENERATION's number means the window the client holds: none yet");
         assert_eq!(status(&replies[1].0), -116, "the client doesn't hold this run's window yet");
         assert_eq!(status(&replies[2].0), -116);
         assert!(replies[3].1, "INFO carries the window");
-        assert_eq!(status(&replies[4].0), 0);
-        assert_eq!(replies[5], ([*b"blkreset", 0x1234u64.to_le_bytes()].concat(), false));
-        assert_eq!(status(&replies[6].0), -116, "the client's new run hasn't asked INFO");
-        assert!(replies[7].1, "and gets the window again when it does");
+        assert_eq!(replies[4], ([0u64.to_le_bytes(), (1u64 << 32 | 1).to_le_bytes()].concat(), false));
+        assert_eq!(status(&replies[5].0), 0);
+        assert_eq!(replies[6], ([*b"blkreset", 0x1234u64.to_le_bytes()].concat(), false));
+        assert_eq!(status(&replies[7].0), -116, "the client's new run hasn't asked INFO");
+        assert!(replies[8].1, "and gets the window again when it does");
         assert_eq!(Server::of_run(3).generation(), 3 << 32 | 1, "a restarted ufsd is a new provider");
     }
 

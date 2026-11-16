@@ -53,7 +53,8 @@ const POWER_QUIESCED: u16 = 0x10;
 const POWER_SLEEP: u16 = 0x01;
 const IDLE_MS: u64 = 1_000;
 /// The handoff's layout, so a run never reads another build's as its own.
-const HANDOFF_VERSION: u64 = 2;
+/// 3: each client's block server state (whether the client held its window: `block::Server::handoff_state`).
+const HANDOFF_VERSION: u64 = 3;
 /// RTKit's buffers, as this run allocated or took them: (memory, bus address, bytes). Handed to the next run.
 static RTKIT_BUFFERS: dross_rt::Lock<Vec<(Handle, u64, usize)>> = dross_rt::Lock::new(Vec::new());
 
@@ -124,6 +125,8 @@ struct Taken {
     window: DmaBuffer,
     rtkit: Vec<DmaBuffer>,
     clients: Vec<(u64, DmaBuffer)>,
+    /// Each client's server state, by number.
+    states: Vec<(u64, [u8; 8])>,
     controller: [u64; nvmed::controller::HANDOVER_WORDS],
 }
 
@@ -142,18 +145,19 @@ fn take(reader: &mut dross_rt::service::Reader) -> Option<Taken> {
     let window = buffer(reader)?;
     let rtkit = (0..reader.u64()?).map(|_| buffer(reader)).collect::<Option<Vec<_>>>()?;
     let clients = (0..reader.u64()?).map(|_| Some((reader.u64()?, buffer(reader)?))).collect::<Option<Vec<_>>>()?;
+    let states = (0..reader.u64()?).map(|_| Some((reader.u64()?, reader.u64()?.to_le_bytes()))).collect::<Option<Vec<_>>>()?;
     let mut controller = [0u64; nvmed::controller::HANDOVER_WORDS];
     for word in &mut controller {
         *word = reader.u64()?;
     }
-    Some(Taken { control, window, rtkit, clients, controller })
+    Some(Taken { control, window, rtkit, clients, states, controller })
 }
 
 /// Hands the running coprocessor and controller to the next run (`take`), touching neither: no shutdown, no sleep. False
 /// if there is nothing to hand over (the controller isn't running, or RTKit has messages queued) or init refused it; the
 /// caller then stops the hardware as at exit, and the next run serves nothing.
 fn hand_over(run: &Service, controller: &Controller<Ans>, control: &DmaBuffer, window: &DmaBuffer,
-             clients: &[(u64, Handle, u64, usize)]) -> bool {
+             clients: &[(u64, Handle, u64, usize)], states: &[(u64, [u8; 8])]) -> bool {
     let Some(words) = controller.hand_over() else { return false };
     let mut writer = dross_rt::service::Writer::default();
     let put = |writer: &mut dross_rt::service::Writer, mem: Handle, iova: u64, len: usize| {
@@ -171,6 +175,10 @@ fn hand_over(run: &Service, controller: &Controller<Ans>, control: &DmaBuffer, w
     for &(n, mem, iova, len) in clients {
         writer.u64(n);
         put(&mut writer, mem, iova, len);
+    }
+    writer.u64(states.len() as u64);
+    for &(n, state) in states {
+        writer.u64(n).u64(u64::from_le_bytes(state));
     }
     for word in words {
         writer.u64(word);
@@ -342,13 +350,17 @@ fn run(boot: &Bootstrap) -> (i32, String) {
         (nvme_irq, mailbox_irq)
     };
     let mut client_memory: Vec<(u64, Handle, u64, usize)> = Vec::new();
+    // The last run's clients' server states (handed over), and this run's at its stop.
+    let mut taken_states: Vec<(u64, [u8; 8])> = Vec::new();
+    let mut client_states: Vec<(u64, [u8; 8])> = Vec::new();
     let (mut controller, control, window, mut taken_clients) = if run.start() > 1 {
         // A restart: the last run left the coprocessor and controller running and handed both over. Neither is
         // booted, started or written to here; this run goes on where that one stopped.
         let handoff = run.handoff();
         let mut reader = handoff.as_ref().map(dross_rt::service::Reader::new);
         let Some(taken) = reader.as_mut().and_then(take) else { return refuse(boot, &run) };
-        let Taken { control, window, mut rtkit, clients, controller: words } = taken;
+        let Taken { control, window, mut rtkit, clients, states, controller: words } = taken;
+        taken_states = states;
         let window_view = Window { at: sart_at };
         let sart = Sart::new(&window_view);
         let allowed = Allowed { authority, sart, window: Window { at: sart_at }, kept: Vec::new() };
@@ -416,9 +428,10 @@ fn run(boot: &Bootstrap) -> (i32, String) {
             Err(line) => line,
         }
     } else {
-        match bindings(boot, &mut controller, authority, &window, &mut taken_clients, &mut client_memory, &run) {
+        match bindings(boot, &mut controller, authority, &window, &mut taken_clients, &taken_states, &mut client_memory, &run) {
             Ok(mut clients) if !clients.is_empty() => {
                 stopping = serve(&mut controller, &mut clients, &run);
+                client_states = clients.iter().map(|c| (c.n, c.server.handoff_state())).collect();
                 code = 0;
                 String::from(if stopping { "ans: stop requested" } else { "ans: clients left" })
             }
@@ -432,7 +445,7 @@ fn run(boot: &Bootstrap) -> (i32, String) {
         // RTKit hands over only between messages: take what has arrived first.
         controller.hw.rt.work();
     }
-    if stopping && hand_over(&run, &controller, &control, &window, &client_memory) {
+    if stopping && hand_over(&run, &controller, &control, &window, &client_memory, &client_states) {
         return (0, format!("{line}; the running controller handed over"));
     }
     let (clean, stopped) = shut_down(&mut controller, coprocessor);
@@ -464,6 +477,8 @@ fn shut_down(controller: &mut Controller<Ans>, coprocessor: u64) -> (bool, Strin
 /// (private) window around each transfer (nvmed::service::shares_controller_window), so no client can see or change
 /// another's data, even while it uses its window between requests.
 struct Client {
+    /// Its number: 1 for `block`, 2 to 4 for `block2`..`block4`.
+    n: u64,
     channel: Handle,
     view: View,
     server: Server,
@@ -480,7 +495,8 @@ fn window_of(buffer: &DmaBuffer) -> block::Window {
 /// The clients named in the bootstrap: `block` with `%partition` and `%writable`, then `block2`..`block4` with numbered
 /// keys, which must name a partition.
 fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handle, window: &DmaBuffer,
-            taken: &mut Vec<(u64, DmaBuffer)>, memory: &mut Vec<(u64, Handle, u64, usize)>, run: &Service)
+            taken: &mut Vec<(u64, DmaBuffer)>, states: &[(u64, [u8; 8])], memory: &mut Vec<(u64, Handle, u64, usize)>,
+            run: &Service)
     -> Result<Vec<Client>, String> {
     let mut clients = Vec::new();
     let key_of = |n: usize, name: &str| if n == 1 { String::from(name) } else { format!("{name}{n}") };
@@ -518,12 +534,18 @@ fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handl
             (window_of(&buffer), handed_over)
         };
         let view = View { writable: writable && range.is_some(), range, last_error: None, slow: None };
-        let server = Server::new(window, run, handed_over);
+        // A window handed over is served at once only if the last run's client held it (its state says so).
+        let server = if handed_over {
+            let state = states.iter().find(|(m, _)| *m == n as u64).map_or(&[][..], |(_, state)| &state[..]);
+            Server::resumed(window, run, state)
+        } else {
+            Server::new(window, run)
+        };
         // After a crash: ESTALE unasked, for a client waiting on an answer the dead run never sent.
         let _ = server.announce(channel);
         println!("ans: {} run {}, generation {:#x}{}", key("block"), run.start(), server.generation(),
             if handed_over { ", window handed over" } else { "" });
-        clients.push(Client { channel, view, server, gone: false });
+        clients.push(Client { n: n as u64, channel, view, server, gone: false });
     }
     Ok(clients)
 }
@@ -610,7 +632,7 @@ fn refuse(boot: &Bootstrap, run: &Service) -> (i32, String) {
             Err(error) => return (1, format!("ans: window: {error:?}")),
         };
         let _ = sys::channel_bind(channel, wake, n);
-        let server = Server::new(window, run, false);
+        let server = Server::new(window, run);
         // A client may be waiting on an answer the dead run never sent.
         let _ = server.announce(channel);
         clients.push((channel, server));

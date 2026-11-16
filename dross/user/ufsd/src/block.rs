@@ -1,27 +1,19 @@
 //! The block protocol of user/fsd/README.md, over `Disk`: one client, one shared window, requests served in order.
 //! INFO=0, READ=1, WRITE=2, FLUSH=3, GENERATION=4, RESET=5. Replies start with a negative errno or zero.
 //!
-//! As the shared block server (dross_rt::protocol::block::Server) answers them, though this library is built and tested
-//! without dross-rt and its devices move blocks through windows of their own: GENERATION is the run's
-//! (Service::generation), RESET is answered after everything before it and makes the next INFO carry the window again,
-//! and a run's window is new memory, so READ, WRITE and FLUSH answer ESTALE until the client asks INFO.
+//! The rules are the shared handshake's (dross_rt::protocol::block::Handshake), as every block provider's: GENERATION is
+//! the run's (Service::generation), RESET is answered after everything before it and makes the next INFO carry the
+//! window again, and a run's window is new memory, so READ, WRITE, FLUSH and GENERATION answer ESTALE until the client
+//! asks INFO. This moves the blocks, through the device's own window.
 use crate::Error;
 use crate::hci::Hardware;
 use crate::safety::{Disk, View};
 use dma_memory::DmaMemory;
+use dross_rt::protocol::block::{DmaDevice, Geometry, Handshake};
 
 const EIO: i64 = -5;
 const EINVAL: i64 = -22;
 const EROFS: i64 = -30;
-const INFO: u8 = 0;
-const READ: u8 = 1;
-const WRITE: u8 = 2;
-const FLUSH: u8 = 3;
-const GENERATION: u8 = 4;
-const RESET: u8 = 5;
-const ESTALE: i64 = -116;
-/// The first word of RESET's reply (dross_rt::protocol::block::RESET_REPLY), then the nonce.
-const RESET_REPLY: i64 = i64::from_le_bytes(*b"blkreset");
 
 pub const REQUEST_BYTES: usize = 16;
 
@@ -61,12 +53,6 @@ impl Reply {
         bytes[..8].copy_from_slice(&status.to_le_bytes());
         Reply { bytes, length: 8, window: false }
     }
-    fn words(status: i64, value: u64) -> Reply {
-        let mut reply = Reply::status(status);
-        reply.bytes[8..16].copy_from_slice(&value.to_le_bytes());
-        reply.length = 16;
-        reply
-    }
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.length]
     }
@@ -84,10 +70,27 @@ fn errno(result: crate::Result<()>) -> i64 {
     }
 }
 
+/// A `BlockDevice` as the handshake's device.
+struct Blocks<'a, D>(&'a mut D);
+
+impl<D: BlockDevice> DmaDevice for Blocks<'_, D> {
+    fn geometry(&mut self) -> Result<Geometry, i64> {
+        let view = self.0.view();
+        Ok(Geometry { block_size: view.block_size, blocks: view.blocks })
+    }
+    fn read(&mut self, lba: u64, count: u32) -> i64 {
+        errno(self.0.read(lba, count))
+    }
+    fn write(&mut self, lba: u64, count: u32) -> i64 {
+        errno(self.0.write(lba, count))
+    }
+    fn flush(&mut self) -> i64 {
+        errno(self.0.flush())
+    }
+}
+
 pub struct Server {
-    /// The client has the window: it goes out once, and again after RESET.
-    shared: bool,
-    generation: u64,
+    handshake: Handshake,
 }
 
 impl Server {
@@ -98,13 +101,20 @@ impl Server {
 
     /// For run `run` of the program (`Service::start`, from 1).
     pub fn of_run(run: u64) -> Server {
-        // Service::generation(1): the run above, this run's one disk below.
-        Server { shared: false, generation: run << 32 | 1 }
+        Server { handshake: Handshake::of_run(run) }
     }
 
+    /// GENERATION's number from now on, for a server whose run's number comes from its owner (service::Owner).
+    pub fn set_generation(&mut self, generation: u64) {
+        self.handshake.set_generation(generation);
+    }
+    /// Whether the client holds this run's window (it has asked INFO since the run began or since its RESET).
+    pub fn holds_window(&self) -> bool {
+        self.handshake.holds_window()
+    }
     /// What GENERATION answers.
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.handshake.generation()
     }
 
     /// Serves one request of the given length, which may be longer than the array holds. Nothing in a request reaches
@@ -115,33 +125,15 @@ impl Server {
         request: &[u8; REQUEST_BYTES],
         length: usize,
     ) -> Reply {
-        match (length, request[0]) {
-            (1, INFO) => {
-                let view = disk.view();
-                let mut reply = Reply::status(0);
-                reply.bytes[8..12].copy_from_slice(&view.block_size.to_le_bytes());
-                reply.bytes[12..20].copy_from_slice(&view.blocks.to_le_bytes());
-                reply.length = 20;
-                reply.window = !self.shared;
-                self.shared = true;
-                reply
-            }
-            (1, GENERATION) => Reply::words(0, self.generation),
-            (9, RESET) => {
-                // Everything sent before this has been answered: the client starts again, and its INFO gets the window.
-                self.shared = false;
-                Reply::words(RESET_REPLY, u64::from_le_bytes(request[1..9].try_into().unwrap()))
-            }
-            _ if !self.shared => Reply::status(ESTALE),
-            (13, operation @ (READ | WRITE)) => {
-                let lba = u64::from_le_bytes(request[1..9].try_into().unwrap());
-                let count = u32::from_le_bytes(request[9..13].try_into().unwrap());
-                let result = if operation == READ { disk.read(lba, count) } else { disk.write(lba, count) };
-                Reply::status(errno(result))
-            }
-            (1, FLUSH) => Reply::status(errno(disk.flush())),
-            _ => Reply::status(EINVAL),
+        if length > REQUEST_BYTES {
+            return Reply::status(EINVAL);
         }
+        let answer = self.handshake.answer_dma(&mut Blocks(disk), &request[..length], crate::ufs::WINDOW_BYTES);
+        let mut reply = Reply::status(0);
+        reply.length = answer.bytes().len();
+        reply.bytes[..reply.length].copy_from_slice(answer.bytes());
+        reply.window = answer.window();
+        reply
     }
 
     /// Serves until the client goes away.

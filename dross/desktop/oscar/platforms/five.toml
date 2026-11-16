@@ -1,0 +1,48 @@
+# five: the HiFive Unmatched (FU740, Radeon HD 5450 "Cedar", Intel 600p), booted by U-Boot and OpenSBI
+# (rv64/build-graph.py --platform five; rv64/run-unmatched.py). What this platform adds to the one desktop graph
+# (desktop/tools/desktop_graph.py): only devices and their services. init starts pcid on the FU740's DesignWare host,
+# and pcid gives each driver its function, with MSIs through the host's receiver. five-vm.toml is the same graph on QEMU.
+# The board has no IOMMU: drivers get physical DMA, and each resets its device before enabling DMA (ARCHITECTURE.md).
+arch = "riscv64"
+# Made on its first connection, on its own disk: no private key goes over the network with the image.
+ssh-hostkey = "device:/disk/.ssh"
+# No firmware framebuffer: nothing runs Cedar's video BIOS. gpud brings the card up and serves the scanout.
+display = "scanout"
+
+# Cedar: gpud brings it up from reset (gpud_platform::cedar_bringup), serves the window server's scanout, and Mesa
+# r600 reaches it through libgpud_drm.so. It has no Vulkan driver.
+[gpu]
+driver = ["service gpud cedar @scanout=scanout @cursor=cursor @hdmiaudio=hdmi @resource/dma-physical=resource/dma-physical %stop-ms=5000 {serve}"]
+channel = "channel gpu-{client}"
+serve = "@gpu-{client}=client"
+client = "@gpu-{client}=gpu"
+launcher = "%gpu-backend=gles %LD_PRELOAD=/usr/lib/libgpud_drm.so %EGL_PLATFORM=surfaceless %LD_LIBRARY_PATH=/usr/lib:/lib"
+
+[base]
+channels = ["channel scanout", "channel cursor", "channel seat", "channel ethernet", "channel disk", "channel hdmiaudio", "channel audioadmin", "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready"]
+drivers = [
+    # powerd ends the session from the launcher's Restart and Shut Down and from a shell's reboot and poweroff, as on every
+    # platform; with no platform owner the kernel restarts or powers off (`@resource/system=system-reset`). init's bounded
+    # drain before it finishes the disks and stops the `%end-stop` services. A session end that doesn't finish in 60 s
+    # restarts anyway.
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl",
+    "require powerready 5000 7265616479",
+    # The Intel 600p in the M.2 slot, the one drive here whose owner has said it may be written.
+    # Its stop is a normal NVMe shutdown, which the drive may take up to its RTD3E for (nvmed allows 10 s): longer than
+    # init's 5 s default (results/five-phase3-20261115/board/run4/uart.log, "did not stop when asked").
+    "service nvmed @disk=block @resource/dma-physical=resource/dma-physical %writable=1 %stop-ms=15000 %end-stop=1",
+    # The ASMedia xHCI's keyboard and mouse.
+    "service usbd @seat=seat @resource/dma-physical=resource/dma-physical",
+    # Sound through the HDMI monitor: audiod drives Cedar's HDA function and asks gpud (@hdmi) for the encoder's audio,
+    # then registers `audio`, which programs reach through the views the launcher has the broker make.
+    "service audiod @hdmiaudio=hdmi @audioadmin=services @resource/dma-physical=resource/dma-physical",
+    # The FU740's GEM Ethernet.
+    "service rv-net @ethernet=ethernet @resource/gem=resource/gem @resource/gem-mgmt=resource/gem-mgmt @resource/gem-dma=resource/gem-dma @resource/gem-irq=resource/gem-irq %gem=$gem %gem-mgmt=$gem-mgmt %gem-pclk-hz=$gem-pclk-hz %gem-dma-coherent=$gem-dma-coherent %gem-irq=$gem-irq %mac=$mac",
+]
+# The scanout, and Cedar's hardware cursor: the pointer moves without a frame.
+session = "@scanout=scanout @cursor=cursor"
+rules = "audio:audio"
+broker = "@audioadmin=admin/audio"
+netd = "%dhcp=1"
+end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
+launcher = "@powermenu=power-menu"

@@ -1,0 +1,29 @@
+# five-vm: the HiFive Unmatched's graph (five.toml) on QEMU virt, riscv64, under TCG on an x86_64 host
+# (rv64/build-graph.py, rv64/run-graph.py). What this platform adds to the one desktop graph
+# (desktop/tools/desktop_graph.py): only devices and their services. QEMU's ECAM stands in for the FU740's DesignWare
+# host (pcid serves both), bochs-display for Cedar's scanout, its NVMe for the 600p and qemu-xhci for the ASMedia xHCI.
+arch = "riscv64"
+# Made on its first connection, on its own disk: no private key goes over the network with the image.
+ssh-hostkey = "device:/disk/.ssh"
+# No firmware framebuffer: the window server takes its surface from a display driver's scanout.
+display = "scanout"
+
+[base]
+channels = ["channel scanout", "channel seat", "channel ethernet", "channel disk", "channel sessiondone", "channel powersystem", "channel powermenu", "channel powerready"]
+drivers = [
+    # powerd ends the session from the launcher's Restart and Shut Down and from a shell's reboot and poweroff, as on every
+    # platform; with no platform owner the kernel restarts or powers off (`@resource/system=system-reset`). init's bounded
+    # drain before it finishes the disks and stops the `%end-stop` services. A session end that doesn't finish in 60 s
+    # restarts anyway.
+    "service powerd @resource/system=system-reset @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready @unix-power=power-menu/unix @initctl-power=system/initctl",
+    "require powerready 5000 7265616479",
+    "service vm-display @scanout=scanout",
+    "service nvmed @disk=block @resource/dma-physical=resource/dma-physical %writable=1 %end-stop=1",
+    "service usbd @seat=seat @resource/dma-physical=resource/dma-physical",
+]
+session = "@scanout=scanout"
+# Software rendering for Linux GL programs: QEMU gives programs no GPU.
+launcher = "@powermenu=power-menu %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe"
+# QEMU's user network answers DNS at 10.0.2.3.
+netd = "%dns-server=10.0.2.3"
+end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]

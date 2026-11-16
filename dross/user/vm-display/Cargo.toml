@@ -1,0 +1,15 @@
+[package]
+name = "vm-display"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "vm-display"
+test = false
+bench = false
+
+[dependencies]
+dross-rt = { path = "../rt", features = ["runtime"] }
+dross-abi = { path = "../../abi" }
+oscar-scanout = { path = "../scanout" }

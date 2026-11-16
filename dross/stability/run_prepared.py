@@ -126,7 +126,9 @@ def run_hardware(manifest_path, out, target):
     if target == 'enlight': profiles.add('enlight-boot-current')
     if target == 'indite': profiles.add('indite-installed')
     if target in ('indite', 'enlight', 'deck'): profiles.add(target+'-power-off')
-    if manifest['target'] != target or manifest['profile'] not in profiles or len(manifest['artifacts']) != expected_count:
+    # Five also boots a standalone acceptance image, which carries its programs: the kernel alone.
+    counts = {expected_count, 1} if target == 'five' and manifest['profile'] == 'five-boot' else {expected_count}
+    if manifest['target'] != target or manifest['profile'] not in profiles or len(manifest['artifacts']) not in counts:
         raise ValueError(f'{target} requires a supported profile and {expected_count} artifact(s)')
     if manifest['profile'] == 'five-desktop':
         import five_desktop
@@ -254,6 +256,10 @@ def stage_five(manifest, out):
     import five_run
     runner = five_run.load_runner()
     image = runner.read_payload(staged/'kernel.Image', 32*1024*1024, 'Image')
+    if not (staged/'desktop.bundle').exists():
+        runner.validate_layout(image, None)
+        runner.netboot.check_public(image, 'Image')
+        return
     bundle = runner.read_payload(staged/'desktop.bundle', runner.MAX_INITRD, 'initrd')
     runner.validate_bundle(bundle); runner.validate_layout(image, len(bundle))
     runner.netboot.check_public(image, 'Image'); runner.netboot.check_public(bundle, 'initrd')

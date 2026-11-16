@@ -48,7 +48,7 @@ drivers = [
     # into it, and then serves keyboards and mice. All three are services, so a new build replaces them on a running
     # system (DRIVER-RESTART.md).
     "service apple-usbd %service=apple-usbd-pd @hardware/apple-typec=pd @typec0=port0 @typec1=port1",
-    "service apple-usbd %service=apple-usbd-port1 @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq @resource/apple-usb-1-dma=resource/dma @hardware/apple-usb-1-phy=phy @typec1=typec @disk=block @ethernet=ethernet @seat=seat %port=1 %base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule %width=$display-width %height=$display-height",
+    "service apple-usbd %service=apple-usbd-port1 @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq @resource/apple-usb-1-dma=resource/dma @hardware/apple-usb-1-phy=phy @typec1=typec @disk=block @ethernet=ethernet @seat=seat %port=1 %end-stop=1 %base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule %width=$display-width %height=$display-height",
     "service apple-usbd %service=apple-usbd-port0 @resource/apple-usb-0-mmio=resource/mmio @resource/apple-usb-0-irq=resource/irq @resource/apple-usb-0-dma=resource/dma @hardware/apple-usb-0-phy=phy @typec0=typec @seat=seat %port=0 %idle=wait %base=$apple-usb-0-base %irq=$apple-usb-0-irq %device=$apple-usb-0-dma %granule=$apple-usb-0-granule %width=$display-width %height=$display-height",
     "service apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base %mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base %sram-size=$apple-smc-sram-size @smc=gpio @smcready=ready @smcpower=power @smcsystem=restart @smcevents=events %chip=$apple-smc-chip %board=$apple-smc-board @resource/apple-smc-spmi=spmi %spmi-base=$apple-smc-spmi-base %spmi-size=$apple-smc-spmi-size",
     "require smcready 5000 7265616479",
@@ -213,7 +213,7 @@ late = ["service apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple
 tailscale-state = "/system/tailscale"
 channels = ["channel sysdisk", "channel sysfiles"]
 drivers = [
-    "service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @resource/apple-ans-irq=irq %irq=$apple-ans-irq @resource/apple-ans-mailbox-irq=mailbox-irq %mailbox-irq=$apple-ans-mailbox-irq @sysdisk=block %partition=25F00017-230B-4A7B-8726-AF814DDFAA01 %writable=1",
+    "service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @resource/apple-ans-irq=irq %irq=$apple-ans-irq @resource/apple-ans-mailbox-irq=mailbox-irq %mailbox-irq=$apple-ans-mailbox-irq @sysdisk=block %partition=25F00017-230B-4A7B-8726-AF814DDFAA01 %writable=1 %end-stop=1",
 ]
 
 # OS updates: apple-ans also serves the FAT boot partition (DROSSBOOT) to boot-update, which holds the boot image

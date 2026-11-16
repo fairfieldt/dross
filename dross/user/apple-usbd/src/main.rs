@@ -132,7 +132,7 @@ impl usbd::driver::Cable for Port {
     fn stop_requested(&mut self) -> bool { self.service.stop_requested() }
     fn stopped(&mut self, domain: Handle, next: u64, disk: Option<usbd::driver::DiskHandover>) {
         let disk = disk.map(|d| (d.window, handoff::Disk { iova: d.iova, len: d.len as u64, generation: d.generation,
-            shared: d.shared, identity: d.identity }));
+            shared: dross_rt::protocol::block::handoff_held(&d.state), identity: d.identity }));
         self.hand_over(Some((domain, next)), disk);
     }
 }
@@ -257,13 +257,16 @@ fn main(boot: Handle) -> i32 {
             let kept = match handed_disk {
                 Some((window, d)) => match DmaBuffer::adopt(window, space.domain(), d.iova, d.len as usize) {
                     Ok(window) => usbd::driver::DiskStart::Kept(usbd::driver::KeptDisk { window, generation: d.generation,
-                        shared: d.shared, identity: d.identity }),
+                        state: dross_rt::protocol::block::handoff_state_of(d.shared), identity: d.identity }),
                     Err(e) => {
                         println!("apple-usbd: the disk window from the run before could not be mapped: {e:?}");
                         usbd::driver::DiskStart::Replaced
                     }
                 },
-                None if disk_unknown => usbd::driver::DiskStart::Replaced,
+                // Only a first start knows no client holds a window: any later run without one handed over may have a
+                // client that still maps an earlier run's (one before a run that never had a disk, say), so it is served
+                // only after its INFO. A `Fresh` start would serve its queued writes from new memory.
+                None if disk_unknown || !first => usbd::driver::DiskStart::Replaced,
                 None => usbd::driver::DiskStart::Fresh,
             };
             let run = port.service.generation(0);

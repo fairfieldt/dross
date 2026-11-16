@@ -914,6 +914,9 @@ fn request_present(present: Option<Handle>, request: &crate::present::Request) {
 
 pub struct Display {
     present: Option<Handle>,
+    /// A display driver's scanout surface, where there is no firmware display (five's gpud, a VM's display): drawn into
+    /// directly, and shown with the scanout channel's PRESENT after each frame.
+    scanout: Option<crate::scanout::Scanout>,
     notify: Handle,
     frames: HeldFrames,
     offset: u64,
@@ -974,6 +977,7 @@ impl Display {
             }
         }
         dross_rt::io::device_fence();
+        self.show();
         if self.present.is_some() {
             let damage: Vec<_> = damage
                 .iter()
@@ -1012,6 +1016,13 @@ impl Display {
     pub fn flipper(&self) -> Flipper {
         Flipper { present: self.present, notify: self.notify }
     }
+    /// A scanout surface's frame is done: the driver shows it.
+    fn show(&mut self) {
+        if let Some(scanout) = self.scanout.as_mut()
+            && let Err(error) = scanout.present_ready() {
+            dross_rt::println!("windowd: scanout present failed: {error:?}");
+        }
+    }
     fn submit(&self, ranges: Vec<crate::present::Range>) {
         if !ranges.is_empty() {
             self.request(&crate::present::Request::Present(ranges));
@@ -1035,6 +1046,7 @@ impl Display {
             }
         }
         dross_rt::io::device_fence();
+        self.show();
         if self.present.is_some() {
             let ranges = crate::present::damage_ranges(
                 &[Rect::new(0, 0, self.width, self.height)],
@@ -1102,18 +1114,33 @@ fn run_common(
     logical: Option<(u32, u32)>,
     mut render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
 ) -> i32 {
-    let width: u32 = b
-        .value_u64("width")
+    // No firmware display: the display driver's scanout surface is the display, at its own geometry.
+    let mut scanout = match (b.handle("display"), b.handle("scanout")) {
+        // Five's gpud brings Cedar up from reset before it answers (several seconds on the board).
+        (None, Some(channel)) => match crate::scanout::Scanout::acquire_within(channel, 30_000) {
+            Ok(scanout) => Some(scanout),
+            Err(error) => {
+                dross_rt::println!("windowd: no display, and the scanout refused: {error:?}");
+                return 1;
+            }
+        },
+        _ => None,
+    };
+    let (scanout_width, scanout_height, scanout_stride) = match &scanout {
+        Some(s) => (s.dimensions().0 as u64, s.dimensions().1 as u64, s.shared_memory().2 as u64),
+        None => (0, 0, 0),
+    };
+    let geometry = |key: &str, from_scanout: u64| if scanout.is_some() { Some(from_scanout) } else { b.value_u64(key) };
+    let width: u32 = geometry("width", scanout_width)
         .expect("display width")
         .try_into()
         .expect("width");
-    let height: u32 = b
-        .value_u64("height")
+    let height: u32 = geometry("height", scanout_height)
         .expect("display height")
         .try_into()
         .expect("height");
-    let stride = b.value_u64("stride").expect("display stride");
-    let format = match b.value("format").expect("display format") {
+    let stride = geometry("stride", scanout_stride).expect("display stride");
+    let format = match if scanout.is_some() { "bgr" } else { b.value("format").expect("display format") } {
         "rgb" => bootinfo::PixelFormat::Rgb,
         "bgr" => bootinfo::PixelFormat::Bgr,
         "x2r10g10b10" => bootinfo::PixelFormat::Bgr10,
@@ -1157,9 +1184,11 @@ fn run_common(
     if let Some(layouts) = b.value("layout") {
         server.set_layouts(layouts);
     }
-    let framebuffer = b.handle("display").expect("exclusive display memory");
-    let len = sys::mem_size(framebuffer).expect("framebuffer size");
-    let offset = b.value_u64("offset").unwrap_or(0);
+    let (len, offset) = match &scanout {
+        Some(s) => (s.shared_memory().1, 0),
+        None => (sys::mem_size(b.handle("display").expect("exclusive display memory")).expect("framebuffer size"),
+                 b.value_u64("offset").unwrap_or(0)),
+    };
     let Some(required) = stride
         .checked_mul(height as u64)
         .and_then(|n| n.checked_mul(4))
@@ -1170,21 +1199,25 @@ fn run_common(
     if stride < width as u64 || required > len || !offset.is_multiple_of(4) {
         return 1;
     }
-    let at = sys::vm_map(
-        framebuffer,
-        0,
-        len,
-        0,
-        dross_abi::vm::READ | dross_abi::vm::WRITE,
-    )
-    .expect("map framebuffer");
+    let at = match &scanout {
+        Some(s) => s.shared_memory().0 as u64,
+        None => sys::vm_map(
+            b.handle("display").unwrap(),
+            0,
+            len,
+            0,
+            dross_abi::vm::READ | dross_abi::vm::WRITE,
+        )
+        .expect("map framebuffer"),
+    };
     dross_rt::println!(
         "windowd: display {width}x{height} stride {stride} px, offset {offset}, {} at {at:#x}, {len} bytes",
-        b.value("format").unwrap_or("?")
+        if scanout.is_some() { "scanout" } else { b.value("format").unwrap_or("?") }
     );
     let notify = sys::notify_create().expect("seat notification");
     let mut display = Display {
         present: b.handle("present"),
+        scanout: scanout.take(),
         notify,
         frames: HeldFrames::default(),
         offset,
@@ -1870,6 +1903,7 @@ mod seat_tests {
             notify: Handle(0),
             frames: HeldFrames::default(),
             present: None,
+            scanout: None,
             offset: 0,
             bytes: (pixels.len() * 4) as u64,
             at: pixels.as_mut_ptr(),
@@ -1898,7 +1932,7 @@ mod seat_tests {
     fn ten_bit_scanout_preserves_channel_order_and_stride_padding() {
         let mut pixels = [0xdead_beef; 4];
         let mut display = Display {
-            notify: Handle(0), frames: HeldFrames::default(), present: None,
+            notify: Handle(0), frames: HeldFrames::default(), present: None, scanout: None,
             offset: 0, bytes: 16, at: pixels.as_mut_ptr(), stride: 4,
             format: bootinfo::PixelFormat::Bgr10, width: 3, height: 1, scale: 1,
         };

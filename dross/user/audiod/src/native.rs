@@ -12,7 +12,10 @@ fn address(m:&Mmio,offset:usize,value:u64){m.write32(offset,value as u32);m.writ
 pub struct Controller {
     mmio:Mmio,dma:DmaSpace,rings:Option<DmaBuffer>,transport:corb::Corb,
     gcap:u16,codecs:u16,deadline:u64,stopped:bool,pcm:Option<Pcm>,stream_running:bool,prepared:Option<Prepared>,
+    ring:Option<Ring>,
 }
+/// A continuous output (`start_ring`): `bytes` of samples the controller plays round and round.
+struct Ring{codec:u8,pin:u8,converter:u8,stream:usize,bytes:u32,samples:DmaBuffer,_bdl:DmaBuffer}
 struct Pcm{bdl:DmaBuffer,samples:DmaBuffer}
 #[derive(Clone,Copy)]
 struct Prepared{codec:u8,pin:u8,converter:u8,stream:usize,frames:u32,layout:crate::pcm::Layout}
@@ -31,7 +34,7 @@ impl Controller {
     /// explicit coherent DMA authority stay valid until stop completes. No
     /// IOMMU failure is allowed to fall back to this platform mode.
     pub unsafe fn new(mmio:Mmio,dma:DmaSpace)->Self {
-        Self{mmio,dma,rings:None,transport:corb::Corb::default(),gcap:0,codecs:0,deadline:0,stopped:false,pcm:None,stream_running:false,prepared:None}
+        Self{mmio,dma,rings:None,transport:corb::Corb::default(),gcap:0,codecs:0,deadline:0,stopped:false,pcm:None,stream_running:false,prepared:None,ring:None}
     }
     /// The callback enables only this function's trusted bus mastering after
     /// the command buffers and controller addresses have been initialized.
@@ -96,6 +99,29 @@ impl Controller {
             if sys::clock()>=end{return Err(Error::TimedOut);}sys::yield_now();
         }
     }
+    /// Powers and connects `route` for 48 kHz stereo S16 on stream tag 1, and enables its pin.
+    fn route_output(&mut self,codec:u8,group:&hdmi::Group,route:&hdmi::Route)->sys::Result<()> {
+        self.power_on(codec,group.node)?;
+        for (i,&node) in route.path.iter().enumerate(){
+            let widget=group.widgets.iter().find(|w|w.node==node).ok_or(Error::InvalidArgs)?;
+            if widget.caps&(1<<10)!=0{self.power_on(codec,node)?;}
+            if let Some(next)=route.path.get(i+1){
+                let index=widget.connections.iter().position(|n|n==next).ok_or(Error::InvalidArgs)?;
+                if matches!(widget.kind(),3|4){self.verb(codec,node,0x701,index as u16)?;}
+            }
+        }
+        self.verb(codec,route.converter,0x200,crate::pcm::FORMAT)?;
+        self.verb(codec,route.converter,0x706,0x10)?;
+        let digital=self.verb(codec,route.converter,0xf0d,0)?;
+        self.verb(codec,route.converter,0x70d,((digital&0xdf)|1)as u16)?;
+        if self.verb(codec,0,0xf00,0)?>>16==0x1002 {
+            // Cedar's pre-rev3 ATI codec uses paired HDMI slot mapping.
+            // Enable only stream channels0/1, allocation0(stereo), no downmix.
+            for(verb,value)in[(0x771,0),(0x772,0),(0x777,1),(0x778,0),(0x779,0),(0x77a,0)]{self.verb(codec,route.pin,verb,value)?;}
+        }
+        self.verb(codec,route.pin,0x707,0x40)?;
+        Ok(())
+    }
     fn stop_output(&mut self,stream:usize)->sys::Result<()> {
         write8(&self.mmio,stream,self.mmio.read8(stream)&!2);
         wait(sys::after_ms(100),||self.mmio.read8(stream)&2==0)?;
@@ -130,25 +156,7 @@ impl Controller {
                 let at=i*16;pcm.bdl.write32(at,d.address as u32);pcm.bdl.write32(at+4,(d.address>>32)as u32);
                 pcm.bdl.write32(at+8,d.bytes);pcm.bdl.write32(at+12,d.interrupt as u32);
             }
-            self.power_on(codec,group.node)?;
-            for (i,&node) in route.path.iter().enumerate(){
-                let widget=group.widgets.iter().find(|w|w.node==node).ok_or(Error::InvalidArgs)?;
-                if widget.caps&(1<<10)!=0{self.power_on(codec,node)?;}
-                if let Some(next)=route.path.get(i+1){
-                    let index=widget.connections.iter().position(|n|n==next).ok_or(Error::InvalidArgs)?;
-                    if matches!(widget.kind(),3|4){self.verb(codec,node,0x701,index as u16)?;}
-                }
-            }
-            self.verb(codec,route.converter,0x200,crate::pcm::FORMAT)?;
-            self.verb(codec,route.converter,0x706,0x10)?;
-            let digital=self.verb(codec,route.converter,0xf0d,0)?;
-            self.verb(codec,route.converter,0x70d,((digital&0xdf)|1)as u16)?;
-            if self.verb(codec,0,0xf00,0)?>>16==0x1002 {
-                // Cedar's pre-rev3 ATI codec uses paired HDMI slot mapping.
-                // Enable only stream channels0/1, allocation0(stereo), no downmix.
-                for(verb,value)in[(0x771,0),(0x772,0),(0x777,1),(0x778,0),(0x779,0),(0x77a,0)]{self.verb(codec,route.pin,verb,value)?;}
-            }
-            self.verb(codec,route.pin,0x707,0x40)?;
+            self.route_output(codec,group,route)?;
             let pcm=self.pcm.as_ref().unwrap();
             write8(&self.mmio,stream,1);wait(sys::after_ms(100).min(deadline),||self.mmio.read8(stream)&1!=0)?;
             write8(&self.mmio,stream,0);wait(sys::after_ms(100).min(deadline),||self.mmio.read8(stream)&1==0)?;
@@ -209,6 +217,68 @@ impl Controller {
         }else{Err(Error::NoResources)};
         stopped?;codec_stopped
     }
+    /// Starts a continuous output on `route`: `periods` buffers of `period_bytes` each (48 kHz S16 LE stereo), played
+    /// round and round from silence until `stop_ring`. The caller keeps ahead of `ring_position` with `ring_write`.
+    /// No interrupt: the caller polls.
+    /// # Safety
+    /// As `prepare_pcm`: the matching Radeon HDMI AFMT is programmed for `sink` and stays so until `stop_ring`.
+    pub unsafe fn start_ring(&mut self,codec:u8,group:&hdmi::Group,route:&hdmi::Route,sink:&hdmi::Sink,periods:u32,period_bytes:u32)->sys::Result<()>{
+        if self.stopped || self.transport.failed() || self.stream_running || self.prepared.is_some() || self.ring.is_some(){return Err(Error::Busy);}
+        if codec>=15 || self.codecs&(1<<codec)==0 || self.gcap>>12&15==0 || !sink.pcm48_stereo16 || !group.pcm_routes().contains(route)
+            || !(2..=256).contains(&periods) || period_bytes==0 || period_bytes%128!=0{return Err(Error::InvalidArgs);}
+        let bytes=periods.checked_mul(period_bytes).ok_or(Error::InvalidArgs)?;
+        self.deadline=sys::after_ms(2000);
+        let stream=0x80+(self.gcap>>8&15)as usize*0x20;
+        let result=(||{
+            self.stop_output(stream)?;
+            let bdl=self.dma.alloc(4096.max(periods as usize*16))?;
+            let samples=self.dma.alloc(bytes as usize)?;
+            if self.gcap&1==0 && (samples.iova+samples.len as u64>1<<32 || bdl.iova+bdl.len as u64>1<<32){return Err(Error::WrongType);}
+            samples.slice().fill(0);
+            for i in 0..periods as usize{
+                let address=samples.iova+(i*period_bytes as usize)as u64;
+                bdl.write32(i*16,address as u32);bdl.write32(i*16+4,(address>>32)as u32);bdl.write32(i*16+8,period_bytes);bdl.write32(i*16+12,0);
+            }
+            self.route_output(codec,group,route)?;
+            write8(&self.mmio,stream,1);wait(sys::after_ms(100),||self.mmio.read8(stream)&1!=0)?;
+            write8(&self.mmio,stream,0);wait(sys::after_ms(100),||self.mmio.read8(stream)&1==0)?;
+            self.mmio.write32(stream+8,bytes);write16(&self.mmio,stream+12,(periods-1)as u16);write16(&self.mmio,stream+18,crate::pcm::FORMAT);
+            address(&self.mmio,stream+24,bdl.iova);write8(&self.mmio,stream+2,0x10);write8(&self.mmio,stream+3,0x1c);
+            dross_rt::io::dma_release();
+            self.stream_running=true;write8(&self.mmio,stream,2);
+            self.ring=Some(Ring{codec,pin:route.pin,converter:route.converter,stream,bytes,samples,_bdl:bdl});
+            Ok(())
+        })();
+        if result.is_err(){self.stream_running=false;let _=self.finish_output(stream,codec,route.pin,route.converter);}
+        result
+    }
+    /// The ring's size in bytes.
+    pub fn ring_bytes(&self)->u32{self.ring.as_ref().map_or(0,|r|r.bytes)}
+    /// Where the controller is reading in the ring (its link position), or an error once the stream has failed (FIFO
+    /// or descriptor error), after which the caller stops it.
+    pub fn ring_position(&self)->sys::Result<u32>{
+        let ring=self.ring.as_ref().ok_or(Error::NotFound)?;
+        let status=self.mmio.read8(ring.stream+3);let position=self.mmio.read32(ring.stream+4);
+        if status&0x18!=0 || position>ring.bytes || self.mmio.read8(ring.stream)&2==0{return Err(Error::NoResources);}
+        Ok(position%ring.bytes)
+    }
+    /// Copies `data` into the ring at byte `at`, wrapping at its end.
+    pub fn ring_write(&mut self,at:u32,data:&[u8]){
+        let Some(ring)=self.ring.as_ref() else{return};
+        let samples=ring.samples.slice();let len=ring.bytes as usize;let mut at=at as usize%len;
+        for chunk in data.chunks(len){
+            let first=chunk.len().min(len-at);
+            samples[at..at+first].copy_from_slice(&chunk[..first]);samples[..chunk.len()-first].copy_from_slice(&chunk[first..]);
+            at=(at+chunk.len())%len;
+        }
+        dross_rt::io::dma_release();
+    }
+    /// Stops the continuous output and its pin. The buffers go with `stop`.
+    pub fn stop_ring(&mut self)->sys::Result<()>{
+        let Some(ring)=self.ring.take() else{return Ok(())};
+        // Its buffers stay pinned until `stop` reclaims the DMA space with everything else.
+        self.finish_output(ring.stream,ring.codec,ring.pin,ring.converter)
+    }
     fn streams(&self)->usize {((self.gcap>>8&15)+(self.gcap>>12&15)+(self.gcap>>3&31))as usize}
     fn stop_engines(&self)->sys::Result<()> {
         self.mmio.write32(0x20,0);
@@ -231,7 +301,7 @@ impl Controller {
         let disabled=disable();
         reset?;disabled?;
         self.mmio.write32(0x70,0);self.mmio.write32(0x74,0); // position DMA disabled.
-        self.rings.take();self.pcm.take();self.prepared=None;self.stream_running=false;
+        self.rings.take();self.pcm.take();self.ring.take();self.prepared=None;self.stream_running=false;
         unsafe{self.dma.reclaim_physical_quiescent()?;}
         self.stopped=true;Ok(())
     }

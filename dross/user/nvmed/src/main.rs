@@ -197,7 +197,12 @@ fn run(boot: &Bootstrap) -> (i32, String) {
     }
     // SAFETY: only when shown quiescent. Otherwise the kernel holds this memory until reboot, which is the safe failure.
     let reclaimed = stopped.quiescent && unsafe { reclaim(&mut space, [&control, &window]) };
-    let line = format!("stopped clean={} quiescent={} reclaimed={}", stopped.clean as u8, stopped.quiescent as u8, reclaimed as u8);
+    let shutdown = match controller.shutdown_took_ms {
+        Some((ms, true)) => format!(" shutdown={ms}ms"),
+        Some((ms, false)) => format!(" shutdown=unfinished after {ms}ms"),
+        None => String::new(),
+    };
+    let line = format!("stopped clean={} quiescent={} reclaimed={}{shutdown}", stopped.clean as u8, stopped.quiescent as u8, reclaimed as u8);
     if let Err(error) = started {
         return (1, format!("{error:?}; {line}"));
     }
@@ -210,7 +215,7 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
     let mut view = View { writable, range: None, last_error: None, slow: None };
     // SAFETY: the window stays mapped until `reclaim`, after this returns; the controller writes it only during a request.
     let bytes = unsafe { core::slice::from_raw_parts_mut(window.ptr as *mut u8, window.len) };
-    let mut server = Server::new(Window { memory: window.mem, bytes }, run, false);
+    let mut server = Server::new(Window { memory: window.mem, bytes }, run);
     // After a crash: ESTALE unasked, for a client waiting on an answer the dead run never sent.
     if server.announce(block).is_err() {
         return;

@@ -42,6 +42,40 @@ marker on firmware without shutdown support. A timeout, panic, missing marker,
 or failed-halt marker fails the run. Logs default to `target/rv64-qemu.log`;
 use `--log PATH` to retain each run separately.
 
+## Five on the one desktop graph
+
+Five is moving from rv-desktop, which builds its graph in code, to `user/init` with the lines
+`desktop/tools/desktop_graph.py` makes from `desktop/oscar/platforms/five.toml` (ARCHITECTURE.md, Phase 3). init
+starts pcid on the board's PCIe host as the kernel describes it: the FU740's DesignWare host with its MSI receiver
+(`pcid::fu740`), or QEMU virt's ECAM. pcid gives each driver its function. The drivers are `service` lines: gpud brings
+Cedar up itself (`gpud_platform::cedar_bringup`) and serves the window server's scanout, beside nvmed, usbd and rv-net.
+`five-vm.toml` is the same graph on QEMU virt, with bochs-display (`user/vm-display`) in Cedar's place.
+
+Build and boot five-vm on an x86_64 host (TCG; never on the Mac), from `dross/` with MESA and QUAKE_DATA as for the
+desktop:
+
+```sh
+python3 rv64/build-graph.py --platform five-vm --out OUT --source-sha "$(git rev-parse HEAD)"
+python3 rv64/run-graph.py OUT --log OUT/boot.log --screenshot OUT/screen.ppm
+```
+
+`run-graph.py --step restart:NAME`, `--step kill:NAME` and `--step files:NAME` type `initctl restart`, `initctl kill`
+and a file write into the terminal, through QEMU's USB keyboard, and require init's next start of the service and the
+step's own line on the console. The driver restart check:
+
+```sh
+python3 rv64/run-graph.py OUT --log OUT/drivers.log --step restart:nvmed --step files:a --step kill:nvmed \
+  --step files:b --step restart:usbd --step kill:usbd --step restart:vm-display --step kill:vm-display --step files:c
+```
+
+The restart loop is the regression check for the trap fix (`kernel/src/arch/riscv64/trap.S`, a trap returning to the
+kernel keeps this CPU's `tp`): before it, 3 of 4 five-vm boots stopped with `kernel stack pointer above its stack`.
+Give it ten rounds of `--step restart:nvmed --step kill:nvmed` and a final `--step files:loop`.
+
+`--platform five` builds the board's image (gpud on the dross toolchain, libgpud_drm.so in the root). Five's data disk
+is its 600p, prepared once by `make-desktop-fs.py`. Boot it with the five-boot profile and options
+`{"graph": true, "live": true, "expect": "launcher: started oscar-term"}` (stability/RUN-MANIFEST.md).
+
 ## What the suite checks
 
 - Kernel heap expansion beyond 64 MiB and physical backing reclamation.
