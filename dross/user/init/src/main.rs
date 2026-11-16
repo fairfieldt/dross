@@ -736,9 +736,6 @@ fn checked_exit(system: Handle, status: u64) -> ! {
     if let Some((action, channel)) = platform {
         platform_power(system, action, channel);
     }
-    // The kernel's own end, with no platform owner (five, the VMs): the disks finish here too, so the %end-stop
-    // services (a disk controller's shutdown) stop before it, as before a platform reset.
-    finish_disks("before the kernel's end");
     if KERNEL_POWER_OFF.load(core::sync::atomic::Ordering::Relaxed) {
         println!("power: the kernel powers the machine off");
         sys::system_power_off(system);
@@ -748,8 +745,8 @@ fn checked_exit(system: Handle, status: u64) -> ! {
 /// Finish the disks, then restart with `reason`. Returns only if that failed; the usual end follows, as Linux
 /// restarts as usual when the reboot mode can't be set.
 fn restart_for(system: Handle, reason: u64) {
-    if !finish_disks(&alloc::format!("before the restart with reason {reason}")) {
-        println!("restart: disks did not finish; no restart with reason {reason}");
+    if let Err(e) = sys::system_prepare_exit(system) {
+        println!("restart: disks did not finish ({e:?}); no restart with reason {reason}");
         return;
     }
     println!("restart: reason {reason}");
