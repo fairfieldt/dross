@@ -1189,14 +1189,11 @@ unsigned oscar_vulkan_release_device (void *handle)
 		}
 	}
 	free (slots);
-	/* A lost device is kept, not destroyed: destroying it closes its file, and native-agx can't confirm that a file
-	 * whose GPU owner is gone has retired its work, so it parks the closing thread for good (FILE_CUSTODY_RETAINED,
-	 * toolchain/native-agx/src/ffi.rs). Its objects and their mappings are released above; what stays is the driver's
-	 * own device state. */
+	/* A lost device too: native-agx completes the close of a lost device's file once its realm has retired under a
+	 * restarted owner (arch/p1-gpu-lost-close). */
+	extra.vkDestroyDevice (device, NULL);
 	if (lost)
-		printf ("oscar-quake: kept the lost GPU device; its objects are released\n");
-	else
-		extra.vkDestroyDevice (device, NULL);
+		printf ("oscar-quake: destroyed the lost GPU device\n");
 	__atomic_store_n (&device_lost, 0, __ATOMIC_RELEASE);
 	return (unsigned)count;
 }
