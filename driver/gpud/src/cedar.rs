@@ -685,6 +685,88 @@ fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_
 
 /// Point CRTC0 at a surface and wait for the vblank that latches it. Each flip
 /// is one register write; the wait sleeps, within two frames at any mode here.
+/// Cedar's registers for the ATOM and AFMT code, in dwords within the register BAR.
+struct AtomRegisters(u64);
+
+impl gpud_platform::atom::execute::Hardware for AtomRegisters {
+    fn read(&mut self, register: u32) -> gpud_platform::Result<u32> {
+        if register as u64 * 4 >= gpud_platform::cedar::REGISTER_BYTES {
+            return Err(gpud_platform::Error::Invalid(format!("register {register:#x}")));
+        }
+        dross_rt::io::device_fence();
+        // SAFETY: within the register BAR's mapping, which lives as long as the process.
+        let value = unsafe { ((self.0 + register as u64 * 4) as *const u32).read_volatile() };
+        dross_rt::io::device_fence();
+        Ok(value)
+    }
+    fn write(&mut self, register: u32, value: u32) -> gpud_platform::Result<()> {
+        if register as u64 * 4 >= gpud_platform::cedar::REGISTER_BYTES {
+            return Err(gpud_platform::Error::Invalid(format!("register {register:#x}")));
+        }
+        dross_rt::io::device_fence();
+        // SAFETY: as above.
+        unsafe { ((self.0 + register as u64 * 4) as *mut u32).write_volatile(value) };
+        dross_rt::io::device_fence();
+        Ok(())
+    }
+    fn now_ns(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn delay_us(&mut self, us: u32) -> gpud_platform::Result<()> {
+        std::thread::sleep(std::time::Duration::from_micros(us as u64));
+        Ok(())
+    }
+}
+
+/// Answers audiod's START and STOP (audiod::afmt) on `channel` for as long as it is open. The encoder's audio, once on,
+/// stays on across audiod's runs: a later run's START finds it so. Register work holds the engine's lock, so it never
+/// meets a flip or the engine's own register use.
+fn serve_hdmi(device: Arc<Device>, channel: Handle, mmio: u64, mut audio: Option<gpud_platform::atom::audio::HdmiAudio>) {
+    use audiod::afmt;
+    let mut request = [0u8; 8];
+    loop {
+        let n = match sys::channel_read(channel, &mut request, &mut [], dross_rt::FOREVER) {
+            Ok((n, _)) => n,
+            Err(dross_abi::Error::ShouldWait | dross_abi::Error::TimedOut) => continue,
+            Err(_) => return,
+        };
+        let mut reply = Vec::with_capacity(4 + afmt::CTA_BYTES);
+        let status = match (n, request[0], audio.as_mut()) {
+            (1, _, None) => afmt::ENODEV,
+            (1, afmt::START, Some(audio)) => {
+                let _engine = device.engine.lock().unwrap();
+                let started = if audio.active() { Ok(()) } else { audio.start(&mut AtomRegisters(mmio)) };
+                match started {
+                    Ok(()) => {
+                        eprintln!("[cedar] HDMI audio on (DIG {}, {} kHz)", audio.dig(), audio.clock_khz());
+                        reply.extend_from_slice(&0i32.to_le_bytes());
+                        reply.extend_from_slice(&audio.cta());
+                        let _ = sys::channel_write(channel, &reply, &[]);
+                        continue;
+                    }
+                    Err(error) => {
+                        eprintln!("[cedar] HDMI audio did not start: {error}");
+                        afmt::EIO
+                    }
+                }
+            }
+            (1, afmt::STOP, Some(audio)) => {
+                let _engine = device.engine.lock().unwrap();
+                match audio.stop(&mut AtomRegisters(mmio)) {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("[cedar] HDMI audio did not stop: {error}");
+                        afmt::EIO
+                    }
+                }
+            }
+            _ => -22,
+        };
+        reply.extend_from_slice(&status.to_le_bytes());
+        let _ = sys::channel_write(channel, &reply, &[]);
+    }
+}
+
 fn flip(device: &Device, address: u64) -> i32 {
     let start = Instant::now();
     device.engine.lock().unwrap().flip_start(address);
@@ -720,7 +802,7 @@ pub fn run() -> Result<()> {
     let pcid = boot.handle("pci").is_some();
     #[cfg(not(target_os = "dross"))]
     let pcid = false;
-    let grant = if pcid {
+    let mut grant = if pcid {
         #[cfg(target_os = "dross")]
         { crate::cedar_pcid::bring_up(&boot)? }
         #[cfg(not(target_os = "dross"))]
@@ -734,6 +816,7 @@ pub fn run() -> Result<()> {
             staging_bytes: value("staging-bytes")?, width: value("width")? as u32, height: value("height")? as u32,
             pitch: (value("width")? as u32 + 63) & !63, sclk_khz: value("sclk-khz")? as u32,
             scanout_token: value("scanout-token")?,
+            audio: None,
         }
     };
     let mmio = grant.mmio;
@@ -903,6 +986,12 @@ pub fn run() -> Result<()> {
         let device = device.clone();
         let pitch = grant.pitch;
         std::thread::spawn(move || serve_scanout(device, scanout, staging, staging_gpu, staging_bytes, scanout_gpu, width, height, pitch));
+    }
+    // HDMI audio's display side for audiod (audiod::afmt): the encoder's audio packets for the attached sink.
+    if let Some(channel) = boot.handle("hdmi") {
+        let device = device.clone();
+        let audio = grant.audio.take();
+        std::thread::spawn(move || serve_hdmi(device, channel, mmio, audio));
     }
     // init's stop request (a `service` line): the engine stops as for the display supervisor's Stop, and the run ends.
     // The next run brings the card up again from what this one left.

@@ -241,7 +241,7 @@ provides = ["gpu", "vulkan", "network", "files", "linux"]
 ship-exception = "rv-desktop builds its graph in code and starts the launcher itself; it moves to the one desktop graph (desktop/tools/desktop_graph.py)."
 arch = "riscv64"
 builder = "rv64/build-desktop.py"
-provides = ["gpu", "gl", "network", "files", "linux"]
+provides = ["gpu", "gl", "network", "files", "linux", "audio"]
 
 [platforms.aarch64]
 arch = "aarch64"

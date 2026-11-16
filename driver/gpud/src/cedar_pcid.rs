@@ -28,6 +28,8 @@ pub struct Grant {
     pub pitch: u32,
     pub sclk_khz: u32,
     pub scanout_token: u64,
+    /// The HDMI sink's audio, if it takes 48 kHz stereo PCM: started for audiod over `@hdmi` (audiod::afmt).
+    pub audio: Option<gpud_platform::atom::audio::HdmiAudio>,
 }
 
 #[cfg(target_os = "dross")]
@@ -118,6 +120,7 @@ pub fn bring_up(boot: &Bootstrap) -> Result<Grant> {
         scanout_offset: SCANOUT_OFFSET, scanout_bytes: lit.surface_bytes, staging_bytes: lit.surface_bytes,
         width: lit.mode.width as u32, height: lit.mode.height as u32, pitch: lit.pitch, sclk_khz,
         scanout_token: u64::from_le_bytes(token),
+        audio: lit.audio,
     })
 }
 

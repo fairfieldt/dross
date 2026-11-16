@@ -16,6 +16,11 @@ fn main(boot: Handle) -> i32 {
 }
 fn run(boot: Handle) -> sys::Result<()> {
     let b = Bootstrap::read(boot)?;
+    // An HDMI encoder's audio, with the display driver's side on `@hdmi`: Cedar's on five.
+    #[cfg(target_arch = "riscv64")]
+    if b.handle("hdmi").is_some() {
+        return audiod::cedar::run(&b);
+    }
     let service = b.handle("service").ok_or(Error::BadHandle)?;
     let pci = Pci::with_timeout(b.handle("pci").ok_or(Error::BadHandle)?, 1000);
     let mut hda = audiod::hda::Hda::open(&pci)?;

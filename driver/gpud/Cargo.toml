@@ -16,6 +16,7 @@ cedar-engine = {path="../cedar"}
 oscar-desktop = {path="../../dross/desktop/core"}
 oscar-desktop-native = {path="../../dross/desktop/native"}
 oscar-scanout = {path="../../dross/user/scanout"}
+audiod = {path="../../dross/user/audiod"}
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }
