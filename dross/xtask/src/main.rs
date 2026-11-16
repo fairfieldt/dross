@@ -457,7 +457,10 @@ const MIB: f64 = (1 << 20) as f64;
 /// The x86 QEMU desktop: the one graph on platforms/x86-vm.toml's devices, software only.
 fn x86_vm(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let (out, source) = (b.o.out.display().to_string(), b.o.source.clone());
-    b.run("python3", &["desktop/tools/build-x86-vm.py", "--out", &out, "--source-sha", &source], &[])?;
+    let mut args = vec!["desktop/tools/build-x86-vm.py".to_string(), "--out".into(), out, "--source-sha".into(), source];
+    args.extend(browser_args(b, "x86_64")?);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    b.run("python3", &args, &[])?;
     Ok((json!(null), ["DROSS.EFI", "data.img", "init.conf", "manifest.json"].iter().map(|n| b.o.out.join(n)).collect()))
 }
 

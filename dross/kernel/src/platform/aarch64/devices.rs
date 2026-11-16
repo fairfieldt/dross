@@ -330,6 +330,10 @@ fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         && n.property("status").and_then(|p| p.as_str()).is_none_or(|s| s == "okay" || s == "ok")) else { return; };
     let mailbox = dcp.property("mboxes").and_then(|p| p.as_usize()).and_then(|p| fdt.find_phandle(p as u32)).expect("DCP mailbox phandle");
     assert!(mailbox.compatible().is_some_and(|c| c.all().any(|s| s == "apple,asc-mailbox-v4")));
+    // As the MTP's: the inbox's recv-not-empty level interrupt, so apple-dcpd sleeps instead of polling its mailbox.
+    let mailbox_irq = interrupt_named(&mailbox, "recv-not-empty").or_else(|| {
+        (mailbox.property("interrupts").map(|p| p.value.len()) == Some(48)).then(|| interrupt_at(&mailbox, 3)).flatten()
+    });
     let asc = dcp.reg().and_then(|mut r| r.next()).expect("DCP ASC");
     // The coprocessor's stream, the display pipe's and PIODMA's; each is adopted on its own iBoot root.
     let iommu = dcp.property("iommus").expect("DCP DART").value;
@@ -392,6 +396,10 @@ fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: display, size: 1 }))));
     text.push_str(&format!("@resource/apple-dcp-piodma-dma\napple-dcp-piodma-dma {piodma}\n"));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: piodma, size: 1 }))));
+    if let Some(irq) = mailbox_irq {
+        text.push_str(&format!("@resource/apple-dcp-mailbox-irq\napple-dcp-mailbox-irq {irq}\n"));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: irq as u64, size: 1 }))));
+    }
     // Zero when unknown: apple-dcpd then refuses to hand scanout to a compositor it could not restore from.
     if boot_surface.is_none() { crate::println!("dcp: iBoot framebuffer not found in the display DART"); }
     text.push_str(&format!("apple-dcp-boot-surface {}\n", boot_surface.unwrap_or(0)));

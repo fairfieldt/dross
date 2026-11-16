@@ -7,6 +7,7 @@ use oscar_browser_shell::chrome::{
     Action, Chrome, Command as ChromeCommand, Effects, Event as ChromeEvent, PageFrame,
     Tab as Snapshot, TabId,
 };
+use oscar_browser_shell::page_control::PageControl;
 use oscar_browser_shell::window::BrowserWindow;
 use oscar_desktop::protocol::{Input, Message};
 use oscar_desktop_native::window::Event;
@@ -97,9 +98,120 @@ struct Ui<'a> {
     frames: u64,
     pending: Option<Instant>,
     timings: Timings,
+    /// The pages' controls open in their windows (page_control.rs), by the engine's id, and the fonts they draw with.
+    page_controls: Vec<(u64, PageControl)>,
+    fonts: Vec<std::sync::Arc<[u8]>>,
+    /// The system picker, and the control waiting for its answer (with whether its page withdrew it meanwhile).
+    picker: Option<oscar_file_chooser::client::Picker>,
+    picking: Option<(u64, bool)>,
 }
 
 impl Ui<'_> {
+    /// Opens the window for a page's control. One that can't open is dismissed: the page carries on without it.
+    fn open_control(&mut self, id: u64, origin: &str, prompt: &crate::controls::Prompt) -> Result<()> {
+        if let crate::controls::Prompt::Files { extensions, .. } = prompt {
+            return self.open_files(id, extensions);
+        }
+        let opened = self
+            .window
+            .modal_connection()
+            .map_err(|e| format!("{e:?}"))
+            .and_then(|channel| PageControl::open(channel, origin, prompt, &self.fonts).map_err(|e| format!("{e:?}")));
+        match opened {
+            Ok(control) => {
+                println!("browser: control={id} window open");
+                self.page_controls.push((id, control));
+            }
+            Err(why) => {
+                println!("browser: control={id} didn't open: {why}");
+                self.command(Command::ControlAnswer { id, answer: crate::controls::Answer::Dismiss })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A file input: the system picker shows the user's files over this window. Without a picker, or with one
+    /// already asking, the page gets no file.
+    fn open_files(&mut self, id: u64, extensions: &[String]) -> Result<()> {
+        let asked = match (&mut self.picker, self.picking) {
+            (Some(picker), None) => {
+                let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
+                self.window
+                    .modal_connection()
+                    .map_err(|e| format!("{e:?}"))
+                    .and_then(|channel| picker.send(None, &extensions, channel).map_err(|e| format!("{e:?}")))
+            }
+            (None, _) => Err(String::from("no picker")),
+            (Some(_), Some(_)) => Err(String::from("the picker is already open")),
+        };
+        match asked {
+            Ok(()) => {
+                println!("browser: control={id} picker asked");
+                self.picking = Some((id, false));
+                Ok(())
+            }
+            Err(why) => {
+                println!("browser: control={id} picker didn't open: {why}");
+                self.command(Command::ControlAnswer { id, answer: crate::controls::Answer::Dismiss })
+            }
+        }
+    }
+
+    /// The picker's answer, when it comes: the file it gave, made readable at its own path, or none.
+    fn pump_picker(&mut self) -> Result<()> {
+        use oscar_file_chooser::client::Picked;
+        let (Some((id, gone)), Some(picker)) = (self.picking, self.picker.as_mut()) else { return Ok(()) };
+        let Some(answer) = picker.answer(0) else { return Ok(()) };
+        self.picking = None;
+        let answer = match answer {
+            Ok(Picked::File { name, file }) => match dross_host::add_picked(file, &name, false) {
+                Ok(path) => {
+                    println!("browser: control={id} picker gave a file");
+                    crate::controls::Answer::Files(vec![path])
+                }
+                Err(why) => {
+                    println!("browser: control={id} picked file unusable: {why:?}");
+                    crate::controls::Answer::Dismiss
+                }
+            },
+            Ok(Picked::Canceled) => {
+                println!("browser: control={id} picker canceled");
+                crate::controls::Answer::Dismiss
+            }
+            Err(why) => {
+                println!("browser: control={id} picker failed: {why:?}");
+                crate::controls::Answer::Dismiss
+            }
+        };
+        if gone {
+            return Ok(());
+        }
+        self.command(Command::ControlAnswer { id, answer })
+    }
+
+    /// Runs the open controls' windows and sends what the user chose.
+    fn pump_controls(&mut self) -> Result<()> {
+        self.pump_picker()?;
+        let mut at = 0;
+        while at < self.page_controls.len() {
+            let answer = match self.page_controls[at].1.pump() {
+                Ok(answer) => answer,
+                Err(why) => {
+                    println!("browser: control={} window failed: {why:?}", self.page_controls[at].0);
+                    Some(crate::controls::Answer::Dismiss)
+                }
+            };
+            match answer {
+                Some(answer) => {
+                    let (id, _) = self.page_controls.remove(at);
+                    self.command(Command::ControlAnswer { id, answer })?;
+                }
+                None => at += 1,
+            }
+        }
+        Ok(())
+    }
+
     fn command(&mut self, command: Command) -> Result<()> {
         if self.closing {
             return Err("browser command after shutdown barrier".into());
@@ -356,6 +468,17 @@ impl Ui<'_> {
             return Ok(());
         }
         match message.event {
+            EngineEvent::Control { id, origin, prompt, .. } => self.open_control(id, &origin, &prompt)?,
+            EngineEvent::ControlGone(id) => {
+                println!("browser: control={id} withdrawn by its page");
+                self.page_controls.retain(|(open, _)| *open != id);
+                // The picker can't be taken back; what it gives then goes nowhere.
+                if let Some((picking, gone)) = &mut self.picking
+                    && *picking == id
+                {
+                    *gone = true;
+                }
+            }
             EngineEvent::Metadata(tabs) => {
                 let previous = self.active_document();
                 crate::messages::merge_metadata(&mut self.tabs, tabs);
@@ -608,6 +731,7 @@ impl Ui<'_> {
                 return Ok(());
             }
             self.messages()?;
+            self.pump_controls()?;
             self.clipboard()?;
             let now = Instant::now();
             let effects = self.chrome.tick(sys::clock()).map_err(error)?;
@@ -636,6 +760,9 @@ impl Ui<'_> {
                     self.start_closing()?;
                     return Ok(());
                 }
+                // A page's control in its window over this one takes the focus from it, but the page must not hear
+                // that: a select or colour picker closes when its page loses focus.
+                Some(Event::Focus(false)) if !self.page_controls.is_empty() || self.picking.is_some() => {}
                 Some(Event::Focus(focused)) => self.event(ChromeEvent::Focus(focused))?,
                 Some(Event::Resized { width, height }) => {
                     let effects = self.chrome.resize(width, height).map_err(error)?;
@@ -731,6 +858,8 @@ pub fn run(
     url: Url,
     hold: Option<Duration>,
     control: &mut Option<oscar_native_supervisor::AppControl>,
+    fonts: Vec<std::sync::Arc<[u8]>>,
+    picker: Option<oscar_file_chooser::client::Picker>,
 ) -> Result<(u64, bool)> {
     let (width, height) = window.dimensions();
     let initial = chrome.resize(width, height).map_err(error)?;
@@ -764,6 +893,10 @@ pub fn run(
         frames: 0,
         pending: None,
         timings: Timings::default(),
+        page_controls: Vec::new(),
+        fonts,
+        picker,
+        picking: None,
     };
     let started = Instant::now();
     let result = (|| {

@@ -23,7 +23,35 @@ class Fake:
         self.calls.append('observe'); self.observed_seconds=args[2]; self.steamos_entry=steamos_entry; return self.observation
 
 
+class PowerOffFake(Fake):
+    """Native seen, then the machine stays off; after the plug cycle it returns (or, with `resets`, it came back by
+    itself, as a reset fallback would)."""
+    def __init__(self, resets=False, cycle_ok=True):
+        super().__init__(observation={'returned': resets, 'boot_id': 'new' if resets else None, 'native_seen': True,
+                                      'native_source': 'a'*40, 'source_matches': True})
+        self.cycle_ok = cycle_ok; self.observations = 0
+    def power_cycle(self):
+        self.calls.append('power_cycle'); return {'ok': self.cycle_ok, 'steps': []}
+    def observe(self, *args, steamos_entry=None):
+        self.observations += 1
+        if self.observations == 1: return super().observe(*args, steamos_entry=steamos_entry)
+        self.calls.append('observe'); return {'returned': True, 'boot_id': 'new', 'native_seen': False}
+
+
 class DeckRunTests(unittest.TestCase):
+    def test_power_off_profile_holds_off_cycles_the_plug_then_restores(self):
+        fake = PowerOffFake()
+        result = self.run_case(fake, profile='deck-power-off')
+        self.assertEqual(result['status'], 'pass')
+        self.assertEqual(result['evidence']['power_off'], 'held off until the plug cycle')
+        self.assertEqual(fake.calls[-4:], ['observe', 'power_cycle', 'observe', 'restore'])
+        self.assertTrue(result['return_restoration_verified'])
+    def test_power_off_profile_fails_a_reset_and_a_failed_cycle_but_restores(self):
+        for fake, cycled in ((PowerOffFake(resets=True), False), (PowerOffFake(cycle_ok=False), True)):
+            result = self.run_case(fake, profile='deck-power-off')
+            self.assertEqual(result['status'], 'fail')
+            self.assertEqual('power_cycle' in fake.calls, cycled)
+
     def run_case(self, backend, interrupt=lambda: False, profile='deck-boot'):
         temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)

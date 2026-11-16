@@ -47,6 +47,8 @@ static GRAPHICS: dross_rt::Lock<alloc::vec::Vec<(&'static str, Handle, Handle)>>
 static RESTART_REASON: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(dross_rt::abi::restart::NORMAL);
 /// `reboot CHANNEL` / `poweroff CHANNEL`: init's end of powerd's `system` route, used once the disks finish.
 static PLATFORM_POWER: dross_rt::Lock<Option<(powerd::system::Action, Handle)>> = dross_rt::Lock::new(None);
+/// `poweroff` with no powerd channel: the kernel powers the machine off at the end (ACPI S5 on a PC).
+static KERNEL_POWER_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The system resource, for finishing the disks partway through a session end (finish_disks).
 static SYSTEM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// The disks have been finished for this session end: nothing more is written, and they are marked clean.
@@ -443,8 +445,7 @@ fn main(boot: Handle) -> i32 {
                         None => { println!("init.conf: {}: no free end of channel {name}", words[0]); ok = false; }
                     }
                 } else if words[0] == "poweroff" {
-                    println!("init.conf: poweroff needs powerd's system channel");
-                    ok = false;
+                    KERNEL_POWER_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
                 }
                 // Keep network/log access alive through the configured final
                 // observation sleep, after the graphics drain proof exists.
@@ -587,11 +588,12 @@ fn drain_graphics_once() -> bool {
         // stops its DMA with everything else. Without one, its custody is kept until reset, as before.
         let mut undrained = false;
         // A launcher run as a `service` (the one desktop graph) is stopped the same way, through its service stop:
-        // it ends its programs, waits for them, and exits 0. It is not started again.
+        // it ends its programs, waits for them, and exits 0. It is not started again, and HALT says so: a launcher
+        // asked to STOP hands its programs to its next run instead.
         if !owners.iter().any(|(name, process, _)| *name == "oscar-launcher" && process.0 != 0)
             && let Some((process, stop)) = service::halt("oscar-launcher")
         {
-            let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
+            let _ = sys::channel_write(stop, dross_rt::service::HALT, &[]);
             let status = sys::process_wait(process, within(40_000));
             let _ = sys::close(stop);
             let _ = sys::close(process);
@@ -679,6 +681,10 @@ fn checked_exit(system: Handle, status: u64) -> ! {
     let platform = PLATFORM_POWER.with(|p| p.take());
     if let Some((action, channel)) = platform {
         platform_power(system, action, channel);
+    }
+    if KERNEL_POWER_OFF.load(core::sync::atomic::Ordering::Relaxed) {
+        println!("power: the kernel powers the machine off");
+        sys::system_power_off(system);
     }
     sys::system_exit(system, status)
 }
@@ -1074,6 +1080,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "resolver")) => Some((service, schema::PROTOCOL_RESOLVER)),
                 Some((service, "settings")) => Some((service, schema::PROTOCOL_SETTINGS)),
                 Some((service, "resources")) => Some((service, schema::PROTOCOL_RESOURCES)),
+                Some((service, "audio")) => Some((service, schema::PROTOCOL_AUDIO)),
                 _ => None,
             };
             let Some((service, protocol)) = protocol else {

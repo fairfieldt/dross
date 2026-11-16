@@ -102,6 +102,7 @@ uint32_t R_RecordFrame (
 
 bool R_SetupRenderPasses (void);
 void R_CreateRenderPasses (void);
+void R_CreateWarpRenderPass (void);
 void R_DestroyRenderPasses (void);
 
 struct cb_context_s;

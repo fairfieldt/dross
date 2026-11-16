@@ -9,9 +9,9 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'rv64'))
 from pack import pack
+from guest_programs import DESKTOP, NATIVE, UNIX, build
 
-NATIVE = ROOT / 'target/aarch64-unknown-none/release'
-UNIX = ROOT / 'unix/target/aarch64'
+KERNEL = ROOT / 'target/dross-aarch64.Image'
 VIRTIOD = ('native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq '
            '@resource/dma-physical=resource/dma {extra} %base=$virtio-base %count=$virtio-count %irq=$virtio-irq\n')
 
@@ -26,13 +26,16 @@ class Guest:
         bundle = work / 'modules'
         # Native programs alone need no Unix root filesystem.
         unix = [('rootfs.tar', UNIX / 'esp/modules/rootfs.tar')] if rootfs else []
-        pack(bundle, [('init', NATIVE / 'init'), ('unixd', NATIVE / 'unixd'), ('virtiod', NATIVE / 'virtiod'),
-                      ('fsd', NATIVE / 'fsd'), *unix, ('init.conf', work / 'init.conf'), *modules])
+        modules = [('init', NATIVE / 'init'), ('unixd', NATIVE / 'unixd'), ('virtiod', NATIVE / 'virtiod'),
+                   ('fsd', NATIVE / 'fsd'), *unix, ('init.conf', work / 'init.conf'), *modules]
+        # Every program it packs, built now (aarch64/guest_programs.py): never a missing or stale one.
+        build([KERNEL, *[path for _, path in modules]])
+        pack(bundle, modules)
         accel = accel or ('hvf' if platform.system() == 'Darwin' else 'kvm')
         command = ['qemu-system-aarch64', '-machine', 'virt,gic-version=3', '-accel', accel,
                    '-cpu', 'max' if accel == 'tcg' else 'host', '-smp', str(cpus), '-m', memory,
                    '-global', 'virtio-mmio.force-legacy=false',
-                   '-kernel', str(ROOT / 'target/dross-aarch64.Image'), '-initrd', str(bundle), '-nographic',
+                   '-kernel', str(KERNEL), '-initrd', str(bundle), '-nographic',
                    '-monitor', monitor, '-no-reboot', '-nic', 'none', *arguments]
         if disk:
             command += ['-drive', f'if=none,id=disk,format=raw,file={disk}', '-device', 'virtio-blk-device,drive=disk']

@@ -60,6 +60,13 @@ typedef struct
 	glheapallocation_t		  *allocation;
 } blas_garbage_t;
 
+// oscar: what GLMesh_UploadBuffers uploaded, kept with the surface (aliashdr_t upload)
+typedef struct mesh_upload_s
+{
+	size_t index_size, skeleton_index_size, vertex_size, joints_size;
+	byte  *indexes, *skeleton_indexes, *vertexes, *joints;
+} mesh_upload_t;
+
 static int				 current_garbage_index;
 static int				 num_garbage_buffers[2];
 static buffer_garbage_t *buffer_garbage[2];
@@ -122,7 +129,8 @@ R_InitMeshHeap
 */
 void R_InitMeshHeap (void)
 {
-	mesh_mutex = SDL_CreateMutex ();
+	if (!mesh_mutex) // oscar: made again for a new GPU device
+		mesh_mutex = SDL_CreateMutex ();
 
 	// Allocate index buffer & upload to GPU
 	ZEROED_STRUCT (VkBufferCreateInfo, buffer_create_info);
@@ -349,6 +357,182 @@ void GLMesh_DeleteMeshBuffers (aliashdr_t *mainhdr)
 		hdr->joints_set = VK_NULL_HANDLE;
 		for (int i = 0; i < MAX_SKINS; ++i)
 			SAFE_FREE (hdr->texels[i]);
+		SAFE_FREE (hdr->upload);
+	}
+}
+
+/*
+================
+GLMesh_CreateBuffers -- a surface's buffers, uploaded from what GLMesh_UploadBuffers made of the model (oscar: kept
+for making them again on a new GPU device)
+================
+*/
+static void GLMesh_CreateBuffers (const char *name, aliashdr_t *hdr, const mesh_upload_t *upload)
+{
+	VkResult err;
+
+	{
+		const size_t totalindexsize = upload->index_size;
+
+		// Allocate index buffer & upload to GPU
+		ZEROED_STRUCT (VkBufferCreateInfo, buffer_create_info);
+		buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		buffer_create_info.size = totalindexsize;
+		buffer_create_info.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		if (vulkan_globals.ray_query)
+			buffer_create_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+		err = vkCreateBuffer (vulkan_globals.device, &buffer_create_info, NULL, &hdr->index_buffer);
+		if (err != VK_SUCCESS)
+			Sys_Error ("vkCreateBuffer failed with code %i", (int)err);
+
+		GL_SetObjectName ((uint64_t)hdr->index_buffer, VK_OBJECT_TYPE_BUFFER, name);
+
+		VkMemoryRequirements memory_requirements;
+		vkGetBufferMemoryRequirements (vulkan_globals.device, hdr->index_buffer, &memory_requirements);
+
+		SDL_LockMutex (mesh_mutex);
+		hdr->index_allocation = GL_HeapAllocate (mesh_buffer_heap, memory_requirements.size, memory_requirements.alignment, &num_vulkan_mesh_allocations);
+		SDL_UnlockMutex (mesh_mutex);
+		err = vkBindBufferMemory (
+			vulkan_globals.device, hdr->index_buffer, GL_HeapGetAllocationMemory (hdr->index_allocation), GL_HeapGetAllocationOffset (hdr->index_allocation));
+		if (err != VK_SUCCESS)
+			Sys_Error ("vkBindBufferMemory failed with code %i", (int)err);
+
+		R_StagingUploadBuffer (hdr->index_buffer, totalindexsize, upload->indexes);
+
+		// Get device address for ray tracing
+		if (vulkan_globals.ray_query)
+		{
+			ZEROED_STRUCT (VkBufferDeviceAddressInfoKHR, address_info);
+			address_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR;
+			address_info.buffer = hdr->index_buffer;
+			hdr->index_buffer_address = vulkan_globals.vk_get_buffer_device_address (vulkan_globals.device, &address_info);
+		}
+	}
+
+	if (upload->skeleton_index_size)
+	{
+		const size_t totalindexsize = upload->skeleton_index_size;
+
+		ZEROED_STRUCT (VkBufferCreateInfo, buffer_create_info);
+		buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		buffer_create_info.size = totalindexsize;
+		buffer_create_info.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		err = vkCreateBuffer (vulkan_globals.device, &buffer_create_info, NULL, &hdr->skeleton_index_buffer);
+		if (err != VK_SUCCESS)
+			Sys_Error ("vkCreateBuffer failed with code %i", (int)err);
+
+		GL_SetObjectName ((uint64_t)hdr->skeleton_index_buffer, VK_OBJECT_TYPE_BUFFER, name);
+
+		VkMemoryRequirements memory_requirements;
+		vkGetBufferMemoryRequirements (vulkan_globals.device, hdr->skeleton_index_buffer, &memory_requirements);
+
+		SDL_LockMutex (mesh_mutex);
+		hdr->skeleton_index_allocation =
+			GL_HeapAllocate (mesh_buffer_heap, memory_requirements.size, memory_requirements.alignment, &num_vulkan_mesh_allocations);
+		SDL_UnlockMutex (mesh_mutex);
+		err = vkBindBufferMemory (
+			vulkan_globals.device, hdr->skeleton_index_buffer, GL_HeapGetAllocationMemory (hdr->skeleton_index_allocation),
+			GL_HeapGetAllocationOffset (hdr->skeleton_index_allocation));
+		if (err != VK_SUCCESS)
+			Sys_Error ("vkBindBufferMemory failed with code %i", (int)err);
+
+		R_StagingUploadBuffer (hdr->skeleton_index_buffer, totalindexsize, upload->skeleton_indexes);
+	}
+
+	// Allocate vertex buffer & upload to GPU
+	{
+		ZEROED_STRUCT (VkBufferCreateInfo, buffer_create_info);
+		buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		buffer_create_info.size = upload->vertex_size;
+		buffer_create_info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		if (vulkan_globals.ray_query)
+			buffer_create_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+		err = vkCreateBuffer (vulkan_globals.device, &buffer_create_info, NULL, &hdr->vertex_buffer);
+		if (err != VK_SUCCESS)
+			Sys_Error ("vkCreateBuffer failed with code %i", (int)err);
+
+		GL_SetObjectName ((uint64_t)hdr->vertex_buffer, VK_OBJECT_TYPE_BUFFER, name);
+
+		VkMemoryRequirements memory_requirements;
+		vkGetBufferMemoryRequirements (vulkan_globals.device, hdr->vertex_buffer, &memory_requirements);
+
+		SDL_LockMutex (mesh_mutex);
+		hdr->vertex_allocation = GL_HeapAllocate (mesh_buffer_heap, memory_requirements.size, memory_requirements.alignment, &num_vulkan_mesh_allocations);
+		SDL_UnlockMutex (mesh_mutex);
+		err = vkBindBufferMemory (
+			vulkan_globals.device, hdr->vertex_buffer, GL_HeapGetAllocationMemory (hdr->vertex_allocation),
+			GL_HeapGetAllocationOffset (hdr->vertex_allocation));
+		if (err != VK_SUCCESS)
+			Sys_Error ("vkBindBufferMemory failed with code %i", (int)err);
+
+		R_StagingUploadBuffer (hdr->vertex_buffer, upload->vertex_size, upload->vertexes);
+
+		// Get device address for ray tracing
+		if (vulkan_globals.ray_query)
+		{
+			ZEROED_STRUCT (VkBufferDeviceAddressInfoKHR, address_info);
+			address_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR;
+			address_info.buffer = hdr->vertex_buffer;
+			hdr->vertex_buffer_address = vulkan_globals.vk_get_buffer_device_address (vulkan_globals.device, &address_info);
+		}
+	}
+
+	// Allocate joints buffer & upload to GPU
+	if (upload->joints_size)
+	{
+		ZEROED_STRUCT (VkBufferCreateInfo, buffer_create_info);
+		buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		buffer_create_info.size = upload->joints_size;
+		buffer_create_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		if (vulkan_globals.ray_query)
+			buffer_create_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+		err = vkCreateBuffer (vulkan_globals.device, &buffer_create_info, NULL, &hdr->joints_buffer);
+		if (err != VK_SUCCESS)
+			Sys_Error ("vkCreateBuffer failed with code %i", (int)err);
+
+		GL_SetObjectName ((uint64_t)hdr->joints_buffer, VK_OBJECT_TYPE_BUFFER, name);
+
+		VkMemoryRequirements memory_requirements;
+		vkGetBufferMemoryRequirements (vulkan_globals.device, hdr->joints_buffer, &memory_requirements);
+
+		SDL_LockMutex (mesh_mutex);
+		hdr->joints_allocation = GL_HeapAllocate (mesh_buffer_heap, memory_requirements.size, memory_requirements.alignment, &num_vulkan_mesh_allocations);
+		SDL_UnlockMutex (mesh_mutex);
+		err = vkBindBufferMemory (
+			vulkan_globals.device, hdr->joints_buffer, GL_HeapGetAllocationMemory (hdr->joints_allocation),
+			GL_HeapGetAllocationOffset (hdr->joints_allocation));
+		if (err != VK_SUCCESS)
+			Sys_Error ("vkBindBufferMemory failed with code %i", (int)err);
+
+		R_StagingUploadBuffer (hdr->joints_buffer, upload->joints_size, upload->joints);
+
+		// Get device address for ray tracing
+		if (vulkan_globals.ray_query)
+		{
+			ZEROED_STRUCT (VkBufferDeviceAddressInfoKHR, address_info);
+			address_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR;
+			address_info.buffer = hdr->joints_buffer;
+			hdr->joints_buffer_address = vulkan_globals.vk_get_buffer_device_address (vulkan_globals.device, &address_info);
+		}
+
+		hdr->joints_set = R_AllocateDescriptorSet (&vulkan_globals.joints_buffer_set_layout);
+
+		ZEROED_STRUCT (VkDescriptorBufferInfo, buffer_info);
+		buffer_info.buffer = hdr->joints_buffer;
+		buffer_info.offset = 0;
+		buffer_info.range = VK_WHOLE_SIZE;
+
+		ZEROED_STRUCT (VkWriteDescriptorSet, joints_set_write);
+		joints_set_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		joints_set_write.dstSet = hdr->joints_set;
+		joints_set_write.dstBinding = 0;
+		joints_set_write.dstArrayElement = 0;
+		joints_set_write.descriptorCount = 1;
+		joints_set_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		joints_set_write.pBufferInfo = &buffer_info;
+
+		vkUpdateDescriptorSets (vulkan_globals.device, 1, &joints_set_write, 0, NULL);
 	}
 }
 
@@ -361,9 +545,8 @@ void GLMesh_UploadBuffers (
 	qmodel_t *mod, aliashdr_t *hdr, unsigned short *indexes, byte *vertexes, aliasmesh_t *desc, jointpose_t *joints, unsigned short *skeleton_indexes,
 	int num_skeleton_indexes)
 {
-	int		 numindexes = 0;
-	int		 numverts = 0;
-	VkResult err;
+	int numindexes = 0;
+	int numverts = 0;
 	if (!hdr)
 		return;
 
@@ -423,79 +606,32 @@ void GLMesh_UploadBuffers (
 		return;
 	hdr->num_skeleton_indexes = num_skeleton_indexes;
 
-	{
-		const size_t totalindexsize = numindexes * sizeof (unsigned short);
-
-		// Allocate index buffer & upload to GPU
-		ZEROED_STRUCT (VkBufferCreateInfo, buffer_create_info);
-		buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		buffer_create_info.size = totalindexsize;
-		buffer_create_info.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-		if (vulkan_globals.ray_query)
-			buffer_create_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
-		err = vkCreateBuffer (vulkan_globals.device, &buffer_create_info, NULL, &hdr->index_buffer);
-		if (err != VK_SUCCESS)
-			Sys_Error ("vkCreateBuffer failed with code %i", (int)err);
-
-		GL_SetObjectName ((uint64_t)hdr->index_buffer, VK_OBJECT_TYPE_BUFFER, mod->name);
-
-		VkMemoryRequirements memory_requirements;
-		vkGetBufferMemoryRequirements (vulkan_globals.device, hdr->index_buffer, &memory_requirements);
-
-		SDL_LockMutex (mesh_mutex);
-		hdr->index_allocation = GL_HeapAllocate (mesh_buffer_heap, memory_requirements.size, memory_requirements.alignment, &num_vulkan_mesh_allocations);
-		SDL_UnlockMutex (mesh_mutex);
-		err = vkBindBufferMemory (
-			vulkan_globals.device, hdr->index_buffer, GL_HeapGetAllocationMemory (hdr->index_allocation), GL_HeapGetAllocationOffset (hdr->index_allocation));
-		if (err != VK_SUCCESS)
-			Sys_Error ("vkBindBufferMemory failed with code %i", (int)err);
-
-		R_StagingUploadBuffer (hdr->index_buffer, totalindexsize, (byte *)indexes);
-
-		// Get device address for ray tracing
-		if (vulkan_globals.ray_query)
-		{
-			ZEROED_STRUCT (VkBufferDeviceAddressInfoKHR, address_info);
-			address_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR;
-			address_info.buffer = hdr->index_buffer;
-			hdr->index_buffer_address = vulkan_globals.vk_get_buffer_device_address (vulkan_globals.device, &address_info);
-		}
-	}
-
-	if (skeleton_indexes && num_skeleton_indexes > 0)
-	{
-		const size_t totalindexsize = (size_t)num_skeleton_indexes * sizeof (*skeleton_indexes);
-
-		ZEROED_STRUCT (VkBufferCreateInfo, buffer_create_info);
-		buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		buffer_create_info.size = totalindexsize;
-		buffer_create_info.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-		err = vkCreateBuffer (vulkan_globals.device, &buffer_create_info, NULL, &hdr->skeleton_index_buffer);
-		if (err != VK_SUCCESS)
-			Sys_Error ("vkCreateBuffer failed with code %i", (int)err);
-
-		GL_SetObjectName ((uint64_t)hdr->skeleton_index_buffer, VK_OBJECT_TYPE_BUFFER, mod->name);
-
-		VkMemoryRequirements memory_requirements;
-		vkGetBufferMemoryRequirements (vulkan_globals.device, hdr->skeleton_index_buffer, &memory_requirements);
-
-		SDL_LockMutex (mesh_mutex);
-		hdr->skeleton_index_allocation =
-			GL_HeapAllocate (mesh_buffer_heap, memory_requirements.size, memory_requirements.alignment, &num_vulkan_mesh_allocations);
-		SDL_UnlockMutex (mesh_mutex);
-		err = vkBindBufferMemory (
-			vulkan_globals.device, hdr->skeleton_index_buffer, GL_HeapGetAllocationMemory (hdr->skeleton_index_allocation),
-			GL_HeapGetAllocationOffset (hdr->skeleton_index_allocation));
-		if (err != VK_SUCCESS)
-			Sys_Error ("vkBindBufferMemory failed with code %i", (int)err);
-
-		R_StagingUploadBuffer (hdr->skeleton_index_buffer, totalindexsize, (byte *)skeleton_indexes);
-	}
-
-	// create the vertex buffer (empty)
-	TEMP_ALLOC (byte, vbodata, totalvbosize);
+	// oscar: what is uploaded is kept with the surface, to make its buffers again on a new GPU device
+	const size_t		 index_size = numindexes * sizeof (unsigned short);
+	const size_t		 skeleton_index_size = (skeleton_indexes && num_skeleton_indexes > 0) ? (size_t)num_skeleton_indexes * sizeof (*skeleton_indexes) : 0;
+	const size_t		 joints_size = joints ? totaljointssize : 0;
+	const size_t		 kept = sizeof (mesh_upload_t) + index_size + skeleton_index_size + (size_t)totalvbosize + joints_size;
+	mesh_upload_t		*upload = (mesh_upload_t *)Mem_AllocNonZero (kept);
+	byte				*at = (byte *)(upload + 1); // vertices and joints first, for their floats' alignment
+	upload->vertex_size = totalvbosize;
+	upload->vertexes = at;
+	at += totalvbosize;
+	upload->joints_size = joints_size;
+	upload->joints = at;
+	if (joints_size)
+		memcpy (at, joints, joints_size);
+	at += joints_size;
+	upload->index_size = index_size;
+	upload->indexes = at;
+	memcpy (at, indexes, index_size);
+	at += index_size;
+	upload->skeleton_index_size = skeleton_index_size;
+	upload->skeleton_indexes = at;
+	if (skeleton_index_size)
+		memcpy (at, skeleton_indexes, skeleton_index_size);
 
 	// fill in the vertices of the buffer
+	byte *vbodata = upload->vertexes;
 	size_t vertofs = 0;
 
 	switch (hdr->poseverttype)
@@ -589,102 +725,87 @@ void GLMesh_UploadBuffers (
 		}
 	}
 
-	// Allocate vertex buffer & upload to GPU
+	SAFE_FREE (hdr->upload);
+	hdr->upload = upload;
+	GLMesh_CreateBuffers (mod->name, hdr, upload);
+}
+
+/*
+================
+GLMesh_ReleaseDevice -- oscar: the GPU device is going (lost, or vid_recreate). Every alias model's buffers are
+destroyed now, on the old device, keeping what was uploaded to them, and the heap after them.
+================
+*/
+extern qmodel_t mod_known[];
+extern int		mod_numknown;
+
+void GLMesh_ReleaseDevice (void)
+{
+	R_FreeAllEntityBLASes ();
+	SDL_LockMutex (mesh_mutex);
+	for (int i = 0; i < mod_numknown; i++)
 	{
-		ZEROED_STRUCT (VkBufferCreateInfo, buffer_create_info);
-		buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		buffer_create_info.size = totalvbosize;
-		buffer_create_info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-		if (vulkan_globals.ray_query)
-			buffer_create_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-		err = vkCreateBuffer (vulkan_globals.device, &buffer_create_info, NULL, &hdr->vertex_buffer);
-		if (err != VK_SUCCESS)
-			Sys_Error ("vkCreateBuffer failed with code %i", (int)err);
-
-		GL_SetObjectName ((uint64_t)hdr->vertex_buffer, VK_OBJECT_TYPE_BUFFER, mod->name);
-
-		VkMemoryRequirements memory_requirements;
-		vkGetBufferMemoryRequirements (vulkan_globals.device, hdr->vertex_buffer, &memory_requirements);
-
-		SDL_LockMutex (mesh_mutex);
-		hdr->vertex_allocation = GL_HeapAllocate (mesh_buffer_heap, memory_requirements.size, memory_requirements.alignment, &num_vulkan_mesh_allocations);
-		SDL_UnlockMutex (mesh_mutex);
-		err = vkBindBufferMemory (
-			vulkan_globals.device, hdr->vertex_buffer, GL_HeapGetAllocationMemory (hdr->vertex_allocation),
-			GL_HeapGetAllocationOffset (hdr->vertex_allocation));
-		if (err != VK_SUCCESS)
-			Sys_Error ("vkBindBufferMemory failed with code %i", (int)err);
-
-		R_StagingUploadBuffer (hdr->vertex_buffer, totalvbosize, vbodata);
-
-		// Get device address for ray tracing
-		if (vulkan_globals.ray_query)
-		{
-			ZEROED_STRUCT (VkBufferDeviceAddressInfoKHR, address_info);
-			address_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR;
-			address_info.buffer = hdr->vertex_buffer;
-			hdr->vertex_buffer_address = vulkan_globals.vk_get_buffer_device_address (vulkan_globals.device, &address_info);
-		}
+		if (mod_known[i].type != mod_alias)
+			continue;
+		for (int j = 0; j < PV_SIZE; ++j)
+			for (aliashdr_t *hdr = (aliashdr_t *)mod_known[i].extradata[j]; hdr; hdr = hdr->nextsurface)
+			{
+				if (hdr->vertex_buffer != VK_NULL_HANDLE)
+				{
+					vkDestroyBuffer (vulkan_globals.device, hdr->vertex_buffer, NULL);
+					GL_HeapFree (mesh_buffer_heap, hdr->vertex_allocation, &num_vulkan_mesh_allocations);
+				}
+				if (hdr->index_buffer != VK_NULL_HANDLE)
+				{
+					vkDestroyBuffer (vulkan_globals.device, hdr->index_buffer, NULL);
+					GL_HeapFree (mesh_buffer_heap, hdr->index_allocation, &num_vulkan_mesh_allocations);
+				}
+				if (hdr->skeleton_index_buffer != VK_NULL_HANDLE)
+				{
+					vkDestroyBuffer (vulkan_globals.device, hdr->skeleton_index_buffer, NULL);
+					GL_HeapFree (mesh_buffer_heap, hdr->skeleton_index_allocation, &num_vulkan_mesh_allocations);
+				}
+				if (hdr->joints_buffer != VK_NULL_HANDLE)
+				{
+					vkDestroyBuffer (vulkan_globals.device, hdr->joints_buffer, NULL);
+					GL_HeapFree (mesh_buffer_heap, hdr->joints_allocation, &num_vulkan_mesh_allocations);
+					R_FreeDescriptorSet (hdr->joints_set, &vulkan_globals.joints_buffer_set_layout);
+				}
+				hdr->vertex_buffer = hdr->index_buffer = hdr->skeleton_index_buffer = hdr->joints_buffer = VK_NULL_HANDLE;
+				hdr->vertex_allocation = hdr->index_allocation = hdr->skeleton_index_allocation = hdr->joints_allocation = NULL;
+				hdr->vertex_buffer_address = hdr->index_buffer_address = hdr->joints_buffer_address = 0;
+				hdr->joints_set = VK_NULL_HANDLE;
+			}
 	}
-
-	// Allocate joints buffer & upload to GPU
-	if (joints)
+	SDL_UnlockMutex (mesh_mutex);
+	// both frames' garbage
+	R_CollectMeshBufferGarbage ();
+	R_CollectMeshBufferGarbage ();
+	if (mesh_buffer_heap)
 	{
-		ZEROED_STRUCT (VkBufferCreateInfo, buffer_create_info);
-		buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		buffer_create_info.size = totaljointssize;
-		buffer_create_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-		if (vulkan_globals.ray_query)
-			buffer_create_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-		err = vkCreateBuffer (vulkan_globals.device, &buffer_create_info, NULL, &hdr->joints_buffer);
-		if (err != VK_SUCCESS)
-			Sys_Error ("vkCreateBuffer failed with code %i", (int)err);
-
-		GL_SetObjectName ((uint64_t)hdr->joints_buffer, VK_OBJECT_TYPE_BUFFER, mod->name);
-
-		VkMemoryRequirements memory_requirements;
-		vkGetBufferMemoryRequirements (vulkan_globals.device, hdr->joints_buffer, &memory_requirements);
-
-		SDL_LockMutex (mesh_mutex);
-		hdr->joints_allocation = GL_HeapAllocate (mesh_buffer_heap, memory_requirements.size, memory_requirements.alignment, &num_vulkan_mesh_allocations);
-		SDL_UnlockMutex (mesh_mutex);
-		err = vkBindBufferMemory (
-			vulkan_globals.device, hdr->joints_buffer, GL_HeapGetAllocationMemory (hdr->joints_allocation),
-			GL_HeapGetAllocationOffset (hdr->joints_allocation));
-		if (err != VK_SUCCESS)
-			Sys_Error ("vkBindBufferMemory failed with code %i", (int)err);
-
-		R_StagingUploadBuffer (hdr->joints_buffer, totaljointssize, (byte *)joints);
-
-		// Get device address for ray tracing
-		if (vulkan_globals.ray_query)
-		{
-			ZEROED_STRUCT (VkBufferDeviceAddressInfoKHR, address_info);
-			address_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR;
-			address_info.buffer = hdr->joints_buffer;
-			hdr->joints_buffer_address = vulkan_globals.vk_get_buffer_device_address (vulkan_globals.device, &address_info);
-		}
-
-		hdr->joints_set = R_AllocateDescriptorSet (&vulkan_globals.joints_buffer_set_layout);
-
-		ZEROED_STRUCT (VkDescriptorBufferInfo, buffer_info);
-		buffer_info.buffer = hdr->joints_buffer;
-		buffer_info.offset = 0;
-		buffer_info.range = VK_WHOLE_SIZE;
-
-		ZEROED_STRUCT (VkWriteDescriptorSet, joints_set_write);
-		joints_set_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		joints_set_write.dstSet = hdr->joints_set;
-		joints_set_write.dstBinding = 0;
-		joints_set_write.dstArrayElement = 0;
-		joints_set_write.descriptorCount = 1;
-		joints_set_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-		joints_set_write.pBufferInfo = &buffer_info;
-
-		vkUpdateDescriptorSets (vulkan_globals.device, 1, &joints_set_write, 0, NULL);
+		GL_HeapDestroy (mesh_buffer_heap, &num_vulkan_mesh_allocations);
+		Mem_Free (mesh_buffer_heap);
+		mesh_buffer_heap = NULL;
 	}
+}
 
-	TEMP_FREE (vbodata);
+/*
+================
+GLMesh_RecreateDevice -- oscar: every alias model's buffers again, on a new GPU device (after R_InitMeshHeap), from
+what was uploaded to them
+================
+*/
+void GLMesh_RecreateDevice (void)
+{
+	for (int i = 0; i < mod_numknown; i++)
+	{
+		if (mod_known[i].type != mod_alias)
+			continue;
+		for (int j = 0; j < PV_SIZE; ++j)
+			for (aliashdr_t *hdr = (aliashdr_t *)mod_known[i].extradata[j]; hdr; hdr = hdr->nextsurface)
+				if (hdr->upload && hdr->vertex_buffer == VK_NULL_HANDLE)
+					GLMesh_CreateBuffers (mod_known[i].name, hdr, hdr->upload);
+	}
 }
 
 /*

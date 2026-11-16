@@ -54,6 +54,9 @@ impl PerCpu {
             ((top - 8) as *mut u64).write(self.self_ptr);
         }
     }
+    pub fn idle_bounds(&self) -> (u64, u64) {
+        (self.idle_stack.limit, self.idle_stack.top)
+    }
     pub fn load_iomap(&mut self, _: u64, _: Option<&[u8; 8192]>) {}
     /// Where switch_stack records the next thread's stack, and that stack: its kernel stack, or for the idle
     /// thread the one the CPU started on.

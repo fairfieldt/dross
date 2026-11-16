@@ -157,7 +157,14 @@ trap_return:
     fscsr t0
     ld x1, 8(sp)
     ld x3, 24(sp)
+    // tp: the program's own on a return to user mode. In the kernel it is this CPU's PerCpu, and stays so: a trap
+    // taken in the kernel can reschedule its thread, which may resume on another CPU, so the tp saved in its frame
+    // can be another CPU's. Restoring that one ran this CPU on the other's run queue and stack bounds.
+    ld t0, 264(sp)
+    andi t0, t0, 256
+    bnez t0, 8f
     ld x4, 32(sp)
+8:
     ld x5, 40(sp)
     ld x6, 48(sp)
     ld x7, 56(sp)

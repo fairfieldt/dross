@@ -30,7 +30,7 @@ def launcher(module, **options):
 class SixBuilderTests(unittest.TestCase):
     def test_fsd_and_the_launcher_name_one_place(self):
         lines = desktop_lines(desktop, six=True)
-        fsd = next(line for line in lines if line.startswith('native fsd'))
+        fsd = next(line for line in lines if line.startswith(('native fsd', 'service fsd')))
         self.assertIn('channel services', lines)
         self.assertIn('@root=service', fsd.split())
         self.assertIn('%files-root=/home', fsd.split())
@@ -63,7 +63,9 @@ class SixBuilderTests(unittest.TestCase):
         packed = desktop.desktop_graph.unpack(desktop.desktop_graph.launcher_packs('deck', programs)['launcher-programs.pack'])
         # Every program but the desktop parts init runs as services (the tray, settingsd): those aren't in the pack.
         deck = desktop.app_catalog.platform('deck')
-        self.assertEqual(set(packed), deck.programs - {e.program for e in deck.entries if not e.listed})
+        # The launcher starts its own parts (the file chooser) from the pack, so those are in it though unlisted.
+        started = {f'oscar-{part}' for part in desktop.app_catalog.LAUNCHER_PARTS}
+        self.assertEqual(set(packed), deck.programs - {e.program for e in deck.entries if not e.listed and e.program not in started})
         # webb3's CA roots come from the resource service, not a grant.
         self.assertNotIn('grant/oscar-webb3/ca', line)
         self.assertNotIn('grant/oscar-six/files', line)

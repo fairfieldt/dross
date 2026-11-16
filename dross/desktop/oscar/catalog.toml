@@ -16,8 +16,9 @@
 #   runs      native: a Dross program; linux: a Linux program, under the compatibility layer
 #   size      the window the launcher asks for
 #   reach     what the launcher gives it: files, source, network, gpu, linux, audio, location, microphone, camera,
-#             bluetooth, wifi, settings, resources (the shared read-only files: fonts, CA roots, word lists), folder (its
-#             data folder)
+#             bluetooth, wifi, settings, resources (the shared read-only files: fonts, CA roots, word lists), picker
+#             (it may ask the user for one file to open or save, through the system picker; an app with files needs
+#             none), folder (its data folder)
 #   helpers   other programs it starts, which ship with it
 #   needs     capabilities it can't run without
 #   uses      capabilities it uses when the platform has them, and what it does without
@@ -26,7 +27,7 @@
 #   grants    transitional: files it gets as boot-image Memory, grant/PROGRAM/NAME: NAME = { module, file }
 #   values    launcher values it needs, given to the launcher on every platform
 #   listed    false for a desktop part that ships with the apps but isn't listed (the tray and settingsd, which init runs
-#             as services)
+#             as services; the file chooser, which the launcher starts)
 #   on.ARCH   where one architecture builds the same source differently: only `runs`, `reach` and `helpers` change
 #
 # Capabilities: gpu (a hardware 3D GPU for programs), vulkan (a Vulkan driver for programs: hardware, or lavapipe on
@@ -176,7 +177,7 @@ name = "Browser"
 program = "oscar-browser-window"
 runs = "native"
 size = "800x600"
-reach = ["gpu"]
+reach = ["gpu", "picker"]
 helpers = ["oscar-native-supervisor"]
 uses = { gpu = "renders on the CPU", network = "opens no pages from the network" }
 
@@ -192,6 +193,14 @@ uses = { network = "shows no network icon", audio = "shows no volume" }
 [apps.resources]
 name = "Resource service"
 program = "oscar-resourced"
+runs = "native"
+listed = false
+
+# The system file picker's window (desktop/file-chooser): the launcher starts it when an app with `picker` reach asks
+# for a file, over the user's files, and gives the app only the file the user chose.
+[apps.file-chooser]
+name = "File chooser"
+program = "oscar-file-chooser"
 runs = "native"
 listed = false
 
@@ -271,9 +280,6 @@ reason = "No Vulkan driver here yet: QEMU virt has no GPU, and the pinned AArch6
 
 [platforms.x86-vm.exceptions.quake]
 reason = "Needs a Vulkan driver: QEMU gives programs no GPU, and the x86 image carries only RADV, for AMD hardware."
-
-[platforms.x86-vm.exceptions.browser]
-reason = "desktop/tools/build-x86-vm.py takes no browser input yet."
 
 # Browser: Servo, one program per architecture, built outside the image (desktop/tools/browser_input.py).
 [platforms.five.exceptions.browser]

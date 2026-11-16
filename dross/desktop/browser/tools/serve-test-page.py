@@ -66,6 +66,25 @@ def main():
             b' box.style.left = (200 + 150 * Math.sin(t * 2)) + "px"; box.style.top = (150 + 100 * Math.cos(t * 3)) + "px";'
             b' if (now - last > 5000) { report("frames-" + frames); last = now; } requestAnimationFrame(step); }'
             b'requestAnimationFrame(step);</script>')
+    # /dialogs: alert, confirm and prompt in turn; it reports confirm-RESULT and prompt-RESULT. /controls: a select,
+    # a colour input, a file input and the page's context menu, each placed where the controls check clicks; it reports
+    # select-VALUE, color-VALUE, file-NAME-TEXT (the picked file's name and first line) and menu-opened.
+    dialogs = (b'<!doctype html><meta charset="utf-8"><title>Dialogs</title><body><script>' + report +
+               b'setTimeout(() => { alert("one"); report("confirm-" + confirm("two"));'
+               b' report("prompt-" + prompt("three", "x")); }, 500);</script>')
+    controls = (b'<!doctype html><meta charset="utf-8"><title>Controls</title><body style="margin:0;font:24px sans-serif">'
+                b'<select id="s" style="position:absolute;left:16px;top:16px;width:300px;height:40px;font-size:24px">'
+                b'<option value="a">A</option><option value="b">B</option><optgroup label="More">'
+                b'<option value="c">C</option></optgroup></select>'
+                b'<input id="c" type="color" value="#000000" style="position:absolute;left:16px;top:96px;width:300px;height:40px">'
+                b'<input id="f" type="file" accept=".txt" style="position:absolute;left:16px;top:176px;width:300px;height:40px">'
+                b'<script>' + report +
+                b'const s = document.getElementById("s"); s.addEventListener("change", () => report("select-" + s.value));'
+                b'const c = document.getElementById("c"); for (const kind of ["input", "change"]) c.addEventListener(kind, () => report(kind + "-color-" + c.value));'
+                b'const f = document.getElementById("f"); f.addEventListener("change", async () => {'
+                b' const file = f.files[0]; report("file-" + (file ? file.name + "-" + (await file.text()).split("\\n")[0] : "none")); });'
+                b'addEventListener("contextmenu", () => report("menu-opened"));'
+                b'report("controls-loaded");</script>')
     second = (b'<!doctype html><meta charset="utf-8"><title>Second page</title><h1>Second page</h1><script>'
               + report + b'report("second-loaded");</script>')
 
@@ -75,7 +94,7 @@ def main():
         def do_GET(self):
             path = self.path.split('?')[0]
             data = {'/page': body, '/storage': storage, '/long': long, '/second': second, '/anim': anim,
-                    '/report': b'ok\n'}.get(path)
+                    '/dialogs': dialogs, '/controls': controls, '/report': b'ok\n'}.get(path)
             status = 200 if data else 404
             data = data or b'not found\n'
             self.send_response(status)

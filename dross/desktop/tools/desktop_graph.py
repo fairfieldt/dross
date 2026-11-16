@@ -130,6 +130,12 @@ def packed_program(data):
         return data
 
 
+def init_parts(shipped):
+    """The unlisted desktop parts init runs: all but those the launcher starts itself (app_catalog.LAUNCHER_PARTS),
+    which are its programs like the apps."""
+    return {e.program for e in shipped.entries if not e.listed and e.id not in app_catalog.LAUNCHER_PARTS}
+
+
 def launcher_packs(name, modules, inputs=(), catalog=None):
     """An image's modules with the launcher's programs pack: every catalog program it lists for `name` (and its helpers)
     moved from its own module into launcher-programs.pack. `modules` maps a module name to its bytes or a path; a pack
@@ -139,7 +145,7 @@ def launcher_packs(name, modules, inputs=(), catalog=None):
     modules = dict(modules)
     programs = unpack(content(modules.pop(PROGRAMS_PACK))) if PROGRAMS_PACK in modules else {}
     shipped = app_catalog.platform(catalog or name, inputs)
-    unlisted = {e.program for e in shipped.entries if not e.listed}
+    unlisted = init_parts(shipped)
     for program in sorted(shipped.programs - unlisted):
         if program in modules:
             programs[program] = content(modules.pop(program))
@@ -450,7 +456,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
     when = build_time()
     image_time = f'%image-time={when}' if when else ''
     # `without`: programs left out of the image, so the launcher finds them only where they are shipped (a check).
-    unlisted = {e.program for e in shipped.entries if not e.listed} | set(without)
+    unlisted = init_parts(shipped) | set(without)
     # The tray, where the catalog ships it (a phone's status bar is its own).
     tray = 'oscar-tray' in shipped.programs
     # The programs come in the launcher's pack (launcher_packs), unless a builder gives them one by one.
