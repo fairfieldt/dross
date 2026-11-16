@@ -179,7 +179,9 @@ static int netlink_dump(int s,int type,int want,const char *needle,int needle_le
 }
 /* What netd changes by itself is announced (netd/LINKS.md, opcode 10): eth1's address comes from a fake DHCP server
    whose lease keeps changing (unix/init, native-net-test mode=leases), so a socket subscribed now hears RTM_NEWADDR
-   for it, with no change asked for through rtnetlink. */
+   for it, with no change asked for through rtnetlink. A new lease comes about every 4 s (6 s leases, renewal at 3 s
+   refused, about a second to the next): 8 s is twice that, and short enough that a missing notice fails here rather
+   than holding up test.py's SSH start (it waits 30 s from boot, and dropbear starts after this). */
 static void netlink_lease_checks(void){
  int s=socket(AF_NETLINK,SOCK_RAW|SOCK_CLOEXEC,NETLINK_ROUTE);
  struct sockaddr_nl group={.nl_family=AF_NETLINK,.nl_groups=RTMGRP_IPV4_IFADDR};
@@ -188,7 +190,7 @@ static void netlink_lease_checks(void){
  char buffer[4096];
  while(ok&&!added){
   clock_gettime(CLOCK_MONOTONIC,&now);
-  int left=20000-(int)((now.tv_sec-start.tv_sec)*1000+(now.tv_nsec-start.tv_nsec)/1000000);
+  int left=8000-(int)((now.tv_sec-start.tv_sec)*1000+(now.tv_nsec-start.tv_nsec)/1000000);
   struct pollfd p={s,POLLIN,0};
   if(left<=0||poll(&p,1,left)!=1)break;
   int n=recv(s,buffer,sizeof buffer,0);if(n<=0)break;
