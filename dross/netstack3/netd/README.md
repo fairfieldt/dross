@@ -140,6 +140,11 @@ wired. It carries IPv4 only, with its own settings: `ip2`, `prefix2` (default 24
 has no default address. `ethernet2` cannot be combined with `ip-link`, and its settings
 without it are rejected. `dhcp-renew-s` applies to both links.
 
+`hostname NAME` applies to both links too: their DHCP requests carry NAME (option 12), so
+the network's DHCP server can name the machine. With `router 0`, the first link's DHCP
+lease gives it an address and a subnet but no router, and `gateway` is ignored, so the
+default route leaves by the second link.
+
 Its driver may send Info at any time, or never: the service starts without waiting for
 it and adds the link when Info arrives. If that driver closes or misbehaves, the link
 is stopped and logged and the first link carries on. If the `ethernet` driver closes

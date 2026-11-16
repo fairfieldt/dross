@@ -62,7 +62,8 @@ broker = "@poweradmin=admin/power"
 # (desktop/APPS.md): a new or reformatted disk needs no new image. A test image may also pin its UUID; the one boot
 # that formats the disk (desktop.py --format-data-disk) names partition 2, as its old filesystem has no such label.
 fsd = "{data_disk}"
-netd = "%ip={ip} %prefix={prefix}{via} %dns-server={dns}"
+# Wired and Wi-Fi addresses, routers and DNS servers come from DHCP, asked for under the machine's name.
+netd = "%dhcp=1 %hostname={hostname}{via}"
 late = ["check /usr/bin/kmsg 0 /tmp/boot.log"]
 session = "%offset=$display-offset %scale=2"
 # No software GL: every hallow image runs the GPU (the graph's [gpu]), and its programs draw through the AGX owner.
@@ -120,7 +121,7 @@ netd = "@wifiethernet=ethernet2 %dhcp2=1"
 # Soak A/B only: Wi-Fi in a netd of its own.
 [features.wifi-separate]
 channels = ["channel wifinetservice", "channel wifinetready"]
-services = ["native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready %dhcp=1{soak_separate}"]
+services = ["native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready %dhcp=1 %hostname={hostname}{soak_separate}"]
 
 [features.wifi-check]
 channels = ["channel wificheck"]

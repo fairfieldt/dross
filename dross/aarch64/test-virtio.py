@@ -589,6 +589,41 @@ def wifi_only(work, accel):
         server.shutdown()
 
 
+def wired_no_router(work, accel):
+    """Wired by DHCP with %router=0, as hallow's Wi-Fi soak: wired keeps its address and subnet, and connections to
+    elsewhere leave by the second link from the start, through it going down and coming back."""
+    server = echo_server()
+    address, port = server.server_address
+    monitor = work / 'monitor.sock'
+    conf = ('channel ethernet\nchannel ethernet2\nchannel netready\nchannel network\nchannel resolver\n'
+            + VIRTIOD.format(extra='@ethernet=ethernet @ethernet2=ethernet2')
+            + 'native unix-netd @ethernet=ethernet @ethernet2=ethernet2 @netready=ready @network=native/connect '
+              '@resolver=native/resolver %dhcp=1 %router=0 %hostname=wired-check %dhcp2=1\n'
+              'wait netready 60000\n'
+              f'native two-link-check @network=network @resolver=resolver %target={address}:{port} %wifi=10.0.3.15\n'
+              'sleep 3000000\nreboot\n')
+    guest = Guest(work, conf, accel=accel, rootfs=False, monitor=f'unix:{monitor},server,nowait',
+                  modules=[('unix-netd', NETSTACK / 'unix-netd'), ('two-link-check', NETSTACK / 'two-link-check')],
+                  arguments=['-netdev', 'user,id=wifi,net=10.0.3.0/24',
+                             '-device', 'virtio-net-device,netdev=wifi,mac=52:54:00:00:00:02',
+                             '-netdev', 'user,id=wired',
+                             '-device', 'virtio-net-device,netdev=wired,mac=52:54:00:00:00:01'])
+    step = stepper(guest)
+    try:
+        step(b'two-link-check: STEP wifi-only')
+        if b'netd: DHCP bound 10.0.2.15/24 from 10.0.2.2 for' not in guest.output or b', no router' not in guest.output:
+            raise RuntimeError(f'wired did not take its lease without the router; see {guest.log}')
+        print('ok wired leased without its router: connections leave by the second link', flush=True)
+        monitor_command(monitor, 'set_link wifi off')
+        step(b'two-link-check: STEP wifi-down')
+        monitor_command(monitor, 'set_link wifi on')
+        step(b'two-link-check: PASS')
+        print('ok second link down and back, wired never the way out', flush=True)
+    finally:
+        guest.close()
+        server.shutdown()
+
+
 def same_subnet(work, accel):
     """Both links on one subnet, as wired and Wi-Fi on a home network: two user networks with the same 10.0.2.0/24.
     Wired is static (10.0.2.206), the second link takes 10.0.2.15 by DHCP once it comes up. The host pulls 3 MB through
@@ -2507,7 +2542,7 @@ def main():
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'disk-check': disk_check, 'lwext4-check': lwext4_check, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
-             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-wifi': shell_wifi, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
+             'two-links': two_links, 'wifi-only': wifi_only, 'wired-no-router': wired_no_router, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-wifi': shell_wifi, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
              'seat-restart': seat_restart}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 

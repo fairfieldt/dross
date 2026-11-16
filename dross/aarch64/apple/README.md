@@ -378,8 +378,7 @@ drivers, powerd and the network settings, with Mesa built and the trackpad firmw
 fetched once per tree.
 
 ```sh
-cargo xtask image hallow --out DIR --quake-data DIR_WITH_PAK0 -- \
-  --address 192.168.0.206/24 --gateway 192.168.0.1
+cargo xtask image hallow --out DIR --quake-data DIR_WITH_PAK0
 ```
 
 `DIR` gets `kernel.Image`, `desktop.bundle` and `image.json`; `init.conf` is in

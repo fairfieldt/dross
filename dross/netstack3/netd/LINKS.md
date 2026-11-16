@@ -36,6 +36,7 @@ length, 2 reserved zero bytes, 16 address bytes (IPv4 in the first four).
 | 5, add route | name, destination address (prefix length significant), `u32` metric | 0; only ONET 4 links |
 | 6, delete route | name, destination address | 0; ESRCH if absent |
 | 7, set link | name, `u32` up (0 or 1), `u32` MTU or 0 | 0; only ONET 4 links; an MTU other than the link's is EINVAL |
+| 9, DNS server | empty | count (0 or 1), then an address (20): netd's default DNS server, from a lease or the configuration, if it listens on port 53 |
 | 8, DNS for domains | name, server address, `u32` count, then count NUL-terminated domain suffixes (`.`, the root, is every name) | 0; replaces what that link set before; count 0 clears it |
 
 Index 1 is loopback and 2 the first external link, as unixd's dumps already say, 3 the second external link, and
