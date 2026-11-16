@@ -411,14 +411,48 @@ pub fn flush() {
     }
 }
 
+/// Set once the machine is ending (`finish`): kernel lines are written at once again, every queued line first.
+static ENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// How long `finish` waits for a CPU in the middle of writing, which one that has stopped never ends.
+const FINISH_NS: u64 = 1_000_000_000;
+
+/// For every exit, reset and power-off, before the machine stops: everything queued is written now, in full, and every
+/// kernel line after this is written when it is said, the queue before it, as a panic's is. Queued, the last lines
+/// (a disk's "unmounted", "aarch64: shutdown (success)", which harnesses wait for) went with the machine
+/// (results/net-dns-miss-final). Waits up to `FINISH_NS` for another CPU holding the console or the queue.
+pub fn finish() {
+    use core::sync::atomic::Ordering;
+    ENDING.store(true, Ordering::Release);
+    let end = crate::time::now_ns().saturating_add(FINISH_NS);
+    loop {
+        let waiting = match PENDING.try_lock() {
+            Some(pending) => pending.tail != pending.head || PARTIAL.load(Ordering::Relaxed),
+            None => true,
+        };
+        if !waiting {
+            return;
+        }
+        // Writes all that is queued unless another CPU holds the console or is writing it out itself.
+        let _ = crate::log::console(false, &mut |write| write_out(None, write));
+        if crate::time::now_ns() > end {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// For a kernel line about to be written, or a panic: every queued program line first, through `write` (the caller
 /// holds the console).
 /// A kernel line said while programs' lines wait for the console goes in behind them, in its turn, as theirs do: written
 /// at once it would have to write every line before it first, with this CPU's interrupts off for as long as the UART
 /// took. Under a burst of program output that was seconds, and an NMI's line held its CPU long enough for the selftest
 /// to see its program stop. True if queued; false if nothing waits, or the queue is held (an interrupted holder on this
-/// CPU), and the caller writes it now as before. Records nothing in the ring: the caller does.
+/// CPU), and the caller writes it now as before; false too once the machine is ending (`finish`). Records nothing in
+/// the ring: the caller does.
 pub fn queue_kernel_line(us: u64, args: fmt::Arguments) -> bool {
+    if ENDING.load(core::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     let mut text = [0u8; KERNEL_LINE];
     let mut cursor = Cursor { buf: &mut text, len: 0 };
     let _ = cursor.write_fmt(args);

@@ -510,6 +510,7 @@ pub mod power {
     /// Restarts the machine for the supervisor.
     #[cfg(not(feature = "apple-restart-qualification"))]
     pub fn reset() -> ! {
+        crate::log_ring::finish();
         say(true);
         psci_reset()
     }
@@ -524,6 +525,7 @@ pub mod power {
     /// that ends there resets instead, once the result has been on the screen long enough to read.
     #[cfg(not(feature = "apple-restart-qualification"))]
     pub fn off(ok: bool) -> ! {
+        crate::log_ring::finish();
         say(ok);
         if CAN_POWER_OFF.load(Ordering::Relaxed) {
             psci(SYSTEM_OFF, 0, 0, 0);
