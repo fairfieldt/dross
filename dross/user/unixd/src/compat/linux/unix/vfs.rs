@@ -938,6 +938,12 @@ fn list(dir: &Arc<Node>, at: &str) -> Result<bool, Errno> {
     let removals = r.mount.removals();
     let path = r.path.lock().clone();
     let entries = r.mount.list(&path)?;
+    // Whether anything here changed during the question, asked before the tree's lock: `changes` may ask the server
+    // (`ask_native`), which lets the namespace go and waits for it again, and a thread holding the namespace may be
+    // spinning on the tree's lock meanwhile; held across it, the two wait on each other for good (x86 QEMU, 1 boot in
+    // 10-20 under load: every Linux path call stopped). The namespace is this thread's again here, so nothing Unix-side
+    // changes before the lock; a native change after it is caught by `listed_at` on the next lookup.
+    let current = r.mount.changes() == changes;
     let mut tree = TREE.lock();
     // The namespace was free while the server listed. A name removed or renamed meanwhile may be in the listing, and
     // the directory itself may have moved: then nothing is kept, and the lookup that asked lists it again.
@@ -949,7 +955,6 @@ fn list(dir: &Arc<Node>, at: &str) -> Result<bool, Errno> {
     }
     let prefix = if at == "/" { String::from("/") } else { alloc::format!("{at}/") };
     // Only if nothing here changed during the question, or a file created since would look removed; next time, if so.
-    let current = r.mount.changes() == changes;
     if again && current {
         let gone: Vec<String> = tree
             .nodes

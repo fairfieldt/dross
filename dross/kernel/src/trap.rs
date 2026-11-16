@@ -11,6 +11,8 @@ pub trait UserFrame {
     fn syscall_number(&self) -> u64;
     /// The six argument registers.
     fn syscall_args(&self) -> [u64; 6];
+    /// Where the user was: its program counter and stack pointer.
+    fn user_pc_sp(&self) -> (u64, u64);
     /// A native call's two result registers: status (0 or a negative `Error`), then value.
     fn set_native_result(&mut self, status: u64, value: u64);
     /// A forwarded call's one result register.
@@ -41,6 +43,9 @@ pub fn handle_syscall(f: &mut Frame) {
     let me = crate::sched::current();
     me.syscall.store(number.wrapping_add(1), Ordering::Relaxed);
     me.syscall_arg.store(f.syscall_args()[0], Ordering::Relaxed);
+    let (pc, sp) = f.user_pc_sp();
+    me.syscall_pc.store(pc, Ordering::Relaxed);
+    me.syscall_sp.store(sp, Ordering::Relaxed);
     if number & dross_abi::NATIVE == 0 && crate::sched::current_process().supervisor.lock().is_some() {
         let value = crate::supervisor::syscall(f);
         f.set_return_value(value);

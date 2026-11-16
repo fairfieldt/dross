@@ -152,6 +152,9 @@ impl crate::trap::UserFrame for Frame {
     fn syscall_args(&self) -> [u64; 6] {
         [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
     }
+    fn user_pc_sp(&self) -> (u64, u64) {
+        (self.rip, self.rsp)
+    }
     fn set_native_result(&mut self, status: u64, value: u64) {
         self.rax = status;
         self.rdx = value;

@@ -111,6 +111,9 @@ pub struct Thread {
     /// argument, and where in the kernel it last blocked (a `prepare_block` caller's `Location`) and since when (ns).
     pub syscall: AtomicU64,
     pub syscall_arg: AtomicU64,
+    /// The user's program counter and stack pointer at that call.
+    pub syscall_pc: AtomicU64,
+    pub syscall_sp: AtomicU64,
     wait_at: core::sync::atomic::AtomicPtr<core::panic::Location<'static>>,
     wait_since: AtomicU64,
 }
@@ -359,6 +362,8 @@ pub fn prepare_cpu(pc: &cpu::PerCpu) {
         kernel_charge: Mutex::new(None),
         syscall: AtomicU64::new(0),
         syscall_arg: AtomicU64::new(0),
+        syscall_pc: AtomicU64::new(0),
+        syscall_sp: AtomicU64::new(0),
         wait_at: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
         wait_since: AtomicU64::new(0),
         cpu_ticks: AtomicU64::new(0),
@@ -567,6 +572,8 @@ fn spawn_with_stack(
         kernel_charge: Mutex::new(Some(kernel_charge)),
         syscall: AtomicU64::new(0),
         syscall_arg: AtomicU64::new(0),
+        syscall_pc: AtomicU64::new(0),
+        syscall_sp: AtomicU64::new(0),
         wait_at: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
         wait_since: AtomicU64::new(0),
         cpu_ticks: AtomicU64::new(0),
@@ -770,6 +777,16 @@ pub static DUMP_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// in the kernel, and for how long; then how many run. For a machine that has stopped making progress
 /// (`SYSTEM_THREADS`, `initctl threads`, or an NMI). Locks it can't take at once are skipped and said so.
 pub fn dump_blocked() {
+    // One at a time: several CPUs may see the request.
+    static DUMPING: AtomicBool = AtomicBool::new(false);
+    if DUMPING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    dump_blocked_inner();
+    DUMPING.store(false, Ordering::Release);
+}
+
+fn dump_blocked_inner() {
     let now = time::now_ns();
     let Some(processes) = crate::process::snapshot() else {
         crate::println!("threads: the process list is locked; nothing to show");
@@ -785,6 +802,10 @@ pub fn dump_blocked() {
             let state = t.state();
             if matches!(state, State::Running | State::Runnable | State::Woken) {
                 running += 1;
+                // Which CPU's queue holds it and whether it is on that CPU: a thread runnable for long and never run
+                // is a scheduling fault.
+                crate::println!("threads: pid {} {} tid {} {:?} on cpu{} (on the cpu: {}, preempted: {})", p.pid(), p.name, t.tid,
+                    state, t.cpu_index(), t.on_cpu.load(Ordering::Relaxed), t.preempted.load(Ordering::Relaxed));
                 continue;
             }
             if state == State::Dead {
@@ -794,15 +815,32 @@ pub fn dump_blocked() {
             let at = t.wait_at.load(Ordering::Acquire);
             // SAFETY: only `Location::caller()` values, which are 'static, are stored.
             let at = (!at.is_null()).then(|| unsafe { &*at });
-            let call = t.syscall.load(Ordering::Acquire);
+            // A native call shows its number without the NATIVE bit, marked `n`.
+            let raw = t.syscall.load(Ordering::Acquire);
+            let call = if raw != 0 && (raw - 1) & dross_abi::NATIVE != 0 { raw & !dross_abi::NATIVE } else { raw };
+            let native = if raw != call { "n" } else { "" };
             let since = now.saturating_sub(t.wait_since.load(Ordering::Acquire)) / 1_000_000;
             match (call, at) {
                 (0, Some(at)) => crate::println!("threads: pid {} {} tid {} {:?} in the kernel at {}:{} for {} ms",
                     p.pid(), p.name, t.tid, state, at.file(), at.line(), since),
-                (n, Some(at)) => crate::println!("threads: pid {} {} tid {} {:?} in system call {} ({:#x}) at {}:{} for {} ms",
+                (n, Some(at)) => crate::println!("threads: pid {} {} tid {} {:?} in system call {native}{} ({:#x}) at {}:{} for {} ms",
                     p.pid(), p.name, t.tid, state, n - 1, t.syscall_arg.load(Ordering::Relaxed), at.file(), at.line(), since),
-                (n, None) => crate::println!("threads: pid {} {} tid {} {:?} in system call {} ({:#x})",
+                (n, None) => crate::println!("threads: pid {} {} tid {} {:?} in system call {native}{} ({:#x})",
                     p.pid(), p.name, t.tid, state, n.wrapping_sub(1), t.syscall_arg.load(Ordering::Relaxed)),
+            }
+            // Where the program was: its pc, then the words on its stack that point into code it has mapped, the return
+            // addresses among them (symbolize against the program's ELF).
+            if call != 0 {
+                let (pc, sp) = (t.syscall_pc.load(Ordering::Relaxed), t.syscall_sp.load(Ordering::Relaxed));
+                let mut line = alloc::string::String::new();
+                let mut found = 0;
+                if let Some(words) = p.aspace.peek_code_words(sp, 512, 16) {
+                    for w in words {
+                        let _ = core::fmt::write(&mut line, format_args!(" {w:#x}"));
+                        found += 1;
+                    }
+                }
+                crate::println!("threads:   tid {} pc {pc:#x} sp {sp:#x}; code on its stack ({found}):{line}", t.tid);
             }
         }
     }
