@@ -10,10 +10,12 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use dross_abi::vm;
 use dross_rt::bootstrap::Bootstrap;
+use dross_rt::service::Service;
 use dross_rt::{Handle, println, sys};
 mod cache;
 mod lwext4;
 mod native;
+mod restart;
 use alloc::ffi::CString;
 use alloc::string::String;
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -32,6 +34,8 @@ const REPLY_MAX: usize = 60 * 1024;
 struct Disk {
     ch: Handle,
     window: &'static mut [u8],
+    /// The window's memory, for a stop to hand to the next run: a provider sends it only once.
+    window_handle: Handle,
     block_size: u64,
     blocks: u64,
     /// The cached range, in blocks.
@@ -42,6 +46,16 @@ struct Disk {
     failed: bool,
     /// The provider answered ESTALE: the window and disk this holds belong to a run of it that has gone.
     stale: bool,
+    /// The disk's part of the last GENERATION (its low half): a provider's new run with the same one serves the same
+    /// disk, so what its last run lost is sent again (`recover`) instead of failing and mounting again.
+    disk_generation: Option<u32>,
+    /// A flush the provider's dead run lost: `recover` sends it again.
+    reflush: bool,
+    recovering: bool,
+    /// What fsd last read or wrote of the superblock: its UUID, last write time and state. `recover` compares the
+    /// disk's with it, so a provider whose medium did not survive (a RAM disk crashed, a stick or card swapped) gets a
+    /// new mount, not a write meant for another disk.
+    superblock: Option<[u8; 22]>,
     /// The channel to the provider has gone (a broker connection dies with the provider's run).
     lost: bool,
     cache: cache::Cache,
@@ -92,14 +106,25 @@ impl Disk {
     /// INFO: the block size and count, and the provider's window, mapped, if it sent one: a provider sends its window
     /// only to a client that doesn't hold it yet, so none means the one already held is still its window. The USB
     /// driver may still be looking for the disk (no device: -19), so this asks again for 10 s.
-    fn info(ch: Handle) -> Result<(u64, u64, Option<&'static mut [u8]>), i64> {
+    fn info(ch: Handle) -> Result<(u64, u64, Option<(Handle, &'static mut [u8])>), i64> {
         let mut reply = [0u8; 20];
         let mut hs = [Handle(0); 1];
         let mut tries = 0;
+        Self::strays(ch);
         let (n, nh, status) = loop {
             sys::channel_write(ch, &[0], &[]).map_err(|_| -5)?;
-            let (n, nh) =
-                sys::channel_read(ch, &mut reply, &mut hs, dross_rt::FOREVER).map_err(|_| -5)?;
+            let mut read = sys::channel_read(ch, &mut reply, &mut hs, dross_rt::FOREVER).map_err(|_| -5)?;
+            // ESTALE may be a late answer to a request of a provider run that has gone (see `strays`), with INFO's
+            // answer right behind it, or INFO's own answer from a provider that refuses until it is reset. The
+            // first if another message follows within 100 ms.
+            while read == (8, 0) && i64::from_le_bytes(reply[..8].try_into().unwrap()) == ESTALE {
+                let mut next = [0u8; 20];
+                match sys::channel_read(ch, &mut next, &mut hs, sys::after_ms(100)) {
+                    Ok(more) => { reply = next; read = more; }
+                    Err(_) => break,
+                }
+            }
+            let (n, nh) = read;
             let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
             tries += 1;
             if status != -19 || tries == 50 {
@@ -115,17 +140,31 @@ impl Disk {
         if nh == 0 {
             return Ok((block_size, blocks, None));
         }
-        let size = sys::mem_size(hs[0]).map_err(|_| -5)?;
-        let at = sys::vm_map(hs[0], 0, size, 0, vm::READ | vm::WRITE).map_err(|_| -12)?;
-        // SAFETY: a mapping of the device's window, unmapped only by `refresh`, which drops every use of it first.
-        Ok((block_size, blocks, Some(unsafe { core::slice::from_raw_parts_mut(at as *mut u8, size as usize) })))
+        Ok((block_size, blocks, Some(Self::map_window(hs[0])?)))
     }
-    fn open(ch: Handle) -> Result<Disk, i64> {
+    fn map_window(memory: Handle) -> Result<(Handle, &'static mut [u8]), i64> {
+        let size = sys::mem_size(memory).map_err(|_| -5)?;
+        let at = sys::vm_map(memory, 0, size, 0, vm::READ | vm::WRITE).map_err(|_| -12)?;
+        // SAFETY: a mapping of the device's window, unmapped only by `refresh`, which drops every use of it first.
+        Ok((memory, unsafe { core::slice::from_raw_parts_mut(at as *mut u8, size as usize) }))
+    }
+    /// The disk on `ch`. `kept`: the window a stopped run handed on, used unless the provider sends one.
+    fn open(ch: Handle, kept: Option<Handle>) -> Result<Disk, i64> {
         let (block_size, blocks, window) = Self::info(ch)?;
-        let window = window.ok_or(-5)?;
+        let (window_handle, window) = match (window, kept) {
+            (Some(window), kept) => {
+                if let Some(kept) = kept {
+                    let _ = sys::close(kept);
+                }
+                window
+            }
+            (None, Some(kept)) => Self::map_window(kept)?,
+            (None, None) => return Err(-5),
+        };
         Ok(Disk {
             ch,
             window,
+            window_handle,
             block_size,
             blocks,
             cached: None,
@@ -133,6 +172,10 @@ impl Disk {
             len: block_size.checked_mul(blocks).ok_or(-22)?,
             failed: false,
             stale: false,
+            disk_generation: None,
+            reflush: false,
+            recovering: false,
+            superblock: None,
             lost: false,
             cache: cache::Cache::new(),
             flushing: false,
@@ -148,16 +191,22 @@ impl Disk {
     /// one, which replaces it, so nothing is ever written from the old run's. The disk must be the same size.
     fn refresh(&mut self) -> Result<(), i64> {
         let _ = self.settle();
+        if !self.resync() {
+            println!("refresh: the disk's provider did not answer RESET; asking for its window as before");
+        }
         let (block_size, blocks, window) = Self::info(self.ch)?;
         if (block_size, blocks) != (self.block_size, self.blocks) {
-            if let Some(window) = window {
+            if let Some((handle, window)) = window {
                 let _ = sys::vm_unmap(window.as_ptr() as u64, window.len() as u64);
+                let _ = sys::close(handle);
             }
             return Err(-19);
         }
-        if let Some(window) = window {
+        println!("refresh: {}", if window.is_some() { "the provider's new window" } else { "the window held is still the provider's" });
+        if let Some((handle, window)) = window {
             let old = core::mem::replace(&mut self.window, window);
             let _ = sys::vm_unmap(old.as_ptr() as u64, old.len() as u64);
+            let _ = sys::close(core::mem::replace(&mut self.window_handle, handle));
         }
         self.cached = None;
         self.cache = cache::Cache::new();
@@ -186,10 +235,7 @@ impl Disk {
                     self.cached = None;
                     self.settle().map_err(|e| -e)?;
                     sys::channel_write(self.ch, &req, &[]).map_err(|_| -5)?;
-                    let mut reply = [0u8; 8];
-                    sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER)
-                        .map_err(|_| -5)?;
-                    let status = i64::from_le_bytes(reply);
+                    let status = self.status(dross_rt::FOREVER).map_err(|_| -5)?;
                     if status < 0 {
                         self.stale |= status == ESTALE;
                         return Err(status);
@@ -338,6 +384,15 @@ impl Disk {
 static DISK: AtomicPtr<Disk> = AtomicPtr::new(core::ptr::null_mut());
 /// A provider's answer to a request made with the window or disk of a run of it that has gone.
 const ESTALE: i64 = -116;
+
+/// An ext4 superblock's UUID, last write time and state: what tells one filesystem, and one moment of it, from another.
+fn superblock_fields(sb: &[u8]) -> [u8; 22] {
+    let mut fields = [0u8; 22];
+    fields[..16].copy_from_slice(&sb[104..120]);
+    fields[16..20].copy_from_slice(&sb[48..52]);
+    fields[20..].copy_from_slice(&sb[58..60]);
+    fields
+}
 impl Disk {
     /// How many times this disk has come up, for a server that can lose it and get it back.
     fn generation(&mut self) -> Option<u64> {
@@ -347,20 +402,81 @@ impl Disk {
             self.lost |= gone(error);
             return None;
         }
-        let mut reply = [0u8; 16];
-        let (n, _) = match sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER) {
-            Ok(read) => read,
-            Err(error) => {
-                self.lost |= gone(error);
-                return None;
+        let mut reply = [0u8; 32];
+        let mut handles = [Handle(0); 1];
+        let (n, _) = loop {
+            match sys::channel_read(self.ch, &mut reply, &mut handles, dross_rt::FOREVER) {
+                Ok((16, 0)) => break (16, 0),
+                // A status: the answer of a provider without GENERATION (EINVAL), or ESTALE, the answer of a run that
+                // refuses until INFO or a late one from a run that has gone. Either way there is no count; an answer
+                // that comes after it is a stray (`strays`).
+                Ok((8, 0)) => {
+                    self.stale |= i64::from_le_bytes(reply[..8].try_into().unwrap()) == ESTALE;
+                    return None;
+                }
+                // A late answer to an INFO (see `strays`).
+                Ok((_, nh)) => for &handle in &handles[..nh] { let _ = sys::close(handle); },
+                Err(error) => {
+                    self.lost |= gone(error);
+                    return None;
+                }
             }
         };
-        (n == 16 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0)
-            .then(|| u64::from_le_bytes(reply[8..].try_into().unwrap()))
+        let generation = (n == 16 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0)
+            .then(|| u64::from_le_bytes(reply[8..16].try_into().unwrap()));
+        if let Some(generation) = generation {
+            self.disk_generation = Some(generation as u32);
+        }
+        generation
+    }
+    /// After an ESTALE from a provider's new run (DRIVER-RESTART.md, "Clients reconnect"): resync, take its window,
+    /// and if it serves the same disk (GENERATION's disk part unchanged), send again the flush its dead run lost; the
+    /// caller sends again the request that failed. Nothing reaches the file system, which needs no new mount: a lost
+    /// write is written, not reported. False if the disk changed or the provider did not answer: the disk stays stale
+    /// and the main loop mounts again, as before.
+    fn recover(&mut self) -> bool {
+        if self.recovering {
+            return false;
+        }
+        self.recovering = true;
+        let before = self.disk_generation;
+        let mut same = self.refresh().is_ok() && {
+            let now = self.generation().map(|g| g as u32);
+            before.is_some() && now == before
+        };
+        // GENERATION's disk part restarts in a run with nothing handed over, so it can't say the medium survived: the
+        // superblock must still be the one this mount knows.
+        if same {
+            let mut sb = [0u8; 1024];
+            let held = self.superblock;
+            same = self.read_disk(self.start + 1024, &mut sb).is_ok() && held == Some(superblock_fields(&sb));
+            if !same {
+                println!("the disk's provider restarted with a different disk (its superblock is not this mount's)");
+            }
+        }
+        if same && core::mem::take(&mut self.reflush) {
+            match self.command(3, 0, 0) {
+                Ok(()) => self.flushed = self.flushes,
+                Err(e) => {
+                    unsafe { lwext4::oscar_flush_failed(e as i32) };
+                    same = false;
+                }
+            }
+        }
+        self.recovering = false;
+        if same {
+            println!("the disk's provider restarted: the same disk, and what its last run lost is sent again");
+        } else {
+            self.stale = true;
+        }
+        same
     }
     /// Starts a flush. It covers every write finished before it, and the device takes nothing else until it is done.
     fn flush_begin(&mut self) -> Result<(), i64> {
-        self.settle()?;
+        match self.settle() {
+            Err(e) if e == -ESTALE && self.recover() => {}
+            other => other?,
+        }
         sys::channel_write(self.ch, &[3], &[]).map_err(|_| 5)?;
         self.flushing = true;
         self.flushes += 1;
@@ -368,32 +484,105 @@ impl Disk {
     }
     /// Waits for the outstanding flush, if there is one. A failure is latched by the file system, as a flush that was
     /// waited for is.
+    /// Then takes any strays (`strays`): a disk found stale fails with ESTALE, and the caller's error path asks the
+    /// provider's new run for its window (`refresh`).
     fn settle(&mut self) -> Result<(), i64> {
-        if !self.flushing {
-            return Ok(());
-        }
-        let mut reply = [0u8; 8];
-        let read = sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER);
+        let flushed = if self.flushing {
+            let read = self.status(dross_rt::FOREVER);
+            self.flushing = false;
+            self.flush_done(read.ok())
+        } else {
+            Ok(())
+        };
+        self.stale |= Self::strays(self.ch);
+        if self.stale && flushed.is_ok() { return Err(-ESTALE); }
+        flushed
+    }
+    /// Puts this client and the provider's run back in step (dross_rt::protocol::block, RESET): after a provider
+    /// crash, answers to requests the dead run took, the new run's unasked ESTALE and answers to requests it found
+    /// queued can arrive in any order with what comes next, and one taken for another's would map a wrong window
+    /// or none. The provider answers everything before RESET, then RESET with this nonce, and sends its window with
+    /// the next INFO; everything up to that answer is dropped. False if no answer came within 5 s (a provider
+    /// without RESET).
+    fn resync(&mut self) -> bool {
+        use dross_rt::protocol::block::{is_reset_reply, reset_request};
         self.flushing = false;
-        self.flush_done(matches!(read, Ok((8, _))), reply)
+        let nonce = sys::clock() ^ 0x9e37_79b9_7f4a_7c15;
+        if sys::channel_write(self.ch, &reset_request(nonce), &[]).is_err() {
+            return false;
+        }
+        let deadline = sys::after_ms(5_000);
+        let mut reply = [0u8; 32];
+        let mut handles = [Handle(0); 1];
+        while let Ok((n, nh)) = sys::channel_read(self.ch, &mut reply, &mut handles, deadline) {
+            for &handle in &handles[..nh] { let _ = sys::close(handle); }
+            if is_reset_reply(&reply[..n], nonce) {
+                return true;
+            }
+        }
+        false
+    }
+    /// The provider's answer to the request outstanding: an 8-byte status. Anything else is an answer from a provider
+    /// run that has gone, to an INFO or GENERATION asked again (see `strays`): dropped. A longer message must never
+    /// be left waiting, or every later status read would fail on it for good.
+    fn status(&mut self, deadline: u64) -> Result<i64, dross_rt::Error> {
+        let mut reply = [0u8; 32];
+        let mut handles = [Handle(0); 1];
+        let mut waited = 0;
+        loop {
+            // A forever wait in slices, so a provider that never answers shows in the log.
+            let slice = if deadline == dross_rt::FOREVER { sys::after_ms(5_000) } else { deadline };
+            let (n, nh) = match sys::channel_read(self.ch, &mut reply, &mut handles, slice) {
+                Err(dross_rt::Error::TimedOut) if deadline == dross_rt::FOREVER => {
+                    waited += 5;
+                    println!("waiting {waited} s for the disk's provider to answer");
+                    continue;
+                }
+                result => result?,
+            };
+            for &handle in &handles[..nh] { let _ = sys::close(handle); }
+            if n == 8 && nh == 0 {
+                return Ok(i64::from_le_bytes(reply[..8].try_into().unwrap()));
+            }
+            println!("a stray answer of {n} bytes from the disk's provider: dropped");
+        }
+    }
+    /// Messages waiting when no request is outstanding are strays: a provider run that started after a crash
+    /// (`service` lines, DRIVER-RESTART.md) sends ESTALE unasked, because its last run may have taken a request and
+    /// never answered it, and the client would wait for good; it also answers ESTALE to any request the last run left
+    /// queued. All of them are taken here; true if one was ESTALE.
+    fn strays(ch: Handle) -> bool {
+        let mut stale = false;
+        let mut reply = [0u8; 32];
+        let mut handles = [Handle(0); 1];
+        while let Ok((n, nh)) = sys::channel_read(ch, &mut reply, &mut handles, 0) {
+            for &handle in &handles[..nh] { let _ = sys::close(handle); }
+            stale |= n == 8 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == ESTALE;
+        }
+        stale
     }
     /// The outstanding flush, if it has finished. True if it just did.
     fn poll_flush(&mut self) -> bool {
         if !self.flushing {
             return false;
         }
-        let mut reply = [0u8; 8];
-        let read = sys::channel_read(self.ch, &mut reply, &mut [], 0);
+        let read = self.status(0);
         if matches!(read, Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait)) {
             return false;
         }
         self.flushing = false;
-        let _ = self.flush_done(matches!(read, Ok((8, _))), reply);
+        let _ = self.flush_done(read.ok());
         true
     }
-    fn flush_done(&mut self, framed: bool, reply: [u8; 8]) -> Result<(), i64> {
+    fn flush_done(&mut self, status: Option<i64>) -> Result<(), i64> {
         self.flush_ended = sys::clock();
-        let status = if framed { i64::from_le_bytes(reply) } else { -5 };
+        let status = status.unwrap_or(-5);
+        // Lost with the provider's run: `recover` sends it again; the file system isn't told.
+        if status == ESTALE {
+            self.stale = true;
+            self.reflush = true;
+            return Err(-ESTALE);
+        }
         self.stale |= status == ESTALE;
         if status < 0 {
             unsafe { lwext4::oscar_flush_failed(-status as i32) };
@@ -411,13 +600,7 @@ impl Disk {
             request.extend_from_slice(&count.to_le_bytes());
         }
         sys::channel_write(self.ch, &request, &[]).map_err(|_| 5)?;
-        let mut reply = [0u8; 8];
-        let (n, _) =
-            sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER).map_err(|_| 5)?;
-        if n != 8 {
-            return Err(5);
-        }
-        let e = i64::from_le_bytes(reply);
+        let e = self.status(dross_rt::FOREVER).map_err(|_| 5)?;
         self.stale |= e == ESTALE;
         if e < 0 { Err(-e) } else { Ok(()) }
     }
@@ -442,10 +625,15 @@ impl Disk {
         }
         self.cached = None;
         let block = lba + self.start / size;
-        if !write && self.read_cached(block, buf, len).is_ok() {
-            return Ok(());
+        let result = if !write && self.read_cached(block, buf, len).is_ok() { Ok(()) } else { self.uncached(write, block, buf, len) };
+        // The superblock (bytes 1024-2047 of the filesystem) as the disk now holds it.
+        let first = lba * size;
+        if result.is_ok() && first <= 1024 && end >= 2048 {
+            // SAFETY: lwext4's buffer of `len` bytes covers the superblock.
+            let sb = unsafe { core::slice::from_raw_parts(buf.add((1024 - first) as usize), 1024) };
+            self.superblock = Some(superblock_fields(sb));
         }
-        self.uncached(write, block, buf, len)
+        result
     }
     /// A read through the cache, in whole chunks. An error may be from a part nobody asked for.
     fn read_cached(&mut self, mut block: u64, buf: *mut u8, len: usize) -> Result<(), i64> {
@@ -476,7 +664,10 @@ impl Disk {
             if (chunk + chunks).checked_mul(per_chunk).is_none_or(|end| end > self.blocks) {
                 return Err(22);
             }
-            self.command(1, chunk * per_chunk, count as u32)?;
+            match self.command(1, chunk * per_chunk, count as u32) {
+                Err(e) if e == -ESTALE && self.recover() => self.command(1, chunk * per_chunk, count as u32)?,
+                other => other?,
+            }
             let window = self.window.as_ptr();
             for i in 0..chunks {
                 // SAFETY: `chunks` chunks fit in the window, which was just read into.
@@ -496,14 +687,24 @@ impl Disk {
         while at < len {
             let n = (len - at).min(self.window.len());
             let count = (n / size as usize) as u32;
-            if write {
-                // The window doesn't change under a command.
-                self.settle()?;
-                // SAFETY: lwext4 supplies a readable buffer of `len` bytes.
-                // Do not create a mutable slice for write-source memory.
-                unsafe { core::ptr::copy_nonoverlapping(buf.add(at), self.window.as_mut_ptr(), n) };
-            }
-            let result = self.command(if write { 2 } else { 1 }, block, count);
+            // Once more after a provider restart (`recover`): its new window gets the bytes again.
+            let mut again = false;
+            let result = loop {
+                if write {
+                    // The window doesn't change under a command.
+                    match self.settle() {
+                        Err(e) if e == -ESTALE && !again && self.recover() => { again = true; continue; }
+                        other => other?,
+                    }
+                    // SAFETY: lwext4 supplies a readable buffer of `len` bytes.
+                    // Do not create a mutable slice for write-source memory.
+                    unsafe { core::ptr::copy_nonoverlapping(buf.add(at), self.window.as_mut_ptr(), n) };
+                }
+                match self.command(if write { 2 } else { 1 }, block, count) {
+                    Err(e) if e == -ESTALE && !again && self.recover() => again = true,
+                    result => break result,
+                }
+            };
             if write {
                 self.cache_wrote(block, n, result.is_ok());
             }
@@ -589,7 +790,11 @@ unsafe extern "C" fn fsd_flush_wait() -> i32 {
     if disk.is_null() {
         return 19;
     }
-    unsafe { &mut *disk }.settle().err().unwrap_or(0) as i32
+    let disk = unsafe { &mut *disk };
+    match disk.settle() {
+        Err(e) if e == -ESTALE && disk.recover() => 0,
+        result => result.err().unwrap_or(0) as i32,
+    }
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fsd_integrity(file: *const core::ffi::c_char, line: u32) {
@@ -636,6 +841,15 @@ fn path(bytes: &[u8]) -> Result<CString, i64> {
         return Err(-22);
     }
     CString::new(bytes).map_err(|_| -22)
+}
+/// A path from the Linux side: as `path`, and a private store (Wi-Fi's networks, Bluetooth's pairings, settingsd's
+/// settings) isn't there, so a Linux program, root's shell among them, can't read or change it.
+fn unix_path(bytes: &[u8]) -> Result<CString, i64> {
+    let p = path(bytes)?;
+    if native::private(p.to_str().map_err(|_| -22)?) {
+        return Err(-2);
+    }
+    Ok(p)
 }
 /// The mode at a path, for what is there rather than what it links to.
 /// `%link=NEW:OLD,...`: a disk laid out before every platform had one layout (desktop/APPS.md) gets a link at each
@@ -740,7 +954,7 @@ fn stat(p: &CString) -> Result<Stat, i64> {
     check(unsafe { lwext4::oscar_stat(p.as_ptr(), &mut s) })?;
     Ok(s)
 }
-fn list(p: &CString, cookie: u64) -> Result<Vec<u8>, i64> {
+fn list(p: &CString, cookie: u64, unix: bool) -> Result<Vec<u8>, i64> {
     check(unsafe { lwext4::oscar_dir_open(p.as_ptr()) })?;
     let result = (|| {
         let mut out = 0i64.to_le_bytes().to_vec();
@@ -765,6 +979,10 @@ fn list(p: &CString, cookie: u64) -> Result<Vec<u8>, i64> {
                 core::str::from_utf8(name).map_err(|_| -22)?
             ))
             .map_err(|_| -22)?;
+            if unix && native::private(full.to_str().map_err(|_| -22)?) {
+                last = end;
+                continue;
+            }
             let mut s = lwext4::Info::default();
             check(unsafe { lwext4::oscar_inode_info(e.inode, &mut s) })?;
             let mut target = Vec::new();
@@ -1436,7 +1654,7 @@ fn map_turn(m: &mut Mapped, clients: &mut Vec<Client>, ready: Handle) -> Result<
             continue;
         }
         m.holders += 1;
-        clients.push(Client { ch, fd: own, mapped: Some(m.inode), bit });
+        clients.push(Client { ch, fd: own, mapped: Some(m.inode), bit, flags: 2 });
     }
     Ok(true)
 }
@@ -1448,6 +1666,8 @@ struct Client {
     mapped: Option<u64>,
     /// What it signals on the main notification.
     bit: u64,
+    /// How it was opened (0 read, 1 write, 2 both), for the next run to open it again after a stop.
+    flags: u32,
 }
 /// Clients share the bits above the first, which is for everything looked at on every pass. Looking at all of them for
 /// each request took about 85 system calls per request on a compile (results/selfhost-perf/hello8a), most of this server's time.
@@ -1545,6 +1765,11 @@ fn handle_file(req: &[u8], fd: i32, mapped: &mut [Mapped]) -> Result<(Vec<u8>, O
     Ok((out, None))
 }
 fn handle(req: &[u8], readonly: bool, mapped: &mut [Mapped]) -> Result<(Vec<u8>, Option<Handle>), i64> {
+    handle_as(req, readonly, mapped, false)
+}
+/// A request on the filesystem channel; `unix` for one from the Linux side (unixd), which never sees a private store.
+fn handle_as(req: &[u8], readonly: bool, mapped: &mut [Mapped], unix: bool) -> Result<(Vec<u8>, Option<Handle>), i64> {
+    let path = |bytes: &[u8]| if unix { unix_path(bytes) } else { path(bytes) };
     let u32at = |at: usize| -> Result<u32, i64> {
         Ok(u32::from_le_bytes(
             req.get(at..at + 4).ok_or(-22)?.try_into().unwrap(),
@@ -1563,7 +1788,7 @@ fn handle(req: &[u8], readonly: bool, mapped: &mut [Mapped]) -> Result<(Vec<u8>,
     match op {
         1 => {
             let p = path(req.get(12..).ok_or(-22)?)?;
-            return Ok((list(&p, u64at(4)?)?, None));
+            return Ok((list(&p, u64at(4)?, unix)?, None));
         }
         2 => {
             let p = path(req.get(4..).ok_or(-22)?)?;
@@ -1680,11 +1905,170 @@ fn close_client(client: Client, mapped: &mut [Mapped]) -> i64 {
     let _ = sys::close(client.ch);
     result
 }
+/// How long a stop waits for what was read to be finished (a large read's turns, maps being answered, syncs) before
+/// handing on what it has. The graph gives fsd's line longer than this (`%stop-ms`) for the unmount after it.
+const STOP_DRAIN_MS: u64 = 8_000;
+
+/// What a run holds when init stops it.
+struct Running {
+    clients: Vec<Client>,
+    mapped: Vec<Mapped>,
+    background: Vec<Background>,
+    parked: Vec<Parked>,
+    native: Option<native::Objects>,
+    pager: (Handle, Handle),
+    page: Handle,
+    next_uid: u64,
+}
+
+/// init asked this run to stop: what was read has been answered (or the drain ran out of time). Programs' stores in
+/// mapped files are written back, the disk is unmounted clean, and the open files and mapped memory of Unix programs
+/// go to the next run, which opens them again by inode. A file deleted while open can't: it is closed (and freed),
+/// and its holder's next request finds the channel gone (ESTALE). Native programs' capabilities close; they connect
+/// again through the broker.
+fn stop(run: &Service, disk: &mut Disk, owned_block: bool, readonly: bool, state: Running) -> i32 {
+    let Running { clients, mut mapped, background, parked, native, pager, page, next_uid } = state;
+    if !parked.is_empty() {
+        let status = sync_all(&mut mapped).err().unwrap_or(0);
+        for p in parked {
+            p.answer(status);
+        }
+    }
+    for b in background {
+        let _ = b.close();
+    }
+    if let Some(native) = native {
+        let _ = native.close(&mut mapped);
+    }
+    // Stores so far reach the file; what programs store after this, the next run finds by its hashes.
+    if let Err(e) = write_back(&mut mapped) {
+        println!("fsd: stopping: writing back mapped files: {e}");
+    }
+    let mut kept = restart::Kept::default();
+    for client in clients {
+        let named = file_info(client.fd).ok().filter(|info| info.links > 0 && info.mode & 0o170000 == 0o100000);
+        let memory = client.mapped.is_none_or(|inode| mapped.iter().any(|m| m.inode == inode && m.waiting.is_empty()));
+        match named {
+            Some(info) if memory && kept.clients.try_reserve(1).is_ok() => {
+                // It has a name: closing reaps nothing.
+                let _ = unsafe { lwext4::oscar_close(client.fd) };
+                kept.clients.push(restart::KeptClient { ch: client.ch, inode: info.inode, flags: client.flags, mapped: client.mapped });
+            }
+            _ => {
+                let _ = close_client(client, &mut mapped);
+            }
+        }
+    }
+    for m in mapped {
+        if m.holders == 0 || !m.waiting.is_empty() || kept.mapped.try_reserve(1).is_err() {
+            let code = m.release();
+            if code != 0 {
+                println!("fsd: stopping: releasing a mapped file: {code}");
+            }
+            continue;
+        }
+        let mut parts = Vec::new();
+        for part in m.parts {
+            let _ = sys::vm_unmap(part.at, part.bytes);
+            parts.push(restart::KeptPart { memory: part.memory, start: part.start, bytes: part.bytes, ready: part.ready, hashes: part.hashes });
+        }
+        let _ = unsafe { lwext4::oscar_close(m.fd) };
+        kept.mapped.push(restart::KeptMapped { inode: m.inode, uid: m.uid, size: m.size, capacity: m.capacity, writes: m.writes, parts });
+    }
+    let unmounted = if readonly { 0 } else { check(unsafe { lwext4::oscar_unmount() }).err().unwrap_or(0) };
+    // The last flush is answered here, not on the next run's first request.
+    let settled = disk.settle().err().unwrap_or(0);
+    if unmounted != 0 || settled != 0 {
+        println!("fsd: stopping: the unmount failed ({unmounted}, flush {settled}); the next run mounts what the disk has");
+    } else {
+        println!("fsd: stopping: unmounted clean");
+    }
+    kept.window = Some(disk.window_handle);
+    kept.block = owned_block.then_some(disk.ch);
+    kept.page = Some(page);
+    if kept.mapped.is_empty() {
+        let _ = sys::close(pager.0);
+        let _ = sys::close(pager.1);
+    } else {
+        kept.pager = Some(pager);
+    }
+    kept.next_uid = next_uid;
+    let (files, maps) = (kept.clients.len(), kept.mapped.len());
+    match kept.hand_over(run) {
+        Ok(()) => {
+            println!("fsd: stopped: {files} open files and {maps} mapped files handed to the next run");
+            core::mem::forget(kept);
+        }
+        Err(e) => println!("fsd: stopped without a handoff ({e:?}): the open files close"),
+    }
+    0
+}
+
+/// Takes over what a stopped run handed on: each open file opened again by its inode, each mapped file's memory mapped
+/// here again, as the run before left them. What can't be (the file is gone) is closed, and its holder finds out.
+fn adopt(k: &mut restart::Kept, clients: &mut Vec<Client>, mapped: &mut Vec<Mapped>, ready: Handle, next_uid: &mut u64) {
+    *next_uid = (*next_uid).max(k.next_uid);
+    let (mut files, mut lost) = (0, 0);
+    for km in core::mem::take(&mut k.mapped) {
+        let mut fd = 0;
+        let opened = check(unsafe { lwext4::oscar_open_inode(km.inode as u32, 2, &mut fd) });
+        let mut parts = Vec::new();
+        let mut whole = opened.is_ok() && mapped.try_reserve(1).is_ok();
+        for kp in km.parts {
+            let at = if whole { sys::vm_map(kp.memory, 0, kp.bytes, 0, vm::READ | vm::WRITE).ok() } else { None };
+            match at {
+                Some(at) => parts.push(Part { memory: kp.memory, at, start: kp.start, bytes: kp.bytes, ready: kp.ready, hashes: kp.hashes }),
+                None => {
+                    whole = false;
+                    let _ = sys::close(kp.memory);
+                }
+            }
+        }
+        if !whole {
+            for part in parts {
+                let _ = sys::vm_unmap(part.at, part.bytes);
+                let _ = sys::close(part.memory);
+            }
+            if opened.is_ok() {
+                let _ = unsafe { lwext4::oscar_close(fd) };
+            }
+            lost += 1;
+            continue;
+        }
+        *next_uid = (*next_uid).max(km.uid);
+        mapped.push(Mapped { inode: km.inode, uid: km.uid, fd, parts, capacity: km.capacity, size: km.size, waiting: Vec::new(), holders: 0,
+            writes: km.writes, hashing: None, last_asked: 0, ahead: (0, 0) });
+    }
+    for kc in core::mem::take(&mut k.clients) {
+        let memory = kc.mapped.map(|inode| mapped.iter().position(|m| m.inode == inode));
+        let mut fd = 0;
+        let opened = memory != Some(None) && clients.try_reserve(1).is_ok()
+            && check(unsafe { lwext4::oscar_open_inode(kc.inode as u32, if kc.mapped.is_some() { 2 } else { kc.flags as i32 }, &mut fd) }).is_ok();
+        let bit = client_bit(clients);
+        if !opened || sys::channel_bind(kc.ch, ready, bit).is_err() {
+            if opened {
+                let _ = unsafe { lwext4::oscar_close(fd) };
+            }
+            let _ = sys::close(kc.ch);
+            lost += 1;
+            continue;
+        }
+        if let Some(Some(index)) = memory {
+            mapped[index].holders += 1;
+        }
+        clients.push(Client { ch: kc.ch, fd, mapped: kc.mapped, bit, flags: kc.flags });
+        files += 1;
+    }
+    println!("fsd: took over {files} open files and {} mapped files from the run before{}", mapped.len(),
+        if lost != 0 { alloc::format!("; {lost} could not be, and were closed") } else { String::new() });
+}
+
 /// The block device through the broker: `disk-view` is a view whose rules name `%block-service`. The provider gives
 /// every connection a fresh channel, so an fsd started again finds the disk again. It may still be registering when
 /// this starts, so the connection is tried for a few seconds. The view is kept: when the provider restarts, the
 /// channel dies with its run, and fsd connects again through it (DRIVER-RESTART.md, "Clients reconnect").
-fn connect_block(b: &Bootstrap) -> Option<(Handle, dross_rt::reconnect::Provider)> {
+/// `kept`: the connection a stopped run of fsd handed on, used rather than a new one.
+fn connect_block(b: &Bootstrap, kept: Option<Handle>) -> Option<(Handle, dross_rt::reconnect::Provider)> {
     use dross_rt::deadline::Duration;
     use dross_rt::owned::OwnedHandle;
     use dross_rt::protocol::{directory, schema};
@@ -1695,6 +2079,10 @@ fn connect_block(b: &Bootstrap) -> Option<(Handle, dross_rt::reconnect::Provider
     let view = directory::Client::resumed(unsafe { OwnedHandle::from_raw(view) });
     let policy = Policy { total: Duration::from_secs(10), ..Policy::default() };
     let mut provider = Provider::new(view, name, schema::PROTOCOL_BLOCK, directory::ENDPOINT_RIGHTS, policy);
+    if let Some(kept) = kept {
+        println!("disk: {name}: the connection the run before handed on");
+        return Some((kept, provider));
+    }
     match provider.connect() {
         Ok(reached) => {
             println!("disk: connected to {name}");
@@ -1708,22 +2096,87 @@ fn connect_block(b: &Bootstrap) -> Option<(Handle, dross_rt::reconnect::Provider
 }
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
-    // At least one way in: the kernel's mount, `service`, or `files` or the broker's `services` for native programs.
-    let (block, mut provider) = match b.handle("block") {
+    let mut run = Service::from(&b);
+    let kept = run.handoff().and_then(restart::Kept::take);
+    let mut told = false;
+    match serve(&b, &run, kept, &mut told) {
+        Ok(code) => code,
+        // As an init service, the mount channel outlives this run: answer it rather than leave programs waiting.
+        Err(()) => match (run.supervised(), b.handle("service")) {
+            (true, Some(service)) => restart::serve_failed(service, &run, run.start() > 1 && !told),
+            _ => 1,
+        },
+    }
+}
+
+/// RESET on an init-wired block channel an earlier run used: the answers owed to that run are read and dropped, until
+/// the provider's answer to this one. Ok with how many were dropped; Err says why the disk can't be used.
+fn reset_block(block: Handle, run: &Service) -> Result<u32, &'static str> {
+    use dross_rt::protocol::block::{is_reset_reply, reset_request};
+    let nonce = sys::clock() ^ run.generation(0);
+    sys::channel_write(block, &reset_request(nonce), &[]).map_err(|_| "its provider's channel has gone")?;
+    // The provider answers what is queued first, each in its usual time: a large write's turn is well under this.
+    let deadline = sys::after_ms(15_000);
+    let mut dropped = 0;
+    loop {
+        let mut reply = [0u8; 32];
+        let mut handles = [Handle(0); 4];
+        match sys::channel_read(block, &mut reply, &mut handles, deadline) {
+            Ok((n, nh)) => {
+                // A window sent to the dead run's INFO goes with its answer.
+                for &h in &handles[..nh] {
+                    let _ = sys::close(h);
+                }
+                if is_reset_reply(&reply[..n], nonce) {
+                    return Ok(dropped);
+                }
+                dropped += 1;
+            }
+            Err(dross_rt::Error::TimedOut) => return Err("its provider didn't answer RESET (a build without it?)"),
+            Err(_) => return Err("its provider's channel has gone"),
+        }
+    }
+}
+
+/// Serves the disk until the machine's end (UNMOUNT) or init's stop. Err: this run can't serve it.
+fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &mut bool) -> Result<i32, ()> {
+    // A run after the first: the one before it may have died with work half done.
+    let resumed = run.start() > 1;
+    let wired = b.handle("block");
+    let owned_block = wired.is_none();
+    let (block, mut provider) = match wired {
+        // init gives every run its own handle on one channel. A run before this one that ended without handing on
+        // the window may have left requests queued or answers unread, and a provider sends its window only once.
+        // RESET (dross_rt::protocol::block): the provider answers all of that first, then this run's RESET, and
+        // sends the window again with the next INFO. A provider that doesn't know RESET leaves the disk alone.
+        Some(block) if resumed && kept.as_ref().is_none_or(|k| k.window.is_none()) => match reset_block(block, run) {
+            Ok(dropped) => {
+                println!("disk: the run before this one ended without a handoff; its provider settled {dropped} answer(s) owed to it and starts this run afresh");
+                (Some(block), None)
+            }
+            Err(why) => {
+                println!("disk: the run before this one ended without a handoff, and {why}: the disk is left alone until the machine restarts");
+                return Err(());
+            }
+        },
         Some(block) => (Some(block), None),
-        None => connect_block(&b).map_or((None, None), |(block, provider)| (Some(block), Some(provider))),
+        // The broker gives every connection a channel of its own: the run before's went with it, unless it handed
+        // this one on.
+        None => connect_block(b, kept.as_mut().and_then(|k| k.block.take()))
+            .map_or((None, None), |(block, provider)| (Some(block), Some(provider))),
     };
+    // At least one way in: the kernel's mount, `service`, or `files` or the broker's `services` for native programs.
     let (Some(block), service, files) = (block, b.handle("service"), b.handle("files")) else {
-        return 1;
+        return Err(());
     };
     if service.is_none() && files.is_none() && b.handle("services").is_none() {
-        return 1;
+        return Err(());
     }
-    let mut disk = match Disk::open(block) {
+    let mut disk = match Disk::open(block, kept.as_mut().and_then(|k| k.window.take())) {
         Ok(d) => d,
         Err(e) => {
             println!("disk: {e}");
-            return 1;
+            return Err(());
         }
     };
     let chosen = match b.value("label") {
@@ -1732,10 +2185,10 @@ fn main(boot: Handle) -> i32 {
     };
     if let Err(e) = chosen {
         println!("partition: {e}");
-        return 1;
+        return Err(());
     }
     if disk.start % disk.block_size as u64 != 0 || disk.len % disk.block_size as u64 != 0 {
-        return 1;
+        return Err(());
     }
     // `%format=1` makes a new filesystem on a writable device that has none, with the expected `%uuid`; a device
     // with any filesystem on it is refused by oscar_format itself. `%replace=UUID` formats over the one ext4
@@ -1745,12 +2198,15 @@ fn main(boot: Handle) -> i32 {
     if b.value("format") == Some("1") {
         let mut superblock = [0u8; 1024];
         if disk.start.checked_add(1024).is_none_or(|at| disk.read_disk(at, &mut superblock).is_err()) {
-            return 1;
+            return Err(());
         }
         let ext4 = |sb: &[u8]| sb[56..58] == [0x53, 0xef];
         let hex = |b: &[u8]| b.iter().map(|x| alloc::format!("{x:02x}")).collect::<alloc::string::String>();
         // Already the filesystem this would make: a later boot of the same image formats nothing.
-        let made = b.value("uuid").and_then(parse_uuid).is_some_and(|uuid| ext4(&superblock) && superblock[104..120] == uuid);
+        // `%replace` naming the very UUID `%uuid` names asks for that filesystem to be made again (a repair: the
+        // files are copied off first and put back after). Otherwise a device already holding it is left alone.
+        let again = replace.is_some_and(|r| b.value("uuid").and_then(parse_uuid) == Some(r));
+        let made = !again && b.value("uuid").and_then(parse_uuid).is_some_and(|uuid| ext4(&superblock) && superblock[104..120] == uuid);
         if made {
             println!("format: the device already holds the filesystem %uuid names; nothing to format");
         } else if let Some(replace) = replace {
@@ -1766,7 +2222,7 @@ fn main(boot: Handle) -> i32 {
                 second.as_ref().map_or(alloc::string::String::from("not ext4"), |uuid| alloc::format!("ext4 {}", hex(uuid))));
             if primary.as_deref().or(second.as_deref()) != Some(&replace[..]) {
                 println!("format: that is not the filesystem %replace names; not formatting");
-                return 1;
+                return Err(());
             }
         }
         if made {
@@ -1777,7 +2233,7 @@ fn main(boot: Handle) -> i32 {
             // signatures, so a write only ever follows a line saying there were none.
             let mut head = [0u8; 4096];
             if disk.read_disk(disk.start, &mut head).is_err() {
-                return 1;
+                return Err(());
             }
             let found = if &head[32..36] == b"NXSB" || &head[32..36] == b"APSB" {
                 "an APFS signature"
@@ -1790,11 +2246,11 @@ fn main(boot: Handle) -> i32 {
                 disk.len / disk.block_size as u64, disk.block_size, head.iter().filter(|&&byte| byte != 0).count());
             let Some(uuid) = b.value("uuid").and_then(parse_uuid) else {
                 println!("format: needs %uuid");
-                return 1;
+                return Err(());
             };
             if b.value("writable") != Some("1") {
                 println!("format: needs %writable=1");
-                return 1;
+                return Err(());
             }
             // DROSSDATA, so `%label=DROSSDATA` finds a data disk fsd made; the internal system disk names its own.
             let mut label = alloc::vec::Vec::from(b.value("format-label").unwrap_or("DROSSDATA").as_bytes());
@@ -1812,14 +2268,14 @@ fn main(boot: Handle) -> i32 {
                     if replace.is_some() { ", replacing the one %replace named" } else { "" }),
                 Err(e) => {
                     println!("format: {e}");
-                    return 1;
+                    return Err(());
                 }
             }
         }
     }
     if let Some(expected) = b.value("uuid") {
         let Some(uuid) = parse_uuid(expected) else {
-            return 1;
+            return Err(());
         };
         let mut superblock = [0u8; 1024];
         if disk
@@ -1830,7 +2286,34 @@ fn main(boot: Handle) -> i32 {
         {
             println!("filesystem UUID mismatch");
             dump_superblocks(&mut disk);
-            return 1;
+            return Err(());
+        }
+    }
+    // `%check=1`: a read-only walk of the whole filesystem before it is mounted (ext4-check): superblock, group
+    // descriptors, bitmaps against what the inodes use, and the directory tree. It writes nothing and only reports;
+    // the mount goes on as it would without it.
+    if b.value("check") == Some("1") {
+        struct Partition<'a>(&'a mut Disk);
+        impl ext4_check::Device for Partition<'_> {
+            fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<(), i64> {
+                if at.checked_add(buf.len() as u64).is_none_or(|end| end > self.0.len) {
+                    return Err(-22);
+                }
+                let start = self.0.start;
+                self.0.read_disk(start + at, buf)
+            }
+        }
+        let started = sys::clock();
+        let report = ext4_check::check(&mut Partition(&mut disk));
+        println!("check: {} in {} ms: {} groups, {} blocks of {}, {} used, {} inodes ({} directories, {} files){}",
+            if report.clean() { "clean" } else { "PROBLEMS" }, (sys::clock() - started) / 1_000_000, report.groups,
+            report.blocks, report.block_size, report.blocks_used, report.inodes_used, report.directories, report.files,
+            if report.needs_recovery { "; the journal needs replaying, so the bitmaps may lag it" } else { "" });
+        for problem in &report.problems {
+            println!("check: {problem}");
+        }
+        if report.count as usize > report.problems.len() {
+            println!("check: and {} more", report.count as usize - report.problems.len());
         }
     }
     // What a refused mount needs to be explained: needs_recovery is incompat bit 2; a valid, unmounted state is 1.
@@ -1853,20 +2336,24 @@ fn main(boot: Handle) -> i32 {
         check(unsafe { lwext4::oscar_mount(block_size as u32, blocks, readonly as i32) })
     {
         println!("ext4 mount: {e}");
-        return 1;
+        return Err(());
     }
     println!("ext4 ready");
     EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
     let ready = match sys::notify_create() {
         Ok(h) => h,
-        Err(_) => return 1,
+        Err(_) => return Err(()),
     };
+    // init's stop shares the bit everything looked at on every pass has.
+    if run.stop_channel().is_some_and(|stop| sys::channel_bind(stop, ready, 1).is_err()) {
+        return Err(());
+    }
     if service.is_some_and(|service| sys::channel_bind(service, ready, 1).is_err()) {
-        return 1;
+        return Err(());
     }
     // A flush's reply wakes the loop, which lands the commit waiting for it and answers the syncs it covers.
     if sys::channel_bind(block, ready, 1).is_err() {
-        return 1;
+        return Err(());
     }
     if let Some(links) = b.value("link") {
         link_layout(links, readonly);
@@ -1877,11 +2364,11 @@ fn main(boot: Handle) -> i32 {
     let private: Vec<(&'static str, String)> =
         [("wifi", "wifi-root"), ("bluetooth", "bluetooth-root"), ("settings", "settings-root")].into_iter().filter_map(|(service, value)| Some((service, root(value)?))).collect();
     let private: Vec<(&'static str, &str)> = private.iter().map(|(service, path)| (*service, path.as_str())).collect();
-    let mut native = match native::start(files, b.handle("services"), files_root.as_deref().unwrap_or("/"), programs_root.as_deref(), source_root.as_deref(), !readonly, &private, b.value("private-only") == Some("1"), ready) {
+    let mut native = match native::start(files, b.handle("services"), files_root.as_deref().unwrap_or("/"), programs_root.as_deref(), source_root.as_deref(), !readonly, &private, b.value("private-only") == Some("1"), ready, resumed) {
         Ok(native) => native,
         Err(e) => {
             println!("{e}");
-            return 1;
+            return Err(());
         }
     };
     // For `root` in init.conf: the root can move here. Its services are registered by now.
@@ -1889,15 +2376,33 @@ fn main(boot: Handle) -> i32 {
         let _ = sys::channel_write(ready, b"ready", &[]);
     }
     let mut unmounting = false;
-    let Ok(native_changes) = sys::mem_create(4096, 0) else { return 1 };
+    // The count unixd maps: the run before's page goes on counting. A new page in a later run starts above any count a
+    // run before it could have reached, so unixd never sees a number it has seen before.
+    let native_changes = match kept.as_mut().and_then(|k| k.page.take()) {
+        Some(page) => page,
+        None => {
+            let Ok(page) = sys::mem_create(4096, 0) else { return Err(()) };
+            page
+        }
+    };
     match sys::vm_map(native_changes, 0, 4096, 0, vm::READ | vm::WRITE) {
-        Ok(at) => native::NATIVE_CHANGES.store(at as *mut _, Ordering::Relaxed),
-        Err(_) => return 1,
+        Ok(at) => {
+            native::NATIVE_CHANGES.store(at as *mut _, Ordering::Relaxed);
+            // SAFETY: the page just mapped, of a u64 at its start.
+            let count = unsafe { &*(at as *const core::sync::atomic::AtomicU64) };
+            if resumed && count.load(Ordering::Relaxed) == 0 {
+                count.store(run.generation(0), Ordering::Release);
+            }
+        }
+        Err(_) => return Err(()),
     }
-    // Faults on files' memory arrive here, and clusters are read through this.
-    let Ok((pager_kernel, pager_requests)) = sys::channel_create() else { return 1 };
+    // Faults on files' memory arrive here, and clusters are read through this. Memory a stopped run handed on asks on
+    // the channel it was made with.
+    let Some((pager_kernel, pager_requests)) = kept.as_mut().and_then(|k| k.pager.take()).or_else(|| sys::channel_create().ok()) else {
+        return Err(());
+    };
     if sys::channel_bind(pager_requests, ready, 1).is_err() {
-        return 1;
+        return Err(());
     }
     let mut pager_request = [0u8; 16];
     let mut next_uid = 0;
@@ -1910,12 +2415,36 @@ fn main(boot: Handle) -> i32 {
     let mut req = alloc::vec![0u8;dross_abi::MSG_BYTES];
     let mut commit_at = sys::after_ms(COMMIT_MS);
     let mut checkpoint_at = sys::after_ms(CHECKPOINT_MS);
-    let mut pending = 0;
+    // Everything is looked at once first: a handed-on file's channel may hold requests from the gap between runs.
+    let mut pending = u64::MAX;
     let mut parked: Vec<Parked> = Vec::new();
+    let adopted = kept.is_some();
+    if let Some(k) = kept.as_mut() {
+        adopt(k, &mut clients, &mut mapped, ready, &mut next_uid);
+    }
+    // Whatever wasn't taken over is closed: its holders see the channel go.
+    drop(kept);
+    // Before any answer on the mount channel: a request the run before read may never be answered.
+    if let (true, false, Some(service)) = (resumed, adopted, service) {
+        restart::reset(service, run);
+        *told = true;
+    }
+    let mut stopping: Option<u64> = None;
     loop {
         let mut progress = false;
         // First, so that a signal taken here was sent before anything below looks: one sent later stays for the wait.
         let signalled = core::mem::take(&mut pending) | sys::notify_wait(ready, 0).unwrap_or(0);
+        // init's stop: no more requests are read, those read are finished, and the files go to the next run.
+        if stopping.is_none() && signalled & 1 != 0 && run.stop_requested() {
+            println!("fsd: stopping for init: finishing what was asked");
+            stopping = Some(sys::after_ms(STOP_DRAIN_MS));
+        }
+        if let Some(until) = stopping {
+            let drained = background.is_empty() && parked.is_empty() && mapped.iter().all(|m| m.waiting.is_empty());
+            if drained || sys::clock() >= until {
+                break;
+            }
+        }
         // SAFETY: as in fsd_blocks, this thread is the disk's one user; the borrow ends with the call.
         unsafe { (*disk).poll_flush() };
         if !parked.is_empty() {
@@ -2010,7 +2539,7 @@ fn main(boot: Handle) -> i32 {
         let mut i = 0;
         while i < clients.len() {
             let (ch, fd, bit) = (clients[i].ch, clients[i].fd, clients[i].bit);
-            if signalled & bit == 0 {
+            if signalled & bit == 0 || stopping.is_some() {
                 i += 1;
                 continue;
             }
@@ -2074,12 +2603,13 @@ fn main(boot: Handle) -> i32 {
             }
             i += 1;
         }
-        if let Some(native) = &mut native {
+        if let (Some(native), None) = (&mut native, stopping) {
             progress |= native.poll(&mut req, readonly, &mut mapped);
         }
         let mut hs = [Handle(0); 1];
-        // With no mount, what follows sees the channel as empty.
-        match service.map_or(Err(dross_rt::Error::ShouldWait), |service| sys::channel_read(service, &mut req, &mut hs, 0)) {
+        // With no mount, or while stopping, what follows sees the channel as empty: what is asked meanwhile waits there
+        // for the next run.
+        match service.filter(|_| stopping.is_none()).map_or(Err(dross_rt::Error::ShouldWait), |service| sys::channel_read(service, &mut req, &mut hs, 0)) {
             Ok((n, nh)) => {
                 let service = service.unwrap();
                 progress = true;
@@ -2125,6 +2655,24 @@ fn main(boot: Handle) -> i32 {
                 };
                 let result = if let Some(result) = sync_on {
                     result
+                } else if op == Some(restart::BARRIER_OP) {
+                    for h in hs.into_iter().take(nh) {
+                        let _ = sys::close(h);
+                    }
+                    // After every answer owed for what was read before it: a SYNC on this channel (an older unixd's)
+                    // finishes first.
+                    if parked.iter().any(|p| p.ch == service && !p.owned) {
+                        let status = sync_all(&mut mapped).err().unwrap_or(0);
+                        let mut i = 0;
+                        while i < parked.len() {
+                            if parked[i].ch == service && !parked[i].owned {
+                                parked.swap_remove(i).answer(status);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                    Ok((restart::barrier(&req[..n]), None))
                 } else if op == Some(20) {
                     for h in hs.into_iter().take(nh) {
                         let _ = sys::close(h);
@@ -2154,7 +2702,7 @@ fn main(boot: Handle) -> i32 {
                             let _ = unsafe { lwext4::oscar_close(fd) };
                             return Err(-5);
                         }
-                        clients.push(Client { ch, fd, mapped: None, bit });
+                        clients.push(Client { ch, fd, mapped: None, bit, flags: flags & 3 });
                         Ok((0i64.to_le_bytes().to_vec(), None))
                     })();
                     if opened.is_err() {
@@ -2177,7 +2725,7 @@ fn main(boot: Handle) -> i32 {
                     for h in hs.into_iter().take(nh) {
                         let _ = sys::close(h);
                     }
-                    handle(&req[..n], readonly, &mut mapped)
+                    handle_as(&req[..n], readonly, &mut mapped, true)
                 };
                 let (out, h) = result.unwrap_or_else(|e| (e.to_le_bytes().to_vec(), None));
                 if let Err(e) = sys::channel_write(service, &out, h.as_slice()) {
@@ -2305,6 +2853,7 @@ fn main(boot: Handle) -> i32 {
             }
             let deadline = if failing { deadline.min(sys::after_ms(200)) } else { deadline };
             let deadline = reading_until.map_or(deadline, |at| deadline.min(at));
+            let deadline = stopping.map_or(deadline, |until| deadline.min(until));
             match sys::notify_wait(ready, deadline) {
                 Ok(bits) => pending |= bits,
                 Err(dross_rt::Error::TimedOut) => {}
@@ -2314,6 +2863,12 @@ fn main(boot: Handle) -> i32 {
                 }
             }
         }
+    }
+    if stopping.is_some() {
+        // SAFETY: as in fsd_blocks; the loop has ended.
+        let disk = unsafe { &mut *disk };
+        let state = Running { clients, mapped, background, parked, native, pager: (pager_kernel, pager_requests), page: native_changes, next_uid };
+        return Ok(stop(run, disk, owned_block, readonly, state));
     }
     let mut drain_error = 0;
     // Syncs still held finish before their channels close.
@@ -2347,5 +2902,5 @@ fn main(boot: Handle) -> i32 {
     if let (true, Some(service)) = (unmounting, service) {
         let _ = sys::channel_write(service, &result.to_le_bytes(), &[]);
     }
-    i32::from(result != 0)
+    Ok(i32::from(result != 0))
 }

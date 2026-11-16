@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! J413's native MTP transport. Register and protocol reference: Asahi Linux Contributors,
 //! m1n1 cf37927d6bf47c502136e7d2c9e61f946b0b8745 and Linux fc0a069587a6588426d9d9a87b6ad45389ef629d.
+//!
+//! A `service` (DRIVER-RESTART.md): asked to stop, it waits until no command or frame is in flight, lets go of every
+//! key and button on the seat, and hands the running session to the next run: the DART domain, the RTKit state and
+//! buffers, each interface and the trackpad firmware's working storage. The next run carries on without sending the
+//! MTP anything; the seat channel is the same one.
 #![no_std]
 #![no_main]
 extern crate alloc;
-use alloc::{string::String, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use apple_mtp::{
-    MAX_FRAME, Pointer, decode, encode, firmware_payload, frame_size, keyboard_report, trackpad,
+    HANDOFF, MAX_FRAME, Pointer, Session, decode, encode, firmware_payload, frame_size, keyboard_report, trackpad,
 };
 use apple_rtkit::Rtkit;
 use dross_abi::{dma, io, vm};
@@ -14,7 +19,9 @@ use dross_rt::{
     Handle,
     bootstrap::Bootstrap,
     pci::{DmaBuffer, DmaSpace, IrqEvent},
-    println, sys,
+    println,
+    service::{self, Service},
+    sys,
 };
 dross_rt::main!(main);
 fn pause() {
@@ -35,14 +42,6 @@ fn write32(address: u64, value: u32) {
     io::write32(address, value);
     io::device_fence();
 }
-struct Interface {
-    name: String,
-    seq: u8,
-    enabled: bool,
-    ready: bool,
-    descriptor: Vec<u8>,
-    gpio: Option<(u8, u8)>,
-}
 struct Command {
     iface: u8,
     seq: u8,
@@ -54,7 +53,7 @@ struct Mtp {
     fifo: u64,
     irq_regs: u64,
     irq: IrqEvent,
-    interfaces: Vec<Interface>,
+    session: Session,
     receive: Vec<u8>,
     seat: Option<dross_rt::seat::Seat>,
     keyboard: [u8; 8],
@@ -76,6 +75,7 @@ impl Mtp {
         let mut command = alloc::vec![0x95, 2, 0, iface];
         command.extend_from_slice(&buffer.iova.to_le_bytes());
         command.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.session.firmware = Some((buffer.iova, buffer.len as u64));
         self.firmware_buffer = Some(buffer);
         self.pending.push((0, command));
         self.pending.push((0, alloc::vec![0x40, 1, iface, 0]));
@@ -84,9 +84,9 @@ impl Mtp {
     }
     fn send(&mut self, iface: u8, payload: &[u8]) {
         assert!(self.command.is_none());
-        let seq = self.interfaces[iface as usize].seq;
+        let seq = self.session.interfaces[iface as usize].seq;
         let bytes = encode(iface, seq, 0x80, payload).expect("MTP command bounds");
-        self.interfaces[iface as usize].seq = seq.wrapping_add(1);
+        self.session.interfaces[iface as usize].seq = seq.wrapping_add(1);
         let until = sys::after_ms(1000);
         self.command = Some(Command {
             iface,
@@ -122,7 +122,7 @@ impl Mtp {
             return;
         }
         if frame.iface != 0 {
-            let name = &self.interfaces[frame.iface as usize].name;
+            let name = &self.session.interfaces[frame.iface as usize].name;
             if name == "keyboard" {
                 if let Some(report) = keyboard_report(frame.payload) {
                     if let Some(seat) = self.seat.as_mut() {
@@ -148,7 +148,7 @@ impl Mtp {
                 assert!((1..16).contains(&iface));
                 let end = payload[4..20].iter().position(|b| *b == 0).unwrap_or(16);
                 let name = core::str::from_utf8(&payload[4..4 + end]).expect("MTP interface name");
-                self.interfaces[iface].name = String::from(name);
+                self.session.interfaces[iface].name = String::from(name);
                 let mut rest = &payload[22..];
                 while rest.len() >= 4 {
                     let kind = u16::from_le_bytes(rest[..2].try_into().unwrap());
@@ -156,7 +156,7 @@ impl Mtp {
                     assert!(len <= rest.len() - 4, "MTP init block length");
                     let block = &rest[4..4 + len];
                     if kind == 0 {
-                        self.interfaces[iface].descriptor = block.to_vec();
+                        self.session.interfaces[iface].descriptor = block.to_vec();
                     }
                     if kind == 1 {
                         assert!(block.len() >= 36, "MTP GPIO declaration");
@@ -169,7 +169,7 @@ impl Mtp {
                             ("stm", "stm-reset") => 24,
                             _ => panic!("unsupported MTP GPIO declaration"),
                         };
-                        self.interfaces[iface].gpio = Some((id as u8, pin));
+                        self.session.interfaces[iface].gpio = Some((id as u8, pin));
                     }
                     rest = &rest[4 + len..];
                     if kind == 2 {
@@ -177,14 +177,14 @@ impl Mtp {
                     }
                 }
                 if payload[20] == 0
-                    && !self.interfaces[iface].enabled
+                    && !self.session.interfaces[iface].enabled
                     && (matches!(name, "keyboard" | "stm")
                         || name == "multi-touch" && self.firmware.is_some() && self.gpio.is_some())
                 {
-                    self.interfaces[iface].enabled = true;
+                    self.session.interfaces[iface].enabled = true;
                     println!(
                         "MTP interface {iface}: {name}, {} descriptor bytes",
-                        self.interfaces[iface].descriptor.len()
+                        self.session.interfaces[iface].descriptor.len()
                     );
                     self.pending.push((0, alloc::vec![0xb4, iface as u8]));
                     if name == "multi-touch" {
@@ -194,7 +194,7 @@ impl Mtp {
             }
             Some(0xf1) => {
                 assert!(payload.len() >= 2 && (payload[1] as usize) < 16);
-                let iface = &mut self.interfaces[payload[1] as usize];
+                let iface = &mut self.session.interfaces[payload[1] as usize];
                 iface.ready = true;
                 println!("MTP {} ready", iface.name);
             }
@@ -203,7 +203,7 @@ impl Mtp {
                     payload.len() >= 5 && (payload[1] as usize) < 16,
                     "MTP GPIO request length"
                 );
-                let (id, pin) = self.interfaces[payload[1] as usize]
+                let (id, pin) = self.session.interfaces[payload[1] as usize]
                     .gpio
                     .expect("MTP GPIO was not declared");
                 assert!(
@@ -230,6 +230,44 @@ impl Mtp {
                 println!("MTP reset GPIO {pin} pulsed");
             }
             _ => println!("MTP comm report: {payload:02x?}"),
+        }
+    }
+    /// Leaves the running session to the next run, once nothing is in flight. False until then, and if init
+    /// refused the handoff.
+    fn hand_over(&mut self, service: &Service) -> bool {
+        // Messages for application endpoints this owner doesn't use.
+        while self.rt.receive().is_some() {}
+        if self.command.is_some() || !self.pending.is_empty() || !self.receive.is_empty() {
+            return false;
+        }
+        let Some((domain, next)) = self.rt.space() else { return false };
+        // Every key and button up: the next run starts from nothing held, and a key still down comes again.
+        if let Some(seat) = self.seat.as_mut() {
+            let _ = seat.release_reset_hid(true, true, sys::after_ms(500));
+        }
+        let mut w = service::Writer::default();
+        w.u64(HANDOFF).u64(next).handle(domain);
+        let memory = self.rt.owned_memory();
+        w.u64(memory.len() as u64);
+        for mem in memory {
+            w.handle(mem);
+        }
+        if !self.rt.hand_over(&mut w) {
+            return false;
+        }
+        w.bytes(&self.session.encode());
+        if let Some(buffer) = &self.firmware_buffer {
+            w.handle(buffer.mem);
+        }
+        match service.stopped(&w.bytes, &w.handles) {
+            Ok(()) => {
+                println!("MTP: stopped; {} bytes and {} handles handed over", w.bytes.len(), w.handles.len());
+                true
+            }
+            Err(error) => {
+                println!("MTP: init refused the handoff: {error:?}");
+                false
+            }
         }
     }
     /// One pass over the mailbox, the FIFO and the next queued command. The time of the next
@@ -261,25 +299,49 @@ impl Mtp {
         self.seat.as_mut().and_then(|seat| seat.flush())
     }
 }
-/// The FIFO interrupt signals bit 1 of the owner's notification; the mailbox interrupt bit 2.
+/// The FIFO interrupt signals bit 1 of the owner's notification; the mailbox interrupt bit 2; init's stop bit 3.
 const MAILBOX_BIT: u64 = 2;
+const STOP_BIT: u64 = 3;
+
+/// What an earlier run handed over: the DART domain, the RTKit session with its buffers, the interfaces and the
+/// firmware's working storage. None for a handoff this build doesn't read.
+fn resume(handoff: &service::Handoff, mailbox: u64, sram: (u64, u64)) -> Option<(apple_rtkit::Rtkit, Session, Option<DmaBuffer>)> {
+    let mut r = service::Reader::new(handoff);
+    if r.u64()? != HANDOFF {
+        return None;
+    }
+    let next = r.u64()?;
+    let domain = r.handle()?;
+    let mut memory = Vec::new();
+    for _ in 0..r.u64()? {
+        memory.push(r.handle()?);
+    }
+    let space = DmaSpace::adopt(domain, 16384, next).ok()?;
+    let mut memory = memory.into_iter();
+    let rt = Rtkit::resume_owned(mailbox, Some(Box::new(space)), sram, &mut r, |iova, len| {
+        DmaBuffer::adopt(memory.next()?, domain, iova, len).ok()
+    })?;
+    let session = Session::decode(r.bytes()?)?;
+    let firmware = match session.firmware {
+        Some((iova, len)) => Some(DmaBuffer::adopt(r.handle()?, domain, iova, usize::try_from(len).ok()?).ok()?),
+        None => None,
+    };
+    (r.done() && memory.next().is_none()).then_some((rt, session, firmware))
+}
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("MTP bootstrap");
+    let mut service = Service::from(&b);
     let asc = map(&b, "asc");
     let mailbox = map(&b, "mailbox");
     let fifo = map(&b, "fifo");
     let irq_regs = map(&b, "dockirq");
-    assert_eq!(
-        io::read32(asc + 0x44) & 16,
-        0,
-        "MTP already running; no retained-session contract"
-    );
-    let space = DmaSpace::platform(
-        b.handle("dma").expect("MTP DMA authority"),
-        b.value_u64("device").unwrap(),
-        16384,
-    )
-    .expect("MTP isolated DART");
+    let running = io::read32(asc + 0x44) & 16 != 0;
+    let handoff = service.handoff();
+    if running && handoff.is_none() {
+        // Started by an earlier run that didn't hand it over, as after a crash: there's no stopping it to start again.
+        println!("MTP: already running, and no earlier run handed it over");
+        return 1;
+    }
     let sram = (
         b.value_u64("sram-base").unwrap(),
         b.value_u64("sram-size").unwrap(),
@@ -295,8 +357,25 @@ fn main(boot: Handle) -> i32 {
     .unwrap();
     write32(irq_regs, 0);
     write32(irq_regs + 4, 12);
-    let seat = b.handle("seat").map(dross_rt::seat::Seat::new);
-    let rt = Rtkit::new(mailbox, Some(space), sram);
+    let seat = dross_rt::seat::Seat::from_bootstrap(&b, "apple-mtp");
+    let resumed = match handoff.filter(|_| running) {
+        Some(handoff) => match resume(&handoff, mailbox, sram) {
+            Some(resumed) => Some(resumed),
+            None => {
+                println!("MTP: a handoff this build doesn't read");
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let (rt, session, firmware_buffer) = match resumed {
+        Some(resumed) => resumed,
+        None => {
+            let space = DmaSpace::platform(b.handle("dma").expect("MTP DMA authority"), b.value_u64("device").unwrap(), 16384)
+                .expect("MTP isolated DART");
+            (Rtkit::new(mailbox, Some(space), sram), Session::new(), None)
+        }
+    };
     let firmware = b.handle("firmware").map(|h| {
         let size = sys::mem_size(h).unwrap();
         assert!(size <= 1 << 20, "MTP firmware module limit");
@@ -310,35 +389,33 @@ fn main(boot: Handle) -> i32 {
         fifo,
         irq_regs,
         irq,
-        interfaces: (0..16)
-            .map(|_| Interface {
-                name: String::new(),
-                seq: 0,
-                enabled: false,
-                ready: false,
-                descriptor: Vec::new(),
-                gpio: None,
-            })
-            .collect(),
+        session,
         receive: Vec::new(),
         seat,
         keyboard: [0; 8],
         pending: Vec::new(),
         command: None,
         firmware,
-        firmware_buffer: None,
+        firmware_buffer,
         gpio: b.handle("gpio"),
         pointer: Pointer::default(),
     };
-    write32(asc + 0x44, 16);
-    mtp.rt.send(0, (6 << 52) | 0x220);
-    let until = sys::after_ms(5000);
-    while mtp.rt.ap != 0x20 || mtp.rt.iop != 0x20 {
-        assert!(sys::clock() < until, "RTKit startup timeout");
-        mtp.work();
-        pause();
+    if running {
+        println!("MTP: resumed run {}", service.start());
+    } else {
+        write32(asc + 0x44, 16);
+        mtp.rt.send(0, (6 << 52) | 0x220);
+        let until = sys::after_ms(5000);
+        while mtp.rt.ap != 0x20 || mtp.rt.iop != 0x20 {
+            assert!(sys::clock() < until, "RTKit startup timeout");
+            mtp.work();
+            pause();
+        }
+        println!("MTP RTKit running");
     }
-    println!("MTP RTKit running");
+    if let Some(stop) = service.stop_channel() {
+        let _ = sys::channel_bind(stop, notification, 1 << STOP_BIT);
+    }
     // With the mailbox interrupt, firmware messages and FIFO data both end the wait, so an idle
     // owner sleeps; the wait only bounds key repeat, command acknowledgement checks and a 1 s
     // backstop. Without it the mailbox is polled every millisecond, as before.
@@ -348,8 +425,13 @@ fn main(boot: Handle) -> i32 {
         .and_then(|(resource, source)| sys::irq_bind(resource, source, notification, MAILBOX_BIT, 0).ok());
     println!("MTP: management messages {}", if mailbox_irq.is_some() { "by mailbox interrupt" } else { "by polling" });
     let mut fired = false;
+    let mut stopping = false;
     loop {
         let next = mtp.work();
+        stopping |= service.stop_requested();
+        if stopping && mtp.hand_over(&service) {
+            return 0;
+        }
         write32(mtp.fifo + 4, 8);
         write32(mtp.irq_regs + 4, 12);
         write32(mtp.irq_regs, 8);
@@ -360,7 +442,7 @@ fn main(boot: Handle) -> i32 {
                 let _ = sys::irq_ack(irq);
             }
         }
-        let bound = match (mailbox_irq.is_some(), mtp.command.is_some() || !mtp.pending.is_empty()) {
+        let bound = match (mailbox_irq.is_some(), stopping || mtp.command.is_some() || !mtp.pending.is_empty()) {
             (false, _) => 1,
             (true, true) => 10,
             (true, false) => 1000,

@@ -1119,6 +1119,12 @@ void R_CreateRenderPasses (void)
 		R_CreateUIPasses (variant);
 		R_BindFrameContexts (variant);
 	}
+	R_CreateWarpRenderPass ();
+}
+
+// oscar: on its own, for warp images made again on a new GPU device before the other render passes
+void R_CreateWarpRenderPass (void)
+{
 	VkResult err;
 	if (vulkan_globals.warp_render_pass == VK_NULL_HANDLE)
 	{

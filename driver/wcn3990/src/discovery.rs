@@ -15,22 +15,7 @@ const QUEUE_MAX: usize = 128;
 const BYTES_MAX: usize = 8 * glink::PACKET_LIMIT;
 const LOCAL: Address = Address { node: 1, port: 1 };
 const LEGACY_CONTROL: u32 = 0xffff;
-/// Every successful write has published its head and kicked the fixed modem IPC.
-/// Busy means nothing was published. Every other failure poisons this executor;
-/// it must remain retained with its actual SMEM/epoch owner until reset.
-pub trait Edge {
-    fn write(&mut self, frame: &[u8]) -> Result<()>;
-    fn read_notification(&mut self) -> Result<()>;
-    fn available(&mut self) -> Result<usize>;
-    fn peek(&mut self, offset: usize, bytes: usize) -> Result<Vec<u8>>;
-    fn consume(&mut self, bytes: usize) -> Result<()>;
-    fn kick(&mut self) -> Result<()>;
-    /// Nanoseconds on a monotonic clock, for timing diagnostics only; nothing
-    /// is decided on it. An edge without a clock reports 0.
-    fn now(&self) -> u64 {
-        0
-    }
-}
+pub use qcom_ipc::edge::Edge;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
     Cold,
@@ -93,6 +78,44 @@ pub struct Discovery {
     observed: Observed,
 }
 impl Discovery {
+    /// The link's state for the owner's next run, between frames only: nothing queued to publish.
+    pub fn save(&self, w: &mut crate::save::Writer) -> Result<()> {
+        if !self.frames.is_empty() || !self.packets.is_empty() || matches!(self.state, State::Cold | State::Uncertain) {
+            return Err(Error::Busy);
+        }
+        self.endpoint.save(w)?;
+        self.router.save(w)?;
+        w.option(self.bound, |w, s| {
+            w.u32(s.service).u32(s.instance).u32(s.address.node).u32(s.address.port);
+        })
+        .bool(self.notified)
+        .bool(self.hello)
+        .u8(match self.state { State::Negotiating => 0, State::Looking => 1, _ => 2 });
+        Ok(())
+    }
+    pub fn load(r: &mut crate::save::Reader<'_>) -> Result<Self> {
+        let endpoint = Endpoint::load(r)?;
+        let router = Router::load(r)?;
+        let bound = r.option(|r| {
+            Ok(Server { service: r.u32()?, instance: r.u32()?, address: Address { node: r.u32()?, port: r.u32()? } })
+        })?;
+        let notified = r.bool()?;
+        let hello = r.bool()?;
+        let state = match r.u8()? {
+            0 => State::Negotiating,
+            1 => State::Looking,
+            2 => State::Found,
+            _ => return Err(Error::Malformed),
+        };
+        let mut d = Self::new()?;
+        d.endpoint = endpoint;
+        d.router = router;
+        d.bound = bound;
+        d.notified = notified;
+        d.hello = hello;
+        d.state = state;
+        Ok(d)
+    }
     pub fn new() -> Result<Self> {
         Ok(Self {
             endpoint: Endpoint::new(1)?,

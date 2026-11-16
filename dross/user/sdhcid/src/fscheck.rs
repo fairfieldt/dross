@@ -77,7 +77,7 @@ fn child(b:&Bootstrap)->Result<()> {
     if identity.blocks!=BLOCKS{return Err(Error::InvalidArgs);}
     let scr=controller.allow_writes(&identity,0,BLOCKS).map_err(|e|{println!("sdhci-fs: permit {e:?}");Error::AccessDenied})?;
     println!("sdhci-fs: SCR={} no-extension-cache generation=1",hex(&scr));
-    let mut service=sdhcid::service::Service::new(controller,required(b,"block")?,None,1)?;
+    let mut service=sdhcid::service::Service::new(controller,required(b,"block")?,None,dross_rt::service::Service::from(b).start())?;
     service.serve()?;
     if service.controller.host().0.read32(reg::SIGNAL_ENABLE)!=0 || service.controller.host().0.read16(reg::CLOCK)!=0 || service.controller.host().0.read8(reg::POWER)!=0{return Err(Error::Busy);}
     device.config_write(4,2,saved&!4)?;

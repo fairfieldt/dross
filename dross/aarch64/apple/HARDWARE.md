@@ -601,6 +601,22 @@ under the run's primary results.
   watchdog reset hallow; MCA0 is now powered and read back too. Idle, nothing
   playing: apple-audio uses 1.3% of a core (it was 15.7%) and the speaker model
   0.6%. Evidence: `audio/restart-280d-1/`, `audio/restart-280d-2/`.
+- [x] A crashed apple-audio gives the speakers back without a reboot. A shipped
+  build panicked with ADMAC running and no handoff; the kernel stopped all 24
+  ADMAC channels, read every descriptor ring empty and released SIO DART stream
+  2 (before, it stayed reserved until reboot). Init's next start created a new
+  domain 7 ms later, re-claimed the cutoff, renewed and unmuted 3.0 s after it
+  started, as clean restarts do; no DART fault on the boot. Evidence:
+  `audio/sio-reclaim-8eb7016a-1/`.
+- [x] Restarts under load renew with margin. The muted-init window allows 246 ms
+  to the first renewal; at 100 kHz the four amplifiers' setup took 134 ms of it
+  and renewal 1 came at +232 ms, and under Quake with the broker two restarts
+  missed it (+245.5, +249.1 ms; `session/run-301-efd35d62`). With the buses at
+  iBoot's 375 kHz and the window's codec delays spun, the setup takes 48-57 ms
+  and renewal 1 comes at +141 to +150 ms: boot plus five restarts under Quake
+  with its stream handed over each time, one after a launcher restart, every
+  run unmuted, no I2C fault. The window's 2 ms sleep took 2.01-2.07 ms on that
+  boot. Evidence: `audio/window-ea7dc15d-1/`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume. The CS42L84 at I2C3

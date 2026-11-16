@@ -393,6 +393,7 @@ typedef struct aliashdr_s
 	int					num_skeleton_indexes;
 	VkBuffer			skeleton_index_buffer;
 	glheapallocation_t *skeleton_index_allocation;
+	struct mesh_upload_s *upload; // oscar: what was uploaded, for a new GPU device (gl_mesh.c)
 	maliasframedesc_t	frames[1]; // variable sized
 } aliashdr_t;
 

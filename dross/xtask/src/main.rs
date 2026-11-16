@@ -24,6 +24,8 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS
   phone    OnePlus 6 or 6T touch shell, DIR/image/dross-BOARD.img: phone/shell_image.py with ARGS (--stock DTB
            --mainline DTB --board-dir DIR; --probe MS for a test image, --bluetooth IMAGE)
+  x86-vm   x86 QEMU desktop (q35, Intel IOMMU, e1000, NVMe, xHCI, HDA): DIR/DROSS.EFI and DIR/data.img, from
+           desktop/tools/build-x86-vm.py; run it with desktop/tools/run-x86-vm.py DIR on an x86_64 host with KVM
   hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle, always the whole machine and the whole catalog: the
            AGX owner, the Honeykrisp driver module, the compositor on the GPU and the native vkQuake
            (desktop/gpu/build-m2.py --quake), Wi-Fi and Bluetooth, speaker audio (its safety model built from the
@@ -254,6 +256,7 @@ fn run(args: &[String]) -> Result<()> {
         "deck" => deck(&mut b)?,
         "five" => five(&mut b)?,
         "aarch64" => aarch64(&mut b)?,
+        "x86-vm" => x86_vm(&mut b)?,
         "hallow" => hallow(&mut b)?,
         "phone" => phone(&mut b)?,
         other => return Err(format!("unknown platform {other}\n\n{USAGE}")),
@@ -285,7 +288,7 @@ fn desktop_image(o: &Options) -> bool {
     let checks = ["--check", "--bench", "--s3-cycles"];
     match o.platform.as_str() {
         "indite" | "deck" => !o.rest.iter().any(|a| checks.contains(&a.as_str())),
-        "five" | "aarch64" | "hallow" | "phone" => true,
+        "five" | "aarch64" | "hallow" | "phone" | "x86-vm" => true,
         _ => false,
     }
 }
@@ -363,6 +366,7 @@ fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let (mesa, source) = (mesa.display().to_string(), b.o.source.clone());
     let env = [("MESA", mesa.as_str()), ("DROSS_SOURCE_SHA", source.as_str()), ("DROSS_BUILD_SHA", source.as_str())];
     let mut args = vec!["rv64/build-desktop.py".to_string()];
+    args.extend(browser_args(b, "riscv64")?);
     if b.o.test {
         args.push("--test".into());
     }
@@ -450,6 +454,16 @@ fn phone(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
 /// A phone's boot_a or boot_b.
 const BOOT_PARTITION_BYTES: u64 = 64 << 20;
 const MIB: f64 = (1 << 20) as f64;
+
+/// The x86 QEMU desktop: the one graph on platforms/x86-vm.toml's devices, software only.
+fn x86_vm(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
+    let (out, source) = (b.o.out.display().to_string(), b.o.source.clone());
+    let mut args = vec!["desktop/tools/build-x86-vm.py".to_string(), "--out".into(), out, "--source-sha".into(), source];
+    args.extend(browser_args(b, "x86_64")?);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    b.run("python3", &args, &[])?;
+    Ok((json!(null), ["DROSS.EFI", "data.img", "init.conf", "manifest.json"].iter().map(|n| b.o.out.join(n)).collect()))
+}
 
 /// The AArch64 software desktop, then J413's drivers, powerd and network settings (aarch64/apple/desktop.py),
 /// with the trackpad firmware fetched once per tree (aarch64/apple/firmware.py).

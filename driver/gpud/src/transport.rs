@@ -2,6 +2,10 @@
 //! bootstrap message or from a client's CONNECT, and a buffer crosses as its Memory handle. On Linux (VFIO, the
 //! development harness) each client connects to a SOCK_SEQPACKET Unix socket, and a buffer crosses as a file
 //! descriptor. Either way a message is one request or one reply (driver/shim/include/gpud_proto.h).
+//!
+//! Under an init `service` line clients come through a factory instead (`factory` handles, as apple-agxd's): a channel
+//! that init keeps open across gpud's runs and that answers only CONNECT, with a connection of the client's own. That
+//! connection ends with the run; the client then asks the factory again, and the next run answers (DRIVER-RESTART.md).
 
 use crate::proto::{self, Rep, Req, CONNECT, MAX_MSG};
 use anyhow::{Result, anyhow, bail};
@@ -134,6 +138,23 @@ pub fn serve_client(conn: &Connection, spawn: &Spawn, mut handle: impl FnMut(u32
     }
 }
 
+/// A factory: CONNECT only; anything else is refused (EINVAL), so a factory is never also a renderer.
+pub fn serve_factory(conn: &Connection, spawn: &Spawn) -> Result<()> {
+    let mut buf = vec![0u8; MAX_MSG];
+    loop {
+        let Some((n, incoming)) = conn.recv(&mut buf)? else { return Ok(()) };
+        let reply = match proto::read::<Req>(&buf[..n], 0) {
+            Some(req) if req.op == CONNECT && n == 8 + req.len as usize => connect(conn, spawn, &buf[8..n], incoming),
+            _ => Err(libc::EINVAL),
+        };
+        let (status, reply, attachment) = match reply {
+            Ok((reply, attachment)) => (0, reply, attachment),
+            Err(errno) => (-errno, Vec::new(), None),
+        };
+        conn.send(status, &reply, attachment)?;
+    }
+}
+
 fn connect(conn: &Connection, spawn: &Spawn, payload: &[u8], incoming: Option<Attachment>) -> Reply {
     if !conn.native() || !payload.is_empty() || incoming.is_some() {
         return Err(libc::EINVAL);
@@ -145,8 +166,9 @@ fn connect(conn: &Connection, spawn: &Spawn, payload: &[u8], incoming: Option<At
 
 /// Where clients come from.
 pub enum Clients<'a> {
-    /// The channels the bootstrap message names `client` (dross), and what they CONNECT.
-    Channels(Vec<Handle>),
+    /// The channels the bootstrap message names `client` (dross), and what they CONNECT; then its `factory` channels,
+    /// which only CONNECT.
+    Channels(Vec<Handle>, Vec<Handle>),
     /// Connections to a Unix socket at this path (Linux).
     Socket(&'a str),
 }
@@ -154,9 +176,18 @@ pub enum Clients<'a> {
 /// Serves every client, each on a thread of its own, and doesn't return.
 pub fn run(clients: Clients, spawn: Spawn) -> Result<()> {
     match clients {
-        Clients::Channels(clients) => {
-            eprintln!("[info] gpud serving {} clients from its bootstrap", clients.len());
+        Clients::Channels(clients, factories) => {
+            eprintln!("[info] gpud serving {} clients and {} factories from its bootstrap", clients.len(), factories.len());
             for client in clients {spawn.start(Connection::Channel(Native(client)));}
+            for factory in factories {
+                let spawn = spawn.clone();
+                std::thread::spawn(move || {
+                    let conn = Connection::Channel(Native(factory));
+                    if let Err(e) = serve_factory(&conn, &spawn) {
+                        eprintln!("[warning] factory: {e:#}");
+                    }
+                });
+            }
             loop {std::thread::park();}
         }
         #[cfg(target_os="linux")]

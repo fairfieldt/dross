@@ -1172,7 +1172,9 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
         .value("iwad", "/freedoom1.wad")
         .value("server", "192.168.0.66:8000")
         .value("server-wait", "0")
-        .value("epoch", b.value("boot-epoch").unwrap_or("0"));
+        .value("epoch", b.value("boot-epoch").unwrap_or("0"))
+        // As init gives every program: the launcher passes it to what it starts (the browser needs it).
+        .value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
     if b.handle("module/six-tools").is_some() { seed = seed.value("source-path", "/disk/home"); }
     if let Some(network) = network {
         if let Some(services) = network.services.take() {

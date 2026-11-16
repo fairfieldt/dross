@@ -128,6 +128,8 @@ fn main(handle: Handle) -> i32 {
     let handover = boot.value("mode") == Some("handover");
     if boot.value("mode") == Some("refuse") && run.start() > 1 {
         println!("block-relay: run {} refuses everything", run.start());
+        // As a block server's announce: a client may be waiting on an answer the dead run never sent.
+        let _ = sys::channel_write(client, &ESTALE.to_le_bytes(), &[]);
         let Ok(wake) = sys::notify_create() else { return 1 };
         let _ = sys::channel_bind(client, wake, 1);
         if let Some(stop) = run.stop_channel() {
@@ -175,6 +177,11 @@ fn main(handle: Handle) -> i32 {
     let generation = run.generation(1);
     println!("block-relay: run {} ({}), generation {generation:#x}, {} window", run.start(),
         if handover { "handover" } else { "fresh" }, if left.is_some() { "the last run's" } else { "a new" });
+    // As a block server's announce: a later run with a fresh window owes a client that may be waiting on the dead
+    // run's answer one ESTALE.
+    if run.start() > 1 && !informed {
+        let _ = sys::channel_write(client, &ESTALE.to_le_bytes(), &[]);
+    }
     let Ok(wake) = sys::notify_create() else { return 1 };
     let _ = sys::channel_bind(client, wake, 1);
     if let Some(stop) = run.stop_channel() {
@@ -203,6 +210,14 @@ fn main(handle: Handle) -> i32 {
             }
         };
         let request = &request[..length];
+        // A new run of the client (fsd after a crash): answer RESET after what came before it, and send the window
+        // again with the next INFO.
+        if let Some(nonce) = dross_rt::protocol::block::reset_nonce(request) {
+            informed = false;
+            println!("block-relay: the client started again (RESET); its next INFO gets the window");
+            let _ = sys::channel_write(client, &dross_rt::protocol::block::reset_reply(nonce), &[]);
+            continue;
+        }
         let status = match (request.len(), request.first()) {
             (1, Some(0)) => {
                 let mut reply = [0u8; 20];

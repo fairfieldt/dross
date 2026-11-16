@@ -1,12 +1,86 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Named PMIC control operations: key interrupts, the vibration motor and the restart reason. Nothing here is a
-//! general register write. Each profile has a fixed list of writable registers; the transport refuses every other
-//! address (and `0xd0` always), and every write that can be read back is read back and compared.
+//! PMIC control sequences: key interrupts, the vibration motor and the restart reason. Each profile has a fixed list
+//! of writable registers (`write_allowed`), which is also what a `PmicControl` grant lets its holder write through the
+//! kernel's arbiter; every write that can be read back is read back and compared.
+//!
+//! The sequences run over [`Bus`]: the kernel's [`Arbiter`] for the restart reason, and the `PMIC_CONTROL` call in
+//! the process that holds a profile's grant for the rest (the key worker's checks, the vibration service), so the
+//! kernel runs no key or vibration sequence itself.
 //!
 //! Sequences follow Linux v6.12 `spmi-pmic-arb.c` (`qpnpint_irq_unmask/mask/ack/set_type`) and the OnePlus R11
 //! `leds-qpnp-haptics.c` (buffer mode, LRA); see PROVENANCE.md. Values for this phone come from the stock tree and the
 //! pmic-inv-2 console (results/oneplus-6/port-20261111/buttons/pmic-inv-2/console-transcript.txt).
 use crate::{Arbiter, Error, Regs, MAX_PERIPHS};
+
+/// PMIC access for the sequences: register reads and writes, and the arbiter's interrupt channel of a peripheral.
+/// Peripherals are named by PPID (`slave << 8 | peripheral`).
+pub trait Bus {
+    fn read(&mut self, slave: u8, address: u16, out: &mut [u8]) -> Result<(), Error>;
+    fn write(&mut self, slave: u8, address: u16, data: &[u8]) -> Result<(), Error>;
+    /// Accumulate the peripheral's interrupts into the arbiter's line (`SPMI_PIC_ACC_ENABLE_BIT`), or stop.
+    fn irq_enable(&mut self, ppid: u16, on: bool) -> Result<(), Error>;
+    /// The peripheral's pending interrupts at the arbiter, one bit per interrupt 0..7.
+    fn irq_status(&mut self, ppid: u16) -> Result<u8, Error>;
+    /// Clear pending bits at the arbiter (the peripheral's latch is cleared separately).
+    fn irq_clear(&mut self, ppid: u16, bits: u8) -> Result<(), Error>;
+    /// Pending channels of other peripherals than `own` that can have raised the line (their accumulation is enabled,
+    /// or can't be read): how many, and the APID of the last one.
+    fn foreign_pending(&mut self, own: &[u16]) -> (u32, u16);
+}
+
+impl<R: Regs> Arbiter<R> {
+    /// The channel carrying a peripheral's interrupts, which must be interrupt-owned and write-owned by this EE.
+    pub fn irq_apid(&self, ppid: u16) -> Result<u16, Error> {
+        let apid = self.apid_for(ppid).ok_or(Error::NoPeripheral)?;
+        let e = self.entry(apid).ok_or(Error::NoPeripheral)?;
+        if !e.irq_owner || e.write_owner != self.ee() {
+            return Err(Error::NotOwner);
+        }
+        Ok(apid)
+    }
+}
+
+impl<R: Regs> Bus for Arbiter<R> {
+    fn read(&mut self, slave: u8, address: u16, out: &mut [u8]) -> Result<(), Error> {
+        Arbiter::read(self, slave, address, out)
+    }
+    fn write(&mut self, slave: u8, address: u16, data: &[u8]) -> Result<(), Error> {
+        Arbiter::write(self, slave, address, data)
+    }
+    fn irq_enable(&mut self, ppid: u16, on: bool) -> Result<(), Error> {
+        let apid = self.irq_apid(ppid)?;
+        self.acc_enable(apid, on)
+    }
+    fn irq_status(&mut self, ppid: u16) -> Result<u8, Error> {
+        let apid = self.irq_apid(ppid)?;
+        Ok(Arbiter::irq_status(self, apid))
+    }
+    fn irq_clear(&mut self, ppid: u16, bits: u8) -> Result<(), Error> {
+        let apid = self.irq_apid(ppid)?;
+        Arbiter::irq_clear(self, apid, bits)
+    }
+    fn foreign_pending(&mut self, own: &[u16]) -> (u32, u16) {
+        let (mut count, mut last) = (0, 0);
+        for word in 0..MAX_PERIPHS / 32 {
+            let bits = self.acc_status(word);
+            for bit in 0..32 {
+                if bits & (1 << bit) == 0 {
+                    continue;
+                }
+                let apid = (word * 32 + bit) as u16;
+                if own.iter().any(|&p| self.irq_apid(p) == Ok(apid)) {
+                    continue;
+                }
+                // Enabled by someone else (or unreadable): it may be what raised the line, and it is not ours.
+                if self.acc_enabled(apid) != Some(false) {
+                    count += 1;
+                    last = apid;
+                }
+            }
+        }
+        (count, last)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Profile {
@@ -49,12 +123,39 @@ pub fn write_allowed(profile: Profile, slave: u8, address: u16) -> bool {
     }
 }
 
-pub struct Guard<'a, R> {
-    pub arb: &'a mut Arbiter<R>,
+/// Whether `profile` may read the register at `slave`:`address`: the pages it writes, whole.
+pub fn read_allowed(profile: Profile, slave: u8, address: u16) -> bool {
+    let page = (address >> 8) as u8;
+    match profile {
+        Profile::Irq => slave == 0 && matches!(page, 0x08 | 0xc4 | 0xc5),
+        Profile::Vibra => slave == 3 && page == 0xc0,
+        Profile::Reboot => slave == 0 && address == PON_SOFT_RB_SPARE,
+    }
+}
+
+/// The peripherals whose arbiter interrupt channel `profile` may enable, read and clear.
+pub fn irq_ppids(profile: Profile) -> &'static [u16] {
+    match profile {
+        Profile::Irq => &[IRQ_SOURCES[0].ppid, IRQ_SOURCES[1].ppid, IRQ_SOURCES[2].ppid],
+        Profile::Vibra | Profile::Reboot => &[],
+    }
+}
+
+/// The profile of a `PmicControl` grant (`dross_abi::pmic::control::PROFILE_*`).
+pub fn profile(number: u64) -> Option<Profile> {
+    match number {
+        1 => Some(Profile::Irq),
+        2 => Some(Profile::Vibra),
+        _ => None,
+    }
+}
+
+pub struct Guard<'a, B> {
+    pub arb: &'a mut B,
     pub profile: Profile,
 }
-impl<'a, R: Regs> Guard<'a, R> {
-    pub fn new(arb: &'a mut Arbiter<R>, profile: Profile) -> Self {
+impl<'a, B: Bus> Guard<'a, B> {
+    pub fn new(arb: &'a mut B, profile: Profile) -> Self {
         Guard { arb, profile }
     }
     pub fn read(&mut self, slave: u8, address: u16, bytes: usize) -> Result<[u8; 8], CtlError> {
@@ -118,40 +219,27 @@ fn irq_reg(s: &IrqSource, reg: u16) -> (u8, u16) {
     ((s.ppid >> 8) as u8, (s.ppid & 0xff) << 8 | reg)
 }
 
-/// The channel carrying a source, which must be interrupt-owned and write-owned by this EE.
-pub fn irq_apid<R: Regs>(arb: &Arbiter<R>, i: usize) -> Result<u16, CtlError> {
-    let s = IRQ_SOURCES.get(i).ok_or(CtlError::Invalid)?;
-    let apid = arb.apid_for(s.ppid).ok_or(Error::NoPeripheral)?;
-    let e = arb.entry(apid).ok_or(Error::NoPeripheral)?;
-    if !e.irq_owner || e.write_owner != arb.ee() {
-        return Err(CtlError::Spmi(Error::NotOwner));
-    }
-    Ok(apid)
-}
-
 /// Both-edge interrupt, enabled: `qpnpint_irq_set_type` then `qpnpint_irq_unmask`. Refuses a source already enabled.
-pub fn irq_arm<R: Regs>(arb: &mut Arbiter<R>, i: usize) -> Result<u16, CtlError> {
-    let s = IRQ_SOURCES[i];
-    let apid = irq_apid(arb, i)?;
+pub fn irq_arm<B: Bus>(arb: &mut B, i: usize) -> Result<(), CtlError> {
+    let s = *IRQ_SOURCES.get(i).ok_or(CtlError::Invalid)?;
     let mut g = Guard::new(arb, Profile::Irq);
     let (slave, base) = irq_reg(&s, 0);
     let bit = 1u8 << s.bit;
     if g.read1(slave, base | QPNP_EN_SET)? & bit != 0 {
         return Err(CtlError::Refused("interrupt already enabled"));
     }
-    g.arb.acc_enable(apid, true)?;
+    g.arb.irq_enable(s.ppid, true)?;
     // Type, polarity high, polarity low: edge on both transitions.
     let cur = g.read(slave, base | QPNP_TYPE, 3)?;
     g.write(slave, base | QPNP_TYPE, &[cur[0] | bit, cur[1] | bit, cur[2] | bit], &[bit, bit, bit])?;
     // Clear the latch and enable together, so no stale edge fires.
     g.write(slave, base | QPNP_LATCHED_CLR, &[bit, bit], &[0, bit])?;
-    Ok(apid)
+    Ok(())
 }
 
 /// Disable the source (`qpnpint_irq_mask`) and clear anything latched.
-pub fn irq_disarm<R: Regs>(arb: &mut Arbiter<R>, i: usize) -> Result<(), CtlError> {
-    let s = IRQ_SOURCES[i];
-    let apid = irq_apid(arb, i)?;
+pub fn irq_disarm<B: Bus>(arb: &mut B, i: usize) -> Result<(), CtlError> {
+    let s = *IRQ_SOURCES.get(i).ok_or(CtlError::Invalid)?;
     let (slave, base) = irq_reg(&s, 0);
     let bit = 1u8 << s.bit;
     let mut g = Guard::new(arb, Profile::Irq);
@@ -160,17 +248,16 @@ pub fn irq_disarm<R: Regs>(arb: &mut Arbiter<R>, i: usize) -> Result<(), CtlErro
         return Err(CtlError::Readback(slave, base | QPNP_EN_SET, 0, bit));
     }
     g.write(slave, base | QPNP_LATCHED_CLR, &[bit], &[0])?;
-    g.arb.irq_clear(apid, bit)?;
+    g.arb.irq_clear(s.ppid, bit)?;
     Ok(())
 }
 
 /// Acknowledge one edge: arbiter clear, then the peripheral's latched clear (`qpnpint_irq_ack`).
-pub fn irq_ack<R: Regs>(arb: &mut Arbiter<R>, i: usize) -> Result<(), CtlError> {
-    let s = IRQ_SOURCES[i];
-    let apid = irq_apid(arb, i)?;
+pub fn irq_ack<B: Bus>(arb: &mut B, i: usize) -> Result<(), CtlError> {
+    let s = *IRQ_SOURCES.get(i).ok_or(CtlError::Invalid)?;
     let (slave, base) = irq_reg(&s, 0);
     let bit = 1u8 << s.bit;
-    arb.irq_clear(apid, bit)?;
+    arb.irq_clear(s.ppid, bit)?;
     Guard::new(arb, Profile::Irq).write(slave, base | QPNP_LATCHED_CLR, &[bit], &[0])
 }
 
@@ -190,7 +277,7 @@ const HAP_PLAY: u16 = HAP | 0x70;
 pub const HAP_VMAX_CODE_MAX: u8 = 18;
 /// Largest sample byte: stock amplitude 20 of 31 (`0x28`); bits 6 (overdrive) and 7 (sign) stay clear.
 pub const HAP_SAMPLE_MAX: u8 = 0x28;
-/// Longest pulse the kernel will run, milliseconds.
+/// Longest pulse, milliseconds.
 pub const HAP_MAX_MS: u32 = 200;
 /// Stock `qcom,wave-play-rate-us = 4255`, in 5 us units: `0x353`.
 const HAP_RATE_CODE: u16 = 4255 / 5;
@@ -205,7 +292,7 @@ pub struct VibraReport {
 /// Check the block is idle, an LRA, within the voltage bound and short-circuit free, then write the fixed buffer-mode
 /// configuration and start one play; returns what status, enable and play read right after the start. Nothing is
 /// written if a precondition fails. The caller must call `vibra_stop`.
-pub fn vibra_start<R: Regs>(arb: &mut Arbiter<R>, sample: u8, ms: u32) -> Result<VibraReport, CtlError> {
+pub fn vibra_start<B: Bus>(arb: &mut B, sample: u8, ms: u32) -> Result<VibraReport, CtlError> {
     if sample == 0 || sample > HAP_SAMPLE_MAX || sample & 0xc1 != 0 || ms == 0 || ms > HAP_MAX_MS {
         return Err(CtlError::Invalid);
     }
@@ -241,7 +328,7 @@ pub fn vibra_start<R: Regs>(arb: &mut Arbiter<R>, sample: u8, ms: u32) -> Result
 }
 
 /// Stop play and switch the module off, both always attempted; reads status, enable and play afterwards.
-pub fn vibra_stop<R: Regs>(arb: &mut Arbiter<R>) -> Result<VibraReport, CtlError> {
+pub fn vibra_stop<B: Bus>(arb: &mut B) -> Result<VibraReport, CtlError> {
     let mut g = Guard::new(arb, Profile::Vibra);
     let a = g.write(3, HAP_PLAY, &[0], &[0]);
     let b = g.write(3, HAP_EN_CTL, &[0], &[0xff]);
@@ -266,7 +353,7 @@ pub const REASON_BOOTLOADER: u8 = 2;
 
 /// Sets the reason the bootloader reads after the next restart (`qcom_pon_reboot_mode_write`): reads the
 /// register, replaces bits 7:1 and reads it back. Returns the register's value before and after.
-pub fn reboot_reason<R: Regs>(arb: &mut Arbiter<R>, reason: u8) -> Result<(u8, u8), CtlError> {
+pub fn reboot_reason<B: Bus>(arb: &mut B, reason: u8) -> Result<(u8, u8), CtlError> {
     if reason > REASON_MASK >> REASON_SHIFT {
         return Err(CtlError::Invalid);
     }
@@ -300,36 +387,28 @@ pub struct Serviced {
 /// accumulation is enabled), so a foreign channel is a stray only when its accumulation is enabled. irq-keys-2
 /// (results/oneplus-6/port-20261111/buttons/irq-keys-2) masked the line at the first press because pending foreign
 /// bits that had not raised it were counted as strays.
-pub fn irq_service<R: Regs>(arb: &mut Arbiter<R>, armed: [bool; 3], counts: &mut IrqCounts) -> Serviced {
-    let mut apids = [None; 3];
-    for (i, slot) in apids.iter_mut().enumerate() {
-        if armed[i] {
-            *slot = irq_apid(arb, i).ok();
+pub fn irq_service<B: Bus>(arb: &mut B, armed: [bool; 3], counts: &mut IrqCounts) -> Serviced {
+    let (mut edges, mut stray) = (0u32, false);
+    let mut own = [0u16; 3];
+    let mut owned = 0;
+    for (i, s) in IRQ_SOURCES.iter().enumerate() {
+        if !armed[i] {
+            continue;
+        }
+        own[owned] = s.ppid;
+        owned += 1;
+        // Other bits of an armed peripheral are not ours to clear or count.
+        if arb.irq_status(s.ppid).is_ok_and(|pending| pending & (1 << s.bit) != 0) {
+            counts.edges[i] = counts.edges[i].wrapping_add(1);
+            edges += 1;
+            let _ = irq_ack(arb, i);
         }
     }
-    let (mut edges, mut stray) = (0u32, false);
-    for word in 0..MAX_PERIPHS / 32 {
-        let bits = arb.acc_status(word);
-        for bit in 0..32 {
-            if bits & (1 << bit) == 0 {
-                continue;
-            }
-            let apid = (word * 32 + bit) as u16;
-            if let Some(i) = (0..3).find(|&i| apids[i] == Some(apid)) {
-                let pending = arb.irq_status(apid);
-                if pending & (1 << IRQ_SOURCES[i].bit) != 0 {
-                    counts.edges[i] = counts.edges[i].wrapping_add(1);
-                    edges += 1;
-                    let _ = irq_ack(arb, i);
-                }
-                // Other bits of an armed peripheral are not ours to clear or count.
-            } else if arb.acc_enabled(apid) != Some(false) {
-                // Enabled by someone else (or unreadable): it may be what raised the line, and it is not ours.
-                counts.stray += 1;
-                counts.last_stray = apid;
-                stray = true;
-            }
-        }
+    let (foreign, last) = arb.foreign_pending(&own[..owned]);
+    if foreign != 0 {
+        counts.stray += foreign;
+        counts.last_stray = last;
+        stray = true;
     }
     if edges == 0 && !stray {
         // The line was up with nothing pending that we can see.
@@ -338,4 +417,87 @@ pub fn irq_service<R: Regs>(arb: &mut Arbiter<R>, armed: [bool; 3], counts: &mut
         stray = true;
     }
     Serviced { edges, stray }
+}
+
+/// One whole vibration pulse: `vibra_start`, then `wait(ms)`, then `vibra_stop`, which also runs when the start failed
+/// after writing (only its precondition and bound refusals write nothing). Returns what the start and the stop read.
+pub fn vibra_pulse<B: Bus>(arb: &mut B, sample: u8, ms: u32, wait: impl FnOnce(u32)) -> Result<(VibraReport, VibraReport), CtlError> {
+    let started = match vibra_start(arb, sample, ms) {
+        Ok(r) => r,
+        Err(e @ (CtlError::Refused(_) | CtlError::Invalid)) => return Err(e),
+        Err(e) => {
+            let _ = vibra_stop(arb);
+            return Err(e);
+        }
+    };
+    wait(ms);
+    Ok((started, vibra_stop(arb)?))
+}
+
+// ------------------------------------------------------------------------------------------- a grant's requests
+
+/// One request a `PmicControl` grant's holder makes through the kernel's arbiter (`PMIC_CONTROL`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Request {
+    /// 1..=8 bytes from `slave`:`address`, every one readable under the profile.
+    Read { slave: u8, address: u16, len: usize },
+    /// The first `len` (1..=8) bytes of `data`, every one writable under the profile. No read-back.
+    Write { slave: u8, address: u16, data: [u8; 8], len: usize },
+    IrqEnable { ppid: u16, on: bool },
+    IrqStatus { ppid: u16 },
+    IrqClear { ppid: u16, bits: u8 },
+    /// `Bus::foreign_pending` with the profile's own peripherals.
+    Foreign,
+}
+
+/// Answer one request under `profile`, refusing anything outside it with nothing done: reads and writes byte by byte
+/// against `read_allowed` and `write_allowed`, interrupt channels against `irq_ppids`. Read bytes come back little
+/// endian; `Foreign` as count | last APID << 32; the rest as 0.
+pub fn serve<B: Bus>(bus: &mut B, profile: Profile, request: Request) -> Result<u64, CtlError> {
+    let span = |address: u16, len: usize| (0..len).map(move |i| address.checked_add(i as u16));
+    let irq = |ppid: u16| if irq_ppids(profile).contains(&ppid) { Ok(()) } else { Err(CtlError::NotAllowed) };
+    match request {
+        Request::Read { slave, address, len } => {
+            if !(1..=8).contains(&len) {
+                return Err(CtlError::Invalid);
+            }
+            if !span(address, len).all(|a| a.is_some_and(|a| read_allowed(profile, slave, a))) {
+                return Err(CtlError::NotAllowed);
+            }
+            let mut bytes = [0u8; 8];
+            bus.read(slave, address, &mut bytes[..len])?;
+            Ok(u64::from_le_bytes(bytes))
+        }
+        Request::Write { slave, address, data, len } => {
+            if !(1..=8).contains(&len) {
+                return Err(CtlError::Invalid);
+            }
+            if !span(address, len).all(|a| a.is_some_and(|a| write_allowed(profile, slave, a))) {
+                return Err(CtlError::NotAllowed);
+            }
+            bus.write(slave, address, &data[..len])?;
+            Ok(0)
+        }
+        Request::IrqEnable { ppid, on } => {
+            irq(ppid)?;
+            bus.irq_enable(ppid, on)?;
+            Ok(0)
+        }
+        Request::IrqStatus { ppid } => {
+            irq(ppid)?;
+            Ok(bus.irq_status(ppid)? as u64)
+        }
+        Request::IrqClear { ppid, bits } => {
+            irq(ppid)?;
+            bus.irq_clear(ppid, bits)?;
+            Ok(0)
+        }
+        Request::Foreign => {
+            if irq_ppids(profile).is_empty() {
+                return Err(CtlError::NotAllowed);
+            }
+            let (count, last) = bus.foreign_pending(irq_ppids(profile));
+            Ok(count as u64 | (last as u64) << 32)
+        }
+    }
 }

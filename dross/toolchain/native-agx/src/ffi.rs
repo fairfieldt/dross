@@ -124,10 +124,40 @@ pub extern "C" fn dross_agx_fd_close(fd: i32) -> i32 {
     };
     if let Some(file) = closed {
         if let Err(error) = file.finish_close() {
-            retain_file(file, error);
+            if !owner_replaced(&file) {
+                retain_file(file, error);
+            }
+            file.abandon();
+            dross_rt::sys::log("native-agx: a lost file closed: its owner has gone and an owner answers again");
         }
     }
     0
+}
+
+/// How long a close on a lost file tries to reach an owner again before it parks (`retain_file`).
+const REACH_OWNER_NS: u64 = 30_000_000_000;
+
+/// Whether `file`'s close may end though its owner never answered it: its owner's end is closed, and an owner answers
+/// through the factory again (`Files::reach_owner`), both within REACH_OWNER_NS. An app that destroys its device after
+/// a GPU owner restart then goes on (#2056: vkQuake's main thread parked in VkDevice destruction,
+/// results/apple-m2/m2-gpu/agxd-cpu/slot-7211-20261115-1418).
+fn owner_replaced(file: &ClientFile) -> bool {
+    let until = dross_rt::sys::clock().saturating_add(REACH_OWNER_NS);
+    // The owner closes a lost realm's endpoint only once the realm has retired, which comes some time after the loss
+    // the app saw (166 ms on hallow, results/apple-m2/m2-gpu/agxd-fence/slot-20261115-1528-resume): wait for it.
+    while !file.owner_gone() {
+        if dross_rt::sys::clock() >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    loop {
+        match FILES.lock().unwrap().reach_owner() {
+            Ok(reached) => return reached,
+            Err(_) if dross_rt::sys::clock() < until => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Err(_) => return false,
+        }
+    }
 }
 
 fn retain_file(file: Arc<ClientFile>, error: Error) -> ! {

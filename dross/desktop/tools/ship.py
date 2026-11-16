@@ -4,7 +4,7 @@
 The machine's architecture chooses the build: the same program table for x86_64, AArch64 and RISC-V machines. A phone is reached
 at its USB network's IPv6 link-local address, with the Mac's interface after a percent sign, as --host or OSCAR_HOST:
 fe80::...%en7. Each phone has its own address, derived from its serial number; dross/phone/usb_host.py `phone_address`
-gives it from the interface's MAC."""
+gives it (or an older image's fixed one) for an interface and a USB serial."""
 import argparse, hashlib, io, json, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 
@@ -122,15 +122,25 @@ DATA = {'lichess-pieces-attribution.md': desktop / 'lichess/assets/cburnett/ATTR
 # in dross/) don't build them: the manifest, extra arguments and, if not NAME, the package and the binary.
 SERVICES = {
     'virtiod': (dross / 'Cargo.toml', ('--features', 'native')),
+    # The phone's modem service: `ship.py --restart modemd` hands the running modem to the new build.
+    'modemd': (dross / 'Cargo.toml', ('--features', 'native')),
+    # The data disk's server (the one desktop graph's `service fsd`): a stop hands its open files to the new build.
+    'fsd': (dross / 'Cargo.toml', ()),
     'apple-pinctrl': (dross / 'user/apple-pinctrl/Cargo.toml', ('--features', 'native')),
     'apple-audio': (dross / 'Cargo.toml', ('--features', 'native,feedback-native')),
     'oscar-tray': (desktop / 'Cargo.toml', ('--features', 'native')),
     'oscar-settingsd': (desktop / 'Cargo.toml', ('--features', 'native')),
     # The phones' touchscreen driver, key worker, battery reader and Bluetooth owner (desktop/oscar/platforms/phone.toml).
     'qcom-touchd': (dross / 'Cargo.toml', ('--features', 'native')),
-    'phone-buttonsd': (dross / 'phone/buttonsd/Cargo.toml', ()),
+    'phone-buttonsd': (dross / 'user/phone-buttonsd/Cargo.toml', ()),
     'oscar-phone-status': (desktop / 'Cargo.toml', (), 'oscar-touch-seat'),
-    'btd': (dross / 'phone/btcheck/Cargo.toml', (), 'phone-btcheck', 'phone-btd'),
+    'btd': (dross / 'user/phone-btd/Cargo.toml', (), 'phone-btd', 'phone-btd'),
+    # The phones' Wi-Fi owner, the modem's files and the vibration motor.
+    'qcom-wland': (dross / 'Cargo.toml', ('--features', 'native')),
+    'phone-modemd': (dross / 'Cargo.toml', ('--features', 'native')),
+    'ufsd': (dross / 'Cargo.toml', ('--features', 'native')),
+    'boot-slots': (dross / 'Cargo.toml', ('--features', 'native')),
+    'phone-vibrad': (dross / 'user/phone-vibrad/Cargo.toml', ('--features', 'native')),
     # The phones' USB console and network: restarting it drops the session that asked, and it comes back.
     'dwc3d': (dross / 'Cargo.toml', ('--features', 'native')),
     # five's drivers (desktop/oscar/platforms/five.toml); gpud is built by the dross toolchain, not here.
@@ -270,8 +280,10 @@ def ship_linux_root(host):
     apps' data into the user's files (desktop/oscar/linux-root.sh), as it does at each boot."""
     import desktop_graph
     archive = desktop_graph.linux_root_archive(PLATFORM, dross / f'target/linux-root/{PLATFORM}')
+    # Read once: another build may put a new archive in its place while this one is shipped.
+    content = archive.read_bytes()
     top = desktop_graph.LINUX_ROOT_DIR
-    with tarfile.open(archive) as tar:
+    with tarfile.open(fileobj=io.BytesIO(content)) as tar:
         members = list(tar)
         if any(m.islnk() or not (m.isfile() or m.isdir() or m.issym()) for m in members):
             sys.exit(f'{archive}: only files, directories and symbolic links can be shipped')
@@ -284,7 +296,8 @@ def ship_linux_root(host):
     if differing:
         receiver = subprocess.Popen(ssh_command(host, f'tar -xf - -C {top}'), stdin=subprocess.PIPE)
         sent = 0
-        with tarfile.open(archive) as tar, tarfile.open(fileobj=receiver.stdin, mode='w|', format=tarfile.PAX_FORMAT) as out:
+        with tarfile.open(fileobj=io.BytesIO(content)) as tar, \
+                tarfile.open(fileobj=receiver.stdin, mode='w|', format=tarfile.PAX_FORMAT) as out:
             for member in tar:
                 if member.isfile() and member.name not in differing:
                     continue

@@ -153,6 +153,49 @@ impl Htc {
     pub fn stage(&self) -> Stage {
         self.stage
     }
+    /// The connection state, for a restarted owner that keeps the running firmware (`restore`).
+    pub fn save(&self, out: &mut Vec<u64>) {
+        out.push(self.stage as u64);
+        out.push(u64::from(self.credit_size));
+        out.push(self.pending as u64);
+        for e in &self.endpoints {
+            out.extend([u64::from(e.service), e.credit_flow as u64, u64::from(e.credits), u64::from(e.seq), u64::from(e.ul_pipe), u64::from(e.dl_pipe)]);
+        }
+        let r = self.ready.unwrap_or_default();
+        out.extend([self.ready.is_some() as u64, u64::from(r.credit_count), u64::from(r.credit_size), u64::from(r.max_endpoints)]);
+        for c in [self.htt, self.wmi] {
+            let c = c.map(|c| [1, u64::from(c.service), u64::from(c.eid), u64::from(c.max_msg_size), u64::from(c.ul_pipe), u64::from(c.dl_pipe)]);
+            out.extend(c.unwrap_or([0; 6]));
+        }
+    }
+    pub fn restore(words: &mut impl Iterator<Item = u64>) -> Option<Self> {
+        let mut h = Self::new().ok()?;
+        let mut w = || words.next();
+        h.stage = match w()? {
+            0 => Stage::WaitReady,
+            1 => Stage::ConnectHtt,
+            2 => Stage::ConnectWmi,
+            3 => Stage::Start,
+            4 => Stage::Started,
+            _ => return None,
+        };
+        h.credit_size = w()? as u32;
+        h.pending = w()? == 1;
+        for e in h.endpoints.iter_mut() {
+            *e = Endpoint { service: w()? as u16, credit_flow: w()? == 1, credits: w()? as u32, seq: w()? as u8, ul_pipe: w()? as u32, dl_pipe: w()? as u32 };
+        }
+        let ready = w()? == 1;
+        let r = Ready { credit_count: w()? as u16, credit_size: w()? as u16, max_endpoints: w()? as u8, version: None, max_msgs_per_bundle: None };
+        h.ready = ready.then_some(r);
+        let mut connected = || -> Option<Option<Connected>> {
+            let present = w()? == 1;
+            let c = Connected { service: w()? as u16, eid: w()? as u8, max_msg_size: w()? as u16, ul_pipe: w()? as u32, dl_pipe: w()? as u32 };
+            Some(present.then_some(c))
+        };
+        h.htt = connected()?;
+        h.wmi = connected()?;
+        Some(h)
+    }
     pub fn credits(&self, eid: u8) -> u32 {
         self.endpoints.get(eid as usize).map_or(0, |e| e.credits)
     }

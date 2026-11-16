@@ -4,13 +4,12 @@ mod devices;
 mod map;
 mod watchdog;
 pub(crate) mod cpufreq;
+pub(crate) mod pmgr_survey;
 #[cfg(feature = "apple-restart-qualification")]
 mod restart_qualification;
 mod qcom;
 pub(crate) mod qcom_power;
-pub(crate) mod qcom_rmtfs;
 mod qcom_mss_io;
-mod qcom_mss_irq;
 mod qcom_mss_power;
 mod qcom_aop;
 mod qcom_adsp_power;
@@ -33,13 +32,8 @@ pub(crate) fn adsp_inventory_mmio_owned(base: u64, bytes: u64) -> bool {
 pub(crate) mod qcom_pmic;
 pub(crate) mod qcom_custody;
 mod qcom_mss_staging;
-mod qcom_mss_session;
-pub(crate) use qcom_mss_session::wlfw as qcom_wlfw;
-pub(crate) fn mss_start(process:&alloc::sync::Arc<crate::process::Process>,
-    authority:&crate::resource::Resource,mba:alloc::sync::Arc<crate::memory::Memory>,
-    bundle:alloc::sync::Arc<crate::memory::Memory>)->Result<(),dross_abi::Error>{
-    qcom_mss_session::start(process,authority,mba,bundle)
-}
+pub(crate) mod qcom_secure_firmware;
+pub(crate) mod qcom_wlan;
 mod qcom_gpu_power;
 mod qcom_touch_power;
 pub(crate) mod qcom_tlmm_irq;
@@ -81,17 +75,6 @@ pub mod pm;
 pub use devices::{physical_dma_below_4g, physical_dma_supported, posted_mmio, resources as boot_resources};
 pub use gpu::{invalidate_translation as device_translation_invalidate, private_dma_budget};
 pub use gpu::timestamp as device_timestamp;
-/// The Qualcomm watchdog in normal use: fed from the timer interrupt (`qcom_watchdog_runtime`).
-pub(crate) fn watchdog_feed(now_ns: u64) {
-    qcom_watchdog_runtime::kernel_feed(now_ns);
-}
-/// The timer deadline that feed needs, in ticks; `u64::MAX` if there is none.
-pub(crate) fn watchdog_feed_ticks() -> u64 {
-    match qcom_watchdog_runtime::kernel_feed_due() {
-        u64::MAX => u64::MAX,
-        due => crate::time::ticks_at_ns(due),
-    }
-}
 pub(crate) fn finite_watchdog_mmio_owned(base: u64, bytes: u64) -> bool {
     qcom_watchdog_runtime::kernel_mmio_owned(base, bytes)
 }
@@ -509,6 +492,7 @@ pub mod power {
     /// Restarts the machine for the supervisor.
     #[cfg(not(feature = "apple-restart-qualification"))]
     pub fn reset() -> ! {
+        crate::log_ring::finish();
         say(true);
         psci_reset()
     }
@@ -523,6 +507,7 @@ pub mod power {
     /// that ends there resets instead, once the result has been on the screen long enough to read.
     #[cfg(not(feature = "apple-restart-qualification"))]
     pub fn off(ok: bool) -> ! {
+        crate::log_ring::finish();
         say(ok);
         if CAN_POWER_OFF.load(Ordering::Relaxed) {
             psci(SYSTEM_OFF, 0, 0, 0);
@@ -542,6 +527,8 @@ pub mod power {
     pub fn reset() -> ! { retained("System.reset") }
     #[cfg(feature = "apple-restart-qualification")]
     pub fn off(_ok: bool) -> ! { retained("power.off") }
+    /// A power-off request: here, the end of a passed run (a platform's own power-off goes through its owner).
+    pub fn soft_off() -> ! { off(true) }
     // No diagnostics here: recursive early faults must not fault while logging.
     #[cfg(feature = "apple-restart-qualification")]
     pub(super) fn psci_reset() -> ! { cpu::halt_forever() }

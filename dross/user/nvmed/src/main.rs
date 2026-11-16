@@ -1,20 +1,27 @@
 //! nvmed: an NVMe controller for fsd. It owns the first NVMe function that `pci` offers: pcid on x86, with an IOMMU domain
 //! and MSI-X; on RV64 a function broker supplies coherent physical DMA and optional shared MSI-X.
 //! Read-only unless started with `%writable=1`. Nothing starts it on its own: init.conf or a supervisor names it.
+//!
+//! The block channel is the shared block server's (dross_rt::protocol::block): GENERATION numbered with
+//! Service::generation, RESET, and ESTALE until INFO, since each run's window is new DMA memory. As an init `service`,
+//! a stop flushes a writable disk, shuts the controller down and reclaims its memory as at exit; the next run starts
+//! the controller again and its client asks for the new window.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use alloc::{format, string::String};
-use dross_abi::rights;
 use dross_rt::{
     Error, Handle,
     bootstrap::Bootstrap,
     pci::{Device, DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci, bdf_string},
-    println, sys,
+    println,
+    protocol::block::{Server, Window},
+    service::Service,
+    sys,
 };
 use nvmed::{
     controller::{CLASS, CONTROL_BYTES, Controller, Hw, Memory},
-    service::{Reply, Service},
+    service::View,
 };
 dross_rt::main!(main);
 
@@ -181,12 +188,7 @@ fn run(boot: &Bootstrap) -> (i32, String) {
             if id.write_protected { ", write protected" } else { "" },
             if controller.hw.irq.is_some() { "MSI" } else { "polled" },
         );
-        // init's stop request (a `service` line): leave the loop, and stop the controller below as when the client goes.
-        let supervisor = dross_rt::service::Service::from(boot);
-        if let Some(stop) = supervisor.stop_channel() {
-            let _ = sys::channel_bind(stop, wake, 2);
-        }
-        serve(&mut controller, block, wake, window.mem, writable, &supervisor);
+        serve(&mut controller, block, wake, &window, writable, &Service::from(boot));
     }
     let stopped = controller.stop();
     println!("nvmed: completion IRQ events {}", controller.hw.irq_events);
@@ -202,74 +204,46 @@ fn run(boot: &Bootstrap) -> (i32, String) {
     (if stopped.clean && reclaimed { 0 } else { 1 }, line)
 }
 
-const ESTALE: i64 = -116;
-
-/// Answers requests until the client goes. A controller that fails meanwhile answers with errors, and shows in the stop.
-fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, window: Handle, writable: bool,
-         supervisor: &dross_rt::service::Service) {
-    let mut service = Service { writable, range: None, last_error: None };
-    let mut shared = false;
-    let mut request = [0u8; 16];
+/// Answers requests until the client goes or init asks this run to stop. A controller that fails meanwhile answers with
+/// errors, and shows in the stop.
+fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, window: &DmaBuffer, writable: bool, run: &Service) {
+    let mut view = View { writable, range: None, last_error: None, slow: None };
+    // SAFETY: the window stays mapped until `reclaim`, after this returns; the controller writes it only during a request.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(window.ptr as *mut u8, window.len) };
+    let mut server = Server::new(Window { memory: window.mem, bytes }, run, false);
+    // After a crash: ESTALE unasked, for a client waiting on an answer the dead run never sent.
+    if server.announce(block).is_err() {
+        return;
+    }
+    println!("run {}, generation {:#x}", run.start(), server.generation());
+    if let Some(stop) = run.stop_channel() {
+        let _ = sys::channel_bind(stop, wake, 2);
+    }
     let mut failed = false;
     loop {
-        let length = match sys::channel_read(block, &mut request, &mut [], 0) {
-            Ok((length, _)) => length,
-            Err(Error::TimedOut | Error::ShouldWait) => {
-                if supervisor.stop_requested() {
-                    println!("nvmed: stop requested");
-                    return;
+        if run.stop_requested() {
+            let flushed = if writable { controller.flush().is_ok() } else { true };
+            println!("stop requested; flush {}", if flushed { "ok" } else { "failed" });
+            return;
+        }
+        match server.answer_next(&mut view.on(controller), block) {
+            Ok(true) => {
+                if let Some((what, blocks, took)) = view.slow.take() {
+                    println!("{what} of {blocks} blocks took {took} ms");
                 }
+                if let Some(error) = view.last_error.take() {
+                    println!("a request failed: {error:?}");
+                    failed = true;
+                }
+            }
+            Ok(false) => {
                 if !failed && let Err(error) = controller.check() {
                     println!("controller failed: {error:?}");
                     failed = true;
                 }
                 let _ = sys::notify_wait(wake, sys::after_ms(IDLE_MS));
-                continue;
             }
             Err(_) => return,
-        };
-        // GENERATION (4): this run's, which a restarted run changes (user/fsd/README.md, "Block channel").
-        if length == 1 && request[0] == 4 {
-            let mut reply = [0u8; 16];
-            reply[8..].copy_from_slice(&supervisor.generation(0).to_le_bytes());
-            if sys::channel_write(block, &reply, &[]).is_err() {
-                return;
-            }
-            continue;
-        }
-        // This run's window is new memory: until the client has it (its INFO), a transfer would use the dead run's,
-        // and a write would put zeros on the disk. ESTALE makes the client ask again, and remount.
-        if !shared && length >= 1 && matches!(request[0], 1..=3) {
-            if sys::channel_write(block, &ESTALE.to_le_bytes(), &[]).is_err() {
-                return;
-            }
-            continue;
-        }
-        let sent = match service.answer(controller, &request[..length]) {
-            Reply::Info { block_bytes, blocks } => {
-                let mut reply = [0u8; 20];
-                reply[8..12].copy_from_slice(&block_bytes.to_le_bytes());
-                reply[12..20].copy_from_slice(&blocks.to_le_bytes());
-                if shared {
-                    sys::channel_write(block, &reply, &[])
-                } else {
-                    let copy = sys::dup(window, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER);
-                    copy.and_then(|copy| {
-                        sys::channel_write(block, &reply, &[copy]).inspect_err(|_| {
-                            let _ = sys::close(copy);
-                        })
-                    })
-                    .inspect(|()| shared = true)
-                }
-            }
-            Reply::Status(status) => sys::channel_write(block, &status.to_le_bytes(), &[]),
-        };
-        if let Some(error) = service.last_error.take() {
-            println!("request {} failed: {error:?}", request[0]);
-            failed = true;
-        }
-        if sent.is_err() {
-            return;
         }
     }
 }

@@ -65,6 +65,7 @@ pub const EADDRINUSE: Errno = 98;
 pub const ENOTCONN: Errno = 107;
 pub const ETIMEDOUT: Errno = 110;
 pub const ECONNREFUSED: Errno = 111;
+pub const ESTALE: Errno = 116;
 
 pub type R = Result<u64, Errno>;
 const TRACE: bool = false;

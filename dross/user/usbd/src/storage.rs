@@ -14,7 +14,7 @@ const CBW_SIGNATURE: u32 = 0x4342_5355;
 const CSW_SIGNATURE: u32 = 0x5342_5355;
 const EIO: i64 = -5;
 const EINVAL: i64 = -22;
-const ESTALE: i64 = -116;
+pub(crate) const ESTALE: i64 = -116;
 /// The most one command carries below USB 3, Linux's limit for USB storage. Old sticks write far more slowly above it.
 const USB2_TRANSFER: usize = 120 << 10;
 /// How long one command may take, all its phases together, before it is reset and sent again: Linux sd's
@@ -475,6 +475,13 @@ impl Xhci {
             Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => return Ok(()),
             Err(e) => return Err(e),
         };
+        // A new run of the client (fsd after a crash): what was queued before this has been answered in order, so
+        // answer RESET, and send the window again with its next INFO.
+        if let Some(nonce) = dross_rt::protocol::block::reset_nonce(&req[..n]) {
+            *shared = false;
+            println!("disk: the client started again (RESET); its next INFO gets the window");
+            return sys::channel_write(ch, &dross_rt::protocol::block::reset_reply(nonce), &[]);
+        }
         let Some(mut s) = self.storage.take() else {
             return sys::channel_write(ch, &(-19i64).to_le_bytes(), &[]);
         };

@@ -121,6 +121,8 @@ fn main() {
     #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
     let mut cpu_composing = false;
     let code = oscar_desktop_native::windowd::run_with_dimensions_step(b, TOTAL_PIXELS, (logical_width, logical_height), |server, display| {
+        #[allow(unused_mut)]
+        let mut lost = false;
         #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
         if cpu_composing {
             if !server.is_dirty() {
@@ -154,7 +156,14 @@ fn main() {
             output.present_ready()?;
             return Ok(());
         }
-        let result = turns.run(&mut renderer, &mut frame, server, |pixels| {
+        // gpud started again (a service restart): the scanout lease and this renderer's device are gone, even if
+        // nothing has changed on screen to show it.
+        #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
+        if scanout.as_mut().is_some_and(|output| output.lease_ended()) {
+            eprintln!("windowd scanout: the display service started again");
+            lost = true;
+        }
+        let result = if lost { Err(dross_rt::Error::PeerClosed) } else { turns.run(&mut renderer, &mut frame, server, |pixels| {
             if let Some(output) = &mut scanout {
                 output.present_ready()?;
             } else {
@@ -172,12 +181,22 @@ fn main() {
                 }
             }
             Ok(())
-        });
+        }) };
         #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
         if result.is_err() {
             // The GPU went away, as when its owner restarts (apple-agxd RESTART.md): start again on a new device
             // and draw everything, keeping every window. Without a GPU in time, it composes on the CPU instead.
             eprintln!("windowd graphics: the GPU was lost; starting again");
+            // Where gpud serves the display too, its restart ended the scanout lease: take a new one.
+            if let Some(output) = &mut scanout
+                && let Err(dross_rt::Error::NoResources | dross_rt::Error::TimedOut | dross_rt::Error::PeerClosed) =
+                    output.present_ready()
+            {
+                match output.reacquire(20_000) {
+                    Ok(()) => eprintln!("windowd scanout: CRTC{} again at frame{}", output.index, output.frame),
+                    Err(error) => eprintln!("windowd scanout: no new lease: {error:?}"),
+                }
+            }
             let deadline = Instant::now() + Duration::from_secs(10);
             let fresh = loop {
                 let attempt = if clockwise { Renderer::new_rotated(logical_width, logical_height, bus, None) }

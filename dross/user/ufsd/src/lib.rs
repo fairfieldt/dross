@@ -29,8 +29,6 @@ pub mod native;
 #[cfg(all(feature = "native", target_arch = "aarch64"))]
 pub mod inventory;
 #[cfg(all(feature = "native", target_arch = "aarch64"))]
-pub mod rfsa;
-#[cfg(all(feature = "native", target_arch = "aarch64"))]
 pub mod modem_load;
 #[cfg(all(feature = "native", target_arch = "aarch64"))]
 pub mod phone;

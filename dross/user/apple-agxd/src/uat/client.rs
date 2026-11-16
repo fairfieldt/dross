@@ -44,7 +44,7 @@ pub(crate) struct VmCreateFailure {
     pub error: Error,
     pub vm: Option<VmId>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct BackingId(u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MappingId(u64);
@@ -291,6 +291,12 @@ impl VmRetireAttempt {
         self.changed = true;
         change_context(writer, root, expected, slot, 0)
     }
+}
+fn ordinary(backing: &Backing) -> Result<Handle, Error> {
+    if backing.released || backing.releasing || backing.uncertain {
+        return Err(Error::Busy);
+    }
+    Ok(backing.memory)
 }
 struct Backing {
     id: BackingId,
@@ -570,12 +576,10 @@ impl Clients {
         let result = (|| {
             let lower = tables.new_table(1)?;
             self.vm_mut(id)?.lower = lower;
-            let block = tables.memory.allocate(PAGE)?;
-            tables.memory.publish(block.physical, 0, PAGE)?;
-            tables.memory.barrier();
+            let dummy = tables.new_dummy()?;
             tables.map_with(
                 protocol(GpuVa::new(UNKNOWN_PAGE))?,
-                block.physical,
+                dummy,
                 PAGE,
                 Protection::GpuReadWrite,
                 MemoryAttr::Shared,
@@ -1345,6 +1349,8 @@ impl Uat {
         if self.clients.vm(id)?.phase == VmPhase::Prepared {
             self.clients.va.retire_vm(id)?;
             self.clients.vm_mut(id)?.phase = VmPhase::Retired;
+            // Never published: no context or TTBAT ever named its tables.
+            self.release_retired_vm(id);
             return Ok(());
         }
         let (root, expected) = self.client_identity()?;
@@ -1382,7 +1388,27 @@ impl Uat {
             self.diagnose_client_identity(root);
             return Err(error);
         }
+        // Retired: its contexts destroyed, its TTBAT pair cleared and the TLB invalidated under the AP lock above.
+        self.release_retired_vm(id);
         Ok(())
+    }
+    /// A retired VM's tables and dummy page go back to the pool for later VMs (`Tables::release_vm`). One that
+    /// can't be walked keeps them pinned, as before; the retirement stands either way.
+    fn release_retired_vm(&mut self, id: VmId) {
+        let Ok(lower) = self.clients.vm(id).map(|vm| vm.lower) else {
+            return;
+        };
+        if lower == 0 {
+            return;
+        }
+        match self.tables.release_vm(lower) {
+            Ok(_) => {
+                if let Ok(vm) = self.clients.vm_mut(id) {
+                    vm.lower = 0;
+                }
+            }
+            Err(error) => println!("agx uat: vm slot={} keeps its tables pinned: {error:?}", id.slot),
+        }
     }
 
     /// Transfer a freshly prepared BO's complete private custody. No caller can
@@ -1462,11 +1488,38 @@ impl Uat {
         }
     }
     pub(crate) fn ordinary_memory(&self, id: BackingId) -> Result<Handle, Error> {
-        let backing = self.clients.backing(id)?;
-        if backing.released || backing.releasing || backing.uncertain {
-            return Err(Error::Busy);
-        }
-        Ok(backing.memory)
+        ordinary(self.clients.backing(id)?)
+    }
+    /// Every backing's row, sorted by id, so a bind set over many bindings looks each one up once.
+    pub(crate) fn backing_rows(&self) -> Result<Vec<(BackingId, usize)>, Error> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(self.clients.backings.len())
+            .map_err(|_| Error::NoMemory)?;
+        rows.extend(
+            self.clients
+                .backings
+                .iter()
+                .enumerate()
+                .map(|(row, value)| (value.id, row)),
+        );
+        rows.sort_unstable_by_key(|&(id, _)| id);
+        Ok(rows)
+    }
+    /// The row of `id` in a `backing_rows` index; NotFound as `backing` gives.
+    pub(crate) fn backing_row(rows: &[(BackingId, usize)], id: BackingId) -> Result<usize, Error> {
+        rows.binary_search_by_key(&id, |&(id, _)| id)
+            .map(|at| rows[at].1)
+            .map_err(|_| Error::NotFound)
+    }
+    /// `ordinary_memory` for a backing found at `row` by `backing_row`; the row is checked to still hold `id`.
+    pub(crate) fn ordinary_memory_at(&self, row: usize, id: BackingId) -> Result<Handle, Error> {
+        ordinary(
+            self.clients
+                .backings
+                .get(row)
+                .filter(|value| value.id == id)
+                .ok_or(Error::NotFound)?,
+        )
     }
     pub(crate) fn backing_size(&self, id: BackingId) -> Result<u64, Error> {
         self.ordinary_memory(id)?;

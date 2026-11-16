@@ -144,8 +144,11 @@ pub fn allocate_private(domain: u64, size: u64, account: Arc<crate::account::Acc
 
 /// Pin `memory` for a scope's trusted owner and return each 16 KiB granule's
 /// physical address. Only whole, aligned, physically contiguous granules of
-/// committed RAM qualify, so a granule never exposes a neighbouring page. One
-/// pin per Memory: a second import of the same Memory is refused.
+/// committed RAM qualify, so a granule never exposes a neighbouring page. A
+/// Memory may be imported more than once, as when a GPU app and the window
+/// server both reach a shared surface (desktop/gpu/ZERO-COPY.md): each import
+/// is a pin of its own, reclaimed on its own, and the Memory lives while any pin
+/// or handle does. A scope's own private allocation is never imported.
 pub fn import_private(domain: u64, memory: Arc<Memory>) -> Result<Vec<u64>, Error> {
     let size = memory.size();
     if domain == 0 || size == 0 || size % private::GRANULE != 0 || size > private::MAX_IMPORT || !memory.is_ram() {
@@ -168,19 +171,22 @@ pub fn import_private(domain: u64, memory: Arc<Memory>) -> Result<Vec<u64>, Erro
     }
     let mut pinned = PRIVATE_PINNED.lock();
     if pinned.len() >= MAX_BUFFERS { return Err(Error::NoResources); }
-    if pinned.iter().any(|pin| Arc::ptr_eq(&pin.memory, &memory)) { return Err(Error::Busy); }
+    if pinned.iter().any(|pin| !pin.imported && Arc::ptr_eq(&pin.memory, &memory)) { return Err(Error::Busy); }
     pinned.try_reserve(1).map_err(|_| Error::NoMemory)?;
     pinned.push(PrivatePin { domain, memory, imported: true });
     Ok(granules)
 }
 
 /// Caller has exact-scope resource authority and proves device quiescence.
+/// Removes one pin of `memory` held for `domain`; others, its own or another
+/// scope's, stay.
 pub fn reclaim_private(domain: u64, memory: &Arc<Memory>) -> Result<(), Error> {
     if domain == 0 { return Err(Error::AccessDenied); }
     let removed = {
         let mut pinned = PRIVATE_PINNED.lock();
-        let index = pinned.iter().position(|pin| Arc::ptr_eq(&pin.memory, memory)).ok_or(Error::NotFound)?;
-        if pinned[index].domain != domain { return Err(Error::AccessDenied); }
+        let Some(index) = pinned.iter().position(|pin| pin.domain == domain && Arc::ptr_eq(&pin.memory, memory)) else {
+            return Err(if pinned.iter().any(|pin| Arc::ptr_eq(&pin.memory, memory)) { Error::AccessDenied } else { Error::NotFound });
+        };
         pinned.swap_remove(index)
     };
     if !removed.imported {
@@ -248,12 +254,23 @@ fn audit_import() {
     assert_eq!(granules.len(), 3);
     assert!(granules.iter().all(|g| g % private::GRANULE == 0));
     assert_eq!(granules[2], granules[0] + 2 * private::GRANULE);
-    assert!(matches!(import_private(1, memory.clone()), Err(Error::Busy)));
+    // A second import of the same Memory, as a shared surface's: a pin of its own, with the same granules.
+    assert_eq!(import_private(1, memory.clone()).unwrap(), granules);
+    assert_eq!(PRIVATE_PINNED.lock().len(), 2);
     assert_eq!(PRIVATE_BYTES.load(Ordering::Acquire), 0, "imports are not private allocations");
     assert_eq!(reclaim_private(2, &memory), Err(Error::AccessDenied));
+    // Each pin is reclaimed on its own; the Memory lives while a pin or a handle does.
+    let weak = Arc::downgrade(&memory);
     reclaim_private(1, &memory).unwrap();
+    assert_eq!(PRIVATE_PINNED.lock().len(), 1);
+    reclaim_private(1, &memory).unwrap();
+    assert_eq!(reclaim_private(1, &memory), Err(Error::NotFound));
     import_private(1, memory.clone()).unwrap();
+    drop(memory);
+    assert!(weak.upgrade().is_some(), "the pin keeps the Memory");
     assert_eq!(reclaim_private_domain(1), Ok(0));
+    assert!(weak.upgrade().is_none(), "freed with its last pin and handle");
+    let memory = Arc::new(Memory::anonymous(3 * private::GRANULE, true, false).unwrap());
     assert_eq!(PRIVATE_BYTES.load(Ordering::Acquire), 0);
     let small = Arc::new(Memory::anonymous(4096, true, false).unwrap());
     assert!(matches!(import_private(1, small), Err(Error::InvalidArgs)));
@@ -348,6 +365,7 @@ fn audit_private() {
         }
         assert_eq!(reclaim(&memory), Err(Error::NotFound), "legacy authority cannot release private pins");
         assert_eq!(reclaim_private(2, &memory), Err(Error::AccessDenied));
+        assert!(matches!(import_private(1, memory.clone()), Err(Error::Busy)), "a private allocation is never imported");
     }
     assert_eq!(PRIVATE_BYTES.load(Ordering::Acquire), 0);
     assert_eq!(account.stats()[0], baseline, "unpublished private allocation rollback");

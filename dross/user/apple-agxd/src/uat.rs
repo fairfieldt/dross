@@ -160,9 +160,14 @@ impl PhysicalIndex {
 
 struct Tables<M: Memory> {
     memory: M,
+    /// Every page that is, or was, a table. Level 0: free for reuse (`free`).
     pages: Vec<TablePage>,
     lower: u64,
     upper_l2: u64,
+    /// Pages of retired VMs that no root reaches, taken before any new allocation (`release_vm`): without them,
+    /// every VM a client opened kept its tables pinned until reset, and agxd's 64 MiB of blocks ran out after a few
+    /// dozen app launches or about 16 restarts (results/apple-m2/m2-gpu/agxd-fence).
+    free: Vec<u64>,
 }
 
 /// Owner-created physical runs. These never cross the service boundary.
@@ -187,12 +192,19 @@ impl<M: Memory> Tables<M> {
             pages: Vec::new(),
             lower: 0,
             upper_l2: 0,
+            free: Vec::new(),
         };
         tables.lower = tables.new_table(1)?;
         tables.upper_l2 = tables.new_table(2)?;
         Ok(tables)
     }
     fn new_table(&mut self, level: u8) -> Result<u64, Error> {
+        if level != 0 && let Some(physical) = self.take_free()? {
+            let position = physical_position(&self.pages, physical, |page| page.physical)
+                .map_err(|_| Error::InvalidArgs)?;
+            self.pages[position].level = level;
+            return Ok(physical);
+        }
         self.pages.try_reserve(1).map_err(|_| Error::NoMemory)?;
         let block = self.memory.allocate(PAGE)?;
         if block.bytes != PAGE
@@ -225,6 +237,99 @@ impl<M: Memory> Tables<M> {
             },
         );
         Ok(block.physical)
+    }
+    /// A free page, zeroed and cleaned to the point of coherence before anything can name it. Its record stays in
+    /// `pages` at level 0 until the caller gives it one.
+    fn take_free(&mut self) -> Result<Option<u64>, Error> {
+        let Some(physical) = self.free.pop() else {
+            return Ok(None);
+        };
+        let position = physical_position(&self.pages, physical, |page| page.physical)
+            .map_err(|_| Error::InvalidArgs)?;
+        if self.pages[position].level != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        for offset in (0..PAGE).step_by(8) {
+            self.memory.write64(physical, offset, 0)?;
+        }
+        self.memory.publish(physical, 0, PAGE)?;
+        self.memory.barrier();
+        Ok(Some(physical))
+    }
+    /// A page for a VM's dummy mapping (UNKNOWN_PAGE): a free one, taken out of `pages` (it is not a table), else a
+    /// new block.
+    fn new_dummy(&mut self) -> Result<u64, Error> {
+        if let Some(physical) = self.take_free()? {
+            let position = physical_position(&self.pages, physical, |page| page.physical)
+                .map_err(|_| Error::InvalidArgs)?;
+            self.pages.remove(position);
+            return Ok(physical);
+        }
+        let block = self.memory.allocate(PAGE)?;
+        self.memory.publish(block.physical, 0, PAGE)?;
+        self.memory.barrier();
+        Ok(block.physical)
+    }
+    /// Every table under `root`, a table of `level`, with the root first.
+    fn tree(&self, root: u64, level: u8, out: &mut Vec<u64>) -> Result<(), Error> {
+        out.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        out.push(root);
+        if level < 3 {
+            for index in 0..(PAGE / 8) as usize {
+                if let Some(child) = self.child(root, index, level + 1)? {
+                    self.tree(child, level + 1, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// A retired VM's tables and dummy page go to the free pool. Only once the VM is retired: every GPU context
+    /// naming it destroyed, its TTBAT pair cleared and the TLB invalidated under the AP lock (`Uat::retire_vm`), so
+    /// no walk reaches them; a page is zeroed and cleaned before it is used again (`take_free`). Nothing is taken
+    /// out of `pages` until all of the tree is known, so a malformed tree frees nothing.
+    fn release_vm(&mut self, root: u64) -> Result<usize, Error> {
+        let dummy = match self.lookup_with(protocol(GpuVa::new(UNKNOWN_PAGE))?, root)? {
+            0 => None,
+            word => Some(word & PHYSICAL_MASK),
+        };
+        let mut tables = Vec::new();
+        self.tree(root, 1, &mut tables)?;
+        let total = tables.len() + usize::from(dummy.is_some());
+        self.free.try_reserve(total).map_err(|_| Error::NoMemory)?;
+        if dummy.is_some() {
+            self.pages.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        }
+        for &physical in &tables {
+            let position = physical_position(&self.pages, physical, |page| page.physical)
+                .map_err(|_| Error::InvalidArgs)?;
+            self.pages[position].level = 0;
+            self.free.push(physical);
+        }
+        if let Some(physical) = dummy
+            && let Err(position) = physical_position(&self.pages, physical, |page| page.physical)
+        {
+            self.pages.insert(position, TablePage { physical, level: 0 });
+            self.free.push(physical);
+        }
+        Ok(total)
+    }
+    /// After adopting a handoff: every table page no root of this owner reaches (the retired VMs of the run before)
+    /// is free. Client VMs are all retired by then: a run hands over only once every realm has.
+    fn reclaim_unreachable(&mut self, roots: &[(u64, u8)]) -> Result<usize, Error> {
+        let mut reached = Vec::new();
+        for &(root, level) in roots {
+            self.tree(root, level, &mut reached)?;
+        }
+        reached.sort_unstable();
+        self.free.clear();
+        self.free.try_reserve(self.pages.len()).map_err(|_| Error::NoMemory)?;
+        for page in &mut self.pages {
+            if reached.binary_search(&page.physical).is_err() {
+                page.level = 0;
+                self.free.push(page.physical);
+            }
+        }
+        Ok(self.free.len())
     }
     fn child(&self, parent: u64, index: usize, level: u8) -> Result<Option<u64>, Error> {
         let word = self.memory.read64(parent, index as u64 * 8)?;
@@ -476,12 +581,21 @@ impl<M: Memory> Tables<M> {
     /// Walk only allocated subtrees, so removing a mostly empty user VA range
     /// does not scan hundreds of GiB page by page. Every nonzero target leaf
     /// must belong to the exact retirement plan; unknown words are preserved.
+    /// `runs` must be sorted by address and disjoint: each mapped page finds its run by binary search, where a
+    /// scan of every run made a bind change against a VM of 1,100 bindings cost milliseconds per stage
+    /// (results/apple-m2/m2-gpu/agxd-bind-cost/host-timing.txt).
     fn check_range_ledger(
         &self,
         range: PageRange,
         runs: &[PteRun],
         lower: u64,
     ) -> Result<(), Error> {
+        if runs
+            .windows(2)
+            .any(|pair| pair[0].address.raw() + pair[0].bytes > pair[1].address.raw())
+        {
+            return Err(Error::InvalidArgs);
+        }
         let mut at = range.start().raw();
         while at < range.end_raw() {
             let va = protocol(GpuVa::new(at))?;
@@ -504,8 +618,8 @@ impl<M: Memory> Tables<M> {
                 let word = self.memory.read64(leaf, index)?;
                 if word != 0 {
                     let run = runs
-                        .iter()
-                        .find(|run| at >= run.address.raw() && at < run.address.raw() + run.bytes)
+                        .get(runs.partition_point(|run| run.address.raw() + run.bytes <= at))
+                        .filter(|run| at >= run.address.raw())
                         .ok_or(Error::AccessDenied)?;
                     let expected = protocol(Leaf::new(
                         run.physical_at(at - run.address.raw()),
@@ -1270,8 +1384,17 @@ impl Uat {
             }
             _ => return Err(Error::InvalidArgs),
         };
+        let mut tables = Tables { memory, pages, lower, upper_l2, free: Vec::new() };
+        let mut roots = [(lower, 1), (upper_l2, 2), (0, 0)];
+        if let Some(execution) = &execution {
+            roots[2] = (execution.lower, 1);
+        }
+        let freed = tables.reclaim_unreachable(&roots[..if execution.is_some() { 3 } else { 2 }])?;
+        if freed > 0 {
+            println!("agx uat: {freed} table pages of retired VMs free for reuse");
+        }
         Ok(Self {
-            tables: Tables { memory, pages, lower, upper_l2 },
+            tables,
             layout,
             root,
             ttbs,

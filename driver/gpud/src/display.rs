@@ -38,6 +38,12 @@ pub fn start(shared: Arc<Shared>) {
         return;
     }
     let Some(channel) = gpud_platform::dross::bootstrap_handle("display") else { return };
+    // A later run of an init service: the window server's lease from an earlier run is over, which it can't see
+    // while its screen doesn't change. It takes a new one (desktop/native/src/scanout.rs).
+    let run = gpud_platform::dross::bootstrap().map_or(0, |boot| dross_rt::service::Service::from(boot).start());
+    if run > 1 {
+        let _ = sys::channel_write(channel, &scanout::LEASE_ENDED, &[]);
+    }
     std::thread::spawn(move || serve(shared, channel));
 }
 fn reply(ch: Handle, status: i64, payload: &[u8], memory: Option<Handle>) -> Result<(), Error> {
@@ -119,9 +125,16 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
     let mut quarantined = false;
     let mut pending = None;
     loop {
+        // An init service stop (stop.rs): the firmware's plane goes back on screen before the engines stop, and the
+        // window server takes the next run's scanout with a new ACQUIRE.
+        if shared.stopping.load(Ordering::Acquire) && let Some(index) = owned {
+            let result = release_session(&shared, &mut native, &mut owned, &mut pending);
+            crate::hw::log(if result == 0 { "info" } else { "error" }, &format!("display {index} firmware restore for the service stop: {result}"));
+            quarantined = result != 0;
+        }
         let mut request = [0u8; 8];
         let mut handles = [Handle(0); 64];
-        let result = sys::channel_read(channel, &mut request, &mut handles, sys::after_ms(500));
+        let result = sys::channel_read(channel, &mut request, &mut handles, sys::after_ms(100));
         let (n, nh) = match result {
             Ok(r) => r,
             Err(Error::TimedOut | Error::ShouldWait) => continue,
@@ -153,6 +166,9 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
             break;
         }
         match op {
+            scanout::ACQUIRE if shared.stopping.load(Ordering::Acquire) => {
+                if reply(channel, -libc::ESHUTDOWN as i64, &[], None).is_err() { break; }
+            }
             scanout::ACQUIRE if owned.is_none() && !quarantined => {
                 native = match acquire_native(&shared) {
                     Ok(guard) => guard,

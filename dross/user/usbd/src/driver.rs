@@ -1402,7 +1402,16 @@ pub fn run(boot: Handle) -> i32 {
         };
         bdf
     };
-    let x = Xhci::init(&pci, bdf, b.handle("resource/dma-physical"));
+    let mut x = Xhci::init(&pci, bdf, b.handle("resource/dma-physical"));
+    // Under a `service` line each run numbers its disk above every earlier run's, and a client that may still map an
+    // earlier run's window gets ESTALE until it takes this run's (as `DiskStart::Replaced`): pcid released the old
+    // domain, so nothing of that window reaches the disk.
+    let run = dross_rt::service::Service::from(&b);
+    x.run_generation = run.generation(0);
+    if run.start() > 1 {
+        println!("disk: an earlier run's client gets ESTALE until it asks for this run's window");
+        x.storage_stale = true;
+    }
     let power=b.handle("power").map(|ch|power::Power::new(ch,pci.open(bdf).expect("power PCI owner")));
     serve(b, x, power, None)
 }
@@ -1470,6 +1479,8 @@ pub struct KeptDisk {
     pub identity: Option<Vec<u8>>,
 }
 pub const CABLE_EVENT: u64 = 1 << 59;
+/// Init's stop request on a PCI `service` line, signalled on the controller interrupt's notification.
+const STOP_EVENT: u64 = 1 << 58;
 
 /// `run_mmio` for a port with a `Cable`.
 /// # Safety
@@ -1514,14 +1525,26 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
     let mut block = b.handle("block");
     if let Some(ch) = block {
         let _ = sys::channel_bind(ch, x.irq.notification, 1 << 62);
+        // The last run may have taken a request and never answered it (a crash): ESTALE unasked, so a client waiting
+        // for that answer goes on. One that wasn't waiting takes it as a stray before its next request (fsd `strays`).
+        if x.storage_stale { let _ = sys::channel_write(ch, &storage::ESTALE.to_le_bytes(), &[]); }
     }
     let mut window_shared = shared;
-    // init's stop request, for a controller with no cable owner (a `service usbd` line on PCI): it wakes the loop.
+    // Under a `service` line on PCI (x86), init's stop request: the controller is halted and reset, and the run
+    // ends without a handoff; pcid then turns off bus mastering and releases the domain. (A `Cable` owner hands over
+    // instead, below.)
     let supervisor = dross_rt::service::Service::from(&b);
-    if cable.is_none() && let Some(stop) = supervisor.stop_channel() {
-        let _ = sys::channel_bind(stop, x.irq.notification, 1 << 59);
+    let stop_here = cable.is_none() && supervisor.supervised();
+    if stop_here && let Some(stop) = supervisor.stop_channel() {
+        let _ = sys::channel_bind(stop, x.irq.notification, STOP_EVENT);
     }
-    x.seat = b.handle("seat").map(seat::Seat::new);
+    // One writer per line on the seat: apple-usbd runs a line per port.
+    let program = b.value("program").unwrap_or("usbd");
+    let writer = match b.value_u64("port") {
+        Some(port) => alloc::format!("{program}-port{port}"),
+        None => String::from(program),
+    };
+    x.seat = seat::Seat::from_bootstrap(&b, &writer);
     let ports = (x.m.read32(0x04) >> 24) as usize;
     // Give devices time to connect after the reset.
     let _ = x.irq.wait(sys::after_ms(50));
@@ -1555,6 +1578,18 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             x.input_live=true;
             if p.paused() {let _=x.irq.wait(sys::after_ms(10));continue;}
         }
+        if stop_here && supervisor.stop_requested() {
+            println!("USB: stopping (run {})", supervisor.start());
+            match x.quiesce() {
+                // No IOMMU on riscv64: the controller is reset, so its physical buffers can go back.
+                #[cfg(target_arch = "riscv64")]
+                Ok(()) => if let Err(e) = unsafe { x.space.reclaim_physical_quiescent() } { println!("USB: DMA kept: {e:?}"); },
+                #[cfg(not(target_arch = "riscv64"))]
+                Ok(()) => {}
+                Err(e) => println!("USB: controller did not reset: {e:?}"),
+            }
+            return 0;
+        }
         #[cfg(target_arch = "aarch64")]
         if let Some(cable) = cable.as_deref_mut() && cable.stop_requested() {
             println!("USB: stopping for a restart");
@@ -1567,18 +1602,6 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             });
             cable.stopped(x.space.domain(), x.space.next(), disk);
             return 0;
-        }
-        if cable.is_none() && supervisor.stop_requested() {
-            println!("USB: stopping for a restart");
-            match x.quiesce() {
-                Ok(()) => {
-                    // No IOMMU here: the controller is reset, so its physical buffers can go back.
-                    #[cfg(target_arch = "riscv64")]
-                    if let Err(e) = unsafe { x.space.reclaim_physical_quiescent() } { println!("USB: DMA kept: {e:?}"); }
-                    return 0;
-                }
-                Err(e) => { println!("USB: controller did not reset: {e:?}"); return 1; }
-            }
         }
         if let Some(cable) = cable.as_deref_mut() && cable.changed() {
             println!("USB cable changed");
@@ -1652,7 +1675,8 @@ impl Native {
         x.input_only=true;
         x.storage_enabled=storage;
         x.idle_reports=option_env!("DROSS_RV_USB_IDLE_REPORTS").and_then(|v|v.parse().ok()).unwrap_or(0);
-        x.seat=seat.map(seat::Seat::new);
+        // five's native USB host: one run a boot.
+        x.seat=seat.map(|ch|seat::Seat::new(ch,"usbd",1));
         let _=x.irq.wait(sys::after_ms(50));
         for port in 1..=(x.m.read32(4)>>24) as usize {
             if x.portsc(port)&PORT_CONNECTED !=0 {x.enumerate(port);}

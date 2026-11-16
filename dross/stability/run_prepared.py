@@ -125,6 +125,7 @@ def run_hardware(manifest_path, out, target):
     if target == 'deck': profiles.add('deck-observe-return')
     if target == 'enlight': profiles.add('enlight-boot-current')
     if target == 'indite': profiles.add('indite-installed')
+    if target in ('indite', 'enlight', 'deck'): profiles.add(target+'-power-off')
     # Five also boots a standalone acceptance image, which carries its programs: the kernel alone.
     counts = {expected_count, 1} if target == 'five' and manifest['profile'] == 'five-boot' else {expected_count}
     if manifest['target'] != target or manifest['profile'] not in profiles or len(manifest['artifacts']) not in counts:

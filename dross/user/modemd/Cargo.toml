@@ -1,0 +1,27 @@
+[package]
+name = "modemd"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "SDM845 modem service: boots the modem through its SecureFirmware session, serves its files over QRTR, runs location/control and the QRTR endpoint, and hands the running modem to its next run"
+
+[dependencies]
+dross-abi = { path = "../../abi" }
+dross-rt = { path = "../rt", default-features = false }
+oscar-location-control = { path = "../location-control" }
+qcom-ipc = { path = "../../../driver/qcom-ipc" }
+qcom-loc = { path = "../../../driver/qcom-loc" }
+qcom-mdt = { path = "../../../driver/qcom-mdt" }
+qcom-mss = { path = "../../../driver/qcom-mss" }
+qcom-rmtfs = { path = "../../../driver/qcom-rmtfs" }
+wcn3990 = { path = "../../../driver/wcn3990" }
+
+[features]
+native = ["dross-rt/runtime", "oscar-location-control/native"]
+
+[[bin]]
+name = "modemd"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false

@@ -1027,6 +1027,7 @@ pub(super) fn ledger_uat() -> Uat {
             pages: Vec::new(),
             lower: 0xe10000000,
             upper_l2: 0xe20000000,
+            free: Vec::new(),
         },
         layout: PublicationLayout {
             ttbs_base: 0xdfff00000,

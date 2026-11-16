@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The supervisor's side of the phone's key worker (`phone/buttonsd`), the counterpart of `phone/windowcheck`'s touch bridge:
+//! The supervisor's side of the phone's key worker (`user/phone-buttonsd`), the counterpart of `phone/windowcheck`'s touch bridge:
 //! each worker record is checked by `qcom_buttons::ipc::Receiver` and becomes the `Input::SeatKey` the trusted seat sends to
 //! the window server. Only the supervisor that owns the seat sends input; the worker never does.
 //!

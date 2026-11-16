@@ -176,6 +176,10 @@ impl Assignments {
         self.wlan_msa[slot] = Some(range);
         Ok(())
     }
+    /// Whether exactly this MSA subregion was given already (a restarted Wi-Fi service asks again).
+    pub(super) fn wlan_msa_given(&self, base: u64, bytes: u64) -> bool {
+        self.wlan_msa.iter().flatten().any(|r| r.base() == base && r.bytes() == bytes)
+    }
     /// The fixed MP/ASSIGN SMC for an already validated plan. Only a definitive
     /// zero transport and secure result clears the uncertainty set here.
     fn issue(&mut self, exact: &Assignment, deadline_ns: u64) -> mss::Result<()> {

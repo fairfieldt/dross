@@ -222,6 +222,27 @@ fn the_disk_and_the_modem_take_turns_each_inside_its_fence() {
     r.assert_clean();
 }
 
+/// A user idle for longer than one request's bound still stops cleanly when the other comes: the stop is a request
+/// of its own, not the tail of the last read. On the 6T, fsd came back 4 s after modemd's last firmware read and
+/// found ufsd broken ("the modem's partition did not stop").
+#[test]
+fn a_user_left_idle_stops_cleanly_for_the_other() {
+    let r = rig();
+    let mut o = owner(&r, 1);
+    let mut disk = Connection::userdata();
+    let mut modem = Connection::modem(cpu());
+    let idle_for = |r: &Rig| r.fake.borrow_mut().time_us += 60_000_000;
+    call(&mut disk, &mut o, 0, 0, 0);
+    assert_eq!(call(&mut disk, &mut o, 1, 5, 1).code(), 0);
+    idle_for(&r);
+    call(&mut modem, &mut o, 0, 0, 0);
+    assert_eq!(call(&mut modem, &mut o, 1, 0, 1).code(), 0);
+    idle_for(&r);
+    assert_eq!(call(&mut disk, &mut o, 1, 5, 1).code(), 0);
+    assert!(!o.broken());
+    r.assert_clean();
+}
+
 #[test]
 fn a_client_that_goes_without_flushing_has_its_writes_flushed() {
     let r = rig();

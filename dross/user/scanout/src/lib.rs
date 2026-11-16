@@ -16,6 +16,10 @@ pub const VIEW: u32 = schema::SCANOUT_VIEW;
 /// Acquire's argument when any output will do.
 pub const ANY: u32 = u32::MAX;
 
+/// Sent unasked, after a driver restarts, on the channel of a window server that may hold a lease from an earlier
+/// run: ESHUTDOWN and a zero word. No reply is 16 bytes long.
+pub const LEASE_ENDED: [u8; 16] = [0x94, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0];
+
 pub const EINVAL: i64 = -22;
 pub const ENODEV: i64 = -19;
 pub const EBUSY: i64 = -16;
@@ -166,6 +170,12 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_ended_is_eshutdown_and_no_reply_length() {
+        assert_eq!(i64::from_le_bytes(LEASE_ENDED[..8].try_into().unwrap()), -108);
+        assert!(![8, 12, 48].contains(&LEASE_ENDED.len()));
+    }
 
     fn request(op: u32, argument: u32) -> [u8; 8] {
         let mut out = [0u8; 8];

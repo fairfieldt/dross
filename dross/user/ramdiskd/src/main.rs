@@ -2,47 +2,82 @@
 //! `%megabytes`, its size (default 64, at most 1024). It starts as zeros, so fsd's `%format=1` makes a filesystem on
 //! it at every boot, and what is stored goes when the machine restarts. For tests of what sits on a block device,
 //! and for a machine whose own disk has no driver that writes yet.
+//!
+//! As an init `service`, a stopping run hands its disk and its window to the next run (Service::stopped), which serves
+//! the client at once under a new generation: what was stored outlasts a restart, though not a crash or a reboot. A run
+//! that starts without a handoff has a new, empty disk and a new window, so its client gets ESTALE until it asks INFO.
 #![no_std]
 #![no_main]
 extern crate alloc;
-use dross_rt::{Error, FOREVER, Handle, abi::{rights, vm}, bootstrap::Bootstrap, println, sys};
-use ramdiskd::{Reply, WINDOW, serve};
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, println, service::{Handoff, Reader, Service, Writer}, sys};
+use dross_rt::abi::vm;
+use dross_rt::protocol::block::{Server, WINDOW, Window};
+use ramdiskd::RamDisk;
 dross_rt::main!(main);
 
-fn mapped(bytes: u64) -> Result<(Handle, &'static mut [u8]), Error> {
-    let memory = sys::mem_create(bytes, 0)?;
-    let at = sys::vm_map(memory, 0, bytes, 0, vm::READ | vm::WRITE)?;
-    // SAFETY: a new mapping of this program's own, kept for its life; the window's other mapping is the client's,
-    // which writes it only between its request and this program's reply.
-    Ok((memory, unsafe { core::slice::from_raw_parts_mut(at as *mut u8, bytes as usize) }))
+fn mapped(memory: Handle) -> Result<&'static mut [u8], Error> {
+    let size = sys::mem_size(memory)?;
+    let at = sys::vm_map(memory, 0, size, 0, vm::READ | vm::WRITE)?;
+    // SAFETY: a mapping of this program's own, kept for its life.
+    Ok(unsafe { core::slice::from_raw_parts_mut(at as *mut u8, size as usize) })
 }
 
-fn run(boot: &Bootstrap) -> Result<(), Error> {
+/// The disk and window the last run left: its size, then both handles.
+fn adopt(handoff: &Handoff) -> Option<(Handle, Window)> {
+    let mut reader = Reader::new(handoff);
+    let size = reader.u64()?;
+    let (disk, window) = (reader.handle()?, reader.handle()?);
+    if !reader.done() || sys::mem_size(disk).ok()? != size {
+        return None;
+    }
+    Some((disk, Window::adopt(window).ok()?))
+}
+
+fn run(boot: &Bootstrap, service: &Service, left: Option<Handoff>) -> Result<(), Error> {
     let channel = boot.handle("disk").ok_or(Error::BadHandle)?;
     let megabytes = boot.value_u64("megabytes").unwrap_or(64).clamp(1, 1024);
-    let (_, disk) = mapped(megabytes << 20)?;
-    let (window_memory, window) = mapped(WINDOW as u64)?;
-    println!("ramdiskd: {megabytes} MiB in memory; nothing here outlasts a restart");
-    let mut shared = false;
-    let mut request = [0u8; 16];
-    loop {
-        let (length, _) = sys::channel_read(channel, &mut request, &mut [], FOREVER)?;
-        let reply = serve(disk, window, &request[..length]);
-        let (bytes, n) = reply.encode();
-        if matches!(reply, Reply::Info { .. }) && !shared {
-            let theirs = sys::dup(window_memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER)?;
-            sys::channel_write(channel, &bytes[..n], &[theirs])?;
-            shared = true;
-        } else {
-            sys::channel_write(channel, &bytes[..n], &[])?;
-        }
+    let adopted = left.as_ref().and_then(adopt);
+    if let (Some(left), None) = (&left, &adopted) {
+        println!("ramdiskd: the last run's handoff is unusable; starting with a new empty disk");
+        left.handles.iter().for_each(|&h| { let _ = sys::close(h); });
     }
+    let handed_over = adopted.is_some();
+    let (disk_memory, window) = match adopted {
+        Some(kept) => kept,
+        None => (sys::mem_create(megabytes << 20, 0)?, Window::new(WINDOW)?),
+    };
+    let bytes = mapped(disk_memory)?;
+    let mut server = Server::new(window, service, handed_over);
+    // A run with nothing handed over has a new, empty disk: GENERATION says so, so no client takes it for the last.
+    if !handed_over && service.start() > 1 {
+        server.disk_changed();
+    }
+    // After a crash: ESTALE unasked, for a client waiting on an answer the dead run never sent.
+    server.announce(channel)?;
+    println!("ramdiskd: run {}, generation {:#x}, {} MiB: {}", service.start(), server.generation(), bytes.len() >> 20,
+        if handed_over { "the last run's disk and window" } else { "a new disk and window" });
+    let size = bytes.len() as u64;
+    server.serve(&mut RamDisk { bytes }, channel, service)?;
+    // Nothing is in flight between requests: hand the disk and the window to the next run.
+    let mut writer = Writer::default();
+    writer.u64(size).handle(disk_memory).handle(server.window().memory);
+    match service.stopped(&writer.bytes, &writer.handles) {
+        Ok(()) => println!("ramdiskd: run {} stopped; the disk goes to the next run", service.start()),
+        Err(error) => println!("ramdiskd: run {} stopped without a handoff ({error:?}); the disk is lost", service.start()),
+    }
+    Ok(())
 }
 
 fn main(bootstrap: Handle) -> i32 {
     let boot = Bootstrap::read(bootstrap).expect("bootstrap");
     let _ = sys::close(bootstrap);
-    let result = run(&boot);
-    println!("ramdiskd: ended {result:?}");
-    1
+    let mut service = Service::from(&boot);
+    let left = service.handoff();
+    match run(&boot, &service, left) {
+        Ok(()) => 0,
+        Err(error) => {
+            println!("ramdiskd: ended {error:?}");
+            1
+        }
+    }
 }

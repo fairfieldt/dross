@@ -229,8 +229,10 @@ impl<H: Hardware, C: DmaMemory> ModemFirmware<H, C> {
         self.probe.uncertain()
     }
     /// Stop the transfer engine, as every probe ends. If it cannot be stopped,
-    /// the probe and its DMA memory are kept, never freed under a running list.
+    /// the probe and its DMA memory are kept, never freed under a running list. The stop has a read's bound of its
+    /// own: the client may have stopped reading long before.
     pub fn finish(mut self) -> Result<()> {
+        self.probe.deadline = self.probe.hci.deadline(FIRMWARE_REQUEST_MS);
         let result = self.probe.finish();
         if result.is_err() {
             core::mem::forget(self);

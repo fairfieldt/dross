@@ -22,6 +22,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 REPO = Path(__file__).resolve().parents[3]
@@ -241,6 +242,121 @@ def interactive(desktop, out, base, server_log):
             'passed': all(steps.get(k) for k in ['load', 'typing', 'scroll', 'new_tab', 'first_tab_again', 'scrolled_further', 'no_panic'])}
 
 
+# A file in the user's files for the file input to pick, and what the page should read from it.
+PICKED_NAME, PICKED_TEXT = 'picker-test.txt', 'picked-through-the-system-picker'
+DEBUGFS = Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs')
+
+
+def put_user_file(image, name, text):
+    """Writes `text` to `home/NAME` on the data disk (an ext filesystem), where the user's files are."""
+    with tempfile.TemporaryDirectory() as scratch:
+        source = Path(scratch)/name
+        source.write_text(text + '\n')
+        subprocess.run([str(DEBUGFS), '-w', '-R', f'write {source} home/{name}', str(image)], check=True,
+                       capture_output=True)
+
+
+def controls(desktop, out, base, server_log):
+    """One boot: a page's alert, confirm and prompt, its select, colour input and context menu, each answered in its
+    window over the browser's (desktop/browser/shell/src/page_control.rs), its file input answered through the system
+    picker (desktop/file-chooser), and what the page heard back."""
+    put_user_file(desktop/'data.img', PICKED_NAME, PICKED_TEXT)
+    process = subprocess.Popen([sys.executable, str(RUN), str(desktop), '--headless'],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               start_new_session=True)
+    steps, run = {}, None
+    try:
+        for line in process.stdout:
+            if line.startswith('RUN_DIRECTORY='):
+                run = Path(line.split('=', 1)[1].strip())
+                break
+        command = json.loads((run/'run.json').read_text())['command']
+        serial = run/'serial.log'
+        wait_for(serial, r'launcher: \d+ programs', 120, 'launcher ready')
+        time.sleep(3)
+        qmp = Qmp(Path(command[command.index('-qmp') + 1].removeprefix('unix:').split(',')[0]))
+        width, height = 1280, 800
+        def point(x, y):
+            qmp.command('input-send-event', {'events': [
+                {'type': 'abs', 'data': {'axis': 'x', 'value': x * 32767 // width}},
+                {'type': 'abs', 'data': {'axis': 'y', 'value': y * 32767 // height}}]})
+            time.sleep(.1)
+        def click(x, y, button='left'):
+            point(x, y)
+            for down in [True, False]:
+                qmp.command('input-send-event', {'events': [{'type': 'btn', 'data': {'down': down, 'button': button}}]})
+                time.sleep(.1)
+        def shot(name):
+            qmp.command('screendump', {'filename': str(out/f'{name}.ppm')})
+        def control(kind):
+            wait_for(serial, rf'browser: control=\d+ tab=\d+ {kind}', 30, f'the page\'s {kind}')
+            time.sleep(1.5)
+            shot(kind)
+        qmp.key('meta_l', True); qmp.tap('spc'); qmp.key('meta_l', False)
+        time.sleep(1.5)
+        qmp.type('browser'); qmp.tap('ret')
+        wait_for(serial, r'browser: load=Complete', 90, 'Browser started from the launcher')
+        time.sleep(2)
+        qmp.tap('l', 'ctrl'); time.sleep(.5); qmp.type(f'{base}/dialogs'); qmp.tap('ret')
+        # alert: OK has the focus.
+        control('alert'); qmp.tap('ret')
+        control('confirm'); qmp.tap('ret')
+        steps['confirm'] = wait_report(server_log, 'confirm-true', 20, 'confirm answered OK')
+        # prompt: its field has the focus, with the page's text in it.
+        control('prompt'); qmp.type('abc'); qmp.tap('ret')
+        steps['prompt'] = wait_report(server_log, r'prompt-\w*abc\w*', 20, 'prompt answered with typed text')
+        qmp.tap('l', 'ctrl'); time.sleep(.5); qmp.type(f'{base}/controls'); qmp.tap('ret')
+        wait_report(server_log, 'controls-loaded', 30, 'controls page')
+        time.sleep(1.5)
+        # The select sits where /long's text field does; the colour input 80 px below it.
+        click(200, 215)
+        control('select'); qmp.tap('down')
+        steps['select'] = wait_report(server_log, 'select-b', 20, 'the next choice')
+        time.sleep(1)
+        click(200, 295)
+        control('color'); qmp.tap('a', 'ctrl'); qmp.type('ff0000'); qmp.tap('ret')
+        steps['color'] = wait_report(server_log, '(input|change)-color-(#|%23)ff0000', 20, 'the typed colour')
+        time.sleep(1)
+        # The file input, 80 px below the colour: the system picker's window over the browser's, the user's files in
+        # it. Typing the name and Enter picks it; the page reads it back.
+        click(200, 375)
+        wait_for(serial, r'browser: control=\d+ picker asked', 30, 'the file input asked the picker')
+        wait_for(serial, r'file-chooser: window open \(open\)', 30, 'the file chooser')
+        time.sleep(1.5)
+        shot('files')
+        qmp.type(PICKED_NAME); qmp.tap('ret')
+        wait_for(serial, r'launcher: oscar-browser-window was given the file it asked for', 20, 'the launcher gave the file')
+        steps['file'] = wait_report(server_log, rf'file-{re.escape(PICKED_NAME)}-{PICKED_TEXT}', 20, 'the page read the picked file')
+        time.sleep(1)
+        # Again, canceled: the page gets no file and nothing changes.
+        click(200, 375)
+        wait_for(serial, r'file-chooser: window open \(open\)', 30, 'the file chooser again')
+        time.sleep(1.5)
+        qmp.tap('esc')
+        wait_for(serial, r'browser: control=\d+ picker canceled', 20, 'the picker canceled')
+        steps['file_canceled'] = True
+        time.sleep(1)
+        click(600, 500, 'right')
+        control('menu'); qmp.tap('esc')
+        wait_for(serial, r'browser: control=\d+ tab=\d+ answered dismiss', 20, 'the menu dismissed')
+        steps['menu'] = True
+        shot('after')
+        qmp.command('quit')
+    finally:
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=30)
+        if run and (run/'serial.log').exists():
+            shutil.copyfile(run/'serial.log', out/'controls-serial.log')
+    text = (out/'controls-serial.log').read_text(errors='replace')
+    steps['no_panic'] = 'panicked at' not in text and 'panic on cpu' not in text
+    return {'name': 'controls', 'checks': steps,
+            'passed': all(steps.get(k) for k in ['confirm', 'prompt', 'select', 'color', 'file', 'file_canceled', 'menu',
+                                                 'no_panic'])}
+
+
 def sites(desktop, out, urls, seconds=20):
     """One boot: open each real site in turn from the address bar, scroll it, and require the browser to live."""
     process = subprocess.Popen([sys.executable, str(RUN), str(desktop), '--headless'],
@@ -354,6 +470,7 @@ def main():
     parser.add_argument('--port', type=int, default=18090)
     parser.add_argument('--sites', nargs='+', metavar='URL', help='one boot: load each real site from the address bar, scroll, stay alive')
     parser.add_argument('--interactive', action='store_true', help='one boot: type into a page, scroll with the wheel, open and close a tab')
+    parser.add_argument('--controls', action='store_true', help="one boot: a page's dialogs, select, colour input and context menu")
     parser.add_argument('--session', type=int, help='instead of typing, open the page at start and end each boot by init after this many seconds, then fsck the disk')
     a = parser.parse_args()
     desktop, work, out = a.desktop.resolve(), a.work.resolve(), a.out.resolve()
@@ -374,6 +491,8 @@ def main():
             results = [sites(work, out, a.sites)]
         elif a.interactive:
             results = [interactive(work, out, f'http://10.0.2.2:{a.port}', server_log)]
+        elif a.controls:
+            results = [controls(work, out, f'http://10.0.2.2:{a.port}', server_log)]
         elif a.session:
             results = [timed(work, out, 'store', f'{base}?nonce={nonce}', f'Stored-{nonce}', a.session, server_log)]
             shutil.copyfile(desktop/'desktop.bundle', work/'desktop.bundle')

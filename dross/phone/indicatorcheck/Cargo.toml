@@ -8,6 +8,8 @@ license = "GPL-2.0-only"
 
 [dependencies]
 dross-rt = { path = "../../user/rt" }
+qcom-pmic = { path = "../../user/qcom-pmic" }
+qcom-spmi = { path = "../../../driver/qcom-spmi" }
 
 [profile.release]
 panic = "abort"

@@ -29,7 +29,9 @@ fn main(handle: Handle) -> i32 {
                                 _ => None,
                             })
                             .collect();
-                        let service = apple_audio::native::Service::new(services);
+                        // `@x=services`: the broker admin connection `audio` is registered on, for the programs'
+                        // connections (audiod::factory); registered once the speakers serve.
+                        let service = apple_audio::native::Service::new(services, boot.handle("services"));
                         let exit = owner.speaker_lease(cutoff, playback, model, service, &mut supervisor);
                         if exit {
                             return 0;

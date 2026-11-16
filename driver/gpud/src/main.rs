@@ -32,6 +32,8 @@ mod retirement;
 mod display;
 #[cfg(any(target_os = "linux", target_os = "dross"))]
 mod supervisor;
+#[cfg(any(target_os = "linux", target_os = "dross"))]
+mod stop;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

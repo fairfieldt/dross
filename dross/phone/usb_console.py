@@ -58,7 +58,7 @@ RESTART_BOOTLOADER = b'dross: restart bootloader\n'
 # descriptors.rs: PRODUCT_CONSOLE and PRODUCT_CONSOLE_AND_NETWORK. Both have the console at interfaces 0-1.
 PRODUCTS = (0x0002, 0x0003)
 KEPT = ['idVendor', 'idProduct', 'Device Speed', 'USBSpeed', 'locationID', 'USB Product Name', 'USB Vendor Name',
-        'USB Serial Number', 'bcdDevice', 'bDeviceClass', 'kUSBCurrentConfiguration']
+        'USB Serial Number', 'bcdDevice', 'bDeviceClass', 'kUSBCurrentConfiguration', 'sessionID']
 
 
 def ioreg():
@@ -215,15 +215,21 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
     total, reason = 0, f'read for {a.read:g} s'
     opened = now()
 
+    session = {'id': record['device'].get('sessionID')}
+
     def rejoin():
         """The port of the device once it has left the bus and come back, within --rejoin seconds (and --read); None
-        if it does not. A port that closed while the device stayed is not a return."""
+        if it does not. Coming back is a new enumeration: the device was seen gone, or macOS lists it under a new
+        sessionID (a restarted dwc3d can be back on the bus between two looks). A port that closed while the device
+        stayed is not a return."""
         left, gone = now(), False
         while now() - left < a.rejoin and now() - opened < a.read:
             devices = listing(lister)
             found = find(devices, serial=a.serial) if devices is not None else None
             gone |= devices is not None and found is None
-            if gone and found and found[1]:
+            renewed = found is not None and session['id'] is not None and found[0].get('sessionID') != session['id']
+            if (gone or renewed) and found and found[1]:
+                session['id'] = found[0].get('sessionID')
                 return found[1][0]
             sleep(a.poll)
         return None

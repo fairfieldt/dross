@@ -10,6 +10,7 @@ pub mod store;
 pub mod client;
 pub mod server;
 pub mod fake;
+pub mod owner;
 
 use alloc::vec::Vec;
 
@@ -64,6 +65,7 @@ impl Ssid {
 pub enum BackendKind {
     Rtl8822ce = 1,
     AppleBrcmfmac = 2,
+    QualcommWcn3990 = 3,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

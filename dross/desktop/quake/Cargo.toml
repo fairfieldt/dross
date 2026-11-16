@@ -7,7 +7,7 @@ description = "vkQuake in an Oscar window"
 
 [features]
 # The program: the engine, its shaders and the platform layer, a native program (build-native.py).
-engine = ["dep:ash", "dep:dross-rt", "dep:dross-abi", "dep:audiod", "dep:oscar-desktop", "dep:oscar-desktop-native",
+engine = ["dep:ash", "dep:dross-rt", "dep:dross-abi", "dep:audiod", "audiod/client","dep:oscar-desktop", "dep:oscar-desktop-native",
           "dep:dross-native-vulkan", "dep:dross-c-runtime"]
 
 [dependencies]

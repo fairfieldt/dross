@@ -62,6 +62,9 @@ mod ipc;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/irq.rs"]
 mod irq;
+#[cfg(target_arch = "x86_64")]
+#[path = "platform/x86/ioapic.rs"]
+mod ioapic;
 #[cfg(target_arch = "riscv64")]
 #[path = "platform/rv64/irq.rs"]
 mod irq;
@@ -269,6 +272,8 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         ("irq", Kind::Irq, (irq::LAST_VECTOR - irq::FIRST_VECTOR + 1) as u64 * smp::online() as u64),
         ("iommu", Kind::Iommu, 1),
         ("system", Kind::System, 1),
+        // Wired lines: every GSI the I/O APICs have (ioapic.rs).
+        ("gsi", Kind::Gsi, ioapic::gsi_count().max(1) as u64),
     ] {
         add(&alloc::format!("resource/{name}"), Object::Resource(Arc::new(Resource::root(kind, size))), &mut text);
     }
@@ -277,7 +282,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     let module_handles=given().count();
     let f=info.framebuffer;
     let display_handle=usize::from(f.base!=0 && f.width!=0 && f.base%4096==0);
-    let table_budget=dross_abi::MSG_HANDLES.saturating_sub(module_handles+5+display_handle);
+    let table_budget=dross_abi::MSG_HANDLES.saturating_sub(module_handles+6+display_handle);
     let firmware_maps=firmware_regions::plan(&acpi.regions).expect("invalid ACPI backing range");
     assert!(firmware_maps.len()<=table_budget,"insufficient bootstrap handles for complete ACPI firmware");
     for (i,map) in firmware_maps.iter().enumerate() {

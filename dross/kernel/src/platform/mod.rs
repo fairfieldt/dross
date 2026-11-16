@@ -168,6 +168,8 @@ pub(crate) fn audio_cutoff_process_dying(p:&crate::process::Process){
 /// A process with no threads left: platform authority it held is released after a proof (DRIVER-RESTART.md section 3).
 pub(crate) fn process_gone(p:&crate::process::Process){
     #[cfg(target_arch="aarch64")] crate::iommu::process_gone(p);
+    // Then its power leases, which the next holder of a released domain must show.
+    #[cfg(target_arch="aarch64")] crate::board::qcom_power::process_gone(p);
     #[cfg(not(target_arch="aarch64"))] let _=p;
 }
 

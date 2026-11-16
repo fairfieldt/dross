@@ -11,7 +11,7 @@
 #![no_main]
 extern crate alloc;
 use dross_rt::{Handle, bootstrap::Bootstrap, deadline::{Deadline, Duration}, owned::OwnedHandle, println, protocol::{directory, schema}, sys};
-use oscar_wifi_control::{Link, Radio, ScanRequest, Security, client::{Client, SERVICE}, wire::NetworkRequest};
+use oscar_wifi_control::{Link, Radio, Readiness, ScanRequest, Security, client::{Client, SERVICE}, wire::NetworkRequest};
 dross_rt::main!(main);
 
 fn run(b: &Bootstrap) -> Result<(), &'static str> {
@@ -29,8 +29,18 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
         })
         .ok_or("connect")?;
     let mut c = Client::new(connection.endpoint);
-    let desc = c.describe(d()).map_err(|_| "describe")?;
+    let mut desc = c.describe(d()).map_err(|_| "describe")?;
     println!("wifi-control-check: backend {:?} {:?}", desc.backend, desc.readiness);
+    // An owner that boots its radio's firmware first (the phones' qcom-wland: WLFW to mission mode, 10 to 20 s after
+    // boot) answers Unavailable until then; wait for it, up to 90 s.
+    let asked = sys::clock();
+    while desc.readiness == Readiness::Unavailable && sys::clock() - asked < 90_000_000_000 {
+        dross_rt::thread::sleep(Duration::from_millis(500));
+        desc = c.describe(d()).map_err(|_| "describe")?;
+    }
+    if desc.readiness != Readiness::Unavailable && sys::clock() - asked >= 500_000_000 {
+        println!("wifi-control-check: backend {:?} after {} ms", desc.readiness, (sys::clock() - asked) / 1_000_000);
+    }
     let page = c.scan(ScanRequest { generation: 0, cursor: 0 }, d()).map_err(|_| "scan")?;
     println!("wifi-control-check: scan {} networks", page.entries.len());
     let connected = |c: &mut Client, secs: u64| -> Result<u64, &'static str> {

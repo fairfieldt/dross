@@ -79,6 +79,70 @@ impl Service {
         service.install_geometry(geometry)?;
         Ok(service)
     }
+    /// For a handoff, between requests only (nothing queued or active): the peers, the RFSA history and the
+    /// model with its images (or the images, before the modem's first request).
+    pub fn save(&self, w: &mut wcn3990::save::Writer) -> Result<()> {
+        if self.poisoned || !self.queue.is_empty() || self.active.is_some() {
+            return Err(Error::Busy);
+        }
+        let geometry = self.geometry.ok_or(Error::Busy)?;
+        let address = |w: &mut wcn3990::save::Writer, a: Address| {
+            w.u32(a.node).u32(a.port);
+        };
+        w.u32(geometry.base()).option(self.node, |w, n| {
+            w.u32(n);
+        });
+        w.option(self.peer, address).option(self.rfsa_peer, address).u64(self.serial);
+        w.u32(self.seen.len() as u32);
+        for seen in &self.seen {
+            w.u16(seen.transaction).bytes(&seen.bytes).u8(seen.replies);
+        }
+        match (&self.model, &self.images) {
+            (Some(model), _) => {
+                w.u8(1);
+                model.save(w)?;
+            }
+            (None, Some(images)) => {
+                w.u8(2);
+                images.save(w);
+            }
+            (None, None) => return Err(Error::Uncertain),
+        }
+        Ok(())
+    }
+    pub fn load(r: &mut wcn3990::save::Reader<'_>) -> Result<Self> {
+        let m = |_| Error::Malformed;
+        let geometry = Geometry::new(u64::from(r.u32().map_err(m)?))?;
+        let node = r.option(|r| r.u32()).map_err(m)?;
+        let peer = r.option(|r| Ok(Address { node: r.u32()?, port: r.u32()? })).map_err(m)?;
+        let rfsa_peer = r.option(|r| Ok(Address { node: r.u32()?, port: r.u32()? })).map_err(m)?;
+        let serial = r.u64().map_err(m)?;
+        let mut seen = Vec::new();
+        for _ in 0..r.count(RFSA_HISTORY).map_err(m)? {
+            seen.push(Seen { transaction: r.u16().map_err(m)?, bytes: r.bytes().map_err(m)?.to_vec(), replies: r.u8().map_err(m)? });
+        }
+        let (model, images) = match r.u8().map_err(m)? {
+            1 => (Some(Model::load(r)?), None),
+            2 => (None, Some(Images::load(r)?)),
+            _ => return Err(Error::Malformed),
+        };
+        // `prepare` takes images; a model's are inside it, so start from a placeholder set and drop it.
+        let mut service = Self::prepare(match images {
+            Some(images) => images,
+            None => Images::new(core::array::from_fn(|_| alloc::vec![0u8; crate::plan::SECTOR]))?,
+        })?;
+        if model.is_some() {
+            service.images = None;
+        }
+        service.geometry = Some(geometry);
+        service.node = node;
+        service.peer = peer;
+        service.rfsa_peer = rfsa_peer;
+        service.serial = serial;
+        service.seen = seen;
+        service.model = model;
+        Ok(service)
+    }
     pub fn install_geometry(&mut self, geometry: Geometry) -> Result<()> {
         if self.geometry.is_some() || self.node.is_some() {
             return Err(Error::Busy);

@@ -26,6 +26,12 @@ impl Write for Serial<'_> {
     }
 }
 pub fn print(a: fmt::Arguments) {
+    // Behind programs' lines if any wait, rather than writing them all out first (`log_ring::queue_kernel_line`).
+    let us = crate::time::now_ns() / 1000;
+    if crate::log_ring::queue_kernel_line(us, a) {
+        crate::log_ring::add(us, a);
+        return;
+    }
     let mut screen = SCREEN.lock();
     // Programs' queued lines come first: they were said before this.
     crate::log_ring::before_kernel_line(&mut |_, text, _, end| piece(screen.as_mut(), text, end));

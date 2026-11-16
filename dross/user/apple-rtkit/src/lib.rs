@@ -469,6 +469,11 @@ impl Rtkit {
         }
         Some(rt)
     }
+    /// The memory of each buffer this owner allocated, in `hand_over`'s order: what a driver hands over with it, for
+    /// `resume_owned`'s `storage` to map again.
+    pub fn owned_memory(&self) -> Vec<dross_rt::Handle> {
+        self.buffers.iter().filter_map(|(.., storage)| storage.as_ref().map(|buffer| buffer.mem)).collect()
+    }
     pub fn has_queued(&self) -> bool {
         !self.messages.is_empty()
     }
