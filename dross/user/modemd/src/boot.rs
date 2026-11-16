@@ -96,6 +96,9 @@ fn fence() {
 /// modem: after start-up the link uses its SMP2P edge and watchdog to see that the modem is alive.
 pub struct Backend {
     pub session: Handle,
+    /// The MSS power lease. The kernel's session keeps its own reference; with leases that follow their handle
+    /// (phone/lease-handles) this handle is how the lease reaches the next run, so the handoff carries it.
+    pub lease: Handle,
     /// The QDSP6 and RMB pages, mapped during start-up only (a run that took the modem over has none).
     qdsp: *mut u32,
     rmb: *mut u32,
@@ -242,6 +245,7 @@ impl Backend {
     #[allow(clippy::too_many_arguments)]
     pub fn resumed(
         session: Handle,
+        lease: Handle,
         smem: Smem,
         host: Host,
         receiver: Receiver,
@@ -254,6 +258,7 @@ impl Backend {
         let binding = bind_retrying(watchdog_irq, mss::WATCHDOG_INTID, notification, WATCHDOG_BIT)?;
         Ok(Self {
             session,
+            lease,
             qdsp: core::ptr::null_mut(),
             rmb: core::ptr::null_mut(),
             pages: [Handle(0); 2],
@@ -300,12 +305,11 @@ pub fn start(power: Handle, firmware: Handle, ipc: Handle, files: &Firmware) -> 
     let mba = mss::immutable::mba(files.mba()).map_err(|_| "MBA image")?;
     let image = mss::immutable::modem(files.bundle()).map_err(|_| "modem bundle")?.firmware(mba).map_err(|_| "modem image")?;
     let metadata_bytes = image.metadata_allocation_bytes();
-    // The lease stays held by this process for its life; the session keeps the kernel's side of it.
+    // The session keeps the kernel's side of the lease; this handle goes in the handoff (see `Backend::lease`).
     let lease = sys::platform_power_acquire(power).map_err(|e| {
         println!("modemd: MSS power refused {e:?}");
         "MSS power"
     })?;
-    let _ = lease;
     let session = Handle(sys::secure_firmware(firmware, sf::OPEN, metadata_bytes, 0, 0, 0).map_err(|e| {
         println!("modemd: session refused {e:?}");
         "session"
@@ -338,6 +342,7 @@ pub fn start(power: Handle, firmware: Handle, ipc: Handle, files: &Firmware) -> 
     let (view, part) = (smem.window.clone(), smem.part);
     let backend = Backend {
         session,
+        lease,
         qdsp,
         rmb,
         pages: [qdsp_page, rmb_page],
