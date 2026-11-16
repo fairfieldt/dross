@@ -84,8 +84,10 @@ class Backend:
         old_server = runner.netboot.ImageServer if session is not None else None
         try:
             options = self.manifest.get('options') or {}
+            # A standalone acceptance image carries its programs: no bundle.
+            bundle = self.out/'artifacts/desktop.bundle'
             sys.argv = [str(RV64/'run-unmatched.py'), str(self.out/'artifacts/kernel.Image'),
-                        '--initrd', str(self.out/'artifacts/desktop.bundle'), '--port', '/dev/cu.usbserial-211201',
+                        *(['--initrd', str(bundle)] if bundle.exists() else []), '--port', '/dev/cu.usbserial-211201',
                         '--log', str(self.out/'uart.log'), '--expect', options.get('expect', build_marker(self.manifest)),
                         '--timeout', str(self.manifest['duration_seconds'])]
             for line in options.get('type', []): sys.argv += ['--type', line]
