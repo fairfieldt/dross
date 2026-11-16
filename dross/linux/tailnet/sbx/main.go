@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -319,10 +320,17 @@ func main() {
 func dhcpServe(address, router, dns string, delay time.Duration) {
 	ip := func(s string) []byte { return net.ParseIP(s).To4() }
 	time.Sleep(delay)
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 67})
+	// Bound to eth0: with no default route, the broadcast answers have nowhere else to go.
+	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+		var err error
+		c.Control(func(fd uintptr) { err = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, "eth0") })
+		return err
+	}}
+	pc, err := lc.ListenPacket(context.Background(), "udp4", ":67")
 	if err != nil {
 		die("dhcpd", err)
 	}
+	conn := pc.(*net.UDPConn)
 	fmt.Println("SBX DHCP serving", address, "after", delay)
 	buf := make([]byte, 1500)
 	for {
