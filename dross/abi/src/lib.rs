@@ -160,6 +160,9 @@ pub mod sys {
     pub const ACCOUNT_TERMINATE: u64 = 157;
     /// (account READ): how many processes, started or not, that haven't exited are charged to the account or one below it.
     pub const ACCOUNT_PROCESSES: u64 = 158;
+    /// (system resource with READ): logs every thread not running, the system call it is in and where in the kernel it
+    /// waits (a machine that stopped making progress; `initctl threads`). Also on an NMI from outside.
+    pub const SYSTEM_THREADS: u64 = 160;
     /// (0,0,0,0,0,0) -> live | DSTS << 32. One step of a USB session, by the process holding the USB power lease, after a
     /// completed poll pass. The kernel reads the controller's DSTS itself and feeds the probe watchdog only if the core runs,
     /// the link is on and the host's start-of-frame number moves, within the session span the image's `/chosen`

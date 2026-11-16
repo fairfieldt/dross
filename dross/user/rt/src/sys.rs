@@ -100,6 +100,11 @@ pub struct SystemMemoryInfo {
     pub reclaim_pending: bool,
 }
 /// Supervisor-only global counters. Fields are sequential samples, not an atomic snapshot.
+/// The kernel logs every thread that isn't running: its system call and where it waits (System READ).
+pub fn system_threads(system: Handle) -> Result<()> {
+    syscall(n::SYSTEM_THREADS, [system.0 as u64, 0, 0, 0, 0, 0]).map(|_| ())
+}
+
 pub fn system_memory_info(system: Handle) -> Result<SystemMemoryInfo> {
     let mut values = [0u64; 5];
     syscall(n::SYSTEM_MEMORY_INFO, [system.0 as u64, values.as_mut_ptr() as u64, 0, 0, 0, 0])?;

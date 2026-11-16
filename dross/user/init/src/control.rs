@@ -105,6 +105,11 @@ fn connection(channel: Handle, pid: u32, system: Handle) {
             for record in list() { reply(&record); }
             reply(&Record::done(0));
         }
+        Op::Threads => {
+            println!("initctl: blocked threads requested by pid {pid}");
+            let status = if sys::system_threads(system).is_ok() { 0 } else { STATUS_FAILED };
+            reply(&Record::done(status));
+        }
         Op::Reset => {
             println!("initctl: {} requested by pid {pid}", if request.power_off { "power-off" } else { "reset" });
             reply(&Record::done(0));

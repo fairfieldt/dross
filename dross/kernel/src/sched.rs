@@ -107,6 +107,12 @@ pub struct Thread {
     killed: AtomicBool,
     /// XSAVE area (one page, 64-byte aligned), 0 for kernel threads.
     xsave: AtomicU64,
+    /// What it is doing, for `dump_blocked`: the system call it is in (number + 1; 0 when not in one) and its first
+    /// argument, and where in the kernel it last blocked (a `prepare_block` caller's `Location`) and since when (ns).
+    pub syscall: AtomicU64,
+    pub syscall_arg: AtomicU64,
+    wait_at: core::sync::atomic::AtomicPtr<core::panic::Location<'static>>,
+    wait_since: AtomicU64,
 }
 
 // SAFETY: `ksp` is only touched by the thread's own CPU in `schedule`, with interrupts off.
@@ -339,6 +345,10 @@ pub fn prepare_cpu(pc: &cpu::PerCpu) {
         user_stack: Mutex::new(None),
         stack_bounds: None,
         kernel_charge: Mutex::new(None),
+        syscall: AtomicU64::new(0),
+        syscall_arg: AtomicU64::new(0),
+        wait_at: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+        wait_since: AtomicU64::new(0),
         cpu_ticks: AtomicU64::new(0),
         util: AtomicU32::new(0),
         util_since: AtomicU64::new(0),
@@ -543,6 +553,10 @@ fn spawn_with_stack(
         user_stack: Mutex::new(user_stack),
         stack_bounds,
         kernel_charge: Mutex::new(Some(kernel_charge)),
+        syscall: AtomicU64::new(0),
+        syscall_arg: AtomicU64::new(0),
+        wait_at: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+        wait_since: AtomicU64::new(0),
         cpu_ticks: AtomicU64::new(0),
         util: AtomicU32::new(0),
         util_since: AtomicU64::new(0),
@@ -721,15 +735,73 @@ pub fn kick(t: &Arc<Thread>) {
 
 /// Registers the current thread as about to block, with a deadline (platform ticks, `u64::MAX` for none). Then either
 /// `schedule()` (blocks unless woken meanwhile) or `cancel_block()`.
+#[track_caller]
 pub fn prepare_block(me: &Arc<Thread>, deadline_ticks: u64) {
+    me.waiting_at(core::panic::Location::caller());
     prepare_block_inner(me, deadline_ticks, false);
 }
 
 /// Register a killable wait atomically with wake's run-queue transaction. A kill
 /// before registration may have found a Running thread and had nothing to wake;
 /// checking under this same lock prevents subsequently putting it to sleep.
+#[track_caller]
 pub fn prepare_block_unless_killed(me: &Arc<Thread>, deadline_ticks: u64) {
+    me.waiting_at(core::panic::Location::caller());
     prepare_block_inner(me, deadline_ticks, true);
+}
+
+/// Set by an NMI from outside (QEMU's monitor `nmi`, a watchdog): an idle CPU logs every blocked thread
+/// (`dump_blocked`). An NMI may land anywhere, even before GS is the kernel's, so it touches only this.
+pub static DUMP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Logs every thread of every process that is not running: its state, the system call it is in and where it waits
+/// in the kernel, and for how long; then how many run. For a machine that has stopped making progress
+/// (`SYSTEM_THREADS`, `initctl threads`, or an NMI). Locks it can't take at once are skipped and said so.
+pub fn dump_blocked() {
+    let now = time::now_ns();
+    let Some(processes) = crate::process::snapshot() else {
+        crate::println!("threads: the process list is locked; nothing to show");
+        return;
+    };
+    let (mut running, mut shown) = (0u32, 0u32);
+    for p in &processes {
+        let Some(threads) = p.threads_snapshot() else {
+            crate::println!("threads: pid {} {}: its thread list is locked", p.pid(), p.name);
+            continue;
+        };
+        for t in threads {
+            let state = t.state();
+            if matches!(state, State::Running | State::Runnable | State::Woken) {
+                running += 1;
+                continue;
+            }
+            if state == State::Dead {
+                continue;
+            }
+            shown += 1;
+            let at = t.wait_at.load(Ordering::Acquire);
+            // SAFETY: only `Location::caller()` values, which are 'static, are stored.
+            let at = (!at.is_null()).then(|| unsafe { &*at });
+            let call = t.syscall.load(Ordering::Acquire);
+            let since = now.saturating_sub(t.wait_since.load(Ordering::Acquire)) / 1_000_000;
+            match (call, at) {
+                (0, Some(at)) => crate::println!("threads: pid {} {} tid {} {:?} in the kernel at {}:{} for {} ms",
+                    p.pid(), p.name, t.tid, state, at.file(), at.line(), since),
+                (n, Some(at)) => crate::println!("threads: pid {} {} tid {} {:?} in system call {} ({:#x}) at {}:{} for {} ms",
+                    p.pid(), p.name, t.tid, state, n - 1, t.syscall_arg.load(Ordering::Relaxed), at.file(), at.line(), since),
+                (n, None) => crate::println!("threads: pid {} {} tid {} {:?} in system call {} ({:#x})",
+                    p.pid(), p.name, t.tid, state, n.wrapping_sub(1), t.syscall_arg.load(Ordering::Relaxed)),
+            }
+        }
+    }
+    crate::println!("threads: {shown} waiting, {running} running or runnable, in {} processes", processes.len());
+}
+
+impl Thread {
+    fn waiting_at(&self, at: &'static core::panic::Location<'static>) {
+        self.wait_at.store(at as *const _ as *mut _, Ordering::Release);
+        self.wait_since.store(time::now_ns(), Ordering::Release);
+    }
 }
 
 fn prepare_block_inner(me: &Arc<Thread>, deadline_ticks: u64, killable: bool) {
@@ -1100,6 +1172,9 @@ pub fn preemption_window() {
 /// The idle loop of a CPU: halt until an interrupt leaves something to run.
 pub fn idle() -> ! {
     loop {
+        if DUMP_REQUESTED.swap(false, Ordering::AcqRel) {
+            dump_blocked();
+        }
         crate::pm::idle_safe_point();
         // The checks below can repeat the loop for as long as another CPU reclaims memory, which can wait for a busy
         // CPU. This CPU's sleepers and shootdowns must not wait with it.
@@ -1349,6 +1424,7 @@ impl<T> WaitCell<T> {
     }
 
     /// Blocks until `f` returns `Some`, the deadline (platform ticks) passes or the thread is killed.
+    #[track_caller]
     pub fn wait<R>(
         &self,
         deadline_ticks: u64,
@@ -1359,6 +1435,7 @@ impl<T> WaitCell<T> {
 
     /// Kernel transactions defer ordinary signals until their reply is consumed.
     /// Process death and the deadline still interrupt the wait.
+    #[track_caller]
     pub fn wait_uninterruptible<R>(
         &self,
         deadline_ticks: u64,
@@ -1370,6 +1447,7 @@ impl<T> WaitCell<T> {
     /// Serialize a state transaction with an external ownership graph, but
     /// release that lock before sleeping. State check and waiter registration
     /// remain atomic with writers.
+    #[track_caller]
     pub fn wait_serialized<R>(
         &self,
         deadline_ticks: u64,
@@ -1380,6 +1458,7 @@ impl<T> WaitCell<T> {
         self.wait_inner(deadline_ticks, f, interruptible, Some(serial))
     }
 
+    #[track_caller]
     fn wait_inner<R>(
         &self,
         deadline_ticks: u64,
@@ -1390,6 +1469,7 @@ impl<T> WaitCell<T> {
         self.wait_inner_killable(deadline_ticks, f, interruptible, serial, true)
     }
 
+    #[track_caller]
     fn wait_inner_killable<R>(
         &self,
         deadline_ticks: u64,
