@@ -101,9 +101,12 @@ fn cells(n: &fdt::node::FdtNode<'_, '_>, name: &str, values: &[u32]) -> bool {
         && p.value.chunks_exact(4).zip(values).all(|(a, b)| a == b.to_be_bytes()))
 }
 
-/// Metadata only. Admits the exact stock node in a finite probe boot; maps and reads nothing.
+/// Metadata only. Admits the exact stock node in a phone image, a finite probe or one for normal use; maps and
+/// reads nothing.
 pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
-    if !tree.find_node("/chosen").is_some_and(|c| c.property("dross,native-probe-watchdog").is_some()) {
+    if !tree.find_node("/chosen").is_some_and(|c| {
+        c.property("dross,native-probe-watchdog").is_some() || c.property("dross,deadline-guard").is_some()
+    }) {
         return Err(Error::NotSupported);
     }
     let node = tree.find_node("/soc/qcom,spmi@c440000").ok_or(Error::NotSupported)?;
