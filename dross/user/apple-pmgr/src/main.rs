@@ -43,6 +43,46 @@ impl Registers for Mmio {
     }
 }
 
+/// The gated domains' power-state registers, in the same PMGR page (gate.rs writes only GATED's offsets).
+struct GateIo {
+    at: u64,
+}
+impl apple_pmgr::gate::Io for GateIo {
+    fn now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn read(&mut self, offset: u16) -> u32 {
+        io::device_fence();
+        let value = io::read32(self.at + offset as u64);
+        io::device_fence();
+        value
+    }
+    fn write(&mut self, offset: u16, value: u32) {
+        io::device_fence();
+        io::write32(self.at + offset as u64, value);
+        io::device_fence();
+    }
+    fn wait(&mut self) {
+        core::hint::spin_loop();
+    }
+}
+
+/// How long after its start the owner powers off the unused domains.
+const GATE_AFTER_MS: u64 = 120_000;
+
+fn gate_unused(at: u64) {
+    use apple_pmgr::gate::Outcome;
+    let report = apple_pmgr::gate::power_off_unused(&mut GateIo { at });
+    let count = |o| report.iter().filter(|(_, r)| *r == o).count();
+    println!(
+        "apple-pmgr: unused domains: {} powered off, {} already off, {} held, {} still on",
+        count(Outcome::PoweredOff), count(Outcome::AlreadyOff), count(Outcome::Held), count(Outcome::TimedOut)
+    );
+    for (gated, outcome) in report.iter().filter(|(_, o)| matches!(o, Outcome::Held | Outcome::TimedOut)) {
+        println!("apple-pmgr: {} {outcome:?}", gated.label);
+    }
+}
+
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("PMGR owner bootstrap");
     // Under an init `service` line a stop just exits: the forced-on domains stay
@@ -105,6 +145,9 @@ fn main(boot: Handle) -> i32 {
     }
 
     println!("apple-pmgr: fixed I2C/PCIe domains; force-on only");
+    // The domains nothing in Dross uses go off once the boot has settled, as Linux powers off unused domains at
+    // the end of its boot (a restart finds them already off).
+    let mut gate_at = Some(sys::after_ms(GATE_AFTER_MS));
     // Init waits for `ready` once, at boot; a restart does not announce again.
     if let Some(ready) = b.handle("ready").filter(|_| service.start() <= 1) {
         sys::channel_write(ready, b"ready", &[]).expect("PMGR ready");
@@ -123,6 +166,10 @@ fn main(boot: Handle) -> i32 {
         }
         if let Some(session) = muted_session.as_mut() {
             session.poll(&mut engine);
+        }
+        if gate_at.is_some_and(|when| sys::clock() >= when) {
+            gate_at = None;
+            gate_unused(at);
         }
         // Every queued request, so none waits for the next signal.
         while sessions.iter_mut().fold(false, |any, session| session.poll(&mut engine) | any) {}
