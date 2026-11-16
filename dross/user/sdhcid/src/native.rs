@@ -63,7 +63,7 @@ impl O2 {
     println!("sdhci-o2: inherited present={:08x} clock={:04x} control2={:04x} pllmmio={:08x}",bar.read32(reg::PRESENT),bar.read16(reg::CLOCK),bar.read16(reg::CONTROL2),bar.read32(o2::PLL));
     if !o2::clock_configuration(pll,source,bar.read32(reg::CAPABILITIES),bar.read16(reg::VERSION)){return Err(Error::InvalidArgs);}
     let mut controller=Controller::new(Registers(bar));
-    let identity=controller.initialize().map_err(|e|{println!("sdhci-o2: initialize {e:?}");Error::InvalidArgs})?;
+    let identity=controller.initialize().map_err(|e|{println!("sdhci-o2: initialize {e:?} at CMD{}",controller.last_command());Error::InvalidArgs})?;
     println!("sdhci-o2: identity cid={:02x?} csd={:02x?} blocks={} block_addressed={}",identity.cid,identity.csd,identity.blocks,identity.block_addressed);
     if !o2::card(&identity){return Err(Error::InvalidArgs);}
     Ok(Self{controller,device,saved,identity})

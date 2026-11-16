@@ -1893,7 +1893,9 @@ fn handle_as(req: &[u8], readonly: bool, mapped: &mut [Mapped], unix: bool) -> R
                     len,
                     &mut n,
                 )
-            })?;
+            })
+            // A read the disk failed reaches a program as an error: say so (a provider's crash must not cause one).
+            .inspect_err(|e| println!("read of {} at {} failed: {e}", p.to_string_lossy(), u64at(4).unwrap_or(0)))?;
             out.truncate(8 + n);
         }
         11 => {
@@ -2858,7 +2860,13 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
                         }
                     }
                 }
-                if disk.stale || (now.is_some() && now != generation) {
+                // A provider's new run found while nothing was in flight: if it serves the same disk (`recover`: its
+                // window, the disk part of GENERATION and the superblock), the mount and every open file go on, as for
+                // a request that met the new run. A remount, which ends the open files, only when it doesn't.
+                let fresh = disk.stale || (now.is_some() && now != generation);
+                if fresh && !disk.lost && unsafe { lwext4::oscar_error() } == 0 && disk.recover() {
+                    generation = disk.generation();
+                } else if disk.stale || (now.is_some() && now != generation) {
                     match disk.refresh() {
                         Ok(()) => {
                             generation = disk.generation();

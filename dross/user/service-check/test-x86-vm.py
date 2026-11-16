@@ -293,9 +293,7 @@ done
                       f'test "$(sha256sum /disk/test/copy{n} | cut -d\' \' -f1)" = "{digest}" && echo disk-test: copy {n} written\n')
     # A crash of the disk's provider needs fsd's recovery (resync and resend), which lands separately: until then the
     # disk cases stop at a restart unless --crash-disks.
-    # sdhcid has no crash recovery yet: a killed run leaves the card mid-command, and its strict controller
-    # initialization then faults for good (no retry or rebind), so fsd stays failed. Its case restarts only.
-    crash = CRASH_DISKS and case != 'sd'
+    crash = CRASH_DISKS
     script = RESTART.format(name=name, tag='disk-test', after=copy(1), after_kill=copy(2))
     if not crash:
         script = script.split('/usr/bin/initctl kill')[0]
@@ -447,8 +445,7 @@ def main():
     parser.add_argument('cases', nargs='*', default=list(CASES))
     parser.add_argument('--iommu', choices=['intel', 'amd'], action='append')
     parser.add_argument('--work', type=Path, required=True, help='a new directory for images and logs')
-    parser.add_argument('--crash-disks', action='store_true', help="kill nvmed and usbd too (needs fsd's recovery); "
-                        "sd restarts only: sdhcid has no crash recovery")
+    parser.add_argument('--crash-disks', action='store_true', help="kill the disk drivers too (needs fsd's recovery)")
     args = parser.parse_args()
     global CRASH_DISKS
     CRASH_DISKS = args.crash_disks
