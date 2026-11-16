@@ -21,9 +21,9 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from m1n1_installed import installed_proxy, claim_proxy, PRODUCT
 from hallow_gate import ensure_proxy
+import hallow_host
 
 HERE = Path(__file__).resolve().parent
-ADDRESS = '192.168.0.206'
 KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
 REMOTE = ('uname -a; echo UTC $(date -u +%s); ls -la /etc/dropbear /disk/dross-m2/keys; '
           'ls -la /disk/home/.dross-boot; od -x /disk/home/.dross-boot/bootstrap.state; '
@@ -55,10 +55,15 @@ def wait_ports(primary, secondary, deadline):
 
 
 def ssh(out, strict, command, timeout=20):
-    argv = ['/usr/bin/ssh', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
-            '-o', 'UserKnownHostsFile=' + str(out / 'known_hosts'),
-            '-o', 'StrictHostKeyChecking=' + ('yes' if strict else 'accept-new'), 'root@' + ADDRESS, command]
-    return subprocess.run(argv, capture_output=True, timeout=timeout)
+    # One host key alias for every name hallow_host gives, so a later boot is checked against the first one's key.
+    for address in hallow_host.names():
+        argv = ['/usr/bin/ssh', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
+                '-o', 'UserKnownHostsFile=' + str(out / 'known_hosts'), '-o', 'HostKeyAlias=hallow',
+                '-o', 'StrictHostKeyChecking=' + ('yes' if strict else 'accept-new'), 'root@' + address, command]
+        result = subprocess.run(argv, capture_output=True, timeout=timeout)
+        if result.returncode == 0:
+            break
+    return result
 
 
 def boot(args, case, payload, out):

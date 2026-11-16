@@ -8,7 +8,7 @@ the new run takes it over and sends the SMC restart at once. Nothing is unmounte
 `reboot` has failed. Needs an image whose apple-smc runs from a `service` line (integration 71361045 or later).
 A reboot needs the hallow lease, so run it under `gpuq --on hallow run ID --`.
 
-  remote-restart.py --host hallow-dross
+  remote-restart.py --host hallow-dross-1
 """
 import argparse
 from pathlib import Path
@@ -28,7 +28,7 @@ def ssh(host, command, data=None, timeout=30):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--host', required=True, help='e.g. hallow-dross')
+    parser.add_argument('--host', required=True, help='e.g. hallow-dross-1, or what hallow_host.py host prints')
     args = parser.parse_args()
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '-p', 'apple-smc',
                     '--features', 'restart-now', '--target-dir', str(TARGET)], cwd=ROOT, check=True)

@@ -21,10 +21,10 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from hallow_gate import PRIMARY, proxy_up, claim_when_up, ensure_proxy
+import hallow_host
 
 ROOT = HERE.parents[1]
 KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
-ADDRESS = '192.168.0.206'
 
 
 def dispatch(tools, payload, out, extra=()):
@@ -40,13 +40,18 @@ def dispatch(tools, payload, out, extra=()):
 
 
 def ssh(command, timeout=15):
-    argv = ['/usr/bin/ssh', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
-            '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
-            'root@' + ADDRESS, command]
-    try:
-        return subprocess.run(argv, capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None
+    result = None
+    for address in hallow_host.names():
+        argv = ['/usr/bin/ssh', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
+                '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
+                'root@' + address, command]
+        try:
+            result = subprocess.run(argv, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            result = None
+        if result is not None and result.returncode == 0:
+            return result
+    return result
 
 
 def pmu_count(tools):

@@ -3,7 +3,7 @@
 there: iperf3 each way, this host's ping to it idle and under load, TCP connection setup to this host, and DNS and
 HTTPS timings to a far server. Servers here bind to --local only, for the run's length.
 
-  usage: linux/nettools/bench.py --host 192.168.0.27 --local 192.168.0.212 --out results/DIR
+  usage: linux/nettools/bench.py --host "$(aarch64/apple/hallow_host.py wifi)" --local 192.168.0.212 --out results/DIR
 Writes summary.json and each tool's output to --out."""
 import argparse, http.server, json, re, statistics, subprocess, threading, time
 from pathlib import Path

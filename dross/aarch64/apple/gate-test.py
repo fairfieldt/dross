@@ -24,10 +24,10 @@ sys.path.insert(0, str(HERE))
 from hallow_gate import PRIMARY, SECONDARY, ports, proxy_up, claim_when_up, ensure_proxy
 from m1n1_installed import PRODUCT, claim_proxy
 from m1n1_symbols import base_offsets, symbols, file_bytes
+import hallow_host
 
 ROOT = HERE.parents[1]
 KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
-ADDRESS = '192.168.0.206'
 
 
 def dispatch(tools, payload, out):
@@ -42,13 +42,10 @@ def dispatch(tools, payload, out):
     return json.loads(receipt.read_text())['monotonic']
 
 
-# Wired, Wi-Fi, Tailscale: a desktop missing one link still answers on another.
-ADDRESSES = (ADDRESS, '192.168.0.27', '100.127.3.7')
-
-
-def ssh(command, timeout=15, addresses=ADDRESSES):
+def ssh(command, timeout=15, addresses=None):
+    # The router's name for it, then the tailnet's: a desktop missing one link still answers on another.
     result = None
-    for address in addresses:
+    for address in addresses or hallow_host.names():
         argv = ['/usr/bin/ssh', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3',
                 '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
                 'root@' + address, command]
