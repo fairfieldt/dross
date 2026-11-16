@@ -38,8 +38,6 @@ SERVICES = {'five-vm': [('init', '', 'init'), ('pcid', 'native', 'pcid'), ('vm-d
                      ('dross-serviced', '', 'serviced')]}
 # The graph's features each platform's image has: five's Cedar is the platform's [gpu].
 FEATURES = {'five-vm': set(), 'five': {'gpu'}}
-# Check programs a batch image may start as its session's first app (--start-app): its apps.conf line.
-CHECK_APPS = {'audio-check': 'audio-check audio-check native 320x132 audio Audio check'}
 DESKTOP_PROGRAMS = [('oscar-desktop-native', 'native', 'oscar-session'), ('oscar-desktop-native', 'native', 'oscar-windowd'),
                     ('oscar-launcher', 'native', 'oscar-launcher'), ('oscar-settingsd', 'native', 'oscar-settingsd')]
 
@@ -129,8 +127,6 @@ def main():
     parser.add_argument('--source-sha', required=True)
     parser.add_argument('--check', type=Path, help='a batch image: this shell script runs once the session is up, '
                         'as /etc/batch-check.sh (rv64/checks/)')
-    parser.add_argument('--start-app', choices=sorted(CHECK_APPS), help='a batch image: this check program (an app, '
-                        'with the launcher\'s grants for its reach) starts with the session')
     browser_input.add_arguments(parser, 'riscv64')
     parser.add_argument('--unix-ready', action='store_true', help='use this tree\'s completed unix/build.py --arch riscv64')
     args = parser.parse_args()
@@ -168,8 +164,7 @@ def main():
     modules.update(apps)
     modules.update(shipped.grant_files)
     conf = desktop_graph.init_conf(args.platform, source_sha=args.source_sha, catalog='five', packs=True,
-                                   features=FEATURES[args.platform], launcher_extra=browser_input.launcher_words(),
-                                   **({'start': args.start_app} if args.start_app else {}))
+                                   features=FEATURES[args.platform], launcher_extra=browser_input.launcher_words())
     if args.check:
         # Before the session's end lines: a test image's check, never a normal one's.
         lines = conf.splitlines()
@@ -178,14 +173,9 @@ def main():
         conf = '\n'.join(lines) + '\n'
         extra.append((args.check.resolve(), 'etc/batch-check.sh'))
     (out / 'init.conf').write_text(conf)
-    (out / 'apps.conf').write_bytes(app_catalog.apps_conf('five') + (f'{CHECK_APPS[args.start_app]}\n'.encode() if args.start_app else b''))
+    (out / 'apps.conf').write_bytes(app_catalog.apps_conf('five'))
     modules.update({'init.conf': out / 'init.conf', 'apps.conf': out / 'apps.conf', 'rootfs.tar': root(out, args.platform, mesa, quake, extra)})
     packed = desktop_graph.launcher_packs(args.platform, modules, catalog='five')
-    if args.start_app:
-        # Into the launcher's programs pack with the catalog's, where it looks for every app.
-        programs = desktop_graph.unpack(packed[desktop_graph.PROGRAMS_PACK])
-        programs[args.start_app] = desktop_graph.packed_program(cargo('service-check', '', args.start_app).read_bytes())
-        packed[desktop_graph.PROGRAMS_PACK] = desktop_graph.pack(dict(sorted(programs.items())))
     (out / desktop_graph.PROGRAMS_PACK).write_bytes(packed[desktop_graph.PROGRAMS_PACK])
     packed[desktop_graph.PROGRAMS_PACK] = out / desktop_graph.PROGRAMS_PACK
     # The board's loader gives the kernel fresh entropy in the device tree, and refuses a bundle with a seed of its own;

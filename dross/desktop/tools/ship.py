@@ -662,6 +662,8 @@ def main():
     what.add_argument('--missing', action='store_true',
                       help="what the machine's platform keeps on its disk rather than in its image (the catalog's `disk`, "
                            "such as the phone's browser), where it isn't yet: an install runs this after the first boot")
+    what.add_argument('--test', metavar='ID', help="a test program from the catalog's [tests]: build it, ship it and put it "
+                      "in the launcher's list unshown, for `open ID` there; --apps takes it off the list again")
     what.add_argument('--data', nargs=2, metavar=('APP', 'DIRECTORY'),
                       help="an app's data into its folder of the user's files, as the catalog places it: --data quake "
                            "DIR puts DIR's pak0.pak at Quake/id1/pak0.pak, beside what's already there")
@@ -681,8 +683,8 @@ def main():
     if args.port:
         ssh_options.extend(['-p', str(args.port)])
     if not (args.program or args.apps or args.system or args.tools or args.net_tools or args.restart or args.data
-            or args.missing):
-        parser.error('name a program, or use --apps, --system, --tools, --net-tools, --restart, --data or --missing')
+            or args.missing or args.test):
+        parser.error('name a program, or use --apps, --system, --tools, --net-tools, --restart, --data, --missing or --test')
     # The same address may be the machine's Linux.
     running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
     if 'dross' not in running:
@@ -728,6 +730,17 @@ def main():
         if not record.strip() and not args.platform:
             sys.exit(f'{args.host} doesn\'t say its platform (/etc/dross-platform): give --platform')
         ship_missing(args.host)
+        return
+    if args.test:
+        entry = app_catalog.test_entry(args.test)
+        if entry.program not in PROGRAMS:
+            sys.exit(f'{entry.program} is not built for {ARCHITECTURES[machine]}: {UNBUILT.get(entry.program, "no recipe")}')
+        content = built(entry.program, *PROGRAMS[entry.program])
+        put(args.host, f'/oscar/bin/{protocol_version()}/{entry.program}', content, keep=True, record=True)
+        listed = app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set()))
+        put(args.host, '/oscar/apps.conf', listed + (entry.line() + '\n').encode(), record=True)
+        print(f'{entry.program} shipped, {len(content)} bytes. Start it there with `open {args.test}`; '
+              f'ship.py --apps takes it off the list.')
         return
     if args.apps:
         reboot = ship_launcher_for_apps(args.host)

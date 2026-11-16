@@ -214,6 +214,17 @@ listed = false
 uses = { files = "keeps no settings", audio = "keeps no volume" }
 
 
+# Programs that test the system on a running machine (DRIVER-RESTART.md and the like): tools/ship.py --test ID builds
+# one, sends it and puts it in the launcher's list without showing it, so `open ID` starts it as the launcher starts
+# an app. No image carries them, and ship.py --apps takes them off the list. Keys as for an app.
+# Plays a 1 kHz tone for 30 s through the `audio` service, as an app does, and says what reached it.
+[tests.audio-check]
+name = "Audio check"
+program = "audio-check"
+runs = "native"
+size = "320x132"
+reach = ["audio"]
+
 # What still reads data outside the file service, and why. Each goes when its app reads its folder instead.
 [transitional]
 doom = "On five, which doesn't run the desktop graph yet, rv-desktop gives Linux Doom /freedoom1.wad in the Linux root (%iwad), not Doom/ in the user's files."
