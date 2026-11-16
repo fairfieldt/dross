@@ -808,6 +808,12 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
         args.values.remove(at);
         service::Unix { argv: core::mem::take(&mut args.argv), personality: b.handle("personality") }
     });
+    // A native program's words after its name are its `arg` values, as for a `native` line (`service gpud cedar`).
+    if unix.is_none() && !args.values.iter().any(|(key, _)| key == "arg") {
+        for arg in args.argv.iter().skip(1) {
+            args.values.push(("arg".into(), arg.clone()));
+        }
+    }
     let built_in = if name.starts_with('/') { from_file(b, &name) } else { b.handle(&alloc::format!("module/{name}")) };
     let program: alloc::string::String = name.rsplit('/').next().unwrap_or(&name).into();
     // `%service=NAME` (not passed on) names the service, where one program runs on several lines; it defaults to

@@ -1043,7 +1043,8 @@ fn run_common(
 ) -> i32 {
     // No firmware display: the display driver's scanout surface is the display, at its own geometry.
     let mut scanout = match (b.handle("display"), b.handle("scanout")) {
-        (None, Some(channel)) => match crate::scanout::Scanout::acquire(channel) {
+        // Five's gpud brings Cedar up from reset before it answers (several seconds on the board).
+        (None, Some(channel)) => match crate::scanout::Scanout::acquire_within(channel, 30_000) {
             Ok(scanout) => Some(scanout),
             Err(error) => {
                 dross_rt::println!("windowd: no display, and the scanout refused: {error:?}");

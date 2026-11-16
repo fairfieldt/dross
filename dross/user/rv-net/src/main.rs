@@ -85,11 +85,11 @@ struct Wake {
     irq: Handle,
     /// The interrupt fired and hasn't been acknowledged. The kernel keeps it masked until it is.
     fired: bool,
-    rearm: [u64; 2],
+    rearm: [u64; 3],
     rearming: usize,
 }
 impl Wake {
-    fn new(boot: &Bootstrap, channel: Option<Handle>) -> Result<Self, Error> {
+    fn new(boot: &Bootstrap, channel: Option<Handle>, stop: Option<Handle>) -> Result<Self, Error> {
         let resource = boot.handle("resource/gem-irq").ok_or(Error::NotFound)?;
         let source = boot.value_u64("gem-irq").ok_or(Error::InvalidArgs)? as u32;
         let queue = sys::event_queue_create(4)?;
@@ -100,7 +100,11 @@ impl Wake {
             use dross_abi::event::{PEER_CLOSED, READABLE};
             sys::object_subscribe(queue, channel, READABLE | PEER_CLOSED, 2)?;
         }
-        Ok(Self { queue, notification, irq, fired: false, rearm: [0; 2], rearming: 0 })
+        // init's stop request (a `service` line) wakes the loop too.
+        if let Some(stop) = stop {
+            sys::object_subscribe(queue, stop, dross_abi::event::READABLE, 3)?;
+        }
+        Ok(Self { queue, notification, irq, fired: false, rearm: [0; 3], rearming: 0 })
     }
     /// The rings have been emptied since the last `reap`, so an interrupt from here on is for something new.
     fn wait(&mut self, deadline: u64) -> Result<(), Error> {
@@ -109,7 +113,7 @@ impl Wake {
             let _ = sys::notify_wait(self.notification, 0);
             sys::irq_ack(self.irq)?;
         }
-        let mut events = [dross_abi::event::Event::default(); 2];
+        let mut events = [dross_abi::event::Event::default(); 3];
         match sys::event_wait(self.queue, &self.rearm[..self.rearming], &mut events, deadline) {
             Ok(count) => {
                 self.rearming = count;
@@ -148,7 +152,8 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
                 sys::after_ms(10_000)
             }
         });
-    let mut wake = Wake::new(boot, endpoint).map_err(|_| rv_net::Error::DmaFault)?;
+    let supervisor = dross_rt::service::Service::from(boot);
+    let mut wake = Wake::new(boot, endpoint, supervisor.stop_channel()).map_err(|_| rv_net::Error::DmaFault)?;
     let mut outgoing: VecDeque<Vec<u8>> = VecDeque::new();
     let mut received: VecDeque<Vec<u8>> = VecDeque::new();
     let info = encode(Packet::Info(Info {
@@ -167,6 +172,11 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
         .zip(peer)
         .map(|(ip, peer)| diagnostic::arp_request(gem.identity.mac, ip, peer));
     while sys::clock() < until {
+        // Asked to stop: the caller halts the controller and reclaims its DMA, and the next run starts it afresh.
+        if supervisor.stop_requested() {
+            println!("rv-net: stop requested");
+            return Ok(());
+        }
         // Info is delivered even while the physical cable is disconnected.
         if let Some(channel) = endpoint {
             while let Some(packet) = received.front() {
