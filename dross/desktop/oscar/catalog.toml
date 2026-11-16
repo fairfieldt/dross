@@ -266,9 +266,10 @@ arch = "aarch64"
 builder = "phone/shell_image.py"
 provides = ["location", "files", "touch", "linux"]
 # Too big for the boot partition with the rest (64 MiB): the image lists them and ship.py --missing, run by the
-# install after the first boot from flash, puts them on the disk. `linux-root`: the Linux root, at /disk/linux, and
-# with it the Linux programs (Terminal, Doom, Six's six-run).
-disk = ["browser", "python", "linux-root"]
+# install after the first boot from flash, puts them on the disk. What the image keeps is what reaches the shell, the
+# disk and the USB console, and the small apps. `linux-root`: the Linux root, at /disk/linux, and with it the Linux
+# programs (Terminal, Doom, Six's six-run). The network apps and Six are the largest native programs (7-10 MB each).
+disk = ["browser", "python", "linux-root", "webb3", "lichess", "rag", "six"]
 
 
 # Quake: one engine, oscar-quake (vkQuake), on each platform's Vulkan driver module.
