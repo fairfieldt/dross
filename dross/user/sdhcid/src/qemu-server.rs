@@ -44,10 +44,10 @@ fn image_hash(b:&Bootstrap,name:&str,prefix:&str)->Result<()> {
     println!("sdhci-fs: RAM {name} sha256={hash} bytes={bytes}");
     if b.value(&format!("{prefix}-sha"))!=Some(hash.as_str()){return Err(Error::InvalidArgs);}Ok(())
 }
-fn child(b:&Bootstrap)->Result<()> {
+fn child(b:&Bootstrap)->Result<()> {child_at(b,expected(b)?)}
+fn child_at(b:&Bootstrap,bdf:u16)->Result<()> {
     let blocks=b.value_u64("blocks").filter(|n|*n>=65536).ok_or(Error::InvalidArgs)?;
     let pci=Pci::with_timeout(required(b,"pci")?,2_000);
-    let bdf=expected(b)?;
     let info=pci.list()?.into_iter().find(|i|i.bdf==bdf).ok_or(Error::NotFound)?;
     // No physical controller, including Deck's1217:8621, can reach MMIO here.
     if info.bdf!=0x0020 || info.vendor!=0x1b36 || info.device!=0x0007 || info.class!=0x080501 || !valid_bar(&info) {
@@ -92,26 +92,23 @@ fn owner(b:&Bootstrap)->Result<()> {
     let info=cards[0];
     if info.bdf!=0x0020 || info.vendor!=0x1b36 || info.device!=0x0007 || info.class!=0x080501 || !valid_bar(info){return Err(Error::AccessDenied);}
     let blocks=b.value_u64("blocks").filter(|n|*n>=65536).ok_or(Error::InvalidArgs)?;
+    // Under an init `service` line the card is served in this process: init's kill (a crash) must end everything
+    // that touches the controller, and a worker of its own would outlive it, still driving the card.
+    if dross_rt::service::Service::from(b).supervised(){
+        println!("qemu-sd-server: serving the card in this process (an init service)");
+        return child_at(b,0x0020);
+    }
     let account=sys::account_child(Handle(0),32<<20)?;
     let seed=Builder::default().handle("pci",sys::dup(peer,dross_rt::abi::rights::ALL)?)
         .handle("block",required(b,"block")?).value("source",SOURCE).value("role","block")
         .value("bdf","32").value("blocks",&format!("{blocks}"));
-    // Under an init `service` line, the run's stop channel and number go to the worker, which serves the card and stops it
-    // when init asks (sdhcid::service::Service::with_stop).
-    let run=dross_rt::service::Service::from(b);
-    let seed=match run.stop_channel(){Some(stop)=>seed.handle("service/stop",sys::dup(stop,dross_rt::abi::rights::ALL)?).value("service-start",&format!("{}",run.start())),None=>seed};
     let child=dross_rt::bootstrap::spawn_in(account,required(b,"self-image")?,"qemu-sd-block",seed,u64::MAX)?;
     if sys::process_wait(child,dross_rt::FOREVER)?!=0{return Err(Error::Busy);}
     pci.release(0x0020,child)?;sys::close(child)?;
     let until=sys::after_ms(1_000);
     let charged=loop{let n=sys::account_info(account)?[0];if n==0 || sys::clock()>=until{break n;}sys::yield_now();};
-    if charged!=0{
-        // Under a service stop fsd still maps the block window this run made until it reaches the next run:
-        // that memory, and only that, can remain charged.
-        if !run.supervised(){return Err(Error::Busy);}
-        println!("qemu-sd-server: {charged} bytes still charged at the service stop (the block window the client maps)");
-    }sys::close(account)?;
-    println!("qemu-sd-server: stopped/released/process-closed/account {charged} PASS source={SOURCE}");Ok(())
+    if charged!=0{return Err(Error::Busy);}sys::close(account)?;
+    println!("qemu-sd-server: stopped/released/process-closed/account0 PASS source={SOURCE}");Ok(())
 }
 fn main(h:Handle)->i32 {
     let b=Bootstrap::read(h).expect("QEMU SD bootstrap");let _=sys::close(h);
@@ -119,6 +116,8 @@ fn main(h:Handle)->i32 {
     let result=if b.value("source")!=Some(SOURCE){Err(Error::InvalidArgs)}
         else if b.value("role")==Some("block"){child(&b)}else{owner(&b)};
     if let Err(error)=result {
+        // Under init a failed run ends: pcid stops the function and the next run starts the card again.
+        if dross_rt::service::Service::from(&b).supervised(){println!("qemu-sd-server: FAILED {error:?}; ending this run for the next");return 1;}
         println!("qemu-sd-server: FAILED {error:?}; retain owner");
         let quiet=sys::notify_create().expect("hold");loop{let _=sys::notify_wait(quiet,sys::after_ms(1_000));}
     }

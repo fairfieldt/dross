@@ -34,28 +34,27 @@ fn owner(b:&Bootstrap)->Result<()> {
  let peer=required(b,"pci")?;let pci=Pci::with_timeout(peer,2_000);
  let infos=pci.list()?;let cards:alloc::vec::Vec<_>=infos.iter().filter(|i|i.class>>8==0x0805).collect();
  if cards.len()!=1 || !valid_info(cards[0]){return Err(Error::AccessDenied);}
+ // Under an init `service` line the card is served in this process: init's kill (a crash) must end everything that
+ // touches the controller, and a worker of its own would outlive it, still driving the card.
+ if dross_rt::service::Service::from(b).supervised(){println!("sdhcid: serving the card in this process (an init service)");return worker(b);}
  let account=sys::account_child(Handle(0),32<<20)?;
  let seed=Builder::default().handle("pci",sys::dup(peer,dross_rt::abi::rights::ALL)?)
   .handle("block",required(b,"block")?).value("source",SOURCE).value("role","block");
-    // Under an init `service` line, the run's stop channel and number go to the worker, which serves the card and stops it
-    // when init asks (sdhcid::service::Service::with_stop).
-    let run=dross_rt::service::Service::from(b);
-    let seed=match run.stop_channel(){Some(stop)=>seed.handle("service/stop",sys::dup(stop,dross_rt::abi::rights::ALL)?).value("service-start",&format!("{}",run.start())),None=>seed};
  let child=dross_rt::bootstrap::spawn_in(account,image,"sd-data-block",seed,u64::MAX)?;
  if sys::process_wait(child,dross_rt::FOREVER)?!=0{return Err(Error::Busy);}
  pci.release(0x0200,child)?;sys::close(child)?;
  let until=sys::after_ms(1_000);let charged=loop{let n=sys::account_info(account)?[0];if n==0 || sys::clock()>=until{break n;}sys::yield_now();};
- if charged!=0{
-        // Under a service stop fsd still maps the block window this run made until it reaches the next run:
-        // that memory, and only that, can remain charged.
-        if !run.supervised(){return Err(Error::Busy);}
-        println!("sdhcid: {charged} bytes still charged at the service stop (the block window the client maps)");
-    }sys::close(account)?;
- println!("sdhcid: stopped child0/released/process-closed/account {charged} PASS source={SOURCE} uuid={}",layout::FS_UUID);Ok(())
+ if charged!=0{return Err(Error::Busy);}sys::close(account)?;
+ println!("sdhcid: stopped child0/released/process-closed/account0 PASS source={SOURCE} uuid={}",layout::FS_UUID);Ok(())
 }
 fn main(h:Handle)->i32{
  let b=Bootstrap::read(h).expect("SD bootstrap");let _=sys::close(h);
  println!("sdhcid: source={SOURCE} role={}",b.value("role").unwrap_or("owner"));
  let r=if b.value("source")!=Some(SOURCE){Err(Error::InvalidArgs)}else if b.value("role")==Some("block"){worker(&b)}else{owner(&b)};
- if let Err(e)=r{println!("sdhcid: FAILED {e:?}; retain PCI owner until independent reset");let n=sys::notify_create().expect("hold");loop{let _=sys::notify_wait(n,sys::after_ms(1_000));}}0
+ // Under init a failed run ends: pcid stops the function and the next run starts the card again. Alone, the owner
+ // keeps the function until an independent reset.
+ if let Err(e)=r{
+  if dross_rt::service::Service::from(&b).supervised(){println!("sdhcid: FAILED {e:?}; ending this run for the next");return 1;}
+  println!("sdhcid: FAILED {e:?}; retain PCI owner until independent reset");let n=sys::notify_create().expect("hold");loop{let _=sys::notify_wait(n,sys::after_ms(1_000));}
+ }0
 }
