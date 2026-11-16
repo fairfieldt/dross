@@ -221,6 +221,12 @@ impl Socket {
             })
             .map_err(|_| EINTR)?;
         let _guard = Guard(&self.busy);
+        // Again now that it is this call's turn: the one before may have given up on its reply, which netd still
+        // sends. Asking anyway would take that reply as this one's, as a TCP write did a read's on a busy machine
+        // ("invalid return from write: got 4140 from a write of 155", results/net-dns-miss-final).
+        if self.dead.load(Ordering::Acquire) {
+            return Err(EIO);
+        }
         let mut request = op.to_le_bytes().to_vec();
         request.extend_from_slice(bytes);
         self.endpoint
@@ -321,9 +327,20 @@ impl Socket {
                 }
             }
         }
-        request.extend_from_slice(&bytes[..bytes.len().min(60 * 1024)]);
+        let given = bytes.len().min(60 * 1024);
+        request.extend_from_slice(&bytes[..given]);
         let reply = self.retry(12, &request, nonblocking, &self.write_timeout)?;
-        Ok(u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as usize)
+        self.sent(&reply, given)
+    }
+    /// How much of `given` bytes netd took, from its reply. More than it was given is a reply that isn't this
+    /// request's, and the socket's replies can't be trusted after it.
+    fn sent(&self, reply: &Message, given: usize) -> Result<usize, Errno> {
+        let count = u64::from_le_bytes(reply.bytes[..8].try_into().unwrap());
+        if count > given as u64 {
+            self.dead.store(true, Ordering::Release);
+            return Err(EIO);
+        }
+        Ok(count as usize)
     }
     /// The sender's address and the datagram. A connected socket hears only its peer.
     fn receive_from(
@@ -393,13 +410,9 @@ impl Socket {
             let peer = self.peer.lock().clone().ok_or(89i64)?;
             return self.send_to(&peer, bytes, nonblocking);
         }
-        let reply = self.retry(
-            6,
-            &bytes[..bytes.len().min(60 * 1024)],
-            nonblocking,
-            &self.write_timeout,
-        )?;
-        let written = u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as usize;
+        let given = bytes.len().min(60 * 1024);
+        let reply = self.retry(6, &bytes[..given], nonblocking, &self.write_timeout)?;
+        let written = self.sent(&reply, given)?;
         // Sent and accepted by the network service: on a dead link its buffers fill and this stops.
         if written != 0 && self.remote.load(Ordering::Relaxed) {
             crate::qemu::remote_traffic();
