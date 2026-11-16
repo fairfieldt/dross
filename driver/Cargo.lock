@@ -68,6 +68,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "audiod"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -256,6 +263,7 @@ name = "gpud"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "audiod",
  "cc",
  "cedar-engine",
  "clap",
