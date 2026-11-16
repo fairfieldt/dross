@@ -498,6 +498,11 @@ static int gpud_stop_smc(struct amdgpu_device *adev)
 
 	if (!smc || !smc->status.valid || !amdgpu_si_is_smc_running(adev))
 		return 0;
+	/* After the config reset no driver's SMC firmware runs, whatever ASIC init left it doing: messaging it timed out
+	 * and the device was lost (results/x86-supervision-2121/gpud-service, run-9). si_dpm's own start resets the SMC
+	 * before it uploads the firmware (si_upload_firmware). */
+	if (adev->has_hw_reset)
+		return 0;
 	r = smc->version->funcs->sw_init(smc);
 	if (r) {
 		dev_err(adev->dev, "sw_init of %s failed: %d\n", smc->version->funcs->name, r);
