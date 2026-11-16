@@ -1819,6 +1819,34 @@ def shell_open(work, accel):
         shutil.copy(guest.log, work / 'serial.log')
 
 
+def console_restart(work, accel):
+    """The phones' end of a session: when the USB console's owner says the host asked for a restart (dwc3d's `done` on
+    powerd's `restart/usb`), powerd ends the session, and init, waiting for that, goes on to restart; `bootloader`
+    reaches init as a restart into the bootloader. Init's `send` stands in for dwc3d. powerd has no battery here."""
+    for said in [b'done', b'bootloader']:
+        guest_work = work / said.decode()
+        guest_work.mkdir()
+        conf = ('channel usbdone\nchannel sessiondone\n'
+                'service powerd @usbdone=restart/usb @sessiondone=session\n'
+                'sleep 1000\n'
+                f'send usbdone {said.decode()}\n'
+                'wait sessiondone 10000\n'
+                'reboot\n')
+        guest = Guest(guest_work, conf, accel=accel, rootfs=False, modules=[('powerd', NATIVE / 'powerd')])
+        try:
+            guest.wait_for(b'wait sessiondone 10000: Ok("' + said + b'")', 60)
+            asked = b'powerd: a restart into the bootloader was asked for' if said == b'bootloader' else b'powerd: a restart was asked for'
+            if asked not in guest.output or b'powerd: no battery state' not in guest.output:
+                raise RuntimeError(f'powerd did not end the session for {said!r}; see {guest.log}')
+            if said == b'bootloader':
+                guest.wait_for(b'restart: reason', 30)
+            else:
+                guest.finish(30)
+            print(f'ok {said.decode()}: powerd ended the session and init went on to restart', flush=True)
+        finally:
+            guest.close()
+
+
 def session_end(work, accel):
     """The session's end with the launcher as an init `service`, as the one desktop graph runs it, and nothing an app
     started left running on any path. Each started app is a job (the account it is charged to): oscar-jobcheck leaves a
@@ -2507,7 +2535,7 @@ def main():
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'disk-check': disk_check, 'lwext4-check': lwext4_check, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
-             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-wifi': shell_wifi, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
+             'two-links': two_links, 'console-restart': console_restart, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-wifi': shell_wifi, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
              'seat-restart': seat_restart}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
