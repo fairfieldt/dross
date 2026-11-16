@@ -21,6 +21,12 @@ pub trait IrqWait: Send + Sync {
     fn raw_fd(&self) -> Option<i32> {
         None
     }
+
+    /// Has a message on channel `channel` (a dross handle) also wake [`wait`](Self::wait), so a driver waits for
+    /// its interrupt and its clients at once. Only where interrupts are notifications.
+    fn bind_channel(&self, _channel: u32) -> Result<()> {
+        Err(crate::Error::Unsupported("binding a channel to an interrupt".into()))
+    }
 }
 
 impl IrqEvent {
@@ -39,5 +45,10 @@ impl IrqEvent {
 
     pub fn raw_fd(&self) -> Option<i32> {
         self.inner.raw_fd()
+    }
+
+    /// A message on `channel` (a dross handle) wakes [`wait`](Self::wait) too.
+    pub fn bind_channel(&self, channel: u32) -> Result<()> {
+        self.inner.bind_channel(channel)
     }
 }

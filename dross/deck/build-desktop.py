@@ -651,9 +651,8 @@ def main(profile="deck"):
                 (OUT / 'data-root' / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(args.trashcan / name, OUT / 'data-root' / name)
     if profile == 'indite':
-        subprocess.run(['cargo', 'build', '-p', 'ethd', '--release', '--target', 'x86_64-unknown-linux-musl',
-                        '--target-dir', str(OUT / 'driver-cargo')], cwd=driver, check=True,
-                       env={**os.environ, **package_apps.ship.MUSL_ENV})
+        # ethd as a native program, an init `service` (driver/ethd: restarts with the stack keeping its channel).
+        run(['python3', ROOT / 'toolchain/build.py', driver / 'ethd/Cargo.toml', '--bin', 'ethd'])
         stage_mac(args, mesa, target)
     else:
         stage(args, mesa, target)
@@ -870,7 +869,7 @@ def stage_mac(args, mesa, target):
         files['powerd'] = (binaries / 'powerd').read_bytes()
     files.update({'dross.elf': (binaries / 'dross').read_bytes(),
                   'gpud': (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/gpud').read_bytes(),
-                  'ethd': (OUT / 'driver-cargo/x86_64-unknown-linux-musl/release/ethd').read_bytes(),
+                  'ethd': (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/ethd').read_bytes(),
                   'unix-netd': (unix / 'native/x86_64-unknown-none/release/unix-netd').read_bytes(),
                   'unix-terminal-bridge': (unix / 'native/x86_64-unknown-linux-musl/release/unix-terminal-bridge').read_bytes(),
                   'oscar-windowd-gpu': (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/oscar-windowd-gpu').read_bytes(),
@@ -923,8 +922,8 @@ def stage_mac(args, mesa, target):
                 '%rules/desktop=files:files,source:files,net/connect:network '
                 '@trayview=view/tray %rules/tray=files:files,net/connect:network',
             'netservice network',
-            'start ethd serve 0000:0c:00.0 @ethernet=ethernet',
-            'native usbd @seat=seat @disk=block %width=$display-width %height=$display-height',
+            'service ethd serve 0000:0c:00.0 @ethernet=ethernet',
+            'service usbd @seat=seat @disk=block %width=$display-width %height=$display-height',
             *(['native fsd @disk=block @data=service @fsready=ready @fsadmin=services '
                 '%files-root=/home %source-root=/src %writable=1 %epoch=$boot-epoch'] if data else []),
             f'native unix-netd @ethernet=ethernet @network=service @netadmin=services @netready=ready '

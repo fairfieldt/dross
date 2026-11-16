@@ -85,7 +85,7 @@ class ReturnBuilderTests(unittest.TestCase):
             put(root/'unix/target/native/x86_64-unknown-none/release/unix-netd')
             put(root/'unix/target/native/x86_64-unknown-linux-musl/release/unix-terminal-bridge')
             put(root/'unix/target/src/busybox-1.37.0/busybox')
-            put(out/'driver-cargo/x86_64-unknown-linux-musl/release/ethd')
+            put(root/'toolchain/target/build/x86_64-unknown-dross/release/ethd')
             put(root/'target/deck-mesa/manifest.json',b'{}')
             put(target/'x86_64-unknown-uefi/release/dross-boot.efi',b'fixture-loader')
             for path in desktop.mac_firmware(root/'firmware'):put(path)
