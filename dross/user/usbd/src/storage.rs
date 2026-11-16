@@ -14,7 +14,7 @@ const CBW_SIGNATURE: u32 = 0x4342_5355;
 const CSW_SIGNATURE: u32 = 0x5342_5355;
 const EIO: i64 = -5;
 const EINVAL: i64 = -22;
-const ESTALE: i64 = -116;
+pub(crate) const ESTALE: i64 = -116;
 /// The most one command carries below USB 3, Linux's limit for USB storage. Old sticks write far more slowly above it.
 const USB2_TRANSFER: usize = 120 << 10;
 /// How long one command may take, all its phases together, before it is reset and sent again: Linux sd's

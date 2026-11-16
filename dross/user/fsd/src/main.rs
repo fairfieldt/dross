@@ -46,6 +46,16 @@ struct Disk {
     failed: bool,
     /// The provider answered ESTALE: the window and disk this holds belong to a run of it that has gone.
     stale: bool,
+    /// The disk's part of the last GENERATION (its low half): a provider's new run with the same one serves the same
+    /// disk, so what its last run lost is sent again (`recover`) instead of failing and mounting again.
+    disk_generation: Option<u32>,
+    /// A flush the provider's dead run lost: `recover` sends it again.
+    reflush: bool,
+    recovering: bool,
+    /// What fsd last read or wrote of the superblock: its UUID, last write time and state. `recover` compares the
+    /// disk's with it, so a provider whose medium did not survive (a RAM disk crashed, a stick or card swapped) gets a
+    /// new mount, not a write meant for another disk.
+    superblock: Option<[u8; 22]>,
     /// The channel to the provider has gone (a broker connection dies with the provider's run).
     lost: bool,
     cache: cache::Cache,
@@ -100,10 +110,21 @@ impl Disk {
         let mut reply = [0u8; 20];
         let mut hs = [Handle(0); 1];
         let mut tries = 0;
+        Self::strays(ch);
         let (n, nh, status) = loop {
             sys::channel_write(ch, &[0], &[]).map_err(|_| -5)?;
-            let (n, nh) =
-                sys::channel_read(ch, &mut reply, &mut hs, dross_rt::FOREVER).map_err(|_| -5)?;
+            let mut read = sys::channel_read(ch, &mut reply, &mut hs, dross_rt::FOREVER).map_err(|_| -5)?;
+            // ESTALE may be a late answer to a request of a provider run that has gone (see `strays`), with INFO's
+            // answer right behind it, or INFO's own answer from a provider that refuses until it is reset. The
+            // first if another message follows within 100 ms.
+            while read == (8, 0) && i64::from_le_bytes(reply[..8].try_into().unwrap()) == ESTALE {
+                let mut next = [0u8; 20];
+                match sys::channel_read(ch, &mut next, &mut hs, sys::after_ms(100)) {
+                    Ok(more) => { reply = next; read = more; }
+                    Err(_) => break,
+                }
+            }
+            let (n, nh) = read;
             let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
             tries += 1;
             if status != -19 || tries == 50 {
@@ -151,6 +172,10 @@ impl Disk {
             len: block_size.checked_mul(blocks).ok_or(-22)?,
             failed: false,
             stale: false,
+            disk_generation: None,
+            reflush: false,
+            recovering: false,
+            superblock: None,
             lost: false,
             cache: cache::Cache::new(),
             flushing: false,
@@ -166,6 +191,9 @@ impl Disk {
     /// one, which replaces it, so nothing is ever written from the old run's. The disk must be the same size.
     fn refresh(&mut self) -> Result<(), i64> {
         let _ = self.settle();
+        if !self.resync() {
+            println!("refresh: the disk's provider did not answer RESET; asking for its window as before");
+        }
         let (block_size, blocks, window) = Self::info(self.ch)?;
         if (block_size, blocks) != (self.block_size, self.blocks) {
             if let Some((handle, window)) = window {
@@ -174,6 +202,7 @@ impl Disk {
             }
             return Err(-19);
         }
+        println!("refresh: {}", if window.is_some() { "the provider's new window" } else { "the window held is still the provider's" });
         if let Some((handle, window)) = window {
             let old = core::mem::replace(&mut self.window, window);
             let _ = sys::vm_unmap(old.as_ptr() as u64, old.len() as u64);
@@ -206,10 +235,7 @@ impl Disk {
                     self.cached = None;
                     self.settle().map_err(|e| -e)?;
                     sys::channel_write(self.ch, &req, &[]).map_err(|_| -5)?;
-                    let mut reply = [0u8; 8];
-                    sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER)
-                        .map_err(|_| -5)?;
-                    let status = i64::from_le_bytes(reply);
+                    let status = self.status(dross_rt::FOREVER).map_err(|_| -5)?;
                     if status < 0 {
                         self.stale |= status == ESTALE;
                         return Err(status);
@@ -358,6 +384,15 @@ impl Disk {
 static DISK: AtomicPtr<Disk> = AtomicPtr::new(core::ptr::null_mut());
 /// A provider's answer to a request made with the window or disk of a run of it that has gone.
 const ESTALE: i64 = -116;
+
+/// An ext4 superblock's UUID, last write time and state: what tells one filesystem, and one moment of it, from another.
+fn superblock_fields(sb: &[u8]) -> [u8; 22] {
+    let mut fields = [0u8; 22];
+    fields[..16].copy_from_slice(&sb[104..120]);
+    fields[16..20].copy_from_slice(&sb[48..52]);
+    fields[20..].copy_from_slice(&sb[58..60]);
+    fields
+}
 impl Disk {
     /// How many times this disk has come up, for a server that can lose it and get it back.
     fn generation(&mut self) -> Option<u64> {
@@ -367,20 +402,81 @@ impl Disk {
             self.lost |= gone(error);
             return None;
         }
-        let mut reply = [0u8; 16];
-        let (n, _) = match sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER) {
-            Ok(read) => read,
-            Err(error) => {
-                self.lost |= gone(error);
-                return None;
+        let mut reply = [0u8; 32];
+        let mut handles = [Handle(0); 1];
+        let (n, _) = loop {
+            match sys::channel_read(self.ch, &mut reply, &mut handles, dross_rt::FOREVER) {
+                Ok((16, 0)) => break (16, 0),
+                // A status: the answer of a provider without GENERATION (EINVAL), or ESTALE, the answer of a run that
+                // refuses until INFO or a late one from a run that has gone. Either way there is no count; an answer
+                // that comes after it is a stray (`strays`).
+                Ok((8, 0)) => {
+                    self.stale |= i64::from_le_bytes(reply[..8].try_into().unwrap()) == ESTALE;
+                    return None;
+                }
+                // A late answer to an INFO (see `strays`).
+                Ok((_, nh)) => for &handle in &handles[..nh] { let _ = sys::close(handle); },
+                Err(error) => {
+                    self.lost |= gone(error);
+                    return None;
+                }
             }
         };
-        (n == 16 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0)
-            .then(|| u64::from_le_bytes(reply[8..].try_into().unwrap()))
+        let generation = (n == 16 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0)
+            .then(|| u64::from_le_bytes(reply[8..16].try_into().unwrap()));
+        if let Some(generation) = generation {
+            self.disk_generation = Some(generation as u32);
+        }
+        generation
+    }
+    /// After an ESTALE from a provider's new run (DRIVER-RESTART.md, "Clients reconnect"): resync, take its window,
+    /// and if it serves the same disk (GENERATION's disk part unchanged), send again the flush its dead run lost; the
+    /// caller sends again the request that failed. Nothing reaches the file system, which needs no new mount: a lost
+    /// write is written, not reported. False if the disk changed or the provider did not answer: the disk stays stale
+    /// and the main loop mounts again, as before.
+    fn recover(&mut self) -> bool {
+        if self.recovering {
+            return false;
+        }
+        self.recovering = true;
+        let before = self.disk_generation;
+        let mut same = self.refresh().is_ok() && {
+            let now = self.generation().map(|g| g as u32);
+            before.is_some() && now == before
+        };
+        // GENERATION's disk part restarts in a run with nothing handed over, so it can't say the medium survived: the
+        // superblock must still be the one this mount knows.
+        if same {
+            let mut sb = [0u8; 1024];
+            let held = self.superblock;
+            same = self.read_disk(self.start + 1024, &mut sb).is_ok() && held == Some(superblock_fields(&sb));
+            if !same {
+                println!("the disk's provider restarted with a different disk (its superblock is not this mount's)");
+            }
+        }
+        if same && core::mem::take(&mut self.reflush) {
+            match self.command(3, 0, 0) {
+                Ok(()) => self.flushed = self.flushes,
+                Err(e) => {
+                    unsafe { lwext4::oscar_flush_failed(e as i32) };
+                    same = false;
+                }
+            }
+        }
+        self.recovering = false;
+        if same {
+            println!("the disk's provider restarted: the same disk, and what its last run lost is sent again");
+        } else {
+            self.stale = true;
+        }
+        same
     }
     /// Starts a flush. It covers every write finished before it, and the device takes nothing else until it is done.
     fn flush_begin(&mut self) -> Result<(), i64> {
-        self.settle()?;
+        match self.settle() {
+            Err(e) if e == -ESTALE && self.recover() => {}
+            other => other?,
+        }
         sys::channel_write(self.ch, &[3], &[]).map_err(|_| 5)?;
         self.flushing = true;
         self.flushes += 1;
@@ -388,32 +484,105 @@ impl Disk {
     }
     /// Waits for the outstanding flush, if there is one. A failure is latched by the file system, as a flush that was
     /// waited for is.
+    /// Then takes any strays (`strays`): a disk found stale fails with ESTALE, and the caller's error path asks the
+    /// provider's new run for its window (`refresh`).
     fn settle(&mut self) -> Result<(), i64> {
-        if !self.flushing {
-            return Ok(());
-        }
-        let mut reply = [0u8; 8];
-        let read = sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER);
+        let flushed = if self.flushing {
+            let read = self.status(dross_rt::FOREVER);
+            self.flushing = false;
+            self.flush_done(read.ok())
+        } else {
+            Ok(())
+        };
+        self.stale |= Self::strays(self.ch);
+        if self.stale && flushed.is_ok() { return Err(-ESTALE); }
+        flushed
+    }
+    /// Puts this client and the provider's run back in step (dross_rt::protocol::block, RESET): after a provider
+    /// crash, answers to requests the dead run took, the new run's unasked ESTALE and answers to requests it found
+    /// queued can arrive in any order with what comes next, and one taken for another's would map a wrong window
+    /// or none. The provider answers everything before RESET, then RESET with this nonce, and sends its window with
+    /// the next INFO; everything up to that answer is dropped. False if no answer came within 5 s (a provider
+    /// without RESET).
+    fn resync(&mut self) -> bool {
+        use dross_rt::protocol::block::{is_reset_reply, reset_request};
         self.flushing = false;
-        self.flush_done(matches!(read, Ok((8, _))), reply)
+        let nonce = sys::clock() ^ 0x9e37_79b9_7f4a_7c15;
+        if sys::channel_write(self.ch, &reset_request(nonce), &[]).is_err() {
+            return false;
+        }
+        let deadline = sys::after_ms(5_000);
+        let mut reply = [0u8; 32];
+        let mut handles = [Handle(0); 1];
+        while let Ok((n, nh)) = sys::channel_read(self.ch, &mut reply, &mut handles, deadline) {
+            for &handle in &handles[..nh] { let _ = sys::close(handle); }
+            if is_reset_reply(&reply[..n], nonce) {
+                return true;
+            }
+        }
+        false
+    }
+    /// The provider's answer to the request outstanding: an 8-byte status. Anything else is an answer from a provider
+    /// run that has gone, to an INFO or GENERATION asked again (see `strays`): dropped. A longer message must never
+    /// be left waiting, or every later status read would fail on it for good.
+    fn status(&mut self, deadline: u64) -> Result<i64, dross_rt::Error> {
+        let mut reply = [0u8; 32];
+        let mut handles = [Handle(0); 1];
+        let mut waited = 0;
+        loop {
+            // A forever wait in slices, so a provider that never answers shows in the log.
+            let slice = if deadline == dross_rt::FOREVER { sys::after_ms(5_000) } else { deadline };
+            let (n, nh) = match sys::channel_read(self.ch, &mut reply, &mut handles, slice) {
+                Err(dross_rt::Error::TimedOut) if deadline == dross_rt::FOREVER => {
+                    waited += 5;
+                    println!("waiting {waited} s for the disk's provider to answer");
+                    continue;
+                }
+                result => result?,
+            };
+            for &handle in &handles[..nh] { let _ = sys::close(handle); }
+            if n == 8 && nh == 0 {
+                return Ok(i64::from_le_bytes(reply[..8].try_into().unwrap()));
+            }
+            println!("a stray answer of {n} bytes from the disk's provider: dropped");
+        }
+    }
+    /// Messages waiting when no request is outstanding are strays: a provider run that started after a crash
+    /// (`service` lines, DRIVER-RESTART.md) sends ESTALE unasked, because its last run may have taken a request and
+    /// never answered it, and the client would wait for good; it also answers ESTALE to any request the last run left
+    /// queued. All of them are taken here; true if one was ESTALE.
+    fn strays(ch: Handle) -> bool {
+        let mut stale = false;
+        let mut reply = [0u8; 32];
+        let mut handles = [Handle(0); 1];
+        while let Ok((n, nh)) = sys::channel_read(ch, &mut reply, &mut handles, 0) {
+            for &handle in &handles[..nh] { let _ = sys::close(handle); }
+            stale |= n == 8 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == ESTALE;
+        }
+        stale
     }
     /// The outstanding flush, if it has finished. True if it just did.
     fn poll_flush(&mut self) -> bool {
         if !self.flushing {
             return false;
         }
-        let mut reply = [0u8; 8];
-        let read = sys::channel_read(self.ch, &mut reply, &mut [], 0);
+        let read = self.status(0);
         if matches!(read, Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait)) {
             return false;
         }
         self.flushing = false;
-        let _ = self.flush_done(matches!(read, Ok((8, _))), reply);
+        let _ = self.flush_done(read.ok());
         true
     }
-    fn flush_done(&mut self, framed: bool, reply: [u8; 8]) -> Result<(), i64> {
+    fn flush_done(&mut self, status: Option<i64>) -> Result<(), i64> {
         self.flush_ended = sys::clock();
-        let status = if framed { i64::from_le_bytes(reply) } else { -5 };
+        let status = status.unwrap_or(-5);
+        // Lost with the provider's run: `recover` sends it again; the file system isn't told.
+        if status == ESTALE {
+            self.stale = true;
+            self.reflush = true;
+            return Err(-ESTALE);
+        }
         self.stale |= status == ESTALE;
         if status < 0 {
             unsafe { lwext4::oscar_flush_failed(-status as i32) };
@@ -431,13 +600,7 @@ impl Disk {
             request.extend_from_slice(&count.to_le_bytes());
         }
         sys::channel_write(self.ch, &request, &[]).map_err(|_| 5)?;
-        let mut reply = [0u8; 8];
-        let (n, _) =
-            sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER).map_err(|_| 5)?;
-        if n != 8 {
-            return Err(5);
-        }
-        let e = i64::from_le_bytes(reply);
+        let e = self.status(dross_rt::FOREVER).map_err(|_| 5)?;
         self.stale |= e == ESTALE;
         if e < 0 { Err(-e) } else { Ok(()) }
     }
@@ -462,10 +625,15 @@ impl Disk {
         }
         self.cached = None;
         let block = lba + self.start / size;
-        if !write && self.read_cached(block, buf, len).is_ok() {
-            return Ok(());
+        let result = if !write && self.read_cached(block, buf, len).is_ok() { Ok(()) } else { self.uncached(write, block, buf, len) };
+        // The superblock (bytes 1024-2047 of the filesystem) as the disk now holds it.
+        let first = lba * size;
+        if result.is_ok() && first <= 1024 && end >= 2048 {
+            // SAFETY: lwext4's buffer of `len` bytes covers the superblock.
+            let sb = unsafe { core::slice::from_raw_parts(buf.add((1024 - first) as usize), 1024) };
+            self.superblock = Some(superblock_fields(sb));
         }
-        self.uncached(write, block, buf, len)
+        result
     }
     /// A read through the cache, in whole chunks. An error may be from a part nobody asked for.
     fn read_cached(&mut self, mut block: u64, buf: *mut u8, len: usize) -> Result<(), i64> {
@@ -496,7 +664,10 @@ impl Disk {
             if (chunk + chunks).checked_mul(per_chunk).is_none_or(|end| end > self.blocks) {
                 return Err(22);
             }
-            self.command(1, chunk * per_chunk, count as u32)?;
+            match self.command(1, chunk * per_chunk, count as u32) {
+                Err(e) if e == -ESTALE && self.recover() => self.command(1, chunk * per_chunk, count as u32)?,
+                other => other?,
+            }
             let window = self.window.as_ptr();
             for i in 0..chunks {
                 // SAFETY: `chunks` chunks fit in the window, which was just read into.
@@ -516,14 +687,24 @@ impl Disk {
         while at < len {
             let n = (len - at).min(self.window.len());
             let count = (n / size as usize) as u32;
-            if write {
-                // The window doesn't change under a command.
-                self.settle()?;
-                // SAFETY: lwext4 supplies a readable buffer of `len` bytes.
-                // Do not create a mutable slice for write-source memory.
-                unsafe { core::ptr::copy_nonoverlapping(buf.add(at), self.window.as_mut_ptr(), n) };
-            }
-            let result = self.command(if write { 2 } else { 1 }, block, count);
+            // Once more after a provider restart (`recover`): its new window gets the bytes again.
+            let mut again = false;
+            let result = loop {
+                if write {
+                    // The window doesn't change under a command.
+                    match self.settle() {
+                        Err(e) if e == -ESTALE && !again && self.recover() => { again = true; continue; }
+                        other => other?,
+                    }
+                    // SAFETY: lwext4 supplies a readable buffer of `len` bytes.
+                    // Do not create a mutable slice for write-source memory.
+                    unsafe { core::ptr::copy_nonoverlapping(buf.add(at), self.window.as_mut_ptr(), n) };
+                }
+                match self.command(if write { 2 } else { 1 }, block, count) {
+                    Err(e) if e == -ESTALE && !again && self.recover() => again = true,
+                    result => break result,
+                }
+            };
             if write {
                 self.cache_wrote(block, n, result.is_ok());
             }
@@ -609,7 +790,11 @@ unsafe extern "C" fn fsd_flush_wait() -> i32 {
     if disk.is_null() {
         return 19;
     }
-    unsafe { &mut *disk }.settle().err().unwrap_or(0) as i32
+    let disk = unsafe { &mut *disk };
+    match disk.settle() {
+        Err(e) if e == -ESTALE && disk.recover() => 0,
+        result => result.err().unwrap_or(0) as i32,
+    }
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fsd_integrity(file: *const core::ffi::c_char, line: u32) {

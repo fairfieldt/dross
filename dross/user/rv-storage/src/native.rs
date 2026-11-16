@@ -179,6 +179,8 @@ impl<D: Device> BlockService<D> {
     pub fn of_run(device: D, channel: Handle, view: Option<(u64, u64)>, run: u64) -> core::result::Result<Self, Error> {
         let view = View::new(device.blocks(), view).ok_or(Error::InvalidArgs)?;
         let server = Server::of_run(Window::new(WINDOW)?, run, false);
+        // After a crash: ESTALE unasked, for a client waiting on an answer the dead run never sent.
+        let _ = server.announce(channel);
         Ok(Self { device, channel, server, view })
     }
     /// What GENERATION answers.

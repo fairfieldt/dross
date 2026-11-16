@@ -88,6 +88,8 @@ pub fn run(device: Device, channel: Handle, run: u64, stop: Option<Handle>) {
     // SAFETY: the window's mapping, kept until the server is dropped below, before the memory is reclaimed.
     let bytes = unsafe { core::slice::from_raw_parts_mut(window.address as *mut u8, WINDOW as usize) };
     let mut server = Server::of_run(Window { memory: window.handle, bytes }, run, false);
+    // After a crash: ESTALE unasked, for a client waiting on an answer the dead run never sent.
+    let _ = server.announce(channel);
     println!("virtiod: disk {blocks} blocks of {block_size} bytes, run {run}, generation {:#x}", server.generation());
     let result = server.serve_until(&mut disk, channel, stop);
     drop(server);

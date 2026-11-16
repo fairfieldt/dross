@@ -377,6 +377,13 @@ dross-rt), and usbd's storage from its driver. A restarted apple-ans serves no d
 and RESET answer ESTALE. `test-virtio.py provider-restart virtiod` restarts virtiod itself, as a disks-only `service`
 line, under a writer.
 
+A run that starts after a crash, with no handoff, can't know whether its last run took a request and never answered
+it; the client, on a channel init holds open, would wait for that answer for good. So such a run sends one ESTALE
+first, unasked. A client waiting for an answer takes it as its answer; one that wasn't waiting finds it, with any
+ESTALE answers to requests the dead run left queued, as messages waiting before its next request, which a client takes
+and drops (fsd `strays`), marking the disk stale. A client asking INFO or GENERATION skips 8-byte ESTALE answers that
+arrive late. nvmed and usbd do this on x86 (user/service-check/test-x86-vm.py kills each under a writer).
+
 `usbd %block-start=N %block-count=N` delegates only that physical block range.
 Both values are required; count must be nonzero and the range must fit the device.
 INFO reports the view size, READ/WRITE validate against it and then translate LBAs;

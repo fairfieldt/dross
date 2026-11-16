@@ -211,6 +211,10 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
     // SAFETY: the window stays mapped until `reclaim`, after this returns; the controller writes it only during a request.
     let bytes = unsafe { core::slice::from_raw_parts_mut(window.ptr as *mut u8, window.len) };
     let mut server = Server::new(Window { memory: window.mem, bytes }, run, false);
+    // After a crash: ESTALE unasked, for a client waiting on an answer the dead run never sent.
+    if server.announce(block).is_err() {
+        return;
+    }
     println!("run {}, generation {:#x}", run.start(), server.generation());
     if let Some(stop) = run.stop_channel() {
         let _ = sys::channel_bind(stop, wake, 2);
