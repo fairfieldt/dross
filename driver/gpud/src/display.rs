@@ -163,6 +163,9 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
         }
         let access = shared.accepting.read().unwrap();
         if !*access {
+            // Every request read gets its answer: the window server counts on one per request, and takes the next
+            // run's lease after this (desktop/native/src/scanout.rs, reacquire).
+            let _ = reply(channel, -libc::ESHUTDOWN as i64, &[], None);
             break;
         }
         match op {

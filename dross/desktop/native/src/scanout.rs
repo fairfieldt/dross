@@ -146,7 +146,15 @@ impl Scanout {
             Ok((n, lease))
         }
         while self.owed > 0 {
-            let (_, lease) = read(self.channel, &mut reply, deadline)?;
+            // A run that was killed may have read a request and never answered it: such a reply never comes.
+            let (_, lease) = match read(self.channel, &mut reply, deadline.min(sys::after_ms(3000))) {
+                Ok(got) => got,
+                Err(Error::TimedOut) => {
+                    self.owed = 0;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
             self.owed -= 1;
             // A late answer to an ACQUIRE: the service ends that lease at the RELEASE below.
             if let Some(h) = lease { let _ = sys::close(h); }
