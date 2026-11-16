@@ -226,7 +226,7 @@ drivers = [
 # unserved mount held up init's own file lookups for 150 s in #264). Only the bounded wait comes later, before the
 # services that read it (the Wi-Fi owner's saved networks).
 disks = [
-    "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready @sysadmin=services %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %private-only=1 %wifi-root=/wifi %bluetooth-root=/bluetooth %settings-root=/settings %epoch=$boot-epoch",
+    "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready @sysadmin=services %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %check=1 %private-only=1 %wifi-root=/wifi %bluetooth-root=/bluetooth %settings-root=/settings %epoch=$boot-epoch",
 ]
 services = ["wait sysready 60000"]
 

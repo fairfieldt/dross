@@ -9,6 +9,14 @@ pub const EIO: i64 = -5;
 pub const EINVAL: i64 = -22;
 pub const EROFS: i64 = -30;
 
+/// Whether a provider's first client may use the controller's own window. Only when it is the sole client: the
+/// controller's window is also the staging for every other client's copy, and a client may read and write its window
+/// whenever it has nothing outstanding, so a shared one can be overwritten under it by another client's transfer
+/// (hallow, 2026-11-15: boot-update read /system's bytes as DROSSBOOT's, and fsd could write DROSSBOOT's to /system).
+pub fn shares_controller_window(clients: usize) -> bool {
+    clients == 1
+}
+
 /// What one client may reach.
 pub struct View {
     pub writable: bool,
