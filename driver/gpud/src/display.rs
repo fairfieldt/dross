@@ -38,6 +38,12 @@ pub fn start(shared: Arc<Shared>) {
         return;
     }
     let Some(channel) = gpud_platform::dross::bootstrap_handle("display") else { return };
+    // A later run of an init service: the window server's lease from an earlier run is over, which it can't see
+    // while its screen doesn't change. It takes a new one (desktop/native/src/scanout.rs).
+    let run = gpud_platform::dross::bootstrap().map_or(0, |boot| dross_rt::service::Service::from(boot).start());
+    if run > 1 {
+        let _ = sys::channel_write(channel, &scanout::LEASE_ENDED, &[]);
+    }
     std::thread::spawn(move || serve(shared, channel));
 }
 fn reply(ch: Handle, status: i64, payload: &[u8], memory: Option<Handle>) -> Result<(), Error> {

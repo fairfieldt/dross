@@ -2160,6 +2160,8 @@ static drmDevicePtr new_device(struct gdev *g)
 static bool ours(drmDevicePtr dev) { return dev && ((struct gpud_device *)dev)->magic == GPUD_DEVICE_MAGIC; }
 
 #ifdef DROSS_NATIVE_CLIENT
+/* The kernel's status for a channel whose other end is closed (dross_abi::Error::PeerClosed). */
+#define NATIVE_PEER_CLOSED (-10)
 /* The GPU service's factory (dross_mesa_gpud_hold_factory), or 0. */
 static uint32_t factory_channel;
 static pthread_mutex_t factory_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2175,8 +2177,20 @@ static void reconnect(void)
 	int live = 0;
 
 	pthread_mutex_lock(&factory_lock);
-	for (int i = 0; i < ndevs; i++)
-		live += devs[i].chan != 0;
+	/* A connection whose gpud has gone, though no request has failed yet: nothing is owed on it between requests,
+	 * so a read that doesn't wait finds only that. */
+	for (int i = 0; i < ndevs; i++) {
+		struct gdev *g = &devs[i];
+
+		pthread_mutex_lock(&g->conn_lock);
+		if (g->chan && native_call6(NATIVE_CHANNEL_READ, g->chan, (uintptr_t)buf, sizeof(buf), (uintptr_t)handles,
+					    NATIVE_MSG_HANDLES, 0, &got) == NATIVE_PEER_CLOSED) {
+			native_close(g->chan);
+			g->chan = 0;
+		}
+		pthread_mutex_unlock(&g->conn_lock);
+		live += g->chan != 0;
+	}
 	if (live || !factory_channel || ndevs == GPUD_MAX_DEVICES) {
 		pthread_mutex_unlock(&factory_lock);
 		return;

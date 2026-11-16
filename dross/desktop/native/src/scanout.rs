@@ -43,6 +43,18 @@ pub struct Scanout {
 }
 /// What a reply to ACQUIRE holds: the lease's description and its memory.
 const ACQUIRED: usize = 48;
+/// A message no request asked for, of this length: the display service started again, and every lease an earlier
+/// run gave is over (gpud's display.rs, oscar-scanout's LEASE_ENDED). No reply has this length.
+const NOTICE: usize = 16;
+/// The next reply on `channel`, past any notice.
+fn reply(channel: Handle, bytes: &mut [u8; ACQUIRED], handles: &mut [Handle; 64], deadline: u64) -> Result<(usize, usize), Error> {
+    loop {
+        let (n, nh) = sys::channel_read(channel, bytes, handles, deadline)?;
+        if n != NOTICE || nh != 0 {
+            return Ok((n, nh));
+        }
+    }
+}
 /// gpud's answer to ACQUIRE while its service stops (Linux errno).
 const ESHUTDOWN: i64 = 108;
 /// A successful ACQUIRE reply's CRTC, width, height, pitch, frame and memory size.
@@ -75,9 +87,10 @@ impl Scanout {
         let mut request = [0u8; 8];
         request[4..].copy_from_slice(&u32::MAX.to_le_bytes());
         sys::channel_write(channel, &request, &[])?;
-        let mut reply = [0u8; 48];
+        let mut bytes = [0u8; ACQUIRED];
         let mut handles = [Handle(0); 64];
-        let (n, nh) = sys::channel_read(channel, &mut reply, &mut handles, sys::after_ms(2000))?;
+        let (n, nh) = reply(channel, &mut bytes, &mut handles, sys::after_ms(2000))?;
+        let reply = bytes;
         let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
         if status != 0 || n != 48 || nh != 1 {
             for &h in &handles[..nh] {
@@ -125,7 +138,7 @@ impl Scanout {
         // One reply; a lease it carries (ACQUIRE's) is returned, other handles closed.
         fn read(channel: Handle, reply: &mut [u8; ACQUIRED], deadline: u64) -> Result<(usize, Option<Handle>), Error> {
             let mut handles = [Handle(0); 64];
-            let (n, nh) = sys::channel_read(channel, reply, &mut handles, deadline)?;
+            let (n, nh) = self::reply(channel, reply, &mut handles, deadline)?;
             let lease = (n == ACQUIRED && nh == 1).then_some(handles[0]);
             for &h in &handles[..nh] {
                 if Some(h) != lease { let _ = sys::close(h); }
@@ -177,6 +190,22 @@ impl Scanout {
             }
         }
     }
+    /// Whether the display service has started again since this lease, which that ends: a notice waiting while
+    /// no reply is owed. Doesn't wait.
+    pub fn lease_ended(&mut self) -> bool {
+        if self.owed > 0 || self.released || self.release_pending {
+            return false;
+        }
+        let mut bytes = [0u8; ACQUIRED];
+        let mut handles = [Handle(0); 64];
+        match sys::channel_read(self.channel, &mut bytes, &mut handles, 0) {
+            Ok((n, nh)) => {
+                for &h in &handles[..nh] { let _ = sys::close(h); }
+                n == NOTICE && nh == 0
+            }
+            Err(_) => false,
+        }
+    }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -194,9 +223,9 @@ impl Scanout {
         let mut request = [0u8; 8];
         request[..4].copy_from_slice(&1u32.to_le_bytes());
         sys::channel_write(self.channel, &request, &[])?;
-        let mut reply = [0u8; 12];
+        let mut reply = [0u8; ACQUIRED];
         let mut handles = [Handle(0); 64];
-        let (n, nh) = sys::channel_read(self.channel, &mut reply, &mut handles, sys::after_ms(1000))
+        let (n, nh) = self::reply(self.channel, &mut reply, &mut handles, sys::after_ms(1000))
             .inspect_err(|_| self.owed += 1)?;
         for &h in &handles[..nh] {
             let _ = sys::close(h);
@@ -204,7 +233,7 @@ impl Scanout {
         if n != 12 || nh != 0 || i64::from_le_bytes(reply[..8].try_into().unwrap()) != 0 {
             return Err(Error::NoResources);
         }
-        let frame = u32::from_le_bytes(reply[8..].try_into().unwrap());
+        let frame = u32::from_le_bytes(reply[8..12].try_into().unwrap());
         if frame == self.frame {
             return Err(Error::InvalidArgs);
         }
@@ -224,10 +253,10 @@ impl Scanout {
                 sys::channel_write(channel, &request, &[])
             },
             || {
-                let mut reply = [0u8; 8];
+                let mut bytes = [0u8; ACQUIRED];
                 let mut handles = [Handle(0); 64];
-                let (n, nh) =
-                    sys::channel_read(channel, &mut reply, &mut handles, sys::after_ms(1000))?;
+                let (n, nh) = reply(channel, &mut bytes, &mut handles, sys::after_ms(1000))?;
+                let reply: [u8; 8] = bytes[..8].try_into().unwrap();
                 for &h in &handles[..nh] {
                     let _ = sys::close(h);
                 }

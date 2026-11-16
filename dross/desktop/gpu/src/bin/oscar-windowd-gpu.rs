@@ -121,6 +121,8 @@ fn main() {
     #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
     let mut cpu_composing = false;
     let code = oscar_desktop_native::windowd::run_with_dimensions_step(b, TOTAL_PIXELS, (logical_width, logical_height), |server, display| {
+        #[allow(unused_mut)]
+        let mut lost = false;
         #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
         if cpu_composing {
             if !server.is_dirty() {
@@ -154,7 +156,14 @@ fn main() {
             output.present_ready()?;
             return Ok(());
         }
-        let result = turns.run(&mut renderer, &mut frame, server, |pixels| {
+        // gpud started again (a service restart): the scanout lease and this renderer's device are gone, even if
+        // nothing has changed on screen to show it.
+        #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
+        if scanout.as_mut().is_some_and(|output| output.lease_ended()) {
+            eprintln!("windowd scanout: the display service started again");
+            lost = true;
+        }
+        let result = if lost { Err(dross_rt::Error::PeerClosed) } else { turns.run(&mut renderer, &mut frame, server, |pixels| {
             if let Some(output) = &mut scanout {
                 output.present_ready()?;
             } else {
@@ -172,7 +181,7 @@ fn main() {
                 }
             }
             Ok(())
-        });
+        }) };
         #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
         if result.is_err() {
             // The GPU went away, as when its owner restarts (apple-agxd RESTART.md): start again on a new device

@@ -989,7 +989,8 @@ fn acpi_vfct(b: &Bootstrap) -> Option<(Handle, u64)> {
             let result = sys::vm_map(memory, 0, backing, 0, dross_abi::vm::READ | dross_abi::vm::WRITE).ok().and_then(|dest| {
                 unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest as *mut u8, bytes.len()); }
                 sys::vm_unmap(dest, backing).ok()?;
-                sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER).ok()
+                // DUPLICATE: a service line gives each run a copy of it.
+                sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE).ok()
             });
             let _ = sys::close(memory);
             result
