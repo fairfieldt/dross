@@ -66,7 +66,15 @@ FrameDones are windowd's. So the Display carries what read-in-place needs, switc
   `answers_for_a_surface_read_in_place_wait_for_the_frames_that_may_read_it`.
 - windowd-gpu: imports current surfaces before painting, hands back those that fail, numbers frames, forgets
   surfaces no longer current after a completed frame, materializes all before composing on the CPU.
-- Built for hallow (`desktop/gpu/build-m2.py`); not yet run on hardware.
+- On hallow (#316, 2026-11-15; results/apple-m2/m2-gpu/zero-copy/slot-B-zerocopy-20261115-1810 against
+  slot-A-baseline-20261115-1807): it failed. vkcheck found imported buffers recorded no size (fixed). Quake's
+  surfaces never imported: the kernel pins a Memory for one import at a time (physical_dma::import_private refuses
+  one already pinned with Busy), and Quake had imported them itself to copy its frames in. Each retry stalled
+  windowd about 0.5 s: 38 of about 1,000 frames shown per 10 s. A surface that fails to import is now refused for
+  good (`InPlace::refused`) and copied as before.
+- Blocker: one Memory imported by two realms (the GPU app's and windowd's). Either the kernel pins a Memory once per
+  import and counts them, or agxd imports a Memory once and shares its pinned buffer between the realms' backings
+  (which needs a way to know two handles name the same Memory; OBJECT_INFO gives none).
 
 ## Open questions
 

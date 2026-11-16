@@ -777,6 +777,7 @@ impl Renderer {
             mapped: pointer,
             imported: true,
             native: Some(mapping),
+            bytes,
             ..Buffer::default()
         };
         let result = (|| -> Result<()> {

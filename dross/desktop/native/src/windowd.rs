@@ -995,6 +995,8 @@ struct InPlace {
     next: u64,
     /// The last frame done; none before the first.
     done: Option<u64>,
+    /// Surfaces the compositor could not import: copied as before, and never offered again.
+    refused: Vec<u64>,
 }
 impl InPlace {
     /// Holds `answer` until frame `number` is done, or queues it now if that frame is.
@@ -1141,6 +1143,12 @@ impl Display {
     /// The compositor can't read this window's surface in place (its import failed): the surface is read whole into
     /// the window, which is then copied as before.
     pub fn not_in_place(&mut self, server: &mut Server, window: u32) {
+        if let Some(entry) = self.in_place.current.iter().find(|c| c.window == window)
+            && !self.in_place.refused.contains(&entry.key)
+            && self.in_place.refused.try_reserve(1).is_ok()
+        {
+            self.in_place.refused.push(entry.key);
+        }
         let mut out = Vec::new();
         materialize(&mut self.in_place, server, window, &mut out);
         self.frames.done.extend(out);
@@ -1733,7 +1741,10 @@ fn run_common(
                                 // another replaces it.
                                 Message::PresentSurface { index, damage } if display.in_place.on
                                     && server.can_present_direct(id, p.window)
-                                    && surfaces.iter().filter(|s| s.window == p.window).count() >= 2 =>
+                                    && surfaces.iter().filter(|s| s.window == p.window).count() >= 2
+                                    && !surfaces.iter().any(|s| {
+                                        s.window == p.window && s.index == index && display.in_place.refused.contains(&s.key)
+                                    }) =>
                                 {
                                     // Read in place by the compositor (desktop/gpu/ZERO-COPY.md): the surface becomes
                                     // the window's current one, its FrameDone waits for the next frame to be done, and
@@ -2003,10 +2014,11 @@ fn run_common(
         }
         // A surface read in place lasts no longer than its client's surface (its window closed, a new size taken,
         // the client gone).
-        if !display.in_place.current.is_empty() {
+        if !display.in_place.current.is_empty() || !display.in_place.refused.is_empty() {
             display.in_place.current.retain(|c| {
                 connections.iter().any(|conn| conn.id == c.client && conn.surfaces.iter().any(|s| s.key == c.key))
             });
+            display.in_place.refused.retain(|key| connections.iter().any(|conn| conn.surfaces.iter().any(|s| s.key == *key)));
         }
         let first = server.is_dirty() && !presented;
         if render(&mut server, &mut display).is_err() {
