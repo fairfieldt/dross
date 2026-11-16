@@ -213,7 +213,11 @@ impl Link {
             backend.handover = true;
         }
         if backend.handover && !backend.proxy_released {
-            sys::secure_firmware(backend.session, sf::POWER, sf::RELEASE_PROXY, 0, 0, 0).map_err(|_| "proxy release")?;
+            // Once only, failed or not: the modem runs either way, and a run that took the modem over may not hold
+            // the lease the way the session that opened it did. A refusal is printed, never a reason to give up.
+            if let Err(e) = sys::secure_firmware(backend.session, sf::POWER, sf::RELEASE_PROXY, 0, 0, 0) {
+                println!("modemd: proxy votes not released {e:?}; kept until reset");
+            }
             backend.proxy_released = true;
         }
         Ok(())

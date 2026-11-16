@@ -404,3 +404,19 @@ fn a_qualified_smp2p_receiver_resumes_and_an_unqualified_one_is_not_saved() {
     let fatal = Snapshot { slave_kernel: Some(7), ..ready };
     assert_eq!(again.observe(7, Some(fatal), 0).unwrap().rising, 1);
 }
+
+/// A cold start: no remote item at the baseline, nothing while the modem boots, then ready. The receiver qualifies
+/// that way on every first boot and must still be saved for a handoff (the 6T's boot 36 lost the modem here).
+#[test]
+fn a_receiver_that_qualified_from_an_unpublished_item_is_saved() {
+    use crate::smp2p::*;
+    let ready = Snapshot { features: 1, flags: 0, valid_entries: 1, slave_kernel: Some(6) };
+    // SAFETY: a test receiver.
+    let mut receiver = unsafe { Receiver::before_boot(7, None) }.unwrap();
+    receiver.observe(7, None, 0).unwrap();
+    assert!(receiver.observe(7, Some(ready), 0).unwrap().qualified);
+    let saved = receiver.save().expect("a qualified receiver is saved");
+    let mut again = unsafe { Receiver::resume(saved) }.unwrap();
+    assert!(again.qualified_ready());
+    assert_eq!(again.observe(7, Some(ready), 0).unwrap().rising, 0);
+}
