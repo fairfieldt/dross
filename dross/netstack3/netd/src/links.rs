@@ -338,6 +338,20 @@ fn handle(d: &mut Daemon, request: &[u8]) -> Vec<u8> {
     };
     let arg = &request[4..];
     match op {
+        // The default DNS server (a lease's or the configuration's), for Linux programs' resolv.conf: names under a
+        // link's domains (opcode 8) go elsewhere, but a program asks one server for everything.
+        9 => {
+            let server = d.resolver.as_ref().and_then(|r| r.server());
+            let address = match server {
+                Some(IpEndpoint::V4(e)) if e.port == 53 => Some(LinkAddress::V4(e.address, 32)),
+                Some(IpEndpoint::V6(e)) if e.port == 53 && e.scope_id == 0 => Some(LinkAddress::V6(e.address, 128)),
+                _ => None,
+            };
+            match address {
+                Some(a) => reply(1, &address_bytes(a)),
+                None => reply(0, &[]),
+            }
+        }
         1 => {
             let mut body = Vec::new();
             let mut count = 0u64;
