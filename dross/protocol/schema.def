@@ -158,6 +158,9 @@ ORDINAL LOCATION_CONTROL DESCRIBE 0
 ORDINAL LOCATION_CONTROL STATUS 1
 ORDINAL LOCATION_CONTROL START 2
 ORDINAL LOCATION_CONTROL STOP 3
+# Vibration (user/phone-vibrad): one bounded pulse of the motor per request; phone_vibrad's fixed 8-byte request and
+# reply.
+PROTOCOL VIBRATION_CONTROL 0x54434256 1
 # Block device: one client, one shared window, user/fsd/README.md's block protocol (INFO, READ, WRITE, FLUSH).
 # A provider gets a fresh endpoint per connection, so a restarted client connects again.
 PROTOCOL BLOCK 0x4b4c4250 1
