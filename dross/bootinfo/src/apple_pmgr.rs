@@ -6,7 +6,7 @@
 
 pub const BASE: u64 = 0x23b700000;
 pub const PAGE_BYTES: u64 = 4096;
-pub const TOPOLOGY: &str = "t8112-i2c13-apciegp-gpio-observe-admac-muted-mca012-v5";
+pub const TOPOLOGY: &str = "t8112-i2c13-apciegp-gpio-observe-admac-muted-mca012-v5-gate16";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
@@ -112,6 +112,37 @@ pub const NODES: [Node; 15] = [
         parents: &[11, 10],
         always_on: false,
     },
+];
+
+/// A domain nothing in Dross uses on J413, which apple-pmgr powers off at start (the PMGR survey found these active at
+/// idle, as m1n1 leaves them). Each is checked against the device tree like NODES (label, offset, binding, not
+/// always-on); a domain's device-tree children are earlier in GATED, so a child is always off before its parent.
+/// Parents outside GATED (rmx0, pms, uart_p, spi_p) are never touched. Left out on purpose: uart0 (the debug
+/// serial port) and spi1 (the NOR flash).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gated {
+    pub label: &'static str,
+    pub offset: u16,
+}
+pub const GATED: [Gated; 16] = [
+    // The external display path (DisplayPort over USB-C), child first.
+    Gated { label: "dispext_cpu0", offset: 0x3c8 },
+    Gated { label: "dispext_fe", offset: 0x388 },
+    Gated { label: "dispext_sys", offset: 0x380 },
+    // The on-chip logic analyzer.
+    Gated { label: "pmgr_soc_ocla", offset: 0x170 },
+    Gated { label: "uart_n", offset: 0x258 },
+    Gated { label: "uart1", offset: 0x268 },
+    Gated { label: "uart2", offset: 0x270 },
+    Gated { label: "uart3", offset: 0x278 },
+    Gated { label: "uart4", offset: 0x280 },
+    Gated { label: "uart5", offset: 0x288 },
+    Gated { label: "uart6", offset: 0x290 },
+    Gated { label: "uart7", offset: 0x298 },
+    Gated { label: "spi0", offset: 0x228 },
+    Gated { label: "spi2", offset: 0x238 },
+    Gated { label: "spi3", offset: 0x240 },
+    Gated { label: "spi4", offset: 0x248 },
 ];
 
 #[repr(u16)]

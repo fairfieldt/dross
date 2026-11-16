@@ -43,7 +43,14 @@ its final copy-out returns, including when the numeric descriptor closes earlier
 Close has a one-second total budget, also applied to its RPC deadlines. A lost
 reply, failed retirement or admitted operation exceeding that budget poisons the
 connection and roots the File before parking; a void Mesa destructor cannot turn
-unknown cleanup into ordinary close. BO CPU Memory mappings retain independent
+unknown cleanup into ordinary close. The one exception is a lost File whose
+owner's end of the connection is closed (PEER_CLOSED, never a timeout or a bad
+reply) once an owner answers the reconnect factory again (`Files::reach_owner`,
+tried for 30 s): apple-agxd closes a lost realm's endpoint only once the realm
+has retired, or by exiting, and a later owner run exists only after every realm
+retired (a handoff) or on an ASC that was not running, so nothing of the File
+is still in use and its close ends without a reply (an app destroying its
+device after an owner restart). BO CPU Memory mappings retain independent
 kernel-backed leases until their explicit unmap and survive GPU name/VM teardown.
 Ordinary File closure grants no factory access or new renderer connection.
 

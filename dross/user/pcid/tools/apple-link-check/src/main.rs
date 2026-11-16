@@ -1,5 +1,10 @@
 //! Host-only source/layout comparison, including the actual production modules.
+// no_std like pcid's own apple-pcie-link binary, so native.rs's `use super::*`
+// reaches dross_rt's println! without colliding with std's prelude macro.
+#![no_std]
 extern crate alloc;
+extern crate std;
+use std::{println, vec::Vec};
 #[path = "../../../../../kernel/src/platform/aarch64/pcie_inventory/layout.rs"]
 pub mod old_layout;
 mod pcie_inventory {
@@ -31,9 +36,9 @@ fn main() {
             if modern { (2, true) } else { (1, false) }
         );
         assert_eq!(inventory::PROFILE, apple::link::PROFILE);
-        assert_eq!(inventory::PROFILE, "j413-pcie-cold-link-v4");
+        assert_eq!(inventory::PROFILE, "j413-pcie-cold-link-v6");
         assert_eq!(inventory::VERSION, apple::link::VERSION);
-        assert_eq!(inventory::VERSION, 4);
+        assert_eq!(inventory::VERSION, 6);
         assert_eq!(
             got.windows.map(|w| (w.name, w.base, w.writable)),
             [
@@ -45,7 +50,18 @@ fn main() {
                 ("bar0", 0x6c1000000, false),
             ]
         );
-        assert_eq!(inventory::PHY0_BASE, apple::link::PHY_BASE);
+        // The kernel and pcid agree on every granted page.
+        assert_eq!(
+            got.windows.map(|w| (w.name, w.base, w.writable)),
+            apple::link::WINDOWS.map(|w| (w.name, w.base, w.writable))
+        );
+        // The PHY page is the RC base plus the source's default PHY offset.
+        assert_eq!(got.windows[1].name, "phy");
+        assert_eq!(got.windows[1].base, apple::link::PHY_BASE);
+        assert_eq!(
+            inventory::RC_BASE + inventory::PHY0_OFFSET,
+            apple::link::PHY_BASE
+        );
         assert_eq!(inventory::PAGE, apple::link::PAGE_BYTES);
         for (node, name, at, value) in [
             ("/", "compatible", 8, b'5'),

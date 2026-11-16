@@ -17,6 +17,7 @@ static const char usage[] =
     "       initctl restart NAME|NUMBER\n"
     "       initctl start NAME|NUMBER\n"
     "       initctl kill NAME|NUMBER\n"
+    "       initctl threads\n"
     "       initctl reset [--power-off]\n"
     "\n"
     "list     what init started: number, kind, process id, state, starts, last exit code, name.\n"
@@ -26,6 +27,7 @@ static const char usage[] =
     "start    starts a stopped service.\n"
     "kill     ends a service's run at once with no stop request, as a crash would; init starts it again as after\n"
     "         a crash. Any other program: ends it, as stop does.\n"
+    "threads  the kernel log gets every thread that isn't running, its system call and where it waits.\n"
     "reset    restarts the machine now, without waiting for the session to end: init finishes the disks, asks\n"
     "         powerd (at most 2 s), then the kernel resets. --power-off powers off instead.\n"
     "\n"
@@ -65,6 +67,7 @@ int main(int argc, char **argv) {
     else if (argc == 3 && !strcmp(argv[1], "restart")) op = 3, name = argv[2];
     else if (argc == 3 && !strcmp(argv[1], "start")) op = 4, name = argv[2];
     else if (argc == 3 && !strcmp(argv[1], "kill")) op = 6, name = argv[2];
+    else if (argc == 2 && !strcmp(argv[1], "threads")) op = 7;
     else if (argc == 2 && !strcmp(argv[1], "reset")) op = 5;
     else if (argc == 3 && !strcmp(argv[1], "reset") && !strcmp(argv[2], "--power-off")) op = 5, flags = 1;
     else {

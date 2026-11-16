@@ -1,7 +1,8 @@
 //! What the window server does with a seat's input before its own policy sees it, the same for every seat: where the
 //! pointer is, how fast it moves and which way content scrolls, and key repeat. No clock: the caller passes `now`, in
 //! nanoseconds.
-use crate::protocol::{Input, KeyState, Message};
+use crate::protocol::{Input, Key, KeyState, Message, Mods, Packet, TouchPhase, TouchPoint};
+use alloc::vec::Vec;
 
 pub const DEFAULT_REPEAT_DELAY_MS: u32 = 500;
 pub const DEFAULT_REPEAT_RATE: u32 = 30;
@@ -167,9 +168,163 @@ fn repeats(usage: u8) -> bool {
     (4..=0xdf).contains(&usage) && usage != 0x66
 }
 
+/// Writers a seat keeps apart; more than this share no state with the rest and are never released.
+const MAX_WRITERS: usize = 32;
+/// Keys one writer can hold at once, as far as this keeps count.
+const MAX_HELD: usize = 32;
+
+/// What one writer's input holds down now.
+#[derive(Default)]
+struct Held {
+    /// `SeatKey` usages pressed and not released.
+    keys: Vec<u8>,
+    /// `Key`s with a meaning but maybe no physical key (a mouse's back and forward buttons).
+    named: Vec<(u8, Key)>,
+    /// The last `KeyboardState` had something down.
+    keyboard: bool,
+    /// The pointer's button, as the writer last sent it.
+    pointer: bool,
+    /// The last `Gamepad` wasn't at rest.
+    gamepad: bool,
+    /// Touch devices with contacts down, and the time of their last frame.
+    frames: Vec<(u32, u64)>,
+    /// `Touch` contacts down: the last event of each.
+    touches: Vec<Input>,
+}
+impl Held {
+    fn note(&mut self, message: &Message) {
+        match *message {
+            Message::Input(Input::SeatKey { usage, state, .. }) => match state {
+                KeyState::Press if !self.keys.contains(&usage) && self.keys.len() < MAX_HELD => self.keys.push(usage),
+                KeyState::Release => self.keys.retain(|held| *held != usage),
+                _ => {}
+            },
+            Message::Input(Input::Key { usage, logical, state, .. }) => match state {
+                KeyState::Press if !self.named.contains(&(usage, logical)) && self.named.len() < MAX_HELD => {
+                    self.named.push((usage, logical))
+                }
+                KeyState::Release => self.named.retain(|held| *held != (usage, logical)),
+                _ => {}
+            },
+            Message::Input(Input::KeyboardState { modifiers, keys }) => {
+                self.keyboard = modifiers != 0 || keys.iter().any(|k| *k != 0)
+            }
+            Message::SeatMotion { down, .. } | Message::Input(Input::Pointer { down, .. }) => self.pointer = down,
+            Message::Input(Input::Gamepad { buttons, axes }) => self.gamepad = buttons != 0 || axes != [0; 6],
+            Message::Input(Input::TouchFrame { device, time, count, cancel, .. }) => {
+                self.frames.retain(|(held, _)| *held != device);
+                if count > 0 && !cancel && self.frames.len() < MAX_HELD {
+                    self.frames.push((device, time));
+                }
+            }
+            Message::Input(touch @ Input::Touch { device, id, phase, .. }) => {
+                self.touches.retain(|t| !matches!(*t, Input::Touch { device: d, id: i, .. } if (d, i) == (device, id)));
+                if matches!(phase, TouchPhase::Down | TouchPhase::Move) && self.touches.len() < MAX_HELD {
+                    self.touches.push(touch);
+                }
+            }
+            _ => {}
+        }
+    }
+    /// Lets go of everything, as the messages that do it; nothing is held afterwards.
+    fn release(&mut self, mut deliver: impl FnMut(Message)) -> usize {
+        let mut count = 0;
+        let mut send = |message| {
+            count += 1;
+            deliver(message)
+        };
+        for touch in self.touches.drain(..) {
+            if let Input::Touch { device, id, x, y, time, .. } = touch {
+                send(Message::Input(Input::Touch { device, id, x, y, phase: TouchPhase::Cancel, time }));
+            }
+        }
+        for (device, time) in self.frames.drain(..) {
+            let contacts = [TouchPoint::default(); 16];
+            send(Message::Input(Input::TouchFrame { device, time, count: 0, contacts, cancel: true }));
+        }
+        if core::mem::take(&mut self.pointer) {
+            send(Message::SeatMotion { dx: 0, dy: 0, down: false });
+        }
+        for usage in self.keys.drain(..) {
+            send(Message::Input(Input::SeatKey { usage, state: KeyState::Release, modifiers: 0 }));
+        }
+        for (usage, logical) in self.named.drain(..) {
+            send(Message::Input(Input::Key { usage, logical, state: KeyState::Release, mods: Mods(0) }));
+        }
+        // The empty state is what a game hears, and it stops a repeat whose release was lost.
+        if core::mem::take(&mut self.keyboard) {
+            send(Message::Input(Input::KeyboardState { modifiers: 0, keys: [0; 6] }));
+        }
+        if core::mem::take(&mut self.gamepad) {
+            send(Message::Input(Input::Gamepad { buttons: 0, axes: [0; 6] }));
+        }
+        count
+    }
+}
+
+struct Writer {
+    id: u32,
+    run: u32,
+    held: Held,
+}
+
+/// A writer's new run, which let go of what its earlier runs held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reset {
+    pub writer: u32,
+    pub run: u32,
+    /// How many releases it took.
+    pub released: usize,
+}
+
+/// The seat's writers apart (`protocol::Message::SeatReset`): what each holds, so that when one starts again, or the
+/// seat closes, nothing it pressed stays down. A writer's id and run are its packets' `window` and `serial`; a writer
+/// that doesn't say is id 0, released only when the seat closes.
+#[derive(Default)]
+pub struct SeatWriters {
+    writers: Vec<Writer>,
+}
+impl SeatWriters {
+    /// A packet from the seat, as the messages to take in order: releases for what the writer's earlier runs held when
+    /// this is a new run, then the packet's own message, except a reset's. A reset starts a run; so does a higher run
+    /// number, in case a full channel kept the reset back.
+    pub fn take(&mut self, packet: Packet, mut deliver: impl FnMut(Message)) -> Option<Reset> {
+        let (id, run) = (packet.window, packet.serial);
+        let reset = packet.message == Message::SeatReset;
+        let index = match self.writers.iter().position(|w| w.id == id) {
+            Some(index) => Some(index),
+            None if self.writers.len() < MAX_WRITERS => {
+                self.writers.push(Writer { id, run, held: Held::default() });
+                Some(self.writers.len() - 1)
+            }
+            None => None,
+        };
+        let mut started = None;
+        if let Some(writer) = index.map(|i| &mut self.writers[i]) {
+            if reset || run > writer.run {
+                writer.run = run;
+                let released = writer.held.release(&mut deliver);
+                started = Some(Reset { writer: id, run, released });
+            }
+            writer.held.note(&packet.message);
+        } else if reset {
+            started = Some(Reset { writer: id, run, released: 0 });
+        }
+        if !reset {
+            deliver(packet.message);
+        }
+        started
+    }
+    /// The seat closed: every writer lets go. How many releases it took.
+    pub fn close(&mut self, mut deliver: impl FnMut(Message)) -> usize {
+        self.writers.drain(..).map(|mut w| w.held.release(&mut deliver)).sum()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     const MS: u64 = 1_000_000;
 
     fn key(usage: u8, state: KeyState) -> Input {
@@ -283,12 +438,108 @@ mod tests {
             Message::SeatMotion { dx: -3, dy: i32::MAX, down: true },
             Message::SeatWheel { delta: -2, trackpad: true },
             Message::SeatWheel { delta: 1, trackpad: false },
+            Message::SeatReset,
             Message::Input(Input::Pointer { x: 4, y: 5, down: false }),
             Message::Input(Input::Wheel { x: 0, y: 0, delta: -1 }),
         ] {
             let bytes = Packet::new(0, 0, message.clone()).encode().unwrap();
             assert_eq!(Packet::decode(&bytes).unwrap().message, message);
         }
+    }
+
+    fn from(writer: u32, run: u32, message: Message) -> Packet {
+        Packet::new(run, writer, message)
+    }
+    fn take(writers: &mut SeatWriters, packet: Packet) -> (Option<Reset>, Vec<Message>) {
+        let mut out = Vec::new();
+        let reset = writers.take(packet, |m| out.push(m));
+        (reset, out)
+    }
+    fn seat_key(usage: u8, state: KeyState) -> Message {
+        Message::Input(key(usage, state))
+    }
+
+    #[test]
+    fn a_writers_new_run_lets_go_of_what_the_old_one_held() {
+        let mut w = SeatWriters::default();
+        let (usb, mtp) = (7, 9);
+        assert_eq!(take(&mut w, from(usb, 1, Message::SeatReset)), (Some(Reset { writer: usb, run: 1, released: 0 }), vec![]));
+        let frame = Input::TouchFrame { device: 3, time: 40, count: 1, contacts: [TouchPoint { id: 1, x: 2, y: 3 }; 16], cancel: false };
+        let back = Input::Key { usage: 0, logical: Key::Back, state: KeyState::Press, mods: Mods(0) };
+        for message in [
+            seat_key(4, KeyState::Press),
+            seat_key(0xe1, KeyState::Press),
+            seat_key(5, KeyState::Press),
+            seat_key(5, KeyState::Release),
+            Message::Input(Input::KeyboardState { modifiers: 2, keys: [4, 0, 0, 0, 0, 0] }),
+            Message::SeatMotion { dx: 1, dy: 0, down: true },
+            Message::Input(back),
+            Message::Input(Input::Gamepad { buttons: 1, axes: [0; 6] }),
+            Message::Input(frame),
+        ] {
+            // Everything passes on as it came.
+            assert_eq!(take(&mut w, from(usb, 1, message.clone())), (None, vec![message]));
+        }
+        // Another writer's key, which its own runs alone release.
+        take(&mut w, from(mtp, 1, seat_key(6, KeyState::Press)));
+        let (reset, out) = take(&mut w, from(usb, 2, Message::SeatReset));
+        assert_eq!(reset, Some(Reset { writer: usb, run: 2, released: 7 }));
+        // Key 5 was released already.
+        assert_eq!(out, vec![
+            Message::Input(Input::TouchFrame { device: 3, time: 40, count: 0, contacts: [TouchPoint::default(); 16], cancel: true }),
+            Message::SeatMotion { dx: 0, dy: 0, down: false },
+            seat_key(4, KeyState::Release),
+            seat_key(0xe1, KeyState::Release),
+            Message::Input(Input::Key { usage: 0, logical: Key::Back, state: KeyState::Release, mods: Mods(0) }),
+            Message::Input(Input::KeyboardState { modifiers: 0, keys: [0; 6] }),
+            Message::Input(Input::Gamepad { buttons: 0, axes: [0; 6] }),
+        ]);
+        // Nothing is let go twice, and the other writer still holds its key.
+        assert_eq!(take(&mut w, from(usb, 3, Message::SeatReset)).1, vec![]);
+        assert_eq!(take(&mut w, from(mtp, 2, Message::SeatReset)).1, vec![seat_key(6, KeyState::Release)]);
+    }
+
+    #[test]
+    fn a_higher_run_without_its_reset_is_a_new_run_and_a_lower_one_is_not() {
+        let mut w = SeatWriters::default();
+        take(&mut w, from(7, 2, seat_key(4, KeyState::Press)));
+        // A writer sharing the id from an older run doesn't take the newer one's keys.
+        assert_eq!(take(&mut w, from(7, 1, Message::SeatMotion { dx: 1, dy: 1, down: false })).0, None);
+        let (reset, out) = take(&mut w, from(7, 3, seat_key(5, KeyState::Press)));
+        assert_eq!(reset, Some(Reset { writer: 7, run: 3, released: 1 }));
+        assert_eq!(out, vec![seat_key(4, KeyState::Release), seat_key(5, KeyState::Press)]);
+    }
+
+    #[test]
+    fn a_closed_seat_lets_go_of_every_writer_and_the_repeat_stops() {
+        let mut w = SeatWriters::default();
+        let mut repeat = KeyRepeat::default();
+        for (writer, packet) in [(0, seat_key(4, KeyState::Press)), (7, Message::Input(Input::Pointer { x: 1, y: 2, down: true }))] {
+            take(&mut w, from(writer, 0, packet.clone()));
+            if let Message::Input(input) = packet {
+                repeat.observe(&input, 0);
+            }
+        }
+        take(&mut w, from(9, 1, Message::Input(Input::Touch { device: 1, id: 2, x: 3, y: 4, phase: TouchPhase::Down, time: 5 })));
+        assert!(repeat.deadline().is_some());
+        let mut out = Vec::new();
+        assert_eq!(w.close(|m| out.push(m)), 3);
+        assert_eq!(out, vec![
+            seat_key(4, KeyState::Release),
+            Message::SeatMotion { dx: 0, dy: 0, down: false },
+            Message::Input(Input::Touch { device: 1, id: 2, x: 3, y: 4, phase: TouchPhase::Cancel, time: 5 }),
+        ]);
+        for message in &out {
+            if let Message::Input(input) = message {
+                repeat.observe(input, 1);
+            }
+        }
+        assert_eq!(repeat.deadline(), None);
+        // The pointer's release goes up where the pointer is.
+        let mut p = SeatPointer::new(100, 80);
+        p.input(Message::Input(Input::Pointer { x: 1, y: 2, down: true })).unwrap();
+        assert_eq!(p.input(out[1].clone()), Ok(Some(Input::Pointer { x: 1, y: 2, down: false })));
+        assert_eq!(w.close(|_| panic!("released twice")), 0);
     }
 
     #[test]

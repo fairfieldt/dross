@@ -87,6 +87,42 @@ fn m(base: u64, off: u64, mask: u32, v: u32) {
     let old = r(base, off);
     w(base, off, (old & !mask) | (v & mask));
 }
+/// The transport back to the state firmware leaves at boot: the sense and speaker
+/// units off and both channels stopped with their rings dropped (Linux terminate_all),
+/// the sync generators and MCLKs off (mca_fe_disable_clocks), the BE ports disabled,
+/// then the NCO channel off. A stop ends with it; a run without a handoff starts with it.
+fn to_boot_state(admac: u64, mca: u64, nco: u64) {
+    let (fe, sfe) = (mca + sp::cluster(sp::FE), mca + sp::cluster(sense::FE));
+    m(sfe + sense::RXB, sp::SERDES_STATUS, sp::SERDES_EN, 0);
+    w(admac, ad::RX_STOP, ad::start_bit(sense::CHANNEL));
+    m(fe + sp::TXA, sp::SERDES_STATUS, sp::SERDES_EN, 0);
+    w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
+    for ch in [sp::CHANNEL, sense::CHANNEL] {
+        w(admac + ad::chan(ch), ad::CTL, ad::CTL_RST_RINGS);
+        w(admac + ad::chan(ch), ad::CTL, 0);
+    }
+    m(sfe, sp::SYNCGEN_STATUS, 1, 0);
+    m(fe, sp::SYNCGEN_STATUS, 1, 0);
+    m(fe, sp::STATUS, 1, 0);
+    for be in sp::BE {
+        m(mca + sp::cluster(be), sp::PORT_ENABLES, sp::PORT_ENABLE_BITS, 0);
+    }
+    m(nco + sp::NCO_STRIDE * sp::FE as u64, 0, 1 << 31, 0);
+}
+
+/// A codec's settling delay inside the muted-init window, before the first renewal: spun, as the I2C polls
+/// are there, since a 2 ms sleep per amplifier woke about 3 ms late on a loaded boot and the four overran the
+/// window (results/apple-m2/session/run-301-efd35d62). Slept once the lease runs. Returns the time it took.
+fn window_delay(ms: u64) -> u64 {
+    let start = sys::clock();
+    if SLEEP_POLLS.load(core::sync::atomic::Ordering::Relaxed) {
+        sleep(ms);
+    } else {
+        spin(ms * 1_000_000);
+    }
+    sys::clock() - start
+}
+
 fn spin(ns: u64) {
     let until = sys::clock() + ns;
     while sys::clock() < until {
@@ -149,7 +185,11 @@ impl Ring {
     }
 }
 
-/// Application endpoints from the boot graph, mixed into the speaker ring.
+/// The most programs' connections to `audio` served at once; more are refused until one closes.
+const MAX_FACTORIES: usize = 32;
+
+/// Application endpoints from the boot graph and from programs' connections to the
+/// `audio` broker service, mixed into the speaker ring.
 /// Stream data is copied out of each received Memory and the handle closed
 /// before the reply; clients never see the DMA ring.
 pub struct Service {
@@ -157,9 +197,12 @@ pub struct Service {
     pub mixer: audiod::stream::Mixer,
     pub writes: u64,
     next_key: u64,
+    /// The broker admin connection `audio` is registered on, until `register` takes it.
+    admin: Option<Handle>,
+    registration: Option<audiod::factory::Registration>,
 }
 impl Service {
-    pub fn new(handles: alloc::vec::Vec<(Handle, audiod::stream::Endpoint)>) -> Self {
+    pub fn new(handles: alloc::vec::Vec<(Handle, audiod::stream::Endpoint)>, admin: Option<Handle>) -> Self {
         let mut mixer = audiod::stream::Mixer::new();
         let endpoints = handles
             .into_iter()
@@ -173,10 +216,23 @@ impl Service {
             })
             .collect();
         let next_key = 1 << 32;
-        Self { endpoints, mixer, writes: 0, next_key }
+        Self { endpoints, mixer, writes: 0, next_key, admin, registration: None }
     }
     pub fn active(&self) -> bool {
-        !self.endpoints.is_empty()
+        !self.endpoints.is_empty() || self.admin.is_some() || self.registration.is_some()
+    }
+    /// Registers `audio` on the broker, once, when the speakers are about to serve: programs connect only to a
+    /// run that can play. Waits for the broker, so never inside the timed loop. `resumed`: a later run of this
+    /// driver, on the same admin connection.
+    pub fn register(&mut self, resumed: bool) {
+        let Some(admin) = self.admin.take() else { return };
+        match audiod::factory::Registration::register(admin, resumed) {
+            Ok(registration) => {
+                dross_rt::println!("audio-service: registered `audio`");
+                self.registration = Some(registration);
+            }
+            Err(e) => dross_rt::println!("audio-service: `audio` not registered: {e:?}"),
+        }
     }
     /// The streams applications opened through the factory, for the next run of
     /// this driver: their clients keep the same channel across a restart.
@@ -185,7 +241,8 @@ impl Service {
         let mut taken = alloc::vec::Vec::new();
         let mut i = 0;
         while i < self.endpoints.len() {
-            if self.endpoints[i].2 >= 1 << 32 {
+            // Streams only: programs' factory connections end with this run, and they connect again.
+            if self.endpoints[i].2 >= 1 << 32 && self.endpoints[i].1 == audiod::stream::Endpoint::Stream {
                 let (channel, _, key) = self.endpoints.remove(i);
                 self.mixer.close(key);
                 taken.push(channel.into_raw());
@@ -212,6 +269,16 @@ impl Service {
     /// Answer every waiting request without blocking.
     pub fn poll(&mut self) {
         use audiod::stream::{self as st, Endpoint, Request};
+        // Programs' new connections to `audio`, each a factory of its own (the broker waits 2 s for this).
+        if let Some(registration) = &self.registration {
+            let factories = self.endpoints.iter().filter(|e| e.1 == Endpoint::Factory && e.2 >= 1 << 32).count();
+            for endpoint in registration.accept(MAX_FACTORIES.saturating_sub(factories)) {
+                // SAFETY: the broker moved this connection's end to this process alone.
+                let channel = unsafe { dross_rt::owned::Channel::from_raw(endpoint.into_raw()) };
+                self.endpoints.push((channel, Endpoint::Factory, self.next_key));
+                self.next_key += 1;
+            }
+        }
         let mut closed = alloc::vec::Vec::new();
         let mut opened = alloc::vec::Vec::new();
         for (i, (channel, kind, key)) in self.endpoints.iter().enumerate() {
@@ -377,6 +444,7 @@ impl Owner {
         // previous run's stop hands over its SIO DART domain and both buffers, which
         // stay mapped; otherwise this run creates them.
         let adopted = supervisor.handoff().and_then(|h| handover::adopt(&h, tx_bytes, rx_bytes));
+        let handed_over = adopted.is_some();
         let (space, tx, rx) = match adopted {
             Some((space, tx, rx, volume, streams)) => {
                 service.adopt(volume, &streams);
@@ -438,6 +506,11 @@ impl Owner {
             }
         }
         step(&alloc::format!("domains on {states:x?}; NCO, MCA and ADMAC next"));
+        if !handed_over {
+            // A crashed run leaves the transport running; the kernel stopped ADMAC
+            // before giving this run the stream. Start from the boot state as after a stop.
+            to_boot_state(admac, mca, nco);
+        }
         let n = nco + sp::NCO_STRIDE * sp::FE as u64;
         let (Ok(nominal), Ok(slow)) =
             (crate::nco::Image::for_j413_rate(sp::BCLK_HZ), crate::nco::Image::for_j413_rate(sp::NCO_HZ))
@@ -535,6 +608,8 @@ impl Owner {
             r(tx_unit, sp::TX_SERDES_CONF),
             r(rx_unit, sense::RX_SERDES_CONF)
         );
+        // Programs connect from here on: registering waits for the broker, so before the window opens.
+        service.register(supervisor.start() > 1);
         let serving = service.active();
         let mut mixing = false;
         // The kernel window.
@@ -545,6 +620,7 @@ impl Owner {
         let high = sys::clock();
         dross_rt::println!("audio-lease: window deadline=+{}ns", deadline - high);
         sleep(2);
+        dross_rt::println!("audio-lease: window sleep(2) took {}ns", sys::clock() - high);
         let pins = match self.pin_snapshot() {
             Ok(p) => p,
             Err(()) => return say("pins unavailable in window"),
@@ -566,14 +642,15 @@ impl Owner {
             if !ready {
                 break;
             }
-            let mut delay = |ms: u64| sleep(ms);
+            let mut waited = 0u64;
+            let mut delay = |ms: u64| waited += window_delay(ms);
             let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) = (&mut self.controllers[bus], &mut delay);
             let id = crate::probe::codec(a.0, address).map(|c| c.revision_and_pg);
             let init = codec::muted_init(&mut a, address).map(|r| r.power_control);
             let tdm = codec::tdm_config(&mut a, address);
             let muted = codec::mute(&mut a, address);
             dross_rt::println!(
-                "audio-lease: +{}ns amp {address:#04x} id={id:x?} init={init:x?} tdm={tdm:x?} mute={muted:x?}",
+                "audio-lease: +{}ns amp {address:#04x} id={id:x?} init={init:x?} tdm={tdm:x?} mute={muted:x?} delays={waited}ns",
                 sys::clock() - high
             );
             ready &= id.is_ok() && init.is_ok() && tdm.is_ok() && muted.is_ok();
@@ -619,7 +696,9 @@ impl Owner {
             if !ready {
                 break;
             }
-            let mut delay = |ms: u64| sleep(ms);
+            let mut delay = |ms: u64| {
+                window_delay(ms);
+            };
             let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) = (&mut self.controllers[bus], &mut delay);
             let before = codec::latches(&mut a, address);
             let cleared = codec::clear_latches(&mut a, address).and_then(|()| codec::latches(&mut a, address));
@@ -965,25 +1044,8 @@ impl Owner {
             ),
             Err(e) => dross_rt::println!("audio-lease: QUERY {e:?}"),
         }
-        m(rx_unit, sp::SERDES_STATUS, sp::SERDES_EN, 0);
-        w(admac, ad::RX_STOP, ad::start_bit(sense::CHANNEL));
-        m(tx_unit, sp::SERDES_STATUS, sp::SERDES_EN, 0);
-        w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
-        // As Linux's terminate_all: stopped channels also drop their rings.
-        for ch in [sp::CHANNEL, sense::CHANNEL] {
-            w(admac + ad::chan(ch), ad::CTL, ad::CTL_RST_RINGS);
-            w(admac + ad::chan(ch), ad::CTL, 0);
-        }
-        // Back to the state firmware leaves at boot, which the next run starts from as
-        // this one did: sync generators and MCLKs off (Linux mca_fe_disable_clocks),
-        // the BE ports disabled, then the NCO channel off. AP88 is already low.
-        m(sfe, sp::SYNCGEN_STATUS, 1, 0);
-        m(fe, sp::SYNCGEN_STATUS, 1, 0);
-        m(fe, sp::STATUS, 1, 0);
-        for be in sp::BE {
-            m(mca + sp::cluster(be), sp::PORT_ENABLES, sp::PORT_ENABLE_BITS, 0);
-        }
-        m(n, 0, 1 << 31, 0);
+        // AP88 is already low.
+        to_boot_state(admac, mca, nco);
         say("transport stopped; buffers and domain retained");
         let _retained = (client, model);
         // A stop hands the applications' streams to the next run. After a protection

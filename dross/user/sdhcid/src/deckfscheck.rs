@@ -39,7 +39,7 @@ fn child(b:&Bootstrap)->Result<()> {
     let scr=o.controller.allow_writes(&o.identity,view.start,view.blocks).map_err(|_|Error::AccessDenied)?;
     println!("sdhci-deck-fs: SCR={} permit data start={} blocks={}",hex(&scr),view.start,view.blocks);
     let sdhcid::native::O2{controller,device,saved,..}=o;
-    let mut service=sdhcid::service::Service::new(controller,required(b,"block")?,Some((view.start,view.blocks)),1)?;
+    let mut service=sdhcid::service::Service::new(controller,required(b,"block")?,Some((view.start,view.blocks)),dross_rt::service::Service::from(b).start())?;
     service.serve()?;
     if service.controller.host().0.read32(reg::SIGNAL_ENABLE)!=0 || service.controller.host().0.read16(reg::CLOCK)!=0 || service.controller.host().0.read8(reg::POWER)!=0{return Err(Error::Busy);}
     device.config_write(4,2,saved&!4)?;

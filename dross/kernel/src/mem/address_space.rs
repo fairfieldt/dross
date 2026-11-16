@@ -1,7 +1,7 @@
 //! Native address spaces on hardware-walked tables. The table format and TLB
 //! maintenance are the architecture's `paging`; mapping policy is shared here.
 use crate::paging::{
-    FORK_SHARED, ROOT_LEVEL, ROOT_SHIFT, SYNC_EXECUTABLE, USER_ROOT_ENTRIES, after_install, child,
+    FORK_SHARED, KERNEL_ROOT_ENTRY, ROOT_LEVEL, ROOT_SHIFT, SYNC_EXECUTABLE, USER_ROOT_ENTRIES, after_install, child,
     device_memory_allowed, fault_access, init_user_root, is_table, is_valid, leaf_slot, remap_barrier,
     serve_shootdown, shootdown, sync_executable, sync_icache, table, user_leaf, with_sum, leaf_writable, leaf_read_only,
     flush_page,
@@ -137,7 +137,7 @@ impl AddressSpace {
             inner.settle();
             mappings
         };
-        table(self.root)[..USER_ROOT_ENTRIES].fill(0);
+        clear_user_entries(self.root);
         let tables = core::mem::take(&mut *self.tables.lock());
         for allocation in tables {
             mem::free_phys(allocation.phys, 1);
@@ -194,7 +194,7 @@ impl AddressSpace {
         }
         for (index, entry) in table(self.root)[..USER_ROOT_ENTRIES].iter_mut().enumerate() {
             let at = (index as u64) << ROOT_SHIFT;
-            if !is_valid(*entry) || at >= end || at + (1 << ROOT_SHIFT) <= start {
+            if KERNEL_ROOT_ENTRY == Some(index) || !is_valid(*entry) || at >= end || at + (1 << ROOT_SHIFT) <= start {
                 continue;
             }
             let next = child(*entry);
@@ -387,7 +387,7 @@ impl AddressSpace {
             return Err(Error::Busy);
         }
         let mut new = image.inner.lock();
-        for index in 0..USER_ROOT_ENTRIES {
+        for index in (0..USER_ROOT_ENTRIES).filter(|&index| KERNEL_ROOT_ENTRY != Some(index)) {
             core::mem::swap(&mut table(self.root)[index], &mut table(image.root)[index]);
         }
         core::mem::swap(&mut *old, &mut *new);
@@ -413,7 +413,7 @@ impl AddressSpace {
             drop(mapping);
             crate::sched::preemption_window();
         }
-        table(self.root)[..USER_ROOT_ENTRIES].fill(0);
+        clear_user_entries(self.root);
         let mut tables = core::mem::take(self.tables.get_mut());
         while let Some(allocation) = tables.pop() {
             mem::free_phys(allocation.phys, 1);
@@ -429,7 +429,7 @@ impl AddressSpace {
     pub fn replace_from(&self, image: &Self) {
         let mut old = self.inner.lock();
         let mut new = image.inner.lock();
-        for index in 0..USER_ROOT_ENTRIES {
+        for index in (0..USER_ROOT_ENTRIES).filter(|&index| KERNEL_ROOT_ENTRY != Some(index)) {
             core::mem::swap(&mut table(self.root)[index], &mut table(image.root)[index]);
         }
         core::mem::swap(&mut *old, &mut *new);
@@ -874,7 +874,8 @@ impl AddressSpace {
 
     fn check_range(addr: u64, len: u64) -> Result<u64, Error> {
         let end = addr.checked_add(len).ok_or(Error::OutOfRange)?;
-        if addr % PAGE != 0 || len % PAGE != 0 || len == 0 || end > USER_TOP || addr < PAGE {
+        if addr % PAGE != 0 || len % PAGE != 0 || len == 0 || end > USER_TOP || addr < PAGE
+            || dross_abi::layout::in_user_hole(addr, end) {
             return Err(Error::OutOfRange);
         }
         Ok(end)
@@ -890,6 +891,10 @@ impl AddressSpace {
                     return None;
                 }
                 let end_with_guard = at.checked_add(len)?.saturating_add(PAGE).min(USER_TOP);
+                if dross_abi::layout::in_user_hole(at, end_with_guard) {
+                    at = dross_abi::layout::USER_HOLE.1;
+                    continue;
+                }
                 let Some((&start, mapping)) = inner.mappings.range(..end_with_guard).next_back()
                 else {
                     return Some(at);
@@ -1449,6 +1454,24 @@ impl AddressSpace {
             return Err(Error::AccessDenied);
         }
         Ok(())
+    }
+
+    /// For a dump of blocked threads (sched::dump_blocked): up to `most` of the first `words` 8-byte words from user
+    /// address `sp` that point into an executable mapping. Read through the backing memory, so from any address space;
+    /// None if the lock is held (never waits) or `sp` isn't in mapped RAM.
+    pub fn peek_code_words(&self, sp: u64, words: usize, most: usize) -> Option<Vec<u64>> {
+        let inner = self.inner.try_lock()?;
+        let (&start, m) = inner.mappings.range(..=sp).next_back()?;
+        if sp >= start + m.len {
+            return None;
+        }
+        // Never memory a pager fills: reading it could wait for that pager, and this runs on an idle CPU.
+        let mem = m.mem.as_ref().filter(|mem| mem.is_ram() && !mem.has_pager())?;
+        let len = (((start + m.len - sp) / 8).min(words as u64)) * 8;
+        let mut bytes = alloc::vec![0u8; len as usize];
+        mem.read(m.offset + (sp - start), &mut bytes).ok()?;
+        let code = |w: u64| inner.mappings.range(..=w).next_back().is_some_and(|(&s, c)| w < s + c.len && c.flags & vm::EXECUTE != 0);
+        Some(bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).filter(|&w| code(w)).take(most).collect())
     }
 
     /// Runs `f` on user memory [ptr, ptr+len) if mappings cover all of it with the needed access. The lock
@@ -2255,13 +2278,37 @@ fn audit_address_reuse() {
             AUTO_BASE
         );
         space.unmap(AUTO_BASE, 2 * PAGE).unwrap();
-        space.reserve(USER_TOP - PAGE, PAGE, false).unwrap();
+        // Everything a process may have: around USER_HOLE where there is one, which a reservation can't take.
+        let (hole, hole_end) = dross_abi::layout::USER_HOLE;
+        if hole == hole_end {
+            space.reserve(USER_TOP - PAGE, PAGE, false).unwrap();
+        } else {
+            assert_eq!(space.reserve(USER_TOP - PAGE, PAGE, false), Err(Error::OutOfRange));
+            space.reserve(hole - PAGE, PAGE, false).unwrap();
+            space.reserve(USER_TOP - hole_end, hole_end, false).unwrap();
+        }
         let before = space.inner.lock().next;
         assert!(matches!(
             space.map(memory, 0, PAGE, 0, vm::READ),
             Err(Error::OutOfRange)
         ));
         assert_eq!(space.inner.lock().next, before);
+    }
+    let (hole, hole_end) = dross_abi::layout::USER_HOLE;
+    if hole != hole_end {
+        // The kernel's part of the user half (RV64's image identity mapping): placement steps over it, and a mapping
+        // asked for there is refused.
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let memory = Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
+        space.inner.lock().next = hole - PAGE;
+        let placed = space.map(memory.clone(), 0, 2 * PAGE, 0, vm::READ).unwrap();
+        assert!(placed >= hole_end, "placement inside the kernel's range: {placed:#x}");
+        assert_eq!(space.map(memory.clone(), 0, PAGE, hole, vm::READ), Err(Error::OutOfRange));
+        assert_eq!(space.map(memory.clone(), 0, 2 * PAGE, hole - PAGE, vm::READ), Err(Error::OutOfRange));
+        space.unmap(placed, 2 * PAGE).unwrap();
+        let high = space.map(memory, 0, PAGE, USER_TOP - PAGE, vm::READ).unwrap();
+        assert_eq!(high, USER_TOP - PAGE);
+        space.unmap(high, PAGE).unwrap();
     }
     assert_eq!(account.stats()[0], 0);
     crate::println!(
@@ -2473,7 +2520,7 @@ fn audit_injection() {
     let sparse = AddressSpace::new_in(account.clone()).unwrap();
     let page = Arc::new(Memory::anonymous_in(PAGE, false, false, account.clone()).unwrap());
     // Up to 16 root entries, each its own branch (RV64 has one beyond the first).
-    for index in 1..=16u64.min(USER_TOP.div_ceil(1 << ROOT_SHIFT) - 1) {
+    for index in (1..=16u64.min(USER_TOP.div_ceil(1 << ROOT_SHIFT) - 1)).filter(|&i| KERNEL_ROOT_ENTRY != Some(i as usize)) {
         let addr = index << ROOT_SHIFT;
         sparse.map(page.clone(), 0, PAGE, addr, vm::READ).unwrap();
         assert!(account.stats()[0] > 2 * PAGE);
@@ -2548,4 +2595,13 @@ fn memory_leaf(physical: u64, flags: u64, memory: &Memory) -> u64 {
     #[cfg(target_arch = "aarch64")]
     if memory.is_normal_noncached() { return crate::paging::user_noncached_leaf(physical,flags); }
     user_leaf(physical,flags,memory.uncached(),memory.is_display())
+}
+
+/// Empties a process root's user entries, leaving the kernel's (KERNEL_ROOT_ENTRY) in place.
+fn clear_user_entries(root: u64) {
+    for (index, entry) in table(root)[..USER_ROOT_ENTRIES].iter_mut().enumerate() {
+        if KERNEL_ROOT_ENTRY != Some(index) {
+            *entry = 0;
+        }
+    }
 }

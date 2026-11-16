@@ -42,6 +42,9 @@ pub struct Delegate {
     /// When the current load started, until its first frame has been reported.
     load_started: Cell<Option<std::time::Instant>>,
     frame_reported: Cell<bool>,
+    /// The page's controls to show (controls.rs), with the page that asks, and those it withdrew.
+    controls: RefCell<Vec<(String, EmbedderControl)>>,
+    hidden: RefCell<Vec<EmbedderControlId>>,
 }
 
 impl Delegate {
@@ -70,6 +73,8 @@ impl Delegate {
             admission_commit: Cell::new(None),
             load_started: Cell::new(None),
             frame_reported: Cell::new(false),
+            controls: RefCell::new(Vec::new()),
+            hidden: RefCell::new(Vec::new()),
         }
     }
     fn update_input_document(&self, document: Option<WebViewDocumentId>) {
@@ -217,13 +222,19 @@ impl WebViewDelegate for Delegate {
                     .borrow_mut()
                     .show(view.committed_document(), control.id());
             }
-            _ => eprintln!("browser: native embedder control is not implemented"),
+            control => {
+                // The page that asks, as its dialog says: the scheme, host and port of its address.
+                let origin = view.url().map_or_else(String::new, |url| url.origin().ascii_serialization());
+                self.controls.borrow_mut().push((origin, control));
+            }
         }
     }
     fn hide_embedder_control(&self, _: WebView, id: EmbedderControlId) {
         if self.input_method.borrow_mut().hide(&id) {
             self.text_state.set(TextState::default());
             self.text_dirty.set(true);
+        } else {
+            self.hidden.borrow_mut().push(id);
         }
     }
 }
@@ -546,6 +557,31 @@ impl Tabs {
                 at += 1;
             }
         }
+    }
+
+    /// Whether the GPU under the tabs is gone: its owner restarted or failed, and a tab's context can't be made
+    /// current again (NativeGl(ContextLost)). Then nothing of it can be drained or released either.
+    pub fn gpu_lost(&self) -> bool {
+        matches!(self.graphics, Graphics::Hardware)
+            && self.entries.iter().any(|tab| tab.context.make_current().is_err())
+    }
+
+    /// The tabs' addresses, the active one first.
+    pub fn urls(&self) -> Vec<String> {
+        let mut tabs: Vec<&Tab> = self.entries.iter().collect();
+        tabs.sort_by_key(|tab| Some(tab.id) != self.active);
+        tabs.iter().map(|tab| tab.url()).collect()
+    }
+
+    /// The pages' new controls, by tab, and the ones they withdrew.
+    pub fn take_controls(&self) -> (Vec<(TabId, String, EmbedderControl)>, Vec<EmbedderControlId>) {
+        let mut new = Vec::new();
+        let mut hidden = Vec::new();
+        for tab in &self.entries {
+            new.extend(tab.delegate.controls.borrow_mut().drain(..).map(|(origin, control)| (tab.id, origin, control)));
+            hidden.append(&mut tab.delegate.hidden.borrow_mut());
+        }
+        (new, hidden)
     }
 
     pub fn take_contexts(&mut self) -> Vec<Rc<NativeRenderingContext>> {

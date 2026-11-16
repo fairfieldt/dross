@@ -7,7 +7,7 @@ description = "A word processor whose files are Markdown"
 
 [features]
 # The program itself: native on dross, with a directory it is given.
-app = ["dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native"]
+app = ["dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native", "dep:oscar-resources"]
 
 [dependencies]
 oscar-ui = { path = "../ui" }
@@ -18,6 +18,7 @@ pulldown-cmark = { path = "../vendor/pulldown-cmark" }
 dross-rt = { path = "../../user/rt", default-features = false, optional = true }
 oscar-ui-native = { path = "../ui-native", optional = true }
 oscar-text-native = { path = "../text-native", optional = true }
+oscar-resources = { path = "../resources", features = ["client"], optional = true }
 
 [build-dependencies]
 oscar-msgc = { path = "../msgc" }

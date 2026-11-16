@@ -2,7 +2,7 @@
 //!
 //! It takes the controller from the firmware, sets up the command and event rings, enumerates the devices on
 //! the root ports and configures the HID boot interfaces it finds. Given a `seat` channel (init.conf), it sends
-//! keys and pointer moves to the display server as the desktop's input packets (`seat.rs`); otherwise it logs
+//! keys and pointer moves to the display server as the desktop's input packets (`dross_rt::seat`); otherwise it logs
 //! them. A bulk-only mass storage device is served as a block device on `block` (`storage.rs`). Boot-attached
 //! USB 2 and SuperSpeed hubs are traversed and watched: devices come and go on root and hub ports (`hub.rs`,
 //! `Xhci::remove_device`). The Mac Pro 6,1's rear ports are on a Fresco Logic FL1100 xHCI (1b73:1100).
@@ -20,7 +20,7 @@ use dross_rt::{println, sys, Error, Handle};
 use crate::topology::{Path, port_plan};
 use crate::ep0;
 
-use crate::seat;
+use dross_rt::seat;
 #[path = "storage.rs"]
 mod storage;
 #[path = "hub.rs"]
@@ -573,7 +573,6 @@ impl Xhci {
     }
 
     /// For a restart: no device left, and a reset controller that holds no pointer into this run's memory.
-    #[cfg(target_arch = "aarch64")]
     fn quiesce(&mut self) -> Result<(), Error> {
         self.empty_and_halt();
         self.opw(USBCMD, CMD_RESET);
@@ -1151,7 +1150,7 @@ impl Xhci {
                     if let Some(state)=deck_input::Controller::report(&e.buf.slice()[..(got as usize).min(64)]) {
                         if e.controller.is_none(){println!("Deck controller: state reports active");}
                         if e.controller!=Some(state) {
-                            if let Some(s)=&mut self.seat {s.gamepad(state);}
+                            if let Some(s)=&mut self.seat {s.gamepad(state.buttons, state.axes);}
                             e.controller=Some(state);
                         }
                     }
@@ -1388,7 +1387,16 @@ pub fn run(boot: Handle) -> i32 {
         };
         bdf
     };
-    let x = Xhci::init(&pci, bdf);
+    let mut x = Xhci::init(&pci, bdf);
+    // Under a `service` line each run numbers its disk above every earlier run's, and a client that may still map an
+    // earlier run's window gets ESTALE until it takes this run's (as `DiskStart::Replaced`): pcid released the old
+    // domain, so nothing of that window reaches the disk.
+    let run = dross_rt::service::Service::from(&b);
+    x.run_generation = run.generation(0);
+    if run.start() > 1 {
+        println!("disk: an earlier run's client gets ESTALE until it asks for this run's window");
+        x.storage_stale = true;
+    }
     let power=b.handle("power").map(|ch|power::Power::new(ch,pci.open(bdf).expect("power PCI owner")));
     serve(b, x, power, None)
 }
@@ -1456,6 +1464,8 @@ pub struct KeptDisk {
     pub identity: Option<Vec<u8>>,
 }
 pub const CABLE_EVENT: u64 = 1 << 59;
+/// Init's stop request on a PCI `service` line, signalled on the controller interrupt's notification.
+const STOP_EVENT: u64 = 1 << 58;
 
 /// `run_mmio` for a port with a `Cable`.
 /// # Safety
@@ -1502,7 +1512,21 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
         let _ = sys::channel_bind(ch, x.irq.notification, 1 << 62);
     }
     let mut window_shared = shared;
-    x.seat = b.handle("seat").map(seat::Seat::new);
+    // Under a `service` line on PCI (x86), init's stop request: the controller is halted and reset, and the run
+    // ends without a handoff; pcid then turns off bus mastering and releases the domain. (A `Cable` owner hands over
+    // instead, below.)
+    let supervisor = dross_rt::service::Service::from(&b);
+    let stop_here = cable.is_none() && supervisor.supervised();
+    if stop_here && let Some(stop) = supervisor.stop_channel() {
+        let _ = sys::channel_bind(stop, x.irq.notification, STOP_EVENT);
+    }
+    // One writer per line on the seat: apple-usbd runs a line per port.
+    let program = b.value("program").unwrap_or("usbd");
+    let writer = match b.value_u64("port") {
+        Some(port) => alloc::format!("{program}-port{port}"),
+        None => String::from(program),
+    };
+    x.seat = seat::Seat::from_bootstrap(&b, &writer);
     let ports = (x.m.read32(0x04) >> 24) as usize;
     // Give devices time to connect after the reset.
     let _ = x.irq.wait(sys::after_ms(50));
@@ -1535,6 +1559,11 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             p.poll(&mut x);
             x.input_live=true;
             if p.paused() {let _=x.irq.wait(sys::after_ms(10));continue;}
+        }
+        if stop_here && supervisor.stop_requested() {
+            println!("USB: stopping (run {})", supervisor.start());
+            if let Err(e) = x.quiesce() { println!("USB: controller did not reset: {e:?}"); }
+            return 0;
         }
         #[cfg(target_arch = "aarch64")]
         if let Some(cable) = cable.as_deref_mut() && cable.stop_requested() {
@@ -1621,7 +1650,8 @@ impl Native {
         x.input_only=true;
         x.storage_enabled=storage;
         x.idle_reports=option_env!("DROSS_RV_USB_IDLE_REPORTS").and_then(|v|v.parse().ok()).unwrap_or(0);
-        x.seat=seat.map(seat::Seat::new);
+        // five's native USB host: one run a boot.
+        x.seat=seat.map(|ch|seat::Seat::new(ch,"usbd",1));
         let _=x.irq.wait(sys::after_ms(50));
         for port in 1..=(x.m.read32(4)>>24) as usize {
             if x.portsc(port)&PORT_CONNECTED !=0 {x.enumerate(port);}

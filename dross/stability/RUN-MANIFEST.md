@@ -100,7 +100,7 @@ Booting through the dock makes the firmware add PXE boot entries for the dock's 
 BootOrder, and add them again after any removal. Restore keeps those entries and tolerates
 exactly them (reported as `dock_pxe_kept`); a lookalike label, another path, or one in
 BootOrder counts as a difference. Restore preserves every unrelated entry, and any other
-EFI difference keeps the lease for reviewed recovery. `cargo xtask image deck -- ... --check`
+EFI difference keeps the lease for reviewed recovery. `cargo xtask image deck -- ... --check --quake-data DIR`
 builds a check image with the source report this profile reads.
 
 ## Deck observational return profile
@@ -246,7 +246,9 @@ above into a fresh output directory and leave the controller holding custody.
 
 A check image (`cargo xtask image indite|deck --out DIR -- ... --check`) prints init's verdict at its `reboot`
 line, before the last window: prepare its manifest with `--options` holding
-`{"required": ["all checks passed"]}`, which the Deck and Mac runners look for in what native SSH captured.
+`{"required": ["all checks passed"]}`, which the Deck and Mac runners look for in what native SSH captured. A Deck
+check image also runs Quake's timedemo (`--quake-data DIR`); add `"quake check: PASS"` to its required lines
+(deck/README.md, `--check`).
 A Deck S3 image adds `--display-core --s3-cycles N` (and `--pm-probe` for the CMOS stage marks,
 `deck/pm-marks.py`): after the checks, `system-pmcheck` takes the machine through N real S3 cycles before the
 verdict. Require `cycle N of N resumed` as well; USB after each wake shows as `xhci power:` lines.
@@ -314,7 +316,7 @@ P-state), the self-test's null system call and cpu 0 <-> cpu 1 round trip timing
 (`user/selftest/src/bench.rs`), a BusyBox shell starting `/bin/true` 1000 times, three times, 1 GiB from `dd` through a pipe to `cat`, three times, 1, 24 and 36 BusyBox shells each counting to 300000 at once, three
 times each, then both gpuds and
 Quake's `timedemo demo1` (969 frames, the desktop's own session, launcher and native vkQuake on the RADV driver module; its
-Quake folder is a read-only RAM copy of the user's files that `ram-assets %serve=files` serves, so still no disk) while
+Quake folder is a read-only RAM copy of the user's files that `ram-assets` serves, so still no disk) while
 `drminfo gpud sensors` samples 06:00.0's clocks every 250 ms (02:00.0's, idle, for a second before), then the CPU
 clocks again. SSH starts first, so a boot that resets midway still leaves the
 runner its log (two of five boots of an image that started it last reset with nothing to show why); the runner's log

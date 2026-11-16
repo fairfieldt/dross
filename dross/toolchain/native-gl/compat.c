@@ -54,6 +54,14 @@ int uname(struct utsname *out)
     if (!out) { errno = EFAULT; return -1; }
     memset(out, 0, sizeof(*out));
     strcpy(out->sysname, "Dross");
+#if defined(__aarch64__)
     strcpy(out->machine, "aarch64");
+#elif defined(__x86_64__)
+    strcpy(out->machine, "x86_64");
+#elif defined(__riscv) && __riscv_xlen == 64
+    strcpy(out->machine, "riscv64");
+#else
+#error "native GL: unknown architecture"
+#endif
     return 0;
 }

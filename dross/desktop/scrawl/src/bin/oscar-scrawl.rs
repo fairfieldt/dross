@@ -1,5 +1,5 @@
 //! oscar-scrawl: a native program on dross, for files in the directory it is given. Bootstrap: `window`, `files` (a
-//! directory capability), fonts and `file/en-words.txt` (a sorted word list) as `file/NAME`, values `width`, `height`,
+//! directory capability), `resources` (the resource service: its fonts and its English word list), values `width`, `height`,
 //! `locale`, `args` (a file to open). A file's path is relative to the directory; a leading slash means the same.
 #![no_std]
 #![no_main]
@@ -17,11 +17,9 @@ use dross_rt::{
 use oscar_intl::Intl;
 use oscar_scrawl::{Failure, HEIGHT, MAX_FILE, MIN_HEIGHT, MIN_WIDTH, Request, Scrawl, WIDTH, WORDS_FILE, autosave_path, m, spell::Dictionary};
 use oscar_text::TextSystem;
-use oscar_text_native::map_font;
+use oscar_text_native::register_fonts;
 use oscar_ui::{AnyWindow, Event, FileEntry, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
-
-const WORDS: &str = "file/en-words.txt";
 
 fn soon() -> Deadline {
     Deadline::from_now(Duration::from_secs(60))
@@ -187,18 +185,14 @@ fn main(bootstrap: Handle) -> i32 {
     let tags = preferences(&b);
     let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
     let mut text = TextSystem::new(4 << 20);
-    for (name, handle) in &b.handles {
-        if name.starts_with("file/") && name != WORDS && let Ok(font) = map_font(*handle) {
-            text.register(font);
-        }
-    }
+    let _ = register_fonts(&mut text, &b);
     if text.families().is_empty() {
-        println!("no fonts: pass them to this program as file/NAME");
+        println!("no fonts: start this program with the resources reach");
         return 1;
     }
-    let words = b.handle(WORDS).and_then(|handle| map_font(handle).ok()).unwrap_or(&[]);
-    // SAFETY: the launcher gave this one handle to this program.
-    let mut files = b.handle("files").and_then(|handle| Directory::new(unsafe { OwnedHandle::from_raw(handle) }).ok());
+    let words = oscar_resources::client::bytes(&b, oscar_resources::EN_WORDS).unwrap_or(&[]);
+    // It connects again through the launcher's files-view when fsd restarts.
+    let mut files = Directory::from_bootstrap(&b, "files");
     let intl = Intl::new(&tags);
     let messages = Intl::new(&tags);
     let title = intl.format(&m::title());

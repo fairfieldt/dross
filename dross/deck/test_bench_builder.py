@@ -47,10 +47,10 @@ class BenchBuilder(unittest.TestCase):
         (count0, interval0), (count1, interval1) = [map(int, line.split()[-2:]) for line in sensors]
         pause = int(lines[at('@gpu0-sensors=gpu') + 1].split()[1])
         self.assertLess(count0 * interval0, pause)
-        self.assertLessEqual(count1 * interval1, desktop.BENCH_QUAKE_MS)
+        self.assertLessEqual(count1 * interval1, desktop.QUAKE_TIMEDEMO_MS)
 
     def test_quake_quits_well_after_the_timedemo(self):
-        cfg = desktop.BENCH_QUAKE_CFG.splitlines()
+        cfg = desktop.QUAKE_TIMEDEMO_CFG.splitlines()
         aliases = {line.split()[1]: line.split('"')[1] for line in cfg if line.startswith('alias ')}
         def frames(word):
             return 1 if word == 'wait' else sum(frames(w.strip()) for w in aliases[word].split(';'))
@@ -113,7 +113,7 @@ class BenchBuilder(unittest.TestCase):
             put(target / 'x86_64-unknown-uefi/release/dross-boot.efi', b'fixture-loader')
             for path in desktop.mac_firmware(root / 'firmware'):
                 put(path)
-            args = types.SimpleNamespace(profile='indite', data=False, check=True, full_check=False, bench=True,
+            args = types.SimpleNamespace(profile='indite', data=False, check=True, bench=True,
                 source_sha='a' * 40, boot_return_data=None, trashcan=None, trashcan_in_place=False,
                 firmware=root / 'firmware', address=ipaddress.IPv4Interface('192.0.2.2/24'), quake_data=root / 'quake',
                 gateway=ipaddress.IPv4Address('192.0.2.1'))
@@ -131,7 +131,6 @@ class BenchBuilder(unittest.TestCase):
         conf = files['init.conf'].decode().splitlines()
         assets = [i for i, line in enumerate(conf) if line.startswith('native ram-assets ')]
         self.assertEqual(len(assets), 1)
-        self.assertIn('%serve=files', conf[assets[0]])
         self.assertIn('@module/quake-files=image', conf[assets[0]])
         self.assertEqual(conf[assets[0] + 1], 'require fsready 60000 7265616479')
         self.assertLess(assets[0], next(i for i, line in enumerate(conf) if line.startswith('native oscar-launcher ')))

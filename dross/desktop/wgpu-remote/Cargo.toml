@@ -1,5 +1,0 @@
-[workspace]
-members = ["wire", "client", "service"]
-resolver = "2"
-[profile.release]
-panic = "abort"

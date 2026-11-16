@@ -49,6 +49,25 @@ struct Channel {
 
 impl Channel {
     fn open(channel: Handle) -> Result<Channel, String> {
+        // RESET first (dross_rt::protocol::block): init keeps this channel across this service's runs, so a provider
+        // may hold an earlier run's answers and already count it informed, sending no window with INFO. A provider
+        // without RESET answers it with a status alone, and the INFO below goes on as before.
+        let nonce = sys::clock().max(1);
+        let mut reset = [0u8; 9];
+        reset[0] = 5;
+        reset[1..].copy_from_slice(&nonce.to_le_bytes());
+        sys::channel_write(channel, &reset, &[]).map_err(|e| format!("block RESET: {e:?}"))?;
+        // Older answers come first, then RESET's. A status with no RESET reply after it is a provider without RESET.
+        let mut wait = 120_000;
+        loop {
+            let mut answer = [0u8; 20];
+            match sys::channel_read(channel, &mut answer, &mut [], sys::after_ms(wait)) {
+                Ok((16, _)) if answer[..8] == *b"blkreset" && answer[8..16] == nonce.to_le_bytes() => break,
+                Ok(_) => wait = 500,
+                Err(dross_rt::Error::TimedOut) if wait == 500 => break,
+                Err(e) => return Err(format!("block RESET reply: {e:?}")),
+            }
+        }
         let mut reply = [0u8; 20];
         let mut handles = [Handle(0); 1];
         sys::channel_write(channel, &[0], &[]).map_err(|e| format!("block INFO: {e:?}"))?;

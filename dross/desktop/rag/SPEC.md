@@ -477,7 +477,7 @@ right click or a tooltip: a long title has no tooltip here, and it shows in full
 ### 2.2 The qoi backend
 
 Source: `~/dev/piPE/qoi/server.py` and `post_media.py` on pinkerton (read-only reference). Running at
-`https://rd.tdf.sh` (port 443, TLS 1.3, a Let's Encrypt certificate that `desktop/webb3/ca/roots.pem` verifies;
+`https://rd.tdf.sh` (port 443, TLS 1.3, a Let's Encrypt certificate that the shared CA roots (`desktop/resources/ca/roots.pem`) verify;
 reachable only on the tailnet).
 
 A request with no `Origin` header is trusted. Send none. Send `Accept: application/json` on `/api/` and
@@ -751,7 +751,7 @@ Only these. Each toolkit change comes with a test in the toolkit's own tests and
 4. `desktop/oscar/apps.conf`: `rag oscar-rag native 960x680 files,network Rag`.
 5. `desktop/tools/ship.py`, `aarch64/build-desktop.py`, and the other places `oscar-lichess` is listed
    (`grep -rn oscar-lichess dross/ --include='*.py' --include='*.rs' --include='*.conf'`): add `oscar-rag` beside
-   it with the same grants, `webb3-ca` as its `ca`, and no `rag` value (the user sets the server in the program).
+   it with the same grants and no `rag` value (the user sets the server in the program).
    Don't change a platform's builder you can't build; list those in the README instead.
 6. `desktop/README.md`: one row in the component table.
 
@@ -790,7 +790,7 @@ Don't run x86 guests on pinkerton: that is emulation, and it's not allowed there
 Keep its output under `desktop/target/rag-qemu/` and delete images when the run ends. Run it three times in a row
 before calling it passing.
 
-**By hand, once, after milestone 9**, with `--play --server rd.tdf.sh` (TLS, `webb3/ca/roots.pem` as `ca`, the
+**By hand, once, after milestone 9**, with `--play --server rd.tdf.sh` (TLS, the shared CA roots, the
 host's clock as `epoch`): open All, open one post, open one picture post, close. Don't vote, reply or post. Say in
 the final report what was seen. This is the only contact with the real server.
 

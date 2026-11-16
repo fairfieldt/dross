@@ -354,6 +354,27 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
+/// Every process there is, if the list can be had without waiting (sched::dump_blocked: never wait on a lock a
+/// stuck CPU may hold).
+pub fn snapshot() -> Option<Vec<Arc<Process>>> {
+    let all = ALL.try_lock()?;
+    let mut out = Vec::new();
+    out.try_reserve(all.len()).ok()?;
+    out.extend(all.iter().filter_map(Weak::upgrade));
+    Some(out)
+}
+
+impl Process {
+    /// Its threads, as `snapshot` takes the processes.
+    pub fn threads_snapshot(&self) -> Option<Vec<Arc<crate::sched::Thread>>> {
+        let threads = self.threads.try_lock()?;
+        let mut out = Vec::new();
+        out.try_reserve(threads.len()).ok()?;
+        out.extend(threads.iter().filter_map(Weak::upgrade));
+        Some(out)
+    }
+}
+
 /// The processes charged to `account` or an account below it that haven't exited, started or not: an
 /// ACCOUNT_TERMINATE's job. NoMemory rather than allocate under the global lock.
 pub fn within_account(account: &crate::account::Account) -> Result<Vec<Arc<Process>>, Error> {

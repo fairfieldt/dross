@@ -122,6 +122,9 @@ impl crate::trap::UserFrame for Frame {
     fn syscall_args(&self) -> [u64; 6] {
         self.x[..6].try_into().unwrap()
     }
+    fn user_pc_sp(&self) -> (u64, u64) {
+        (self.pc, self.sp)
+    }
     fn set_native_result(&mut self, status: u64, value: u64) {
         self.x[0] = status;
         self.x[1] = value;

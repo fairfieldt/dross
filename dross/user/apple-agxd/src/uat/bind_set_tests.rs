@@ -342,6 +342,7 @@ fn interval_diff_matches_exhaustive_page_identity_for_repeats_offsets_and_permis
                             ..old_run
                         };
                         let old = Current {
+                            row: 0,
                             mapping: MappingId(11),
                             backing: BackingId(1),
                             runs: vec![old_run],
@@ -358,6 +359,7 @@ fn interval_diff_matches_exhaustive_page_identity_for_repeats_offsets_and_permis
                         };
                         let new = Wanted {
                             bind: desired,
+                            backing_row: 0,
                             runs: vec![new_run],
                         };
                         let (kept, removed, added) = plan_diff(&[old], &[new]).unwrap();
@@ -419,4 +421,57 @@ fn revision_exhaustion_refuses_new_mapping_and_unmap_admission_without_writes() 
     assert_eq!(f.uat.clients.vm(f.vm).unwrap().unmap, None);
     assert_eq!(f.leaf(BASE), before);
     assert_eq!(f.leaf(BASE + 2 * PAGE), 0);
+}
+
+/// What one bind change costs against a VM the size of Quake's on hallow (about 1,100 bindings), stage by stage.
+/// A measurement, printed (`--nocapture`); it asserts only that the plan is right.
+#[test]
+fn a_bind_change_against_eleven_hundred_bindings() {
+    extern crate std;
+    use std::time::Instant;
+    const BINDINGS: u64 = 1100;
+    const PAGES: u64 = 16;
+    let mut f = Fixture::new();
+    let mut desired = Vec::new();
+    for n in 0..BINDINGS {
+        let backing = f.backing(PAGES * PAGE);
+        let bind = f.desired(
+            backing,
+            0,
+            BASE + n * PAGES * PAGE,
+            PAGES * PAGE,
+            GpuAccess::ReadWrite,
+            false,
+        );
+        f.install(bind, MappingId(1000 + n));
+        desired.push(bind);
+    }
+    // Free one buffer: the desired set without it.
+    let mut fewer = desired.clone();
+    fewer.remove(BINDINGS as usize / 2);
+    let started = Instant::now();
+    let plan = f.uat.prepare_bind_set(f.vm, &fewer).unwrap();
+    let prepare = started.elapsed();
+    let started = Instant::now();
+    f.uat.validate_bind_set(&plan).unwrap();
+    let validate = started.elapsed();
+    assert_eq!(plan.removals().len(), 1);
+    // The final proof as it runs after a change that left the set as wanted.
+    let same = f.uat.prepare_bind_set(f.vm, &desired).unwrap();
+    let started = Instant::now();
+    f.uat.verify_bind_set(&same).unwrap();
+    let verify = started.elapsed();
+    std::println!(
+        "bind change against {BINDINGS} bindings of {PAGES} pages: prepare {prepare:?}, validate {validate:?}, verify {verify:?}"
+    );
+    let lower = f.uat.clients.vm(f.vm).unwrap().lower;
+    let started = Instant::now();
+    f.uat.tables.verify_runs(&same.current_runs, lower).unwrap();
+    let walk = started.elapsed();
+    let started = Instant::now();
+    f.uat
+        .verify_application_leaves(f.vm, &same.current_runs)
+        .unwrap();
+    let leaves = started.elapsed();
+    std::println!("  of which: PTE walk of every run {walk:?}; whole leaf proof {leaves:?}");
 }

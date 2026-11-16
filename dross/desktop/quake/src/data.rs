@@ -1,39 +1,18 @@
-//! Where the game's data is: the player's own files, which nothing here ships.
-use std::path::Path;
+//! The engine's arguments, and what of its messages to show.
 
-/// Where the data is if nothing says otherwise.
-pub const DEFAULT_DIRECTORY: &str = "/root/quake";
-
-/// The engine's arguments, given this program's and the window's size, and the data directory.
-/// `sound`: the program has an audio stream; otherwise the engine runs with `-nosound`.
-pub fn engine_arguments(argv: &[String], width: u32, height: u32, sound: bool) -> (Vec<String>, String) {
-    let mut directory = DEFAULT_DIRECTORY.to_string();
+/// The engine's arguments, given this program's and the window's size. Its base directory is `/`: the folder the
+/// launcher grants as `files` (folder:Quake), which holds id1/. `sound`: the program has an audio stream; otherwise the
+/// engine runs with `-nosound`.
+pub fn engine_arguments(argv: &[String], width: u32, height: u32, sound: bool) -> Vec<String> {
     let mut arguments = vec![argv.first().cloned().unwrap_or_else(|| "oscar-quake".to_string())];
-    let mut rest = argv.iter().skip(1);
-    while let Some(argument) = rest.next() {
-        if argument == "-basedir" {
-            if let Some(path) = rest.next() {
-                directory = path.clone();
-            }
-        } else {
-            arguments.push(argument.clone());
-        }
-    }
+    arguments.extend(argv.iter().skip(1).cloned());
     let size = [width.to_string(), height.to_string()];
     let [width, height] = size;
-    arguments.extend(
-        ["-basedir", &directory, "-width", &width, "-height", &height, "-window", "-noudp"].map(str::to_string),
-    );
+    arguments.extend(["-basedir", "/", "-width", &width, "-height", &height, "-window", "-noudp"].map(str::to_string));
     if !sound {
         arguments.push(String::from("-nosound"));
     }
-    (arguments, directory)
-}
-
-/// What to tell the player if the data isn't in `directory`.
-pub fn missing(directory: &str) -> Option<String> {
-    let pak = Path::new(directory).join("id1/pak0.pak");
-    (!pak.is_file()).then(|| format!("Quake data not found. Copy pak0.pak to {directory}/id1."))
+    arguments
 }
 
 /// What of the engine's last words to show: not the stack trace it adds, which is empty here.
@@ -77,44 +56,12 @@ mod tests {
     }
 
     #[test]
-    fn data_directory_comes_from_the_arguments() {
-        let (engine, directory) = engine_arguments(&arguments(&["quake", "-basedir", "/disk/q"]), 960, 600, false);
-        assert_eq!(directory, "/disk/q");
+    fn the_engine_reads_the_granted_folder_and_other_arguments_pass_through() {
         assert_eq!(
-            engine,
-            arguments(&["quake", "-basedir", "/disk/q", "-width", "960", "-height", "600", "-window", "-noudp", "-nosound"])
+            engine_arguments(&arguments(&["quake", "+map", "start"]), 960, 600, false),
+            arguments(&["quake", "+map", "start", "-basedir", "/", "-width", "960", "-height", "600", "-window", "-noudp", "-nosound"])
         );
-    }
-
-    #[test]
-    fn data_directory_has_a_default_and_other_arguments_pass_through() {
-        let (engine, directory) = engine_arguments(&arguments(&["quake", "+map", "start"]), 640, 400, true);
-        assert_eq!(directory, DEFAULT_DIRECTORY);
-        assert_eq!(&engine[..3], &arguments(&["quake", "+map", "start"])[..]);
-        assert_eq!(engine[3..5], arguments(&["-basedir", DEFAULT_DIRECTORY])[..]);
-    }
-
-    #[test]
-    fn missing_data_names_where_it_goes() {
-        let root = std::env::temp_dir().join(format!("oscar-quake-test-{}", std::process::id()));
-        let id1 = root.join("id1");
-        std::fs::create_dir_all(&id1).unwrap();
-        let root_text = root.to_str().unwrap();
-        assert_eq!(
-            missing(root_text),
-            Some(format!("Quake data not found. Copy pak0.pak to {root_text}/id1."))
-        );
-        std::fs::write(id1.join("pak0.pak"), b"").unwrap();
-        assert_eq!(missing(root_text), None);
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn a_directory_named_like_the_pak_is_not_the_pak() {
-        let root = std::env::temp_dir().join(format!("oscar-quake-test-dir-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("id1/pak0.pak")).unwrap();
-        assert!(missing(root.to_str().unwrap()).is_some());
-        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(engine_arguments(&arguments(&["quake"]), 640, 400, true).last().unwrap(), "-noudp");
     }
 
     #[test]

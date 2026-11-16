@@ -27,6 +27,10 @@ reboot
 '''
 
 
+# The data disk's fsd is a service (the graph's); hallow's system disk keeps a native one of its own.
+FSD = ('service fsd ', 'native fsd ')
+
+
 def configure(**options):
     return desktop.configuration(BASE, ipaddress.IPv4Interface('192.168.0.206/24'),
                                  ipaddress.IPv4Address('192.168.0.1'), ipaddress.IPv4Address('192.168.0.1'),
@@ -36,7 +40,7 @@ def configure(**options):
 class Programs(unittest.TestCase):
     def test_a_writable_disk_serves_shipped_programs(self):
         lines = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735').splitlines()
-        fsd = next(line for line in lines if line.startswith('native fsd '))
+        fsd = next(line for line in lines if line.startswith(FSD))
         broker = next(line for line in lines if line.startswith('broker '))
         self.assertIn('%programs-root=/oscar', fsd.split())
         rules = next(w for w in broker.split() if w.startswith('%rules/desktop=')).split('=', 1)[1].split(',')
@@ -49,7 +53,7 @@ class Programs(unittest.TestCase):
     def test_every_image_serves_the_programs_folder(self):
         # ship.py reaches every hallow image (the one desktop graph): the disk is writable and the folder served.
         text = configure()
-        fsd = next(line for line in text.splitlines() if line.startswith('native fsd '))
+        fsd = next(line for line in text.splitlines() if line.startswith(FSD))
         self.assertIn('%programs-root=/oscar', fsd.split())
         self.assertIn('%writable=1', fsd.split())
         launcher = next(line for line in text.splitlines() if line.startswith('service oscar-launcher '))
@@ -76,7 +80,7 @@ class Rag(unittest.TestCase):
 class DataDisk(unittest.TestCase):
     def fsd(self, **options):
         lines = configure(writable_root='/home', **options).splitlines()
-        return next(line for line in lines if line.startswith('native fsd ')).split()
+        return next(line for line in lines if line.startswith(FSD)).split()
 
     def test_the_data_disk_is_found_by_its_label(self):
         words = self.fsd()
@@ -122,18 +126,18 @@ class BootUpdate(unittest.TestCase):
                                                                           '%partition2=8BA673CE-7483-40A4-B417-94081283AA78'])
         self.assertIn('@sysdisk=block', ans)
         self.assertIn('@bootslots=block2', ans)
-        fsds = [line.split() for line in lines if line.startswith('native fsd ')]
+        fsds = [line.split() for line in lines if line.startswith(FSD)]
         self.assertEqual(len(fsds), 2)
         system = next(words for words in fsds if '@+sysdisk=block' in words)
         for word in ('@sysroot=service', '@sysfiles=files', '%writable=1', '%format=1',
                      '%uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244', '%private-only=1'):
             self.assertIn(word, system)
-        # The user's fsd comes first (tools that look for `native fsd` find the data disk's), and the system fsd right
+        # The user's fsd (a service, restartable) comes first, and the system fsd right
         # after it, before SSH starts: nothing can reach /system before its server runs.
         self.assertIn('@disk=block', fsds[0])
         at = lambda prefix: next(i for i, l in enumerate(lines) if l.startswith(prefix))
-        self.assertEqual(at('native fsd @+sysdisk='), at('native fsd @disk=') + 1)
-        self.assertLess(at('native fsd @+sysdisk='), at('start /bin/busybox sh /etc/sshd-loop.sh'))
+        self.assertEqual(at('native fsd @+sysdisk='), at('service fsd ') + 1)
+        self.assertLess(at('native fsd @+sysdisk='), at('service /usr/sbin/dropbear '))
         self.assertLess(at('native fsd @+sysdisk='), at('wait sysready '))
         self.assertIn('mount sysroot /system', lines)
         index = lambda prefix: next(i for i, l in enumerate(lines) if l.startswith(prefix))
@@ -148,7 +152,7 @@ class BootUpdate(unittest.TestCase):
 
     def test_read_only_user_disk_keeps_the_staging_disk_writable(self):
         text = configure(boot_update=True, read_only=True)
-        fsds = [line.split() for line in text.splitlines() if line.startswith('native fsd ')]
+        fsds = [line.split() for line in text.splitlines() if line.startswith(FSD)]
         user = next(words for words in fsds if '@disk=block' in words)
         system = next(words for words in fsds if '@+sysdisk=block' in words)
         self.assertNotIn('%writable=1', user)
@@ -160,11 +164,11 @@ class BootUpdate(unittest.TestCase):
         self.assertEqual([w for w in ans if w.startswith('%partition')], ['%partition=25F00017-230B-4A7B-8726-AF814DDFAA01'])
 
     def test_the_usb_disk_has_the_standard_layout(self):
-        fsd = next(line for line in configure().splitlines() if line.startswith('native fsd ')).split()
+        fsd = next(line for line in configure().splitlines() if line.startswith(FSD)).split()
         self.assertFalse(any(word.startswith('%link=') for word in fsd))
         self.assertIn('%files-root=/home', fsd)
         # Wi-Fi's saved networks are on dross-data, served by the system fsd alone, never the user's data disk.
-        fsds = [line.split() for line in configure().splitlines() if line.startswith('native fsd ')]
+        fsds = [line.split() for line in configure().splitlines() if line.startswith(FSD)]
         self.assertEqual(len(fsds), 2)
         user, system = fsds
         self.assertNotIn('%wifi-root=/wifi', user)
@@ -175,7 +179,7 @@ class BootUpdate(unittest.TestCase):
     def test_a_read_only_disk_is_written_by_nothing(self):
         text = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735', tailscale=True,
                          read_only=True)
-        fsd = next(line for line in text.splitlines() if line.startswith('native fsd ')).split()
+        fsd = next(line for line in text.splitlines() if line.startswith(FSD)).split()
         self.assertNotIn('%writable=1', fsd)
         self.assertFalse([w for w in fsd if w.startswith('%link=')])
         # Tailscale may run: its state is on the system disk, not this one.
@@ -183,7 +187,7 @@ class BootUpdate(unittest.TestCase):
             self.assertNotIn(word, text)
         # SSH comes first, and the disk is waited for, not required.
         lines = text.splitlines()
-        self.assertLess(next(i for i, l in enumerate(lines) if 'sshd-loop.sh' in l), lines.index(desktop_graph.READY))
+        self.assertLess(next(i for i, l in enumerate(lines) if l.startswith('service /usr/sbin/dropbear ')), lines.index(desktop_graph.READY))
 
     def test_a_writable_disk_keeps_the_kernel_log(self):
         lines = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735').splitlines()

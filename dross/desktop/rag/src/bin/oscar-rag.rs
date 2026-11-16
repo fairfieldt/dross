@@ -1,13 +1,13 @@
 //! oscar-rag: a newsreader for qoi, native on dross.
 //!
 //! Grants: `window` (the window server), `network` and `resolver` (TCP and names),
-//! `ca` (PEM roots to trust: with them TLS 1.3 and only those roots, without them plain
-//! HTTP),
+//! `resources` (the resource service: the fonts, and the CA roots to trust: with them TLS 1.3
+//! and only those roots, without them plain HTTP),
 //! `epoch` (Unix time at boot: without it no certificate can be checked and no row says
 //! an age), `files` (where settings and read state are kept), `rag` (qoi as `HOST` or
-//! `HOST:PORT`; port 443 with `ca`, 80 without), `rag-at` (`ADDRESS:PORT` to connect to
+//! `HOST:PORT`; port 443 with the roots, 80 without), `rag-at` (`ADDRESS:PORT` to connect to
 //! instead of what `rag` names, which is still what's verified), `width`, `height`,
-//! `locale`, and the fonts as `file/NAME`.
+//! and `locale`.
 //!
 //! It asks for a name and opens a TCP connection to what it resolves to, as every other
 //! program does. It used to go through a SOCKS5 proxy the launcher named, because names
@@ -56,10 +56,8 @@ impl Keeping {
     /// same as none: there is nowhere to keep anything.
     fn open(b: &Bootstrap) -> Self {
         Self {
-            at: b.handle("files").and_then(|handle| {
-                // SAFETY: the bootstrap gave this one handle to this program.
-                files::Directory::new(unsafe { OwnedHandle::from_raw(handle) }).ok()
-            }),
+            // It connects again through the launcher's files-view when fsd restarts.
+            at: files::Directory::from_bootstrap(b, "files"),
         }
     }
 
@@ -126,16 +124,6 @@ fn now() -> Option<i64> {
     unix().map(|at| at as i64)
 }
 
-/// What a memory object holds, for the roots to trust.
-fn read_text(memory: Handle) -> Option<Vec<u8>> {
-    let size = sys::mem_size(memory).ok()?;
-    let at = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ).ok()?;
-    // SAFETY: mapped readable just above, and unmapped after this copy.
-    let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) }.to_vec();
-    let _ = sys::vm_unmap(at, size);
-    Some(bytes)
-}
-
 /// Where qoi is, with the port the value left out: 443 with certificates, 80 without (2.5).
 fn address(value: &str, tls: bool) -> String {
     let named = value
@@ -152,10 +140,7 @@ fn address(value: &str, tls: bool) -> String {
 /// which is what a Tailscale-as-link host expects (2.4).
 fn connector(b: &Bootstrap, network: &NativeNetwork) -> MaybeTls<NativeNetwork> {
     let inner = network.clone();
-    match b
-        .handle("ca")
-        .and_then(read_text)
-        .and_then(|pem| oscar_tls::config(&pem, unix).ok())
+    match oscar_resources::client::ca_roots(b).and_then(|pem| oscar_tls::config(pem, unix).ok())
     {
         Some(config) => MaybeTls::Tls(TlsConnector {
             inner,
@@ -242,7 +227,7 @@ fn main(bootstrap: Handle) -> i32 {
     // neither the window asks, before anything else, where to ask; with either it opens
     // the groups. The port is the one the address implies: 443 with certificates to
     // trust, 80 without.
-    let tls = b.handle("ca").is_some();
+    let tls = oscar_resources::client::ca_roots(&b).is_some();
     if settings.server.is_none() {
         settings.server = b.value("rag").filter(|at| !at.is_empty()).map(String::from);
     }

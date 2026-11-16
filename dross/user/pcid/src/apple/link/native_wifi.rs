@@ -16,10 +16,13 @@ pub(super) struct Window {
     _resource: OwnedHandle,
 }
 impl Window {
-    pub(super) fn map(resource: OwnedHandle, base: u64, size: u64) -> Result<Self, Error> {
+    /// Maps a granted physical window at its own base and size (the kernel took them from the device
+    /// tree); `need` is the least this driver uses.
+    pub(super) fn map(resource: OwnedHandle, need: u64) -> Result<Self, Error> {
         let r = info(resource.as_handle().as_raw())?;
-        if r[0] != 8 || r[2] != size || r[5] != base {
-            println!("apple-pcie-link: Wi-Fi window {base:#x} rejected kind={} size={} base={:#x}", r[0], r[2], r[5]);
+        let (base, size) = (r[5], r[2]);
+        if r[0] != 8 || r[3] != 2 || size < need {
+            println!("apple-pcie-link: Wi-Fi window {base:#x} rejected kind={} type={} size={size:#x}", r[0], r[3]);
             return Err(Error::AccessDenied);
         }
         let raw = sys::mem_physical(resource.as_handle().as_raw(), base, size)?;
@@ -115,16 +118,12 @@ impl Bus for WifiBus<'_> {
         io::write32(self.tcm.at(offset, 4), value);
     }
     fn tcm_read16(&mut self, offset: u32) -> u16 {
-        let address = self.tcm.at(offset, 2);
-        let value: u32;
-        // SAFETY: an aligned halfword inside the owned BAR2 mapping.
-        unsafe { core::arch::asm!("ldrh {v:w}, [{a}]", v = out(reg) value, a = in(reg) address, options(nostack)) };
-        value as u16
+        // An aligned halfword inside the owned BAR2 mapping.
+        io::read16(self.tcm.at(offset, 2))
     }
     fn tcm_write16(&mut self, offset: u32, value: u16) {
-        let address = self.tcm.at(offset, 2);
-        // SAFETY: an aligned halfword inside the owned BAR2 mapping.
-        unsafe { core::arch::asm!("strh {v:w}, [{a}]", v = in(reg) value as u32, a = in(reg) address, options(nostack)) };
+        // An aligned halfword inside the owned BAR2 mapping.
+        io::write16(self.tcm.at(offset, 2), value);
     }
     fn tcm_read8(&mut self, offset: u32) -> u8 {
         io::read8(self.tcm.at(offset, 1))
@@ -170,10 +169,8 @@ impl Bus for WifiBus<'_> {
 
 /// Halfword COMMAND store; `value` keeps memory decoding on.
 unsafe fn command_store(address: u64, value: u16) {
-    // SAFETY: caller passes the mapped COMMAND halfword of an owned function.
-    unsafe {
-        core::arch::asm!("strh {v:w}, [{a}]", v = in(reg) value as u32, a = in(reg) address, options(nostack, preserves_flags));
-    }
+    // The caller passes the mapped COMMAND halfword of an owned function.
+    io::write16(address, value);
     io::device_fence();
 }
 
@@ -230,8 +227,9 @@ impl<P: PinCtrl> Native<P> {
         if windows.len() != 2 {
             return Err(Error::NotFound);
         }
-        let tcm = Window::map(windows.pop().unwrap(), 0x6c0000000, 0x1000000)?;
-        let regs = Window::map(windows.pop().unwrap(), 0x6c1000000, 0x10000)?;
+        // Granted in capsule order: BAR0's registers, then BAR2 (the TCM).
+        let tcm = Window::map(windows.pop().unwrap(), 0x1000000)?;
+        let regs = Window::map(windows.pop().unwrap(), 0x10000)?;
         let port = self.pages[0].view.address();
         let root = self.pages[2].view.address();
         let wifi = self.pages[3].view.address();

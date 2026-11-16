@@ -23,6 +23,12 @@ global_asm!(
 #[unsafe(no_mangle)]
 extern "C" fn rv_kernel_stack_fault(pc: u64, value: u64, sp: u64, cause: u64, above: u64, limit: u64) -> ! {
     let what = if above != 0 { "kernel stack pointer above its stack" } else { "kernel stack overflow" };
+    {
+        let pc = crate::cpu::this();
+        let (idle_limit, idle_top) = pc.idle_bounds();
+        crate::println!("stack fault diagnostic: cpu {} recorded {:#x}..{:#x}, idle {:#x}..{:#x}", pc.index, pc.stack.limit, pc.stack.top, idle_limit, idle_top);
+        crate::sched::stack_diagnostic();
+    }
     panic!("{what}: sepc {pc:#x} stval {value:#x} sp {sp:#x} limit {limit:#x} scause {cause:#x}")
 }
 impl crate::trap::UserFrame for Frame {
@@ -31,6 +37,9 @@ impl crate::trap::UserFrame for Frame {
     }
     fn syscall_args(&self) -> [u64; 6] {
         self.x[10..16].try_into().unwrap()
+    }
+    fn user_pc_sp(&self) -> (u64, u64) {
+        (self.pc, self.x[2])
     }
     fn set_native_result(&mut self, status: u64, value: u64) {
         self.x[10] = status;

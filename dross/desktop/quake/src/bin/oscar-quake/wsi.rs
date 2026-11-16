@@ -6,6 +6,10 @@
 //! fence, gives the window server the frame and waits for it to be done with it; the engine waits for neither, so its
 //! next frame overlaps both. A frame that comes while the last is still on its way is dropped, and waits are bounded,
 //! so a stuck window server can't hold the GPU.
+//!
+//! If the GPU device is lost (its owner restarted), acquiring and presenting succeed without the GPU and frames are
+//! dropped, as native.c makes the engine's own submits do, until the engine recreates the device: it destroys this
+//! swapchain, with its thread and its imports of the window's surfaces, and makes a new one on the new device.
 use crate::platform;
 use ash::vk::{self, Handle as _};
 use std::{
@@ -29,8 +33,8 @@ const SURFACE: u64 = 0x05ca_0001;
 const SWAPCHAIN: u64 = 0x05ca_0002;
 
 unsafe extern "system" {
-    /// Natively there's no loader: the granted driver module's, once dross-native-vulkan has loaded and admitted it.
-    #[cfg_attr(target_os = "dross", link_name = "dross_native_vkGetInstanceProcAddr")]
+    /// There's no loader: the granted driver module's, once dross-native-vulkan has loaded and admitted it.
+    #[link_name = "dross_native_vkGetInstanceProcAddr"]
     fn vkGetInstanceProcAddr(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction;
 }
 unsafe extern "C" {
@@ -38,6 +42,20 @@ unsafe extern "C" {
     fn oscar_quake_queue_family() -> c_uint;
     fn oscar_quake_lock_queue();
     fn oscar_quake_unlock_queue();
+    /// native.c's: whether the device is lost, and marking it so.
+    fn oscar_vulkan_device_lost() -> c_int;
+    fn oscar_vulkan_note_lost(call: *const c_char, result: c_int);
+}
+
+fn device_lost() -> bool {
+    // SAFETY: no arguments; native.c reads an atomic.
+    unsafe { oscar_vulkan_device_lost() != 0 }
+}
+
+/// A submit of the swapchain's failed: the device is taken as lost, as native.c takes the engine's.
+fn submit_failed(call: &CStr, result: vk::Result) {
+    // SAFETY: a C string that outlives the call.
+    unsafe { oscar_vulkan_note_lost(call.as_ptr(), result.as_raw()) };
 }
 
 static INSTANCE: Mutex<vk::Instance> = Mutex::new(vk::Instance::null());
@@ -296,11 +314,12 @@ impl Chain {
                 (self.f.bind_image_memory)(device, image, memory, 0).result()?;
             }
 
-            // A server that gives surfaces back (window-surfaces) gets frames in up to SURFACES of them.
+            // A server that gives surfaces back (window-surfaces) gets frames in up to SURFACES of them. A swapchain
+            // made again (a new mode, a new device) finds those an earlier one asked for.
             if let Some(limit) = platform::window_surfaces() {
                 self.released = true;
                 let wanted = limit.clamp(1, SURFACES);
-                platform::request_surfaces(wanted - 1);
+                platform::request_surfaces(wanted.saturating_sub(platform::surface_count()));
                 let until = Instant::now() + SURFACES_LIMIT;
                 while platform::surface_count() < wanted && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(2));
@@ -725,10 +744,8 @@ pub unsafe extern "system" fn oscar_quake_create_device(
                 names.push(wanted.as_ptr());
             }
         }
-        // The native Honeykrisp has no window system; the swapchain the engine asks for is this file's.
-        if cfg!(target_os = "dross") {
-            names.retain(|&name| !CStr::from_ptr(name).to_bytes().starts_with(b"VK_KHR_swapchain"));
-        }
+        // The driver modules have no window system; the swapchain the engine asks for is this file's.
+        names.retain(|&name| !CStr::from_ptr(name).to_bytes().starts_with(b"VK_KHR_swapchain"));
         info.enabled_extension_count = names.len() as u32;
         info.pp_enabled_extension_names = names.as_ptr();
         real(physical, &info, allocator, device)
@@ -911,16 +928,24 @@ unsafe extern "system" fn acquire(
         chain.next = (chain.next + 1) % IMAGES;
         (chain.f.queue_submit, chain.nothing)
     };
+    // The engine's submits wait for nothing once the device is lost.
+    if device_lost() {
+        return vk::Result::SUCCESS;
+    }
     let semaphores = [semaphore];
     let buffers = [nothing];
     let info = vk::SubmitInfo::default().command_buffers(&buffers).signal_semaphores(&semaphores);
     // SAFETY: the engine's lock on its queue, which is also what it holds around using it.
-    unsafe {
+    let result = unsafe {
         oscar_quake_lock_queue();
         let result = submit(vk::Queue::from_raw(oscar_quake_queue() as u64), 1, &info, vk::Fence::null());
         oscar_quake_unlock_queue();
         result
+    };
+    if result != vk::Result::SUCCESS {
+        submit_failed(c"vkAcquireNextImageKHR", result);
     }
+    vk::Result::SUCCESS
 }
 
 /// The engine holds its queue lock around this. If the window isn't free for this frame the frame is dropped, though
@@ -938,6 +963,11 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
     let mut guard = CHAIN.lock().unwrap();
     let Some(chain) = guard.as_mut() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
     let Some(presenter) = chain.presenter.as_ref() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
+    // A lost device's frame is dropped; the engine recreates the device before its next.
+    if device_lost() {
+        TIMING.lock().unwrap().presented(None);
+        return answer(results, vk::Result::SUCCESS);
+    }
     let slot = presenter.free(chain.released);
     let buffers = [slot.map_or(chain.nothing, |slot| chain.copies[index][slot])];
     let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
@@ -953,7 +983,15 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
         }
         let gpu = slot.map(|slot| matches!(chain.slots[slot].target, Target::Window(_)));
         TIMING.lock().unwrap().presented(gpu);
+    } else {
+        submit_failed(c"vkQueuePresentKHR", result);
+        TIMING.lock().unwrap().presented(None);
     }
+    answer(results, vk::Result::SUCCESS)
+}
+
+/// Present's result, in the caller's `pResults` too if it gave one.
+fn answer(results: *mut vk::Result, result: vk::Result) -> vk::Result {
     if !results.is_null() {
         // SAFETY: one result per swapchain.
         unsafe { *results = result };

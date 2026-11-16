@@ -4,6 +4,7 @@ mod devices;
 mod map;
 mod watchdog;
 pub(crate) mod cpufreq;
+pub(crate) mod pmgr_survey;
 #[cfg(feature = "apple-restart-qualification")]
 mod restart_qualification;
 mod qcom;
@@ -54,7 +55,7 @@ mod qcom_recovery_qualification;
 mod gpu;
 mod pmgr;
 pub(crate) mod pmgr_owner;
-mod pcie_inventory;
+pub(crate) mod pcie_inventory;
 mod ans_inventory;
 mod audio;
 mod audio_transport;
@@ -531,6 +532,8 @@ pub mod power {
     pub fn reset() -> ! { retained("System.reset") }
     #[cfg(feature = "apple-restart-qualification")]
     pub fn off(_ok: bool) -> ! { retained("power.off") }
+    /// A power-off request: here, the end of a passed run (a platform's own power-off goes through its owner).
+    pub fn soft_off() -> ! { off(true) }
     // No diagnostics here: recursive early faults must not fault while logging.
     #[cfg(feature = "apple-restart-qualification")]
     pub(super) fn psci_reset() -> ! { cpu::halt_forever() }

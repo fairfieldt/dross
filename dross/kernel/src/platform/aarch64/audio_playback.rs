@@ -26,6 +26,8 @@ const WINDOWS: [(&str, u64, u64); 4] = [
     ("nco", 0x23b044000, 0x14000),
 ];
 const ADMAC_IRQ: u32 = 760;
+/// The inventory checks the device tree's dma-channels against this.
+const ADMAC_CHANNELS: u32 = 24;
 const SIO_DART: (u64, u32) = (0x235004000, 2);
 const SIO_DART_IRQ: u32 = 769;
 const SIO_ADMA_POWER: u64 = bootinfo::apple_pmgr::BASE + 0x2a8;
@@ -44,7 +46,7 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
         crate::println!("audio-playback: unavailable: {reason:?}");
         return;
     }
-    let group = match crate::iommu::register_admac(SIO_ADMA_POWER, SIO_DART, SIO_DART_IRQ) {
+    let group = match crate::iommu::register_admac(SIO_ADMA_POWER, WINDOWS[0].1, ADMAC_CHANNELS, SIO_DART, SIO_DART_IRQ) {
         Ok(group) => group,
         Err(error) => {
             crate::println!("audio-playback: SIO DART stream 2 unavailable: {error:?}");

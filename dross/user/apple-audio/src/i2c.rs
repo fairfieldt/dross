@@ -42,7 +42,7 @@ const ENABLE: u32 = 1 << 11;
 const FIFO_CLEAR_UNJAM: u32 = (1 << 10) | (1 << 9) | (1 << 8);
 const DIVIDER: u32 = crate::REF_CLOCK_HZ.div_ceil(16 * crate::BUS_CLOCK_HZ);
 pub const TRANSFER_TIMEOUT_NS: u64 = 100_000_000;
-/// Status polls per transfer. A 100 kHz three-byte write takes about 0.3 ms;
+/// Status polls per transfer. A three-byte write takes about 0.1 ms at 375 kHz;
 /// `wait` is a short spin, so the clock deadline normally ends a stuck transfer.
 pub const POLL_LIMIT: usize = 20_000;
 

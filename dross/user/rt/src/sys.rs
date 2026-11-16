@@ -100,6 +100,11 @@ pub struct SystemMemoryInfo {
     pub reclaim_pending: bool,
 }
 /// Supervisor-only global counters. Fields are sequential samples, not an atomic snapshot.
+/// The kernel logs every thread that isn't running: its system call and where it waits (System READ).
+pub fn system_threads(system: Handle) -> Result<()> {
+    syscall(n::SYSTEM_THREADS, [system.0 as u64, 0, 0, 0, 0, 0]).map(|_| ())
+}
+
 pub fn system_memory_info(system: Handle) -> Result<SystemMemoryInfo> {
     let mut values = [0u64; 5];
     syscall(n::SYSTEM_MEMORY_INFO, [system.0 as u64, values.as_mut_ptr() as u64, 0, 0, 0, 0])?;
@@ -609,6 +614,13 @@ pub fn system_exit(system: Handle, code: u64) -> ! {
     exit(code as i64)
 }
 
+/// Powers the machine off, once the disks are finished: ACPI S5 on a PC; where the platform has no power-off of its
+/// own (or under the restart qualification build), the same end as `system_exit` with code 0.
+pub fn system_power_off(system: Handle) -> ! {
+    let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 2, 0, 0, 0]);
+    system_exit(system, 0)
+}
+
 /// Deadline `ms` milliseconds from now.
 pub fn after_ms(ms: u64) -> u64 {
     clock().saturating_add(ms.saturating_mul(1_000_000))
@@ -725,6 +737,10 @@ fn syscall(nr: u64, a: [u64; 6]) -> Result<u64> {
 /// Bind a device's wired interrupt capability to a notification.
 pub fn irq_bind(resource:Handle,source:u32,notification:Handle,bits:u64,cpu:u32)->Result<Handle> {
     syscall(n::IRQ_BIND,[resource.0 as u64,source as u64,notification.0 as u64,bits,cpu as u64,0]).map(|h|Handle(h as u32))
+}
+/// x86: GSI `source` (resource/gsi), signalling as `flags` says (dross_abi::irq::*; 0: as the firmware says).
+pub fn irq_bind_flags(resource:Handle,source:u32,notification:Handle,bits:u64,cpu:u32,flags:u64)->Result<Handle> {
+    syscall(n::IRQ_BIND,[resource.0 as u64,source as u64,notification.0 as u64,bits,cpu as u64,flags]).map(|h|Handle(h as u32))
 }
 pub fn irq_ack(irq:Handle)->Result<()> {syscall(n::IRQ_ACK,[irq.0 as u64,0,0,0,0,0]).map(|_|())}
 

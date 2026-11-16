@@ -7,7 +7,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use apple_dcp::scanout;
+use oscar_scanout as scanout;
 use apple_rtkit::Rtkit;
 use dross_abi::{dma, io, vm};
 use dross_rt::{
@@ -67,10 +67,45 @@ struct Dcp {
     rt: Rtkit,
     /// Words for the IOMFB endpoint, in arrival order.
     iomfb: alloc::collections::VecDeque<u64>,
+    /// What wakes the service: the mailbox's recv-not-empty interrupt, where granted, and its request channels.
+    event: Handle,
+    irq: Option<Handle>,
+    /// The interrupt fired and is masked until the inbox has been drained and it is acknowledged.
+    fired: bool,
 }
+const CHANNEL_BIT: u64 = 1;
+const MAILBOX_BIT: u64 = 2;
+/// Without the interrupt the mailbox is polled this often while a reply is awaited, as before.
+const POLL_NS: u64 = 100_000;
+/// With it, an awaited reply is still looked for this often, in case a wakeup is missed.
+const BACKSTOP_NS: u64 = 5_000_000;
 type Result<T> = core::result::Result<T, &'static str>;
 
 impl Dcp {
+    fn new(rt: Rtkit, b: &Bootstrap) -> Self {
+        let event = sys::notify_create().expect("DCP notification");
+        // Level-triggered: the kernel masks it when it fires, until `pump` has drained the inbox and acknowledges it.
+        let irq = b
+            .handle("mailbox-irq")
+            .zip(b.value_u64("mailbox-irq").and_then(|n| u32::try_from(n).ok()))
+            .and_then(|(resource, source)| sys::irq_bind(resource, source, event, MAILBOX_BIT, 0).ok());
+        // An earlier run may have stopped between a wakeup and its acknowledgement, leaving the line masked:
+        // acknowledge once now. Level-triggered, it fires again at once if the inbox holds anything.
+        if let Some(irq) = irq {
+            let _ = sys::irq_ack(irq);
+        }
+        println!(
+            "dcp: mailbox wakeups {}",
+            if irq.is_some() { "by interrupt" } else { "by polling" }
+        );
+        Self {
+            rt,
+            iomfb: alloc::collections::VecDeque::new(),
+            event,
+            irq,
+            fired: false,
+        }
+    }
     /// Handle mailbox traffic once: RTKit management and buffers here, IOMFB words queued.
     fn pump(&mut self) -> Result<()> {
         self.rt.work();
@@ -81,7 +116,24 @@ impl Dcp {
                 println!("dcp: endpoint {ep:#x} message {message:#x} ignored");
             }
         }
+        // Acknowledge only once the inbox is drained, so a message that arrived meanwhile fires it again.
+        if core::mem::take(&mut self.fired) {
+            if let Some(irq) = self.irq {
+                let _ = sys::irq_ack(irq);
+            }
+        }
         Ok(())
+    }
+    /// Sleep until the DCP or a client has something, or `until`. Without the interrupt, at most POLL_NS.
+    fn idle(&mut self, until: u64) {
+        let deadline = if self.irq.is_some() {
+            until
+        } else {
+            until.min(sys::clock().saturating_add(POLL_NS))
+        };
+        if let Ok(bits) = sys::notify_wait(self.event, deadline) {
+            self.fired |= bits & MAILBOX_BIT != 0;
+        }
     }
 }
 
@@ -109,10 +161,7 @@ fn run(b: &Bootstrap, service: &mut Service) -> Result<()> {
     let mut rt = Rtkit::new(mailbox, Some(space), (0, u64::MAX));
     // The DCP's own log explains its failures (a firmware crash otherwise says nothing).
     rt.syslog = true;
-    let mut dcp = Dcp {
-        rt,
-        iomfb: alloc::collections::VecDeque::new(),
-    };
+    let mut dcp = Dcp::new(rt, b);
 
     dcp.rt.send(0, (6 << 52) | 0x220);
     let until = sys::after_ms(5000);
@@ -141,7 +190,7 @@ fn resume(b: &Bootstrap, service: &Service, mailbox: u64, handoff: &service::Han
     rt.syslog = true;
     // Awake since the first run woke it.
     (rt.ap, rt.iop) = (0x20, 0x20);
-    let mut dcp = Dcp { rt, iomfb: alloc::collections::VecDeque::new() };
+    let mut dcp = Dcp::new(rt, b);
     let display = iomfb::Iomfb::resume(&mut r, b).ok_or("short IOMFB handoff")?;
     let surface = match r.u64().ok_or("short handoff")? {
         0 => None,
@@ -168,13 +217,14 @@ fn resume(b: &Bootstrap, service: &Service, mailbox: u64, handoff: &service::Han
 /// Answer powerd (powerd::participant): on a quiesce the panel goes black with its backlight off; on a resume
 /// the shown surface and backlight come back. A failed quiesce is refused, which aborts the suspend. A dim (the
 /// display's idle policy) lowers the backlight to a quarter, until the next resume or quiesce.
-fn serve_power(dcp: &mut Dcp, out: &mut Output, ch: Handle) {
+/// True if a request was read.
+fn serve_power(dcp: &mut Dcp, out: &mut Output, ch: Handle) -> bool {
     use powerd::participant::{Kind, Reply, Request, Status, BYTES};
     let mut bytes = [0u8; BYTES + 1];
-    let Ok((n, nh)) = sys::channel_read(ch, &mut bytes, &mut [], 0) else { return };
+    let Ok((n, nh)) = sys::channel_read(ch, &mut bytes, &mut [], 0) else { return false };
     let Some(request) = Request::decode(&bytes[..n], nh, sys::clock()) else {
         println!("dcp: power request refused: not one powerd sends");
-        return;
+        return true;
     };
     let status = match request.kind {
         Kind::Quiesce if out.suspended.is_some() => Status::Done,
@@ -233,6 +283,7 @@ fn serve_power(dcp: &mut Dcp, out: &mut Output, ch: Handle) {
         },
     };
     let _ = sys::channel_write(ch, &Reply { status, epoch: request.epoch }.encode(), &[]);
+    true
 }
 
 /// Light the panel after a suspend: the window server's surface if it holds scanout, else the firmware's.
@@ -249,11 +300,12 @@ fn wake(dcp: &mut Dcp, out: &mut Output) -> Result<()> {
 /// Answer settingsd's brightness request, if one is waiting (apple_dcp::brightness). A set is shown at once, and
 /// lights a display dimmed for idle at the new value; while the display is off it is the value it comes back at,
 /// answered without waiting for a swap.
-fn serve_settings(dcp: &mut Dcp, out: &mut Output, ch: Handle) {
+/// True if a request was read.
+fn serve_settings(dcp: &mut Dcp, out: &mut Output, ch: Handle) -> bool {
     use apple_dcp::brightness::{self as protocol, Request};
     let mut bytes = [0u8; protocol::REQUEST + 1];
     let mut handles = [Handle(0); 1];
-    let Ok((n, nh)) = sys::channel_read(ch, &mut bytes, &mut handles, 0) else { return };
+    let Ok((n, nh)) = sys::channel_read(ch, &mut bytes, &mut handles, 0) else { return false };
     for &h in &handles[..nh] {
         let _ = sys::close(h);
     }
@@ -288,6 +340,7 @@ fn serve_settings(dcp: &mut Dcp, out: &mut Output, ch: Handle) {
         }
     };
     let _ = sys::channel_write(ch, &protocol::reply(status, protocol::percent(out.chosen())), &[]);
+    true
 }
 
 /// Leave the running session to the next run: everything the DCP holds or uses goes over, untouched.
@@ -368,9 +421,18 @@ fn serve_forever(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, service: &Servi
     let mut view = b.handle("view");
     let power = b.handle("power-participant");
     let settings = b.handle("settings");
+    // A request on any of them wakes the loop, as the mailbox does; each is read without waiting.
+    // So does a stop request: the handoff starts at once instead of after the current sleep.
+    for ch in [channel, view, power, settings, service.stop_channel()].into_iter().flatten() {
+        let _ = sys::channel_bind(ch, dcp.event, CHANNEL_BIT);
+    }
+    // With the mailbox interrupt the loop sleeps until something arrives (bounded, in case a wakeup is missed);
+    // polling, it looks every 10 ms as before.
+    let idle_ns: u64 = if dcp.irq.is_some() { 50_000_000 } else { 10_000_000 };
     let mut stopping = false;
     loop {
         out.pump(dcp)?;
+        let mut served = false;
         // Asked to stop: hand over once nothing of ours is in flight. Requests wait in their channels meanwhile.
         stopping |= service.stop_requested();
         if stopping && out.display.idle() && dcp.iomfb.is_empty() {
@@ -384,29 +446,30 @@ fn serve_forever(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, service: &Servi
             return hand_over(dcp, out, service);
         }
         if let Some(ch) = power.filter(|_| !stopping) {
-            serve_power(dcp, out, ch);
+            served |= serve_power(dcp, out, ch);
         }
         if let Some(ch) = settings.filter(|_| !stopping) {
-            serve_settings(dcp, out, ch);
+            served |= serve_settings(dcp, out, ch);
         }
         if stopping {
-            pause();
+            dcp.idle(sys::clock().saturating_add(1_000_000));
             continue;
         }
         if let Some(ch) = view {
-            if !serve_view(out, ch) {
+            if !serve_view(out, ch, &mut served) {
                 let _ = sys::close(ch);
                 view = None;
             }
         }
-        match channel {
-            Some(ch) => {
-                if !serve(dcp, b, out, ch)? {
-                    let _ = sys::close(ch);
-                    channel = None;
-                }
+        if let Some(ch) = channel {
+            if !serve(dcp, b, out, ch, &mut served)? {
+                let _ = sys::close(ch);
+                channel = None;
             }
-            None => dross_rt::thread::sleep(Duration::from_millis(10)),
+        }
+        // A channel may hold more than the one request a pass reads: look again at once.
+        if !served {
+            dcp.idle(sys::clock().saturating_add(idle_ns));
         }
     }
 }
@@ -583,11 +646,12 @@ impl Output {
 /// Answer a pending request on the read-only view channel, if any, without
 /// waiting: the shown surface, read-only, or ENODEV while no
 /// compositor holds it. False once the viewer has gone.
-fn serve_view(out: &Output, ch: Handle) -> bool {
+fn serve_view(out: &Output, ch: Handle, served: &mut bool) -> bool {
     let mut bytes = [0u8; 16];
     let mut handles = [Handle(0); 4];
     let n = match sys::channel_read(ch, &mut bytes, &mut handles, sys::after_ms(0)) {
         Ok((n, nh)) => {
+            *served = true;
             for &h in &handles[..nh] {
                 let _ = sys::close(h);
             }
@@ -630,19 +694,20 @@ fn serve_view(out: &Output, ch: Handle) -> bool {
     true
 }
 
-/// Answer one request on the window server's scanout channel, waiting at most
-/// 10 ms for it. False once the client has gone and the display is restored.
-fn serve(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, ch: Handle) -> Result<bool> {
+/// Answer one pending request on the window server's scanout channel, without waiting: the loop sleeps until one
+/// arrives. False once the client has gone and the display is restored.
+fn serve(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, ch: Handle, served: &mut bool) -> Result<bool> {
     let mut bytes = [0u8; 16];
     let mut handles = [Handle(0); 4];
-    let request = match sys::channel_read(ch, &mut bytes, &mut handles, sys::after_ms(10)) {
+    let request = match sys::channel_read(ch, &mut bytes, &mut handles, sys::after_ms(0)) {
         Ok((n, nh)) => {
+            *served = true;
             for &h in &handles[..nh] {
                 let _ = sys::close(h);
             }
             scanout::decode(&bytes[..n])
         }
-        Err(dross_rt::Error::TimedOut) => return Ok(true),
+        Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => return Ok(true),
         Err(_) => {
             // The window server is gone. Never leave the screen on a surface nobody draws.
             if out.session.held() {

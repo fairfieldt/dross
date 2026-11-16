@@ -29,6 +29,15 @@ class Capacities(unittest.TestCase):
         self.assertEqual(checker.check(conf), [])
         self.assertTrue(checker.check(conf + 'reboot a\n'))
 
+    def test_broker_rule_kinds_are_inits(self):
+        # init refuses a broker line with a kind it doesn't map, and then no service registers: the phone's
+        # vibration/control rule did that from 6d33a07f6 until init learned the kind (results/phone-kernel-drivers/
+        # usb-fallback-20261115).
+        self.assertEqual(checker.check('broker @a=view/a %rules/a=location/control:location,files:files\n'), [])
+        errors = ' '.join(checker.check('broker @a=view/a %rules/a=thing/control:thing\n'))
+        self.assertIn("init knows no kind 'thing'", errors)
+        self.assertIn('location', errors)
+
     def test_broker_seed_limits(self):
         lim = checker.limits()
         many = ','.join(f's{i}:power' for i in range(lim['MAX_VIEW_NAMES'] + 1))
@@ -153,6 +162,29 @@ class Capacities(unittest.TestCase):
     def test_channel_sender_count(self):
         self.assertTrue(checker.check(f'channel c {checker.limits()["CHANNEL_SENDERS"] + 1}\n'))
 
+
+
+class Unsupervised(unittest.TestCase):
+    """ARCHITECTURE.md §2.3: a graph's drivers and system services are `service` lines; a warning until Phase 7."""
+    def test_a_native_driver_is_named_with_its_group(self):
+        data = {'base': {'drivers': ['native usbd @x=y', 'service apple-smc @a=b']},
+                'features': {'wifi': {'drivers': ['native deck-wifi'], 'services': ['start ethd']}}}
+        warnings = checker.unsupervised(data, 'x.toml')
+        self.assertEqual(len(warnings), 3)
+        self.assertIn('x.toml [base.drivers]: native usbd', warnings[0])
+        self.assertIn('[features.wifi.drivers]: native deck-wifi', warnings[1])
+        self.assertIn('[features.wifi.services]: start ethd', warnings[2])
+
+    def test_session_roots_checks_and_other_groups_are_exempt(self):
+        data = {'base': {'drivers': ['native pcid', 'native serviced', 'check /bin/busybox 0 true',
+                                     'native-check x 0', 'native wifi-control-check @v=view'],
+                         'late': ['native oscar-session'], 'channels': ['channel a']}}
+        self.assertEqual(checker.unsupervised(data, 'x.toml'), [])
+
+    def test_every_platform_graph_parses(self):
+        # Warnings only: the count shrinks as Phases 2-6 convert drivers; it must never fail an image.
+        warnings = checker.graph_warnings()
+        self.assertTrue(all('should be a `service` line' in w for w in warnings))
 
 if __name__ == '__main__':
     unittest.main()

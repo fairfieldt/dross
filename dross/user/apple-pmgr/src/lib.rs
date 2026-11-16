@@ -4,6 +4,7 @@
 pub use bootinfo::apple_pmgr::{Domain, NODES};
 pub mod client;
 pub mod engine;
+pub mod gate;
 pub mod service;
 pub mod wire;
 

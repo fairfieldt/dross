@@ -82,6 +82,14 @@ pub fn cpu_idle_exit() {
     #[cfg(target_arch = "aarch64")]
     crate::board::cpufreq::idle_exit();
 }
+/// The CPUs that do less work per clock (and use less energy for it), where light threads belong; zero where all CPUs
+/// are alike or the platform doesn't know.
+pub fn cpu_little_mask() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::cpufreq::little_mask();
+    #[cfg(not(target_arch = "aarch64"))]
+    0
+}
 /// From the scheduler's timer interrupt, for platform CPU performance states.
 pub fn cpu_tick() {
     #[cfg(target_arch = "aarch64")]

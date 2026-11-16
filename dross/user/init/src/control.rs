@@ -105,6 +105,11 @@ fn connection(channel: Handle, pid: u32, system: Handle) {
             for record in list() { reply(&record); }
             reply(&Record::done(0));
         }
+        Op::Threads => {
+            println!("initctl: blocked threads requested by pid {pid}");
+            let status = if sys::system_threads(system).is_ok() { 0 } else { STATUS_FAILED };
+            reply(&Record::done(status));
+        }
         Op::Reset => {
             println!("initctl: {} requested by pid {pid}", if request.power_off { "power-off" } else { "reset" });
             reply(&Record::done(0));
@@ -320,7 +325,8 @@ fn reset(system: Handle, power_off: bool) -> ! {
     if !power_off {
         let _ = sys::raw(dross_abi::sys::SYSTEM_RESET, [system.0 as u64, 0, 0, 0, 0, 0]);
         println!("initctl: the kernel did not reset; its exit follows");
+        sys::system_exit(system, 0)
     }
-    sys::system_exit(system, 0)
+    sys::system_power_off(system)
 }
 

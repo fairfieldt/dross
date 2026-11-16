@@ -17,7 +17,7 @@ def desktop_lines(module, **options):
     fields = dict(profile='deck', address=ipaddress.IPv4Interface('192.168.0.206/24'), gateway=ipaddress.IPv4Address('192.168.0.1'),
                   display_core=False, wifi_credentials=None, sd_data=False, source_sha='a' * 40, check=False, bench=False,
                   s3_cycles=None, webb3=module.WEBB3_SERVER, webb3_at=None, proxy=None, data=True, trashcan=None,
-                  trashcan_in_place=False, full_check=False)
+                  trashcan_in_place=False)
     fields.update(options)
     with patch.object(module, 'native_gpu_grants', return_value='@acpi-vfct=vfct'):
         return module.desktop_conf(types.SimpleNamespace(**fields))
@@ -30,7 +30,7 @@ def launcher(module, **options):
 class SixBuilderTests(unittest.TestCase):
     def test_fsd_and_the_launcher_name_one_place(self):
         lines = desktop_lines(desktop, six=True)
-        fsd = next(line for line in lines if line.startswith('native fsd'))
+        fsd = next(line for line in lines if line.startswith(('native fsd', 'service fsd')))
         self.assertIn('channel services', lines)
         self.assertIn('@root=service', fsd.split())
         self.assertIn('%files-root=/home', fsd.split())
@@ -63,8 +63,11 @@ class SixBuilderTests(unittest.TestCase):
         packed = desktop.desktop_graph.unpack(desktop.desktop_graph.launcher_packs('deck', programs)['launcher-programs.pack'])
         # Every program but the desktop parts init runs as services (the tray, settingsd): those aren't in the pack.
         deck = desktop.app_catalog.platform('deck')
-        self.assertEqual(set(packed), deck.programs - {e.program for e in deck.entries if not e.listed})
-        self.assertIn('grant/oscar-webb3/ca', line)
+        # The launcher starts its own parts (the file chooser) from the pack, so those are in it though unlisted.
+        started = {f'oscar-{part}' for part in desktop.app_catalog.LAUNCHER_PARTS}
+        self.assertEqual(set(packed), deck.programs - {e.program for e in deck.entries if not e.listed and e.program not in started})
+        # webb3's CA roots come from the resource service, not a grant.
+        self.assertNotIn('grant/oscar-webb3/ca', line)
         self.assertNotIn('grant/oscar-six/files', line)
 
     def test_links_reach_the_disk_and_replace_nothing(self):

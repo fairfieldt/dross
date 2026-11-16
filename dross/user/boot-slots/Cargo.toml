@@ -20,6 +20,13 @@ required-features = ["native"]
 test = false
 bench = false
 
+[[bin]]
+name = "boot-slots"
+path = "src/bin/boot-slots.rs"
+required-features = ["native"]
+test = false
+bench = false
+
 [features]
 # The host tool for tests: a disk image file as the block device.
 host = []

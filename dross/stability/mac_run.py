@@ -62,6 +62,11 @@ class Backend:
         if r.returncode: raise RuntimeError(action+' failed; see stderr')
         return json.loads(r.stdout)
 
+    def power_cycle(self):
+        # indite powers on when AC returns (AFTERG3_EN cleared at boot); enlight's plug is computer1*.
+        names = {'indite': ('Quadra Power Off', 'Quadra Power On'), 'enlight': ('computer1poweroff', 'computer1poweron')}
+        return deck_run.plug_cycle(*names[self.target], 12, self.out)
+
     def reboot(self):
         command = shlex.join(['sudo','-n','reboot'])
         try:

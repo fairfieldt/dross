@@ -1,0 +1,27 @@
+[package]
+name = "oscar-file-chooser"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "The system file picker: an app asks the launcher for one file, and this shows the user's files to choose it"
+
+[features]
+# The client, for native apps with `picker` reach.
+client = ["dep:dross-rt"]
+# The chooser's window, which the launcher starts.
+native = ["client", "dross-rt/runtime", "dep:oscar-ui", "dep:oscar-intl", "dep:oscar-text", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native"]
+
+[dependencies]
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+oscar-ui = { path = "../ui", optional = true }
+oscar-intl = { path = "../intl", optional = true }
+oscar-text = { path = "../text", optional = true }
+oscar-ui-native = { path = "../ui-native", optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+
+[[bin]]
+name = "oscar-file-chooser"
+path = "src/bin/oscar-file-chooser.rs"
+required-features = ["native"]
+test = false
+bench = false

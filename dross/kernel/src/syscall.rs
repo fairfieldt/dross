@@ -804,8 +804,13 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let notification=get_obj!(t,a[2] as u32,Notification,rights::SIGNAL)?;
             drop(t);
             if !crate::irq::WIRED { return Err(Error::NotSupported); }
-            resource.check(Kind::Irq,a[1],1)?;
-            let irq=Interrupt::bind(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?,notification,a[3])?;
+            resource.check(crate::irq::WIRED_KIND,a[1],1)?;
+            let (source,cpu)=(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?);
+            // x86: a[5] says how the line signals (irq.rs FLAG_*); elsewhere it must be zero.
+            #[cfg(target_arch="x86_64")]
+            let irq=Interrupt::bind(source,cpu,notification,a[3],a[5])?;
+            #[cfg(not(target_arch="x86_64"))]
+            let irq={ if a[5]!=0 { return Err(Error::InvalidArgs); } Interrupt::bind(source,cpu,notification,a[3])? };
             insert(&mut incoming,Object::Interrupt(Arc::new(irq)))
         }
         sys::IRQ_ACK => {
@@ -1707,6 +1712,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 .map_err(wait_err)?;
             Ok(code as u64)
         }
+        sys::SYSTEM_THREADS => {
+            let resource = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::READ)?;
+            resource.check(Kind::System, 0, 1)?;
+            crate::sched::dump_blocked();
+            Ok(0)
+        }
         sys::SYSTEM_MEMORY_INFO => {
             let resource = get_obj!(
                 p.handles.lock(),
@@ -2427,12 +2438,13 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::SYSTEM_EXIT => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::System, 0, 1)?;
-            if a[2] > 1 {
+            // a[2]: 0 ends the run (a test machine returns to its boot loader), 1 only finishes the disks, 2 powers off.
+            if a[2] > 2 {
                 return Err(Error::InvalidArgs);
             }
             #[cfg(feature = "apple-restart-qualification")]
             {
-                if a[2] == 1 {
+                if a[2] != 0 {
                     return Err(Error::NotSupported);
                 }
                 crate::power::off(a[1] == 0);
@@ -2446,6 +2458,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     crate::supervisor::unmount();
                     crate::log_ring::flush();
                     return Ok(0);
+                }
+                if a[2] == 2 {
+                    println!("system: power off requested by {}", p.name);
+                    crate::supervisor::unmount();
+                    crate::log_ring::flush();
+                    crate::power::soft_off();
                 }
                 println!("system: exit requested by {} with code {}", p.name, a[1]);
                 crate::supervisor::unmount();

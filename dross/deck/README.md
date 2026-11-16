@@ -3,8 +3,8 @@
 ## Current build and acceptance scope
 
 Use the [full image builder](#build-the-desktop-image) from a clean source pin.
-The full builder uses OSCR3, a trusted system keyboard/mobile shell and
-separate classic/wgpu Quake entries. All services, shim, clients and catalog must
+The full builder uses OSCR3, a trusted system keyboard/mobile shell and the
+catalog's apps, Quake among them. All services, shim, clients and catalog must
 match. See [current boundaries](../STATUS.md); earlier physical checks below do
 not establish current full-app, physical touch or cursor acceptance.
 
@@ -542,18 +542,19 @@ does not write USB, change boot entries or boot a machine.
 
 The full image runs the offscreen checks, starts the watchdog feeder and opens
 BusyBox in the landscape desktop. Super-Space opens the exact hardware catalog:
-Scrawl, Notepad, Six, Terminal, Oscar, webb3, Python, Every Control, Doom,
-Quake (classic) and Quake wgpu. The wgpu graphics helper uses Vulkan bus04.
-Windowd and each graphics helper receive separate native gpud connections. The
+Scrawl, Notepad, Six, Terminal, Oscar, webb3, Python, Every Control, Doom and
+Quake. Quake is a native program on the RADV driver module, on Vulkan bus04.
+Windowd and each GPU program receive separate native gpud connections. The
 trusted keyboard is packaged with OSCR3/mobile
 wiring; QEMU touch tests do not establish physical touch usability. Every program
 comes from this build. Fonts, spelling data, the Webb3 CA
-and Freedoom are in the boot runtime; private Quake data stays on `/data`.
+and Freedoom are in the boot runtime; private Quake data stays in the user's
+`Quake/` folder on `/data`.
 
 Build from a clean checkout or a verified source archive. `--source-sha` names
 that source; boot prints it and the app hashes. `--quake-data` must contain
 `id1/pak0.pak`. The builder prepares `target/deck-desktop/data-root`, with
-`home/`, editable `src/` and `quake/`. `--source-tree` can choose another project.
+`home/` (Quake's data in `home/Quake/id1/`) and editable `src/`. `--source-tree` can choose another project.
 `--six` additionally fetches and prepares the pinned compiler, Git and language
 tools under `tools/`, with links from the boot root. Six is present with or
 without those tools. Tool wrappers put compiler temporary files and Cargo/cache
@@ -745,9 +746,32 @@ an explicit override. Native DNS and real enrollment are separate gates.
 Stock pinned Tailscale and `/etc/tailscale.sh` are staged but not started;
 manual startup uses persistent `/data/var/lib/tailscale`. No auth key is packed.
 
-`--check` retains the small bounded presentation/restore fixture and reboot;
-it does not build the full apps or need source/game inputs. SSH listens on the
+`--check` runs the bounded presentation/restore fixture, then Quake's timedemo, then
+reboots. It does not build the full apps or need source inputs, but it needs
+`--quake-data DIR` with `id1/pak0.pak` (not with `--s3-cycles`). SSH listens on the
 supplied IPv4 address, port 22. `logdump` drains the current kernel log.
+
+The Quake check is the Deck's GPU game test: native `oscar-quake` on the RADV
+driver module, through the image's own session and launcher, with its Quake
+folder a read-only RAM copy (`ram-assets`, as in the Mac Pro benchmark). Quake
+runs `timedemo demo1` and quits by itself; `quake-check.sh` then judges it from
+Quake's own log lines and fails the boot's checks unless it finds the timedemo
+result (`969 frames ... fps`), frames shown with every one copied on the GPU
+(`gpu_copied` above 0, `cpu_copied` 0, summed over the `oscar-quake: timing`
+lines) and `oscar-quake: quit`. A pass logs `quake check: PASS` before init's
+`all checks passed`. Build and run it under the Deck's lease:
+
+```sh
+cargo xtask image deck --out RESULTS/deck-check --source SHA -- \
+  --firmware FIRMWARE_DIR --host-key HOST_KEY --authorized-key CLIENT_PUBLIC_KEY \
+  --address 192.168.0.206/24 --gateway 192.168.0.1 --check --quake-data QUAKE_DIR
+echo '{"required": ["quake check: PASS", "all checks passed"]}' > RESULTS/deck-check-options.json
+python3 dross/stability/run_manifest.py prepare --target deck --source SHA \
+  --profile deck-boot --seconds 300 --artifact HOST:RESULTS/deck-check/DROSS.EFI \
+  --options RESULTS/deck-check-options.json --out RESULTS/deck-check-run.json
+python3 dross/stability/run_prepared.py --manifest RESULTS/deck-check-run.json \
+  --out RESULTS/deck-check-run-1
+```
 
 RTL8822CE (`10ec:c822`, `03:00.0`) has a native driver in `driver/wifi` using
 unchanged Linux chip/RF code. Boot72 accepted WPA2/CCMP and exact 8 MiB SSH
