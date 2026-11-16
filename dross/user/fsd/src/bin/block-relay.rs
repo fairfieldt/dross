@@ -149,21 +149,25 @@ fn main(handle: Handle) -> i32 {
     // handed its own window over, the window of the provider behind, then its own.
     let handoff = run.handoff();
     let mut reader = handoff.as_ref().map(Reader::new);
-    let (kept_up, kept_own) = match reader.as_mut() {
+    // Bit 0: the last run left its own window; bit 1: its client held that window (block::Server::handoff_state).
+    let (kept_up, kept_own, held) = match reader.as_mut() {
         Some(reader) => {
-            let own = reader.u64() == Some(1);
+            let flags = reader.u64().unwrap_or(0);
             let up = reader.handle();
-            (up, if own { reader.handle() } else { None })
+            (up, if flags & 1 != 0 { reader.handle() } else { None }, flags & 2 != 0)
         }
-        None => (None, None),
+        None => (None, None, false),
     };
     let Some((mut up, up_memory)) = upstream(up, kept_up) else {
         println!("block-relay: the provider behind gave no window");
         return 1;
     };
     let left = kept_own.filter(|_| handover);
+    // A window taken over is served at once only if the client held it: one the last run never sent it (that run
+    // started after a crash and was stopped before the client's INFO) would serve a queued write from memory the client
+    // never wrote.
     let (memory, informed) = match left {
-        Some(memory) => (memory, true),
+        Some(memory) => (memory, held),
         None => match sys::mem_create(WINDOW, 0) {
             Ok(memory) => (memory, false),
             Err(error) => {
@@ -229,7 +233,8 @@ fn main(handle: Handle) -> i32 {
                 informed = true;
                 continue;
             }
-            (1, Some(4)) => {
+            // GENERATION's number means the window the client holds: ESTALE before its INFO, as block::Server.
+            (1, Some(4)) if informed => {
                 let mut reply = [0u8; 16];
                 reply[8..].copy_from_slice(&generation.to_le_bytes());
                 let _ = sys::channel_write(client, &reply, &[]);
@@ -267,7 +272,7 @@ fn main(handle: Handle) -> i32 {
     println!("block-relay: run {} stopping: served {served}, refused {refused}", run.start());
     // Moved, not copied: the provider behind sent its window without the right to duplicate it.
     let mut writer = Writer::default();
-    writer.u64(handover as u64).handle(up_memory);
+    writer.u64(handover as u64 | ((handover && informed) as u64) << 1).handle(up_memory);
     if handover {
         writer.handle(memory);
     }

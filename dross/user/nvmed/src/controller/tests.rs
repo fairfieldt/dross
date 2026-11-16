@@ -597,7 +597,7 @@ fn request(operation: u8, lba: u64, count: u32) -> Vec<u8> {
 
 /// A block server over the controller's own window, as nvmed's is, for run `run`.
 fn server(controller: &Controller<Fake>, run: u64) -> Server {
-    Server::of_run(Window { memory: Handle(0), bytes: window(controller, WINDOW) }, run, false)
+    Server::of_run(Window { memory: Handle(0), bytes: window(controller, WINDOW) }, run)
 }
 
 /// One request through the server: its status, and INFO's block size and count.
@@ -651,9 +651,13 @@ fn generation_is_the_runs_and_reset_sends_the_window_again() {
     };
     let mut first = server(&controller, 1);
     let mut second = server(&controller, 2);
+    // GENERATION's number means the window the client holds: none before its INFO.
+    let before = first.answer(&mut view.on(&mut controller), &[protocol::GENERATION]);
+    assert_eq!(i64::from_le_bytes(before.bytes()[..8].try_into().unwrap()), protocol::ESTALE);
+    assert!(first.answer(&mut view.on(&mut controller), &[0]).window());
+    assert!(second.answer(&mut view.on(&mut controller), &[0]).window());
     assert_eq!(generation(&mut first, &mut controller, &mut view), 1 << 32 | 1);
     assert_eq!(generation(&mut second, &mut controller, &mut view), 2 << 32 | 1, "a restarted nvmed is a new provider");
-    assert!(first.answer(&mut view.on(&mut controller), &[0]).window());
     assert!(!first.answer(&mut view.on(&mut controller), &[0]).window());
     let answer = first.answer(&mut view.on(&mut controller), &protocol::reset_request(9));
     assert!(protocol::is_reset_reply(answer.bytes(), 9));
@@ -689,8 +693,10 @@ fn a_client_with_its_own_window_has_its_blocks_copied() {
     let mut controller = running();
     let own: &'static mut [u8] = vec![0u8; WINDOW].leak();
     let ours = own.as_mut_ptr();
-    let mut server = Server::of_run(Window { memory: Handle(0), bytes: own }, 1, true);
+    let mut server = Server::of_run(Window { memory: Handle(0), bytes: own }, 1);
     let mut view = View { writable: true, range: None, last_error: None, slow: None };
+    // The client takes its window, as fsd does first.
+    let _ = server.answer(&mut view.on(&mut controller), &[dross_rt::protocol::block::INFO]);
     // SAFETY: the leaked window, which the server touches only during `answer`.
     let own = unsafe { core::slice::from_raw_parts_mut(ours, WINDOW) };
     own[..2 * BLOCK].fill(0xa5);
@@ -859,10 +865,13 @@ fn two_clients_of_one_controller_never_see_each_others_bytes() {
         leak(WINDOW)
     };
     let first_at = first.as_mut_ptr();
-    let mut one = Server::of_run(Window { memory: dross_rt::Handle(0), bytes: first }, 1, true);
-    let mut two = Server::of_run(Window { memory: dross_rt::Handle(0), bytes: leak(WINDOW) }, 1, true);
-    let (mut view_one, mut view_two) = (View { writable: true, range: None, last_error: None },
-                                         View { writable: true, range: None, last_error: None });
+    let mut one = Server::of_run(Window { memory: dross_rt::Handle(0), bytes: first }, 1);
+    let mut two = Server::of_run(Window { memory: dross_rt::Handle(0), bytes: leak(WINDOW) }, 1);
+    let (mut view_one, mut view_two) = (View { writable: true, range: None, last_error: None, slow: None },
+                                         View { writable: true, range: None, last_error: None, slow: None });
+    // Each client takes its window, as fsd does first.
+    let _ = one.answer(&mut view_one.on(&mut controller), &[dross_rt::protocol::block::INFO]);
+    let _ = two.answer(&mut view_two.on(&mut controller), &[dross_rt::protocol::block::INFO]);
     let first_window = |len: usize| -> &'static [u8] { unsafe { core::slice::from_raw_parts(first_at, len) } };
     // Client 1's read is answered; before it copies the data out, client 2's read is answered.
     let _ = one.answer(&mut view_one.on(&mut controller), &request(1, 10));

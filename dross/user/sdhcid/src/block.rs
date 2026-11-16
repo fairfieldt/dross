@@ -70,7 +70,7 @@ mod tests {
         let mut r = vec![op]; r.extend_from_slice(&lba.to_le_bytes()); r.extend_from_slice(&count.to_le_bytes()); r
     }
     fn server(run: u64) -> Server {
-        Server::of_run(Window { memory: Handle(0), bytes: vec![0; WINDOW].leak() }, run, false)
+        Server::of_run(Window { memory: Handle(0), bytes: vec![0; WINDOW].leak() }, run)
     }
     fn status(server: &mut Server, d: &mut Mock, view: View, req: &[u8]) -> i64 {
         i64::from_le_bytes(server.answer(&mut Viewed { device: d, view }, req).bytes()[..8].try_into().unwrap())
@@ -101,7 +101,9 @@ mod tests {
         let view = View::new(1000, None).unwrap();
         for (fail, code) in [(Error::ReadOnly, -30), (Error::Io, -5), (Error::Bounds, -22)] {
             let mut d = Mock { fail: Some(fail), ..Mock::default() };
-            let mut server = Server::of_run(Window { memory: Handle(0), bytes: vec![0; WINDOW].leak() }, 1, true);
+            let mut server = Server::of_run(Window { memory: Handle(0), bytes: vec![0; WINDOW].leak() }, 1);
+            // The client takes its window, as fsd does first.
+            let _ = status(&mut server, &mut Mock::default(), view, &[protocol::INFO]);
             assert_eq!(status(&mut server, &mut d, view, &rw(2, 0, 1)), code);
         }
         let mut server = server(1);
@@ -120,9 +122,12 @@ mod tests {
             u64::from_le_bytes(answer.bytes()[8..16].try_into().unwrap())
         };
         let (mut first, mut second) = (server(1), server(2));
+        // GENERATION's number means the window the client holds: none before its INFO.
+        assert_eq!(status(&mut first, &mut d, view, &[protocol::GENERATION]), protocol::ESTALE);
+        assert!(first.answer(&mut Viewed { device: &mut d, view }, &[protocol::INFO]).window());
+        assert!(second.answer(&mut Viewed { device: &mut d, view }, &[protocol::INFO]).window());
         assert_eq!(generation(&mut first, &mut d), 1 << 32 | 1);
         assert_eq!(generation(&mut second, &mut d), 2 << 32 | 1);
-        assert!(first.answer(&mut Viewed { device: &mut d, view }, &[protocol::INFO]).window());
         let answer = first.answer(&mut Viewed { device: &mut d, view }, &protocol::reset_request(3));
         assert!(protocol::is_reset_reply(answer.bytes(), 3));
         assert_eq!(status(&mut first, &mut d, view, &rw(1, 0, 1)), protocol::ESTALE);
