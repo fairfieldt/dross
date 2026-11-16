@@ -106,6 +106,9 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
             return Err(EISDIR);
         }
         vfs::check(p, &node, 5)?;
+        // A mount point whose server has never answered: EAGAIN at once, as its listing would be (a reader such as
+        // busybox's ls takes a failed readdir for the end of the directory, and would show it empty).
+        node.mount_answered()?;
         return Ok(File::new(
             Kind::Dir(String::from(resolved.trim_start_matches('/'))),
             flags & !0x80000,

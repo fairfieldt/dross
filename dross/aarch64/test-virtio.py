@@ -125,7 +125,8 @@ def formatted(work, accel):
     fsd = f'native fsd @disk=block @root=service @fsready=ready %uuid={uuid}'
     boots = [
         ('format', ' %writable=1 %format=1', ['mkdir /disk/formatted', 'cp /etc/os-release /disk/formatted/os-release']),
-        ('read-only', '', ['test -f /disk/formatted/os-release', 'cmp /etc/os-release /disk/formatted/os-release']),
+        # With the read-only walk: a disk fsd formatted and wrote must check clean.
+        ('read-only', ' %check=1', ['test -f /disk/formatted/os-release', 'cmp /etc/os-release /disk/formatted/os-release']),
         ('format-again', ' %writable=1 %format=1', ['cmp /etc/os-release /disk/formatted/os-release']),
     ]
     for phase, options, commands in boots:
@@ -138,6 +139,8 @@ def formatted(work, accel):
             guest.close()
         shutil.copy(guest.log, work / f'{phase}.log')
         clean(image, f'format {phase}')
+        if phase == 'read-only' and b'check: clean' not in guest.output:
+            raise RuntimeError(f'read-only: fsd\'s check of the disk it formatted is not clean; see {work / (phase + ".log")}')
         made = b'format: new ext4 filesystem' in guest.output
         if made != (phase == 'format'):
             raise RuntimeError(f'{phase}: format ran {made}; see {work / (phase + ".log")}')
@@ -171,6 +174,10 @@ def relabelled(work, accel):
          b'replacing the one %replace named'),
         ('replace-again', f' %writable=1 %format=1 %uuid={new} %replace={old}', ['test ! -e /disk/old'],
          b'nothing to format'),
+        # A repair: the same UUID made again on purpose, %replace naming it. The files written before are gone.
+        ('remake-write', f' %writable=1 %uuid={new}', ['mkdir /disk/before'], b'ext4 ready'),
+        ('remake', f' %writable=1 %format=1 %uuid={new} %replace={new}', ['test ! -e /disk/before'],
+         b'replacing the one %replace named'),
     ]
     for phase, options, commands, expected in boots:
         before = hashlib.sha256(image.read_bytes()).hexdigest()
@@ -195,6 +202,91 @@ def relabelled(work, accel):
     if result.returncode != 0 or f'Filesystem UUID:          {new}' not in header or 'Filesystem volume name:   DROSSDATA' not in header:
         raise RuntimeError('relabel: e2fsck, label or UUID\n' + result.stdout + header)
     print('ok relabel: the new filesystem is clean, DROSSDATA, with its own UUID', flush=True)
+
+
+def disk_check(work, accel):
+    """fsd's %check=1 on the disks the other tests make: a clean one passes (the disk fsd formats and writes, and one
+    mkroot.py made, with its files), and one with a block freed under a file and a link count changed is caught, in
+    the guest, before the mount."""
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    start = 'channel disk\n' + DISK_READY + 'mount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    image = disk(work)
+    def boot(name, expect):
+        guest = Guest(work, start + served('native fsd @disk=block @root=service %check=1') + 'reboot\n',
+                      disk=image, accel=accel)
+        try:
+            guest.finish(180)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{name}.log')
+        lines = [l for l in guest.output.decode(errors='replace').splitlines() if 'check:' in l]
+        if not any(expect in l for l in lines):
+            raise RuntimeError(f'{name}: no {expect!r} in ' + repr(lines[:6]))
+        print(f'ok disk-check {name}: ' + lines[0].split('check: ', 1)[1], flush=True)
+        return lines
+    boot('clean', 'check: clean')
+    big = next(f for f in (work / 'disk-root/test').iterdir() if f.is_file() and f.stat().st_size > 65536).name
+    out = subprocess.run([str(sbin / 'debugfs'), '-R', f'bmap /test/{big} 0', str(image)], capture_output=True, text=True)
+    subprocess.run([str(sbin / 'debugfs'), '-w', '-R', f'freeb {out.stdout.strip()}', str(image)], check=True, capture_output=True)
+    subprocess.run([str(sbin / 'debugfs'), '-w', '-R', 'sif /test links_count 7', str(image)], check=True, capture_output=True)
+    lines = boot('damaged', 'check: PROBLEMS')
+    for wanted in ('in use but marked free', '7 links'):
+        if not any(wanted in l for l in lines):
+            raise RuntimeError(f'damaged: no {wanted!r} in ' + repr(lines))
+    print('ok disk-check: the damage was caught in the guest', flush=True)
+
+
+def lwext4_check(work, accel):
+    """fsd's %check=1 on folders lwext4 wrote: a script makes, deletes, renames and links many files and nested folders
+    through fsd (as Tailscale's state and the Wi-Fi store are written on /system), then the next boot checks the disk
+    before mounting, and the host's e2fsck checks it too. They must agree."""
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    root = work / 'disk-root'
+    (root / 'test').mkdir(parents=True)
+    (root / 'test/churn.sh').write_text('''set -e
+mkdir -p /disk/t
+cd /disk/t
+i=0
+while [ $i -lt 80 ]; do
+  mkdir -p d$i/x/y
+  echo $i > d$i/x/y/f
+  echo $i > f$i
+  i=$((i+1))
+done
+i=0
+while [ $i -lt 80 ]; do
+  if [ $((i % 3)) = 0 ]; then rm -r d$i; fi
+  if [ $((i % 4)) = 0 ]; then mv f$i g$i; fi
+  if [ $((i % 5)) = 0 ] && [ -e g$i ]; then ln g$i h$i; fi
+  if [ $((i % 7)) = 0 ] && [ -e d$i ]; then mv d$i e$i; fi
+  i=$((i+1))
+done
+dd if=/dev/urandom of=big bs=65536 count=64 2>/dev/null
+rm f1 f2
+sync
+echo churn: done
+''')
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(root)], check=True,
+                   stdout=subprocess.DEVNULL)
+    start = 'channel disk\n' + DISK_READY + 'mount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    for name, options, tail in [('write', ' %writable=1', 'check /bin/busybox 0 sh /disk/test/churn.sh\n'),
+                                ('check', ' %check=1', '')]:
+        guest = Guest(work, start + served('native fsd @disk=block @root=service' + options) + tail + 'reboot\n',
+                      disk=image, accel=accel)
+        try:
+            guest.finish(240)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{name}.log')
+    lines = [l for l in guest.output.decode(errors='replace').splitlines() if 'check:' in l]
+    fsck = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(image)], capture_output=True, text=True)
+    print('lwext4-check: e2fsck ' + ('clean' if fsck.returncode == 0 else 'NOT clean') + '; ' + '; '.join(lines[:6]), flush=True)
+    if fsck.returncode != 0:
+        raise RuntimeError('e2fsck: ' + fsck.stdout[-2000:])
+    if not any('check: clean' in l for l in lines):
+        raise RuntimeError('fsd\'s check disagrees with e2fsck: ' + repr(lines[:12]))
+    print('ok lwext4-check: folders lwext4 wrote check clean, as e2fsck finds them', flush=True)
 
 
 def network(work, accel):
@@ -2293,7 +2385,7 @@ def main():
                 work = args.keep / name
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
-            {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
+            {'block': block, 'format': formatted, 'disk-check': disk_check, 'lwext4-check': lwext4_check, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
              'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
              'seat-restart': seat_restart}[name](work, args.accel)

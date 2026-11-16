@@ -1232,22 +1232,28 @@ impl Desktop<'_> {
         let mut owners: Vec<OwnedHandle> = Vec::new();
         let mut boot = Builder::default().value("child-name", "oscar-browser-window")
             .value("run-ms", if fixture { "45000" } else { "0" })
-            .value("boot-epoch", b.value("boot-epoch").ok_or(Error::InvalidArgs)?);
+            .value("boot-epoch", b.value("boot-epoch").ok_or_else(|| {
+                println!("launcher: browser: no boot-epoch to give it");
+                Error::InvalidArgs
+            })?);
         // Each from the resource service, or, from an image before it, the launcher's own grant of it.
         for (role, length, digest, resource) in [
             ("asset/tls-roots", "asset-bytes/tls-roots", "asset-sha256/tls-roots", oscar_resources::CA_ROOTS),
             ("font/noto-sans", "font-bytes/noto-sans", "font-sha256/noto-sans", "fonts/NotoSans-Regular.ttf"),
             ("font/noto-sans-bold", "font-bytes/noto-sans-bold", "font-sha256/noto-sans-bold", "fonts/NotoSans-Bold.ttf"),
         ] {
-            if b.handles.iter().filter(|(n,_)| n==role).count()>1 ||
-                b.values.iter().filter(|(n,_)| n==length).count()!=1 ||
-                b.values.iter().filter(|(n,_)| n==digest).count()!=1 {
+            let handles = b.handles.iter().filter(|(n,_)| n==role).count();
+            let lengths = b.values.iter().filter(|(n,_)| n==length).count();
+            let digests = b.values.iter().filter(|(n,_)| n==digest).count();
+            if handles > 1 || lengths != 1 || digests != 1 {
+                println!("launcher: browser {role}: {handles} grants, {lengths} {length}, {digests} {digest}; one each needed");
                 return Err(Error::InvalidArgs);
             }
             let bytes = b.value(length).ok_or(Error::InvalidArgs)?;
             let hash = b.value(digest).ok_or(Error::InvalidArgs)?;
             if bytes.parse::<u64>().ok().is_none_or(|n| n == 0 || n > 1<<20) ||
                 hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+                println!("launcher: browser {role}: {length}={bytes} {digest}={hash} aren't a length and a SHA-256");
                 return Err(Error::InvalidArgs);
             }
             let fetched = match b.handle(role) {
@@ -1255,27 +1261,30 @@ impl Desktop<'_> {
                 None => Some(self.resource(resource).ok_or(Error::NotFound)?),
             };
             let memory = fetched.as_ref().map_or_else(|| b.handle(role).ok_or(Error::NotFound), |m| Ok(m.as_handle().as_raw()))?;
-            if sys::mem_size(memory)? < bytes.parse::<u64>().unwrap().next_multiple_of(4096) {
+            // Each step says what failed, as a browser that doesn't start says only the error.
+            let failed = |what: &'static str| move |error: Error| { println!("launcher: browser {role}: {what}: {error:?}"); error };
+            if sys::mem_size(memory).map_err(failed("size"))? < bytes.parse::<u64>().unwrap().next_multiple_of(4096) {
                 return Err(Error::OutOfRange);
             }
             // Copy only the declared payload. The child never gets trailing
             // pages from a larger asset container or any writable alias.
             let span=bytes.parse::<u64>().unwrap().next_multiple_of(4096);
-            let raw=sys::dup(memory,rights::READ|rights::MAP)?;
-            let source=unsafe{OwnedHandle::from_raw(raw)}.try_into_memory().map_err(|e|e.error)?;
-            let copy=dross_rt::owned::Memory::create(span,0)?;
-            let from=source.map(0,span,dross_abi::vm::READ)?;
-            let to=copy.map(0,span,dross_abi::vm::READ|dross_abi::vm::WRITE)?;
+            let raw=sys::dup(memory,rights::READ|rights::MAP).map_err(failed("duplicate"))?;
+            let source=unsafe{OwnedHandle::from_raw(raw)}.try_into_memory().map_err(|e|e.error).map_err(failed("memory"))?;
+            let copy=dross_rt::owned::Memory::create(span,0).map_err(failed("copy"))?;
+            let from=source.map(0,span,dross_abi::vm::READ).map_err(failed("map"))?;
+            let to=copy.map(0,span,dross_abi::vm::READ|dross_abi::vm::WRITE).map_err(failed("map copy"))?;
             for offset in 0..bytes.parse::<usize>().unwrap() {
                 unsafe { core::ptr::write((to.address() as *mut u8).add(offset),
                     core::ptr::read_volatile((from.address() as *const u8).add(offset))); }
             }
             drop(from);drop(to);drop(source);
-            let grant=copy.as_handle().try_duplicate(rights::READ|rights::MAP|rights::TRANSFER)?;
+            let grant=copy.as_handle().try_duplicate(rights::READ|rights::MAP|rights::TRANSFER).map_err(failed("grant"))?;
             drop(copy);boot = boot.handle(role, grant.as_handle().as_raw()).value(length, bytes).value(digest, hash);
             owners.push(grant.into_untyped());
         }
-        let child = sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?;
+        let child = sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)
+            .map_err(|error| { println!("launcher: browser program: duplicate: {error:?}"); error })?;
         owners.push(unsafe { OwnedHandle::from_raw(child) });boot = boot.handle("child", child);
         // The GPU when the service gives a renderer; otherwise the CPU, so the browser still opens when the GPU is
         // down or lost (the page renders more slowly, nothing else changes).

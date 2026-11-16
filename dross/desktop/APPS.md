@@ -121,7 +121,7 @@ root and Linux programs, the browser and Python are on its disk (the catalog's `
 | Camera (`oscar-camera-view`) | native | native | native | native | native | native | native |
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | linux | linux |
 | Quake (`oscar-quake`) | native | native | no | no | no | native | no |
-| Browser (`oscar-browser-window`) | native | native | no | native | native | native | native |
+| Browser (`oscar-browser-window`) | native | native | native | native | native | native | native |
 | Tray (`oscar-tray`) | native | native | no | native | native | native | no |
 | Resource service (`oscar-resourced`) | native | native | native | native | native | native | native |
 | File chooser (`oscar-file-chooser`) | native | native | native | native | native | native | native |

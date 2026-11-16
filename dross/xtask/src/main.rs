@@ -366,6 +366,7 @@ fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let (mesa, source) = (mesa.display().to_string(), b.o.source.clone());
     let env = [("MESA", mesa.as_str()), ("DROSS_SOURCE_SHA", source.as_str()), ("DROSS_BUILD_SHA", source.as_str())];
     let mut args = vec!["rv64/build-desktop.py".to_string()];
+    args.extend(browser_args(b, "riscv64")?);
     if b.o.test {
         args.push("--test".into());
     }

@@ -46,6 +46,26 @@ def main():
     # /long: a text field and a tall page. It reports typed-TEXT once five characters are in
     # the field and scrolled-Y after scrolling stops. /second reports second-loaded.
     report = b'const report = s => fetch("/report?state=" + encodeURIComponent(s));'
+    # /locking?n=N: N rounds of a localStorage write and read and an IndexedDB put, each its own transaction, so the
+    # browser's SQLite takes and gives back its locks N times; it reports locking-ok-N-COUNT (COUNT "none" where the
+    # engine has no IndexedDB) or locking-failed-WHY. /locking?check reports locking-kept-LAST-COUNT: what is still
+    # there after the browser started again.
+    locking = (b'<!doctype html><meta charset="utf-8"><title>Locking</title><body><script>' + report +
+               b'const q = new URLSearchParams(location.search), n = +(q.get("n") || 200);'
+               b'const idb = () => new Promise((ok, no) => { const r = indexedDB.open("locking", 1);'
+               b' r.onupgradeneeded = () => r.result.createObjectStore("s"); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });'
+               b'const tx = (db, mode, f) => new Promise((ok, no) => { const t = db.transaction("s", mode), r = f(t.objectStore("s"));'
+               b' t.oncomplete = () => ok(r && r.result); t.onerror = () => no(t.error); });'
+               b'(async () => { try {'
+               b' const db = window.indexedDB ? await idb() : null;'
+               b' if (q.has("check")) { const count = db ? await tx(db, "readonly", s => s.count()) : "none";'
+               b'  report("locking-kept-" + localStorage.getItem("locking-last") + "-" + count); return; }'
+               b' for (let i = 0; i < n; i++) { localStorage.setItem("locking-" + (i % 16), String(i));'
+               b'  if (localStorage.getItem("locking-" + (i % 16)) !== String(i)) throw "localStorage read back";'
+               b'  if (db) await tx(db, "readwrite", s => s.put(i, i)); }'
+               b' localStorage.setItem("locking-last", String(n));'
+               b' report("locking-ok-" + n + "-" + (db ? await tx(db, "readonly", s => s.count()) : "none"));'
+               b'} catch (e) { report("locking-failed-" + e); } })();</script>')
     long = (b'<!doctype html><meta charset="utf-8"><title>Long page</title>'
             b'<body style="margin:0;font:24px sans-serif"><input id="text" style="font-size:24px;margin:16px">'
             b'<div style="height:6000px;background:linear-gradient(#fff,#36c)"></div><script>' + report +
@@ -94,7 +114,7 @@ def main():
         def do_GET(self):
             path = self.path.split('?')[0]
             data = {'/page': body, '/storage': storage, '/long': long, '/second': second, '/anim': anim,
-                    '/dialogs': dialogs, '/controls': controls, '/report': b'ok\n'}.get(path)
+                    '/dialogs': dialogs, '/controls': controls, '/locking': locking, '/report': b'ok\n'}.get(path)
             status = 200 if data else 404
             data = data or b'not found\n'
             self.send_response(status)

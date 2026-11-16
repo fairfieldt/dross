@@ -133,6 +133,17 @@ pub fn remap_msi(bdf: u16, apic_id: u32, vector: u8) -> Result<(u16, u64, u32), 
     }
 }
 
+/// The source an I/O APIC's interrupts are remapped by, if they are: VT-d remaps them (the entry names a remapping
+/// entry); AMD-Vi passes them through (amd.rs keeps the I/O APIC's device ID at IV=0).
+pub fn ioapic_source(id: u8) -> Option<u16> {
+    if amd::present() { None } else { intel::ioapic_source(id) }
+}
+
+/// A remapping entry for a wired line from I/O APIC `source` (VT-d only); freed with `unmap_msi`.
+pub fn remap_ioapic(source: u16, apic_id: u32, vector: u8, level: bool) -> Result<u16, Error> {
+    if amd::present() { Err(Error::NotSupported) } else { intel::remap_ioapic(source, apic_id, vector, level) }
+}
+
 pub fn unmap_msi(bdf: u16, index: u16) {
     if amd::present() { amd::unmap_msi(bdf, index) } else { intel::unmap_msi(index) }
 }

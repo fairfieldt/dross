@@ -511,6 +511,11 @@ pub mod irq {
     /// `IRQ_MSI`'s last argument: `REQUESTER | bdf` names the PCI function that will send the MSI (needed when
     /// the IOMMU remaps interrupts; then the returned data only works from that function). 0: none.
     pub const REQUESTER: u64 = 1 << 16;
+    /// `IRQ_BIND`'s last argument on x86 (a GSI through the I/O APIC): `GIVEN` says the two bits below are how the
+    /// line signals (its `_CRS`); without it the kernel uses the firmware's (MADT overrides, ISA, the SCI, PCI).
+    pub const GIVEN: u64 = 1;
+    pub const LEVEL: u64 = 2;
+    pub const ACTIVE_LOW: u64 = 4;
 }
 
 pub mod dma {

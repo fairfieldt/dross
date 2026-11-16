@@ -651,6 +651,24 @@ def ship_problems(modules):
     return [f'ship.py: {problem}' for problem in problems]
 
 
+# What an image without a resource service adds to the launcher's grants for the browser (rv64/build-desktop.py): its
+# assets, their lengths and hashes, CPU rendering, and the apps and page it opens at start.
+BROWSER_GRANT_VALUES = ('asset-bytes/', 'asset-sha256/', 'font-bytes/', 'font-sha256/', 'gpu-software', 'start',
+                        'browser-url')
+
+
+def browser_grants_extend(found, expected):
+    """Whether `found` is the catalog's launcher grants, `expected`, and only the browser's lines after them."""
+    if not found.startswith(expected):
+        return False
+    for line in found[len(expected):].decode(errors='replace').splitlines():
+        words = line.split()
+        if not (len(words) == 3 and (words[0] == 'grant' and words[1].startswith('browser-')
+                                     or words[0] == 'value' and words[1].startswith(BROWSER_GRANT_VALUES))):
+            return False
+    return True
+
+
 def check(name, modules):
     """Problems with an image's apps, given its modules: [] when it carries exactly the catalog's apps for `name`."""
     if 'oscar-launcher' not in modules and not any(n.startswith('oscar-launcher') for n in modules):
@@ -701,7 +719,8 @@ def check(name, modules):
             member = members.get(place)
             if member is None or (target is None and not member.isfile()) or (target and member.linkname != target):
                 problems.append(f'the root lacks the tool /{place}' + (f' (a link to {target})' if target else ''))
-    if 'launcher-grants' in modules and modules['launcher-grants'].rstrip(b'\0') != shipped.launcher_conf():
+    if 'launcher-grants' in modules and not browser_grants_extend(modules['launcher-grants'].rstrip(b'\0'),
+                                                                   shipped.launcher_conf()):
         problems.append('launcher-grants differs from the catalog\'s')
     # Programs of apps the catalog leaves out here mustn't ride along.
     catalog_programs = {spec['program'] for spec in load()['apps'].values()}
