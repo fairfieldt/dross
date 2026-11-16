@@ -770,7 +770,7 @@ impl Objects {
         // A later run of fsd as an init service registers again on the admin channel init kept: the broker replaces
         // the run before's names, and request numbers must not repeat that run's.
         let mut admin = if resumed { directory::Client::resumed(admin) } else { directory::Client::new(admin) };
-        let root = String::from(public_root);
+        let root = String::from(public_root.trim_end_matches('/'));
         let programs = programs.map(|programs| ("programs", programs.trim_end_matches('/'), false));
         // Private stores (Wi-Fi's saved networks, Bluetooth's paired devices),
         // outside the Files root; only their owner's broker rules name them. A
