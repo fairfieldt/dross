@@ -95,9 +95,15 @@ impl Wlfw {
             Reply::Hello { generation } => {
                 // The first HELLO this run sees says nothing new; a later, different one is a new modem service run.
                 let fresh = self.generation.replace(generation).is_some_and(|old| old != generation);
-                // A new run of the modem service: every port is gone. Once WLAN is in mission mode WLFW isn't
-                // needed again (ath10k only listens for its indications), so a ready service stays ready.
-                if fresh && !matches!(self.state, State::Ready | State::Failed) {
+                // A new run of the modem service (modemd's handoff, `modemd 2`): it closed every client port, so
+                // a start-up in progress opens WLFW again on the new run. Once WLAN is in mission mode WLFW isn't
+                // needed again (ath10k only listens for its indications), so a ready service stays ready. One that
+                // gave up gets its tries back: what failed may have been the old run.
+                if fresh && !matches!(self.state, State::Ready) {
+                    if matches!(self.state, State::Failed) {
+                        self.failures = 0;
+                        self.log.push("wlfw: a new modem service run; trying again".into());
+                    }
                     self.state = State::Closed { at: now };
                 }
             }
@@ -326,5 +332,55 @@ mod tests {
         w.message(&reply(Reply::Hello { generation: 2 }), 1);
         w.poll(&mut k, 1);
         assert!(matches!(Request::parse(&w.take().unwrap()), Ok(Request::Open { .. })), "the old port is gone");
+    }
+
+    #[test]
+    fn after_a_modem_service_restart_the_next_wlfw_request_goes_to_the_new_port() {
+        let (mut w, mut k) = (Wlfw::default(), Kernel::default());
+        w.message(&reply(Reply::Hello { generation: 1 }), 0);
+        w.poll(&mut k, 0);
+        w.take();
+        w.message(&reply(Reply::Opened { tag: TAG, port: 4, version: 1 }), 0);
+        w.poll(&mut k, 0);
+        let (old_txn, id) = request(&mut w, 4);
+        assert_eq!(id, wlfw::IND_REGISTER);
+        // modemd hands over to a new run: its HELLO, then the old port's late answer, which must change nothing.
+        w.message(&reply(Reply::Hello { generation: 2 }), 1);
+        w.message(&response(4, old_txn, id, &[(0x10, wlfw::FW_STATUS_READY.to_le_bytes().to_vec())]), 1);
+        w.poll(&mut k, 1);
+        assert_eq!(Request::parse(&w.take().unwrap()).unwrap(), Request::Open { tag: TAG, service: 0x45 });
+        assert_eq!(k.powered, 0, "nothing acted on the old port's answer");
+        w.message(&reply(Reply::Opened { tag: TAG, port: 11, version: 1 }), 2);
+        w.poll(&mut k, 2);
+        let (t, id) = request(&mut w, 11);
+        assert_eq!(id, wlfw::IND_REGISTER, "the start-up begins again on the new run's port");
+        w.message(&response(11, t, id, &[(0x10, wlfw::FW_STATUS_READY.to_le_bytes().to_vec())]), 3);
+        w.poll(&mut k, 3);
+        assert_eq!(k.powered, 1);
+        let (_, id) = request(&mut w, 11);
+        assert_eq!(id, wlfw::WLAN_CONFIG);
+    }
+
+    #[test]
+    fn a_client_that_gave_up_tries_again_on_a_new_modem_service_run() {
+        let (mut w, mut k) = (Wlfw::default(), Kernel::default());
+        w.message(&reply(Reply::Hello { generation: 1 }), 0);
+        let mut now = 0;
+        for _ in 0..5 {
+            w.poll(&mut k, now);
+            w.take();
+            w.message(&reply(Reply::Opened { tag: TAG, port: 4, version: 1 }), now);
+            w.poll(&mut k, now);
+            request(&mut w, 4);
+            w.message(&reply(Reply::Lost { port: 4 }), now);
+            now += RETRY_NS;
+        }
+        assert!(w.failed());
+        w.poll(&mut k, now);
+        assert!(w.take().is_none(), "a client that gave up asks nothing");
+        w.message(&reply(Reply::Hello { generation: 2 }), now);
+        w.poll(&mut k, now);
+        assert!(!w.failed());
+        assert!(matches!(Request::parse(&w.take().unwrap()), Ok(Request::Open { .. })));
     }
 }
