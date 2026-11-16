@@ -122,18 +122,18 @@ impl Scanout {
     pub fn reacquire(&mut self, ms: u64) -> Result<(), Error> {
         let deadline = sys::after_ms(ms);
         let mut reply = [0u8; ACQUIRED];
-        let mut handles = [Handle(0); 64];
         // One reply; a lease it carries (ACQUIRE's) is returned, other handles closed.
-        let mut read = |channel| -> Result<(usize, Option<Handle>), Error> {
-            let (n, nh) = sys::channel_read(channel, &mut reply, &mut handles, deadline)?;
+        fn read(channel: Handle, reply: &mut [u8; ACQUIRED], deadline: u64) -> Result<(usize, Option<Handle>), Error> {
+            let mut handles = [Handle(0); 64];
+            let (n, nh) = sys::channel_read(channel, reply, &mut handles, deadline)?;
             let lease = (n == ACQUIRED && nh == 1).then_some(handles[0]);
             for &h in &handles[..nh] {
                 if Some(h) != lease { let _ = sys::close(h); }
             }
             Ok((n, lease))
-        };
+        }
         while self.owed > 0 {
-            let (_, lease) = read(self.channel)?;
+            let (_, lease) = read(self.channel, &mut reply, deadline)?;
             self.owed -= 1;
             // A late answer to an ACQUIRE: the service ends that lease at the RELEASE below.
             if let Some(h) = lease { let _ = sys::close(h); }
@@ -143,7 +143,7 @@ impl Scanout {
             let mut request = [0u8; 8];
             request[4..].copy_from_slice(&u32::MAX.to_le_bytes());
             sys::channel_write(self.channel, &request, &[])?;
-            let (n, lease) = read(self.channel).inspect_err(|_| self.owed += 1)?;
+            let (n, lease) = read(self.channel, &mut reply, deadline).inspect_err(|_| self.owed += 1)?;
             let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
             if let Some(memory) = lease.filter(|_| status == 0) {
                 let (index, width, height, pitch, frame, bytes) = parse(&reply, n).inspect_err(|_| { let _ = sys::close(memory); })?;
@@ -168,7 +168,7 @@ impl Scanout {
                 let mut request = [0u8; 8];
                 request[..4].copy_from_slice(&2u32.to_le_bytes());
                 sys::channel_write(self.channel, &request, &[])?;
-                read(self.channel).inspect_err(|_| self.owed += 1)?;
+                read(self.channel, &mut reply, deadline).inspect_err(|_| self.owed += 1)?;
             } else {
                 return Err(Error::NoResources);
             }
