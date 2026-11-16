@@ -39,7 +39,7 @@ pub fn soft_off() -> ! {
     }
     if s5 != 0 {
         crate::log::emergency(format_args!("power off: ACPI S5"));
-        crate::log_ring::flush();
+        crate::log_ring::finish();
         // A second for a network log's last lines, as `end` allows.
         x86_64::instructions::interrupts::enable();
         crate::time::delay_us(1_000_000);
@@ -83,6 +83,7 @@ pub fn reset() -> ! {
 
 /// Resets the machine after `delay_ms` (or ends QEMU with `success`).
 fn end(why: &str, success: bool, delay_ms: u64) -> ! {
+    crate::log_ring::finish();
     if crate::cpu::Features::detect().hypervisor {
         crate::qemu::debug_exit(success);
     }

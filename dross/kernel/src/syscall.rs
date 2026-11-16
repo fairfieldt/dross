@@ -661,7 +661,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             crate::power::reset();
             #[cfg(not(feature = "apple-restart-qualification"))]
             {
-                crate::log_ring::flush();
+                crate::log_ring::finish();
                 crate::power::reset();
             }
         }
@@ -2339,18 +2339,17 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(feature = "apple-restart-qualification"))]
             {
-                crate::log_ring::flush();
+                crate::log_ring::finish();
                 // Prepare only: the disks finish, and the caller asks a platform service to restart or power off.
                 if a[2] == 1 {
                     println!("system: {} finished the disks before a platform power action", p.name);
                     crate::supervisor::unmount();
-                    crate::log_ring::flush();
+                    crate::log_ring::finish();
                     return Ok(0);
                 }
                 if a[2] == 2 {
                     println!("system: power off requested by {}", p.name);
                     crate::supervisor::unmount();
-                    crate::log_ring::flush();
                     crate::power::soft_off();
                 }
                 println!("system: exit requested by {} with code {}", p.name, a[1]);

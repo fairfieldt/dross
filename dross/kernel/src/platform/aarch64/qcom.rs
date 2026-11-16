@@ -402,6 +402,7 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     }
     if let Err(error) = super::qcom_watchdog_runtime::arm_if_requested(fdt) {
         crate::println!("qcom-probe-guard: refusing finite boot: {}", error);
+        crate::log_ring::finish();
         super::power::psci_reset();
     }
     // As many messages as the grants need (devices::collection); init reads every one the description names.

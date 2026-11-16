@@ -176,6 +176,7 @@ pub mod power {
     pub fn soft_off() -> ! { off(true) }
     /// Ends the run, which passed if `ok`.
     pub fn off(ok: bool) -> ! {
+        crate::log_ring::finish();
         let _ = super::sbi(0x53525354, 0, [0, if ok { 0 } else { 1 }, 0, 0, 0, 0]);
         crate::println!(
             "rv64: shutdown unavailable; halted ({})",
