@@ -19,28 +19,27 @@ pub const LAST_FAILURE_OP: u64 = 3;
 /// the caller polls with `READ` and sleeps; a caller that stops stepping is reset by the watchdog.
 pub const KEY_WAIT_STEP: u64 = 4;
 
-/// Operations of `PMIC_CONTROL` on a `PmicControl` resource whose base is the profile.
-/// Every operation is a named, bounded action; there is no register or value operand beyond the small ones below.
+/// Operations of `PMIC_CONTROL` on a `PmicControl` resource whose base is the profile. A profile is a fixed set of
+/// PMIC registers its holder may read and write and of peripherals whose arbiter interrupt channel it may use
+/// (`qcom_spmi::controls::{read_allowed, write_allowed, irq_ppids}`); the sequences that use them run in the holder.
+/// Anything outside the profile is AccessDenied with nothing done.
 pub mod control {
-    /// Profile 1: the key interrupt sources. Source numbers: 0 power key (PON), 1 volume down (PM8998 GPIO5),
-    /// 2 volume up (GPIO6), 3..=6 TLMM pins 24, 52, 124, 126 (slider bottom, middle, hall sensor, slider top).
+    /// Profile 1: the key interrupt sources: the PON `KPDPWR` interrupt (PPID 0x008), PM8998 GPIO5 and GPIO6 (0x0c4,
+    /// 0x0c5), their interrupt registers 0x11..=0x16. The slider and hall pins are their page holder's
+    /// (`qcom_tlmm::arm`), not the kernel's.
     pub const PROFILE_KEYS_IRQ: u64 = 1;
-    /// Profile 2: the vibration motor.
+    /// Profile 2: the vibration motor's buffer-mode registers (PMI8998 haptics, 0x3c000); never its voltage.
     pub const PROFILE_VIBRA: u64 = 2;
-    /// (source) -> 0. Both-edge interrupt on, read back; refused if the source is already enabled by someone else.
-    pub const IRQ_ARM: u64 = 0;
-    /// (source) -> 0. Interrupt off and anything latched cleared.
-    pub const IRQ_DISARM: u64 = 1;
-    /// (0 PMIC arbiter | 1 TLMM summary) -> edges serviced in bits 0..15; bit 31 set when the interrupt had no
-    /// explanation among the armed sources (the caller must then leave the GIC line masked).
-    pub const IRQ_SERVICE: u64 = 2;
-    /// (source) -> edges counted since arming.
-    pub const IRQ_COUNT: u64 = 3;
-    /// (0 | 1) -> unexplained interrupts of that controller since boot.
-    pub const IRQ_STRAY: u64 = 4;
-    /// (sample byte 1..=0x28, milliseconds 1..=200) -> status | enable << 8 | play << 16 read after the stop, and the
-    /// same three read right after the start in bits 24..47.
-    /// The kernel starts, waits the time itself, stops and switches the module off inside this call. At least
-    /// 500 ms must separate two pulses.
-    pub const VIBRA_PULSE: u64 = 20;
+    /// (flat address | bytes 1..=8 << 32) -> the bytes, little endian. A flat address is `slave << 16 | address`.
+    pub const READ: u64 = 8;
+    /// (flat address | bytes 1..=8 << 32, the bytes little endian) -> 0. One arbiter write; no read-back.
+    pub const WRITE: u64 = 9;
+    /// (PPID, 1 on | 0 off) -> 0. The peripheral's interrupts accumulate into the arbiter's line, or stop.
+    pub const IRQ_ENABLE: u64 = 10;
+    /// (PPID) -> the peripheral's pending interrupt bits at the arbiter.
+    pub const IRQ_STATUS: u64 = 11;
+    /// (PPID, bits) -> 0. Clear pending bits at the arbiter; the peripheral's latch is cleared with WRITE.
+    pub const IRQ_CLEAR: u64 = 12;
+    /// () -> count | APID << 32: pending channels outside the profile that can have raised the line, and the last.
+    pub const IRQ_FOREIGN: u64 = 13;
 }

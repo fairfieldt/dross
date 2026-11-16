@@ -34,7 +34,7 @@
 //! reboot
 //! ```
 //!
-//! Stage 4 is the Bluetooth owner (phone/bt-owner), plan stage 6: the same
+//! Stage 4 is the Bluetooth owner (user/bt-owner), plan stage 6: the same
 //! power, attach and qca-bt start-up as stage 3; then, instead of bt-host's
 //! bare start-up, bluetooth-control's service over bt-host on the qca-bt link:
 //! power on (the host's start-up and a random static address from the
@@ -72,8 +72,8 @@
 //!
 //! (`btclient` is `bluetooth-control-check` packed under a shorter name.)
 //!
-//! The long-lived owner for a session is the package's other binary, btd (`src/btd.rs`); both
-//! use the UART port of `src/phone.rs`.
+//! The long-lived owner for a session is btd (`user/phone-btd`); this checker uses its UART port
+//! (`user/phone-btd/src/phone.rs`).
 //!
 //! Build from `dross/`:
 //! `cargo build --locked --offline --release --manifest-path phone/btcheck/Cargo.toml
@@ -81,6 +81,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+#[path = "../../../user/phone-btd/src/phone.rs"]
 mod phone;
 use alloc::vec::Vec;
 use bt_host::{Host, HostEvent, hci::PacketType as HciType};

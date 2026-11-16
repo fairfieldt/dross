@@ -89,7 +89,7 @@ fn no_profile_reaches_pon_reset_charger_or_regulators() {
 #[test]
 fn irq_arm_sets_both_edges_enables_and_reads_back() {
     let mut a = open(phone());
-    assert_eq!(irq_arm(&mut a, 0), Ok(172));
+    assert_eq!(irq_arm(&mut a, 0), Ok(()));
     let f = a.into_regs();
     assert_eq!(f.get(0, 0x0811) & 1, 1);
     assert_eq!(f.get(0, 0x0812) & 1, 1);
@@ -392,4 +392,99 @@ fn a_reason_that_does_not_read_back_is_reported() {
     f.ignore_writes.insert(0x0088f);
     let mut a = open(f);
     assert_eq!(reboot_reason(&mut a, REASON_BOOTLOADER), Err(CtlError::Readback(0, 0x088f, 0x04, 0x00)));
+}
+
+#[test]
+fn a_pulse_waits_its_length_then_stops() {
+    let mut a = open(phone());
+    let mut waited = None;
+    let (started, stopped) = vibra_pulse(&mut a, 0x14, 120, |ms| waited = Some(ms)).unwrap();
+    assert_eq!(waited, Some(120));
+    assert_eq!(started.enable, 0x80);
+    assert_eq!((stopped.enable, stopped.play), (0, 0));
+}
+
+#[test]
+fn a_refused_pulse_writes_nothing_and_does_not_wait() {
+    let mut f = phone();
+    f.set(3, 0xc00a, 0x02);
+    let mut a = open(f);
+    let mut waited = false;
+    assert_eq!(vibra_pulse(&mut a, 0x14, 50, |_| waited = true), Err(CtlError::Refused("haptics busy")));
+    assert!(!waited);
+    assert_eq!(a.into_regs().pmic_writes.len(), 0);
+}
+
+#[test]
+fn a_pulse_that_fails_after_writing_still_switches_the_module_off() {
+    let mut f = phone();
+    // The rate register doesn't read back: the start fails part way, after the mode was written.
+    f.ignore_writes.insert(0x3c054);
+    let mut a = open(f);
+    assert!(matches!(vibra_pulse(&mut a, 0x14, 50, |_| panic!("no wait")), Err(CtlError::Readback(3, 0xc054, ..))));
+    let f = a.into_regs();
+    assert_eq!((f.get(3, 0xc046), f.get(3, 0xc070)), (0, 0));
+    assert!(f.pmic_writes.iter().any(|w| w.0 == 0x3c046));
+}
+
+#[test]
+fn a_grant_reads_and_writes_only_its_profiles_registers() {
+    let mut a = open(phone());
+    let w = |slave, address, len| Request::Write { slave, address, data: [0; 8], len };
+    let r = |slave, address, len| Request::Read { slave, address, len };
+    // Vibration: the haptics page is readable; the voltage and configuration registers are not writable.
+    assert_eq!(serve(&mut a, Profile::Vibra, r(3, 0xc051, 1)), Ok(0x24));
+    for (address, len) in [(0xc051u16, 1usize), (0xc04c, 1), (0xc045, 2), (0xc0d0, 1), (0xc067, 2)] {
+        assert_eq!(serve(&mut a, Profile::Vibra, w(3, address, len)), Err(CtlError::NotAllowed), "{address:04x}");
+    }
+    assert_eq!(serve(&mut a, Profile::Vibra, w(3, 0xc060, 8)), Ok(0));
+    // Another profile's registers, the PON page beyond the interrupt registers and the restart reason are refused.
+    assert_eq!(serve(&mut a, Profile::Vibra, r(0, 0x0810, 1)), Err(CtlError::NotAllowed));
+    assert_eq!(serve(&mut a, Profile::Irq, w(3, 0xc046, 1)), Err(CtlError::NotAllowed));
+    assert_eq!(serve(&mut a, Profile::Irq, w(0, PON_SOFT_RB_SPARE, 1)), Err(CtlError::NotAllowed));
+    assert_eq!(serve(&mut a, Profile::Irq, w(0, 0x0816, 2)), Err(CtlError::NotAllowed));
+    assert_eq!(serve(&mut a, Profile::Irq, r(0, 0x08ff, 2)), Err(CtlError::NotAllowed));
+    assert_eq!(serve(&mut a, Profile::Irq, r(0, 0xfffe, 4)), Err(CtlError::NotAllowed));
+    for len in [0usize, 9] {
+        assert_eq!(serve(&mut a, Profile::Irq, r(0, 0x0810, len)), Err(CtlError::Invalid));
+        assert_eq!(serve(&mut a, Profile::Irq, w(0, 0x0811, len)), Err(CtlError::Invalid));
+    }
+    let f = a.into_regs();
+    assert_eq!(f.pmic_writes.iter().map(|w| w.0).collect::<std::vec::Vec<_>>(), (0x3c060..=0x3c067).collect::<std::vec::Vec<_>>());
+}
+
+#[test]
+fn only_the_key_profile_reaches_the_key_interrupt_channels() {
+    let mut a = open(phone());
+    for ppid in [0x008u16, 0x0c4, 0x0c5] {
+        assert_eq!(serve(&mut a, Profile::Irq, Request::IrqEnable { ppid, on: true }), Ok(0));
+        assert_eq!(serve(&mut a, Profile::Vibra, Request::IrqStatus { ppid }), Err(CtlError::NotAllowed));
+    }
+    for ppid in [0x3c0u16, 0x3b3, 0x0c6] {
+        assert_eq!(serve(&mut a, Profile::Irq, Request::IrqEnable { ppid, on: true }), Err(CtlError::NotAllowed));
+    }
+    assert_eq!(serve(&mut a, Profile::Vibra, Request::Foreign), Err(CtlError::NotAllowed));
+    assert_eq!(serve(&mut a, Profile::Irq, Request::Foreign), Ok(0));
+    // Volume down's interrupt enabled at the peripheral, through the grant, then an edge.
+    let mut data = [0; 8];
+    data[0] = 1;
+    assert_eq!(serve(&mut a, Profile::Irq, Request::Write { slave: 0, address: 0xc415, data, len: 1 }), Ok(0));
+    a.regs().fire(0x0c4, 0);
+    assert_eq!(serve(&mut a, Profile::Irq, Request::IrqStatus { ppid: 0x0c4 }), Ok(1));
+    assert_eq!(serve(&mut a, Profile::Irq, Request::IrqClear { ppid: 0x0c4, bits: 1 }), Ok(0));
+    assert_eq!(a.irq_status(189), 0);
+    // A foreign channel with accumulation enabled is reported with its APID.
+    a.regs().arb_status.insert(246, 1);
+    a.regs().acc_enable.insert(246, true);
+    assert_eq!(serve(&mut a, Profile::Irq, Request::Foreign), Ok(1 | 246 << 32));
+}
+
+#[test]
+fn profiles_by_grant_number() {
+    assert_eq!(profile(1), Some(Profile::Irq));
+    assert_eq!(profile(2), Some(Profile::Vibra));
+    for n in [0u64, 3, 255] {
+        assert_eq!(profile(n), None);
+    }
+    assert!(irq_ppids(Profile::Vibra).is_empty() && irq_ppids(Profile::Reboot).is_empty());
 }

@@ -1,0 +1,17 @@
+[package]
+name = "phone-buttonsd"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[workspace]
+
+[dependencies]
+dross-rt = { path = "../rt" }
+qcom-buttons = { path = "../qcom-buttons" }
+qcom-tlmm = { path = "../../../driver/qcom-tlmm" }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

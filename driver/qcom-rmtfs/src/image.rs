@@ -39,6 +39,52 @@ impl Images {
         }
         Ok(Self { images })
     }
+    /// For a handoff: each image's baseline, then its written sectors as runs (start sector, count, bytes).
+    pub fn save(&self, w: &mut wcn3990::save::Writer) {
+        for image in &self.images {
+            w.bytes(&image.baseline);
+            let mut runs = alloc::vec::Vec::new();
+            let mut at = 0;
+            while at < image.valid.len() {
+                if image.valid[at] == 0 {
+                    at += 1;
+                    continue;
+                }
+                let start = at;
+                while at < image.valid.len() && image.valid[at] != 0 {
+                    at += 1;
+                }
+                runs.push((start, at - start));
+            }
+            w.u32(runs.len() as u32);
+            for (start, n) in runs {
+                w.u32(start as u32).bytes(&image.overlay[start * SECTOR..(start + n) * SECTOR]);
+            }
+        }
+    }
+    pub fn load(r: &mut wcn3990::save::Reader<'_>) -> Result<Self> {
+        let w = |_| Error::Malformed;
+        let mut baselines: [Vec<u8>; 4] = Default::default();
+        let mut runs: [Vec<(usize, Vec<u8>)>; 4] = Default::default();
+        for i in 0..4 {
+            baselines[i] = r.bytes().map_err(w)?.to_vec();
+            for _ in 0..r.count(IMAGE_LIMIT / SECTOR).map_err(w)? {
+                let start = r.u32().map_err(w)? as usize;
+                let bytes = r.bytes().map_err(w)?;
+                if bytes.is_empty() || bytes.len() % SECTOR != 0 || start * SECTOR + bytes.len() > IMAGE_LIMIT {
+                    return Err(Error::Malformed);
+                }
+                runs[i].push((start, bytes.to_vec()));
+            }
+        }
+        let mut images = Self::new(baselines)?;
+        for (i, path) in Path::ALL.into_iter().enumerate() {
+            for (start, bytes) in &runs[i] {
+                images.sector(path, start * SECTOR, bytes);
+            }
+        }
+        Ok(images)
+    }
     pub fn read(&self, path: Path, offset: usize, out: &mut [u8]) -> Result<()> {
         let end = offset.checked_add(out.len()).ok_or(Error::Bounds)?;
         if end > IMAGE_LIMIT {

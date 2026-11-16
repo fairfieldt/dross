@@ -2,9 +2,8 @@
 //! UFS lease, the Apps/UFS domain and the controller, and serves through the broker
 //!
 //! - `block/userdata` (read-write) for fsd,
-//! - `block/modem` (read-only, the active slot's modem partition) for phone-modemd, with its one NV_BACKING request:
-//!   LUN 5's NV snapshot sealed as RMTFS backing, which this process must publish since it holds the UFS lease and
-//!   domain, sent to phone-modemd to start the modem with,
+//! - `block/modem` (read-only, the active slot's modem partition) for phone-modemd, with its NV_IMAGES request:
+//!   LUN 5's NV snapshot, captured on the controller lent for it, as the four images modemd's RMTFS serves,
 //! - `storage/survey`, every LUN's GPT as text, for the `ufs-survey` tool,
 //! - `storage/boot-slot`, the one write outside `userdata`: boot_<slot>'s successful bit on LUN 4
 //!   (probe::slot_update), for the slot the bootloader booted (`%boot-slot`) and no other. The boot-slots service
@@ -13,8 +12,7 @@
 //! ```text
 //! service ufsd @storage-admin=ADMIN %boot-slot=$qcom-slot
 //!   @resource/qcom-ufs-power=... @resource/qcom-ufs-regs=... @resource/qcom-ufs-dma=... %qcom-ufs-dma-group=...
-//!   %qcom-ufs-dma-granule=4096 @resource/qcom-rmtfs-publisher=... %qcom-rmtfs-publisher-schema=1
-//!   %qcom-rmtfs-snapshot-bytes=6422528
+//!   %qcom-ufs-dma-granule=4096
 //! ```
 //!
 //! The lease and the domain come first, before anything that can wait or fail: the USB console's SMMU bank goes beside
@@ -28,9 +26,8 @@ use crate::{
     hci::Hci,
     native::{BlockChannel, Buffer, CpuWindow, Registers, sdm845_dma},
     phone_block::WINDOW_BYTES,
-    probe::{CONTROL_BYTES, NvStaging, scratch::ScratchWindow},
-    rfsa,
-    service::{Connection, Event, NV_BACKING, Owner, Platform, Reply},
+    probe::{CONTROL_BYTES, NvInventory, NvSnapshot, NvStaging, PAYLOAD_BLOCKS, scratch::ScratchWindow},
+    service::{Connection, Event, NV_IMAGES, Owner, Platform, Reply},
 };
 use alloc::sync::Arc;
 use dross_rt::{
@@ -91,9 +88,10 @@ impl ScratchWindow for Window {
 pub struct Native {
     power: Handle,
     regs: Handle,
-    lease: Handle,
-    /// The Apps/UFS domain, kept for the life of the process (the kernel keeps it after that).
-    space: DmaSpace,
+    /// The UFS lease and the Apps/UFS domain, kept for the life of the process (the kernel keeps the domain after
+    /// that).
+    _lease: Handle,
+    _space: DmaSpace,
     control: Buffer,
     data: Buffer,
 }
@@ -213,22 +211,20 @@ fn serve_userdata(owner: &Lock, window: Handle, channel: Handle) {
     println!("ufsd: disk: client gone; what it wrote flushed: {flushed}");
 }
 
-fn serve_modem(owner: &Lock, nv: Option<Handle>, channel: Handle) {
+fn serve_modem(owner: &Lock, channel: Handle) {
     let Some(window) = Window::new() else { return };
     let mut link = BlockChannel::new(channel, window.handle());
     let mut connection = Connection::<Native>::modem(window);
     let mut request = [0u8; REQUEST_BYTES];
     while let Some(length) = crate::block::Channel::receive(&mut link, &mut request) {
-        if (length, request[0]) == (1, NV_BACKING) {
-            let (reply, handle) = nv_backing(owner, nv);
-            let sent = match handle {
-                Some(h) => sys::channel_write(channel, reply.as_bytes(), &[h]).inspect_err(|e| {
-                    println!("ufsd: modem: RMTFS backing not sent {e:?}");
+        if (length, request[0]) == (1, NV_IMAGES) {
+            let (reply, images) = nv_images(owner);
+            let handles = images.as_ref().map_or(&[][..], |i| &i[..]);
+            if sys::channel_write(channel, reply.as_bytes(), handles).is_err() {
+                println!("ufsd: modem: NV images not sent");
+                for &h in handles {
                     let _ = sys::close(h);
-                }),
-                None => sys::channel_write(channel, reply.as_bytes(), &[]),
-            };
-            if sent.is_err() {
+                }
                 break;
             }
             continue;
@@ -241,27 +237,34 @@ fn serve_modem(owner: &Lock, nv: Option<Handle>, channel: Handle) {
     println!("ufsd: modem: client gone");
 }
 
-/// The NV snapshot sealed as RMTFS backing (rfsa::nv_backing) on the controller lent for it. RMTFS allows one
-/// attempt per boot: a second request is refused by the kernel.
-fn nv_backing(owner: &Lock, grant: Option<Handle>) -> (Reply, Option<Handle>) {
-    let Some(grant) = grant else {
-        println!("ufsd: modem: no RMTFS publisher grant");
-        return (Reply::status(-1), None);
-    };
+/// LUN 5's NV snapshot on the controller lent for it, as four Memory handles (modemst1, modemst2, fsg, fsc;
+/// NvSnapshot::publish) for modemd's RMTFS service. A failure that leaves the controller's state unknown makes UFS
+/// unusable until restart, as any lent user's does.
+fn nv_images(owner: &Lock) -> (Reply, Option<[Handle; 4]>) {
     // Private CPU memory, before any of the snapshot's DMA.
     let Ok(staging) = NvStaging::allocate_native() else { return (Reply::status(-12), None) };
-    let mut shared = owner.lock();
-    let o = &mut shared.0;
-    let (lease, domain) = (o.platform().lease, o.platform().space.domain());
-    let result = o.lend(|hci, control| {
-        let result = rfsa::nv_backing(grant, staging, lease, hci, control, domain);
-        let idle = result != Err(rfsa::Backing::Uncertain);
-        (result, idle)
+    let started = sys::clock();
+    let result = owner.lock().0.lend(|hci, control| {
+        let Ok(inventory) = NvInventory::attach(hci, control) else { return (Err("inventory"), false) };
+        let mut snapshot = NvSnapshot::new(inventory, staging);
+        if snapshot.capture().is_err() || snapshot.blocks() != PAYLOAD_BLOCKS {
+            let stop = snapshot.stop_and_zero();
+            println!("ufsd: modem: NV snapshot blocks={} stop={stop:?}", snapshot.blocks());
+            return (Err("capture"), stop.is_ok());
+        }
+        match snapshot.publish() {
+            Ok(images) => (Ok(images), true),
+            // Busy: the lists didn't stop.
+            Err(e) => (Err("publish"), e != dross_rt::Error::Busy),
+        }
     });
     match result {
-        Some(Ok(backing)) => (Reply::status(0), Some(backing)),
-        Some(Err(e)) => {
-            println!("ufsd: modem: no RMTFS backing {e:?}");
+        Some(Ok(images)) => {
+            println!("ufsd: modem: NV images in {} ms", (sys::clock() - started) / 1_000_000);
+            (Reply::status(0), Some(images))
+        }
+        Some(Err(why)) => {
+            println!("ufsd: modem: no NV images ({why})");
             (Reply::status(-5), None)
         }
         None => (Reply::status(-5), None),
@@ -376,21 +379,20 @@ pub fn run(boot: Bootstrap) -> i32 {
     // A test image's fresh disk is cleared by the boot's first run only: a restarted run must never clear the disk
     // fsd has mounted since.
     let fresh = boot.value("disk-fresh") == Some("1") && service.start() == 1;
-    let platform = Native { power, regs, lease, space, control, data };
+    let platform = Native { power, regs, _lease: lease, _space: space, control, data };
     let owner: Lock = Arc::new(Mutex::new(Shared(Owner::new(platform, window, generation, fresh, log))));
     println!("ufsd: run {}: the Apps/UFS domain and the UFS lease held; generation {generation:#x}", service.start());
 
     // SAFETY: the bootstrap handed this process the handle; nothing else owns it. Init keeps the connection across
     // runs, so request IDs carry on from an earlier run's (`resumed`).
     let mut directory = directory::Client::resumed(unsafe { OwnedHandle::from_raw(admin) });
-    let nv = rfsa::publisher(&boot);
     if let Some(provider) = register(&mut directory, USERDATA, schema::PROTOCOL_BLOCK) {
         let owner = owner.clone();
         provide(USERDATA, provider, move |channel| serve_userdata(&owner, disk_window, channel));
     }
     if let Some(provider) = register(&mut directory, MODEM, schema::PROTOCOL_BLOCK) {
         let owner = owner.clone();
-        provide(MODEM, provider, move |channel| serve_modem(&owner, nv, channel));
+        provide(MODEM, provider, move |channel| serve_modem(&owner, channel));
     }
     if let Some(provider) = register(&mut directory, SURVEY, schema::PROTOCOL_STORAGE_SURVEY) {
         let owner = owner.clone();

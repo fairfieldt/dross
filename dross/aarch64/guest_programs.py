@@ -39,7 +39,7 @@ NATIVE_PROGRAMS = {
     'camera-check': ['-p', 'oscar-camera', '--features', 'native'],
     'bluetooth-store-check': ['-p', 'oscar-bluetooth-control', '--features', 'native'],
     'bluetooth-reconnect-check': ['-p', 'oscar-bluetooth-control', '--features', 'native'],
-    'phone-modemd': ['-p', 'phone-modemd', '--features', 'native'],
+    'modemd': ['-p', 'modemd', '--features', 'native'],
 }
 # Programs of the desktop/ workspace: the catalog's apps and services as desktop/tools/app_catalog.py builds them, and the
 # desktop itself and the test programs, which the catalog doesn't list.

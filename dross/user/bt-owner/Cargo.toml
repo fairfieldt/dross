@@ -1,0 +1,20 @@
+[package]
+name = "phone-bt-owner"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "The OnePlus 6 Bluetooth owner after WCN3990 start-up: bluetooth-control's service over bt-host on the qca-bt link, receive only"
+
+[workspace]
+
+[lib]
+name = "bt_owner"
+path = "src/lib.rs"
+
+[dependencies]
+qca-bt = { path = "../../../driver/qca-bt" }
+bt-host = { path = "../../../driver/bt-host" }
+oscar-bluetooth-control = { path = "../bluetooth-control" }
+
+[dev-dependencies]
+qca-bt = { path = "../../../driver/qca-bt", features = ["fake"] }

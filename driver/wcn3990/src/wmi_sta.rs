@@ -14,6 +14,9 @@ pub mod cmd {
     pub const PEER_CREATE: u32 = 0x6001;
     pub const MGMT_TX_SEND: u32 = 0x7008;
     pub const VDEV_UP: u32 = 0x5005;
+    pub const VDEV_STOP: u32 = 0x5006;
+    pub const VDEV_DOWN: u32 = 0x5007;
+    pub const PEER_DELETE: u32 = 0x6002;
     pub const VDEV_INSTALL_KEY: u32 = 0x5009;
     pub const PEER_SET_PARAM: u32 = 0x6004;
     pub const PEER_ASSOC: u32 = 0x6005;
@@ -36,6 +39,9 @@ mod tag {
     pub const VDEV_START_REQUEST_CMD: u16 = 0x58;
     pub const VDEV_SET_PARAM_CMD: u16 = 0x5f;
     pub const PEER_CREATE_CMD: u16 = 0x61;
+    pub const PEER_DELETE_CMD: u16 = 0x62;
+    pub const VDEV_STOP_CMD: u16 = 0x5d;
+    pub const VDEV_DOWN_CMD: u16 = 0x5e;
     pub const MGMT_TX_CMD: u16 = 0x1a6;
     pub const MGMT_TX_COMPL_EVENT: u16 = 0x1a7;
     pub const VDEV_UP_CMD: u16 = 0x5c;
@@ -231,6 +237,26 @@ pub fn vdev_up(vdev: u32, aid: u32, bssid: [u8; 6]) -> Vec<u8> {
     v.extend_from_slice(&mac_addr(bssid));
     let mut out = Vec::new();
     tlv(&mut out, tag::VDEV_UP_CMD, &v);
+    out
+}
+/// ath10k_wmi_tlv_op_gen_vdev_down: the station leaves its BSS (ath10k_bss_disassoc).
+pub fn vdev_down(vdev: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    tlv(&mut out, tag::VDEV_DOWN_CMD, &words(&[vdev]));
+    out
+}
+/// ath10k_wmi_tlv_op_gen_vdev_stop: the vdev leaves its channel; VDEV_STOPPED follows.
+pub fn vdev_stop(vdev: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    tlv(&mut out, tag::VDEV_STOP_CMD, &words(&[vdev]));
+    out
+}
+/// ath10k_wmi_tlv_op_gen_peer_delete; an HTT peer unmap follows.
+pub fn peer_delete(vdev: u32, peer: [u8; 6]) -> Vec<u8> {
+    let mut v = words(&[vdev]);
+    v.extend_from_slice(&mac_addr(peer));
+    let mut out = Vec::new();
+    tlv(&mut out, tag::PEER_DELETE_CMD, &v);
     out
 }
 /// ath10k_wmi_tlv_op_gen_set_sta_ps.

@@ -5,8 +5,8 @@ extern crate alloc;
 pub mod assign;
 pub mod firmware;
 pub mod reset;
-pub mod smp2p;
-pub mod smp2p_volatile;
+// The modem's SMP2P edge is qcom-ipc's; the paths stay for the startup code and its users.
+pub use qcom_ipc::{smp2p, smp2p_volatile};
 pub mod startup;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -21,6 +21,18 @@ pub enum Error {
     Uncertain,
 }
 pub type Result<T> = core::result::Result<T, Error>;
+impl From<qcom_ipc::smp2p::Error> for Error {
+    fn from(e: qcom_ipc::smp2p::Error) -> Self {
+        use qcom_ipc::smp2p::Error as S;
+        match e {
+            S::Range => Self::Range,
+            S::Format => Self::Format,
+            S::Epoch => Self::Epoch,
+            S::State => Self::State,
+            S::Uncertain => Self::Uncertain,
+        }
+    }
+}
 pub const MBA_BASE: u64 = 0x9660_0000;
 pub const MBA_BYTES: u64 = 0x20_0000;
 pub const MPSS_BASE: u64 = 0x8e00_0000;

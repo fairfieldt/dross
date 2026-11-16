@@ -297,6 +297,7 @@ pub fn decode_reply(bytes: &[u8], handles: usize) -> Result<ReplyPacket> {
                     backend: match b[0] {
                         1 => BackendKind::Rtl8822ce,
                         2 => BackendKind::AppleBrcmfmac,
+                        3 => BackendKind::QualcommWcn3990,
                         _ => return Err(Error::Malformed),
                     },
                     readiness: match b[1] {

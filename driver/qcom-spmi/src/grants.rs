@@ -19,7 +19,7 @@ pub enum Kind {
     Control { profile: u64 },
     /// `Irq` resource for one GIC interrupt (INTID).
     Irq { intid: u64 },
-    /// One TLMM pin page, read-only mapping.
+    /// One TLMM pin page, mapped by the pin's one owner, who writes its interrupt registers (`qcom_tlmm::arm`).
     PinPage { pin: u8, page: u64 },
 }
 
@@ -33,7 +33,7 @@ pub struct Row {
 
 const PMIC_READ: u8 = READ | TRANSFER | DUPLICATE;
 const CONTROL: u8 = WRITE | TRANSFER | DUPLICATE;
-const PAGE: u8 = READ | MAP | TRANSFER | DUPLICATE;
+const PAGE: u8 = READ | WRITE | MAP | TRANSFER | DUPLICATE;
 
 pub const GRANTS: [Row; 16] = [
     Row { name: "resource/qcom-pmic-pon-read", kind: Kind::PmicRead { slave: 0, first: 0x0800, len: 0x100 }, rights: PMIC_READ },

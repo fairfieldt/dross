@@ -77,3 +77,85 @@ fn takeover_refuses_outputs_direct_connect_and_foreign_interrupts() {
 fn level_is_bit_zero() {
     assert!(level(1) && level(3) && !level(2) && !level(0));
 }
+
+/// A pin page in memory, logging writes.
+struct Fake {
+    regs: [u32; 4],
+    writes: std::vec::Vec<(u64, u32)>,
+    /// INTR_CFG bits that never read back as written.
+    stuck_clear: u32,
+}
+impl Fake {
+    fn new(ctl: u32, cfg: u32, status: u32) -> Self {
+        Fake { regs: [ctl, 0, cfg, status], writes: std::vec::Vec::new(), stuck_clear: 0 }
+    }
+}
+impl PinPage for Fake {
+    fn read(&mut self, register: u64) -> u32 {
+        self.regs[register as usize / 4]
+    }
+    fn write(&mut self, register: u64, value: u32) {
+        self.writes.push((register, value));
+        let v = if register == INTR_CFG { value & !self.stuck_clear } else { value };
+        self.regs[register as usize / 4] = v;
+    }
+}
+
+#[test]
+fn arm_configures_clears_then_enables_as_the_kernel_did() {
+    let mut p = Fake::new(0, 0, 1);
+    assert_eq!(arm(&mut p), Ok(Armed::Fresh));
+    let set = both_edge_config(0);
+    assert_eq!(p.writes, [(INTR_CFG, set), (INTR_STATUS, 0), (INTR_CFG, set | 1)]);
+    assert!(is_armed_config(p.regs[2]));
+}
+
+#[test]
+fn arm_refuses_outputs_direct_connect_and_foreign_interrupts_without_writing() {
+    for (ctl, cfg) in [(1u32 << 9, 0u32), (0, 1 << 8), (0, 1), (0, 1 | (1 << 8) | both_edge_config(0))] {
+        let mut p = Fake::new(ctl, cfg, 0);
+        assert_eq!(arm(&mut p), Err(PinError::InUse), "{ctl:#x} {cfg:#x}");
+        assert!(p.writes.is_empty());
+    }
+    // Enabled with another detection (level, one polarity): someone else's.
+    let mut p = Fake::new(0, enabled(both_edge_config(0)) & !(3 << 2), 0);
+    assert_eq!(arm(&mut p), Err(PinError::InUse));
+    assert!(p.writes.is_empty());
+}
+
+#[test]
+fn a_restarted_owner_takes_its_predecessors_pin_back() {
+    let armed = enabled(both_edge_config(0));
+    let mut p = Fake::new(0, armed, 1);
+    assert_eq!(arm(&mut p), Ok(Armed::Again));
+    // Off and cleared first, then armed as fresh.
+    assert_eq!(p.writes[..2], [(INTR_CFG, disabled(armed)), (INTR_STATUS, 0)]);
+    assert_eq!(p.regs[2], armed);
+    assert_eq!(p.regs[3], 0);
+}
+
+#[test]
+fn arm_leaves_the_interrupt_off_when_enable_does_not_read_back() {
+    let mut p = Fake::new(0, 0, 0);
+    p.stuck_clear = 1;
+    assert_eq!(arm(&mut p), Err(PinError::Readback));
+    assert_eq!(p.regs[2] & 1, 0);
+}
+
+#[test]
+fn disarm_turns_off_and_clears_the_latch() {
+    let mut p = Fake::new(0, enabled(both_edge_config(0)), 1);
+    assert_eq!(disarm(&mut p), Ok(()));
+    assert_eq!(p.regs[2], both_edge_config(0));
+    assert_eq!(p.regs[3], 0);
+}
+
+#[test]
+fn service_clears_only_a_set_status() {
+    let mut p = Fake::new(0, 0, 0);
+    assert!(!service(&mut p));
+    assert!(p.writes.is_empty());
+    p.regs[3] = 1;
+    assert!(service(&mut p));
+    assert_eq!(p.regs[3], 0);
+}

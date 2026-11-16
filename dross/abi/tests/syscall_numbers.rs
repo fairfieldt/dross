@@ -27,4 +27,8 @@ fn m2_existing_and_native_runtime_numbers_stay_fixed() {
                 sys::SPAWN_NATIVE_SUPERVISED], [119, 120, 121]);
     // Bluetooth's crash release on the Wi-Fi link: 156 collided with PROCESS_ACCOUNT, which the kernel matched first.
     assert_eq!([sys::PROCESS_ACCOUNT, sys::PCIE_DEPENDENT], [156, 159]);
+    // The phone's remote-processor primitives (5.3) took 160 and 161 on phone/kernel-drivers; integration's
+    // SYSTEM_THREADS landed on 160 first, so they are 162 and 163 from the merge into phone/wifi-wlfw.
+    assert_eq!([sys::SECURE_FIRMWARE, sys::QCOM_IPC], [162, 163]);
+    assert_eq!(sys::SYSTEM_THREADS, 160);
 }

@@ -7,7 +7,6 @@
 //! (MEM_SEAL_FIRMWARE), which keeps it only if it is a pinned file.
 use crate::{
     modem_fat::{Bytes, Fat, bundle_header, bundle_parts},
-    rfsa::Firmware,
 };
 use alloc::vec::Vec;
 use dross_abi::vm;
@@ -15,6 +14,13 @@ use dross_rt::{Handle, println, sys};
 
 const PAGE: u64 = 4096;
 
+/// The three immutable firmware objects the modem takes: boot modules, or copies sealed from the modem partition.
+#[derive(Clone, Copy)]
+pub struct Firmware {
+    pub mba: Handle,
+    pub bundle: Handle,
+    pub wlan: Handle,
+}
 /// Process memory to fill, then seal.
 struct Staged {
     memory: Handle,

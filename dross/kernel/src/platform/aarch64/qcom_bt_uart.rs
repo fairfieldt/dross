@@ -263,7 +263,7 @@ const ROLES: [&str; 4] = ["CTS", "RTS", "TX", "RX"];
 /// UART_ATTACH result word bits: 7:0 the clock path letter ('a', 'b', 'c' or
 /// '-'), bit 8 pins differed from stock at hand-off, bit 9 check_handoff
 /// accepted the engine, bit 10 the inventory passed, bit 11 the pins are in
-/// qup6 and the engine is attached. Mirrored in phone/btcheck.
+/// qup6 and the engine is attached. Mirrored in user/phone-btd/src/phone.rs.
 pub(crate) const PINS_DIFFER: u64 = 1 << 8;
 pub(crate) const HANDOFF_OK: u64 = 1 << 9;
 pub(crate) const PASS: u64 = 1 << 10;

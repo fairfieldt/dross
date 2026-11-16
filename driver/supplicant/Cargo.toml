@@ -1,0 +1,19 @@
+[package]
+name = "wifi-supplicant"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+description = "WPA2-PSK supplicant for Wi-Fi drivers whose chip leaves the 4-way handshake to the host: unchanged hostap RSN"
+
+[workspace]
+
+[dependencies]
+
+[target.'cfg(target_os = "none")'.dependencies]
+dross-rt = { path = "../../dross/user/rt", default-features = false }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

@@ -842,6 +842,15 @@ fn path(bytes: &[u8]) -> Result<CString, i64> {
     }
     CString::new(bytes).map_err(|_| -22)
 }
+/// A path from the Linux side: as `path`, and a private store (Wi-Fi's networks, Bluetooth's pairings, settingsd's
+/// settings) isn't there, so a Linux program, root's shell among them, can't read or change it.
+fn unix_path(bytes: &[u8]) -> Result<CString, i64> {
+    let p = path(bytes)?;
+    if native::private(p.to_str().map_err(|_| -22)?) {
+        return Err(-2);
+    }
+    Ok(p)
+}
 /// The mode at a path, for what is there rather than what it links to.
 /// `%link=NEW:OLD,...`: a disk laid out before every platform had one layout (desktop/APPS.md) gets a link at each
 /// shared name, at the disk's root, to the folder it has. Nothing moves, so an older image that reads the old folders
@@ -945,7 +954,7 @@ fn stat(p: &CString) -> Result<Stat, i64> {
     check(unsafe { lwext4::oscar_stat(p.as_ptr(), &mut s) })?;
     Ok(s)
 }
-fn list(p: &CString, cookie: u64) -> Result<Vec<u8>, i64> {
+fn list(p: &CString, cookie: u64, unix: bool) -> Result<Vec<u8>, i64> {
     check(unsafe { lwext4::oscar_dir_open(p.as_ptr()) })?;
     let result = (|| {
         let mut out = 0i64.to_le_bytes().to_vec();
@@ -970,6 +979,10 @@ fn list(p: &CString, cookie: u64) -> Result<Vec<u8>, i64> {
                 core::str::from_utf8(name).map_err(|_| -22)?
             ))
             .map_err(|_| -22)?;
+            if unix && native::private(full.to_str().map_err(|_| -22)?) {
+                last = end;
+                continue;
+            }
             let mut s = lwext4::Info::default();
             check(unsafe { lwext4::oscar_inode_info(e.inode, &mut s) })?;
             let mut target = Vec::new();
@@ -1752,6 +1765,11 @@ fn handle_file(req: &[u8], fd: i32, mapped: &mut [Mapped]) -> Result<(Vec<u8>, O
     Ok((out, None))
 }
 fn handle(req: &[u8], readonly: bool, mapped: &mut [Mapped]) -> Result<(Vec<u8>, Option<Handle>), i64> {
+    handle_as(req, readonly, mapped, false)
+}
+/// A request on the filesystem channel; `unix` for one from the Linux side (unixd), which never sees a private store.
+fn handle_as(req: &[u8], readonly: bool, mapped: &mut [Mapped], unix: bool) -> Result<(Vec<u8>, Option<Handle>), i64> {
+    let path = |bytes: &[u8]| if unix { unix_path(bytes) } else { path(bytes) };
     let u32at = |at: usize| -> Result<u32, i64> {
         Ok(u32::from_le_bytes(
             req.get(at..at + 4).ok_or(-22)?.try_into().unwrap(),
@@ -1770,7 +1788,7 @@ fn handle(req: &[u8], readonly: bool, mapped: &mut [Mapped]) -> Result<(Vec<u8>,
     match op {
         1 => {
             let p = path(req.get(12..).ok_or(-22)?)?;
-            return Ok((list(&p, u64at(4)?)?, None));
+            return Ok((list(&p, u64at(4)?, unix)?, None));
         }
         2 => {
             let p = path(req.get(4..).ok_or(-22)?)?;
@@ -2707,7 +2725,7 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
                     for h in hs.into_iter().take(nh) {
                         let _ = sys::close(h);
                     }
-                    handle(&req[..n], readonly, &mut mapped)
+                    handle_as(&req[..n], readonly, &mut mapped, true)
                 };
                 let (out, h) = result.unwrap_or_else(|e| (e.to_le_bytes().to_vec(), None));
                 if let Err(e) = sys::channel_write(service, &out, h.as_slice()) {
