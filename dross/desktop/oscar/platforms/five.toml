@@ -22,7 +22,9 @@ launcher = "%gpu-backend=gles %LD_PRELOAD=/usr/lib/libgpud_drm.so %EGL_PLATFORM=
 channels = ["channel scanout", "channel cursor", "channel seat", "channel ethernet", "channel disk"]
 drivers = [
     # The Intel 600p in the M.2 slot, the one drive here whose owner has said it may be written.
-    "service nvmed @disk=block @resource/dma-physical=resource/dma-physical %writable=1",
+    # Its stop is a normal NVMe shutdown, which the drive may take up to its RTD3E for (nvmed allows 10 s): longer than
+    # init's 5 s default (results/five-phase3-20261115/board/run4/uart.log, "did not stop when asked").
+    "service nvmed @disk=block @resource/dma-physical=resource/dma-physical %writable=1 %stop-ms=15000",
     # The ASMedia xHCI's keyboard and mouse.
     "service usbd @seat=seat @resource/dma-physical=resource/dma-physical",
     # The FU740's GEM Ethernet.
