@@ -150,9 +150,10 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
   the grant). It is released when its last handle closes or its holder has no threads left (`process_gone`); release
   changes no vote, since no profile has an off sequence. The next process with the grant then holds a UFS, touch,
   USB or Bluetooth lease; the modem, ADSP and GPU leases pass only with their handle, which their driver puts in its
-  handoff. The sessions on those leases (qcom_mss_session's, the WLFW session, the ADSP's, the PAS13 slot) still
-  check the process that started them, so a modem or ZAP handoff also needs those to follow the lease (Phase 5's
-  SecureFirmware primitive). The key sources' "armed" flags follow their grant (qcom_custody.rs).
+  handoff. The modem's SecureFirmware session checks its clock and reset steps against the MSS lease's current
+  holder, so modemd hands over the session and the lease handle together and its next run, having presented the
+  handle, carries on (phone/modemd-handoff). The ADSP's session and the PAS13 slot still check the process that
+  started them, so an ADSP or ZAP handoff also needs those to follow the lease. The key sources' "armed" flags follow their grant (qcom_custody.rs).
 
 ### 4. Clients reconnect
 

@@ -200,14 +200,14 @@ flight pets, so a boot that stops making progress ends in the bite. An image som
   (`prepare_reset_admitted`) and the watchdog's page, so no grant can map it.
 - Each operation that a probe borrows the guard for gets a plain deadline on the boot clock instead
   (`FiniteGuard::Deadline`): power acquisitions (5 s, taken in qcom_power itself, which installs no provider), the PAS
-  authentication, the modem start, the ADSP start, the storage snapshot, firmware discovery, the WLAN start, modem
-  serve steps and the key step. There is no shared window (operations run side by side), no once-per-boot rule, no
+  authentication, the ADSP start and inventory, the Apps/UFS domain handoff and the key step. (The modem, WLFW and
+  WLAN starts are the user-space services' since phone/wifi-wlfw, with no guard in either image.) There is no shared window (operations run side by side), no once-per-boot rule, no
   session, and nothing to pet. USB session steps are a probe's only (NotSupported).
 - A failed operation fails alone: an overrun or abandoned borrow fails that operation, and a failed power acquisition
   or retained operation quarantines its own lease and profile (the coordinator's `isolate_failures`), not every lease.
   Only the RSC itself failing, which every profile sends through, still stops all of them. Starting TrustZone-
-  authenticated hardware twice is refused by its owner (qcom_mss_session, qcom_adsp_prepare, qcom_rmtfs, qcom_wlfw,
-  qcom_pas); those restart by handing their lease over (DRIVER-RESTART.md, section 3).
+  authenticated hardware twice is refused by its owner (qcom_secure_firmware, qcom_adsp_prepare, qcom_pas); those
+  restart by handing their session and lease over (DRIVER-RESTART.md, section 3).
 
 The way out of a hang is the PMIC's own power-key reset, which Dross never configures or touches: the live PON
 registers enable power-alone reset at 10.256 s then 2 s
