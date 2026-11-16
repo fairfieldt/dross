@@ -9,7 +9,7 @@ without --probe) and its image's directory at hand:
 The kernel log is read the whole time from the phone's USB console (usb_console.py --rejoin), which comes back by
 itself after dwc3d restarts, so the log keeps going through the steps that take the link down. Then, in order:
 
-1. For phone-buttonsd, oscar-phone-status and btd: `ship.py --restart NAME --file IMAGE/NAME.elf`, the image's own
+1. For phone-buttonsd, powerd and btd: `ship.py --restart NAME --file IMAGE/NAME.elf`, the image's own
    build shipped (init stops the run and starts the shipped file), then `initctl kill NAME`, a crash with no stop.
 2. dwc3d: `initctl restart dwc3d` (a stop and a handoff), then `initctl kill dwc3d` (a crash: the kernel halts the
    core and releases the SMMU bank), then `ship.py --restart dwc3d --file IMAGE/dwc3d.elf`. After each, the console
@@ -33,13 +33,13 @@ import usb_host  # noqa: E402
 SHIP = HERE.parent / 'desktop/tools/ship.py'
 CONSOLE = HERE / 'usb_console.py'
 # What must follow each step in the kernel log, in order; and what must not appear while it runs.
-SERVICES = ('phone-buttonsd', 'oscar-phone-status', 'btd')
+SERVICES = ('phone-buttonsd', 'powerd', 'btd')
 NEVER = ['ERR arm source', 'keys are off', 'panicked at', 'panic on cpu', 'could not bring the USB link back']
 EXPECT = {
     ('phone-buttonsd', 'ship'): ['service phone-buttonsd: restarting for initctl', 'service phone-buttonsd: exited with 0',
                                  'service phone-buttonsd: start {n}, shipped'],
-    ('oscar-phone-status', 'ship'): ['service oscar-phone-status: restarting for initctl', 'phone-status: stopping',
-                                     'service oscar-phone-status: start {n}, shipped', 'phone-status: battery='],
+    ('powerd', 'ship'): ['service powerd: restarting for initctl', 'powerd: stopping for a restart',
+                         'service powerd: start {n}, shipped', 'powerd: battery from the PMI8998', 'powerd: battery '],
     ('btd', 'ship'): ['service btd: restarting for initctl', 'service btd: start {n}, shipped',
                       'serving bluetooth/control'],
     ('dwc3d', 'restart'): ['service dwc3d: restarting for initctl', 'usb: stopping for init; leaving the bus',

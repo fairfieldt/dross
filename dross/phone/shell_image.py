@@ -6,7 +6,7 @@ checks the image against init's capacities and the app catalog, as for every oth
 The CPU window server draws on the firmware framebuffer at a scale of 3, with the status bar clear of the
 notch. qcom-touchd drives the touchscreen and writes its contacts to the window server's seat, and phone-buttonsd
 reads the volume and power keys, which oscar-touch-seat passes to the seat, for as long as the phone is up.
-oscar-phone-status reads the battery from the PMIC for the status bar.
+powerd reads the battery from the PMIC, and the status tray shows it in the status bar, as on every machine.
 
 The phone runs until it is restarted: no cable, no session and no end. The hardware watchdog is not armed and
 guarded operations keep only their deadlines (build_enchilada.py --normal-use, phone/WATCHDOG.md). Whenever a
@@ -71,7 +71,7 @@ CARGO_APPS = list(RECIPES)
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf', 'NotoSans-Bold.ttf']  # Bold: the browser's chrome
 # oscar-settingsd keeps the window server's settings (time zone, clock, layouts, key repeat, pointer), as on every desktop;
 # oscar-resourced serves the apps' fonts, CA roots and word list.
-CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-phone-status', 'oscar-keyboard',
+CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-keyboard',
         'oscar-launcher', 'oscar-settingsd', 'oscar-resourced']
 # The resource service's pack (desktop_graph.resources_pack), a module: the phones have no root to keep it in.
 RESOURCES = 'resources.pack'
@@ -128,14 +128,14 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
     width, height = PANEL[board]['size']
     cutout = PANEL[board]['cutout']
     if probe_ms is None:
-        # 0 is no end, to both workers. init has nothing more to do but wait (ten years) for the console to say
-        # the host asked for a restart, which is the only thing dwc3d says in normal use.
+        # 0 is no end, to both workers. init has nothing more to do but wait (ten years) for the session's end: powerd
+        # ends it when the host on the cable asks for a restart (dwc3d's `done`), or a shell asks.
         usb, session_ms, usb_line = '%usb-stay=1', 0, 'service'
-        end = ['wait usbdone 315360000000', 'sleep 300', 'reboot']
+        end = ['wait sessiondone 315360000000', 'sleep 300', 'reboot']
     else:
         until = probe_ms + TAIL_MS
         usb, session_ms, usb_line = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms, 'native'
-        end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot']
+        end = [*(['wait btdone 5000'] if bluetooth else []), f'wait sessiondone {until + 1000}', 'sleep 300', 'reboot']
     values = {'ufs': ' '.join(UFS), 'modem': ' '.join(MODEM), 'disk_fresh': ' %disk-fresh=1' if fresh_disk else '', 'usb': ' '.join(USB) + ' ' + usb, 'usb_line': usb_line,
               'session_ms': session_ms, 'touch': ' '.join(TOUCH), 'keys': ' '.join(f'@{name}={name}' for name in KEYS),
               'battery': ' '.join(f'@{name}={name}' for name in BATTERY), 'end': end,
@@ -255,6 +255,7 @@ def main():
         run([*cargo, '-p', 'dross-serviced', '--target-dir', str(user)])
         run([*cargo, '-p', 'tcp6-relay', '--bin', 'tcp6-relay', '--target-dir', str(user)])
         run([*cargo, '-p', 'fsd', '--bin', 'fsd', '--target-dir', str(user)])
+        run([*cargo, '-p', 'powerd', '--bin', 'powerd', '--target-dir', str(user)])
         # BusyBox, Dropbear and root's authorized key; the phone makes its host key itself.
         import stage_unix
         stage_unix.stage(unix, out, inputs['authorized-key'])
@@ -286,6 +287,7 @@ def main():
                    module(user / 'aarch64-unknown-none/release/serviced', 'serviced'),
                    module(user / 'aarch64-unknown-none/release/tcp6-relay', 'tcp6-relay'),
                    module(user / 'aarch64-unknown-none/release/fsd', 'fsd'),
+                   module(user / 'aarch64-unknown-none/release/powerd', 'powerd'),
                    module(built['unixd'], 'unixd'), module(built['unix-netd'], 'unix-netd'),
                    f'rootfs.tar={out / "rootfs.tar"}',
                    *([module(out / 'cargo-btd/aarch64-unknown-none/release/phone-btd', 'btd'),
@@ -306,7 +308,7 @@ def main():
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
              'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'ufsd.elf', 'boot-slots.elf', 'phone-modemd.elf', 'bdwlan.bundle', 'phone-buttonsd.elf',
-             'tcp6-relay.elf', 'fsd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
+             'tcp6-relay.elf', 'fsd.elf', 'powerd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
              *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else [])]
     result = {
         'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head
@@ -322,8 +324,8 @@ def main():
         'scope': 'CPU oscar-windowd on the firmware framebuffer, %mobile=1 at scale 3 with the notch as %cutout; '
                  'qcom-touchd as a service with touch power profile 4, I2C12, its interrupt and the five touch pins, '
                  'writing to the seat; phone-buttonsd with the PMIC and slider pin read grants, through oscar-touch-seat '
-                 'to the seat; oscar-phone-status with the three '
-                 'read-only PMIC battery grants; '
+                 'to the seat; powerd with the three read-only PMIC battery grants, ending the session when the '
+                 'host asks for a restart; the status tray reading the battery from powerd; '
                  'ufsd, the one owner of UFS, with the UFS lease, registers and Apps/UFS domain and the RMTFS '
                  'publisher grant, as an init service; dwc3d as the USB console and network with USB power profile 7, '
                  "its SMMU bank beside ufsd's domain; unixd with BusyBox and Dropbear, "

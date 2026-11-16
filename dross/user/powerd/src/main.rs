@@ -47,11 +47,14 @@ fn main(boot: Handle) -> i32 {
     // Under an init `service` line, a stop request ends this run and init starts the next with the same grants.
     let supervision = dross_rt::service::Service::from(&b);
     // The battery: the SMC owner's readings (hallow), or the PMIC's through its read-only grants (the phones).
-    let mut source: alloc::boxed::Box<dyn Source> = match b.handle("smc") {
-        Some(smc) => alloc::boxed::Box::new(StateSource::new(smc)),
-        None => alloc::boxed::Box::new(powerd::qcom::PmicSource::new(
-            powerd::qcom::Pmic::from_bootstrap(&b).expect("a battery source: the SMC owner's channel or the PMIC's grants"),
-        )),
+    let (mut source, read_from): (alloc::boxed::Box<dyn Source>, &str) = match b.handle("smc") {
+        Some(smc) => (alloc::boxed::Box::new(StateSource::new(smc)), "the SMC owner"),
+        None => (
+            alloc::boxed::Box::new(powerd::qcom::PmicSource::new(
+                powerd::qcom::Pmic::from_bootstrap(&b).expect("a battery source: the SMC owner's channel or the PMIC's grants"),
+            )),
+            "the PMI8998",
+        ),
     };
     let mut service = Service::new();
     // With nothing pending, the loop waits here for a message or its next battery query.
@@ -172,6 +175,12 @@ fn main(boot: Handle) -> i32 {
         .filter(|(name, _)| name == "power-menu" || name.starts_with("power-menu/"))
         .map(|(_, h)| *h)
         .collect();
+    // Restarts asked for by a device's owner, `restart/NAME`: the phones' USB console (dwc3d's `done`) when the host
+    // on the cable asks, `done` or `fail` to restart, `bootloader` to restart into the bootloader.
+    let restarts: alloc::vec::Vec<Handle> = b.handles.iter()
+        .filter(|(name, _)| name.starts_with("restart/"))
+        .map(|(_, h)| *h)
+        .collect();
     let mut participants = Participants(
         b.handles.iter().filter(|(name, _)| name.starts_with("participant/")).map(|(_, h)| *h).collect(),
     );
@@ -193,7 +202,8 @@ fn main(boot: Handle) -> i32 {
     let lid_suspend = cfg!(feature = "lid-test") || b.value("lid-suspend") != Some("0");
     // A press that resumes is followed by its release, which must not end the session.
     let mut swallow_release = false;
-    for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()).chain(activity)
+    for channel in events.into_iter().chain(menus.iter().copied()).chain(restarts.iter().copied())
+        .chain(supervision.stop_channel()).chain(activity)
         .chain(display_settings) {
         sys::channel_bind(channel, wake, 1).expect("event wake");
     }
@@ -221,7 +231,7 @@ fn main(boot: Handle) -> i32 {
     });
     assert!(
         provider.is_some() || service.count() != 0 || restart.is_some() || retained.is_some() || system.is_some()
-            || events.is_some() || !menus.is_empty(),
+            || events.is_some() || !menus.is_empty() || !restarts.is_empty(),
         "power endpoint required"
     );
     if let Some(provider) = &provider {
@@ -233,7 +243,7 @@ fn main(boot: Handle) -> i32 {
     // Charger, charging state and percentage, logged when they change.
     let mut reported = None;
     let mut query_at = 0;
-    println!("powerd: read-only Apple state; suspend unsupported");
+    println!("powerd: battery from {read_from}; suspend unsupported");
     if let Some(ready) = b.handle("ready") {
         sys::channel_write(ready, b"ready", &[]).expect("power ready");
     }
@@ -358,15 +368,37 @@ fn main(boot: Handle) -> i32 {
                     }
                     _ => continue,
                 };
-                let Some(system) = &mut system else { continue };
+                // Without a platform route (the phones), init restarts the machine through the kernel once the
+                // session has ended, so a Shut Down restarts it too.
                 if let Some(end) = session.take() {
                     println!("powerd: {action:?} requested");
-                    system.choose(action);
+                    if let Some(system) = &mut system {
+                        system.choose(action);
+                    }
                     ending();
                     let _ = sys::channel_write(end, b"done", &[]);
                 }
                 // The session is ending (now or already): the requester need not end the run itself.
                 let _ = sys::channel_write(channel, b"ok", &[]);
+            }
+        }
+        for &channel in &restarts {
+            let mut bytes = [0u8; 11];
+            while let Ok((n, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
+                // init's `wait` on the session channel hears `bootloader` as a restart into the bootloader.
+                let said: &[u8] = match &bytes[..n] {
+                    b"done" | b"fail" => b"done",
+                    b"bootloader" => b"bootloader",
+                    _ => continue,
+                };
+                if let Some(end) = session.take() {
+                    println!("powerd: a restart{} was asked for", if said == b"bootloader" { " into the bootloader" } else { "" });
+                    if let Some(system) = &mut system {
+                        system.choose(powerd::system::Action::Restart);
+                    }
+                    ending();
+                    let _ = sys::channel_write(end, said, &[]);
+                }
             }
         }
         let now = sys::clock();

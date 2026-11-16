@@ -8,7 +8,7 @@ use oscar_desktop::{
     canvas::Canvas,
     protocol::{Input, Key, KeyState, Message, Mods, Packet},
     server::{Delivery, Server},
-    status::{Battery, Cutout, Wifi},
+    status::Cutout,
 };
 use oscar_intl::Intl;
 use oscar_keyboard::Keyboard;
@@ -30,7 +30,6 @@ impl Scene {
         let mut server = Server::new(width, height).unwrap();
         server.set_input_service(KEYBOARD, true);
         server.set_cutout(cutout);
-        server.set_status(Some(Wifi::Connected(3)), Some(Battery { percent: 80, charging: false }));
         server.set_wall_time(Some(14 * 3600 + 5 * 60));
         let panel = Message::CreateShared { width, height: server.keyboard_height(), title: String::new() };
         server.request(KEYBOARD, Packet::new(1, 0, panel));

@@ -60,7 +60,7 @@ pub fn snapshot(summary: &Summary, started_ns: u64, finished_ns: u64, generation
     };
     flag(battery::CHARGER_PRESENT, charger.usb_present());
     flag(battery::ADAPTER_ONLINE, charger.usb_online() || charger.dc_online());
-    // As the status bar always took it (pmi8998_battery::status::Battery): the stock state, and a fast-charge
+    // As the phones' status bar always took it: the stock state, and a fast-charge
     // current above zero, which the charger's taper phase reports as charging without one.
     flag(battery::SYSTEM_CHARGING, charger.state() == State::Charging && charger.fcc_ma() > 0);
     flag(battery::SYSTEM_FULL, charger.state() == State::Full);
@@ -141,6 +141,27 @@ mod tests {
         assert_ne!(r.valid & battery::CAPACITY, 0);
         assert_ne!(r.flags & battery::CHARGER_PRESENT, 0);
         assert_eq!((r.generation, r.started_ns, r.finished_ns), (7, 1, 2));
+    }
+
+    fn with(changes: &[(u16, u8)]) -> Snapshot {
+        let mut registers: std::vec::Vec<(u16, u8)> = PLUGGED.iter().filter(|(a, _)| changes.iter().all(|(c, _)| c != a)).copied().collect();
+        registers.extend_from_slice(changes);
+        reading(&registers)
+    }
+
+    #[test]
+    fn charging_is_the_chargers_state_with_a_current() {
+        let charging = |r: Snapshot| r.flags & battery::SYSTEM_CHARGING != 0;
+        assert!(charging(reading(PLUGGED)));
+        // Plugged in but full is not charging.
+        let full = with(&[(0x1006, 0x05)]);
+        assert!(!charging(full) && full.flags & battery::SYSTEM_FULL != 0 && full.flags & battery::ADAPTER_ONLINE != 0);
+        // Unplugged: no adapter, not charging.
+        let unplugged = with(&[(0x160b, 0x00), (0x1310, 0x00)]);
+        assert!(!charging(unplugged) && unplugged.flags & battery::ADAPTER_ONLINE == 0);
+        assert_eq!(unplugged.capacity_percent, 82);
+        // The taper phase, which the stock state calls charging, with no fast-charge current (the OnePlus 6 at 100 %).
+        assert!(!charging(with(&[(0x1061, 0x00)])));
     }
 
     #[test]

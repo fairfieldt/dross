@@ -51,10 +51,6 @@ fn main(bootstrap: Handle) -> i32 {
     if let Some(screenshot) = b.handle("screenshot") {
         wb = wb.handle("screenshot", screenshot);
     }
-    // A platform's status service, for the touch shell's status bar.
-    if let Some(status) = b.handle("status") {
-        wb = wb.handle("status", status);
-    }
     // settingsd's channel, which says the user's settings for the window server (windowd.rs, `settings`).
     if let Some(settings) = b.handle("settings") {
         wb = wb.handle("settings", settings);

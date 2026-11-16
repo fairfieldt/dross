@@ -1886,7 +1886,6 @@ dependencies = [
  "dross-rt",
  "oscar-desktop",
  "phone-buttons-bridge",
- "pmi8998-battery",
 ]
 
 [[package]]
@@ -2215,6 +2214,7 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "pmi8998-battery",
 ]
 
 [[package]]

@@ -282,9 +282,6 @@ reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build.py
 [platforms.phone.exceptions.quake]
 reason = "Needs a Vulkan driver module, and the phone's Turnip is still linked into programs rather than a module."
 
-[platforms.phone.exceptions.tray]
-reason = "The touch shell has its own status bar (oscar-phone-status) in the tray's place."
-
 [platforms.five.exceptions.settingsd]
 reason = "rv-desktop builds its graph in code (user/rv-desktop), not the one desktop graph that runs settingsd."
 

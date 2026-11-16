@@ -835,7 +835,7 @@ fn wait(channels: &mut Channels, words: &[&str]) -> bool {
 }
 
 /// Reads one message from `end` by `deadline`, answering unixd's `stop` meanwhile as `sleep` does: a phone in
-/// normal use spends its whole life in `wait usbdone`, and a `reboot` from its shell waits for that answer.
+/// normal use spends its whole life in `wait sessiondone`, and a `reboot` from its shell waits for that answer.
 fn read_serving_stop(end: Handle, buf: &mut [u8], deadline: u64) -> sys::Result<(usize, usize)> {
     let listener = Handle(SHUTDOWN_LISTENER.load(core::sync::atomic::Ordering::Relaxed));
     if listener.0 == 0 {

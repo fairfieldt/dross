@@ -19,7 +19,6 @@ extern crate std;
 
 pub mod decode;
 pub mod regs;
-pub mod status;
 #[cfg(test)]
 mod tests;
 

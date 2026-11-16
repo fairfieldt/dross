@@ -76,6 +76,10 @@ def build():
     for name, (recipe, _) in [(n, RECIPES[n]) for n in CARGO_APPS]:
         subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release', *recipe],
                        cwd=ROOT, env={**os.environ, **BUILD_ENV}, check=True)
+    # powerd's `power` service with a fixed battery, for the status tray: this machine has none.
+    subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release', '--target',
+                    'aarch64-unknown-none', '-p', 'oscar-tray', '--features', 'native', '--bin', 'tray-power-fake'],
+                   cwd=ROOT, check=True)
 
     subprocess.run(['cargo','build','--manifest-path',str(ROOT/'desktop/Cargo.toml'),'-p','oscar-keyboard','--example','layout','--release'],cwd=ROOT,check=True)
     subprocess.run(['cargo','build','--manifest-path',str(ROOT/'desktop/Cargo.toml'),'-p','oscar-desktop','--example','home','--release'],cwd=ROOT,check=True)
@@ -631,7 +635,8 @@ def main():
             parser.error('the Unix side is not built in this checkout: run python3 dross/unix/build.py --arch aarch64')
         pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'), ('serviced', NATIVE / 'serviced'),
                       ('phone-modemd', NATIVE / 'phone-modemd'), ('unixd', NATIVE / 'unixd'), ('fsd', NATIVE / 'fsd'),
-                      ('ramdiskd', NATIVE / 'ramdiskd'), ('bluetooth-fake', NATIVE / 'bluetooth-fake'), ('rootfs.tar', root_archive(work, args.check, args.browser)),
+                      ('ramdiskd', NATIVE / 'ramdiskd'), ('bluetooth-fake', NATIVE / 'bluetooth-fake'),
+                      ('tray-power-fake', DESKTOP / 'tray-power-fake'), ('rootfs.tar', root_archive(work, args.check, args.browser)),
                       # The graph's network, which waits for a cable this machine doesn't have.
                       ('unix-netd', UNIX / 'esp/modules/unix-netd'),
                       *[(name, DESKTOP / name) for name in [*SESSION, *[a for a in CARGO_APPS if not (args.check and a == SHIPPED)]]],
@@ -664,7 +669,7 @@ def main():
                     'limitations': ['QEMU virt, not Snapdragon hardware', 'orientation selected at boot, not live rotation',
                                     'integer compositor scaling includes glyphs',
                                     'rectangular scanout; *-panel.png draws an estimated cutout and corners over it',
-                                    'Wi-Fi and battery are fixed values, not services',
+                                    'the battery is a fixed reading (tray-power-fake), and there is no Wi-Fi',
                                     'Notepad is editable; no filesystem is provided for open/save']}
         source_files = ['aarch64/phone.py', 'kernel/src/platform/aarch64/devices.rs',
                         'kernel/src/platform/aarch64/display.rs', 'desktop/native/src/windowd.rs',

@@ -3,7 +3,7 @@
 //! above every app, clear of the panel's cutout.
 use super::text_input::{NAV, TextSeat};
 use super::*;
-use crate::status::{BATTERY_W, Battery, Cutout, StatusLayout, StatusSource, WIFI_BARS, Wifi};
+use crate::status::{Cutout, StatusLayout, StatusSource};
 
 /// The most programs Home lists.
 pub const MAX_HOME_APPS: usize = 64;
@@ -54,8 +54,6 @@ pub(super) struct Shell {
     pub page: usize,
     /// A program Home asked for, which the launcher hasn't heard of yet.
     pub open: Option<String>,
-    pub wifi: Option<Wifi>,
-    pub battery: Option<Battery>,
     pub cutout: Cutout,
     pub twelve_hour: bool,
     /// How many icons the status tray has (the server's `desktop.tray`).
@@ -66,7 +64,7 @@ pub(super) struct Shell {
 }
 impl Shell {
     pub fn status(&self, width: u32) -> StatusLayout {
-        StatusLayout::new(width, self.cutout, crate::canvas::char_w() as u32, self.twelve_hour, self.wifi.is_some(), self.battery.map(|b| b.percent), self.tray)
+        StatusLayout::new(width, self.cutout, crate::canvas::char_w() as u32, self.twelve_hour, self.tray)
     }
 }
 
@@ -445,21 +443,13 @@ impl Server {
     pub fn take_home_open(&mut self) -> Option<String> {
         self.text_seat.shell.open.take()
     }
-    pub fn set_status(&mut self, wifi: Option<Wifi>, battery: Option<Battery>) {
-        let shell = &mut self.text_seat.shell;
-        if (shell.wifi, shell.battery) != (wifi, battery) {
-            (shell.wifi, shell.battery) = (wifi, battery);
-            self.damage_status();
-        }
-    }
-    /// Asks a platform's source for everything the status bar shows.
+    /// Asks a platform's source for the status bar's time.
     pub fn poll_status(&mut self, source: &mut impl StatusSource) {
         let before = self.desktop.minute;
         self.set_wall_time(source.wall_time());
         if before != self.desktop.minute {
             self.damage_status();
         }
-        self.set_status(source.wifi(), source.battery());
     }
     /// The panel's cutout. Apps are laid out again below a bar that clears it.
     pub fn set_cutout(&mut self, cutout: Cutout) -> Vec<Delivery> {
@@ -640,42 +630,4 @@ pub(super) fn paint_status(seat: &TextSeat, tray: &[(u32, alloc::sync::Arc<crate
     bevel(c, layout.time, Theme::FACE, true);
     let time = crate::status::clock_text(minute, shell.twelve_hour);
     c.text(layout.time.x + 7, layout.time.y + 3, &time, Theme::INK, layout.time);
-    if let (Some(r), Some(wifi)) = (layout.wifi, shell.wifi) {
-        // Four steps, the tallest last. The ones the signal reaches are solid.
-        let bars = match wifi {
-            Wifi::Off => 0,
-            Wifi::Connected(bars) => bars.min(WIFI_BARS),
-        };
-        for bar in 0..WIFI_BARS as u32 {
-            let height = 5 + bar * 3;
-            let step = Rect::new(r.x + (bar * 5) as i32, r.y + (r.h - height) as i32, 4, height);
-            if bar < bars as u32 {
-                c.fill(step, Theme::INK);
-            } else {
-                bevel(c, step, Theme::PANEL, true);
-            }
-        }
-        if wifi == Wifi::Off {
-            // Struck through.
-            for i in 0..r.w as i32 {
-                c.fill(Rect::new(r.x + i, r.y + r.h as i32 - 1 - i * (r.h as i32 - 1) / (r.w as i32 - 1), 1, 2), Theme::INK);
-            }
-        }
-    }
-    if let (Some((r, text)), Some(battery)) = (layout.battery, shell.battery) {
-        let body = Rect::new(r.x, r.y, BATTERY_W - 3, r.h);
-        c.fill(body, Theme::INK);
-        c.fill(Rect::new(body.x + 1, body.y + 1, body.w - 2, body.h - 2), Theme::PAPER);
-        c.fill(Rect::new(body.x + body.w as i32, body.y + 3, 3, body.h - 6), Theme::INK);
-        let inside = body.w - 4;
-        let level = (inside * battery.percent.min(100) as u32).div_ceil(100);
-        c.fill(Rect::new(body.x + 2, body.y + 2, level, body.h - 4), if battery.percent <= 15 { 0xb0483a } else { Theme::TITLE });
-        if battery.charging {
-            // A bolt across the cell.
-            for (dx, dy, w) in [(11, 2, 2), (10, 3, 2), (9, 4, 2), (8, 5, 6), (11, 6, 2), (10, 7, 2), (9, 8, 2), (8, 9, 2)] {
-                c.fill(Rect::new(body.x + dx, body.y + dy, w, 1), Theme::TAB);
-            }
-        }
-        c.text(text.x, text.y, &alloc::format!("{}%", battery.percent), Theme::INK, text);
-    }
 }
