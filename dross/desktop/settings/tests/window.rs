@@ -326,9 +326,11 @@ fn permissions_list_what_shell_programs_may_use_with_remove() {
     let (mut ui, mut settings, _) = everything(720, 480);
     choose(&mut ui, &mut settings, "Permissions");
     assert_eq!(words(&mut ui), ["Permissions", "Nothing allowed."]);
-    let lines = ["shell microphone allow".to_string(), "shell camera allow".to_string(), "shell bluetooth allow".to_string()];
+    let lines = ["shell microphone allow".to_string(), "shell camera allow".to_string(), "shell bluetooth allow".to_string(),
+                 "shell wifi allow".to_string()];
     settings.show_grants(&mut ui, Some(&lines));
-    assert_eq!(words(&mut ui), ["Permissions", "Programs started from a shell can use:", "Microphone", "Remove", "camera", "Remove", "Bluetooth", "Remove"]);
+    assert_eq!(words(&mut ui), ["Permissions", "Programs started from a shell can use:", "Microphone", "Remove", "camera", "Remove", "Bluetooth", "Remove",
+                                "Wi-Fi", "Remove"]);
     assert_eq!(press(&mut ui, &mut settings, "Remove"), Some(Request::Revoke("shell microphone allow".into())));
 }
 

@@ -145,7 +145,8 @@ pub fn request_open(kind: dross_rt::shell_grant::Kind, app: &str, argument: &str
     }
 }
 
-pub fn request_grant(reach: &str, command: &str, pid: u32) -> Option<dross_rt::Handle> {
+/// `origin`: where the program came from (shell_grant::Origin's text), for the question the user is asked.
+pub fn request_grant(reach: &str, command: &str, pid: u32, origin: &str) -> Option<dross_rt::Handle> {
     use dross_rt::{shell_grant, sys};
     let channel = dross_rt::Handle(GRANT_REQUEST.load(Ordering::Acquire));
     if channel.0 == 0 {
@@ -153,7 +154,7 @@ pub fn request_grant(reach: &str, command: &str, pid: u32) -> Option<dross_rt::H
     }
     let _turn = GRANT_TURN.try_lock()?;
     let id = GRANT_ID.fetch_add(1, Ordering::Relaxed);
-    let request = shell_grant::Request { kind: shell_grant::Kind::Grant, id, pid, reach: reach.into(), command: command.into(), argument: alloc::string::String::new() };
+    let request = shell_grant::Request { kind: shell_grant::Kind::Grant, id, pid, reach: reach.into(), command: command.into(), argument: origin.into() };
     sys::channel_write(channel, &request.encode(), &[]).ok()?;
     let until = sys::after_ms(shell_grant::ANSWER_MS);
     loop {

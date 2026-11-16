@@ -7,13 +7,14 @@ description = "Type a program's name to start it"
 
 [features]
 # The native program. It holds the program images and hands the window server new connections.
-native = ["dep:dross-rt", "dep:dross-abi", "dross-rt/runtime", "dep:oscar-ui-native", "dep:oscar-text-native", "dep:oscar-desktop-native", "dep:oscar-desktop", "dep:oscar-settingsd", "oscar-settingsd/client", "dep:oscar-resources", "oscar-resources/client", "dep:oscar-file-chooser"]
+native = ["dep:dross-abi", "dross-rt/runtime", "dep:oscar-ui-native", "dep:oscar-text-native", "dep:oscar-desktop-native", "dep:oscar-desktop", "dep:oscar-settingsd", "oscar-settingsd/client", "dep:oscar-resources", "oscar-resources/client", "dep:oscar-file-chooser"]
 
 [dependencies]
 oscar-ui = { path = "../ui" }
 oscar-intl = { path = "../intl" }
 oscar-text = { path = "../text" }
-dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+# Without its runtime, for the shell grant protocol's types; the native program adds the runtime.
+dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi", optional = true }
 oscar-ui-native = { path = "../ui-native", optional = true }
 oscar-text-native = { path = "../text-native", optional = true }

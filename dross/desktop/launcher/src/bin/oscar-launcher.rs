@@ -1950,8 +1950,11 @@ impl Desktop<'_> {
         let (_, service, protocol) = reach_service(&reach)?;
         let standing = self.permissions().is_some_and(|text| shell_grant::standing::allows(&text, &request.reach));
         if !standing {
-            let decision = self.ask(notify, &reach, &request.command).unwrap_or(Decision::Deny);
-            println!("launcher: shell program {} (pid {}) asked for {}: {decision:?}", request.command, request.pid, request.reach);
+            // Where unixd says it came from: an SSH login and its address, the terminal, and its parents.
+            let origin = oscar_launcher::Origin::parse(&request.argument);
+            let decision = self.ask(notify, &reach, &request.command, origin.as_ref()).unwrap_or(Decision::Deny);
+            println!("launcher: shell program {} (pid {}, {}) asked for {}: {decision:?}", request.command, request.pid,
+                     if request.argument.is_empty() { "origin not given" } else { &request.argument }, request.reach);
             match decision {
                 Decision::Deny => return None,
                 Decision::Always => self.remember(&request.reach),
@@ -1982,7 +1985,7 @@ impl Desktop<'_> {
         }
     }
     /// Puts the question in a window of its own and waits for the user, a little less long than the asker does.
-    fn ask(&mut self, notify: Handle, reach: &Reach, command: &str) -> Result<Decision, BackendError> {
+    fn ask(&mut self, notify: Handle, reach: &Reach, command: &str, origin: Option<&oscar_launcher::Origin>) -> Result<Decision, BackendError> {
         let (ours, theirs) = sys::channel_create().map_err(|_| BackendError::Disconnected)?;
         sys::channel_write(self.windowd, LAUNCHER_CONNECT_CENTERED, &[theirs]).map_err(|_| BackendError::Disconnected)?;
         let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
@@ -1991,7 +1994,7 @@ impl Desktop<'_> {
         let (width, height) = self.fit((PERMISSION_WIDTH, PERMISSION_HEIGHT));
         let backend = WindowBackend::open_shared(ours, width, height, &title, notify).map_err(|_| BackendError::Disconnected)?;
         let mut ui = Ui::open(backend, UiOptions { width, height, scale: 1, text: self.text(), intl })?;
-        let Some(prompt) = Permission::build(&mut ui, reach, command) else { return Ok(Decision::Deny) };
+        let Some(prompt) = Permission::build(&mut ui, reach, command, origin) else { return Ok(Decision::Deny) };
         let until = sys::after_ms(shell_grant::ANSWER_MS - 2000);
         loop {
             if self.stop_requested() || sys::clock() >= until {
