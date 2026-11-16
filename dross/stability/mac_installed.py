@@ -37,7 +37,9 @@ def drain_problems(text):
     for marker in ('graphics shutdown: trashcan acknowledged close and exited normally',
                    'graphics shutdown: native applications, display and GPU drained'):
         if marker not in text: problems.append('missing: '+marker)
-    if text.count('supervisor: drained GPU stopped') < 2: problems.append('both native GPUs did not report drained stop')
+    # A gpud on a `native` line reports through its supervisor channel, one on a `service` line through init.
+    stopped = text.count('supervisor: drained GPU stopped') + len(re.findall(r'graphics shutdown: the gpud\S* service stopped its engines and exited', text))
+    if stopped < 2: problems.append('both native GPUs did not report drained stop')
     return problems
 
 

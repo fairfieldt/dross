@@ -515,9 +515,10 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
             # network). Its host key (`ssh-hostkey`) is an OpenSSH one in the root (`openssh:PATH`, the default)
             # converted for it, or Dropbear's own (`dropbear:PATH`), or the machine's own (`device:FOLDER`): made on
             # its first connection in FOLDER on its disk, where the root's /etc/dropbear leads, and kept there.
+            # Either is read from /tmp, which no disk holds, so the service needn't wait for one (init_conf_check).
             *([f'check /usr/sbin/dropbearconvert 0 openssh dropbear {key_path} /tmp/hostkey'] if key_kind == 'openssh' else []),
-            joined('service /usr/sbin/dropbear %unix=1 -F -s -p 22',
-                   '-R' if key_kind == 'device' else f'-r {"/tmp/hostkey" if key_kind == "openssh" else key_path}'),
+            *([f'check /bin/busybox 0 cp {key_path} /tmp/hostkey'] if key_kind == 'dropbear' else []),
+            joined('service /usr/sbin/dropbear %unix=1 -F -s -p 22', '-R' if key_kind == 'device' else '-r /tmp/hostkey'),
             READY,
             # The machine's own host key's folder, once its disk is there.
             *([f'check /bin/busybox 0 mkdir -p {key_path}'] if key_kind == 'device' and writable else []),

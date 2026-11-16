@@ -65,6 +65,11 @@ pub fn halt(name: &str) -> Option<(Handle, Handle)> {
     RUNS.with(|runs| runs.iter().position(|(run, ..)| run == name).map(|at| { let (_, process, stop) = runs.remove(at); (process, stop) }))
 }
 
+/// The names of the services that run `program` (`%service=NAME` lines run one program under several names).
+pub fn running(program: &str) -> Vec<String> {
+    TABLE.with(|table| table.iter().filter(|s| s.program == program).map(|s| s.name.clone()).collect())
+}
+
 /// The disks are being finished for the machine's end: no service is started again, so none (logd, say) restarts
 /// into a disk that is going away.
 static ALL_HALTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

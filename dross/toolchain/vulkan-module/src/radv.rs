@@ -1,11 +1,16 @@
-//! Mesa's RADV on AMD GCN, through gpud: one fresh gpud connection.
+//! Mesa's RADV on AMD GCN, through gpud: one fresh gpud connection, and gpud's factory to connect again.
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const NAME: &CStr = c"radv";
 pub const SHUTDOWN: Option<unsafe extern "C" fn()> = None;
 pub const DIAGNOSTICS: Option<unsafe extern "C" fn(*mut u8, usize) -> usize> = None;
-pub const HOLD_FACTORY: Option<unsafe extern "C" fn(u32) -> i32> = None;
+pub const HOLD_FACTORY: Option<unsafe extern "C" fn(u32) -> i32> = Some(hold_factory);
+
+/// gpud's factory, kept by the adapter to connect again if gpud restarts.
+unsafe extern "C" fn hold_factory(channel: u32) -> i32 {
+    dross_native_mesa::hold_factory(channel).abs()
+}
 
 static ADMITTED: AtomicBool = AtomicBool::new(false);
 

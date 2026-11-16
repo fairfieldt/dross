@@ -1090,6 +1090,12 @@ impl Desktop<'_> {
         // The native Quake supervisor mints a separate connection for its hosted renderer.
         if graphics.fresh_connection && !graphics.native_agx {
             boot = dross_rt::protocol::gpu::renderers(self.b, boot)?;
+            // The factory too, as with apple-agxd below: the program's driver connects again when gpud restarts.
+            if let [(_, gpu)] = self.b.handles.iter().filter(|(name, _)| name == "gpu").collect::<Vec<_>>()[..]
+                && let Ok(copy) = sys::dup(*gpu, rights::ALL)
+            {
+                boot = boot.handle(dross_rt::protocol::gpu::FACTORY, copy);
+            }
             if let Some(driver) = self.vulkan_driver()? {
                 boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.into_raw());
             }

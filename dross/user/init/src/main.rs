@@ -663,6 +663,27 @@ fn drain_graphics_once() -> bool {
                 *control = Handle(0);
             }
         }
+        // gpud run as a `service` (x86's graph): HALT on its service stop, after the session has let the scanout go.
+        // It gives the scanout back, waits for submitted work, stops the engines and exits 0, and isn't started again
+        // (driver/gpud/src/stop.rs).
+        for name in service::running("gpud") {
+            let Some((process, stop)) = service::halt(&name) else { continue };
+            let _ = sys::channel_write(stop, dross_rt::service::HALT, &[]);
+            let status = sys::process_wait(process, within(5000));
+            let _ = sys::close(stop);
+            let _ = sys::close(process);
+            if status != Ok(0) {
+                if platform_reset {
+                    println!("graphics shutdown: the {name} service did not stop its engines and exit ({status:?}); the platform reset stops it");
+                    undrained = true;
+                } else {
+                    println!("graphics shutdown: the {name} service did not stop its engines and exit ({status:?}); custody retained");
+                    return false;
+                }
+            } else {
+                println!("graphics shutdown: the {name} service stopped its engines and exited");
+            }
+        }
         if !undrained {
             println!("graphics shutdown: native applications, display and GPU drained");
         }
@@ -796,6 +817,13 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
         args.values.remove(at);
         service::Unix { argv: core::mem::take(&mut args.argv), personality: b.handle("personality") }
     });
+    // A native program's arguments, as a `native` line passes them (`gpud serve 0000:06:00.0`).
+    if unix.is_none() && args.argv.len() > 1 {
+        if !args.values.iter().any(|(key, _)| key == "arg") {
+            for arg in &args.argv[1..] { args.values.push(("arg".into(), arg.clone())); }
+        }
+        args.values.push(("args".into(), args.argv[1..].join(" ")));
+    }
     let built_in = if name.starts_with('/') { from_file(b, &name) } else { b.handle(&alloc::format!("module/{name}")) };
     let program: alloc::string::String = name.rsplit('/').next().unwrap_or(&name).into();
     // `%service=NAME` (not passed on) names the service, where one program runs on several lines; it defaults to
@@ -961,7 +989,8 @@ fn acpi_vfct(b: &Bootstrap) -> Option<(Handle, u64)> {
             let result = sys::vm_map(memory, 0, backing, 0, dross_abi::vm::READ | dross_abi::vm::WRITE).ok().and_then(|dest| {
                 unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest as *mut u8, bytes.len()); }
                 sys::vm_unmap(dest, backing).ok()?;
-                sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER).ok()
+                // DUPLICATE: a service line gives each run a copy of it.
+                sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE).ok()
             });
             let _ = sys::close(memory);
             result
