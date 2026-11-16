@@ -89,6 +89,9 @@ static void VID_Restart_f (void);
 static void ClearAllStates (void);
 static void GL_InitInstance (void);
 static void GL_InitDevice (void);
+// During a device recreation, GL_InitDevice leaves vulkan_globals.device null when vkCreateDevice fails, rather than
+// ending the program: the physical device may have gone with its driver's connection (VID_RecreateDevice).
+static qboolean device_create_may_fail;
 static void GL_CreateFrameBuffers (void);
 static void GL_CreateOITBuffers (void);
 static void GL_DestroyOITBuffers (void);
@@ -1479,6 +1482,11 @@ static void GL_InitDevice (void)
 	device_create_info.pEnabledFeatures = &device_features;
 
 	err = vkCreateDevice (vulkan_physical_device, &device_create_info, NULL, &vulkan_globals.device);
+	if (err != VK_SUCCESS && device_create_may_fail)
+	{
+		vulkan_globals.device = VK_NULL_HANDLE;
+		return;
+	}
 	if (err != VK_SUCCESS)
 		Sys_Error ("Couldn't create Vulkan device with code %i", (int)err);
 
@@ -3270,7 +3278,24 @@ static void VID_RecreateDevice (void)
 	vulkan_globals.device_idle = true;
 
 	// The new device, as VID_Init and R_Init made the old one
+	device_create_may_fail = true;
 	GL_InitDevice ();
+	device_create_may_fail = false;
+	if (vulkan_globals.device == VK_NULL_HANDLE)
+	{
+		// The physical device went with its driver's connection, as RADV's does when gpud restarts: a new instance
+		// finds the GPU again, through the connection the driver made anew.
+		printf ("oscar-quake: the GPU's driver started again; a new Vulkan instance\n");
+		PFN_vkDestroyInstance destroy_instance = (PFN_vkDestroyInstance)fpGetInstanceProcAddr (vulkan_instance, "vkDestroyInstance");
+		fpDestroySurfaceKHR (vulkan_instance, vulkan_surface, NULL);
+		vulkan_surface = VK_NULL_HANDLE;
+		if (destroy_instance)
+			destroy_instance (vulkan_instance, NULL);
+		vulkan_instance = VK_NULL_HANDLE;
+		GL_InitInstance ();
+		GL_InitDevice ();
+		RECREATE_STEP ("new instance");
+	}
 	GL_InitCommandBuffers ();
 	R_InitStagingBuffers ();
 	R_CreateDescriptorSetLayouts ();

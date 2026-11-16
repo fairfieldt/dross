@@ -46,7 +46,15 @@ fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("power bootstrap");
     // Under an init `service` line, a stop request ends this run and init starts the next with the same grants.
     let supervision = dross_rt::service::Service::from(&b);
-    let mut source = StateSource::new(b.handle("smc").expect("restricted SMC state channel"));
+    // The battery's state from the SMC owner; a machine without one (a Mac Pro) reports none.
+    let mut source = match b.handle("smc") {
+        Some(channel) => StateSource::new(channel),
+        None => {
+            let mut none = StateSource::new(Handle(0));
+            none.retire();
+            none
+        }
+    };
     let mut service = Service::new();
     // With nothing pending, the loop waits here for a message or its next battery query.
     let wake = sys::notify_create().expect("power wake");
@@ -128,13 +136,18 @@ fn main(boot: Handle) -> i32 {
     };
     // End-of-session restart/power-off: init's private request, the platform owner's private route. `system/initctl`
     // is init's control thread, for a root shell's `initctl reset` (powerd::system).
-    let mut system = match (b.handle("system"), b.handle("system/initctl"), b.handle("smc-system")) {
+    // Without a platform owner's route, a System grant (`system-reset`) has the kernel do it (x86 today).
+    let platform = b.handle("smc-system").map(Ok).or_else(|| b.handle("system-reset").map(Err));
+    let mut system = match (b.handle("system"), b.handle("system/initctl"), platform) {
         (None, None, None) => None,
-        (control, forced, Some(smc)) if control.is_some() || forced.is_some() => {
+        (control, forced, Some(platform)) if control.is_some() || forced.is_some() => {
             for channel in control.iter().chain(forced.iter()) {
                 sys::channel_bind(*channel, wake, 1).expect("system wake");
             }
-            Some(powerd::system::Service::new(control, forced, smc).expect("private system routes"))
+            Some(match platform {
+                Ok(smc) => powerd::system::Service::new(control, forced, smc),
+                Err(system) => powerd::system::Service::with_kernel(control, forced, system),
+            }.expect("private system routes"))
         }
         _ => {
             println!("powerd: incomplete system power route; restart and power-off unavailable");
@@ -227,7 +240,7 @@ fn main(boot: Handle) -> i32 {
     // Charger, charging state and percentage, logged when they change.
     let mut reported = None;
     let mut query_at = 0;
-    println!("powerd: read-only Apple state; suspend unsupported");
+    println!("powerd: {}; suspend unsupported", if source.lost() { "no battery state" } else { "read-only Apple state" });
     if let Some(ready) = b.handle("ready") {
         sys::channel_write(ready, b"ready", &[]).expect("power ready");
     }

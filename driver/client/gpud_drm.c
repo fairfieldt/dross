@@ -880,8 +880,9 @@ static int syncobj_wait(struct gdev *g, const uint32_t *handles, const uint64_t 
 				struct gpud_wait_req w = { .fence = fence, .timeout_ns = left < 0 ? 0 : left > 2000000 ? 2000000 : left };
 
 				st = rpc(g, GPUD_WAIT, &w, sizeof(w), NULL, 0, NULL, 0, NULL);
-				/* gpud has given up on the ring: this won't finish, so don't go on waiting. */
-				if (st == -ECANCELED)
+				/* gpud has given up on the ring, or the connection to it is over (gpud stopped or restarted):
+				 * this won't finish, so don't go on waiting. */
+				if (st == -ECANCELED || (st && st != -ETIME))
 					return st;
 				st = st == 0;
 				if (st && point) {
