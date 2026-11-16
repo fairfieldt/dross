@@ -335,6 +335,13 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    /// hostap runs one session's call at a time per process (`CURRENT`; a second one is Busy), so the tests take
+    /// turns: in parallel they failed now and then with Busy.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     unsafe extern "C" {
         fn deck_rsn_fixture_m3(pmk: *const u8, own: *const u8, ap: *const u8, m2: *const u8, m2_len: usize, replay: u8, out: *mut u8, capacity: usize) -> i32;
     }
@@ -368,12 +375,14 @@ mod tests {
 
     #[test]
     fn the_pmk_is_ieee_802_11_j4s() {
+        let _serial = serial();
         assert_eq!(derive_pmk(b"password", b"IEEE").unwrap()[..4], [0xf4, 0x2c, 0x6f, 0xc5]);
         assert_eq!(derive_pmk(b"short", b"IEEE"), None);
     }
 
     #[test]
     fn a_handshake_sends_message_4_then_installs_the_pairwise_and_group_keys() {
+        let _serial = serial();
         let (own, ap) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
         let pmk = derive_pmk(b"password", b"IEEE").unwrap();
         let mut host = Recorded::default();
@@ -397,6 +406,7 @@ mod tests {
 
     #[test]
     fn a_message_3_under_another_passphrase_installs_nothing() {
+        let _serial = serial();
         let (own, ap) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
         let mut host = Recorded::default();
         let mut s = Session::new(own, ap, b"IEEE", &derive_pmk(b"not the password", b"IEEE").unwrap(), &RSN, &[], &RSN).unwrap();
