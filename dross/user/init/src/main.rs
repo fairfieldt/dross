@@ -663,6 +663,27 @@ fn drain_graphics_once() -> bool {
                 *control = Handle(0);
             }
         }
+        // gpud run as a `service` (x86's graph): HALT on its service stop, after the session has let the scanout go.
+        // It gives the scanout back, waits for submitted work, stops the engines and exits 0, and isn't started again
+        // (driver/gpud/src/stop.rs).
+        for name in service::running("gpud") {
+            let Some((process, stop)) = service::halt(&name) else { continue };
+            let _ = sys::channel_write(stop, dross_rt::service::HALT, &[]);
+            let status = sys::process_wait(process, within(5000));
+            let _ = sys::close(stop);
+            let _ = sys::close(process);
+            if status != Ok(0) {
+                if platform_reset {
+                    println!("graphics shutdown: the {name} service did not stop its engines and exit ({status:?}); the platform reset stops it");
+                    undrained = true;
+                } else {
+                    println!("graphics shutdown: the {name} service did not stop its engines and exit ({status:?}); custody retained");
+                    return false;
+                }
+            } else {
+                println!("graphics shutdown: the {name} service stopped its engines and exited");
+            }
+        }
         if !undrained {
             println!("graphics shutdown: native applications, display and GPU drained");
         }

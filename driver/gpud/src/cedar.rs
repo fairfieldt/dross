@@ -828,5 +828,5 @@ pub fn run() -> Result<()> {
             }
         });
     });
-    transport::run(transport::Clients::Channels(clients), spawn)
+    transport::run(transport::Clients::Channels(clients, gpud_platform::dross::bootstrap_handles("factory")), spawn)
 }
