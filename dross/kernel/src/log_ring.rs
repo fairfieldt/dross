@@ -293,7 +293,13 @@ pub fn queued_kernel_line(args: fmt::Arguments) {
     let us = crate::time::now_ns() / 1000;
     add(us, format_args!("{}", core::str::from_utf8(line).unwrap_or("(a kernel line that isn't text)")));
     let mut pending = PENDING.lock();
-    if pending.dropped != 0 || !pending.push(us, line) {
+    // A full queue gives up its oldest program lines for it, as `queue_kernel_line`'s does, rather than lose it: under a
+    // console burst the queue is full most of the time.
+    while !pending.push(us, line) {
+        if !pending.skip() {
+            pending.dropped += 1;
+            break;
+        }
         pending.dropped += 1;
     }
 }
