@@ -69,7 +69,7 @@ fn main() {
  // The kernel's board module as object.rs and dart_groups see it: the PCIe layout (geometry) and opaque session types.
  pub mod board{{
   pub mod pcie_inventory{{#[path={layout:?}]pub mod layout;}}
-  pub mod qcom_power{{pub struct Lease;}}
+  pub mod qcom_power{{pub struct Lease; pub struct LeaseHandle;}}
   pub mod qcom_secure_firmware{{pub struct Session;}}
   pub mod qcom_adsp_prepare{{pub struct InitializedSession;}}
   pub mod qcom_adsp_start{{pub struct RunningSession;}}
