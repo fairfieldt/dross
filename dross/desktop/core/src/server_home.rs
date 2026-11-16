@@ -58,13 +58,15 @@ pub(super) struct Shell {
     pub battery: Option<Battery>,
     pub cutout: Cutout,
     pub twelve_hour: bool,
+    /// How many icons the status tray has (the server's `desktop.tray`).
+    pub tray: u32,
     pub pressed: Option<Target>,
     /// A press that began on the status bar, which nothing hears the rest of.
     pub bar_down: bool,
 }
 impl Shell {
     pub fn status(&self, width: u32) -> StatusLayout {
-        StatusLayout::new(width, self.cutout, crate::canvas::char_w() as u32, self.twelve_hour, self.wifi.is_some(), self.battery.map(|b| b.percent))
+        StatusLayout::new(width, self.cutout, crate::canvas::char_w() as u32, self.twelve_hour, self.wifi.is_some(), self.battery.map(|b| b.percent), self.tray)
     }
 }
 
@@ -478,7 +480,7 @@ impl Server {
     pub fn home_layout(&self) -> HomeLayout {
         HomeLayout::new(self.screen.bounds(), self.status_height(), self.text_seat.shell.apps.len())
     }
-    fn damage_status(&mut self) {
+    pub(super) fn damage_status(&mut self) {
         if self.text_seat.mobile {
             self.add_damage(self.status_layout().bar);
         }
@@ -487,8 +489,9 @@ impl Server {
         let shell = &self.text_seat.shell;
         self.home_layout().hit(x, y, shell.running, shell.page, shell.apps.len(), roots(&self.windows).count())
     }
-    /// A press on the status bar goes nowhere, to its end.
-    pub(super) fn status_pointer(&mut self, y: i32, down: bool) -> bool {
+    /// A press on the status bar goes to no window, to its end. On a tray icon, or on the clock when something listens
+    /// for that, it is the tray's (`take_tray_press`), as on the desktop's taskbar.
+    pub(super) fn status_pointer(&mut self, x: i32, y: i32, down: bool) -> bool {
         if !self.text_seat.mobile {
             return false;
         }
@@ -496,6 +499,21 @@ impl Server {
         let shell = &self.text_seat.shell;
         if !(shell.bar_down || begins) {
             return false;
+        }
+        if begins {
+            let layout = self.status_layout();
+            let near = |r: Rect| Rect::new(r.x - 3, 0, r.w + 6, layout.bar.h).contains(x, y);
+            let pressed = (0..self.desktop.tray.len())
+                .find(|&i| layout.tray_icon(i).is_some_and(near))
+                .map(|i| self.desktop.tray[i].0)
+                .or_else(|| (self.desktop.clock_pressable && near(layout.time)).then_some(super::desktop::CLOCK_PRESS));
+            // A program that's behind misses presses rather than acting on a pile of old ones.
+            if let Some(id) = pressed
+                && self.desktop.tray_pressed.len() < super::desktop::MAX_TRAY_ICONS
+            {
+                self.desktop.tray_pressed.push(id);
+                self.desktop.tray_anchor = x;
+            }
         }
         self.text_seat.shell.bar_down = down;
         true
@@ -610,10 +628,15 @@ pub(super) fn paint_home(seat: &TextSeat, windows: &[Window], c: &mut impl Paint
     }
 }
 
-pub(super) fn paint_status(seat: &TextSeat, minute: Option<u64>, c: &mut impl Painter) {
+pub(super) fn paint_status(seat: &TextSeat, tray: &[(u32, alloc::sync::Arc<crate::canvas::Canvas>)], minute: Option<u64>, c: &mut impl Painter) {
     let shell = &seat.shell;
     let layout = shell.status(c.bounds().w);
     bevel(c, layout.bar, Theme::PANEL, false);
+    for (index, (_, icon)) in tray.iter().enumerate() {
+        if let Some(r) = layout.tray_icon(index) {
+            c.blit(icon, r.x, r.y);
+        }
+    }
     bevel(c, layout.time, Theme::FACE, true);
     let time = crate::status::clock_text(minute, shell.twelve_hour);
     c.text(layout.time.x + 7, layout.time.y + 3, &time, Theme::INK, layout.time);

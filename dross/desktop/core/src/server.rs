@@ -104,6 +104,8 @@ struct Window {
     parent: Option<u32>,
     /// Its parent takes no input while this is open.
     modal: bool,
+    /// A tray panel in the touch shell: shown over whatever is shown, Home included (`window_visible`).
+    tray: bool,
 }
 impl Window {
     /// Takes these rectangles of a client's frame into this window's pixels. They're inside the window, with something
@@ -844,6 +846,7 @@ impl Server {
             popup: true,
             parent: Some(parent),
             modal: false,
+            tray: false,
             text: TextState::default(),
             x: placed.x,
             y: placed.y,
@@ -897,9 +900,11 @@ impl Server {
         self.damage_window(id);
         self.focus = id;
         self.damage_desktop();
-        if id.is_some() {
+        // A tray panel opened on Home drops down over it: Home stays.
+        let tray = self.windows.iter().any(|w| Some(w.id) == id && w.tray);
+        if id.is_some() && !tray {
             self.text_seat.home = false;
-        } else if self.text_seat.mobile {
+        } else if id.is_none() && self.text_seat.mobile {
             // Nothing is open, so there is nowhere else to be.
             self.text_seat.home = true;
         }
@@ -969,7 +974,13 @@ impl Server {
             }
             let requested = (width, height);
             let child = self.children.iter().find(|c| c.client == client).copied();
-            let (width, height) = if self.text_seat.mobile && shared {
+            // In the touch shell a tray panel keeps its size and drops down from the status bar, over the app it was
+            // opened on, in that app's family so that both are shown.
+            let tray_panel = self.text_seat.mobile && child.is_none() && self.tray_client(client);
+            let (width, height) = if tray_panel {
+                let size = self.work_size();
+                (width.min(size.0), height.min(size.1.saturating_sub(self.status_height())))
+            } else if self.text_seat.mobile && shared {
                 let size = self.work_size();
                 if child.is_none() {
                     size
@@ -1082,6 +1093,13 @@ impl Server {
                         )
                     }
                 });
+            // The app shown now, which the panel opens over; none over Home.
+            let tray_parent = self.focus.filter(|_| tray_panel && !self.text_seat.home).map(|mut root| {
+                while let Some(parent) = self.windows.iter().find(|w| w.id == root).and_then(|w| w.parent) {
+                    root = parent;
+                }
+                root
+            });
             self.damage_desktop();
             self.windows.push(Window {
                 id,
@@ -1091,7 +1109,9 @@ impl Server {
                 rtl: false,
                 cursor: protocol::Cursor::Arrow,
                 popup: false,
-                x: if self.text_seat.mobile && child.is_none() {
+                x: if tray_panel {
+                    self.tray_panel_x(width + BORDER * 2)
+                } else if self.text_seat.mobile && child.is_none() {
                     0
                 } else {
                     x
@@ -1110,8 +1130,9 @@ impl Server {
                 wanted: None,
                 right_edge: None,
                 text: TextState::default(),
-                parent: child.map(|c| c.parent),
+                parent: child.map(|c| c.parent).or(tray_parent),
                 modal: child.is_some_and(|c| c.modal),
+                tray: tray_panel,
             });
             out.push(Self::delivery(
                 self.windows.last().unwrap(),
@@ -2041,6 +2062,72 @@ impl Server {
         Self::paint_windows(windows, focus, pointer, cursor, seat, desktop, c);
     }
 
+    fn paint_window(windows: &[Window], w: &Window, focus: Option<u32>, seat: &text_input::TextSeat, c: &mut impl Painter) {
+        if !text_input::window_visible(seat, windows, focus, w) {
+            return;
+        }
+        if w.popup {
+            c.blit(&w.front, w.x, w.y);
+            return;
+        }
+        c.fill(
+            Rect::new(
+                w.x + SHADOW as i32,
+                w.y + SHADOW as i32,
+                w.frame().w,
+                w.frame().h,
+            ),
+            0x24282a,
+        );
+        bevel(c, w.frame(), Theme::FACE, false);
+        let active = Some(w.id) == focus;
+        let title = Rect::new(w.x + 3, w.y + 3, w.frame().w - 6, TITLE_H - 5);
+        c.fill(title, if active { Theme::TITLE } else { 0x686a6b });
+        // A compact BeOS tab sits within the dominant NeXT charcoal title bar.
+        let text_w = match &w.title_mask {
+            Some(mask) => mask.width,
+            None => w.title.chars().count() as u32 * crate::canvas::char_w() as u32,
+        };
+        let tab_w = (text_w + 24).min(title.w / 2);
+        let tab_x = if w.rtl { title.x + (title.w - tab_w) as i32 } else { title.x };
+        let tab = Rect::new(tab_x, title.y, tab_w, title.h);
+        bevel(
+            c,
+            tab,
+            if active { Theme::TAB } else { Theme::SHADOW },
+            false,
+        );
+        let ink = if active { Theme::INK } else { Theme::PAPER };
+        match &w.title_mask {
+            Some(mask) => c.mask(
+                tab.x + 10,
+                tab.y + (tab.h as i32 - mask.height as i32) / 2,
+                mask.width,
+                mask.height,
+                &mask.coverage,
+                ink,
+                tab,
+            ),
+            None => c.text(tab.x + 10, tab.y + 1, &w.title, ink, tab),
+        }
+        // Notches in the border mark where the corners of a resizable window begin.
+        if w.min_size.is_some() && !seat.mobile {
+            let frame = w.frame();
+            let (right, bottom) = (frame.x + frame.w as i32, frame.y + frame.h as i32);
+            for notch in [
+                Rect::new(frame.x + CORNER, bottom - BORDER as i32, 1, BORDER),
+                Rect::new(right - CORNER, bottom - BORDER as i32, 1, BORDER),
+                Rect::new(frame.x, bottom - CORNER, BORDER, 1),
+                Rect::new(right - BORDER as i32, bottom - CORNER, BORDER, 1),
+            ] {
+                c.fill(notch, 0x24282a);
+            }
+        }
+        bevel(c, w.close(), Theme::FACE, false);
+        c.text(w.close().x + 4, w.close().y - 1, "x", Theme::INK, w.close());
+        c.blit(&w.front, w.content().x, w.content().y);
+    }
+
     fn paint_windows(
         windows: &[Window],
         focus: Option<u32>,
@@ -2050,72 +2137,15 @@ impl Server {
         desktop: &desktop::Desktop,
         c: &mut impl Painter,
     ) {
-        for w in windows {
-            if !text_input::window_visible(seat, windows, focus, w) {
-                continue;
-            }
-            if w.popup {
-                c.blit(&w.front, w.x, w.y);
-                continue;
-            }
-            c.fill(
-                Rect::new(
-                    w.x + SHADOW as i32,
-                    w.y + SHADOW as i32,
-                    w.frame().w,
-                    w.frame().h,
-                ),
-                0x24282a,
-            );
-            bevel(c, w.frame(), Theme::FACE, false);
-            let active = Some(w.id) == focus;
-            let title = Rect::new(w.x + 3, w.y + 3, w.frame().w - 6, TITLE_H - 5);
-            c.fill(title, if active { Theme::TITLE } else { 0x686a6b });
-            // A compact BeOS tab sits within the dominant NeXT charcoal title bar.
-            let text_w = match &w.title_mask {
-                Some(mask) => mask.width,
-                None => w.title.chars().count() as u32 * crate::canvas::char_w() as u32,
-            };
-            let tab_w = (text_w + 24).min(title.w / 2);
-            let tab_x = if w.rtl { title.x + (title.w - tab_w) as i32 } else { title.x };
-            let tab = Rect::new(tab_x, title.y, tab_w, title.h);
-            bevel(
-                c,
-                tab,
-                if active { Theme::TAB } else { Theme::SHADOW },
-                false,
-            );
-            let ink = if active { Theme::INK } else { Theme::PAPER };
-            match &w.title_mask {
-                Some(mask) => c.mask(
-                    tab.x + 10,
-                    tab.y + (tab.h as i32 - mask.height as i32) / 2,
-                    mask.width,
-                    mask.height,
-                    &mask.coverage,
-                    ink,
-                    tab,
-                ),
-                None => c.text(tab.x + 10, tab.y + 1, &w.title, ink, tab),
-            }
-            // Notches in the border mark where the corners of a resizable window begin.
-            if w.min_size.is_some() && !seat.mobile {
-                let frame = w.frame();
-                let (right, bottom) = (frame.x + frame.w as i32, frame.y + frame.h as i32);
-                for notch in [
-                    Rect::new(frame.x + CORNER, bottom - BORDER as i32, 1, BORDER),
-                    Rect::new(right - CORNER, bottom - BORDER as i32, 1, BORDER),
-                    Rect::new(frame.x, bottom - CORNER, BORDER, 1),
-                    Rect::new(right - BORDER as i32, bottom - CORNER, BORDER, 1),
-                ] {
-                    c.fill(notch, 0x24282a);
-                }
-            }
-            bevel(c, w.close(), Theme::FACE, false);
-            c.text(w.close().x + 4, w.close().y - 1, "x", Theme::INK, w.close());
-            c.blit(&w.front, w.content().x, w.content().y);
+        // A tray panel opened on Home is drawn after Home, which the touch shell draws over the windows.
+        let over_home = |w: &Window| seat.mobile && seat.home && w.tray && w.parent.is_none();
+        for w in windows.iter().filter(|w| !over_home(w)) {
+            Self::paint_window(windows, w, focus, seat, c);
         }
-        text_input::paint_shell(seat, windows, desktop.minute, c);
+        text_input::paint_shell(seat, windows, &desktop.tray, desktop.minute, c);
+        for w in windows.iter().filter(|w| over_home(w)) {
+            Self::paint_window(windows, w, focus, seat, c);
+        }
         desktop::paint(windows, focus, seat, desktop, c);
         // The pointer is drawn by the compositor, never by clients. Runs keep a renderer's draws few.
         let Some(cursor) = cursor else { return };

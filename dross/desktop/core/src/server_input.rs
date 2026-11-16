@@ -381,7 +381,7 @@ impl Server {
         let Input::Pointer { x, y, down } = input else {
             return false;
         };
-        if self.text_seat.nav_down.is_none() && self.text_seat.home_down.is_none() && self.status_pointer(y, down) {
+        if self.text_seat.nav_down.is_none() && self.text_seat.home_down.is_none() && self.status_pointer(x, y, down) {
             return true;
         }
         if self.text_seat.mobile
@@ -401,8 +401,24 @@ impl Server {
             return true;
         }
         if self.text_seat.mobile && self.text_seat.home {
-            self.home_pointer(x, y, down, out);
-            return true;
+            // A tray panel open over Home takes the presses that begin on it. One anywhere else closes it, as
+            // taking its focus closes it on the desktop, and goes on to Home.
+            let panel = self.windows.iter().find(|w| w.tray && w.parent.is_none()).map(|w| (w.id, w.frame()));
+            // A press that begins now, rather than one already under way on Home or on the panel.
+            let begins = down && !self.down && self.text_seat.home_down.is_none();
+            match panel {
+                Some((_, frame)) if self.down || (begins && frame.contains(x, y)) => {}
+                _ => {
+                    if let Some((id, _)) = panel
+                        && begins
+                        && self.focus == Some(id)
+                    {
+                        self.set_focus(None, out);
+                    }
+                    self.home_pointer(x, y, down, out);
+                    return true;
+                }
+            }
         }
         if self.text_seat.primary.is_none()
             && self.text_seat.visible
@@ -531,7 +547,7 @@ impl Server {
         Some(out)
     }
 }
-pub(super) fn paint_shell(seat: &TextSeat, windows: &[Window], minute: Option<u64>, c: &mut impl Painter) {
+pub(super) fn paint_shell(seat: &TextSeat, windows: &[Window], tray: &[(u32, alloc::sync::Arc<crate::canvas::Canvas>)], minute: Option<u64>, c: &mut impl Painter) {
     let bounds = c.bounds();
     if seat.mobile {
         if seat.home {
@@ -563,7 +579,7 @@ pub(super) fn paint_shell(seat: &TextSeat, windows: &[Window], minute: Option<u6
         );
     }
     if super::home::bar_shown(seat, bounds.h) {
-        super::home::paint_status(seat, minute, c);
+        super::home::paint_status(seat, tray, minute, c);
     }
 }
 
@@ -575,6 +591,10 @@ pub(super) fn window_visible(
     w: &Window,
 ) -> bool {
     if !seat.mobile {
+        return true;
+    }
+    // A tray panel opened on Home is shown over it; one opened on an app goes with that app's family.
+    if w.tray && w.parent.is_none() {
         return true;
     }
     if seat.home {
