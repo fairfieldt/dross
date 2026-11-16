@@ -320,10 +320,16 @@ func main() {
 func dhcpServe(address, router, dns string, delay time.Duration) {
 	ip := func(s string) []byte { return net.ParseIP(s).To4() }
 	time.Sleep(delay)
-	// Bound to eth0: with no default route, the broadcast answers have nowhere else to go.
+	// Bound to eth0: with no default route, the broadcast answers have nowhere else to go. Without don't-fragment, as
+	// dnsmasq sends them: netd's DHCP client passes over a frame that has it.
 	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
 		var err error
-		c.Control(func(fd uintptr) { err = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, "eth0") })
+		c.Control(func(fd uintptr) {
+			err = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, "eth0")
+			if err == nil {
+				err = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_MTU_DISCOVER, syscall.IP_PMTUDISC_DONT)
+			}
+		})
 		return err
 	}}
 	pc, err := lc.ListenPacket(context.Background(), "udp4", ":67")
