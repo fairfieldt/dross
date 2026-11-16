@@ -85,6 +85,10 @@ impl Ring {
     fn mask(&self) -> u32 {
         self.entries - 1
     }
+    /// Nothing posted that the device hasn't given back.
+    fn idle(&self) -> bool {
+        self.sw_index == self.write_index
+    }
     /// ce.h CE_RING_DELTA(mask, from, to) = (to - from) & mask.
     fn delta(&self, from: u32, to: u32) -> u32 {
         to.wrapping_sub(from) & self.mask()
@@ -369,7 +373,15 @@ impl Engine {
         ring.delta(ring.write_index, sw.wrapping_sub(1)) != 0 && (ring.delta(ring.sw_index, ring.write_index) as usize) < pool
     }
     /// _ath10k_ce_completed_send_next_nolock_64, repeated: retired send count.
+    ///
+    /// With nothing in flight it touches no register: Linux reads the index only when the CE's interrupt says the
+    /// target has finished something, and an idle WCN3990 power-collapses its CE block, so a read then is an external
+    /// abort, or a reset of the whole phone (results/phone-combined-modem-wifi/boot-26..29: the idle owner's
+    /// 50 ms poll died about 15 s after the copy engines started).
     pub fn completed_sends<R: Registers, A: Arena>(&mut self, r: &mut R, arena: &mut A, id: usize) -> Result<u32> {
+        if self.pipes[id].src.as_ref().ok_or(Error::Missing)?.idle() {
+            return Ok(0);
+        }
         let mut done = 0;
         loop {
             let (mask, sw, hw) = {
@@ -630,6 +642,22 @@ mod tests {
         e.send(&mut r, &mut m, 4, 1, &[0; 4]).unwrap();
         assert!(matches!(e.send(&mut r, &mut m, 4, 1, &[0; 257]), Err(Error::Length)));
         assert!(matches!(e.send(&mut r, &mut m, 0, 0, &[0; 2049]), Err(Error::Length)));
+    }
+    #[test]
+    fn completed_sends_reads_no_register_with_nothing_in_flight() {
+        let (mut e, mut r, mut m) = started();
+        r.reads.clear();
+        for ce in TX_PIPES {
+            assert_eq!(e.completed_sends(&mut r, &mut m, ce).unwrap(), 0);
+        }
+        assert!(r.reads.is_empty(), "{:x?}", r.reads);
+        e.send(&mut r, &mut m, 3, 2, &[1]).unwrap();
+        r.values.insert(regs::ce(3) + regs::CURRENT_SRRI, 1);
+        m.write(3 * 4, &1u32.to_le_bytes());
+        assert_eq!(e.completed_sends(&mut r, &mut m, 3).unwrap(), 1);
+        r.reads.clear();
+        assert_eq!(e.completed_sends(&mut r, &mut m, 3).unwrap(), 0);
+        assert!(r.reads.is_empty(), "all retired: idle again");
     }
     #[test]
     fn interrupt_clear_writes_only_host_is() {
