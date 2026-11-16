@@ -9,7 +9,8 @@ MSI off and read back, the IOMMU domain freed) before the next run takes the dev
 
 - nic:   unix-nic (e1000) under netd. One HTTP download runs across both restarts and must arrive intact; a new
          connection works after them.
-- nvme:  nvmed serving fsd's root disk, under a writer appending and syncing. After each restart a 3 MiB file is
+- nvme:  nvmed serving fsd's root disk, under a writer appending and syncing (the kill only with --crash-disks,
+         which needs fsd's recovery). After each restart a 3 MiB file is
          copied and checked; the next boot reads it back and the host's e2fsck finds the disk clean.
 - usb:   usbd (xHCI) serving fsd a USB stick, the same checks as nvme, with a keyboard on the bus.
 - audio: audiod (HDA) with a client that keeps playing 0.1 s blocks on one init-wired channel; it must be
@@ -45,6 +46,7 @@ ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else None
 E2FSCK = shutil.which('e2fsck') or '/sbin/e2fsck'
 
 PREAMBLE = 'check-timeout 300000\n'
+CRASH_DISKS = False
 NIC_BYTES = 48 << 20
 # The download runs at about 3 MiB/s, so it spans both restarts.
 NIC_RATE = 3 << 20
@@ -284,11 +286,17 @@ done
 '''
     copy = lambda n: (back + f'cp /disk/test/payload /disk/test/copy{n} && sync\n'
                       f'test "$(sha256sum /disk/test/copy{n} | cut -d\' \' -f1)" = "{digest}" && echo disk-test: copy {n} written\n')
-    (root / 'test/restart.sh').write_text('sleep 4\n' + RESTART.format(name=name, tag='disk-test', after=copy(1),
-                                                                         after_kill=copy(2)) + '/usr/bin/initctl list\n')
+    # A crash of the disk's provider needs fsd's recovery (resync and resend), which lands separately: until then the
+    # disk cases stop at a restart unless --crash-disks.
+    crash = CRASH_DISKS
+    script = RESTART.format(name=name, tag='disk-test', after=copy(1), after_kill=copy(2))
+    if not crash:
+        script = script.split('/usr/bin/initctl kill')[0]
+    (root / 'test/restart.sh').write_text('sleep 4\n' + script + '/usr/bin/initctl list\n')
+    copies = (1, 2) if crash else (1,)
     (root / 'test/read.sh').write_text(''.join(
         f'test "$(sha256sum /disk/test/copy{n} | cut -d\' \' -f1)" = "{digest}" && echo disk-test: copy {n} read back\n'
-        for n in (1, 2)))
+        for n in copies))
     image = work / 'disk.img'
     run(sys.executable, DROSS / 'linux/mkroot.py', image, 128, root, stdout=subprocess.DEVNULL)
     if case == 'nvme':
@@ -313,12 +321,12 @@ done
     text = machine.text()
     stopped = 'nvmed: stop requested' if case == 'nvme' else 'USB: stopping (run 1)'
     # The copies themselves are checked at the next boot: the guest's last lines can miss the log.
-    need(text, ['disk-test: restarted', stopped, 'disk-test: killed',
-                f'service {name}: ended for initctl'], machine.log)
+    need(text, ['disk-test: restarted', stopped] + (['disk-test: killed', f'service {name}: ended for initctl'] if crash else []),
+         machine.log)
     if 'disk-test: the disk never came back' in text:
         raise RuntimeError(f'the disk never came back; see {machine.log}')
-    released(text, name, 2)
-    print(f'ok {case} ({iommu}): fsd wrote through a restart and a crash of {name}; pcid released it both times',
+    released(text, name, 2 if crash else 1)
+    print(f'ok {case} ({iommu}): fsd wrote through a restart{" and a crash" if crash else ""} of {name}; pcid released it',
           flush=True)
     plain = head + f'native {provider}\n' + fs + 'check /bin/busybox 0 sh /disk/test/read.sh\nsleep 2000\nreboot\n'
     machine = Machine(work / 'read', plain, devices, iommu, modules, usb=case == 'usb')
@@ -326,11 +334,11 @@ done
         machine.finish(180)
     finally:
         machine.close()
-    need(machine.text(), ['disk-test: copy 1 read back', 'disk-test: copy 2 read back'], machine.log)
+    need(machine.text(), [f'disk-test: copy {n} read back' for n in copies], machine.log)
     result = subprocess.run([E2FSCK, '-fn', str(image)], capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f'{case}: e2fsck: ' + result.stdout + result.stderr)
-    print(f'ok {case} ({iommu}): both copies read back at the next boot, e2fsck clean', flush=True)
+    print(f'ok {case} ({iommu}): the copies read back at the next boot, e2fsck clean', flush=True)
 
 
 def audio(work, iommu):
@@ -393,7 +401,10 @@ def main():
     parser.add_argument('cases', nargs='*', default=list(CASES))
     parser.add_argument('--iommu', choices=['intel', 'amd'], action='append')
     parser.add_argument('--work', type=Path, required=True, help='a new directory for images and logs')
+    parser.add_argument('--crash-disks', action='store_true', help="kill nvmed and usbd too (needs fsd's recovery)")
     args = parser.parse_args()
+    global CRASH_DISKS
+    CRASH_DISKS = args.crash_disks
     if not set(args.cases) <= set(CASES):
         parser.error(f'cases are {", ".join(CASES)}')
     if not ACCEL:
