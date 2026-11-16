@@ -397,13 +397,22 @@ def linux_root(archive, name, arch, out):
 
 def linux_root_archive(name, out):
     """The platform's Linux root alone (linux_root) as out/linux-root.tar, for a platform that keeps it on its data disk,
-    where tools/ship.py --missing puts it."""
+    where tools/ship.py --missing puts it. Safe to run several at once on one checkout (two phone twin checks): one
+    build at a time holds out/.lock, since the catalog's tool builders share their own folders; each writes into a
+    private folder under `out` and renames the finished archive into place, so a reader never sees half of one."""
+    import fcntl
     import tarfile
+    import tempfile
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     path = out / 'linux-root.tar'
-    with tarfile.open(path, 'w', format=tarfile.PAX_FORMAT) as archive:
-        linux_root(archive, name, app_catalog.load()['platforms'][name]['arch'], out)
+    with open(out / '.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with tempfile.TemporaryDirectory(prefix='build-', dir=out) as private:
+            built = Path(private) / 'linux-root.tar'
+            with tarfile.open(built, 'w', format=tarfile.PAX_FORMAT) as archive:
+                linux_root(archive, name, app_catalog.load()['platforms'][name]['arch'], private)
+            os.replace(built, path)
     return path
 
 

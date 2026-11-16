@@ -538,5 +538,55 @@ class Packs(unittest.TestCase):
             self.assertEqual(desktop_graph.packed_program(data), data)
 
 
+class LinuxRootArchive(unittest.TestCase):
+    def test_two_builds_at_once_each_get_a_whole_root(self):
+        # Two phone twin checks on one checkout each build the phone's Linux root (ship.py --missing) into the same
+        # folder. A stand-in for the root's contents writes a file of its own beside the archive, as unix_tools does,
+        # and takes a while; it fails if another build is inside it at the same time.
+        import subprocess
+        import textwrap
+        build = textwrap.dedent('''
+            import hashlib, io, os, sys, tarfile, time
+            from pathlib import Path
+            sys.path.insert(0, sys.argv[1])
+            import desktop_graph
+            out, me = Path(sys.argv[2]), sys.argv[3]
+            def root(archive, name, arch, private):
+                inside = out / 'inside'
+                try:
+                    os.close(os.open(inside, os.O_CREAT | os.O_EXCL))
+                except FileExistsError:
+                    sys.exit('two builds wrote the root at once')
+                try:
+                    for i in range(20):
+                        (Path(private) / 'logd').write_text(me)
+                        time.sleep(0.01)
+                        data = (Path(private) / 'logd').read_bytes() * 1000
+                        entry = tarfile.TarInfo(f'usr/bin/tool{i}')
+                        entry.size = len(data)
+                        archive.addfile(entry, io.BytesIO(data))
+                finally:
+                    inside.unlink()
+                return b''
+            desktop_graph.linux_root = root
+            path = desktop_graph.linux_root_archive('phone', out)
+            content = path.read_bytes()
+            with tarfile.open(fileobj=io.BytesIO(content)) as tar:
+                builders = {tar.extractfile(m).read()[:20] for m in tar}
+                assert len(tar.getmembers()) == 20 and len(builders) == 1, builders
+            print(hashlib.sha256(content).hexdigest())
+        ''')
+        with tempfile.TemporaryDirectory() as out:
+            runs = [subprocess.Popen([sys.executable, '-c', build, str(Path(__file__).resolve().parent), out, f'build {n:<14}'],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for n in range(2)]
+            results = [run.communicate(timeout=60) + (run.returncode,) for run in runs]
+            for stdout, stderr, code in results:
+                self.assertEqual(code, 0, stderr)
+            # Nothing of a build is left behind but the archive and the lock.
+            self.assertEqual(sorted(p.name for p in Path(out).iterdir()), ['.lock', 'linux-root.tar'])
+            with tarfile.open(Path(out) / 'linux-root.tar') as tar:
+                self.assertEqual(len(tar.getmembers()), 20)
+
+
 if __name__ == '__main__':
     unittest.main()
