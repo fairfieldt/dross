@@ -484,7 +484,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 .transpose()?;
             let manager = dhcp.then(|| {
                 let renew = seed.value("dhcp-renew-s").and_then(|s| s.parse::<u32>().ok());
-                crate::address::Manager::new(nic.info.mac, gateway, renew, 0)
+                crate::address::Manager::new(nic.info.mac, gateway, renew, 0, seed.value("hostname"))
             });
             let mut engine = if dhcp {
                 Engine::without_address(nic.info.mac, nic.info.mtu as u32, sys::clock())

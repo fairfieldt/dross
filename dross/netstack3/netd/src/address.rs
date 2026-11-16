@@ -22,8 +22,14 @@ fn entropy() -> u64 {
     u64::from_le_bytes(bytes)
 }
 impl Manager {
-    pub fn new(mac: [u8; 6], gateway: Option<[u8; 4]>, renew_after_seconds: Option<u32>, index: usize) -> Self {
-        Self { client: Client::new(mac, renew_after_seconds), gateway, applied: None, link: false, index }
+    /// `hostname`: the machine's name, which its DHCP requests carry so the network can name it.
+    pub fn new(mac: [u8; 6], gateway: Option<[u8; 4]>, renew_after_seconds: Option<u32>, index: usize, hostname: Option<&str>) -> Self {
+        let client = Client::new(mac, renew_after_seconds);
+        let client = match hostname {
+            Some(name) => client.with_hostname(name),
+            None => client,
+        };
+        Self { client, gateway, applied: None, link: false, index }
     }
     /// The DNS servers the lease names, while there is one.
     pub fn dns(&self) -> [Option<[u8; 4]>; 2] {

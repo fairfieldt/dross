@@ -535,7 +535,7 @@ fn overloaded_options_are_read() {
 }
 #[test]
 fn requests_are_well_formed() {
-    let b = build(MAC, &Request {
+    let b = build(MAC, None, &Request {
         xid: 0x12345678,
         message: Message::Discover,
         seconds: 3,
@@ -567,7 +567,7 @@ fn dns_servers_come_with_the_lease() {
     assert_eq!(r.dns, [Some([10, 0, 2, 3]), Some([8, 8, 8, 8])]);
     assert!(parse(&answer(Answer { kind: 5, xid: 7, address: ADDRESS, server: SERVER, options: &[(6, &[1, 2, 3])] }), MAC, 7).is_err());
     // The client asks for them.
-    let b = build(MAC, &Request {
+    let b = build(MAC, None, &Request {
         xid: 1,
         message: Message::Discover,
         seconds: 0,
@@ -600,4 +600,40 @@ fn dns_servers_come_with_the_lease() {
     let _ = xid;
     let lease = f.client.lease().expect("bound");
     assert_eq!(lease.dns, [Some([10, 0, 2, 3]), None]);
+}
+/// The value of option `code` in a client's frame, from the options after the magic cookie.
+fn client_option(b: &[u8], code: u8) -> Option<Vec<u8>> {
+    let mut i = 42 + 240;
+    while i < b.len() && b[i] != 255 {
+        if b[i] == 0 {
+            i += 1;
+            continue;
+        }
+        let (c, n) = (b[i], b[i + 1] as usize);
+        if c == code {
+            return Some(b[i + 2..i + 2 + n].to_vec());
+        }
+        i += 2 + n;
+    }
+    None
+}
+#[test]
+fn sends_the_host_name() {
+    let request = |message| Request { xid: 9, message, seconds: 0, ciaddr: [0; 4], requested: None, server: None, destination: None };
+    let b = build(MAC, Some(b"hallow"), &request(Message::Discover));
+    assert!(checksum_ok(&b));
+    assert_eq!(client_option(&b, 12).as_deref(), Some(&b"hallow"[..]));
+    assert_eq!(client_option(&b, 55), Some(vec![1, 3, 6, 51, 58, 59]), "the parameter list still follows");
+    assert_eq!(client_option(&build(MAC, Some(b"hallow"), &request(Message::Request)), 12).as_deref(), Some(&b"hallow"[..]));
+    assert_eq!(client_option(&build(MAC, Some(b"hallow"), &request(Message::Decline)), 12), None, "not on a decline");
+    assert_eq!(client_option(&build(MAC, None, &request(Message::Discover)), 12), None);
+    // The client's own discover carries a valid name and no invalid one.
+    for (name, sent) in [("hallow", true), ("deck-2", true), ("", false), ("-x", false), ("x-", false), ("a.b", false),
+                         ("h a", false), ("toolongtoolongtoolongtoolongtoolongtoolongtoolongtoolongtoolong1", false)] {
+        let mut client = Client::new(MAC, None).with_hostname(name);
+        client.set_link(true, SECOND, 1);
+        let (_, frame) = client.poll(SECOND, 1);
+        let frame = frame.expect("a discover when the link comes up");
+        assert_eq!(client_option(&frame, 12).is_some(), sent, "{name:?}");
+    }
 }
