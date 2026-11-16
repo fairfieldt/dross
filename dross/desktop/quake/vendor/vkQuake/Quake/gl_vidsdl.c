@@ -3254,6 +3254,20 @@ static void VID_RecreateDevice (void)
 		mark = now; \
 	} while (0)
 
+	// The new device can be lost too while this makes everything on it (its driver's GPU hung again, or restarted):
+	// a step after that would use memory that stands in for the device's (platform/native.c), and the driver can't take
+	// that everywhere. So it stops there, and the next frame starts again from the release below, which takes what was
+	// made so far as it takes a whole device.
+#define RECREATE_LOST(step) \
+	do \
+	{ \
+		if (oscar_vulkan_device_lost ()) \
+		{ \
+			printf ("oscar-quake: the new GPU device was lost too, after %s; making it again\n", step); \
+			vid_recreating = false; \
+			return; \
+		} \
+	} while (0)
 	// The old device: nothing is rendering, and on a lost device waits are over at once.
 	GL_SynchronizeEndRenderingTask ();
 	GL_WaitForDeviceIdle ();
@@ -3296,32 +3310,50 @@ static void VID_RecreateDevice (void)
 		GL_InitDevice ();
 		RECREATE_STEP ("new instance");
 	}
+	RECREATE_LOST ("GL_InitDevice");
 	GL_InitCommandBuffers ();
+	RECREATE_LOST ("GL_InitCommandBuffers");
 	R_InitStagingBuffers ();
+	RECREATE_LOST ("R_InitStagingBuffers");
 	R_CreateDescriptorSetLayouts ();
+	RECREATE_LOST ("R_CreateDescriptorSetLayouts");
 	R_CreateDescriptorPool ();
+	RECREATE_LOST ("R_CreateDescriptorPool");
 	R_InitGPUBuffers ();
+	RECREATE_LOST ("R_InitGPUBuffers");
 	R_InitMeshHeap ();
+	RECREATE_LOST ("R_InitMeshHeap");
 	TexMgr_InitHeap ();
+	RECREATE_LOST ("TexMgr_InitHeap");
 	R_InitSamplers ();
+	RECREATE_LOST ("R_InitSamplers");
 	R_CreatePipelineLayouts ();
+	RECREATE_LOST ("R_CreatePipelineLayouts");
 	R_CreatePaletteOctreeBuffers (palette_octree_colors, NUM_PALETTE_OCTREE_COLORS, palette_octree_nodes, NUM_PALETTE_OCTREE_NODES);
+	RECREATE_LOST ("R_CreatePaletteOctreeBuffers");
 	R_AllocateLightmapComputeBuffers ();
+	RECREATE_LOST ("R_AllocateLightmapComputeBuffers");
 	R_InitParticleIndexBuffer ();
+	RECREATE_LOST ("R_InitParticleIndexBuffer");
 	R_CreateWarpRenderPass ();
+	RECREATE_LOST ("R_CreateWarpRenderPass");
 	RECREATE_STEP ("new device setup");
 	TexMgr_RecreateTextures ();
+	RECREATE_LOST ("TexMgr_RecreateTextures");
 	RECREATE_STEP ("textures");
 	GLMesh_RecreateDevice ();
+	RECREATE_LOST ("GLMesh_RecreateDevice");
 	RECREATE_STEP ("meshes");
 	if (map)
 		GL_RebuildMap ();
+	RECREATE_LOST ("GL_RebuildMap");
 	RECREATE_STEP ("map rebuild");
 	GL_WaitForDeviceIdle ();
 
 	vid_recreating = false;
 	printf ("oscar-quake: GPU device recreated (%u objects released) in %.0f ms\n", released, (Sys_DoubleTime () - start) * 1000.0);
 #undef RECREATE_STEP
+#undef RECREATE_LOST
 }
 
 qboolean GL_BeginRendering (qboolean use_tasks, task_handle_t *begin_rendering_task, int *width, int *height)

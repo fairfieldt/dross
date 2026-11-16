@@ -273,9 +273,19 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
 
     def test_ship_table_is_the_catalog(self):
         import ship
-        # Besides the apps, the machine's Vulkan driver module (toolchain/driver-module).
-        apps = {name for name in ship.PROGRAMS if not name.startswith('vulkan-')}
+        # Besides the apps, the machine's Vulkan driver module (toolchain/driver-module) and the test programs.
+        tests = {spec['program'] for spec in app_catalog.load().get('tests', {}).values()}
+        apps = {name for name in ship.PROGRAMS if not name.startswith('vulkan-') and name not in tests}
         self.assertEqual(apps, app_catalog.platform('indite').programs)
+
+    def test_tests_are_never_listed_or_in_an_image(self):
+        entry = app_catalog.test_entry('gpu-hang')
+        self.assertIn('test', entry.reach)
+        for name in app_catalog.load()['platforms']:
+            self.assertNotIn(entry.program, app_catalog.platform(name).programs)
+        catalog = copy.deepcopy(app_catalog.load())
+        catalog['tests']['quake'] = dict(catalog['tests']['gpu-hang'])
+        self.assertTrue(any('not an app' in p for p in app_catalog.validate(catalog)))
 
 
 # What may still read data outside the file service. Remove a name when its app moves; never add one.
