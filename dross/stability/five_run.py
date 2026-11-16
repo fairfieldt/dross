@@ -6,7 +6,8 @@ options: `expect`, the UART line to boot to (default the build line); `type`, li
 serial console after it, each waited for, then Ctrl-D and the halt; `required` and `failures`, UART lines the run
 must and must not have (failures default to panics, kernel faults and checks FAILED). A graph image (user/init with
 desktop_graph's lines, rv64/build-graph.py) sets `graph`, whose build line is init's `DROSS_SOURCE_SHA=SOURCE`, and
-`live`: it doesn't halt, so the run ends at `expect` and the warm reset after it stops the system."""
+`live`: it doesn't halt, so the run ends at `expect` and the warm reset after it stops the system. `build-line` names
+another image's build line before the source (`rv-nvme: build ` for rv64/build.sh rv-nvme's images)."""
 import fcntl
 import importlib.util
 import json
@@ -134,9 +135,11 @@ class Backend:
 def build_marker(manifest):
     """The line saying which build ran: rv-desktop's, or for a graph image (`graph` option) the one init's
     `check /bin/busybox 0 echo DROSS_SOURCE_SHA=...` line prints."""
-    if (manifest.get('options') or {}).get('graph'):
+    options = manifest.get('options') or {}
+    if options.get('graph'):
         return 'DROSS_SOURCE_SHA='+manifest['source_commit_claimed']
-    return 'rv-desktop: build '+manifest['source_commit_claimed']
+    # A standalone acceptance image's own build line (`rv-nvme: build `, say).
+    return options.get('build-line', 'rv-desktop: build ')+manifest['source_commit_claimed']
 
 
 DEFAULT_FAILURES = ['panic', 'kernel fault', 'checks FAILED']
