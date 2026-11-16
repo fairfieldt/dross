@@ -82,7 +82,82 @@ pub(crate) fn add(us: u64, args: fmt::Arguments) {
     if lost != 0 {
         ring.record(us, format_args!("({lost} log records lost: the log was held too long)"));
     }
+    let before = ring.written;
     ring.record(us, args);
+    carry::append(&ring, before);
+}
+
+/// DIAGNOSTIC (diag/usb-hang-carryover, never for merging): the log copied into the phone's `ramoops` region, which
+/// the kernel keeps out of its allocator and a watchdog reset leaves in DRAM, so the next RAM-booted image prints what
+/// the last one logged before it died.
+pub mod carry {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    const MAGIC: u64 = u64::from_le_bytes(*b"DRSCARRY");
+    const BYTES: u64 = 0x40_0000;
+    const DATA: u64 = 64;
+    static BASE: AtomicU64 = AtomicU64::new(0);
+    fn clean(va: u64, len: u64) {
+        let mut line = va & !63;
+        while line < va + len {
+            #[cfg(target_arch = "aarch64")]
+            unsafe { core::arch::asm!("dc civac, {}", in(reg) line, options(nostack)) };
+            line += 64;
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+    }
+    /// Print the previous boot's carried log (its last 48 KiB), then start carrying this one's.
+    pub fn start(phys: u64) {
+        let va = crate::mem::virt(phys);
+        let header = va as *mut u64;
+        // SAFETY: the stock ramoops reservation, in the direct map and outside the allocator (phone/README.md).
+        unsafe {
+            if header.read_volatile() == MAGIC {
+                let len = header.add(1).read_volatile().min(BYTES - DATA);
+                let from = len.saturating_sub(48 << 10);
+                crate::println!("carry: previous boot logged {len} bytes; its last {}:", len - from);
+                let text = core::slice::from_raw_parts((va + DATA + from) as *const u8, (len - from) as usize);
+                for line in text.split(|&b| b == b'\n') {
+                    if let Ok(line) = core::str::from_utf8(line) {
+                        crate::println!("prev| {line}");
+                    }
+                }
+                crate::println!("carry: end of previous boot");
+            } else {
+                crate::println!("carry: no previous boot log");
+            }
+            header.write_volatile(MAGIC);
+            header.add(1).write_volatile(0);
+            clean(va, DATA);
+        }
+        BASE.store(va, Ordering::Release);
+    }
+    pub(super) fn append(ring: &super::Ring, from: u64) {
+        let va = BASE.load(Ordering::Acquire);
+        if va == 0 {
+            return;
+        }
+        let header = va as *mut u64;
+        // SAFETY: as in `start`; the caller holds the ring lock, so appends don't interleave.
+        unsafe {
+            let mut len = header.add(1).read_volatile();
+            let start = len;
+            for at in from..ring.written {
+                if len >= BYTES - DATA - 1 {
+                    break;
+                }
+                ((va + DATA + len) as *mut u8).write_volatile(ring.buf[(at % super::RING_BYTES as u64) as usize]);
+                len += 1;
+            }
+            if len < BYTES - DATA {
+                ((va + DATA + len) as *mut u8).write_volatile(b'\n');
+                len += 1;
+            }
+            clean(va + DATA + start, len - start);
+            header.add(1).write_volatile(len);
+            clean(va + 8, 8);
+        }
+    }
 }
 
 /// The record at `cursor` (a byte position, 0 for the oldest kept), with the cursor moved past it.

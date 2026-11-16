@@ -635,6 +635,10 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     if let Some(framebuffer) = &board.framebuffer {
         start_framebuffer(framebuffer);
     }
+    // DIAGNOSTIC (diag/usb-hang-carryover): the 6T's ramoops region carries the log across a watchdog reset.
+    if fdt.root().compatible().all().any(|c| c == "qcom,sdm845") {
+        crate::log_ring::carry::start(0xac30_0000);
+    }
     #[cfg(not(feature = "apple-restart-qualification"))]
     crate::println!("DROSS_AARCH64_NORMAL_KERNEL_RESET_FALLBACK_V1");
     #[cfg(feature = "apple-restart-qualification")]
