@@ -276,7 +276,7 @@ hallow, integration ab8ab407 (2026-11-14, `initctl list` and the kernel log, run
 - Started as `service` lines: apple-watchdog, apple-smc, powerd, apple-pmgr, apple-pinctrl, dross-speaker-model,
   apple-audio, logd, apple-pcie-link (Wi-Fi), apple-aop, apple-agxd, apple-dcpd, apple-isp, apple-ans,
   camera-check, oscar-launcher, oscar-tray, boot-update. Still `native`: apple-usbd (waits for `%service=`
-  lines), apple-mtp, fsd (a `service` in the graph since phone/fsd-restart), unix-netd, oscar-session.
+  lines), apple-mtp (a `service` line since, with a handoff: two restarts on hallow #297), fsd (a `service` in the graph since phone/fsd-restart), unix-netd, oscar-session.
 - Every capsule was replayable: no "cannot duplicate" line at boot.
 - Proven on hardware: apple-dcpd handing its session to a shipped build three times (results/driver-restart/
   hallow-dcpd-1); logd keeping the previous boots (kernel.1.log held the last boot from record 0 to its end);
@@ -304,7 +304,7 @@ its own `service`.
 | apple-bluetoothd (m2/bluetooth) | duplicable `resource/apple-bluetooth-*` grants, init-wired owner channel | DMA region lent by apple-pcie-link (MAP on each start) | broker `bluetooth/control`, re-registered with `Client::resumed` | converted on m2/bluetooth 0f7b0992: `service` line, stop = bus mastering off, next run resets the function and boots firmware again; not yet run on hallow | #2051 |
 | apple-smc | mailbox, SRAM, SPMI windows | iBoot's running SMC, endpoint 0x20 | powerd, apple-mtp, Wi-Fi radio rail | re-waking a started endpoint never run; critical path for restart and power | #2025 |
 | apple-usbd | USB MMIO, IRQ, USB DART group | xHCI rings | **SSH link**, `/disk`, USB input | group stays busy; carries the link | #2050 |
-| apple-mtp (keyboard, trackpad) | ASC, mailbox, FIFO, DART, IRQ | coprocessor started by us, HID firmware | seat | "no retained-session contract"; group stays busy | #2034 after the reference |
+| apple-mtp (keyboard, trackpad) | ASC, mailbox, FIFO, DART, IRQ | coprocessor started by us, HID firmware | seat (same init channel each run) | converted: `service` line; a stop waits for no command or frame in flight, lets go of every key and button, and hands over the DART domain, RTKit state and buffers, the interfaces and the trackpad firmware's storage; the next run sends the MTP nothing. A run that finds the MTP running with no handoff (after a crash) exits: no cold restart. Two restarts handed over and resumed on hallow #297; input after a restart not yet checked by hand | Settings lane (#2019) |
 | apple-audio (speakers) | `hardware/apple-audio`, duplicable `hardware/apple-audio-playback` | amplifiers, MCA/ADMAC rings | audio leases | restarts with a handoff; after a crash the kernel stops ADMAC and the next run takes the stream back (hallow, 8eb7016a) | #2024 |
 | apple-pmgr | PMGR capsule | hardware power states only | pinctrl, audio, Wi-Fi | kernel binds the PMGR page to one process | #2025 |
 | apple-pinctrl | pinctrl capsule (GPIO166) | one pin | Wi-Fi reset | capsule exported once | #2023 |
