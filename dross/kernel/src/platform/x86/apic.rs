@@ -2,7 +2,7 @@
 //! the I/O APICs (all inputs masked until a driver asks for one)
 //! and the legacy 8259s (masked for good).
 
-use acpi::madt::{Entry, Madt};
+use acpi::madt::Madt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use x86_64::instructions::port::Port;
 
@@ -148,22 +148,6 @@ pub fn init_local() {
     }
 }
 
-fn ioapic_mask_all(base: u64) -> u32 {
-    let regs = crate::mem::map_mmio(base, 0x20);
-    let sel = regs as *mut u32;
-    let win = (regs + 0x10) as *mut u32;
-    // SAFETY: the I/O APIC's index/data window, just mapped.
-    unsafe {
-        sel.write_volatile(1);
-        let entries = (win.read_volatile() >> 16 & 0xff) + 1;
-        for i in 0..entries {
-            sel.write_volatile(0x10 + 2 * i);
-            win.write_volatile(1 << 16);
-        }
-        entries
-    }
-}
-
 pub fn init(acpi: &Acpi) {
     USE_X2.store(Features::detect().x2apic, Ordering::Relaxed);
     if !USE_X2.load(Ordering::Relaxed) {
@@ -179,12 +163,7 @@ pub fn init(acpi: &Acpi) {
             Port::<u8>::new(0xa1).write(0xff);
         }
     }
-    for e in madt.entries().flatten() {
-        if let Entry::IoApic { id, address, gsi_base } = e {
-            let n = ioapic_mask_all(address as u64);
-            println!("apic: ioapic {} at {:#x}, gsi {}-{}, all masked", id, address, gsi_base, gsi_base + n - 1);
-        }
-    }
+    crate::ioapic::init(acpi);
     // x2APIC on first (the timer registers are MSRs), then the timer mode, then the final LVT.
     init_local();
     timer_calibrate();

@@ -287,6 +287,15 @@ pub fn init(acpi: &Acpi) {
         Remapping::Unit { base, include_all, .. } => Some((base, include_all)),
         _ => None,
     }).collect();
+    // Each I/O APIC's source ID, which its remapped interrupts carry (DMAR device scope type 3).
+    for s in d.structures().flatten() {
+        if let Remapping::Unit { scopes: sc, .. } = s {
+            for sc in scopes(sc).filter(|sc| sc.kind == 3 && sc.path.len() == 2) {
+                let sid = (sc.start_bus as u16) << 8 | (sc.path[0] as u16) << 3 | sc.path[1] as u16;
+                IOAPIC_SOURCES.lock().push((sc.enumeration_id, sid));
+            }
+        }
+    }
     let Some(&(base, _)) = units.first() else { return };
     // One unit covers every device whether it says include-all (the Mac Pro) or lists scopes (QEMU 11).
     assert!(units.len() == 1, "iommu: only one remapping unit is supported: {:x?}", units);
@@ -391,6 +400,34 @@ pub fn remap_msi(bdf: u16, apic_id: u32, vector: u8) -> Result<(u16, u64, u32), 
     u.set_entry(index, [1 | (vector as u64) << 16 | destination, bdf as u64 | 1 << 18]);
     let address = 0xfee0_0000 | (index as u64 & 0x7fff) << 5 | 1 << 4 | (index as u64 >> 15 & 1) << 2;
     Ok((index as u16, address, 0))
+}
+
+/// I/O APIC id and the source ID its interrupts carry, from the DMAR.
+static IOAPIC_SOURCES: spin::Mutex<Vec<(u8, u16)>> = spin::Mutex::new(Vec::new());
+
+/// The source ID of I/O APIC `id`'s interrupts, when they are remapped: an I/O APIC entry must then name a
+/// remapping entry (ioapic.rs). None without remapping. With remapping and no scope for it, QEMU's fixed ff:00.0.
+pub fn ioapic_source(id: u8) -> Option<u16> {
+    if !interrupt_remapping() {
+        return None;
+    }
+    Some(IOAPIC_SOURCES.lock().iter().find(|s| s.0 == id).map_or(0xff00, |s| s.1))
+}
+
+/// A remapping entry delivering `vector` to `apic_id` for I/O APIC source `sid`, level- or edge-triggered.
+pub fn remap_ioapic(sid: u16, apic_id: u32, vector: u8, level: bool) -> Result<u16, Error> {
+    let mut g = UNIT.lock();
+    let u = g.as_mut().ok_or(Error::NotFound)?;
+    let r = u.remap.as_mut().ok_or(Error::NotFound)?;
+    if !r.x2apic && apic_id > 0xff {
+        return Err(Error::NotFound);
+    }
+    let index = (0..IRT_ENTRIES).find(|&i| r.used[i / 64] & 1 << (i % 64) == 0).ok_or(Error::NoResources)?;
+    r.used[index / 64] |= 1 << (index % 64);
+    let destination = if r.x2apic { (apic_id as u64) << 32 } else { (apic_id as u64) << 40 };
+    // TM (bit 4): level-triggered.
+    u.set_entry(index, [1 | (level as u64) << 4 | (vector as u64) << 16 | destination, sid as u64 | 1 << 18]);
+    Ok(index as u16)
 }
 
 /// Clears an entry from `remap_msi`; once this returns its requester can no longer raise the vector.

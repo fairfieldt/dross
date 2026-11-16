@@ -3,7 +3,7 @@
 extern crate alloc;
 mod e1000;
 use alloc::{collections::VecDeque, vec::Vec};
-use dross_rt::{Error, Handle, bootstrap::Bootstrap, pci::Pci, sys};
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, pci::Pci, service::Service, sys};
 use oscar_ethernet::{Info, MAX_PACKET, Packet, decode, encode};
 dross_rt::main!(main);
 fn main(bootstrap: Handle) -> i32 {
@@ -26,11 +26,22 @@ fn main(bootstrap: Handle) -> i32 {
     .unwrap();
     let notify = sys::notify_create().unwrap();
     sys::channel_bind(channel, notify, 1).unwrap();
+    // Under a `service` line, init's stop request: the NIC is quiesced (receive and transmit off, bus mastering
+    // off) when `nic` drops, so the next run can take it without a handoff.
+    let service = Service::from(&b);
+    if let Some(stop) = service.stop_channel() {
+        let _ = sys::channel_bind(stop, notify, 2);
+    }
     let mut tx = VecDeque::<Vec<u8>>::new();
     let mut pending: Option<Vec<u8>> = None;
     let mut bytes = [0; MAX_PACKET];
     let mut hs = [Handle(0); 1];
     loop {
+        if service.stop_requested() {
+            drop(nic);
+            dross_rt::println!("unix-nic: stopped (run {})", service.start());
+            return 0;
+        }
         for _ in 0..32 {
             if tx.len() == 32 {
                 break;

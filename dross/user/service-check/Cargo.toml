@@ -53,3 +53,8 @@ dross-abi = {path="../../abi"}
 powerd = {path="../powerd", default-features=false}
 oscar-location-control = {path="../location-control", features=["native"]}
 audiod = {path="../audiod", features=["client"]}
+
+[[bin]]
+name = "irq-check"
+path = "src/bin/irq-check.rs"
+test = false

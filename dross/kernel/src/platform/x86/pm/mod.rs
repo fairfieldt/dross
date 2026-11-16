@@ -626,6 +626,8 @@ unsafe fn restore_arch(c: &Context) {
 /// Only after a real BSP wake or the early QEMU audit with no DMA devices
 /// started. This resets each AP before restarting its retained continuation.
 pub unsafe fn resume_aps(deadline_ns: u64) -> Result<(), Error> {
+    // The I/O APICs lost their entries in the sleep: every bound line as it was (masked ones stay masked).
+    crate::ioapic::restore();
     let page = TRAMPOLINE.load(Ordering::Acquire);
     for index in 1..smp::online() as usize {
         install_wake(index);
