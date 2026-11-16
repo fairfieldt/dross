@@ -763,7 +763,9 @@ pub static DUMP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Logs every thread of every process that is not running: its state, the system call it is in and where it waits
 /// in the kernel, and for how long; then how many run. For a machine that has stopped making progress
-/// (`SYSTEM_THREADS`, `initctl threads`, or an NMI). Locks it can't take at once are skipped and said so.
+/// (`SYSTEM_THREADS`, `initctl threads`, or an NMI). Locks it can't take at once are skipped and said so. It does
+/// allocate (the lists it copies, a line): if the stuck CPU holds the heap's lock, the dump waits on it, which costs only
+/// a machine already stuck its dump.
 pub fn dump_blocked() {
     // One at a time: several CPUs may see the request.
     static DUMPING: AtomicBool = AtomicBool::new(false);
