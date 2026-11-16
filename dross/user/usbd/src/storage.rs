@@ -420,7 +420,7 @@ impl Xhci {
         }
         0
     }
-    fn storage_sync(&mut self,s:&mut Storage)->i64 {
+    pub(crate) fn storage_sync(&mut self,s:&mut Storage)->i64 {
         if s.poisoned {return EIO;}
         if s.no_flush || self.scsi(s, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0).is_some() {
                     0i64

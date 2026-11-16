@@ -585,6 +585,16 @@ impl Xhci {
     }
 
     /// For a restart: no device left, and a reset controller that holds no pointer into this run's memory.
+    /// A disk's cache to its medium (SYNCHRONIZE CACHE) before a stop takes the controller down: what the client
+    /// wrote and didn't flush is on the disk even if the next thing is the machine's reset. Logged.
+    fn flush_disk_for_stop(&mut self) {
+        if let Some(mut s) = self.storage.take() {
+            let status = self.storage_sync(&mut s);
+            self.storage = Some(s);
+            println!("disk: flushed for the stop ({})", if status == 0 { "ok" } else { "failed" });
+        }
+    }
+
     fn quiesce(&mut self) -> Result<(), Error> {
         self.empty_and_halt();
         self.opw(USBCMD, CMD_RESET);
@@ -1575,6 +1585,7 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut cable: 
         }
         if stop_here && supervisor.stop_requested() {
             println!("USB: stopping (run {})", supervisor.start());
+            x.flush_disk_for_stop();
             match x.quiesce() {
                 // No IOMMU on riscv64: the controller is reset, so its physical buffers can go back.
                 #[cfg(target_arch = "riscv64")]
@@ -1588,6 +1599,7 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut cable: 
         #[cfg(target_arch = "aarch64")]
         if let Some(cable) = cable.as_deref_mut() && cable.stop_requested() {
             println!("USB: stopping for a restart");
+            x.flush_disk_for_stop();
             if let Err(e) = x.quiesce() { println!("USB: controller did not reset: {e:?}"); }
             // Every device has left, so a disk's window is in storage_kept; its client keeps mapping it.
             let disk = x.storage_kept.as_ref().and_then(|(window, identity)| {
