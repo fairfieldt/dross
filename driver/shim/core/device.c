@@ -22,6 +22,7 @@
 #include "smu/smu_6_0_d.h"
 #include "smu/smu_6_0_sh_mask.h"
 #include "atom.h"
+#include "atombios.h"
 #include <gpud_core.h>
 #include "amd_pcie.h"
 #include <linux/pci.h>
@@ -612,6 +613,17 @@ static int gpud_si_reset(struct amdgpu_device *adev)
 	return r;
 }
 
+/*
+ * A ring stopped finishing work (gpud/src/stop.rs `hung`): the VBIOS scratch register's engine-hung flag, which
+ * outlives this process, tells the next run to reset the ASIC. Linux recovers an SI job timeout the same way, with the
+ * config reset (amdgpu_device_gpu_recover: no SI block answers check_soft_reset).
+ */
+void gpud_mark_engine_hung(struct amdgpu_device *adev)
+{
+	if (adev->asic_type >= CHIP_TAHITI && adev->asic_type <= CHIP_HAINAN && adev->bios_scratch_reg_offset)
+		amdgpu_atombios_scratch_regs_engine_hung(adev, true);
+}
+
 /* amdgpu_device_ip_early_init + amdgpu_device_ip_init + amdgpu_device_ip_late_init for the blocks gpud runs. */
 int gpud_device_init(struct amdgpu_device *adev)
 {
@@ -651,8 +663,14 @@ int gpud_device_init(struct amdgpu_device *adev)
 		dev_info(adev->dev, "VBIOS clocks: reference %u0 kHz, default engine %u0 kHz, memory %u0 kHz\n",
 			 adev->clock.spll.reference_freq, adev->clock.default_sclk, adev->clock.default_mclk);
 	}
-	/* A hung GPU from a previous run: the soft reset first, the whole ASIC if the engines are still busy. */
-	if (RREG32(mmGRBM_STATUS) & GRBM_STATUS__GUI_ACTIVE_MASK) {
+	/* A hung GPU from a previous run: the whole ASIC if that run said so (gpud_mark_engine_hung); else, if the engines
+	 * are busy, the soft reset first, and the whole ASIC if they still are. */
+	if (adev->bios_scratch_reg_offset && (RREG32(adev->bios_scratch_reg_offset + 3) & ATOM_S3_ASIC_GUI_ENGINE_HUNG)) {
+		dev_info(adev->dev, "a previous run found a ring hung (VBIOS engine-hung flag)\n");
+		r = gpud_si_reset(adev);
+		if (r)
+			return r;
+	} else if (RREG32(mmGRBM_STATUS) & GRBM_STATUS__GUI_ACTIVE_MASK) {
 		gpud_gfx_soft_reset(adev);
 		if (RREG32(mmGRBM_STATUS) & GRBM_STATUS__GUI_ACTIVE_MASK) {
 			r = gpud_si_reset(adev);
