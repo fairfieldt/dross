@@ -99,6 +99,8 @@ def configuration(base, start, writable_root=None, filesystem_uuid=None, browser
     """Hallow's init.conf: the one desktop graph (desktop/tools/desktop_graph.py) with this machine's devices. `base` is
     the AArch64 build's init.conf, read only for its browser grants and source; the graph is not edited from it. The
     features it chose are added to `chosen_out`, if given. `hostname` is the name its DHCP requests carry."""
+    if filesystem_uuid or format_replace:
+        raise ValueError('Hallow uses its internal DROSSSYSTEM filesystem; USB disk selectors are unsupported')
     if writable_root not in (None, desktop_graph.FILES_ROOT):
         raise ValueError(f'the user\'s files are at {desktop_graph.FILES_ROOT} on every data disk')
     launcher = next((line for line in base.splitlines() if line.split()[1:2] == ['oscar-launcher']), '')
@@ -195,6 +197,8 @@ def main():
     for name, value in vars(args).items():
         if isinstance(value, Path):
             refuse_external(value, '--' + name.replace('_', '-'))
+    if args.filesystem_uuid or args.format_data_disk:
+        parser.error('Hallow uses its internal DROSSSYSTEM filesystem; USB disk selectors are unsupported')
     inputs, out = args.inputs.resolve(), args.out.resolve()
     if not inputs.is_relative_to(ROOT / 'target') or not out.is_relative_to(ROOT / 'target'):
         parser.error('Inputs and output must be under this checkout\'s target/.')
@@ -414,9 +418,12 @@ def main():
     with tarfile.open(modules['rootfs.tar']) as old, tarfile.open(fileobj=root, mode='w', format=tarfile.USTAR_FORMAT) as new:
         for member in old:
             # --dns replaces the root's link to the lease's name servers with a file of its own.
-            dropped = ('etc/dross-platform', 'var/lib/tailscale') + ((desktop_graph.RESOLV_CONF[0],) if args.dns else ())
+            dropped = ('etc/dross-platform', 'var/lib/tailscale', 'system') + ((desktop_graph.RESOLV_CONF[0],) if args.dns else ())
             if member.name.removeprefix('./') not in dropped:
                 new.addfile(member, old.extractfile(member) if member.isfile() else None)
+        entry = tarfile.TarInfo('system')
+        entry.type, entry.linkname, entry.mode = tarfile.SYMTYPE, '/disk', 0o777
+        new.addfile(entry)
         entry = tarfile.TarInfo('etc/dross-platform')
         entry.mode, entry.size = 0o644, len(identity)
         new.addfile(entry, io.BytesIO(identity))

@@ -25,7 +25,7 @@ reboot
 
 
 def configure(**options):
-    return desktop.configuration(BASE, 'terminal,browser', '/home', '5427c868-97ce-40d8-8ada-0cab94b35735', **options)
+    return desktop.configuration(BASE, 'terminal,browser', '/home', **options)
 
 
 def line(text, prefix):

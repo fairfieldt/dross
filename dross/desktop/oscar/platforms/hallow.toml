@@ -5,6 +5,8 @@ arch = "aarch64"
 # Where ship.py --boot stages an OS image on the running machine (Unix path): the internal dross-data partition, so
 # updates need no data disk. Served by the boot-update feature's own fsd.
 boot-staging = "/system"
+disk = "@sysdisk=block"
+network-optional = true
 
 # The GPU (the graph's gpu feature): apple-agxd owns the AGX, a service, so a new build replaces it on the running
 # machine (user/apple-agxd/RESTART.md); every client connects through its factory.
@@ -58,10 +60,9 @@ drivers = [
 rules = "power:power"
 tray-rules = "power:power"
 broker = "@poweradmin=admin/power"
-# The data disk is the USB disk's partition labelled DROSSDATA, whatever its UUID, with the standard layout at its root
-# (desktop/APPS.md): a new or reformatted disk needs no new image. A test image may also pin its UUID; the one boot
-# that formats the disk (desktop.py --format-data-disk) names partition 2, as its old filesystem has no such label.
-fsd = "{data_disk}"
+# Files and private machine state share the existing internal dross-data filesystem. /system is an alias
+# of /disk in the boot root; one fsd owns the filesystem and registers the private stores separately.
+fsd = "@sysfiles=files %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %check=1 %wifi-root=/wifi %bluetooth-root=/bluetooth"
 # Wired and Wi-Fi addresses, routers and DNS servers come from DHCP, asked for under the machine's name.
 netd = "%dhcp=1 %hostname={hostname}{via}"
 late = ["check /usr/bin/kmsg 0 /tmp/boot.log"]
@@ -207,29 +208,13 @@ broker = "@camadmin=admin/camera"
 late = ["service apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple-isp-coproc-base %coproc-size=$apple-isp-coproc-size @resource/apple-isp-words=words %words-base=$apple-isp-words-base %words-size=$apple-isp-words-size @resource/apple-isp-power=power %power-base=$apple-isp-power-base %power-size=$apple-isp-power-size @resource/apple-isp-dma=dma %device=$apple-isp-dma @resource/apple-isp-irq=irq %irq=$apple-isp-irq %heap-top=$apple-isp-heap-top %platform=$apple-isp-platform %mbox=$apple-isp-mbox %gpio=$apple-isp-gpio %mbox2=$apple-isp-mbox2 @/usr/lib/dross/firmware/isp-imx558.dat=calibration @camadmin=services {camera_settings}"]
 
 
-# The machine's own state, on the internal SSD: apple-ans serves the dross-data partition (by GUID, writable, never
-# macOS's) to a second fsd, which makes its ext4 filesystem on first use (%format=1, refused if anything else is
-# there) and serves it at /system. What keeps the machine reachable and updatable lives here, not on the user's data
-# disk: OS update staging (boot-update), Wi-Fi's saved networks and Bluetooth's paired devices (private `wifi` and
-# `bluetooth` stores, registered on admin/system; %private-only=1 registers nothing else). The wait is bounded and not required: a first start formats
-# 64 GiB, and the desktop goes on without it.
+# The internal data partition is selected by its GPT GUID; macOS partitions are never served.
 [features.system-disk]
-# tailscaled's node keys too (/var/lib/tailscale leads here), so the tailnet needs no data disk.
 tailscale-state = "/system/tailscale"
-# settingsd's `settings` store too, so preferences need no data disk.
-settings-store = "system"
-channels = ["channel sysdisk", "channel sysfiles", "channel sysready", "channel sysadmin", "mount sysroot /system"]
-broker = "@sysadmin=admin/system"
+channels = ["channel sysdisk", "channel sysfiles"]
 drivers = [
     "service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @resource/apple-ans-irq=irq %irq=$apple-ans-irq @resource/apple-ans-mailbox-irq=mailbox-irq %mailbox-irq=$apple-ans-mailbox-irq @sysdisk=block %partition=25F00017-230B-4A7B-8726-AF814DDFAA01 %writable=1",
 ]
-# Right after the data disk's fsd, before SSH: /system is served before anything can touch it (a lookup into an
-# unserved mount held up init's own file lookups for 150 s in #264). Only the bounded wait comes later, before the
-# services that read it (the Wi-Fi owner's saved networks).
-disks = [
-    "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready @sysadmin=services %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %check=1 %private-only=1 %wifi-root=/wifi %bluetooth-root=/bluetooth %settings-root=/settings %epoch=$boot-epoch",
-]
-services = ["wait sysready 60000"]
 
 # OS updates: apple-ans also serves the FAT boot partition (DROSSBOOT) to boot-update, which holds the boot image
 # slots. ship.py --boot stages an image in /system/.dross-boot/update; boot-update installs it, keeping the current one

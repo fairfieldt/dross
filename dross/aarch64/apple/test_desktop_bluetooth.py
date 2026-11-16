@@ -74,9 +74,9 @@ class Bluetooth(unittest.TestCase):
         brokers = ' '.join(l for l in text.splitlines() if l.startswith('broker ')).split()
         self.assertIn('@btstore=view/btstore', brokers)
         self.assertIn('%rules/btstore=bluetooth:files', brokers)
-        system = line(text, 'native fsd @+sysdisk=block ')
+        system = line(text, 'service fsd ')
         self.assertIn('%bluetooth-root=/bluetooth', system.split())
-        self.assertIn('%private-only=1', system.split())
+        self.assertNotIn('%private-only=1', system.split())
         # Only the Bluetooth owner's view names the store.
         self.assertEqual([w for w in brokers if 'bluetooth:files' in w], ['%rules/btstore=bluetooth:files'])
 

@@ -60,8 +60,7 @@ class Camera(unittest.TestCase):
         self.assertLess(text.index('service apple-isp '), text.index('service camera-check '))
 
     def test_check_reaches_files_only_with_writable_storage(self):
-        text = configure(camera_check='%save=still.nv12', writable_root='/home',
-                         filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735')
+        text = configure(camera_check='%save=still.nv12', writable_root='/home')
         self.assertIn('%rules/camcheck=camera:camera,camera/status:camera,files:files ', line(text, 'broker '))
         self.assertNotIn('files:files @camdenied', line(configure(camera_check=''), 'broker '))
 

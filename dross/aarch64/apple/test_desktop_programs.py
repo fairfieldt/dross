@@ -36,7 +36,7 @@ def configure(**options):
 
 class Programs(unittest.TestCase):
     def test_a_writable_disk_serves_shipped_programs(self):
-        lines = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735').splitlines()
+        lines = configure(writable_root='/home').splitlines()
         fsd = next(line for line in lines if line.startswith(FSD))
         broker = next(line for line in lines if line.startswith('broker '))
         self.assertIn('%programs-root=/oscar', fsd.split())
@@ -59,7 +59,7 @@ class Programs(unittest.TestCase):
 
 class Rag(unittest.TestCase):
     def launcher(self, **options):
-        text = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735', **options)
+        text = configure(writable_root='/home', **options)
         return next(line for line in text.splitlines() if line.startswith('service oscar-launcher ')).split()
 
     def test_with_tailscale_rag_connects_by_a_name_netd_resolves(self):
@@ -79,30 +79,24 @@ class DataDisk(unittest.TestCase):
         lines = configure(writable_root='/home', **options).splitlines()
         return next(line for line in lines if line.startswith(FSD)).split()
 
-    def test_the_data_disk_is_found_by_its_label(self):
+    def test_only_the_internal_system_filesystem_is_used(self):
         words = self.fsd()
-        self.assertIn('%label=DROSSDATA', words)
-        self.assertFalse(any(word.startswith(('%uuid=', '%partition=')) for word in words))
-
-    def test_a_test_image_may_pin_the_uuid_too(self):
-        words = self.fsd(filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735')
-        self.assertIn('%label=DROSSDATA', words)
-        self.assertIn('%uuid=5427c868-97ce-40d8-8ada-0cab94b35735', words)
-
-    def test_the_format_boot_names_partition_2_as_the_old_filesystem_has_no_label(self):
-        words = self.fsd(filesystem_uuid='0656a811-e662-4419-bcfe-db98b04c0fed',
-                         format_replace='5427c868-97ce-40d8-8ada-0cab94b35735')
-        for word in ('%partition=2', '%format=1', '%replace=5427c868-97ce-40d8-8ada-0cab94b35735',
-                     '%uuid=0656a811-e662-4419-bcfe-db98b04c0fed', '%writable=1'):
-            self.assertIn(word, words)
+        self.assertIn('@sysdisk=block', words)
+        self.assertIn('%uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244', words)
         self.assertNotIn('%label=DROSSDATA', words)
+
+    def test_usb_selectors_cannot_reformat_the_internal_disk(self):
+        with self.assertRaises(ValueError):
+            self.fsd(filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735')
+        with self.assertRaises(ValueError):
+            self.fsd(format_replace='5427c868-97ce-40d8-8ada-0cab94b35735')
 
 class TailscaleState(unittest.TestCase):
     def test_with_a_system_disk_the_state_is_there_and_needs_no_data_disk(self):
         self.assertEqual(desktop.desktop_graph.tailscale_state('hallow', {'boot-update'}), '/system/tailscale')
         lines = configure(boot_update=True, tailscale=True, read_only=True).splitlines()
         start = lines.index('start /bin/busybox sh /etc/tailscale.sh')
-        self.assertLess(lines.index('wait sysready 60000'), start)
+        self.assertLess(lines.index(desktop_graph.READY), start)
         self.assertFalse(any('/disk/.tailscale' in line for line in lines))
 
     def test_hallow_always_keeps_it_on_the_system_disk(self):
@@ -124,21 +118,14 @@ class BootUpdate(unittest.TestCase):
         self.assertIn('@sysdisk=block', ans)
         self.assertIn('@bootslots=block2', ans)
         fsds = [line.split() for line in lines if line.startswith(FSD)]
-        self.assertEqual(len(fsds), 2)
-        system = next(words for words in fsds if '@+sysdisk=block' in words)
-        for word in ('@sysroot=service', '@sysfiles=files', '%writable=1', '%format=1',
-                     '%uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244', '%private-only=1'):
+        self.assertEqual(len(fsds), 1)
+        system = fsds[0]
+        for word in ('@sysdisk=block', '@sysfiles=files', '%writable=1', '%format=1',
+                     '%uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244', '%files-root=/home'):
             self.assertIn(word, system)
-        # The user's fsd (a service, restartable) comes first, and the system fsd right
-        # after it, before SSH starts: nothing can reach /system before its server runs.
-        self.assertIn('@disk=block', fsds[0])
-        at = lambda prefix: next(i for i, l in enumerate(lines) if l.startswith(prefix))
-        self.assertEqual(at('native fsd @+sysdisk='), at('service fsd ') + 1)
-        self.assertLess(at('native fsd @+sysdisk='), at('service /usr/sbin/dropbear '))
-        self.assertLess(at('native fsd @+sysdisk='), at('wait sysready '))
-        self.assertIn('mount sysroot /system', lines)
         index = lambda prefix: next(i for i, l in enumerate(lines) if l.startswith(prefix))
-        self.assertLess(index('service apple-ans '), index('native fsd @+sysdisk='))
+        self.assertLess(index('service apple-ans '), index('service fsd '))
+        self.assertNotIn('mount sysroot /system', lines)
         self.assertIn('service boot-update @+bootslots=block @+sysfiles=files %command=apply %slot=$dross-boot-slot', text)
         self.assertGreater(index('service boot-update '), index('service oscar-launcher '))
         # Updates don't go through the user's files or the broker.
@@ -147,34 +134,25 @@ class BootUpdate(unittest.TestCase):
         import init_conf_check
         self.assertEqual(init_conf_check.check(text), [])
 
-    def test_read_only_user_disk_keeps_the_staging_disk_writable(self):
-        text = configure(boot_update=True, read_only=True)
-        fsds = [line.split() for line in text.splitlines() if line.startswith(FSD)]
-        user = next(words for words in fsds if '@disk=block' in words)
-        system = next(words for words in fsds if '@+sysdisk=block' in words)
-        self.assertNotIn('%writable=1', user)
-        self.assertIn('%writable=1', system)
+    def test_read_only_means_the_single_internal_filesystem_is_read_only(self):
+        fsds = [line for line in configure(read_only=True).splitlines() if line.startswith(FSD)]
+        self.assertEqual(len(fsds), 1)
+        self.assertNotIn('%writable=1', fsds[0])
 
     def test_the_internal_disk_always_serves_the_system_partition(self):
         # Wi-Fi's saved networks need it, so every image has it; boot-update adds the boot partition.
         ans = next(line for line in configure().splitlines() if line.startswith('service apple-ans ')).split()
         self.assertEqual([w for w in ans if w.startswith('%partition')], ['%partition=25F00017-230B-4A7B-8726-AF814DDFAA01'])
 
-    def test_the_usb_disk_has_the_standard_layout(self):
-        fsd = next(line for line in configure().splitlines() if line.startswith(FSD)).split()
-        self.assertFalse(any(word.startswith('%link=') for word in fsd))
-        self.assertIn('%files-root=/home', fsd)
-        # Wi-Fi's saved networks are on dross-data, served by the system fsd alone, never the user's data disk.
+    def test_private_stores_are_outside_the_files_root(self):
         fsds = [line.split() for line in configure().splitlines() if line.startswith(FSD)]
-        self.assertEqual(len(fsds), 2)
-        user, system = fsds
-        self.assertNotIn('%wifi-root=/wifi', user)
-        self.assertIn('%wifi-root=/wifi', system)
-        self.assertIn('%private-only=1', system)
-        self.assertIn('@+sysdisk=block', system)
+        self.assertEqual(len(fsds), 1)
+        for word in ('%files-root=/home', '%wifi-root=/wifi', '%bluetooth-root=/bluetooth', '%settings-root=/settings'):
+            self.assertIn(word, fsds[0])
+        self.assertNotIn('%private-only=1', fsds[0])
 
     def test_a_read_only_disk_is_written_by_nothing(self):
-        text = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735', tailscale=True,
+        text = configure(writable_root='/home', tailscale=True,
                          read_only=True)
         fsd = next(line for line in text.splitlines() if line.startswith(FSD)).split()
         self.assertNotIn('%writable=1', fsd)
@@ -187,7 +165,7 @@ class BootUpdate(unittest.TestCase):
         self.assertLess(next(i for i, l in enumerate(lines) if l.startswith('service /usr/sbin/dropbear ')), lines.index(desktop_graph.READY))
 
     def test_a_writable_disk_keeps_the_kernel_log(self):
-        lines = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735').splitlines()
+        lines = configure(writable_root='/home').splitlines()
         logd = lines.index('service /usr/bin/logd %unix=1 /disk/log')
         self.assertLess(lines.index(desktop_graph.READY), logd)
         # Every hallow image has the writable disk (the one desktop graph), so every one keeps the log.

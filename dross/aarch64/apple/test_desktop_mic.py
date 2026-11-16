@@ -41,7 +41,7 @@ class Mic(unittest.TestCase):
         text = configure()
         [owner] = [l for l in text.splitlines() if 'apple-aop' in l]
         self.assertEqual(owner, 'service apple-aop @hardware/apple-aop=hardware @micadmin=services')
-        self.assertLess(text.index('native fsd '), text.index(owner))
+        self.assertLess(text.index('service fsd '), text.index(owner))
         self.assertLess(text.index(owner), text.index('native oscar-session '))
         [broker] = [l for l in text.splitlines() if l.startswith('broker ')]
         rules = next(w for w in broker.split() if w.startswith('%rules/desktop=')).split('=', 1)[1].split(',')
