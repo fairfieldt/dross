@@ -24,6 +24,8 @@ pub fn load(files: &mut Option<Directory>) -> Option<String> {
 }
 pub fn save(files: &mut Option<Directory>, token: &str) -> Result<(), FileError> {
     let files = files.as_mut().ok_or(FileError::Denied)?;
+    // A stopped write must not prevent a later sign-in from being saved.
+    let _ = files.remove(PENDING, soon());
     let mut file = files.open(
         PENDING,
         open_flags::WRITE | open_flags::CREATE | open_flags::EXCLUSIVE,
@@ -40,6 +42,7 @@ pub fn save(files: &mut Option<Directory>, token: &str) -> Result<(), FileError>
 pub fn clear(files: &mut Option<Directory>) {
     if let Some(files) = files {
         let _ = files.remove(TOKEN, soon());
+        let _ = files.remove(PENDING, soon());
         let _ = files.sync(soon());
     }
 }

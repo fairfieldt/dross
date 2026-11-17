@@ -54,7 +54,8 @@ fn main(bootstrap: Handle) -> i32 {
     let _ = ui.set_resizable(600, 640);
     let mut app = App::build(&mut ui);
     let network = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
-    let config = oscar_resources::client::ca_roots(&b).and_then(|pem| oscar_tls::config(pem, now).ok());
+    let config =
+        oscar_resources::client::ca_roots(&b).and_then(|pem| oscar_tls::config(pem, now).ok());
     let mut client = config.map(|config| {
         Client::new(TlsConnector {
             inner: Socks5 {
@@ -94,7 +95,10 @@ fn main(bootstrap: Handle) -> i32 {
         if let Some(command) = app.event(&mut ui, event) {
             match &command {
                 Command::Login(token) => pending_token = Some(token.clone()),
-                Command::Logout => { pending_token = None; credentials::clear(&mut files); }
+                Command::Logout => {
+                    pending_token = None;
+                    credentials::clear(&mut files);
+                }
                 _ => {}
             }
             let result = match client.as_mut() {
