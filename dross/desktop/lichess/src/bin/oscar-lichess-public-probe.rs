@@ -32,10 +32,12 @@ fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).unwrap();
     let _ = sys::close(bootstrap);
     EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
+    let ca = oscar_resources::client::ca_roots(&b).map(|pem| pem.to_vec())
+        .or_else(|| roots(b.handle("ca")?)).expect("CA roots");
     let mut c = TlsConnector {
         inner: NativeNetwork::new(b.handle("network"), b.handle("resolver")),
         config: oscar_tls::config(
-            &roots(b.handle("ca").expect("CA grant")).expect("CA memory"),
+            &ca,
             now,
         )
         .unwrap(),

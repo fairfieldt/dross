@@ -232,6 +232,14 @@ runs = "native"
 size = "320x132"
 reach = ["audio"]
 
+# Verifies the app's native DNS/TCP/TLS path against Lichess's public API.
+[tests.lichess-public]
+name = "Lichess connection check"
+program = "oscar-lichess-public-probe"
+runs = "native"
+size = "320x132"
+reach = ["network", "resources"]
+
 # What still reads data outside the file service, and why. Each goes when its app reads its folder instead.
 [transitional]
 doom = "On five, which doesn't run the desktop graph yet, rv-desktop gives Linux Doom /freedoom1.wad in the Linux root (%iwad), not Doom/ in the user's files."

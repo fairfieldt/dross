@@ -401,6 +401,7 @@ NATIVE_CARGO = {
     'oscar-notepad': ['-p', 'oscar-notepad', '--features', 'app', '--bin', 'oscar-notepad'],
     'oscar-six': ['-p', 'oscar-six', '--features', 'app', '--bin', 'oscar-six'],
     'oscar-lichess': ['-p', 'oscar-lichess', '--no-default-features', '--features', 'app', '--bin', 'oscar-lichess'],
+    'oscar-lichess-public-probe': ['-p', 'oscar-lichess', '--no-default-features', '--features', 'app', '--bin', 'oscar-lichess-public-probe'],
     'oscar-webb3': ['-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3'],
     'oscar-chat-gui': ['-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bin', 'oscar-chat-gui'],
     'oscar-controls': ['-p', 'oscar-ui-native', '--features', 'native', '--bin', 'oscar-controls'],
