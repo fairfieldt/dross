@@ -108,9 +108,5 @@ for name in ['test-hostkey','test-client','test-stranger']:
  if not (out/name).exists():run(['ssh-keygen','-q','-t','ed25519','-N','','-C','oscar-test','-f',out/name])
 (out/'musl-COPYRIGHT').write_bytes((Path(json.loads(subprocess.check_output(['zig','env']))['lib_dir'])/'libc/musl/COPYRIGHT').read_bytes())
 manifest={'architecture':arch.name,'native_target':arch.native,'linux_target':arch.linux,'packages':[{'name':name,'version':version,'url':url,'sha256':sha}for name,version,url,sha in packages+[alpine]]}
-manifest['busybox'] = {
- 'configuration_sha256': hashlib.sha256((here/'busybox.config').read_bytes()).hexdigest(),
- 'binary_sha256': hashlib.sha256((sources/'busybox-1.37.0/busybox_unstripped').read_bytes()).hexdigest(),
-}
 (out/'build-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
 run(['python3',here/'stage.py','--arch',arch.name])
