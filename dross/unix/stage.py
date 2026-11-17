@@ -4,6 +4,7 @@ from pathlib import Path
 import argparse
 import hashlib
 import io
+import json
 import os
 import shutil
 import tarfile
@@ -11,6 +12,19 @@ import tempfile
 from architecture import ARCHITECTURES
 
 HERE = Path(__file__).resolve().parent
+
+
+def check_busybox(configuration, binary, manifest):
+    expected = {
+        'configuration_sha256': hashlib.sha256(configuration.read_bytes()).hexdigest(),
+        'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+    }
+    try:
+        recorded = json.loads(manifest.read_text()).get('busybox')
+    except (OSError, ValueError):
+        recorded = None
+    if recorded != expected:
+        raise SystemExit('BusyBox build does not match this source; rebuild with unix/build.py --arch ARCH')
 
 
 def main():
@@ -43,6 +57,7 @@ def main():
     if arch.name == 'x86_64': required.append(loader)
     for path in required:
         if not path.is_file(): raise SystemExit(f'Missing staging input: {path}')
+    check_busybox(HERE / 'busybox.config', busybox / 'busybox_unstripped', out / 'build-manifest.json')
     if hashlib.sha256(alpine.read_bytes()).hexdigest() != arch.alpine_sha256:
         raise SystemExit(f'Checksum mismatch: {alpine}')
     out.mkdir(parents=True, exist_ok=True)
