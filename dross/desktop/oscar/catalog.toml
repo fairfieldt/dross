@@ -93,7 +93,7 @@ name = "Lichess"
 program = "oscar-lichess"
 runs = "native"
 size = "720x800"
-reach = ["network", "resources"]
+reach = ["network", "resources", "files"]
 uses = { network = "says it can't reach lichess.org" }
 
 [apps.webb3]

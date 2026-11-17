@@ -45,7 +45,7 @@ struct Pending<T> {
 pub const TIMES: &[(u16, u16)] = &[(10, 0), (10, 5), (15, 10), (30, 0)];
 pub struct Client<C: Connector> {
     connector: C,
-    // Never derived Debug, persisted, or included in an error.
+    // Never derived Debug or included in an error.
     authorization: String,
     pending: Vec<Pending<C::Stream>>,
     pub game: Option<String>,
