@@ -75,6 +75,7 @@ fn main(bootstrap: Handle) -> i32 {
     let mut files = credentials::directory(&b);
     let mut pending_token = None;
     if let (Some(token), Some(client)) = (credentials::load(&mut files), client.as_mut()) {
+        println!("lichess: saved sign-in loaded");
         if let Err(why) = client.command(Command::Login(token), sys::clock() / 1_000_000) {
             app.news(&mut ui, News::Failed(why), 0);
         }
@@ -107,6 +108,7 @@ fn main(bootstrap: Handle) -> i32 {
         if let Some(client) = &mut client {
             for news in client.poll(millis) {
                 if matches!(&news, News::Account(_)) {
+                    println!("lichess: account authenticated");
                     if let Some(token) = pending_token.take() {
                         if credentials::save(&mut files, &token).is_err() {
                             println!("lichess: sign-in could not be saved");
