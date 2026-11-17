@@ -63,6 +63,7 @@ struct Mtp {
     firmware_buffer: Option<DmaBuffer>,
     gpio: Option<Handle>,
     pointer: Pointer,
+    rejected_frames: u64,
 }
 impl Mtp {
     fn upload(&mut self, iface: u8) {
@@ -107,7 +108,16 @@ impl Mtp {
         }
     }
     fn frame(&mut self, bytes: &[u8]) {
-        let frame = decode(bytes).expect("MTP frame checksum and bounds");
+        let Some(frame) = decode(bytes) else {
+            // A damaged report is not a reason to abandon the running coprocessor and every
+            // input device. The whole framed packet has already been drained from the FIFO.
+            self.rejected_frames = self.rejected_frames.saturating_add(1);
+            if self.rejected_frames <= 4 || self.rejected_frames.is_power_of_two() {
+                println!("MTP: discarded invalid frame {} ({} bytes, header {:02x?})",
+                    self.rejected_frames, bytes.len(), &bytes[..bytes.len().min(16)]);
+            }
+            return;
+        };
         if frame.channel == 0x11 {
             let command = self.command.as_ref().expect("unsolicited MTP ACK");
             assert!(
@@ -399,6 +409,7 @@ fn main(boot: Handle) -> i32 {
         firmware_buffer,
         gpio: b.handle("gpio"),
         pointer: Pointer::default(),
+        rejected_frames: 0,
     };
     if running {
         println!("MTP: resumed run {}", service.start());
