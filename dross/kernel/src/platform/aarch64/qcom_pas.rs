@@ -239,6 +239,7 @@ impl model::Operations for Native<'_> {
         let mut call = unsafe {
             Engine::begin(
                 request,
+                qcom_mdt::scm::GPU_PAS,
                 self.session.metadata.clone(),
                 self.session.proof.clone(),
                 now,

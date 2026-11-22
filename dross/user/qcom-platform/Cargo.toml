@@ -44,3 +44,10 @@ required-features = ["native"]
 test = false
 bench = false
 
+[[bin]]
+name = "qcom-ipa-power-check"
+path = "src/bin/qcom-ipa-power-check.rs"
+required-features = ["native"]
+test = false
+bench = false
+

@@ -41,6 +41,7 @@ mod qcom_watchdog;
 mod qcom_watchdog_runtime;
 mod qcom_ufs_guard;
 pub(crate) use qcom_ufs_guard::{UfsHandoffGuard, borrow_ufs_handoff};
+pub(crate) mod qcom_ipa;
 pub(crate) mod qcom_pas;
 mod qcom_scm;
 mod qcom_recovery;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Narrow PAS13 SMC backend. No caller is wired until platform power/firmware
-//! authorization is installed. Source checks: results/oneplus-6/port-20261111/wifi/.
+//! Narrow SMC backend for the two admitted PAS ids (GPU ZAP's 13 and the IPA firmware's 15). No caller is wired
+//! until platform power/firmware authorization is installed. Source checks: results/oneplus-6/port-20261111/wifi/.
 use core::{arch::asm, mem::ManuallyDrop};
 #[path = "qcom_scm_lock.rs"]
 mod serialization;
@@ -22,9 +22,9 @@ pub(super) struct Engine<M, P> {
 }
 impl<M, P> Engine<M, P> {
     /// # Safety
-    /// The caller has authenticated the exact PAS13 capability/power epoch and
-    /// validated the immutable OEM metadata/segments with qcom_mdt against
-    /// Region::GPU_ZAP. For InitImage the address is physically contiguous,
+    /// The caller has authenticated the exact PAS authority and power epoch and
+    /// validated the immutable OEM metadata/segments with qcom_mdt against the
+    /// request's own Region (GPU_ZAP for PAS13, IPA_FW for PAS15). For InitImage the address is physically contiguous,
     /// 4K-aligned uncached memory; `metadata` pins it and must not already use a
     /// TZ SHM bridge. No raw user-provided SMC ID/argument reaches this method.
     /// Except for fixed read-only Request::Probe64, ARM-SMCCC64 convention
@@ -33,12 +33,13 @@ impl<M, P> Engine<M, P> {
     /// Probe64 exposes no metadata pointer, so its opaque owners may be ().
     pub(super) unsafe fn begin(
         request: Request,
+        pas: u64,
         metadata: M,
         power: P,
         now: u64,
         deadline: u64,
     ) -> Result<Self> {
-        let call = Call::new(request, now, deadline)?;
+        let call = Call::new(request, pas, now, deadline)?;
         let serialization = Serialization::acquire()?;
         Ok(Self {
             call,

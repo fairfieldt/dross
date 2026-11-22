@@ -233,6 +233,20 @@ fn device_timestamp(
     read(scope)
 }
 
+/// Fixed PAS15 load of the pinned IPA firmware. The image must be an immutable read-only Memory of exactly the
+/// pinned length; the authority is the IPA owner's one-entry grant, and the platform owner checks the lease.
+fn authenticate_ipa(p:&Arc<Process>,a:[u64;6],run:impl FnOnce(&crate::resource::Resource,Arc<Memory>,&Arc<Process>)->Result<(),Error>)->R{
+    let handles=p.handles.lock();
+    let authority=get_obj!(handles,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::WRITE)?;
+    if authority.kind!=Kind::IpaFirmware{return Err(Error::WrongType);}
+    if authority.base!=1||authority.size!=1{return Err(Error::AccessDenied);}
+    if a[2..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+    let input=handles.get(u32::try_from(a[1]).map_err(|_|Error::BadHandle)?)?;
+    let Object::Memory(image)=&input.object else{return Err(Error::WrongType);};
+    if input.rights&rights::READ==0||input.rights&rights::WRITE!=0||!image.is_immutable()||image.writable(){return Err(Error::AccessDenied);}
+    let image=image.clone();drop(handles);run(&authority,image,&p).map(|_|0)
+}
+
 fn authenticate_zap(p:&Arc<Process>,a:[u64;6],run:impl FnOnce(&crate::resource::Resource,Arc<Memory>)->Result<(),Error>)->R{
     let handles=p.handles.lock();
     let authority=get_obj!(handles,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::WRITE)?;
@@ -2120,6 +2134,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch="aarch64"))]
             {Err(Error::NotSupported)}
         },
+        sys::IPA_FIRMWARE => {
+            #[cfg(target_arch="aarch64")]
+            {authenticate_ipa(&p,a,crate::board::qcom_ipa::authenticate)}
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
         sys::DEVICE_TRANSLATION_INVALIDATE => device_translation_invalidate(&p, a, crate::platform::device_translation_invalidate),
         sys::DEVICE_TIMESTAMP => device_timestamp(&p, a, crate::platform::device_timestamp),
         sys::AUDIO_CUTOFF => audio_cutoff(&p,a),
@@ -2145,6 +2165,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     Some(crate::iommu::PlatformPowerProfile::Gpu)=>crate::board::qcom_power::require_gpu_owner(&p)?,
                     Some(crate::iommu::PlatformPowerProfile::Usb)=>crate::board::qcom_power::require_usb_owner(&p)?,
                     Some(crate::iommu::PlatformPowerProfile::Wlan)=>crate::board::qcom_wlan::wlan_ready()?,
+                    Some(crate::iommu::PlatformPowerProfile::Ipa)=>crate::board::qcom_power::require_ipa_owner(&p)?,
                     None=>{},
                 }
                 let domain=Domain::platform_for(&p,a[1])?;

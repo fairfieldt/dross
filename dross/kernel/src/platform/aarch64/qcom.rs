@@ -340,6 +340,36 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 Ok(())=>power_authority(&mut description,&mut grants,"qcom-bt-power",super::qcom_power::BT),
                 Err(error)=>crate::println!("qcom-bt-uart: optional metadata/policy refused {error:?}"),
             }
+            // IPA v3.5.1 (qcom_ipa.rs): the power profile, its three register windows, its two SPIs and, beside the
+            // Apps/UFS group, its AP-endpoint SMMU bank. The service also holds the one PAS15 authority; the uC
+            // bank (stream 0x722) is deliberately left to firmware, so it is admitted but not granted.
+            match super::qcom_power::register_optional_ipa(fdt) {
+                Ok(()) => match super::qcom_ipa::grants() {
+                    Ok(ipa) => {
+                        power_authority(&mut description, &mut grants, "qcom-ipa-power", super::qcom_power::IPA);
+                        for (name, (base, size)) in
+                            ["qcom-ipa-regs", "qcom-ipa-shared", "qcom-ipa-gsi"].into_iter().zip(ipa.windows)
+                        {
+                            physical(&mut description, &mut grants, name, base, size);
+                        }
+                        for (intid, edge) in ipa.irqs {
+                            crate::irq::configure(intid + 32, edge);
+                            let name = format!("qcom-ipa-irq-{intid}");
+                            description.push_str(&format!("@resource/{name}\n{name} {}\n", intid + 32));
+                            grants.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: intid as u64 + 32, size: 1 }))));
+                        }
+                        description.push_str(&format!(
+                            "@resource/qcom-ipa-dma\nqcom-ipa-dma-group {}\nqcom-ipa-dma-granule 4096\n",
+                            ipa.dma
+                        ));
+                        grants.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: ipa.dma, size: 1 }))));
+                        description.push_str("@resource/qcom-ipa-firmware\n");
+                        grants.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::IpaFirmware, base: 1, size: 1 }))));
+                    }
+                    Err(error) => crate::println!("qcom-ipa: no grants {error:?}"),
+                },
+                Err(error) => crate::println!("qcom-ipa: optional metadata/policy refused {error:?}"),
+            }
         }
         if fdt.find_node("/soc/qcom,lpass@17300000").is_some() {
             match super::qcom_adsp_inventory::register(fdt,snapshot.clone(),size) {

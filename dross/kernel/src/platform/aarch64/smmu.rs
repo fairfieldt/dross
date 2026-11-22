@@ -47,6 +47,12 @@ enum Master {
     /// ADSP ASM shared memory, Apps stream 0x1821/0 (sdm845.dtsi q6asmdai
     /// iommus): a private bank as for WLAN, for the speaker test tone.
     AdspAudio,
+    /// IPA AP endpoints, Apps stream 0x720/0 (sdm845.dtsi ipa iommus, stock ipa_smmu_ap): a
+    /// private bank beside the installed Apps/UFS domain, owned by the process holding the IPA lease.
+    IpaApps,
+    /// IPA microcontroller, Apps stream 0x722/0 (stock ipa_smmu_uc): a second private bank, so the
+    /// modem-loaded uC's own translations stay apart from the AP endpoints' arena.
+    IpaUc,
     /// The DWC3 USB controller, Apps stream 0x740/0 (stock ssusb@a600000
     /// iommus): a private bank as for WLAN, owned by the user process that
     /// holds the USB power lease.
@@ -54,7 +60,7 @@ enum Master {
 }
 /// Private Apps banks beside the installed Apps/UFS domain.
 fn private(master: Master) -> bool {
-    matches!(master, Master::Wlan | Master::AdspAudio | Master::Usb)
+    matches!(master, Master::Wlan | Master::AdspAudio | Master::Usb | Master::IpaApps | Master::IpaUc)
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlatformPowerProfile {
@@ -63,6 +69,8 @@ pub enum PlatformPowerProfile {
     Usb,
     /// WCN3990's copy engines: the Wi-Fi owner's, once WLFW has WLAN in mission mode.
     Wlan,
+    /// IPA v3.5.1's two banks (streams 0x720 and 0x722): the IPA service's, under the IPA power lease.
+    Ipa,
 }
 /// Registry metadata only: central DMA admission uses the actual caller-bound
 /// power lease before Domain::new_platform may inspect any hardware.
@@ -74,6 +82,7 @@ pub fn platform_power_profile(index: u64) -> Result<PlatformPowerProfile, Error>
         Master::AdrenoGpu | Master::AdrenoGmu => PlatformPowerProfile::Gpu,
         Master::Usb => PlatformPowerProfile::Usb,
         Master::Wlan => PlatformPowerProfile::Wlan,
+        Master::IpaApps | Master::IpaUc => PlatformPowerProfile::Ipa,
         Master::AdspAudio => return Err(Error::NotSupported),
     })
 }
@@ -153,6 +162,22 @@ pub fn register_adsp_audio() -> Result<u64, Error> {
     register(
         Master::AdspAudio,
         UfsScope { controller: 0x17300000, gcc: 0x100000, smmu: 0x15000000, smmu_size: 0x80000, stream: 0x1821, mask: 0, irq: 0 },
+    )
+}
+/// IPA's two Apps-SMMU streams: 0x720/0 for the AP endpoints (stock `ipa_smmu_ap`) and 0x722/0 for the
+/// microcontroller (stock `ipa_smmu_uc`), as sdm845.dtsi's `ipa` node lists them. Metadata only; each requires
+/// the Apps/UFS group, whose installed domain proves the aperture, and a domain is made by the IPA lease holder
+/// (`prepare_wlan`'s private-bank path refuses without that custody). Neither bank is `kept`: an Apps context is
+/// never disabled, so the IPA service hands its domain and its device addresses to its next run in its handoff.
+pub fn register_ipa(stream: u32) -> Result<u64, Error> {
+    let master = match stream {
+        0x720 => Master::IpaApps,
+        0x722 => Master::IpaUc,
+        _ => return Err(Error::NotSupported),
+    };
+    register(
+        master,
+        UfsScope { controller: 0x1e40000, gcc: 0x100000, smmu: 0x15000000, smmu_size: 0x80000, stream, mask: 0, irq: 0 },
     )
 }
 /// DWC3 stream 0x740/0 on the Apps SMMU (stock ssusb@a600000 iommus, mainline
@@ -1327,7 +1352,9 @@ fn prepare(group: &Group) -> Result<Prepared, Error> {
         Error::NoResources
     })?;
     let candidates = match group.master {
-        Master::Ufs | Master::Wlan | Master::AdspAudio | Master::Usb => geometry.stage2..geometry.contexts,
+        Master::Ufs | Master::Wlan | Master::AdspAudio | Master::Usb | Master::IpaApps | Master::IpaUc => {
+            geometry.stage2..geometry.contexts
+        }
         Master::AdrenoGpu => 0..1,
         Master::AdrenoGmu => 1..2,
     };

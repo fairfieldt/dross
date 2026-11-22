@@ -104,6 +104,7 @@ pub fn execute(ops: &mut impl Operations, plan: &Plan, metadata_address: u64) ->
         return Err(Error::AccessDenied);
     }
     if returned(ops.call(Request::MemSetup {
+        region: Region::GPU_ZAP,
         image_bytes: plan.footprint,
     })?)?[0]
         != 0
