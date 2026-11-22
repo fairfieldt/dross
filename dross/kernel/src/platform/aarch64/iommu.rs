@@ -15,7 +15,7 @@ pub use dart::*;
 use dross_abi::Error;
 pub use smmu::{
     Domain as SmmuDomain, PlatformPowerProfile, UfsScope, register_adreno,
-    register_adsp_audio, register_ufs, register_usb, register_wlan,
+    register_adsp_audio, register_ipa, register_ufs, register_usb, register_wlan,
 };
 const SMMU: u64 = 1 << 63;
 /// The installed Apps/UFS and USB domains by group id, kept for the boot (smmu.rs `kept`): a dropped one could never be

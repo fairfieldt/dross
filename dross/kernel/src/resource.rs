@@ -49,6 +49,9 @@ pub enum Kind {
     /// Fixed platform-issued GPU PAS13 authentication. No root resource,
     /// physical mapping, caller-selected PAS ID or raw secure-call authority.
     GpuZapAuth,
+    /// The IPA's one PAS15 load of the pinned stock `ipa_fws` (base 1, size 1; IPA_FIRMWARE): no root, no
+    /// caller-selected PAS id, region, metadata address or SMC. Only the IPA lease's holder may present it.
+    IpaFirmware,
     /// The modem's firmware files: MEM_SEAL_FIRMWARE only (the modem itself starts through `SecureFirmware`).
     MssStart,
     /// One fixed copied ADSP metadata inventory. No power, PAS, mapping,
@@ -87,7 +90,7 @@ impl Resource {
 
     pub fn sub(&self, base: u64, size: u64) -> Result<Resource, Error> {
         if matches!(self.kind,Kind::AudioCutoff|Kind::SioAdmacDeny|Kind::PcieColdDeny
-            |Kind::AdspPrepare|Kind::AdspStart|Kind::PmicControl
+            |Kind::AdspPrepare|Kind::AdspStart|Kind::PmicControl|Kind::IpaFirmware
             |Kind::SecureFirmware|Kind::QcomIpc) { return Err(Error::AccessDenied); }
         if size == 0 || !self.covers(base, size) {
             return Err(Error::OutOfRange);

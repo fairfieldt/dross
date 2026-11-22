@@ -70,6 +70,12 @@ pub(super) fn prepare_wlan(group: &Group, base: u64, geometry: model::Geometry) 
         // SecureFirmware grant's holder turns them on). Before binding no host CE ring exists, so stream 0x40 can't
         // address host memory; the Apps/UFS domain may belong to any process (ufsd).
         crate::board::qcom_wlan::wlan_ready()?;
+    } else if matches!(group.master, Master::IpaApps | Master::IpaUc) {
+        // IPA's banks belong to the process holding the IPA power lease: the profile that voted IP0 and the
+        // interconnect floor must be held before a bank can be installed, so no other caller can bind an IPA
+        // stream. Before binding, the driver has issued no GSI ring, so neither stream can address host memory.
+        let process = crate::sched::try_current_process().ok_or(Error::AccessDenied)?;
+        crate::board::qcom_power::require_ipa_owner(&process)?;
     } else {
         // Same caller custody as the Apps/UFS handoff: the current process owns the UFS lease.
         apps_profile_owner(peer)?;

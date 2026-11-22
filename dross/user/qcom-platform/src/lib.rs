@@ -13,6 +13,7 @@ pub mod coordinator;
 pub mod gcc;
 pub mod geni;
 pub mod inventory;
+pub mod ipa;
 pub mod ledger;
 pub mod mss;
 pub mod publication;

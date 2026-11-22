@@ -1,7 +1,9 @@
-//! Fixed GPU PAS13 ARM-SMCCC64 calls, with explicit ownership across resumptions.
-//! Linux v6.12 qcom_scm.c / qcom_scm-smc.c. This module executes no instructions.
+//! Fixed ARM-SMCCC64 PAS calls, with explicit ownership across resumptions: GPU ZAP's PAS13 and the IPA
+//! firmware's PAS15. Linux v6.12 qcom_scm.c / qcom_scm-smc.c. This module executes no instructions.
 use crate::{Error, Region, Result};
 pub const GPU_PAS: u64 = 13;
+/// `ipa_main.c` IPA_PAS_ID: the GSI firmware TrustZone authenticates and starts for `qcom,gsi-loader = "self"`.
+pub const IPA_PAS: u64 = 15;
 const BACKOFF_NS: u64 = 30_000_000;
 const BUSY_RETRIES: u32 = 20;
 const INTERRUPT_RESUMES: u32 = 64;
@@ -15,14 +17,21 @@ pub enum Request {
         metadata_address: u64,
         metadata_bytes: u64,
     },
+    /// MemSetup for one admitted region: `image_bytes` is the parsed footprint, never the reservation size.
     MemSetup {
+        region: Region,
         image_bytes: u64,
     },
     AuthAndReset,
     Shutdown,
 }
 impl Request {
-    pub fn registers(self) -> Result<[u64; 8]> {
+    /// The eight ARM-SMCCC64 registers for this request under `pas`. A PAS other than the two admitted ids is
+    /// refused here: no caller-supplied remote processor selector reaches secure world.
+    pub fn registers(self, pas: u64) -> Result<[u64; 8]> {
+        if !matches!(pas, GPU_PAS | IPA_PAS) {
+            return Err(Error::Unsupported);
+        }
         if self == Self::Probe64 {
             return Ok([0xc2000601, 1, 0x82000601, 0, 0, 0, 0, 0]);
         }
@@ -40,16 +49,21 @@ impl Request {
                 }
                 (1, 0x82, metadata_address, 0)
             }
-            Self::MemSetup { image_bytes } => {
-                if image_bytes == 0 || image_bytes & 4095 != 0 || image_bytes > Region::GPU_ZAP.size {
+            Self::MemSetup { region, image_bytes } => {
+                if !matches!(region, Region::GPU_ZAP | Region::IPA_FW)
+                    || image_bytes == 0
+                    || image_bytes & 4095 != 0
+                    || image_bytes > region.size
+                    || region.base & 4095 != 0
+                {
                     return Err(Error::Outside);
                 }
-                (2, 3, Region::GPU_ZAP.base, image_bytes)
+                (2, 3, region.base, image_bytes)
             }
             Self::AuthAndReset => (5, 1, 0, 0),
             Self::Shutdown => (6, 1, 0, 0),
         };
-        Ok([0x42000200 | command, info, GPU_PAS, a1, a2, 0, 0, 0])
+        Ok([0x42000200 | command, info, pas, a1, a2, 0, 0, 0])
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,6 +93,7 @@ pub enum Outcome {
 }
 pub struct Call {
     request: Request,
+    pas: u64,
     original: [u64; 8],
     registers: [u64; 8],
     state: State,
@@ -89,13 +104,14 @@ pub struct Call {
     last: Option<Response>,
 }
 impl Call {
-    pub fn new(request: Request, now: u64, deadline: u64) -> Result<Self> {
+    pub fn new(request: Request, pas: u64, now: u64, deadline: u64) -> Result<Self> {
         if deadline <= now {
             return Err(Error::Deadline);
         }
-        let registers = request.registers()?;
+        let registers = request.registers(pas)?;
         Ok(Self {
             request,
+            pas,
             original: registers,
             registers,
             state: State::Ready,
@@ -108,6 +124,9 @@ impl Call {
     }
     pub fn request(&self) -> Request {
         self.request
+    }
+    pub fn pas(&self) -> u64 {
+        self.pas
     }
     pub fn state(&self) -> State {
         self.state

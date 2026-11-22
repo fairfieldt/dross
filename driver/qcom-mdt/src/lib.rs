@@ -2,6 +2,7 @@
 #![no_std]
 extern crate alloc;
 use alloc::{vec, vec::Vec};
+pub mod ipa_fws;
 pub mod scm;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -38,6 +39,9 @@ pub struct Region {
 }
 impl Region {
     pub const GPU_ZAP: Self = Self { base: 0x8c415000, size: 0x2000 };
+    /// `ipa_fw_mem` in sdm845.dtsi: the IPA's reserved firmware region, loaded through PAS15 (ipa_main.c
+    /// `ipa_firmware_load` maps exactly this node's `memory-region` and passes its size to `qcom_mdt_load`).
+    pub const IPA_FW: Self = Self { base: 0x8c400000, size: 0x10000 };
     fn end(self) -> Result<u64> {
         self.base.checked_add(self.size).filter(|_| self.size != 0).ok_or(Error::Overflow)
     }
@@ -230,6 +234,23 @@ impl Plan {
             bytes[at..at + s.data.len()].copy_from_slice(&s.data);
         }
         Ok(bytes)
+    }
+    /// Exact IPA firmware envelope, from Linux `qcom_mdt_load`'s own checks: the image is relocatable, every
+    /// segment lies inside its region (`__qcom_mdt_load`'s "segment outside memory range"), and the metadata that
+    /// InitImage hands TrustZone is at most the 64 KiB bound `qcom_scm_pas_init_image` accepts.
+    pub fn validate_ipa_fw(&self) -> Result<()> {
+        if self.region != Region::IPA_FW
+            || !self.relocatable
+            || self.footprint == 0
+            || self.footprint > Region::IPA_FW.size
+            || self.segments.is_empty()
+            || self.metadata.is_empty()
+            || self.metadata.len() > 64 << 10
+        {
+            return Err(Error::Outside);
+        }
+        let _ = self.staged_bytes()?;
+        Ok(())
     }
     /// Exact GPU authorization envelope. It does not assert signature validity
     /// or power ownership; firmware authentication is still a secure-world step.

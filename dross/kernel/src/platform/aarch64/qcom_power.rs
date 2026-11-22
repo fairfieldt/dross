@@ -51,6 +51,10 @@ pub const USB: u64 = 7;
 /// 8, lease slot 6 and coordinator Profile::Bluetooth = 6, after USB's 7,
 /// slot 5 and Profile::Usb = 5.
 pub const BT: u64 = 8;
+/// IPA v3.5.1: the IP0 core clock and the nine BCMs of the three interconnect paths the IPA's own masters use
+/// (qcom_platform::ipa). The IPA service maps the IPv4/IPv6/GSI windows, binds SPIs 311 and 432 and loads the
+/// GSI firmware under this lease. 9, after Bluetooth's 8; coordinator `Profile::Ipa`.
+pub const IPA: u64 = 9;
 pub type LeaseArc = Arc<Lease>;
 static QUARANTINED: AtomicBool = AtomicBool::new(false);
 static ACQUISITION_GATE: common::publication::AdmissionGate =
@@ -136,6 +140,7 @@ struct Registration {
     adsp: bool,
     usb: bool,
     bt: bool,
+    ipa: bool,
 }
 struct Registry {
     registration: Option<Registration>,
@@ -166,6 +171,7 @@ pub fn register(snapshot: Arc<Memory>, bytes: u64, ufs: bool, gpu: bool) -> Resu
         adsp: false,
         usb: false,
         bt: false,
+        ipa: false,
     });
     ADMITTED.store(true, Ordering::Release);
     Ok(())
@@ -259,6 +265,23 @@ fn bt_policy(db:&Database<'_>,ledger:&mut Ledger)->common::Result<()> {
     ledger.register_profile(|candidate|plan.register_boot_policy(db,candidate))
 }
 
+/// Optional IPA admission: the exact stock `qcom,sdm845-ipa` node, its reservation, its two SPIs and its two
+/// SMMU streams (qcom_ipa::admit), and the IP0/BCM plan merged as its own transactional profile. Reads no MMIO;
+/// a refusal drops only IPA, never another profile.
+pub(super) fn register_optional_ipa(tree:&fdt::Fdt<'_>)->Result<(),Error> {
+    let mut registry=REGISTRY.lock();
+    if registry.owner.is_some(){return Err(Error::Busy);}
+    let r=registry.registration.as_mut().ok_or(Error::NotSupported)?;
+    if r.ipa{return Err(Error::Busy);}
+    if !super::qcom_ipa::admit(tree){return Err(Error::NotSupported);}
+    let mut bytes=vec![0;r.bytes as usize];r.snapshot.read(0,&mut bytes)?;
+    let db=Database::parse(&bytes).map_err(common_error)?;
+    let (mut ledger,..)=prepare_policy(&db,r.ufs,r.gpu,r.mss,r.touch,r.adsp)?;
+    let plan=common::ipa::IpaPower::prepare(&db).map_err(|e|{crate::println!("qcom-ipa: policy refused {e:?}");common_error(e)})?;
+    ledger.register_profile(|candidate|plan.register_boot_policy(&db,candidate)).map_err(common_error)?;
+    r.ipa=true;Ok(())
+}
+
 pub struct KernelRegisters;
 impl KernelRegisters {
     fn address(block: Block, offset: u32, write: bool) -> common::Result<u64> {
@@ -342,9 +365,11 @@ struct Owner {
     usb: bool,
     /// The Bluetooth UART controller votes are in the frozen ledger.
     bt: bool,
+    /// The IPA's IP0 clock and nine path BCMs are in the frozen ledger.
+    ipa: bool,
     host: UfsController,
     stopper: Stopper,
-    leases: [Option<LeaseArc>; 7],
+    leases: [Option<LeaseArc>; 8],
 }
 enum Receipt {
     Ufs(Held<Stopped>),
@@ -354,11 +379,12 @@ enum Receipt {
     Adsp(Held<super::qcom_adsp_power::AdspHeld>),
     Usb(Held<super::qcom_usb_power::UsbHeld>),
     Bt(Held<super::qcom_bt_uart::BtHeld>),
+    Ipa(Held<common::ipa::IpaPower>),
 }
 /// Profiles whose lease passes to the next holder of the grant once it is released: their drivers restart as init
 /// services. The modem, the ADSP and the GPU keep sessions TrustZone started once (MSS and WLFW, PAS1, the PAS13
 /// ZAP): the grant never passes them on, only a handle to the lease, which their driver puts in its service handoff.
-const FOLLOWS_GRANT: [u64; 4] = [UFS, TOUCH, USB, BT];
+const FOLLOWS_GRANT: [u64; 5] = [UFS, TOUCH, USB, BT, IPA];
 
 /// A process holding kernel authority, weakly: it is gone once its last thread is leaving.
 impl Holder for Weak<Process> {
@@ -595,9 +621,10 @@ impl Owner {
             speaker_held: false,
             usb,
             bt,
+            ipa: r.ipa,
             host: UfsController,
             stopper: Stopper::new(),
-            leases: [None, None, None, None, None, None, None],
+            leases: [None, None, None, None, None, None, None, None],
         })
     }
     fn index(profile: u64) -> Result<usize, Error> {
@@ -609,6 +636,7 @@ impl Owner {
             ADSP => Ok(4),
             USB => Ok(5),
             BT => Ok(6),
+            IPA => Ok(7),
             _ => Err(Error::NotSupported),
         }
     }
@@ -621,6 +649,7 @@ impl Owner {
             ADSP => Ok(Profile::Adsp),
             USB => Ok(Profile::Usb),
             BT => Ok(Profile::Bluetooth),
+            IPA => Ok(Profile::Ipa),
             _ => Err(Error::NotSupported),
         }
     }
@@ -647,7 +676,8 @@ impl Owner {
             (Receipt::Touch(held),TOUCH)=>held.receipt().verify_held()?,
             (Receipt::Bt(held),BT)=>held.receipt().verify_held()?,
             (Receipt::Usb(held),USB)=>held.receipt().verify_held()?,
-            (Receipt::Touch(_)|Receipt::Mss(_)|Receipt::Adsp(_)|Receipt::Usb(_)|Receipt::Bt(_),_)=>return Err(Error::WrongType),
+            (Receipt::Ipa(held),IPA)=>if held.receipt().state()!=common::ipa::State::Held{return Err(Error::Busy)},
+            (Receipt::Touch(_)|Receipt::Mss(_)|Receipt::Adsp(_)|Receipt::Usb(_)|Receipt::Bt(_)|Receipt::Ipa(_),_)=>return Err(Error::WrongType),
             _=>{},
         }
         Ok(())
@@ -765,6 +795,19 @@ impl Owner {
                     super::qcom_bt_uart::acquire(io,rsc,&db).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
                 })};
                 Receipt::Bt(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
+            }
+            IPA => {
+                if !self.ipa{return Err(Error::NotSupported);}
+                let db=Database::parse(&self.database).map_err(common_error)?;
+                let mut exact_error:Option<Error>=None;
+                // SAFETY: the fixed source-qualified IPA profile (IP0 and the nine path BCMs' boot floor) under
+                // the sole RSC/ledger writer and the caller's finite guard; no IPA, GSI or GCC register is read.
+                let held=unsafe{self.coordinator.acquire(Profile::Ipa,|io,rsc|{
+                    common::ipa::IpaPower::prepare(&db)
+                        .and_then(|mut plan|plan.hold(io,rsc).map(|()|plan))
+                        .map_err(|e|{exact_error=Some(common_error(e));common::Error::Mapping})
+                })};
+                Receipt::Ipa(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
             }
             _ => return Err(Error::NotSupported),
         };
@@ -1041,6 +1084,11 @@ pub fn usb_session_step(process: &Arc<Process>) -> Result<u64, Error> {
     let (live, dsts) = super::qcom_usb_power::link_live();
     if live { guard.complete_after_healthy_operation()? } else { guard.complete_without_progress()? }
     Ok(live as u64 | (dsts as u64) << 32)
+}
+/// The caller holds the live IPA lease, so IP0 is enabled and the three interconnect paths are at their boot
+/// floor: only then may it map the IPA/GSI windows, bind SPIs 311/432, install its SMMU bank or load the firmware.
+pub fn require_ipa_owner(process: &Arc<Process>) -> Result<(), Error> {
+    require(process, IPA).map(|_| ())
 }
 pub fn require_gpu_owner(process: &Arc<Process>) -> Result<(), Error> {
     gpu_lease_for(process).map(|_| ())

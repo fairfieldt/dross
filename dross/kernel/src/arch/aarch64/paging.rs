@@ -119,6 +119,45 @@ pub(crate) unsafe fn map_no_map_firmware(phys: u64, len: u64) -> Result<u64, Err
     after_install(0,false);
     Ok(DEVICE_MAP+phys)
 }
+/// Kernel-private fixed PAS15 reservation (`ipa_fw_mem`). No arbitrary physical operand.
+/// # Safety
+/// The IPA owner has admitted the exact FDT no-map 8c400000+10000 reservation through the ipa node's
+/// `memory-region`, the pinned image was validated against the same region, and the calling process holds the
+/// IPA power lease; no firmware or other owner may access this staging footprint. It remains pinned/Normal-NC
+/// through reset.
+pub(crate) unsafe fn map_ipa_staging(bytes: u64) -> Result<u64, Error> {
+    const PHYSICAL: u64 = 0x8c400000;
+    if bytes == 0 || bytes > 0x10000 || bytes % 4096 != 0 || !ready() {
+        return Err(Error::InvalidArgs);
+    }
+    let line = crate::cpu::minimum_data_cache_line().filter(|n| n.is_power_of_two() && *n <= 4096).ok_or(Error::NotSupported)?;
+    let _guard = MMIO_LOCK.lock();
+    for page in (PHYSICAL..PHYSICAL + bytes).step_by(4096) {
+        let par: u64;
+        unsafe { asm!("at s1e1r, {va}", "isb", "mrs {par}, par_el1", va = in(reg) mem::virt(page), par = out(reg) par); }
+        if par & 1 == 0 {
+            return Err(Error::AccessDenied);
+        }
+        let entry = leaf_slot(kernel_map_root(), DEVICE_MAP + page, || mem::try_alloc_phys_zeroed(1))?;
+        let value = page | VALID | TABLE | ACCESSED | SHAREABLE | ATTR_NONCACHED | PXN | UXN;
+        unsafe {
+            if *entry != 0 && *entry != value {
+                return Err(Error::Busy);
+            }
+            *entry = value;
+        }
+    }
+    after_install(0, false);
+    // Discard stale firmware cache aliases before the new owner's first NC writes. The admitted footprint is
+    // wholly replaced; no old data survives.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)); }
+    let base = DEVICE_MAP + PHYSICAL;
+    for offset in (0..bytes).step_by(line as usize) {
+        unsafe { asm!("dc ivac, {}", in(reg) base + offset, options(nostack, preserves_flags)); }
+    }
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)); }
+    Ok(base)
+}
 /// Kernel-private fixed PAS13 reservation. No arbitrary physical operand.
 /// # Safety
 /// The PAS coordinator has admitted exact FDT no-map8c415000+2000 and owns

@@ -159,6 +159,13 @@ pub mod sys {
     /// (QcomIpc resource WRITE, operation, a, 0, 0, 0) -> value; operations in `secure_firmware::ipc`.
     /// The SoC-global parts of Qualcomm IPC: ring the shared doorbell, allocate an SMEM item under the hardware lock.
     pub const QCOM_IPC: u64 = 163;
+    /// (exact IpaFirmware authority WRITE, immutable stock `ipa_fws.elf` Memory READ, 0, 0, 0, 0) -> 0.
+    /// One PAS15 load of the pinned OnePlus 6/6T GSI firmware into the reserved `ipa_fw_mem` (0x8c400000), by the
+    /// process holding the IPA power lease: InitImage, MemSetup, the staged segments, AuthAndReset. The bytes must
+    /// be exactly 33088 and SHA-256 `4c2a2cfc...104a4b` (qcom_ipa_model); the caller cannot choose a PAS id,
+    /// region, metadata address or SMC. Ok again for the same image once it authenticated (a restarted service);
+    /// Busy for a second image, AccessDenied for another image or without an authenticated start.
+    pub const IPA_FIRMWARE: u64 = 164;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.
