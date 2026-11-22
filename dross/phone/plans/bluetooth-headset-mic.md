@@ -170,17 +170,20 @@ Anything else is answered `ERROR`: this gateway has no telephony (`AT+CHUP`, `AT
 | `rfcomm` | The TS 07.10 multiplexer: frames with GSM 07.10's FCS, the start/PN/MSC/credit exchange, one data channel |
 | `classic` | The link: page the one device, reject every other (`0x0B`), prove the supplied key (`Link_Key_Request_Reply`), drop the link when authentication fails (`0x05`), run L2CAP signalling, open SDP and RFCOMM, carry the AT bytes; timers on the page, the authentication and the AT channel |
 
-### 6.3 `hfp::headset`, `bt_owner::headset` and `btcheck` stage 6
+### 6.3 `hfp::headset`, `bt_owner::headset` and the owner
 
 - `hfp::headset::Headset` is the order the pieces run in and the capture window's owner; its
   `Backend` trait is what the ADSP work plugs into (section 6.4).
-- `bt_owner::headset::Session` is the phone-side wrapper: packets in and out, console lines, a
-  verdict, and a `NoAdsp` capture backend that refuses because the DSP path is not built.
-- `btcheck` stage 6 is the phone program that runs it on the phone: one attended boot, page,
-  authenticate, SDP, RFCOMM, the service-level connection, the headset's own features and codec
-  list printed, one microphone request refused, then the chip shut down. Its `init.conf` line is in
-  the program's documentation; the address and key come from `~/.config/dross/oneplus-6/` and the
-  boot image.
+- `bt_owner::headset::Session` is the phone-side control path: packets in and out, console lines, a
+  verdict, a pairing and its key, and **no way to ask for audio at all**.
+- `bt_owner::Phone` hosts one session: `Pair`/`Confirm`/`Forget`/`devices`/`pairing` on
+  `bluetooth/control` for the one selected classic peer, the session driven from the owner's poll,
+  and the link key handed to the owner to store.
+- `btd` (the phone owner) loads the bond from `links` in fsd's private Bluetooth store, names the
+  peer with `%headset-peer`, and saves or drops the key through `@btstore`. A key is never in the
+  image, a command line, an init file or a log.
+- The diagnostic `btcheck` stage 6 that took an address and a key from its init file is **removed**:
+  there is no route by which a key enters the phone except a pairing the user asked for.
 
 ### 6.5 The fail-closed rules, as tested
 
@@ -212,17 +215,42 @@ Anything else is answered `ERROR`: this gateway has no telephony (`AT+CHUP`, `AT
 | The capture backend cannot open | Nothing is claimed, the eSCO link is released | `a_backend_that_cannot_open_releases_the_link_and_claims_nothing` |
 | The capture backend cannot stop | `Ended(BackendFailed)`, not a quiet end | `a_stop_that_is_not_acknowledged_is_not_a_quiet_end` |
 | The link goes away mid-capture | Port and stream closed first, then `Ended(LinkGone)` and `Down` | `the_link_going_away_ends_the_capture_first` |
+| A pairing with no stored key | Secure simple pairing on, key request refused, I/O capability NoInputNoOutput, the controller's key out once as `Bond` | `a_pairing_the_user_asked_for_makes_a_key_and_hands_it_out_once` |
+| A comparison nobody answers | Refused at its own bound, `Down(Timeout("confirmation"))` | `a_comparison_nobody_answers_is_refused_and_the_link_fails_closed` |
+| A bonded link asked to pair | Refuses the capability request; its key answers the key request | `a_bonded_link_takes_no_part_in_pairing` |
+| Pairing fails | `Down(Pairing(status))` | `a_failed_pairing_ends_the_link` |
+| A control probe that a headset asks to listen to | No setup or accept of a synchronous connection, no synchronous data packet, ever | `the_control_path_never_asks_for_a_synchronous_link` |
+| A bond file that is damaged, duplicated or oversized | Refused whole (`Malformed`/`Limit`), never read in part | `a_damaged_file_is_refused_whole`, `the_number_of_links_is_bounded` |
+| A link key in a log | `links::Link`'s `Debug` prints neither the key nor the address | `a_link_key_never_appears_in_debug_output` |
 
 ### 6.6 Tests run
 
 ```text
 cd driver/hfp     && cargo test          # 49 tests: 19 ag, 8 headset, 6 at, 7 input, 5 pcm, 4 route
-cd driver/bt-host && cargo test          # 96 tests, 17 of them new: 8 sco, 9 classic, 8 sdp, 9 rfcomm
-cd dross/user/bt-owner && cargo test     # 27 tests, 7 of them the headset session
-cd dross && cargo build --manifest-path phone/btcheck/Cargo.toml --target aarch64-unknown-none
+cd driver/bt-host && cargo test          # 155 tests, 24 of them new: 8 sco, 16 classic, 8 sdp, 9 rfcomm
+cd dross/user/bt-owner && cargo test     # 30 tests: the owner, the session, pairing, the control path
+cd dross && cargo test -p oscar-bluetooth-control   # 22 tests, 5 of them the link-key store
+cd dross && cargo build --manifest-path user/phone-btd/Cargo.toml --target aarch64-unknown-none
 ```
 
+All synthetic: a scripted headset, a fake controller, generated keys. No radio, no phone boot, no
+pairing with a real device.
+
 All on this host (macOS, `cargo 1.99.1`), no hardware, no phone, no headset, no microphone.
+
+### 6.7 Persistent credentials
+
+A link key is the whole secret of a bond, so it is kept in one place and handled one way:
+
+| Protection | How |
+|---|---|
+| Where it lives | `links` in fsd's private Bluetooth directory (`bluetooth`), hidden from every Files service, beside the LE `bonds`; 0600, written to a new file, synced, then renamed over |
+| Where it does not | never in the image, an init file, a command line, a broker channel, a console line or a log; the session hands a new key out once (`take_bond`) and keeps no copy, and `btd` writes it to the store and nowhere else |
+| In memory | the encode buffer is zeroed after a save, the read buffer after a load; `links::Link`'s `Debug` redacts the address and the key |
+| What a log may say | that a key was made, stored or dropped — never its bytes; `a_link_key_never_appears_in_debug_output` and the pairing test check it |
+| A damaged file | refused whole (`Malformed`), a duplicate or a zero key refused, at most four records |
+| Who may ask for a pairing | only the one selected classic peer, only through `bluetooth/control`'s Pair with Manage admission, only while no bond exists; every other device is denied and counted |
+| Unattended | none of this runs without the user's OK for the radio step; the control path never opens a microphone |
 
 ## 7. Evidence: hardware or simulated
 
@@ -260,8 +288,8 @@ All on this host (macOS, `cargo 1.99.1`), no hardware, no phone, no headset, no 
 | # | Piece | What it is | Size |
 |---|---|---|---|
 | 1 | ~~BR/EDR link, SDP, RFCOMM~~ | Built in `bt-host` and tested against a scripted headset | done |
-| 2 | Pairing and a bond file | The link takes a link key from its configuration and refuses to pair. A first pairing needs SSP (`Write_Simple_Pairing_Mode`, `IO_Capability_Request_Reply`, the numeric comparison), a bond file in fsd's private Bluetooth store, and the user to confirm on the headset | Moderate; not needed while the key comes from stock Android |
-| 3 | The headset's key | Read once, read-only, from the phone's stock `bt_config.conf` as root: the user's own device's classic link key, into `~/.config/dross/oneplus-6/` | Small; a stage-B step |
+| 2 | ~~Pairing and a bond file~~ | Built: secure simple pairing with the user's Pair from `bluetooth/control`, `links` in fsd's private Bluetooth store, Forget drops it | done |
+| 3 | The image's two lines | `@btstore` (a view with the rule `bluetooth:files`) and `%headset-peer`, the selected device's address — nothing else | Small; `desktop_graph.py`'s phone graph and the session's init.conf |
 | 4 | SLIMbus driver | Controller 2's windows, the `btfmslim_slave` codec's channels, the ADSP's `bt_sco_rx`; the earpiece plan owns the same bus for the WCD934x | Large; shared |
 | 5 | AFE SLIMbus port | `SLIMBUS_7_TX` configure at 8 or 16 kHz, start and stop, with the parameter layouts from the techpack's `q6afe.h` | Moderate |
 | 6 | ASM/ADM capture | The read stream and the live-record matrix, the same work `microphones.md` needs for the handset microphone | Large; shared |
@@ -269,6 +297,10 @@ All on this host (macOS, `cargo 1.99.1`), no hardware, no phone, no headset, no 
 
 Steps 1-3 are this work's; 4-7 are the microphones plan's. Nothing in the host code changes for
 them: the `Backend` trait is where the DSP capture plugs in, and `route::plan` names the port.
+
+**What is still needed before a phone run of the control path:** the image lines of step 3, and the
+user's agreement to *that* step: pairing a headset is a radio step (it pages, it bonds) even though
+it opens no microphone, and the plan's rule is the user's OK for the step, not for the work.
 
 ## 10. Work plan
 
@@ -287,16 +319,18 @@ Exit: `cargo test` green in the three crates, and the fail-closed table of 6.5 c
 ### Stage B: the classic link and the AT channel on the phone. Gated: the user's own headset only.
 ### 1 attended boot. Built, not run.
 
-`btcheck` stage 6 (section 6.3): page, the supplied link key, authentication, SDP, RFCOMM, the
-service-level connection, the headset's features and codec list printed, one microphone request
-refused, chip shut down. The flags are in the program's documentation; the address and key are the
-user's, from `~/.config/dross/oneplus-6/` and the boot image.
+The owner (`btd`) hosts the session (section 6.3): Settings or a client pairs the selected device
+through `bluetooth/control`'s Pair, answers a comparison with Confirm, and the controller's key goes
+to the store. Turning Bluetooth on then pages it with the stored key, authenticates, answers SDP,
+opens RFCOMM and the service-level connection, and prints the headset's features and codec list. The
+control path never asks for audio (section 6.5), so no microphone is opened even momentarily.
 
 What this boot settles: whether the phone can page and authenticate the headset at all, which
 service channel it opens, whether it runs HFP codec negotiation, which codecs it offers, its HFP
 version, and whether it ever sends `AT+BVRA` by itself. None of that has been seen yet.
 
-Exit: `stage 6 PASS`, with the feature and codec lines on camera.
+Exit: `headset link authenticated` and `AT channel open`, with the feature and codec lines on
+camera, and no audio packet in the log.
 
 ### Stage C: the capture path without a headset call. Gated. 1 boot.
 

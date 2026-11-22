@@ -20,6 +20,10 @@ use hfp::headset::{Action, Backend, Config as HeadsetConfig, Ended, Event, Heads
 use hfp::route;
 use hfp::{ag, Release};
 
+/// The longest one session may run: long enough for a page, a pairing and the AT channel, short
+/// enough for the boot's own bound.
+pub const SESSION_MS: u32 = 20_000;
+
 /// What this gateway claims: `hfp`'s own set (voice recognition, extended errors, codec
 /// negotiation). No telephony.
 pub const FEATURES: u16 = hfp::features::GATEWAY;

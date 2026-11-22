@@ -214,6 +214,10 @@ where
     found: Option<Found>,
     /// The controller's version and buffers were printed (once, at the first power-on).
     described: bool,
+    /// The one classic peer the owner may pair with or connect to, and the bond the store holds. It
+    /// is handed to the backend when the controller comes up; a key never leaves the store except
+    /// into the backend, and the backend hands a new one back through `classic_bond`.
+    headset: Option<([u8; 6], Option<[u8; 16]>)>,
 }
 
 impl<P, R> Radio<P, R>
@@ -224,6 +228,12 @@ where
 {
     /// Bluetooth off, nothing taken yet. `random` fills a buffer from the kernel's entropy and
     /// says whether it could.
+    /// The one classic peer this owner may pair with or connect to, with its stored key if it has
+    /// one. Nothing else is a headset.
+    pub fn set_headset(&mut self, peer: [u8; 6], bond: Option<[u8; 16]>) {
+        self.headset = Some((peer, bond));
+    }
+
     pub fn new(files: Files, random: R) -> Self {
         Self {
             chip: Chip::Unpowered,
@@ -237,6 +247,7 @@ where
             scan_since: None,
             found: None,
             described: false,
+            headset: None,
         }
     }
 
@@ -413,7 +424,11 @@ where
                     let mut link = startup.into_link();
                     drop(nvm);
                     let deadline = link.port().now_ms() + HOST_MS;
-                    let phone = Phone::with_discovery(PhoneLink::new(Some(link), self.random.clone()), self.discovery);
+                    let mut phone =
+                        Phone::with_discovery(PhoneLink::new(Some(link), self.random.clone()), self.discovery);
+                    if let Some((peer, bond)) = self.headset {
+                        phone.set_headset(peer, bond);
+                    }
                     return Chip::Up { phone, begin, ready: false, deadline, closing: None };
                 }
                 Err(e) => {

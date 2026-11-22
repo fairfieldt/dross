@@ -25,6 +25,8 @@ module is the phone-side session, and `btcheck` stage 6 is the phone program tha
 
 ## The rules baked in
 
+- A link is either bonded (a stored key proves it) or pairing because the user asked for that one
+  peer; nothing is confirmed on their behalf, and a new key leaves once, for the bond store.
 - The gateway never starts the microphone by itself. A headset's `AT+BVRA=1` or `AT+BCC` is a
   request the host may decline.
 - No silent codec substitution. Which codec was negotiated, and whether the headset negotiated at

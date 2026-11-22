@@ -33,11 +33,20 @@
 //! channel btadmin
 //! channel btdone
 //! channel btui
-//! broker @btadmin=admin/bluetooth @btui=view/bluetooth %rules/bluetooth=bluetooth/control:bluetooth
-//! native btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes=217676 %bt-nvm-bytes=4619 %session-ms=SESSION_MS
+//! channel btstore
+//! broker @btadmin=admin/bluetooth @btui=view/bluetooth @btstore=view/bluetooth-store %rules/bluetooth=bluetooth/control:bluetooth %rules/store=bluetooth:files
+//! native btd @btadmin=services @btdone=done @btstore=store @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes=217676 %bt-nvm-bytes=4619 %session-ms=SESSION_MS %headset-peer=HEAD_SET_ADDRESS
 //! ...
 //! wait btdone 5000
 //! ```
+//!
+//! The headset (plan `bluetooth-headset-mic.md`): `%headset-peer` names the one classic device
+//! this owner may pair with or connect to, by its 12 hex digits, and `@btstore` is the private
+//! Bluetooth store (`bluetooth:files`) where the link key lives. Settings pairs it through
+//! `bluetooth/control`'s Pair (a classic DeviceId), answers a comparison with Confirm and drops it
+//! with Forget; the key never leaves the store, the controller and this owner's memory, and is
+//! never printed or in an image, a command line or an init file. With no `%headset-peer` the owner
+//! is what it was: a receive-only scan, with every classic packet refused.
 //!
 //! A client (a Settings panel) gets `@btui=view` (its broker view) and connects to
 //! `bluetooth/control` with `oscar_bluetooth_control::client`.
@@ -62,6 +71,7 @@ use dross_rt::{
     sys,
 };
 use oscar_bluetooth_control::{
+    links,
     server::Server,
     service::{Backend, Controller},
 };
@@ -140,14 +150,31 @@ fn run(boot: &Bootstrap, started: u64, session_ms: u64) -> (i32, bool) {
             return code(1);
         }
     };
-    let mut platform = Phone { authority, lease: None, server, at_ready: None };
+    let store = boot.handle("store");
+    // SAFETY: the bootstrap's handle, used only by this store.
+    let store = store.map(|v| links::Files::new(Some(unsafe { OwnedHandle::from_raw(v) }), supervised.start() > 1));
+    let mut platform = Phone { authority, lease: None, server, at_ready: None, store };
     if session_ms > SESSION_MAX_MS {
         println!("serving bluetooth/control; Bluetooth off");
     } else {
         println!("serving bluetooth/control for {} s; Bluetooth off", session_ms / 1000);
     }
     let end_us = started / 1000 + session_ms * 1000;
-    let mut service = Service::new(Radio::new(Files { patch, nvm }, entropy), end_us);
+    // The one classic peer: the user's own headset, selected in the image's configuration by its
+    // address (never a key), with the bond the store holds. Nothing else is paired with or paged.
+    let (peer, bond) = match headset(boot) {
+        Ok(found) => found,
+        Err(e) => {
+            println!("headset configuration refused: {e}");
+            (None, None)
+        }
+    };
+    let mut radio = Radio::new(Files { patch, nvm }, entropy);
+    if let Some(peer) = peer {
+        radio.set_headset(peer, bond);
+        println!("headset: one selected peer, {}", if bond.is_some() { "bonded" } else { "not yet paired" });
+    }
+    let mut service = Service::new(radio, end_us);
     let mut stopped = false;
     while !service.step(&mut platform) {
         if !stopped && supervised.stop_requested() {
@@ -170,6 +197,49 @@ fn run(boot: &Bootstrap, started: u64, session_ms: u64) -> (i32, bool) {
     (if verdict.passed() { 0 } else { 1 }, stopped)
 }
 
+/// The selected headset, from the image's configuration (`%headset-peer`, its 12 hex digits) and
+/// the bond in fsd's private Bluetooth store (`@store`, a view whose rule is `bluetooth:files`).
+/// The address is the user's and lives in `~/.config/dross/` and the image; the key lives only in
+/// the store, and a key found anywhere else is not used.
+fn headset(boot: &Bootstrap) -> Result<(Option<[u8; 6]>, Option<[u8; 16]>), &'static str> {
+    let Some(text) = boot.value("headset-peer") else {
+        return Ok((None, None));
+    };
+    let mut peer = [0u8; 6];
+    hex(text, &mut peer).ok_or("the headset's address is not 12 hex digits")?;
+    // The controller carries an address least significant byte first; the digits are written the
+    // other way round.
+    peer.reverse();
+    let view = boot.handle("store");
+    // SAFETY: the bootstrap's handle, used only by this store.
+    let mut store = links::Files::new(view.map(|v| unsafe { OwnedHandle::from_raw(v) }), false);
+    let bond = store
+        .load()
+        .map_err(|_| "the link-key store could not be read")?
+        .iter()
+        .find(|link| link.address.0 == peer)
+        .map(|link| link.key);
+    Ok((Some(peer), bond))
+}
+
+/// Reads hex digits, colons allowed, into `out`. Nothing else is accepted.
+fn hex(text: &str, out: &mut [u8]) -> Option<()> {
+    let digits: alloc::vec::Vec<u8> = text.bytes().filter(|b| *b != b':').collect();
+    if digits.len() != out.len() * 2 {
+        return None;
+    }
+    let value = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    for (i, pair) in digits.chunks(2).enumerate() {
+        out[i] = (value(pair[0])? << 4) | value(pair[1])?;
+    }
+    Some(())
+}
+
 /// The owner's platform on the phone: the hardware, the console, the UART's counters, the
 /// broker's clients.
 struct Phone {
@@ -179,6 +249,8 @@ struct Phone {
     server: Server,
     /// The UART's counters at HCI ready.
     at_ready: Option<u64>,
+    /// The private store, when the image gave this owner one.
+    store: Option<links::Files>,
 }
 
 impl Platform<Uart> for Phone {
@@ -253,6 +325,37 @@ impl Platform<Uart> for Phone {
     }
     fn serve<B: Backend>(&mut self, controller: &mut Controller<B>) -> usize {
         self.server.poll(controller);
+        // The headset session: packets in and out, its console lines, and a key the controller made
+        // during a pairing, which goes to the store and nowhere else.
+        let now = now_ms();
+        let backend = controller.backend();
+        backend.classic_poll(now);
+        for line in backend.classic_lines() {
+            println!("{line}");
+        }
+        if let Some((address, key, key_type)) = backend.take_classic_bond() {
+            match self.store.as_mut() {
+                Some(store) => {
+                    let link = links::Link { address: bt_host::addr::Address(address), key, key_type };
+                    match store.save(&[link]) {
+                        Ok(()) => println!("headset: the link key is stored"),
+                        Err(_) => println!("headset: the link key COULD NOT be stored"),
+                    }
+                }
+                // No store: the key is not kept, and the pairing is not usable again. Said, not
+                // hidden.
+                None => println!("headset: no link-key store; the key is not kept"),
+            }
+        }
+        if backend.take_classic_forget() {
+            match self.store.as_mut() {
+                Some(store) => {
+                    let _ = store.save(&[]);
+                    println!("headset: the stored link key is gone");
+                }
+                None => println!("headset: no link-key store to drop"),
+            }
+        }
         self.server.clients()
     }
     fn idle(&mut self, _: Option<&mut Uart>, busy: bool) {

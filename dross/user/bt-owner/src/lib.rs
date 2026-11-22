@@ -36,11 +36,12 @@ extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 use bt_host::{
     DiscoveryConfig, RssiHistogram,
-    hci::{PacketType as HciType, op},
+    hci::{self, PacketType as HciType, op},
+    sco,
 };
 use oscar_bluetooth_control::{
-    BackendKind, Description, DeviceId, DiscoverRequest, DiscoveryState, Error, MAX_DISCOVERED, Pairing, Power,
-    Result as BtResult, Transport,
+    BackendKind, Description, DeviceId, DiscoverRequest, DiscoveryState, Error, MAX_DISCOVERED, Name, Pairing, Power,
+    Result as BtResult, Transport, PairingState, flag,
     host::{self, HostBackend, Link as _, Notice},
     operation,
     service::{Authority, Backend, Controller},
@@ -135,6 +136,10 @@ pub struct PhoneLink<K, R> {
     link: K,
     random: R,
     pub counts: LinkCounts,
+    /// The classic packets the LE host could not use, waiting for the headset session.
+    classic_in: Vec<(u8, Vec<u8>)>,
+    /// Whether a classic session is running: the only time its packets may pass.
+    classic: bool,
 }
 
 impl<K: Hold, R> PhoneLink<K, R>
@@ -142,7 +147,7 @@ where
     <K::Port as Port>::Error: core::fmt::Debug,
 {
     pub fn new(link: K, random: R) -> Self {
-        Self { link, random, counts: LinkCounts::default() }
+        Self { link, random, counts: LinkCounts::default(), classic_in: Vec::new(), classic: false }
     }
     /// Keeps the first error; from then on the link is not used and [`host::Link::failed`] is true.
     fn latch(&mut self, e: LinkError<<K::Port as Port>::Error>) {
@@ -172,12 +177,53 @@ impl<P: Port, R> PhoneLink<Option<Link<P>>, R> {
     }
 }
 
+impl<K: Hold, R: FnMut(&mut [u8]) -> bool> Classic for PhoneLink<K, R>
+where
+    <K::Port as Port>::Error: core::fmt::Debug,
+{
+    fn classic_take(&mut self) -> Vec<(u8, Vec<u8>)> {
+        core::mem::take(&mut self.classic_in)
+    }
+    fn classic_send(&mut self, packet: &[u8]) -> bool {
+        let Some((&tag, body)) = packet.split_first() else { return false };
+        let kind = match tag {
+            1 => HciType::Command,
+            2 => HciType::Acl,
+            4 => HciType::Event,
+            _ => return false,
+        };
+        host::Link::send(self, kind, body)
+    }
+    fn classic_enable(&mut self, on: bool) {
+        self.classic = on;
+        if !on {
+            self.classic_in.clear();
+        }
+    }
+    fn classic_now_ms(&mut self) -> u64 {
+        // The UART's clock is the only time a session needs, and it is available while the link is
+        // held; without it, no deadline runs rather than a wrong one.
+        match self.link.get() {
+            Some(link) => link.port().now_us() / 1000,
+            None => 0,
+        }
+    }
+}
+
 impl<K: Hold, R: FnMut(&mut [u8]) -> bool> host::Link for PhoneLink<K, R>
 where
     <K::Port as Port>::Error: core::fmt::Debug,
 {
     fn send(&mut self, kind: HciType, packet: &[u8]) -> bool {
-        if !receive_only(kind, packet) {
+        let classic = self.classic
+            && match kind {
+                HciType::Command if packet.len() >= 2 => {
+                    classic_command(u16::from_le_bytes([packet[0], packet[1]]))
+                }
+                HciType::Acl => true,
+                _ => false,
+            };
+        if !(receive_only(kind, packet) || classic) {
             self.counts.refused += 1;
             if self.counts.first_refused.is_none() {
                 self.counts.first_refused = Some(if kind == HciType::Command && packet.len() >= 2 {
@@ -213,8 +259,18 @@ where
         while self.counts.error.is_none() {
             let link = self.link.get()?;
             match link.recv() {
-                Ok(Some((PacketType::Event, bytes))) => return Some((HciType::Event, bytes)),
-                Ok(Some((PacketType::Acl, bytes))) => return Some((HciType::Acl, bytes)),
+                Ok(Some((kind @ (PacketType::Event | PacketType::Acl), bytes))) => {
+                    let hci_kind = if kind == PacketType::Event { HciType::Event } else { HciType::Acl };
+                    if self.classic && classic_packet(hci_kind, &bytes) {
+                        // The headset session's; the LE host never sees it.
+                        if self.classic_in.len() < 32 {
+                            let tag = if kind == PacketType::Event { HciType::Event as u8 } else { HciType::Acl as u8 };
+                            self.classic_in.push((tag, bytes));
+                        }
+                        continue;
+                    }
+                    return Some((hci_kind, bytes));
+                }
                 // Nothing else is for the host.
                 Ok(Some(_)) => {}
                 Ok(None) => return None,
@@ -236,23 +292,197 @@ where
     }
 }
 
-/// bluetooth-control's backend on this phone: bt-host over the receive-only link, with a passive
-/// LE-only discovery. Pair, Confirm, Connect and Disconnect would make the radio transmit, so they
-/// are refused with Denied (and counted) before the host sees them; the description offers
-/// discovery and power only.
-pub struct Phone<L: host::Link> {
+/// The classic side of the link: the packets the LE host cannot use, handed on to the one headset
+/// session that needs them, and its packets on the way out.
+pub trait Classic {
+    /// The classic packets the controller delivered (H4 type byte first) since the last call.
+    fn classic_take(&mut self) -> Vec<(u8, Vec<u8>)>;
+    /// Sends one packet of a classic session, its H4 type byte first. False if it could not go.
+    fn classic_send(&mut self, packet: &[u8]) -> bool;
+    /// The port's clock, in milliseconds.
+    fn classic_now_ms(&mut self) -> u64;
+    /// Opens or closes the classic allow-list: while open, a classic session's packets may go out
+    /// and the packets it needs come to it rather than to the LE host.
+    fn classic_enable(&mut self, on: bool);
+}
+
+/// The commands a classic session may send: the ones a page, a key, an authentication, a pairing,
+/// a disconnection and the eSCO link need, and nothing else. The receive-only rule still holds for
+/// every other packet.
+fn classic_command(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        op::CREATE_CONNECTION
+            | op::ACCEPT_CONNECTION_REQUEST
+            | op::REJECT_CONNECTION_REQUEST
+            | op::AUTHENTICATION_REQUESTED
+            | op::LINK_KEY_REQUEST_REPLY
+            | op::LINK_KEY_REQUEST_NEGATIVE_REPLY
+            | op::USER_CONFIRMATION_REQUEST_REPLY
+            | op::USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY
+            | op::IO_CAPABILITY_REQUEST_REPLY
+            | op::WRITE_SIMPLE_PAIRING_MODE
+            | op::DISCONNECT
+            | sco::op::SETUP_SYNCHRONOUS_CONNECTION
+            | op::RESET
+            | op::SET_EVENT_MASK
+            | op::READ_LOCAL_VERSION_INFORMATION
+            | op::READ_BD_ADDR
+            | op::READ_BUFFER_SIZE
+    )
+}
+
+/// Whether a packet belongs to the classic session rather than the LE host: a classic event, an
+/// answer about a synchronous connection, or ACL data (which in this mode is the AT channel).
+fn classic_packet(kind: HciType, packet: &[u8]) -> bool {
+    match kind {
+        HciType::Acl => true,
+        HciType::Event => match hci::Event::parse(packet) {
+            Ok(event) => {
+                bt_host::classic::handles(&event)
+                    || matches!(
+                        event,
+                        hci::Event::Other { code: sco::event_code::SYNCHRONOUS_CONNECTION_COMPLETE, .. }
+                            | hci::Event::Other { code: sco::event_code::SYNCHRONOUS_CONNECTION_CHANGED, .. }
+                    )
+            }
+            Err(_) => false,
+        },
+        _ => false,
+    }
+}
+
+/// bluetooth-control's backend on this phone: bt-host over the link.
+///
+/// With no headset selected it is what it always was: a passive LE-only discovery, with Pair,
+/// Confirm, Connect and Disconnect refused with Denied (and counted) before the host sees them.
+///
+/// With one selected — `%headset-peer`, and the bond the store holds — its one classic peer is the
+/// headset: `Pair` on that device runs the secure simple pairing the user asked for, `Confirm`
+/// answers a comparison, `Forget` drops the bond, and turning Bluetooth on pages it with its stored
+/// key. Nothing else is admitted, and the session is the control path only: it never asks for audio.
+pub struct Phone<L: host::Link + Classic> {
     host: HostBackend<L>,
     /// Requests refused with Denied.
     pub denied: u32,
+    /// The one classic peer, if the owner was given one, and its stored key.
+    headset_peer: Option<[u8; 6]>,
+    headset_bond: Option<[u8; 16]>,
+    /// The session, while one runs.
+    session: Option<headset::Session>,
+    /// Its console lines, until the owner prints them.
+    lines: Vec<String>,
+    /// A key the controller made, for the owner to store.
+    new_bond: Option<([u8; 6], [u8; 16], u8)>,
+    /// The owner should drop the stored bond.
+    forget_bond: bool,
+    /// A session was started and failed; it is not restarted until the owner asks again.
+    failed: bool,
 }
 
-impl<L: host::Link> Phone<L> {
+impl<L: host::Link + Classic> Phone<L> {
     pub fn new(link: L) -> Self {
         Self::with_discovery(link, passive())
     }
     /// [`Phone::new`] passes [`passive`]; tests pass others, to show the link refusing them.
     fn with_discovery(link: L, config: DiscoveryConfig) -> Self {
-        Self { host: HostBackend::new(link, BackendKind::QualcommWcn3990, None).with_discovery(config), denied: 0 }
+        Self {
+            host: HostBackend::new(link, BackendKind::QualcommWcn3990, None).with_discovery(config),
+            denied: 0,
+            headset_peer: None,
+            headset_bond: None,
+            session: None,
+            lines: Vec::new(),
+            new_bond: None,
+            forget_bond: false,
+            failed: false,
+        }
+    }
+
+    /// The one classic peer this owner may pair with or connect to, and the bond the store holds
+    /// (none if it has never paired). Nothing else is a headset.
+    pub fn set_headset(&mut self, peer: [u8; 6], bond: Option<[u8; 16]>) {
+        self.headset_peer = Some(peer);
+        self.headset_bond = bond;
+    }
+
+    /// The console lines of the headset session since the last call.
+    pub fn headset_lines(&mut self) -> Vec<String> {
+        core::mem::take(&mut self.lines)
+    }
+
+    /// A link key the controller made during a pairing, for the owner to store, once.
+    pub fn take_new_bond(&mut self) -> Option<([u8; 6], [u8; 16], u8)> {
+        self.new_bond.take()
+    }
+
+    /// Whether the owner should drop its stored bond (a Forget).
+    pub fn take_forget(&mut self) -> bool {
+        core::mem::take(&mut self.forget_bond)
+    }
+
+    /// Drives the session: its packets in and out, its deadlines, and the key it made.
+    pub fn headset_poll(&mut self, now_ms: u64) {
+        let Some(peer) = self.headset_peer else { return };
+        let powered = self.host.power() == Power::On;
+        if !powered {
+            // Off: the session goes with the controller.
+            if self.session.take().is_some() {
+                self.host.link().classic_enable(false);
+                self.lines.push(String::from("headset: Bluetooth off"));
+            }
+            return;
+        }
+        if self.session.is_none()
+            && !self.failed
+            && let Some(key) = self.headset_bond
+        {
+            self.start_session(peer, bt_host::classic::Admission::Bond(key));
+        }
+        let Some(session) = self.session.as_mut() else { return };
+        for (kind, bytes) in <L as Classic>::classic_take(&mut self.host.link()) {
+            session.packet(kind, &bytes, now_ms);
+        }
+        session.tick(now_ms);
+        for line in session.lines() {
+            self.lines.push(line);
+        }
+        if let Some((key, key_type)) = session.take_bond() {
+            self.headset_bond = Some(key);
+            self.new_bond = Some((peer, key, key_type));
+        }
+        if session.ended() {
+            if let Some(step) = session.verdict() {
+                self.lines.push(format!("headset session failed at {step}"));
+                self.failed = true;
+            }
+            self.session = None;
+            self.host.link().classic_enable(false);
+        }
+    }
+
+    fn start_session(&mut self, peer: [u8; 6], admission: bt_host::classic::Admission) {
+        match headset::Session::new(headset::Config { peer, admission, session_ms: headset::SESSION_MS }) {
+            Ok(mut session) => {
+                session.start(self.host.link().classic_now_ms());
+                self.lines.push(String::from(if admission == bt_host::classic::Admission::Pair {
+                    "pairing with the selected headset"
+                } else {
+                    "connecting to the selected headset"
+                }));
+                self.host.link().classic_enable(true);
+                self.session = Some(session);
+            }
+            Err(e) => {
+                self.lines.push(format!("headset session refused: {e}"));
+                self.failed = true;
+            }
+        }
+    }
+
+    /// The headset's device identifier.
+    fn headset_id(peer: [u8; 6]) -> DeviceId {
+        DeviceId { transport: Transport::Classic, address_type: 0, address: peer }
     }
     pub fn link(&mut self) -> &mut L {
         self.host.link()
@@ -273,7 +503,7 @@ impl<L: host::Link> Phone<L> {
     }
 }
 
-impl<L: host::Link> Backend for Phone<L> {
+impl<L: host::Link + Classic> Backend for Phone<L> {
     fn description(&self) -> Description {
         let mut d = self.host.description();
         d.operations &= operation::DISCOVER | operation::POWER;
@@ -294,26 +524,114 @@ impl<L: host::Link> Backend for Phone<L> {
     fn discovery(&self) -> (DiscoveryState, &[oscar_bluetooth_control::Device]) {
         self.host.discovery()
     }
-    fn pair(&mut self, _: DeviceId, _: u64) -> BtResult<()> {
-        self.deny()
+    fn pair(&mut self, id: DeviceId, _: u64) -> BtResult<()> {
+        let Some(peer) = self.headset_peer else { return self.deny() };
+        if id.transport != Transport::Classic || id.address != peer {
+            return self.deny();
+        }
+        if self.session.is_some() {
+            return Err(Error::WouldBlock);
+        }
+        if self.headset_bond.is_some() {
+            // Paired already: Forget it first, which is where a changed key would be dropped.
+            return Err(Error::BadState);
+        }
+        self.failed = false;
+        self.start_session(peer, bt_host::classic::Admission::Pair);
+        Ok(())
+    }
+    fn confirm(&mut self, accept: bool, _: u64) -> BtResult<()> {
+        if self.headset_peer.is_none() {
+            // No headset was selected: there is nothing to confirm, and it is not this owner's to
+            // do (as before this path existed).
+            return self.deny();
+        }
+        let waiting = self.session.as_ref().and_then(|s| s.awaiting_confirmation()).is_some();
+        if !waiting {
+            return Err(Error::BadState);
+        }
+        let Some(session) = self.session.as_mut() else { return Err(Error::BadState) };
+        session.confirm(accept, self.host.link().classic_now_ms()).map_err(|_| Error::BadState)?;
+        Ok(())
+    }
+    fn forget(&mut self, id: DeviceId) -> BtResult<()> {
+        // An LE device is the host's; the classic peer is this owner's one headset.
+        if id.transport != Transport::Classic {
+            return self.host.forget(id);
+        }
+        match self.headset_peer {
+            Some(peer) if id.address == peer => {
+                self.session = None;
+                self.host.link().classic_enable(false);
+                self.headset_bond = None;
+                self.forget_bond = true;
+                self.failed = false;
+                Ok(())
+            }
+            Some(_) => self.deny(),
+            None => self.deny(),
+        }
+    }
+    fn devices(&self) -> Vec<oscar_bluetooth_control::Device> {
+        let mut devices = self.host.devices();
+        if let Some(peer) = self.headset_peer {
+            let mut flags = 0;
+            if self.headset_bond.is_some() {
+                flags |= flag::PAIRED;
+            }
+            if self.session.as_ref().is_some_and(|s| s.channel_open()) {
+                flags |= flag::CONNECTED;
+            }
+            devices.push(oscar_bluetooth_control::Device {
+                id: Self::headset_id(peer),
+                flags,
+                rssi: None,
+                appearance: 0,
+                class: 0,
+                name: Name::new("Headset"),
+            });
+        }
+        devices
     }
     fn pairing(&self) -> Pairing {
-        Pairing::IDLE
+        let Some(peer) = self.headset_peer else { return Pairing::IDLE };
+        let device = Some(Self::headset_id(peer));
+        match self.session.as_ref() {
+            Some(session) => {
+                if let Some(passkey) = session.awaiting_confirmation() {
+                    // Both sides show it; only the user's Confirm accepts it.
+                    Pairing { state: PairingState::ConfirmPasskey, device, passkey: Some(passkey) }
+                } else if session.channel_open() || session.ready() {
+                    Pairing { state: PairingState::Paired, device, passkey: None }
+                } else if self.failed {
+                    Pairing { state: PairingState::Failed, device, passkey: None }
+                } else {
+                    Pairing { state: PairingState::InProgress, device, passkey: None }
+                }
+            }
+            None if self.headset_bond.is_some() => Pairing { state: PairingState::Paired, device, passkey: None },
+            None if self.failed => Pairing { state: PairingState::Failed, device, passkey: None },
+            None => Pairing::IDLE,
+        }
     }
-    fn confirm(&mut self, _: bool, _: u64) -> BtResult<()> {
-        self.deny()
-    }
+
     fn connect(&mut self, _: DeviceId, _: u64) -> BtResult<()> {
         self.deny()
     }
     fn disconnect(&mut self, _: DeviceId, _: u64) -> BtResult<()> {
         self.deny()
     }
-    fn forget(&mut self, id: DeviceId) -> BtResult<()> {
-        self.host.forget(id)
+    fn classic_poll(&mut self, now: u64) {
+        self.headset_poll(now)
     }
-    fn devices(&self) -> Vec<oscar_bluetooth_control::Device> {
-        self.host.devices()
+    fn classic_lines(&mut self) -> Vec<String> {
+        self.headset_lines()
+    }
+    fn take_classic_bond(&mut self) -> Option<([u8; 6], [u8; 16], u8)> {
+        self.take_new_bond()
+    }
+    fn take_classic_forget(&mut self) -> bool {
+        self.take_forget()
     }
 }
 
