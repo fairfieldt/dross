@@ -7,19 +7,20 @@ import subprocess
 import sys
 import tarfile
 
-from fixtures import CASES
+from fixtures import CASES, COMMANDS
 
 HERE = Path(__file__).resolve().parent
 SERIAL = '3563e30d'
 BUNDLE = HERE.parents[2] / 'target/wake-replay/phone/bundle'
-FILES = ['wake-replay', 'LICENSE.pocketsphinx', 'oscar.dict', 'silence.pcm',
-         *[case + '.pcm' for case, _, _ in CASES],
+FILES = ['wake-replay', 'LICENSE.pocketsphinx', 'oscar.dict', 'browser.kws', 'silence.pcm',
+         *[case + '.pcm' for case, _, _ in CASES + COMMANDS],
          *['en-us/' + name for name in ('README', 'feat.params', 'mdef', 'means', 'noisedict',
                                         'sendump', 'transition_matrices', 'variances')]]
 
 
 def main():
     payload = io.BytesIO()
+    digests = []
     with tarfile.open(fileobj=payload, mode='w', format=tarfile.USTAR_FORMAT) as tar:
         # Explicit allowlist, regular files only. Do not send keys, a checkout or
         # anything else sharing the build directory. Set sane portable modes.
@@ -28,6 +29,7 @@ def main():
             if src.is_symlink() or not src.is_file() or src.stat().st_size > 16 << 20:
                 raise ValueError(f'invalid bundle member: {name}')
             b = src.read_bytes()
+            digests.append(f'{hashlib.sha256(b).hexdigest()}  {name}')
             entry = tarfile.TarInfo(name)
             entry.size, entry.mode = len(b), (0o700 if name == 'wake-replay' else 0o600)
             tar.addfile(entry, io.BytesIO(b))
@@ -36,13 +38,23 @@ def main():
     print(f'Serial {SERIAL}; replay bundle SHA-256 {digest}', flush=True)
     cmd = f'''set -e
 umask 077
-d=$(mktemp -d /tmp/wake-replay.XXXXXX)
+d=$(mktemp -d /disk/home/wake-replay.XXXXXX)
 trap 'cd /; rm -rf "$d"' EXIT
 cd "$d"
-cat > bundle.tar
-h=$(sha256sum bundle.tar); test "${{h%% *}}" = '{digest}'
-mkdir en-us; tar xf bundle.tar
+mkdir en-us; tar xf -
+while read -r want name; do
+  got=$(sha256sum "$name"); test "${{got%% *}}" = "$want"
+done <<'FILES'
+{chr(10).join(digests)}
+FILES
 ./wake-replay
+./wake-replay --check-browser < browser-samantha.pcm
+./wake-replay --check-browser < browser-unpaused.pcm
+for f in negated negated-long interrupted browser-daniel phrase sentence other-voice near-oliver near-austin oscar-only unrelated silence browser-only wrong-app wrong-wake reversed close-browser; do
+  status=0; ./wake-replay --check-browser < "$f.pcm" || status=$?
+  echo "$f browser_status=$status"
+  if [ "$f" = browser-daniel ]; then [ "$status" = 0 ] || [ "$status" = 3 ]; else [ "$status" = 3 ]; fi
+done
 # Fail closed for missing model and malformed input, before any metadata event.
 mv en-us model-off
 if ./wake-replay >failure.log 2>&1; then exit 1; fi

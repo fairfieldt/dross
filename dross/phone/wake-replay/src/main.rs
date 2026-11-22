@@ -1,4 +1,4 @@
-//! Replay fixtures only. No live capture, assistant dispatch or wake capability.
+//! Bounded PCM replay; optional fixed browser launch. No microphone or wake capability.
 use audiod::{
     wake::{Event, Role},
     wake_guard::{Owner, Platform},
@@ -10,7 +10,7 @@ use std::{
 };
 
 unsafe extern "C" {
-    fn detect_hey_oscar(samples: *const i16, len: usize) -> i32;
+    fn detect_oscar(samples: *const i16, len: usize, browser: i32) -> i32;
 }
 
 // File-only stand-in for the phone platform. The decoder runs synchronously and
@@ -53,14 +53,16 @@ impl Platform for FilePort {
         self.indicated = false;
     }
 }
-fn replay(label: &str, p: &mut Owner<FilePort>, clock: Instant) -> Result<bool, String> {
+fn recognize(
+    label: &str,
+    input: impl Read,
+    browser: bool,
+    p: &mut Owner<FilePort>,
+    clock: Instant,
+) -> Result<bool, String> {
     let now = || clock.elapsed().as_nanos() as u64;
     let mut b = vec![];
-    let mut f = File::open(format!("{label}.pcm")).map_err(|e| e.to_string())?;
-    if !f.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("not a fixture".into());
-    }
-    (&mut f)
+    input
         .take(256001)
         .read_to_end(&mut b)
         .map_err(|e| e.to_string())?;
@@ -76,7 +78,7 @@ fn replay(label: &str, p: &mut Owner<FilePort>, clock: Instant) -> Result<bool, 
         .arm(Role::Control, start + 2_000_000_000)
         .map_err(|e| format!("{e:?}"))?;
     // SAFETY: the decoder borrows this contiguous slice for this call only.
-    let decision = unsafe { detect_hey_oscar(samples.as_ptr(), samples.len()) };
+    let decision = unsafe { detect_oscar(samples.as_ptr(), samples.len(), i32::from(browser)) };
     let receipt = now();
     if decision == 1 {
         assert!(p.keyword(generation).map_err(|e| format!("{e:?}"))?);
@@ -109,6 +111,34 @@ fn main() -> io::Result<()> {
         until: None,
         active: false,
     });
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !args.is_empty() {
+        if args.len() != 1 || !(args[0] == "--check-browser" || args[0] == "--open-browser") {
+            return Err(io::Error::other(
+                "expected --check-browser or --open-browser and a bounded PCM utterance on stdin",
+            ));
+        }
+        let matched = recognize(
+            "browser-command",
+            io::stdin().lock(),
+            true,
+            &mut policy,
+            clock,
+        )
+        .map_err(io::Error::other)?;
+        if !matched {
+            std::process::exit(3);
+        }
+        // This is the launcher's synchronous request endpoint, NOT a regular
+        // output file. Never create it or pass text from recognition to a shell.
+        if args[0] == "--open-browser" {
+            let _reply = File::open("/dev/open/browser").map_err(|e| {
+                io::Error::other(format!("recognized, but browser launch failed: {e}"))
+            })?;
+            println!("browser launch acknowledged");
+        }
+        return Ok(());
+    }
     let mut hits = 0;
     let mut false_hits = 0;
     for (label, positive) in [
@@ -121,7 +151,11 @@ fn main() -> io::Result<()> {
         ("unrelated", false),
         ("silence", false),
     ] {
-        if replay(label, &mut policy, clock).map_err(io::Error::other)? {
+        let f = File::open(format!("{label}.pcm"))?;
+        if !f.metadata()?.is_file() {
+            return Err(io::Error::other("not a fixture"));
+        }
+        if recognize(label, f, false, &mut policy, clock).map_err(io::Error::other)? {
             if positive {
                 hits += 1;
             } else {

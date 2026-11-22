@@ -62,7 +62,8 @@ def build(phone):
     shutil.copy2((cargo / TRIPLE if phone else cargo) / 'release/wake-replay', bundle / 'wake-replay')
     shutil.copytree(src / 'model/en-us/en-us', bundle / 'en-us', dirs_exist_ok=True)
     shutil.copy2(src / 'LICENSE', bundle / 'LICENSE.pocketsphinx')
-    (bundle / 'oscar.dict').write_text('hey HH EY\noscar AO S K ER\n')
+    (bundle / 'oscar.dict').write_text('hey HH EY\noscar AO S K ER\nopen OW P AH N\nbrowser B R AW Z ER\npause SIL\n')
+    (bundle / 'browser.kws').write_text('hey oscar open browser\nhey oscar pause open browser\n')
     print(bundle)
 
 
