@@ -111,6 +111,12 @@ pub enum Ended {
 pub enum Event {
     /// The link is authenticated.
     Ready,
+    /// The peer needs the user's confirmation of this passkey. Nothing answers it until
+    /// [`Headset::confirm`] is called.
+    Confirm { passkey: u32 },
+    /// The controller made a link key during pairing: store it, and it is what proves the link next
+    /// time. It is handed out once and never printed.
+    Bond { key: [u8; 16], key_type: u8 },
     /// The AT channel is open.
     ChannelOpen,
     /// The microphone is live: the codec, and the rate the samples arrive at.
@@ -261,6 +267,18 @@ impl<B: Backend> Headset<B> {
         self.now = now_ms;
         self.end_capture(Ended::Stopped);
         self.pump();
+    }
+
+    /// The user's answer to a confirmation request: the only thing that answers one.
+    pub fn confirm(&mut self, accept: bool) -> Result<()> {
+        self.link.confirm(accept)?;
+        self.pump();
+        Ok(())
+    }
+
+    /// Whether the peer waits for the user's confirmation.
+    pub fn awaiting_confirmation(&self) -> bool {
+        self.link.awaiting_confirmation()
     }
 
     /// The link went away.
@@ -418,6 +436,10 @@ impl<B: Backend> Headset<B> {
                     classic::Event::Ready => {
                         self.state = State::Ready;
                         self.out.push(Action::Event(Event::Ready));
+                    }
+                    classic::Event::Confirm { passkey } => self.out.push(Action::Event(Event::Confirm { passkey })),
+                    classic::Event::Bond { key, key_type } => {
+                        self.out.push(Action::Event(Event::Bond { key, key_type }))
                     }
                     classic::Event::Opened => self.out.push(Action::Event(Event::ChannelOpen)),
                     classic::Event::Data(bytes) => {

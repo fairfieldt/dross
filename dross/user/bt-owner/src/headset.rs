@@ -11,14 +11,14 @@ use alloc::{format, string::String, vec::Vec};
 
 use bt_host::{
     addr::Address,
-    classic::{Config as LinkConfig, Failure},
+    classic::{Admission, Config as LinkConfig, Failure},
     hci,
 };
 
 use hfp::features::Codec;
 use hfp::headset::{Action, Backend, Config as HeadsetConfig, Ended, Event, Headset};
 use hfp::route;
-use hfp::{ag, Asked, Release};
+use hfp::{ag, Release};
 
 /// What this gateway claims: `hfp`'s own set (voice recognition, extended errors, codec
 /// negotiation). No telephony.
@@ -41,22 +41,22 @@ impl Backend for NoAdsp {
     }
 }
 
-/// The one headset this session is for, and the run's bound.
+/// The one headset this session is for, and how it may get in.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Config {
-    /// The headset's address, from the phone's own configuration (`~/.config/dross/…`).
+    /// The headset's address: the one device this phone will pair with or connect to.
     pub peer: [u8; 6],
-    /// Its link key, from the same place. Without it the link cannot be authenticated and the peer
-    /// cannot get in.
-    pub link_key: [u8; 16],
+    /// A stored link key, or the user's request to pair this peer now. There is no third way in:
+    /// no key from anywhere else, and no peer but this one.
+    pub admission: Admission,
     /// The longest the session may run, in milliseconds.
     pub session_ms: u32,
 }
 
 impl Config {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.peer == [0; 6] || self.link_key == [0; 16] {
-            return Err("no headset configured");
+        if self.peer == [0; 6] {
+            return Err("no headset selected");
         }
         if self.session_ms == 0 || self.session_ms > 120_000 {
             return Err("session bound out of range");
@@ -74,14 +74,18 @@ pub struct Session {
     verdict: Option<&'static str>,
     ready: bool,
     channel: bool,
-    asked: bool,
     down: bool,
+    /// The key the controller made for this peer, for the bond store. Handed out once, never
+    /// printed, and zeroed here as soon as it is taken.
+    bond: Option<([u8; 16], u8)>,
+    /// The passkey a peer asked the user to confirm, until they answer.
+    confirmation: Option<u32>,
 }
 
 impl Session {
     pub fn new(config: Config) -> Result<Self, &'static str> {
         config.validate()?;
-        let link = LinkConfig::new(Address(config.peer), config.link_key, FEATURES);
+        let link = LinkConfig::new(Address(config.peer), config.admission, FEATURES);
         let headset = Headset::new(HeadsetConfig::new(link, ag::Config::new()), NoAdsp)
             .map_err(|_| "the headset link could not be built")?;
         Ok(Session {
@@ -92,8 +96,9 @@ impl Session {
             verdict: None,
             ready: false,
             channel: false,
-            asked: false,
             down: false,
+            bond: None,
+            confirmation: None,
         })
     }
 
@@ -135,15 +140,31 @@ impl Session {
         self.collect();
     }
 
-    /// Asks for the headset's microphone once per session: the one place audio could start.
-    pub fn ask(&mut self, now_ms: u64) -> Option<Asked> {
-        if self.asked || !self.ready {
-            return None;
+    // There is deliberately no way from here to ask for the microphone: this session is the
+    // control path only, and a control probe must never request an eSCO link or momentarily enable
+    // a headset's microphone. The audio path (`hfp::headset::Headset::listen`) is wired where a
+    // capture backend exists, and nowhere else.
+
+    /// The user's answer to a confirmation request, if one is waiting.
+    pub fn confirm(&mut self, accept: bool, now_ms: u64) -> Result<(), &'static str> {
+        if self.confirmation.take().is_none() {
+            return Err("nothing is waiting for confirmation");
         }
-        self.asked = true;
-        let asked = self.headset.listen(now_ms);
+        self.headset.confirm(accept).map_err(|_| "the confirmation could not be answered")?;
         self.collect();
-        Some(asked)
+        let _ = now_ms;
+        Ok(())
+    }
+
+    /// Whether the peer is waiting for the user's confirmation.
+    pub fn awaiting_confirmation(&self) -> Option<u32> {
+        self.confirmation
+    }
+
+    /// The key the controller made during this session's pairing, once, for the caller to store.
+    /// The caller is responsible for it from here: this session keeps no copy.
+    pub fn take_bond(&mut self) -> Option<([u8; 16], u8)> {
+        self.bond.take()
     }
 
     /// The session is over: no more packets are wanted and nothing is sent.
@@ -208,6 +229,8 @@ impl Session {
                 self.lines.push(line);
             }
             match event {
+                Event::Confirm { passkey } => self.confirmation = Some(passkey),
+                Event::Bond { key, key_type } => self.bond = Some((key, key_type)),
                 Event::Ready => self.ready = true,
                 Event::ChannelOpen => self.channel = true,
                 Event::Down(failure) => {
@@ -235,6 +258,9 @@ impl Session {
 pub fn describe(event: &Event) -> Option<String> {
     Some(match event {
         Event::Ready => String::from("headset link authenticated"),
+        Event::Confirm { passkey } => format!("pairing: confirm passkey {passkey:06} on the phone or in the panel"),
+        // The key itself is a credential: a line says one exists, never what it is.
+        Event::Bond { .. } => String::from("pairing: the controller made a link key; it goes to the bond store"),
         Event::ChannelOpen => String::from("AT channel open"),
         Event::Listening { codec, rate } => {
             format!("Headset microphone on ({}, {rate} Hz)", codec.band())
@@ -290,6 +316,7 @@ pub fn failure_name(failure: Failure) -> &'static str {
         Failure::Connection(_) => "connection",
         Failure::Authentication(_) => "authentication",
         Failure::NotBonded => "no link key",
+        Failure::Pairing(_) => "pairing",
         Failure::Timeout(step) => step,
         Failure::PeerGone => "peer gone",
         Failure::Malformed => "malformed packet",
@@ -320,12 +347,19 @@ pub fn codec_name(codec: Codec) -> &'static str {
 mod tests {
     use super::*;
     use alloc::vec;
+    use alloc::string::ToString;
+    use bt_host::classic::Admission;
 
     const PEER: [u8; 6] = [0x66, 0x55, 0x44, 0x33, 0x22, 0xC1];
+    /// A generated test key: the tests never see a real bond.
     const KEY: [u8; 16] = [0xA5; 16];
 
     fn session() -> Session {
-        Session::new(Config { peer: PEER, link_key: KEY, session_ms: 20_000 }).expect("a session")
+        Session::new(Config { peer: PEER, admission: Admission::Bond(KEY), session_ms: 20_000 }).expect("a session")
+    }
+
+    fn pairing_session() -> Session {
+        Session::new(Config { peer: PEER, admission: Admission::Pair, session_ms: 20_000 }).expect("a session")
     }
 
     fn event(code: u8, params: &[u8]) -> Vec<u8> {
@@ -354,7 +388,8 @@ mod tests {
         assert_eq!(&out[0][4..10], &PEER, "the one configured headset");
         assert!(session.lines().is_empty());
         assert_eq!(session.verdict(), None);
-        assert!(session.ask(1_010).is_none(), "nothing to ask for before the connection is up");
+        // A bonded link turns no pairing on.
+        assert!(out.iter().all(|p| u16::from_le_bytes([p[1], p[2]]) != hci::op::WRITE_SIMPLE_PAIRING_MODE));
     }
 
     #[test]
@@ -411,11 +446,174 @@ mod tests {
     }
 
     #[test]
-    fn a_configuration_needs_a_peer_and_a_key() {
-        assert_eq!(Session::new(Config { peer: [0; 6], link_key: KEY, session_ms: 20_000 }).err(), Some("no headset configured"));
-        assert_eq!(Session::new(Config { peer: PEER, link_key: [0; 16], session_ms: 20_000 }).err(), Some("no headset configured"));
-        assert_eq!(Session::new(Config { peer: PEER, link_key: KEY, session_ms: 0 }).err(), Some("session bound out of range"));
+    fn a_configuration_needs_a_selected_peer() {
+        assert_eq!(
+            Session::new(Config { peer: [0; 6], admission: Admission::Bond(KEY), session_ms: 20_000 }).err(),
+            Some("no headset selected")
+        );
+        assert_eq!(
+            Session::new(Config { peer: PEER, admission: Admission::Bond(KEY), session_ms: 0 }).err(),
+            Some("session bound out of range")
+        );
     }
+
+    #[test]
+    fn a_pairing_run_pairs_just_works_and_hands_the_key_out_once() {
+        let mut session = pairing_session();
+        session.start(1_000);
+        let out = session.out();
+        let opcodes: Vec<u16> = out.iter().map(|p| u16::from_le_bytes([p[1], p[2]])).collect();
+        assert_eq!(opcodes, [hci::op::WRITE_SIMPLE_PAIRING_MODE, hci::op::CREATE_CONNECTION]);
+        assert_eq!(out[0][4], 0x01, "simple pairing on");
+
+        session.packet(hci::PacketType::Event as u8, &connection_complete(), 1_010);
+        session.out();
+        // No stored key: the refusal is what lets pairing start.
+        session.packet(hci::PacketType::Event as u8, &event(hci::event_code::LINK_KEY_REQUEST, &PEER), 1_020);
+        let out = session.out();
+        assert!(out.iter().any(|p| u16::from_le_bytes([p[1], p[2]]) == hci::op::LINK_KEY_REQUEST_NEGATIVE_REPLY));
+        session.packet(hci::PacketType::Event as u8, &event(hci::event_code::IO_CAPABILITY_REQUEST, &PEER), 1_030);
+        session.out();
+        // The controller's new key: one line, and the key only through `take_bond`.
+        let key = [0x5Au8; 16];
+        let mut notification = PEER.to_vec();
+        notification.extend_from_slice(&key);
+        notification.push(0x05);
+        session.packet(hci::PacketType::Event as u8, &event(hci::event_code::LINK_KEY_NOTIFICATION, &notification), 1_040);
+        let lines = session.lines();
+        assert!(lines.iter().any(|l| l.contains("link key")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("5a") || l.contains("5A")), "a key is never printed: {lines:?}");
+        assert_eq!(session.take_bond(), Some((key, 0x05)));
+        assert_eq!(session.take_bond(), None, "handed out once");
+        let mut auth = vec![0x00];
+        auth.extend_from_slice(&0x000Bu16.to_le_bytes());
+        session.packet(hci::PacketType::Event as u8, &event(hci::event_code::AUTHENTICATION_COMPLETE, &auth), 1_050);
+        assert!(session.ready());
+    }
+
+    #[test]
+    fn a_confirmation_waits_for_the_user() {
+        let mut session = pairing_session();
+        session.start(1_000);
+        session.out();
+        session.packet(hci::PacketType::Event as u8, &connection_complete(), 1_010);
+        session.out();
+        let mut request = PEER.to_vec();
+        request.extend_from_slice(&654321u32.to_le_bytes());
+        session.packet(hci::PacketType::Event as u8, &event(hci::event_code::USER_CONFIRMATION_REQUEST, &request), 1_020);
+        assert_eq!(session.awaiting_confirmation(), Some(654321));
+        assert!(session.out().is_empty(), "nothing is answered before the user");
+        assert!(session.lines().iter().any(|l| l.contains("654321")));
+        session.confirm(true, 1_030).expect("the user's answer");
+        let out = session.out();
+        assert_eq!(u16::from_le_bytes([out[0][1], out[0][2]]), hci::op::USER_CONFIRMATION_REQUEST_REPLY);
+        assert_eq!(session.awaiting_confirmation(), None);
+        assert_eq!(session.confirm(true, 1_040), Err("nothing is waiting for confirmation"));
+    }
+
+    /// One L2CAP frame from the peer.
+    fn l2cap(cid: u16, payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        frame.extend_from_slice(&cid.to_le_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn signalling(code: u8, identifier: u8, data: &[u8]) -> Vec<u8> {
+        let mut payload = vec![code, identifier];
+        payload.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        payload.extend_from_slice(data);
+        l2cap(0x0001, &payload)
+    }
+
+    /// Hands the session one ACL packet as the controller delivers it: the handle and length
+    /// header, then the frame, without the H4 type byte.
+    fn acl(session: &mut Session, frame: &[u8], now: u64) {
+        let packet = bt_host::hci::encode_acl(0x000B, bt_host::hci::Boundary::FirstFlushable, frame);
+        session.packet(bt_host::hci::PacketType::Acl as u8, &packet, now);
+    }
+
+    fn rfcomm_frame(dlci: u8, kind: u8, payload: &[u8]) -> Vec<u8> {
+        bt_host::rfcomm::encode(dlci, true, false, kind, payload)
+    }
+
+    #[test]
+    fn the_control_path_never_asks_for_a_synchronous_link() {
+        // A full control-only drive: page, key, authentication, the RFCOMM channel, the
+        // service-level connection, and then a headset that asks for audio itself. No packet may
+        // request an eSCO link or touch a synchronous handle: a control probe must not momentarily
+        // start a headset's microphone, whatever the capture backend would do.
+        let mut session = session();
+        session.start(1_000);
+        session.out();
+        session.packet(hci::PacketType::Event as u8, &connection_complete(), 1_010);
+        let mut auth = vec![0x00];
+        auth.extend_from_slice(&0x000Bu16.to_le_bytes());
+        session.packet(hci::PacketType::Event as u8, &event(hci::event_code::AUTHENTICATION_COMPLETE, &auth), 1_020);
+        session.out();
+        assert!(session.ready());
+
+        // The RFCOMM channel: connection, both configurations.
+        let mut request = Vec::new();
+        request.extend_from_slice(&0x0003u16.to_le_bytes());
+        request.extend_from_slice(&0x0041u16.to_le_bytes());
+        acl(&mut session, &signalling(0x02, 0x01, &request), 1_100);
+        let mut options = vec![0x01, 2];
+        options.extend_from_slice(&672u16.to_le_bytes());
+        let mut configure = Vec::new();
+        configure.extend_from_slice(&0x0040u16.to_le_bytes());
+        configure.extend_from_slice(&0u16.to_le_bytes());
+        configure.extend_from_slice(&options);
+        acl(&mut session, &signalling(0x04, 0x02, &configure), 1_110);
+        let mut configured = Vec::new();
+        configured.extend_from_slice(&0x0040u16.to_le_bytes());
+        configured.extend_from_slice(&0u16.to_le_bytes());
+        configured.extend_from_slice(&0u16.to_le_bytes());
+        acl(&mut session, &signalling(0x05, 0x03, &configured), 1_120);
+        session.out();
+
+        // RFCOMM: the multiplexer, negotiation, the channel.
+        let channel = |frame: &[u8]| l2cap(0x0040, frame);
+        acl(&mut session, &channel(&rfcomm_frame(0, bt_host::rfcomm::frame::SABM, &[])), 1_200);
+        let mut pn = vec![3u8, 0xF0, 0, 0];
+        pn.extend_from_slice(&127u16.to_le_bytes());
+        pn.push(0);
+        pn.push(7);
+        let mut mcc = vec![(bt_host::rfcomm::mcc::PN << 2) | 0x03, ((pn.len() as u8) << 1) | 1];
+        mcc.extend_from_slice(&pn);
+        acl(&mut session, &channel(&rfcomm_frame(0, bt_host::rfcomm::frame::UIH, &mcc)), 1_210);
+        acl(&mut session, &channel(&rfcomm_frame(3, bt_host::rfcomm::frame::SABM, &[])), 1_220);
+        session.out();
+
+        // The service-level connection, then a headset asking for audio twice.
+        for (line, now) in [
+            (format!("AT+BRSF={HF_WIDEBAND}"), 1_300),
+            ("AT+BAC=1,2".to_string(), 1_310),
+            ("AT+CIND=?".to_string(), 1_320),
+            ("AT+CIND?".to_string(), 1_330),
+            ("AT+CMER=3,0,0,1".to_string(), 1_340),
+            ("AT+BVRA=1".to_string(), 1_350),
+            ("AT+BCC".to_string(), 1_360),
+        ] {
+            let bytes = format!("{line}\r");
+            acl(&mut session, &channel(&rfcomm_frame(3, bt_host::rfcomm::frame::UIH, bytes.as_bytes())), now);
+            let out = session.out();
+            for packet in &out {
+                if packet[0] == hci::PacketType::Command as u8 {
+                    let opcode = u16::from_le_bytes([packet[1], packet[2]]);
+                    assert_ne!(opcode, hci::opcode(0x01, 0x0028), "no eSCO request: {line}");
+                    assert_ne!(opcode, hci::opcode(0x01, 0x0029), "no eSCO accept: {line}");
+                }
+                assert_ne!(packet[0], 3, "no synchronous data packet: {line}");
+            }
+        }
+        assert!(session.channel_open(), "{:?}", session.lines());
+        assert!(session.lines().iter().any(|l| l.contains("asked for the microphone")));
+        assert_eq!(session.verdict(), None);
+    }
+
+    const HF_WIDEBAND: u16 = 0x01BF;
 
     #[test]
     fn the_codec_list_reads_as_the_headset_offered_it() {

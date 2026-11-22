@@ -42,6 +42,8 @@ pub mod op {
     pub const USER_CONFIRMATION_REQUEST_REPLY: u16 = opcode(0x01, 0x002C);
     pub const USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x002D);
     pub const WRITE_SCAN_ENABLE: u16 = opcode(0x03, 0x001A);
+    pub const WRITE_SIMPLE_PAIRING_MODE: u16 = opcode(0x03, 0x0056);
+    pub const IO_CAPABILITY_REQUEST_REPLY: u16 = opcode(0x01, 0x002B);
     pub const WRITE_INQUIRY_MODE: u16 = opcode(0x03, 0x0045);
     pub const SET_EVENT_MASK: u16 = opcode(0x03, 0x0001);
     pub const RESET: u16 = opcode(0x03, 0x0003);
@@ -73,6 +75,7 @@ pub mod event_code {
     pub const AUTHENTICATION_COMPLETE: u8 = 0x06;
     pub const LINK_KEY_REQUEST: u8 = 0x17;
     pub const LINK_KEY_NOTIFICATION: u8 = 0x18;
+    pub const IO_CAPABILITY_REQUEST: u8 = 0x31;
     pub const USER_CONFIRMATION_REQUEST: u8 = 0x33;
     pub const SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
     pub const ENCRYPTION_CHANGE: u8 = 0x08;
@@ -252,7 +255,21 @@ pub enum Command {
     UserConfirmationRequestNegativeReply { peer: Address },
     /// §7.3.18: whether this side answers pages (bit 0) and inquiries (bit 1).
     WriteScanEnable { page: bool, inquiry: bool },
+    /// §7.3.58: secure simple pairing on or off, for links made from now on.
+    WriteSimplePairingMode(bool),
+    /// §7.1.29: this side's I/O capability, out-of-band data and authentication requirement, in
+    /// answer to a peer's I/O capability request.
+    IoCapabilityRequestReply { peer: Address, capability: u8, oob_data: u8, authentication: u8 },
 }
+
+/// I/O capabilities (Assigned Numbers, "I/O Capability"): a device with no display and no keyboard,
+/// which is what a phone is for a headset's pairing.
+pub const IO_CAPABILITY_NO_INPUT_NO_OUTPUT: u8 = 0x03;
+/// No out-of-band data (§7.1.29 OOB_Data_Present).
+pub const OOB_DATA_NONE: u8 = 0x00;
+/// Authentication requirements (§7.1.29): dedicated bonding, man-in-the-middle protection not
+/// required. What a headset's Just Works pairing uses.
+pub const AUTHENTICATION_DEDICATED_BONDING: u8 = 0x02;
 
 /// The ACL packet type, the only one a classic link needs.
 pub const PACKET_TYPE_ACL: u16 = 0x0C1E;
@@ -297,6 +314,8 @@ impl Command {
             Command::UserConfirmationRequestReply { .. } => op::USER_CONFIRMATION_REQUEST_REPLY,
             Command::UserConfirmationRequestNegativeReply { .. } => op::USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY,
             Command::WriteScanEnable { .. } => op::WRITE_SCAN_ENABLE,
+            Command::WriteSimplePairingMode(_) => op::WRITE_SIMPLE_PAIRING_MODE,
+            Command::IoCapabilityRequestReply { .. } => op::IO_CAPABILITY_REQUEST_REPLY,
         }
     }
 
@@ -350,6 +369,9 @@ impl Command {
             }
             Command::AuthenticationRequested { handle } => handle <= MAX_HANDLE,
             Command::LinkKeyRequestReply { .. } => true,
+            Command::IoCapabilityRequestReply { capability, oob_data, authentication, .. } => {
+                capability <= 0x03 && oob_data <= 0x01 && authentication <= 0x05
+            }
             _ => true,
         };
         if ok { Ok(()) } else { Err(Error::InvalidParameter) }
@@ -460,6 +482,13 @@ impl Command {
             | Command::UserConfirmationRequestReply { peer }
             | Command::UserConfirmationRequestNegativeReply { peer } => p.extend_from_slice(&peer.0),
             Command::WriteScanEnable { page, inquiry } => p.push(page as u8 | ((inquiry as u8) << 1)),
+            Command::WriteSimplePairingMode(on) => p.push(on as u8),
+            Command::IoCapabilityRequestReply { peer, capability, oob_data, authentication } => {
+                p.extend_from_slice(&peer.0);
+                p.push(capability);
+                p.push(oob_data);
+                p.push(authentication);
+            }
         }
         let mut out = Vec::with_capacity(3 + p.len());
         out.extend_from_slice(&self.opcode().to_le_bytes());
@@ -701,6 +730,10 @@ pub enum Event<'a> {
         key: [u8; 16],
         key_type: u8,
     },
+    /// §7.7.46: the peer asks this side's I/O capability.
+    IoCapabilityRequest {
+        peer: Address,
+    },
     /// §7.7.48: a numeric comparison to show the user.
     UserConfirmationRequest {
         peer: Address,
@@ -787,6 +820,10 @@ impl<'a> Event<'a> {
                     key: p[6..22].try_into().map_err(|_| Error::Malformed)?,
                     key_type: p[22],
                 }
+            }
+            event_code::IO_CAPABILITY_REQUEST => {
+                need(6)?;
+                Event::IoCapabilityRequest { peer: Address([p[0], p[1], p[2], p[3], p[4], p[5]]) }
             }
             event_code::USER_CONFIRMATION_REQUEST => {
                 need(10)?;

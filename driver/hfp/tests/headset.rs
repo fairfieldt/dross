@@ -68,7 +68,7 @@ impl Backend for Fake {
 }
 
 fn headset(backend: Fake) -> Headset<Fake> {
-    Headset::new(Config::new(LinkConfig::new(PEER, KEY, FEATURES), ag::Config::new()), backend).expect("a headset")
+    Headset::new(Config::new(LinkConfig::new(PEER, bt_host::classic::Admission::Bond(KEY), FEATURES), ag::Config::new()), backend).expect("a headset")
 }
 
 fn event(code: u8, params: &[u8]) -> Vec<u8> {

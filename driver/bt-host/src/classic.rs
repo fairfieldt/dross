@@ -64,14 +64,25 @@ mod signal {
     pub const OPTION_RFC: u8 = 0x04;
 }
 
+/// How this link may get in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Admission {
+    /// A stored link key: the link is proved with it, and no pairing is possible.
+    Bond([u8; 16]),
+    /// No key yet, and the user asked for this peer to be paired: an unproved link runs secure
+    /// simple pairing, and the key the controller makes comes back as [`Event::Bond`] to be stored.
+    /// A peer that needs a passkey or a comparison instead reaches [`Event::Confirm`] and waits for
+    /// [`Link::confirm`]; nothing is ever confirmed on the user's behalf.
+    Pair,
+}
+
 /// What the link needs to know before it starts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Config {
     /// The one device this link is for: the user's own headset, named in the phone's configuration.
     pub peer: Address,
-    /// Its link key, from the bond the caller holds. A link whose key does not match fails at
-    /// authentication and nothing is paired.
-    pub link_key: [u8; 16],
+    /// A stored key, or permission to pair this peer (see [`Admission`]).
+    pub admission: Admission,
     /// The RFCOMM server channel the Audio Gateway record advertises.
     pub rfcomm_channel: u8,
     /// The Audio Gateway's features, as the SDP record's `SupportedFeatures` carries them.
@@ -86,14 +97,16 @@ pub struct Config {
     pub auth_timeout_ms: u32,
     /// From authentication to the headset's AT channel opening.
     pub setup_timeout_ms: u32,
+    /// From a confirmation request to the user's answer. Nothing is assumed while it waits.
+    pub confirmation_timeout_ms: u32,
 }
 
 impl Config {
     /// A link to `peer`, with the Audio Gateway's features and the usual bounds.
-    pub fn new(peer: Address, link_key: [u8; 16], ag_features: u16) -> Self {
+    pub fn new(peer: Address, admission: Admission, ag_features: u16) -> Self {
         Config {
             peer,
-            link_key,
+            admission,
             rfcomm_channel: 1,
             ag_features,
             rfcomm_mtu: rfcomm::DEFAULT_MTU,
@@ -101,11 +114,12 @@ impl Config {
             page_timeout_ms: 10_000,
             auth_timeout_ms: 5_000,
             setup_timeout_ms: 10_000,
+            confirmation_timeout_ms: 30_000,
         }
     }
 
     pub fn validate(&self) -> Result<(), Error> {
-        let bounds = [self.page_timeout_ms, self.auth_timeout_ms, self.setup_timeout_ms];
+        let bounds = [self.page_timeout_ms, self.auth_timeout_ms, self.setup_timeout_ms, self.confirmation_timeout_ms];
         if bounds.iter().any(|ms| *ms == 0 || *ms > 120_000)
             || !(1..=30).contains(&self.rfcomm_channel)
             || self.rfcomm_mtu == 0
@@ -142,6 +156,8 @@ pub enum Failure {
     Authentication(u8),
     /// The peer asked for a key this link was not given: it is not bonded here.
     NotBonded,
+    /// Secure simple pairing failed with this status (Simple_Pairing_Complete).
+    Pairing(u8),
     /// A step took longer than its bound.
     Timeout(&'static str),
     /// The link went down, or the peer disconnected.
@@ -161,6 +177,12 @@ pub enum Event {
     Data(Vec<u8>),
     /// The AT channel ended.
     Ended(End),
+    /// The peer needs the user's confirmation of this passkey before the link can be bonded. Neither
+    /// answer is sent until [`Link::confirm`] is called; the pair times out otherwise.
+    Confirm { passkey: u32 },
+    /// The controller made a link key for this peer during pairing: store it, and it is what a later
+    /// run proves the link with.
+    Bond { key: [u8; 16], key_type: u8 },
     /// The link is down and nothing more will be sent.
     Down(Failure),
 }
@@ -198,6 +220,10 @@ pub struct Link {
     next_cid: u16,
     rfcomm: Option<Mux>,
     rfcomm_assembler: Assembler,
+    /// The key this link proves itself with, once it has one.
+    admission: Admission,
+    /// When a confirmation the user has not answered becomes a refusal.
+    confirmation: Option<u64>,
     /// The ACL fragments of one L2CAP frame being put back together.
     acl_buffer: Vec<u8>,
     acl_boundary: Option<Boundary>,
@@ -209,6 +235,8 @@ impl Link {
         config.validate()?;
         Ok(Link {
             sdp: sdp::Server::hands_free(config.rfcomm_channel, config.ag_features),
+            admission: config.admission,
+            confirmation: None,
             config,
             state: State::Idle,
             acl_handle: None,
@@ -228,7 +256,9 @@ impl Link {
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
-        self.deadline
+        // A confirmation the user owes is the next step, ahead of the authentication bound it holds
+        // open.
+        self.confirmation.or(self.deadline)
     }
 
     /// The one device this link is for.
@@ -247,6 +277,11 @@ impl Link {
         }
         self.state = State::Paging;
         self.deadline = Some(now_ms + self.config.page_timeout_ms as u64);
+        // A pairing the user asked for needs the controller's secure simple pairing on. It changes
+        // nothing for a link that has a key: the key is answered before any pairing starts.
+        if self.admission == Admission::Pair {
+            self.send_command(Command::WriteSimplePairingMode(true));
+        }
         self.send_command(Command::CreateConnection {
             peer: self.config.peer,
             packet_type: PACKET_TYPE_ACL,
@@ -255,6 +290,30 @@ impl Link {
             role_switch: false,
         });
         Ok(())
+    }
+
+    /// The user's answer to a confirmation request. Nothing else can answer it.
+    pub fn confirm(&mut self, accept: bool) -> Result<(), Error> {
+        if self.confirmation.take().is_none() {
+            return Err(Error::InvalidState);
+        }
+        let peer = self.config.peer;
+        if accept {
+            self.send_command(Command::UserConfirmationRequestReply { peer });
+        } else {
+            self.send_command(Command::UserConfirmationRequestNegativeReply { peer });
+        }
+        Ok(())
+    }
+
+    /// Whether the peer is waiting for the user's confirmation.
+    pub fn awaiting_confirmation(&self) -> bool {
+        self.confirmation.is_some()
+    }
+
+    /// The key this link is proving itself with, once it has one.
+    pub fn admission(&self) -> Admission {
+        self.admission
     }
 
     /// Ends the link at this side's request.
@@ -310,10 +369,52 @@ impl Link {
                 }
             }
             hci::Event::LinkKeyRequest { peer } => {
-                if peer == self.config.peer {
-                    self.send_command(Command::LinkKeyRequestReply { peer, key: self.config.link_key });
-                } else {
-                    self.send_command(Command::LinkKeyRequestNegativeReply { peer });
+                match (peer == self.config.peer, self.admission) {
+                    (true, Admission::Bond(key)) => self.send_command(Command::LinkKeyRequestReply { peer, key }),
+                    // No key for this peer. Refusing it is what lets secure simple pairing run when
+                    // the user asked for this pairing, and what ends the link when they did not.
+                    _ => self.send_command(Command::LinkKeyRequestNegativeReply { peer }),
+                }
+            }
+            hci::Event::IoCapabilityRequest { peer } => {
+                if peer != self.config.peer || self.admission != Admission::Pair {
+                    // Pairing was not asked for with this device: refuse to take part.
+                    self.send_command(Command::UserConfirmationRequestNegativeReply { peer });
+                    return;
+                }
+                self.send_command(Command::IoCapabilityRequestReply {
+                    peer,
+                    capability: hci::IO_CAPABILITY_NO_INPUT_NO_OUTPUT,
+                    oob_data: hci::OOB_DATA_NONE,
+                    authentication: hci::AUTHENTICATION_DEDICATED_BONDING,
+                });
+            }
+            hci::Event::UserConfirmationRequest { peer, passkey } => {
+                if peer != self.config.peer || self.admission != Admission::Pair {
+                    self.send_command(Command::UserConfirmationRequestNegativeReply { peer });
+                    return;
+                }
+                // The user decides, out of band. Until they do, nothing is answered.
+                if self.confirmation.is_some() {
+                    self.send_command(Command::UserConfirmationRequestNegativeReply { peer });
+                    return;
+                }
+                self.confirmation = Some(now_ms + self.config.confirmation_timeout_ms as u64);
+                self.out.push(Action::Event(Event::Confirm { passkey }));
+            }
+            hci::Event::LinkKeyNotification { peer, key, key_type } => {
+                if peer != self.config.peer {
+                    return;
+                }
+                // The controller made this key in the pairing the user asked for. It is handed out
+                // once, for the caller's bond store; it is never printed, and this link keeps it
+                // only to prove itself in this session.
+                self.admission = Admission::Bond(key);
+                self.out.push(Action::Event(Event::Bond { key, key_type }));
+            }
+            hci::Event::SimplePairingComplete { status, peer } => {
+                if peer == self.config.peer && status != 0 {
+                    self.fail(Failure::Pairing(status), true);
                 }
             }
             hci::Event::AuthenticationComplete { status, handle } => {
@@ -339,10 +440,6 @@ impl Link {
                     self.drain_rfcomm();
                     self.fail(Failure::PeerGone, true);
                 }
-            }
-            hci::Event::UserConfirmationRequest { peer, .. } => {
-                // Pairing is not done here: a numeric comparison nobody authorized is refused.
-                self.send_command(Command::UserConfirmationRequestNegativeReply { peer });
             }
             _ => {}
         }
@@ -433,12 +530,24 @@ impl Link {
 
     /// Runs the deadlines.
     pub fn tick(&mut self, now_ms: u64) {
+        if let Some(deadline) = self.confirmation
+            && now_ms >= deadline
+        {
+            self.confirmation = None;
+            let peer = self.config.peer;
+            self.send_command(Command::UserConfirmationRequestNegativeReply { peer });
+            self.fail(Failure::Timeout("confirmation"), true);
+            return;
+        }
         let Some(deadline) = self.deadline else { return };
         if now_ms < deadline {
             return;
         }
         match self.state {
             State::Paging => self.fail(Failure::Timeout("page"), true),
+            // A comparison the user has not answered yet holds the authentication open: its own
+            // bound, not this one, decides when waiting becomes a refusal.
+            State::Authenticating if self.confirmation.is_some() => {}
             State::Authenticating => self.fail(Failure::Timeout("authentication"), true),
             State::Up if !self.rfcomm.as_ref().is_some_and(|m| m.open()) => {
                 self.fail(Failure::Timeout("AT channel"), true)
@@ -771,6 +880,7 @@ impl Link {
         self.state = State::Down;
         self.deadline = None;
         self.acl_handle = None;
+        self.confirmation = None;
         self.channels.clear();
         self.rfcomm = None;
         self.rfcomm_assembler.clear();

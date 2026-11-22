@@ -1113,6 +1113,7 @@ impl Host {
             // unexpected rather than acting on it.
             Event::ConnectionComplete { .. }
             | Event::ConnectionRequest { .. }
+            | Event::IoCapabilityRequest { .. }
             | Event::AuthenticationComplete { .. }
             | Event::LinkKeyRequest { .. }
             | Event::LinkKeyNotification { .. }

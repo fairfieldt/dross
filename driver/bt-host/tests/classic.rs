@@ -2,7 +2,7 @@
 //! and each way the admission can be refused.
 
 use bt_host::addr::Address;
-use bt_host::classic::{Config, Event, Failure, Link, State, PSM_RFCOMM, PSM_SDP};
+use bt_host::classic::{Admission, Config, Event, Failure, Link, State, PSM_RFCOMM, PSM_SDP};
 use bt_host::hci::{self, Boundary, PacketType};
 use bt_host::rfcomm::{self, End};
 
@@ -15,7 +15,7 @@ const KEY: [u8; 16] = [0xA5; 16];
 const FEATURES: u16 = 0x0304;
 
 fn link() -> Link {
-    Link::new(Config::new(PEER, KEY, FEATURES)).expect("a link")
+    Link::new(Config::new(PEER, Admission::Bond(KEY), FEATURES)).expect("a link")
 }
 
 /// An HCI event packet without its transport byte.
@@ -377,4 +377,125 @@ fn the_link_refuses_to_work_after_it_is_down() {
     let (header, data) = hci::parse_acl(&packet).unwrap();
     assert_eq!(link.acl(header.boundary, data, 1_200), Err(bt_host::Error::InvalidState));
     assert_eq!(link.start(1_300), Err(bt_host::Error::InvalidState));
+}
+
+/// A link that may pair this peer: no key yet, the user asked for it.
+fn pairing_link() -> Link {
+    Link::new(Config::new(PEER, Admission::Pair, FEATURES)).expect("a link")
+}
+
+/// Up to Connection Complete on a pairing link: secure simple pairing on, then the page.
+fn page_pairing(link: &mut Link, now: u64) {
+    link.start(now).expect("a page");
+    let taken = take(link);
+    assert_eq!(taken.commands[0].0, hci::op::WRITE_SIMPLE_PAIRING_MODE);
+    assert_eq!(taken.commands[0].1, [0x01], "simple pairing on");
+    assert_eq!(taken.commands[1].0, hci::op::CREATE_CONNECTION);
+    feed_event(link, &connection_complete(0, PEER, 0x01), now + 10);
+    let taken = take(link);
+    assert_eq!(taken.commands[0].0, hci::op::AUTHENTICATION_REQUESTED);
+}
+
+#[test]
+fn a_pairing_the_user_asked_for_makes_a_key_and_hands_it_out_once() {
+    let mut link = pairing_link();
+    page_pairing(&mut link, 1_000);
+    // No stored key: the answer is a refusal, which is what lets simple pairing start.
+    feed_event(&mut link, &event(hci::event_code::LINK_KEY_REQUEST, &PEER.0), 1_020);
+    let taken = take(&mut link);
+    assert_eq!(taken.commands[0].0, hci::op::LINK_KEY_REQUEST_NEGATIVE_REPLY);
+    // This side's capability: no display and no keyboard, dedicated bonding, no out-of-band data.
+    feed_event(&mut link, &event(hci::event_code::IO_CAPABILITY_REQUEST, &PEER.0), 1_030);
+    let taken = take(&mut link);
+    assert_eq!(taken.commands[0].0, hci::op::IO_CAPABILITY_REQUEST_REPLY);
+    assert_eq!(&taken.commands[0].1[..6], &PEER.0);
+    assert_eq!(&taken.commands[0].1[6..], &[0x03, 0x00, 0x02]);
+    // The controller made the key: it is handed out for the bond store, once.
+    let key = [0x5A; 16];
+    let mut notification = PEER.0.to_vec();
+    notification.extend_from_slice(&key);
+    notification.push(0x05); // key type: unauthenticated combination key
+    feed_event(&mut link, &event(hci::event_code::LINK_KEY_NOTIFICATION, &notification), 1_040);
+    let taken = take(&mut link);
+    assert_eq!(taken.events, [Event::Bond { key, key_type: 0x05 }]);
+    assert_eq!(link.admission(), Admission::Bond(key), "the link keeps it to prove itself");
+    feed_event(&mut link, &authentication_complete(0), 1_050);
+    let taken = take(&mut link);
+    assert!(taken.events.contains(&Event::Ready));
+    assert_eq!(link.state(), State::Up);
+}
+
+#[test]
+fn a_comparison_waits_for_the_user_and_is_never_answered_for_them() {
+    let mut link = pairing_link();
+    page_pairing(&mut link, 1_000);
+    let mut request = PEER.0.to_vec();
+    request.extend_from_slice(&123456u32.to_le_bytes());
+    feed_event(&mut link, &event(hci::event_code::USER_CONFIRMATION_REQUEST, &request), 1_020);
+    let taken = take(&mut link);
+    assert_eq!(taken.events, [Event::Confirm { passkey: 123456 }]);
+    assert!(taken.commands.is_empty(), "nothing is answered before the user");
+    assert!(link.awaiting_confirmation());
+
+    link.confirm(true).expect("the user's answer");
+    let taken = take(&mut link);
+    assert_eq!(taken.commands[0].0, hci::op::USER_CONFIRMATION_REQUEST_REPLY);
+    assert!(!link.awaiting_confirmation());
+    assert_eq!(link.confirm(true), Err(bt_host::Error::InvalidState), "nothing is pending");
+
+    // The other way: the user says no, and the controller is told.
+    let mut link = pairing_link();
+    page_pairing(&mut link, 2_000);
+    feed_event(&mut link, &event(hci::event_code::USER_CONFIRMATION_REQUEST, &request), 2_020);
+    take(&mut link);
+    link.confirm(false).expect("the user's answer");
+    let taken = take(&mut link);
+    assert_eq!(taken.commands[0].0, hci::op::USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY);
+}
+
+#[test]
+fn a_comparison_nobody_answers_is_refused_and_the_link_fails_closed() {
+    let mut link = pairing_link();
+    page_pairing(&mut link, 1_000);
+    let mut request = PEER.0.to_vec();
+    request.extend_from_slice(&999_999u32.to_le_bytes());
+    feed_event(&mut link, &event(hci::event_code::USER_CONFIRMATION_REQUEST, &request), 1_020);
+    take(&mut link);
+    let deadline = link.next_deadline().expect("the confirmation's bound");
+    link.tick(deadline);
+    let taken = take(&mut link);
+    assert_eq!(taken.commands[0].0, hci::op::USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY);
+    assert_eq!(taken.events, [Event::Down(Failure::Timeout("confirmation"))]);
+    assert_eq!(link.state(), State::Down);
+}
+
+#[test]
+fn a_bonded_link_takes_no_part_in_pairing() {
+    let mut link = link();
+    link.start(1_000).expect("a page");
+    let taken = take(&mut link);
+    assert!(taken.commands.iter().all(|(op, _)| *op != hci::op::WRITE_SIMPLE_PAIRING_MODE));
+    feed_event(&mut link, &connection_complete(0, PEER, 0x01), 1_010);
+    take(&mut link);
+    // A capability request is not this link's business: it refuses and sends nothing else.
+    feed_event(&mut link, &event(hci::event_code::IO_CAPABILITY_REQUEST, &PEER.0), 1_020);
+    let taken = take(&mut link);
+    assert_eq!(taken.commands[0].0, hci::op::USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY);
+    // And the stored key is what its link-key request is answered with.
+    feed_event(&mut link, &event(hci::event_code::LINK_KEY_REQUEST, &PEER.0), 1_030);
+    let taken = take(&mut link);
+    assert_eq!(taken.commands[0].0, hci::op::LINK_KEY_REQUEST_REPLY);
+    assert_eq!(&taken.commands[0].1[6..], &KEY);
+}
+
+#[test]
+fn a_failed_pairing_ends_the_link() {
+    let mut link = pairing_link();
+    page_pairing(&mut link, 1_000);
+    let mut complete = vec![0x04]; // page timeout
+    complete.extend_from_slice(&PEER.0);
+    feed_event(&mut link, &event(hci::event_code::SIMPLE_PAIRING_COMPLETE, &complete), 1_020);
+    let taken = take(&mut link);
+    assert_eq!(taken.events, [Event::Down(Failure::Pairing(0x04))]);
+    assert_eq!(link.state(), State::Down);
 }
