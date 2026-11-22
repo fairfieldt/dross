@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""The phone image's generated init.conf, as it comes out of phone.toml and desktop_graph.py.
+
+What matters here is not the whole graph but the few lines that make Bluetooth possible and the lines
+that must never be there: fsd's private Bluetooth root, the owner's one view of it, the discovery
+the user asks for, and a browser-only probe that keeps the disk and transmits nothing.
+"""
+import sys
+from pathlib import Path
+import unittest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import shell_image  # noqa: E402
+
+
+def bluetooth_image(board='enchilada'):
+    """A normal image with Bluetooth's owner."""
+    return shell_image.configuration(board, None, True, False, None, '', None, 30)
+
+
+def browser_probe(board='enchilada', fresh=False):
+    """A browser's probe: a timed session, with the disk preserved unless `fresh`, and no Bluetooth."""
+    return shell_image.configuration(board, 20_000, False, fresh, None, '', None, 30)
+
+
+def lines(text, prefix):
+    return [line for line in text.splitlines() if line.startswith(prefix)]
+
+
+def fields(line):
+    return line.split()
+
+
+class PrivateStore(unittest.TestCase):
+    def test_fsd_serves_a_private_bluetooth_root_beside_the_wifi_one(self):
+        [fsd] = lines(bluetooth_image(), 'service fsd ')
+        self.assertIn('%bluetooth-root=/bluetooth', fields(fsd))
+        self.assertIn('%wifi-root=/wifi', fields(fsd), 'the Wi-Fi store is unchanged')
+
+    def test_the_owner_has_one_view_of_it_and_nothing_else_does(self):
+        text = bluetooth_image()
+        self.assertEqual(len(lines(text, 'channel btstore')), 1)
+        # Exactly one rule hands out the private `bluetooth` directory, to the owner's own view.
+        rules = [f for f in text.split() if f.startswith('%rules/') and 'bluetooth:files' in f]
+        self.assertEqual(rules, ['%rules/btstore=bluetooth:files'])
+        [broker] = lines(text, 'broker ')
+        self.assertIn('@btstore=view/btstore', fields(broker))
+        # The desktop's own view (Settings' rule) routes control to the owner; it gets no store.
+        [desktop] = lines(text, 'broker @fsadmin=')
+        self.assertNotIn('@btstore', fields(desktop))
+        self.assertNotIn('bluetooth:files', fields(desktop))
+
+    def test_the_owner_is_given_the_store_handle(self):
+        [btd] = lines(bluetooth_image(), 'service btd ')
+        self.assertIn('@btstore=store', fields(btd))
+        self.assertIn('@btadmin=services', fields(btd))
+
+
+class NoProvisionedPeer(unittest.TestCase):
+    def test_no_address_or_key_is_in_the_image(self):
+        text = bluetooth_image()
+        for value in ('%headset-peer=', '%headset-bdaddr=', '%headset-link-key=', '%headset-key='):
+            self.assertNotIn(value, text, f'{value} must never be in an image')
+        # A 12- or 32-digit hex value in the Bluetooth owner's line would be one of them.
+        [btd] = lines(text, 'service btd ')
+        for field in fields(btd):
+            if '=' in field:
+                value = field.split('=', 1)[1]
+                self.assertFalse(
+                    len(value) in (12, 32) and all(c in '0123456789abcdefABCDEF' for c in value),
+                    f'the owner is given what looks like an address or a key: {field}',
+                )
+
+
+class BrowserProbeIsRadioFree(unittest.TestCase):
+    def test_a_browser_probe_that_preserves_the_disk_has_no_bluetooth(self):
+        text = browser_probe()
+        # Preserved: no format, and the boot keeps whatever is on the disk.
+        [fsd] = lines(text, 'service fsd ')
+        self.assertIn('%writable=1', fields(fsd))
+        self.assertNotIn('%bluetooth-root=/bluetooth', fields(fsd))
+        self.assertNotIn('%disk-fresh=1', text, 'this probe preserves the disk')
+        # Radio-free: no owner, no power profile, no channels or rules for it.
+        for prefix in ('service btd ', 'channel btadmin', 'channel btstore', 'channel btdone'):
+            self.assertEqual(lines(text, prefix), [], prefix)
+        for value in ('@btadmin=', '@btstore=', 'bluetooth/control', 'qcom-bt-power', 'crbtfw21', 'crnv21'):
+            self.assertNotIn(value, text, value)
+
+    def test_a_fresh_disk_probe_is_radio_free_too(self):
+        text = browser_probe(fresh=True)
+        self.assertIn('%disk-fresh=1', text, 'the fresh-disk probe formats the disk')
+        self.assertNotIn('service btd ', text)
+        self.assertNotIn('qcom-bt-power', text)
+
+    def test_the_browser_probe_still_has_its_browser_and_session(self):
+        text = browser_probe()
+        self.assertIn('oscar-launcher', text)
+        self.assertIn('%usb-session-ms=20000', text)
+
+
+if __name__ == '__main__':
+    unittest.main()

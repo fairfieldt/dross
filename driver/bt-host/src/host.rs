@@ -1109,6 +1109,16 @@ impl Host {
                 }
             }
             Event::Vendor(p) => self.events.push(HostEvent::Vendor(p.to_vec())),
+            // The classic link's events belong to `classic::Link`; an LE host counts one as
+            // unexpected rather than acting on it.
+            Event::ConnectionComplete { .. }
+            | Event::ConnectionRequest { .. }
+            | Event::IoCapabilityRequest { .. }
+            | Event::AuthenticationComplete { .. }
+            | Event::LinkKeyRequest { .. }
+            | Event::LinkKeyNotification { .. }
+            | Event::UserConfirmationRequest { .. }
+            | Event::SimplePairingComplete { .. } => self.counters.unexpected_events += 1,
             Event::LeMeta { .. } | Event::Other { .. } => self.counters.unexpected_events += 1,
         }
         Ok(())

@@ -71,16 +71,16 @@ volume, multipoint, LC3/LE Audio, the headset's own voice trigger (section 12), 
 | Area | State |
 |---|---|
 | HCI, LE scan, LE central, L2CAP, ATT, SMP, HID over GATT | Built and host-tested (`driver/bt-host`) |
-| BR/EDR connection (paging, accept, role switch, `Create_Connection`) | **None.** `bt-host` has `Inquiry` and LE connections only (`hci.rs`'s `Command`) |
-| SDP, RFCOMM | **None** for any platform (search of `driver/`, `dross/user/` for `rfcomm`, `sdp`, `service record`: no code) |
-| Classic pairing and bonding (link keys, SSP) | **None.** `smp.rs` is LE pairing |
+| BR/EDR connection (paging, accept, role switch, `Create_Connection`) | Built in `bt-host`'s `hci` and `classic` (this work) |
+| SDP, RFCOMM | Built in `bt-host`'s `sdp` and `rfcomm` (this work) |
+| Classic pairing and bonding (SSP, a bond store) | **None.** The classic link works only with the link key a caller supplies: no pairing, no bond file |
 | Shared Bluetooth service, discovery, LE pairing, LE HID | Built (`driver/bt-host`, `dross/user/bluetooth-control`, `PROTOCOL.md`) |
 | The phone's Bluetooth owner | `dross/user/phone-btd`, `dross/user/bt-owner`: start-up, receive-only discovery; Pair/Connect refused with `Denied` |
 | Headset audio (HFP, SCO, eSCO) | **None** before this work |
 | Audio DSP / AFE / ASM / ADM on this phone | Not built; speaker work (#2020) has ADSP load and one APR exchange, no capture |
 | SLIMbus driver, WCD934x codec | Not built (`audio-earpiece-headphones.md`) |
 | `audiod` | Intel HDA playback on the Mac; no capture (`dross/user/audiod/README.md`) |
-| This work | `driver/hfp` (new) and `driver/bt-host/src/sco.rs` (new), host tests only |
+| This work | `driver/hfp` (new), `bt-host`'s `sco`, `sdp`, `rfcomm` and `classic`, `bt-owner`'s `headset` session, and `btcheck` stage 6 (new); host tests, and a phone program that has not run |
 
 So the AT conversation, the codec decision and the link request are the parts that can be built and
 tested without the radio. The radio side needs three new pieces of Bluetooth before any of it runs
@@ -161,13 +161,37 @@ Anything else is answered `ERROR`: this gateway has no telephony (`AT+CHUP`, `AT
 | `pcm` | `Ring`: a block is taken whole or refused (`Full`), with no overwrite mode; `double_rate` for an 8 kHz back end |
 | `input` | `Selector`: one input at a time; the headset only while `Ag::audio()` is `Some`; a link's end ends the selection |
 
-### 6.2 `driver/bt-host/src/sco.rs` (new module)
+### 6.2 `driver/bt-host`: the classic link (`sco.rs`, `sdp.rs`, `rfcomm.rs`, `classic.rs`)
 
-`Params` (the 17-byte request and the 21-byte accept, with the HFP T2 defaults),
-`Complete`/`Changed` parsing, `AirMode`, `LinkType`, and `Complete::agrees_with(voice)` — the check
-that a transparent request did not come back as CVSD.
+| Module | What it is |
+|---|---|
+| `sco` | The eSCO request and its answer (E §7.1.26, §7.7.32), including the air-mode check |
+| `sdp` | A server with the Audio Gateway record (`0x111F`, RFCOMM channel 1, HFP 1.8, `SupportedFeatures`), answering searches and attribute requests |
+| `rfcomm` | The TS 07.10 multiplexer: frames with GSM 07.10's FCS, the start/PN/MSC/credit exchange, one data channel |
+| `classic` | The link: page the one device, reject every other (`0x0B`), prove the supplied key (`Link_Key_Request_Reply`), drop the link when authentication fails (`0x05`), run L2CAP signalling, open SDP and RFCOMM, carry the AT bytes; timers on the page, the authentication and the AT channel |
 
-### 6.3 The fail-closed rules, as tested
+### 6.3 `hfp::headset`, `bt_owner::headset` and the owner
+
+- `hfp::headset::Headset` is the order the pieces run in and the capture window's owner; its
+  `Backend` trait is what the ADSP work plugs into (section 6.4).
+- `bt_owner::headset::Session` is the phone-side control path: packets in and out, console lines, a
+  verdict, a pairing and its key, and **no way to ask for audio at all**.
+- `bt_owner::Phone` hosts one session: the user's choice of a *discovered* classic device through
+  `bluetooth/control` (`Pair`), `Confirm` for a comparison, `Forget` for the bond, `devices` and
+  `pairing`; the session is driven from the owner's poll, and a key is handed to the owner to store
+  and only counts when the owner says it reached the store. No address is configured: a discovery
+  (passive LE scan plus a BR/EDR inquiry) offers the devices, and `Pair` refuses anything it did not
+  hear.
+- `btd` (the phone owner) loads the bond from `links` in fsd's private Bluetooth store and saves or
+  drops the key through `@btstore`; the image gives it the store's view (`phone.toml`'s
+  `[features.bluetooth]`: fsd's `%bluetooth-root=/bluetooth`, `@btstore=view/btstore` with the one
+  rule `bluetooth:files`) and no device, address or key. `dross/phone/test_shell_image_graph.py`
+  holds the generated init.conf to that, and to a browser-only probe that keeps the disk and has no
+  Bluetooth at all.
+- The diagnostic `btcheck` stage 6 that took an address and a key from its init file is **removed**:
+  there is no route by which a key enters the phone except a pairing the user asked for.
+
+### 6.5 The fail-closed rules, as tested
 
 | Situation | What happens | Test |
 |---|---|---|
@@ -189,21 +213,73 @@ that a transparent request did not come back as CVSD.
 | Selection while another is held | `Busy` | `only_one_input_at_a_time` |
 | Selection ends with its link | The selection is returned to the caller; no fallback | `a_headset_selection_ends_with_its_link_and_does_not_become_the_phone_microphone` |
 | Capture falls behind | `Ring::push` refuses the block; caller ends the capture | `a_block_that_does_not_fit_is_refused_and_changes_nothing` |
+| Another device pages the phone | `Reject_Connection_Request` with `0x0B`, and the page to the selected device goes on | `only_the_selected_device_is_accepted` |
+| A link key is asked for that is not the selected device's | Negative reply, no key | `a_key_request_from_another_device_is_refused_without_a_key` |
+| Authentication fails | `Disconnect(0x05)`, `Down(Authentication)`, nothing else | `a_key_that_does_not_prove_ends_the_link` |
+| The page, the authentication or the AT channel times out | `Down(Timeout(step))` | `a_page_that_never_answers_fails_closed`, `an_at_channel_that_never_opens_fails_closed` |
+| A PSM or a signalling command this end does not serve | `Connection_Response` with bad PSM, `Command_Reject`; the link stays up | `an_unknown_service_or_command_is_refused_and_the_link_stays_up` |
+| The capture backend cannot open | Nothing is claimed, the eSCO link is released | `a_backend_that_cannot_open_releases_the_link_and_claims_nothing` |
+| The capture backend cannot stop | `Ended(BackendFailed)`, not a quiet end | `a_stop_that_is_not_acknowledged_is_not_a_quiet_end` |
+| The link goes away mid-capture | Port and stream closed first, then `Ended(LinkGone)` and `Down` | `the_link_going_away_ends_the_capture_first` |
+| A pairing with no stored key | Secure simple pairing on, key request refused, I/O capability NoInputNoOutput, the controller's key out once as `Bond` | `a_pairing_the_user_asked_for_makes_a_key_and_hands_it_out_once` |
+| A comparison nobody answers | Refused at its own bound, `Down(Timeout("confirmation"))`; nothing stored | `a_comparison_nobody_answers_is_refused_and_the_link_fails_closed`, `a_confirmation_waits_for_the_user` |
+| A key from a device that is not the selected one | No bond; the link falls as unproved | `a_key_from_another_device_or_without_consent_is_refused` |
+| A key before the pairing completed, or after it failed | Kept aside at most; nothing stored, and a failed pairing drops it | `a_key_without_a_completed_pairing_is_not_a_bond` |
+| A link "authenticated" with no key of this side's and no pairing | `Disconnect(0x05)`, `Down(Unproved)` | `a_link_declared_authenticated_without_a_proof_is_dropped` |
+| Pairing a device the discovery never heard | `Denied`, counted; nothing paged | `only_a_discovered_device_may_be_paired` |
+| A bond the owner could not store | Not paired: no peer, `PairingState::Failed`, and the line says so | `a_key_that_did_not_reach_the_store_is_not_a_bond` |
+| Forget | The bond and the peer go; the store is told to drop it; no page afterwards | `forgetting_drops_the_bond_and_the_owner_stops_paging` |
+| Reconnect | A stored key answers the controller and the completion proves it; no pairing commands | `a_stored_key_proves_a_reconnect_without_pairing`, `a_bond_the_store_keeps_is_the_only_reason_to_page_at_power_on` |
+| A bonded link asked to pair | Refuses the capability request; its key answers the key request | `a_bonded_link_takes_no_part_in_pairing` |
+| Pairing fails | `Down(Pairing(status))` | `a_failed_pairing_ends_the_link` |
+| A control probe that a headset asks to listen to | No setup or accept of a synchronous connection, no synchronous data packet, ever | `the_control_path_never_asks_for_a_synchronous_link` |
+| A synchronous connection request from a peer | Refused (`0x0D`) at the connection request; no voice setting, no port, no capture | `a_connection_request_is_accepted_only_for_acl_in_the_paging_phase` |
+| An ACL frame before authentication, or for another handle | Refused unparsed; no SDP or RFCOMM answer | `acl_frames_before_authentication_or_for_another_handle_are_refused` |
+| An eSCO request with no audio path | Refused before it is made: `setup_synchronous` is false and nothing is sent | `an_es_co_link_is_never_requested_without_an_audio_path` |
+| A synchronous link the controller reports unsolicited | Released (`Disconnect`), reported as `AudioDisabled`, nothing captured | `an_unsolicited_synchronous_link_on_an_audio_path_is_released_too`, `a_platform_with_no_audio_path_neither_asks_for_voice_nor_uses_a_link_it_is_offered` |
+| A bond handed out before the link is authenticated | Nothing leaves until `Authentication_Complete` for this handle, SSP success, the key, and any confirmation | `a_pairing_hands_the_key_out_once_only_after_it_completes` |
+| A Forget whose store write failed | Not reported as removed; nothing reconnects in the run | `a_forget_the_store_did_not_do_leaves_nothing_to_reconnect` |
+| A save that fails at any step (0600, write, sync, rename, directory) | The save fails, the staged file is removed, the old key is not replaced | `every_failed_step_fails_the_save_and_leaves_no_pending_secret` |
+| A bond file that is damaged, duplicated or oversized | Refused whole (`Malformed`/`Limit`), never read in part | `a_damaged_file_is_refused_whole`, `the_number_of_links_is_bounded` |
+| A link key in a log | `links::Link`'s `Debug` prints neither the key nor the address | `a_link_key_never_appears_in_debug_output` |
 
-### 6.4 Tests run
+### 6.6 Tests run
 
 ```text
-cd driver/hfp     && cargo test          # 41 tests: 19 ag, 6 at, 7 input, 5 pcm, 4 route
-cd driver/bt-host && cargo test          # 54 + 8 (sco) + 28 + 6 + 4 tests, all existing ones unchanged
+cd driver/hfp     && cargo test          # 51 tests: 19 ag, 10 headset, 6 at, 7 input, 5 pcm, 4 route
+cd driver/bt-host && cargo test          # 162 tests, 31 of them new: 8 sco, 23 classic, 8 sdp, 9 rfcomm
+cd dross/user/bt-owner && cargo test     # 37 tests: the owner, the session, pairing, discovery and the control path
+cd dross && cargo test -p oscar-bluetooth-control   # 24 tests, 7 of them the link-key store
+cd dross/phone && python3 -m unittest test_shell_image_graph   # 7 tests: the generated init.conf
+cd dross && cargo build --manifest-path user/phone-btd/Cargo.toml --target aarch64-unknown-none
 ```
 
+All synthetic: a scripted headset, a fake controller, generated keys. No radio, no phone boot, no
+pairing with a real device.
+
 All on this host (macOS, `cargo 1.99.1`), no hardware, no phone, no headset, no microphone.
+
+### 6.7 Persistent credentials
+
+A link key is the whole secret of a bond, so it is kept in one place and handled one way:
+
+| Protection | How |
+|---|---|
+| Where it lives | `links` in fsd's private Bluetooth directory (`bluetooth`), hidden from every Files service, beside the LE `bonds`; 0600, written to a new file, synced, then renamed over |
+| Where it does not | never in the image, an init file, a command line, a broker channel, a console line or a log; the session hands a new key out once (`take_bond`) and keeps no copy, and `btd` writes it to the store and nowhere else |
+| In memory | the encode buffer is zeroed after a save, the read buffer after a load; `links::Link`'s `Debug` redacts the address and the key |
+| What a log may say | that a key was made, stored or dropped — never its bytes; `a_link_key_never_appears_in_debug_output` and the pairing test check it |
+| A damaged file | refused whole (`Malformed`), a duplicate or a zero key refused, at most four records |
+| Who may ask for a pairing | only the one selected classic peer, only through `bluetooth/control`'s Pair with Manage admission, only while no bond exists; every other device is denied and counted |
+| Unattended | none of this runs without the user's OK for the radio step; the control path never opens a microphone |
 
 ## 7. Evidence: hardware or simulated
 
 | Claim | Evidence |
 |---|---|
 | The AT sequence, feature bits, codec choice and refusals | Simulated: scripted HF peers in `driver/hfp/tests/ag.rs` |
+| The classic link, SDP, RFCOMM and the capture window | Simulated: a scripted headset in `bt-host/tests/classic.rs` and `hfp/tests/headset.rs` |
+| The phone program that drives it (btcheck stage 6) | Built for `aarch64-unknown-none`; **not run** |
 | The 17- and 21-byte HCI requests, the events, the air-mode check | Simulated, against field layouts from Linux's `hci.h` |
 | The board route (SLIMbus 2, `btfmslim_slave`, `SLIM_7_TX`, 8/16 kHz) | Read in the phone's stock DTB and mixer paths; **not run** |
 | The AFE port number `0x400F` | Derived from the verified `SLIMBUS_0_TX` `0x4001`; not read from this firmware |
@@ -220,27 +296,34 @@ All on this host (macOS, `cargo 1.99.1`), no hardware, no phone, no headset, no 
   attempt fails; the next attempt may negotiate again.
 - **The audio bound is the capture bound**: `Config::audio_max_ms` defaults to 2000 ms, the window
   the microphones plan allows in one boot.
+
+- **The phone program that runs it is `btcheck` stage 6, not the long-lived `btd`.** btd exists to
+  serve `bluetooth/control`; with no capture backend there is nothing for a long-lived owner to
+  serve on this path, only to refuse, and a bounded stage with a PASS line is what a first run needs.
+  `bt_owner::headset::Session` is the same code btd will host once the ADSP capture exists.
 - **CVSD is not called a fallback.** A headset without codec negotiation gets CVSD because HFP
   makes it mandatory; `Ag::codecs_negotiated()` and the `+BCS: 1` that precedes the link say so.
 
 ## 9. What remains before a real headset test
 
-In the order they are needed. None of these exists in the tree.
-
 | # | Piece | What it is | Size |
 |---|---|---|---|
-| 1 | BR/EDR link | HCI `Create_Connection`/`Accept_Connection_Request`, role and link policy, supervision timeout; a bond (link key) for an already paired device, or SSP for the first pairing | Moderate; `bt-host`'s HCI layer is the place |
-| 2 | SDP server | Answer the headset's Service Discovery queries with the Audio Gateway record (service class `0x1112`, RFCOMM protocol descriptor, server channel, profile version and supported features) | Moderate; a small attribute server, needed before an Apple headset will open the audio channel |
-| 3 | RFCOMM server | The TS 07.10 multiplexer on L2CAP PSM 3: parameter negotiation, DLCI 0 control channel, one data channel; hand its bytes to `hfp::ag::Ag` | Moderate |
-| 4 | Classic pairing UI | Settings' Pair page currently pairs LE only; a headset pairs over BR/EDR with SSP (numeric comparison or just works) | Small once 1 exists |
-| 5 | SLIMbus driver | Controller 2's physical and BAM windows, the `btfmslim_slave` codec's channels, the ADSP's `bt_sco_rx` port; the earpiece plan owns the same bus for the WCD934x | Large; shared with the earpiece plan |
-| 6 | AFE SLIMbus port | `SLIMBUS_7_TX` configure at 8 or 16 kHz, start and stop, with the parameter layouts from the techpack's `q6afe.h` | Moderate |
-| 7 | ASM/ADM capture | The read stream and the live-record matrix, the same work `microphones.md` needs for the handset microphone | Large; shared with the microphones plan |
-| 8 | Input service and indicator | The capture lease and `Microphone on` indicator, with the headset as one named input | Small, once the parent task's handset capture exists |
+| 1 | ~~BR/EDR link, SDP, RFCOMM~~ | Built in `bt-host` and tested against a scripted headset | done |
+| 2 | ~~Pairing and a bond file~~ | Built: secure simple pairing with the user's Pair from `bluetooth/control`, `links` in fsd's private Bluetooth store, Forget drops it | done |
+| 3 | ~~The image's lines~~ | Built: `phone.toml`'s `[features.bluetooth]` adds fsd's `%bluetooth-root`, the owner's one view of it, and `@btstore` on the owner's line — no address, no key | done |
+| 4 | SLIMbus driver | Controller 2's windows, the `btfmslim_slave` codec's channels, the ADSP's `bt_sco_rx`; the earpiece plan owns the same bus for the WCD934x | Large; shared |
+| 5 | AFE SLIMbus port | `SLIMBUS_7_TX` configure at 8 or 16 kHz, start and stop, with the parameter layouts from the techpack's `q6afe.h` | Moderate |
+| 6 | ASM/ADM capture | The read stream and the live-record matrix, the same work `microphones.md` needs for the handset microphone | Large; shared |
+| 7 | The input service | The capture lease and `Microphone on` indicator, with the headset as one named input | Small, once the parent task's handset capture exists |
 
-A live test therefore needs 1-4 for Bluetooth and 5-7 for audio. Nothing about the host code
-above has to change for them: `Ag` takes bytes from whatever RFCOMM server exists, and
-`route::plan` names the AFE port that the AFE work must configure.
+Steps 1-3 are this work's; 4-7 are the microphones plan's. Nothing in the host code changes for
+them: the `Backend` trait is where the DSP capture plugs in, and `route::plan` names the port.
+
+**What is still needed before an attended pairing test:** a built image (nothing here has been
+built or booted), and the user's agreement to *that* step — a discovery, a pairing and a page, which
+transmit, even though no microphone opens. The plan's rule is the user's OK for the step, not for
+the work. Then: Bluetooth on, Discover, choose the AirPods, Pair (their case's button puts them in
+pairing mode), the key stored, `headset link authenticated` and `AT channel open` on the console.
 
 ## 10. Work plan
 
@@ -250,20 +333,27 @@ captured.
 
 ### Stage A: host code and the route design. Done. 0 boots.
 
-`driver/hfp` and `bt-host`'s `sco`, with the tests in section 6.4, and this plan's route evidence
-read from the stock configuration. It touches no radio and no microphone.
+`driver/hfp`, `bt-host`'s `sco`, `sdp`, `rfcomm` and `classic`, and `bt-owner`'s headset session,
+with the tests in 6.6, plus this plan's route evidence read from the stock configuration. No radio
+and no microphone.
 
-Exit: `cargo test` green in both crates, and the fail-closed table of section 6.3 complete.
+Exit: `cargo test` green in the three crates, and the fail-closed table of 6.5 complete.
 
-### Stage B: the classic link. Gated: the user's own headset only. 1 attended boot.
+### Stage B: the classic link and the AT channel on the phone. Gated: the user's own headset only.
+### 1 attended session. Built, not run.
 
-BR/EDR connect and accept, the bond, an SDP server answering for the Audio Gateway record, an
-RFCOMM server on PSM 3 whose bytes go to `hfp::ag::Ag`. Nothing opens audio: the service-level
-connection settles at `Ready`, and the console prints the headset's features and codec list — the
-first real evidence about AirPods Pro 3, since HFP's own exchange is what reports them.
+The owner (`btd`) hosts the session (section 6.3): a discovery the user asks for offers the classic
+devices nearby, the user picks the AirPods and Pairs, and the controller's key goes to the private
+store. A later power-on pages that device with the stored key, authenticates, answers SDP, opens
+RFCOMM and the service-level connection, and prints the headset's features and codec list. The
+control path never asks for audio (section 6.5), so no microphone is opened even momentarily.
 
-Exit: the console prints both ends' feature masks and the headset's codec list; the AG's state is
-`Ready` and `audio()` is `None`.
+What this boot settles: whether the phone can page and authenticate the headset at all, which
+service channel it opens, whether it runs HFP codec negotiation, which codecs it offers, its HFP
+version, and whether it ever sends `AT+BVRA` by itself. None of that has been seen yet.
+
+Exit: `headset link authenticated` and `AT channel open`, with the feature and codec lines on
+camera, and no audio packet in the log.
 
 ### Stage C: the capture path without a headset call. Gated. 1 boot.
 
@@ -334,9 +424,14 @@ numbers; no audio leaves the phone.
 - 3GPP TS 27.007: §4-§5 (AT command syntax, result codes), §8 (`+CIND`, `+CMER`).
 - Bluetooth Core Specification, Vol 4 Part E: §5.4.1 (command packets), §7.1.26, §7.1.27
   (synchronous connection setup and accept), §7.3.26 (voice setting), §7.7.32, §7.7.33.
-- Linux `include/net/bluetooth/hci.h` (`setup_sync_conn_cp`, `accept_sync_conn_req_cp`,
-  `evt_sync_conn_complete`, `evt_sync_conn_changed`) for the field layouts, and BlueZ
-  `lib/bluetooth/bluetooth.h` for `BT_VOICE_CVSD_16BIT` / `BT_VOICE_TRANSPARENT_16BIT`.
+- Linux `include/net/bluetooth/hci.h` (`hci_cp_create_conn`, `hci_cp_accept_conn_req`,
+  `hci_ev_conn_complete`, `hci_ev_auth_complete`, `hci_ev_link_key_req`, `setup_sync_conn_cp`,
+  `evt_sync_conn_complete`, `evt_sync_conn_changed`), `include/net/bluetooth/l2cap.h` (signalling
+  codes, results and configuration options), `include/net/bluetooth/rfcomm.h` and
+  `net/bluetooth/rfcomm/core.c` (frame types, the FCS table, the PN/MSC/credit rules), for the
+  field layouts and the bit-level behaviour; BlueZ `lib/bluetooth/bluetooth.h` for
+  `BT_VOICE_CVSD_16BIT` / `BT_VOICE_TRANSPARENT_16BIT` and `lib/bluetooth/sdp.h` for the SDP
+  identifiers and the Audio Gateway service class (`0x111F`).
 - This phone's stock configuration, kept in `results/oneplus-6/port-20261111/`:
   `wifi/rfsa-inputs/stock-input.dtb` (`slim@17240000`, `wcn3990`, `btfmslim_slave`,
   `bt_sco_rx`/`bt_sco_tx`) and

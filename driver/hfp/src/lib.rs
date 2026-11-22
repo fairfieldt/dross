@@ -28,6 +28,7 @@ extern crate alloc;
 pub mod ag;
 pub mod at;
 pub mod features;
+pub mod headset;
 pub mod input;
 pub mod pcm;
 pub mod route;
@@ -45,7 +46,20 @@ pub enum Error {
 
 pub type Result<T> = core::result::Result<T, Error>;
 
+/// The link's errors are this crate's: the ones that mean something to a caller keep their name,
+/// and a packet that did not match its layout is malformed.
+impl From<bt_host::Error> for Error {
+    fn from(e: bt_host::Error) -> Self {
+        match e {
+            bt_host::Error::InvalidParameter => Error::InvalidParameter,
+            bt_host::Error::InvalidState | bt_host::Error::NotConnected | bt_host::Error::Busy => Error::InvalidState,
+            bt_host::Error::Malformed => Error::Malformed,
+        }
+    }
+}
+
 pub use ag::{Ag, Asked, Audio, Config, Fault, Out, Release, State};
+pub use headset::{Backend, Headset};
 pub use features::{Codec, Codecs};
 pub use input::{Refusal as InputRefusal, Selection, Selector, Source};
 

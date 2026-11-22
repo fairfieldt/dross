@@ -214,6 +214,10 @@ where
     found: Option<Found>,
     /// The controller's version and buffers were printed (once, at the first power-on).
     described: bool,
+    /// The bond the store holds, if any: the address the user chose and its key. Handed to the
+    /// backend when the controller comes up; a key never leaves the store except into the backend,
+    /// and the backend hands a new one back through `classic_bond`.
+    headset: Option<([u8; 6], [u8; 16])>,
 }
 
 impl<P, R> Radio<P, R>
@@ -224,6 +228,19 @@ where
 {
     /// Bluetooth off, nothing taken yet. `random` fills a buffer from the kernel's entropy and
     /// says whether it could.
+    /// The bond the store holds, if any: the device the user chose in an earlier session. A device
+    /// the user discovers and pairs now is chosen through the service, not here.
+    pub fn set_bond(&mut self, bond: Option<([u8; 6], [u8; 16])>) {
+        self.headset = bond;
+    }
+
+    /// What a client's discovery runs. The phone's owner passes [`crate::user_discovery`]: a passive
+    /// LE scan and a BR/EDR inquiry, so a classic headset can be offered to the user. The default is
+    /// LE only, which is what the acceptance checks use.
+    pub fn set_discovery(&mut self, discovery: DiscoveryConfig) {
+        self.discovery = discovery;
+    }
+
     pub fn new(files: Files, random: R) -> Self {
         Self {
             chip: Chip::Unpowered,
@@ -237,6 +254,7 @@ where
             scan_since: None,
             found: None,
             described: false,
+            headset: None,
         }
     }
 
@@ -413,7 +431,9 @@ where
                     let mut link = startup.into_link();
                     drop(nvm);
                     let deadline = link.port().now_ms() + HOST_MS;
-                    let phone = Phone::with_discovery(PhoneLink::new(Some(link), self.random.clone()), self.discovery);
+                    let mut phone =
+                        Phone::with_discovery(PhoneLink::new(Some(link), self.random.clone()), self.discovery);
+                    phone.set_bond(self.headset);
                     return Chip::Up { phone, begin, ready: false, deadline, closing: None };
                 }
                 Err(e) => {
@@ -514,7 +534,8 @@ where
                         classic: devices.len() as u32 - le,
                     };
                     self.stats.scans += 1;
-                    if let Some(step) = judge(summary, f, |t| env.line(t)) {
+                    // The owner's discovery may ask the air for classic devices, when the user did.
+                    if let Some(step) = judge(summary, f, self.discovery.inquiry_length > 0, |t| env.line(t)) {
                         self.fail(step);
                     }
                     if !random_address {

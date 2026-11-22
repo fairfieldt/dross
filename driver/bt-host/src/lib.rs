@@ -20,13 +20,16 @@ extern crate alloc;
 
 pub mod addr;
 pub mod att;
+pub mod classic;
 pub mod crypto;
 pub mod discovery;
 pub mod hci;
 pub mod hid;
 pub mod host;
 pub mod l2cap;
+pub mod rfcomm;
 pub mod sco;
+pub mod sdp;
 mod scan;
 pub mod smp;
 mod siphash;

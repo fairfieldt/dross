@@ -77,10 +77,15 @@ end = ["{end}"]
 
 # Bluetooth's owner (user/phone-btd): off until something asks for power. An init service, like the key worker.
 [features.bluetooth]
-channels = ["channel btadmin", "channel btdone"]
-broker = "@btadmin=admin/bluetooth"
+channels = ["channel btadmin", "channel btdone", "channel btstore"]
+# fsd's private Bluetooth root, only in an image that carries the owner: nothing else on the phone
+# reads it, and an image without Bluetooth has neither the store nor the service.
+fsd = "%bluetooth-root=/bluetooth"
+# The owner's own view of fsd's private Bluetooth store (`%bluetooth-root`, [base] fsd), and no other: the link keys
+# of the headset this phone pairs with live there, and nothing else on the phone can read them.
+broker = "@btadmin=admin/bluetooth @btstore=view/btstore %rules/btstore=bluetooth:files"
 rules = "bluetooth/control:bluetooth"
-drivers = ["service btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes={bt_patch_bytes} %bt-nvm-bytes={bt_nvm_bytes} %session-ms={session_ms}"]
+drivers = ["service btd @btadmin=services @btdone=done @btstore=store @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes={bt_patch_bytes} %bt-nvm-bytes={bt_nvm_bytes} %session-ms={session_ms}"]
 
 # Wi-Fi: qcom-wland brings WLAN to mission mode over WLFW, a client of modemd's QRTR endpoint (`wlanqrtr`; modemd now
 # starts the modem at boot), with WLAN's rails and MSA assignment on its kernel resource and the image's board data;

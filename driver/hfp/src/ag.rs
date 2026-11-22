@@ -89,6 +89,9 @@ pub enum Refusal {
     ScoFailed(u8),
     /// The link came up with a different air coding than was negotiated.
     WrongAirMode,
+    /// This platform has no audio path: the microphone cannot be asked for, and a synchronous
+    /// link offered anyway is refused rather than used.
+    AudioDisabled,
 }
 
 /// Why a live link ended.
@@ -256,6 +259,11 @@ impl Ag {
 
     pub fn hf_features(&self) -> u16 {
         self.hf_features
+    }
+
+    /// The codecs the headset listed in `AT+BAC`, which is empty when it negotiated none.
+    pub fn offered_codecs(&self) -> Codecs {
+        self.hf_codecs
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
@@ -485,6 +493,24 @@ impl Ag {
         }
         self.state = State::Down;
         self.deadline = None;
+    }
+
+    /// The controller did not answer, or the request could not be made: the audio attempt ends
+    /// with this status and nothing is live.
+    pub fn sco_failed(&mut self, status: u8) {
+        if self.state == State::ScoPending {
+            self.state = State::Ready;
+            self.codec = None;
+            self.deadline = None;
+            self.cancelled = false;
+            self.out.push(Out::Refused(Refusal::ScoFailed(status)));
+        }
+    }
+
+    /// Whether this gateway has asked the controller for a synchronous connection and is waiting
+    /// for the answer. Anything else the controller reports about one is unsolicited.
+    pub fn sco_pending(&self) -> bool {
+        self.state == State::ScoPending
     }
 
     /// The controller answered a request for a synchronous connection.

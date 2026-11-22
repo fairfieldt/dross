@@ -33,11 +33,22 @@
 //! channel btadmin
 //! channel btdone
 //! channel btui
-//! broker @btadmin=admin/bluetooth @btui=view/bluetooth %rules/bluetooth=bluetooth/control:bluetooth
-//! native btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes=217676 %bt-nvm-bytes=4619 %session-ms=SESSION_MS
+//! channel btstore
+//! broker @btadmin=admin/bluetooth @btui=view/bluetooth @btstore=view/bluetooth-store %rules/bluetooth=bluetooth/control:bluetooth %rules/store=bluetooth:files
+//! native btd @btadmin=services @btdone=done @btstore=store @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes=217676 %bt-nvm-bytes=4619 %session-ms=SESSION_MS
 //! ...
 //! wait btdone 5000
 //! ```
+//!
+//! The headset (plan `bluetooth-headset-mic.md`): the device is the user's choice, never a
+//! configured address. A client (Settings) discovers — this owner's discovery runs a passive LE
+//! scan and a BR/EDR inquiry, so the classic devices nearby are offered — and pairs the one the
+//! user picks, through `bluetooth/control`'s Pair with a classic DeviceId. The pairing is secure
+//! simple pairing the user asked for; Confirm answers a comparison and Forget drops the bond. The
+//! controller's link key goes to `@btstore`, fsd's private Bluetooth store (`bluetooth:files`), and
+//! nowhere else: it is never printed, in an image, a command line or an init file, and no other
+//! view on this phone can read it. With no bond the owner pages nobody; with one, it pages that
+//! device at power-on. Discovery, pairing and connection happen only when a client asks.
 //!
 //! A client (a Settings panel) gets `@btui=view` (its broker view) and connects to
 //! `bluetooth/control` with `oscar_bluetooth_control::client`.
@@ -62,6 +73,7 @@ use dross_rt::{
     sys,
 };
 use oscar_bluetooth_control::{
+    links,
     server::Server,
     service::{Backend, Controller},
 };
@@ -140,14 +152,35 @@ fn run(boot: &Bootstrap, started: u64, session_ms: u64) -> (i32, bool) {
             return code(1);
         }
     };
-    let mut platform = Phone { authority, lease: None, server, at_ready: None };
+    let store = boot.handle("store");
+    // SAFETY: the bootstrap's handle, used only by this store.
+    let store = store.map(|v| links::Files::new(Some(unsafe { OwnedHandle::from_raw(v) }), supervised.start() > 1));
+    let mut platform = Phone { authority, lease: None, server, at_ready: None, store };
     if session_ms > SESSION_MAX_MS {
         println!("serving bluetooth/control; Bluetooth off");
     } else {
         println!("serving bluetooth/control for {} s; Bluetooth off", session_ms / 1000);
     }
     let end_us = started / 1000 + session_ms * 1000;
-    let mut service = Service::new(Radio::new(Files { patch, nvm }, entropy), end_us);
+    // The device the user paired in an earlier session, from the private store: its address and
+    // key. No address comes from the image or a command line, and with no bond the owner pages
+    // nothing until the user chooses a device it has discovered.
+    let bond = match headset_bond(boot) {
+        Ok(bond) => bond,
+        Err(e) => {
+            println!("link-key store refused: {e}");
+            None
+        }
+    };
+    let mut radio = Radio::new(Files { patch, nvm }, entropy);
+    // A discovery through the service offers the classic devices nearby, a headset among them; the
+    // user picks one out of it. It pages the air, so it happens only when a client asks for it.
+    radio.set_discovery(bt_owner::user_discovery());
+    if let Some((_, _)) = bond {
+        println!("headset: one paired device in the store");
+    }
+    radio.set_bond(bond);
+    let mut service = Service::new(radio, end_us);
     let mut stopped = false;
     while !service.step(&mut platform) {
         if !stopped && supervised.stop_requested() {
@@ -170,6 +203,23 @@ fn run(boot: &Bootstrap, started: u64, session_ms: u64) -> (i32, bool) {
     (if verdict.passed() { 0 } else { 1 }, stopped)
 }
 
+/// The bond in fsd's private Bluetooth store (`@store`, a view whose rule is `bluetooth:files`):
+/// the one device the user paired, by its address and key. Nothing about it comes from the image, a
+/// command line or an init file, and more than one record is refused rather than guessed at.
+fn headset_bond(boot: &Bootstrap) -> Result<Option<([u8; 6], [u8; 16])>, &'static str> {
+    let Some(view) = boot.handle("store") else {
+        return Ok(None);
+    };
+    // SAFETY: the bootstrap's handle, used only by this store.
+    let mut store = links::Files::new(Some(unsafe { OwnedHandle::from_raw(view) }), false);
+    let links = store.load().map_err(|_| "the link-key store could not be read")?;
+    match links.len() {
+        0 => Ok(None),
+        1 => Ok(Some((links[0].address.0, links[0].key))),
+        _ => Err("more than one link key stored: this owner pairs with one device"),
+    }
+}
+
 /// The owner's platform on the phone: the hardware, the console, the UART's counters, the
 /// broker's clients.
 struct Phone {
@@ -179,6 +229,8 @@ struct Phone {
     server: Server,
     /// The UART's counters at HCI ready.
     at_ready: Option<u64>,
+    /// The private store, when the image gave this owner one.
+    store: Option<links::Files>,
 }
 
 impl Platform<Uart> for Phone {
@@ -253,6 +305,43 @@ impl Platform<Uart> for Phone {
     }
     fn serve<B: Backend>(&mut self, controller: &mut Controller<B>) -> usize {
         self.server.poll(controller);
+        // The headset session: packets in and out, its console lines, and a key the controller made
+        // during a pairing, which goes to the store and nowhere else.
+        let now = now_ms();
+        let backend = controller.backend();
+        backend.classic_poll(now);
+        for line in backend.classic_lines() {
+            println!("{line}");
+        }
+        if let Some((address, key, key_type)) = backend.take_classic_bond() {
+            let link = links::Link { address: bt_host::addr::Address(address), key, key_type };
+            let stored = match self.store.as_mut() {
+                Some(store) => store.save(&[link]).is_ok(),
+                // No store: the key is not kept, and the pairing is not usable again.
+                None => false,
+            };
+            // The backend hears the answer: a key that did not reach the store is not a bond.
+            backend.classic_bond_stored(stored);
+            if stored {
+                println!("headset: the link key is stored");
+            } else {
+                println!("headset: the link key could not be stored; nothing is paired");
+            }
+        }
+        if backend.take_classic_forget() {
+            // A forget is only done when the store says so: a removal that failed leaves the key
+            // where it was, and the owner hears that so nothing reconnects from stale storage.
+            let removed = match self.store.as_mut() {
+                Some(store) => store.save(&[]).is_ok(),
+                None => false,
+            };
+            backend.classic_bond_dropped(removed);
+            if removed {
+                println!("headset: the stored link key is gone");
+            } else {
+                println!("headset: the stored link key could NOT be removed; nothing reconnects until it is");
+            }
+        }
         self.server.clients()
     }
     fn idle(&mut self, _: Option<&mut Uart>, busy: bool) {
