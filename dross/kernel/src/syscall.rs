@@ -2140,6 +2140,18 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch="aarch64"))]
             {Err(Error::NotSupported)}
         },
+        sys::IPA_MEMORY => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                if a[1..].iter().any(|&n| n != 0) {
+                    return Err(Error::InvalidArgs);
+                }
+                let domain = get_obj!(p.handles.lock(), a[0] as u32, Domain, rights::MAP)?;
+                crate::board::qcom_ipa_mem::map_identity(&domain, &p)
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {Err(Error::NotSupported)}
+        },
         sys::DEVICE_TRANSLATION_INVALIDATE => device_translation_invalidate(&p, a, crate::platform::device_translation_invalidate),
         sys::DEVICE_TIMESTAMP => device_timestamp(&p, a, crate::platform::device_timestamp),
         sys::AUDIO_CUTOFF => audio_cutoff(&p,a),

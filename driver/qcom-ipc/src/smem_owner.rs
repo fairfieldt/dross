@@ -232,8 +232,10 @@ impl<M: LockedMemory, G> LockedPartition<M, G> {
         }
         Ok((data, valid))
     }
-    /// Read-only lookup of the only two peer payloads this fixed session uses.
-    /// This never allocates or grants WRITE; the kernel still scopes/pins views.
+    /// Read-only lookup of the fixed payloads this session may see: the two peer items (435, 480) and the IPA's
+    /// v3.5.1 shared-memory item 497, which Linux `ipa_smem_init` maps identity through the IPA's SMMU and which
+    /// the modem fills itself. This never allocates or grants WRITE; the kernel still scopes/pins views. Item 497
+    /// is 8192 bytes and must be uncached, as Linux requires of the region the modem writes.
     pub fn find_remote(&mut self, id: u16) -> Result<Option<Item>> {
         if self.state != State::Healthy {
             return Err(Error::Uncertain);
@@ -241,6 +243,7 @@ impl<M: LockedMemory, G> LockedPartition<M, G> {
         let expected = match (self.epoch.purpose, id) {
             (Purpose::MssPreparation | Purpose::ReadOnly, 435) => 340,
             (Purpose::AuthenticatedGlink | Purpose::ReadOnly, 480) => 16384,
+            (Purpose::ReadOnly, 497) => 0x2000,
             _ => return Err(Error::Correlation),
         };
         let (data, valid) = self.capture()?;

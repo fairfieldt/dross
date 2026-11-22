@@ -21,12 +21,9 @@
 //! * Registers and interrupts: three `Kind::Physical` windows (`ipa-reg` 0x1e40000+0x7000, `ipa-shared`
 //!   0x1e47000+0x2000, `gsi` 0x1e04000+0x2c000) and one `Kind::Irq` resource per SPI (311 edge-rising, 432
 //!   level-high). Both are mapped or bound only by the service, and the power profile is its lease.
-//! * IMEM: the IPA reaches a 8 KiB window of on-SoC IMEM through the Apps SMMU with the AP's credentials, at its
-//!   own physical address (the stock tree's `ipa_smmu_ap` `qcom,additional-mapping = <0x146bd000 0x146bd000
-//!   0x2000>`; Linux `ipa_mem.c` `ipa_imem_init` maps `phys -> phys` for the same reason). The service gets a
-//!   read/write device view of that window and its device address, and maps it identity in its own domain. The
-//!   SMEM item the modem's tables live in (item 497, 8 KiB) is not handed out yet: it is a RAM allocation, and a
-//!   physical address of RAM is not something this kernel gives to a driver (see the module's gap note).
+//! * Identity regions: the two the v3.5.1 memory contract needs (IMEM 0x146bd000+0x2000 and SMEM item 497) are
+//!   mapped identity in the IPA domain by `qcom_ipa_mem` (IPA_MEMORY = 165), not handed to the service as
+//!   writable views: the hardware addresses them, and a physical address is not a capability to pass around.
 //! * Firmware: one `Kind::IpaFirmware` authority (base 1, size 1) lets its holder — the process holding the IPA
 //!   lease — present the pinned image once. The kernel checks the bytes against the pin, stages the segments into
 //!   `ipa_fw_mem` and issues InitImage, MemSetup and AuthAndReset with the fixed PAS15 descriptors. After a
@@ -215,20 +212,13 @@ pub(super) fn register() -> Result<u64, Error> {
     crate::iommu::register_ipa(STREAMS[0])
 }
 
-/// IPA's IMEM window and its device address, which are the same: the stock tree's `ipa_smmu_ap`
-/// `qcom,additional-mapping` maps 0x146bd000 at 0x146bd000 for 0x2000 bytes, and Linux `ipa_imem_init` maps
-/// `phys` at `phys` through the IPA's domain for exactly this reason (the modem reads the same memory directly).
-const IMEM: (u64, u64) = (0x146b_d000, 0x2000);
-
-/// The register/IRQ/firmware/IMEM grants, for `qcom::resources`. Each is exact and carries no orientation beyond
-/// its kind. The SMP2P `ipa` entry (the modem link owner's) and the SMEM item 497 (a RAM allocation, still a gap)
-/// are not here.
+/// The register/IRQ/firmware grants, for `qcom::resources`. Each is exact and carries no orientation beyond its
+/// kind. The SMP2P `ipa` entry belongs to the modem link owner, and the identity regions are mapped by
+/// `qcom_ipa_mem` rather than granted.
 pub(super) struct Grants {
     pub windows: [(u64, u64); 3],
     pub irqs: [(u32, bool); 2],
     pub dma: u64,
-    /// `(base, size)`, mapped identity by the service: its device address equals its base.
-    pub imem: (u64, u64),
 }
 
 pub(super) fn grants() -> Result<Grants, Error> {
@@ -237,7 +227,6 @@ pub(super) fn grants() -> Result<Grants, Error> {
         windows: WINDOWS.map(|(_, base, size)| (base, size)),
         irqs: IRQS,
         dma,
-        imem: IMEM,
     })
 }
 
@@ -413,11 +402,6 @@ pub(crate) fn authenticate(authority: &Resource, image: Arc<Memory>, process: &A
         core::mem::forget(session);
     }
     result
-}
-
-/// Whether the pinned image was authenticated this boot (the IPA service's "may I touch registers" gate).
-pub(crate) fn authenticated() -> bool {
-    SLOT.load(Ordering::Acquire) == AUTHENTICATED
 }
 
 #[cfg(test)]
