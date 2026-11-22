@@ -367,6 +367,22 @@ mod native {
         true
     }
 
+    /// Report a refusal and leave with a nonzero status.
+    ///
+    /// Init restarts a service that exits, and every refusal here is boot-invariant (a wrong grant, a refused
+    /// firmware, an unsatisfied identity contract, hardware that is not what the driver expects), so a restart
+    /// would print the same paragraph again. The first run of a boot says what happened; later runs say only that
+    /// the same step refused, which keeps a filmed test boot readable.
+    fn refuse(service: &Service, detail: core::fmt::Arguments<'_>) -> i32 {
+        match service.start() {
+            0 | 1 => println!("{detail}"),
+            run => println!(
+                "qcom-ipad: run {run}: refused before setup; the first run's line says where"
+            ),
+        }
+        1
+    }
+
     pub fn run(handle: dross_rt::Handle) -> i32 {
         let Ok(boot) = Bootstrap::read(handle) else {
             println!("qcom-ipad: no bootstrap");
@@ -374,21 +390,27 @@ mod native {
         };
         let service = Service::from(&boot);
         let Some(g) = grants(&boot) else {
-            println!("qcom-ipad: missing IPA grants or values; not starting");
-            return 1;
+            return refuse(
+                &service,
+                format_args!("qcom-ipad: missing IPA grants or values; not starting"),
+            );
         };
         // The lease is held for the life of the run: every later step depends on it.
         let Ok(_power) = sys::platform_power_acquire(g.power) else {
-            println!("qcom-ipad: IPA power profile refused");
-            return 1;
+            return refuse(
+                &service,
+                format_args!("qcom-ipad: IPA power profile refused"),
+            );
         };
         // One PAS15 load of the pinned image; everything below reads registers, so refuse to go on without it.
         if let Err(error) = sys::raw(
             n::IPA_FIRMWARE,
             [g.firmware.0 as u64, g.image.0 as u64, 0, 0, 0, 0],
         ) {
-            println!("qcom-ipad: ipa_fws not loaded: {error:?}; not touching the IPA");
-            return 1;
+            return refuse(
+                &service,
+                format_args!("qcom-ipad: ipa_fws not loaded: {error:?}; not touching the IPA"),
+            );
         }
         // The domain first: it is what IPA_MEMORY maps the hardware's identity regions into, and it needs the lease
         // just acquired. Without those regions the IPA cannot reach the modem's own tables in SMEM item 497, so a
@@ -396,19 +418,23 @@ mod native {
         let mut space = match DmaSpace::platform(g.dma, g.dma_group, g.dma_granule) {
             Ok(space) => space,
             Err(error) => {
-                println!(
-                    "qcom-ipad: DMA domain for stream 0x{:x} refused: {error:?}",
-                    g.dma_group
+                return refuse(
+                    &service,
+                    format_args!(
+                        "qcom-ipad: DMA domain for stream 0x{:x} refused: {error:?}",
+                        g.dma_group
+                    ),
                 );
-                return 1;
             }
         };
         if g.dma_group != DMA_STREAM {
-            println!(
-                "qcom-ipad: DMA stream 0x{:x} is not the AP endpoints' 0x{DMA_STREAM:x}",
-                g.dma_group
+            return refuse(
+                &service,
+                format_args!(
+                    "qcom-ipad: DMA stream 0x{:x} is not the AP endpoints' 0x{DMA_STREAM:x}",
+                    g.dma_group
+                ),
             );
-            return 1;
         }
         // IMEM always, SMEM item 497 when this boot has it: identity in this domain, once per boot. The word is
         // IMEM | SMEM << 32; neither is scripted here, but a refusal is sticky for the boot and leaves nothing
@@ -420,10 +446,12 @@ mod native {
                 (map >> 32) as u32
             ),
             Err(error) => {
-                println!(
-                    "qcom-ipad: IPA_MEMORY refused: {error:?}; the IPA cannot reach its identity regions"
+                return refuse(
+                    &service,
+                    format_args!(
+                        "qcom-ipad: IPA_MEMORY refused: {error:?}; the IPA cannot reach its identity regions"
+                    ),
                 );
-                return 1;
             }
         }
         let (Ok(ipa), Ok(gsi), Ok(shared)) = (
@@ -431,24 +459,29 @@ mod native {
             map_window(g.gsi, g.gsi_base, g.gsi_size),
             map_window(g.shared, g.shared_base, g.shared_size),
         ) else {
-            println!("qcom-ipad: register windows not mapped");
-            return 1;
+            return refuse(
+                &service,
+                format_args!("qcom-ipad: register windows not mapped"),
+            );
         };
         let Ok(irqs) = Irqs::new((g.irq311, g.irq311_source), (g.irq432, g.irq432_source)) else {
-            println!("qcom-ipad: IPA interrupts not bound");
-            return 1;
+            return refuse(
+                &service,
+                format_args!("qcom-ipad: IPA interrupts not bound"),
+            );
         };
         let buffer = match space.alloc_noncached(ARENA_BYTES) {
             Ok(buffer) => buffer,
             Err(error) => {
-                println!("qcom-ipad: no DMA arena: {error:?}");
-                return 1;
+                return refuse(&service, format_args!("qcom-ipad: no DMA arena: {error:?}"));
             }
         };
         let DmaBuffer { iova, ptr, len, .. } = buffer;
         if len < ARENA_MIN {
-            println!("qcom-ipad: DMA arena {len} bytes is under the driver's {ARENA_MIN}");
-            return 1;
+            return refuse(
+                &service,
+                format_args!("qcom-ipad: DMA arena {len} bytes is under the driver's {ARENA_MIN}"),
+            );
         }
         // SAFETY: this mapping belongs to this process for the life of the run, `space` keeps it alive, nothing else
         // holds a view of it, and the driver only reaches it through the offsets it allocated.
@@ -457,15 +490,18 @@ mod native {
         let arena = match Arena::new(iova, bytes) {
             Ok(arena) => arena,
             Err(error) => {
-                println!("qcom-ipad: DMA arena at 0x{iova:x} cannot hold GSI rings: {error:?}");
-                return 1;
+                return refuse(
+                    &service,
+                    format_args!(
+                        "qcom-ipad: DMA arena at 0x{iova:x} cannot hold GSI rings: {error:?}"
+                    ),
+                );
             }
         };
         let mut driver = match Driver::new(Regs(ipa), Regs(gsi), Local(shared), Wait, arena) {
             Ok(driver) => driver,
             Err(error) => {
-                println!("qcom-ipad: driver: {error:?}");
-                return 1;
+                return refuse(&service, format_args!("qcom-ipad: driver: {error:?}"));
             }
         };
         if let Err(error) = driver.setup() {
