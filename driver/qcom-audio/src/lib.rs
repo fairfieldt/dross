@@ -21,6 +21,7 @@ pub mod speaker_bus;
 pub mod speaker_power;
 pub mod tfa9894;
 pub mod tone;
+pub mod wdsp_event;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

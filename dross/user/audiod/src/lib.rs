@@ -7,6 +7,7 @@ pub mod hdmi;
 pub mod pcm;
 pub mod protection;
 pub mod capture;
+pub mod wake;
 #[cfg(any(feature = "client", feature = "native", test))]
 pub mod playback;
 /// A playback provider's side of the `audio` broker service.
