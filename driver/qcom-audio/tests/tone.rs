@@ -356,6 +356,26 @@ fn pcm_is_five_seconds_of_1khz_at_minus_12_dbfs_with_fades() {
     assert_eq!(tone::pcm_at(tone::MAPPING_BYTES - 4, &mut [0; 8]), Err(Error::Invalid));
 }
 
+#[test]
+fn the_6t_tone_is_six_db_lower_with_the_same_timing() {
+    let mut pcm = vec![0xa5; tone::MAPPING_BYTES];
+    for (i, chunk) in pcm.chunks_mut(16_384).enumerate() {
+        tone::pcm_at_peak(i * 16_384, chunk, tone::PEAK_TFA9894).unwrap();
+    }
+    assert!(pcm[tone::PCM_BYTES..].iter().all(|&b| b == 0));
+    let samples: Vec<i16> = pcm[..tone::PCM_BYTES].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+    assert_eq!(samples.iter().map(|s| s.unsigned_abs()).max(), Some(4125));
+    let mut standard = vec![0; tone::MAPPING_BYTES];
+    tone::fill_pcm(&mut standard).unwrap();
+    for (quiet, normal) in samples.iter().zip(standard.chunks_exact(2)) {
+        let normal = i16::from_le_bytes([normal[0], normal[1]]);
+        let scaled = f64::from(normal) * 4125.0 / f64::from(tone::PEAK);
+        assert!((f64::from(*quiet) - scaled).abs() <= 2.0);
+    }
+    assert_eq!(tone::pcm_at_peak(0, &mut [0; 4], -1), Err(Error::Invalid));
+    assert_eq!(tone::pcm_at_peak(0, &mut [0; 4], tone::MAX_PEAK + 1), Err(Error::Invalid));
+}
+
 /// MAX98927 behind a recording bus.
 #[derive(Default)]
 struct Bus {
