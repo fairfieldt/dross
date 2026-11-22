@@ -27,6 +27,7 @@ source.
 | [nfc.md](nfc.md) | NFC tag read | I2C bus service (battery plan); TLMM path (buttons plan) | Nothing | about 12 |
 | [audio-earpiece-headphones.md](audio-earpiece-headphones.md) | Earpiece, headphone jack, plug detect | Speaker playback path (#2020); QRTR on the ADSP edge | SLIMbus; WCD934x codec | 21 to 28 |
 | [microphones.md](microphones.md) | Built-in and headset microphones | Earpiece and headphones plan; the user's OK before every stage after the first | Nothing | up to 18 |
+| [bluetooth-headset-mic.md](bluetooth-headset-mic.md) | A paired Bluetooth headset's microphone (HFP) | BR/EDR link, SDP and RFCOMM (its section 9); the ADSP capture path from microphones.md | The Audio Gateway and this phone's `bt-sco` route | 5 attended, in its section 10 |
 
 ## What can start now
 
@@ -55,7 +56,8 @@ There is one phone. The plans together ask for roughly 250 boots, queued through
   chip, so the first camera is the rear secondary.
 - **Microphones:** the rule "nothing opens, enables, biases or probes a microphone without the
   user's OK for that step" also binds other plans: headset plug classification (earpiece plan),
-  the speaker's sense port (#2020), Bluetooth call audio, and any USB audio function.
+  the speaker's sense port (#2020), Bluetooth headset and call audio (`bluetooth-headset-mic.md`),
+  and any USB audio function.
 - **No proven thermal protection** exists under Dross beyond a session ending. The CPU plan's
   kernel guard should land before other plans run sessions longer than a minute.
 
