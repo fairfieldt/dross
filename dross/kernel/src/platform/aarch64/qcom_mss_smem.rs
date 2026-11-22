@@ -219,6 +219,33 @@ impl Session {
         }
         Ok(report)
     }
+    /// Allocate (or find) the IPA's SMP2P item 497, 8192 uncached bytes of the APPS/modem partition, under the
+    /// same hardware lock and owner discipline as the link's own items and with the IPA's dedicated epoch: only
+    /// `HostItem::Ipa497` is reachable from it. Returns the item's offset and size after the allocator published
+    /// and the item was read back. The item is never freed (SMEM has no free).
+    pub(super) fn allocate_ipa(&self) -> wlan::Result<Item> {
+        let lock = Lock::take(self.mapping.clone())?;
+        let released = lock.released.clone();
+        let mut data = vec![0; 0x200000];
+        for r in [0..208, 0x1ff000..0x200000] {
+            for o in r.step_by(4) {
+                data[o..o + 4].copy_from_slice(&self.mapping.read(o)?.to_le_bytes())
+            }
+        }
+        let valid = [0..208, 0x1ff000..0x200000];
+        let p = Smem::parse_sparse(&data, &valid)?.partition_geometry(1)?.ok_or(wlan::Error::Missing)?;
+        // SAFETY: the IPA owner holds its lease and authenticated firmware, and this is its first SMEM allocation
+        // in this boot; the fixed nonzero id carries no authority beyond choosing item 497.
+        let epoch = unsafe { Epoch::ipa_memory(1) }?;
+        // SAFETY: the lock is held from here to `finish`, and Access is this session's fixed NC mapping.
+        let mut owner = unsafe { LockedPartition::new(Access(self.mapping.clone()), lock, p, epoch) }?;
+        owner.ensure(HostItem::Ipa497)?;
+        let host = owner.finish()?;
+        if !released.load(Ordering::Acquire) {
+            return Err(wlan::Error::Uncertain);
+        }
+        host.iter().find(|h| h.kind() == HostItem::Ipa497).map(|h| h.item()).ok_or(wlan::Error::Missing)
+    }
     /// One item of the APPS/modem partition, found under the SMEM hardware lock and read only: no allocation,
     /// no payload write, no new epoch. The IPA's v3.5.1 SMEM item (497) is looked up this way; Linux's
     /// `qcom_smem_alloc` only allocates it when it is missing, which needs an allocating epoch this kernel does

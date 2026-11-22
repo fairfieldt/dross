@@ -158,3 +158,76 @@ fn readonly_lock_owner_cannot_allocate_or_turn_snapshot_into_epoch() {
     assert!(reader.finish().unwrap().is_empty());
     assert!(b.borrow().writes.is_empty());
 }
+
+#[test]
+fn ipa_item_is_allocated_under_its_own_epoch_exactly_once_and_reads_back() {
+    let part = Partition { offset: 0xb9000, size: 0x7c000, host0: 0, host1: 1, cacheline: 32 };
+    let mut b = Bus { bytes: vec![0xcc; 0x200000], ..Bus::default() };
+    let p = part.offset;
+    b.bytes[p..p + 32].fill(0);
+    b.bytes[p..p + 4].copy_from_slice(b"$PRT");
+    b.bytes[p + 6..p + 8].copy_from_slice(&1u16.to_le_bytes());
+    b.bytes[p + 8..p + 12].copy_from_slice(&(part.size as u32).to_le_bytes());
+    b.bytes[p + 12..p + 16].copy_from_slice(&32u32.to_le_bytes());
+    b.bytes[p + 16..p + 20].copy_from_slice(&(part.size as u32).to_le_bytes());
+    let shared = Rc::new(RefCell::new(b));
+    let epoch = unsafe { Epoch::ipa_memory(9) }.unwrap();
+    let mut owner = unsafe { LockedPartition::new(Memory(shared.clone()), Guard(shared.clone()), part, epoch) }.unwrap();
+    owner.ensure(HostItem::Ipa497).unwrap();
+    // Before publication and release the payload is zeroed and the free list already points past it.
+    let publish = 0xb900c;
+    let payload = owner.finish().unwrap()[0];
+    assert!(payload.newly_allocated());
+    assert_eq!((payload.kind(), payload.bytes(), payload.epoch()), (HostItem::Ipa497, 0x2000, 9));
+    assert_eq!(payload.offset() & 7, 0);
+    {
+        let bus = shared.borrow();
+        let at = bus.events.iter().position(|v| *v == Some(publish)).unwrap();
+        assert_eq!(bus.events[at - 1], None, "publish must follow a release barrier");
+        assert_eq!(bus.events[at + 1], None);
+        assert!(bus.bytes[payload.offset()..payload.offset() + 0x2000].iter().all(|v| *v == 0));
+        // Exactly item 497 and its published header were written; no neighbouring byte moved.
+        for (at, _) in bus.writes.iter() {
+            assert!(
+                (*at >= 0xb9000 && *at < 0xb9020) || (*at >= payload.offset() - 16 && *at < payload.offset() + 0x2000),
+                "write outside the header and item 497 at {at:x}"
+            );
+        }
+    }
+    // Both directions: the allocator's published item reads back as the same uncached 8192-byte item, and a
+    // second allocation of it is not made.
+    let mut reader = unsafe { LockedPartition::new_readonly(Memory(shared.clone()), Guard(shared.clone()), part) }.unwrap();
+    assert_eq!(reader.find_remote(497).unwrap(), Some(payload.item()));
+    let writes = shared.borrow().writes.len();
+    let mut again = unsafe { LockedPartition::new(Memory(shared.clone()), Guard(shared.clone()), part, Epoch::ipa_memory(10).unwrap()) }.unwrap();
+    again.ensure(HostItem::Ipa497).unwrap();
+    let second = again.finish().unwrap()[0];
+    assert!(!second.newly_allocated());
+    assert_eq!(second.item(), payload.item());
+    assert_eq!(shared.borrow().writes.len(), writes, "an existing item is never rewritten");
+}
+
+#[test]
+fn ipa_epoch_owns_item_497_and_nothing_else() {
+    let part = Partition { offset: 0xb9000, size: 0x7c000, host0: 0, host1: 1, cacheline: 32 };
+    let mut b = Bus { bytes: vec![0xcc; 0x200000], ..Bus::default() };
+    let p = part.offset;
+    b.bytes[p..p + 32].fill(0);
+    b.bytes[p..p + 4].copy_from_slice(b"$PRT");
+    b.bytes[p + 6..p + 8].copy_from_slice(&1u16.to_le_bytes());
+    b.bytes[p + 8..p + 12].copy_from_slice(&(part.size as u32).to_le_bytes());
+    b.bytes[p + 12..p + 16].copy_from_slice(&32u32.to_le_bytes());
+    b.bytes[p + 16..p + 20].copy_from_slice(&(part.size as u32).to_le_bytes());
+    let shared = Rc::new(RefCell::new(b));
+    let mut ipa = unsafe { LockedPartition::new(Memory(shared.clone()), Guard(shared.clone()), part, Epoch::ipa_memory(3).unwrap()) }.unwrap();
+    for kind in [HostItem::Smp2p428, HostItem::GlinkDescriptor478, HostItem::GlinkTx479] {
+        assert_eq!(ipa.ensure(kind), Err(Error::Correlation), "{kind:?} is the link owner's");
+    }
+    assert!(shared.borrow().writes.is_empty());
+    // And the link's epochs cannot take item 497.
+    for epoch in [unsafe { Epoch::mss_preparation(3) }.unwrap(), unsafe { Epoch::authenticated_glink(3) }.unwrap()] {
+        let mut owner = unsafe { LockedPartition::new(Memory(shared.clone()), Guard(shared.clone()), part, epoch) }.unwrap();
+        assert_eq!(owner.ensure(HostItem::Ipa497), Err(Error::Correlation));
+        assert!(shared.borrow().writes.is_empty());
+    }
+}

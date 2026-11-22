@@ -13,6 +13,9 @@ pub enum HostItem {
     Smp2p428,
     GlinkDescriptor478,
     GlinkTx479,
+    /// The IPA's v3.5.1 shared-memory item (host 1): Linux `ipa_mem.c` `ipa_smem_init` allocates item 497,
+    /// 8 KiB, and maps it identity through the IPA's SMMU. Allocated only by `Purpose::IpaMemory`.
+    Ipa497,
 }
 impl HostItem {
     pub fn id(self) -> u16 {
@@ -20,6 +23,7 @@ impl HostItem {
             Self::Smp2p428 => 428,
             Self::GlinkDescriptor478 => 478,
             Self::GlinkTx479 => 479,
+            Self::Ipa497 => 497,
         }
     }
     pub fn bytes(self) -> usize {
@@ -27,6 +31,7 @@ impl HostItem {
             Self::Smp2p428 => 340,
             Self::GlinkDescriptor478 => 32,
             Self::GlinkTx479 => 16384,
+            Self::Ipa497 => 0x2000,
         }
     }
 }
@@ -35,6 +40,9 @@ enum Purpose {
     ReadOnly,
     MssPreparation,
     AuthenticatedGlink,
+    /// The IPA owner's: one 8 KiB item (497) the modem shares, allocated under the IPA lease and its own
+    /// firmware-authenticated boot, never any GLINK or SMP2P item.
+    IpaMemory,
 }
 /// A platform receipt, never derivable from initialized SMEM metadata alone.
 pub struct Epoch {
@@ -66,6 +74,16 @@ impl Epoch {
             return Err(Error::Range);
         }
         Ok(Self { id, purpose: Purpose::AuthenticatedGlink })
+    }
+    /// # Safety
+    /// The caller holds the IPA power lease (its profile voted the IPA clock), the pinned IPA firmware
+    /// authenticated this boot in that lease, and this is the first IPA shared-memory allocation in it. The epoch
+    /// permits exactly one host item, 497, and nothing the modem link owns.
+    pub unsafe fn ipa_memory(id: u64) -> Result<Self> {
+        if id == 0 {
+            return Err(Error::Range);
+        }
+        Ok(Self { id, purpose: Purpose::IpaMemory })
     }
 }
 /// The kernel-private backend owns scoped volatile NC access while continuously
@@ -102,6 +120,10 @@ impl Payload {
     }
     pub fn newly_allocated(self) -> bool {
         self.new
+    }
+    /// The item as the allocator published it: offset, size and cacheability.
+    pub fn item(self) -> Item {
+        self.item
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -243,7 +265,7 @@ impl<M: LockedMemory, G> LockedPartition<M, G> {
         let expected = match (self.epoch.purpose, id) {
             (Purpose::MssPreparation | Purpose::ReadOnly, 435) => 340,
             (Purpose::AuthenticatedGlink | Purpose::ReadOnly, 480) => 16384,
-            (Purpose::ReadOnly, 497) => 0x2000,
+            (Purpose::IpaMemory | Purpose::ReadOnly, 497) => 0x2000,
             _ => return Err(Error::Correlation),
         };
         let (data, valid) = self.capture()?;
@@ -257,9 +279,15 @@ impl<M: LockedMemory, G> LockedPartition<M, G> {
         if self.state != State::Healthy {
             return Err(Error::Uncertain);
         }
-        if self.epoch.purpose == Purpose::ReadOnly
-            || (kind == HostItem::Smp2p428) != (self.epoch.purpose == Purpose::MssPreparation)
-        {
+        // Each purpose owns a closed set of host items: the link owner's two epochs own the GLINK and SMP2P
+        // items, and the IPA's own epoch owns item 497. Nothing else is reachable from either.
+        let owned = match (self.epoch.purpose, kind) {
+            (Purpose::MssPreparation, HostItem::Smp2p428) => true,
+            (Purpose::AuthenticatedGlink, HostItem::GlinkDescriptor478 | HostItem::GlinkTx479) => true,
+            (Purpose::IpaMemory, HostItem::Ipa497) => true,
+            _ => false,
+        };
+        if !owned {
             return Err(Error::Correlation);
         }
         if self.outputs.iter().any(|p| p.kind == kind) {
@@ -301,12 +329,19 @@ impl<M: LockedMemory, G> LockedPartition<M, G> {
                 return Err(Error::Uncertain);
             }
         }
-        self.outputs.push(Payload {
-            kind,
-            item: Item { offset: plan.data.start, size: kind.bytes(), cached: false },
-            epoch: self.epoch.id,
-            new: true,
-        });
+        let item = Item { offset: plan.data.start, size: kind.bytes(), cached: false };
+        // Both directions before this item is reported: what the allocator published must read back as the same
+        // item, uncached and of the exact size, and it must not overlap another entry's payload.
+        let (data, valid) = self.capture()?;
+        let found = self.part.item_sparse(&data, &valid, kind.id())?;
+        if found != Some(item) || self.part.item_sparse(&data, &valid, kind.id())?.is_some_and(|v| v.cached) {
+            return Err(Error::Uncertain);
+        }
+        // The planner pads to the partition's eight-byte granule; the item is its exact size.
+        if plan.data.start & 7 != 0 || plan.data.end - plan.data.start != kind.bytes().next_multiple_of(8) {
+            return Err(Error::Range);
+        }
+        self.outputs.push(Payload { kind, item, epoch: self.epoch.id, new: true });
         self.state = State::Healthy;
         Ok(())
     }

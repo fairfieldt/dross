@@ -30,8 +30,6 @@ pub(crate) fn database() -> Vec<u8> {
                 ("rfclka2", &[]),
                 ("ldoa12", &[]),
                 ("ldoa24", &[]),
-                // RPMH_IPA_CLK: clk-rpmh.c DEFINE_CLK_RPMH_BCM(ipa, "IP0").
-                ("IP0", &[]),
             ],
         ),
         (
@@ -49,6 +47,8 @@ pub(crate) fn database() -> Vec<u8> {
                 ("SN11", &[1, 0, 0, 0, 1, 0, 2, 0]),
                 // The IPA's imem path (MASTER_IPA to SLAVE_IMEM) is SN1's only member on this SoC.
                 ("SN1", &[1, 0, 0, 0, 1, 0, 2, 0]),
+                // RPMH_IPA_CLK: clk-rpmh.c DEFINE_CLK_RPMH_BCM(ipa, "IP0"), a BCM resource as the phone reports it.
+                ("IP0", &[1, 0, 0, 0, 1, 0, 7, 0]),
             ],
         ),
     ];
