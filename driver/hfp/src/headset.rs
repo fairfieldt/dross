@@ -45,11 +45,14 @@ pub struct Config {
     pub capture_ms: u32,
     /// The sample buffer between the backend and the caller.
     pub ring_samples: usize,
+    /// Whether this platform carries voice at all. A control-only run sets it false: the link may
+    /// not ask the controller for a synchronous connection, and one offered anyway is refused.
+    pub audio: bool,
 }
 
 impl Config {
     pub fn new(link: LinkConfig, gateway: ag::Config) -> Self {
-        Config { link, gateway, capture_ms: gateway.audio_max_ms, ring_samples: 8_000 }
+        Config { link, gateway, capture_ms: gateway.audio_max_ms, ring_samples: 8_000, audio: true }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -161,7 +164,8 @@ pub struct Headset<B: Backend> {
 impl<B: Backend> Headset<B> {
     pub fn new(config: Config, backend: B) -> Result<Self> {
         config.validate()?;
-        let link = Link::new(config.link)?;
+        let mut link = Link::new(config.link)?;
+        link.allow_audio(config.audio);
         let ag = Ag::new(config.gateway)?;
         Ok(Headset {
             link,
@@ -237,7 +241,17 @@ impl<B: Backend> Headset<B> {
             && code == sco::event_code::SYNCHRONOUS_CONNECTION_COMPLETE
         {
             if let Ok(complete) = sco::Complete::parse(params) {
-                self.ag.sync_complete(now_ms, &complete);
+                if self.ag.sco_pending() && self.config.audio && complete.status == 0 {
+                    self.ag.sync_complete(now_ms, &complete);
+                } else {
+                    // No audio path, or one nobody asked for: the link is released and no voice
+                    // setting, no port and no capture is touched. A headset's microphone is never
+                    // opened by a synchronous link this platform did not ask for.
+                    if complete.status == 0 {
+                        self.link.disconnect(complete.handle, 0x13);
+                    }
+                    self.out.push(Action::Event(Event::Refused(ag::Refusal::AudioDisabled)));
+                }
                 self.pump();
             }
             return;
@@ -247,15 +261,19 @@ impl<B: Backend> Headset<B> {
     }
 
     /// One ACL payload from the controller.
-    pub fn acl(&mut self, boundary: hci::Boundary, data: &[u8], now_ms: u64) -> Result<()> {
+    pub fn acl(&mut self, handle: u16, boundary: hci::Boundary, data: &[u8], now_ms: u64) -> Result<()> {
         self.now = now_ms;
-        self.link.acl(boundary, data, now_ms)?;
+        self.link.acl(handle, boundary, data, now_ms)?;
         self.pump();
         Ok(())
     }
 
     /// Asks for the headset's microphone: the one way audio starts.
     pub fn listen(&mut self, now_ms: u64) -> Asked {
+        if !self.config.audio {
+            // No audio path on this platform: refused before anything reaches the controller.
+            return Asked::Refused(ag::Refusal::AudioDisabled);
+        }
         self.now = now_ms;
         let asked = self.ag.request_audio(now_ms);
         self.pump();

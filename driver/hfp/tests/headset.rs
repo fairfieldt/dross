@@ -67,8 +67,14 @@ impl Backend for Fake {
     }
 }
 
+fn headset_with(backend: Fake, audio: bool) -> Headset<Fake> {
+    let mut config = Config::new(LinkConfig::new(PEER, bt_host::classic::Admission::Bond(KEY), FEATURES), ag::Config::new());
+    config.audio = audio;
+    Headset::new(config, backend).expect("a headset")
+}
+
 fn headset(backend: Fake) -> Headset<Fake> {
-    Headset::new(Config::new(LinkConfig::new(PEER, bt_host::classic::Admission::Bond(KEY), FEATURES), ag::Config::new()), backend).expect("a headset")
+    headset_with(backend, true)
 }
 
 fn event(code: u8, params: &[u8]) -> Vec<u8> {
@@ -193,7 +199,7 @@ fn feed_event(headset: &mut Headset<Fake>, packet: &[u8], now: u64) {
 fn feed_acl(headset: &mut Headset<Fake>, frame: &[u8], now: u64) {
     let packet = hci::encode_acl(HANDLE, Boundary::FirstFlushable, frame);
     let (header, data) = hci::parse_acl(&packet).expect("our own packet");
-    headset.acl(header.boundary, data, now).expect("a frame");
+    headset.acl(header.handle, header.boundary, data, now).expect("a frame");
 }
 
 /// The headset's multiplexer commands: `<type, length, body>`.
@@ -206,7 +212,12 @@ fn mcc(kind: u8, body: &[u8]) -> Vec<u8> {
 /// Brings a headset to `Ready`: page, key, authentication, the RFCOMM channel and the
 /// service-level connection, as a wideband headset would drive it.
 fn ready(backend: Fake) -> Headset<Fake> {
-    let mut headset = headset(backend);
+    ready_with(backend, true)
+}
+
+/// The same, with or without an audio path on this platform.
+fn ready_with(backend: Fake, audio: bool) -> Headset<Fake> {
+    let mut headset = headset_with(backend, audio);
     headset.connect(1_000).expect("a page");
     let taken = take(&mut headset);
     assert_eq!(taken.commands[0].0, hci::op::CREATE_CONNECTION);
@@ -429,4 +440,45 @@ fn a_link_that_never_authenticates_fails_closed() {
     assert!(taken.has(&Event::Down(Failure::Timeout("authentication"))), "{:?}", taken.events);
     assert_eq!(headset.state(), State::Down(Failure::Timeout("authentication")));
     assert_eq!(headset.listen(deadline), Asked::Refused(ag::Refusal::NotReady));
+}
+
+#[test]
+fn a_platform_with_no_audio_path_neither_asks_for_voice_nor_uses_a_link_it_is_offered() {
+    // The control-only case: the microphone cannot be asked for at all, and the request never
+    // reaches the controller.
+    let mut headset = ready_with(Fake::new(), false);
+    assert_eq!(headset.listen(1_400), Asked::Refused(ag::Refusal::AudioDisabled));
+    let taken = take(&mut headset);
+    assert!(taken.setup_sync().is_none(), "no request for a synchronous link");
+    assert!(!taken.commands.iter().any(|(op, _)| *op == SETUP_SYNC), "{:?}", taken.commands);
+
+    // A synchronous link the controller reports anyway is released, and nothing is captured.
+    let mut headset = headset_with(Fake::new(), false);
+    headset.connect(1_000).expect("a page");
+    feed_event(&mut headset, &connection_complete(), 1_010);
+    feed_event(&mut headset, &authentication_complete(0), 1_020);
+    take(&mut headset);
+    feed_event(&mut headset, &sync_complete(Codec::Msbc, 0, AirMode::Transparent), 1_030);
+    let taken = take(&mut headset);
+    assert!(taken.has(&Event::Refused(ag::Refusal::AudioDisabled)), "{:?}", taken.events);
+    assert!(!taken.events.iter().any(|e| matches!(e, Event::Listening { .. })));
+    assert!(
+        taken.commands.iter().any(|(op, p)| *op == hci::op::DISCONNECT && u16::from_le_bytes([p[0], p[1]]) == SCO_HANDLE),
+        "the unsolicited link is released: {:?}",
+        taken.commands
+    );
+}
+
+#[test]
+fn an_unsolicited_synchronous_link_on_an_audio_path_is_released_too() {
+    // A platform with an audio path still does not use a link nobody asked for.
+    let mut headset = listening(Fake::new());
+    assert_eq!(headset.state(), State::Listening);
+    // A second, different handle arrives out of the blue.
+    let mut extra = sync_complete(Codec::Msbc, 0, AirMode::Transparent);
+    extra[2] = 0x13; // handle 0x0013 instead of 0x0012
+    feed_event(&mut headset, &extra, 1_500);
+    let taken = take(&mut headset);
+    assert!(taken.has(&Event::Refused(ag::Refusal::AudioDisabled)), "{:?}", taken.events);
+    assert_eq!(headset.state(), State::Listening, "the live link is untouched");
 }

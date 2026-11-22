@@ -5,6 +5,10 @@ use bt_host::addr::Address;
 use bt_host::classic::{Admission, Config, Event, Failure, Link, State, PSM_RFCOMM, PSM_SDP};
 use bt_host::hci::{self, Boundary, PacketType};
 use bt_host::rfcomm::{self, End};
+use bt_host::sco;
+
+/// The channel identifier the SDP server answers on: the first dynamic one.
+const HANDLE_SDP_CID: u16 = 0x0040;
 
 const HANDLE: u16 = 0x000B;
 /// The user's headset, written C1:22:33:44:55:66 on the air.
@@ -76,7 +80,7 @@ fn signalling(code: u8, identifier: u8, data: &[u8]) -> Vec<u8> {
 fn feed_frame(link: &mut Link, frame: &[u8], now: u64) {
     let packet = hci::encode_acl(HANDLE, Boundary::FirstFlushable, frame);
     let (header, data) = hci::parse_acl(&packet).expect("our own packet");
-    link.acl(header.boundary, data, now).expect("a frame");
+    link.acl(header.handle, header.boundary, data, now).expect("a frame");
 }
 
 /// What the link asked for: its commands, its L2CAP frames by channel, and its events.
@@ -375,7 +379,7 @@ fn the_link_refuses_to_work_after_it_is_down() {
     assert_eq!(link.send(b"AT"), 0);
     let packet = hci::encode_acl(HANDLE, Boundary::FirstFlushable, &l2cap(1, &[]));
     let (header, data) = hci::parse_acl(&packet).unwrap();
-    assert_eq!(link.acl(header.boundary, data, 1_200), Err(bt_host::Error::InvalidState));
+    assert_eq!(link.acl(header.handle, header.boundary, data, 1_200), Err(bt_host::Error::InvalidState));
     assert_eq!(link.start(1_300), Err(bt_host::Error::InvalidState));
 }
 
@@ -429,21 +433,27 @@ fn a_pairing_hands_the_key_out_once_only_after_it_completes() {
     // Both orders the controller may use: the key first, or the completion first.
     for key_first in [true, false] {
         let mut link = pairing_underway(1_000);
+        // The key and the completion, in either order, are still not a bond: the link has not been
+        // authenticated on this handle yet.
         if key_first {
             feed_event(&mut link, &key_notification(PEER, key, 0x05), 1_040);
             assert!(take(&mut link).events.is_empty(), "a key alone is not a bond");
             feed_event(&mut link, &simple_pairing_complete(0), 1_050);
-            assert_eq!(take(&mut link).events, [Event::Bond { key, key_type: 0x05 }]);
+            assert!(take(&mut link).events.is_empty(), "no authentication yet");
         } else {
             feed_event(&mut link, &simple_pairing_complete(0), 1_040);
             assert!(take(&mut link).events.is_empty(), "a completion alone is not a bond");
             feed_event(&mut link, &key_notification(PEER, key, 0x05), 1_050);
-            assert_eq!(take(&mut link).events, [Event::Bond { key, key_type: 0x05 }]);
+            assert!(take(&mut link).events.is_empty(), "no authentication yet");
         }
-        assert_eq!(link.admission(), Admission::Bond(key), "the link keeps it to prove itself");
+        assert_eq!(link.admission(), Admission::Pair, "nothing is proved until the link is");
+        // Authentication on this link's handle: now the key is a bond, handed out once, and the
+        // link is up.
         feed_event(&mut link, &authentication_complete(0), 1_060);
         let taken = take(&mut link);
+        assert!(taken.events.contains(&Event::Bond { key, key_type: 0x05 }), "{:?}", taken.events);
         assert!(taken.events.contains(&Event::Ready));
+        assert_eq!(link.admission(), Admission::Bond(key), "the link keeps it to prove itself");
         assert_eq!(link.state(), State::Up);
     }
 }
@@ -458,6 +468,9 @@ fn a_key_without_a_completed_pairing_is_not_a_bond() {
     feed_event(&mut link, &simple_pairing_complete(0x05), 1_050);
     let taken = take(&mut link);
     assert_eq!(taken.events, [Event::Down(Failure::Pairing(0x05))]);
+    // Even an authentication that follows hands out nothing.
+    feed_event(&mut link, &authentication_complete(0), 1_060);
+    assert!(!take(&mut link).events.iter().any(|e| matches!(e, Event::Bond { .. })));
 }
 
 #[test]
@@ -570,4 +583,96 @@ fn a_failed_pairing_ends_the_link() {
     let taken = take(&mut link);
     assert_eq!(taken.events, [Event::Down(Failure::Pairing(0x04))]);
     assert_eq!(link.state(), State::Down);
+}
+
+#[test]
+fn a_connection_request_is_accepted_only_for_acl_in_the_paging_phase() {
+    let mut request = |peer: Address, link_type: u8| {
+        let mut p = peer.0.to_vec();
+        p.extend_from_slice(&[0x0C, 0x02, 0x3C]);
+        p.push(link_type);
+        event(hci::event_code::CONNECTION_REQUEST, &p)
+    };
+    // ACL, the selected peer, a page outstanding: accepted.
+    let mut first = self::link();
+    first.start(1_000).expect("a page");
+    take(&mut first);
+    feed_event(&mut first, &request(PEER, 0x01), 1_010);
+    let taken = take(&mut first);
+    assert_eq!(taken.commands[0].0, hci::op::ACCEPT_CONNECTION_REQUEST);
+    // A synchronous request from the same device is refused, and nothing else is sent: this path
+    // never carries voice, and accepting one would open the headset's microphone.
+    for link_type in [0x00u8, 0x02] {
+        let mut link = link();
+        link.start(1_000).expect("a page");
+        take(&mut link);
+        feed_event(&mut link, &request(PEER, link_type), 1_010);
+        let taken = take(&mut link);
+        assert_eq!(taken.commands.len(), 1, "one answer only: {:?}", taken.commands);
+        assert_eq!(taken.commands[0].0, hci::op::REJECT_CONNECTION_REQUEST);
+        assert_eq!(taken.commands[0].1[6], 0x0D, "refused, not accepted");
+        assert!(!taken.events.iter().any(|e| matches!(e, Event::Ready | Event::Opened)));
+    }
+    // An ACL request in a phase where a second link would be nobody's: refused too.
+    let mut link = link();
+    connect(&mut link, 1_000);
+    feed_event(&mut link, &request(PEER, 0x01), 1_050);
+    let taken = take(&mut link);
+    assert_eq!(taken.commands[0].0, hci::op::REJECT_CONNECTION_REQUEST);
+    assert_eq!(taken.commands[0].1[6], 0x0D);
+    assert_eq!(link.state(), State::Up, "the live link is untouched");
+}
+
+#[test]
+fn acl_frames_before_authentication_or_for_another_handle_are_refused() {
+    // Before the link is authenticated, a protocol frame is not parsed: no SDP answer comes out.
+    let mut link = pairing_link();
+    page_pairing(&mut link, 1_000);
+    let mut pdu = vec![0x02, 0x12, 0x34, 0x00, 0x05];
+    pdu.extend_from_slice(&[0x35, 0x03, 0x19, 0x11, 0x1F]);
+    let frame = l2cap(HANDLE_SDP_CID, &pdu);
+    let _ = &frame;
+    let packet = hci::encode_acl(HANDLE, Boundary::FirstFlushable, &frame);
+    let (boundary, payload) = {
+        let (header, data) = hci::parse_acl(&packet).expect("a packet");
+        (header.boundary, data.to_vec())
+    };
+    assert_eq!(link.acl(HANDLE, boundary, &payload, 1_020), Err(bt_host::Error::InvalidState));
+    assert!(take(&mut link).frames.is_empty(), "nothing was answered");
+
+    // Authenticated: the same frame on our handle is answered, and on another handle is not.
+    let mut up = self::link();
+    connect(&mut up, 1_000);
+    // The SDP channel, so that the frame has somewhere to be answered.
+    let sdp = open_channel(&mut up, PSM_SDP, 0x0040, 1_050);
+    let frame = l2cap(sdp, &pdu);
+    let packet = hci::encode_acl(HANDLE, Boundary::FirstFlushable, &frame);
+    let (boundary, payload) = {
+        let (header, data) = hci::parse_acl(&packet).expect("a packet");
+        (header.boundary, data.to_vec())
+    };
+    assert_eq!(up.acl(HANDLE + 1, boundary, &payload, 1_060), Err(bt_host::Error::InvalidState));
+    assert!(take(&mut up).frames.is_empty(), "another handle's frame is nobody's");
+    up.acl(HANDLE, boundary, &payload, 1_070).expect("a frame");
+    let taken = take(&mut up);
+    assert_eq!(taken.frames[0].0, sdp, "the SDP channel answered");
+}
+
+#[test]
+fn an_es_co_link_is_never_requested_without_an_audio_path() {
+    let mut link = self::link();
+    connect(&mut link, 1_000);
+    take(&mut link);
+    let params = sco::Params::hands_free(sco::Voice::Transparent);
+    assert!(!link.audio_allowed());
+    assert!(!link.setup_synchronous(params), "no voice on a control-only link");
+    let taken = take(&mut link);
+    assert!(taken.commands.iter().all(|(op, _)| *op != sco::op::SETUP_SYNCHRONOUS_CONNECTION), "{:?}", taken.commands);
+    assert!(taken.commands.is_empty(), "the request is refused before it is made");
+    // With an audio path, and only then, the request goes out on the ACL handle.
+    link.allow_audio(true);
+    assert!(link.setup_synchronous(params));
+    let taken = take(&mut link);
+    assert_eq!(taken.commands[0].0, sco::op::SETUP_SYNCHRONOUS_CONNECTION);
+    assert_eq!(u16::from_le_bytes([taken.commands[0].1[0], taken.commands[0].1[1]]), HANDLE);
 }

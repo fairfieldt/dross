@@ -43,6 +43,9 @@ pub trait Backend {
     /// The owner's answer about the key it took: stored, or not. A key that could not be stored is
     /// not a bond, and the platform must not treat it as one.
     fn classic_bond_stored(&mut self, _stored: bool) {}
+    /// The owner's answer about a Forget: removed from the store, or not. A bond the store still
+    /// holds is not a forgotten device, and the platform must not page it again.
+    fn classic_bond_dropped(&mut self, _removed: bool) {}
 }
 
 /// Granted by admission, never by a packet field.

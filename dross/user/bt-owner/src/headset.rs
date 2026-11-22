@@ -90,8 +90,11 @@ impl Session {
     pub fn new(config: Config) -> Result<Self, &'static str> {
         config.validate()?;
         let link = LinkConfig::new(Address(config.peer), config.admission, FEATURES);
-        let headset = Headset::new(HeadsetConfig::new(link, ag::Config::new()), NoAdsp)
-            .map_err(|_| "the headset link could not be built")?;
+        // The control path: no audio path on this platform, so the link may not ask the controller
+        // for a synchronous connection and one offered anyway is refused.
+        let mut audio = HeadsetConfig::new(link, ag::Config::new());
+        audio.audio = false;
+        let headset = Headset::new(audio, NoAdsp).map_err(|_| "the headset link could not be built")?;
         Ok(Session {
             headset,
             config,
@@ -127,7 +130,7 @@ impl Session {
             },
             k if k == hci::PacketType::Acl as u8 => match hci::parse_acl(bytes) {
                 Ok((header, data)) => {
-                    if self.headset.acl(header.boundary, data, now_ms).is_err() {
+                    if self.headset.acl(header.handle, header.boundary, data, now_ms).is_err() {
                         self.lines.push(String::from("controller ACL data malformed"));
                     }
                 }
@@ -311,6 +314,7 @@ fn refusal_name(refusal: ag::Refusal) -> &'static str {
         ag::Refusal::ScoTimeout => "the controller did not bring the link up",
         ag::Refusal::ScoFailed(_) => "the controller refused the link",
         ag::Refusal::WrongAirMode => "the link came up with another coding",
+        ag::Refusal::AudioDisabled => "this platform's control path has no audio",
     }
 }
 
@@ -493,14 +497,17 @@ mod tests {
         notification.extend_from_slice(&key);
         notification.push(0x05);
         session.packet(hci::PacketType::Event as u8, &event(hci::event_code::LINK_KEY_NOTIFICATION, &notification), 1_040);
+        session.out();
+        assert_eq!(session.take_bond(), None, "a key before the link is proved is not a bond");
+        let mut auth = vec![0x00];
+        auth.extend_from_slice(&0x000Bu16.to_le_bytes());
+        session.packet(hci::PacketType::Event as u8, &event(hci::event_code::AUTHENTICATION_COMPLETE, &auth), 1_050);
+        // The bond is handed out with the authentication, once, and the line says so without the key.
         let lines = session.lines();
         assert!(lines.iter().any(|l| l.contains("link key")), "{lines:?}");
         assert!(!lines.iter().any(|l| l.contains("5a") || l.contains("5A")), "a key is never printed: {lines:?}");
         assert_eq!(session.take_bond(), Some((key, 0x05)));
         assert_eq!(session.take_bond(), None, "handed out once");
-        let mut auth = vec![0x00];
-        auth.extend_from_slice(&0x000Bu16.to_le_bytes());
-        session.packet(hci::PacketType::Event as u8, &event(hci::event_code::AUTHENTICATION_COMPLETE, &auth), 1_050);
         assert!(session.ready(), "{:?}", session.lines());
     }
 
@@ -546,6 +553,9 @@ mod tests {
         let packet = bt_host::hci::encode_acl(0x000B, bt_host::hci::Boundary::FirstFlushable, frame);
         session.packet(bt_host::hci::PacketType::Acl as u8, &packet, now);
     }
+
+    /// The session's link handle, as the controller names it in its own events.
+    const HANDLE: u16 = 0x000B;
 
     fn rfcomm_frame(dlci: u8, kind: u8, payload: &[u8]) -> Vec<u8> {
         bt_host::rfcomm::encode(dlci, true, false, kind, payload)

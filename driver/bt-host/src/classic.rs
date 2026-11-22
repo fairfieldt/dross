@@ -235,12 +235,20 @@ pub struct Link {
     next_cid: u16,
     rfcomm: Option<Mux>,
     rfcomm_assembler: Assembler,
+    /// Whether this link may carry voice: the caller's audio path, and no other, turns it on. With
+    /// it off, `setup_synchronous` refuses, so a control-only run cannot open a headset's
+    /// microphone even by mistake.
+    audio: bool,
     /// The key this link proves itself with, once it has one.
     admission: Admission,
     /// How the link was proved: a stored key this side supplied, or a pairing that completed.
     proof: Proof,
     /// Secure simple pairing completed with success for this peer (Simple_Pairing_Complete 0).
     paired: bool,
+    /// Authentication completed for this link's handle.
+    authenticated: bool,
+    /// The new key has been handed out, once.
+    bond_sent: bool,
     /// The key the controller made, waiting for the pairing's own completion before it means
     /// anything (the two events arrive in either order).
     pending_key: Option<([u8; 16], u8)>,
@@ -258,8 +266,11 @@ impl Link {
         Ok(Link {
             sdp: sdp::Server::hands_free(config.rfcomm_channel, config.ag_features),
             admission: config.admission,
+            audio: false,
             proof: Proof::None,
             paired: false,
+            authenticated: false,
+            bond_sent: false,
             pending_key: None,
             confirmation: None,
             config,
@@ -317,16 +328,29 @@ impl Link {
         Ok(())
     }
 
-    /// Emits the bond once the pairing it belongs to has both completed and produced a key.
-    fn complete_pairing(&mut self) {
-        if !self.paired || self.admission != Admission::Pair {
+    /// The link is authenticated: hand out the bond if the pairing earned one, then say Ready. A
+    /// bond waits for the authentication on this link's own handle, the pairing's success, the key
+    /// the controller made, and the user's answer to any confirmation still owed to them.
+    fn set_up(&mut self, now_ms: u64) {
+        if !self.authenticated || self.confirmation.is_some() {
             return;
         }
-        let Some((key, key_type)) = self.pending_key.take() else { return };
-        self.admission = Admission::Bond(key);
-        self.proof = Proof::Paired;
-        self.paired = false;
-        self.out.push(Action::Event(Event::Bond { key, key_type }));
+        if self.admission == Admission::Pair
+            && self.paired
+            && self.proof == Proof::Paired
+            && !self.bond_sent
+            && let Some((key, key_type)) = self.pending_key.take()
+        {
+            self.admission = Admission::Bond(key);
+            self.paired = false;
+            self.bond_sent = true;
+            self.out.push(Action::Event(Event::Bond { key, key_type }));
+        }
+        self.state = State::Up;
+        self.deadline = Some(now_ms + self.config.setup_timeout_ms as u64);
+        if !self.out.iter().any(|a| matches!(a, Action::Event(Event::Ready))) {
+            self.out.push(Action::Event(Event::Ready));
+        }
     }
 
     /// The user's answer to a confirmation request. Nothing else can answer it.
@@ -337,7 +361,14 @@ impl Link {
         let peer = self.config.peer;
         if accept {
             self.send_command(Command::UserConfirmationRequestReply { peer });
+            // With the user's answer in, a bond that was waiting for it can go out.
+            if self.authenticated {
+                self.set_up(0);
+            }
         } else {
+            // The user refused: the key this pairing made is not a bond, and the link falls when the
+            // controller reports the pairing failed.
+            self.pending_key = None;
             self.send_command(Command::UserConfirmationRequestNegativeReply { peer });
         }
         Ok(())
@@ -394,15 +425,20 @@ impl Link {
                 self.deadline = Some(now_ms + self.config.auth_timeout_ms as u64);
                 self.send_command(Command::AuthenticationRequested { handle });
             }
-            hci::Event::ConnectionRequest { peer, .. } => {
-                if peer == self.config.peer && matches!(self.state, State::Paging | State::Idle) {
-                    // The selected device got there first: accept, and become master so the
-                    // timing of the AT channel is ours.
-                    self.send_command(Command::AcceptConnectionRequest { peer, role: 0x00 });
-                } else {
-                    // §7.1.9: 0x0B, unacceptable BD_ADDR. Every other device is refused, and the
-                    // refusal never names it anywhere.
+            hci::Event::ConnectionRequest { peer, link_type } => {
+                // One link, one device, one type: ACL, for the selected peer, while a page to it is
+                // outstanding. A synchronous request is refused here and now — this path never
+                // carries voice, and accepting one would open a headset's microphone — and so is a
+                // request in any other phase, where a second link would be nobody's.
+                if peer != self.config.peer {
+                    // §7.1.9: 0x0B, unacceptable BD_ADDR. The refusal never names the device.
                     self.send_command(Command::RejectConnectionRequest { peer, reason: 0x0B });
+                } else if link_type != LINK_TYPE_ACL || self.state != State::Paging {
+                    self.send_command(Command::RejectConnectionRequest { peer, reason: 0x0D });
+                } else {
+                    // The selected device got there first: accept, and become master so the timing
+                    // of the AT channel is ours.
+                    self.send_command(Command::AcceptConnectionRequest { peer, role: 0x00 });
                 }
             }
             hci::Event::LinkKeyRequest { peer } => {
@@ -452,7 +488,11 @@ impl Link {
                     return;
                 }
                 self.pending_key = Some((key, key_type));
-                self.complete_pairing();
+                // The bond is handed out once this link is authenticated; the key alone is not a
+                // bond, and a new one on an already-bonded link is not either.
+                if self.authenticated {
+                    self.set_up(0);
+                }
             }
             hci::Event::SimplePairingComplete { status, peer } => {
                 if peer != self.config.peer {
@@ -465,7 +505,9 @@ impl Link {
                     return;
                 }
                 self.paired = self.admission == Admission::Pair;
-                self.complete_pairing();
+                if self.authenticated {
+                    self.set_up(0);
+                }
             }
             hci::Event::AuthenticationComplete { status, handle } => {
                 if Some(handle) != self.acl_handle {
@@ -474,20 +516,25 @@ impl Link {
                 if status != 0 {
                     // The key is not this peer's, or it refused: drop the link rather than keep an
                     // unproved one (0x05, authentication failure).
+                    self.pending_key = None;
                     self.send_command(Command::Disconnect { handle, reason: 0x05 });
                     self.fail(Failure::Authentication(status), true);
                     return;
                 }
+                if self.proof == Proof::None && self.paired && self.admission == Admission::Pair {
+                    // The pairing this side took part in is what proved the link.
+                    self.proof = Proof::Paired;
+                }
                 if self.proof == Proof::None {
                     // Authenticated, but not with anything this side gave or took part in: a cached
                     // key, or a controller state nobody can vouch for. Dropped, not trusted.
+                    self.pending_key = None;
                     self.send_command(Command::Disconnect { handle, reason: 0x05 });
                     self.fail(Failure::Unproved, true);
                     return;
                 }
-                self.state = State::Up;
-                self.deadline = Some(now_ms + self.config.setup_timeout_ms as u64);
-                self.out.push(Action::Event(Event::Ready));
+                self.authenticated = true;
+                self.set_up(now_ms);
             }
             hci::Event::DisconnectionComplete { handle, .. } => {
                 if Some(handle) == self.acl_handle {
@@ -503,8 +550,10 @@ impl Link {
     }
 
     /// One ACL payload from the controller, with its boundary flag.
-    pub fn acl(&mut self, boundary: Boundary, data: &[u8], _now_ms: u64) -> Result<(), Error> {
-        if self.state == State::Down || self.acl_handle.is_none() {
+    /// One ACL payload for `handle`. Nothing is parsed before the link is authenticated: the SDP and
+    /// RFCOMM servers exist only behind a proved link, and a frame for any other handle is nobody's.
+    pub fn acl(&mut self, handle: u16, boundary: Boundary, data: &[u8], _now_ms: u64) -> Result<(), Error> {
+        if self.state != State::Up || self.acl_handle != Some(handle) {
             return Err(Error::InvalidState);
         }
         match boundary {
@@ -541,6 +590,11 @@ impl Link {
     /// Asks the controller for the eSCO link the gateway negotiated (E §7.1.26), on this link's
     /// ACL handle. False when there is no link to hang it on.
     pub fn setup_synchronous(&mut self, params: crate::sco::Params) -> bool {
+        // No voice on a link that is not authenticated, and none unless the caller brought an audio
+        // path. The request is refused, never made and cancelled later.
+        if self.state != State::Up || !self.audio {
+            return false;
+        }
         let Some(handle) = self.acl_handle else { return false };
         match params.setup_packet(handle) {
             Ok(packet) => {
@@ -554,6 +608,16 @@ impl Link {
     /// Releases a synchronous connection, or any other, at this side's request (§7.1.6).
     pub fn disconnect(&mut self, handle: u16, reason: u8) {
         self.send_command(Command::Disconnect { handle, reason });
+    }
+
+    /// Lets this link carry voice. Only the audio path turns it on; the control path never does.
+    pub fn allow_audio(&mut self, on: bool) {
+        self.audio = on;
+    }
+
+    /// Whether this link may carry voice.
+    pub fn audio_allowed(&self) -> bool {
+        self.audio
     }
 
     /// The ACL link's handle, once connected.
@@ -591,6 +655,7 @@ impl Link {
             && now_ms >= deadline
         {
             self.confirmation = None;
+            self.pending_key = None;
             let peer = self.config.peer;
             self.send_command(Command::UserConfirmationRequestNegativeReply { peer });
             self.fail(Failure::Timeout("confirmation"), true);
@@ -939,6 +1004,7 @@ impl Link {
         self.acl_handle = None;
         self.confirmation = None;
         self.pending_key = None;
+        self.bond_sent = false;
         self.channels.clear();
         self.rfcomm = None;
         self.rfcomm_assembler.clear();

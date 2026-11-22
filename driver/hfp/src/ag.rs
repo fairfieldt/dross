@@ -89,6 +89,9 @@ pub enum Refusal {
     ScoFailed(u8),
     /// The link came up with a different air coding than was negotiated.
     WrongAirMode,
+    /// This platform has no audio path: the microphone cannot be asked for, and a synchronous
+    /// link offered anyway is refused rather than used.
+    AudioDisabled,
 }
 
 /// Why a live link ended.
@@ -502,6 +505,12 @@ impl Ag {
             self.cancelled = false;
             self.out.push(Out::Refused(Refusal::ScoFailed(status)));
         }
+    }
+
+    /// Whether this gateway has asked the controller for a synchronous connection and is waiting
+    /// for the answer. Anything else the controller reports about one is unsolicited.
+    pub fn sco_pending(&self) -> bool {
+        self.state == State::ScoPending
     }
 
     /// The controller answered a request for a synchronous connection.

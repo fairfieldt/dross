@@ -233,16 +233,23 @@ Anything else is answered `ERROR`: this gateway has no telephony (`AT+CHUP`, `AT
 | A bonded link asked to pair | Refuses the capability request; its key answers the key request | `a_bonded_link_takes_no_part_in_pairing` |
 | Pairing fails | `Down(Pairing(status))` | `a_failed_pairing_ends_the_link` |
 | A control probe that a headset asks to listen to | No setup or accept of a synchronous connection, no synchronous data packet, ever | `the_control_path_never_asks_for_a_synchronous_link` |
+| A synchronous connection request from a peer | Refused (`0x0D`) at the connection request; no voice setting, no port, no capture | `a_connection_request_is_accepted_only_for_acl_in_the_paging_phase` |
+| An ACL frame before authentication, or for another handle | Refused unparsed; no SDP or RFCOMM answer | `acl_frames_before_authentication_or_for_another_handle_are_refused` |
+| An eSCO request with no audio path | Refused before it is made: `setup_synchronous` is false and nothing is sent | `an_es_co_link_is_never_requested_without_an_audio_path` |
+| A synchronous link the controller reports unsolicited | Released (`Disconnect`), reported as `AudioDisabled`, nothing captured | `an_unsolicited_synchronous_link_on_an_audio_path_is_released_too`, `a_platform_with_no_audio_path_neither_asks_for_voice_nor_uses_a_link_it_is_offered` |
+| A bond handed out before the link is authenticated | Nothing leaves until `Authentication_Complete` for this handle, SSP success, the key, and any confirmation | `a_pairing_hands_the_key_out_once_only_after_it_completes` |
+| A Forget whose store write failed | Not reported as removed; nothing reconnects in the run | `a_forget_the_store_did_not_do_leaves_nothing_to_reconnect` |
+| A save that fails at any step (0600, write, sync, rename, directory) | The save fails, the staged file is removed, the old key is not replaced | `every_failed_step_fails_the_save_and_leaves_no_pending_secret` |
 | A bond file that is damaged, duplicated or oversized | Refused whole (`Malformed`/`Limit`), never read in part | `a_damaged_file_is_refused_whole`, `the_number_of_links_is_bounded` |
 | A link key in a log | `links::Link`'s `Debug` prints neither the key nor the address | `a_link_key_never_appears_in_debug_output` |
 
 ### 6.6 Tests run
 
 ```text
-cd driver/hfp     && cargo test          # 49 tests: 19 ag, 8 headset, 6 at, 7 input, 5 pcm, 4 route
-cd driver/bt-host && cargo test          # 159 tests, 28 of them new: 8 sco, 20 classic, 8 sdp, 9 rfcomm
-cd dross/user/bt-owner && cargo test     # 36 tests: the owner, the session, pairing, discovery and the control path
-cd dross && cargo test -p oscar-bluetooth-control   # 22 tests, 5 of them the link-key store
+cd driver/hfp     && cargo test          # 51 tests: 19 ag, 10 headset, 6 at, 7 input, 5 pcm, 4 route
+cd driver/bt-host && cargo test          # 162 tests, 31 of them new: 8 sco, 23 classic, 8 sdp, 9 rfcomm
+cd dross/user/bt-owner && cargo test     # 37 tests: the owner, the session, pairing, discovery and the control path
+cd dross && cargo test -p oscar-bluetooth-control   # 24 tests, 7 of them the link-key store
 cd dross/phone && python3 -m unittest test_shell_image_graph   # 7 tests: the generated init.conf
 cd dross && cargo build --manifest-path user/phone-btd/Cargo.toml --target aarch64-unknown-none
 ```

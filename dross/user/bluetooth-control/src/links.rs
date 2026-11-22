@@ -148,26 +148,98 @@ impl Files {
         links
     }
 
-    /// Writes the links whole. The buffer is zeroed once it is written.
+    /// Writes the links whole through a staged file: a new file with its own permissions, synced,
+    /// then renamed over. The buffer is zeroed once it is written, and the staged file is removed
+    /// when any step fails, so no half-written secret is left behind.
     pub fn save(&mut self, links: &[Link]) -> core::result::Result<(), String> {
-        let mut bytes = encode(links).map_err(|e| format!("encode {e:?}"))?;
         let deadline = Deadline::from_now(Duration::from_secs(10));
-        let result = self.directory().and_then(|mut d| {
-            const PENDING: &str = "links.pending";
-            let _ = d.remove(PENDING, deadline);
-            let mut f = d
-                .open(PENDING, open_flags::WRITE | open_flags::CREATE | open_flags::EXCLUSIVE, deadline)
-                .map_err(|e| format!("create {e:?}"))?;
-            let _ = f.set_permissions(0o600, deadline);
-            f.write_all(0, &bytes, deadline).map_err(|e| format!("write {e:?}"))?;
-            f.sync(deadline).map_err(|e| format!("sync {e:?}"))?;
-            drop(f);
-            d.rename(PENDING, FILE, deadline).map_err(|e| format!("rename {e:?}"))?;
-            d.sync(deadline).map_err(|e| format!("sync {e:?}"))
-        });
-        bytes.fill(0);
-        result
+        let mut directory = self.directory()?;
+        let mut stage = DirectoryStage { directory: &mut directory, deadline, file: None };
+        save_into(&mut stage, links)
     }
+}
+
+/// Somewhere a replacement file can be staged. The broker's directory in a run, a fake in tests:
+/// the failures that matter here are the ones a disk can produce, and they are the whole point of
+/// the sequence.
+pub trait Stage {
+    /// Removes `name`. A file that is not there is not a failure.
+    fn remove(&mut self, name: &str) -> core::result::Result<(), String>;
+    /// Creates `name` for its owner only (0600), or fails: a secret in a file anyone can read is
+    /// not stored.
+    fn create(&mut self, name: &str) -> core::result::Result<(), String>;
+    fn write(&mut self, bytes: &[u8]) -> core::result::Result<(), String>;
+    fn sync_file(&mut self) -> core::result::Result<(), String>;
+    fn rename(&mut self, from: &str, to: &str) -> core::result::Result<(), String>;
+    fn sync_directory(&mut self) -> core::result::Result<(), String>;
+}
+
+/// The store's own directory, through fsd.
+struct DirectoryStage<'a> {
+    directory: &'a mut Directory,
+    deadline: Deadline,
+    file: Option<filesystem::File>,
+}
+
+impl Stage for DirectoryStage<'_> {
+    fn remove(&mut self, name: &str) -> core::result::Result<(), String> {
+        match self.directory.remove(name, self.deadline) {
+            Ok(()) | Err(filesystem::FileError::NotFound) => Ok(()),
+            Err(e) => Err(format!("remove {e:?}")),
+        }
+    }
+    fn create(&mut self, name: &str) -> core::result::Result<(), String> {
+        let mut file = self
+            .directory
+            .open(name, open_flags::WRITE | open_flags::CREATE | open_flags::EXCLUSIVE, self.deadline)
+            .map_err(|e| format!("create {e:?}"))?;
+        // Owner-only, and a mode that did not take is a failure: the file must not be written at
+        // all rather than stand open to every process on the machine.
+        if file.set_permissions(0o600, self.deadline).is_err() {
+            let _ = self.directory.remove(name, self.deadline);
+            return Err(String::from("permissions"));
+        }
+        self.file = Some(file);
+        Ok(())
+    }
+    fn write(&mut self, bytes: &[u8]) -> core::result::Result<(), String> {
+        let Some(file) = self.file.as_mut() else { return Err(String::from("no file")) };
+        file.write_all(0, bytes, self.deadline).map_err(|e| format!("write {e:?}"))
+    }
+    fn sync_file(&mut self) -> core::result::Result<(), String> {
+        let Some(file) = self.file.as_mut() else { return Err(String::from("no file")) };
+        file.sync(self.deadline).map_err(|e| format!("sync {e:?}"))
+    }
+    fn rename(&mut self, from: &str, to: &str) -> core::result::Result<(), String> {
+        self.directory.rename(from, to, self.deadline).map_err(|e| format!("rename {e:?}"))
+    }
+    fn sync_directory(&mut self) -> core::result::Result<(), String> {
+        self.directory.sync(self.deadline).map_err(|e| format!("sync {e:?}"))
+    }
+}
+
+const PENDING: &str = "links.pending";
+
+/// The staged write itself, over any [`Stage`].
+pub fn save_into<S: Stage>(stage: &mut S, links: &[Link]) -> core::result::Result<(), String> {
+    let mut bytes = encode(links).map_err(|e| format!("encode {e:?}"))?;
+    let result = (|| {
+        // A leftover from an interrupted save is a half-written secret: gone before anything else.
+        stage.remove(PENDING)?;
+        stage.create(PENDING)?;
+        stage.write(&bytes)?;
+        stage.sync_file()?;
+        // Only a synced file is renamed over the old one: a rename of unsynced bytes could leave
+        // neither the old key nor the new one.
+        stage.rename(PENDING, FILE)?;
+        stage.sync_directory()
+    })();
+    // Whatever failed, the staged file does not stay behind.
+    if result.is_err() {
+        let _ = stage.remove(PENDING);
+    }
+    bytes.fill(0);
+    result
 }
 
 #[cfg(test)]
@@ -229,6 +301,94 @@ mod tests {
     fn the_number_of_links_is_bounded() {
         let links: Vec<Link> = (0..=MAX_LINKS as u8).map(|i| link(i + 1, i + 1)).collect();
         assert_eq!(encode(&links), Err(Error::Limit));
+    }
+
+    /// A stage that records what happened and can fail at one step, as a disk does.
+    #[derive(Default)]
+    struct Fake {
+        fail_at: Option<&'static str>,
+        created: Option<(String, bool)>,
+        written: usize,
+        renamed: Option<(String, String)>,
+        removed: Vec<String>,
+        synced: bool,
+        pending: bool,
+    }
+
+    impl Fake {
+        fn failing(step: &'static str) -> Self {
+            Fake { fail_at: Some(step), ..Fake::default() }
+        }
+        fn step(&self, name: &'static str) -> core::result::Result<(), String> {
+            if self.fail_at == Some(name) { Err(name.into()) } else { Ok(()) }
+        }
+    }
+
+    impl Stage for Fake {
+        fn remove(&mut self, name: &str) -> core::result::Result<(), String> {
+            self.removed.push(name.into());
+            if name == PENDING {
+                self.pending = false;
+            }
+            self.step("remove")
+        }
+        fn create(&mut self, name: &str) -> core::result::Result<(), String> {
+            self.step("create")?;
+            // A mode that did not take fails here, before anything is written.
+            self.step("permissions")?;
+            self.created = Some((name.into(), true));
+            self.pending = true;
+            Ok(())
+        }
+        fn write(&mut self, bytes: &[u8]) -> core::result::Result<(), String> {
+            self.step("write")?;
+            self.written = bytes.len();
+            Ok(())
+        }
+        fn sync_file(&mut self) -> core::result::Result<(), String> {
+            self.step("sync")?;
+            self.synced = true;
+            Ok(())
+        }
+        fn rename(&mut self, from: &str, to: &str) -> core::result::Result<(), String> {
+            self.step("rename")?;
+            self.renamed = Some((from.into(), to.into()));
+            self.pending = false;
+            Ok(())
+        }
+        fn sync_directory(&mut self) -> core::result::Result<(), String> {
+            self.step("directory")
+        }
+    }
+
+    #[test]
+    fn a_save_stages_owner_only_then_renames_after_the_sync() {
+        let mut stage = Fake::default();
+        let links = vec![link(0xC1, 0x5A)];
+        save_into(&mut stage, &links).expect("a save");
+        assert_eq!(stage.created.as_ref().map(|(name, owner)| (name.as_str(), *owner)), Some((PENDING, true)));
+        assert!(stage.synced, "the file is synced before the rename");
+        assert_eq!(stage.renamed.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), Some((PENDING, FILE)));
+        assert_eq!(stage.written, encode(&links).unwrap().len());
+    }
+
+    #[test]
+    fn every_failed_step_fails_the_save_and_leaves_no_pending_secret() {
+        for step in ["create", "permissions", "write", "sync", "rename", "directory"] {
+            let mut stage = Fake::failing(step);
+            assert_eq!(save_into(&mut stage, &[link(1, 2)]).is_err(), true, "{step} must fail the save");
+            assert!(!stage.pending, "no staged file is left after a failed {step}");
+            // Up to and including the rename, the old key is untouched. A directory sync after the
+            // rename has already replaced it — the save still reports the failure.
+            if step != "directory" {
+                assert!(stage.renamed.is_none(), "nothing was renamed over the old key at {step}");
+            }
+        }
+        // A leftover from an earlier run is removed before the new one is staged; if that removal
+        // fails, the save does not go ahead at all.
+        let mut stage = Fake::failing("remove");
+        assert!(save_into(&mut stage, &[link(1, 2)]).is_err());
+        assert!(stage.created.is_none(), "nothing is created when the leftover cannot be removed");
     }
 
     #[test]

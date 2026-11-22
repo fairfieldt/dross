@@ -329,12 +329,17 @@ impl Platform<Uart> for Phone {
             }
         }
         if backend.take_classic_forget() {
-            match self.store.as_mut() {
-                Some(store) => {
-                    let _ = store.save(&[]);
-                    println!("headset: the stored link key is gone");
-                }
-                None => println!("headset: no link-key store to drop"),
+            // A forget is only done when the store says so: a removal that failed leaves the key
+            // where it was, and the owner hears that so nothing reconnects from stale storage.
+            let removed = match self.store.as_mut() {
+                Some(store) => store.save(&[]).is_ok(),
+                None => false,
+            };
+            backend.classic_bond_dropped(removed);
+            if removed {
+                println!("headset: the stored link key is gone");
+            } else {
+                println!("headset: the stored link key could NOT be removed; nothing reconnects until it is");
             }
         }
         self.server.clients()

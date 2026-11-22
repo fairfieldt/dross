@@ -455,6 +455,20 @@ impl<L: host::Link + Classic> Phone<L> {
             && devices.iter().any(|d| d.id.transport == Transport::Classic && d.id.address == address)
     }
 
+    /// The owner's answer about a Forget: a key still in the store is still a bond, so this owner
+    /// keeps the device forgotten for this run and stops rather than page it again.
+    pub fn bond_dropped(&mut self, removed: bool) {
+        if removed {
+            return;
+        }
+        self.headset_bond = None;
+        self.headset_peer = None;
+        self.failed = true;
+        self.lines.push(String::from(
+            "headset: the stored key could not be removed; nothing connects until the store is repaired",
+        ));
+    }
+
     /// The owner's answer: a key it could not store is not a bond.
     pub fn bond_stored(&mut self, stored: bool) {
         if !self.bond_unconfirmed {
@@ -721,6 +735,9 @@ impl<L: host::Link + Classic> Backend for Phone<L> {
     }
     fn classic_bond_stored(&mut self, stored: bool) {
         self.bond_stored(stored);
+    }
+    fn classic_bond_dropped(&mut self, removed: bool) {
+        self.bond_dropped(removed);
     }
     fn classic_poll(&mut self, now: u64) {
         self.headset_poll(now)

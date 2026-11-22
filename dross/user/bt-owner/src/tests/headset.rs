@@ -164,6 +164,29 @@ fn a_key_that_did_not_reach_the_store_is_not_a_bond() {
 }
 
 #[test]
+fn a_forget_the_store_did_not_do_leaves_nothing_to_reconnect() {
+    let (mut link, _) = started(room);
+    let mut phone = open_phone(&mut link);
+    phone.set_bond(Some((HEADSET, [0x5A; 16])));
+    assert_eq!(phone.forget(headset_id()), Ok(()));
+    assert!(phone.take_forget());
+    // The owner could not remove the key: it must not claim the device is gone quietly, and must
+    // not come back to it.
+    phone.bond_dropped(false);
+    assert_eq!(phone.devices(), Vec::new());
+    assert_eq!(phone.pairing().state, PairingState::Failed);
+    assert!(
+        phone.classic_lines().iter().any(|l| l.contains("could not be removed")),
+        "{:?}",
+        phone.classic_lines()
+    );
+    // And the owner it was told about does not page it again in this run, even if something were to
+    // hand the bond back.
+    phone.headset_poll(0);
+    assert!(!heard(phone.link().port()).iter().any(|o| *o == op::CREATE_CONNECTION));
+}
+
+#[test]
 fn forgetting_drops_the_bond_and_the_owner_stops_paging() {
     let (mut link, _) = started(room);
     let mut phone = open_phone(&mut link);
