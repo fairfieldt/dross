@@ -74,7 +74,9 @@ refuses the GPU until a full reset, as agxd does now. Desktop programs then have
 The factory channel (`@agx=factory`) is init's, so it stays open. Connections made through it close at the
 stop. Clients see PeerClosed:
 
-- oscar-windowd-gpu must rebuild its renderer through the factory and repaint (to do; today it exits);
+- oscar-windowd-gpu rebuilds its renderer and repaints. Its driver holds the session's factory (`gpu-factory`), and
+  native-agx gives the lost anchor a fresh connection at its first touch (Files::revive); the old renderer is
+  abandoned, not destroyed through its dead device. Without a GPU in 10 s it composes on the CPU;
 - Vulkan programs (dross-native-vulkan) get VK_ERROR_DEVICE_LOST and exit. They are opened again by hand.
 
 ## Dependencies
@@ -134,4 +136,17 @@ GPU lost and tried for 10 s, as designed:
   appended after the epoch's fields and was read as the first counter. Only the fields after that header are
   appended now; the stopping run needs this, so it has to be in the image.
 
-The adopting start has run as far as the owner's counters, after the firmware answered the adopted epoch.
+- results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1319 (592f73b3b): both restarts handed over and resumed (8224
+  bytes / 96 handles; then 10432 / 136 with Quake and the browser open). windowd stayed on the CPU: its renderer's
+  device enumeration checked the lost anchor before any open, so the reconnect in Files::open never ran.
+- results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1402 (b827d11f7) and -1449 (6352a7600): force-closing the
+  browser while another realm's queue teardown held the kernel's unmap failed every realm; a publish now waits while
+  an unmap it would need is pending (005b4f0bd), and in -1449 Quake drew on (316 frames in 10 s, none dropped).
+- results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1513 (a0da2deaa): windowd reconnected 1 ms after the loss,
+  then blocked for good destroying its old renderer through the dead device; it abandons it now (7bd25c5da).
+- results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1534 (f26a0071c): everything passes. Two restarts on the
+  running desktop (r2: 13784 bytes, 197 handles, with windowd, Quake and the browser on the GPU); windowd was
+  drawing on the GPU again 131 ms after the first loss and 320 ms after the second, in the same process; force-
+  closing the browser lost only its realm (retired in 222 ms) while Quake and windowd drew on.
+
+A restart takes over the running firmware with every client retired and handed over, and the desktop keeps its GPU.
