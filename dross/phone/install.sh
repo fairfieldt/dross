@@ -93,8 +93,18 @@ echo "dross checkout: $(git -C "$DROSS" rev-parse HEAD)"
 
 step "1. getvar before"
 g fastboot devices
-getvar | tee "$RESULTS/getvar-before.txt"
-if [ "$DRY" != 1 ] && ! grep -q 'unlocked: yes' "$RESULTS/getvar-before.txt"; then die "$SERIAL is not in fastboot or not unlocked"; fi
+if [ "$DRY" = 1 ]; then
+  getvar | tee "$RESULTS/getvar-before.txt"
+else
+  # A failed fastboot command can still print fields. Do not act on a partial reply.
+  g fastboot -s "$SERIAL" getvar all 2>&1 | grep -E "$SLOTS" | tee "$RESULTS/getvar-before.txt" \
+    || die "could not read slot fields for $SERIAL"
+  awk '
+    { sub(/^[[:space:]]*/, ""); sub(/^\(bootloader\)[[:space:]]*/, "") }
+    /^unlocked([[:space:]]|:|$)/ { count++; if ($0 ~ /^unlocked:[[:space:]]*yes[[:space:]]*$/) yes++ }
+    END { exit !(count == 1 && yes == 1) }
+  ' "$RESULTS/getvar-before.txt" || die "$SERIAL is not in fastboot or not unlocked"
+fi
 
 step "2. RAM boot"
 console console-1-ramboot
