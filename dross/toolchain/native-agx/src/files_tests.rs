@@ -276,6 +276,29 @@ fn bo(files: &Registry, fd: i32) -> u32 {
 }
 
 #[test]
+fn unbind_reports_the_owner_error_to_the_caller() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    let vm = vm(&files, fd);
+    *server.fail.lock().unwrap() = Some((Op::VmBind, Error::INVALID));
+    let result = call(
+        &files,
+        fd,
+        Request::VmBind {
+            vm,
+            binds: vec![wire::Bind {
+                flags: 1,
+                bo: 0,
+                offset: 0,
+                bytes: 16384,
+                address: 0x1000000,
+            }],
+        },
+    );
+    assert_eq!(result, Err(Error::INVALID));
+}
+
+#[test]
 fn open_scopes_are_distinct_dup_is_an_alias_and_anchor_stays_metadata_only() {
     let (files, server, anchor) = fixture();
     assert_eq!(
