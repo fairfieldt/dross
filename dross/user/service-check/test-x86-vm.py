@@ -239,7 +239,17 @@ def nic(work, iommu):
     digest = hashlib.sha256(payload).hexdigest()
     server = download_server(payload)
     address, port = server.server_address
-    script = f'''echo nic-test: downloading
+    # netready means netd can serve requests, even while it is still discovering a link.
+    script = f'''attempts=0
+until wget -q -T 2 -O /dev/null http://{address}:{port}/small; do
+  attempts=$((attempts + 1))
+  if [ "$attempts" -ge 30 ]; then
+    echo nic-test: network did not become ready
+    exit 1
+  fi
+  sleep 1
+done
+echo nic-test: downloading
 ( wget -q -O - http://{address}:{port}/big | sha256sum > /tmp/sum; echo nic-test: download ended ) &
 sleep 3
 ''' + RESTART.format(name='unix-nic', tag='nic-test', after='sleep 3', after_kill='') + f'''wait
