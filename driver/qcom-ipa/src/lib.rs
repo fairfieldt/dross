@@ -78,6 +78,10 @@ pub enum Error {
     Hardware,
     /// The peer of the readiness channel did something the protocol forbids.
     Protocol,
+    /// A completion did not name a transfer this driver posted: the device has
+    /// been quarantined, because nothing after that can say which buffers the
+    /// hardware still holds.
+    Correlation,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

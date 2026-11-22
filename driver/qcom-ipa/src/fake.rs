@@ -228,21 +228,21 @@ impl Regs for Gsi {
             }
             o if o == gr::CNTXT_SRC_CH_IRQ_CLR.offset => self.ch_irq &= !value,
             o if o == gr::CNTXT_SRC_EV_CH_IRQ_CLR.offset => self.ev_irq &= !value,
-            o if let Some(id) = instance(&gr::CH_C_CNTXT_0, offset) => {
+            _ if let Some(id) = instance(&gr::CH_C_CNTXT_0, offset) => {
                 self.erindex[id as usize] = gr::CH_C_CNTXT_0.decode(gr::ch_c_cntxt_0::ERINDEX, value);
                 self.regs.set(offset, value);
             }
-            o if let Some(id) = instance(&gr::EV_CH_E_CNTXT_2, offset) => {
+            _ if let Some(id) = instance(&gr::EV_CH_E_CNTXT_2, offset) => {
                 self.regs.set(offset, value);
                 let high = self.regs.get(gr::EV_CH_E_CNTXT_3.n_offset(id)) as u64;
                 self.evt_next[id as usize] = (high << 32) | value as u64;
             }
-            o if let Some(id) = instance(&gr::EV_CH_E_CNTXT_3, offset) => {
+            _ if let Some(id) = instance(&gr::EV_CH_E_CNTXT_3, offset) => {
                 self.regs.set(offset, value);
                 let low = self.regs.get(gr::EV_CH_E_CNTXT_2.n_offset(id)) as u64;
                 self.evt_next[id as usize] = ((value as u64) << 32) | low;
             }
-            o if let Some(ch) = instance(&gr::CH_C_DOORBELL_0, offset) => {
+            _ if let Some(ch) = instance(&gr::CH_C_DOORBELL_0, offset) => {
                 self.regs.set(offset, value);
                 // Only the command channel is completed here: it carries
                 // immediate commands, which this fake finishes as soon as they

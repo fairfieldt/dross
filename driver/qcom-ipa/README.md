@@ -85,7 +85,7 @@ The platform slice (#2252, not merged here) is expected to provide, for one init
 | `ipa-reg` 0x01e40000 + 0x7000, mapped | `resource/qcom-ipa-regs` |
 | `gsi` 0x01e04000 + 0x2c000, mapped | `resource/qcom-ipa-gsi` |
 | `ipa-shared` 0x01e47000 + 0x2000, mapped (canaries and the shared-memory register) | `resource/qcom-ipa-shared` |
-| Apps-SMMU stream 0x720, for one DMA arena whose IOVA base stays below 4 GiB | `resource/qcom-ipa-dma` |
+| The AP-endpoint DMA bank the platform registered, for one arena whose IOVA base stays below 4 GiB (the grant's group is an opaque tag, passed to the kernel unchanged) | `resource/qcom-ipa-dma` |
 | SPI 311 (IPA, edge) and SPI 432 (GSI, level), bound with ack | `resource/qcom-ipa-irq-311`, `resource/qcom-ipa-irq-432` |
 | PAS15 firmware call, with the pinned `ipa_fws` image as an immutable memory | syscall `IPA_FIRMWARE` (164) |
 

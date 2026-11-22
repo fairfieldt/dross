@@ -26,7 +26,9 @@ service qcom-ipad @ipa-init=ipa-init @ip-link=ip-link \
 - `ipa-fws`: the image's pinned `ipa_fws.elf` as an immutable read-only memory.
 - The bases, sizes, interrupt ids and DMA group come from the grant description the
   kernel writes (`qcom-ipa-regs-base`, …, `qcom-ipa-dma-group`, `qcom-ipa-irq-311`),
-  so a tree that maps the same registers elsewhere needs no change here.
+  so a tree that maps the same registers elsewhere needs no change here. The DMA
+  group is an opaque tag for the bank the platform registered, not a stream id: it
+  is passed to the kernel unchanged, and the kernel authenticates the exact master.
 
 There is no IMEM grant to name: the kernel maps the IPA's identity regions itself
 (`IPA_MEMORY`, syscall 165) in the service's domain — IMEM always and SMEM item 497
@@ -43,6 +45,14 @@ data.
 - Loads the firmware once (PAS15); any failure stops before a register is touched.
 - Owns the packet path only: the modem service owns QMI, the data call, the IPA QMI
   handshake and `UP01`; the network side owns addresses, routes and DNS.
+- Watches the modem service for as long as the bearer is up. It is expected to be
+  silent after `UP01`, so a closed channel, attachments or any message ends the
+  bearer: the link is taken down and the run exits nonzero for a fresh start.
+- Delivers a received packet only when its hardware completion names the transfer
+  element this driver posted, its length fits the buffer that element points at, and
+  the buffer was posted under the current link generation. A completion that names no
+  transfer of ours quarantines the device: no buffer the hardware might still hold is
+  recycled, the link is taken down and the run ends.
 - On a stop: OIPL `Link` down, every channel stopped and deallocated, the IPA memory
   canaries verified, then exit. The next build takes the same grants and sets up from
   scratch; the domain's DMA mappings stay with the kernel, and `IPA_MEMORY` is per

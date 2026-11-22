@@ -186,6 +186,21 @@ pub const DST_LWA_DL: u32 = 0;
 pub const DST_UL_DL_DPL: u32 = 1;
 pub const DST_UNUSED_2: u32 = 2;
 
+impl Data {
+    /// The name, for logs and for a quarantine tag.
+    pub const fn name_str(&self) -> &'static str {
+        match self.name {
+            Name::ApCommandTx => "ap-command-tx",
+            Name::ApLanRx => "ap-lan-rx",
+            Name::ApModemTx => "ap-modem-tx",
+            Name::ApModemRx => "ap-modem-rx",
+            Name::ModemLanTx => "modem-lan-tx",
+            Name::ModemApTx => "modem-ap-tx",
+            Name::ModemApRx => "modem-ap-rx",
+        }
+    }
+}
+
 /// The endpoint with one of these names; only the AP endpoints are in [`DATA`].
 pub fn named(name: Name) -> &'static Data {
     DATA.iter().find(|data| data.name == name).expect("AP endpoint")

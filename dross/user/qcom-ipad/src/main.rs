@@ -54,8 +54,6 @@ mod native {
     const MESSAGES_PER_ROUND: usize = 32;
     /// The DMA arena: the driver's own minimum is 200 KiB; the platform grants up to what we ask for.
     const ARENA_BYTES: usize = 256 << 10;
-    /// The Apps-SMMU stream the platform registers for the AP endpoints.
-    const DMA_STREAM: u64 = 0x720;
 
     /// One mapped register window, addressed only by offset.
     struct Window {
@@ -303,19 +301,70 @@ mod native {
         }
     }
 
+    /// How a round ended.
+    enum Round {
+        Continue,
+        /// A stop was requested: leave cleanly.
+        Stop,
+        /// The bearer is gone (the modem service, the network side, or the device itself): the link
+        /// is invalidated and the run ends so init starts it again.
+        Lost,
+    }
+
+    /// What a round found on the modem service's channel.
+    enum Modem {
+        Up,
+        /// The modem service closed the channel or sent something that is not the protocol: the
+        /// bearer is no longer backed by a modem, so the link is invalidated.
+        Gone,
+    }
+
+    /// Check the modem service's channel while the data path runs.
+    ///
+    /// Nothing is expected on it after `UP01`: the modem service closing it means the modem is gone,
+    /// and any message (a repeated `UP01`, a `DOWN`, anything else) is not this protocol. Either way
+    /// the bearer stops being trustworthy, so the caller brings the link down and stops.
+    fn watch_modem(ipa_init: Handle) -> Modem {
+        let mut message = [0u8; handshake::MESSAGE_LEN];
+        match sys::channel_read(ipa_init, &mut message, &mut [], 0) {
+            // Nothing pending: the peer is still there.
+            Ok((0, 0)) => Modem::Up,
+            Ok((_, handles)) if handles != 0 => {
+                println!("qcom-ipad: the modem service sent attachments; no bearer");
+                Modem::Gone
+            }
+            Ok(_) => {
+                println!("qcom-ipad: the modem service sent a message after UP01; no bearer");
+                Modem::Gone
+            }
+            // A closed channel is the modem service's absence; a timeout cannot happen with no deadline.
+            Err(dross_abi::Error::ShouldWait) => Modem::Up,
+            Err(error) => {
+                println!("qcom-ipad: the modem service is gone ({error:?}); taking the link down");
+                Modem::Gone
+            }
+        }
+    }
+
     /// The packet round: network-side messages up, modem aggregations down.
     fn pump(
         service: &Service,
         driver: &mut Driver<'_, Regs, Regs, Local, Wait>,
         link: &mut Link,
         ip_link: Handle,
+        ipa_init: Handle,
         irqs: &Irqs,
-    ) -> bool {
+    ) -> Round {
         if service.stop_requested() {
-            return false;
+            return Round::Stop;
         }
         irqs.wait(sys::clock().saturating_add(ROUND_NS));
         irqs.ack();
+
+        // The modem side must still be there for any of this to mean anything.
+        if let Modem::Gone = watch_modem(ipa_init) {
+            return Round::Lost;
+        }
 
         // Uplink: what the network side asked to send.
         let mut message = [0u8; MAX_MESSAGE];
@@ -325,7 +374,7 @@ mod native {
                 Ok((n, handles)) => {
                     if handles != 0 {
                         println!("qcom-ipad: ip-link carried attachments; dropping the link");
-                        return false;
+                        return Round::Lost;
                     }
                     match link.decode(&message[..n]) {
                         Ok(Request::Transmit(packet)) => match driver.transmit(packet) {
@@ -362,9 +411,18 @@ mod native {
                     );
                 }
             }
-            Err(error) => println!("qcom-ipad: poll: {error:?}"),
+            Err(error) => {
+                println!("qcom-ipad: poll: {error:?}");
+                return Round::Lost;
+            }
         }
-        true
+        // A completion that named no transfer of ours leaves the device quarantined: the bearer is
+        // no longer trustworthy, so the link goes down and the run ends.
+        if let Some(endpoint) = driver.quarantined() {
+            println!("qcom-ipad: device quarantined at {endpoint}; taking the link down");
+            return Round::Lost;
+        }
+        Round::Continue
     }
 
     /// Report a refusal and leave with a nonzero status.
@@ -415,27 +473,19 @@ mod native {
         // The domain first: it is what IPA_MEMORY maps the hardware's identity regions into, and it needs the lease
         // just acquired. Without those regions the IPA cannot reach the modem's own tables in SMEM item 497, so a
         // refusal ends the run before a register is touched rather than leaving a half-usable device.
+        //
+        // `qcom-ipa-dma-group` is the platform's opaque tag for the bank it registered, not a stream id: it is
+        // passed to the kernel unchanged. The kernel authenticates the exact master when the domain is created and
+        // again for IPA_MEMORY, so a wrong bank cannot be chosen here and nothing here compares it to a number.
         let mut space = match DmaSpace::platform(g.dma, g.dma_group, g.dma_granule) {
             Ok(space) => space,
             Err(error) => {
                 return refuse(
                     &service,
-                    format_args!(
-                        "qcom-ipad: DMA domain for stream 0x{:x} refused: {error:?}",
-                        g.dma_group
-                    ),
+                    format_args!("qcom-ipad: DMA domain refused: {error:?}"),
                 );
             }
         };
-        if g.dma_group != DMA_STREAM {
-            return refuse(
-                &service,
-                format_args!(
-                    "qcom-ipad: DMA stream 0x{:x} is not the AP endpoints' 0x{DMA_STREAM:x}",
-                    g.dma_group
-                ),
-            );
-        }
         // IMEM always, SMEM item 497 when this boot has it: identity in this domain, once per boot. The word is
         // IMEM | SMEM << 32; neither is scripted here, but a refusal is sticky for the boot and leaves nothing
         // mapped, so it is fatal for this run.
@@ -554,7 +604,8 @@ mod native {
             }
         }
 
-        // The modem is up: start the data channels, then publish the link.
+        // The modem is up: start the data channels under this bearer's generation, then publish the link.
+        driver.set_generation(link.generation());
         if let Err(error) = driver.start_modem() {
             println!("qcom-ipad: modem channels: {error:?}");
             shutdown(&mut driver, Some(&mut link), g.ip_link);
@@ -579,25 +630,45 @@ mod native {
         }
 
         let mut rounds: u64 = 0;
-        while pump(&service, &mut driver, &mut link, g.ip_link, &irqs) {
+        loop {
+            match pump(
+                &service,
+                &mut driver,
+                &mut link,
+                g.ip_link,
+                g.ipa_init,
+                &irqs,
+            ) {
+                Round::Continue => {}
+                Round::Stop => {
+                    shutdown(&mut driver, Some(&mut link), g.ip_link);
+                    let _ = service.stopped(&[], &[]);
+                    return 0;
+                }
+                Round::Lost => {
+                    // The bearer is gone: the link was taken down and the device stopped; end the
+                    // run so init starts a fresh one with the same grants.
+                    shutdown(&mut driver, Some(&mut link), g.ip_link);
+                    return 1;
+                }
+            }
             rounds += 1;
             if rounds % 500 == 0 {
                 let c = driver.counters;
                 println!(
-                    "qcom-ipad: tx={} rx={} tx-bytes={} rx-bytes={} dropped={} exceptions={} commands={}",
+                    "qcom-ipad: tx={} rx={} tx-bytes={} rx-bytes={} dropped={} exceptions={} commands={} correlation={} stale={}",
                     c.tx_packets,
                     c.rx_packets,
                     c.tx_bytes,
                     c.rx_bytes,
                     c.dropped,
                     c.exceptions,
-                    c.commands
+                    c.commands,
+                    c.correlation_failures,
+                    c.stale_completions
                 );
             }
         }
-        shutdown(&mut driver, Some(&mut link), g.ip_link);
-        let _ = service.stopped(&[], &[]);
-        0
     }
 }
 

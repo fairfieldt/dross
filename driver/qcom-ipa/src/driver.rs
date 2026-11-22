@@ -59,9 +59,12 @@ struct Channel {
     evt: Ring,
     evt_ring_id: u32,
     started: bool,
+    /// The transfer ring slot of the oldest transfer the hardware still holds;
+    /// completions must name it (Linux correlates the same way, by TRE address).
+    out: u32,
 }
 
-const EMPTY_CHANNEL: Channel = Channel { tre: EMPTY_RING, evt: EMPTY_RING, evt_ring_id: 0, started: false };
+const EMPTY_CHANNEL: Channel = Channel { tre: EMPTY_RING, evt: EMPTY_RING, evt_ring_id: 0, started: false, out: 0 };
 
 /// A pool of equal buffers laid out back to back in the arena.
 #[derive(Clone, Copy, Debug)]
@@ -76,6 +79,9 @@ struct Pool {
     next: u32,
     /// The oldest buffer the hardware still holds, for RX completion order.
     out: u32,
+    /// The link generation these buffers were posted under; a completion for a
+    /// buffer posted under an older generation is never delivered as current.
+    generation: u64,
 }
 
 impl Pool {
@@ -89,7 +95,7 @@ impl Pool {
     }
 }
 
-const EMPTY_POOL: Pool = Pool { iova: 0, offset: 0, len: 0, count: 0, posted: 0, next: 0, out: 0 };
+const EMPTY_POOL: Pool = Pool { iova: 0, offset: 0, len: 0, count: 0, posted: 0, next: 0, out: 0, generation: 0 };
 
 /// Which receive pool an endpoint uses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,6 +131,12 @@ pub struct Counters {
     pub gsi_error: Option<g::ErrorLog>,
     /// IPA interrupt conditions seen (microcontroller events, TX suspend).
     pub ipa_interrupts: u32,
+    /// Completions that did not name the transfer this driver posted: the
+    /// device is quarantined and nothing more crosses the link.
+    pub correlation_failures: u32,
+    /// Completions for buffers posted under an older link generation, which
+    /// are dropped rather than delivered as current.
+    pub stale_completions: u32,
 }
 
 /// How far setup has got. Packets only move in `Running`.
@@ -153,6 +165,11 @@ pub struct Driver<'a, A: Regs, B: Regs, M: Mem, D: Delay> {
     tx: Pool,
     mem_offset: u32,
     mem_size: u32,
+    /// The link generation current buffers belong to.
+    generation: u64,
+    /// Set when a completion could not be correlated with a transfer this
+    /// driver posted; the device is not used again until it is set up afresh.
+    quarantined: Option<&'static str>,
     phase: Phase,
     pub counters: Counters,
 }
@@ -181,6 +198,8 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
             tx: EMPTY_POOL,
             mem_offset: 0,
             mem_size: 0,
+            generation: 0,
+            quarantined: None,
             phase: Phase::New,
             counters: Counters::default(),
         })
@@ -419,6 +438,7 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
                 evt: Ring { iova: evt.iova, offset: evt.offset, count: data.event_count, index: 0 },
                 evt_ring_id: i as u32,
                 started: false,
+                out: 0,
             };
         }
         self.zero = self.arena.alloc(ZERO_LEN, 4096)?;
@@ -433,7 +453,7 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
 
     fn pool(&mut self, len: usize, count: u32) -> Result<Pool> {
         let base = self.arena.alloc(len * count as usize, 64)?;
-        Ok(Pool { iova: base.iova, offset: base.offset, len, count, posted: 0, next: 0, out: 0 })
+        Ok(Pool { iova: base.iova, offset: base.offset, len, count, posted: 0, next: 0, out: 0, generation: 0 })
     }
 
     /// The table buffer: the shared zero rule, the filter bitmap and one entry
@@ -945,29 +965,35 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
         for slot in 0..pool.count {
             self.post_rx(i, pool.buffer(slot), pool.len as u16);
         }
-        // Every buffer is outstanding, oldest first, so completion order maps to
-        // buffer order without trusting the event's address.
+        // Every buffer is outstanding, oldest first, and tagged with the link
+        // generation it was posted under; a completion must name that buffer's
+        // transfer element.
         match which {
             RxPool::Modem => {
                 self.rx.posted = pool.count;
                 self.rx.out = 0;
                 self.rx.next = 0;
+                self.rx.generation = self.generation;
             }
             RxPool::Exception => {
                 self.exc.posted = pool.count;
                 self.exc.out = 0;
                 self.exc.next = 0;
+                self.exc.generation = self.generation;
             }
         }
+        self.channels[i].out = 0;
         self.ring_doorbell(i);
         Ok(())
     }
 
-    fn post_rx(&mut self, i: usize, buffer: Buffer, len: u16) {
+    /// Post one buffer and return the transfer ring slot it went into.
+    fn post_rx(&mut self, i: usize, buffer: Buffer, len: u16) -> u32 {
         let at = self.channels[i].tre.index;
         self.write_tre(i, at, Tre::transfer(buffer.iova, len, true, false));
         let count = self.channels[i].tre.count;
         self.channels[i].tre.index = (at + 1) % count;
+        at
     }
 
     fn ring_doorbell(&mut self, i: usize) {
@@ -977,7 +1003,7 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
 
     /// Frame and send one IP packet as a single QMAP v1 frame in one TRE.
     pub fn transmit(&mut self, packet: &[u8]) -> Result<()> {
-        if self.phase != Phase::Running {
+        if self.phase != Phase::Running || self.quarantined.is_some() {
             return Err(Error::State);
         }
         if packet.len() + qmap::HEADER_LEN + 3 > TX_BUFFER_LEN {
@@ -1007,7 +1033,62 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
         Ok(())
     }
 
+    /// The link generation current buffers belong to. The service sets it when
+    /// its bearer comes up, before `start_modem`; a completion for a buffer
+    /// posted under an older generation is dropped, never delivered as current.
+    pub fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    /// Where a completion could not be correlated: the device is quarantined and
+    /// nothing more crosses the link until it is set up afresh.
+    pub const fn quarantined(&self) -> Option<&'static str> {
+        self.quarantined
+    }
+
+    /// Stop using the device: a completion did not name a transfer this driver
+    /// posted, so its model of the ring cannot be trusted and no buffer it holds
+    /// may be recycled.
+    fn quarantine(&mut self, endpoint: &'static str, error: Error) -> Error {
+        self.quarantined = Some(endpoint);
+        self.counters.correlation_failures += 1;
+        error
+    }
+
+    /// Check that a completion names the transfer the hardware was given next:
+    /// the channel it belongs to and the transfer-ring slot of the oldest
+    /// outstanding transfer. Linux correlates the same way, by TRE address
+    /// (`gsi_event_trans`, `gsi.c` L1436-1458).
+    ///
+    /// Returns the slot and, for a receive endpoint, the buffer in it.
+    fn correlate(&mut self, i: usize, event: &Event) -> Result<(u32, Buffer)> {
+        let data = &endpoint::DATA[i];
+        let channel = self.channels[i];
+        if u32::from(event.chid) != data.channel_id {
+            return Err(self.quarantine(data.name_str(), Error::Correlation));
+        }
+        let slot = channel.out % channel.tre.count;
+        let expected = channel.tre.iova + u64::from(slot) * u64::from(g::RING_ELEMENT_SIZE);
+        // The hardware records the low 32 bits of the transfer element's address.
+        if event.xfer_ptr as u32 != expected as u32 {
+            return Err(self.quarantine(data.name_str(), Error::Correlation));
+        }
+        let buffer = match data.name {
+            Name::ApModemRx => self.rx.buffer(self.rx.out),
+            Name::ApLanRx => self.exc.buffer(self.exc.out),
+            _ => Buffer { iova: 0, offset: 0, len: 0 },
+        };
+        Ok((slot, buffer))
+    }
+
     /// Drain what arrived, handing each received IP packet to `deliver`.
+    ///
+    /// A packet reaches `deliver` only when its completion names the transfer
+    /// this driver posted, its length fits the buffer that transfer points at,
+    /// and the buffer was posted under the current link generation. Anything
+    /// else is dropped and counted; a completion that names no transfer of ours
+    /// quarantines the device instead, because from then on this driver cannot
+    /// tell which buffers the hardware still holds.
     pub fn poll<F>(&mut self, mut deliver: F) -> Result<Polled>
     where
         F: FnMut(&[u8]) -> Result<()>,
@@ -1015,35 +1096,37 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
         if self.phase != Phase::Running {
             return Err(Error::State);
         }
-        let mut polled = Polled::default();
-        // Transmit completions free buffers in order.
-        let tx = index(Name::ApModemTx);
-        let (events, _) = self.collect_events(tx)?;
-        polled.tx_completions = events;
-        for _ in 0..events {
-            self.tx.posted = self.tx.posted.saturating_sub(1);
+        if let Some(endpoint) = self.quarantined {
+            let _ = endpoint;
+            return Err(Error::State);
         }
-        self.counters.tx_completions += events;
+        let mut polled = Polled::default();
+
+        // Transmit completions free their buffers, in order.
+        let tx = index(Name::ApModemTx);
+        let (events, list) = self.collect_events(tx)?;
+        for event in list.iter().take(events as usize) {
+            let (slot, _) = self.correlate(tx, event)?;
+            let count = self.channels[tx].tre.count;
+            self.channels[tx].out = (slot + 1) % count;
+            self.tx.posted = self.tx.posted.saturating_sub(1);
+            polled.tx_completions += 1;
+        }
+        self.counters.tx_completions += polled.tx_completions;
 
         // Exception traffic: counted and dropped, never delivered.
         let exception = index(Name::ApLanRx);
         let (events, list) = self.collect_events(exception)?;
-        polled.exceptions = events;
-        self.counters.exceptions += events;
         for event in list.iter().take(events as usize) {
-            let mut pool = self.exc;
-            let slot = pool.out;
-            pool.out = (slot + 1) % pool.count;
-            let buffer = pool.buffer(slot);
-            if event.xfer_ptr != buffer.iova {
-                // The hardware completed something other than the oldest buffer
-                // we posted: count it and put this one back anyway.
-                self.counters.dropped += 1;
+            let (slot, buffer) = self.correlate(exception, event)?;
+            if event.len as usize > buffer.len {
+                // The device says it wrote past the buffer the transfer named.
+                return Err(self.quarantine("lan-rx", Error::Correlation));
             }
-            pool.posted = pool.posted.saturating_sub(1);
-            self.post_rx(exception, buffer, pool.len as u16);
-            pool.posted = (pool.posted + 1).min(pool.count);
-            self.exc = pool;
+            polled.exceptions += 1;
+            self.counters.exceptions += 1;
+            // The completion proves the hardware is done with this buffer.
+            self.recycle(exception, RxPool::Exception, slot, buffer, &mut polled);
         }
         if events != 0 {
             self.ring_doorbell(exception);
@@ -1053,63 +1136,53 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
         let modem = index(Name::ApModemRx);
         let (events, list) = self.collect_events(modem)?;
         for event in list.iter().take(events as usize) {
-            // Completion order is the order we posted the buffers in, so the
-            // oldest outstanding buffer is the one this event belongs to.
-            let mut pool = self.rx;
-            let slot = pool.out;
-            pool.out = (slot + 1) % pool.count;
-            let buffer = pool.buffer(slot);
-            pool.posted = pool.posted.saturating_sub(1);
-            if event.xfer_ptr != buffer.iova {
-                // Not the buffer we expected: count the anomaly and put ours back.
+            let (slot, buffer) = self.correlate(modem, event)?;
+            let len = event.len as usize;
+            if len > buffer.len {
+                // The transfer names this buffer but claims more bytes than it
+                // can hold: the extent is not proven, so nothing is read.
+                return Err(self.quarantine("modem-rx", Error::Correlation));
+            }
+            let current = self.rx.generation == self.generation;
+            if !current {
+                self.counters.stale_completions += 1;
+                polled.dropped += 1;
+            } else if len < qmap::HEADER_LEN {
+                // A correlated but runt completion: nothing to read.
                 self.counters.dropped += 1;
                 polled.dropped += 1;
-                pool.posted = (pool.posted + 1).min(pool.count);
-                self.rx = pool;
-                self.post_rx(modem, buffer, buffer.len as u16);
-                continue;
-            }
-            let len = (event.len as usize).min(pool.len);
-            if len < qmap::HEADER_LEN {
-                self.counters.dropped += 1;
-                polled.dropped += 1;
-                pool.posted = (pool.posted + 1).min(pool.count);
-                self.rx = pool;
-                self.post_rx(modem, buffer, pool.len as u16);
-                continue;
-            }
-            polled.aggregations += 1;
-            let mtu = crate::link::MTU as usize;
-            let mut dropped = 0u32;
-            let mut stats = qmap::Summary::default();
-            {
-                let bytes = self.arena.bytes(buffer.offset, len);
-                match qmap::decode(bytes, |frame| {
-                    if frame.mux_id != crate::link::MUX_ID {
-                        dropped += 1;
-                        return Ok(());
+            } else {
+                polled.aggregations += 1;
+                let mtu = crate::link::MTU as usize;
+                let mut dropped = 0u32;
+                let mut stats = qmap::Summary::default();
+                {
+                    let bytes = self.arena.bytes(buffer.offset, len);
+                    match qmap::decode(bytes, |frame| {
+                        if frame.mux_id != crate::link::MUX_ID {
+                            dropped += 1;
+                            return Ok(());
+                        }
+                        if qmap::ip_family(frame.payload, mtu) != Ok(4) {
+                            dropped += 1;
+                            return Ok(());
+                        }
+                        self.counters.rx_packets += 1;
+                        self.counters.rx_bytes += frame.payload.len() as u32;
+                        polled.packets += 1;
+                        deliver(frame.payload)
+                    }) {
+                        Ok(summary) => stats = summary,
+                        // A malformed aggregation is one counted drop, not a
+                        // failure of the link.
+                        Err(_) => dropped += 1,
                     }
-                    if qmap::ip_family(frame.payload, mtu) != Ok(4) {
-                        dropped += 1;
-                        return Ok(());
-                    }
-                    self.counters.rx_packets += 1;
-                    self.counters.rx_bytes += frame.payload.len() as u32;
-                    polled.packets += 1;
-                    deliver(frame.payload)
-                }) {
-                    Ok(summary) => stats = summary,
-                    // A malformed aggregation is one counted drop, not a
-                    // failure of the link.
-                    Err(_) => dropped += 1,
                 }
+                polled.commands += stats.commands;
+                polled.dropped += dropped;
+                self.counters.dropped += dropped;
             }
-            polled.commands += stats.commands;
-            polled.dropped += dropped;
-            self.counters.dropped += dropped;
-            pool.posted = (pool.posted + 1).min(pool.count);
-            self.rx = pool;
-            self.post_rx(modem, buffer, pool.len as u16);
+            self.recycle(modem, RxPool::Modem, slot, buffer, &mut polled);
         }
         if events != 0 {
             self.ring_doorbell(modem);
@@ -1126,12 +1199,32 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
         }
 
         // IPA interrupt conditions: clear and count them.
-        let irq = self.ird(&ir::IPA_IRQ_STTS);
-        if irq != 0 {
+        let pending = self.ird(&ir::IPA_IRQ_STTS);
+        if pending != 0 {
             self.counters.ipa_interrupts += 1;
-            self.iwr(&ir::IPA_IRQ_CLR, irq);
+            self.iwr(&ir::IPA_IRQ_CLR, pending);
         }
         Ok(polled)
+    }
+
+    /// Put a completed receive buffer back after its completion, under the
+    /// current generation.
+    fn recycle(&mut self, i: usize, which: RxPool, slot: u32, buffer: Buffer, polled: &mut Polled) {
+        let _ = polled;
+        let len = buffer.len as u16;
+        let at = self.post_rx(i, buffer, len);
+        self.channels[i].out = at;
+        match which {
+            RxPool::Modem => {
+                self.rx.out = (self.rx.out + 1) % self.rx.count;
+                self.rx.generation = self.generation;
+            }
+            RxPool::Exception => {
+                self.exc.out = (self.exc.out + 1) % self.exc.count;
+                self.exc.generation = self.generation;
+            }
+        }
+        let _ = slot;
     }
 }
 
@@ -1320,7 +1413,7 @@ mod tests {
         let b = qmap::encode(7, &second, &mut aggregate[a..]).unwrap();
         let len = a + b;
         h.driver.arena.slice(buffer)[..len].copy_from_slice(&aggregate[..len]);
-        complete_rx(&mut h, modem, buffer.iova, len as u16);
+        complete_rx(&mut h, modem, len as u16);
 
         let mut delivered = alloc::vec::Vec::new();
         let polled = h
@@ -1348,7 +1441,7 @@ mod tests {
         let buffer = h.driver.rx.buffer(0);
         // A header whose length runs past the transferred bytes.
         h.driver.arena.slice(buffer)[..8].copy_from_slice(&[0, 1, 0xff, 0xff, 0, 0, 0, 0]);
-        complete_rx(&mut h, modem, buffer.iova, 8);
+        complete_rx(&mut h, modem, 8);
         let polled = h.driver.poll(|_: &[u8]| Ok(())).unwrap();
         assert_eq!(polled.packets, 0);
         assert_eq!(polled.dropped, 1);
@@ -1361,8 +1454,7 @@ mod tests {
         h.driver.setup().unwrap();
         h.driver.start_modem().unwrap();
         let exception = index(Name::ApLanRx);
-        let buffer = h.driver.exc.buffer(0);
-        complete_rx(&mut h, exception, buffer.iova, 512);
+        complete_rx(&mut h, exception, 512);
         let polled = h.driver.poll(|_: &[u8]| Ok(())).unwrap();
         assert_eq!(polled.exceptions, 1);
         assert_eq!(polled.packets, 0);
@@ -1418,21 +1510,94 @@ mod tests {
     }
 
     #[test]
-    fn an_unexpected_completion_address_still_returns_its_buffer() {
+    fn a_completion_that_names_no_transfer_of_ours_quarantines_the_device() {
         let mut h = harness();
         h.driver.setup().unwrap();
+        h.driver.set_generation(1);
         h.driver.start_modem().unwrap();
         let modem = index(Name::ApModemRx);
-        for round in 0..RX_BUFFERS {
-            // The address the hardware reports is not one we posted.
-            let buffer = h.driver.rx.buffer(0);
-            complete_rx(&mut h, modem, buffer.iova + 0x10_0000, 64);
-            let polled = h.driver.poll(|_: &[u8]| Ok(())).unwrap();
-            assert_eq!(polled.packets, 0);
-            assert_eq!(polled.dropped, 1, "round {round}");
-            // The pool is back where it was: one buffer was re-posted.
-            assert_eq!(h.driver.rx.posted, RX_BUFFERS, "round {round}");
-        }
+        // A completion naming something this driver never posted.
+        inject(&mut h, modem, 0x1234_5678, 64, endpoint::DATA[modem].channel_id as u8);
+        assert_eq!(h.driver.poll(|_: &[u8]| Ok(())), Err(Error::Correlation));
+        assert_eq!(h.driver.quarantined(), Some("ap-modem-rx"));
+        assert_eq!(h.driver.counters.correlation_failures, 1);
+        // Nothing is recycled, and nothing else crosses the link.
+        assert_eq!(h.driver.rx.posted, RX_BUFFERS);
+        assert_eq!(h.driver.poll(|_: &[u8]| Ok(())), Err(Error::State));
+        assert_eq!(h.driver.transmit(&ipv4(60)), Err(Error::State));
+    }
+
+    #[test]
+    fn a_completion_for_a_later_transfer_is_quarantined_too() {
+        let mut h = harness();
+        h.driver.setup().unwrap();
+        h.driver.set_generation(1);
+        h.driver.start_modem().unwrap();
+        let modem = index(Name::ApModemRx);
+        // The second outstanding transfer, when the first is what must complete.
+        let second = posted_tre(&h, modem, 1) + g::RING_ELEMENT_SIZE as u64;
+        inject(&mut h, modem, second, 64, 10);
+        assert_eq!(h.driver.poll(|_: &[u8]| Ok(())), Err(Error::Correlation));
+    }
+
+    #[test]
+    fn a_completion_from_the_wrong_channel_is_quarantined() {
+        let mut h = harness();
+        h.driver.setup().unwrap();
+        h.driver.set_generation(1);
+        h.driver.start_modem().unwrap();
+        let modem = index(Name::ApModemRx);
+        complete_tx(&mut h, index(Name::ApModemTx));
+        // The transmit completion arrives on the receive channel's ring.
+        let tx = index(Name::ApModemTx);
+        let slot = h.driver.channels[tx].out % h.driver.channels[tx].tre.count;
+        let tre = h.driver.channels[tx].tre.iova + u64::from(slot) * g::RING_ELEMENT_SIZE as u64;
+        inject(&mut h, modem, tre, 64, 3);
+        assert_eq!(h.driver.poll(|_: &[u8]| Ok(())), Err(Error::Correlation));
+        assert_eq!(h.driver.quarantined(), Some("ap-modem-rx"));
+    }
+
+    #[test]
+    fn a_completion_claiming_more_than_its_buffer_holds_is_quarantined() {
+        let mut h = harness();
+        h.driver.setup().unwrap();
+        h.driver.set_generation(1);
+        h.driver.start_modem().unwrap();
+        let modem = index(Name::ApModemRx);
+        // The transfer is ours, but the length is beyond the extent it named.
+        let tre = posted_tre(&h, modem, 0);
+        inject(&mut h, modem, tre, (RX_BUFFER_LEN + 1) as u16, 10);
+        assert_eq!(h.driver.poll(|_: &[u8]| Ok(())), Err(Error::Correlation));
+    }
+
+    #[test]
+    fn a_completion_from_an_older_link_generation_is_dropped_not_delivered() {
+        let mut h = harness();
+        h.driver.setup().unwrap();
+        h.driver.set_generation(1);
+        h.driver.start_modem().unwrap();
+        let modem = index(Name::ApModemRx);
+        let buffer = h.driver.rx.buffer(h.driver.rx.out);
+        let packet = ipv4(60);
+        let mut aggregate = [0u8; 256];
+        let len = qmap::encode(crate::link::MUX_ID, &packet, &mut aggregate).unwrap();
+        h.driver.arena.slice(buffer)[..len].copy_from_slice(&aggregate[..len]);
+        // The bearer has moved on since these buffers were posted.
+        h.driver.set_generation(2);
+        complete_rx(&mut h, modem, len as u16);
+        let mut delivered = 0;
+        let polled = h
+            .driver
+            .poll(|_: &[u8]| {
+                delivered += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(delivered, 0, "an old generation's packet is never current");
+        assert_eq!(polled.packets, 0);
+        assert_eq!(h.driver.counters.stale_completions, 1);
+        // The completion proves the hardware is done, so the buffer is reused.
+        assert_eq!(h.driver.rx.posted, RX_BUFFERS);
     }
 
     #[test]
@@ -1452,31 +1617,39 @@ mod tests {
         assert_eq!(h.driver.stop(), Ok(()));
     }
 
-    /// Put one event in a channel's event ring and move the hardware's index,
-    /// as the GSI would after a completed transfer.
-    fn complete_rx(h: &mut Harness, i: usize, buffer: u64, len: u16) {
+    /// Put one completion in a channel's event ring, naming the transfer the
+    /// driver posted oldest, as the hardware does, and move its index.
+    fn complete_rx(h: &mut Harness, i: usize, len: u16) {
+        let slot = h.driver.channels[i].out % h.driver.channels[i].tre.count;
+        let tre = h.driver.channels[i].tre.iova + u64::from(slot) * g::RING_ELEMENT_SIZE as u64;
+        inject(h, i, tre, len, endpoint::DATA[i].channel_id as u8);
+    }
+
+    fn complete_tx(h: &mut Harness, i: usize) {
+        let slot = h.driver.channels[i].out % h.driver.channels[i].tre.count;
+        let tre = h.driver.channels[i].tre.iova + u64::from(slot) * g::RING_ELEMENT_SIZE as u64;
+        inject(h, i, tre, 64, endpoint::DATA[i].channel_id as u8);
+    }
+
+    /// One event naming `xfer` on channel id `chid`.
+    fn inject(h: &mut Harness, i: usize, xfer: u64, len: u16, chid: u8) {
         let channel = h.driver.channels[i];
         let index = channel.evt.index;
         let at = channel.evt.offset + (index % channel.evt.count) as usize * g::RING_ELEMENT_SIZE as usize;
         let mut event = [0u8; 16];
-        event[0..8].copy_from_slice(&buffer.to_le_bytes());
+        event[0..8].copy_from_slice(&xfer.to_le_bytes());
         event[8..10].copy_from_slice(&len.to_le_bytes());
-        event[15] = endpoint::DATA[i].channel_id as u8;
+        event[15] = chid;
         h.driver.arena.slice(Buffer { iova: channel.evt.iova, offset: at, len: 16 }).copy_from_slice(&event);
         let next = channel.evt.iova + ((index + 1) % channel.evt.count) as u64 * g::RING_ELEMENT_SIZE as u64;
         let evt_ring_id = channel.evt_ring_id;
         h.gsi.borrow_mut().set_event_index(evt_ring_id, next);
     }
 
-    fn complete_tx(h: &mut Harness, i: usize) {
+    /// The transfer address of the slot the driver posted oldest on a channel.
+    fn posted_tre(h: &Harness, i: usize, back: u32) -> u64 {
         let channel = h.driver.channels[i];
-        let index = channel.evt.index;
-        let at = channel.evt.offset + (index % channel.evt.count) as usize * g::RING_ELEMENT_SIZE as usize;
-        let mut event = [0u8; 16];
-        event[15] = endpoint::DATA[i].channel_id as u8;
-        h.driver.arena.slice(Buffer { iova: channel.evt.iova, offset: at, len: 16 }).copy_from_slice(&event);
-        let next = channel.evt.iova + ((index + 1) % channel.evt.count) as u64 * g::RING_ELEMENT_SIZE as u64;
-        let evt_ring_id = channel.evt_ring_id;
-        h.gsi.borrow_mut().set_event_index(evt_ring_id, next);
+        let slot = (channel.out + channel.tre.count - back) % channel.tre.count;
+        channel.tre.iova + u64::from(slot) * g::RING_ELEMENT_SIZE as u64
     }
 }

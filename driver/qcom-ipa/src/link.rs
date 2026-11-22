@@ -142,4 +142,10 @@ impl Link {
     pub const fn up_now(&self) -> bool {
         self.up
     }
+
+    /// The generation packets carry; the driver tags receive buffers with it so
+    /// a completion from an older bearer is never delivered as current.
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
 }
