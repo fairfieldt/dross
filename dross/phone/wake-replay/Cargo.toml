@@ -1,0 +1,11 @@
+[package]
+name = "wake-replay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Lab executable for the phone's Unix personality, not part of the system image.
+[workspace]
+
+[dependencies]
+audiod = { path = "../../user/audiod" }

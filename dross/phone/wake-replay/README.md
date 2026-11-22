@@ -1,0 +1,21 @@
+# OnePlus 6: awake “Hey Oscar” replay
+
+This standalone test feeds **files**, not microphone input, to a PocketSphinx keyphrase decoder running on the application CPU. Each accepted utterance drives the real `audiod::wake::Policy` and its fixed-size metadata encoding. There is no service publication, live listener, assistant launch, phone image install or suspend operation. The decoder and bundled English acoustic model are from [PocketSphinx 5.1.1](https://github.com/cmusphinx/pocketsphinx/tree/511126b492dcb267cf30d49d631946d7b61a9530); the build pins the source digest and keeps the code and model license notices in the temporary bundle. It uses neither Qualcomm nor Google model data.
+
+## Reproduce
+
+On the USB host use Python 3.12+, CMake, Ninja, Zig, a C compiler, Rust with `aarch64-unknown-linux-musl`, macOS `say` with Samantha and Daniel, and FFmpeg. From the repo root:
+
+```sh
+D=dross/phone/wake-replay
+python3 "$D/build.py" phone
+python3 "$D/fixtures.py" target/wake-replay/phone/bundle
+# Under your active OnePlus 6 lease, on its USB host:
+gpuq --on oneplus6 run "$TICKET" -- python3 "$D/run-oneplus6.py"
+```
+
+`build.py host` makes a host-native version; give its bundle the same PCM fixtures and run `./wake-replay` from that directory. Both binaries use a fixed phrase, threshold and dictionary. Audio is 16 kHz mono, signed 16-bit little-endian; each file is bounded to 0.1–8 seconds. There is one decision per file, not continuous detection. Repeated trials use fresh decoder and policy sessions. The phone runner pins the A6003 serial, verifies the uploaded archive hash, runs from a temporary directory and removes it on shell exit.
+
+## Observed result
+
+On enchilada, the bare phrase and the phrase followed by a question (Samantha) each produced one event. Daniel saying the same phrase **was missed**. “Hey Oliver”, “Hey Austin”, “Oscar” alone, unrelated speech and silence produced none. The host agreed on all eight. The phone rejected a missing model and a truncated fixture without an event. See `results/wake-word-2235/{oneplus6-phrase-replay-verified,host-phrase-replay}.log`. The fixture set is a smoke test, not a false-wake rate or an accuracy benchmark. The test times include model loading and processing a complete utterance; they are not live detection latency or battery measurements.
