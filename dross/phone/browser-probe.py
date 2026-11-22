@@ -48,9 +48,11 @@ class Failed(Exception):
     pass
 
 
-def ssh(command, timeout, wait=0, stdout=subprocess.PIPE):
+def ssh(command, timeout, wait=0, stdout=subprocess.PIPE, data=None):
+    """One command on the phone; `data` goes to its standard input (the fixture archive)."""
     return subprocess.run([sys.executable, str(HERE / 'ssh6.py'), '--wait', str(wait), SERIAL, str(KEY), command],
-                          timeout=timeout, stdout=stdout, stderr=subprocess.STDOUT, text=True, check=False)
+                          input=data, timeout=timeout, stdout=stdout, stderr=subprocess.STDOUT, text=not data,
+                          check=False)
 
 
 def fastboot(*args):
@@ -107,7 +109,7 @@ def stage(folder_out, bundle):
     command = ('set -e; umask 077; d=$(mktemp -d /disk/home/2235-test.XXXXXX); trap \'rm -rf "$d"\' EXIT; cd "$d"; '
                "mkdir en-us; tar xf -; while read want f; do got=$(sha256sum \"$f\"); test \"${got%% *}\" = \"$want\"; "
                'done <<\'FILES\'\n' + '\n'.join(sums) + '\nFILES\nsync; trap - EXIT; echo "$d"')
-    result = ssh(command, 90, stdout=subprocess.PIPE)
+    result = ssh(command, 300, stdout=subprocess.PIPE, data=tar.getvalue())
     folder = result.stdout.strip()
     if result.returncode != 0 or not re.fullmatch(r'/disk/home/2235-test\.[A-Za-z0-9]{6}', folder):
         raise Failed(f'could not stage the fixtures on the installed system: {result.stdout.strip()[-300:]}')
@@ -153,6 +155,8 @@ def main():
     check_record(a.image, a.record)
     print('image and record agree; the record preserves the disk and has no radio, modem or slot changes', flush=True)
 
+    # The fixtures go on the installed system, which is only reachable before the phone enters fastboot.
+    folder = stage(out / 'temp-folder.txt', a.bundle.resolve())
     console('--fastboot')
     if not run._wait(SERIAL, 40, True):
         raise Failed('the phone did not reach fastboot')
@@ -160,8 +164,6 @@ def main():
     if slot not in ('a', 'b') or getvar('slot-successful:' + slot) != 'yes' or getvar('slot-unbootable:' + slot) != 'no':
         raise Failed(f'slot {slot} is not a successful, bootable slot; nothing was sent')
     (out / 'slot.txt').write_text(f'{slot} successful yes unbootable no\n')
-    folder = stage(out / 'temp-folder.txt', a.bundle.resolve())
-
     reader, stdout = console_probe(out)
     booted = False
     try:
