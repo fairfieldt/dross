@@ -42,7 +42,7 @@ int main(void) {
     e.encdec.param_size=sizeof(e)-sizeof(e.hdr)-sizeof(e.encdec);
     e.encblk.enc_cfg_blk_size=e.encdec.param_size-sizeof(e.encblk);
     BODY(e);
-    struct asm_data_cmd_read_v2 r = {.buf_addr_lsw=0x10000, .mem_map_handle=7,
+    struct asm_data_cmd_read_v2 r = {.buf_addr_lsw=0x10000, .buf_addr_msw=(0x1821 & 0xf), .mem_map_handle=7,
       .buf_size=rate/50*2,.seq_id=1}; BODY(r);
   }
   return ferror(stdout)!=0;

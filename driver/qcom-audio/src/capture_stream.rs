@@ -3,7 +3,7 @@
 //! transport, mapping authority or hardware switch here. Configuration is not
 //! evidence of capture. A live caller must first hold the independent cutoff
 //! and visible-input lease and later confirm the graph and DMA are stopped.
-use crate::{Error, Result};
+use crate::{Error, Result, apr::Header};
 use core::ops::Range;
 
 /// Session 2, stream 1; never reuse speaker session 1.
@@ -12,6 +12,10 @@ pub const OPEN_READ: u32 = 0x10db4;
 pub const SET_ENCODER: u32 = 0x10c10;
 pub const READ: u32 = 0x10dac;
 pub const READ_DONE: u32 = 0x10d9a;
+const ASM: u8 = 7;
+// Enchilada q6asmdai apps_smmu SID 0x1821. q6asm-dai.c puts its low
+// nibble above the 32-bit IOVA for *both* playback and capture buffers.
+const ADDRESS_UPPER: u32 = crate::tone::ADDRESS_UPPER;
 
 #[derive(Clone, Copy)]
 pub enum Source {
@@ -70,14 +74,23 @@ impl Period {
     }
     pub fn read(&self) -> [u8; 20] {
         let mut p = [0; 20];
-        for (i, v) in [self.addr, 0, self.handle, self.len, self.seq].into_iter().enumerate() {
+        for (i, v) in [self.addr, ADDRESS_UPPER, self.handle, self.len, self.seq].into_iter().enumerate() {
             p[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
         p
     }
-    /// After the holder matches APR header (endpoint, token, opcode) and
-    /// checks the still-live lease. The result indexes *its known mapping*.
-    pub fn complete(self, payload: &[u8]) -> Result<Range<usize>> {
+    /// Format the read and bind its one completion to this token and period.
+    /// The session owner must allocate non-reused tokens and hold the mapped
+    /// DMA window. This is a wire codec, not a transport or a capture grant.
+    pub fn request(self, token: u32) -> Result<([u8; 40], PendingRead)> {
+        let mut packet = [0; 40];
+        Header::encode_service_command::<ASM>(READ, token, 40, &mut packet)?;
+        packet[6..8].copy_from_slice(&PORT.to_le_bytes());
+        packet[10..12].copy_from_slice(&PORT.to_le_bytes());
+        packet[20..].copy_from_slice(&self.read());
+        Ok((packet, PendingRead { token, period: self }))
+    }
+    fn complete(self, payload: &[u8]) -> Result<Range<usize>> {
         if payload.len() != 44 {
             return Err(Error::Malformed);
         }
@@ -86,7 +99,7 @@ impl Period {
             return Err(Error::Dsp(w(0)));
         }
         if w(1) != self.addr
-            || w(2) != 0
+            || w(2) != ADDRESS_UPPER
             || w(3) != self.handle
             || w(10) != self.seq
             || w(8) & 0x7fff_ffff != 0
@@ -102,6 +115,31 @@ impl Period {
         Ok(offset as usize..end as usize)
     }
 }
+/// Consumed on any completion attempt. A malformed, stale or misdirected event
+/// yields no slice. Only the owner of the still-live lease and known mapping
+/// may invalidate its DMA cache and use this range after a successful match.
+pub struct PendingRead {
+    token: u32,
+    period: Period,
+}
+impl PendingRead {
+    pub fn complete(self, packet: &[u8]) -> Result<Range<usize>> {
+        let h = Header::parse(packet)?;
+        if h.message_type != 0
+            || h.source_service != ASM
+            || h.destination_service != ASM
+            || h.source_domain != 4
+            || h.destination_domain != 5
+            || h.source_port != PORT
+            || h.destination_port != PORT
+            || h.token != self.token
+            || h.opcode != READ_DONE
+        {
+            return Err(Error::Malformed);
+        }
+        self.period.complete(h.payload(packet))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,10 +148,25 @@ mod tests {
     }
     fn done() -> [u8; 44] {
         let mut b = [0; 44];
-        for (i, v) in [0u32, 0x10000, 0, 7, 636, 4, 0, 0, 0x80000000, 1, 1].into_iter().enumerate() {
+        for (i, v) in [0u32, 0x10000, ADDRESS_UPPER, 7, 636, 4, 0, 0, 0x80000000, 1, 1].into_iter().enumerate() {
             b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes())
         }
         b
+    }
+    #[test]
+    fn full_event_binds_both_endpoints_and_one_request() {
+        let (cmd, pending) = period().request(37).unwrap();
+        assert!(period().request(0).is_err());
+        assert_eq!(cmd[..20], [0x50, 2, 40, 0, 7, 5, 1, 2, 7, 4, 1, 2, 37, 0, 0, 0, 0xac, 0x0d, 1, 0]);
+        let mut event = [0u8; 64];
+        event[..20].copy_from_slice(&[0x50, 0, 64, 0, 7, 4, 1, 2, 7, 5, 1, 2, 37, 0, 0, 0, 0x9a, 0x0d, 1, 0]);
+        event[20..].copy_from_slice(&done());
+        assert_eq!(pending.complete(&event), Ok(4..640));
+        for i in 1..20 {
+            let mut bad = event;
+            bad[i] ^= 1;
+            assert!(period().request(37).unwrap().1.complete(&bad).is_err());
+        }
     }
     #[test]
     fn bounded_to_owned_period() {
@@ -125,7 +178,7 @@ mod tests {
         for (i, v) in [
             (0, 1u32),
             (1, 0x12000),
-            (2, 1),
+            (2, 0),
             (3, 3),
             (4, 639),
             (4, 638),
