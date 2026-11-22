@@ -73,3 +73,28 @@ is bits 18:13, not 18:14). It touches nothing but files.
 These are host checks. Nothing in this branch has run on the phone: the platform
 grants it needs are in sibling task #2252's branch, and the cellular data proof is
 the parent task's.
+
+## What the service around this crate needs
+
+The platform slice (#2252, not merged here) is expected to provide, for one init
+`service` run:
+
+| What | Name |
+|---|---|
+| Power profile 9, IP0 and the IPA's bus paths, held for the session | `resource/qcom-ipa-power` |
+| `ipa-reg` 0x01e40000 + 0x7000, mapped | `resource/qcom-ipa-regs` |
+| `gsi` 0x01e04000 + 0x2c000, mapped | `resource/qcom-ipa-gsi` |
+| `ipa-shared` 0x01e47000 + 0x2000, mapped (canaries and the shared-memory register) | `resource/qcom-ipa-shared` |
+| Apps-SMMU stream 0x720, for one DMA arena whose IOVA base stays below 4 GiB | `resource/qcom-ipa-dma` |
+| SPI 311 (IPA, edge) and SPI 432 (GSI, level), bound with ack | `resource/qcom-ipa-irq-311`, `resource/qcom-ipa-irq-432` |
+| PAS15 firmware call, with the pinned `ipa_fws` image as an immutable memory | syscall `IPA_FIRMWARE` (164) |
+
+The service's own sequence, in terms of this crate: acquire power, load the
+firmware, map the three windows, take the DMA arena (256 KiB), bind the two
+interrupts, call [`Driver::setup`](src/driver.rs), send `IPA1` with
+`Driver::mem_offset()` to the modem service over the `ipa-init` channel, wait for
+`UP01` (`handshake::UP01_TIMEOUT_MS`), call `Driver::start_modem`, send the OIPL
+`Info` (MTU 1500, IPv4, up, generation 1) on the `ip-link` channel, then pump:
+OIPL packets in become `Driver::transmit`, `Driver::poll` output becomes OIPL
+packets, and the two interrupts only wake the pump. On stop: OIPL `Link` down,
+`Driver::stop` (stops the channels, verifies the canaries), release the grants.
