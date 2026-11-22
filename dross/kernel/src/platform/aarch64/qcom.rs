@@ -365,17 +365,7 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                         grants.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: ipa.dma, size: 1 }))));
                         description.push_str("@resource/qcom-ipa-firmware\n");
                         grants.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::IpaFirmware, base: 1, size: 1 }))));
-                        // IMEM, which the IPA reaches with the AP's credentials at its own physical address: a
-                        // writable device view plus the device address to map it at. Not RAM, so no direct-map alias.
-                        let (imem_base, imem_size) = ipa.imem;
-                        super::devices::delegate_mmio_window(imem_base, imem_size);
-                        description.push_str(&format!(
-                            "@hardware/qcom-ipa-imem\nqcom-ipa-imem-base {imem_base}\nqcom-ipa-imem-size {imem_size}\nqcom-ipa-imem-iova {imem_base}\n"
-                        ));
-                        grants.push(Entry::with_rights(
-                            Object::Memory(Arc::new(Memory::device(imem_base, imem_size))),
-                            rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
-                        ));
+
                     }
                     Err(error) => crate::println!("qcom-ipa: no grants {error:?}"),
                 },

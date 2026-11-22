@@ -97,6 +97,12 @@ impl Domain {
             Self::Dart(_) => true,
         }
     }
+    pub fn is_ipa(&self) -> bool {
+        match self {
+            Self::Smmu(d) => d.is_ipa(),
+            Self::Dart(_) => false,
+        }
+    }
     pub fn retained_pcie(&self) -> bool {
         match self {
             Self::Dart(d) => d.retained_pcie(),

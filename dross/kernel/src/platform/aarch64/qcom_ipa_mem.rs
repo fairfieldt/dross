@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! The IPA's two identity mappings, which its v3.5.1 memory contract needs (IPA_FIRMWARE = 164 exists; this is
+//! IPA_MEMORY = 165). Linux `ipa_mem.c` does both in `ipa_mem_init`, IMEM first and SMEM second:
+//!
+//! * `ipa_imem_init(addr, size)`: a block of on-SoC IMEM the IPA reaches through the Apps SMMU with the AP's
+//!   credentials. It is mapped at its own physical address, because the modem addresses the same memory directly.
+//!   Here that is 0x146bd000 + 0x2000, the stock tree's `ipa_smmu_ap` `qcom,additional-mapping` and the same value
+//!   mainline's ipa_mem.c is given.
+//! * `ipa_smem_init(item, size)`: SMEM item 497 (host 1, the modem's APPS/modem partition), 8 KiB, mapped the same
+//!   way: `iova = phys`. Linux allocates it when absent; this kernel only *finds* it (see the gap note below).
+//!
+//! Order, pinning and lifetime, which is what the hardware needs and what this module guarantees:
+//! * Order: IMEM is mapped first, then SMEM, as `ipa_mem_init` orders them, and both before the service scripts any
+//!   table memory. Nothing is mapped before the caller holds the IPA lease and owns the IPA domain.
+//! * Noncached: the IMEM view is `Memory::device` (the kernel's device alias) and the SMEM view is
+//!   `Memory::firmware_noncached_with` over the kernel's own Normal-NC SMEM alias, so neither has a cacheable
+//!   alias for a stale line to come back through.
+//! * Pinning and lifetime: both `Memory` objects are retained here for the rest of the boot, the SMMU tables keep
+//!   the translations, and an Apps context is never disabled (DRIVER-RESTART.md), so the mappings outlive the
+//!   process that asked and survive the service's restart. The SMEM allocation is never freed (SMEM has no free).
+//! * The device addresses are the only thing reported. A RAM physical address is not handed to a driver as a
+//!   capability: the call returns the two device addresses it mapped, for table registers and the modem handshake.
+//!
+//! Gap: Linux's `qcom_smem_alloc` creates item 497 when the bootloader left it out. Allocating needs an
+//! allocating epoch in the modem link owner's SMEM writer (`driver/qcom-ipc/src/smem_owner.rs`, `Purpose` and
+//! `HostItem`), which is that owner's authority model, not this module's; so an absent item is reported and the
+//! call maps IMEM alone (the SMEM half of the return word is 0). The read path (`qcom_mss_smem::Session::find`)
+//! takes the SMEM hardware lock and writes nothing.
+use crate::{memory::Memory, process::Process};
+use alloc::sync::Arc;
+use dross_abi::{Error, dma};
+use spin::Mutex;
+
+/// The two mapped regions and the device addresses they were mapped at. The `Memory` objects are held only to
+/// pin the mappings for the rest of the boot.
+struct Identity {
+    _imem: Arc<Memory>,
+    _smem: Option<Arc<Memory>>,
+    imem_at: u64,
+    smem_at: u64,
+}
+
+/// Kept for the rest of the boot, like the mappings themselves and the SMEM allocation they describe.
+static MAPPED: Mutex<Option<Identity>> = Mutex::new(None);
+/// The kernel's one SMEM session, for the read-only item lookup.
+static SMEM: Mutex<Option<super::qcom_mss_smem::Session>> = Mutex::new(None);
+
+/// The IPA's IMEM region: (base, size), mapped at its base.
+pub(super) const IMEM: (u64, u64) = (0x146b_d000, 0x2000);
+/// SMEM item 497 (host 1) and the size `ipa_data-v3.5.1.c` gives it.
+const SMEM_ITEM: u16 = 497;
+const SMEM_BYTES: usize = 0x2000;
+const SMEM_BASE: u64 = 0x8600_0000;
+
+/// One word back: the IMEM device address in the low half, the SMEM device address in the high half (0 when the
+/// item does not exist this boot). Both are the addresses the IPA and the modem use.
+fn word(identity: &Identity) -> u64 {
+    identity.imem_at | identity.smem_at << 32
+}
+
+/// The SMEM item's page range, if it exists: (page base, page-rounded length). Linux maps `addr & PAGE_MASK`
+/// for `PAGE_ALIGN(size + addr - phys)` bytes; an SMEM item is not guaranteed to be page aligned.
+fn smem_window() -> Result<Option<(u64, u64)>, Error> {
+    let mut session = SMEM.lock();
+    if session.is_none() {
+        let resources = super::qcom_mss_power::resources().ok_or(Error::NotSupported)?;
+        // SAFETY: the admitted no-map SMEM reservation; this is the kernel's only alias of it and the call is
+        // idempotent with the modem service's.
+        let base = unsafe {
+            crate::paging::mss::map_mss(crate::paging::mss::MssRange::Smem, resources.reservations())
+        }?;
+        // SAFETY: the exact fixed alias just mapped.
+        *session = Some(unsafe { super::qcom_mss_smem::Session::new(base) }.map_err(|_| Error::NotSupported)?);
+    }
+    let item = match session.as_ref().ok_or(Error::NotSupported)?.find(SMEM_ITEM) {
+        Ok(Some(item)) => item,
+        Ok(None) => {
+            crate::println!("qcom-ipa: SMEM item {SMEM_ITEM} absent; IMEM only (allocation needs the link owner's epoch)");
+            return Ok(None);
+        }
+        Err(error) => {
+            crate::println!("qcom-ipa: SMEM item {SMEM_ITEM} unreadable {error:?}");
+            return Err(Error::Busy);
+        }
+    };
+    if item.size != SMEM_BYTES || item.cached {
+        crate::println!(
+            "qcom-ipa: SMEM item {SMEM_ITEM} is {} bytes cached={}; the v3.5.1 item is {SMEM_BYTES} uncached",
+            item.size,
+            item.cached
+        );
+        return Err(Error::InvalidArgs);
+    }
+    let physical = SMEM_BASE + item.offset as u64;
+    let base = physical & !4095;
+    let bytes = (physical - base + SMEM_BYTES as u64).next_multiple_of(4096);
+    Ok(Some((base, bytes)))
+}
+
+/// Map the IPA's identity regions in the caller's IPA domain, once per boot, and return the addresses.
+pub(crate) fn map_identity(domain: &crate::iommu::Domain, process: &Arc<Process>) -> Result<u64, Error> {
+    super::qcom_power::require_ipa_owner(process)?;
+    if !domain.is_ipa() {
+        crate::println!("qcom-ipa: identity mapping asked for a domain that is not the IPA's");
+        return Err(Error::WrongType);
+    }
+    if !domain.held_by(process) {
+        return Err(Error::AccessDenied);
+    }
+    let mut mapped = MAPPED.lock();
+    if let Some(identity) = mapped.as_ref() {
+        return Ok(word(identity));
+    }
+    // IMEM first, then SMEM: the order ipa_mem_init uses. Both under the caller's IPA lease and domain.
+    let imem = Arc::new(Memory::device(IMEM.0, IMEM.1));
+    domain.map_for(process, imem.clone(), 0, IMEM.1, IMEM.0, dma::READ | dma::WRITE).map_err(|error| {
+        crate::println!("qcom-ipa: IMEM identity mapping refused {error:?}");
+        error
+    })?;
+    let (smem, smem_at) = match smem_window()? {
+        Some((base, bytes)) => {
+            // SAFETY: inside the admitted no-map SMEM reservation and page aligned; the kernel's aliases of it
+            // are all uncached, so no cacheable alias exists to go stale.
+            let memory = Arc::new(unsafe { Memory::firmware_noncached_with(base, bytes, true) }?);
+            domain.map_for(process, memory.clone(), 0, bytes, base, dma::READ | dma::WRITE).map_err(|error| {
+                crate::println!("qcom-ipa: SMEM identity mapping refused {error:?}");
+                error
+            })?;
+            (Some(memory), base)
+        }
+        None => (None, 0),
+    };
+    let identity = Identity { _imem: imem, _smem: smem, imem_at: IMEM.0, smem_at };
+    let word = word(&identity);
+    crate::println!("qcom-ipa: identity IMEM {:#x}+{:#x} SMEM {:#x}", IMEM.0, IMEM.1, smem_at);
+    *mapped = Some(identity);
+    Ok(word)
+}

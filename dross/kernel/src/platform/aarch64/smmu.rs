@@ -525,6 +525,10 @@ pub struct Domain {
 }
 impl Domain {
     /// Whether this domain outlives its holder (`kept`).
+    /// Whether this is one of the IPA's two banks: the only domains IPA_MEMORY may map identity regions in.
+    pub fn is_ipa(&self) -> bool {
+        matches!(self.group.master, Master::IpaApps | Master::IpaUc)
+    }
     pub fn is_kept(&self) -> bool {
         kept(self.group.master)
     }

@@ -219,6 +219,30 @@ impl Session {
         }
         Ok(report)
     }
+    /// One item of the APPS/modem partition, found under the SMEM hardware lock and read only: no allocation,
+    /// no payload write, no new epoch. The IPA's v3.5.1 SMEM item (497) is looked up this way; Linux's
+    /// `qcom_smem_alloc` only allocates it when it is missing, which needs an allocating epoch this kernel does
+    /// not yet grant to the IPA (see qcom_ipa_mem).
+    pub(super) fn find(&self, id: u16) -> wlan::Result<Option<Item>> {
+        let lock = Lock::take(self.mapping.clone())?;
+        let released = lock.released.clone();
+        let mut data = vec![0; 0x200000];
+        for r in [0..208, 0x1ff000..0x200000] {
+            for o in r.step_by(4) {
+                data[o..o + 4].copy_from_slice(&self.mapping.read(o)?.to_le_bytes())
+            }
+        }
+        let valid = [0..208, 0x1ff000..0x200000];
+        let Some(p) = Smem::parse_sparse(&data, &valid)?.partition_geometry(1)? else { return Ok(None) };
+        // SAFETY: the hardware lock is held from here to `finish`, and Access is this session's fixed NC mapping.
+        let mut owner = unsafe { LockedPartition::new_readonly(Access(self.mapping.clone()), lock, p) }?;
+        let item = owner.find_remote(id)?;
+        let _ = owner.finish()?;
+        if !released.load(Ordering::Acquire) {
+            return Err(wlan::Error::Uncertain);
+        }
+        Ok(item)
+    }
     fn lookup_remote(&self, id: u16) -> wlan::Result<Allocated> {
         let lock = Lock::take(self.mapping.clone())?;
         let released = lock.released.clone();
