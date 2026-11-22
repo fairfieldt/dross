@@ -2,7 +2,7 @@
 use oscar_desktop::{
     canvas::{Canvas, Rect, char_w},
     protocol::*,
-    server::{HomeApp, HomeLayout, Server, TOUCH, Target, home_apps, label_lines},
+    server::{CLOCK_PRESS, HomeApp, HomeLayout, Server, TOUCH, Target, home_apps, label_lines},
     status::*,
     theme::Theme,
 };
@@ -18,7 +18,10 @@ fn phone(((width, height), cutout): ((u32, u32), &str)) -> Server {
     s.set_input_service(99, true);
     s.set_launcher();
     s.set_cutout(Cutout::parse(cutout, SCALE).unwrap());
-    s.set_status(Some(Wifi::Connected(3)), Some(Battery { percent: 100, charging: false }));
+    // The tray's icons, as the tray program sends them on a phone: battery, Wi-Fi and volume.
+    for id in 1..=3 {
+        s.set_tray_icon(id, Some(tray_icon(0x202020 * id))).unwrap();
+    }
     s
 }
 fn apps(count: usize) -> Vec<HomeApp> {
@@ -44,13 +47,7 @@ fn window(s: &mut Server, client: u32, title: &str) -> u32 {
 }
 
 #[test]
-fn status_values_parse_as_a_profile_writes_them() {
-    assert_eq!(Wifi::parse("off"), Some(Wifi::Off));
-    assert_eq!(Wifi::parse("3"), Some(Wifi::Connected(3)));
-    assert_eq!(Wifi::parse("5"), None);
-    assert_eq!(Battery::parse("80"), Some(Battery { percent: 80, charging: false }));
-    assert_eq!(Battery::parse("7+"), Some(Battery { percent: 7, charging: true }));
-    assert_eq!(Battery::parse("101"), None);
+fn a_cutout_parses_as_a_profile_writes_it() {
     // A cutout covers every panel pixel of the camera, so it rounds up.
     assert_eq!(Cutout::parse("150x96", 3), Some(Cutout { width: 50, height: 32 }));
     assert_eq!(Cutout::parse("331x127", 3), Some(Cutout { width: 111, height: 43 }));
@@ -66,7 +63,8 @@ fn the_status_bar_clears_the_cutout_and_the_corners_on_both_phones() {
         let layout = s.status_layout();
         assert!(layout.bar.h >= cutout.height && layout.bar.h >= BAR_H);
         assert_eq!(s.status_height(), layout.bar.h);
-        assert_eq!(layout.parts().count(), 4);
+        assert_eq!(layout.parts().count(), 2);
+        assert_eq!(layout.tray_shown, 3);
         for part in layout.parts() {
             assert!(!overlap(part, cutout.rect(width)), "{part:?} is under the cutout of {profile:?}");
             assert!(part.x >= SIDE as i32 && part.x + part.w as i32 <= (width - SIDE) as i32, "{part:?} is in a corner");
@@ -76,21 +74,21 @@ fn the_status_bar_clears_the_cutout_and_the_corners_on_both_phones() {
         for (i, a) in parts.iter().enumerate() {
             assert!(parts[i + 1..].iter().all(|b| !overlap(*a, *b)));
         }
-        // The time is on one side of the camera and the rest on the other.
+        // The time is on one side of the camera and the tray on the other.
         assert!(layout.time.x + (layout.time.w as i32) <= cutout.rect(width).x);
-        assert!(layout.wifi.unwrap().x >= cutout.rect(width).x + cutout.width as i32);
+        assert!(layout.tray.x >= cutout.rect(width).x + cutout.width as i32);
     }
 }
 
 #[test]
-fn a_source_that_does_not_know_leaves_its_part_out() {
-    let layout = StatusLayout::new(360, Cutout::default(), char_w() as u32, false, false, None);
+fn with_no_tray_the_bar_has_the_time_and_repaints_as_it_changes() {
+    let layout = StatusLayout::new(360, Cutout::default(), char_w() as u32, false, 0);
     assert_eq!(layout.parts().collect::<Vec<_>>(), vec![layout.time]);
     let mut s = phone(PHONES[0]);
-    let mut source = FixedStatus { wall_time: Some(13 * 3600 + 5 * 60), wifi: None, battery: Some(Battery { percent: 9, charging: true }) };
+    s.clear_tray();
+    let mut source = FixedStatus { wall_time: Some(13 * 3600 + 5 * 60) };
     s.poll_status(&mut source);
-    let layout = s.status_layout();
-    assert!(layout.wifi.is_none() && layout.battery.is_some());
+    assert_eq!(s.status_layout().tray_shown, 0);
     // What the bar paints is what a full repaint paints.
     let mut expected = Canvas::new(360, 780).unwrap();
     s.paint_reference(&mut expected);
@@ -99,6 +97,139 @@ fn a_source_that_does_not_know_leaves_its_part_out() {
     source.wall_time = Some(13 * 3600 + 6 * 60);
     s.poll_status(&mut source);
     assert_ne!(s.render().pixels(), &before[..]);
+}
+
+fn tray_icon(color: u32) -> Canvas {
+    let mut icon = Canvas::new(16, 16).unwrap();
+    icon.pixels_mut().fill(color);
+    icon
+}
+fn consistent(s: &mut Server) {
+    let (w, h) = s.dimensions();
+    let mut expected = Canvas::new(w, h).unwrap();
+    s.paint_reference(&mut expected);
+    assert_eq!(s.render().pixels(), expected.pixels());
+}
+fn pixel(s: &mut Server, x: i32, y: i32) -> u32 {
+    let width = s.dimensions().0 as usize;
+    s.render().pixels()[y as usize * width + x as usize]
+}
+fn center(r: Rect) -> (i32, i32) {
+    (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2)
+}
+
+#[test]
+fn the_tray_sits_right_of_the_cutout_and_its_presses_are_the_trays() {
+    for profile in PHONES {
+        let mut s = phone(profile);
+        s.clear_tray();
+        let (width, _) = s.dimensions();
+        let cutout = Cutout::parse(profile.1, SCALE).unwrap().rect(width);
+        for (id, color) in [(3, 0x0000ff), (1, 0xff0000), (2, 0x00ff00)] {
+            s.set_tray_icon(id, Some(tray_icon(color))).unwrap();
+        }
+        let layout = s.status_layout();
+        assert_eq!(layout.tray_shown, 3);
+        let icons: Vec<Rect> = (0..3).map(|i| layout.tray_icon(i).unwrap()).collect();
+        for (i, icon) in icons.iter().enumerate() {
+            assert!(icon.x >= cutout.x + cutout.w as i32, "{icon:?} is left of the cutout's right edge {profile:?}");
+            assert!(icon.x + icon.w as i32 <= (width - SIDE) as i32);
+            assert!(icon.y >= 0 && icon.y + icon.h as i32 <= layout.bar.h as i32);
+            assert!(icons[i + 1..].iter().all(|other| !overlap(*icon, *other) && other.x > icon.x), "in order");
+        }
+        consistent(&mut s);
+        for (icon, color) in icons.iter().zip([0xff0000, 0x00ff00, 0x0000ff]) {
+            let (x, y) = center(*icon);
+            assert_eq!(pixel(&mut s, x, y), color, "lower numbers first, {profile:?}");
+        }
+        // A press on an icon is the tray's, and no app's.
+        assert!(tap(&mut s, icons[1]).is_empty());
+        assert_eq!(s.take_tray_press(), Some(2));
+        assert_eq!(s.take_tray_press(), None);
+        // The clock is the tray's too, once something listens for it.
+        tap(&mut s, layout.time);
+        assert_eq!(s.take_tray_press(), None);
+        s.set_clock_pressable(true);
+        tap(&mut s, layout.time);
+        assert_eq!(s.take_tray_press(), Some(CLOCK_PRESS));
+        // More icons than fit: those that fit are shown, all clear of the cutout.
+        for id in 10..15 {
+            s.set_tray_icon(id, Some(tray_icon(0))).unwrap();
+        }
+        let layout = s.status_layout();
+        assert!(layout.tray_shown >= 3 && layout.tray_shown <= 8);
+        assert!(layout.tray.x >= cutout.x + cutout.w as i32);
+        consistent(&mut s);
+        s.clear_tray();
+        assert_eq!(s.status_layout().tray_shown, 0);
+        consistent(&mut s);
+        tap(&mut s, icons[1]);
+        assert_eq!(s.take_tray_press(), None);
+    }
+}
+
+#[test]
+fn a_tray_panel_drops_down_over_the_app_or_home_and_closes_with_a_tap_elsewhere() {
+    for profile in PHONES {
+        let mut s = phone(profile);
+        let (width, height) = s.dimensions();
+        s.set_tray_icon(1, Some(tray_icon(0xff0000))).unwrap();
+        s.set_tray_client(2);
+        let app = window(&mut s, 1, "App");
+        let below = (width as i32 / 2, height as i32 - 70);
+        let shown = pixel(&mut s, below.0, below.1);
+        let icon = s.status_layout().tray_icon(0).unwrap();
+        tap(&mut s, icon);
+        assert_eq!(s.take_tray_press(), Some(1));
+        let panel = window(&mut s, 2, "Panel");
+        let (x, y, w, h) = s.window_rect(panel).unwrap();
+        // Its own size, under the bar, inside the screen, near the icon pressed.
+        assert_eq!(y, s.status_height() as i32);
+        assert!(w < width && x >= 0 && x + w as i32 <= width as i32);
+        assert!(x <= center(icon).0 && center(icon).0 <= x + w as i32);
+        assert!((y as u32 + h) < below.1 as u32);
+        assert_eq!(s.focused(), Some(panel));
+        // The app is still shown beneath it.
+        assert_eq!(pixel(&mut s, below.0, below.1), shown);
+        consistent(&mut s);
+        // A tap on the app takes the focus back, which closes a tray panel.
+        let out = tap(&mut s, Rect::new(below.0, below.1, 1, 1));
+        assert_eq!(s.focused(), Some(app));
+        assert!(out.iter().any(|d| d.client == 2 && d.packet.message == Message::Focus(false)));
+
+        // Over Home: Home stays, and the panel is over it.
+        let mut s = phone(profile);
+        s.set_home_apps(apps(4));
+        s.set_tray_icon(1, Some(tray_icon(0xff0000))).unwrap();
+        s.set_tray_client(2);
+        let shown = pixel(&mut s, below.0, below.1);
+        tap(&mut s, icon);
+        let home = s.render().pixels().to_vec();
+        let panel = window(&mut s, 2, "Panel");
+        assert_eq!(s.focused(), Some(panel));
+        assert_eq!(pixel(&mut s, below.0, below.1), shown, "Home is still shown under the panel");
+        let (x, y, w, h) = s.window_rect(panel).unwrap();
+        assert_eq!(y, s.status_height() as i32);
+        consistent(&mut s);
+        // The panel itself is drawn over Home: most of its area differs from Home's.
+        let now = s.render().pixels().to_vec();
+        let area: Vec<usize> = (y..y + h as i32)
+            .flat_map(|row| (x..x + w as i32).map(move |column| row as usize * width as usize + column as usize))
+            .collect();
+        let covered = area.iter().filter(|&&i| now[i] != home[i]).count();
+        assert!(covered * 10 > area.len() * 9, "{covered} of {} pixels differ", area.len());
+        let inside = (x + w as i32 / 2, y + h as i32 / 2);
+        // A tap on the panel is the panel's; one on Home closes it and Home stays.
+        let out = tap(&mut s, Rect::new(inside.0, inside.1, 1, 1));
+        assert!(out.iter().any(|d| d.client == 2 && matches!(d.packet.message, Message::Input(Input::Pointer { .. }))));
+        assert_eq!(s.focused(), Some(panel));
+        let out = tap(&mut s, Rect::new(below.0, below.1, 1, 1));
+        assert!(out.iter().any(|d| d.client == 2 && d.packet.message == Message::Focus(false)));
+        assert_eq!(s.focused(), None);
+        assert_eq!(pixel(&mut s, below.0, below.1), shown);
+        s.disconnect(2);
+        consistent(&mut s);
+    }
 }
 
 #[test]
@@ -326,15 +457,4 @@ fn a_phone_on_its_side_gives_the_bar_to_the_app_while_the_keyboard_is_up() {
     let state = TextState { widget: 7, revision: 1, options: InputOptions::default(), context: String::new(), anchor: 0, focus: 0, caret: Rect::new(4, 4, 1, 16), complete: true };
     s.request(1, Packet::new(1, w, Message::EditorState(Some(state))));
     assert_eq!(s.status_height(), BAR_H);
-}
-
-#[test]
-fn a_status_service_reports_a_line_at_a_time() {
-    assert_eq!(Report::parse("battery=80+\n"), Some(Report::Battery(Some(Battery { percent: 80, charging: true }))));
-    assert_eq!(Report::parse("battery=-"), Some(Report::Battery(None)));
-    assert_eq!(Report::parse("wifi=off"), Some(Report::Wifi(Some(Wifi::Off))));
-    assert_eq!(Report::parse("wifi=-"), Some(Report::Wifi(None)));
-    for wrong in ["", "battery", "battery=", "battery=120", "wifi=9", "volume=3", "=5"] {
-        assert_eq!(Report::parse(wrong), None, "{wrong}");
-    }
 }

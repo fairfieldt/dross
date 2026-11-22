@@ -6,7 +6,7 @@ checks the image against init's capacities and the app catalog, as for every oth
 The CPU window server draws on the firmware framebuffer at a scale of 3, with the status bar clear of the
 notch. qcom-touchd drives the touchscreen and writes its contacts to the window server's seat, and phone-buttonsd
 reads the volume and power keys, which oscar-touch-seat passes to the seat, for as long as the phone is up.
-oscar-phone-status reads the battery from the PMIC for the status bar.
+powerd reads the battery from the PMIC, and the status tray shows it in the status bar, as on every machine.
 
 The phone runs until it is restarted: no cable, no session and no end. The hardware watchdog is not armed and
 guarded operations keep only their deadlines (build_enchilada.py --normal-use, phone/WATCHDOG.md). Whenever a
@@ -72,7 +72,7 @@ CARGO_APPS = list(RECIPES)
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf', 'NotoSans-Bold.ttf']  # Bold: the browser's chrome
 # oscar-settingsd keeps the window server's settings (time zone, clock, layouts, key repeat, pointer), as on every desktop;
 # oscar-resourced serves the apps' fonts, CA roots and word list.
-CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-phone-status', 'oscar-keyboard',
+CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-keyboard',
         'oscar-launcher', 'oscar-settingsd', 'oscar-resourced']
 # The resource service's pack (desktop_graph.resources_pack), a module: the phones have no root to keep it in.
 RESOURCES = 'resources.pack'
@@ -262,6 +262,7 @@ def main():
         run([*cargo, '-p', 'dross-serviced', '--target-dir', str(user)])
         run([*cargo, '-p', 'tcp6-relay', '--bin', 'tcp6-relay', '--target-dir', str(user)])
         run([*cargo, '-p', 'fsd', '--bin', 'fsd', '--target-dir', str(user)])
+        run([*cargo, '-p', 'powerd', '--bin', 'powerd', '--target-dir', str(user)])
         # BusyBox, Dropbear and root's authorized key; the phone makes its host key itself.
         import stage_unix
         stage_unix.stage(unix, out, inputs['authorized-key'])
@@ -310,6 +311,7 @@ def main():
                    module(user / 'aarch64-unknown-none/release/serviced', 'serviced'),
                    module(user / 'aarch64-unknown-none/release/tcp6-relay', 'tcp6-relay'),
                    module(user / 'aarch64-unknown-none/release/fsd', 'fsd'),
+                   module(user / 'aarch64-unknown-none/release/powerd', 'powerd'),
                    module(built['unixd'], 'unixd'), module(built['unix-netd'], 'unix-netd'),
                    f'rootfs.tar={out / "rootfs.tar"}',
                    *([module(out / 'cargo-btd/aarch64-unknown-none/release/phone-btd', 'btd'),
@@ -333,7 +335,7 @@ def main():
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
              'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'ufsd.elf', 'boot-slots.elf', 'phone-modemd.elf', 'modemd.elf',
              'qcom-wland.elf', 'bdwlan.bundle', 'phone-buttonsd.elf', 'phone-vibrad.elf',
-             'tcp6-relay.elf', 'fsd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
+             'tcp6-relay.elf', 'fsd.elf', 'powerd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
              *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else [])]
     result = {
         'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head
@@ -350,8 +352,7 @@ def main():
                  'qcom-touchd as a service with touch power profile 4, I2C12, its interrupt and the five touch pins, '
                  'writing to the seat; phone-buttonsd with the PMIC read grants and the slider pin pages, through '
                  'oscar-touch-seat to the seat; phone-vibrad with the vibration grant, serving vibration/control; '
-                 'oscar-phone-status with the three '
-                 'read-only PMIC battery grants; '
+                 'powerd with the three read-only PMIC battery grants; the status tray reading the battery from powerd; '
                  'ufsd, the one owner of UFS, with the UFS lease, registers and Apps/UFS domain, as an init service; '
                  'dwc3d as the USB console and network with USB power profile 7, '
                  "its SMMU bank beside ufsd's domain; unixd with BusyBox and Dropbear, "

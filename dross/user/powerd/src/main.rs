@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! One SMC state source, independent broker status sessions and a separate
-//! supervisor control channel. No raw hardware or sleep capability is present.
+//! Battery state from the SMC owner or the phone's read-only PMIC grants,
+//! independent broker status sessions and a separate supervisor control channel.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -11,7 +11,10 @@ use dross_rt::{
     owned::OwnedHandle,
     println, sys,
 };
-use powerd::{apple::StateSource, events::Input, provider::Provider, service::Service, suspend::Participants as _};
+use powerd::{
+    apple::StateSource, events::Input, provider::Provider, qcom::{Pmic, PmicSource}, service::Service,
+    source::Source, suspend::Participants as _,
+};
 
 /// Suspend participants: bootstrap channels named `participant/NAME`, in launch order.
 struct Participants(alloc::vec::Vec<Handle>);
@@ -46,14 +49,14 @@ fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("power bootstrap");
     // Under an init `service` line, a stop request ends this run and init starts the next with the same grants.
     let supervision = dross_rt::service::Service::from(&b);
-    // The battery's state from the SMC owner; a machine without one (a Mac Pro) reports none.
-    let mut source = match b.handle("smc") {
-        Some(channel) => StateSource::new(channel),
-        None => {
-            let mut none = StateSource::new(Handle(0));
-            none.retire();
-            none
-        }
+    let (mut source, source_name): (alloc::boxed::Box<dyn Source>, &str) = if let Some(channel) = b.handle("smc") {
+        (alloc::boxed::Box::new(StateSource::new(channel)), "read-only Apple state")
+    } else if let Some(pmic) = Pmic::from_bootstrap(&b) {
+        (alloc::boxed::Box::new(PmicSource::new(pmic)), "read-only PMI8998 state")
+    } else {
+        let mut none = StateSource::new(Handle(0));
+        none.retire();
+        (alloc::boxed::Box::new(none), "no battery state")
     };
     let mut service = Service::new();
     // With nothing pending, the loop waits here for a message or its next battery query.
@@ -235,12 +238,12 @@ fn main(boot: Handle) -> i32 {
         provider.bind(wake).expect("provider wake");
     }
     let mut snapshot: Option<powerd::battery::Snapshot> = None;
-    // The SMC owner's generation of the last reading taken, to tell a new batch from a repeated one.
+    // The source's generation of the last reading taken, to tell a new batch from a repeated one.
     let mut source_generation = None;
     // Charger, charging state and percentage, logged when they change.
     let mut reported = None;
     let mut query_at = 0;
-    println!("powerd: {}; suspend unsupported", if source.lost() { "no battery state" } else { "read-only Apple state" });
+    println!("powerd: {source_name}; suspend unsupported");
     if let Some(ready) = b.handle("ready") {
         sys::channel_write(ready, b"ready", &[]).expect("power ready");
     }

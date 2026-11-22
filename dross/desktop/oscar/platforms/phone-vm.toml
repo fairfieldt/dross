@@ -13,12 +13,15 @@ launcher = "%max-width={max_width} %max-height={max_height}"
 
 [base]
 channels = ["channel seat", "channel locadmin", "channel disk", "channel btadmin", "channel ethernet", "channel wifiadmin",
-            "channel wifistore"]
+            "channel wifistore", "channel poweradmin"]
 # Wi-Fi as on the phones (phone.toml's [features.wifi]), with the fake radio: the same broker words, store and rules.
-broker = "@locadmin=admin/location @btadmin=admin/bluetooth @wifiadmin=admin/wifi @wifistore=view/wifi %rules/wifi=wifi:files"
-rules = "location/control:location bluetooth/control:bluetooth wifi/control:wifi"
+broker = "@locadmin=admin/location @btadmin=admin/bluetooth @wifiadmin=admin/wifi @wifistore=view/wifi %rules/wifi=wifi:files @poweradmin=admin/power"
+rules = "location/control:location bluetooth/control:bluetooth wifi/control:wifi power:power"
 settingsd-rules = "wifi/control:wifi"
+# The status tray's battery and Wi-Fi, as on the phones: here powerd's `power` service with a fixed reading.
+tray-rules = "power:power wifi/control:wifi"
 drivers = [
+    "service tray-power-fake @poweradmin=services %percent=80 %charging=0",
     # As on the phones, an init service; the check restarts it before GPS is used.
     "service modemd @locadmin=services %backend=fake",
     "native bluetooth-fake @btadmin=services",
@@ -30,8 +33,7 @@ drivers = [
     "native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @ethernet=ethernet @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride",
 ]
 fsd = "%format=1 %uuid={disk_uuid} %wifi-root=/wifi"
-# The radio and battery are fixed values: this machine has neither.
-session = "%wifi=3 %battery=80 %scale={scale}"
+session = "%scale={scale}"
 end = ["sleep 86400000", "reboot"]
 
 # aarch64/phone.py --check: a window that reports input, and a program shipped to the disk once the session is up.

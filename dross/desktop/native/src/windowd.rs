@@ -8,7 +8,7 @@ use oscar_desktop::{
     seat::{KeyRepeat, NotInput, Reset, SeatPointer, SeatWriters},
     server::{Client, Delivery, MAX_WINDOWS, Server, home_apps},
     settings::{self, Refused, Setting},
-    status::{Battery, Cutout, Report, StatusSource, Wifi},
+    status::{Cutout, StatusSource},
 };
 
 struct Pending {
@@ -457,44 +457,13 @@ pub const LAUNCHER_SURFACES: &[u8] = b"SURF";
 /// (`Adjusted`); others' windows are made to fit silently. The launcher passes it on as `window-adjusted`.
 pub const LAUNCHER_ADJUSTS: &[u8] = b"ADJU";
 
-/// The wall clock from the boot's epoch, and a radio and battery that are fixed or come from a status service.
+/// The wall clock from the boot's epoch, for the touch shell's status bar.
 struct BootStatus {
     boot_epoch: Option<u64>,
-    wifi: Option<Wifi>,
-    battery: Option<Battery>,
-    /// A platform's status service, if the session has one (`status`): it sends `Report` lines.
-    service: Option<Handle>,
-}
-impl BootStatus {
-    /// Takes in what the service has said. If it has gone, what it reported goes too.
-    fn hear(&mut self) {
-        let Some(channel) = self.service else { return };
-        let mut bytes = [0; 64];
-        for _ in 0..8 {
-            match sys::channel_read(channel, &mut bytes, &mut [], 0) {
-                Ok((n, _)) => match core::str::from_utf8(&bytes[..n]).ok().and_then(Report::parse) {
-                    Some(Report::Wifi(wifi)) => self.wifi = wifi,
-                    Some(Report::Battery(battery)) => self.battery = battery,
-                    None => {}
-                },
-                Err(e) if idle(e) => break,
-                Err(_) => {
-                    (self.service, self.wifi, self.battery) = (None, None, None);
-                    break;
-                }
-            }
-        }
-    }
 }
 impl StatusSource for BootStatus {
     fn wall_time(&mut self) -> Option<u64> {
         self.boot_epoch.map(|epoch| epoch.saturating_add(sys::clock() / 1_000_000_000))
-    }
-    fn wifi(&mut self) -> Option<Wifi> {
-        self.wifi
-    }
-    fn battery(&mut self) -> Option<Battery> {
-        self.battery
     }
 }
 /// Requests normal application close while the window server keeps serving frames.
@@ -1171,14 +1140,8 @@ fn run_common(
         logical_height,
         scale
     );
-    // What the touch shell's status bar shows. The clock is real; this profile's radio and battery are
-    // whatever its bootstrap says, until a platform has services to ask.
-    let mut status = BootStatus {
-        boot_epoch: b.value_u64("boot-epoch").filter(|v| *v != 0),
-        wifi: b.value("wifi").and_then(Wifi::parse),
-        battery: b.value("battery").and_then(Battery::parse),
-        service: b.handle("status"),
-    };
+    // The touch shell's status bar's clock; the status tray draws the rest.
+    let mut status = BootStatus { boot_epoch: b.value_u64("boot-epoch").filter(|v| *v != 0) };
     let mut server = Server::new(logical_width, logical_height).expect("display dimensions");
     server.set_total_pixels(total_pixels);
     if let Some(layouts) = b.value("layout") {
@@ -1799,7 +1762,6 @@ fn run_common(
         }
         // Connections come and go now, so finished ones don't stay on the list.
         connections.retain(|c| c.channel.0 != 0);
-        status.hear();
         server.poll_status(&mut status);
         for _ in 0..16 {
             let Some(channel) = settings else { break };

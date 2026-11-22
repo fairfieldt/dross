@@ -349,7 +349,7 @@ as they are.
 
 ### Phones (OnePlus 6/6T, branches oscar/phone-shell, phone/gpu-shell)
 
-Services in normal images: phone-buttonsd, oscar-phone-status, btd (phone/driver-restart), dwc3d
+Services in normal images: phone-buttonsd, powerd (read-only battery status), btd (phone/driver-restart), dwc3d
 (phone/driver-restart-2), qcom-touchd (phone/touchd-userland). The UFS, USB, BT and touch power leases and the key
 sources' "armed" flags follow their grant to the next run. The Apps/UFS and USB SMMU domains pass to the next holder
 as above. qcom-touchd: the kernel grants power profile 4 (clocks and rails only), I2C12's registers, the touch

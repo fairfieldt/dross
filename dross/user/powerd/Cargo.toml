@@ -28,3 +28,4 @@ required-features = ["native"]
 [dependencies]
 dross-rt = { path = "../rt", default-features = false }
 dross-abi = { path = "../../abi" }
+pmi8998-battery = { path = "../../../driver/pmi8998-battery" }

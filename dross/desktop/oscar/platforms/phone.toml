@@ -17,14 +17,16 @@ keyboard = "%width={keyboard_width} %screen-height={keyboard_height}"
 launcher = "%max-width={max_width} %max-height={max_height}"
 
 [base]
-channels = ["channel usbdone", "channel keys", "channel status", "channel seat", "channel locadmin",
+channels = ["channel usbdone", "channel keys", "channel seat", "channel locadmin",
             "channel ethernet", "channel tcp6", "channel diskadmin", "channel diskview", "channel modemstorage",
-            "channel bootslotview", "channel bootgood", "channel vibadmin", "channel modemfiles"]
+            "channel bootslotview", "channel bootgood", "channel vibadmin", "channel modemfiles", "channel poweradmin"]
 # GPS finds location/control, which modemd registers and serves. ufsd registers the storage services: fsd's view
 # reaches the disk, phone-modemd's the modem partition (read-only) and the NV snapshot, and a root shell's the GPT survey
 # (`ufs-survey`, through unixd's /dev/storage-survey). phone-vibrad serves vibration/control.
-broker = "@locadmin=admin/location @diskadmin=admin/storage @diskview=view/storage %rules/storage=block/userdata:block @modemstorage=view/modem-storage %rules/modem-storage=block/modem:block @unix-storage=view/unix-storage %rules/unix-storage=storage/survey:survey @bootslotview=view/boot-slots %rules/boot-slots=storage/boot-slot:boot-slot @vibadmin=admin/vibration"
-rules = "location/control:location vibration/control:vibration"
+broker = "@poweradmin=admin/power @locadmin=admin/location @diskadmin=admin/storage @diskview=view/storage %rules/storage=block/userdata:block @modemstorage=view/modem-storage %rules/modem-storage=block/modem:block @unix-storage=view/unix-storage %rules/unix-storage=storage/survey:survey @bootslotview=view/boot-slots %rules/boot-slots=storage/boot-slot:boot-slot @vibadmin=admin/vibration"
+# powerd registers the read-only `power` service: the tray's battery, never control.
+rules = "location/control:location vibration/control:vibration power:power"
+tray-rules = "power:power"
 drivers = [
     # The one owner of UFS (user/ufsd/src/phone.rs), before the console: it installs the Apps/UFS domain first thing,
     # and the USB bank goes beside it. It serves the disk, the modem partition and the GPT survey, and marks the
@@ -49,22 +51,22 @@ drivers = [
 fsd = "%format=1 %uuid=0f5ca7d1-5c00-4d15-8000-70686f6e6521"
 # The phone's fixed link-local address on the cable; nothing is routed beyond it.
 netd = "%ip=169.254.64.2 %prefix=16 @tcp6=native/network"
-session = "@status=status %offset=$display-offset %scale=3"
+session = "%offset=$display-offset %scale=3"
 # SSH over the cable's IPv6 link-local address.
 late = ["native tcp6-relay @tcp6=network %port=22"]
 after-session = [
+    "service powerd {battery} @poweradmin=services/broker-admin",
     # The touchscreen's driver writes its frames to the seat itself (as hallow's apple-mtp does), after the screen is up.
     # An init service: ship.py --restart qcom-touchd replaces it on the running phone, and init starts it again if it
     # exits; each run takes the same power lease, registers, interrupt and pins and starts the sensor from reset. It
     # shares the seat's sending end with oscar-touch-seat (`@+seat` keeps that end for the line after it), so it
     # must come first.
     "service qcom-touchd {touch} @+seat=seat",
-    # The kernel, or a probe's USB session, keeps the boot alive: the key worker takes no watchdog steps. It and
-    # the battery reader are init services (DRIVER-RESTART.md): ship.py --restart NAME replaces either on the
-    # running phone, and init starts either again if it exits.
+    # The kernel, or a probe's USB session, keeps the boot alive: the key worker takes no watchdog steps. It is an
+    # init service (DRIVER-RESTART.md): ship.py --restart phone-buttonsd replaces it on the running phone, and init
+    # starts it again if it exits.
     "service phone-buttonsd @keys=keys {keys} %session-ms={session_ms} %guard-steps=0",
     "native oscar-touch-seat @keys=keys @seat=seat",
-    "service oscar-phone-status @status=status {battery}",
     # The vibration motor, for whoever asks; it never vibrates on its own.
     "service phone-vibrad @vibadmin=services @resource/qcom-vibra-control=resource/qcom-vibra-control",
     # The boot is good: the shell is up and the disk has been waited for (not SSH or the network, which may never
@@ -92,8 +94,10 @@ broker = "@wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wifi"
 fsd = "%wifi-root=/wifi"
 netd = "@wifiethernet=ethernet2 %dhcp2=1"
 services = ["service qcom-wland @resource/qcom-wlan-firmware=resource/qcom-wlan-firmware @wlanqrtr=qrtr @module/bdwlan=board-data @resource/qcom-wlan-regs=resource/qcom-wlan-regs %regs-base=$qcom-wlan-regs-base @resource/qcom-wlan-irq=resource/qcom-wlan-irq %irq=$qcom-wlan-irq @resource/qcom-wlan-dma=resource/qcom-wlan-dma %dma-group=$qcom-wlan-dma-group @wifiethernet=ethernet @wifistore=store @wifiadmin=services"]
-# Settings (the `wifi` reach) and settingsd, which keeps the radio's on or off across restarts.
+# Settings (the `wifi` reach), the status tray's Wi-Fi icon and panel, and settingsd, which keeps the radio's on or
+# off across restarts.
 rules = "wifi/control:wifi"
+tray-rules = "wifi/control:wifi"
 settingsd-rules = "wifi/control:wifi"
 add = { modemd = "@wlanqrtr=qrtr %modem-start=boot" }
 

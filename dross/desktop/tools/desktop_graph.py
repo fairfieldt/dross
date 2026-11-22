@@ -483,7 +483,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
     # `without`: programs left out of the image, so the launcher finds them only where they are shipped (a check); and
     # those the platform keeps on its disk (the catalog's `disk`), which the launcher finds there.
     unlisted = init_parts(shipped) | set(without) | shipped.disk_programs
-    # The tray, where the catalog ships it (a phone's status bar is its own).
+    # Whether the catalog ships the shared status tray.
     tray = 'oscar-tray' in shipped.programs
     # The programs come in the launcher's pack (launcher_packs), unless a builder gives them one by one.
     apps = joined('@module/apps.conf=apps', PACK_WORDS if packs else
