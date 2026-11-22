@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run the file-only test on enchilada. Invoke *under its gpuq lease*, on the USB host."""
+import argparse
 import hashlib
 import io
 from pathlib import Path
@@ -19,6 +20,25 @@ FILES = ['wake-replay', 'LICENSE.pocketsphinx', 'oscar.dict', 'browser.kws', 'si
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--launch', choices=['missing', 'present'], help='exercise real dispatch; present expects an acknowledgement, not proof of a window')
+    args = parser.parse_args()
+    dispatch = ''
+    if args.launch:
+        dispatch = """status=0; ./wake-replay --open-browser < negated.pcm >dispatch.log 2>&1 || status=$?
+[ "$status" = 3 ] && ! grep -q acknowledged dispatch.log || exit 1
+"""
+        if args.launch == 'missing':
+            dispatch += """[ ! -e /dev/open/browser ] || exit 1
+status=0; ./wake-replay --open-browser < browser-samantha.pcm >dispatch.log 2>&1 || status=$?
+[ "$status" = 1 ] && grep -q 'browser launch failed:' dispatch.log && ! grep -q acknowledged dispatch.log || exit 1
+cat dispatch.log
+"""
+        else:
+            dispatch += """./wake-replay --open-browser < browser-samantha.pcm >dispatch.log 2>&1
+grep -q '^browser launch acknowledged$' dispatch.log
+cat dispatch.log
+"""
     payload = io.BytesIO()
     digests = []
     with tarfile.open(fileobj=payload, mode='w', format=tarfile.USTAR_FORMAT) as tar:
@@ -55,6 +75,7 @@ for f in negated negated-long interrupted browser-daniel phrase sentence other-v
   echo "$f browser_status=$status"
   if [ "$f" = browser-daniel ]; then [ "$status" = 0 ] || [ "$status" = 3 ]; else [ "$status" = 3 ]; fi
 done
+{dispatch}
 # Fail closed for missing model and malformed input, before any metadata event.
 mv en-us model-off
 if ./wake-replay >failure.log 2>&1; then exit 1; fi
