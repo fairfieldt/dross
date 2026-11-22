@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! One 5 s, -12 dBFS speaker test tone over the apr_audio_svc channel that
+//! One 5 s speaker test tone over the apr_audio_svc channel that
 //! core_state left open, inside the same ADSP lifecycle window.
 //!
 //! 1. Apps SMMU: a private bank for the ADSP's ASM stream 0x1821 (smmu_wlan.rs
 //!    rules, beside the installed Apps/UFS domain of this process), one NC
 //!    buffer with the whole tone, mapped read-only at IOVA 0x10000000; the
 //!    ADSP sees it at 0x1_10000000 (q6asm-dai.c: address | (sid & 0xf) << 32).
-//! 2. Amplifier: qcom_speaker_amp prepares the MAX98927 muted (speaker +3 dB,
-//!    digital -2 dB), then the QUAT MI2S RX pads go to qua_mi2s.
+//! 2. Amplifier: qcom_speaker_amp prepares the board's amplifier muted, then
+//!    the QUAT MI2S RX pads go to qua_mi2s. The tone is -12 dBFS on the 6
+//!    (MAX98927) and -18 dBFS on the 6T (TFA9894).
 //! 3. qcom_audio::tone's APR sequence (Linux q6dsp order): clock, AFE port,
 //!    ASM map/open, ADM open/route, format, run, amplifier on, fifty 100 ms
 //!    writes, EOS, amplifier off and reset low, then close everything.
@@ -128,6 +129,10 @@ impl RunningSession {
             crate::println!("qcom-tone: FAIL no speaker amplifier admitted; nothing played");
             return Err(Error::NotSupported);
         };
+        let (peak, dbfs) = match amp {
+            speaker::Amp::Max98927 => (tone::PEAK, -12),
+            speaker::Amp::Tfa9894 => (tone::PEAK_TFA9894, -18),
+        };
         let deadline = inner.custody.deadline()?;
         let end = started.saturating_add(TONE_BUDGET_NS).min(deadline.saturating_sub(TONE_END_MARGIN_NS));
         if end < started.saturating_add(TONE_MIN_NS) {
@@ -171,7 +176,7 @@ impl RunningSession {
         pcm.resize(CHUNK, 0);
         for offset in (0..tone::MAPPING_BYTES).step_by(CHUNK) {
             let piece = &mut pcm[..CHUNK.min(tone::MAPPING_BYTES - offset)];
-            tone::pcm_at(offset, piece).map_err(kernel)?;
+            tone::pcm_at_peak(offset, piece, peak).map_err(kernel)?;
             memory.write(offset as u64, piece)?;
         }
         drop(pcm);
@@ -384,7 +389,7 @@ impl RunningSession {
         }
         if played && teardown == 0 && safe && pads.is_ok() && cause.is_none() {
             crate::println!(
-                "qcom-tone: PASS {} ms 1 kHz at -12 dBFS; {off}; stream, map, COPP, port and clock closed; {after} ms",
+                "qcom-tone: PASS {} ms 1 kHz at {dbfs} dBFS; {off}; stream, map, COPP, port and clock closed; {after} ms",
                 tone::PCM_BYTES / 4 * 1000 / tone::RATE as usize
             );
             return Ok(());

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! One 5 s, -12 dBFS speaker test tone over APR: the packets and the reply
+//! One 5 s speaker test tone over APR: the packets and the reply
 //! checks, in the order Linux v6.12 plays PCM on QUATERNARY_MI2S_RX.
 //!
 //! Order (sound/soc/qcom/sdm845.c startup, q6afe-dai prepare, q6asm-dai
@@ -52,15 +52,18 @@ pub const PCM_BYTES: usize = PERIOD_BYTES * PERIODS;
 pub const MAPPING_BYTES: usize = PCM_BYTES.next_multiple_of(4096);
 /// -12 dBFS: 32768 x 10^(-12/20) = 8231.
 pub const PEAK: i16 = 8231;
+/// Use -18 dBFS on the OnePlus 6T after the TFA9894 was loud at -12 dBFS.
+/// Listening test: results/oneplus-6t/port-20261112/tone-listen-boot-1/reading.md.
+pub const PEAK_TFA9894: i16 = 4125;
 /// OUTPUT CAP, until speaker protection (the board's DSM profile) exists: no
-/// sample may exceed this, whatever the table or the caller says; `pcm_at`
+/// sample may exceed this, whatever the table or the caller says; `pcm_at_peak`
 /// clamps to it and the check below ties it to PEAK. Together with digital
 /// gain 0x38 and speaker gain +3 dB (max98927::DIGITAL_GAIN_CODE, SPEAKER_GAIN_CODE)
 /// this is the loudest output allowed. Evidence: the user heard exactly this
 /// tone (results/oneplus-6/port-20261111/audio/tone-diag-1/reading.md); the
 /// setting comes from audio2-source-comparison-1.json in the same directory.
 pub const MAX_PEAK: i16 = 8231;
-const _: () = assert!(PEAK <= MAX_PEAK);
+const _: () = assert!(PEAK_TFA9894 <= PEAK && PEAK <= MAX_PEAK);
 /// 20 ms linear fade in and out.
 pub const FADE_FRAMES: usize = 960;
 
@@ -703,7 +706,16 @@ const WAVE: [i16; 48] = [
 /// Bytes `offset..offset + out.len()` of the mapping (`fill_pcm` in pieces, so
 /// the kernel needs no buffer as large as the tone). Both must be whole frames.
 pub fn pcm_at(offset: usize, out: &mut [u8]) -> Result<()> {
-    if offset % 4 != 0 || out.len() % 4 != 0 || offset.checked_add(out.len()).is_none_or(|end| end > MAPPING_BYTES) {
+    pcm_at_peak(offset, out, PEAK)
+}
+
+/// Fill a piece of the mapping at a peak no higher than the default tone.
+pub fn pcm_at_peak(offset: usize, out: &mut [u8], peak: i16) -> Result<()> {
+    if offset % 4 != 0
+        || out.len() % 4 != 0
+        || offset.checked_add(out.len()).is_none_or(|end| end > MAPPING_BYTES)
+        || !(0..=PEAK).contains(&peak)
+    {
         return Err(Error::Invalid);
     }
     let frames = PCM_BYTES / 4;
@@ -711,7 +723,8 @@ pub fn pcm_at(offset: usize, out: &mut [u8]) -> Result<()> {
         let frame = offset / 4 + i;
         let sample = if frame < frames {
             let envelope = frame.min(frames - 1 - frame).min(FADE_FRAMES) as i32;
-            (i32::from(WAVE[frame % 48]) * envelope / FADE_FRAMES as i32) as i16
+            let wave = i32::from(WAVE[frame % 48]) * i32::from(peak) / i32::from(PEAK);
+            (wave * envelope / FADE_FRAMES as i32) as i16
         } else {
             0
         };
