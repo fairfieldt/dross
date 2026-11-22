@@ -27,7 +27,7 @@ use crate::{
     native::{BlockChannel, Buffer, CpuWindow, Registers, sdm845_dma},
     phone_block::WINDOW_BYTES,
     probe::{CONTROL_BYTES, NvInventory, NvSnapshot, NvStaging, PAYLOAD_BLOCKS, scratch::ScratchWindow},
-    service::{Connection, Event, NV_IMAGES, Owner, Platform, Reply},
+    service::{Connection, DiskMode, Event, NV_IMAGES, Owner, Platform, Reply},
 };
 use alloc::sync::Arc;
 use dross_rt::{
@@ -378,9 +378,14 @@ pub fn run(boot: Bootstrap) -> i32 {
     let generation = service.generation(1);
     // A test image's fresh disk is cleared by the boot's first run only: a restarted run must never clear the disk
     // fsd has mounted since.
-    let fresh = boot.value("disk-fresh") == Some("1") && service.start() == 1;
+    let disk_mode = if boot.value("disk-preserve").is_some() {
+        if boot.value("disk-preserve") != Some("1") || boot.value("disk-fresh").is_some() { return 1; }
+        DiskMode::ExistingOnly
+    } else if boot.value("disk-fresh") == Some("1") && service.start() == 1 {
+        DiskMode::Fresh
+    } else { DiskMode::Install };
     let platform = Native { power, regs, _lease: lease, _space: space, control, data };
-    let owner: Lock = Arc::new(Mutex::new(Shared(Owner::new(platform, window, generation, fresh, log))));
+    let owner: Lock = Arc::new(Mutex::new(Shared(Owner::new(platform, window, generation, disk_mode, log))));
     println!("ufsd: run {}: the Apps/UFS domain and the UFS lease held; generation {generation:#x}", service.start());
 
     // SAFETY: the bootstrap handed this process the handle; nothing else owns it. Init keeps the connection across

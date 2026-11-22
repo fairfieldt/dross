@@ -119,11 +119,13 @@ TAIL_MS = 11_000
 
 
 def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha=None, browser='', wifi_check=None,
-                  soak_minutes=30):
+                  soak_minutes=30, preserve_disk=False):
     """init.conf for normal use, or with `probe_ms` for a test session that long under the probe watchdog: the one
     desktop graph (desktop/tools/desktop_graph.py) with the phone's devices (desktop/oscar/platforms/phone.toml).
     `browser` is the launcher's words for the browser's assets (browser_input.launcher_words)."""
     import desktop_graph
+    if preserve_disk and (board != 'enchilada' or probe_ms is None or fresh_disk):
+        raise ValueError('preserve-disk requires a finite OnePlus 6 probe and excludes fresh-disk')
     width, height = PANEL[board]['size']
     cutout = PANEL[board]['cutout']
     if probe_ms is None:
@@ -136,7 +138,7 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
         usb, session_ms, usb_line = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms, 'native'
         end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot']
     values = {'ufs': ' '.join(UFS), 'modem_files': ' '.join(MODEM_FILES), 'modem': ' '.join(MODEM),
-              'disk_fresh': ' %disk-fresh=1' if fresh_disk else '', 'usb': ' '.join(USB) + ' ' + usb, 'usb_line': usb_line,
+              'disk_fresh': ' %disk-fresh=1' if fresh_disk else ' %disk-preserve=1' if preserve_disk else '', 'usb': ' '.join(USB) + ' ' + usb, 'usb_line': usb_line,
               'session_ms': session_ms, 'touch': ' '.join(TOUCH), 'keys': ' '.join(f'@{name}={name}' for name in KEYS),
               'battery': ' '.join(f'@{name}={name}' for name in BATTERY), 'end': end,
               'cutout': f'{cutout[0]}x{cutout[1]}', 'keyboard_width': width // SCALE, 'keyboard_height': height // SCALE,
@@ -147,10 +149,25 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     # Nothing is routed beyond the cable, so no Tailscale; Home opens on its own, so no %start.
     # Wi-Fi on every phone image (phone.toml's [features.wifi]): qcom-wland and the modem started at boot.
-    return desktop_graph.init_conf('phone', source_sha=source_sha or '0' * 40, fonts=fonts,
+    conf = desktop_graph.init_conf('phone', source_sha=source_sha or '0' * 40, fonts=fonts,
                                    resources=f'@module/{RESOURCES}=pack',
                                    features={'browser', 'wifi', *checks, *(['bluetooth'] if bluetooth else [])}, values=values,
                                    start='', tailscale=False, launcher_extra=browser)
+
+    if preserve_disk:
+        # Never format, even if userdata is unrecognized. fsd verifies the
+        # same pinned UUID *before* mounting. ufsd never clears or marks a
+        # slot in this mode. Refuse graph drift rather than boot a weaker probe.
+        skip = ('service boot-slots ', 'send bootgood ')
+        lines = [line for line in conf.splitlines() if not line.startswith(skip)]
+        conf = '\n'.join(lines).replace(' %format=1 ', ' ') + '\n'
+        fsd = [line.split() for line in lines if line.startswith('service fsd ')]
+        if (len(fsd) != 1 or '%uuid=0f5ca7d1-5c00-4d15-8000-70686f6e6521' not in fsd[0]
+                or any(w.startswith(('%format=', '%replace=')) for l in conf.splitlines() if l.startswith('service fsd ') for w in l.split())
+                or '%disk-fresh=' in conf
+                or not any(l.startswith('service ufsd ') and '%disk-preserve=1' in l.split() for l in lines)):
+            raise ValueError('cannot verify the existing-filesystem-only probe configuration')
+    return conf
 
 
 def sha(path):
@@ -187,6 +204,7 @@ def main():
     p.add_argument('--fresh-disk', action='store_true',
                    help="a test image whose disk starts empty: ufsd clears the userdata partition's file system "
                         'at boot and fsd formats it anew; everything on the disk is lost, at every boot of this image')
+    p.add_argument('--preserve-disk', action='store_true', help='finite OnePlus 6 probe: only mount the existing Oscar filesystem; no format, Android replacement, or boot slot marking')
     p.add_argument('--authorized-key', type=Path, metavar='PUB',
                    help="the public key root logs in with (default: the phone's own in ~/.config/dross/oneplus-6{,t})")
     p.add_argument('--wifi-check', choices=['read', 'cycle', 'power', 'soak'],
@@ -211,6 +229,8 @@ def main():
     out, record = a.out.resolve(), a.record.resolve()
     if out.exists() or record.exists():
         p.error('fresh --out and --record required; never replace an artifact that was booted')
+    if a.preserve_disk and (a.fresh_disk or a.probe is None):
+        p.error('--preserve-disk requires --probe and excludes --fresh-disk')
     inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
     unix = ROOT / 'unix/target/aarch64'
     built = {'unixd': unix / 'kernel/aarch64-unknown-none/release/unixd',
@@ -243,7 +263,7 @@ def main():
             if (out / name).stat().st_size != length or sha(out / name) != digest:
                 p.error(f'{path} in {a.bluetooth} is not the pinned file')
     (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth), a.fresh_disk, a.source_sha if hasattr(a, 'source_sha') else None,
-                                                  browser_input.launcher_words(), a.wifi_check, a.soak_minutes))
+                                                  browser_input.launcher_words(), a.wifi_check, a.soak_minutes, a.preserve_disk))
     commands = []
     env = dict(os.environ, CARGO_NET_OFFLINE='true')
     began = time.time_ns()
@@ -342,6 +362,7 @@ def main():
         and git('status', '--porcelain') == '',
         'time_started_ns': began, 'time_finished_ns': time.time_ns(),
         'mode': ('normal use: no session and no end' if a.probe is None else f'probe: USB session of {a.probe} ms')
+                + ('; existing Oscar disk only; no format or slot mark' if a.preserve_disk else '')
                 + ('; fresh disk: userdata cleared and formatted at every boot' if a.fresh_disk else ''),
         'panel': PANEL[board], 'scale': SCALE, 'config': (out / 'input.conf').read_text(),
         'inputs': {k: {'path': str(f), 'bytes': f.stat().st_size, 'sha256': sha(f)} for k, f in inputs.items()},

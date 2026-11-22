@@ -83,6 +83,11 @@ enum Attached<P: Platform> {
     Modem(Modem<P>),
 }
 
+/// What may happen to an existing filesystem before fsd sees it. A RAM probe
+/// with ExistingOnly never claims or clears userdata and cannot mark a slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DiskMode { Install, Fresh, ExistingOnly }
+
 pub struct Owner<P: Platform> {
     platform: P,
     /// The window fsd maps: the same memory for the life of the process, whichever disk value is open on it.
@@ -93,15 +98,15 @@ pub struct Owner<P: Platform> {
     stopped: bool,
     /// The disk has been looked at for Android's file system, which happens once per run.
     checked: bool,
-    /// `%disk-fresh=1`: clear the disk's head on its first open whatever it holds (test images only).
-    fresh: bool,
+    /// Immutable across the lifetime of this owner.
+    disk_mode: DiskMode,
     generation: u64,
     log: fn(&Event),
 }
 
 impl<P: Platform> Owner<P> {
-    pub fn new(platform: P, window: P::W, generation: u64, fresh: bool, log: fn(&Event)) -> Self {
-        Self { platform, window, attached: Attached::Idle, broken: false, stopped: false, checked: false, fresh, generation, log }
+    pub fn new(platform: P, window: P::W, generation: u64, disk_mode: DiskMode, log: fn(&Event)) -> Self {
+        Self { platform, window, attached: Attached::Idle, broken: false, stopped: false, checked: false, disk_mode, generation, log }
     }
     pub fn generation(&self) -> u64 {
         self.generation
@@ -215,10 +220,10 @@ impl<P: Platform> Owner<P> {
         };
         (self.log)(&Event::DiskOpened(*disk.view()));
         if !self.checked {
-            let cleared = if self.fresh {
-                disk.clear_head().map(|()| Some(Event::Cleared))
-            } else {
-                disk.replace_android().map(|old| old.map(Event::AndroidCleared))
+            let cleared = match self.disk_mode {
+                DiskMode::ExistingOnly => Ok(None),
+                DiskMode::Fresh => disk.clear_head().map(|()| Some(Event::Cleared)),
+                DiskMode::Install => disk.replace_android().map(|old| old.map(Event::AndroidCleared)),
             };
             match cleared {
                 Ok(event) => {
@@ -292,6 +297,7 @@ impl<P: Platform> Owner<P> {
 
     /// Marks `slot` successful on LUN 4 (crate::slot_mark). None if UFS can't be used.
     pub fn mark_slot(&mut self, slot: char) -> Option<Result<Marked, UpdateError>> {
+        if self.disk_mode == DiskMode::ExistingOnly { return None; }
         self.lend(|hci, control| {
             let mut update = match SlotUpdate::attach(hci, control) {
                 Ok(u) => u,

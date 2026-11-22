@@ -112,7 +112,7 @@ fn rig() -> Rig {
 
 fn events(_: &Event) {}
 fn owner(r: &Rig, generation: u64) -> Owner<Phone> {
-    Owner::new(Phone(r.fake.clone(), r.control.clone(), r.window.clone()), cpu(), generation, false, events)
+    Owner::new(Phone(r.fake.clone(), r.control.clone(), r.window.clone()), cpu(), generation, DiskMode::Install, events)
 }
 
 fn request(op: u8, lba: u64, count: u32) -> ([u8; REQUEST_BYTES], usize) {
@@ -396,4 +396,17 @@ fn a_request_that_never_completes_breaks_the_owner_and_nothing_more_is_sent() {
     assert!(o.survey().is_none());
     assert!(!o.quiesce(), "a broken controller is not reported idle");
     assert_eq!(r.fake.borrow().log.len(), sent, "nothing sent to a controller in an unknown state");
+}
+
+#[test]
+fn existing_only_never_clears_android_or_marks_a_boot_slot() {
+    let r = rig();
+    let mut head = vec![0x35; 4096];
+    head[1024..1028].copy_from_slice(&0xf2f5_2010u32.to_le_bytes()); // Android F2FS
+    put(r.fake.borrow_mut().luns.get_mut(&0).unwrap(), USERDATA, head.clone());
+    let mut o = Owner::new(Phone(r.fake.clone(), r.control.clone(), r.window.clone()), cpu(), 9, DiskMode::ExistingOnly, events);
+    assert_eq!(call(&mut Connection::userdata(), &mut o, 0, 0, 0).code(), 0);
+    assert!(o.mark_slot('a').is_none());
+    assert_eq!(lun0(&r, USERDATA), Some(head));
+    assert!(changing(&scsi_log(&r)).is_empty());
 }
