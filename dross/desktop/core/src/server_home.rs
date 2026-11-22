@@ -426,7 +426,7 @@ pub fn label_lines(name: &str, columns: usize) -> [String; 2] {
 }
 
 fn roots(windows: &[Window]) -> impl Iterator<Item = &Window> {
-    windows.iter().rev().filter(|w| !w.popup && w.parent.is_none())
+    windows.iter().rev().filter(|w| !w.popup && !w.tray && w.parent.is_none())
 }
 
 impl Server {

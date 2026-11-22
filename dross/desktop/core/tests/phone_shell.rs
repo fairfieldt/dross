@@ -330,9 +330,17 @@ fn the_running_tab_lists_live_windows_and_returns_to_one() {
     // On the Apps tab the same place is an icon.
     tap(&mut s, layout.tabs[1]);
     assert_eq!(s.focused(), None);
-    tap(&mut s, layout.row(1));
+    s.set_tray_client(3);
+    let icon = s.status_layout().tray_icon(2).unwrap();
+    tap(&mut s, icon);
+    let tray = window(&mut s, 3, "Tray panel");
+    assert_eq!(s.focused(), Some(tray));
+    // Tap the part of the row beside the tray panel.
+    let row = layout.row(1);
+    tap(&mut s, Rect::new(row.x + 1, row.y + 1, 1, 1));
     assert_eq!(s.focused(), Some(first));
     assert_eq!(s.take_home_open(), None);
+    s.disconnect(3);
     // Home is where the shell goes when the last window closes.
     s.disconnect(1);
     s.disconnect(2);
