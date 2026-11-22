@@ -198,7 +198,7 @@ impl Partition {
     /// Every item id in the partition, uncached then cached, for diagnostics.
     pub fn item_ids_sparse(self, snapshot: &[u8], valid: &[Range<usize>]) -> Result<alloc::vec::Vec<(u16, bool)>> {
         let mut ids = alloc::vec::Vec::new();
-        self.walk(View { data: snapshot, valid: Some(valid) }, |id, item| {
+        self.walk(View { data: snapshot, valid: Some(valid) }, |id, item, _| {
             ids.try_reserve(1).map_err(|_| Error::Busy)?;
             ids.push((id, item.cached));
             Ok(())
@@ -207,7 +207,7 @@ impl Partition {
     }
     fn item_view(self, view: View<'_>, id: u16) -> Result<Option<Item>> {
         let mut found = None;
-        self.walk(view, |n, item| {
+        self.walk(view, |n, item, _| {
             if n == id {
                 if found.is_some() {
                     return Err(Error::Duplicate);
@@ -218,7 +218,7 @@ impl Partition {
         })?;
         Ok(found)
     }
-    fn walk(self, view: View<'_>, mut each: impl FnMut(u16, Item) -> Result<()>) -> Result<()> {
+    fn walk(self, view: View<'_>, mut each: impl FnMut(u16, Item, Range<usize>) -> Result<()>) -> Result<()> {
         let (low, high) = self.validate(view)?;
         let (low, high) = (self.offset + low, self.offset + high);
         let mut at = self.offset + 32;
@@ -234,7 +234,7 @@ impl Partition {
             if pad > size || end > low || end <= at || end & 7 != 0 {
                 return Err(Error::Range);
             }
-            each(u16at(view, at + 2)?, Item { offset: start, size: size - pad, cached: false })?;
+            each(u16at(view, at + 2)?, Item { offset: start, size: size - pad, cached: false }, at..at + 16)?;
             at = end;
         }
         let hsize = align(16, self.cacheline)?;
@@ -249,7 +249,7 @@ impl Partition {
             if pad > size || start < high {
                 return Err(Error::Range);
             }
-            each(u16at(view, at + 2)?, Item { offset: start, size: size - pad, cached: true })?;
+            each(u16at(view, at + 2)?, Item { offset: start, size: size - pad, cached: true }, at..at + 16)?;
             at = start.checked_sub(hsize).ok_or(Error::Range)?;
         }
         Ok(())
@@ -268,8 +268,28 @@ impl Partition {
     ) -> Result<Allocation> {
         self.plan_allocation_view(View { data: snapshot, valid: Some(valid) }, id, size)
     }
+    /// The same plan, with the payload starting on an `align` boundary inside the partition: `padding_hdr` is the
+    /// gap the item header leaves between itself and its data, exactly as Linux's `struct smem_private_entry`
+    /// describes it. `align` is a power of two no larger than the partition granule Linux allows (8..=64 KiB).
+    /// The item's *absolute* address is aligned whenever `align` divides the SMEM base, which is page aligned.
+    pub fn plan_allocation_padded_sparse(
+        self,
+        snapshot: &[u8],
+        valid: &[Range<usize>],
+        id: u16,
+        size: usize,
+        align: usize,
+    ) -> Result<Allocation> {
+        self.plan_allocation_aligned(View { data: snapshot, valid: Some(valid) }, id, size, align)
+    }
     fn plan_allocation_view(self, view: View<'_>, id: u16, size: usize) -> Result<Allocation> {
+        self.plan_allocation_aligned(view, id, size, 8)
+    }
+    fn plan_allocation_aligned(self, view: View<'_>, id: u16, size: usize, boundary: usize) -> Result<Allocation> {
         if !(8..512).contains(&id) || size == 0 || size > u32::MAX as usize {
+            return Err(Error::Range);
+        }
+        if !boundary.is_power_of_two() || !(8..=65536).contains(&boundary) {
             return Err(Error::Range);
         }
         if self.item_view(view, id)?.is_some() {
@@ -277,7 +297,14 @@ impl Partition {
         }
         let (low, high) = self.validate(view)?;
         let padded = align(size, 8)?;
-        let end = low.checked_add(16).and_then(|n| n.checked_add(padded)).ok_or(Error::Range)?;
+        // The header sits where the previous entry ends; the payload starts after `padding_hdr` bytes of gap, on
+        // the requested boundary. Everything stays inside the uncached half, before the cached one.
+        let payload = align(low.checked_add(16).ok_or(Error::Range)?, boundary)?;
+        let padding = payload - (low + 16);
+        if padding > u16::MAX as usize {
+            return Err(Error::Range);
+        }
+        let end = payload.checked_add(padded).ok_or(Error::Range)?;
         if end > high {
             return Err(Error::Range);
         }
@@ -286,10 +313,12 @@ impl Partition {
         header[2..4].copy_from_slice(&id.to_le_bytes());
         header[4..8].copy_from_slice(&(padded as u32).to_le_bytes());
         header[8..10].copy_from_slice(&((padded - size) as u16).to_le_bytes());
+        header[10..12].copy_from_slice(&(padding as u16).to_le_bytes());
         Ok(Allocation {
             header_offset: self.offset + low,
             header,
-            data: self.offset + low + 16..self.offset + end,
+            data: self.offset + payload..self.offset + end,
+            padding_hdr: padding as u16,
             publish_offset: self.offset + 12,
             old_free: low as u32,
             new_free: end as u32,
@@ -300,7 +329,12 @@ impl Partition {
 pub struct Allocation {
     pub header_offset: usize,
     pub header: [u8; 16],
+    /// The payload and its `padding_data`: `size` rounded to the partition's eight-byte granule.
     pub data: Range<usize>,
+    /// Bytes of `padding_hdr` between the item header and its payload, so the payload can start on a larger
+    /// boundary (the IPA's item needs its own pages). Linux's `uncached_entry_next`/`uncached_entry_to_item`
+    /// honor this field, so an entry laid out with it is the format Linux reads and writes.
+    pub padding_hdr: u16,
     pub publish_offset: usize,
     pub old_free: u32,
     pub new_free: u32,

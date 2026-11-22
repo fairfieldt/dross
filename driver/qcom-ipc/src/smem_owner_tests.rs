@@ -231,3 +231,82 @@ fn ipa_epoch_owns_item_497_and_nothing_else() {
         assert!(shared.borrow().writes.is_empty());
     }
 }
+
+/// An empty APPS/modem partition, as the fixture builds it, sharing one backing store.
+fn empty_partition() -> Rc<RefCell<Bus>> {
+    let part = Partition { offset: 0xb9000, size: 0x7c000, host0: 0, host1: 1, cacheline: 32 };
+    let mut b = Bus { bytes: vec![0xcc; 0x200000], ..Bus::default() };
+    let p = part.offset;
+    b.bytes[p..p + 32].fill(0);
+    b.bytes[p..p + 4].copy_from_slice(b"$PRT");
+    b.bytes[p + 6..p + 8].copy_from_slice(&1u16.to_le_bytes());
+    b.bytes[p + 8..p + 12].copy_from_slice(&(part.size as u32).to_le_bytes());
+    b.bytes[p + 12..p + 16].copy_from_slice(&32u32.to_le_bytes());
+    b.bytes[p + 16..p + 20].copy_from_slice(&(part.size as u32).to_le_bytes());
+    Rc::new(RefCell::new(b))
+}
+
+#[test]
+fn padded_item_starts_on_its_own_page_and_matches_the_linux_item_header() {
+    let part = Partition { offset: 0xb9000, size: 0x7c000, host0: 0, host1: 1, cacheline: 32 };
+    let shared = empty_partition();
+    let mut owner = unsafe {
+        LockedPartition::new(Memory(shared.clone()), Guard(shared.clone()), part, Epoch::ipa_memory(4).unwrap())
+    }
+    .unwrap();
+    owner.ensure_padded(HostItem::Ipa497, 4096).unwrap();
+    let payload = owner.finish().unwrap()[0];
+    assert_eq!(payload.offset() % 4096, 0, "payload must start on its own page");
+    assert_eq!((payload.bytes(), payload.newly_allocated()), (0x2000, true));
+    // The header is Linux's struct smem_private_entry: canary, item, size (eight-byte granule), padding_data,
+    // padding_hdr; the payload follows the header plus padding_hdr, and the entry's end is the published free
+    // offset, which is what uncached_entry_next computes for every reader.
+    // The first uncached entry follows the 32-byte partition header; the fixture's partition is empty.
+    let header = part.offset + 32;
+    let bus = shared.borrow();
+    let word = |at: usize| u32::from_le_bytes(bus.bytes[at..at + 4].try_into().unwrap());
+    let half = |at: usize| u16::from_le_bytes(bus.bytes[at..at + 2].try_into().unwrap());
+    assert_eq!(half(header), 0xa5a5);
+    assert_eq!(half(header + 2), 497);
+    assert_eq!(word(header + 4), 0x2000);
+    assert_eq!(half(header + 8), 0, "padding_data");
+    let padding = half(header + 10);
+    assert_eq!(payload.offset(), header + 16 + usize::from(padding));
+    assert_eq!((header + 16 + usize::from(padding) + 0x2000) & 7, 0);
+    assert_eq!(word(part.offset + 12) as usize, header + 16 + usize::from(padding) + 0x2000 - part.offset);
+    // Nothing outside the header, the header padding and the item's own payload was written.
+    for (at, _) in bus.writes.iter() {
+        let inside = (*at >= header && *at < header + 16)
+            || (*at >= header + 16 + usize::from(padding) && *at < header + 16 + usize::from(padding) + 0x2000)
+            || (*at >= part.offset && *at < part.offset + 32);
+        assert!(inside, "write outside item 497 at {at:x}");
+    }
+    drop(bus);
+    // The published entry reads back as the same item, through the walk every reader uses.
+    let mut reader = unsafe { LockedPartition::new_readonly(Memory(shared.clone()), Guard(shared.clone()), part) }.unwrap();
+    assert_eq!(reader.find_remote(497).unwrap(), Some(payload.item()));
+}
+
+#[test]
+fn an_existing_unaligned_item_is_never_retrofitted_and_aligned_ones_are_not_rewritten() {
+    let part = Partition { offset: 0xb9000, size: 0x7c000, host0: 0, host1: 1, cacheline: 32 };
+    // An eight-byte-granule item, as another writer would have left it.
+    let shared = empty_partition();
+    let mut plain = unsafe {
+        LockedPartition::new(Memory(shared.clone()), Guard(shared.clone()), part, Epoch::ipa_memory(5).unwrap())
+    }
+    .unwrap();
+    plain.ensure(HostItem::Ipa497).unwrap();
+    let unaligned = plain.finish().unwrap()[0];
+    assert_ne!(unaligned.offset() % 4096, 0, "the fixture must be unaligned for this test");
+    let writes = shared.borrow().writes.len();
+    let mut owner = unsafe {
+        LockedPartition::new(Memory(shared.clone()), Guard(shared.clone()), part, Epoch::ipa_memory(6).unwrap())
+    }
+    .unwrap();
+    owner.ensure_padded(HostItem::Ipa497, 4096).unwrap();
+    let again = owner.finish().unwrap()[0];
+    assert!(!again.newly_allocated());
+    assert_eq!(again.item(), unaligned.item(), "an existing item is used as it is");
+    assert_eq!(shared.borrow().writes.len(), writes, "and never rewritten");
+}

@@ -219,9 +219,10 @@ impl Session {
         }
         Ok(report)
     }
-    /// Allocate (or find) the IPA's SMP2P item 497, 8192 uncached bytes of the APPS/modem partition, under the
-    /// same hardware lock and owner discipline as the link's own items and with the IPA's dedicated epoch: only
-    /// `HostItem::Ipa497` is reachable from it. Returns the item's offset and size after the allocator published
+    /// Allocate (or find) the IPA's shared-memory item 497, 8192 uncached bytes of the APPS/modem partition, under
+    /// the same hardware lock and owner discipline as the link's own items and with the IPA's dedicated epoch: only
+    /// `HostItem::Ipa497` is reachable from it. A new item's payload starts on a page boundary, so its pages hold
+    /// no other allocation; an existing one is returned as it is. Returns the item after the allocator published
     /// and the item was read back. The item is never freed (SMEM has no free).
     pub(super) fn allocate_ipa(&self) -> wlan::Result<Item> {
         let lock = Lock::take(self.mapping.clone())?;
@@ -239,7 +240,9 @@ impl Session {
         let epoch = unsafe { Epoch::ipa_memory(1) }?;
         // SAFETY: the lock is held from here to `finish`, and Access is this session's fixed NC mapping.
         let mut owner = unsafe { LockedPartition::new(Access(self.mapping.clone()), lock, p, epoch) }?;
-        owner.ensure(HostItem::Ipa497)?;
+        // Its payload must start on a page of its own: the IPA translates the pages that contain it, so nothing
+        // of a neighbouring allocation may share them. padding_hdr is what makes that true of a fresh item.
+        owner.ensure_padded(HostItem::Ipa497, 4096)?;
         let host = owner.finish()?;
         if !released.load(Ordering::Acquire) {
             return Err(wlan::Error::Uncertain);

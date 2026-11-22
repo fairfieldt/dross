@@ -22,11 +22,13 @@
 //!   process that asked and survive the service's restart. The SMEM allocation is never freed (SMEM has no free).
 //! * The device addresses are the only thing reported. A RAM physical address is not handed to a driver as a
 //!   capability: the call returns the two device addresses it mapped, for table registers and the modem handshake.
-//! * Exactness: the item must be exactly 8192 uncached bytes. Its translation covers the pages that contain it and
-//!   no more, which is Linux's `phys = addr & PAGE_MASK` / `size = PAGE_ALIGN(size + addr - phys)`: an SMEM item is
-//!   aligned to the partition's eight-byte granule, not to a page, so a page-aligned requirement would refuse the
-//!   item this call exists to map. Nothing beyond those containing pages is mapped, and the address reported is the
-//!   item's own address (`ipa->smem_iova` is the page base in Linux and is never used; the tables sit at the item).
+//! * Exactness and privacy: the item must be exactly 8192 uncached bytes and page aligned, so its translation is
+//!   its own two pages and no neighbouring allocation is reachable through it. A new item is allocated with
+//!   `padding_hdr`, which puts the payload on a page boundary (physical boot 17 measured a cold allocation landing
+//!   at a granule offset and the strict driver refusing it, which is the condition padding removes). An item
+//!   another writer left unaligned is refused rather than mapped: its pages would carry a neighbour's bytes, and
+//!   nothing here remaps a neighbour to work around that. The address reported is the item's own address
+//!   (Linux's `smem_iova` is the page base and is never read).
 //! * Fail closed: both regions or none. A boot where item 497 cannot be found, allocated or validated gives the
 //!   service an error and no identity mappings are recorded, so it cannot come up with IMEM alone and script table
 //!   registers the modem cannot see.
@@ -113,9 +115,14 @@ fn smem_window() -> Result<(u64, u64, u64), Error> {
         return Err(Error::InvalidArgs);
     }
     let address = SMEM_BASE + item.offset as u64;
-    let base = address & !4095;
-    let bytes = (address + SMEM_BYTES as u64 - base).next_multiple_of(4096);
-    Ok((base, bytes, address))
+    if address & 4095 != 0 {
+        crate::println!(
+            "qcom-ipa: SMEM item {SMEM_ITEM} sits at SMEM offset {:#x}, not on a page boundary; its pages would carry another allocation",
+            item.offset
+        );
+        return Err(Error::AccessDenied);
+    }
+    Ok((address, SMEM_BYTES as u64, address))
 }
 
 /// Map the IPA's identity regions in the caller's IPA domain, once per boot, and return the addresses.

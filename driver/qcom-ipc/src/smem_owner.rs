@@ -275,7 +275,17 @@ impl<M: LockedMemory, G> LockedPartition<M, G> {
         }
         Ok(item)
     }
+    /// Place one host item with its payload starting on an `boundary`-byte boundary inside the partition, the
+    /// padding recorded in the item header's `padding_hdr` field as Linux's `struct smem_private_entry` describes.
+    /// That is how the IPA's item gets its payload on its own pages: the pages the IPA translates then hold that
+    /// item and nothing else. An item that already exists is returned as it is and never rewritten.
+    pub fn ensure_padded(&mut self, kind: HostItem, boundary: usize) -> Result<()> {
+        self.place(kind, Some(boundary))
+    }
     pub fn ensure(&mut self, kind: HostItem) -> Result<()> {
+        self.place(kind, None)
+    }
+    fn place(&mut self, kind: HostItem, boundary: Option<usize>) -> Result<()> {
         if self.state != State::Healthy {
             return Err(Error::Uncertain);
         }
@@ -301,7 +311,30 @@ impl<M: LockedMemory, G> LockedPartition<M, G> {
             self.outputs.push(Payload { kind, item, epoch: self.epoch.id, new: false });
             return Ok(());
         }
-        let plan = self.part.plan_allocation_sparse(&data, &valid, kind.id(), kind.bytes())?;
+        let plan = match boundary {
+            Some(boundary) => {
+                self.part.plan_allocation_padded_sparse(&data, &valid, kind.id(), kind.bytes(), boundary)?
+            }
+            None => self.part.plan_allocation_sparse(&data, &valid, kind.id(), kind.bytes())?,
+        };
+        // The plan must describe the requested boundary and the format Linux expects of an item header: canary,
+        // item number, the eight-byte-granule size, `padding_data` and `padding_hdr`.
+        let expected_padding = match boundary {
+            Some(boundary) => {
+                let payload = (plan.header_offset + 16).next_multiple_of(boundary);
+                if plan.data.start != payload || plan.data.start % boundary != 0 {
+                    return Err(Error::Range);
+                }
+                payload - (plan.header_offset + 16)
+            }
+            None => 0,
+        };
+        if usize::from(plan.padding_hdr) != expected_padding
+            || plan.header[10..12] != (expected_padding as u16).to_le_bytes()
+            || plan.data.start != plan.header_offset + 16 + usize::from(plan.padding_hdr)
+        {
+            return Err(Error::Range);
+        }
         if self.memory.read32(plan.publish_offset)? != plan.old_free {
             self.state = State::Uncertain;
             return Err(Error::Uncertain);
@@ -334,7 +367,7 @@ impl<M: LockedMemory, G> LockedPartition<M, G> {
         // item, uncached and of the exact size, and it must not overlap another entry's payload.
         let (data, valid) = self.capture()?;
         let found = self.part.item_sparse(&data, &valid, kind.id())?;
-        if found != Some(item) || self.part.item_sparse(&data, &valid, kind.id())?.is_some_and(|v| v.cached) {
+        if found != Some(item) || item.cached || (boundary.is_some() && item.offset % boundary.unwrap() != 0) {
             return Err(Error::Uncertain);
         }
         // The planner pads to the partition's eight-byte granule; the item is its exact size.
