@@ -1620,6 +1620,7 @@ dependencies = [
  "dross-rt",
  "oscar-desktop",
  "oscar-desktop-native",
+ "png",
 ]
 
 [[package]]

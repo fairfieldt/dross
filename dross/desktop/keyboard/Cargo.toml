@@ -12,6 +12,10 @@ oscar-desktop = { path = "../core" }
 dross-rt = { path = "../../user/rt", default-features = false, optional = true }
 oscar-desktop-native = { path = "../native", optional = true }
 
+[dev-dependencies]
+# Only the tests write pictures; the keyboard itself has no run-time dependency on one.
+png = "0.17"
+
 [[bin]]
 name = "oscar-keyboard"
 required-features = ["native"]
