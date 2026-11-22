@@ -37,6 +37,8 @@ apple-restart-qualification = []
 audio-cutoff-fixture = []
 # Private one-shot LOW-only urgent-window qualification; never a normal image.
 apple-urgent-low-qualification = []
+# OnePlus 6 finite, kernel-private GPIO64 CTL/IO snapshot; no codec access.
+enchilada-reset-snapshot = []
 # CPU qualification only; inherits Apple-board refusal and RAM cutoff.
 memory-retirement-fixture = ["audio-cutoff-fixture"]
 pm-probe = []

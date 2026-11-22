@@ -405,8 +405,37 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
         crate::log_ring::finish();
         super::power::psci_reset();
     }
+    #[cfg(feature = "enchilada-reset-snapshot")]
+    enchilada_reset_snapshot(fdt);
     // As many messages as the grants need (devices::collection); init reads every one the description names.
     crate::println!("qcom: platform collection holds {} grants",grants.len());
     text.push_str("@hardware/qcom-platform\n");
     handles.push(super::devices::collection(description,grants,"Qualcomm"));
+}
+
+/// Finite read-only qualification image only. Booted only after the operator's
+/// scoped permission; a tree marker is NOT user consent. GPIO64 is reset, not
+/// a microphone pin. No pad writes, codec bus access, IRQ setup or grants.
+#[cfg(feature = "enchilada-reset-snapshot")]
+fn enchilada_reset_snapshot(tree: &fdt::Fdt<'_>) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    let chosen = tree.find_node("/chosen");
+    if !super::qcom_watchdog_runtime::snapshot_guard_ready() || !chosen.is_some_and(|c| {
+        c.property("dross,enchilada-reset-snapshot").is_some_and(|p| p.value == b"A6003-GPIO64-v1\0")
+            && c.property("dross,native-probe-watchdog").is_some_and(|p| p.value.is_empty())
+            && c.property("dross,deadline-guard").is_none()
+            && c.property("dross,usb-session-ms").is_none()
+    }) || !tree.find_node("/soc/pinctrl@03400000").is_some_and(|n|
+        compatible(&n, &["qcom,sdm845-pinctrl-v2"]) && extent(&n, 0, 0x03400000, 0xc00000))
+        || TAKEN.swap(true, Ordering::AcqRel) {
+        crate::println!("phone-reset-snapshot: refused; no pin read");
+        return;
+    }
+    // North tile + GPIO64 stride; pins and masks from the codec plan §5.
+    let page = crate::mem::map_mmio(0x03940000, 4096);
+    let ctl = dross_abi::io::read32(page);
+    let io = dross_abi::io::read32(page + 4);
+    let low = qcom_audio::enchilada_off::reset_observed_low(ctl, io);
+    crate::println!("phone-reset-snapshot: ctl={ctl:08x} io={io:08x} reset_low={low}");
 }

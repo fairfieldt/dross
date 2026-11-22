@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the finite native kernel/init boot for the OnePlus 6 A6003 or 6T A6013, as the mainline tree names."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -32,7 +33,17 @@ def main():
     p.add_argument('--usb-session-ms', type=int,
                    help='with --probe-watchdog: allow a USB session this long (/chosen dross,usb-session-ms); '
                         'the kernel refuses more than 600000')
+    p.add_argument('--enchilada-reset-snapshot', action='store_true', help='build only: bounded read-only GPIO64 diagnostic, requires the OnePlus 6 microphone plan permission before boot')
     a = p.parse_args()
+    features = []
+    if a.enchilada_reset_snapshot:
+        if not a.probe_watchdog or a.normal_use or a.usb_session_ms is not None or a.module or a.config:
+            p.error('reset snapshot requires only --probe-watchdog and the fixed minimal init')
+        pins = ('2c01abd059d0a53d87f2438345a554c6b3cb7daf1a4d471a92274f5bea48805b',
+                '4cc75600cdf8c543c8d1eae0ced02f8a262164dba72834650cdd31ca9b941109')
+        if tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (a.stock_dtb, a.mainline_dtb)) != pins:
+            p.error('reset snapshot requires the pinned A6003 stock and mainline board descriptors')
+        features = ['--features', 'enchilada-reset-snapshot']
     if a.usb_session_ms is not None and (not a.probe_watchdog or not 0 < a.usb_session_ms <= 600_000):
         p.error('--usb-session-ms needs --probe-watchdog and 1..600000 ms')
     if a.normal_use and (a.probe_watchdog or a.usb_session_ms is not None):
@@ -40,6 +51,8 @@ def main():
                 'it alive')
     # Resolve/read caller inputs before changing cwd or replacing output files.
     config = a.config.read_bytes() if a.config else b'sleep 15000\nreboot\n'
+    if a.enchilada_reset_snapshot:
+        config = b'sleep 7000\nreboot\n'
     modules = []
     names = {'init', 'init.conf', 'entropy.seed', 'boot-epoch'}
     for value in a.module:
@@ -62,6 +75,8 @@ def main():
     chosen = tree.find('/chosen')
     if (a.probe_watchdog or a.normal_use) and chosen is None:
         p.error('adapted board tree has no /chosen node')
+    if a.enchilada_reset_snapshot:
+        chosen.set('dross,enchilada-reset-snapshot', b'A6003-GPIO64-v1\0')
     if a.probe_watchdog:
         chosen.set('dross,native-probe-watchdog', b'')
     if a.usb_session_ms is not None:
@@ -82,7 +97,7 @@ def main():
         out / 'cargo/aarch64-unknown-none/release/init', out / 'init.elf')
     env['DROSS_A64_INIT'] = str(out / 'init.elf')
     run('cargo', 'build', '--locked', '--release', '--target',
-        'aarch64-unknown-none-softfloat', '-p', 'dross', env=env)
+        'aarch64-unknown-none-softfloat', '-p', 'dross', *features, env=env)
     run(sys.executable, 'aarch64/image.py',
         out / 'cargo/aarch64-unknown-none-softfloat/release/dross', out / 'dross.Image')
     (out / 'init.conf').write_bytes(config)
