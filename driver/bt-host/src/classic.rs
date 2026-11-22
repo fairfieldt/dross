@@ -132,6 +132,18 @@ impl Config {
     }
 }
 
+/// How the link's authentication was earned. A stored key proves only that the controller took the
+/// key this side gave it; a pairing proves the peer took part in one the user asked for. Anything
+/// else is no proof at all.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Proof {
+    None,
+    /// The controller asked for this peer's key and was given the stored one.
+    StoredKey,
+    /// Secure simple pairing completed and the controller made the key, in this session.
+    Paired,
+}
+
 /// Where the link is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
@@ -158,6 +170,9 @@ pub enum Failure {
     NotBonded,
     /// Secure simple pairing failed with this status (Simple_Pairing_Complete).
     Pairing(u8),
+    /// The link was declared authenticated without a key this side supplied and without a pairing it
+    /// asked for: nothing here can say whose key proved it, so the link is dropped.
+    Unproved,
     /// A step took longer than its bound.
     Timeout(&'static str),
     /// The link went down, or the peer disconnected.
@@ -222,6 +237,13 @@ pub struct Link {
     rfcomm_assembler: Assembler,
     /// The key this link proves itself with, once it has one.
     admission: Admission,
+    /// How the link was proved: a stored key this side supplied, or a pairing that completed.
+    proof: Proof,
+    /// Secure simple pairing completed with success for this peer (Simple_Pairing_Complete 0).
+    paired: bool,
+    /// The key the controller made, waiting for the pairing's own completion before it means
+    /// anything (the two events arrive in either order).
+    pending_key: Option<([u8; 16], u8)>,
     /// When a confirmation the user has not answered becomes a refusal.
     confirmation: Option<u64>,
     /// The ACL fragments of one L2CAP frame being put back together.
@@ -236,6 +258,9 @@ impl Link {
         Ok(Link {
             sdp: sdp::Server::hands_free(config.rfcomm_channel, config.ag_features),
             admission: config.admission,
+            proof: Proof::None,
+            paired: false,
+            pending_key: None,
             confirmation: None,
             config,
             state: State::Idle,
@@ -290,6 +315,18 @@ impl Link {
             role_switch: false,
         });
         Ok(())
+    }
+
+    /// Emits the bond once the pairing it belongs to has both completed and produced a key.
+    fn complete_pairing(&mut self) {
+        if !self.paired || self.admission != Admission::Pair {
+            return;
+        }
+        let Some((key, key_type)) = self.pending_key.take() else { return };
+        self.admission = Admission::Bond(key);
+        self.proof = Proof::Paired;
+        self.paired = false;
+        self.out.push(Action::Event(Event::Bond { key, key_type }));
     }
 
     /// The user's answer to a confirmation request. Nothing else can answer it.
@@ -370,7 +407,10 @@ impl Link {
             }
             hci::Event::LinkKeyRequest { peer } => {
                 match (peer == self.config.peer, self.admission) {
-                    (true, Admission::Bond(key)) => self.send_command(Command::LinkKeyRequestReply { peer, key }),
+                    (true, Admission::Bond(key)) => {
+                        self.proof = Proof::StoredKey;
+                        self.send_command(Command::LinkKeyRequestReply { peer, key })
+                    }
                     // No key for this peer. Refusing it is what lets secure simple pairing run when
                     // the user asked for this pairing, and what ends the link when they did not.
                     _ => self.send_command(Command::LinkKeyRequestNegativeReply { peer }),
@@ -403,19 +443,29 @@ impl Link {
                 self.out.push(Action::Event(Event::Confirm { passkey }));
             }
             hci::Event::LinkKeyNotification { peer, key, key_type } => {
+                // A key means a bond only when the peer is the selected one, the user asked for this
+                // pairing, and secure simple pairing completes for it. Until both events are here it
+                // is kept aside, never stored; a key that arrives without the other half is dropped
+                // with the link.
+                if peer != self.config.peer || self.admission != Admission::Pair {
+                    self.fail(Failure::Unproved, true);
+                    return;
+                }
+                self.pending_key = Some((key, key_type));
+                self.complete_pairing();
+            }
+            hci::Event::SimplePairingComplete { status, peer } => {
                 if peer != self.config.peer {
                     return;
                 }
-                // The controller made this key in the pairing the user asked for. It is handed out
-                // once, for the caller's bond store; it is never printed, and this link keeps it
-                // only to prove itself in this session.
-                self.admission = Admission::Bond(key);
-                self.out.push(Action::Event(Event::Bond { key, key_type }));
-            }
-            hci::Event::SimplePairingComplete { status, peer } => {
-                if peer == self.config.peer && status != 0 {
+                if status != 0 {
+                    // A failed pairing stores nothing, not even a key the controller announced.
+                    self.pending_key = None;
                     self.fail(Failure::Pairing(status), true);
+                    return;
                 }
+                self.paired = self.admission == Admission::Pair;
+                self.complete_pairing();
             }
             hci::Event::AuthenticationComplete { status, handle } => {
                 if Some(handle) != self.acl_handle {
@@ -426,6 +476,13 @@ impl Link {
                     // unproved one (0x05, authentication failure).
                     self.send_command(Command::Disconnect { handle, reason: 0x05 });
                     self.fail(Failure::Authentication(status), true);
+                    return;
+                }
+                if self.proof == Proof::None {
+                    // Authenticated, but not with anything this side gave or took part in: a cached
+                    // key, or a controller state nobody can vouch for. Dropped, not trusted.
+                    self.send_command(Command::Disconnect { handle, reason: 0x05 });
+                    self.fail(Failure::Unproved, true);
                     return;
                 }
                 self.state = State::Up;
@@ -881,6 +938,7 @@ impl Link {
         self.deadline = None;
         self.acl_handle = None;
         self.confirmation = None;
+        self.pending_key = None;
         self.channels.clear();
         self.rfcomm = None;
         self.rfcomm_assembler.clear();

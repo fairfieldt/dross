@@ -72,6 +72,14 @@ pub fn passive() -> DiscoveryConfig {
     DiscoveryConfig { le_ms: SCAN_MS, active: false, inquiry_length: 0, ..DiscoveryConfig::new() }
 }
 
+/// What a discovery through the service runs: a passive LE scan (no scan requests) and a BR/EDR
+/// inquiry, so the classic devices nearby — a headset among them — can be offered to the user. An
+/// inquiry pages the air, so it happens only when a client asks for a discovery with the management
+/// admission Settings has; nothing discovers by itself.
+pub fn user_discovery() -> DiscoveryConfig {
+    DiscoveryConfig { inquiry_length: 4, ..passive() }
+}
+
 /// The commands this owner lets reach the controller. None of them makes the radio transmit.
 fn receive_only(kind: HciType, p: &[u8]) -> bool {
     if kind != HciType::Command || p.len() < 3 || p[2] as usize != p.len() - 3 {
@@ -140,6 +148,8 @@ pub struct PhoneLink<K, R> {
     classic_in: Vec<(u8, Vec<u8>)>,
     /// Whether a classic session is running: the only time its packets may pass.
     classic: bool,
+    /// Whether a user-requested discovery may inquire (page the air for classic devices).
+    inquiry: bool,
 }
 
 impl<K: Hold, R> PhoneLink<K, R>
@@ -147,7 +157,7 @@ where
     <K::Port as Port>::Error: core::fmt::Debug,
 {
     pub fn new(link: K, random: R) -> Self {
-        Self { link, random, counts: LinkCounts::default(), classic_in: Vec::new(), classic: false }
+        Self { link, random, counts: LinkCounts::default(), classic_in: Vec::new(), classic: false, inquiry: false }
     }
     /// Keeps the first error; from then on the link is not used and [`host::Link::failed`] is true.
     fn latch(&mut self, e: LinkError<<K::Port as Port>::Error>) {
@@ -200,6 +210,9 @@ where
             self.classic_in.clear();
         }
     }
+    fn allow_inquiry(&mut self, on: bool) {
+        self.inquiry = on;
+    }
     fn classic_now_ms(&mut self) -> u64 {
         // The UART's clock is the only time a session needs, and it is available while the link is
         // held; without it, no deadline runs rather than a wrong one.
@@ -223,7 +236,14 @@ where
                 HciType::Acl => true,
                 _ => false,
             };
-        if !(receive_only(kind, packet) || classic) {
+        let inquiry = self.inquiry
+            && kind == HciType::Command
+            && packet.len() >= 2
+            && matches!(
+                u16::from_le_bytes([packet[0], packet[1]]),
+                op::WRITE_INQUIRY_MODE | op::INQUIRY | op::INQUIRY_CANCEL
+            );
+        if !(receive_only(kind, packet) || classic || inquiry) {
             self.counts.refused += 1;
             if self.counts.first_refused.is_none() {
                 self.counts.first_refused = Some(if kind == HciType::Command && packet.len() >= 2 {
@@ -304,6 +324,10 @@ pub trait Classic {
     /// Opens or closes the classic allow-list: while open, a classic session's packets may go out
     /// and the packets it needs come to it rather than to the LE host.
     fn classic_enable(&mut self, on: bool);
+    /// Allows the inquiry commands: a discovery the user asked for pages the air to offer the
+    /// classic devices nearby. Off for every other run, which is what keeps an unattended boot from
+    /// transmitting.
+    fn allow_inquiry(&mut self, on: bool);
 }
 
 /// The commands a classic session may send: the ones a page, a key, an authentication, a pairing,
@@ -365,15 +389,18 @@ pub struct Phone<L: host::Link + Classic> {
     host: HostBackend<L>,
     /// Requests refused with Denied.
     pub denied: u32,
-    /// The one classic peer, if the owner was given one, and its stored key.
+    /// The one classic peer: the device the user chose out of a discovery (Pair or Connect), or the
+    /// bond the store holds at power-on. Never an address from configuration.
     headset_peer: Option<[u8; 6]>,
     headset_bond: Option<[u8; 16]>,
     /// The session, while one runs.
     session: Option<headset::Session>,
     /// Its console lines, until the owner prints them.
     lines: Vec<String>,
-    /// A key the controller made, for the owner to store.
+    /// A key the controller made, for the owner to store, and whether it has been stored yet.
     new_bond: Option<([u8; 6], [u8; 16], u8)>,
+    /// The key is waiting for the owner's answer about the store.
+    bond_unconfirmed: bool,
     /// The owner should drop the stored bond.
     forget_bond: bool,
     /// A session was started and failed; it is not restarted until the owner asks again.
@@ -385,7 +412,10 @@ impl<L: host::Link + Classic> Phone<L> {
         Self::with_discovery(link, passive())
     }
     /// [`Phone::new`] passes [`passive`]; tests pass others, to show the link refusing them.
-    fn with_discovery(link: L, config: DiscoveryConfig) -> Self {
+    fn with_discovery(mut link: L, config: DiscoveryConfig) -> Self {
+        // An inquiry is a transmission: it is allowed only when this owner's discovery was
+        // configured to run one, which is the user's own Discover through the service.
+        link.allow_inquiry(config.inquiry_length > 0);
         Self {
             host: HostBackend::new(link, BackendKind::QualcommWcn3990, None).with_discovery(config),
             denied: 0,
@@ -394,16 +424,53 @@ impl<L: host::Link + Classic> Phone<L> {
             session: None,
             lines: Vec::new(),
             new_bond: None,
+            bond_unconfirmed: false,
             forget_bond: false,
             failed: false,
         }
     }
 
-    /// The one classic peer this owner may pair with or connect to, and the bond the store holds
-    /// (none if it has never paired). Nothing else is a headset.
-    pub fn set_headset(&mut self, peer: [u8; 6], bond: Option<[u8; 16]>) {
-        self.headset_peer = Some(peer);
-        self.headset_bond = bond;
+    /// The bond the store holds, if any: its address is the peer the user chose in an earlier
+    /// session, and it is the only address this owner will page without a new choice. Nothing here
+    /// comes from configuration.
+    pub fn set_bond(&mut self, bond: Option<([u8; 6], [u8; 16])>) {
+        match bond {
+            Some((peer, key)) => {
+                self.headset_peer = Some(peer);
+                self.headset_bond = Some(key);
+                self.failed = false;
+            }
+            None => {
+                self.headset_peer = None;
+                self.headset_bond = None;
+            }
+        }
+    }
+
+    /// Whether this device is one the current discovery heard as a classic (BR/EDR) device: the only
+    /// devices `Pair` and `Connect` accept.
+    fn discovered_classic(&self, address: [u8; 6]) -> bool {
+        let (state, devices) = self.host.discovery();
+        state == DiscoveryState::Complete
+            && devices.iter().any(|d| d.id.transport == Transport::Classic && d.id.address == address)
+    }
+
+    /// The owner's answer: a key it could not store is not a bond.
+    pub fn bond_stored(&mut self, stored: bool) {
+        if !self.bond_unconfirmed {
+            return;
+        }
+        self.bond_unconfirmed = false;
+        if stored {
+            self.lines.push(String::from("headset: the link key is stored"));
+        } else {
+            // Nothing was kept, so nothing is paired: the next attempt pairs again, and the stored
+            // key this session used is not replaced by one that would be lost.
+            self.headset_bond = None;
+            self.headset_peer = None;
+            self.failed = true;
+            self.lines.push(String::from("headset: the key could not be stored; nothing is paired"));
+        }
     }
 
     /// The console lines of the headset session since the last call.
@@ -444,12 +511,21 @@ impl<L: host::Link + Classic> Phone<L> {
             session.packet(kind, &bytes, now_ms);
         }
         session.tick(now_ms);
+        // What the session wants to send goes out on the link, in the order it wants it.
+        for packet in session.out() {
+            if !<L as Classic>::classic_send(&mut self.host.link(), &packet) {
+                self.lines.push(String::from("headset: a packet could not be sent"));
+                break;
+            }
+        }
         for line in session.lines() {
             self.lines.push(line);
         }
         if let Some((key, key_type)) = session.take_bond() {
-            self.headset_bond = Some(key);
+            // Held as a candidate only: `headset_bond` is set once the owner says the key reached
+            // the store.
             self.new_bond = Some((peer, key, key_type));
+            self.bond_unconfirmed = true;
         }
         if session.ended() {
             if let Some(step) = session.verdict() {
@@ -524,20 +600,25 @@ impl<L: host::Link + Classic> Backend for Phone<L> {
     fn discovery(&self) -> (DiscoveryState, &[oscar_bluetooth_control::Device]) {
         self.host.discovery()
     }
-    fn pair(&mut self, id: DeviceId, _: u64) -> BtResult<()> {
-        let Some(peer) = self.headset_peer else { return self.deny() };
-        if id.transport != Transport::Classic || id.address != peer {
+    fn pair(&mut self, id: DeviceId, now: u64) -> BtResult<()> {
+        // Only a classic device the user has just discovered may be paired; an address from nowhere
+        // is denied and counted.
+        if id.transport != Transport::Classic || !self.discovered_classic(id.address) {
             return self.deny();
         }
         if self.session.is_some() {
             return Err(Error::WouldBlock);
         }
-        if self.headset_bond.is_some() {
+        if self.headset_peer == Some(id.address) && self.headset_bond.is_some() {
             // Paired already: Forget it first, which is where a changed key would be dropped.
             return Err(Error::BadState);
         }
+        self.headset_peer = Some(id.address);
+        self.headset_bond = None;
         self.failed = false;
-        self.start_session(peer, bt_host::classic::Admission::Pair);
+        self.start_session(id.address, bt_host::classic::Admission::Pair);
+        // The page and the pairing's first commands go out now, in this call.
+        self.headset_poll(now / 1_000_000);
         Ok(())
     }
     fn confirm(&mut self, accept: bool, _: u64) -> BtResult<()> {
@@ -564,6 +645,7 @@ impl<L: host::Link + Classic> Backend for Phone<L> {
                 self.session = None;
                 self.host.link().classic_enable(false);
                 self.headset_bond = None;
+                self.headset_peer = None;
                 self.forget_bond = true;
                 self.failed = false;
                 Ok(())
@@ -594,7 +676,14 @@ impl<L: host::Link + Classic> Backend for Phone<L> {
         devices
     }
     fn pairing(&self) -> Pairing {
-        let Some(peer) = self.headset_peer else { return Pairing::IDLE };
+        let Some(peer) = self.headset_peer else {
+            // A pairing that failed has no peer left, and the caller must still see that it failed.
+            return if self.failed {
+                Pairing { state: PairingState::Failed, device: None, passkey: None }
+            } else {
+                Pairing::IDLE
+            };
+        };
         let device = Some(Self::headset_id(peer));
         match self.session.as_ref() {
             Some(session) => {
@@ -615,11 +704,23 @@ impl<L: host::Link + Classic> Backend for Phone<L> {
         }
     }
 
-    fn connect(&mut self, _: DeviceId, _: u64) -> BtResult<()> {
-        self.deny()
+    fn connect(&mut self, id: DeviceId, now: u64) -> BtResult<()> {
+        // A connection is to the device this phone has a bond for, and to nothing else.
+        if id.transport != Transport::Classic || self.headset_bond.is_none() || self.headset_peer != Some(id.address) {
+            return self.deny();
+        }
+        if self.session.is_some() {
+            return Err(Error::WouldBlock);
+        }
+        self.failed = false;
+        self.headset_poll(now / 1_000_000);
+        Ok(())
     }
     fn disconnect(&mut self, _: DeviceId, _: u64) -> BtResult<()> {
         self.deny()
+    }
+    fn classic_bond_stored(&mut self, stored: bool) {
+        self.bond_stored(stored);
     }
     fn classic_poll(&mut self, now: u64) {
         self.headset_poll(now)
@@ -786,15 +887,19 @@ fn link_fatal<P: Port, E: Env<P>>(counts: &LinkCounts, env: &mut E, out: &mut Ou
 }
 
 /// A completed discovery's summary from its notice and its pages; the failure, if its counts are
-/// not those of a passive LE scan that heard something.
-fn judge(summary: Summary, found: Found, mut line: impl FnMut(&str)) -> Option<&'static str> {
+/// not those of a passive LE scan that heard something. `classic_expected`: the owner's discovery
+/// asked the air for BR/EDR devices (a user's Discover), so finding them is the point, not a fault;
+/// the passive acceptance has no inquiry and must see none.
+fn judge(summary: Summary, found: Found, classic_expected: bool, mut line: impl FnMut(&str)) -> Option<&'static str> {
     line(&summary.line());
-    if found.le != summary.devices as usize || found.classic != 0 {
+    let classic = found.classic + summary.classic as usize;
+    if found.le != summary.devices as usize {
         line(&format!("discovery notice differs: {} LE, {} BR/EDR devices", found.le, found.classic));
         Some("scan")
-    } else if summary.classic != 0 {
+    } else if classic != 0 && !classic_expected {
+        line(&format!("{classic} BR/EDR devices answered an inquiry nobody asked for"));
         Some("scan")
-    } else if summary.reports == 0 {
+    } else if summary.reports == 0 && summary.devices == 0 {
         // With devices nearby, none heard is the radio or its clock (plan stage 6).
         Some("no advertising report")
     } else {
@@ -878,7 +983,7 @@ where
                         no_rssi: f.no_rssi,
                         ..summary
                     };
-                    if let Some(step) = judge(summary, f, |t| env.line(t)) {
+                    if let Some(step) = judge(summary, f, false, |t| env.line(t)) {
                         out.failed.get_or_insert(step);
                     }
                     out.summary = Some(summary);
@@ -1043,7 +1148,7 @@ where
                         no_rssi: f.no_rssi,
                         classic: devices.len() as u32 - le,
                     };
-                    if let Some(step) = judge(summary, f, |t| env.line(t)) {
+                    if let Some(step) = judge(summary, f, false, |t| env.line(t)) {
                         self.out.failed.get_or_insert(step);
                     }
                     if !self.c.backend().link().counts.random_address_sent {

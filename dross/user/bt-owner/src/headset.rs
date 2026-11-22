@@ -321,6 +321,7 @@ pub fn failure_name(failure: Failure) -> &'static str {
         Failure::Authentication(_) => "authentication",
         Failure::NotBonded => "no link key",
         Failure::Pairing(_) => "pairing",
+        Failure::Unproved => "no proof the link is the peer's",
         Failure::Timeout(step) => step,
         Failure::PeerGone => "peer gone",
         Failure::Malformed => "malformed packet",
@@ -404,6 +405,10 @@ mod tests {
         session.packet(hci::PacketType::Event as u8, &connection_complete(), 1_010);
         let out = session.out();
         assert!(out.iter().any(|p| u16::from_le_bytes([p[1], p[2]]) == hci::op::AUTHENTICATION_REQUESTED));
+        // The stored key answers the controller, which is what makes the completion a proof.
+        session.packet(hci::PacketType::Event as u8, &event(hci::event_code::LINK_KEY_REQUEST, &PEER), 1_015);
+        let out = session.out();
+        assert!(out.iter().any(|p| u16::from_le_bytes([p[1], p[2]]) == hci::op::LINK_KEY_REQUEST_REPLY));
         let mut auth = vec![0x00];
         auth.extend_from_slice(&0x000Bu16.to_le_bytes());
         session.packet(hci::PacketType::Event as u8, &event(hci::event_code::AUTHENTICATION_COMPLETE, &auth), 1_020);
@@ -479,6 +484,10 @@ mod tests {
         session.packet(hci::PacketType::Event as u8, &event(hci::event_code::IO_CAPABILITY_REQUEST, &PEER), 1_030);
         session.out();
         // The controller's new key: one line, and the key only through `take_bond`.
+        let mut paired = vec![0x00];
+        paired.extend_from_slice(&PEER);
+        session.packet(hci::PacketType::Event as u8, &event(hci::event_code::SIMPLE_PAIRING_COMPLETE, &paired), 1_035);
+        session.out();
         let key = [0x5Au8; 16];
         let mut notification = PEER.to_vec();
         notification.extend_from_slice(&key);
@@ -492,7 +501,7 @@ mod tests {
         let mut auth = vec![0x00];
         auth.extend_from_slice(&0x000Bu16.to_le_bytes());
         session.packet(hci::PacketType::Event as u8, &event(hci::event_code::AUTHENTICATION_COMPLETE, &auth), 1_050);
-        assert!(session.ready());
+        assert!(session.ready(), "{:?}", session.lines());
     }
 
     #[test]
@@ -552,6 +561,7 @@ mod tests {
         session.start(1_000);
         session.out();
         session.packet(hci::PacketType::Event as u8, &connection_complete(), 1_010);
+        session.packet(hci::PacketType::Event as u8, &event(hci::event_code::LINK_KEY_REQUEST, &PEER), 1_012);
         let mut auth = vec![0x00];
         auth.extend_from_slice(&0x000Bu16.to_le_bytes());
         session.packet(hci::PacketType::Event as u8, &event(hci::event_code::AUTHENTICATION_COMPLETE, &auth), 1_020);

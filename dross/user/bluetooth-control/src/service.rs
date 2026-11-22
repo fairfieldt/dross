@@ -40,6 +40,9 @@ pub trait Backend {
     fn take_classic_forget(&mut self) -> bool {
         false
     }
+    /// The owner's answer about the key it took: stored, or not. A key that could not be stored is
+    /// not a bond, and the platform must not treat it as one.
+    fn classic_bond_stored(&mut self, _stored: bool) {}
 }
 
 /// Granted by admission, never by a packet field.

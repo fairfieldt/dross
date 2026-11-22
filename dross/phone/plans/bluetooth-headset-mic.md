@@ -176,12 +176,18 @@ Anything else is answered `ERROR`: this gateway has no telephony (`AT+CHUP`, `AT
   `Backend` trait is what the ADSP work plugs into (section 6.4).
 - `bt_owner::headset::Session` is the phone-side control path: packets in and out, console lines, a
   verdict, a pairing and its key, and **no way to ask for audio at all**.
-- `bt_owner::Phone` hosts one session: `Pair`/`Confirm`/`Forget`/`devices`/`pairing` on
-  `bluetooth/control` for the one selected classic peer, the session driven from the owner's poll,
-  and the link key handed to the owner to store.
-- `btd` (the phone owner) loads the bond from `links` in fsd's private Bluetooth store, names the
-  peer with `%headset-peer`, and saves or drops the key through `@btstore`. A key is never in the
-  image, a command line, an init file or a log.
+- `bt_owner::Phone` hosts one session: the user's choice of a *discovered* classic device through
+  `bluetooth/control` (`Pair`), `Confirm` for a comparison, `Forget` for the bond, `devices` and
+  `pairing`; the session is driven from the owner's poll, and a key is handed to the owner to store
+  and only counts when the owner says it reached the store. No address is configured: a discovery
+  (passive LE scan plus a BR/EDR inquiry) offers the devices, and `Pair` refuses anything it did not
+  hear.
+- `btd` (the phone owner) loads the bond from `links` in fsd's private Bluetooth store and saves or
+  drops the key through `@btstore`; the image gives it the store's view (`phone.toml`'s
+  `[features.bluetooth]`: fsd's `%bluetooth-root=/bluetooth`, `@btstore=view/btstore` with the one
+  rule `bluetooth:files`) and no device, address or key. `dross/phone/test_shell_image_graph.py`
+  holds the generated init.conf to that, and to a browser-only probe that keeps the disk and has no
+  Bluetooth at all.
 - The diagnostic `btcheck` stage 6 that took an address and a key from its init file is **removed**:
   there is no route by which a key enters the phone except a pairing the user asked for.
 
@@ -216,7 +222,14 @@ Anything else is answered `ERROR`: this gateway has no telephony (`AT+CHUP`, `AT
 | The capture backend cannot stop | `Ended(BackendFailed)`, not a quiet end | `a_stop_that_is_not_acknowledged_is_not_a_quiet_end` |
 | The link goes away mid-capture | Port and stream closed first, then `Ended(LinkGone)` and `Down` | `the_link_going_away_ends_the_capture_first` |
 | A pairing with no stored key | Secure simple pairing on, key request refused, I/O capability NoInputNoOutput, the controller's key out once as `Bond` | `a_pairing_the_user_asked_for_makes_a_key_and_hands_it_out_once` |
-| A comparison nobody answers | Refused at its own bound, `Down(Timeout("confirmation"))` | `a_comparison_nobody_answers_is_refused_and_the_link_fails_closed` |
+| A comparison nobody answers | Refused at its own bound, `Down(Timeout("confirmation"))`; nothing stored | `a_comparison_nobody_answers_is_refused_and_the_link_fails_closed`, `a_confirmation_waits_for_the_user` |
+| A key from a device that is not the selected one | No bond; the link falls as unproved | `a_key_from_another_device_or_without_consent_is_refused` |
+| A key before the pairing completed, or after it failed | Kept aside at most; nothing stored, and a failed pairing drops it | `a_key_without_a_completed_pairing_is_not_a_bond` |
+| A link "authenticated" with no key of this side's and no pairing | `Disconnect(0x05)`, `Down(Unproved)` | `a_link_declared_authenticated_without_a_proof_is_dropped` |
+| Pairing a device the discovery never heard | `Denied`, counted; nothing paged | `only_a_discovered_device_may_be_paired` |
+| A bond the owner could not store | Not paired: no peer, `PairingState::Failed`, and the line says so | `a_key_that_did_not_reach_the_store_is_not_a_bond` |
+| Forget | The bond and the peer go; the store is told to drop it; no page afterwards | `forgetting_drops_the_bond_and_the_owner_stops_paging` |
+| Reconnect | A stored key answers the controller and the completion proves it; no pairing commands | `a_stored_key_proves_a_reconnect_without_pairing`, `a_bond_the_store_keeps_is_the_only_reason_to_page_at_power_on` |
 | A bonded link asked to pair | Refuses the capability request; its key answers the key request | `a_bonded_link_takes_no_part_in_pairing` |
 | Pairing fails | `Down(Pairing(status))` | `a_failed_pairing_ends_the_link` |
 | A control probe that a headset asks to listen to | No setup or accept of a synchronous connection, no synchronous data packet, ever | `the_control_path_never_asks_for_a_synchronous_link` |
@@ -227,9 +240,10 @@ Anything else is answered `ERROR`: this gateway has no telephony (`AT+CHUP`, `AT
 
 ```text
 cd driver/hfp     && cargo test          # 49 tests: 19 ag, 8 headset, 6 at, 7 input, 5 pcm, 4 route
-cd driver/bt-host && cargo test          # 155 tests, 24 of them new: 8 sco, 16 classic, 8 sdp, 9 rfcomm
-cd dross/user/bt-owner && cargo test     # 30 tests: the owner, the session, pairing, the control path
+cd driver/bt-host && cargo test          # 159 tests, 28 of them new: 8 sco, 20 classic, 8 sdp, 9 rfcomm
+cd dross/user/bt-owner && cargo test     # 36 tests: the owner, the session, pairing, discovery and the control path
 cd dross && cargo test -p oscar-bluetooth-control   # 22 tests, 5 of them the link-key store
+cd dross/phone && python3 -m unittest test_shell_image_graph   # 7 tests: the generated init.conf
 cd dross && cargo build --manifest-path user/phone-btd/Cargo.toml --target aarch64-unknown-none
 ```
 
@@ -289,7 +303,7 @@ A link key is the whole secret of a bond, so it is kept in one place and handled
 |---|---|---|---|
 | 1 | ~~BR/EDR link, SDP, RFCOMM~~ | Built in `bt-host` and tested against a scripted headset | done |
 | 2 | ~~Pairing and a bond file~~ | Built: secure simple pairing with the user's Pair from `bluetooth/control`, `links` in fsd's private Bluetooth store, Forget drops it | done |
-| 3 | The image's two lines | `@btstore` (a view with the rule `bluetooth:files`) and `%headset-peer`, the selected device's address — nothing else | Small; `desktop_graph.py`'s phone graph and the session's init.conf |
+| 3 | ~~The image's lines~~ | Built: `phone.toml`'s `[features.bluetooth]` adds fsd's `%bluetooth-root`, the owner's one view of it, and `@btstore` on the owner's line — no address, no key | done |
 | 4 | SLIMbus driver | Controller 2's windows, the `btfmslim_slave` codec's channels, the ADSP's `bt_sco_rx`; the earpiece plan owns the same bus for the WCD934x | Large; shared |
 | 5 | AFE SLIMbus port | `SLIMBUS_7_TX` configure at 8 or 16 kHz, start and stop, with the parameter layouts from the techpack's `q6afe.h` | Moderate |
 | 6 | ASM/ADM capture | The read stream and the live-record matrix, the same work `microphones.md` needs for the handset microphone | Large; shared |
@@ -298,9 +312,11 @@ A link key is the whole secret of a bond, so it is kept in one place and handled
 Steps 1-3 are this work's; 4-7 are the microphones plan's. Nothing in the host code changes for
 them: the `Backend` trait is where the DSP capture plugs in, and `route::plan` names the port.
 
-**What is still needed before a phone run of the control path:** the image lines of step 3, and the
-user's agreement to *that* step: pairing a headset is a radio step (it pages, it bonds) even though
-it opens no microphone, and the plan's rule is the user's OK for the step, not for the work.
+**What is still needed before an attended pairing test:** a built image (nothing here has been
+built or booted), and the user's agreement to *that* step — a discovery, a pairing and a page, which
+transmit, even though no microphone opens. The plan's rule is the user's OK for the step, not for
+the work. Then: Bluetooth on, Discover, choose the AirPods, Pair (their case's button puts them in
+pairing mode), the key stored, `headset link authenticated` and `AT channel open` on the console.
 
 ## 10. Work plan
 
@@ -317,12 +333,12 @@ and no microphone.
 Exit: `cargo test` green in the three crates, and the fail-closed table of 6.5 complete.
 
 ### Stage B: the classic link and the AT channel on the phone. Gated: the user's own headset only.
-### 1 attended boot. Built, not run.
+### 1 attended session. Built, not run.
 
-The owner (`btd`) hosts the session (section 6.3): Settings or a client pairs the selected device
-through `bluetooth/control`'s Pair, answers a comparison with Confirm, and the controller's key goes
-to the store. Turning Bluetooth on then pages it with the stored key, authenticates, answers SDP,
-opens RFCOMM and the service-level connection, and prints the headset's features and codec list. The
+The owner (`btd`) hosts the session (section 6.3): a discovery the user asks for offers the classic
+devices nearby, the user picks the AirPods and Pairs, and the controller's key goes to the private
+store. A later power-on pages that device with the stored key, authenticates, answers SDP, opens
+RFCOMM and the service-level connection, and prints the headset's features and codec list. The
 control path never asks for audio (section 6.5), so no microphone is opened even momentarily.
 
 What this boot settles: whether the phone can page and authenticate the headset at all, which

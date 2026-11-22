@@ -35,18 +35,20 @@
 //! channel btui
 //! channel btstore
 //! broker @btadmin=admin/bluetooth @btui=view/bluetooth @btstore=view/bluetooth-store %rules/bluetooth=bluetooth/control:bluetooth %rules/store=bluetooth:files
-//! native btd @btadmin=services @btdone=done @btstore=store @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes=217676 %bt-nvm-bytes=4619 %session-ms=SESSION_MS %headset-peer=HEAD_SET_ADDRESS
+//! native btd @btadmin=services @btdone=done @btstore=store @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes=217676 %bt-nvm-bytes=4619 %session-ms=SESSION_MS
 //! ...
 //! wait btdone 5000
 //! ```
 //!
-//! The headset (plan `bluetooth-headset-mic.md`): `%headset-peer` names the one classic device
-//! this owner may pair with or connect to, by its 12 hex digits, and `@btstore` is the private
-//! Bluetooth store (`bluetooth:files`) where the link key lives. Settings pairs it through
-//! `bluetooth/control`'s Pair (a classic DeviceId), answers a comparison with Confirm and drops it
-//! with Forget; the key never leaves the store, the controller and this owner's memory, and is
-//! never printed or in an image, a command line or an init file. With no `%headset-peer` the owner
-//! is what it was: a receive-only scan, with every classic packet refused.
+//! The headset (plan `bluetooth-headset-mic.md`): the device is the user's choice, never a
+//! configured address. A client (Settings) discovers — this owner's discovery runs a passive LE
+//! scan and a BR/EDR inquiry, so the classic devices nearby are offered — and pairs the one the
+//! user picks, through `bluetooth/control`'s Pair with a classic DeviceId. The pairing is secure
+//! simple pairing the user asked for; Confirm answers a comparison and Forget drops the bond. The
+//! controller's link key goes to `@btstore`, fsd's private Bluetooth store (`bluetooth:files`), and
+//! nowhere else: it is never printed, in an image, a command line or an init file, and no other
+//! view on this phone can read it. With no bond the owner pages nobody; with one, it pages that
+//! device at power-on. Discovery, pairing and connection happen only when a client asks.
 //!
 //! A client (a Settings panel) gets `@btui=view` (its broker view) and connects to
 //! `bluetooth/control` with `oscar_bluetooth_control::client`.
@@ -160,20 +162,24 @@ fn run(boot: &Bootstrap, started: u64, session_ms: u64) -> (i32, bool) {
         println!("serving bluetooth/control for {} s; Bluetooth off", session_ms / 1000);
     }
     let end_us = started / 1000 + session_ms * 1000;
-    // The one classic peer: the user's own headset, selected in the image's configuration by its
-    // address (never a key), with the bond the store holds. Nothing else is paired with or paged.
-    let (peer, bond) = match headset(boot) {
-        Ok(found) => found,
+    // The device the user paired in an earlier session, from the private store: its address and
+    // key. No address comes from the image or a command line, and with no bond the owner pages
+    // nothing until the user chooses a device it has discovered.
+    let bond = match headset_bond(boot) {
+        Ok(bond) => bond,
         Err(e) => {
-            println!("headset configuration refused: {e}");
-            (None, None)
+            println!("link-key store refused: {e}");
+            None
         }
     };
     let mut radio = Radio::new(Files { patch, nvm }, entropy);
-    if let Some(peer) = peer {
-        radio.set_headset(peer, bond);
-        println!("headset: one selected peer, {}", if bond.is_some() { "bonded" } else { "not yet paired" });
+    // A discovery through the service offers the classic devices nearby, a headset among them; the
+    // user picks one out of it. It pages the air, so it happens only when a client asks for it.
+    radio.set_discovery(bt_owner::user_discovery());
+    if let Some((_, _)) = bond {
+        println!("headset: one paired device in the store");
     }
+    radio.set_bond(bond);
     let mut service = Service::new(radio, end_us);
     let mut stopped = false;
     while !service.step(&mut platform) {
@@ -197,47 +203,21 @@ fn run(boot: &Bootstrap, started: u64, session_ms: u64) -> (i32, bool) {
     (if verdict.passed() { 0 } else { 1 }, stopped)
 }
 
-/// The selected headset, from the image's configuration (`%headset-peer`, its 12 hex digits) and
-/// the bond in fsd's private Bluetooth store (`@store`, a view whose rule is `bluetooth:files`).
-/// The address is the user's and lives in `~/.config/dross/` and the image; the key lives only in
-/// the store, and a key found anywhere else is not used.
-fn headset(boot: &Bootstrap) -> Result<(Option<[u8; 6]>, Option<[u8; 16]>), &'static str> {
-    let Some(text) = boot.value("headset-peer") else {
-        return Ok((None, None));
+/// The bond in fsd's private Bluetooth store (`@store`, a view whose rule is `bluetooth:files`):
+/// the one device the user paired, by its address and key. Nothing about it comes from the image, a
+/// command line or an init file, and more than one record is refused rather than guessed at.
+fn headset_bond(boot: &Bootstrap) -> Result<Option<([u8; 6], [u8; 16])>, &'static str> {
+    let Some(view) = boot.handle("store") else {
+        return Ok(None);
     };
-    let mut peer = [0u8; 6];
-    hex(text, &mut peer).ok_or("the headset's address is not 12 hex digits")?;
-    // The controller carries an address least significant byte first; the digits are written the
-    // other way round.
-    peer.reverse();
-    let view = boot.handle("store");
     // SAFETY: the bootstrap's handle, used only by this store.
-    let mut store = links::Files::new(view.map(|v| unsafe { OwnedHandle::from_raw(v) }), false);
-    let bond = store
-        .load()
-        .map_err(|_| "the link-key store could not be read")?
-        .iter()
-        .find(|link| link.address.0 == peer)
-        .map(|link| link.key);
-    Ok((Some(peer), bond))
-}
-
-/// Reads hex digits, colons allowed, into `out`. Nothing else is accepted.
-fn hex(text: &str, out: &mut [u8]) -> Option<()> {
-    let digits: alloc::vec::Vec<u8> = text.bytes().filter(|b| *b != b':').collect();
-    if digits.len() != out.len() * 2 {
-        return None;
+    let mut store = links::Files::new(Some(unsafe { OwnedHandle::from_raw(view) }), false);
+    let links = store.load().map_err(|_| "the link-key store could not be read")?;
+    match links.len() {
+        0 => Ok(None),
+        1 => Ok(Some((links[0].address.0, links[0].key))),
+        _ => Err("more than one link key stored: this owner pairs with one device"),
     }
-    let value = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    };
-    for (i, pair) in digits.chunks(2).enumerate() {
-        out[i] = (value(pair[0])? << 4) | value(pair[1])?;
-    }
-    Some(())
 }
 
 /// The owner's platform on the phone: the hardware, the console, the UART's counters, the
@@ -334,17 +314,18 @@ impl Platform<Uart> for Phone {
             println!("{line}");
         }
         if let Some((address, key, key_type)) = backend.take_classic_bond() {
-            match self.store.as_mut() {
-                Some(store) => {
-                    let link = links::Link { address: bt_host::addr::Address(address), key, key_type };
-                    match store.save(&[link]) {
-                        Ok(()) => println!("headset: the link key is stored"),
-                        Err(_) => println!("headset: the link key COULD NOT be stored"),
-                    }
-                }
-                // No store: the key is not kept, and the pairing is not usable again. Said, not
-                // hidden.
-                None => println!("headset: no link-key store; the key is not kept"),
+            let link = links::Link { address: bt_host::addr::Address(address), key, key_type };
+            let stored = match self.store.as_mut() {
+                Some(store) => store.save(&[link]).is_ok(),
+                // No store: the key is not kept, and the pairing is not usable again.
+                None => false,
+            };
+            // The backend hears the answer: a key that did not reach the store is not a bond.
+            backend.classic_bond_stored(stored);
+            if stored {
+                println!("headset: the link key is stored");
+            } else {
+                println!("headset: the link key could not be stored; nothing is paired");
             }
         }
         if backend.take_classic_forget() {

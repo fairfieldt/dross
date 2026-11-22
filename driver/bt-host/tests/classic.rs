@@ -396,33 +396,105 @@ fn page_pairing(link: &mut Link, now: u64) {
     assert_eq!(taken.commands[0].0, hci::op::AUTHENTICATION_REQUESTED);
 }
 
+/// Secure simple pairing complete in `params`, for `PEER`.
+fn simple_pairing_complete(status: u8) -> Vec<u8> {
+    let mut p = vec![status];
+    p.extend_from_slice(&PEER.0);
+    event(hci::event_code::SIMPLE_PAIRING_COMPLETE, &p)
+}
+
+/// A link key notification for `peer`.
+fn key_notification(peer: Address, key: [u8; 16], key_type: u8) -> Vec<u8> {
+    let mut p = peer.0.to_vec();
+    p.extend_from_slice(&key);
+    p.push(key_type);
+    event(hci::event_code::LINK_KEY_NOTIFICATION, &p)
+}
+
+/// A pairing link up to the capability answer: paired, with the peer's key requested and this side's
+/// capability given.
+fn pairing_underway(now: u64) -> Link {
+    let mut link = pairing_link();
+    page_pairing(&mut link, now);
+    feed_event(&mut link, &event(hci::event_code::LINK_KEY_REQUEST, &PEER.0), now + 20);
+    take(&mut link);
+    feed_event(&mut link, &event(hci::event_code::IO_CAPABILITY_REQUEST, &PEER.0), now + 30);
+    take(&mut link);
+    link
+}
+
 #[test]
-fn a_pairing_the_user_asked_for_makes_a_key_and_hands_it_out_once() {
+fn a_pairing_hands_the_key_out_once_only_after_it_completes() {
+    let key = [0x5A; 16];
+    // Both orders the controller may use: the key first, or the completion first.
+    for key_first in [true, false] {
+        let mut link = pairing_underway(1_000);
+        if key_first {
+            feed_event(&mut link, &key_notification(PEER, key, 0x05), 1_040);
+            assert!(take(&mut link).events.is_empty(), "a key alone is not a bond");
+            feed_event(&mut link, &simple_pairing_complete(0), 1_050);
+            assert_eq!(take(&mut link).events, [Event::Bond { key, key_type: 0x05 }]);
+        } else {
+            feed_event(&mut link, &simple_pairing_complete(0), 1_040);
+            assert!(take(&mut link).events.is_empty(), "a completion alone is not a bond");
+            feed_event(&mut link, &key_notification(PEER, key, 0x05), 1_050);
+            assert_eq!(take(&mut link).events, [Event::Bond { key, key_type: 0x05 }]);
+        }
+        assert_eq!(link.admission(), Admission::Bond(key), "the link keeps it to prove itself");
+        feed_event(&mut link, &authentication_complete(0), 1_060);
+        let taken = take(&mut link);
+        assert!(taken.events.contains(&Event::Ready));
+        assert_eq!(link.state(), State::Up);
+    }
+}
+
+#[test]
+fn a_key_without_a_completed_pairing_is_not_a_bond() {
+    // The peer asks to be paired; the controller announces a key; the pairing never completes.
+    let mut link = pairing_underway(1_000);
+    feed_event(&mut link, &key_notification(PEER, [0x5A; 16], 0x05), 1_040);
+    assert!(take(&mut link).events.is_empty(), "no bond from half a pairing");
+    // A failed pairing after the key drops it too, and nothing is stored.
+    feed_event(&mut link, &simple_pairing_complete(0x05), 1_050);
+    let taken = take(&mut link);
+    assert_eq!(taken.events, [Event::Down(Failure::Pairing(0x05))]);
+}
+
+#[test]
+fn a_key_from_another_device_or_without_consent_is_refused() {
+    // Another device's key, while this link's peer is the one selected.
+    let mut link = pairing_underway(1_000);
+    feed_event(&mut link, &key_notification(OTHER, [0x11; 16], 0x05), 1_040);
+    let taken = take(&mut link);
+    assert_eq!(taken.events, [Event::Down(Failure::Unproved)]);
+    assert!(!taken.events.iter().any(|e| matches!(e, Event::Bond { .. })));
+
+    // A bonded link is not pairing, so a key arriving on it is nobody's consent.
+    let mut bonded = self::link();
+    connect(&mut bonded, 1_000);
+    feed_event(&mut bonded, &key_notification(PEER, [0x22; 16], 0x05), 1_050);
+    let taken = take(&mut bonded);
+    assert_eq!(taken.events, [Event::Down(Failure::Unproved)]);
+}
+
+#[test]
+fn a_link_declared_authenticated_without_a_proof_is_dropped() {
     let mut link = pairing_link();
     page_pairing(&mut link, 1_000);
-    // No stored key: the answer is a refusal, which is what lets simple pairing start.
-    feed_event(&mut link, &event(hci::event_code::LINK_KEY_REQUEST, &PEER.0), 1_020);
+    // No key request answered and no pairing: the controller says the link is authenticated.
+    feed_event(&mut link, &authentication_complete(0), 1_020);
     let taken = take(&mut link);
-    assert_eq!(taken.commands[0].0, hci::op::LINK_KEY_REQUEST_NEGATIVE_REPLY);
-    // This side's capability: no display and no keyboard, dedicated bonding, no out-of-band data.
-    feed_event(&mut link, &event(hci::event_code::IO_CAPABILITY_REQUEST, &PEER.0), 1_030);
-    let taken = take(&mut link);
-    assert_eq!(taken.commands[0].0, hci::op::IO_CAPABILITY_REQUEST_REPLY);
-    assert_eq!(&taken.commands[0].1[..6], &PEER.0);
-    assert_eq!(&taken.commands[0].1[6..], &[0x03, 0x00, 0x02]);
-    // The controller made the key: it is handed out for the bond store, once.
-    let key = [0x5A; 16];
-    let mut notification = PEER.0.to_vec();
-    notification.extend_from_slice(&key);
-    notification.push(0x05); // key type: unauthenticated combination key
-    feed_event(&mut link, &event(hci::event_code::LINK_KEY_NOTIFICATION, &notification), 1_040);
-    let taken = take(&mut link);
-    assert_eq!(taken.events, [Event::Bond { key, key_type: 0x05 }]);
-    assert_eq!(link.admission(), Admission::Bond(key), "the link keeps it to prove itself");
-    feed_event(&mut link, &authentication_complete(0), 1_050);
-    let taken = take(&mut link);
-    assert!(taken.events.contains(&Event::Ready));
+    assert_eq!(taken.commands[0].0, hci::op::DISCONNECT);
+    assert_eq!(taken.events, [Event::Down(Failure::Unproved)]);
+}
+
+#[test]
+fn a_stored_key_proves_a_reconnect_without_pairing() {
+    let mut link = link();
+    connect(&mut link, 1_000);
+    // The stored key answered the controller's request, so the completion proves the link.
     assert_eq!(link.state(), State::Up);
+    assert_eq!(link.admission(), Admission::Bond(KEY));
 }
 
 #[test]

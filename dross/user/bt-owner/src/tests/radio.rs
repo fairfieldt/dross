@@ -336,28 +336,52 @@ fn pairing_and_connections_are_refused_with_bluetooth_on_or_off() {
 }
 
 #[test]
-fn an_active_scan_or_an_inquiry_is_refused_at_the_link_and_bluetooth_goes_off() {
+fn an_active_scan_is_refused_at_the_link_and_bluetooth_goes_off() {
+    // An active scan sends scan requests: refused under every configuration, and the run ends with
+    // Bluetooth off.
     let active = DiscoveryConfig { active: true, ..passive() };
-    let inquiry = DiscoveryConfig { le_ms: 0, inquiry_length: 4, ..passive() };
-    for (config, opcode) in [(active, op::LE_SET_SCAN_PARAMETERS), (inquiry, op::WRITE_INQUIRY_MODE)] {
-        let mut o = owner_with(room_knobs(), 20_000, Some(config));
-        o.pause(50);
-        o.set_power(true);
-        o.until(Power::On, counts::POWER_MS);
-        let _ = o.call(Request::Discover(DiscoverRequest { generation: 0, cursor: 0 }));
-        // The refusal ends the power-on: Bluetooth is off, the controller shut down.
-        o.until(Power::Off, counts::POWER_MS);
-        assert!(!o.port().chip.powered());
-        let (verdict, lines) = o.finish();
-        assert_eq!((verdict.failed, verdict.on, verdict.off), (Some("receive-only rule"), 1, 1));
-        assert_eq!(verdict.line(), "session FAIL at receive-only rule on=1 off=1 scans=0");
-        let refused = std::format!("refused 1 packets that are not receive-only, first opcode {opcode:04x}");
-        assert!(lines.contains(&refused), "{lines:#?}");
-        let port = o.port();
-        assert!(!heard(port).iter().any(|o| [op::WRITE_INQUIRY_MODE, op::INQUIRY, op::LE_SET_SCAN_ENABLE].contains(o)));
-        assert!(port.chip.commands().all(|(o, p, _)| o != op::LE_SET_SCAN_PARAMETERS || p[0] == 0));
-        assert_eq!(pulses(port).last(), Some(&OFF));
-    }
+    let mut o = owner_with(room_knobs(), 20_000, Some(active));
+    o.pause(50);
+    o.set_power(true);
+    o.until(Power::On, counts::POWER_MS);
+    let _ = o.call(Request::Discover(DiscoverRequest { generation: 0, cursor: 0 }));
+    o.until(Power::Off, counts::POWER_MS);
+    assert!(!o.port().chip.powered());
+    let (verdict, lines) = o.finish();
+    assert_eq!((verdict.failed, verdict.on, verdict.off), (Some("receive-only rule"), 1, 1));
+    let refused = std::format!("refused 1 packets that are not receive-only, first opcode {:04x}", op::LE_SET_SCAN_PARAMETERS);
+    assert!(lines.contains(&refused), "{lines:#?}");
+    let port = o.port();
+    assert!(port.chip.commands().all(|(o, p, _)| o != op::LE_SET_SCAN_PARAMETERS || p[0] == 0));
+    assert_eq!(pulses(port).last(), Some(&OFF));
+}
+
+#[test]
+fn the_user_s_discovery_offers_the_classic_headset_and_nothing_transmits_before_it() {
+    // With the phone owner's discovery (a passive LE scan and an inquiry), a client's Discover is
+    // answered with the room's classic headset and completes; nothing was transmitted before it.
+    let mut o = owner_with(room_knobs(), 20_000, Some(user_discovery()));
+    o.pause(50);
+    o.set_power(true);
+    o.until(Power::On, counts::POWER_MS);
+    // Up, and nothing has gone out yet: no inquiry, no scan.
+    assert!(!heard(o.port()).iter().any(|op| [op::INQUIRY, op::WRITE_INQUIRY_MODE, op::LE_SET_SCAN_ENABLE].contains(op)));
+    // The LE scan and the inquiry run their lengths out, and the same generation is read again:
+    // asking with generation 0 would start another discovery, as the protocol says it should.
+    let started = o.discover();
+    assert_eq!(started.state, DiscoveryState::Running);
+    o.pause(12_000);
+    let page = match o.call(Request::Discover(DiscoverRequest { generation: started.generation, cursor: 0 })) {
+        Ok(Reply::Discover(page)) => page,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(page.state, DiscoveryState::Complete, "{page:?}");
+    let classic = page.entries.iter().filter(|d| d.id.transport == Transport::Classic).count();
+    assert_eq!(classic, 1, "the room's headset: {page:?}");
+    // The inquiry ran, and no scan request did.
+    let port = o.port();
+    assert!(heard(port).contains(&op::INQUIRY));
+    assert!(port.chip.commands().all(|(o, p, _)| o != op::LE_SET_SCAN_PARAMETERS || p[0] == 0));
 }
 
 #[test]

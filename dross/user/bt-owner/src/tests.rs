@@ -2,6 +2,7 @@
 //! controller behind it for the standard HCI commands and a room of three advertisers.
 extern crate std;
 
+mod headset;
 mod radio;
 
 use super::*;
@@ -23,6 +24,29 @@ const B: [u8; 6] = [0x9A, 0x8B, 0x7C, 0x6D, 0x5E, 0x4F];
 const C: [u8; 6] = [0x13, 0x57, 0x9B, 0xDF, 0x02, 0x46];
 const OWN: [u8; 6] = [0x61, 0x62, 0x63, 0x64, 0x65, 0x66];
 const NAME: &[u8] = b"SecretName";
+/// The classic device the room holds: a wearable headset (Class of Device 0x240404: audio service,
+/// Audio/Video major class, wearable headset minor).
+const HEADSET: [u8; 6] = [0x4D, 0x3C, 0x2B, 0x1A, 0x09, 0xF8];
+const HEADSET_CLASS: [u8; 3] = [0x04, 0x04, 0x24];
+
+/// Command Status for a command answered later (E §7.7.15).
+fn status(opcode: u16) -> (u8, Vec<u8>) {
+    let [lo, hi] = opcode.to_le_bytes();
+    (0x0F, vec![0, 1, lo, hi])
+}
+
+/// One Inquiry_Result_with_RSSI (E §7.7.33) for the room's headset: address, repetition mode, a
+/// reserved byte, the class, the clock offset, and the signal.
+fn inquiry_result_with_rssi() -> (u8, Vec<u8>) {
+    let mut p = vec![1u8]; // Num_Responses
+    p.extend_from_slice(&HEADSET);
+    p.push(0x01); // Page_Scan_Repetition_Mode R1
+    p.push(0x00); // reserved
+    p.extend_from_slice(&HEADSET_CLASS);
+    p.extend_from_slice(&[0x00, 0x00]); // Clock_Offset
+    p.push(-55i8 as u8);
+    (0x22, p)
+}
 
 fn complete(opcode: u16, ret: &[u8]) -> (u8, Vec<u8>) {
     let [lo, hi] = opcode.to_le_bytes();
@@ -54,6 +78,11 @@ fn answer(opcode: u16, params: &[u8], room: bool) -> Vec<(u8, Vec<u8>)> {
         }
         op::READ_BUFFER_SIZE => vec![complete(opcode, &[0, 0xFD, 0x03, 0x40, 0x08, 0, 0x01, 0])],
         op::LE_READ_BUFFER_SIZE => vec![complete(opcode, &[0, 0xFB, 0, 0x10])],
+        // A discovery through the owner asks for classic devices too: the inquiry is answered with
+        // the room's headset, then completes.
+        op::WRITE_INQUIRY_MODE => vec![complete(opcode, &[0])],
+        op::INQUIRY if room => vec![status(opcode), inquiry_result_with_rssi(), (0x01, Vec::new())],
+        op::INQUIRY => vec![status(opcode), (0x01, Vec::new())],
         op::LE_SET_SCAN_ENABLE if params.first() == Some(&1) && room => {
             let mut name = vec![NAME.len() as u8 + 1, 0x09];
             name.extend_from_slice(NAME);
@@ -465,29 +494,25 @@ fn pairing_and_connections_are_refused_before_the_host() {
 }
 
 #[test]
-fn active_scanning_and_inquiry_are_refused_at_the_link() {
+fn active_scanning_is_refused_at_the_link() {
+    // An active scan sends scan requests; nothing this owner runs may ask for one, whoever asks.
     let active = DiscoveryConfig { active: true, ..passive() };
-    let inquiry = DiscoveryConfig { le_ms: 0, inquiry_length: 4, ..passive() };
-    for (config, opcode) in [(active, op::LE_SET_SCAN_PARAMETERS), (inquiry, op::WRITE_INQUIRY_MODE)] {
-        let (mut link, begin) = started(room);
-        let backend = Phone::with_discovery(PhoneLink::new(&mut link, entropy as Entropy), config);
-        let mut serve = Serve::with_backend(backend, begin);
-        let mut wire = Wire::new(&mut serve);
-        use counts::Session;
-        wire.pause(100);
-        assert!(matches!(wire.call(Request::SetPower(true)), Ok(Reply::Status(_))));
-        wire.pause(100);
-        let _ = wire.call(Request::Discover(DiscoverRequest { generation: 0, cursor: 0 }));
-        wire.pause(100);
-        let out = wire.done.take().expect("the refused command ends the run");
-        assert_eq!(out.failed, Some("receive-only rule"));
-        assert_eq!((out.link.refused, out.link.first_refused), (1, Some(opcode)));
-        let (report, port) = shutdown(link);
-        assert!(report.pulse_sent);
-        let heard = heard_after_startup(&port);
-        assert!(![op::WRITE_INQUIRY_MODE, op::INQUIRY, op::LE_SET_SCAN_ENABLE].iter().any(|o| heard.contains(o)), "{heard:x?}");
-        assert!(port.chip.commands().all(|(o, p, _)| o != op::LE_SET_SCAN_PARAMETERS || p[0] == 0));
-    }
+    let (mut link, begin) = started(room);
+    let backend = Phone::with_discovery(PhoneLink::new(&mut link, entropy as Entropy), active);
+    let mut serve = Serve::with_backend(backend, begin);
+    let mut wire = Wire::new(&mut serve);
+    use counts::Session;
+    wire.pause(100);
+    assert!(matches!(wire.call(Request::SetPower(true)), Ok(Reply::Status(_))));
+    wire.pause(100);
+    let _ = wire.call(Request::Discover(DiscoverRequest { generation: 0, cursor: 0 }));
+    wire.pause(100);
+    let out = wire.done.take().expect("the refused command ends the run");
+    assert_eq!(out.failed, Some("receive-only rule"));
+    assert_eq!((out.link.refused, out.link.first_refused), (1, Some(op::LE_SET_SCAN_PARAMETERS)));
+    let (report, port) = shutdown(link);
+    assert!(report.pulse_sent);
+    assert!(port.chip.commands().all(|(o, p, _)| o != op::LE_SET_SCAN_PARAMETERS || p[0] == 0));
 }
 
 #[test]
