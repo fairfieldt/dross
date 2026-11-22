@@ -33,6 +33,15 @@ pub mod op {
     pub const INQUIRY: u16 = opcode(0x01, 0x0001);
     pub const INQUIRY_CANCEL: u16 = opcode(0x01, 0x0002);
     pub const DISCONNECT: u16 = opcode(0x01, 0x0006);
+    pub const CREATE_CONNECTION: u16 = opcode(0x01, 0x0005);
+    pub const ACCEPT_CONNECTION_REQUEST: u16 = opcode(0x01, 0x0009);
+    pub const REJECT_CONNECTION_REQUEST: u16 = opcode(0x01, 0x000A);
+    pub const AUTHENTICATION_REQUESTED: u16 = opcode(0x01, 0x0011);
+    pub const LINK_KEY_REQUEST_REPLY: u16 = opcode(0x01, 0x000B);
+    pub const LINK_KEY_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x000C);
+    pub const USER_CONFIRMATION_REQUEST_REPLY: u16 = opcode(0x01, 0x002C);
+    pub const USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x002D);
+    pub const WRITE_SCAN_ENABLE: u16 = opcode(0x03, 0x001A);
     pub const WRITE_INQUIRY_MODE: u16 = opcode(0x03, 0x0045);
     pub const SET_EVENT_MASK: u16 = opcode(0x03, 0x0001);
     pub const RESET: u16 = opcode(0x03, 0x0003);
@@ -58,7 +67,14 @@ pub mod op {
 pub mod event_code {
     pub const INQUIRY_COMPLETE: u8 = 0x01;
     pub const INQUIRY_RESULT: u8 = 0x02;
+    pub const CONNECTION_COMPLETE: u8 = 0x03;
+    pub const CONNECTION_REQUEST: u8 = 0x04;
     pub const DISCONNECTION_COMPLETE: u8 = 0x05;
+    pub const AUTHENTICATION_COMPLETE: u8 = 0x06;
+    pub const LINK_KEY_REQUEST: u8 = 0x17;
+    pub const LINK_KEY_NOTIFICATION: u8 = 0x18;
+    pub const USER_CONFIRMATION_REQUEST: u8 = 0x33;
+    pub const SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
     pub const ENCRYPTION_CHANGE: u8 = 0x08;
     pub const ENCRYPTION_KEY_REFRESH_COMPLETE: u8 = 0x30;
     pub const INQUIRY_RESULT_WITH_RSSI: u8 = 0x22;
@@ -208,7 +224,40 @@ pub enum Command {
     /// §7.8.24: encrypt the link as central with this key (the short term key while pairing, a
     /// bond's long term key after).
     LeEnableEncryption { handle: u16, rand: [u8; 8], ediv: u16, ltk: [u8; 16] },
+    /// §7.1.5: page a BR/EDR device.
+    CreateConnection {
+        peer: Address,
+        /// Packet types the host allows on the link: ACL only, which is what an ACL link needs.
+        packet_type: u16,
+        /// Page_Scan_Repetition_Mode (0x00 R0, 0x01 R1, 0x02 R2).
+        page_scan_repetition: u8,
+        /// Clock_Offset as an inquiry result gave it, or 0.
+        clock_offset: u16,
+        /// Whether the peer may become master.
+        role_switch: bool,
+    },
+    /// §7.1.8: accept a peer's connection request. `role` 0x00 makes this side the master.
+    AcceptConnectionRequest { peer: Address, role: u8 },
+    /// §7.1.9: refuse a peer's connection request with a reason from §7.1.9's list.
+    RejectConnectionRequest { peer: Address, reason: u8 },
+    /// §7.1.11: prove the link's link key, which ends in Authentication_Complete.
+    AuthenticationRequested { handle: u16 },
+    /// §7.1.12: the link key for this peer, before the controller answers a Link_Key_Request.
+    LinkKeyRequestReply { peer: Address, key: [u8; 16] },
+    /// §7.1.13: no link key for this peer. Pairing is not implemented here, so this ends the link.
+    LinkKeyRequestNegativeReply { peer: Address },
+    /// §7.1.24: the user confirmed the numeric comparison this peer is showing.
+    UserConfirmationRequestReply { peer: Address },
+    /// §7.1.25: the user did not confirm it.
+    UserConfirmationRequestNegativeReply { peer: Address },
+    /// §7.3.18: whether this side answers pages (bit 0) and inquiries (bit 1).
+    WriteScanEnable { page: bool, inquiry: bool },
 }
+
+/// The ACL packet type, the only one a classic link needs.
+pub const PACKET_TYPE_ACL: u16 = 0x0C1E;
+/// Link key length (§7.1.12).
+pub const LINK_KEY_LEN: usize = 16;
 
 fn scan_range(v: u16) -> bool {
     (0x0004..=0x4000).contains(&v)
@@ -239,6 +288,15 @@ impl Command {
             Command::LeSetAddressResolutionEnable(_) => op::LE_SET_ADDRESS_RESOLUTION_ENABLE,
             Command::Disconnect { .. } => op::DISCONNECT,
             Command::LeEnableEncryption { .. } => op::LE_ENABLE_ENCRYPTION,
+            Command::CreateConnection { .. } => op::CREATE_CONNECTION,
+            Command::AcceptConnectionRequest { .. } => op::ACCEPT_CONNECTION_REQUEST,
+            Command::RejectConnectionRequest { .. } => op::REJECT_CONNECTION_REQUEST,
+            Command::AuthenticationRequested { .. } => op::AUTHENTICATION_REQUESTED,
+            Command::LinkKeyRequestReply { .. } => op::LINK_KEY_REQUEST_REPLY,
+            Command::LinkKeyRequestNegativeReply { .. } => op::LINK_KEY_REQUEST_NEGATIVE_REPLY,
+            Command::UserConfirmationRequestReply { .. } => op::USER_CONFIRMATION_REQUEST_REPLY,
+            Command::UserConfirmationRequestNegativeReply { .. } => op::USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY,
+            Command::WriteScanEnable { .. } => op::WRITE_SCAN_ENABLE,
         }
     }
 
@@ -250,6 +308,8 @@ impl Command {
                 | Command::Disconnect { .. }
                 | Command::Inquiry { .. }
                 | Command::LeEnableEncryption { .. }
+                | Command::CreateConnection { .. }
+                | Command::AuthenticationRequested { .. }
         )
     }
 
@@ -280,6 +340,16 @@ impl Command {
             Command::Disconnect { handle, reason } => {
                 handle <= MAX_HANDLE && matches!(reason, 0x05 | 0x13 | 0x14 | 0x15 | 0x1A | 0x29 | 0x3B)
             }
+            Command::CreateConnection { packet_type, page_scan_repetition, .. } => {
+                packet_type & PACKET_TYPE_ACL != 0 && page_scan_repetition <= 2
+            }
+            Command::AcceptConnectionRequest { role, .. } => role <= 0x01,
+            // §7.1.9: the reasons a host may give for refusing a connection.
+            Command::RejectConnectionRequest { reason, .. } => {
+                matches!(reason, 0x04 | 0x0D | 0x0E | 0x0F | 0x0B)
+            }
+            Command::AuthenticationRequested { handle } => handle <= MAX_HANDLE,
+            Command::LinkKeyRequestReply { .. } => true,
             _ => true,
         };
         if ok { Ok(()) } else { Err(Error::InvalidParameter) }
@@ -365,6 +435,31 @@ impl Command {
                 p.extend_from_slice(&ediv.to_le_bytes());
                 p.extend_from_slice(&ltk);
             }
+            Command::CreateConnection { peer, packet_type, page_scan_repetition, clock_offset, role_switch } => {
+                p.extend_from_slice(&peer.0);
+                p.extend_from_slice(&packet_type.to_le_bytes());
+                p.push(page_scan_repetition);
+                p.push(0x00); // Page_Scan_Mode: mandatory scan mode
+                p.extend_from_slice(&clock_offset.to_le_bytes());
+                p.push(role_switch as u8);
+            }
+            Command::AcceptConnectionRequest { peer, role } => {
+                p.extend_from_slice(&peer.0);
+                p.push(role);
+            }
+            Command::RejectConnectionRequest { peer, reason } => {
+                p.extend_from_slice(&peer.0);
+                p.push(reason);
+            }
+            Command::AuthenticationRequested { handle } => p.extend_from_slice(&handle.to_le_bytes()),
+            Command::LinkKeyRequestReply { peer, key } => {
+                p.extend_from_slice(&peer.0);
+                p.extend_from_slice(&key);
+            }
+            Command::LinkKeyRequestNegativeReply { peer }
+            | Command::UserConfirmationRequestReply { peer }
+            | Command::UserConfirmationRequestNegativeReply { peer } => p.extend_from_slice(&peer.0),
+            Command::WriteScanEnable { page, inquiry } => p.push(page as u8 | ((inquiry as u8) << 1)),
         }
         let mut out = Vec::with_capacity(3 + p.len());
         out.extend_from_slice(&self.opcode().to_le_bytes());
@@ -573,11 +668,48 @@ pub enum Event<'a> {
         num_packets: u8,
         opcode: u16,
     },
+    /// §7.7.3: a BR/EDR connection was made (Link_Type 0x01) or failed.
+    ConnectionComplete {
+        status: u8,
+        handle: u16,
+        peer: Address,
+        link_type: u8,
+    },
+    /// §7.7.4: a peer asks to connect; the address is not ours to print.
+    ConnectionRequest {
+        peer: Address,
+        link_type: u8,
+    },
     /// §7.7.5
     DisconnectionComplete {
         status: u8,
         handle: u16,
         reason: u8,
+    },
+    /// §7.7.6: the link's key was proved, or not.
+    AuthenticationComplete {
+        status: u8,
+        handle: u16,
+    },
+    /// §7.7.23: the controller asks for this peer's link key.
+    LinkKeyRequest {
+        peer: Address,
+    },
+    /// §7.7.24: a new link key was made (pairing) with its type.
+    LinkKeyNotification {
+        peer: Address,
+        key: [u8; 16],
+        key_type: u8,
+    },
+    /// §7.7.48: a numeric comparison to show the user.
+    UserConfirmationRequest {
+        peer: Address,
+        passkey: u32,
+    },
+    /// §7.7.51.
+    SimplePairingComplete {
+        status: u8,
+        peer: Address,
     },
     /// §7.7.16
     HardwareError {
@@ -623,9 +755,49 @@ impl<'a> Event<'a> {
                 need(4)?;
                 Event::CommandStatus { status: p[0], num_packets: p[1], opcode: le16(p, 2) }
             }
+            event_code::CONNECTION_COMPLETE => {
+                need(11)?;
+                Event::ConnectionComplete {
+                    status: p[0],
+                    handle: le16(p, 1) & 0x0FFF,
+                    peer: Address([p[3], p[4], p[5], p[6], p[7], p[8]]),
+                    link_type: p[9],
+                }
+            }
+            event_code::CONNECTION_REQUEST => {
+                need(10)?;
+                Event::ConnectionRequest { peer: Address([p[0], p[1], p[2], p[3], p[4], p[5]]), link_type: p[9] }
+            }
             event_code::DISCONNECTION_COMPLETE => {
                 need(4)?;
                 Event::DisconnectionComplete { status: p[0], handle: le16(p, 1) & 0x0FFF, reason: p[3] }
+            }
+            event_code::AUTHENTICATION_COMPLETE => {
+                need(3)?;
+                Event::AuthenticationComplete { status: p[0], handle: le16(p, 1) & 0x0FFF }
+            }
+            event_code::LINK_KEY_REQUEST => {
+                need(6)?;
+                Event::LinkKeyRequest { peer: Address([p[0], p[1], p[2], p[3], p[4], p[5]]) }
+            }
+            event_code::LINK_KEY_NOTIFICATION => {
+                need(23)?;
+                Event::LinkKeyNotification {
+                    peer: Address([p[0], p[1], p[2], p[3], p[4], p[5]]),
+                    key: p[6..22].try_into().map_err(|_| Error::Malformed)?,
+                    key_type: p[22],
+                }
+            }
+            event_code::USER_CONFIRMATION_REQUEST => {
+                need(10)?;
+                Event::UserConfirmationRequest {
+                    peer: Address([p[0], p[1], p[2], p[3], p[4], p[5]]),
+                    passkey: u32::from_le_bytes([p[6], p[7], p[8], p[9]]),
+                }
+            }
+            event_code::SIMPLE_PAIRING_COMPLETE => {
+                need(7)?;
+                Event::SimplePairingComplete { status: p[0], peer: Address([p[1], p[2], p[3], p[4], p[5], p[6]]) }
             }
             event_code::HARDWARE_ERROR => {
                 need(1)?;

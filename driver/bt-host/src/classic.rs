@@ -1,0 +1,777 @@
+//! The classic (BR/EDR) link to one device, and the two servers a hands-free unit needs on it.
+//!
+//! The steps: page the one device this link is for and refuse every other (`Create_Connection`,
+//! `Reject_Connection_Request` with "unacceptable address"); prove the link's key from the bond the
+//! caller supplies (`Link_Key_Request_Reply`, then `Authentication_Requested`); run the L2CAP
+//! signalling the peer asks for and open the two service channels a headset uses — SDP on PSM 1,
+//! where [`crate::sdp`] answers with the Audio Gateway record, and RFCOMM on PSM 3, where
+//! [`crate::rfcomm`] carries the AT channel. Nothing is paired here: a peer whose key this link was
+//! not given cannot get in, which is what makes the admission both authenticated and explicit.
+//!
+//! Sans-I/O. The caller hands in HCI events and ACL payloads, and takes out HCI packets and the
+//! events the stack above cares about (the RFCOMM channel opening, its bytes, its end).
+//!
+//! References: Bluetooth Core Specification Vol 4 Part E §7.1.5, §7.1.8, §7.1.9, §7.1.11, §7.1.12,
+//! §7.7.3, §7.7.6, §7.7.23; Vol 3 Part A §4 (L2CAP signalling: §4.2-§4.8); field layouts from
+//! Linux's `include/net/bluetooth/hci.h` and `l2cap.h`.
+
+use alloc::vec::Vec;
+
+use crate::addr::Address;
+use crate::hci::{self, Boundary, Command, PACKET_TYPE_ACL};
+use crate::rfcomm::{self, Assembler, End, Mux};
+use crate::sdp;
+use crate::Error;
+
+/// L2CAP's service discovery PSM (Vol 3 Part A §4; Linux `L2CAP_PSM_SDP`).
+pub const PSM_SDP: u16 = 0x0001;
+/// L2CAP's RFCOMM PSM (Linux `L2CAP_PSM_RFCOMM`).
+pub const PSM_RFCOMM: u16 = 0x0003;
+
+/// `Link_Type` 0x01: an ACL link (Vol 4 Part E §7.7.3).
+pub const LINK_TYPE_ACL: u8 = 0x01;
+
+/// The signaling channel's identifier (Linux `L2CAP_CID_SIGNALING`).
+const CID_SIGNALING: u16 = 0x0001;
+/// Where dynamic channel identifiers start (Linux `L2CAP_CID_DYN_START`).
+const CID_DYNAMIC_START: u16 = 0x0040;
+const MAX_CHANNELS: usize = 4;
+/// The largest L2CAP payload this end accepts, and the one it announces.
+pub const DEFAULT_L2CAP_MTU: u16 = 672;
+
+/// L2CAP signaling commands (Vol 3 Part A §4; Linux `L2CAP_CONN_REQ` and its neighbours).
+mod signal {
+    pub const COMMAND_REJECT: u8 = 0x01;
+    pub const CONNECTION_REQUEST: u8 = 0x02;
+    pub const CONNECTION_RESPONSE: u8 = 0x03;
+    pub const CONFIGURE_REQUEST: u8 = 0x04;
+    pub const CONFIGURE_RESPONSE: u8 = 0x05;
+    pub const DISCONNECTION_REQUEST: u8 = 0x06;
+    pub const DISCONNECTION_RESPONSE: u8 = 0x07;
+    pub const ECHO_REQUEST: u8 = 0x08;
+    pub const ECHO_RESPONSE: u8 = 0x09;
+    pub const INFORMATION_REQUEST: u8 = 0x0A;
+    pub const INFORMATION_RESPONSE: u8 = 0x0B;
+
+    pub const SUCCESS: u16 = 0x0000;
+    pub const BAD_PSM: u16 = 0x0002;
+    pub const NO_RESOURCES: u16 = 0x0004;
+    /// The "not supported" result of an information request.
+    pub const NOT_SUPPORTED: u16 = 0x0001;
+    pub const INFO_CONNECTIONLESS_MTU: u16 = 0x0001;
+    /// Configure options (Linux `L2CAP_CONF_*`).
+    pub const OPTION_MTU: u8 = 0x01;
+    pub const OPTION_RFC: u8 = 0x04;
+}
+
+/// What the link needs to know before it starts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Config {
+    /// The one device this link is for: the user's own headset, named in the phone's configuration.
+    pub peer: Address,
+    /// Its link key, from the bond the caller holds. A link whose key does not match fails at
+    /// authentication and nothing is paired.
+    pub link_key: [u8; 16],
+    /// The RFCOMM server channel the Audio Gateway record advertises.
+    pub rfcomm_channel: u8,
+    /// The Audio Gateway's features, as the SDP record's `SupportedFeatures` carries them.
+    pub ag_features: u16,
+    /// The RFCOMM frame size this side accepts.
+    pub rfcomm_mtu: u16,
+    /// The largest ACL payload the controller takes in one packet (`Read_Buffer_Size`).
+    pub acl_payload: u16,
+    /// From the page to Connection Complete.
+    pub page_timeout_ms: u32,
+    /// From Connection Complete to Authentication Complete.
+    pub auth_timeout_ms: u32,
+    /// From authentication to the headset's AT channel opening.
+    pub setup_timeout_ms: u32,
+}
+
+impl Config {
+    /// A link to `peer`, with the Audio Gateway's features and the usual bounds.
+    pub fn new(peer: Address, link_key: [u8; 16], ag_features: u16) -> Self {
+        Config {
+            peer,
+            link_key,
+            rfcomm_channel: 1,
+            ag_features,
+            rfcomm_mtu: rfcomm::DEFAULT_MTU,
+            acl_payload: 256,
+            page_timeout_ms: 10_000,
+            auth_timeout_ms: 5_000,
+            setup_timeout_ms: 10_000,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        let bounds = [self.page_timeout_ms, self.auth_timeout_ms, self.setup_timeout_ms];
+        if bounds.iter().any(|ms| *ms == 0 || *ms > 120_000)
+            || !(1..=30).contains(&self.rfcomm_channel)
+            || self.rfcomm_mtu == 0
+            || self.rfcomm_mtu > rfcomm::MAX_MTU
+            || self.acl_payload < 27
+        {
+            return Err(Error::InvalidParameter);
+        }
+        Ok(())
+    }
+}
+
+/// Where the link is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State {
+    /// Before [`Link::start`].
+    Idle,
+    /// A page is out.
+    Paging,
+    /// The ACL link is up; its key is being proved.
+    Authenticating,
+    /// Authenticated: the peer may open its SDP and RFCOMM channels.
+    Up,
+    /// The link failed or ended. Nothing more is sent.
+    Down,
+}
+
+/// Why the link did not come up, or went away.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Failure {
+    /// Connection Complete carried this error code.
+    Connection(u8),
+    /// Authentication Complete carried this error code: the key is not the peer's, or it refused.
+    Authentication(u8),
+    /// The peer asked for a key this link was not given: it is not bonded here.
+    NotBonded,
+    /// A step took longer than its bound.
+    Timeout(&'static str),
+    /// The link went down, or the peer disconnected.
+    PeerGone,
+    /// A packet did not match its layout.
+    Malformed,
+}
+
+/// What the stack above is told.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Event {
+    /// The link is authenticated; the peer's channels may follow.
+    Ready,
+    /// The AT channel opened: AT commands may be sent.
+    Opened,
+    /// Bytes the headset sent on the AT channel.
+    Data(Vec<u8>),
+    /// The AT channel ended.
+    Ended(End),
+    /// The link is down and nothing more will be sent.
+    Down(Failure),
+}
+
+/// What the caller sends: one HCI packet, or something the stack above needs to know.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Action {
+    /// A whole HCI packet, transport type byte first (Vol 4 Part A §2).
+    Packet(Vec<u8>),
+    Event(Event),
+}
+
+/// One dynamic L2CAP channel.
+#[derive(Clone, Copy, Debug)]
+struct Channel {
+    psm: u16,
+    local: u16,
+    remote: u16,
+    /// The largest payload the peer accepts from this side.
+    peer_mtu: u16,
+    our_configuration_sent: bool,
+    our_configuration_ok: bool,
+    peer_configuration: bool,
+    open: bool,
+}
+
+/// The classic link.
+pub struct Link {
+    config: Config,
+    sdp: sdp::Server,
+    state: State,
+    acl_handle: Option<u16>,
+    deadline: Option<u64>,
+    channels: Vec<Channel>,
+    next_cid: u16,
+    rfcomm: Option<Mux>,
+    rfcomm_assembler: Assembler,
+    /// The ACL fragments of one L2CAP frame being put back together.
+    acl_buffer: Vec<u8>,
+    acl_boundary: Option<Boundary>,
+    out: Vec<Action>,
+}
+
+impl Link {
+    pub fn new(config: Config) -> Result<Self, Error> {
+        config.validate()?;
+        Ok(Link {
+            sdp: sdp::Server::hands_free(config.rfcomm_channel, config.ag_features),
+            config,
+            state: State::Idle,
+            acl_handle: None,
+            deadline: None,
+            channels: Vec::new(),
+            next_cid: CID_DYNAMIC_START,
+            rfcomm: None,
+            rfcomm_assembler: Assembler::new(),
+            acl_buffer: Vec::new(),
+            acl_boundary: None,
+            out: Vec::new(),
+        })
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.deadline
+    }
+
+    /// The one device this link is for.
+    pub fn peer(&self) -> Address {
+        self.config.peer
+    }
+
+    pub fn take(&mut self) -> Vec<Action> {
+        core::mem::take(&mut self.out)
+    }
+
+    /// Starts the page. Only this device is paged, and only this one will be accepted.
+    pub fn start(&mut self, now_ms: u64) -> Result<(), Error> {
+        if self.state != State::Idle {
+            return Err(Error::InvalidState);
+        }
+        self.state = State::Paging;
+        self.deadline = Some(now_ms + self.config.page_timeout_ms as u64);
+        self.send_command(Command::CreateConnection {
+            peer: self.config.peer,
+            packet_type: PACKET_TYPE_ACL,
+            page_scan_repetition: 0x01,
+            clock_offset: 0,
+            role_switch: false,
+        });
+        Ok(())
+    }
+
+    /// Ends the link at this side's request.
+    pub fn shutdown(&mut self) {
+        if let Some(handle) = self.acl_handle
+            && self.state != State::Down
+        {
+            self.send_command(Command::Disconnect { handle, reason: 0x13 });
+        }
+        if let Some(mux) = self.rfcomm.as_mut() {
+            mux.shutdown();
+        }
+        self.drain_rfcomm();
+        self.fail(Failure::PeerGone, false);
+    }
+
+    /// One HCI event, without its transport byte or header.
+    pub fn hci(&mut self, event: &hci::Event<'_>, now_ms: u64) {
+        match *event {
+            hci::Event::ConnectionComplete { status, handle, peer, link_type } => {
+                if peer != self.config.peer {
+                    // Not the device this link exists for: refuse it and let the caller see that
+                    // something answered that should not have.
+                    if status == 0 {
+                        self.send_command(Command::Disconnect { handle, reason: 0x05 });
+                    }
+                    self.fail(Failure::Connection(status), true);
+                    return;
+                }
+                if status != 0 {
+                    self.fail(Failure::Connection(status), true);
+                    return;
+                }
+                if link_type != LINK_TYPE_ACL {
+                    self.send_command(Command::Disconnect { handle, reason: 0x05 });
+                    self.fail(Failure::Malformed, true);
+                    return;
+                }
+                self.acl_handle = Some(handle);
+                self.state = State::Authenticating;
+                self.deadline = Some(now_ms + self.config.auth_timeout_ms as u64);
+                self.send_command(Command::AuthenticationRequested { handle });
+            }
+            hci::Event::ConnectionRequest { peer, .. } => {
+                if peer == self.config.peer && matches!(self.state, State::Paging | State::Idle) {
+                    // The selected device got there first: accept, and become master so the
+                    // timing of the AT channel is ours.
+                    self.send_command(Command::AcceptConnectionRequest { peer, role: 0x00 });
+                } else {
+                    // §7.1.9: 0x0B, unacceptable BD_ADDR. Every other device is refused, and the
+                    // refusal never names it anywhere.
+                    self.send_command(Command::RejectConnectionRequest { peer, reason: 0x0B });
+                }
+            }
+            hci::Event::LinkKeyRequest { peer } => {
+                if peer == self.config.peer {
+                    self.send_command(Command::LinkKeyRequestReply { peer, key: self.config.link_key });
+                } else {
+                    self.send_command(Command::LinkKeyRequestNegativeReply { peer });
+                }
+            }
+            hci::Event::AuthenticationComplete { status, handle } => {
+                if Some(handle) != self.acl_handle {
+                    return;
+                }
+                if status != 0 {
+                    // The key is not this peer's, or it refused: drop the link rather than keep an
+                    // unproved one (0x05, authentication failure).
+                    self.send_command(Command::Disconnect { handle, reason: 0x05 });
+                    self.fail(Failure::Authentication(status), true);
+                    return;
+                }
+                self.state = State::Up;
+                self.deadline = Some(now_ms + self.config.setup_timeout_ms as u64);
+                self.out.push(Action::Event(Event::Ready));
+            }
+            hci::Event::DisconnectionComplete { handle, .. } => {
+                if Some(handle) == self.acl_handle {
+                    if let Some(mux) = self.rfcomm.as_mut() {
+                        mux.shutdown();
+                    }
+                    self.drain_rfcomm();
+                    self.fail(Failure::PeerGone, true);
+                }
+            }
+            hci::Event::UserConfirmationRequest { peer, .. } => {
+                // Pairing is not done here: a numeric comparison nobody authorized is refused.
+                self.send_command(Command::UserConfirmationRequestNegativeReply { peer });
+            }
+            _ => {}
+        }
+    }
+
+    /// One ACL payload from the controller, with its boundary flag.
+    pub fn acl(&mut self, boundary: Boundary, data: &[u8], now_ms: u64) -> Result<(), Error> {
+        if self.state == State::Down || self.acl_handle.is_none() {
+            return Err(Error::InvalidState);
+        }
+        match boundary {
+            Boundary::FirstNonFlushable | Boundary::FirstFlushable => {
+                self.acl_buffer.clear();
+                self.acl_boundary = Some(boundary);
+            }
+            Boundary::Continuing if self.acl_boundary.is_none() => return Err(Error::Malformed),
+            Boundary::Continuing => {}
+        }
+        self.acl_buffer.extend_from_slice(data);
+        if self.acl_buffer.len() > 4 + DEFAULT_L2CAP_MTU as usize {
+            self.acl_buffer.clear();
+            self.acl_boundary = None;
+            return Err(Error::Malformed);
+        }
+        let Some(total) = self.l2cap_total() else { return Ok(()) };
+        if self.acl_buffer.len() < total {
+            return Ok(());
+        }
+        let frame: Vec<u8> = self.acl_buffer.drain(..total).collect();
+        self.acl_buffer.clear();
+        self.acl_boundary = None;
+        self.l2cap_frame(&frame, now_ms)
+    }
+
+    fn l2cap_total(&self) -> Option<usize> {
+        if self.acl_buffer.len() < 4 {
+            return None;
+        }
+        Some(4 + u16::from_le_bytes([self.acl_buffer[0], self.acl_buffer[1]]) as usize)
+    }
+
+    /// Sends bytes on the AT channel, as a headset's peer would. Bytes the peer's credits do not
+    /// allow yet stay queued for [`Link::flush`].
+    pub fn send(&mut self, bytes: &[u8]) -> usize {
+        let Some(mux) = self.rfcomm.as_mut() else { return 0 };
+        let mut taken = 0;
+        while taken < bytes.len() {
+            let n = mux.send(&bytes[taken..]);
+            if n == 0 {
+                break;
+            }
+            taken += n;
+        }
+        self.drain_rfcomm();
+        taken
+    }
+
+    /// Retries whatever the peer's credits held back.
+    pub fn flush(&mut self) {
+        if let Some(mux) = self.rfcomm.as_mut() {
+            mux.flush();
+        }
+        self.drain_rfcomm();
+    }
+
+    /// Runs the deadlines.
+    pub fn tick(&mut self, now_ms: u64) {
+        let Some(deadline) = self.deadline else { return };
+        if now_ms < deadline {
+            return;
+        }
+        match self.state {
+            State::Paging => self.fail(Failure::Timeout("page"), true),
+            State::Authenticating => self.fail(Failure::Timeout("authentication"), true),
+            State::Up if !self.rfcomm.as_ref().is_some_and(|m| m.open()) => {
+                self.fail(Failure::Timeout("AT channel"), true)
+            }
+            _ => self.deadline = None,
+        }
+    }
+
+    /// One L2CAP frame: header then payload.
+    fn l2cap_frame(&mut self, frame: &[u8], now_ms: u64) -> Result<(), Error> {
+        if frame.len() < 4 {
+            return Err(Error::Malformed);
+        }
+        let length = u16::from_le_bytes([frame[0], frame[1]]) as usize;
+        if frame.len() != 4 + length {
+            return Err(Error::Malformed);
+        }
+        let cid = u16::from_le_bytes([frame[2], frame[3]]);
+        let payload = &frame[4..];
+        if cid == CID_SIGNALING {
+            return self.signalling(payload);
+        }
+        let Some(channel) = self.channels.iter().find(|c| c.local == cid && c.open) else {
+            // A frame for a channel that is not open: refuse it by a command reject, which is
+            // what L2CAP says a receiver does with an unknown channel.
+            self.command_reject(0x0000, cid);
+            return Ok(());
+        };
+        match channel.psm {
+            PSM_SDP => {
+                if let Some(response) = self.sdp.handle(payload) {
+                    self.l2cap_send(cid, &response);
+                }
+            }
+            PSM_RFCOMM => {
+                let frames = self.rfcomm_assembler.push(payload)?;
+                let Some(mux) = self.rfcomm.as_mut() else { return Ok(()) };
+                for frame in frames {
+                    mux.frame(frame)?;
+                }
+                self.drain_rfcomm();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// L2CAP signalling: code, identifier, length, data.
+    fn signalling(&mut self, payload: &[u8]) -> Result<(), Error> {
+        if payload.len() < 4 {
+            return Err(Error::Malformed);
+        }
+        let (&code, rest) = payload.split_first().ok_or(Error::Malformed)?;
+        let (&identifier, rest) = rest.split_first().ok_or(Error::Malformed)?;
+        let length = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+        let data = &rest[2..];
+        if data.len() < length {
+            return Err(Error::Malformed);
+        }
+        let data = &data[..length];
+        match code {
+            signal::CONNECTION_REQUEST => {
+                if data.len() != 4 {
+                    return Err(Error::Malformed);
+                }
+                let psm = u16::from_le_bytes([data[0], data[1]]);
+                let scid = u16::from_le_bytes([data[2], data[3]]);
+                let supported = psm == PSM_SDP || psm == PSM_RFCOMM;
+                let room = self.channels.len() < MAX_CHANNELS && self.channels.iter().all(|c| c.remote != scid);
+                if !supported || !room {
+                    let result = if supported { signal::NO_RESOURCES } else { signal::BAD_PSM };
+                    let mut response = Vec::with_capacity(8);
+                    response.extend_from_slice(&scid.to_le_bytes());
+                    response.extend_from_slice(&0u16.to_le_bytes());
+                    response.extend_from_slice(&result.to_le_bytes());
+                    response.extend_from_slice(&signal::SUCCESS.to_le_bytes());
+                    self.signal(signal::CONNECTION_RESPONSE, identifier, &response);
+                    return Ok(());
+                }
+                let local = self.next_cid;
+                self.next_cid = self.next_cid.wrapping_add(1).max(CID_DYNAMIC_START);
+                let mut channel = Channel {
+                    psm,
+                    local,
+                    remote: scid,
+                    peer_mtu: DEFAULT_L2CAP_MTU,
+                    our_configuration_sent: false,
+                    our_configuration_ok: false,
+                    peer_configuration: false,
+                    open: false,
+                };
+                // The answer, then this side's configuration.
+                let mut response = Vec::with_capacity(8);
+                response.extend_from_slice(&scid.to_le_bytes());
+                response.extend_from_slice(&local.to_le_bytes());
+                response.extend_from_slice(&signal::SUCCESS.to_le_bytes());
+                response.extend_from_slice(&signal::SUCCESS.to_le_bytes());
+                self.signal(signal::CONNECTION_RESPONSE, identifier, &response);
+                let mut options = Vec::new();
+                options.push(signal::OPTION_MTU);
+                options.push(2);
+                options.extend_from_slice(&DEFAULT_L2CAP_MTU.to_le_bytes());
+                if psm == PSM_RFCOMM {
+                    // The RFC option names the mode and sizes this channel takes: basic mode,
+                    // no retransmission, up to one frame in flight.
+                    options.push(signal::OPTION_RFC);
+                    options.push(9);
+                    options.push(0x00); // mode: basic
+                    options.push(0); // tx window
+                    options.push(0); // max transmit
+                    options.push(0); // retransmission timeout
+                    options.push(0); // monitor timeout
+                    options.extend_from_slice(&self.config.rfcomm_mtu.to_be_bytes());
+                    options.extend_from_slice(&self.config.rfcomm_mtu.to_be_bytes());
+                }
+                let mut request = Vec::with_capacity(4 + options.len());
+                request.extend_from_slice(&scid.to_le_bytes());
+                request.extend_from_slice(&0u16.to_le_bytes());
+                request.extend_from_slice(&options);
+                self.signal(signal::CONFIGURE_REQUEST, identifier, &request);
+                channel.our_configuration_sent = true;
+                self.channels.push(channel);
+            }
+            signal::CONFIGURE_REQUEST => {
+                if data.len() < 4 {
+                    return Err(Error::Malformed);
+                }
+                let dcid = u16::from_le_bytes([data[0], data[1]]);
+                let Some(index) = self.channels.iter().position(|c| c.local == dcid) else {
+                    // Nothing listens on that channel: answer that it does not exist.
+                    let mut response = Vec::with_capacity(6);
+                    response.extend_from_slice(&dcid.to_le_bytes());
+                    response.extend_from_slice(&0u16.to_le_bytes());
+                    response.extend_from_slice(&2u16.to_le_bytes()); // rejected
+                    self.signal(signal::CONFIGURE_RESPONSE, identifier, &response);
+                    return Ok(());
+                };
+                // The peer's options: the MTU it accepts from this side, and an RFC it wants.
+                let mut at = 4;
+                while at + 2 <= data.len() {
+                    let kind = data[at] & 0x7F;
+                    let len = data[at + 1] as usize;
+                    if at + 2 + len > data.len() {
+                        return Err(Error::Malformed);
+                    }
+                    let value = &data[at + 2..at + 2 + len];
+                    if kind == signal::OPTION_MTU && len == 2 {
+                        self.channels[index].peer_mtu = u16::from_le_bytes([value[0], value[1]]);
+                    }
+                    at += 2 + len;
+                }
+                self.channels[index].peer_configuration = true;
+                let mut response = Vec::with_capacity(6);
+                response.extend_from_slice(&dcid.to_le_bytes());
+                response.extend_from_slice(&0u16.to_le_bytes());
+                response.extend_from_slice(&signal::SUCCESS.to_le_bytes());
+                self.signal(signal::CONFIGURE_RESPONSE, identifier, &response);
+                self.maybe_open(index);
+            }
+            signal::CONFIGURE_RESPONSE => {
+                if data.len() < 6 {
+                    return Err(Error::Malformed);
+                }
+                let scid = u16::from_le_bytes([data[0], data[1]]);
+                let result = u16::from_le_bytes([data[4], data[5]]);
+                let Some(index) = self.channels.iter().position(|c| c.local == scid) else {
+                    return Ok(());
+                };
+                if result != signal::SUCCESS {
+                    // This side's configuration was refused: the channel does not open, and a
+                    // refusal is reported rather than worked around.
+                    self.close_channel(index, End::Refused);
+                    return Ok(());
+                }
+                self.channels[index].our_configuration_ok = true;
+                self.maybe_open(index);
+            }
+            signal::DISCONNECTION_REQUEST => {
+                if data.len() != 4 {
+                    return Err(Error::Malformed);
+                }
+                let dcid = u16::from_le_bytes([data[0], data[1]]);
+                let scid = u16::from_le_bytes([data[2], data[3]]);
+                let mut response = Vec::with_capacity(4);
+                response.extend_from_slice(&dcid.to_le_bytes());
+                response.extend_from_slice(&scid.to_le_bytes());
+                self.signal(signal::DISCONNECTION_RESPONSE, identifier, &response);
+                if let Some(index) = self.channels.iter().position(|c| c.local == dcid) {
+                    self.close_channel(index, End::Disconnected);
+                }
+            }
+            signal::ECHO_REQUEST => {
+                self.signal(signal::ECHO_RESPONSE, identifier, data);
+            }
+            signal::INFORMATION_REQUEST => {
+                if data.len() != 2 {
+                    return Err(Error::Malformed);
+                }
+                let kind = u16::from_le_bytes([data[0], data[1]]);
+                let mut response = Vec::with_capacity(6);
+                response.extend_from_slice(&kind.to_le_bytes());
+                if kind == signal::INFO_CONNECTIONLESS_MTU {
+                    response.extend_from_slice(&signal::SUCCESS.to_le_bytes());
+                    response.extend_from_slice(&DEFAULT_L2CAP_MTU.to_le_bytes());
+                } else {
+                    response.extend_from_slice(&signal::NOT_SUPPORTED.to_le_bytes());
+                }
+                self.signal(signal::INFORMATION_RESPONSE, identifier, &response);
+            }
+            signal::COMMAND_REJECT | signal::CONNECTION_RESPONSE | signal::DISCONNECTION_RESPONSE
+            | signal::ECHO_RESPONSE | signal::INFORMATION_RESPONSE => {}
+            _ => {
+                // §4.1: an unknown command is answered with "command not understood" (0x0000) and
+                // the code and identifier it carried.
+                let mut data = Vec::with_capacity(4);
+                data.extend_from_slice(&0u16.to_le_bytes());
+                data.push(code);
+                data.push(identifier);
+                self.signal(signal::COMMAND_REJECT, 0, &data);
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens a channel whose two configurations are agreed.
+    fn maybe_open(&mut self, index: usize) {
+        let channel = &mut self.channels[index];
+        if channel.open || !channel.our_configuration_ok || !channel.peer_configuration {
+            return;
+        }
+        channel.open = true;
+        let psm = channel.psm;
+        if psm == PSM_RFCOMM && self.rfcomm.is_none() {
+            match Mux::new(self.config.rfcomm_channel, self.config.rfcomm_mtu) {
+                Ok(mux) => self.rfcomm = Some(mux),
+                Err(_) => {
+                    let local = self.channels[index].local;
+                    self.channels.remove(index);
+                    self.command_reject(0x0000, local);
+                }
+            }
+        }
+    }
+
+    /// Ends one L2CAP channel here, reporting it if it was the AT channel.
+    fn close_channel(&mut self, index: usize, why: End) {
+        let channel = self.channels.remove(index);
+        if channel.psm == PSM_RFCOMM {
+            self.rfcomm = None;
+            self.rfcomm_assembler.clear();
+            self.out.push(Action::Event(Event::Ended(why)));
+        }
+    }
+
+    /// Sends one L2CAP frame on `cid`, split into ACL packets.
+    fn l2cap_send(&mut self, cid: u16, payload: &[u8]) {
+        let Some(handle) = self.acl_handle else { return };
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        frame.extend_from_slice(&cid.to_le_bytes());
+        frame.extend_from_slice(payload);
+        let step = (self.config.acl_payload as usize).max(1);
+        for (i, chunk) in frame.chunks(step).enumerate() {
+            let boundary = if i == 0 { Boundary::FirstNonFlushable } else { Boundary::Continuing };
+            let packet = hci::encode_acl(handle, boundary, chunk);
+            let mut framed = Vec::with_capacity(1 + packet.len());
+            framed.push(hci::PacketType::Acl as u8);
+            framed.extend_from_slice(&packet);
+            self.out.push(Action::Packet(framed));
+        }
+    }
+
+    fn signal(&mut self, code: u8, identifier: u8, data: &[u8]) {
+        let mut payload = Vec::with_capacity(4 + data.len());
+        payload.push(code);
+        payload.push(identifier);
+        payload.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        payload.extend_from_slice(data);
+        self.l2cap_send(CID_SIGNALING, &payload);
+    }
+
+    fn command_reject(&mut self, reason: u16, cid: u16) {
+        let mut data = Vec::with_capacity(4);
+        data.extend_from_slice(&reason.to_le_bytes());
+        data.extend_from_slice(&cid.to_le_bytes());
+        self.signal(signal::COMMAND_REJECT, 0, &data);
+    }
+
+    fn send_command(&mut self, command: Command) {
+        let packet = command.encode();
+        let mut framed = Vec::with_capacity(1 + packet.len());
+        framed.push(hci::PacketType::Command as u8);
+        framed.extend_from_slice(&packet);
+        self.out.push(Action::Packet(framed));
+    }
+
+    /// Moves what the RFCOMM multiplexer wants onto the L2CAP channel and to the caller.
+    fn drain_rfcomm(&mut self) {
+        let Some(mut mux) = self.rfcomm.take() else { return };
+        let mut keep = true;
+        for action in mux.take() {
+            match action {
+                rfcomm::Action::Send(frame) => {
+                    if let Some(channel) = self.channels.iter().find(|c| c.psm == PSM_RFCOMM && c.open) {
+                        let cid = channel.local;
+                        self.l2cap_send(cid, &frame);
+                    }
+                }
+                rfcomm::Action::Opened => self.out.push(Action::Event(Event::Opened)),
+                rfcomm::Action::Data(data) => self.out.push(Action::Event(Event::Data(data))),
+                rfcomm::Action::Ended(why) => {
+                    self.out.push(Action::Event(Event::Ended(why)));
+                    keep = false;
+                }
+            }
+        }
+        if keep {
+            // The AT channel is open: its own deadlines (the caller's session bound) take over.
+            if mux.open() {
+                self.deadline = None;
+            }
+            self.rfcomm = Some(mux);
+        }
+    }
+
+    fn fail(&mut self, failure: Failure, report: bool) {
+        if self.state == State::Down {
+            return;
+        }
+        self.state = State::Down;
+        self.deadline = None;
+        self.acl_handle = None;
+        self.channels.clear();
+        self.rfcomm = None;
+        self.rfcomm_assembler.clear();
+        if report {
+            self.out.push(Action::Event(Event::Down(failure)));
+        }
+    }
+}
+
+/// The link's own reading of an HCI ACL packet, for a caller that has the whole packet.
+pub fn acl_boundary(packet: &[u8]) -> Result<(Boundary, &[u8]), Error> {
+    let (header, data) = hci::parse_acl(packet)?;
+    Ok((header.boundary, data))
+}
+
+/// Whether an event is one this link handles.
+pub fn handles(event: &hci::Event<'_>) -> bool {
+    matches!(
+        event,
+        hci::Event::ConnectionComplete { .. }
+            | hci::Event::ConnectionRequest { .. }
+            | hci::Event::LinkKeyRequest { .. }
+            | hci::Event::AuthenticationComplete { .. }
+            | hci::Event::DisconnectionComplete { .. }
+            | hci::Event::UserConfirmationRequest { .. }
+    )
+}
