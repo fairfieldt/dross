@@ -110,9 +110,9 @@ def stage(folder_out, bundle):
                "mkdir en-us; tar xf -; while read want f; do got=$(sha256sum \"$f\"); test \"${got%% *}\" = \"$want\"; "
                'done <<\'FILES\'\n' + '\n'.join(sums) + '\nFILES\nsync; trap - EXIT; echo "$d"')
     result = ssh(command, 300, stdout=subprocess.PIPE, data=tar.getvalue())
-    folder = result.stdout.strip()
+    folder = result.stdout.decode(errors='replace').strip() if isinstance(result.stdout, bytes) else result.stdout.strip()
     if result.returncode != 0 or not re.fullmatch(r'/disk/home/2235-test\.[A-Za-z0-9]{6}', folder):
-        raise Failed(f'could not stage the fixtures on the installed system: {result.stdout.strip()[-300:]}')
+        raise Failed(f'could not stage the fixtures on the installed system: {folder[-300:]}')
     folder_out.write_text(folder + '\n')
     print('staged', folder, flush=True)
     return folder
