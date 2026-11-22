@@ -13,7 +13,15 @@ architecture runs on any of them. A platform without a Vulkan driver module leav
 This builds `oscar-quake` with the native toolchain (`toolchain/build.py`) and prints its path,
 `toolchain/target/build/ARCH-unknown-dross/release/oscar-quake`. It needs `glslc` and Zig, and fetches the pinned Vulkan
 headers. Image builders build it from the catalog (`../tools/app_catalog.py`), `../gpu/build-m2.py --quake` builds it
-for the M2, and `tools/ship.py oscar-quake` sends it to a running machine.
+for the M2.
+
+## Ship
+
+    python3 ../tools/ship.py oscar-quake --host MACHINE
+    python3 ../tools/ship.py --data quake DIRECTORY --host MACHINE
+
+The second command copies the contents of `DIRECTORY` into `Quake/id1`. Use the directory containing `pak0.pak` and,
+for the full game, `pak1.pak`.
 
 ## Data
 

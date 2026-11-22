@@ -52,7 +52,8 @@ struct Port { index: usize, address: u8, out: Handle, raw: Option<(u32, u32)>, s
 /// A cable must hold still this long before it is reported: plugging in passes through several states.
 const SETTLE_NS: u64 = 500_000_000;
 /// How often the controllers are read while a cable settles, and while nothing changes. Each pass is four I2C block
-/// reads; at 100 ms throughout, the watcher took 1% of a core on an idle machine (#2025, power-65028db45).
+/// reads. On idle hallow, the watcher used 58 ticks of 10 ms in a minute when polling at 100 ms throughout and
+/// 10 ticks with the longer idle interval (results/apple-m2/20261110-preflight/power-65028db45 and power-f26a0071c).
 const SETTLING_MS: u64 = 100;
 const IDLE_MS: u64 = 1000;
 
