@@ -26,6 +26,7 @@ pub mod hci;
 pub mod hid;
 pub mod host;
 pub mod l2cap;
+pub mod sco;
 mod scan;
 pub mod smp;
 mod siphash;
