@@ -46,3 +46,7 @@ impl From<qcom_geni::Error> for Error {
 mod tests;
 
 pub mod enchilada_off;
+pub mod enchilada_slim;
+
+#[cfg(feature = "capture-wire")]
+pub mod capture_stream;
