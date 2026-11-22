@@ -29,7 +29,12 @@ service qcom-ipad @ipa-init=ipa-init @ip-link=ip-link \
   so a tree that maps the same registers elsewhere needs no change here.
 
 There is no IMEM grant to name: the kernel maps the IPA's identity regions itself
-(`IPA_MEMORY`, syscall 165), which this service calls once for its domain and reports.
+(`IPA_MEMORY`, syscall 165) in the service's domain — IMEM always and SMEM item 497
+when the boot has it, allocating the item if it is absent. The call is all-or-nothing
+and its failure is sticky for the boot, so the service makes it before touching a
+register and ends the run if it is refused: with no identity mapping the IPA cannot
+reach the modem's own tables, and a half-usable device would only produce misleading
+data.
 
 ## What it does and does not do
 

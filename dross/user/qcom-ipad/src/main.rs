@@ -390,18 +390,9 @@ mod native {
             println!("qcom-ipad: ipa_fws not loaded: {error:?}; not touching the IPA");
             return 1;
         }
-        let (Ok(ipa), Ok(gsi), Ok(shared)) = (
-            map_window(g.regs, g.regs_base, g.regs_size),
-            map_window(g.gsi, g.gsi_base, g.gsi_size),
-            map_window(g.shared, g.shared_base, g.shared_size),
-        ) else {
-            println!("qcom-ipad: register windows not mapped");
-            return 1;
-        };
-        let Ok(irqs) = Irqs::new((g.irq311, g.irq311_source), (g.irq432, g.irq432_source)) else {
-            println!("qcom-ipad: IPA interrupts not bound");
-            return 1;
-        };
+        // The domain first: it is what IPA_MEMORY maps the hardware's identity regions into, and it needs the lease
+        // just acquired. Without those regions the IPA cannot reach the modem's own tables in SMEM item 497, so a
+        // refusal ends the run before a register is touched rather than leaving a half-usable device.
         let mut space = match DmaSpace::platform(g.dma, g.dma_group, g.dma_granule) {
             Ok(space) => space,
             Err(error) => {
@@ -419,17 +410,34 @@ mod native {
             );
             return 1;
         }
-        // The two regions the IPA addresses at their own physical addresses: IMEM always, the modem's SMEM item
-        // when it exists this boot. The kernel maps them in this domain; nothing in this driver reads them, so the
-        // result is reported and not scripted.
+        // IMEM always, SMEM item 497 when this boot has it: identity in this domain, once per boot. The word is
+        // IMEM | SMEM << 32; neither is scripted here, but a refusal is sticky for the boot and leaves nothing
+        // mapped, so it is fatal for this run.
         match sys::raw(n::IPA_MEMORY, [space.domain().0 as u64, 0, 0, 0, 0, 0]) {
             Ok(map) => println!(
                 "qcom-ipad: IPA identity regions: imem 0x{:x}, smem 0x{:x}",
                 map as u32,
                 (map >> 32) as u32
             ),
-            Err(error) => println!("qcom-ipad: IPA_MEMORY refused: {error:?}"),
+            Err(error) => {
+                println!(
+                    "qcom-ipad: IPA_MEMORY refused: {error:?}; the IPA cannot reach its identity regions"
+                );
+                return 1;
+            }
         }
+        let (Ok(ipa), Ok(gsi), Ok(shared)) = (
+            map_window(g.regs, g.regs_base, g.regs_size),
+            map_window(g.gsi, g.gsi_base, g.gsi_size),
+            map_window(g.shared, g.shared_base, g.shared_size),
+        ) else {
+            println!("qcom-ipad: register windows not mapped");
+            return 1;
+        };
+        let Ok(irqs) = Irqs::new((g.irq311, g.irq311_source), (g.irq432, g.irq432_source)) else {
+            println!("qcom-ipad: IPA interrupts not bound");
+            return 1;
+        };
         let buffer = match space.alloc_noncached(ARENA_BYTES) {
             Ok(buffer) => buffer,
             Err(error) => {
