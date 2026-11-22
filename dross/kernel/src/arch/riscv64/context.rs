@@ -37,9 +37,13 @@ pub fn preemption_window() {
 }
 pub fn idle_wait() {
     // A workaround, cause unknown. On the FU740 a hart's store has stopped for seconds, with interrupts off and
-    // every other hart here in wfi, until something woke one of them. Waking every 10 ms bounds that, at the cost
-    // of 100 wakes a second per idle hart. 4 stalls in 11 boots without, none in 15 with, boots alternating:
-    // results/rv64-gpu-20261106/stall2/{n,m}*.log.
+    // every other hart here in wfi, until something woke one of them. Every idle hart arms a 10 ms wake, at 100
+    // wakes a second. That is no 10 ms scheduling bound, and the boots it was chosen from mix images without strict
+    // alternation, so neither the cause nor a latency limit is established: one traced boot had a thread runnable
+    // for 70-79 ms with the wake armed, and a later one did not repeat that lag. Its fixture measured 7,111-7,149
+    // extra retired instructions per wake across three idle harts, diagnostic atomics included; power unmeasured.
+    // Measurements: results/rv64-stall-followup-20261106/, reaudited in
+    // results/five-idle-stall-audit-20261109/ (`rv64/IDLE-STALL.md`).
     crate::platform::timer::arm_by(crate::platform::ticks() + crate::time::ns_to_ticks(10_000_000));
     unsafe {
         // WFI resumes for locally enabled interrupts with SIE clear. Handle them after WFI so a local wake
