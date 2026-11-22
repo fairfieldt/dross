@@ -22,10 +22,11 @@
 //!   process that asked and survive the service's restart. The SMEM allocation is never freed (SMEM has no free).
 //! * The device addresses are the only thing reported. A RAM physical address is not handed to a driver as a
 //!   capability: the call returns the two device addresses it mapped, for table registers and the modem handshake.
-//! * Exactness: the item must be exactly 8192 uncached bytes and page aligned, and its mapping covers exactly those
-//!   two pages. A smaller, larger, cached or unaligned item is refused rather than mapped, because an unaligned
-//!   item would drag a neighbouring allocation into the IPA's translations; the hardware needs those addresses, not
-//!   a window around them.
+//! * Exactness: the item must be exactly 8192 uncached bytes. Its translation covers the pages that contain it and
+//!   no more, which is Linux's `phys = addr & PAGE_MASK` / `size = PAGE_ALIGN(size + addr - phys)`: an SMEM item is
+//!   aligned to the partition's eight-byte granule, not to a page, so a page-aligned requirement would refuse the
+//!   item this call exists to map. Nothing beyond those containing pages is mapped, and the address reported is the
+//!   item's own address (`ipa->smem_iova` is the page base in Linux and is never used; the tables sit at the item).
 //! * Fail closed: both regions or none. A boot where item 497 cannot be found, allocated or validated gives the
 //!   service an error and no identity mappings are recorded, so it cannot come up with IMEM alone and script table
 //!   registers the modem cannot see.
@@ -66,10 +67,11 @@ fn word(identity: &Identity) -> u64 {
     identity.imem_at | identity.smem_at << 32
 }
 
-/// The SMEM item's page range: (page base, 0x2000). Linux's `ipa_smem_init` finds or allocates item 497 under the
-/// SMEM hardware lock and maps `addr & PAGE_MASK` for `PAGE_ALIGN(size + addr - phys)` bytes. Here the item must be
-/// exactly `SMEM_BYTES` uncached bytes and page aligned, in which case that window is exactly its two pages.
-fn smem_window() -> Result<(u64, u64), Error> {
+/// The SMEM item: `(mapping base, mapping bytes, item address)`. Linux's `ipa_smem_init` finds or allocates item
+/// 497 under the SMEM hardware lock and maps `addr & PAGE_MASK` for `PAGE_ALIGN(size + addr - phys)` bytes, and
+/// that is exactly what these three numbers describe: the pages that contain the item, and the item's own address
+/// for anything that has to name it.
+fn smem_window() -> Result<(u64, u64, u64), Error> {
     let mut session = SMEM.lock();
     if session.is_none() {
         let resources = super::qcom_mss_power::resources().ok_or(Error::NotSupported)?;
@@ -101,16 +103,19 @@ fn smem_window() -> Result<(u64, u64), Error> {
             return Err(Error::Busy);
         }
     };
-    if item.size != SMEM_BYTES || item.cached || item.offset & 4095 != 0 {
+    if item.size != SMEM_BYTES || item.cached || item.offset & 7 != 0 {
         crate::println!(
-            "qcom-ipa: SMEM item {SMEM_ITEM} is {} bytes cached={} offset={:#x}; the v3.5.1 item is {SMEM_BYTES} uncached bytes on a page boundary",
+            "qcom-ipa: SMEM item {SMEM_ITEM} is {} bytes cached={} offset={:#x}; the v3.5.1 item is {SMEM_BYTES} uncached bytes",
             item.size,
             item.cached,
             item.offset
         );
         return Err(Error::InvalidArgs);
     }
-    Ok((SMEM_BASE + item.offset as u64, SMEM_BYTES as u64))
+    let address = SMEM_BASE + item.offset as u64;
+    let base = address & !4095;
+    let bytes = (address + SMEM_BYTES as u64 - base).next_multiple_of(4096);
+    Ok((base, bytes, address))
 }
 
 /// Map the IPA's identity regions in the caller's IPA domain, once per boot, and return the addresses.
@@ -131,7 +136,7 @@ pub(crate) fn map_identity(domain: &crate::iommu::Domain, process: &Arc<Process>
     }
     // Discover or allocate the SMEM item before any mapping, so a boot that cannot provide it fails without
     // leaving the domain half mapped. Then IMEM first and SMEM second, the order ipa_mem_init uses.
-    let (smem_at, smem_bytes) = match smem_window() {
+    let (smem_base, smem_bytes, smem_at) = match smem_window() {
         Ok(window) => window,
         Err(error) => {
             *mapped = Some(State::Failed);
@@ -141,7 +146,7 @@ pub(crate) fn map_identity(domain: &crate::iommu::Domain, process: &Arc<Process>
     let imem = Arc::new(Memory::device(IMEM.0, IMEM.1));
     // SAFETY: inside the admitted no-map SMEM reservation and page aligned; the kernel's aliases of it are all
     // uncached, so no cacheable alias exists to go stale.
-    let smem = match unsafe { Memory::firmware_noncached_with(smem_at, smem_bytes, true) } {
+    let smem = match unsafe { Memory::firmware_noncached_with(smem_base, smem_bytes, true) } {
         Ok(memory) => Arc::new(memory),
         Err(error) => {
             crate::println!("qcom-ipa: SMEM view refused {error:?}");
@@ -151,7 +156,7 @@ pub(crate) fn map_identity(domain: &crate::iommu::Domain, process: &Arc<Process>
     };
     let result = domain
         .map_for(process, imem.clone(), 0, IMEM.1, IMEM.0, dma::READ | dma::WRITE)
-        .and_then(|()| domain.map_for(process, smem.clone(), 0, smem_bytes, smem_at, dma::READ | dma::WRITE));
+        .and_then(|()| domain.map_for(process, smem.clone(), 0, smem_bytes, smem_base, dma::READ | dma::WRITE));
     if let Err(error) = result {
         crate::println!("qcom-ipa: identity mapping refused {error:?}; the IPA stays unmapped this boot");
         *mapped = Some(State::Failed);
@@ -159,7 +164,14 @@ pub(crate) fn map_identity(domain: &crate::iommu::Domain, process: &Arc<Process>
     }
     let identity = Identity { _imem: imem, _smem: Some(smem), imem_at: IMEM.0, smem_at };
     let word = word(&identity);
-    crate::println!("qcom-ipa: identity IMEM {:#x}+{:#x} SMEM {:#x}", IMEM.0, IMEM.1, smem_at);
+    crate::println!(
+        "qcom-ipa: identity IMEM {:#x}+{:#x} SMEM item {:#x} in {:#x}+{:#x}",
+        IMEM.0,
+        IMEM.1,
+        smem_at,
+        smem_base,
+        smem_bytes
+    );
     *mapped = Some(State::Mapped(identity));
     Ok(word)
 }
