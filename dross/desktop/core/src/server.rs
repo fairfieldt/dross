@@ -979,7 +979,7 @@ impl Server {
             let tray_panel = self.text_seat.mobile && child.is_none() && self.tray_client(client);
             let (width, height) = if tray_panel {
                 let size = self.work_size();
-                (width.min(size.0), height.min(size.1.saturating_sub(self.status_height())))
+                (width.min(size.0), height.min(size.1))
             } else if self.text_seat.mobile && shared {
                 let size = self.work_size();
                 if child.is_none() {

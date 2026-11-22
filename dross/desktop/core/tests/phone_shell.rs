@@ -205,7 +205,11 @@ fn a_tray_panel_drops_down_over_the_app_or_home_and_closes_with_a_tap_elsewhere(
         let shown = pixel(&mut s, below.0, below.1);
         tap(&mut s, icon);
         let home = s.render().pixels().to_vec();
-        let panel = window(&mut s, 2, "Panel");
+        let opening = s.request(2, Packet::new(1, 0, Message::CreateShared {
+            width: 300, height: 300, title: "Panel".into(),
+        }));
+        assert!(!opening.iter().any(|d| d.client == 2 && matches!(d.packet.message, Message::Configure { .. })));
+        let panel = opening.iter().find(|d| matches!(d.packet.message, Message::CreatedShared { .. })).unwrap().packet.window;
         assert_eq!(s.focused(), Some(panel));
         assert_eq!(pixel(&mut s, below.0, below.1), shown, "Home is still shown under the panel");
         let (x, y, w, h) = s.window_rect(panel).unwrap();

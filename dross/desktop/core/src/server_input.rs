@@ -112,7 +112,8 @@ impl Server {
             let size = self.work_size();
             let top = self.status_height() as i32;
             for w in &mut self.windows {
-                if w.popup {
+                // Tray panels already fit the work area when opened and keep their size when focus changes.
+                if w.popup || w.tray {
                     continue;
                 }
                 if w.pending.is_none() {
