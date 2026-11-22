@@ -349,7 +349,7 @@ impl Link {
     }
 
     /// One ACL payload from the controller, with its boundary flag.
-    pub fn acl(&mut self, boundary: Boundary, data: &[u8], now_ms: u64) -> Result<(), Error> {
+    pub fn acl(&mut self, boundary: Boundary, data: &[u8], _now_ms: u64) -> Result<(), Error> {
         if self.state == State::Down || self.acl_handle.is_none() {
             return Err(Error::InvalidState);
         }
@@ -374,7 +374,7 @@ impl Link {
         let frame: Vec<u8> = self.acl_buffer.drain(..total).collect();
         self.acl_buffer.clear();
         self.acl_boundary = None;
-        self.l2cap_frame(&frame, now_ms)
+        self.l2cap_frame(&frame)
     }
 
     fn l2cap_total(&self) -> Option<usize> {
@@ -448,7 +448,7 @@ impl Link {
     }
 
     /// One L2CAP frame: header then payload.
-    fn l2cap_frame(&mut self, frame: &[u8], now_ms: u64) -> Result<(), Error> {
+    fn l2cap_frame(&mut self, frame: &[u8]) -> Result<(), Error> {
         if frame.len() < 4 {
             return Err(Error::Malformed);
         }

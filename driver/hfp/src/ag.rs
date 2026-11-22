@@ -258,6 +258,11 @@ impl Ag {
         self.hf_features
     }
 
+    /// The codecs the headset listed in `AT+BAC`, which is empty when it negotiated none.
+    pub fn offered_codecs(&self) -> Codecs {
+        self.hf_codecs
+    }
+
     pub fn next_deadline(&self) -> Option<u64> {
         self.deadline
     }

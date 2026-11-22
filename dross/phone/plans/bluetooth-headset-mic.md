@@ -71,16 +71,16 @@ volume, multipoint, LC3/LE Audio, the headset's own voice trigger (section 12), 
 | Area | State |
 |---|---|
 | HCI, LE scan, LE central, L2CAP, ATT, SMP, HID over GATT | Built and host-tested (`driver/bt-host`) |
-| BR/EDR connection (paging, accept, role switch, `Create_Connection`) | **None.** `bt-host` has `Inquiry` and LE connections only (`hci.rs`'s `Command`) |
-| SDP, RFCOMM | **None** for any platform (search of `driver/`, `dross/user/` for `rfcomm`, `sdp`, `service record`: no code) |
-| Classic pairing and bonding (link keys, SSP) | **None.** `smp.rs` is LE pairing |
+| BR/EDR connection (paging, accept, role switch, `Create_Connection`) | Built in `bt-host`'s `hci` and `classic` (this work) |
+| SDP, RFCOMM | Built in `bt-host`'s `sdp` and `rfcomm` (this work) |
+| Classic pairing and bonding (SSP, a bond store) | **None.** The classic link works only with the link key a caller supplies: no pairing, no bond file |
 | Shared Bluetooth service, discovery, LE pairing, LE HID | Built (`driver/bt-host`, `dross/user/bluetooth-control`, `PROTOCOL.md`) |
 | The phone's Bluetooth owner | `dross/user/phone-btd`, `dross/user/bt-owner`: start-up, receive-only discovery; Pair/Connect refused with `Denied` |
 | Headset audio (HFP, SCO, eSCO) | **None** before this work |
 | Audio DSP / AFE / ASM / ADM on this phone | Not built; speaker work (#2020) has ADSP load and one APR exchange, no capture |
 | SLIMbus driver, WCD934x codec | Not built (`audio-earpiece-headphones.md`) |
 | `audiod` | Intel HDA playback on the Mac; no capture (`dross/user/audiod/README.md`) |
-| This work | `driver/hfp` (new) and `driver/bt-host/src/sco.rs` (new), host tests only |
+| This work | `driver/hfp` (new), `bt-host`'s `sco`, `sdp`, `rfcomm` and `classic`, `bt-owner`'s `headset` session, and `btcheck` stage 6 (new); host tests, and a phone program that has not run |
 
 So the AT conversation, the codec decision and the link request are the parts that can be built and
 tested without the radio. The radio side needs three new pieces of Bluetooth before any of it runs
@@ -161,13 +161,28 @@ Anything else is answered `ERROR`: this gateway has no telephony (`AT+CHUP`, `AT
 | `pcm` | `Ring`: a block is taken whole or refused (`Full`), with no overwrite mode; `double_rate` for an 8 kHz back end |
 | `input` | `Selector`: one input at a time; the headset only while `Ag::audio()` is `Some`; a link's end ends the selection |
 
-### 6.2 `driver/bt-host/src/sco.rs` (new module)
+### 6.2 `driver/bt-host`: the classic link (`sco.rs`, `sdp.rs`, `rfcomm.rs`, `classic.rs`)
 
-`Params` (the 17-byte request and the 21-byte accept, with the HFP T2 defaults),
-`Complete`/`Changed` parsing, `AirMode`, `LinkType`, and `Complete::agrees_with(voice)` — the check
-that a transparent request did not come back as CVSD.
+| Module | What it is |
+|---|---|
+| `sco` | The eSCO request and its answer (E §7.1.26, §7.7.32), including the air-mode check |
+| `sdp` | A server with the Audio Gateway record (`0x111F`, RFCOMM channel 1, HFP 1.8, `SupportedFeatures`), answering searches and attribute requests |
+| `rfcomm` | The TS 07.10 multiplexer: frames with GSM 07.10's FCS, the start/PN/MSC/credit exchange, one data channel |
+| `classic` | The link: page the one device, reject every other (`0x0B`), prove the supplied key (`Link_Key_Request_Reply`), drop the link when authentication fails (`0x05`), run L2CAP signalling, open SDP and RFCOMM, carry the AT bytes; timers on the page, the authentication and the AT channel |
 
-### 6.3 The fail-closed rules, as tested
+### 6.3 `hfp::headset`, `bt_owner::headset` and `btcheck` stage 6
+
+- `hfp::headset::Headset` is the order the pieces run in and the capture window's owner; its
+  `Backend` trait is what the ADSP work plugs into (section 6.4).
+- `bt_owner::headset::Session` is the phone-side wrapper: packets in and out, console lines, a
+  verdict, and a `NoAdsp` capture backend that refuses because the DSP path is not built.
+- `btcheck` stage 6 is the phone program that runs it on the phone: one attended boot, page,
+  authenticate, SDP, RFCOMM, the service-level connection, the headset's own features and codec
+  list printed, one microphone request refused, then the chip shut down. Its `init.conf` line is in
+  the program's documentation; the address and key come from `~/.config/dross/oneplus-6/` and the
+  boot image.
+
+### 6.5 The fail-closed rules, as tested
 
 | Situation | What happens | Test |
 |---|---|---|
@@ -189,12 +204,22 @@ that a transparent request did not come back as CVSD.
 | Selection while another is held | `Busy` | `only_one_input_at_a_time` |
 | Selection ends with its link | The selection is returned to the caller; no fallback | `a_headset_selection_ends_with_its_link_and_does_not_become_the_phone_microphone` |
 | Capture falls behind | `Ring::push` refuses the block; caller ends the capture | `a_block_that_does_not_fit_is_refused_and_changes_nothing` |
+| Another device pages the phone | `Reject_Connection_Request` with `0x0B`, and the page to the selected device goes on | `only_the_selected_device_is_accepted` |
+| A link key is asked for that is not the selected device's | Negative reply, no key | `a_key_request_from_another_device_is_refused_without_a_key` |
+| Authentication fails | `Disconnect(0x05)`, `Down(Authentication)`, nothing else | `a_key_that_does_not_prove_ends_the_link` |
+| The page, the authentication or the AT channel times out | `Down(Timeout(step))` | `a_page_that_never_answers_fails_closed`, `an_at_channel_that_never_opens_fails_closed` |
+| A PSM or a signalling command this end does not serve | `Connection_Response` with bad PSM, `Command_Reject`; the link stays up | `an_unknown_service_or_command_is_refused_and_the_link_stays_up` |
+| The capture backend cannot open | Nothing is claimed, the eSCO link is released | `a_backend_that_cannot_open_releases_the_link_and_claims_nothing` |
+| The capture backend cannot stop | `Ended(BackendFailed)`, not a quiet end | `a_stop_that_is_not_acknowledged_is_not_a_quiet_end` |
+| The link goes away mid-capture | Port and stream closed first, then `Ended(LinkGone)` and `Down` | `the_link_going_away_ends_the_capture_first` |
 
-### 6.4 Tests run
+### 6.6 Tests run
 
 ```text
-cd driver/hfp     && cargo test          # 41 tests: 19 ag, 6 at, 7 input, 5 pcm, 4 route
-cd driver/bt-host && cargo test          # 54 + 8 (sco) + 28 + 6 + 4 tests, all existing ones unchanged
+cd driver/hfp     && cargo test          # 49 tests: 19 ag, 8 headset, 6 at, 7 input, 5 pcm, 4 route
+cd driver/bt-host && cargo test          # 96 tests, 17 of them new: 8 sco, 9 classic, 8 sdp, 9 rfcomm
+cd dross/user/bt-owner && cargo test     # 27 tests, 7 of them the headset session
+cd dross && cargo build --manifest-path phone/btcheck/Cargo.toml --target aarch64-unknown-none
 ```
 
 All on this host (macOS, `cargo 1.99.1`), no hardware, no phone, no headset, no microphone.
@@ -204,6 +229,8 @@ All on this host (macOS, `cargo 1.99.1`), no hardware, no phone, no headset, no 
 | Claim | Evidence |
 |---|---|
 | The AT sequence, feature bits, codec choice and refusals | Simulated: scripted HF peers in `driver/hfp/tests/ag.rs` |
+| The classic link, SDP, RFCOMM and the capture window | Simulated: a scripted headset in `bt-host/tests/classic.rs` and `hfp/tests/headset.rs` |
+| The phone program that drives it (btcheck stage 6) | Built for `aarch64-unknown-none`; **not run** |
 | The 17- and 21-byte HCI requests, the events, the air-mode check | Simulated, against field layouts from Linux's `hci.h` |
 | The board route (SLIMbus 2, `btfmslim_slave`, `SLIM_7_TX`, 8/16 kHz) | Read in the phone's stock DTB and mixer paths; **not run** |
 | The AFE port number `0x400F` | Derived from the verified `SLIMBUS_0_TX` `0x4001`; not read from this firmware |
@@ -220,27 +247,28 @@ All on this host (macOS, `cargo 1.99.1`), no hardware, no phone, no headset, no 
   attempt fails; the next attempt may negotiate again.
 - **The audio bound is the capture bound**: `Config::audio_max_ms` defaults to 2000 ms, the window
   the microphones plan allows in one boot.
+
+- **The phone program that runs it is `btcheck` stage 6, not the long-lived `btd`.** btd exists to
+  serve `bluetooth/control`; with no capture backend there is nothing for a long-lived owner to
+  serve on this path, only to refuse, and a bounded stage with a PASS line is what a first run needs.
+  `bt_owner::headset::Session` is the same code btd will host once the ADSP capture exists.
 - **CVSD is not called a fallback.** A headset without codec negotiation gets CVSD because HFP
   makes it mandatory; `Ag::codecs_negotiated()` and the `+BCS: 1` that precedes the link say so.
 
 ## 9. What remains before a real headset test
 
-In the order they are needed. None of these exists in the tree.
-
 | # | Piece | What it is | Size |
 |---|---|---|---|
-| 1 | BR/EDR link | HCI `Create_Connection`/`Accept_Connection_Request`, role and link policy, supervision timeout; a bond (link key) for an already paired device, or SSP for the first pairing | Moderate; `bt-host`'s HCI layer is the place |
-| 2 | SDP server | Answer the headset's Service Discovery queries with the Audio Gateway record (service class `0x1112`, RFCOMM protocol descriptor, server channel, profile version and supported features) | Moderate; a small attribute server, needed before an Apple headset will open the audio channel |
-| 3 | RFCOMM server | The TS 07.10 multiplexer on L2CAP PSM 3: parameter negotiation, DLCI 0 control channel, one data channel; hand its bytes to `hfp::ag::Ag` | Moderate |
-| 4 | Classic pairing UI | Settings' Pair page currently pairs LE only; a headset pairs over BR/EDR with SSP (numeric comparison or just works) | Small once 1 exists |
-| 5 | SLIMbus driver | Controller 2's physical and BAM windows, the `btfmslim_slave` codec's channels, the ADSP's `bt_sco_rx` port; the earpiece plan owns the same bus for the WCD934x | Large; shared with the earpiece plan |
-| 6 | AFE SLIMbus port | `SLIMBUS_7_TX` configure at 8 or 16 kHz, start and stop, with the parameter layouts from the techpack's `q6afe.h` | Moderate |
-| 7 | ASM/ADM capture | The read stream and the live-record matrix, the same work `microphones.md` needs for the handset microphone | Large; shared with the microphones plan |
-| 8 | Input service and indicator | The capture lease and `Microphone on` indicator, with the headset as one named input | Small, once the parent task's handset capture exists |
+| 1 | ~~BR/EDR link, SDP, RFCOMM~~ | Built in `bt-host` and tested against a scripted headset | done |
+| 2 | Pairing and a bond file | The link takes a link key from its configuration and refuses to pair. A first pairing needs SSP (`Write_Simple_Pairing_Mode`, `IO_Capability_Request_Reply`, the numeric comparison), a bond file in fsd's private Bluetooth store, and the user to confirm on the headset | Moderate; not needed while the key comes from stock Android |
+| 3 | The headset's key | Read once, read-only, from the phone's stock `bt_config.conf` as root: the user's own device's classic link key, into `~/.config/dross/oneplus-6/` | Small; a stage-B step |
+| 4 | SLIMbus driver | Controller 2's windows, the `btfmslim_slave` codec's channels, the ADSP's `bt_sco_rx`; the earpiece plan owns the same bus for the WCD934x | Large; shared |
+| 5 | AFE SLIMbus port | `SLIMBUS_7_TX` configure at 8 or 16 kHz, start and stop, with the parameter layouts from the techpack's `q6afe.h` | Moderate |
+| 6 | ASM/ADM capture | The read stream and the live-record matrix, the same work `microphones.md` needs for the handset microphone | Large; shared |
+| 7 | The input service | The capture lease and `Microphone on` indicator, with the headset as one named input | Small, once the parent task's handset capture exists |
 
-A live test therefore needs 1-4 for Bluetooth and 5-7 for audio. Nothing about the host code
-above has to change for them: `Ag` takes bytes from whatever RFCOMM server exists, and
-`route::plan` names the AFE port that the AFE work must configure.
+Steps 1-3 are this work's; 4-7 are the microphones plan's. Nothing in the host code changes for
+them: the `Backend` trait is where the DSP capture plugs in, and `route::plan` names the port.
 
 ## 10. Work plan
 
@@ -250,20 +278,25 @@ captured.
 
 ### Stage A: host code and the route design. Done. 0 boots.
 
-`driver/hfp` and `bt-host`'s `sco`, with the tests in section 6.4, and this plan's route evidence
-read from the stock configuration. It touches no radio and no microphone.
+`driver/hfp`, `bt-host`'s `sco`, `sdp`, `rfcomm` and `classic`, and `bt-owner`'s headset session,
+with the tests in 6.6, plus this plan's route evidence read from the stock configuration. No radio
+and no microphone.
 
-Exit: `cargo test` green in both crates, and the fail-closed table of section 6.3 complete.
+Exit: `cargo test` green in the three crates, and the fail-closed table of 6.5 complete.
 
-### Stage B: the classic link. Gated: the user's own headset only. 1 attended boot.
+### Stage B: the classic link and the AT channel on the phone. Gated: the user's own headset only.
+### 1 attended boot. Built, not run.
 
-BR/EDR connect and accept, the bond, an SDP server answering for the Audio Gateway record, an
-RFCOMM server on PSM 3 whose bytes go to `hfp::ag::Ag`. Nothing opens audio: the service-level
-connection settles at `Ready`, and the console prints the headset's features and codec list — the
-first real evidence about AirPods Pro 3, since HFP's own exchange is what reports them.
+`btcheck` stage 6 (section 6.3): page, the supplied link key, authentication, SDP, RFCOMM, the
+service-level connection, the headset's features and codec list printed, one microphone request
+refused, chip shut down. The flags are in the program's documentation; the address and key are the
+user's, from `~/.config/dross/oneplus-6/` and the boot image.
 
-Exit: the console prints both ends' feature masks and the headset's codec list; the AG's state is
-`Ready` and `audio()` is `None`.
+What this boot settles: whether the phone can page and authenticate the headset at all, which
+service channel it opens, whether it runs HFP codec negotiation, which codecs it offers, its HFP
+version, and whether it ever sends `AT+BVRA` by itself. None of that has been seen yet.
+
+Exit: `stage 6 PASS`, with the feature and codec lines on camera.
 
 ### Stage C: the capture path without a headset call. Gated. 1 boot.
 
@@ -334,9 +367,14 @@ numbers; no audio leaves the phone.
 - 3GPP TS 27.007: §4-§5 (AT command syntax, result codes), §8 (`+CIND`, `+CMER`).
 - Bluetooth Core Specification, Vol 4 Part E: §5.4.1 (command packets), §7.1.26, §7.1.27
   (synchronous connection setup and accept), §7.3.26 (voice setting), §7.7.32, §7.7.33.
-- Linux `include/net/bluetooth/hci.h` (`setup_sync_conn_cp`, `accept_sync_conn_req_cp`,
-  `evt_sync_conn_complete`, `evt_sync_conn_changed`) for the field layouts, and BlueZ
-  `lib/bluetooth/bluetooth.h` for `BT_VOICE_CVSD_16BIT` / `BT_VOICE_TRANSPARENT_16BIT`.
+- Linux `include/net/bluetooth/hci.h` (`hci_cp_create_conn`, `hci_cp_accept_conn_req`,
+  `hci_ev_conn_complete`, `hci_ev_auth_complete`, `hci_ev_link_key_req`, `setup_sync_conn_cp`,
+  `evt_sync_conn_complete`, `evt_sync_conn_changed`), `include/net/bluetooth/l2cap.h` (signalling
+  codes, results and configuration options), `include/net/bluetooth/rfcomm.h` and
+  `net/bluetooth/rfcomm/core.c` (frame types, the FCS table, the PN/MSC/credit rules), for the
+  field layouts and the bit-level behaviour; BlueZ `lib/bluetooth/bluetooth.h` for
+  `BT_VOICE_CVSD_16BIT` / `BT_VOICE_TRANSPARENT_16BIT` and `lib/bluetooth/sdp.h` for the SDP
+  identifiers and the Audio Gateway service class (`0x111F`).
 - This phone's stock configuration, kept in `results/oneplus-6/port-20261111/`:
   `wifi/rfsa-inputs/stock-input.dtb` (`slim@17240000`, `wcn3990`, `btfmslim_slave`,
   `bt_sco_rx`/`bt_sco_tx`) and

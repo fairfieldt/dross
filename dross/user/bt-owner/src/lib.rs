@@ -860,6 +860,7 @@ impl Accept<'_> {
     }
 }
 
+pub mod headset;
 pub mod radio;
 
 #[cfg(test)]

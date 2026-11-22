@@ -72,6 +72,27 @@
 //!
 //! (`btclient` is `bluetooth-control-check` packed under a shorter name.)
 //!
+//! Stage 6 is the headset control path (plan `bluetooth-headset-mic.md`, stage B): the same power,
+//! attach and start-up, then one headset, the user's own, from the phone's configuration. It pages
+//! it, proves its link key (no pairing: a device whose key is not given cannot get in), answers its
+//! SDP lookup for the Audio Gateway record, opens its RFCOMM channel and runs the Audio Gateway's
+//! service-level connection. It prints the headset's `AT+BRSF` features and `AT+BAC` codec list,
+//! which is what a first run is for, asks for the microphone once — which the capture backend
+//! refuses, because the audio DSP's `SLIMBUS_7_TX` path is not built — and shuts the chip down.
+//! Nothing is paired, no microphone is opened and no call is made.
+//!
+//! ```text
+//! check-timeout 20000
+//! native-check btcheck 0 @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %btcheck-stage=6 %bt-patch-bytes=217676 %bt-nvm-bytes=4619 %headset-bdaddr=C12233445566 %headset-link-key=0123456789ABCDEF0123456789ABCDEF
+//! sleep 1000
+//! reboot
+//! ```
+//!
+//! The address and key are the user's, from `~/.config/dross/oneplus-6/` and the boot image, never
+//! the tree. The key is the headset's classic link key from the phone's stock Android
+//! `bt_config.conf` (read-only, the user's own device). `stage 6 PASS` means the link was
+//! authenticated and the AT channel opened; it says nothing about audio, which no run has.
+//!
 //! The long-lived owner for a session is btd (`user/phone-btd`); this checker uses its UART port
 //! (`user/phone-btd/src/phone.rs`).
 //!
@@ -112,7 +133,7 @@ const REPLY_MS: u64 = 1000;
 fn main(handle: Handle) -> i32 {
     let code = match Bootstrap::read(handle) {
         Ok(boot) => match boot.value_u64("btcheck-stage") {
-            Some(n @ 3..=5) => stage(&boot, n),
+            Some(n @ 3..=6) => stage(&boot, n),
             Some(n) => {
                 println!("stage {n} is not built");
                 1
@@ -182,6 +203,19 @@ fn stage(boot: &Bootstrap, n: u64) -> i32 {
     } else {
         None
     };
+    // Stage 6 is the headset control path: one configured device, from the phone's own
+    // configuration. Refused before the chip is touched when it is not there.
+    let headset = if n == 6 {
+        match headset_config(boot) {
+            Ok(config) => Some(config),
+            Err(e) => {
+                println!("stage {n} FAIL at headset: {e}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     let lease = match sys::platform_power_acquire(authority) {
         Ok(lease) => lease,
         Err(e) => {
@@ -205,7 +239,7 @@ fn stage(boot: &Bootstrap, n: u64) -> i32 {
             return 1;
         }
     }
-    let (ok, owner) = controller(lease, patch, &mut nvm, &mut v, n, server);
+    let (ok, owner) = controller(lease, patch, &mut nvm, &mut v, n, server, headset);
     let uart = sys::uart_counters(lease);
     match uart {
         Ok(word) => {
@@ -258,6 +292,7 @@ fn controller(
     v: &mut Verdict,
     stage: u64,
     server: Option<Server>,
+    headset: Option<bt_owner::headset::Config>,
 ) -> (bool, Option<bt_owner::Outcome>) {
     let config = Config { reply_timeout_ms: START_REPLY_MS, patch_product: 0x000a, patch_version: None };
     let mut s = Startup::new(Uart::new(lease), config);
@@ -359,7 +394,16 @@ fn controller(
     let mut link = s.into_link();
     let mut ready = false;
     let mut owner = None;
-    if started && stage >= 4 {
+    if started && stage == 6 {
+        match headset.as_ref() {
+            Some(config) => {
+                if headset_session(&mut link, *config, begin, v) {
+                    ready = true;
+                }
+            }
+            None => v.fail("headset"),
+        }
+    } else if started && stage >= 4 {
         let out = if stage == 4 {
             bt_owner::run(&mut link, entropy, &mut Owner { server: None }, begin * 1000)
         } else {
@@ -459,6 +503,144 @@ impl Env<Uart> for Owner {
             None => 0,
         }
     }
+}
+
+/// The headset's address and link key, from the phone's own configuration: `%headset-bdaddr`, the
+/// 12 hex digits of the address as it is written (most significant first), and
+/// `%headset-link-key`, its 32. Both are the user's; they live in `~/.config/dross/` and in the
+/// boot image, never in the tree.
+fn headset_config(boot: &Bootstrap) -> Result<bt_owner::headset::Config, &'static str> {
+    let address = boot.value("headset-bdaddr").ok_or("no %headset-bdaddr")?;
+    let key = boot.value("headset-link-key").ok_or("no %headset-link-key")?;
+    let mut peer = [0u8; 6];
+    hex(address, &mut peer).ok_or("the address is not 12 hex digits")?;
+    // The controller carries an address least significant byte first; the digits are written the
+    // other way round.
+    peer.reverse();
+    let mut link_key = [0u8; 16];
+    hex(key, &mut link_key).ok_or("the link key is not 32 hex digits")?;
+    Ok(bt_owner::headset::Config { peer, link_key, session_ms: 20_000 })
+}
+
+/// Reads hex digits into `out`, optionally with colons between bytes. Nothing but hex is accepted:
+/// a typo is a refused configuration, not a wrong address.
+fn hex(text: &str, out: &mut [u8]) -> Option<()> {
+    let digits: Vec<u8> = text.bytes().filter(|b| *b != b':').collect();
+    if digits.len() != out.len() * 2 {
+        return None;
+    }
+    for (i, pair) in digits.chunks(2).enumerate() {
+        let value = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        };
+        out[i] = (value(pair[0])? << 4) | value(pair[1])?;
+    }
+    Some(())
+}
+
+/// Stage 6: the headset control path. Page the one configured device, prove its key, answer its
+/// SDP lookup, open its AT channel and run the Audio Gateway; ask for the microphone once, which
+/// today's capture backend refuses because the audio DSP's SLIMBUS_7_TX path is not built. It
+/// prints the headset's own features and codec list, which is what a first run is for. Never
+/// captures: the refusal is the honest end.
+fn headset_session(link: &mut Link<Uart>, config: bt_owner::headset::Config, begin: u64, v: &mut Verdict) -> bool {
+    let mut session = match bt_owner::headset::Session::new(config) {
+        Ok(session) => session,
+        Err(e) => {
+            println!("headset session refused: {e}");
+            v.fail("headset");
+            return false;
+        }
+    };
+    session.start(now_ms());
+    let end = begin + config.session_ms as u64;
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    let mut announced = false;
+    let mut asked = false;
+    let mut finish_after = None;
+    let mut ok = false;
+    loop {
+        for line in session.lines() {
+            println!("{line}");
+        }
+        for packet in pending.drain(..).chain(session.out()).collect::<Vec<_>>() {
+            let Some(kind) = PacketType::from_byte(packet[0]) else {
+                v.fail("headset packet");
+                break;
+            };
+            match link.send_packet(kind, &packet[1..]) {
+                Ok(()) => {}
+                Err(LinkError::QueueFull) => pending.push(packet),
+                Err(e) => {
+                    println!("headset send failed {e:?}");
+                    link.port().print_refusal();
+                    v.fail("headset link");
+                    break;
+                }
+            }
+        }
+        match link.poll() {
+            Ok(Some(packet)) => {
+                session.packet(packet.kind.byte(), &packet.bytes, now_ms());
+                continue;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                println!("headset receive failed {e:?}");
+                link.port().print_refusal();
+                v.fail("headset link");
+                break;
+            }
+        }
+        session.tick(now_ms());
+        if session.channel_open() && !announced {
+            println!(
+                "headset features {:04x}, codecs offered {}, codec negotiation {}",
+                session.features(),
+                bt_owner::headset::codec_list(session.offered_codecs()),
+                if session.codecs_negotiated() { "on" } else { "off (CVSD is HFP's mandatory codec)" }
+            );
+            announced = true;
+        }
+        if session.channel_open() && !asked {
+            let asked_at = session.ask(now_ms());
+            asked = true;
+            if asked_at.is_none() {
+                println!("the microphone could not be asked for");
+                v.fail("microphone request");
+            }
+            finish_after = Some(now_ms() + 300);
+        }
+        if session.ended() {
+            if session.ready() && session.channel_open() {
+                ok = true;
+            } else {
+                v.fail(session.verdict().unwrap_or("headset"));
+            }
+            break;
+        }
+        if finish_after.is_some_and(|at| now_ms() >= at) {
+            // The refusal is printed by the lines above; the control path did what it could.
+            ok = session.ready() && session.channel_open() && session.verdict().is_none();
+            if !ok {
+                v.fail(session.verdict().unwrap_or("headset"));
+            }
+            break;
+        }
+        if now_ms() > end {
+            println!("headset session over its {ms} ms bound", ms = config.session_ms);
+            v.fail("headset time");
+            break;
+        }
+        sys::yield_now();
+    }
+    for line in session.lines() {
+        println!("{line}");
+    }
+    ok
 }
 
 /// driver/bt-host start-up over the link: HCI_Reset, Read_Local_Version,

@@ -16,7 +16,7 @@ source.
 |---|---|---|---|---|
 | [usb-device.md](usb-device.md) | USB device mode, network link, SSH | Long-session watchdog rule (#2035) from its stage 7 | A shell and a second output channel | about 23 |
 | [cellular-modem-sim.md](cellular-modem-sim.md) | Modem state, SIM, registration, data, SMS | User QRTR ports (#2035); a SIM (none is fitted) | Modem operating-mode facts; IPA data path | about 28 |
-| [bluetooth.md](bluetooth.md) | WCN3990 Bluetooth, LE scan and one GATT read | Nothing unbuilt | GENI UART | about 32 |
+| [bluetooth.md](bluetooth.md) | WCN3990 Bluetooth, LE scan and one GATT read | Nothing unbuilt | GENI UART; the classic link and RFCOMM for the headset plan | about 32 |
 | [battery-charging.md](battery-charging.md) | Fuel gauge, charger status, `powerd` feed | SPMI read (buttons plan) from its stage 3; long sessions for the soak | GENI I2C bus service | 13 short, 3 long |
 | [cpu-speed-thermal.md](cpu-speed-thermal.md) | CPU frequency, temperature sensors, thermal guard | Long-session rule from its stage 3; SPMI read for the last stage | Frequency and temperature snapshot; thermal guard | about 25 |
 | [sleep.md](sleep.md) | CPU idle, screen blank, system suspend | Buttons plan (power key), battery plan (current reading) for later stages; a display driver that no plan owns | CPU idle states; wake table | 10 to 12 for the first task |
@@ -27,7 +27,7 @@ source.
 | [nfc.md](nfc.md) | NFC tag read | I2C bus service (battery plan); TLMM path (buttons plan) | Nothing | about 12 |
 | [audio-earpiece-headphones.md](audio-earpiece-headphones.md) | Earpiece, headphone jack, plug detect | Speaker playback path (#2020); QRTR on the ADSP edge | SLIMbus; WCD934x codec | 21 to 28 |
 | [microphones.md](microphones.md) | Built-in and headset microphones | Earpiece and headphones plan; the user's OK before every stage after the first | Nothing | up to 18 |
-| [bluetooth-headset-mic.md](bluetooth-headset-mic.md) | A paired Bluetooth headset's microphone (HFP) | BR/EDR link, SDP and RFCOMM (its section 9); the ADSP capture path from microphones.md | The Audio Gateway and this phone's `bt-sco` route | 5 attended, in its section 10 |
+| [bluetooth-headset-mic.md](bluetooth-headset-mic.md) | A paired Bluetooth headset's microphone (HFP) | The ADSP capture path from microphones.md (its section 9) | The Audio Gateway, the classic link, and this phone's `bt-sco` route | 5 attended, 1 of them built |
 
 ## What can start now
 

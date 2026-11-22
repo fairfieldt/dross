@@ -433,7 +433,6 @@ pub fn request(id: u8, transaction: u16, body: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
 
     fn search(receiver: &[u16]) -> Vec<u8> {
         let pattern = sequence(&receiver.iter().map(|u| uuid16(*u)).collect::<Vec<_>>());

@@ -201,6 +201,16 @@ impl<B: Backend> Headset<B> {
         self.ag.codecs_negotiated()
     }
 
+    /// What the headset said its features are (`AT+BRSF`), 0 before it says.
+    pub fn hf_features(&self) -> u16 {
+        self.ag.hf_features()
+    }
+
+    /// The codecs the headset offered (`AT+BAC`): empty when it negotiated none.
+    pub fn offered_codecs(&self) -> crate::features::Codecs {
+        self.ag.offered_codecs()
+    }
+
     /// Starts the page to the configured headset.
     pub fn connect(&mut self, now_ms: u64) -> Result<()> {
         if self.state != State::Idle {
