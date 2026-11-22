@@ -213,3 +213,5 @@ mod tests {
         assert!(connections(&[256], true).is_none());
     }
 }
+
+pub mod wake_guard;

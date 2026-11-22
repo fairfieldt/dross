@@ -1,5 +1,8 @@
 //! Replay fixtures only. No live capture, assistant dispatch or wake capability.
-use audiod::wake::{Event, Policy, Role};
+use audiod::{
+    wake::{Event, Role},
+    wake_guard::{Owner, Platform},
+};
 use std::{
     fs::File,
     io::{self, Read},
@@ -10,7 +13,47 @@ unsafe extern "C" {
     fn detect_hey_oscar(samples: *const i16, len: usize) -> i32;
 }
 
-fn replay(label: &str, p: &mut Policy, clock: Instant) -> Result<bool, String> {
+// File-only stand-in for the phone platform. The decoder runs synchronously and
+// has no mic to power or independent producer to stop. These booleans are NOT
+// a display driver, hardware readback, or a watchdog for a real recognizer.
+struct FilePort {
+    clock: Instant,
+    indicated: bool,
+    until: Option<u64>,
+    active: bool,
+}
+impl Platform for FilePort {
+    fn now(&self) -> u64 {
+        self.clock.elapsed().as_nanos() as u64
+    }
+    fn show(&mut self) -> bool {
+        self.indicated = true;
+        true
+    }
+    fn guard_until(&mut self, deadline: u64) -> bool {
+        self.until = Some(deadline);
+        true
+    }
+    fn start(&mut self) -> bool {
+        self.active = self.indicated && self.until.is_some_and(|d| self.now() < d);
+        self.active
+    }
+    fn stop(&mut self) {
+        self.active = false;
+    }
+    fn verify_off(&mut self) -> bool {
+        !self.active
+    }
+    fn force_cutoff(&mut self) {
+        self.active = false;
+    }
+    fn release(&mut self) {
+        assert!(!self.active);
+        self.until = None;
+        self.indicated = false;
+    }
+}
+fn replay(label: &str, p: &mut Owner<FilePort>, clock: Instant) -> Result<bool, String> {
     let now = || clock.elapsed().as_nanos() as u64;
     let mut b = vec![];
     let mut f = File::open(format!("{label}.pcm")).map_err(|e| e.to_string())?;
@@ -30,20 +73,18 @@ fn replay(label: &str, p: &mut Policy, clock: Instant) -> Result<bool, String> {
         .collect();
     let start = now();
     let generation = p
-        .arm(Role::Control, start, start + 1_000_000_000)
+        .arm(Role::Control, start + 2_000_000_000)
         .map_err(|e| format!("{e:?}"))?;
-    assert!(p.listening_indicator() && p.started(generation, now()));
     // SAFETY: the decoder borrows this contiguous slice for this call only.
     let decision = unsafe { detect_hey_oscar(samples.as_ptr(), samples.len()) };
     let receipt = now();
     if decision == 1 {
-        assert!(p.keyword(generation, receipt));
+        assert!(p.keyword(generation).map_err(|e| format!("{e:?}"))?);
     }
     let event = p
         .take(Role::Events, generation)
         .map_err(|e| format!("{e:?}"))?;
-    p.revoke();
-    assert!(p.stopped(generation) && !p.listening_indicator());
+    p.shutdown().map_err(|e| format!("{e:?}"))?;
     if !matches!(decision, 0 | 1) {
         return Err("decoder failure, no event".into());
     }
@@ -61,8 +102,13 @@ fn replay(label: &str, p: &mut Policy, clock: Instant) -> Result<bool, String> {
 }
 
 fn main() -> io::Result<()> {
-    let mut policy = Policy::default();
     let clock = Instant::now();
+    let mut policy = Owner::new(FilePort {
+        clock,
+        indicated: false,
+        until: None,
+        active: false,
+    });
     let mut hits = 0;
     let mut false_hits = 0;
     for (label, positive) in [
