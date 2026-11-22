@@ -175,14 +175,20 @@ impl Server {
             let at = self.desktop.tray.partition_point(|(other, _)| *other < id);
             self.desktop.tray.insert(at, (id, alloc::sync::Arc::new(icon)));
         }
-        self.damage_desktop();
+        self.tray_changed();
         Ok(())
+    }
+    /// The taskbar, or the touch shell's status bar, shows the tray as it is now.
+    fn tray_changed(&mut self) {
+        self.text_seat.shell.tray = self.desktop.tray.len() as u32;
+        self.damage_desktop();
+        self.damage_status();
     }
     /// Takes every status icon away, as when the program that draws them ends.
     pub fn clear_tray(&mut self) {
         self.desktop.tray.clear();
         self.desktop.tray_pressed.clear();
-        self.damage_desktop();
+        self.tray_changed();
     }
     /// A status icon pressed since last asked, oldest first.
     pub fn take_tray_press(&mut self) -> Option<u32> {

@@ -3,7 +3,7 @@
 //! above every app, clear of the panel's cutout.
 use super::text_input::{NAV, TextSeat};
 use super::*;
-use crate::status::{BATTERY_W, Battery, Cutout, StatusLayout, StatusSource, WIFI_BARS, Wifi};
+use crate::status::{Cutout, StatusLayout, StatusSource};
 
 /// The most programs Home lists.
 pub const MAX_HOME_APPS: usize = 64;
@@ -54,17 +54,17 @@ pub(super) struct Shell {
     pub page: usize,
     /// A program Home asked for, which the launcher hasn't heard of yet.
     pub open: Option<String>,
-    pub wifi: Option<Wifi>,
-    pub battery: Option<Battery>,
     pub cutout: Cutout,
     pub twelve_hour: bool,
+    /// How many icons the status tray has (the server's `desktop.tray`).
+    pub tray: u32,
     pub pressed: Option<Target>,
     /// A press that began on the status bar, which nothing hears the rest of.
     pub bar_down: bool,
 }
 impl Shell {
     pub fn status(&self, width: u32) -> StatusLayout {
-        StatusLayout::new(width, self.cutout, crate::canvas::char_w() as u32, self.twelve_hour, self.wifi.is_some(), self.battery.map(|b| b.percent))
+        StatusLayout::new(width, self.cutout, crate::canvas::char_w() as u32, self.twelve_hour, self.tray)
     }
 }
 
@@ -426,7 +426,7 @@ pub fn label_lines(name: &str, columns: usize) -> [String; 2] {
 }
 
 fn roots(windows: &[Window]) -> impl Iterator<Item = &Window> {
-    windows.iter().rev().filter(|w| !w.popup && w.parent.is_none())
+    windows.iter().rev().filter(|w| !w.popup && !w.tray && w.parent.is_none())
 }
 
 impl Server {
@@ -443,21 +443,13 @@ impl Server {
     pub fn take_home_open(&mut self) -> Option<String> {
         self.text_seat.shell.open.take()
     }
-    pub fn set_status(&mut self, wifi: Option<Wifi>, battery: Option<Battery>) {
-        let shell = &mut self.text_seat.shell;
-        if (shell.wifi, shell.battery) != (wifi, battery) {
-            (shell.wifi, shell.battery) = (wifi, battery);
-            self.damage_status();
-        }
-    }
-    /// Asks a platform's source for everything the status bar shows.
+    /// Asks a platform's source for the status bar's time.
     pub fn poll_status(&mut self, source: &mut impl StatusSource) {
         let before = self.desktop.minute;
         self.set_wall_time(source.wall_time());
         if before != self.desktop.minute {
             self.damage_status();
         }
-        self.set_status(source.wifi(), source.battery());
     }
     /// The panel's cutout. Apps are laid out again below a bar that clears it.
     pub fn set_cutout(&mut self, cutout: Cutout) -> Vec<Delivery> {
@@ -478,7 +470,7 @@ impl Server {
     pub fn home_layout(&self) -> HomeLayout {
         HomeLayout::new(self.screen.bounds(), self.status_height(), self.text_seat.shell.apps.len())
     }
-    fn damage_status(&mut self) {
+    pub(super) fn damage_status(&mut self) {
         if self.text_seat.mobile {
             self.add_damage(self.status_layout().bar);
         }
@@ -487,8 +479,9 @@ impl Server {
         let shell = &self.text_seat.shell;
         self.home_layout().hit(x, y, shell.running, shell.page, shell.apps.len(), roots(&self.windows).count())
     }
-    /// A press on the status bar goes nowhere, to its end.
-    pub(super) fn status_pointer(&mut self, y: i32, down: bool) -> bool {
+    /// A press on the status bar goes to no window, to its end. On a tray icon, or on the clock when something listens
+    /// for that, it is the tray's (`take_tray_press`), as on the desktop's taskbar.
+    pub(super) fn status_pointer(&mut self, x: i32, y: i32, down: bool) -> bool {
         if !self.text_seat.mobile {
             return false;
         }
@@ -496,6 +489,21 @@ impl Server {
         let shell = &self.text_seat.shell;
         if !(shell.bar_down || begins) {
             return false;
+        }
+        if begins {
+            let layout = self.status_layout();
+            let near = |r: Rect| Rect::new(r.x - 3, 0, r.w + 6, layout.bar.h).contains(x, y);
+            let pressed = (0..self.desktop.tray.len())
+                .find(|&i| layout.tray_icon(i).is_some_and(near))
+                .map(|i| self.desktop.tray[i].0)
+                .or_else(|| (self.desktop.clock_pressable && near(layout.time)).then_some(super::desktop::CLOCK_PRESS));
+            // A program that's behind misses presses rather than acting on a pile of old ones.
+            if let Some(id) = pressed
+                && self.desktop.tray_pressed.len() < super::desktop::MAX_TRAY_ICONS
+            {
+                self.desktop.tray_pressed.push(id);
+                self.desktop.tray_anchor = x;
+            }
         }
         self.text_seat.shell.bar_down = down;
         true
@@ -610,49 +618,16 @@ pub(super) fn paint_home(seat: &TextSeat, windows: &[Window], c: &mut impl Paint
     }
 }
 
-pub(super) fn paint_status(seat: &TextSeat, minute: Option<u64>, c: &mut impl Painter) {
+pub(super) fn paint_status(seat: &TextSeat, tray: &[(u32, alloc::sync::Arc<crate::canvas::Canvas>)], minute: Option<u64>, c: &mut impl Painter) {
     let shell = &seat.shell;
     let layout = shell.status(c.bounds().w);
     bevel(c, layout.bar, Theme::PANEL, false);
+    for (index, (_, icon)) in tray.iter().enumerate() {
+        if let Some(r) = layout.tray_icon(index) {
+            c.blit(icon, r.x, r.y);
+        }
+    }
     bevel(c, layout.time, Theme::FACE, true);
     let time = crate::status::clock_text(minute, shell.twelve_hour);
     c.text(layout.time.x + 7, layout.time.y + 3, &time, Theme::INK, layout.time);
-    if let (Some(r), Some(wifi)) = (layout.wifi, shell.wifi) {
-        // Four steps, the tallest last. The ones the signal reaches are solid.
-        let bars = match wifi {
-            Wifi::Off => 0,
-            Wifi::Connected(bars) => bars.min(WIFI_BARS),
-        };
-        for bar in 0..WIFI_BARS as u32 {
-            let height = 5 + bar * 3;
-            let step = Rect::new(r.x + (bar * 5) as i32, r.y + (r.h - height) as i32, 4, height);
-            if bar < bars as u32 {
-                c.fill(step, Theme::INK);
-            } else {
-                bevel(c, step, Theme::PANEL, true);
-            }
-        }
-        if wifi == Wifi::Off {
-            // Struck through.
-            for i in 0..r.w as i32 {
-                c.fill(Rect::new(r.x + i, r.y + r.h as i32 - 1 - i * (r.h as i32 - 1) / (r.w as i32 - 1), 1, 2), Theme::INK);
-            }
-        }
-    }
-    if let (Some((r, text)), Some(battery)) = (layout.battery, shell.battery) {
-        let body = Rect::new(r.x, r.y, BATTERY_W - 3, r.h);
-        c.fill(body, Theme::INK);
-        c.fill(Rect::new(body.x + 1, body.y + 1, body.w - 2, body.h - 2), Theme::PAPER);
-        c.fill(Rect::new(body.x + body.w as i32, body.y + 3, 3, body.h - 6), Theme::INK);
-        let inside = body.w - 4;
-        let level = (inside * battery.percent.min(100) as u32).div_ceil(100);
-        c.fill(Rect::new(body.x + 2, body.y + 2, level, body.h - 4), if battery.percent <= 15 { 0xb0483a } else { Theme::TITLE });
-        if battery.charging {
-            // A bolt across the cell.
-            for (dx, dy, w) in [(11, 2, 2), (10, 3, 2), (9, 4, 2), (8, 5, 6), (11, 6, 2), (10, 7, 2), (9, 8, 2), (8, 9, 2)] {
-                c.fill(Rect::new(body.x + dx, body.y + dy, w, 1), Theme::TAB);
-            }
-        }
-        c.text(text.x, text.y, &alloc::format!("{}%", battery.percent), Theme::INK, text);
-    }
 }

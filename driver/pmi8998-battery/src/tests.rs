@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use crate::decode::*;
 use crate::regs::*;
-use crate::status::{Battery, PERIOD_MS, Poller};
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::string::ToString;
@@ -317,33 +316,4 @@ fn the_oneplus_6_boot_decodes_as_it_printed() {
     assert_eq!((c.phase(), c.state(), c.fcc_ma(), c.status[4]), (Phase::Taper, State::Charging, 0, 0));
     // The watchdog timer is off; WDOG_STATUS bit 0 is set.
     assert_eq!((c.watchdog_enabled(), c.wdog_status), (false, 0x01));
-    // The status bar does not call that charging.
-    assert_eq!(Battery::from_summary(&s), Some(Battery { percent: 100, charging: false }));
-}
-
-#[test]
-fn the_shell_poller_caches_and_refuses_doubtful_samples() {
-    let mut poller = Poller::new(Fake { regs: plugged(), log: Vec::new(), fail_at: None });
-    assert_eq!(poller.answer(1_000), Some(Battery { percent: 82, charging: true }));
-    // Within the period: the cached answer, no reads.
-    assert_eq!(poller.answer(1_000 + PERIOD_MS - 1), Some(Battery { percent: 82, charging: true }));
-    let mut failing = Poller::new(Fake { regs: plugged(), log: Vec::new(), fail_at: Some(0x4009) });
-    assert_eq!(failing.answer(0), None);
-    let mut doubtful = plugged();
-    doubtful.insert(0x400a, 0x00);
-    assert_eq!(Poller::new(Fake { regs: doubtful, log: Vec::new(), fail_at: None }).answer(0), None);
-    // Plugged in but full is not charging.
-    assert_eq!(Battery::from_summary(&with(&[(0x1006, 0x05)])), Some(Battery { percent: 82, charging: false }));
-    // Unplugged.
-    assert_eq!(Battery::from_summary(&with(&[(0x160b, 0x00), (0x1310, 0x00)])), Some(Battery { percent: 82, charging: false }));
-}
-
-#[test]
-fn the_poller_samples_again_after_a_period() {
-    let mut poller = Poller::new(Fake { regs: plugged(), log: Vec::new(), fail_at: None });
-    poller.answer(0);
-    poller.answer(PERIOD_MS - 1);
-    assert_eq!(poller.reader().log.len(), READS.len());
-    poller.answer(PERIOD_MS);
-    assert_eq!(poller.reader().log.len(), 2 * READS.len());
 }

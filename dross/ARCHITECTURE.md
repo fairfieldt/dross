@@ -459,8 +459,8 @@ User-space reorganisation on the phones:
   - `modemd` serves location and later CELL;
   - `boot-slots` marks the slot good.
 - **dwc3d** stops installing the UFS domain itself and stops running ufsd's checks (`user/dwc3d/src/native.rs:4-10`).
-- **Every phone driver becomes a `service` line.** oscar-phone-status's battery reading moves into powerd's PMI8998
-  adapter (`desktop/touch-seat/src/status.rs:1`).
+- **Every phone driver becomes a `service` line.** The shared tray reads the phone's battery from powerd's read-only
+  PMI8998 adapter (`user/powerd/src/qcom.rs`).
 - **GPU.** Ship the GPU as a platform `[gpu]` group, as `hallow.toml:11-17` does. `phone.toml` has none today, and the
   shell image says "No GPU" (`phone/shell_image.py:294-295`).
 
