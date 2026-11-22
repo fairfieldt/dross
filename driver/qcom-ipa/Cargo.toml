@@ -1,0 +1,19 @@
+[package]
+name = "qcom-ipa"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Pure bounded SDM845 IPA v3.5.1 packet datapath: GSI rings, immediate commands, endpoint configuration, QMAP framing and a bounded raw-IP link"
+
+# A leaf of the driver/ tree, like qcom-loc and qcom-mss: its own workspace so
+# the dross desktop workspace never builds it, and host tests need no hardware.
+[workspace]
+
+[features]
+# The fake register windows, for host tests and for a service that wants to
+# exercise its state machine without a device.
+fake = []
+
+[dependencies]
+# The one OIPL v1 codec, shared with the network service (dross/unix/ip-link).
+oscar-ip-link = { path = "../../dross/unix/ip-link" }

@@ -1,0 +1,121 @@
+[
+  {
+    "path": "drivers/net/ipa/reg/ipa_reg-v3.5.1.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/reg/ipa_reg-v3.5.1.c",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 13905,
+    "sha256": "451c8cc1b682f47ef23276ccea2547d644b32034e3e7d73e3a67937ba02ff889"
+  },
+  {
+    "path": "drivers/net/ipa/reg/gsi_reg-v3.5.1.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/reg/gsi_reg-v3.5.1.c",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 9788,
+    "sha256": "02add6466cf8ffe1e6fa3929f7c79ecef2cd13b1e1bba8da1d1da041d64f1708"
+  },
+  {
+    "path": "drivers/net/ipa/data/ipa_data-v3.5.1.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/data/ipa_data-v3.5.1.c",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 9888,
+    "sha256": "f9312f2650380cd624d8adf3c83cffdd25b8f8a9772b81909eaeb96e172d73b8"
+  },
+  {
+    "path": "drivers/net/ipa/ipa_cmd.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/ipa_cmd.h",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 5483,
+    "sha256": "bc18f7e84e1b9425b2d9ddc013e0d4692da126ab7b43d09682a3c2f85761919e"
+  },
+  {
+    "path": "drivers/net/ipa/ipa_reg.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/ipa_reg.h",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 19653,
+    "sha256": "1f9c76df72fc694b1bdd5f1486fcdc65363aa1a284f8e507f970ae3058451845"
+  },
+  {
+    "path": "drivers/net/ipa/ipa_version.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/ipa_version.h",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 1703,
+    "sha256": "f115bcfd124953c24b2b1a7c9c47c3413b4ba3a81bf4d0ab726f6e2fd2987728"
+  },
+  {
+    "path": "drivers/net/ipa/ipa_main.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/ipa_main.c",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 28762,
+    "sha256": "6d61e02d79d3caaf2dda9eaa437121c0b71dcceb00efebf775f1b3735e334ebf"
+  },
+  {
+    "path": "drivers/net/ipa/ipa_endpoint.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/ipa_endpoint.h",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 6932,
+    "sha256": "69796a596939bd04be3c1a44447061e0d3d0725789ecbcb74169e4d2b60b7e71"
+  },
+  {
+    "path": "drivers/net/ipa/ipa_endpoint.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/ipa_endpoint.c",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 63883,
+    "sha256": "d52ed01e82e6eb169a6f6e6748caf54c7f186461062bfcd872ac7025c676515f"
+  },
+  {
+    "path": "drivers/net/ipa/ipa_mem.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/ipa_mem.h",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 4125,
+    "sha256": "bd84821bd4687a736ed4e819f735bea1c66c800ff812b608435d900619a3c020"
+  },
+  {
+    "path": "drivers/net/ipa/ipa_mem.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/ipa_mem.c",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 17885,
+    "sha256": "ac5ed47330c4c3466095d37d6d923f42af2164c4b09b249e8bb3b19eb9312838"
+  },
+  {
+    "path": "drivers/net/ipa/gsi.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/gsi.c",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 69357,
+    "sha256": "de40078d1545ab2010ac8ea9cd2ba5bfc5b5bd3ce11e6b11c282788d4c4f2b00"
+  },
+  {
+    "path": "drivers/net/ipa/gsi.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/gsi.h",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 8833,
+    "sha256": "5941275a01cba7f3918514cc5ab75d3cb9297fd20ca82a33f8db49314f94fdb8"
+  },
+  {
+    "path": "drivers/net/ipa/gsi_private.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/gsi_private.h",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 4095,
+    "sha256": "193936b70178dc0cd54448be6dd6e9abd8b9bf4e708b4538d6395a00082e8485"
+  },
+  {
+    "path": "drivers/net/ipa/gsi_reg.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/net/ipa/gsi_reg.h",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 9927,
+    "sha256": "2e51a2fbfbac356d38a4f9ad983f2a6a8d661c567a737c8e44536c8b3927dd47"
+  },
+  {
+    "path": "include/linux/if_rmnet.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/include/linux/if_rmnet.h",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 2111,
+    "sha256": "9f58b8aa883ac060e0448e25514b6e2d75c8b2c2cdd856f7aafd4b2494745d60"
+  },
+  {
+    "path": "arch/arm64/boot/dts/qcom/sdm845.dtsi",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/arch/arm64/boot/dts/qcom/sdm845.dtsi",
+    "license": "GPL-2.0-only (Linux v6.12)",
+    "bytes": 151194,
+    "sha256": "e7af1c639d7548cb03a728aa85367a68c4964f18ef1d9ad39f91c5090dac8457"
+  }
+]
