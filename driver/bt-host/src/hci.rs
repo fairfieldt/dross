@@ -18,6 +18,10 @@ pub enum PacketType {
     Event = 0x04,
 }
 
+/// A command packet's header: opcode (2 bytes) and parameter length, before the parameters
+/// (§5.4.1).
+pub const COMMAND_HEADER: usize = 4;
+
 /// Opcode from group and command field (§5.4.1: OCF in bits 9:0, OGF in bits 15:10).
 pub const fn opcode(ogf: u8, ocf: u16) -> u16 {
     ((ogf as u16) << 10) | (ocf & 0x03FF)
