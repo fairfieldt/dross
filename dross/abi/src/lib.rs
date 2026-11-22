@@ -169,9 +169,10 @@ pub mod sys {
     /// (IPA DMA domain handle MAP, 0, 0, 0, 0, 0) -> IMEM address | SMEM address << 32.
     /// Once per boot, by the holder of the IPA power lease, in the IPA's own SMMU domain: map the two regions the
     /// v3.5.1 memory contract needs identity (device address = physical address), as Linux `ipa_mem_init` does.
-    /// IMEM is 0x146bd000+0x2000 and is always mapped; SMEM item 497 (8 KiB, the modem's) is mapped when it
-    /// exists this boot, and the high half is 0 when it does not. Both views are noncached and stay mapped for the
-    /// boot; no physical address, size or register operand is passed in and nothing is mapped outside these two.
+    /// IMEM is 0x146bd000+0x2000; SMEM item 497 (8 KiB, the modem's, uncached and page aligned) is found or
+    /// allocated under the SMEM hardware lock, then both are mapped. Anything that is not both regions fails the
+    /// call and the boot stays unmapped (no IMEM-only path). Both views are noncached and stay mapped for the
+    /// boot; no physical address, size or register operand is passed in and nothing else is mapped.
     pub const IPA_MEMORY: u64 = 165;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;

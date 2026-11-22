@@ -95,6 +95,15 @@ impl Ledger {
             state: State::Declared,
         })
     }
+    /// One exact BCM word that carries no bandwidth encoding: a clock's enable word. clk-rpmh's `DEFINE_CLK_RPMH_BCM`
+    /// resources are BCM-typed with the active-only flag, not a unit/width pair, so they are admitted as a fixed
+    /// value with no VCD arithmetic, and no second profile may move them.
+    pub fn register_bcm_word(&mut self, address: u32, retained: u32) -> Result<()> {
+        if address >> 16 & 7 != 5 || address & 3 != 0 {
+            return Err(Error::BadCommand);
+        }
+        self.insert(Entry { address, retained, vcd: None, state: State::Declared })
+    }
     pub fn register_bcm(&mut self, resource: Resource<'_>, encoding: BcmEncoding) -> Result<()> {
         let aux = resource.bcm_aux()?;
         let retained = match encoding {

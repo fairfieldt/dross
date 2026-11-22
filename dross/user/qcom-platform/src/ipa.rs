@@ -25,7 +25,7 @@
 //! Active-only votes; no off-vote, no rate change and no rollback is ever sent.
 use crate::{
     Error, Registers, Result,
-    cmd_db::{BCM, Database, VRM},
+    cmd_db::{BCM, Database},
     ledger::{BcmEncoding, Ledger},
     rpmh::{Command, Rsc},
 };
@@ -78,8 +78,10 @@ impl IpaPower {
             }
             buses[index] = command;
         }
-        // The IPA core clock: the one resource this profile enables rather than preserves.
-        let clock = db.find(CLOCK)?.require(VRM)?;
+        // The IPA core clock: the one resource this profile enables rather than preserves. On the phone's own
+        // command DB the `IP0` resource reports itself as a BCM (the kind clk-rpmh's `DEFINE_CLK_RPMH_BCM` votes
+        // through); the WCN3990 reference clock rfclka2 is the VRM-typed one.
+        let clock = db.find(CLOCK)?.require(BCM)?;
         if clock.address & 3 != 0 || buses.iter().any(|bus| bus.address == clock.address) {
             return Err(Error::MalformedDb);
         }
@@ -96,8 +98,8 @@ impl IpaPower {
             let encoding = if name == ACV { BcmEncoding::EnableMask(8) } else { BcmEncoding::Scalar };
             ledger.register_bcm(db.find(name)?, encoding)?;
         }
-        // The clock is an ordinary VRM word: voltage-level 1 at its enable offset.
-        ledger.register_fixed(self.clock)?;
+        // The clock is one exact BCM word: value 1 at its enable offset, and no bandwidth encoding behind it.
+        ledger.register_bcm_word(self.clock.address, self.clock.data)?;
         Ok(())
     }
 
@@ -196,7 +198,7 @@ mod tests {
         assert!(bus.writes.is_empty());
         assert_eq!(plan.state(), State::Uncertain);
         let mut ledger = Ledger::new();
-        ledger.register_fixed(Command { address: db.find(CLOCK).unwrap().address + 4, data: 2 }).unwrap();
+        ledger.register_bcm_word(db.find(CLOCK).unwrap().address + 4, 2).unwrap();
         let fresh = IpaPower::prepare(&db).unwrap();
         assert_eq!(ledger.register_profile(|l| fresh.register_boot_policy(&db, l)), Err(Error::BadCommand));
     }
