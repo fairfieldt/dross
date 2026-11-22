@@ -8,7 +8,8 @@ class Probe(unittest.TestCase):
         s = shell_image.configuration('enchilada', 240000, preserve_disk=True)
         self.assertIn('%disk-preserve=1', s)
         self.assertIn('%uuid=0f5ca7d1-5c00-4d15-8000-70686f6e6521', s)
-        for word in ('%disk-fresh=', '%format=1', '%replace=', 'service boot-slots ', 'send bootgood '):
+        for word in ('%disk-fresh=', '%format=1', '%replace=', 'service boot-slots ', 'send bootgood ', '%writable=1',
+                     'service qcom-wland ', 'service modemd ', 'service phone-modemd ', '/etc/linux-root.sh ', '/etc/user-data.sh '):
             self.assertNotIn(word, s)
 
     def test_not_an_install_or_fresh_disk(self):

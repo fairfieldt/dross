@@ -406,6 +406,10 @@ fn existing_only_never_clears_android_or_marks_a_boot_slot() {
     put(r.fake.borrow_mut().luns.get_mut(&0).unwrap(), USERDATA, head.clone());
     let mut o = Owner::new(Phone(r.fake.clone(), r.control.clone(), r.window.clone()), cpu(), 9, DiskMode::ExistingOnly, events);
     assert_eq!(call(&mut Connection::userdata(), &mut o, 0, 0, 0).code(), 0);
+    let mut client = Connection::userdata();
+    assert_eq!(call(&mut client, &mut o, 0, 0, 0).code(), 0);
+    assert_eq!(call(&mut client, &mut o, 2, 0, 1).code(), -30);
+    assert_eq!(o.disk().unwrap().clear_head(), Err(Error::ReadOnly));
     assert!(o.mark_slot('a').is_none());
     assert_eq!(lun0(&r, USERDATA), Some(head));
     assert!(changing(&scsi_log(&r)).is_empty());

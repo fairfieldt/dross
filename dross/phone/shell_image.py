@@ -124,7 +124,7 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
     desktop graph (desktop/tools/desktop_graph.py) with the phone's devices (desktop/oscar/platforms/phone.toml).
     `browser` is the launcher's words for the browser's assets (browser_input.launcher_words)."""
     import desktop_graph
-    if preserve_disk and (board != 'enchilada' or probe_ms is None or fresh_disk):
+    if preserve_disk and (board != 'enchilada' or probe_ms is None or fresh_disk or bluetooth or wifi_check):
         raise ValueError('preserve-disk requires a finite OnePlus 6 probe and excludes fresh-disk')
     width, height = PANEL[board]['size']
     cutout = PANEL[board]['cutout']
@@ -151,20 +151,21 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
     # Wi-Fi on every phone image (phone.toml's [features.wifi]): qcom-wland and the modem started at boot.
     conf = desktop_graph.init_conf('phone', source_sha=source_sha or '0' * 40, fonts=fonts,
                                    resources=f'@module/{RESOURCES}=pack',
-                                   features={'browser', 'wifi', *checks, *(['bluetooth'] if bluetooth else [])}, values=values,
-                                   start='', tailscale=False, launcher_extra=browser)
+                                   features={'browser', *([] if preserve_disk else ['wifi']), *checks, *(['bluetooth'] if bluetooth else [])}, values=values,
+                                   start='', tailscale=False, launcher_extra=browser, read_only=preserve_disk)
 
     if preserve_disk:
         # Never format, even if userdata is unrecognized. fsd verifies the
         # same pinned UUID *before* mounting. ufsd never clears or marks a
         # slot in this mode. Refuse graph drift rather than boot a weaker probe.
-        skip = ('service boot-slots ', 'send bootgood ')
+        skip = ('service boot-slots ', 'send bootgood ', 'start /bin/busybox sh /etc/linux-root.sh ',
+                'service phone-modemd ', 'service modemd ')
         lines = [line for line in conf.splitlines() if not line.startswith(skip)]
         conf = '\n'.join(lines).replace(' %format=1 ', ' ') + '\n'
         fsd = [line.split() for line in lines if line.startswith('service fsd ')]
         if (len(fsd) != 1 or '%uuid=0f5ca7d1-5c00-4d15-8000-70686f6e6521' not in fsd[0]
                 or any(w.startswith(('%format=', '%replace=')) for l in conf.splitlines() if l.startswith('service fsd ') for w in l.split())
-                or '%disk-fresh=' in conf
+                or any(w in conf for w in ('%disk-fresh=', '%writable=1', '%modem-start=boot', 'service qcom-wland '))
                 or not any(l.startswith('service ufsd ') and '%disk-preserve=1' in l.split() for l in lines)):
             raise ValueError('cannot verify the existing-filesystem-only probe configuration')
     return conf

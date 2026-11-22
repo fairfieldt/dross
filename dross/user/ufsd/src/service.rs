@@ -218,6 +218,7 @@ impl<P: Platform> Owner<P> {
                 return None;
             }
         };
+        if self.disk_mode == DiskMode::ExistingOnly { disk.make_read_only(); }
         (self.log)(&Event::DiskOpened(*disk.view()));
         if !self.checked {
             let cleared = match self.disk_mode {

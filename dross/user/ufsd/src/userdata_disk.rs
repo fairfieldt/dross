@@ -109,6 +109,9 @@ impl<H: Hardware, C: DmaMemory, W: ScratchWindow, D: DmaMemory> UserdataDisk<H, 
     pub fn stats(&self) -> Stats {
         self.stats
     }
+    /// One-way: after this disk opens for a RAM probe, even a faulty filesystem
+    /// client or a late clear-head request must not send a write on the wire.
+    pub fn make_read_only(&mut self) { self.view.writable = false; }
     pub fn dirty(&self) -> bool {
         self.dirty
     }
@@ -165,6 +168,7 @@ impl<H: Hardware, C: DmaMemory, W: ScratchWindow, D: DmaMemory> UserdataDisk<H, 
         let (lba, count) = scsi::decode_read_write_10(cdb);
         let end = self.view.first + self.view.blocks;
         let to_device = cdb[0] == scsi::WRITE_10;
+        if to_device && !self.view.writable { return Err(Error::ReadOnly); }
         let admitted = (cdb[0] == scsi::READ_10 || to_device)
             && (1..=MAX_BLOCKS).contains(&count)
             && lba >= self.view.first
@@ -293,6 +297,7 @@ impl<H: Hardware, C: DmaMemory, W: ScratchWindow, D: DmaMemory> BlockDevice for 
     }
     /// SYNCHRONIZE CACHE, answered only once the device has completed it.
     fn flush(&mut self) -> Result<()> {
+        if !self.view.writable { return Ok(()); }
         self.renew();
         self.stats.flush_attempts += 1;
         self.probe.sync_unit()?;
