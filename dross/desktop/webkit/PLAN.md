@@ -9,6 +9,9 @@ Integrated 2026-11-22 against main at 4f2c36719: every Dross fact here was re-re
 places were corrected where main has moved or the original count was wrong -- the address space on RV64 and the number
 of font files (section 2), the launcher code that owns a supervised app's processes (sections 2 and 4.1), and the name
 of the browser desktop test (section 7). Nothing else changed.
+[MAINTENANCE.md](MAINTENANCE.md), written 2026-11-18 against main at 4f2c36719, reads this plan and supersedes one of
+its assumptions: WPE ships a stable series about every six months, so budget two series upgrades a year rather than
+the yearly cadence sections 5 and 10 assume.
 
 ## 1. Summary
 
@@ -75,8 +78,8 @@ Address space is not a constraint: user space ends at 128 TiB on x86_64 and aarc
 256 GiB, less the 1 GiB the kernel keeps at 2 GiB for its supervisor-only identity mapping (`USER_TOP` and `USER_HOLE`
 in `abi/src/layout.rs`). JSC's Gigacage and structure-heap reservations (tens of GiB of sparse VA) fit inside all
 three, and sparse reservations cost only metadata (`MEMORY.md`). On RV64 a placement steps around `USER_HOLE` and one
-that would cover it is refused (`mem/address_space.rs`), which is what makes a fixed base address a thing to check
-rather than a thing to assume.
+that would cover it is refused (`kernel/src/mem/address_space.rs`), which is what makes a fixed base address a thing to
+check rather than a thing to assume.
 
 ## 3. WebKit, briefly, and which port to copy
 
