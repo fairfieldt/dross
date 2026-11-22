@@ -10,10 +10,13 @@
 
 use crate::{Error, Result};
 
-/// The smallest arena this driver is designed for (Linux's own allocations for
-/// these four endpoints, rounded up: 8 channel rings and 8 event rings of up to
-/// 512 entries, command payloads, table buffer, zero buffer and packet buffer).
+/// The smallest arena this driver is designed for.
 pub const ARENA_MIN: usize = 128 << 10;
+
+/// The mapping granule: the platform maps DMA in 4 KiB pages, so the arena's
+/// IOVA base and length are page multiples. It is also what makes the rings'
+/// own alignment (up to a page) achievable.
+pub const GRANULE: u64 = 4096;
 
 /// Where a buffer lives: its IOVA and its offset and length in the arena.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,11 +37,10 @@ impl<'a> Arena<'a> {
     /// An arena over `mem`, whose device address is `iova`.
     ///
     /// Fails when the base cannot be a GSI ring address (4 GiB or above) or is
-    /// not 8-byte aligned (every GSI ring and command payload is 8-byte
-    /// aligned; rings are power-of-two sized, so the base alignment is what
-    /// makes them so).
+    /// not a page multiple, which the platform's DMA mapping requires and which
+    /// the rings' own alignment depends on.
     pub fn new(iova: u64, mem: &'a mut [u8]) -> Result<Self> {
-        if iova >> 32 != 0 || iova & 7 != 0 {
+        if iova >> 32 != 0 || iova % GRANULE != 0 {
             return Err(Error::Range);
         }
         Ok(Self { iova, mem, used: 0 })

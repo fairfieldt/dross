@@ -35,7 +35,10 @@ pub const ZERO_LEN: usize = 8192;
 /// The table buffer: zero rule, filter bitmap and one entry per table slot.
 pub const TABLE_LEN: usize = 4096;
 /// What this driver allocates from the arena, plus alignment slack. The
-/// platform's DMA grant must be at least this.
+/// platform's DMA grant must be at least this (256 KiB is what the platform
+/// slice provides; 200 KiB is the floor): the four channels' transfer and event
+/// rings, the zero and table buffers, the command payload pool and the receive
+/// and transmit buffer pools.
 pub const ARENA_MIN: usize = 200 << 10;
 
 /// A ring's location and the next entry the AP uses or awaits.

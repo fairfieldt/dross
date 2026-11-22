@@ -100,3 +100,14 @@ fn opcodes_match_ipa_cmd_h() {
     assert_eq!(cmd::DMA_SHARED_MEM, 0x13);
     assert_eq!(cmd::IP_PACKET_TAG_STATUS, 0x14);
 }
+
+#[test]
+fn the_dma_arena_base_must_be_a_page_multiple_below_4_gib() {
+    // The platform maps DMA in 4 KiB pages: the base is a page multiple, and
+    // the v3.5.1 ring registers take only the low 32 bits.
+    let mut bytes = vec![0u8; 4096];
+    assert!(qcom_ipa::dma::Arena::new(0x8000_0000, &mut bytes).is_ok());
+    assert!(qcom_ipa::dma::Arena::new(0x8000_1000, &mut bytes).is_ok());
+    assert!(qcom_ipa::dma::Arena::new(0x8000_0008, &mut bytes).is_err());
+    assert!(qcom_ipa::dma::Arena::new(0x1_0000_0000, &mut bytes).is_err());
+}
