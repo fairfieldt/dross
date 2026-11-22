@@ -21,7 +21,7 @@ def bluetooth_image(board='enchilada'):
 
 def browser_probe(board='enchilada', fresh=False):
     """A browser's probe: a timed session, with the disk preserved unless `fresh`, and no Bluetooth."""
-    return shell_image.configuration(board, 20_000, False, fresh, None, '', None, 30)
+    return shell_image.configuration(board, 20_000, fresh_disk=fresh, preserve_disk=not fresh)
 
 
 def lines(text, prefix):
@@ -78,7 +78,11 @@ class BrowserProbeIsRadioFree(unittest.TestCase):
         text = browser_probe()
         # Preserved: no format, and the boot keeps whatever is on the disk.
         [fsd] = lines(text, 'service fsd ')
-        self.assertIn('%writable=1', fields(fsd))
+        self.assertNotIn('%writable=1', fields(fsd))
+        self.assertNotIn('%format=1', fields(fsd))
+        self.assertIn('%disk-preserve=1', text)
+        self.assertNotIn('service modemd ', text)
+        self.assertNotIn('service qcom-wland ', text)
         self.assertNotIn('%bluetooth-root=/bluetooth', fields(fsd))
         self.assertNotIn('%disk-fresh=1', text, 'this probe preserves the disk')
         # Radio-free: no owner, no power profile, no channels or rules for it.
@@ -87,7 +91,7 @@ class BrowserProbeIsRadioFree(unittest.TestCase):
         for value in ('@btadmin=', '@btstore=', 'bluetooth/control', 'qcom-bt-power', 'crbtfw21', 'crnv21'):
             self.assertNotIn(value, text, value)
 
-    def test_a_fresh_disk_probe_is_radio_free_too(self):
+    def test_a_fresh_disk_probe_excludes_bluetooth(self):
         text = browser_probe(fresh=True)
         self.assertIn('%disk-fresh=1', text, 'the fresh-disk probe formats the disk')
         self.assertNotIn('service btd ', text)
