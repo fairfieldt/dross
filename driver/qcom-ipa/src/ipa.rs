@@ -4,6 +4,13 @@
 use crate::reg::ipa as r;
 
 /// SDM845 register windows (`sdm845.dtsi` L2714-2719).
+///
+/// These are the device-tree values, used by the source checker and by the
+/// documentation. The driver itself only ever uses offsets within a window: the
+/// base of each mapping comes from the grant the platform hands the service, so
+/// a platform that maps the same registers at a different base needs no change
+/// here (the sibling platform task's held tree takes the base from its grant and
+/// applies these offsets to it).
 pub const REG_BASE: u64 = 0x01e4_0000;
 pub const REG_SIZE: u64 = 0x7000;
 pub const SHARED_BASE: u64 = 0x01e4_7000;

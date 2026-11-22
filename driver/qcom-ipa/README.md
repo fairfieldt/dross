@@ -89,6 +89,12 @@ The platform slice (#2252, not merged here) is expected to provide, for one init
 | SPI 311 (IPA, edge) and SPI 432 (GSI, level), bound with ack | `resource/qcom-ipa-irq-311`, `resource/qcom-ipa-irq-432` |
 | PAS15 firmware call, with the pinned `ipa_fws` image as an immutable memory | syscall `IPA_FIRMWARE` (164) |
 
+Register offsets in this crate are always offsets inside whichever mapping the
+platform grants; the absolute bases in `src/ipa.rs` are the device-tree values used
+for documentation and the source check, never addresses the driver computes. A
+platform that maps the same registers at another base therefore needs no change
+here.
+
 The service's own sequence, in terms of this crate: acquire power, load the
 firmware, map the three windows, take the DMA arena (256 KiB), bind the two
 interrupts, call [`Driver::setup`](src/driver.rs), send `IPA1` with
