@@ -73,8 +73,9 @@ real tailnet. Startup checks and disk-path persistence passed two private ARM
 TCG boots; enrolled identity persistence and real-server access remain unproven:
 `results/continuing-work-20261107/arm-state-check/`.
 
-Quake uses its existing `r_scale 2` setting: a 320×200 3D view within its 640×400 window. On hallow's M2, two full
-timedemos each measured 14.2 fps, versus 6.9/7.1 fps at full resolution. Evidence: `results/continuing-work-20261107/hallow-games/`.
+The retired software OpenGL Quake build used `r_scale 2` to render a 320×200 view in a 640×400 window. In the CPU VM
+on hallow's M2, two full timedemos measured 14.2 fps each, versus 6.9 and 7.1 fps at full resolution.
+Evidence: `results/continuing-work-20261107/hallow-games/`.
 
 ### ABI checks
 
