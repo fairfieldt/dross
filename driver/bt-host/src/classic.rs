@@ -384,6 +384,29 @@ impl Link {
         Some(4 + u16::from_le_bytes([self.acl_buffer[0], self.acl_buffer[1]]) as usize)
     }
 
+    /// Asks the controller for the eSCO link the gateway negotiated (E §7.1.26), on this link's
+    /// ACL handle. False when there is no link to hang it on.
+    pub fn setup_synchronous(&mut self, params: crate::sco::Params) -> bool {
+        let Some(handle) = self.acl_handle else { return false };
+        match params.setup_packet(handle) {
+            Ok(packet) => {
+                self.out.push(Action::Packet(packet));
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Releases a synchronous connection, or any other, at this side's request (§7.1.6).
+    pub fn disconnect(&mut self, handle: u16, reason: u8) {
+        self.send_command(Command::Disconnect { handle, reason });
+    }
+
+    /// The ACL link's handle, once connected.
+    pub fn acl_handle(&self) -> Option<u16> {
+        self.acl_handle
+    }
+
     /// Sends bytes on the AT channel, as a headset's peer would. Bytes the peer's credits do not
     /// allow yet stay queued for [`Link::flush`].
     pub fn send(&mut self, bytes: &[u8]) -> usize {

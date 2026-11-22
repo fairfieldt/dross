@@ -487,6 +487,18 @@ impl Ag {
         self.deadline = None;
     }
 
+    /// The controller did not answer, or the request could not be made: the audio attempt ends
+    /// with this status and nothing is live.
+    pub fn sco_failed(&mut self, status: u8) {
+        if self.state == State::ScoPending {
+            self.state = State::Ready;
+            self.codec = None;
+            self.deadline = None;
+            self.cancelled = false;
+            self.out.push(Out::Refused(Refusal::ScoFailed(status)));
+        }
+    }
+
     /// The controller answered a request for a synchronous connection.
     pub fn sync_complete(&mut self, now_ms: u64, complete: &sco::Complete) {
         if self.state != State::ScoPending {
