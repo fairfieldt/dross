@@ -15,6 +15,7 @@ int detect_oscar(const int16_t *samples, size_t len, int browser) {
         !ps_config_set_str(cfg, "dict", "oscar.dict") ||
         !(browser ? ps_config_set_str(cfg, "kws", "browser.kws") :
                     ps_config_set_str(cfg, "keyphrase", "hey oscar")) ||
+        !ps_config_set_int(cfg, "frate", 100) ||
         !ps_config_set_float(cfg, "kws_threshold", 1e-20) ||
         !ps_config_set_bool(cfg, "mmap", 0) ||
         !ps_config_set_str(cfg, "loglevel", "ERROR")) goto done;
@@ -31,6 +32,11 @@ int detect_oscar(const int16_t *samples, size_t len, int browser) {
      * The pause variant permits SIL, not arbitrary intervening phones. */
     for (ps_seg_t *s = ps_seg_iter(ps); s; s = ps_seg_next(s)) {
         const char *word = ps_seg_word(s);
+        /* At 100 frames/s the command must fit in a single 2.5 s span. SIL
+         * is useful at the comma, but cannot bridge two distant utterances. */
+        int first, last;
+        ps_seg_frames(s, &first, &last);
+        if (browser && (first < 0 || last < first || last - first >= 250)) continue;
         if (browser ? (strcmp(word, "hey oscar open browser") == 0 ||
                        strcmp(word, "hey oscar pause open browser") == 0) :
                       strcmp(word, "hey oscar") == 0) result = 1;

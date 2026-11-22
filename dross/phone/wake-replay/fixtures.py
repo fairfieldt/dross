@@ -36,6 +36,9 @@ def render(out):
             subprocess.run(['ffmpeg', '-nostdin', '-loglevel', 'error', '-y', '-i', aiff,
                             '-af', 'adelay=400,apad=pad_dur=0.6', '-ar', '16000', '-ac', '1',
                             '-f', 's16le', out / (name + '.pcm')], check=True)
+    # Already padded at both ends; separate the two requests by at least three seconds.
+    (out / 'long-gap.pcm').write_bytes((out / 'phrase.pcm').read_bytes() + bytes(2 * 16000 * 2)
+                                       + (out / 'browser-only.pcm').read_bytes())
     (out / 'silence.pcm').write_bytes(bytes(2 * 16000 * 2))
 
 

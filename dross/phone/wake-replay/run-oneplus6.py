@@ -13,7 +13,7 @@ from fixtures import CASES, COMMANDS
 HERE = Path(__file__).resolve().parent
 SERIAL = '3563e30d'
 BUNDLE = HERE.parents[2] / 'target/wake-replay/phone/bundle'
-FILES = ['wake-replay', 'LICENSE.pocketsphinx', 'oscar.dict', 'browser.kws', 'silence.pcm',
+FILES = ['wake-replay', 'LICENSE.pocketsphinx', 'oscar.dict', 'browser.kws', 'silence.pcm', 'long-gap.pcm',
          *[case + '.pcm' for case, _, _ in CASES + COMMANDS],
          *['en-us/' + name for name in ('README', 'feat.params', 'mdef', 'means', 'noisedict',
                                         'sendump', 'transition_matrices', 'variances')]]
@@ -70,7 +70,7 @@ FILES
 ./wake-replay
 ./wake-replay --check-browser < browser-samantha.pcm
 ./wake-replay --check-browser < browser-unpaused.pcm
-for f in negated negated-long interrupted browser-daniel phrase sentence other-voice near-oliver near-austin oscar-only unrelated silence browser-only wrong-app wrong-wake reversed close-browser; do
+for f in negated negated-long interrupted long-gap browser-daniel phrase sentence other-voice near-oliver near-austin oscar-only unrelated silence browser-only wrong-app wrong-wake reversed close-browser; do
   status=0; ./wake-replay --check-browser < "$f.pcm" || status=$?
   echo "$f browser_status=$status"
   if [ "$f" = browser-daniel ]; then [ "$status" = 0 ] || [ "$status" = 3 ]; else [ "$status" = 3 ]; fi
