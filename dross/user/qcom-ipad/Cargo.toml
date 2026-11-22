@@ -1,0 +1,21 @@
+[package]
+name = "qcom-ipad"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "The OnePlus 6/6T IPA owner: the SDM845 IPA v3.5.1 packet datapath as an init service, an OIPL link to the network side and the readiness handshake with the modem service"
+
+[dependencies]
+dross-abi = { path = "../../abi" }
+dross-rt = { path = "../rt", default-features = false }
+qcom-ipa = { path = "../../../driver/qcom-ipa" }
+
+[features]
+native = ["dross-rt/runtime"]
+
+[[bin]]
+name = "qcom-ipad"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false

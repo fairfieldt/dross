@@ -109,13 +109,19 @@ pub struct Gsi {
     pub evt_next: [u64; 32],
     pub ch_irq: u32,
     pub ev_irq: u32,
+    /// Report every channel stop as still in progress, for the retry path.
+    pub stuck_stop: bool,
 }
+
+/// The AP command TX channel's GSI channel id, the one the fake completes on its own.
+pub const COMMAND_CHANNEL: u32 = 4;
 
 /// Channel states (`gsi.h` L75-84).
 pub const CH_NOT_ALLOCATED: u32 = 0x0;
 pub const CH_ALLOCATED: u32 = 0x1;
 pub const CH_STARTED: u32 = 0x2;
 pub const CH_STOPPED: u32 = 0x3;
+pub const CH_STOP_IN_PROC: u32 = 0x4;
 pub const EV_NOT_ALLOCATED: u32 = 0x0;
 pub const EV_ALLOCATED: u32 = 0x1;
 
@@ -134,6 +140,7 @@ impl Gsi {
             evt_next: [0; 32],
             ch_irq: 0,
             ev_irq: 0,
+            stuck_stop: false,
         }
     }
 
@@ -198,6 +205,7 @@ impl Regs for Gsi {
                 let state = match opcode {
                     0x0 => CH_ALLOCATED,
                     0x1 => CH_STARTED,
+                    0x2 if self.stuck_stop => CH_STOP_IN_PROC,
                     0x2 => CH_STOPPED,
                     0x9 => CH_ALLOCATED,
                     0xa => CH_NOT_ALLOCATED,
@@ -235,11 +243,16 @@ impl Regs for Gsi {
                 self.evt_next[id as usize] = ((value as u64) << 32) | low;
             }
             o if let Some(ch) = instance(&gr::CH_C_DOORBELL_0, offset) => {
-                // One ringed doorbell means one transfer the hardware will
-                // complete, which fills one entry of that channel's event ring.
                 self.regs.set(offset, value);
-                let evt = self.erindex[ch as usize];
-                self.evt_next[evt as usize] += crate::gsi::RING_ELEMENT_SIZE as u64;
+                // Only the command channel is completed here: it carries
+                // immediate commands, which this fake finishes as soon as they
+                // are submitted, so setup can run. Receive and transmit
+                // completions are what a test decides, through
+                // `set_event_index` (the fake does not read the rings).
+                if ch == COMMAND_CHANNEL {
+                    let evt = self.erindex[ch as usize];
+                    self.evt_next[evt as usize] += crate::gsi::RING_ELEMENT_SIZE as u64;
+                }
             }
             _ => self.regs.set(offset, value),
         }

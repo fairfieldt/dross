@@ -74,6 +74,8 @@ struct Pool {
     posted: u32,
     /// Next buffer to use in round-robin order.
     next: u32,
+    /// The oldest buffer the hardware still holds, for RX completion order.
+    out: u32,
 }
 
 impl Pool {
@@ -85,19 +87,9 @@ impl Pool {
             len: self.len,
         }
     }
-
-    /// Which buffer an event's transfer address refers to, if any.
-    fn index_of(&self, addr: u64) -> Option<u32> {
-        let base = self.iova;
-        if addr < base {
-            return None;
-        }
-        let index = (addr - base) / self.len as u64;
-        if index < self.count as u64 { Some(index as u32) } else { None }
-    }
 }
 
-const EMPTY_POOL: Pool = Pool { iova: 0, offset: 0, len: 0, count: 0, posted: 0, next: 0 };
+const EMPTY_POOL: Pool = Pool { iova: 0, offset: 0, len: 0, count: 0, posted: 0, next: 0, out: 0 };
 
 /// Which receive pool an endpoint uses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -299,24 +291,49 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
 
     /// Stop everything the driver started and check the memory canaries.
     ///
-    /// A new build can then be given the same grants and run `setup` again.
+    /// A new build can then be given the same grants and run `setup` again. Each
+    /// step is bounded: a channel that will not stop is reported and the rest is
+    /// still released, because leaving a channel allocated would block the next
+    /// owner more than a failed command does.
     pub fn stop(&mut self) -> Result<()> {
-        if self.phase == Phase::New {
+        // Nothing to release before setup, and nothing left after a stop: a
+        // second stop must not issue commands against objects the hardware no
+        // longer has.
+        if self.phase == Phase::New || self.phase == Phase::Stopped {
             return Ok(());
         }
+        let mut failure = None;
         // Data channels first, then the endpoints Linux starts earlier.
         let order = [index(Name::ApModemRx), index(Name::ApModemTx), index(Name::ApLanRx), index(Name::ApCommandTx)];
         for i in order {
-            self.stop_channel(i)?;
+            if let Err(error) = self.stop_channel(i) {
+                failure.get_or_insert(error);
+            }
+        }
+        // Drain what the hardware finished while stopping, so no event ring is
+        // abandoned with entries the AP never took.
+        for i in 0..endpoint::DATA.len() {
+            let _ = self.collect_events(i);
         }
         for i in order {
-            self.channel_command(i, ChCmd::Reset)?;
-            self.channel_command(i, ChCmd::DeAlloc)?;
+            // The hardware needs a moment between a stop and a reset
+            // (`gsi_channel_reset_command`, `gsi.c` L646-651).
+            self.delay.delay_us(1_000);
+            if let Err(error) = self.channel_command(i, ChCmd::Reset) {
+                failure.get_or_insert(error);
+            }
+            if let Err(error) = self.channel_command(i, ChCmd::DeAlloc) {
+                failure.get_or_insert(error);
+            }
         }
         for i in order {
             let evt_ring_id = self.channels[i].evt_ring_id;
-            self.evt_ring_command(evt_ring_id, EvtCmd::Reset)?;
-            self.evt_ring_command(evt_ring_id, EvtCmd::DeAlloc)?;
+            if let Err(error) = self.evt_ring_command(evt_ring_id, EvtCmd::Reset) {
+                failure.get_or_insert(error);
+            }
+            if let Err(error) = self.evt_ring_command(evt_ring_id, EvtCmd::DeAlloc) {
+                failure.get_or_insert(error);
+            }
         }
         // IPA deconfiguration: no interrupt types, then the idle indication's
         // power-on values (Linux's `ipa_hardware_dconfig`).
@@ -326,7 +343,10 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
         self.gwr(&gr::CNTXT_TYPE_IRQ_MSK, 0);
         self.phase = Phase::Stopped;
         self.check_canaries()?;
-        Ok(())
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Read back the overflow canaries; a changed one means something wrote
@@ -413,7 +433,7 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
 
     fn pool(&mut self, len: usize, count: u32) -> Result<Pool> {
         let base = self.arena.alloc(len * count as usize, 64)?;
-        Ok(Pool { iova: base.iova, offset: base.offset, len, count, posted: 0, next: 0 })
+        Ok(Pool { iova: base.iova, offset: base.offset, len, count, posted: 0, next: 0, out: 0 })
     }
 
     /// The table buffer: the shared zero rule, the filter bitmap and one entry
@@ -571,11 +591,25 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
         Ok(())
     }
 
+    /// `gsi_channel_stop`: STOP, retrying while the hardware reports the stop in
+    /// progress, and requiring STOPPED before returning (`gsi.c` L608-643,
+    /// L961-974).
     fn stop_channel(&mut self, i: usize) -> Result<()> {
         if !self.channels[i].started {
             return Ok(());
         }
-        self.channel_command(i, ChCmd::Stop)?;
+        let mut attempts = 0;
+        loop {
+            self.channel_command(i, ChCmd::Stop)?;
+            match self.channel_state(i)? {
+                ChannelState::Stopped => break,
+                ChannelState::StopInProc if attempts < g::CHANNEL_STOP_RETRIES => {
+                    attempts += 1;
+                    self.delay.delay_us(4_000);
+                }
+                _ => return Err(Error::Hardware),
+            }
+        }
         let bit = 1u32 << self.channels[i].evt_ring_id;
         let mask = self.grd(&gr::CNTXT_SRC_IEOB_IRQ_MSK);
         self.gwr(&gr::CNTXT_SRC_IEOB_IRQ_MSK, mask & !bit);
@@ -911,9 +945,19 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
         for slot in 0..pool.count {
             self.post_rx(i, pool.buffer(slot), pool.len as u16);
         }
+        // Every buffer is outstanding, oldest first, so completion order maps to
+        // buffer order without trusting the event's address.
         match which {
-            RxPool::Modem => self.rx.posted = pool.count,
-            RxPool::Exception => self.exc.posted = pool.count,
+            RxPool::Modem => {
+                self.rx.posted = pool.count;
+                self.rx.out = 0;
+                self.rx.next = 0;
+            }
+            RxPool::Exception => {
+                self.exc.posted = pool.count;
+                self.exc.out = 0;
+                self.exc.next = 0;
+            }
         }
         self.ring_doorbell(i);
         Ok(())
@@ -987,10 +1031,19 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
         polled.exceptions = events;
         self.counters.exceptions += events;
         for event in list.iter().take(events as usize) {
-            let pool = self.exc;
-            if let Some(slot) = pool.index_of(event.xfer_ptr) {
-                self.post_rx(exception, pool.buffer(slot), pool.len as u16);
+            let mut pool = self.exc;
+            let slot = pool.out;
+            pool.out = (slot + 1) % pool.count;
+            let buffer = pool.buffer(slot);
+            if event.xfer_ptr != buffer.iova {
+                // The hardware completed something other than the oldest buffer
+                // we posted: count it and put this one back anyway.
+                self.counters.dropped += 1;
             }
+            pool.posted = pool.posted.saturating_sub(1);
+            self.post_rx(exception, buffer, pool.len as u16);
+            pool.posted = (pool.posted + 1).min(pool.count);
+            self.exc = pool;
         }
         if events != 0 {
             self.ring_doorbell(exception);
@@ -1000,19 +1053,32 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
         let modem = index(Name::ApModemRx);
         let (events, list) = self.collect_events(modem)?;
         for event in list.iter().take(events as usize) {
-            let pool = self.rx;
-            let Some(slot) = pool.index_of(event.xfer_ptr) else {
+            // Completion order is the order we posted the buffers in, so the
+            // oldest outstanding buffer is the one this event belongs to.
+            let mut pool = self.rx;
+            let slot = pool.out;
+            pool.out = (slot + 1) % pool.count;
+            let buffer = pool.buffer(slot);
+            pool.posted = pool.posted.saturating_sub(1);
+            if event.xfer_ptr != buffer.iova {
+                // Not the buffer we expected: count the anomaly and put ours back.
                 self.counters.dropped += 1;
+                polled.dropped += 1;
+                pool.posted = (pool.posted + 1).min(pool.count);
+                self.rx = pool;
+                self.post_rx(modem, buffer, buffer.len as u16);
                 continue;
-            };
+            }
             let len = (event.len as usize).min(pool.len);
             if len < qmap::HEADER_LEN {
                 self.counters.dropped += 1;
-                self.post_rx(modem, pool.buffer(slot), pool.len as u16);
+                polled.dropped += 1;
+                pool.posted = (pool.posted + 1).min(pool.count);
+                self.rx = pool;
+                self.post_rx(modem, buffer, pool.len as u16);
                 continue;
             }
             polled.aggregations += 1;
-            let buffer = pool.buffer(slot);
             let mtu = crate::link::MTU as usize;
             let mut dropped = 0u32;
             let mut stats = qmap::Summary::default();
@@ -1041,6 +1107,8 @@ impl<'a, A: Regs, B: Regs, M: Mem, D: Delay> Driver<'a, A, B, M, D> {
             polled.commands += stats.commands;
             polled.dropped += dropped;
             self.counters.dropped += dropped;
+            pool.posted = (pool.posted + 1).min(pool.count);
+            self.rx = pool;
             self.post_rx(modem, buffer, pool.len as u16);
         }
         if events != 0 {
@@ -1349,6 +1417,41 @@ mod tests {
         assert_eq!(h.driver.stop(), Err(Error::Canary));
     }
 
+    #[test]
+    fn an_unexpected_completion_address_still_returns_its_buffer() {
+        let mut h = harness();
+        h.driver.setup().unwrap();
+        h.driver.start_modem().unwrap();
+        let modem = index(Name::ApModemRx);
+        for round in 0..RX_BUFFERS {
+            // The address the hardware reports is not one we posted.
+            let buffer = h.driver.rx.buffer(0);
+            complete_rx(&mut h, modem, buffer.iova + 0x10_0000, 64);
+            let polled = h.driver.poll(|_: &[u8]| Ok(())).unwrap();
+            assert_eq!(polled.packets, 0);
+            assert_eq!(polled.dropped, 1, "round {round}");
+            // The pool is back where it was: one buffer was re-posted.
+            assert_eq!(h.driver.rx.posted, RX_BUFFERS, "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_channel_that_will_not_stop_is_reported_and_the_rest_is_released() {
+        let mut h = harness();
+        h.driver.setup().unwrap();
+        h.driver.start_modem().unwrap();
+        // The hardware reports every stop as still in progress.
+        h.gsi.borrow_mut().stuck_stop = true;
+        assert_eq!(h.driver.stop(), Err(Error::Hardware));
+        assert_eq!(h.driver.phase(), Phase::Stopped);
+        // Whatever could be deallocated was.
+        for data in endpoint::DATA.iter() {
+            assert_eq!(h.gsi.borrow().channel_state(data.channel_id), fake::CH_NOT_ALLOCATED, "{:?}", data.name);
+        }
+        // A second stop does not issue commands against objects that are gone.
+        assert_eq!(h.driver.stop(), Ok(()));
+    }
+
     /// Put one event in a channel's event ring and move the hardware's index,
     /// as the GSI would after a completed transfer.
     fn complete_rx(h: &mut Harness, i: usize, buffer: u64, len: u16) {
@@ -1362,7 +1465,7 @@ mod tests {
         h.driver.arena.slice(Buffer { iova: channel.evt.iova, offset: at, len: 16 }).copy_from_slice(&event);
         let next = channel.evt.iova + ((index + 1) % channel.evt.count) as u64 * g::RING_ELEMENT_SIZE as u64;
         let evt_ring_id = channel.evt_ring_id;
-        h.gsi.borrow_mut().regs.set(gr::EV_CH_E_CNTXT_4.n_offset(evt_ring_id), next as u32);
+        h.gsi.borrow_mut().set_event_index(evt_ring_id, next);
     }
 
     fn complete_tx(h: &mut Harness, i: usize) {
@@ -1374,6 +1477,6 @@ mod tests {
         h.driver.arena.slice(Buffer { iova: channel.evt.iova, offset: at, len: 16 }).copy_from_slice(&event);
         let next = channel.evt.iova + ((index + 1) % channel.evt.count) as u64 * g::RING_ELEMENT_SIZE as u64;
         let evt_ring_id = channel.evt_ring_id;
-        h.gsi.borrow_mut().regs.set(gr::EV_CH_E_CNTXT_4.n_offset(evt_ring_id), next as u32);
+        h.gsi.borrow_mut().set_event_index(evt_ring_id, next);
     }
 }

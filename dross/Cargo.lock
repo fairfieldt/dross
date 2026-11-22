@@ -861,6 +861,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "qcom-ipa"
+version = "0.1.0"
+dependencies = [
+ "oscar-ip-link",
+]
+
+[[package]]
+name = "qcom-ipad"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "qcom-ipa",
+]
+
+[[package]]
 name = "qcom-ipc"
 version = "0.1.0"
 
