@@ -17,7 +17,7 @@ capture-wire = []
 lpass-ns = []
 # The headset's own capture source: the AFE SLIMBUS_7_TX port and the handoff from the HFP control
 # path to the shared read stream (`src/hfp_route.rs`).
-headset-capture = ["capture-wire", "dep:hfp"]
+headset-capture = ["capture-wire", "dep:hfp", "lpass-ns"]
 
 [[example]]
 name = "capture_wire"

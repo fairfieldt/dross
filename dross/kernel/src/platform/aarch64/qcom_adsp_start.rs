@@ -74,6 +74,12 @@ mod tone;
 #[cfg(feature="enchilada-ngd-enumerate")]
 #[path="qcom_ngd_enum.rs"]
 mod ngd_enum;
+// The WCN's own controller, separate from the built-in one above: its own bank, its own SELECT
+// instance and its own proof. Compiled only for its feature; the built-in path is untouched.
+#[cfg(feature="enchilada-wcn-census")]
+#[path="qcom_ngd_wcn.rs"]
+#[allow(dead_code)]
+mod ngd_wcn;
 struct Inner{
     custody:ManuallyDrop<StartCustody>,firmware:Arc<Firmware>,_input:Arc<Memory>,
     image:Option<crate::paging::adsp::Image>,smem:Option<crate::paging::adsp::Smem>,

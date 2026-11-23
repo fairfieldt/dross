@@ -11,7 +11,7 @@ use wcn3990::{
 const LOCAL: u16 = 2;
 const HOST: u32 = 1;
 const SERVICE: u32 = 0x301;
-pub(crate) struct Channel {
+pub struct Channel {
     ep: Endpoint,
     frames: VecDeque<Vec<u8>>,
     pending: VecDeque<Vec<u8>>,
@@ -71,6 +71,19 @@ impl Channel {
     pub fn instance(&self) -> u8 {
         self.instance
     }
+
+    /// The SELECT request for one NGD instance, as the frame goes on the wire
+    /// (`qcom-ngd-ctrl.c:474`: `req.instance = ngd id >> 1`). The built-in controller is 0, the WCN
+    /// (cell-index 3) is 1; nothing above 1 is a controller this build has.
+    pub fn select_frame(instance: u8, tid: u16) -> Result<Vec<u8>> {
+        if instance > 1 {
+            return Err(Error::Invalid);
+        }
+        let mut b = wcn3990::qmi::Builder::new(wcn3990::qmi::Kind::Request, tid, 0x20);
+        b.field(1, &u32::from(instance).to_le_bytes()).map_err(|_| Error::Invalid)?;
+        b.field(0x10, &2u32.to_le_bytes()).map_err(|_| Error::Invalid)?;
+        Ok(b.finish())
+    }
     fn push(&mut self, b: Vec<u8>) -> Result<()> {
         if self.frames.len() >= 64 || b.len() > 1040 {
             return Err(Error::Busy);
@@ -125,19 +138,21 @@ impl Channel {
         use Vote::*;
         let (phase, tid, id, value) = match self.phase {
             // The SELECT request's instance field: 0 for the built-in controller, 1 for the WCN.
-            Idle => (Selecting, 1, 0x20, u32::from(self.instance)),
-            Selected => (Enabling, 2, 0x21, 2),
-            Active => (Disabling, 3, 0x21, 1),
+            Idle => (Selecting, 1u16, 0x20u16, u32::from(self.instance)),
+            Selected => (Enabling, 2u16, 0x21u16, 2),
+            Active => (Disabling, 3u16, 0x21u16, 1),
             _ => return Err(Error::Busy),
         };
         let peer = self.server.ok_or(Error::Busy)?;
-        let mut b = wcn3990::qmi::Builder::new(wcn3990::qmi::Kind::Request, tid, id);
-        b.field(1, &value.to_le_bytes()).map_err(|_| Error::Invalid)?;
-        if id == 0x20 {
-            b.field(0x10, &2u32.to_le_bytes()).map_err(|_| Error::Invalid)?;
-        }
+        let body = if id == 0x20 {
+            Self::select_frame(self.instance, tid)?
+        } else {
+            let mut b = wcn3990::qmi::Builder::new(wcn3990::qmi::Kind::Request, tid, id);
+            b.field(1, &value.to_le_bytes()).map_err(|_| Error::Invalid)?;
+            b.finish()
+        };
         self.packet(
-            Packet { kind: 1, source: CLIENT, destination: peer, confirm_rx: false, body: &b.finish() }
+            Packet { kind: 1, source: CLIENT, destination: peer, confirm_rx: false, body: &body }
                 .encode()
                 .map_err(|_| Error::Malformed)?,
         )?;
