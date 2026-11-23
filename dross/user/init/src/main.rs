@@ -51,8 +51,15 @@ static PLATFORM_POWER: dross_rt::Lock<Option<(powerd::system::Action, Handle)>> 
 static KERNEL_POWER_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The system resource, for finishing the disks partway through a session end (finish_disks).
 static SYSTEM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-/// The disks have been finished for this session end: nothing more is written, and they are marked clean.
-static DISKS_FINISHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static EXPECT_UNIX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static MISSING_MOUNT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+enum DiskFinish {
+    Idle,
+    Running,
+    Incomplete,
+    Complete,
+}
+static DISK_FINISH: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(DiskFinish::Idle as u8);
 /// Before a platform reset, the graphics drain runs once: its result, once known (0 none yet, 1 drained, 2 not).
 static PLATFORM_DRAIN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
@@ -118,6 +125,10 @@ fn main(boot: Handle) -> i32 {
         control::set_power(ours);
     }
     // Install the Unix service before any Linux process starts.
+    EXPECT_UNIX.store(
+        b.handle("module/unixd").is_some() || all.iter().any(|line| matches!(line[0], "mount" | "root")),
+        core::sync::atomic::Ordering::Relaxed,
+    );
     if b.handle("module/unixd").is_some() {
         let image = b.handle("module/unixd").expect("personality: missing unixd");
         let (client, server) = sys::channel_create().expect("personality channel");
@@ -203,7 +214,10 @@ fn main(boot: Handle) -> i32 {
         let (kernel_end, server_end) = sys::channel_create().unwrap();
         match sys::unix_mount(system, kernel_end, w[2]) {
             Ok(()) => channels.push((w[1], alloc::vec![server_end])),
-            Err(e) => println!("init.conf: mount {} {}: {e:?}", w[1], w[2]),
+            Err(e) => {
+                println!("init.conf: mount {} {}: {e:?}", w[1], w[2]);
+                MISSING_MOUNT.store(true, core::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
     // `root NAME READY [MS]`: a filesystem server for the root, as `@NAME=service`. When it reports on channel READY,
@@ -422,6 +436,7 @@ fn main(boot: Handle) -> i32 {
                 let ms = words.get(3).and_then(|v| v.parse().ok()).unwrap_or(30_000);
                 let Some(end) = channels.iter_mut().find(|(n, _)| *n == words[2]).and_then(|(_, e)| e.pop()) else {
                     println!("init.conf: root: no free end of channel {}", words[2]);
+                    MISSING_MOUNT.store(true, core::sync::atomic::Ordering::Relaxed);
                     ok = false;
                     continue;
                 };
@@ -430,10 +445,15 @@ fn main(boot: Handle) -> i32 {
                 match (sys::channel_read(end, &mut buf, &mut [], sys::after_ms(ms)), kernel_end) {
                     (Ok(_), Some(h)) => match sys::unix_mount(system, h, "/") {
                         Ok(()) => println!("root is on disk"),
-                        Err(e) => { println!("root: {e:?}"); ok = false; }
+                        Err(e) => {
+                            println!("root: {e:?}");
+                            MISSING_MOUNT.store(true, core::sync::atomic::Ordering::Relaxed);
+                            ok = false;
+                        }
                     },
                     (got, _) => {
                         println!("root: no filesystem ({:?}): staying on the boot archive", got.err());
+                        MISSING_MOUNT.store(true, core::sync::atomic::Ordering::Relaxed);
                         ok = false;
                     }
                 }
@@ -550,34 +570,40 @@ fn main(boot: Handle) -> i32 {
 /// The longest the graphics drain may take when a platform restart or power-off follows: applications get time
 /// to save, and the disks time to finish before powerd stops waiting (60 s).
 const DRAIN_BEFORE_RESET_MS: u64 = 20_000;
-/// Stop applications and presentation before asking gpud to prove DMA drain.
-/// Finishes the disks once per session end (the kernel asks the Unix server to unmount every disk, bounded), logged
-/// before and after: the kernel log is the only record once they are finished. True if they finished.
+/// Run the session's storage attempt once. A forced exit can proceed while
+/// another caller owns the attempt, but only a confirmed result is clean.
 fn finish_disks(why: &str) -> bool {
     use core::sync::atomic::Ordering;
-    if DISKS_FINISHED.load(Ordering::Relaxed) {
-        return true;
+    if let Err(state) = DISK_FINISH.compare_exchange(
+        DiskFinish::Idle as u8, DiskFinish::Running as u8, Ordering::AcqRel, Ordering::Acquire,
+    ) {
+        return state == DiskFinish::Complete as u8;
     }
     println!("power: finishing the disks {why}");
     // A service that exits now (logd, as its disk goes) stays stopped rather than restarting into the unmount.
     service::halt_all();
     let started = sys::clock();
-    match sys::system_prepare_exit(Handle(SYSTEM.load(Ordering::Relaxed))) {
-        Ok(()) => {
-            println!("power: disks finished in {} ms", (sys::clock() - started) / 1_000_000);
-            DISKS_FINISHED.store(true, Ordering::Relaxed);
-            // Their controllers' own shutdown, before the reset: nvmed's flush and NVMe shutdown, which the drive counts
-            // as safe. A controller that doesn't stop is reported; what fsd wrote was already flushed.
-            if !service::stop_for_end() {
-                println!("power: a disk's controller did not stop cleanly before the reset (see above)");
-            }
-            true
-        }
-        Err(e) => {
-            println!("power: disks did not finish ({e:?})");
-            false
-        }
+    let result = sys::system_prepare_exit_until(
+        Handle(SYSTEM.load(Ordering::Relaxed)),
+        EXPECT_UNIX.load(Ordering::Relaxed),
+        started.saturating_add(dross_abi::personality::UNMOUNT_NS),
+    );
+    if let Err(error) = result {
+        println!("power: Unix filesystem drain incomplete ({error:?})");
     }
+    let missing = MISSING_MOUNT.load(Ordering::Relaxed);
+    if missing {
+        println!("power: expected Unix mount was not registered");
+    }
+    let finished = result.is_ok() && !missing && service::stop_for_end();
+    if finished {
+        println!("power: disks finished in {} ms", (sys::clock() - started) / 1_000_000);
+    } else {
+        println!("power: storage drain incomplete");
+    }
+    let state = if finished { DiskFinish::Complete } else { DiskFinish::Incomplete };
+    DISK_FINISH.store(state as u8, Ordering::Release);
+    finished
 }
 
 fn drain_graphics() -> bool {
@@ -728,25 +754,29 @@ fn ensure_graphics_drained() {
 fn checked_exit(system: Handle, status: u64) -> ! {
     if terminal::enabled() {terminal::retain();}
     ensure_graphics_drained();
+    let finished = finish_disks("before machine exit");
     let reason = RESTART_REASON.load(core::sync::atomic::Ordering::Relaxed);
     if reason != dross_rt::abi::restart::NORMAL {
         restart_for(system, reason);
     }
     let platform = PLATFORM_POWER.with(|p| p.take());
     if let Some((action, channel)) = platform {
-        platform_power(system, action, channel);
+        platform_power(action, channel, finished);
+    }
+    if !finished {
+        println!("power: forcing machine exit with incomplete storage drain");
     }
     if KERNEL_POWER_OFF.load(core::sync::atomic::Ordering::Relaxed) {
         println!("power: the kernel powers the machine off");
-        sys::system_power_off(system);
+        sys::system_power_off_now(system);
     }
-    sys::system_exit(system, status)
+    sys::system_exit_now(system, status.max(u64::from(!finished)))
 }
 /// Finish the disks, then restart with `reason`. Returns only if that failed; the usual end follows, as Linux
 /// restarts as usual when the reboot mode can't be set.
 fn restart_for(system: Handle, reason: u64) {
-    if let Err(e) = sys::system_prepare_exit(system) {
-        println!("restart: disks did not finish ({e:?}); no restart with reason {reason}");
+    if !finish_disks("before restart") {
+        println!("restart: storage drain incomplete; restart with reason {reason} skipped");
         return;
     }
     println!("restart: reason {reason}");
@@ -756,12 +786,10 @@ fn restart_for(system: Handle, reason: u64) {
 }
 /// Finish the disks, then ask powerd to restart or power off. If the machine is
 /// still running afterwards, the kernel's own exit path follows.
-fn platform_power(system: Handle, action: powerd::system::Action, channel: Handle) {
+fn platform_power(action: powerd::system::Action, channel: Handle, finished: bool) {
     use powerd::restart::{Reply, Request, Status, REPLY_BYTES};
-    let _ = system;
-    if !finish_disks(&alloc::format!("before the platform {action:?}")) {
-        println!("power: no platform {action:?}");
-        return;
+    if !finished {
+        println!("power: forcing platform {action:?} with incomplete storage drain");
     }
     let request = Request { epoch: sys::clock().max(1), deadline: sys::after_ms(1900) };
     let route = action.route();

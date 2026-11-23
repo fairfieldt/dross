@@ -2334,12 +2334,14 @@ echo failed-test: rebooting
     try:
         guest.wait_for(b'failed-test: rebooting', 120)
         rebooting = time.monotonic()
-        guest.finish(120)
+        guest.child.wait(timeout=30)
         took = time.monotonic() - rebooting
     finally:
         guest.close()
     shutil.copy(guest.log, work / 'failed-mount.log')
-    for needed in (b'failed-test: provider restarted', b'refuses a new window (-116): staying failed'):
+    for needed in (b'failed-test: provider restarted', b'refuses a new window (-116): staying failed',
+                   b'vfs: /second: unmount incomplete', b'vfs: /disk unmounted',
+                   b'power: storage drain incomplete', b'aarch64: shutdown (failure)'):
         if needed not in guest.output:
             raise RuntimeError(f'failed-mount: no {needed.decode()!r}; see {work}/failed-mount.log')
     lines = [line for line in guest.output.decode(errors='replace').splitlines() if 'vfs:' in line]

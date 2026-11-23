@@ -468,7 +468,16 @@ pub fn adapter(
         .map_err(|(e, _)| e)?;
     let deadline = crate::time::ticks_at_ns(crate::time::now_ns().saturating_add(30_000_000_000));
     // The status, and for IMAGE the file's length after it.
-    mine.read(16, 1, deadline).map_err(|_| Error::PeerClosed)
+    let deadline = if number == wire::UNMOUNT {
+        crate::time::ticks_at_ns(args[1].saturating_add(100_000_000))
+    } else {
+        deadline
+    };
+    mine.read(16, 1, deadline).map_err(|error| match error {
+        ReadError::Wait(WaitError::TimedOut) => Error::TimedOut,
+        ReadError::TooSmall(..) => Error::BufferTooSmall,
+        _ => Error::PeerClosed,
+    })
 }
 /// The status that starts every reply; some replies carry more after it (UNIX_IMAGE: the file's length).
 pub fn adapter_status(reply: &Message) -> Result<i64, dross_abi::Error> {
@@ -480,11 +489,38 @@ pub fn adapter_status(reply: &Message) -> Result<i64, dross_abi::Error> {
             .ok_or(dross_abi::Error::InvalidArgs)?,
     ))
 }
-/// Before the machine resets: the Unix server's disks finish, so nothing needs replaying at the next boot. An adapter
-/// call is bounded, so a server or a disk that doesn't answer leaves what a power cut leaves.
-pub fn unmount() {
-    if let Some(endpoint) = service() {
-        let _ = adapter(&endpoint, wire::UNMOUNT, [0; 6], &[], Vec::new());
+/// Ask the registered Unix instance for proof of drain. An image with no Unix
+/// participant may have no endpoint at all.
+pub fn unmount(required: bool, deadline: u64) -> Result<(), wire::UnmountError> {
+    use dross_abi::Error;
+    use wire::UnmountError::Transport;
+    let Some(endpoint) = service() else {
+        return if required { Err(Transport(Error::NotFound)) } else { Ok(()) };
+    };
+    let now = crate::time::now_ns();
+    let deadline = if deadline == 0 {
+        now.saturating_add(wire::UNMOUNT_NS)
+    } else {
+        deadline.min(now.saturating_add(wire::UNMOUNT_NS))
+    };
+    if deadline <= now {
+        return Err(Transport(Error::TimedOut));
+    }
+    let reply = adapter(&endpoint, wire::UNMOUNT, [0, deadline, 0, 0, 0, 0], &[], Vec::new())
+        .map_err(Transport)?;
+    // An old unixd's unconditional eight-byte success cannot prove a drain.
+    if reply.bytes.len() != 16 || !reply.handles.is_empty() {
+        return Err(Transport(Error::InvalidArgs));
+    }
+    let status = adapter_status(&reply).map_err(Transport)?;
+    let filesystem_status = i64::from_le_bytes(reply.bytes[8..].try_into().unwrap());
+    match (status, filesystem_status) {
+        (0, 0) => Ok(()),
+        (status, filesystem_status) if status == Error::Io as i64 && filesystem_status < 0 => {
+            Err(wire::UnmountError::Filesystem(filesystem_status))
+        }
+        (status, 0) => Err(Transport(Error::from_status(status).unwrap_or(Error::InvalidArgs))),
+        _ => Err(Transport(Error::InvalidArgs)),
     }
 }
 pub fn register(

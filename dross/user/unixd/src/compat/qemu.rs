@@ -206,7 +206,10 @@ pub fn reset(reason: &str, restart: u64) -> ! {
             loop { let _ = dross_rt::sys::park(&word, 0, dross_rt::FOREVER); }
         }
     }
-    crate::linux::unix::vfs::unmount_all();
+    let deadline = dross_rt::sys::clock().saturating_add(dross_abi::personality::UNMOUNT_NS);
+    if let Err(error) = crate::linux::unix::vfs::unmount_all(deadline) {
+        crate::println!("{reason}: storage drain incomplete ({error:?}); forcing restart");
+    }
     if let Some(h) = crate::mem::system_handle() {
         // As Linux, a reason the machine can't carry still restarts it, as usual.
         if let Err(error) = dross_rt::sys::system_reset(h, restart) {

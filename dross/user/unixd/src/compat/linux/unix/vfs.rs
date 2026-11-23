@@ -674,11 +674,13 @@ pub fn audit_boot_files() {
 /// What this Unix environment provides, whatever is on a root disk with the same names. /tmp isn't among them: with a disk
 /// there is no reason to hold it in memory, with a limit per file and no shared mappings, so it is a directory on the disk.
 const SERVICE_DIRS: [&str; 4] = ["/dev", "/proc", "/sys", "/run"];
-/// Every mount, for /proc/mounts.
-static MOUNTS: Mutex<Vec<(String, Arc<super::mount::Mount>)>> = Mutex::new(Vec::new());
+struct Mounts {
+    entries: Vec<(String, Arc<super::mount::Mount>)>,
+    draining: bool,
+}
+static MOUNTS: Mutex<Mounts> = Mutex::new(Mounts { entries: Vec::new(), draining: false });
 /// Makes the filesystem `mount` serves the root. The tree from a boot archive goes; what the kernel provides stays.
 fn mount_root(mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
-    MOUNTS.lock().push((String::from("/"), mount.clone()));
     // init moves the root once its server says it is ready, so this one is worth waiting for.
     mount.ready(u64::MAX)?;
     for dir in SERVICE_DIRS {
@@ -808,22 +810,36 @@ pub fn special(mode: u32, data: Vec<u8>, uid: u32, gid: u32) -> Arc<Node> {
         None,
     )
 }
-/// The machine is about to reset: every disk finishes and is marked clean, so nothing needs replaying at the next boot.
-/// Mounts under others go first. A disk that doesn't answer in time stays as it is, which is what a power cut leaves.
-pub fn unmount_all() {
-    let mounts: Vec<_> = core::mem::take(&mut *MOUNTS.lock());
-    let deadline = time::tsc_at_ns(time::now_ns().saturating_add(20_000_000_000));
-    for (path, mount) in mounts.into_iter().rev() {
-        match mount.unmount(deadline) {
+/// Keep the mount list and its results for a bounded retry. Outstanding mounts
+/// must never disappear from the next shutdown attempt.
+pub fn unmount_all(deadline: u64) -> Result<(), dross_abi::personality::UnmountError> {
+    let mut mounts = {
+        let mut mounts = MOUNTS.lock();
+        mounts.draining = true;
+        mounts.entries.clone()
+    };
+    mounts.retain(|(_, mount)| !mount.unmounted());
+    let count = mounts.len() as u64;
+    let mut first_error = Ok(());
+    for (index, (path, mount)) in mounts.into_iter().rev().enumerate() {
+        // Leave time to drain later mounts even when this provider never replies.
+        let now = time::now_ns();
+        let until = now + deadline.saturating_sub(now) / (count - index as u64);
+        match mount.unmount(until) {
             Ok(()) => crate::println!("vfs: {path} unmounted"),
-            Err(e) => crate::println!("vfs: {path}: not unmounted: {e}"),
+            Err(error) => {
+                crate::println!("vfs: {path}: unmount incomplete ({error:?})");
+                first_error = first_error.and(Err(error));
+            }
         }
     }
+    first_error
 }
 /// /proc/mounts.
 pub fn mounts_text() -> String {
     // Asking each server whether it writes mustn't hold the list.
-    let mounts = MOUNTS.lock().clone();
+    let mut mounts = MOUNTS.lock().entries.clone();
+    mounts.retain(|(_, mount)| !mount.unmounted());
     let mut out = String::new();
     for (path, mount) in mounts.iter() {
         let options = if mount.writable().unwrap_or(false) {
@@ -894,10 +910,16 @@ pub fn statfs(node: &Node) -> Result<[u8; 120], Errno> {
 pub fn mount(path: &str, mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
     let _namespace = namespace_guard()?;
     let path = normalize(path);
+    {
+        let mut mounts = MOUNTS.lock();
+        if mounts.draining {
+            return Err(EBUSY);
+        }
+        mounts.entries.push((path.clone(), mount.clone()));
+    }
     if path == "/" {
         return mount_root(mount);
     }
-    MOUNTS.lock().push((path.clone(), mount.clone()));
     import(&path, DIR | 0o755, &[]);
     let mut tree = TREE.lock();
     if tree

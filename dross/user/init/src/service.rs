@@ -83,10 +83,12 @@ static ALL_HALTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 /// shutdown, which the log says).
 pub fn stop_for_end() -> bool {
     let ids: Vec<(usize, String, u64)> = TABLE.with(|table| table.iter().enumerate()
-        .filter(|(_, s)| s.end_stop && matches!(s.state, State::Running | State::Waiting))
+        .filter(|(_, s)| s.end_stop)
         .map(|(id, s)| (id, s.name.clone(), s.stop_ms)).collect());
     for &(id, ..) in &ids {
-        TABLE.with(|table| if let Some(entry) = table.get_mut(id) {
+        TABLE.with(|table| if let Some(entry) = table.get_mut(id)
+            && matches!(entry.state, State::Running | State::Waiting)
+        {
             entry.held = true;
             entry.order = Order::Stop;
             let _ = sys::notify_signal(entry.pause, 1);
@@ -102,8 +104,12 @@ pub fn stop_for_end() -> bool {
             let state = TABLE.with(|table| table.get(id).map(|s| (s.state, s.last)));
             match state {
                 Some((State::Stopped | State::Halted, last)) => {
-                    println!("power: {name} stopped for the session's end ({} ms, exit {last:?})", (sys::clock() - started) / 1_000_000);
-                    all &= last == Some(0);
+                    if last == Some(0) {
+                        println!("power: {name} stopped for the session's end ({} ms, exit 0)", (sys::clock() - started) / 1_000_000);
+                    } else {
+                        println!("power: {name} controller stop incomplete (exit {last:?})");
+                        all = false;
+                    }
                     break;
                 }
                 _ if sys::clock() >= end => {

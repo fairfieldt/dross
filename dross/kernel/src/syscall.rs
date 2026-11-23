@@ -2345,22 +2345,38 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(feature = "apple-restart-qualification"))]
             {
-                crate::log_ring::finish();
-                // Prepare only: the disks finish, and the caller asks a platform service to restart or power off.
                 if a[2] == 1 {
-                    println!("system: {} finished the disks before a platform power action", p.name);
-                    crate::supervisor::unmount();
+                    if a[4] > 1 {
+                        return Err(Error::InvalidArgs);
+                    }
+                    let result = crate::supervisor::unmount(a[4] != 0, a[3]);
                     crate::log_ring::finish();
-                    return Ok(0);
+                    return match result {
+                        Ok(()) => Ok(0),
+                        Err(error) => {
+                            if a[5] != 0 {
+                                copy_out(&p, a[5], &error.filesystem_status().to_le_bytes())?;
+                            }
+                            Err(error.status())
+                        }
+                    };
                 }
+                // Terminal callers can skip the adapter after a prepare attempt
+                // or when the session's emergency deadline has expired.
+                if a[3] > 1 || a[4] != 0 || a[5] != 0 {
+                    return Err(Error::InvalidArgs);
+                }
+                let drain = if a[3] == 0 { crate::supervisor::unmount(false, 0) } else { Ok(()) };
+                if let Err(error) = drain {
+                    println!("system: {} storage drain incomplete ({error:?}); forcing exit", p.name);
+                }
+                crate::log_ring::finish();
                 if a[2] == 2 {
                     println!("system: power off requested by {}", p.name);
-                    crate::supervisor::unmount();
                     crate::power::soft_off();
                 }
                 println!("system: exit requested by {} with code {}", p.name, a[1]);
-                crate::supervisor::unmount();
-                crate::power::off(a[1] == 0)
+                crate::power::off(a[1] == 0 && drain.is_ok())
             }
         }
         _ => Err(Error::BadSyscall),

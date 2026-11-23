@@ -18,12 +18,23 @@ use crate::{
     memory::Memory,
     object::{Entry, Object},
 };
+use dross_abi::{Error, personality::UnmountError};
+
+#[derive(Clone, Copy)]
+enum Unmount {
+    Unsent,
+    Pending,
+    Finished(Result<(), UnmountError>),
+}
 
 static NEXT_DEVICE: AtomicU64 = AtomicU64::new(2);
 pub struct Mount {
     pub device: u64,
     endpoint: Arc<ChannelEnd>,
     busy: WaitCell<bool>,
+    // Once shutdown takes the mount channel, only shutdown can read its replies.
+    draining: core::sync::atomic::AtomicBool,
+    unmount: Mutex<Unmount>,
     mode: core::sync::atomic::AtomicU8,
     /// Each mapped inode's memory, and whether the server has been told it may be written. A live view keeps its
     /// inode open, so its number can't have been reused.
@@ -516,6 +527,8 @@ impl Mount {
             device: NEXT_DEVICE.fetch_add(1, Ordering::Relaxed),
             endpoint,
             busy: WaitCell::new(false),
+            draining: false.into(),
+            unmount: Mutex::new(Unmount::Unsent),
             mode: core::sync::atomic::AtomicU8::new(0),
             changes: Arc::new(AtomicU64::new(0)),
             removals: AtomicU64::new(0),
@@ -549,10 +562,13 @@ impl Mount {
                 .wait_uninterruptible(deadline, |v| (!*v).then(|| *v = true))
                 .map_err(|_| EAGAIN)?;
             let _guard = Guard(&self.busy);
+            if self.draining.load(Ordering::Acquire) {
+                return Err(ESTALE);
+            }
             if self.served.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let reply = match self.answer(deadline) {
+            let reply = match self.answer(deadline, u64::MAX) {
                 Ok(reply) => reply,
                 Err(EAGAIN) => return Err(EAGAIN),
                 Err(e) => return Err(e),
@@ -575,18 +591,24 @@ impl Mount {
                 .wait_uninterruptible(u64::MAX, |v| (!*v).then(|| *v = true))
                 .map_err(|_| EINTR)?;
             let _guard = Guard(&self.busy);
+            if self.draining.load(Ordering::Acquire) {
+                return Err(ESTALE);
+            }
             self.endpoint.write(Message::new(request, handles)).map_err(write_error)?;
             // Lost with the run of fsd that read it: whether it was done, nobody can say.
-            status(self.answer(u64::MAX)?.ok_or(EIO)?)
+            status(self.answer(u64::MAX, u64::MAX)?.ok_or(EIO)?)
         })
     }
     /// The reply to the request outstanding on the mount channel, by `deadline` (EAGAIN), with `busy` held. None if
     /// it went with a run of fsd that read it and never answered.
-    fn answer(&self, deadline: u64) -> Result<Option<Message>, Errno> {
+    fn answer(&self, deadline: u64, settle_deadline: u64) -> Result<Option<Message>, Errno> {
         loop {
+            if time::now_ns() >= deadline {
+                return Err(EAGAIN);
+            }
             let reply = self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, deadline).map_err(read_error)?;
             match marker(&reply) {
-                Some((RESET, generation)) => return self.settle(generation),
+                Some((RESET, generation)) => return self.settle(generation, settle_deadline),
                 // An earlier BARRIER's answer, after its run went: nothing waits for it.
                 Some(_) => continue,
                 None => return Ok(Some(reply)),
@@ -596,7 +618,7 @@ impl Mount {
     /// A run of fsd started without the last one's handoff (RESET, with its generation). Nothing kept from the server
     /// is trusted again, and BARRIER, answered after everything read before it, shows whether the request outstanding
     /// has an answer coming: Some if it came, None if it was lost. Another RESET meanwhile starts this again.
-    fn settle(&self, mut generation: u64) -> Result<Option<Message>, Errno> {
+    fn settle(&self, mut generation: u64, deadline: u64) -> Result<Option<Message>, Errno> {
         let mut answer = None;
         'run: loop {
             crate::println!("vfs: device {}: fsd run {} started without the last one's handoff; dropping what it served", self.device, generation >> 32);
@@ -607,7 +629,10 @@ impl Mount {
             request.extend_from_slice(&nonce.to_le_bytes());
             self.endpoint.write(Message::new(request, Vec::new())).map_err(write_error)?;
             loop {
-                let reply = self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, u64::MAX).map_err(read_error)?;
+                if time::now_ns() >= deadline {
+                    return Err(EAGAIN);
+                }
+                let reply = self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, deadline).map_err(read_error)?;
                 match marker(&reply) {
                     Some((RESET, next)) => {
                         generation = next;
@@ -938,42 +963,80 @@ impl Mount {
             self.changed.lock().synced(asked, Changed::caller())
         })
     }
-    /// Asks the server to finish and mark its disk clean, by `deadline` (TSC). It serves nothing afterwards.
-    pub fn unmount(&self, deadline: u64) -> Result<(), Errno> {
+    /// Finish the filesystem by the monotonic deadline, retaining the result or in-flight request.
+    pub fn unmount(&self, deadline: u64) -> Result<(), UnmountError> {
+        use UnmountError::{Filesystem, Transport};
         super::vfs::outside_namespace(|| {
-            // One that hasn't started needn't hold up the reset for the whole of `deadline`.
-            self.ready(deadline.min(time::now_ns().saturating_add(FIRST_ANSWER_NS)))?;
+            if let Unmount::Finished(result) = *self.unmount.lock() {
+                return result;
+            }
             self.busy
                 .wait_uninterruptible(deadline, |v| (!*v).then(|| *v = true))
-                .map_err(|_| ETIMEDOUT)?;
+                .map_err(|_| Transport(Error::TimedOut))?;
             let _guard = Guard(&self.busy);
-            self.endpoint
-                .write(Message::new(19u32.to_le_bytes().to_vec(), Vec::new()))
-                .map_err(|_| 5)?;
-            // A new run of fsd may have read UNMOUNT, or its predecessor did and went: asked again, the first
-            // answer is one run's, and that run ends having unmounted. A run that unmounts answers no BARRIER.
-            let reply = loop {
-                let reply = self
-                    .endpoint
-                    .read_reply(dross_abi::MSG_BYTES, 1, deadline)
-                    .map_err(|_| 5)?;
-                match marker(&reply) {
-                    Some((RESET, _)) => {
-                        self.endpoint
-                            .write(Message::new(19u32.to_le_bytes().to_vec(), Vec::new()))
-                            .map_err(|_| 5)?;
+            let state = *self.unmount.lock();
+            match state {
+                Unmount::Finished(result) => return result,
+                Unmount::Pending => {}
+                Unmount::Unsent => {
+                    self.draining.store(true, Ordering::Release);
+                    // Retire the startup MODE request before issuing UNMOUNT on the same channel.
+                    if !self.served.load(Ordering::Acquire) {
+                        let ready_deadline = deadline.min(time::now_ns().saturating_add(FIRST_ANSWER_NS));
+                        self.answer(ready_deadline, ready_deadline).map_err(|error| Transport(match error {
+                            EAGAIN => Error::TimedOut,
+                            ESTALE => Error::PeerClosed,
+                            _ => Error::Io,
+                        }))?;
+                        self.served.store(true, Ordering::Release);
                     }
-                    Some(_) => {}
-                    None => break reply,
+                    if time::now_ns() >= deadline {
+                        return Err(Transport(Error::TimedOut));
+                    }
+                    self.endpoint
+                        .write(Message::new(19u32.to_le_bytes().to_vec(), Vec::new()))
+                        .map_err(|(error, _)| Transport(error))?;
+                    *self.unmount.lock() = Unmount::Pending;
                 }
+            }
+            // On timeout a later attempt may collect the original reply. A replacement fsd cannot
+            // vouch for a run that disappeared with an outstanding UNMOUNT.
+            let result = loop {
+                if time::now_ns() >= deadline {
+                    return Err(Transport(Error::TimedOut));
+                }
+                let reply = match self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, deadline) {
+                    Ok(reply) => reply,
+                    Err(crate::ipc::ReadError::Wait(crate::sched::WaitError::TimedOut)) => {
+                        return Err(Transport(Error::TimedOut));
+                    }
+                    Err(crate::ipc::ReadError::PeerClosed) => break Err(Transport(Error::PeerClosed)),
+                    Err(_) => break Err(Transport(Error::InvalidArgs)),
+                };
+                match marker(&reply) {
+                    Some((RESET, _)) => break Err(Transport(Error::PeerClosed)),
+                    Some(_) => continue,
+                    None => {}
+                }
+                let Ok(bytes) = reply.bytes.as_slice().try_into() else {
+                    break Err(Transport(Error::InvalidArgs));
+                };
+                if !reply.handles.is_empty() {
+                    break Err(Transport(Error::InvalidArgs));
+                }
+                break match i64::from_le_bytes(bytes) {
+                    0 => Ok(()),
+                    status if status < 0 => Err(Filesystem(status)),
+                    _ => Err(Transport(Error::InvalidArgs)),
+                };
             };
-            let status = reply
-                .bytes
-                .get(..8)
-                .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
-                .ok_or(5)?;
-            if status < 0 { Err(-status) } else { Ok(()) }
+            *self.unmount.lock() = Unmount::Finished(result);
+            result
         })
+    }
+
+    pub fn unmounted(&self) -> bool {
+        matches!(*self.unmount.lock(), Unmount::Finished(Ok(())))
     }
     /// Blocks, free blocks, inodes, free inodes, block size.
     pub fn statfs(&self) -> Result<[u64; 5], Errno> {

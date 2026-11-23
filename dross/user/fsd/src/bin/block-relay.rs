@@ -10,6 +10,7 @@
 //! each write that long first, so a test's restart lands while writes are in flight. `%mode=refuse` is apple-ans's
 //! restarted run: from the second run on it answers every request, INFO included, with ESTALE and touches nothing, so
 //! its client's disk stays failed until the machine resets.
+//! A `fail` message on the optional `@arm` channel makes subsequent device flushes fail with EIO.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -58,6 +59,8 @@ struct Relayed<'a> {
     up: &'a mut Upstream,
     delay: u64,
     served: u64,
+    arm: Option<Handle>,
+    fail_flush: bool,
 }
 
 impl Relayed<'_> {
@@ -96,6 +99,14 @@ impl block::Device for Relayed<'_> {
         self.transfer(block::WRITE, lba, window.len())
     }
     fn flush(&mut self) -> i64 {
+        self.fail_flush |= self.arm.is_some_and(|arm| {
+            let mut command = [0; 4];
+            sys::channel_read(arm, &mut command, &mut [], 0) == Ok((4, 0)) && &command == b"fail"
+        });
+        if self.fail_flush {
+            println!("block-relay: refusing flush");
+            return -5;
+        }
         forward(self.up, &[block::FLUSH])
     }
 }
@@ -235,7 +246,7 @@ fn main(handle: Handle) -> i32 {
     if let Some(stop) = run.stop_channel() {
         let _ = sys::channel_bind(stop, wake, 0);
     }
-    let mut device = Relayed { up: &mut up, delay, served: 0 };
+    let mut device = Relayed { up: &mut up, delay, served: 0, arm: boot.handle("arm"), fail_flush: false };
     let mut request = [0u8; 16];
     let mut refused = 0u64;
     loop {

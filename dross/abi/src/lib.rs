@@ -408,6 +408,7 @@ pub enum Error {
     /// This machine has no hardware for the call: port I/O off x86, wired interrupts or physical DMA buffers on
     /// x86. Every call exists on every architecture; this is how one says it can't be done here.
     NotSupported = -16,
+    Io = -17,
 }
 
 impl Error {
@@ -430,6 +431,7 @@ impl Error {
             -14 => NotFound,
             -15 => NoResources,
             -16 => NotSupported,
+            -17 => Io,
             _ => return None,
         })
     }

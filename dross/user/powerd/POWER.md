@@ -210,15 +210,19 @@ event, wake/sleep policy, automatic close action or public UI. See
 
 `reboot CHANNEL` or `poweroff CHANNEL` in init.conf names the channel whose other
 end powerd holds as `system`. When the session ends, init drains graphics (an
-AGX owner stays running; the machine resets it), finishes the disks with
-`sys::system_prepare_exit` (SYSTEM_EXIT with prepare 1: log flush and Unix
-unmount, then return), and sends one 32-byte `PSRQ` (restart) or `PSOQ`
+AGX owner stays running until reset), finishes the disks with
+`sys::system_prepare_exit_until` (SYSTEM_EXIT with prepare 1: Unix
+unmount and log flush), waits for the configured storage controllers, and
+sends one 32-byte `PSRQ` (restart) or `PSOQ`
 (power-off) request. powerd sends `SRQ1` or `SOQ1` on its `smc-system` route to
 the SMC owner's `restart` endpoint, which runs Linux macsmc-reboot's sequence:
 MBSE metadata, then `rest`, `phra` or `offw`, `off1`. powerd takes one request
 per boot and then stops sending SMC commands. If the machine is still running
 2 s after an acknowledgement, or the request fails, init's ordinary
-`SYSTEM_EXIT` follows. Linux also writes PMU boot-stage and shutdown-flag cells;
+`SYSTEM_EXIT` follows. If a filesystem or controller fails to confirm
+shutdown, init records the incomplete stage before forcing the power action.
+If init never responds, powerd records incomplete drain at the 60 s session
+deadline and forces the selected action. Linux also writes PMU boot-stage and shutdown-flag cells;
 those are not written here.
 
 With `events` on both the SMC owner and powerd, the owner enables notifications
