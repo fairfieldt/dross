@@ -121,8 +121,12 @@ Match device identities when reconnecting the hub. Do not run a second serial te
 
 The board must already have power. JTAG warm reset is tested. The current
 shortcuts are `computer3poweron` and `computer3poweroff`, but this A00 board
-requires a physical power-button press after AC restoration. Leave the
-in-progress Uno/relay controller alone; it is not wired to the power-button header.
+requires a physical power-button press after AC restoration. The
+[Uno power-button controller](power-controller/README.md) already implements a
+300 ms timed `PRESS`. On 2026-11-23 Pinkerton had no Uno serial port, and the
+bench record lists its isolated relay contact as unwired. To qualify unattended
+starts, connect the Uno over USB and verify the isolated normally-open contact
+at the front-panel button header. Keep routine board tests on JTAG warm reset.
 Reserve `five` through gpuq on controller `ms.tdf.sh`, then retain the existing
 `unmatched-board` lock inside `gpuq --on five run ID -- ...`. See
 [hardware coordination](../stability/HARDWARE.md#controller-reservations-five-and-deck).
