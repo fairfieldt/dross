@@ -50,12 +50,22 @@ fn run(handle: Handle) -> i32 {
     let start = required(&boot, "resource/qcom-adsp-start");
     let metadata = required(&boot, "mdt");
     let loads = required(&boot, "loads");
+    let shared=if let Some(ready)=boot.handle("console-open") {
+        let p=required(&boot,"resource/qcom-ufs-power");let d=required(&boot,"resource/qcom-ufs-dma");
+        let g=boot.value_u64("qcom-ufs-dma-group").unwrap_or_else(||park("Apps group",Error::BadHandle));
+        let lease=sys::platform_power_acquire(p).unwrap_or_else(|e|park("Apps power",e));
+        let space=dross_rt::pci::DmaSpace::platform(d,g,4096).unwrap_or_else(|e|park("Apps bank",e));
+        let mut msg=[0;5];if sys::channel_read(ready,&mut msg,&mut [],sys::after_ms(7000))!=Ok((5,0)) || &msg!=b"ready"{park("USB console-ready",Error::TimedOut)}
+        Some((lease,space))
+    }else{None};
+    let decoder=boot.handle("wake-decoder");
+    if let Some(ch)=decoder {let mut mark=[0u8;8];if sys::channel_read(ch,&mut mark,&mut [],sys::after_ms(5000))!=Ok((8,0))||mark!=*b"MODEL_OK"{park("private wake decoder not ready",Error::TimedOut)}}
     let lease = sys::platform_power_acquire(power).unwrap_or_else(|e| park("power", e));
     let initialized =
         sys::adsp_prepare(authority, lease, metadata).unwrap_or_else(|e| park("init image", e));
     let running =
         sys::adsp_start(start, initialized, loads).unwrap_or_else(|e| park("load/auth/ready", e));
-    let state = sys::adsp_core_state(running).unwrap_or_else(|e| park("APR core state", e));
+    let state = match decoder {Some(ch)=>sys::raw(dross_rt::abi::sys::ADSP_CORE_STATE,[running.0.into(),ch.0.into(),0,0,0,0]).map(|s|s as u32),None=>sys::adsp_core_state(running)}.unwrap_or_else(|e| park("APR core state", e));
     // Closing the handles neither stops the DSP nor releases the kernel's
     // custody; the ADSP keeps running until the reboot resets the SoC.
     for (stage, handle) in [("close", running), ("close", initialized), ("close", lease)] {
@@ -66,5 +76,6 @@ fn run(handle: Handle) -> i32 {
     log(format_args!(
         "phone-adsp-startcheck: PASS ADSP ready, APR GET_STATE state={state:#x}; left running for the reboot"
     ));
+    if shared.is_some(){loop{dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(500))}}
     0
 }

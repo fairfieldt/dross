@@ -1,5 +1,6 @@
 //! Bluetooth phone checker (phone/plans/bluetooth.md): one finite stage per
-//! boot, chosen in init.conf with `%btcheck-stage=N`. Stages 3 and 4 are built:
+//! boot, chosen in init.conf with `%btcheck-stage=N`. The optional fixed stage 6 checks
+//! the private WCN SLIMbus with the same live HCI owner, without pairing or audio: results/wake-word-2235/wcn-address-132.
 //!
 //! Stage 3: acquire the Bluetooth power profile 8 (clock votes, the L7A, L17A
 //! and L25A rails, rfclka2) from `resource/qcom-bt-power`; then the SE6 UART
@@ -115,6 +116,7 @@ const REPLY_MS: u64 = 1000;
 fn main(handle: Handle) -> i32 {
     let code = match Bootstrap::read(handle) {
         Ok(boot) => match boot.value_u64("btcheck-stage") {
+            #[cfg(feature="ensured-wcn-census")]Some(6)=>stage(&boot,6),
             Some(n @ 3..=5) => stage(&boot, n),
             Some(n) => {
                 println!("stage {n} is not built");
@@ -199,7 +201,7 @@ fn stage(boot: &Bootstrap, n: u64) -> i32 {
             return 1;
         }
     };
-    let (ok, owner, mut port, powered_off) = controller(port, patch, &mut nvm, &mut v, n, server);
+    let (ok, owner, mut port, powered_off) = controller(port, patch, &mut nvm, &mut v, n, server, #[cfg(feature="ensured-wcn-census")]boot);
     let uart = port.counters();
     port.print_irq_wakes();
     if powered_off && let Err(e) = port.finish() {
@@ -257,6 +259,7 @@ fn controller(
     v: &mut Verdict,
     stage: u64,
     server: Option<Server>,
+    #[cfg(feature="ensured-wcn-census")]boot:&Bootstrap,
 ) -> (bool, Option<bt_owner::Outcome>, Uart, bool) {
     let config = Config { reply_timeout_ms: START_REPLY_MS, patch_product: 0x000a, patch_version: None };
     let mut s = Startup::new(port, config);
@@ -358,7 +361,7 @@ fn controller(
     let mut link = s.into_link();
     let mut ready = false;
     let mut owner = None;
-    if started && stage >= 4 {
+    if started && (4..=5).contains(&stage) {
         let out = if stage == 4 {
             bt_owner::run(&mut link, entropy, &mut Owner { server: None }, begin * 1000)
         } else {
@@ -382,6 +385,18 @@ fn controller(
             Ok(()) => {
                 ready = true;
                 println!("HCI ready {} ms after the first UART byte", now_ms() - begin);
+                #[cfg(feature="ensured-wcn-census")]if stage==6 {
+                    let check=||->Result<(),dross_rt::Error>{
+                        let get=|n:&str|boot.handle(n).ok_or(dross_rt::Error::BadHandle);
+                        let adsp=sys::platform_power_acquire(get("adsp-power")?)?;
+                        let initialized=sys::adsp_prepare(get("prepare")?,adsp,get("mdt")?)?;
+                        let running=sys::adsp_start(get("start")?,initialized,get("loads")?)?;
+                        let state=sys::adsp_core_state(running)?;
+                        for h in [running,initialized,adsp] {sys::close(h)?;}
+                        if state!=1 {return Err(dross_rt::Error::NotSupported)} Ok(())
+                    };
+                    if let Err(e)=check(){println!("WCN private NGD qualification refused {e:?}");v.fail("WCN NGD");}
+                }
             }
             Err(step) => v.fail(step),
         }

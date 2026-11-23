@@ -719,6 +719,12 @@ impl FakePort {
         self.advance_to_us(ms * 1000);
     }
 
+    /// Puts bytes in the chip's receive queue as if the controller had sent them: an HCI packet
+    /// with its type byte. For a test that drives a session the scripted command answers cannot.
+    pub fn inject(&mut self, bytes: &[u8]) {
+        self.rx.extend(bytes.iter().copied());
+    }
+
     /// Bytes the host sent on lines at `baud`.
     pub fn sent_at(&self, baud: u32) -> Vec<u8> {
         self.sent.iter().filter(|(_, l, _)| l.baud() == baud).map(|&(_, _, b)| b).collect()

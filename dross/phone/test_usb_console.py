@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """usb_console.py against a fake USB tree and a pseudo-terminal standing in for the phone's port."""
+import errno
 import io
 import json
 import subprocess
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import usb_console
@@ -179,6 +181,30 @@ class Test(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(self.out.read_bytes(), b'run 1\nrun 2\n')
         self.assertEqual(self.record()['rejoins'], 1)
+
+    def test_published_port_that_is_not_openable_yet_is_retried(self):
+        # Re-resolve the device on every poll rather than retrying a stale path.
+        clock = Clock()
+        master, slave = pty.openpty()
+        path = os.ttyname(slave)
+        os.write(master, b'boot ok\n')
+        paths = iter(['/dev/cu.stale', path])
+        real = usb_console.open_port
+        def open_it(p):
+            if p != path:
+                raise OSError(errno.ENXIO, 'port not ready')
+            return real(p)
+        try:
+            with patch.object(usb_console, 'open_port', side_effect=open_it):
+                rc = usb_console.main(['--out', str(self.out), '--read', '0', '--wait', '2'],
+                                      lister=lambda: tree(next(paths)), now=clock.now, sleep=clock.sleep)
+            self.assertEqual(rc, 1)  # opened; zero read budget
+            self.assertEqual([e.get('path') for e in self.record()['events'] if e['event'] == 'port'],
+                             ['/dev/cu.stale', path])
+            self.assertIn('opened', [e['event'] for e in self.record()['events']])
+        finally:
+            os.close(master)
+            os.close(slave)
 
     def test_text_sent_before_the_port_is_set_raw_is_kept(self):
         # The phone sends as soon as open() raises DTR, before the tool changes the line settings.

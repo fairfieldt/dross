@@ -13,6 +13,8 @@ mod qcom_mss_io;
 mod qcom_mss_power;
 mod qcom_aop;
 mod qcom_adsp_power;
+#[cfg(feature="enchilada-codec-cutoffcheck")]
+pub(crate) mod qcom_codec_deadline;
 pub(crate) mod qcom_adsp_prepare;
 pub(crate) mod qcom_adsp_start;
 mod qcom_speaker_amp;

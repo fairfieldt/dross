@@ -1,7 +1,8 @@
-//! Replay fixtures only. No live capture, assistant dispatch or wake capability.
+//! Bounded PCM replay; optional fixed browser launch. No microphone or wake capability.
 use audiod::{
     wake::{Event, Role},
     wake_guard::{Owner, Platform},
+    wake_pcm::{Converter, Route},
 };
 use std::{
     fs::File,
@@ -10,9 +11,33 @@ use std::{
 };
 
 unsafe extern "C" {
-    fn detect_hey_oscar(samples: *const i16, len: usize) -> i32;
+    fn oscar_begin(browser: i32) -> *mut std::ffi::c_void;
+    fn oscar_period(d: *mut std::ffi::c_void, s: *const i16, n: usize) -> i32;
+    fn oscar_end(d: *mut std::ffi::c_void) -> i32;
+    fn oscar_destroy(d: *mut std::ffi::c_void);
+
 }
 
+struct Decoder(std::ptr::NonNull<std::ffi::c_void>);
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe { oscar_destroy(self.0.as_ptr()) }
+    }
+}
+struct Period {
+    bytes: [u8; 1920],
+    pcm: [i16; 320],
+}
+impl Drop for Period {
+    fn drop(&mut self) {
+        for s in &mut self.bytes {
+            unsafe { std::ptr::write_volatile(s, 0) }
+        }
+        for s in &mut self.pcm {
+            unsafe { std::ptr::write_volatile(s, 0) }
+        }
+    }
+}
 // File-only stand-in for the phone platform. The decoder runs synchronously and
 // has no mic to power or independent producer to stop. These booleans are NOT
 // a display driver, hardware readback, or a watchdog for a real recognizer.
@@ -53,30 +78,80 @@ impl Platform for FilePort {
         self.indicated = false;
     }
 }
-fn replay(label: &str, p: &mut Owner<FilePort>, clock: Instant) -> Result<bool, String> {
+fn recognize(
+    label: &str,
+    mut input: impl Read,
+    browser: bool,
+    route: Route,
+    p: &mut Owner<FilePort>,
+    clock: Instant,
+) -> Result<bool, String> {
     let now = || clock.elapsed().as_nanos() as u64;
-    let mut b = vec![];
-    let mut f = File::open(format!("{label}.pcm")).map_err(|e| e.to_string())?;
-    if !f.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("not a fixture".into());
-    }
-    (&mut f)
-        .take(256001)
-        .read_to_end(&mut b)
-        .map_err(|e| e.to_string())?;
-    if !(3200..=256000).contains(&b.len()) || b.len() % 2 != 0 {
-        return Err("invalid 16kHz s16le fixture length".into());
-    }
-    let samples: Vec<_> = b
-        .chunks_exact(2)
-        .map(|s| i16::from_le_bytes([s[0], s[1]]))
-        .collect();
+    let ratio = if route == Route::BuiltIn48k { 3 } else { 1 };
+    let mut converter = Converter::new(route);
+    let mut level = audiod::wake_pcm::CommandLevel::default();
+    let decoder = Decoder(
+        std::ptr::NonNull::new(unsafe { oscar_begin(i32::from(browser)) }).ok_or("decoder init")?,
+    );
     let start = now();
     let generation = p
         .arm(Role::Control, start + 2_000_000_000)
         .map_err(|e| format!("{e:?}"))?;
-    // SAFETY: the decoder borrows this contiguous slice for this call only.
-    let decision = unsafe { detect_hey_oscar(samples.as_ptr(), samples.len()) };
+    let mut total = 0usize;
+    let decoded = (|| -> Result<i32, String> {
+        loop {
+            let mut period = Period {
+                bytes: [0; 1920],
+                pcm: [0; 320],
+            };
+            let limit = 640 * ratio;
+            let mut n = 0;
+            while n < limit {
+                match input.read(&mut period.bytes[n..limit]) {
+                    Ok(0) => break,
+                    Ok(m) => n += m,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            if n == 0 {
+                break;
+            }
+            if n % 2 != 0 || total * 2 + n > 256000 * ratio {
+                return Err("invalid PCM length".into());
+            }
+            total += n / 2;
+            let mut used = 0;
+            converter
+                .feed(route, &period.bytes[..n], |s| {
+                    period.pcm[used] = s;
+                    used += 1
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            if browser && route == Route::BuiltIn48k {
+                level.apply(&mut period.pcm[..used]);
+            }
+            if used > 0
+                && unsafe { oscar_period(decoder.0.as_ptr(), period.pcm.as_ptr(), used) } != 0
+            {
+                return Err("decoder period".into());
+            }
+            if n < limit {
+                break;
+            }
+        }
+        if total < 1600 * ratio {
+            return Err("short utterance".into());
+        }
+        Ok(unsafe { oscar_end(decoder.0.as_ptr()) })
+    })();
+    let decision = match decoded {
+        Ok(n) => n,
+        Err(e) => {
+            p.shutdown().map_err(|e| format!("{e:?}"))?;
+            return Err(e);
+        }
+    };
     let receipt = now();
     if decision == 1 {
         assert!(p.keyword(generation).map_err(|e| format!("{e:?}"))?);
@@ -94,7 +169,7 @@ fn replay(label: &str, p: &mut Owner<FilePort>, clock: Instant) -> Result<bool, 
     }
     println!(
         "{label}: samples={} event={} generation={generation} elapsed_ms={}",
-        samples.len(),
+        total / ratio,
         u8::from(event.is_some()),
         (receipt - start) / 1_000_000
     );
@@ -109,6 +184,42 @@ fn main() -> io::Result<()> {
         until: None,
         active: false,
     });
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !args.is_empty() {
+        // Files have no device identity. Select their declared wire format explicitly;
+        // do not guess the rate or retry recognition on the other source.
+        let route = match args.get(1) {
+            None => Route::Headset16k,
+            Some(rate) if rate == "--pcm-48k" => Route::BuiltIn48k,
+            _ => return Err(io::Error::other("unsupported PCM format")),
+        };
+        if args.len() > 2 || !(args[0] == "--check-browser" || args[0] == "--open-browser") {
+            return Err(io::Error::other(
+                "expected --check-browser or --open-browser [--pcm-48k] and bounded PCM on stdin",
+            ));
+        }
+        let matched = recognize(
+            "browser-command",
+            io::stdin().lock(),
+            true,
+            route,
+            &mut policy,
+            clock,
+        )
+        .map_err(io::Error::other)?;
+        if !matched {
+            std::process::exit(3);
+        }
+        // This is the launcher's synchronous request endpoint, NOT a regular
+        // output file. Never create it or pass text from recognition to a shell.
+        if args[0] == "--open-browser" {
+            let _reply = File::open("/dev/open/browser").map_err(|e| {
+                io::Error::other(format!("recognized, but browser launch failed: {e}"))
+            })?;
+            println!("browser launch acknowledged");
+        }
+        return Ok(());
+    }
     let mut hits = 0;
     let mut false_hits = 0;
     for (label, positive) in [
@@ -121,7 +232,13 @@ fn main() -> io::Result<()> {
         ("unrelated", false),
         ("silence", false),
     ] {
-        if replay(label, &mut policy, clock).map_err(io::Error::other)? {
+        let f = File::open(format!("{label}.pcm"))?;
+        if !f.metadata()?.is_file() {
+            return Err(io::Error::other("not a fixture"));
+        }
+        if recognize(label, f, false, Route::Headset16k, &mut policy, clock)
+            .map_err(io::Error::other)?
+        {
             if positive {
                 hits += 1;
             } else {

@@ -1,0 +1,11 @@
+[package]
+name = "hfp"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "Hands-Free Profile audio gateway: the phone's half of a Bluetooth headset's microphone, and its bounded PCM handoff"
+
+[workspace]
+
+[dependencies]
+bt-host = { path = "../bt-host" }

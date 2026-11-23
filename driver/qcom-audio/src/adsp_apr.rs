@@ -115,6 +115,7 @@ impl<I: Shared> Fifo<I> for Edge {
 
 pub struct Probe<F = Edge> {
     fifo: F,
+    #[cfg(feature="lpass-ns")] ns: Option<crate::lpass_ns::Channel>,
     link: Link,
     query: Option<Query>,
     started: u64,
@@ -142,6 +143,7 @@ impl<F> Probe<F> {
     pub fn over_fifo(fifo: F, now_us: u64, deadline_us: u64) -> Result<Self> {
         Ok(Self {
             fifo,
+            #[cfg(feature="lpass-ns")] ns:None,
             link: Link::new(EPOCH, now_us, deadline_us)?,
             query: None,
             started: now_us,
@@ -153,6 +155,21 @@ impl<F> Probe<F> {
 
     pub fn observed(&self) -> &Observed { &self.observed }
     pub fn fifo_mut(&mut self) -> &mut F { &mut self.fifo }
+    #[cfg(feature="lpass-ns")]
+    pub fn discover_slimbus(&mut self) -> Result<()> {
+        if self.observed.rx_frames != 0 || self.ns.is_some() {return Err(Error::Busy)}
+        self.ns=Some(crate::lpass_ns::Channel::new()?);Ok(())
+    }
+    #[cfg(feature="lpass-ns")]
+    pub fn nameservice(&self)->(Option<u16>,u32,Option<(u32,u32)>){self.ns.as_ref().map(|s|(s.remote(),s.packets,s.server.map(|a|(a.node,a.port)))).unwrap_or_default()}
+    #[cfg(feature="lpass-ns")]
+    pub fn slim_vote(&self,now:u64)->Result<crate::lpass_ns::Vote>{let ns=self.ns.as_ref().ok_or(Error::Invalid)?;ns.time(now)?;ns.vote(0)}
+    #[cfg(feature="lpass-ns")]
+    pub fn advance_slim_vote(&mut self,now:u64)->Result<()>{self.ns.as_mut().ok_or(Error::Invalid)?.advance(0,now)}
+    #[cfg(feature="lpass-ns")]
+    pub fn wcn_vote(&self,now:u64)->Result<crate::lpass_ns::Vote>{let ns=self.ns.as_ref().ok_or(Error::Invalid)?;ns.time(now)?;ns.vote(1)}
+    #[cfg(feature="lpass-ns")]
+    pub fn advance_wcn_vote(&mut self,now:u64)->Result<()>{self.ns.as_mut().ok_or(Error::Invalid)?.advance(1,now)}
     /// Agreed GLINK features once VERSION negotiation finished.
     pub fn features(&self) -> Option<u32> {
         matches!(self.link.endpoint().state(), State::Opening | State::Open).then(|| self.link.endpoint().features())
@@ -306,6 +323,10 @@ impl<F> Probe<F> {
     }
     fn flush<I>(&mut self, io: &mut I, now: u64) -> Result<()> where F: Fifo<I> {
         for _ in 0..FRAMES_PER_STEP {
+            #[cfg(feature="lpass-ns")]
+            if let Some(ns)=self.ns.as_mut() && let Some(frame)=ns.front(){
+                match self.fifo.send(io,frame){Ok(())=>{ns.published();self.notified=false;self.observed.tx_frames+=1;continue},Err(Error::Busy)=>{if !self.notified {match self.fifo.notify(io){Ok(())=>self.notified=true,Err(Error::Busy)=>{},Err(e)=>return Err(e)}}break},Err(e)=>return Err(e)}
+            }
             let Some((sequence, frame)) = self.link.front() else { break };
             match self.fifo.send(io, frame) {
                 Ok(()) => {
@@ -356,7 +377,10 @@ impl<F> Probe<F> {
             }
             let frame = { let r = self.fifo.peek(io, size); self.io(r)? };
             self.observe(&frame, header, now);
-            self.link.receive(&frame, EPOCH, now)?;
+            #[cfg(feature="lpass-ns")]
+            let routed = if let Some(ns)=self.ns.as_mut(){ns.time(now)?;ns.accept(&frame,header,self.link.endpoint().remote_id(),now)?}else{false};
+            #[cfg(not(feature="lpass-ns"))] let routed=false;
+            if !routed {self.link.receive(&frame, EPOCH, now)?;}
             { let r = self.fifo.consume(io, size); self.io(r)? };
             if header.command == 13 {
                 // The remote waits for space in its FIFO: tell it we read.

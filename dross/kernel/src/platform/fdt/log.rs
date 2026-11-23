@@ -100,3 +100,26 @@ pub fn init_framebuffer(console: Console) {
 pub fn resume_framebuffer() {
     if let Some(screen) = SCREEN.lock().as_mut() { screen.clear(); }
 }
+
+// Finite silent qualification only. Never count a banner request, text sent
+// to USB, or a framebuffer address without readback as a visible notice.
+#[cfg(feature="enchilada-indicator-check")]
+static BANNER:AtomicBool=AtomicBool::new(false);
+#[cfg(feature="enchilada-indicator-check")]
+pub(crate) fn banner_on()->bool{BANNER.load(Ordering::Acquire)}
+#[cfg(feature="enchilada-indicator-check")]
+pub(crate) fn mic_banner(show:bool)->bool{
+ let mut screen=SCREEN.lock();let Some(s)=screen.as_mut()else{return false};
+ if show{if BANNER.swap(true,Ordering::AcqRel){return false}}
+ else if !banner_on() || !s.mic_banner(true,true){return false}
+ if !s.mic_banner(show,false)||!s.mic_banner(show,true){return false}
+ if !show{BANNER.store(false,Ordering::Release)}true
+}
+
+#[cfg(feature="enchilada-wake-browser")]static SPEAK:AtomicBool=AtomicBool::new(false);
+#[cfg(feature="enchilada-wake-browser")]pub(crate) fn speak_now()->bool{SPEAK.load(Ordering::Acquire)}
+#[cfg(feature="enchilada-wake-browser")]pub(crate) fn command_prompt()->bool{
+ let mut screen=SCREEN.lock();let Some(s)=screen.as_mut()else{return false};
+ if !banner_on()||speak_now()||!s.mic_banner(true,true){return false}
+ SPEAK.store(true,Ordering::Release);s.mic_banner(true,false)&&s.mic_banner(true,true)
+}

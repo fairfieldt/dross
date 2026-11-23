@@ -1737,6 +1737,8 @@ impl Memory {
         }
     }
 
+    #[cfg(feature="enchilada-wake-peer")]
+    pub(crate) fn is_wake_canvas(&self)->bool {matches!(self.kind,Kind::Display(p) if p>=crate::fbcon::PANEL_BASE && p.checked_add(self.size).is_some_and(|end|end<=crate::fbcon::PANEL_BASE+crate::fbcon::APP_BYTES))}
     pub fn is_display(&self) -> bool {
         matches!(self.kind, Kind::Display(_))
     }
