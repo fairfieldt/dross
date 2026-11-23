@@ -2,8 +2,8 @@
 //! boot, chosen in init.conf with `%btcheck-stage=N`. Stages 3 and 4 are built:
 //!
 //! Stage 3: acquire the Bluetooth power profile 8 (clock votes, the L7A, L17A
-//! and L25A rails, rfclka2) from `resource/qcom-bt-power`; UART_ATTACH; the
-//! WCN3990 start-up of driver/qca-bt over UART_LINE/SEND/RECV (power-off and
+//! and L25A rails, rfclka2) from `resource/qcom-bt-power`; then the SE6 UART
+//! and WCN3990 start-up of driver/qca-bt (power-off and
 //! power-on bytes, version query, baud switch to 3.2 Mbaud, patch and NVM
 //! download, HCI_Reset); then driver/bt-host's start-up (HCI_Reset,
 //! Read_Local_Version, Read_BD_ADDR, Read_Buffer_Size, LE_Read_Buffer_Size,
@@ -29,7 +29,7 @@
 //!
 //! ```text
 //! check-timeout 10000
-//! native-check btcheck 0 @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %btcheck-stage=3 %bt-patch-bytes=217676 %bt-nvm-bytes=4619
+//! native-check btcheck 0 @resource/qcom-bt-power=resource/qcom-bt-power @resource/qcom-bt-uart=resource/qcom-bt-uart @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %btcheck-stage=3 %bt-patch-bytes=217676 %bt-nvm-bytes=4619
 //! sleep 5000
 //! reboot
 //! ```
@@ -91,7 +91,7 @@ use oscar_bluetooth_control::{
     server::Server,
     service::{Backend, Controller},
 };
-use phone::{ATTACHED_PORT, HANDOFF_OK, PASS, Uart, counters, entropy, module, now_ms};
+use phone::{Uart, counters, entropy, module, now_ms};
 use qca_bt::{
     h4::PacketType,
     link::{Link, LinkError},
@@ -189,24 +189,20 @@ fn stage(boot: &Bootstrap, n: u64) -> i32 {
             return 1;
         }
     };
-    // The kernel prints the attach line, or the inventory and why it refused.
-    match sys::uart_attach(lease) {
-        Ok(word) if word & ATTACHED_PORT != 0 => {}
-        Ok(word) => {
-            println!(
-                "stage {n} FAIL at attach: word {word:x} (inventory {}, engine {})",
-                if word & PASS != 0 { "ok" } else { "failed" },
-                if word & HANDOFF_OK != 0 { "idle" } else { "refused" }
-            );
-            return 1;
-        }
+    let port = match Uart::attach(lease, boot.handle("resource/qcom-bt-uart")) {
+        Ok(port) => port,
         Err(e) => {
             println!("stage {n} FAIL at attach: {e:?}");
             return 1;
         }
+    };
+    let (ok, owner, mut port, powered_off) = controller(port, patch, &mut nvm, &mut v, n, server);
+    let uart = port.counters();
+    port.print_irq_wakes();
+    if powered_off && let Err(e) = port.finish() {
+        println!("SE6 retained; quiescence refused {e:?}");
+        v.fail("uart quiescence");
     }
-    let (ok, owner) = controller(lease, patch, &mut nvm, &mut v, n, server);
-    let uart = sys::uart_counters(lease);
     match uart {
         Ok(word) => {
             let [overrun, framing, brk, parity] = counters(word);
@@ -252,15 +248,15 @@ fn stage(boot: &Bootstrap, n: u64) -> i32 {
 /// Start-up, then host start-up (stage 3) or the owner (stage 4 drives it, stage 5 serves
 /// `server`'s clients), shutdown. False on any failure (recorded in `v`); the owner's outcome.
 fn controller(
-    lease: Handle,
+    port: Uart,
     patch: &'static [u8],
     nvm: &mut [u8],
     v: &mut Verdict,
     stage: u64,
     server: Option<Server>,
-) -> (bool, Option<bt_owner::Outcome>) {
+) -> (bool, Option<bt_owner::Outcome>, Uart, bool) {
     let config = Config { reply_timeout_ms: START_REPLY_MS, patch_product: 0x000a, patch_version: None };
-    let mut s = Startup::new(Uart::new(lease), config);
+    let mut s = Startup::new(port, config);
     let begin = now_ms();
     let deadline = begin + START_BUDGET_MS;
     let mut nvm = Some(nvm);
@@ -283,7 +279,7 @@ fn controller(
         let step = s.step();
         if version_ms.is_none() && s.version().is_some() {
             version_ms = Some(now_ms());
-            baseline = sys::uart_counters(lease).ok();
+            baseline = s.port().counters().ok();
         }
         match step {
             Ok(Step::Busy) => {}
@@ -388,7 +384,7 @@ fn controller(
         }
     }
     if started {
-        let after = sys::uart_counters(lease).ok();
+        let after = link.port().counters().ok();
         if after.is_none() || baseline.is_none() || after.map(counters) != baseline.map(counters) {
             println!("UART errors after the baud reply (or counters unread)");
             v.fail("uart errors");
@@ -435,7 +431,7 @@ fn controller(
             v.fail("shutdown");
         }
     }
-    (started && ready && v.first.is_none(), owner)
+    (started && ready && v.first.is_none(), owner, sd.into_port(), off.is_some_and(|r| r.pulse_sent))
 }
 
 /// The owner loop's side here: yield while idle, print, and in stage 5
@@ -444,8 +440,10 @@ struct Owner {
     server: Option<Server>,
 }
 impl Env<Uart> for Owner {
-    fn idle(&mut self, _: &mut Uart) {
-        sys::yield_now();
+    fn idle(&mut self, port: &mut Uart) {
+        if !port.wait_rx(sys::clock() + 125_000) {
+            sys::yield_now();
+        }
     }
     fn line(&mut self, text: &str) {
         println!("{text}");

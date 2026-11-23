@@ -27,6 +27,8 @@ pub enum Kind {
     SocDma,
     /// Exact fixed kernel platform-power profile; no root or arbitrary vote interface.
     PlatformPower,
+    /// The admitted SDM845 Bluetooth UART's fixed maps and single IRQ.
+    BtUart,
     /// Explicit trust in a coherent bus master without DMA address isolation.
     /// Allocation backing is retained until authorized, quiescent reclamation.
     PhysicalDma,
@@ -88,7 +90,7 @@ impl Resource {
     pub fn sub(&self, base: u64, size: u64) -> Result<Resource, Error> {
         if matches!(self.kind,Kind::AudioCutoff|Kind::SioAdmacDeny|Kind::PcieColdDeny
             |Kind::AdspPrepare|Kind::AdspStart|Kind::PmicControl
-            |Kind::SecureFirmware|Kind::QcomIpc) { return Err(Error::AccessDenied); }
+            |Kind::SecureFirmware|Kind::QcomIpc|Kind::BtUart) { return Err(Error::AccessDenied); }
         if size == 0 || !self.covers(base, size) {
             return Err(Error::OutOfRange);
         }

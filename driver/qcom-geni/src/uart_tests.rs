@@ -240,6 +240,49 @@ impl Registers for Io {
 const SLOW: u32 = 7_372_800;
 const FAST: u32 = 102_400_000;
 
+#[test]
+fn rx_route_is_secondary_only_and_clean_stop_allows_reattach() {
+    let (mut port, fake) = port(32, LineState::Run3200000Flow);
+    port.route_rx_interrupt().unwrap();
+    assert_eq!(fake.borrow().get(reg::SE_IRQ_ENABLE), 1 << 3);
+    {
+        let mut device = fake.borrow_mut();
+        device.incoming.extend(b"partial");
+        device.step();
+        device.step();
+        device.step();
+        assert!(!device.rx_fifo.is_empty());
+    }
+    port.quiesce(10).unwrap();
+    {
+        let device = fake.borrow();
+        assert!(!device.rx_active && !device.tx_active && device.rx_fifo.is_empty());
+        assert!(!device.rts_ready());
+        for reg in [reg::IRQ_ENABLE, reg::S_IRQ_ENABLE, reg::SE_IRQ_ENABLE, reg::IRQ_STATUS, reg::S_IRQ_STATUS] {
+            assert_eq!(device.get(reg), 0);
+        }
+    }
+    let (io, _) = port.into_parts();
+    let mut next = Port::attach(io, 10).unwrap();
+    next.set_line(LineState::Run3200000Flow, FAST, Oversampling::X32, 10).unwrap();
+    assert!(fake.borrow().rts_ready());
+}
+
+#[test]
+fn a_stuck_read_masks_the_route_without_accepting_quiescence() {
+    let (mut port, fake) = port(32, LineState::Run3200000Flow);
+    {
+        let mut device = fake.borrow_mut();
+        device.cancel_ack = false;
+        device.abort_ack = false;
+    }
+    assert_eq!(port.quiesce(3), Err(Error::Busy));
+    let device = fake.borrow();
+    assert!(device.rx_active);
+    assert_eq!(device.get(reg::SE_IRQ_ENABLE), 0);
+    assert_eq!(device.get(reg::S_IRQ_ENABLE), 0);
+}
+
 fn port(depth: usize, line: LineState) -> (Port<Io>, Rc<RefCell<Fake>>) {
     let f = Rc::new(RefCell::new(Fake::ready(depth)));
     let mut p = Port::attach(Io(f.clone()), 10).unwrap();

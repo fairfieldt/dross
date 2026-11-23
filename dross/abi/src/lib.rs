@@ -113,6 +113,9 @@ pub mod sys {
     /// counters instead: bits 15:0 overrun, 31:16 framing, 47:32 break, 55:48
     /// parity, 62:56 cancelled transmits (saturating), bit 63 port poisoned.
     pub const UART_RECV: u64 = 140;
+    /// (exact Bluetooth UART resource WRITE, profile 8 lease WRITE, operation, 0, 0, 0) -> result.
+    /// See `bt_uart` for the fixed maps and clock selectors.
+    pub const BT_UART_CONTROL: u64 = 166;
     // 141-143 are held for the Wi-Fi path's own calls (scan, association).
     /// (AdspRunning READ,0,0,0,0,0) -> 0. Once per Running, after ADSP_CORE_STATE:
     /// one fixed 5 s, 1 kHz speaker test tone over the open APR channel
@@ -385,6 +388,21 @@ pub mod sys {
 
 /// Set in the syscall-number register for a native dross call from a Linux process (whose plain numbers are Linux's).
 pub const NATIVE: u64 = 0x4000_0000;
+
+/// SDM845 Bluetooth's fixed SE6 operations. The maps return addresses in the caller only.
+pub mod bt_uart {
+    pub const BEGIN: u64 = 0;
+    pub const MAP_ENGINE: u64 = 1;
+    pub const MAP_PINS: u64 = 2;
+    pub const MAP_WRAPPER: u64 = 3;
+    pub const CLOCK_INIT: u64 = 4;
+    pub const CLOCK_RUN: u64 = 5;
+    pub const QUIESCED: u64 = 6;
+    pub const IRQ: u32 = 607 + 32;
+    pub const ENGINE_BYTES: u64 = 4096;
+    pub const PINS_BYTES: u64 = 4 * 4096;
+    pub const WRAPPER_BYTES: u64 = 4096;
+}
 
 /// Negative status codes.
 #[repr(i64)]

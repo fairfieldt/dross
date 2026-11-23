@@ -1067,3 +1067,99 @@ type, `0x0a`/`0x0b` read; default MTU 23.
   `src/geni.rs`; `dross/kernel/src/platform/aarch64/qcom_power.rs`, `qcom_geni_power.rs`,
   `qcom_touch.rs`, `qcom_speaker_probe.rs`; `dross/abi/src/lib.rs`; `dross/phone/WATCHDOG.md`,
   `ENCHILADA.md`, `README.md`; `dross/user/wifi-control/PROTOCOL.md`.
+
+## SE6 user owner qualification
+
+The phone image's Bluetooth feature gives btd `resource/qcom-bt-uart` and
+`resource/qcom-bt-power`. The same transport is available to a standalone
+btcheck image given these grants. The older image configuration selects the
+legacy transport by omitting the UART grant. The first attach selects one path
+for the boot. Calls 137–140 remain assigned to the legacy path until both
+physical profiles pass. When the handlers and clients are removed, reserve
+those numbers permanently.
+
+The kernel checks the stock SE6 UART, disabled SE6 I²C alias, pin states,
+PDC/GIC parent chain and wrapper 0 DMA stream descriptions. The downstream
+PDC forwards SPI 607 to the GIC unchanged. Its SDM845 v2 pin table has no
+entry for INTID 639. The UART grant provides exactly that level-triggered GIC
+source. The GPIO48 wake interrupt has no grant.
+[Qualcomm PDC driver](https://android.googlesource.com/kernel/msm/+/android-msm-crosshatch-4.9-q-preview-6/drivers/irqchip/qcom/pdc.c)
+[SDM845 v2 pin table](https://android.googlesource.com/kernel/msm/+/android-msm-crosshatch-4.9-q-preview-6/drivers/irqchip/qcom/pdc-sdm845.c)
+
+After the caller acquires profile 8, `BT_UART_CONTROL` (166) checks the
+powered Apps SMMU under its configuration lock. The inherited policy must
+fault unmatched streams. No valid match may cover wrapper 0 SE DMA SID
+`0x003` or GPI DMA SID `0x016`. A refusal yields no UART mapping. Available
+mappings are SE6's first 4 KiB at `0x898000`, GPIO45–48 at
+`0x352d000..0x3531000`, and the first QUP0 wrapper page at `0x8c0000`
+read-only. Mappings stay in the caller. The IRQ handle cannot be sent or
+duplicated. The remaining engine pages, GPI, the SMMU and shared GCC are
+outside the grant. The only supported RCG changes are 7.3728 MHz and 102.4 MHz
+with the transmit and receive sequencers stopped.
+
+On a clean stop btd sends the controller's power-off byte, stops the GENI
+commands, drains RX and disables the interrupt. The kernel checks the idle
+engine before recording the stop and again before letting a successor map the
+device. A crash after claiming SE6 retains custody until reboot. The parts of
+profile 8 that supply shared WCN3990 rails and clock remain held.
+
+### Physical runs
+
+Use the OnePlus 6 A6003 (enchilada, serial `3563e30d`, stock DTBO entry 5)
+and OnePlus 6T A6013 (fajita, serial `26f89353`, retail stock DTBO entry 21)
+test phones with their existing Dross userdata. The host cases use the
+OxygenOS 11.1.2.2 SDM845 v2.1 stock tree, SHA-256
+`2c01abd059d0a53d87f2438345a554c6b3cb7daf1a4d471a92274f5bea48805b`,
+adapted with the matching Linux v6.12 mainline inputs and overlaid with the
+matching DTBO entry on the host. Mainline input hashes are
+`4cc75600cdf8c543c8d1eae0ced02f8a262164dba72834650cdd31ca9b941109`
+for enchilada and
+`a23161b9733cfb2e29da3d3736b98d3571d27d89eff9f0fe9cde46aced842de7`
+for fajita. ABL applies the installed overlay on the physical boot.
+
+Build from the clean branch to be qualified. On pinkerton, `INPUTS` is
+`/Users/fairfieldt/dev/dross/results/one-graph-phone-restart/voyage-ogpr-branch/inputs`.
+`RECORD` is a new results directory. Save the build SHA, `phone.json`,
+`image.json` and the console from each boot. Run these commands for each
+board and its USB serial.
+
+```sh
+git rev-parse HEAD
+(
+    cd dross
+    cargo xtask image phone --out "target/g1-$BOARD" -- \
+        --stock "$INPUTS/$BOARD-stock.dtb" \
+        --mainline "$INPUTS/$BOARD-mainline.dtb" \
+        --board-dir "$INPUTS/$BOARD-board" --bluetooth "$INPUTS/bt"
+)
+# Start the console reader in a second terminal before the fastboot command.
+python3 dross/phone/usb_console.py --serial "$SERIAL" --read 900 --rejoin 30 \
+    --out "$RECORD/$BOARD-console.log"
+python3 dross/phone/run.py --serial "$SERIAL" boot \
+    "dross/target/g1-$BOARD/image/dross-$BOARD.img"
+```
+
+1. Open Settings → Bluetooth. With a known BLE advertiser nearby, turn it
+   on, scan, and turn it off. Expect `user SE6 attached IRQ 639`, HCI ready,
+   nonzero LE reports, IRQ wakes with bytes drained, no new UART overrun or
+   framing errors during HCI operation, and `power-off byte sent`. Repeat
+   on, scan and off to exercise the same owner a second time.
+2. Turn Bluetooth on again. Use the USB link-local SSH host and the matching
+   phone's key. Ship and restart btd, then repeat on, scan and off after
+   Settings reconnects. Check the stop's power-off byte, `SE6 stopped, FIFO
+   and IRQ quiesced`, the new btd service registration, `quiesced SE6
+   reacquired` and fresh HCI ready with receive activity.
+
+   ```sh
+   python3 dross/desktop/tools/ship.py --host "$PHONE_HOST" --key "$PHONE_KEY" \
+       --restart btd --file "dross/target/g1-$BOARD/image/btd.elf"
+   ```
+
+3. With Bluetooth on again, run `/usr/bin/initctl kill btd` over SSH. A
+   successor should register its service and report retained SE6 when
+   Bluetooth is requested. Check that there is no second attach or HCI
+   start. Reboot the same image and confirm that Bluetooth works again.
+4. Check that USB and SSH remain up through the btd restart and crash. Check
+   that Wi-Fi still associates with the saved test network and that the disk
+   remains mounted. Retain both board receipts before retiring the legacy
+   ABI.

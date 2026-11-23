@@ -877,6 +877,7 @@ pub fn adopt(process: &Arc<Process>, handle: &LeaseHandle) -> Result<(), Error> 
 /// A process with no threads left: the leases it held are released (DRIVER-RESTART.md section 3). Its handles close a
 /// moment later, which changes nothing more. Never under REGISTRY: called from process.rs outside every lock here.
 pub fn process_gone(process: &Process) {
+    super::qcom_bt_user_uart::process_gone(process);
     let leases: Vec<LeaseArc> = {
         let registry = REGISTRY.lock();
         let Some(owner) = &registry.owner else { return };
@@ -1129,6 +1130,7 @@ pub fn audit_test() {
     }
     assert_eq!(require_ufs_owner(&process), Err(Error::AccessDenied));
     assert!(matches!(gpu_lease_for(&process), Err(Error::AccessDenied)));
+    super::qcom_bt_user_uart::audit_unadmitted(&process);
     assert!(
         REGISTRY.lock().owner.is_none(),
         "unguarded query initialized hardware owner"
@@ -1302,11 +1304,8 @@ pub(super) fn adsp_speaker_hold(process: &Arc<Process>) -> Result<(), Error> {
         Ok(())
     })
 }
-/// One fixed Bluetooth UART step (qcom_bt_uart: attach, line, send, receive)
-/// under this process's held profile 8 lease. The registry lock serializes it
-/// with every power transaction. No RPMh traffic; the only writes are
-/// qcom_bt_uart's fixed pin, SE6 RCG and engine 6 words. A refused step does
-/// not quarantine: no vote changed.
+/// Serialize the fixed Bluetooth operation with power transactions and verify
+/// the caller's held profile 8 lease. These operations submit no RPMh votes.
 pub(super) fn bt_operation<T>(
     process: &Arc<Process>,
     lease: &LeaseArc,

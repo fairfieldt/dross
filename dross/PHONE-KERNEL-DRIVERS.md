@@ -79,13 +79,15 @@ Wi-Fi memory assignment and rails.
 
 ## 5.2 Bluetooth
 
-- **Now:** `qcom_bt_uart.rs` (842 lines), `UART_ATTACH/LINE/SEND/RECV` (137 to 140), polled.
-- **Grants:** GENI SE6 (`0x898000`, 16 KiB), pin pages 45 to 48 (writable), the QUP wrapper 0 page (read only), power
-  profile 8, GIC 607. The SE6 clock (RCG at GCC `0x117754`, a page shared with the other wrapper 0 engines) is set
-  through a fixed-rate operation on the profile 8 lease: 7.3728 or 102.4 MHz.
-- **Userland:** a GENI UART HCI transport on `qcom_geni::uart` with its IRQ, under the shared btd (#2051 owns btd and
-  bt-host). Homes done (6358cdcc0): `user/phone-btd`, `user/bt-owner`.
-- **Proof:** `bluetooth-control-check`.
+- **Owner:** `user/phone-btd` drives the pin mux, UART FIFO and line state through `qcom_geni::uart`. It drains the
+  receive status before acknowledging GIC INTID 639 (SPI 607).
+- **Grants:** `resource/qcom-bt-uart` with the profile 8 lease provides the first SE6 page at `0x898000`, GPIO45–48
+  pages and the first wrapper 0 page read-only. It also scopes the IRQ. The shared GCC page stays private. Syscall
+  166 selects 7.3728 or 102.4 MHz with both commands stopped. The Apps SMMU must fault both QUP DMA streams.
+- **Restart:** A clean owner stops the FIFO and IRQ before exit. A new owner verifies quiescence before acquiring
+  SE6. Unclean exits retain device custody until reboot.
+- **Qualification:** See [the SE6 migration checks](phone/plans/bluetooth.md#se6-user-owner-qualification). Legacy
+  calls 137–140 remain available to compatible images until both physical profiles pass.
 
 ## 5.5 Audio (after 5.3)
 
