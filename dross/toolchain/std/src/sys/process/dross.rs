@@ -12,6 +12,7 @@ use crate::{fmt, io};
 ////////////////////////////////////////////////////////////////////////////////
 
 pub struct Command {
+    network: NetworkGrants,
     program: OsString,
     args: Vec<OsString>,
     env: CommandEnv,
@@ -33,9 +34,25 @@ pub enum Stdio {
     Pipe(ChildPipe),
 }
 
+struct NetworkGrants([u32; 3]);
+impl Drop for NetworkGrants {
+    fn drop(&mut self) {
+        for handle in self.0 {
+            if handle != 0 {
+                unsafe { dross_host_process_close(handle) };
+            }
+        }
+    }
+}
+
 impl Command {
+    pub(crate) fn set_network(&mut self, handles: [u32; 3]) {
+        self.network = NetworkGrants(handles);
+    }
+
     pub fn new(program: &OsStr) -> Command {
         Command {
+            network: NetworkGrants([0; 3]),
             program: program.to_owned(),
             args: vec![program.to_owned()],
             env: Default::default(),
@@ -101,6 +118,7 @@ impl Command {
         default: Stdio,
         needs_stdin: bool,
     ) -> io::Result<(Process, StdioPipes)> {
+        let mut grants = crate::mem::replace(&mut self.network, NetworkGrants([0; 3]));
         let env = self.env.capture();
         let cwd = match &self.cwd {
             Some(p) => crate::sys::paths::resolve(Path::new(p))?,
@@ -119,14 +137,20 @@ impl Command {
         }
         let search = env.get(OsStr::new("PATH")).filter(|_| !direct);
         let dirs = search.map(|path| crate::env::split_paths(path));
-        let candidates = dirs.into_iter().flatten().map(|dir| dir.join(&self.program))
-            .chain(search.is_none().then(|| Path::new(&self.program).to_owned()));
+        let candidates = dirs
+            .into_iter()
+            .flatten()
+            .map(|dir| dir.join(&self.program))
+            .chain(
+                search
+                    .is_none()
+                    .then(|| Path::new(&self.program).to_owned()),
+            );
         let mut chosen = None;
         let mut missing = io::ErrorKind::NotFound;
         for candidate in candidates {
-            let candidate = crate::sys::paths::resolve(&cwd.join(candidate)).and_then(|path| {
-                crate::fs::metadata(&path).map(|info| (path, info))
-            });
+            let candidate = crate::sys::paths::resolve(&cwd.join(candidate))
+                .and_then(|path| crate::fs::metadata(&path).map(|info| (path, info)));
             match candidate {
                 Ok((path, info)) if info.is_file() => {
                     chosen = Some(path);
@@ -199,7 +223,11 @@ impl Command {
         }
         let (mut handle, mut pid) = (0, 0);
         let status = unsafe {
-            dross_host_spawn(
+            let [connect, resolver, services] = crate::mem::take(&mut grants.0);
+            dross_host_spawn_network(
+                connect,
+                resolver,
+                services,
                 bytes.as_ptr(),
                 bytes.len(),
                 io.as_ptr(),
@@ -225,7 +253,10 @@ impl Command {
     }
 }
 unsafe extern "C" {
-    fn dross_host_spawn(
+    fn dross_host_spawn_network(
+        connect: u32,
+        resolver: u32,
+        services: u32,
         bytes: *const u8,
         length: usize,
         io: *const usize,

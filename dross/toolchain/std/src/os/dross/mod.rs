@@ -8,3 +8,6 @@ pub mod fs;
 pub mod net;
 #[stable(feature = "dross_os", since = "1.99.1")]
 pub mod io;
+
+#[stable(feature = "dross_os", since = "1.99.1")]
+pub mod process;

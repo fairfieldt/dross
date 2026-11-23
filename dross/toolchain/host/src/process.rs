@@ -10,9 +10,9 @@ use dross_rt::{
     bootstrap::Bootstrap,
     launch,
     owned::{Channel, Memory, Message, OwnedHandle},
-    sys,
     protocol::filesystem::{File, open_flags},
     sync::Mutex,
+    sys,
 };
 
 // Versioned length-prefixed bytes, rather than newline-delimited bootstrap
@@ -244,6 +244,31 @@ unsafe extern "C" fn dross_host_spawn(
     out: *mut u32,
     pid: *mut u32,
 ) -> i32 {
+    unsafe { dross_host_spawn_network(0, 0, 0, bytes, length, io, out, pid) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_spawn_network(
+    connect: u32,
+    resolver: u32,
+    services: u32,
+    bytes: *const u8,
+    length: usize,
+    io: *const usize,
+    out: *mut u32,
+    pid: *mut u32,
+) -> i32 {
+    // Take ownership before validating any other field so failure closes all grants.
+    let grants = [
+        ("network-tcp", connect),
+        ("resolver", resolver),
+        ("network-services", services),
+    ]
+    .map(|(name, handle)| {
+        (
+            name,
+            (handle != 0).then(|| unsafe { OwnedHandle::from_raw(Handle(handle)) }),
+        )
+    });
     let result = (|| {
         if length > LIMIT - 4 {
             return Err(Error::InvalidArgs);
@@ -339,18 +364,23 @@ unsafe extern "C" fn dross_host_spawn(
             message.try_extend_bytes(b"@console\n")?;
             message.try_push_handle(console).map_err(|e| e.error)?;
         }
+        for (name, grant) in grants {
+            if let Some(grant) = grant {
+                message.try_extend_bytes(format!("@{name}\n").as_bytes())?;
+                message.try_push_handle(grant).map_err(|e| e.error)?;
+            }
+        }
         // Wall-clock anchor uses the same boot epoch as the parent.
         let epoch = super::BOOT_EPOCH.load(Ordering::Acquire);
         message.try_extend_bytes(format!("boot-epoch {epoch}\n").as_bytes())?;
-        let name = exe.rsplit('/').next().filter(|s| !s.is_empty()).ok_or(Error::InvalidArgs)?;
+        let name = exe
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::InvalidArgs)?;
         let name = &name[..name.floor_char_boundary(64.min(name.len()))];
-        let process = launch::spawn(
-            image.as_handle(),
-            name,
-            message,
-            Default::default(),
-        )
-        .map_err(|e| e.error)?;
+        let process = launch::spawn(image.as_handle(), name, message, Default::default())
+            .map_err(|e| e.error)?;
         let info = match sys::process_info(process.as_handle().as_raw()) {
             Ok(info) => info,
             Err(error) => {

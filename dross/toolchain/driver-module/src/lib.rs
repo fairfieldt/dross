@@ -109,7 +109,7 @@ host_imports! {
     dross_host_lookup dross_host_park dross_host_path_op dross_host_pipe_clone dross_host_pipe_close
     dross_host_pipe_create dross_host_pipe_read dross_host_pipe_write dross_host_process_close
     dross_host_process_id dross_host_process_kill dross_host_process_wait dross_host_random dross_host_readdir dross_host_readlink
-    dross_host_realloc dross_host_sleep dross_host_spawn dross_host_startup dross_host_stdio
+    dross_host_realloc dross_host_sleep dross_host_spawn dross_host_spawn_network dross_host_startup dross_host_stdio
     dross_host_tcp_accept dross_host_tcp_addr dross_host_tcp_close dross_host_tcp_connect dross_host_tcp_error
     dross_host_tcp_listen dross_host_tcp_listener_close dross_host_tcp_option dross_host_tcp_receive
     dross_host_tcp_send dross_host_tcp_shutdown dross_host_tcp_subscribe dross_host_tcp_listener_take_error dross_host_tcp_take_error
