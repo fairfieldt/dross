@@ -175,11 +175,22 @@ struct Seen {
     slider_changes: u32,
 }
 
-fn send(sink: Option<Handle>, rx: &mut Receiver, seen: &mut Seen, record: Record) -> Result<(), Error> {
+fn send(
+    sink: Option<Handle>,
+    observer: Option<Handle>,
+    rx: &mut Receiver,
+    seen: &mut Seen,
+    record: Record,
+) -> Result<(), Error> {
     let bytes = record.encode().map_err(|_| Error::InvalidArgs)?;
     if let Some(channel) = sink {
         // A full queue is terminal: a dropped key edge would leave the seat's idea of the keys wrong.
-        return sys::channel_write(channel, &bytes, &[]);
+        sys::channel_write(channel, &bytes, &[])?;
+        if let Some(observer) = observer {
+            // A qualification window may close or fall behind. The seat still receives every record.
+            let _ = sys::channel_write(observer, &bytes, &[]);
+        }
+        return Ok(());
     }
     match rx.accept(&bytes, 0) {
         Ok(Output::Key { usage, pressed }) => {
@@ -217,6 +228,7 @@ fn run(handle: Handle) -> i32 {
     };
     let service = Service::from(&boot);
     let sink = boot.handle("keys");
+    let observer = boot.handle("qualification-events");
     let selftest = sink.is_none();
     let steps = boot.value_u64("guard-steps") != Some(0);
     let session_ms = match boot.value_u64("session-ms") {
@@ -272,7 +284,7 @@ fn run(handle: Handle) -> i32 {
     let (mut worker, seed) = Worker::new(epoch, raw, hw.pins(), 0, start.max(1));
     let mut rx = Receiver::default();
     let mut seen = Seen::default();
-    let mut failed = send(sink, &mut rx, &mut seen, seed).is_err();
+    let mut failed = send(sink, observer, &mut rx, &mut seen, seed).is_err();
     if selftest {
         out!("Press each key, then move the slider");
     }
@@ -311,7 +323,7 @@ fn run(handle: Handle) -> i32 {
                 let (p126, p52, p24) = hw.pins();
                 out!("  pins 126={} 52={} 24={}", p126 as u8, p52 as u8, p24 as u8);
             }
-            if send(sink, &mut rx, &mut seen, r).is_err() {
+            if send(sink, observer, &mut rx, &mut seen, r).is_err() {
                 failed = true;
                 break;
             }
@@ -324,7 +336,7 @@ fn run(handle: Handle) -> i32 {
         since_step += POLL_MS as u32 + 1;
     }
     let terminal = worker.terminal(sys::clock().max(1));
-    let terminal_ok = send(sink, &mut rx, &mut seen, terminal).is_ok();
+    let terminal_ok = send(sink, observer, &mut rx, &mut seen, terminal).is_ok();
     let (wakes, masked) = irq.take().map_or((0, false), |i| i.finish());
     let ok = !failed && terminal_ok && stepped;
     if selftest {

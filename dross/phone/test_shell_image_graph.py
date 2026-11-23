@@ -73,6 +73,28 @@ class NoProvisionedPeer(unittest.TestCase):
                 )
 
 
+class HardwareCheck(unittest.TestCase):
+    def test_each_phone_uses_existing_userdata_and_a_ram_host_key(self):
+        for board in ('enchilada', 'fajita'):
+            with self.subTest(board=board):
+                text = shell_image.configuration(board, None, hardware_check=True)
+                [fsd] = lines(text, 'service fsd ')
+                [ufs] = lines(text, 'service ufsd ')
+                self.assertIn('%disk-preserve=1', fields(ufs))
+                self.assertNotIn('%format=1', fields(fsd))
+                self.assertNotIn('%writable=1', fields(fsd))
+                self.assertNotIn('service boot-slots ', text)
+                self.assertNotIn('send bootgood ', text)
+                self.assertNotIn('%shipped=', text)
+                self.assertIn('native oscar-phone-check ', text)
+                self.assertIn('-r /tmp/phone-check-hostkey', text)
+
+    def test_formatting_and_probe_watchdog_are_incompatible(self):
+        for duration, fresh in ((None, True), (20_000, False)):
+            with self.assertRaises(ValueError):
+                shell_image.configuration('enchilada', duration, hardware_check=True, fresh_disk=fresh)
+
+
 class BrowserProbeIsRadioFree(unittest.TestCase):
     def test_a_browser_probe_that_preserves_the_disk_has_no_bluetooth(self):
         text = browser_probe()

@@ -126,3 +126,12 @@ netd = "@soaknet=native/network @soakresolver=native/resolver"
 [features.browser]
 # No GPU for programs here: the Servo browser renders on the CPU.
 launcher = "%gpu-software=1"
+
+# The operator's RAM image adds a private observer to the existing input
+# worker and a view of the bounded haptics service.
+[features.hardware-check]
+channels = ["channel qualification-window", "channel qualification-events", "channel qualification-vibration"]
+broker = "@qualification-vibration=view/qualification-vibration %rules/qualification-vibration=vibration/control:vibration"
+session = "@qualification-window=client/phone-check"
+add = { phone-buttonsd = "@qualification-events=qualification-events" }
+after-session = ["native oscar-phone-check @qualification-window=window @qualification-events=buttons @qualification-vibration=vibration @module/NotoSans-Regular.ttf=file/NotoSans-Regular.ttf"]
