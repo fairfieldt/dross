@@ -1,4 +1,5 @@
 //! Translate webb3 machine commands to the Stint control protocol.
+mod mcp;
 mod transcripts;
 use crate::{Frame, config};
 use serde_json::{Value, json};
@@ -110,6 +111,7 @@ fn parts(value: &Value) -> io::Result<Value> {
     Ok(Value::Array(parts?))
 }
 struct Session {
+    mcp_key: String,
     child: Child,
     input: ChildStdin,
     model: String,
@@ -126,6 +128,7 @@ impl Session {
     }
 }
 pub struct Tasks {
+    bridge: mcp::Bridge,
     live: BTreeMap<String, Session>,
     tx: SyncSender<(String, Option<Value>)>,
     rx: Receiver<(String, Option<Value>)>,
@@ -140,6 +143,7 @@ pub fn new() -> io::Result<Tasks> {
     fs::create_dir_all("/sessions")?;
     let (tx, rx) = mpsc::sync_channel(128);
     Ok(Tasks {
+        bridge: mcp::Bridge::new()?,
         live: BTreeMap::new(),
         tx,
         rx,
@@ -155,10 +159,12 @@ impl Tasks {
     pub fn incoming(&mut self, msg: &Value) -> io::Result<()> {
         match msg["t"].as_str() {
             Some("welcome") => {
+                self.bridge.connected();
                 self.mirror.welcome(&msg["heads"]);
                 self.announce = true;
                 self.last_presence = None;
             }
+            Some("mcpReply") => self.bridge.reply(msg),
             Some("ack" | "nack") => self.mirror.acknowledge(msg),
             Some("listDirs") => {
                 let requested = msg["path"].as_str().unwrap_or("~");
@@ -222,6 +228,7 @@ impl Tasks {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        let mcp_key = mcp::secret()?;
         let model_grant = grant(model, effort)?;
         let mut child = config::spawn_stint(&mut cmd)?;
         let input = child.stdin.take().unwrap();
@@ -239,6 +246,7 @@ impl Tasks {
             let _ = tx.send((name, None));
         });
         let mut s = Session {
+            mcp_key,
             child,
             input,
             model: model.into(),
@@ -260,7 +268,7 @@ impl Tasks {
                 json!({"type":"prompt","command":format!("prompt-{command_id}"),"text":prompt}),
             )?;
             s.send(
-                json!({"type":"tools","command":format!("tools-{command_id}"),"builtin":"all"}),
+                json!({"type":"tools","command":format!("tools-{command_id}"),"builtin":"all","mcp":self.bridge.tools(&s.mcp_key)}),
             )?;
             s.send(
                 json!({"type":"model","command":format!("model-{command_id}"),"grant":model_grant}),
@@ -357,7 +365,11 @@ impl Tasks {
         self.queue.push(status(id, "sent", &sid, None));
         Ok(())
     }
+    pub fn disconnected(&mut self) {
+        self.bridge.disconnected();
+    }
     pub fn outgoing(&mut self) -> io::Result<Vec<Frame>> {
+        self.bridge.poll(&self.live, &mut self.queue);
         if self.announce
             || self
                 .last_catalog

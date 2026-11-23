@@ -294,6 +294,7 @@ fn main() -> io::Result<()> {
         let start = Instant::now();
         let result = machine_token(&settings)
             .and_then(|token| connected(&settings, &token, version.trim(), &mut tasks));
+        tasks.disconnected();
         if let Err(error) = result {
             if error.kind() == io::ErrorKind::PermissionDenied {
                 return Err(error);

@@ -122,7 +122,7 @@ def machine_network(state, endpoints, overrides, stint_home, system_web):
 
     if system_web:
         config = config.replace('channel ethernet', 'channel listener\nchannel ethernet')
-        config = config.replace('@connect=native/connect', '@listener=native/listen @connect=native/connect')
+        config = config.replace('@connect=native/network', '@listener=native/listen @connect=native/network')
         config = config.replace('native oscar-webb3-machine', 'native oscar-system-web @listener=network-tcp\nnative oscar-webb3-machine')
     return options, config
 

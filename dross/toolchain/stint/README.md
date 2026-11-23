@@ -60,3 +60,7 @@ To use the host's webb3 Stint picker, pass `--stint-home "$HOME/.stint"`. This s
 This option authorizes the guest worker to request grants for models configured in that directory. The host resolves the selected provider's credential on demand. The catalog contains no credentials, and the private QEMU grant channel has no host listening port. Keep the staged boot image and state directory private.
 
 When moving existing sessions from a static catalog, pass the original `--models` file alongside `--stint-home` once. Saved model IDs can then resolve to their provider-qualified entries when exactly one model matches the original upstream ID, API and URL.
+
+Stint sessions get two webb3 MCP tools. `webb3__send_message` sends a handoff from the current task. After reading a handoff, the recipient can call `webb3__acknowledge_task_delivery` with the delivery ID in its note. The receipt records that the task read the message.
+
+Stint reaches the worker over an authenticated guest-loopback connection. The worker forwards requests on its existing webb3 WebSocket, identifies the calling session and limits which tools it can call. The VM acceptance test checks delivery between two sessions and verifies that only the recipient can acknowledge it. To enable the tools on a previously provisioned VM, rebuild its boot image and boot its existing state disk; no additional guest executable is needed.

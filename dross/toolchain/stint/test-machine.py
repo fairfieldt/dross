@@ -8,6 +8,7 @@ import os
 import re
 import signal
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -47,7 +48,31 @@ class Model(BaseHTTPRequestHandler):
             prompt = json.dumps(messages[user]["content"]).lower()
             turn = "third" if "reboot" in prompt else "second" if "reopen" in prompt else "first"
             replies = [m for m in messages[user + 1:] if m["role"] == "tool"]
-            if not replies:
+            outward = {t["function"]["name"] for t in body["tools"] if t["function"]["name"].startswith("webb3__")}
+            if "stand by for handoff" in prompt:
+                delta, reason = {"content": "recipient standing by"}, "stop"
+            elif any(marker in prompt for marker in ("send the fixture handoff", "fixture ping ", "check mismatched receipt")):
+                if outward != {"webb3__send_message", "webb3__acknowledge_task_delivery"}:
+                    raise ValueError(f"incorrect guest MCP catalog: {sorted(outward)}")
+                if replies:
+                    if "check mismatched receipt" in prompt:
+                        if "does not belong to your task" not in json.dumps(replies[-1]["content"]).lower():
+                            raise ValueError("sender could acknowledge another session's delivery")
+                        delta, reason = {"content": "mismatched receipt refused"}, "stop"
+                    else:
+                        delta, reason = {"content": "handoff tool returned"}, "stop"
+                else:
+                    if "send the fixture handoff" in prompt:
+                        name = "webb3__send_message"
+                        args = {"task": re.search(r"stint:[a-f0-9-]{36}", prompt)[0],
+                                "message": "Fixture ping " + self.server.seed}
+                    else:
+                        name = "webb3__acknowledge_task_delivery"
+                        args = {"deliveryId": re.search(r"delivery id: ([a-f0-9-]{36})", prompt)[1]}
+                    delta = {"tool_calls": [{"index": 0, "id": "call_" + name, "type": "function",
+                              "function": {"name": name, "arguments": json.dumps(args)}}]}
+                    reason = "tool_calls"
+            elif not replies:
                 if not any(t["function"]["name"] == "shell" for t in body["tools"]):
                     raise ValueError("Stint did not advertise the shell tool")
                 command = "cat seed.txt > proof.txt && cat proof.txt" if turn == "first" else "cat proof.txt"
@@ -185,7 +210,8 @@ def exercise(args, root, model, port):
         start = api("/api/sessions", {"machineId": machine_id, "harness": "stint", "model": "local/test",
                     "cwd": "/workspace", "prompt": "Copy the seed file and read the copy.",
                     "clientMessageId": ident()})
-        session = quote(wait("task started", lambda: applied(start))["sessionId"], safe="")
+        start_session = wait("task started", lambda: applied(start))["sessionId"]
+        session = quote(start_session, safe="")
         path = "/api/sessions/" + session
 
         def projected(turn):
@@ -223,6 +249,32 @@ def exercise(args, root, model, port):
         wait("rebooted guest read persisted file", lambda: projected("third"))
         if model.events != [(t, r) for t in ("first", "second", "third") for r in ("tool_calls", "stop")]:
             raise RuntimeError("unexpected model request sequence")
+
+        recipient_cmd = api("/api/sessions", {"machineId": machine_id, "harness": "stint",
+                            "cwd": "/workspace", "prompt": "Stand by for handoff.", "clientMessageId": ident()})
+        recipient = wait("second Oscar session started", lambda: applied(recipient_cmd))["sessionId"]
+        send = api(path + "/commands", {"kind": "send", "payload": {"delivery": "auto",
+                   "content": [{"type": "text", "text": "Send the fixture handoff to " + recipient}]},
+                   "clientMessageId": ident()})
+        wait("sender received test instruction", lambda: applied(send))
+        with contextlib.closing(sqlite3.connect(root / "db/db.sqlite")) as db:
+            def receipts():
+                return db.execute("""SELECT d.recipient, c.client_message_id FROM delivery_receipts d JOIN commands c
+                    ON c.id=d.command_id WHERE c.sender=? AND c.session_id=?""",
+                    (start_session, recipient)).fetchall()
+            wait("webb3 recorded the recipient's acknowledgment of the sender's message", receipts)
+            rows = receipts()
+            if len(rows) != 1 or rows[0][0] != recipient:
+                raise RuntimeError("duplicate or misattributed delivery receipt")
+            delivery = rows[0][1]
+            api(path + "/commands", {"kind": "send", "payload": {"delivery": "auto", "content": [
+                {"type": "text", "text": "Check mismatched receipt. Delivery ID: " + delivery}]},
+                "clientMessageId": ident()})
+            wait("webb3 refused acknowledgment by the sender", lambda: any(
+                i["kind"] == "agentMessage" and "mismatched receipt refused" in json.dumps(i)
+                for i in api(path + "/items?limit=500")["items"]))
+            if receipts() != rows:
+                raise RuntimeError("wrong-session acknowledgment changed the receipt")
 
 
 def main():
