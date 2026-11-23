@@ -1,7 +1,33 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::*;
 use core::cell::Cell;
-use qcom_spmi::{SDM845, fake::FakeArbiter};
+extern crate std;
+use std::collections::HashMap;
+/// A PMI8998 register map that records writes, standing in for the bus owner's window.
+#[derive(Default)]
+struct Bus {
+    map: HashMap<u16, u8>,
+    writes: std::vec::Vec<(u16, u8)>,
+    ignore: std::vec::Vec<u16>,
+}
+impl Bus {
+    fn get(&self, a: u16) -> u8 { self.map.get(&a).copied().unwrap_or(0) }
+    fn set(&mut self, a: u16, v: u8) { self.map.insert(a, v); }
+}
+impl Access for Bus {
+    fn read(&mut self, address: u16, out: &mut [u8]) -> Result<(), ()> {
+        for (i, b) in out.iter_mut().enumerate() { *b = self.get(address + i as u16); }
+        Ok(())
+    }
+    fn write(&mut self, address: u16, data: &[u8]) -> Result<(), ()> {
+        for (i, &v) in data.iter().enumerate() {
+            let a = address + i as u16;
+            self.writes.push((a, v));
+            if !self.ignore.contains(&a) { self.set(a, v); }
+        }
+        Ok(())
+    }
+}
 struct Fixture {
     ms: Cell<u64>,
     armed: bool,
@@ -20,10 +46,9 @@ impl Safety for Fixture {
         self.ms.set(self.ms.get() + 1000);
     }
 }
-fn peripheral_map(owner: u8) -> FakeArbiter {
-    let mut f = FakeArbiter::new(0x50010000);
+fn registers() -> Bus {
+    let mut f = Bus::default();
     for (i, p) in [0x201, 0x210, 0x213, 0x216, 0x240, 0x241].into_iter().enumerate() {
-        f.map_channel(i + 1, p, if p == 0x210 { owner } else { 0 }, false);
     }
     for (a, v) in [
         (0x102, 1),
@@ -57,63 +82,61 @@ fn peripheral_map(owner: u8) -> FakeArbiter {
         (0x1607, 20),
         (0x160b, 0x91),
     ] {
-        f.set(SLAVE, a, v)
+        f.set(a, v)
     }
     f
 }
-fn board(owner: u8) -> Arbiter<FakeArbiter> {
-    Arbiter::probe(peripheral_map(owner), SDM845, 0).map_err(|(_, e)| e).unwrap()
+fn board(_owner: u8) -> Bus {
+    registers()
 }
 #[test]
-fn no_foreign_channel_or_missing_cutoff_write() {
-    for (owner, armed, why) in [(2, true, Refusal::Owner), (0, false, Refusal::Cutoff)] {
-        let mut a = board(owner);
-        assert_eq!(run(&mut a, &mut Fixture { ms: 0.into(), armed }), Err(why));
-        assert!(a.regs().pmic_writes.is_empty());
-    }
+fn a_missing_cutoff_writes_nothing() {
+    // Ownership of the SPMI peripheral is the bus owner's check now (qcom-pmic's profile); this
+    // crate only ever sees the registers that profile admits.
+    let mut a = board(0);
+    assert_eq!(run(&mut a, &mut Fixture { ms: 0.into(), armed: false }), Err(Refusal::Cutoff));
+    assert!(a.writes.is_empty());
 }
 #[test]
 fn no_net_charge_commits_only_one_nonzero_byte_and_one_zero() {
     let mut a = board(0);
     let mut f = Fixture { ms: 0.into(), armed: true };
     assert!(run(&mut a, &mut f).is_err());
-    assert_eq!(a.regs().pmic_writes.as_slice(), [(0x21061, 4), (0x21061, 0)]);
-    assert_eq!(a.regs().get(SLAVE, 0x1061), 0);
+    assert_eq!(a.writes.as_slice(), [(0x1061, 4), (0x1061, 0)]);
+    assert_eq!(a.get(0x1061), 0);
 }
 #[test]
 fn ignored_write_is_not_a_success() {
     let mut a = board(0);
-    a.regs().ignore_writes.insert(0x21061);
+    a.ignore.push(regs::FAST_CHARGE_CURRENT_CFG);
     assert_eq!(run(&mut a, &mut Fixture { ms: 0.into(), armed: true }), Err(Refusal::Readback));
-    assert_eq!(a.regs().pmic_writes.as_slice(), [(0x21061, 4), (0x21061, 0)]);
+    assert_eq!(a.writes.as_slice(), [(0x1061, 4), (0x1061, 0)]);
 }
 
 /// Emulate the PMIC's response to a setting (separate from the TI report). The post-JEITA
 /// byte is intentionally *not* equal to the FCC encoding: status must not be converted to mA.
-struct Responsive(FakeArbiter);
-impl Regs for Responsive {
-    fn pause(&mut self) {
-        self.0.pause()
+struct Responsive(Bus);
+impl Access for Responsive {
+    fn read(&mut self, address: u16, out: &mut [u8]) -> Result<(), ()> {
+        self.0.read(address, out)
     }
-    fn read32(&mut self, addr: u64) -> u32 {
-        self.0.read32(addr)
-    }
-    fn write32(&mut self, addr: u64, data: u32) {
-        self.0.write32(addr, data);
-        let on = self.0.get(SLAVE, regs::FAST_CHARGE_CURRENT_CFG) != 0;
-        self.0.set(SLAVE, regs::BATTERY_CHARGER_STATUS_4, if on { 1 } else { 0 });
+    fn write(&mut self, address: u16, data: &[u8]) -> Result<(), ()> {
+        self.0.write(address, data)?;
+        let on = self.0.get(regs::FAST_CHARGE_CURRENT_CFG) != 0;
+        self.0.set(regs::BATTERY_CHARGER_STATUS_4, if on { 1 } else { 0 });
         let [lo, hi] = (if on { -164i16 } else { 0 }).to_le_bytes();
-        self.0.set(SLAVE, regs::BATT_INFO_IBATT_LSB, lo);
-        self.0.set(SLAVE, regs::BATT_INFO_IBATT_MSB, hi);
+        self.0.set(regs::BATT_INFO_IBATT_LSB, lo);
+        self.0.set(regs::BATT_INFO_IBATT_MSB, hi);
+        Ok(())
     }
 }
 #[test]
 fn simulated_charge_observed_through_both_gauges_then_verified_zero() {
-    let mut a = Arbiter::probe(Responsive(peripheral_map(0)), SDM845, 0).map_err(|(_, e)| e).unwrap();
+    let mut a = Responsive(registers());
     let mut fixture = Fixture { ms: 0.into(), armed: true };
     assert_eq!(run(&mut a, &mut fixture), Ok(()));
     assert!(fixture.ms.get() >= 6000 && fixture.ms.get() < 30000);
-    assert_eq!(a.regs().0.pmic_writes.as_slice(), [(0x21061, 4), (0x21061, 0)]);
+    assert_eq!(a.0.writes.as_slice(), [(0x1061, 4), (0x1061, 0)]);
 }
 
 #[test]
@@ -121,17 +144,17 @@ fn zero_fcc_proof_no_other_write_or_repeat() {
     let target = External { mv: 3624, decic: 250, ma: 0, percent: 3 };
     for reject in [false, true] {
         let mut a = board(0);
-        a.regs().set(SLAVE, 0x41a0, 0x60);
-        a.regs().set(SLAVE, 0x41a1, 0x74);
-        a.regs().set(SLAVE, 0x1653, 0xf);
+        a.set(0x41a0, 0x60);
+        a.set(0x41a1, 0x74);
+        a.set(0x1653, 0xf);
         if reject {
-            a.regs().set(SLAVE, 0x1061, 1);
+            a.set(0x1061, 1);
         }
         let mut p = cutoff::Proof::cold();
         let r = p.arm(&mut a, target, 0, || 4);
         if reject {
             assert!(r.is_err());
-            assert!(a.regs().pmic_writes.is_empty());
+            assert!(a.writes.is_empty());
             continue;
         }
         assert_eq!(r, Ok(()));
@@ -139,7 +162,7 @@ fn zero_fcc_proof_no_other_write_or_repeat() {
         assert_eq!(p.restore(&mut a), Ok(()));
         assert!(!p.dirty());
         assert!(p.arm(&mut a, target, 0, || 5).is_err());
-        assert_eq!(a.regs().pmic_writes.as_slice(), [(0x21653, 0x83), (0x21651, 1), (0x21651, 0), (0x21653, 0x0f)]);
+        assert_eq!(a.writes.as_slice(), [(0x1653, 0x83), (0x1651, 1), (0x1651, 0), (0x1653, 0x0f)]);
     }
 }
 
@@ -148,20 +171,20 @@ fn failed_watchdog_write_clears_in_safe_order_without_pet_or_fcc() {
     let mut a = board(0);
     let mut p = cutoff::Proof::cold();
     for (r, b) in [(0x41a0, 0x60), (0x41a1, 0x74), (0x1653, 0xf)] {
-        a.regs().set(SLAVE, r, b);
+        a.set(r, b);
     }
-    a.regs().ignore_writes.insert(0x21651);
+    a.ignore.push(0x1651);
     assert_eq!(p.arm(&mut a, External { mv: 3624, decic: 250, ma: 0, percent: 3 }, 0, || 2), Err(Refusal::Readback));
     assert!(!p.dirty());
-    assert_eq!(a.regs().get(SLAVE, 0x1653), 0x0f);
-    assert_eq!(a.regs().pmic_writes.as_slice(), [(0x21653, 0x83), (0x21651, 1), (0x21651, 0), (0x21653, 0x0f)]);
+    assert_eq!(a.get(0x1653), 0x0f);
+    assert_eq!(a.writes.as_slice(), [(0x1653, 0x83), (0x1651, 1), (0x1651, 0), (0x1653, 0x0f)]);
 }
 
 #[test]
 fn pulse_keeps_cutoff_until_current_and_registers_are_back_to_baseline() {
     let mut a = board(0);
     for (r, b) in [(0x41a0, 0x60), (0x41a1, 0x74), (0x1653, 0xf)] {
-        a.regs().set(SLAVE, r, b);
+        a.set(r, b);
     }
     let g = External { mv: 3624, decic: 250, ma: 0, percent: 3 };
     let mut p = pulse::Pulse::cold();
@@ -171,11 +194,11 @@ fn pulse_keeps_cutoff_until_current_and_registers_are_back_to_baseline() {
     assert!(p.restore(&mut a, g, 0, || 3).is_err());
     assert_eq!(p.clear(&mut a), Ok(()));
     assert!(p.restore(&mut a, External { ma: 75, ..g }, 0, || 4).is_err());
-    assert_eq!(a.regs().get(SLAVE, 0x1651), 1);
+    assert_eq!(a.get(0x1651), 1);
     assert_eq!(p.restore(&mut a, g, 0, || 4), Ok(()));
     assert_eq!(
-        a.regs().pmic_writes.as_slice(),
-        [(0x21653, 0x83), (0x21651, 1), (0x21061, 4), (0x21061, 0), (0x21651, 0), (0x21653, 0xf)]
+        a.writes.as_slice(),
+        [(0x1653, 0x83), (0x1651, 1), (0x1061, 4), (0x1061, 0), (0x1651, 0), (0x1653, 0xf)]
     );
 }
 
@@ -300,19 +323,19 @@ fn ignored_timer_pet_is_not_another_refresh_opportunity() {
 fn finite_recovery_restarts_only_after_real_zero_and_an_uninterrupted_good_source() {
     let g = External { mv: 3624, decic: 250, ma: 0, percent: 3 };
     for fault in 0..6 {
-        let mut f = peripheral_map(0);
+        let mut f = registers();
         for (r, b) in [(0x41a0, 0x60), (0x41a1, 0x74), (0x1653, 0xf), (regs::WDOG_STATUS, 1)] {
-            f.set(SLAVE, r, b)
+            f.set(r, b)
         }
-        let mut a = Arbiter::probe(Responsive(f), SDM845, 0).map_err(|(_, e)| e).unwrap();
+        let mut a = Responsive(f);
         let mut owner = hold::Hold::cold();
         owner.begin(&mut a, g, 0, || 2).unwrap();
         for now in (500..7000).step_by(500) {
             owner.step(&mut a, External { ma: 80, ..g }, now - 1, || now, false).unwrap();
         }
-        a.regs().0.set(SLAVE, 0x1007, if fault == 1 { 0x90 } else { 0x80 });
+        a.0.set(0x1007, if fault == 1 { 0x90 } else { 0x80 });
         if fault == 2 {
-            a.regs().0.set(SLAVE, 0x1310, 0x1c);
+            a.0.set(0x1310, 0x1c);
         }
         let r = owner.step(&mut a, External { ma: 80, ..g }, 6999, || 7000, false);
         if fault == 1 || fault == 2 {
@@ -321,23 +344,23 @@ fn finite_recovery_restarts_only_after_real_zero_and_an_uninterrupted_good_sourc
             continue;
         }
         assert_eq!(r, Ok(3));
-        assert_eq!(a.regs().0.get(SLAVE, 0x1061), 0);
-        assert_eq!(a.regs().0.get(SLAVE, 0x1651), 1);
+        assert_eq!(a.0.get(0x1061), 0);
+        assert_eq!(a.0.get(0x1651), 1);
         for t in (7500..=10000).step_by(500) {
             owner.step(&mut a, g, t - 1, || t, false).unwrap();
         }
-        assert_eq!(a.regs().0.get(SLAVE, 0x1651), 0);
-        assert_eq!(a.regs().0.get(SLAVE, 0x1653), 0xf);
+        assert_eq!(a.0.get(0x1651), 0);
+        assert_eq!(a.0.get(0x1653), 0xf);
         for t in (10500..=12000).step_by(500) {
             assert_eq!(owner.step(&mut a, g, t - 1, || t, false), Ok(4))
         }
-        a.regs().0.set(SLAVE, 0x1007, 0);
+        a.0.set(0x1007, 0);
         if fault == 3 {
             assert_eq!(owner.step(&mut a, g, 14999, || 15000, false), Err(Refusal::Stale));
             continue;
         }
         if fault == 4 {
-            a.regs().0.set(SLAVE, 0x1308, 2);
+            a.0.set(0x1308, 2);
             assert_eq!(owner.step(&mut a, g, 12499, || 12500, false), Err(Refusal::Source));
             continue;
         }
@@ -350,12 +373,12 @@ fn finite_recovery_restarts_only_after_real_zero_and_an_uninterrupted_good_sourc
         }
         for t in (12500..42500).step_by(500) {
             assert_eq!(owner.step(&mut a, g, t - 1, || t, false), Ok(4));
-            assert_eq!(a.regs().0.get(SLAVE, 0x1061), 0);
+            assert_eq!(a.0.get(0x1061), 0);
         }
         assert_eq!(owner.step(&mut a, g, 42499, || 42500, false), Ok(5));
-        assert_eq!(a.regs().0.get(SLAVE, 0x1061), 3);
-        assert_eq!(a.regs().0.get(SLAVE, 0x1651), 1);
-        assert!(a.regs().0.pmic_writes.iter().all(|(addr, _)| matches!(addr, 0x21061 | 0x21651 | 0x21653)));
+        assert_eq!(a.0.get(0x1061), 3);
+        assert_eq!(a.0.get(0x1651), 1);
+        assert!(a.0.writes.iter().all(|(addr, _)| matches!(*addr, 0x1061 | 0x1651 | 0x1653)));
     }
 }
 

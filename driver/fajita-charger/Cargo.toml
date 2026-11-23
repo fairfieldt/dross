@@ -9,7 +9,6 @@ description = "Fixed, bounded PMI8998 charge-current recovery transaction for Fa
 
 [dependencies]
 pmi8998-battery = { path = "../pmi8998-battery" }
-qcom-spmi = { path = "../qcom-spmi" }
 
 [dev-dependencies]
 qcom-spmi = { path = "../qcom-spmi", features = ["fake"] }

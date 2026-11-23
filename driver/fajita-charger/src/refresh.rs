@@ -163,9 +163,9 @@ impl Gate {
 
 /// Read the PMIC independently in the exclusive owner. Caller supplies a contemporaneous TI read;
 /// a service cannot submit either gauge value. Command writes are not evidence of timer extension.
-pub fn step<R: super::Regs>(
+pub fn step<A: super::Access>(
     gate: &mut Gate,
-    a: &mut super::Arbiter<R>,
+    a: &mut A,
     p: External,
     start: u64,
     now: impl Fn() -> u64,
@@ -174,7 +174,7 @@ pub fn step<R: super::Regs>(
     let s = Summary::decode(&super::Sample::take(&mut super::Raw(a)).map_err(|_| Refusal::Readback)?);
     apply(a, gate.sample(&s, p, start, now()).inspect_err(|e| refused(&s, *e))?)
 }
-pub(super) fn apply<R: super::Regs>(a: &mut super::Arbiter<R>, action: Action) -> Result<u64, Refusal> {
+pub(super) fn apply<A: super::Access>(a: &mut A, action: Action) -> Result<u64, Refusal> {
     match action {
         Action::Observe => Ok(0),
         Action::ReduceOnce => {
@@ -182,7 +182,7 @@ pub(super) fn apply<R: super::Regs>(a: &mut super::Arbiter<R>, action: Action) -
             Ok(2)
         }
         Action::RefreshOnce => {
-            a.write(super::SLAVE, 0x1643, &[1]).map_err(|_| Refusal::Readback)?;
+            a.write(0x1643, &[1]).map_err(|_| Refusal::Readback)?;
             Ok(1)
         }
     }

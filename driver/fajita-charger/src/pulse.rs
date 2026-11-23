@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! One bounded FCC pulse; never pet the autonomous PMIC timer. No caller-supplied setting.
-use super::{Arbiter, External, Raw, Refusal, Regs, Sample, Summary, cutoff::Proof, recovery, regs};
+use super::{Access, External, Raw, Refusal, Sample, Summary, cutoff::Proof, recovery, regs};
 pub struct Pulse {
     proof: Proof,
     attempted: bool,
@@ -13,9 +13,9 @@ impl Pulse {
     pub(super) fn untouched(&self) -> bool {
         !self.attempted && !self.proof.dirty()
     }
-    pub fn begin<R: Regs>(
+    pub fn begin<A: Access>(
         &mut self,
-        a: &mut Arbiter<R>,
+        a: &mut A,
         p: External,
         start: u64,
         now: impl Fn() -> u64,
@@ -23,36 +23,36 @@ impl Pulse {
         self.begin_raw(a, p, start, now, 4, recovery::check)
     }
     /// Limited host: request 75 mA of battery current instead of increasing USB input power.
-    pub fn begin_recovery<R: Regs>(
+    pub fn begin_recovery<A: Access>(
         &mut self,
-        a: &mut Arbiter<R>,
+        a: &mut A,
         p: External,
         start: u64,
         now: impl Fn() -> u64,
     ) -> Result<(), Refusal> {
         self.begin_raw(a, p, start, now, 3, recovery::check)
     }
-    pub(super) fn begin_stock<R: Regs>(
+    pub(super) fn begin_stock<A: Access>(
         &mut self,
-        a: &mut Arbiter<R>,
+        a: &mut A,
         p: External,
         start: u64,
         now: impl Fn() -> u64,
     ) -> Result<(), Refusal> {
         self.begin_raw(a, p, start, now, 3, recovery::check_external_fg)
     }
-    pub(super) fn begin_native<R: Regs>(
+    pub(super) fn begin_native<A: Access>(
         &mut self,
-        a: &mut Arbiter<R>,
+        a: &mut A,
         p: External,
         start: u64,
         now: impl Fn() -> u64,
     ) -> Result<(), Refusal> {
         self.begin_raw(a, p, start, now, 3, recovery::managed_baseline)
     }
-    fn begin_raw<R: Regs>(
+    fn begin_raw<A: Access>(
         &mut self,
-        a: &mut Arbiter<R>,
+        a: &mut A,
         p: External,
         start: u64,
         now: impl Fn() -> u64,
@@ -60,12 +60,6 @@ impl Pulse {
         check: fn(&Summary, External, u64, u64) -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
         if self.attempted {
-            return Err(Refusal::Owner);
-        }
-        let ap = a.apid_for(0x210).ok_or(Refusal::Owner)?;
-        if a.entry(ap).is_none_or(|e| e.write_owner != 0)
-            || !a.regs().map_channel(qcom_spmi::SDM845.chnls + qcom_spmi::CHNL_APID_STRIDE * u64::from(ap))
-        {
             return Err(Refusal::Owner);
         }
         self.proof.arm_with(a, p, start, &now, check)?;
@@ -87,7 +81,7 @@ impl Pulse {
         }
         r
     }
-    pub fn clear<R: Regs>(&mut self, a: &mut Arbiter<R>) -> Result<(), Refusal> {
+    pub fn clear<A: Access>(&mut self, a: &mut A) -> Result<(), Refusal> {
         if !self.attempted || !self.proof.dirty() {
             return Err(Refusal::Owner);
         }
@@ -95,9 +89,9 @@ impl Pulse {
         self.cleared = true;
         Ok(())
     }
-    pub fn restore<R: Regs>(
+    pub fn restore<A: Access>(
         &mut self,
-        a: &mut Arbiter<R>,
+        a: &mut A,
         p: External,
         start: u64,
         now: impl Fn() -> u64,

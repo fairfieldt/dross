@@ -2,7 +2,7 @@
 //! Fixed, low-SOC recovery session. Back off to *zero* on an isolated input-budget indication
 //! after proven inflow; no timer pet in backoff. No force-enable, generic setpoint, retry after
 //! hardware trip, or retry after losing the monitor. The outer deadline never starts over.
-use super::{Arbiter, External, Raw, Refusal, Regs, Sample, Summary, pulse::Pulse, recovery, refresh::Gate};
+use super::{Access, External, Raw, Refusal, Sample, Summary, pulse::Pulse, recovery, refresh::Gate};
 const LIMIT: u64 = 300_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -50,16 +50,16 @@ impl Hold {
     pub const fn managed() -> Self {
         Self { managed: true, ..Self::cold() }
     }
-    fn sample<R: Regs>(a: &mut Arbiter<R>) -> Result<Summary, Refusal> {
+    fn sample<A: Access>(a: &mut A) -> Result<Summary, Refusal> {
         Sample::take(&mut Raw(a)).map(|s| Summary::decode(&s)).map_err(|_| Refusal::Readback)
     }
     fn id(s: &Summary) -> [u8; 5] {
         let c = s.charger;
         [c.apsd_result, c.typec_1, c.typec_4, c.icl_options, c.icl_cfg_raw]
     }
-    pub fn begin<R: Regs>(
+    pub fn begin<A: Access>(
         &mut self,
-        a: &mut Arbiter<R>,
+        a: &mut A,
         p: External,
         start: u64,
         now: impl Fn() -> u64,
@@ -85,9 +85,9 @@ impl Hold {
         self.start_window(a, p, start, now)?;
         Ok(0)
     }
-    fn start_window<R: Regs>(
+    fn start_window<A: Access>(
         &mut self,
-        a: &mut Arbiter<R>,
+        a: &mut A,
         p: External,
         start: u64,
         now: impl Fn() -> u64,
@@ -108,7 +108,7 @@ impl Hold {
         self.qualified = false;
         Ok(())
     }
-    pub fn clear<R: Regs>(&mut self, a: &mut Arbiter<R>) -> Result<u64, Refusal> {
+    pub fn clear<A: Access>(&mut self, a: &mut A) -> Result<u64, Refusal> {
         self.state = State::Closed;
         self.gate = None;
         if self.armed && self.pulse.untouched() {
@@ -125,9 +125,9 @@ impl Hold {
         }
         Ok(0)
     }
-    pub fn restore<R: Regs>(
+    pub fn restore<A: Access>(
         &mut self,
-        a: &mut Arbiter<R>,
+        a: &mut A,
         p: External,
         start: u64,
         now: impl Fn() -> u64,
@@ -152,9 +152,9 @@ impl Hold {
     }
     /// `save_budget` can only request a more conservative decision. It cannot manufacture
     /// a good source, shorten the rest window, refresh the timer or set a positive current.
-    pub fn step<R: Regs>(
+    pub fn step<A: Access>(
         &mut self,
-        a: &mut Arbiter<R>,
+        a: &mut A,
         p: External,
         start: u64,
         now: impl Fn() -> u64,
@@ -170,9 +170,9 @@ impl Hold {
         self.state = State::Closed;
         self.gate = None;
     }
-    fn next<R: Regs>(
+    fn next<A: Access>(
         &mut self,
-        a: &mut Arbiter<R>,
+        a: &mut A,
         p: External,
         start: u64,
         now: impl Fn() -> u64,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! One zero-FCC qualification, not a charger controller. No FCC write, pet, reset or IRQ-clear operation.
-use super::{Arbiter, External, Raw, Refusal, Regs, SLAVE, Sample, Summary, recovery, regs};
+use super::{Access, External, Raw, Refusal, Sample, Summary, recovery, regs};
 #[derive(Default)]
 pub struct Proof {
     used: bool,
@@ -13,18 +13,18 @@ impl Proof {
     pub fn dirty(&self) -> bool {
         self.dirty
     }
-    pub fn arm<R: Regs>(
+    pub fn arm<A: Access>(
         &mut self,
-        a: &mut Arbiter<R>,
+        a: &mut A,
         pack: External,
         start: u64,
         clock: impl Fn() -> u64,
     ) -> Result<(), Refusal> {
         self.arm_with(a, pack, start, clock, recovery::check)
     }
-    pub(super) fn arm_with<R: Regs>(
+    pub(super) fn arm_with<A: Access>(
         &mut self,
-        a: &mut Arbiter<R>,
+        a: &mut A,
         pack: External,
         start: u64,
         clock: impl Fn() -> u64,
@@ -46,13 +46,7 @@ impl Proof {
         {
             return Err(Refusal::Owner);
         }
-        let pp = qcom_spmi::ppid(SLAVE, regs::WD_CFG);
-        let id = a.apid_for(pp).ok_or(Refusal::Owner)?;
-        if a.entry(id).is_none_or(|e| e.write_owner != 0)
-            || !a.regs().map_channel(qcom_spmi::SDM845.chnls + qcom_spmi::CHNL_APID_STRIDE * u64::from(id))
-        {
-            return Err(Refusal::Owner);
-        }
+        // The bus owner admitted this slave's writable window; there is no arbiter of our own.
         self.dirty = true;
         let r = put(a, regs::SNARL_BARK_BITE_WD_CFG, 0x83).and_then(|()| put(a, regs::WD_CFG, 0x01));
         if r.is_err() {
@@ -60,7 +54,7 @@ impl Proof {
         }
         r
     }
-    pub fn restore<R: Regs>(&mut self, a: &mut Arbiter<R>) -> Result<(), Refusal> {
+    pub fn restore<A: Access>(&mut self, a: &mut A) -> Result<(), Refusal> {
         if !self.dirty {
             return Err(Refusal::Owner);
         }
@@ -75,13 +69,13 @@ impl Proof {
         Ok(())
     }
 }
-fn get<R: Regs>(a: &mut Arbiter<R>, reg: u16) -> Result<u8, Refusal> {
+fn get<A: Access>(a: &mut A, reg: u16) -> Result<u8, Refusal> {
     let mut b = [0];
-    a.read(SLAVE, reg, &mut b).map_err(|_| Refusal::Readback)?;
+    a.read(reg, &mut b).map_err(|_| Refusal::Readback)?;
     Ok(b[0])
 }
-pub(super) fn put<R: Regs>(a: &mut Arbiter<R>, reg: u16, b: u8) -> Result<(), Refusal> {
-    a.write(SLAVE, reg, &[b]).map_err(|_| Refusal::Readback)?;
+pub(super) fn put<A: Access>(a: &mut A, reg: u16, b: u8) -> Result<(), Refusal> {
+    a.write(reg, &[b]).map_err(|_| Refusal::Readback)?;
     if get(a, reg)? != b {
         return Err(Refusal::Readback);
     }

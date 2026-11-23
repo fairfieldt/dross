@@ -7,12 +7,17 @@ pub mod hold;
 pub mod pulse;
 pub mod refresh;
 use pmi8998_battery::{
-    Reader, SLAVE, Sample,
+    Reader, Sample,
     decode::Summary,
     recovery::{self, External, Port, Refusal},
     regs,
 };
-use qcom_spmi::{Arbiter, Regs};
+/// Bounded access to PMI8998's own slave, supplied by the process that owns the PMIC bus.
+/// Nothing here can address another slave or any other register set.
+pub trait Access {
+    fn read(&mut self, address: u16, out: &mut [u8]) -> Result<(), ()>;
+    fn write(&mut self, address: u16, data: &[u8]) -> Result<(), ()>;
+}
 
 /// Board owner's fresh TI gauge, independent physical cutoff and monotonic clock. The physical
 /// cutoff must stop charge by the given absolute deadline without any AP execution or further
@@ -24,18 +29,18 @@ pub trait Safety {
     fn pack(&mut self) -> Result<External, Refusal>;
     fn next_sample(&mut self);
 }
-struct Raw<'a, R>(&'a mut Arbiter<R>);
-impl<R: Regs> Reader for Raw<'_, R> {
-    type Error = qcom_spmi::Error;
-    fn read(&mut self, address: u16, out: &mut [u8]) -> Result<(), Self::Error> {
-        self.0.read(SLAVE, address, out)
+struct Raw<'a, A>(&'a mut A);
+impl<A: Access> Reader for Raw<'_, A> {
+    type Error = ();
+    fn read(&mut self, address: u16, out: &mut [u8]) -> Result<(), ()> {
+        self.0.read(address, out)
     }
 }
-struct Charger<'a, R, S> {
-    arb: &'a mut Arbiter<R>,
+struct Charger<'a, A, S> {
+    arb: &'a mut A,
     safety: &'a mut S,
 }
-impl<R: Regs, S: Safety> Port for Charger<'_, R, S> {
+impl<A: Access, S: Safety> Port for Charger<'_, A, S> {
     fn now_ms(&self) -> u64 {
         self.safety.now_ms()
     }
@@ -51,26 +56,22 @@ impl<R: Regs, S: Safety> Port for Charger<'_, R, S> {
     }
     fn limits(&mut self) -> Result<(u8, u8), Refusal> {
         let (mut f, mut post) = ([0], [0]);
-        self.arb.read(SLAVE, regs::FAST_CHARGE_CURRENT_CFG, &mut f).map_err(|_| Refusal::Readback)?;
-        self.arb.read(SLAVE, regs::BATTERY_CHARGER_STATUS_4, &mut post).map_err(|_| Refusal::Readback)?;
+        self.arb.read(regs::FAST_CHARGE_CURRENT_CFG, &mut f).map_err(|_| Refusal::Readback)?;
+        self.arb.read(regs::BATTERY_CHARGER_STATUS_4, &mut post).map_err(|_| Refusal::Readback)?;
         Ok((f[0], post[0]))
     }
     fn set_trial_100ma(&mut self) -> Result<(), Refusal> {
         const RAW: u8 = (recovery::TRIAL_MA as u32 * 1000 / regs::CURRENT_STEP_UA) as u8;
-        self.arb.write(SLAVE, regs::FAST_CHARGE_CURRENT_CFG, &[RAW]).map_err(|_| Refusal::Readback)
+        self.arb.write(regs::FAST_CHARGE_CURRENT_CFG, &[RAW]).map_err(|_| Refusal::Readback)
     }
     fn set_zero(&mut self) -> Result<(), Refusal> {
-        self.arb.write(SLAVE, regs::FAST_CHARGE_CURRENT_CFG, &[0]).map_err(|_| Refusal::Readback)
+        self.arb.write(regs::FAST_CHARGE_CURRENT_CFG, &[0]).map_err(|_| Refusal::Readback)
     }
 }
 /// One bounded attempt. On any ambiguous stop do not retry or release the independent cutoff.
 /// Only the APPS-owned CHGR peripheral may be addressed for a write; the arbiter also checks its
 /// own EE on each transaction. R11 smb-lib.c:113-119: FCC is not a secure register. No unlock.
-pub fn run<R: Regs>(arb: &mut Arbiter<R>, safety: &mut impl Safety) -> Result<(), Refusal> {
-    let ppid = qcom_spmi::ppid(SLAVE, regs::FAST_CHARGE_CURRENT_CFG);
-    if arb.apid_for(ppid).and_then(|id| arb.entry(id)).is_none_or(|e| e.write_owner != 0) {
-        return Err(Refusal::Owner);
-    }
+pub fn run<A: Access>(arb: &mut A, safety: &mut impl Safety) -> Result<(), Refusal> {
     recovery::trial(&mut Charger { arb, safety })
 }
 #[cfg(test)]
