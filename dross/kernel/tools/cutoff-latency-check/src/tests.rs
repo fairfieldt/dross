@@ -354,12 +354,12 @@ fn actual_usercopy_callbacks_stay_masked_even_for_valid_ram() {
 fn stack_reserve_boundary_and_invalid_bounds_keep_f_masked() {
     let _ = setup();
     for (sp, limit, top, admitted) in [
-        (4096 + 783, 4096, 12288, false),
-        (4096 + 784, 4096, 12288, true),
-        (4096 + 785, 4096, 12288, true),
+        (4096 + 815, 4096, 12288, false),
+        (4096 + 816, 4096, 12288, true),
+        (4096 + 817, 4096, 12288, true),
         (4095, 4096, 12288, false),
         (12289, 4096, 12288, false),
-        (u64::MAX, u64::MAX - 782, u64::MAX, false),
+        (u64::MAX, u64::MAX - 814, u64::MAX, false),
         (0, 0, 0, false),
     ] {
         STACK_SP.store(sp, Ordering::Release);
@@ -381,7 +381,7 @@ fn low_stack_keeps_byte_copies_masked_and_intact() {
         let (c, p, e, low, _) = setup();
         let due = c.query(&p, 1, e).unwrap().armed_deadline_ns;
         NOW.store(due, Ordering::Release);
-        STACK_SP.store(4096 + 783, Ordering::Release);
+        STACK_SP.store(4096 + 815, Ordering::Release);
         COPY_IRQ_INJECT.store(true, Ordering::Release);
         FOREIGN.store(true, Ordering::Release);
         let src = byte_copy::Memory::new();
