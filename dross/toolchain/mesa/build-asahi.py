@@ -16,7 +16,7 @@ import sys
 import tarfile
 import urllib.request
 
-from gpu_namespace import objcopy_tool, read_map
+from gpu_namespace import build_objcopy, objcopy_tool, read_map
 
 
 HERE = Path(__file__).resolve().parent
@@ -252,9 +252,7 @@ def main():
         runtime = args.runtime_archive.resolve()
         record['runtime_archive'] = str(runtime)
         record['runtime_archive_sha256'] = sha(runtime)
-        # Homebrew's LLVM 20 on the Mac; elsewhere the pinned Rust llvm-tools or the host's llvm-objcopy.
-        homebrew = Path('/opt/homebrew/opt/llvm@20/bin/llvm-objcopy')
-        objcopy = objcopy_tool(homebrew if homebrew.is_file() else None)
+        objcopy = build_objcopy()
         mapping = SDK / 'native-gpu/symbols.map'
         read_map(mapping)
         compiler = HERE / 'compiler.py'

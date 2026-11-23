@@ -181,7 +181,7 @@ def main():
                    PKG_CONFIG_SYSROOT_DIR=str(qualified / 'stage'))
         compiler = MESA_TOOLS / 'compiler.py'
         mapping = SDK / 'native-gpu/symbols.map'
-        objcopy = Path('/opt/homebrew/opt/llvm@20/bin/llvm-objcopy')
+        objcopy = tools.build_objcopy()
         command = [str(compiler), f'--dross-arch={args.arch}', '--dross-runtime-archive=' + str(runtime),
                    '--dross-gpu-namespace=' + str(mapping), '--dross-gpu-objcopy=' + str(objcopy)]
         compiler_identity = {'compiler_sha256': tools.sha(compiler),

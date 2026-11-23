@@ -33,6 +33,12 @@ def read_map(path):
     return pairs
 
 
+def build_objcopy():
+    """The objcopy the Mesa builds rename GPU symbols with: Homebrew's LLVM 20 on the Mac, else objcopy_tool()."""
+    homebrew = Path('/opt/homebrew/opt/llvm@20/bin/llvm-objcopy')
+    return objcopy_tool(homebrew if homebrew.is_file() else None)
+
+
 def objcopy_tool(selected=None):
     if selected is None:
         sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
