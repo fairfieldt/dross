@@ -53,6 +53,17 @@ fn model_catalog() -> io::Result<Value> {
     if !map.contains_key(string(&models, "default")?) {
         return Err(invalid("default model is absent"));
     }
+    for entry in map.values() {
+        if !entry.is_object()
+            || !entry["id"].is_string()
+            || !entry["api"].is_string()
+            || !(entry["properties"].is_null() || entry["properties"].is_object())
+        {
+            return Err(invalid(
+                "each model needs an id, api and optional properties object",
+            ));
+        }
+    }
     Ok(models)
 }
 fn grant(key: &str, effort: Option<&str>) -> io::Result<Value> {
