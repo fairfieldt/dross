@@ -38,6 +38,7 @@ pub enum Operation<'a> {
     },
     Info,
     TakeError,
+    HopLimit(Option<core::num::NonZeroU8>),
     Observe {
         mask: u32,
         key: u64,
@@ -114,6 +115,22 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
             } else {
                 Operation::Receive { maximum }
             }
+        }
+        (PROTOCOL_DATAGRAM_SOCKET, DATAGRAM_SOCKET_GET_TTL) => {
+            if b.len() != 8 || handles != 0 {
+                return Err(ProtocolError::Malformed);
+            }
+            Operation::HopLimit(None)
+        }
+        (PROTOCOL_DATAGRAM_SOCKET, DATAGRAM_SOCKET_SET_TTL) => {
+            if b.len() != 12 || handles != 0 {
+                return Err(ProtocolError::Malformed);
+            }
+            let value = u8::try_from(get32(b, 8))
+                .ok()
+                .and_then(core::num::NonZeroU8::new)
+                .ok_or(ProtocolError::Malformed)?;
+            Operation::HopLimit(Some(value))
         }
         (PROTOCOL_DATAGRAM_SOCKET, DATAGRAM_SOCKET_TAKE_ERROR) => {
             if b.len() != 8 || handles != 0 {
@@ -299,6 +316,34 @@ impl Network {
     }
 }
 impl DatagramSocket {
+    pub fn hop_limit(
+        &mut self,
+        set: Option<core::num::NonZeroU8>,
+        deadline: Deadline,
+    ) -> Result<core::num::NonZeroU8, NetworkError> {
+        let reply = match set {
+            Some(value) => self.rpc.call(
+                DATAGRAM_SOCKET_SET_TTL,
+                &[&u32::from(value.get()).to_le_bytes()],
+                None,
+                deadline,
+            )?,
+            None => self
+                .rpc
+                .call(DATAGRAM_SOCKET_GET_TTL, &[], None, deadline)?,
+        };
+        if reply.bytes().len() != 40 || reply.handle_count() != 0 {
+            return self.rpc.invalid(ProtocolError::Malformed);
+        }
+        match u8::try_from(get32(reply.bytes(), 36))
+            .ok()
+            .and_then(core::num::NonZeroU8::new)
+        {
+            Some(value) if set.is_none_or(|requested| value == requested) => Ok(value),
+            _ => self.rpc.invalid(ProtocolError::Malformed),
+        }
+    }
+
     pub fn take_error(&mut self, deadline: Deadline) -> Result<Option<NetworkError>, NetworkError> {
         self.rpc.take_error(DATAGRAM_SOCKET_TAKE_ERROR, deadline)
     }

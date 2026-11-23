@@ -81,6 +81,34 @@ impl Engine {
         });
         Ok(id)
     }
+    pub fn udp_hop_limit(
+        &mut self,
+        id: SocketId,
+        set: Option<NonZeroU8>,
+    ) -> Result<NonZeroU8, Error> {
+        let index = self.datagram_index(id)?;
+        match self.datagrams[index].core.clone() {
+            CoreUdp::V4(socket) => {
+                let mut api = self.api().udp::<Ipv4>();
+                if set.is_some() {
+                    api.set_unicast_hop_limit(&socket, set, IpVersion::V4)
+                        .map_err(|_| Error::Invalid)?;
+                }
+                api.get_unicast_hop_limit(&socket, IpVersion::V4)
+                    .map_err(|_| Error::Invalid)
+            }
+            CoreUdp::V6(socket) => {
+                let mut api = self.api().udp::<Ipv6>();
+                if set.is_some() {
+                    api.set_unicast_hop_limit(&socket, set, IpVersion::V6)
+                        .map_err(|_| Error::Invalid)?;
+                }
+                api.get_unicast_hop_limit(&socket, IpVersion::V6)
+                    .map_err(|_| Error::Invalid)
+            }
+        }
+    }
+
     pub fn udp_bind(&mut self, id: SocketId, local: IpEndpoint) -> Result<(), Error> {
         let i = self.datagram_index(id)?;
         match (self.datagrams[i].core.clone(), local) {

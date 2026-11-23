@@ -28,6 +28,7 @@ unsafe extern "C" {
         key: u64,
         out: *mut u64,
     ) -> i32;
+    fn dross_host_udp_ttl(id: usize, set: bool, value: *mut u32) -> i32;
     fn dross_host_udp_take_error(id: usize, out: *mut i32) -> i32;
     fn dross_host_udp_error(id: usize, out: *mut i32) -> i32;
     fn dross_host_udp_send(
@@ -329,11 +330,13 @@ impl UdpSocket {
     pub fn leave_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
         unsupported()
     }
-    pub fn set_ttl(&self, _: u32) -> io::Result<()> {
-        unsupported()
+    pub fn set_ttl(&self, mut ttl: u32) -> io::Result<()> {
+        result(unsafe { dross_host_udp_ttl(self.0.id, true, &mut ttl) })
     }
     pub fn ttl(&self) -> io::Result<u32> {
-        unsupported()
+        let mut ttl = 0;
+        result(unsafe { dross_host_udp_ttl(self.0.id, false, &mut ttl) })?;
+        Ok(ttl)
     }
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
         let mut status = 0;

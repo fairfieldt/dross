@@ -136,7 +136,13 @@ fn known(protocol: u32, op: u32) -> bool {
         PROTOCOL_NETWORK => op <= 4,
         PROTOCOL_TCP_STREAM => (1..=13).contains(&op),
         PROTOCOL_TCP_LISTENER => [1, 4, 5, 6, 7, TCP_LISTENER_TAKE_ERROR].contains(&op),
-        PROTOCOL_DATAGRAM_SOCKET => (1..=7).contains(&op) || op == DATAGRAM_SOCKET_TAKE_ERROR,
+        PROTOCOL_DATAGRAM_SOCKET => {
+            (1..=7).contains(&op)
+                || matches!(
+                    op,
+                    DATAGRAM_SOCKET_TAKE_ERROR | DATAGRAM_SOCKET_GET_TTL | DATAGRAM_SOCKET_SET_TTL
+                )
+        }
         _ => false,
     }
 }
@@ -468,9 +474,9 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, mut m: Message) {
         let listener = matches!(c.role, Role::Listener { .. });
         let need = if matches!(c.role, Role::Datagram { .. }) {
             match h.ordinal {
-                1 => 1,
+                1 | DATAGRAM_SOCKET_SET_TTL => 1,
                 2 | 3 => 2,
-                4 | DATAGRAM_SOCKET_TAKE_ERROR => 8,
+                4 | DATAGRAM_SOCKET_TAKE_ERROR | DATAGRAM_SOCKET_GET_TTL => 8,
                 _ => 4,
             }
         } else if listener {
@@ -496,7 +502,12 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, mut m: Message) {
         if rights & need == 0 {
             return Err(STATUS_DENIED);
         }
-        if matches!(c.role, Role::Datagram { .. }) && matches!(h.ordinal, 1 | 2 | 3) {
+        if matches!(c.role, Role::Datagram { .. })
+            && matches!(
+                h.ordinal,
+                1 | 2 | 3 | DATAGRAM_SOCKET_GET_TTL | DATAGRAM_SOCKET_SET_TTL
+            )
+        {
             return datagram(d, c, &m, h);
         }
         match h.ordinal {
@@ -679,6 +690,12 @@ fn datagram(d: &mut Daemon, c: &mut Connection, m: &Message, h: Header) -> Resul
     use dross_rt::protocol::datagram as udp;
     let request = udp::decode_request(m.bytes(), m.handle_count()).map_err(|_| STATUS_MALFORMED)?;
     match request.operation {
+        udp::Operation::HopLimit(set) => {
+            let mut out = reply(h, 8, 0).map_err(|_| STATUS_LIMIT)?;
+            let value = d.engine.udp_hop_limit(c.socket, set).map_err(status)?;
+            out.bytes_mut()[36..40].copy_from_slice(&u32::from(value.get()).to_le_bytes());
+            Ok(out)
+        }
         udp::Operation::SendTo { destination, bytes } => {
             let mut out = reply(h, 8, 0).map_err(|_| STATUS_LIMIT)?;
             let count = d

@@ -212,6 +212,10 @@ queue holds at most 16 packets and 32 KiB; excess incoming packets are dropped.
 UDP, TCP, listener reservations and closing connections share the 1024-socket
 admission budget.
 
+UDP sockets expose the unicast IPv4 TTL or IPv6 hop limit. GET_TTL requires
+INFO and SET_TTL requires SEND. Values range from 1 to 255 and apply to all
+clones of the socket.
+
 Datagrams use the same one-shot observers and absolute deadlines as TCP.
 `receive_wait` waits for readable/error state; `receive` and `send_to` are
 nonblocking protocol operations. Closing the last control endpoint retires the

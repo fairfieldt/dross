@@ -113,6 +113,10 @@ fn files() {
         fs::read("escape").unwrap_err().kind(),
         std::io::ErrorKind::PermissionDenied
     );
+    assert_eq!(fs::read_link("escape").unwrap(), std::path::Path::new("/secret"));
+    assert!(fs::symlink_metadata("escape").unwrap().is_symlink());
+    assert_eq!(fs::read_link("made/first").unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    assert!(fs::symlink_metadata("escape/child").is_err());
     fs::remove_file("made/third").unwrap();
     drop(copy);
     drop(file);
@@ -138,6 +142,9 @@ fn udp() {
     }
     let a = UdpSocket::bind("127.0.0.1:0").unwrap();
     assert!(a.try_clone().unwrap().take_error().unwrap().is_none());
+    a.set_ttl(42).unwrap();
+    assert_eq!(a.try_clone().unwrap().ttl().unwrap(), 42);
+    assert_eq!(a.set_ttl(256).unwrap_err().kind(), ErrorKind::InvalidInput);
     let b = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let a_addr = a.local_addr().unwrap();
     let b_addr = b.local_addr().unwrap();
@@ -162,7 +169,7 @@ fn udp() {
             .kind(),
         ErrorKind::InvalidInput
     );
-    assert_eq!(a.set_ttl(4).unwrap_err().kind(), ErrorKind::Unsupported);
+    assert_eq!(a.set_ttl(0).unwrap_err().kind(), ErrorKind::InvalidInput);
     let clone = a.try_clone().unwrap();
     clone.set_nonblocking(true).unwrap();
     let mut bytes = [0; 32];
