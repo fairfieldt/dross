@@ -45,7 +45,7 @@ use oscar_desktop_native::windowd::{
     LAUNCHER_ADJUSTS, LAUNCHER_SURFACES,
 };
 use oscar_intl::Intl;
-use oscar_launcher::{Decision, HEIGHT, Launcher, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, Permission, Program, Reach, WIDTH, app_line, m};
+use oscar_launcher::{Decision, HEIGHT, Launcher, MenuAction, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, Permission, Program, Reach, WIDTH, app_line, m, menu_actions};
 use oscar_launcher::routing::{CheckedExits, Connections, Driver, Graphics, Provider, reap_children};
 use oscar_text::TextSystem;
 use oscar_text_native::{map_font, packed_fonts};
@@ -1911,17 +1911,6 @@ impl Desktop<'_> {
         let _ = sys::close(picking.chooser);
     }
 
-    fn programs(&self) -> Vec<Program> {
-        self.available
-            .iter()
-            .filter(|e| !e.test)
-            .map(|e| Program {
-                command: e.command.clone(),
-                name: e.name.clone(),
-            })
-            .collect()
-    }
-
     /// The window, until it's dismissed or something is chosen. A hot key while open closes it.
     /// Answers programs started from a shell that ask for a reach (dross_rt::shell_grant, from unixd on
     /// `shell-grants`): by the user's standing grant, or by asking. A yes is the connection an application with
@@ -2068,14 +2057,14 @@ impl Desktop<'_> {
             intl,
         };
         let mut ui = Ui::open(backend, options)?;
-        let mut programs = self.programs();
-        // With powerd's `power-menu` route, the list also ends the session.
         let power = self.b.handle("power-menu");
-        if power.is_some() {
-            let intl = Intl::new(&tags);
-            programs.push(Program { command: "restart".into(), name: intl.format(&m::restart()) });
-            programs.push(Program { command: "shut down".into(), name: intl.format(&m::shut_down()) });
-        }
+        let actions = menu_actions(self.available.iter().filter(|app| !app.test).cloned(), power.is_some());
+        let intl = Intl::new(&tags);
+        let programs: Vec<_> = actions.iter().map(|action| match action {
+            MenuAction::App(app) => Program { command: app.command.clone(), name: app.name.clone() },
+            MenuAction::Restart => Program { command: "restart".into(), name: intl.format(&m::restart()) },
+            MenuAction::ShutDown => Program { command: "shut down".into(), name: intl.format(&m::shut_down()) },
+        }).collect();
         let mut launcher = Launcher::build(&mut ui, &programs);
         if self.b.value("touch") == Some("1") {
             launcher.finger_sized(&mut ui);
@@ -2090,14 +2079,17 @@ impl Desktop<'_> {
                 event => match launcher.handle(&mut ui, event) {
                     Outcome::Stay => {}
                     Outcome::Dismiss => return Ok(None),
-                    Outcome::Launch(index) if index >= self.available.len() => {
-                        let request: &[u8] = if programs[index].command == "restart" { b"rest" } else { b"poff" };
+                    Outcome::Launch(index) => {
+                        let request: &[u8] = match &actions[index] {
+                            MenuAction::App(app) => return Ok(Some(app.clone())),
+                            MenuAction::Restart => b"rest",
+                            MenuAction::ShutDown => b"poff",
+                        };
                         if let Some(channel) = power {
                             let _ = sys::channel_write(channel, request, &[]);
                         }
                         return Ok(None);
                     }
-                    Outcome::Launch(index) => return Ok(Some(self.available[index].clone())),
                 },
             }
             if self.hot_key_pressed() {

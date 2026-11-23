@@ -33,6 +33,23 @@ pub struct Program {
     pub name: String,
 }
 
+/// An entry in the open launcher. Keep this list for the lifetime of its window so a
+/// displayed row always dispatches the same action, including when the catalog has hidden test apps.
+#[derive(Debug, PartialEq)]
+pub enum MenuAction<T> {
+    App(T),
+    Restart,
+    ShutDown,
+}
+
+pub fn menu_actions<T>(visible_apps: impl Iterator<Item = T>, power: bool) -> Vec<MenuAction<T>> {
+    let mut entries: Vec<_> = visible_apps.map(MenuAction::App).collect();
+    if power {
+        entries.extend([MenuAction::Restart, MenuAction::ShutDown]);
+    }
+    entries
+}
+
 /// Something a program reaches through the service broker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
