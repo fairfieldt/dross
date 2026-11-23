@@ -41,16 +41,19 @@ class S3BuilderTests(unittest.TestCase):
         for channel in ['pcid-power', 'acpi-power', 'gpu-supervisor', 'usb-power0', 'usb-power1', 'touch-power',
                         'window-power', 'storage-ready', 'platform-ready']:
             self.assertEqual(conf.count(f'channel {channel}'), 1, channel)
-        pmcheck = one('native system-pmcheck ', '%cycles=3')
+        powerd = one('native powerd ', '%deck-s3-cycles=3')
         for grant in ['@touch-power=touch', '@window-power=window', '@gpu-supervisor=gpu', '@usb-power0=usb0',
                       '@usb-power1=usb1', '@acpi-power=acpi', '@pcid-power=pci-power', '@resource/system=system']:
-            self.assertIn(grant, pmcheck)
+            self.assertIn(grant, powerd)
         one('native acpid ', '@acpi-power=control')
         self.assertEqual(conf[-2], 'reboot')
+        require = one('require platform-ready ', b'powerd s3 ready\n'.hex())
+        self.assertLess(conf.index(powerd), conf.index(require))
+        self.assertFalse(any(line.startswith('native system-pmcheck ') for line in conf))
 
     def test_check_config_has_no_power_channels(self):
         conf = '\n'.join(desktop.deck_conf(args(self.firmware)))
-        for absent in ['-power=', 'supervisor', 'system-pmcheck', 'deck-park', 'pcid-power']:
+        for absent in ['-power=', 'supervisor', 'system-pmcheck', 'deck-s3-cycles', 'deck-park', 'pcid-power']:
             self.assertNotIn(absent, conf)
 
     def test_check_image_takes_dhcp_under_the_machine_name(self):

@@ -209,8 +209,8 @@ NVS_CPM = 0x7cf7a000
 
 
 def s3_lines(conf, args, geometry, values):
-    """--s3-cycles: give the drivers private power channels, park storage, start the session, then let system-pmcheck
-    take the machine through N real S3 cycles (user/system-pmcheck/POWER.md) before the reboot."""
+    """--s3-cycles: give the drivers private power channels, park storage, start the session, then let powerd
+    take the machine through N real S3 cycles (user/powerd/POWER.md) before the reboot."""
     def power(head, match, channel, grant):
         """Grants `channel` as `grant` to the one line starting with `head` and containing `match`."""
         lines = [i for i, line in enumerate(conf) if line.startswith(head) and match in line]
@@ -238,10 +238,10 @@ def s3_lines(conf, args, geometry, values):
         f'{font_grants()} %app=terminal %client-width=800 %client-height=500 {geometry} {values}',
         'sleep 15000',
         'channel platform-ready',
-        'native system-pmcheck @platform-ready=ready @touch-power=touch @window-power=window @gpu-supervisor=gpu '
+        'native powerd @platform-ready=ready @touch-power=touch @window-power=window @gpu-supervisor=gpu '
         '@usb-power0=usb0 @usb-power1=usb1 @acpi-power=acpi @pcid-power=pci-power @resource/system=system '
-        f'%stage=sleep %cycles={args.s3_cycles} %cpu=0',
-        f'require platform-ready {120000 + 60000 * args.s3_cycles} 73797374656d2d706d636865636b2072656164790a',
+        f'%deck-s3-cycles={args.s3_cycles} %cpu=0',
+        f'require platform-ready {120000 + 60000 * args.s3_cycles} 706f776572642073332072656164790a',
         'check busybox 0 cat /etc/dross-build.json',
         'reboot', f'sleep {check_observation_ms(args)}']
 
@@ -466,7 +466,7 @@ def main(profile="deck"):
     parser.add_argument('--bench', action='store_true',
                         help='Mac Pro, with --check and --quake-data: the benchmark set instead of the checks, then reboot')
     parser.add_argument('--s3-cycles', type=int, metavar='N',
-                        help='with --check --display-core: N real S3 cycles through system-pmcheck after the checks, then reboot')
+                        help='with --check --display-core: N real S3 cycles through powerd after the checks, then reboot')
     parser.add_argument('--pm-probe', action='store_true', help='kernel with pm-probe: S3 stages and log lines in CMOS (deck/pm-marks.py)')
     parser.add_argument('--data', action='store_true', help="mount the USB disk's ext4 partition at /disk")
     parser.add_argument('--boot-return-policy', type=Path, help='frozen boot.return from stability/boot_return_policy.py; full named-SD image only')
@@ -609,7 +609,6 @@ def main(profile="deck"):
         run(['cargo', 'build', '-p', 'rv-storage', '--bin', 'ram-assets', '--release', '--target', 'x86_64-unknown-none',
              '--target-dir', OUT / 'ram-assets-cargo'])
     if args.s3_cycles:
-        run(['cargo', 'build', '-p', 'system-pmcheck', '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
         run(['cargo', 'build', '-p', 'deck-park', '--features', 'native', '--release',
              '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '-p', 'deck-watchdog', '-p', 'dross-unixd', '-p', 'fsd',
@@ -806,7 +805,7 @@ def stage(args, mesa, target):
     busybox = unix / 'src/busybox-1.37.0'
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'deck-watchdog', 'deck-input', 'deck-power', 'acpid', 'unixd']}
     if args.s3_cycles:
-        files.update({name: (binaries / name).read_bytes() for name in ['system-pmcheck', 'deck-park', 'acpi-nvscheck']})
+        files.update({name: (binaries / name).read_bytes() for name in ['powerd', 'deck-park', 'acpi-nvscheck']})
     if args.data:
         files['fsd'] = (binaries / 'fsd').read_bytes()
     if getattr(args, 'sd_data', False):

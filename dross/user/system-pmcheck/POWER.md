@@ -1,5 +1,9 @@
 # Private platform acceptance
 
+The current `--check --display-core --s3-cycles` image uses the private
+`powerd` coordinator. The protocols and diagnostic images below still use
+`system-pmcheck`. See [powerd's qualification procedure](../powerd/POWER.md#physical-qualification).
+
 `system-pmcheck` connects the private compositor, GPU, USB, PCI and ACPI
 endpoints. It is a native development fixture, not a public power service.
 Run it on CPU 0. It never discovers or steals a service endpoint.
