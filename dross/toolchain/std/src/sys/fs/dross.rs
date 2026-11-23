@@ -488,7 +488,14 @@ pub fn symlink(target: &Path, name: &Path) -> io::Result<()> {
     let target = target.as_os_str().as_encoded_bytes();
     let mut out = [0; 5];
     result(unsafe {
-        dross_host_path_op(8, name.as_ptr(), name.len(), target.as_ptr(), target.len(), out.as_mut_ptr())
+        dross_host_path_op(
+            8,
+            name.as_ptr(),
+            name.len(),
+            target.as_ptr(),
+            target.len(),
+            out.as_mut_ptr(),
+        )
     })
 }
 pub fn link(from: &Path, to: &Path) -> io::Result<()> {

@@ -731,7 +731,11 @@ impl Objects {
                 let name_end = 4 + u32_at(request, 0)? as usize;
                 let name = request.get(4..name_end).ok_or(code::INVALID)?;
                 let target = request.get(name_end..).ok_or(code::INVALID)?;
-                if name.is_empty() || target.is_empty() || target.len() > 4096 || target.contains(&0) {
+                if name.is_empty()
+                    || target.is_empty()
+                    || target.len() > 4096
+                    || target.contains(&0)
+                {
                     return Err(code::INVALID);
                 }
                 let (path, mode) = dir.resolve_leaf(name, true)?;
@@ -753,8 +757,6 @@ impl Objects {
                 }
                 let (path, mode) = dir.resolve_leaf(request, ordinal != directory_ops::REMOVE)?;
                 let mode = mode.ok_or(code::NOT_FOUND)?;
-                let mut remove = 6u32.to_le_bytes().to_vec();
-                remove.extend_from_slice(&u32::from(mode & S_IFMT == S_IFDIR).to_le_bytes());
                 let is_dir = mode & S_IFMT == S_IFDIR;
                 if ordinal == schema::FILES_UNLINK_FILE && is_dir {
                     return Err(code::IS_DIRECTORY);
@@ -762,6 +764,8 @@ impl Objects {
                 if ordinal == schema::FILES_REMOVE_DIRECTORY && !is_dir {
                     return Err(code::NOT_DIRECTORY);
                 }
+                let mut remove = 6u32.to_le_bytes().to_vec();
+                remove.extend_from_slice(&u32::from(mode & S_IFMT == S_IFDIR).to_le_bytes());
                 remove.extend_from_slice(path.as_bytes());
                 done(mount_op(&remove, readonly, mapped)?)
             }

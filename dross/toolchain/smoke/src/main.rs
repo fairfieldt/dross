@@ -151,15 +151,42 @@ fn files() {
         use std::io::ErrorKind;
         use std::os::dross::fs::symlink;
         symlink("../escape", "made/link").unwrap();
-        assert_eq!(fs::read_link("made/link").unwrap(), std::path::Path::new("../escape"));
-        assert_eq!(fs::read("made/link").unwrap_err().kind(), ErrorKind::PermissionDenied);
-        assert_eq!(symlink("missing", "made/link").unwrap_err().kind(), ErrorKind::AlreadyExists);
-        assert_eq!(symlink("missing", "../new").unwrap_err().kind(), ErrorKind::PermissionDenied);
-        assert_eq!(symlink("missing", "escape/new").unwrap_err().kind(), ErrorKind::PermissionDenied);
-        assert_eq!(fs::remove_dir("made/link").unwrap_err().kind(), ErrorKind::NotADirectory);
-        assert_eq!(fs::remove_dir("made/first").unwrap_err().kind(), ErrorKind::NotADirectory);
-        assert_eq!(fs::remove_file("made").unwrap_err().kind(), ErrorKind::IsADirectory);
-        assert_eq!(fs::remove_file("escape/new").unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            fs::read_link("made/link").unwrap(),
+            std::path::Path::new("../escape")
+        );
+        assert_eq!(
+            fs::read("made/link").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            symlink("missing", "made/link").unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            symlink("missing", "../new").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            symlink("missing", "escape/new").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            fs::remove_dir("made/link").unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            fs::remove_dir("made/first").unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            fs::remove_file("made").unwrap_err().kind(),
+            ErrorKind::IsADirectory
+        );
+        assert_eq!(
+            fs::remove_file("escape/new").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
         fs::remove_file("made/link").unwrap();
         assert!(fs::symlink_metadata("made/link").is_err());
         assert!(fs::symlink_metadata("escape").unwrap().is_symlink());

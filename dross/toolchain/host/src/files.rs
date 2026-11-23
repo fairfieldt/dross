@@ -397,7 +397,9 @@ unsafe extern "C" fn dross_host_path_op(
     let result = (|| {
         let path = unsafe { text(path, len)? };
         if op == 8 {
-            if picked(path).is_some() { return Err(3); }
+            if picked(path).is_some() {
+                return Err(3);
+            }
             let target = unsafe { slice::from_raw_parts(to, to_len) };
             return root(|dir| dir.symlink(path, target, deadline()));
         }
