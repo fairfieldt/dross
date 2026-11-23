@@ -1,0 +1,26 @@
+[package]
+name = "oscar-ladybird-shell"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+oscar-browser-shell = { path = "../../browser/shell" }
+oscar-desktop = { path = "../../core" }
+oscar-text = { path = "../../text" }
+oscar-intl = { path = "../../intl" }
+
+[target.'cfg(target_os = "dross")'.dependencies]
+dross-rt = { path = "../../../user/rt", default-features = false }
+oscar-desktop-native = { path = "../../native" }
+
+[profile.release]
+panic = "abort"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }
