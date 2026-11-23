@@ -30,15 +30,18 @@ CASES = {
         '@module/unix-authority-probe=probe @module/unix-authority-test=actor @resource/system=system\nreboot\n',
         ['unix authority: independent mounts, networks and denied reset',
          'unix authority: peer death contained and launch survives admin close',
-         'unix authority: borrowed rights, provenance and stale peer checked', 'all checks passed'],
+         'unix authority: borrowed rights, provenance and stale peer checked',
+         'unix authority: explicit launch image rights, bootstrap and account checked', 'all checks passed'],
     ),
     'mixed': (
         'unix-instance-only\nmount test-mount /authority-a\nnetservice test-net\n'
         'native unix-authority-test %mode=providers @test-mount=files @test-net=net '
         '@module/unix-authority-probe=probe\n'
-        'check /probe 0 m\ncheck /probe 0 import\nreboot\n',
+        'native-check unix-authority-test 0 %mode=launcher-check @personality=unix-launch '
+        '@module/unix-authority-probe=probe\ncheck /probe 0 m\nreboot\n',
         ['unix authority: mixed graph without a default instance', '/probe m exited with Ok(0)',
-         'all checks passed', '/authority-a unmounted', '/probe import exited with Ok(0)'],
+         'all checks passed', '/authority-a unmounted',
+         'unix authority: native client launched through delegated endpoint'],
     ),
     'root': (
         'channel test-ready\nnetservice test-net\n'

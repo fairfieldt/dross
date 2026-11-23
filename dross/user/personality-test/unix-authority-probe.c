@@ -32,7 +32,8 @@ static void quit(int code) { call(EXIT_GROUP, code, 0, 0, 0, 0, 0); call(0x40000
 #define CHECK(x) do { if (!(x)) quit(__LINE__); } while (0)
 
 enum {
-    NATIVE_CLOSE=6, NATIVE_DUP=7, MEM_CREATE=8, NOTIFY_CREATE=17, NOTIFY_SIGNAL=18,
+    NATIVE_CLOSE=6, NATIVE_DUP=7, MEM_CREATE=8, CHANNEL_WRITE=14, CHANNEL_READ=15,
+    NOTIFY_CREATE=17, NOTIFY_SIGNAL=18,
     MEM_SIZE=28, LEGACY_HANDLE_FD=32, SUPERVISOR_BORROW=168, IMPORT_FD=1,
     NATIVE_READ=1, NATIVE_MAP=8, NATIVE_WAIT=128,
 };
@@ -92,6 +93,21 @@ static int contains(const char *bytes, long length, const char *text) {
 void entry(U *stack) {
     CHECK(stack[0] == 2);
     char **argv = (char **)(stack + 1);
+    if (argv[1][0] == 'f') {
+        U fd;
+        CHECK(native(SUPERVISOR_BORROW, IMPORT_FD, 1, &fd) == 0);
+        CHECK((call(FCNTL, fd, 3, 0, 0, 0, 0) & 3) == 0);
+        CHECK(call(CLOSE, fd, 0, 0, 0, 0, 0) == 0);
+        quit(0);
+    }
+    if (argv[1][0] == 'h') {
+        char message;
+        // Handle 1 is the bootstrap this launch installed.
+        CHECK(call(0x40000000 | CHANNEL_WRITE, 1, (U)"r", 1, 0, 0, 0) == 0);
+        CHECK(call(0x40000000 | CHANNEL_READ, 1, (U)&message, 1, 0, 0, (U)-1) == 0);
+        CHECK(message == 'q');
+        quit(0);
+    }
     if (argv[1][0] == 'c') {
         check_legacy_kernel_import();
         quit(0);
