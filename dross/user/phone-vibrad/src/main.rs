@@ -48,8 +48,9 @@ impl Motor {
 }
 
 fn register(services: Handle) -> Result<OwnedHandle, Error> {
-    // SAFETY: the bootstrap's handle, used only here.
-    let mut admin = directory::Client::new(unsafe { OwnedHandle::from_raw(services) });
+    // SAFETY: the bootstrap's handle, used only here. Init retains the admin
+    // channel across runs, so registration must continue its request sequence.
+    let mut admin = directory::Client::resumed(unsafe { OwnedHandle::from_raw(services) });
     let (ours, theirs) = Channel::pair().map_err(|_| Error::NoMemory)?;
     admin
         .register(SERVICE, schema::PROTOCOL_VIBRATION_CONTROL, directory::ENDPOINT_RIGHTS, theirs.into_untyped(),
