@@ -8,11 +8,13 @@ must and must not have (failures default to panics, kernel faults and checks FAI
 desktop_graph's lines, rv64/build-graph.py) sets `graph`, whose build line is init's `DROSS_SOURCE_SHA=SOURCE`, and
 `live`: it doesn't halt, so the run ends at `expect` and the warm reset after it stops the system. `build-line` names
 another image's build line before the source (`rv-nvme: build ` for rv64/build.sh rv-nvme's images)."""
+import errno
 import fcntl
 import importlib.util
 import json
 import os
 import plistlib
+import select
 import shlex
 import subprocess
 from pathlib import Path
@@ -41,21 +43,28 @@ def load_runner():
 class RestoringConsole(netboot.Console):
     def __init__(self, port, log):
         self.log = log
-        self.fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        self.fd = None
+        self.open_port(port)
+
+    def open_port(self, port):
+        fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         try:
-            fcntl.ioctl(self.fd, termios.TIOCEXCL)
-            self.previous = termios.tcgetattr(self.fd)
-            attrs = termios.tcgetattr(self.fd)
+            fcntl.ioctl(fd, termios.TIOCEXCL)
+            self.previous = termios.tcgetattr(fd)
+            attrs = termios.tcgetattr(fd)
             attrs[0] = attrs[1] = attrs[3] = 0
             attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
             attrs[4] = attrs[5] = termios.B115200
             attrs[6][termios.VMIN] = attrs[6][termios.VTIME] = 0
-            termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
         except BaseException:
-            os.close(self.fd); raise
+            os.close(fd); raise
+        self.fd = fd
         self.pending = b''; self.sent = 0; self.carry = b''
 
     def close(self):
+        if self.fd is None:
+            return
         try:
             termios.tcsetattr(self.fd, termios.TCSANOW, self.previous)
             if termios.tcgetattr(self.fd) != self.previous: raise RuntimeError('UART settings not restored')
@@ -100,8 +109,56 @@ class Backend:
     def __init__(self, out, manifest):
         self.out = out
         self.manifest = manifest
+        self.port = self.discover_uart()
+
+    @staticmethod
+    def discover_uart():
         registry = subprocess.check_output(['ioreg', '-a', '-r', '-l', '-c', 'IOUSBHostDevice', '-w0'], timeout=10)
-        self.port = board_uart(plistlib.loads(registry))
+        return board_uart(plistlib.loads(registry))
+
+    def attended_start(self, console):
+        baseline = json.loads((self.out/'baseline.json').read_text())
+        if not all(baseline.get(k) for k in ('warm_reset', 'board_identity_verified', 'stock_uboot_prompt')):
+            raise RuntimeError('attended cold start requires verified idle stock firmware')
+        termios.tcflush(console.fd, termios.TCIFLUSH)
+        with (self.out/'cold-uart-armed.json').open('x') as receipt:
+            json.dump({'ticket': os.environ['GPUQ_TICKET'], 'uart': self.port,
+                       'armed_unix': time.time()}, receipt)
+        print('Waiting for an attended AC cycle and the fresh SPL banner.', flush=True)
+        deadline = time.monotonic() + 600
+        prefix = b'U-Boot SPL '
+        carry = b''
+        while time.monotonic() < deadline:
+            if console.fd is None:
+                try:
+                    self.port = self.discover_uart()
+                    console.open_port(self.port)
+                except (FileNotFoundError, RuntimeError):
+                    time.sleep(.1)
+                    continue
+            if not select.select([console.fd], [], [], .2)[0]:
+                continue
+            try:
+                data = os.read(console.fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError as error:
+                if error.errno not in (errno.ENXIO, errno.EIO, errno.ENODEV):
+                    raise
+                data = b''
+            if not data:
+                os.close(console.fd)
+                console.fd = None
+                carry = b''
+                continue
+            carry += data
+            start = carry.find(prefix)
+            if start >= 0:
+                console.carry = carry[start:]
+                return
+            carry = carry[-len(prefix):]
+        raise TimeoutError('no fresh SPL banner during attended cold start')
+
     def run(self, session=None):
         runner = load_runner()
         runner.netboot.Console = RestoringConsole
@@ -137,7 +194,10 @@ class Backend:
                     return result
                 runner.netboot.fetch = verified_fetch
                 runner.netboot.ImageServer = BoundedImageServer
-            runner.main()
+            if options.get('attended-cold'):
+                runner.main(attended_start=self.attended_start)
+            else:
+                runner.main()
         finally:
             if session is not None:
                 runner.netboot.fetch = old_fetch

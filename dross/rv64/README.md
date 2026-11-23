@@ -128,6 +128,15 @@ Reserve `five` through gpuq on controller `ms.tdf.sh`, then retain the existing
 [hardware coordination](../stability/HARDWARE.md#controller-reservations-five-and-deck).
 CPU-only QEMU on Voyage needs no GPU lease.
 
+For an attended AC-start check, add `"attended-cold": true` to the prepared
+`five-boot` manifest options. The controller stops at verified stock U-Boot,
+opens channel B, and writes `cold-uart-armed.json` under the run directory.
+Keep the gpuq and board locks through final restoration. After the UART and
+the external HDMI capture are armed, cycle the Five outlet, restore AC, and
+press the front-panel power button. The runner waits up to ten minutes for
+a fresh SPL banner, checks the A00 board serial, then verifies and boots the
+RAM image. Retain the separate AC and HDMI records for each cold start.
+
 From `dross/`, use a new result directory for every invocation:
 
 ```sh

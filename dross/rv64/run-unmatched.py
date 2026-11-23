@@ -228,7 +228,7 @@ def typed_session(console, lines):
     return console.until(b"rv64: shutdown unavailable; halted (success)", 60)
 
 
-def main():
+def main(attended_start=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
     parser.add_argument("--port", required=True, help="UART channel B, e.g. /dev/cu.usbserial-201201")
@@ -279,11 +279,17 @@ def main():
             def jtag(script, timeout=120, resume_on_failure=False):
                 run_jtag(config, debug, script, timeout, resume_on_failure)
 
-            print("Resetting through JTAG; waiting for U-Boot.", flush=True)
             reset_at = time.monotonic()
-            jtag("init; reset run; shutdown")
-            console.start_of_boot(30)
-            console.until(b"Hit any key to stop autoboot", 30)
+            if attended_start is None:
+                print("Resetting through JTAG; waiting for U-Boot.", flush=True)
+                jtag("init; reset run; shutdown")
+                console.start_of_boot(30)
+            else:
+                attended_start(console)
+            banner = console.until(b"Hit any key to stop autoboot", 30)
+            if attended_start is not None and not all(identity in banner for identity in
+                    (b"U-Boot SPL ", b"SiFive HiFive Unmatched A00", b"SF105SZ211900033")):
+                raise RuntimeError("unexpected board on attended cold start")
             console.write(b"\r"); console.until(b"=> ", 5)
             if args.jtag_upload:
                 jtag_upload(console, jtag, config, debug, snapshot, payload, initrd_snapshot, bundle)
