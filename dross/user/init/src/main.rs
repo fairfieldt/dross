@@ -4,6 +4,7 @@
 
 extern crate alloc;
 mod control;
+mod files;
 mod graphics;
 mod vfct;
 mod platform;
@@ -231,6 +232,19 @@ fn main(boot: Handle) -> i32 {
     // init_conf_check.py reads the same list.
     for w in all.iter().filter(|w| w[0] == "broker") {
         ok &= start_broker(&mut b, &mut channels, &w[1..]);
+    }
+    // The client connects only when opening a file. Before the provider is
+    // available, services launch from their boot modules.
+    for w in all.iter().filter(|w| w[0] == "files-directory") {
+        let added = match w.as_slice() {
+            [_, channel, name, prefixes @ ..] => channels.iter_mut().find(|(n, _)| n == channel)
+                .and_then(|(_, ends)| ends.pop()).is_some_and(|end| files::add(end, name, prefixes)),
+            _ => false,
+        };
+        if !added {
+            println!("init.conf: invalid files-directory: {}", w.join(" "));
+            ok = false;
+        }
     }
 
     // pcid gets the ECAM, physical memory for BARs, interrupts and the IOMMU; each driver a channel to it.
@@ -485,7 +499,7 @@ fn main(boot: Handle) -> i32 {
             // `include PATH`: more lines from a file on the root, run here. They can be `channel`, `start`, `native`,
             // `sleep` and `wait`, and what they start has no PCI, as pcid has its connections by then.
             "include" if words.len() == 2 => ok &= include(&mut b, &mut channels, words[1]),
-            "channel" | "netservice" | "mount" | "physical" | "ioport" | "gsi" | "root" | "broker" => {}
+            "channel" | "netservice" | "mount" | "physical" | "ioport" | "gsi" | "root" | "broker" | "files-directory" => {}
             "start" | "native" | "service" => li += 1,
             "check" | "native-check" => {
                 let end = ends[li].take();

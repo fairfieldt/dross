@@ -501,14 +501,16 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
     state = next((group['tailscale-state'] for group in reversed(selected) if 'tailscale-state' in group), TAILSCALE_STATE)
     tailscale = tailscale and (bool(writable) or state != TAILSCALE_STATE)
     key_kind, key_path = ssh_hostkey(name)
-    conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel fsready', 'channel netready',
+    conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel init-programs', 'channel fsready', 'channel netready',
             'channel netadmin', *(['channel tray', 'channel trayview'] if tray else []), 'channel settings', 'channel settingsadmin',
             'channel settingsview', 'channel resourcesadmin', *lines(selected, 'channels', values),
             'mount root /disk', 'netservice netservice',
             joined('broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop', f'%rules/desktop={rules}',
+                   '@init-programs=view/init-programs %rules/init-programs=programs:files',
                    f'@trayview=view/tray %rules/tray={tray_rules}' if tray else '', '@settingsadmin=admin/settings',
                    f'@settingsview=view/settingsd %rules/settingsd={settingsd_rules}', '@resourcesadmin=admin/resources',
                    words(selected, 'broker', values)),
+            f'files-directory init-programs programs {programs} /disk{programs}',
             *lines(selected, 'drivers', values),
             # The disk's blocks: a block device's channel (`disk`), or a service a platform's storage owner registers.
             # A service: `initctl restart fsd` or a shipped build stops it (it unmounts clean and hands its open files

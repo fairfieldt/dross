@@ -378,90 +378,64 @@ const MACHINE: u16 = 0xf3;
 /// What tells one shipped build from another: the file's exact length and its SHA-256.
 type Build = (u64, [u8; 32]);
 
-/// A shipped file: its memory, length and SHA-256, and whether it is a 64-bit little-endian ELF executable for
-/// this machine. None: no such file.
-fn identity(system: Option<Handle>, path: &str) -> Option<(Handle, u64, [u8; 32], bool)> {
-    use sha2::Digest;
-    let (memory, length) = sys::unix_image_len(system?, path).ok()?;
-    let pages = sys::mem_size(memory).unwrap_or(0);
-    // The memory is whole pages; without the file's length from the Unix server, the pages are what is compared.
-    let size = length.unwrap_or(pages).min(pages);
-    let sum = sys::vm_map(memory, 0, pages.max(4096), 0, dross_abi::vm::READ).map(|at| {
-        // SAFETY: mapped just now for `pages` bytes, at least `size`.
-        let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) };
-        let sum: [u8; 32] = sha2::Sha256::digest(bytes).into();
-        let valid = bytes.len() >= 20 && bytes[..6] == *b"\x7fELF\x02\x01"
-            && u16::from_le_bytes([bytes[16], bytes[17]]) == 2 && u16::from_le_bytes([bytes[18], bytes[19]]) == MACHINE;
-        let _ = sys::vm_unmap(at, pages.max(4096));
-        (sum, valid)
-    });
-    match sum {
-        Ok((sum, valid)) if size != 0 => Some((memory, size, sum, valid)),
-        _ => {
-            let _ = sys::close(memory);
-            None
-        }
-    }
-}
-
-/// What a shipped file was built from: `PATH.source`, the commit and its time, as tools/ship.py writes it.
-fn source_record(system: Option<Handle>, path: &str) -> Option<(String, u64)> {
-    let (memory, length) = sys::unix_image_len(system?, &format!("{path}.source")).ok()?;
-    let pages = sys::mem_size(memory).unwrap_or(0).max(4096);
-    let record = sys::vm_map(memory, 0, pages, 0, dross_abi::vm::READ).ok().and_then(|at| {
-        // SAFETY: mapped just now for `pages` bytes; at most the file's length, and no more than 256, is read.
-        let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, length.unwrap_or(0).min(pages).min(256) as usize) };
-        let record = core::str::from_utf8(bytes).ok().and_then(|text| {
-            let (sha, time) = text.trim().split_once(' ')?;
-            Some((String::from(sha), time.parse().ok()?))
-        });
-        let _ = sys::vm_unmap(at, pages);
-        record
-    });
-    let _ = sys::close(memory);
-    record
-}
-
 impl Service {
-    /// Why the shipped file at `path` is older than the image, if it is: then the built-in runs instead.
-    fn older_than_image(&self, path: &str) -> Option<String> {
-        let image = self.image_time?;
-        self.built_in?;
-        match source_record(self.system, path) {
-            None => Some(String::from("no record of what it was built from")),
-            Some((sha, time)) if time < image => Some(format!("from {sha}, shipped before this image was built")),
-            Some(_) => None,
+    /// Select one image and its build record through the same directory connection.
+    fn shipped_image(&mut self) -> Option<(crate::files::Image, Build)> {
+        use sha2::Digest;
+        let path = self.shipped.as_deref()?;
+        let mut source = if self.unix.is_some() {
+            crate::files::Source::Legacy(self.system, path)
+        } else {
+            crate::files::Source::open(self.system, path)?
+        };
+        let image = source.image()?;
+        let size = image.len().filter(|&size| size != 0)?;
+        let (sum, valid) = image.with_bytes(size, |bytes| {
+            let sum: [u8; 32] = sha2::Sha256::digest(bytes).into();
+            let valid = bytes.len() >= 20 && bytes[..6] == *b"\x7fELF\x02\x01"
+                && u16::from_le_bytes([bytes[16], bytes[17]]) == 2
+                && u16::from_le_bytes([bytes[18], bytes[19]]) == MACHINE;
+            (sum, valid)
+        })?;
+        let build = (size, sum);
+        if self.failed == Some(build) {
+            return None;
         }
+        if !valid {
+            println!("service {}: the shipped file is not a program for this machine; running the built-in", self.name);
+            self.failed = Some(build);
+            return None;
+        }
+        if let Some(image_time) = self.image_time.filter(|_| self.built_in.is_some()) {
+            let reason = match source.source_record() {
+                None => Some(String::from("no record of what it was built from")),
+                Some((sha, time)) if time < image_time => Some(format!("from {sha}, shipped before this image was built")),
+                Some(_) => None,
+            };
+            if let Some(why) = reason {
+                if self.retired != Some(build) {
+                    println!("service {}: the shipped {path} ({why}) is retired; running the image's", self.name);
+                    self.retired = Some(build);
+                }
+                return None;
+            }
+        }
+        Some((image, build))
     }
 
     /// Starts the program once: the shipped file if there is one, else the built-in. Returns the process,
     /// init's end of its stop channel and the identity of the shipped file it runs.
     fn launch(&mut self, start: u64, handoff: Option<Handoff>) -> Option<(Handle, Handle, Option<Build>)> {
-        // A shipped build that is not this machine's program, or that failed at its start, is passed over until
-        // another is shipped: the built-in runs instead.
-        let shipped = self.shipped.clone().and_then(|path| identity(self.system, &path).map(|found| (path, found)))
-            .and_then(|(path, (memory, size, sum, valid))| {
-            if valid && self.failed != Some((size, sum)) {
-                let Some(why) = self.older_than_image(&path) else { return Some((memory, size, sum)) };
-                if self.retired != Some((size, sum)) {
-                    println!("service {}: the shipped {path} ({why}) is retired; running the image's", self.name);
-                    self.retired = Some((size, sum));
-                }
-                let _ = sys::close(memory);
-                return None;
-            }
-            let _ = sys::close(memory);
-            if !valid && self.failed != Some((size, sum)) {
-                println!("service {}: the shipped file is not a program for this machine; running the built-in", self.name);
-            }
-            self.failed = Some((size, sum));
-            None
-        });
-        let Some(image) = shipped.map(|(memory, ..)| memory).or(self.built_in) else {
+        let shipped = self.shipped_image();
+        let image = shipped.as_ref().map(|(image, _)| image.memory.as_handle().as_raw()).or(self.built_in);
+        let Some(image) = image else {
             if let Some(handoff) = handoff { handoff.discard(); }
             return None;
         };
-        let (ours, theirs) = sys::channel_create().ok()?;
+        let Ok((ours, theirs)) = sys::channel_create() else {
+            if let Some(handoff) = handoff { handoff.discard(); }
+            return None;
+        };
         let mut boot = Builder::default().handle("service/stop", theirs);
         let mut given = alloc::vec![theirs];
         if let Some(channel) = handoff.and_then(Handoff::channel) {
@@ -505,14 +479,14 @@ impl Service {
                 None => sys::spawn(image, &self.name, Some(channel), self.cpu),
             }.inspect_err(|_| { let _ = sys::close(channel); })
         });
-        if let Some((memory, ..)) = shipped { let _ = sys::close(memory); }
+        let build = shipped.map(|(_, build)| build);
         match process {
-            Ok(process) => Some((process, ours, shipped.map(|(_, size, sum)| (size, sum)))),
+            Ok(process) => Some((process, ours, build)),
             Err(error) => {
                 println!("service {}: {error:?}", self.name);
-                if let Some((_, size, sum)) = shipped {
+                if build.is_some() {
                     println!("service {}: the shipped build did not start; the next start runs the built-in", self.name);
-                    self.failed = Some((size, sum));
+                    self.failed = build;
                 }
                 for handle in given { let _ = sys::close(handle); }
                 let _ = sys::close(ours);
