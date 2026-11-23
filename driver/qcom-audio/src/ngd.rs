@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 
 use crate::{
     Error, Result,
-    slimbus::{Ack, Message, ACK_SUCCESS},
+    slimbus::{self, Ack, Message, ACK_SUCCESS},
 };
 
 /// The NGD's registers, relative to its base (`slim-msm-ngd.c:44-55`).
@@ -122,6 +122,16 @@ impl<B: Bank> Ngd<B> {
         base(self.controller, self.version)
     }
 
+    /// The register window underneath, for a caller that reports what it wrote (and the tests).
+    pub fn bank(&mut self) -> &mut B {
+        &mut self.bank
+    }
+
+    /// A value change: one register, one byte, through the interface device.
+    pub fn write_value(&mut self, message: &Message) -> Result<Ack> {
+        self.send(message)
+    }
+
     pub fn next_tid(&mut self) -> u8 {
         self.tid = self.tid.wrapping_add(1);
         self.tid
@@ -158,8 +168,10 @@ impl<B: Bank> Ngd<B> {
             word.copy_from_slice(&self.bank.read32(base + reg::RX_MSG + (i as u32) * 4).to_le_bytes());
         }
         let ack = Ack::parse(&frame).ok_or(Error::Malformed)?;
-        if ack.tid != message.tid {
-            // Another transaction's answer is not this one's.
+        // A manager message carries its transaction id in its own payload, so the answer must echo
+        // it. A value write does not: the controller assigns that id, so its answer is matched by
+        // class, code and status only.
+        if message.mc != slimbus::MC_CHANGE_VALUE && ack.tid != message.tid {
             return Err(Error::Timeout);
         }
         if ack.status & ACK_SUCCESS == 0 {

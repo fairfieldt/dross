@@ -72,3 +72,7 @@ pub mod slimbus;
 /// `NGD_TX_MSG`, answer from `NGD_RX_MSG`.
 #[cfg(feature = "headset-capture")]
 pub mod ngd;
+
+/// The SCO TX channel over that transport: every step a message, nothing a seam.
+#[cfg(feature = "headset-capture")]
+pub mod channel;
