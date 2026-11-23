@@ -24,7 +24,19 @@ fn main(boot: Handle) -> i32 {
     let mut started = false;
     let mut next_sample = 0;
     let mut last_state = None;
+    let cellular = b.handle("cellular-status");
+    let mut radio_samples = 0;
     while sys::clock() < until {
+        if let Some(channel) = cellular {
+            let mut report = [0u8; 14];
+            while sys::channel_read(channel, &mut report, &mut [], 0) == Ok((14, 0)) {
+                if &report[..4] != b"NAS1" { continue; }
+                let strength = report[13] as i8;
+                let dbm = (strength < 0).then_some(strength);
+                println!("location-check: cellular registration {}, RSSI dBm {dbm:?}", report[12]);
+                radio_samples += 1;
+            }
+        }
         match client.status(Deadline::from_now(Duration::from_secs(3))) {
             Ok(status) => {
                 answered += 1;
@@ -48,6 +60,7 @@ fn main(boot: Handle) -> i32 {
         }
         dross_rt::thread::sleep(Duration::from_millis(100));
     }
+    if cellular.is_some() { println!("location-check: cellular samples {radio_samples}"); }
     println!("location-check: {answered} answered, {failed} failed");
     match client.stop(Deadline::from_now(Duration::from_secs(3))) {
         Ok(status) => {
