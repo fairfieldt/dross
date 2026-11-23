@@ -43,6 +43,7 @@ enchilada-hold-reset = []
 # OnePlus 6 LPASS nameservice census only; no NGD/QMI power or codec operation.
 enchilada-slim-census = ["qcom-audio/lpass-ns"]
 enchilada-slim-power = ["enchilada-slim-census"]
+enchilada-wcn-census = ["enchilada-slim-census"]
 enchilada-ngd-enumerate = ["enchilada-slim-power"]
 enchilada-codec-census = ["enchilada-ngd-enumerate", "enchilada-hold-reset"]
 enchilada-codec-offcheck = ["enchilada-codec-census", "qcom-audio/capture-wire"]

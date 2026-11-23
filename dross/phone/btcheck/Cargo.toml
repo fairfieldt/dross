@@ -6,6 +6,9 @@ license = "GPL-2.0-only"
 
 [workspace]
 
+[features]
+ensured-wcn-census=[]
+
 [dependencies]
 dross-rt = { path = "../../user/rt" }
 qca-bt = { path = "../../../driver/qca-bt" }

@@ -50,7 +50,11 @@ def main():
     p.add_argument('--enchilada-bottom-meter',action='store_true', help='real A6003 bottom mic only, 12 x 20ms PCM reduced and erased, exclusive capture indicator and independent hardware reset, no recording or input endpoint')
     p.add_argument('--enchilada-wake-peer', action='store_true', help='finite private 48 kHz decoder handoff with no public PCM endpoint')
     p.add_argument('--wake-browser',type=Path,help='physical A6003 wake desktop: pinned ARM64 Servo input, RAM only')
+    p.add_argument('--wcn-census',type=Path,metavar='PINNED_BT_FILES',help='no audio or discovery: HCI ready, then private SLIMbus instance 1 power census')
     a = p.parse_args()
+    wcn=a.wcn_census.resolve() if a.wcn_census else None
+    if wcn and (not a.enchilada_slim_census or any(value for name,value in vars(a).items() if name.startswith('enchilada_') and name!='enchilada_slim_census')):
+        p.error('--wcn-census requires the pinned ADSP census alone, never a WCD or capture feature')
     if a.wake_browser and not a.enchilada_wake_peer:p.error('--wake-browser needs the fixed wake peer profile')
     if a.enchilada_wake_peer and not a.enchilada_bottom_meter:p.error('wake peer requires the guarded meter path')
     if a.enchilada_bottom_meter and not a.enchilada_graph_check:p.error('bottom-meter requires all qualified capture prerequisites')
@@ -90,7 +94,7 @@ def main():
                   'codec_clockcheck','codec_offcheck','codec_census','ngd_enumerate','slim_power',
                   'slim_census','hold_reset','reset_snapshot')
         stage = next(name for name in stages if getattr(a, 'enchilada_' + name))
-        features = ['--features', 'enchilada-wake-browser' if a.wake_browser else 'enchilada-' + stage.replace('_', '-')]
+        features = ['--features', 'enchilada-wcn-census' if wcn else 'enchilada-wake-browser' if a.wake_browser else 'enchilada-' + stage.replace('_', '-')]
     if a.usb_session_ms is not None and (not a.probe_watchdog or not 0 < a.usb_session_ms <= 600_000):
         p.error('--usb-session-ms needs --probe-watchdog and 1..600000 ms')
     if a.normal_use and (a.probe_watchdog or a.usb_session_ms is not None):
@@ -127,6 +131,9 @@ def main():
         config=b''.join(combined if x==ufs else x for x in lines if not x.startswith(b'require censusopen ') and x!=start)
     if a.enchilada_wake_peer:
         config = b'channel canvasready\nnative phone-console-domain @display=canvas @canvasready=canvas-ready\nrequire canvasready 2000 7265616479\nchannel wakepeer\nstart oscar-wake-peer @wakepeer=bottom-source\n' + config.replace(b'native phone-adsp-startcheck ',b'native phone-adsp-startcheck @wakepeer=wake-decoder ')
+    if wcn:
+        # Start only after the existing DTR handshake. Stage 6 is receive-only HCI startup, fixed NGD census, then controller off; no inquiry or audio.
+        config=config.replace(start,b'native phone-btcheck @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes=217676 %bt-nvm-bytes=4619 %btcheck-stage=6 @resource/qcom-adsp-power=adsp-power @resource/qcom-adsp-prepare=prepare @resource/qcom-adsp-start=start @module/adsp-mdt=mdt @module/adsp-loads=loads\n')
     modules = []
     wake_browser=a.wake_browser.resolve() if a.wake_browser else None
     names = {'init', 'init.conf', 'entropy.seed', 'boot-epoch'}
@@ -150,6 +157,8 @@ def main():
     chosen = tree.find('/chosen')
     if (a.probe_watchdog or a.normal_use) and chosen is None:
         p.error('adapted board tree has no /chosen node')
+    if wcn:
+        chosen.set('dross,enchilada-wcn-census',b'WCN-HCI-NGD3-1\0')
     if a.enchilada_slim_power:
         chosen.set('dross,enchilada-slim-power', b'NGD1-QMI-v1\0')
     if census:
@@ -193,10 +202,17 @@ def main():
         loads = out / 'adsp-loads.bin'
         if hashlib.sha256(loads.read_bytes()).hexdigest() != '7bdac3117d3731425c817fe983371e06934218b16e6e73da475af196caf0cb1c':
             p.error('not the A6003 LOAD segments')
-        run('cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '--manifest-path', 'phone/adspstartcheck/Cargo.toml', env=env)
-        checker = out / 'phone-adsp-startcheck.elf'
-        run(sys.executable, 'rv64/module.py', out / 'cargo/aarch64-unknown-none/release/phone-adsp-startcheck', checker)
-        modules.extend([f'adsp-mdt={mdt}', f'adsp-loads={loads}', f'phone-adsp-startcheck={checker}'])
+        program='phone-btcheck' if wcn else 'phone-adsp-startcheck'
+        manifest='phone/btcheck/Cargo.toml' if wcn else 'phone/adspstartcheck/Cargo.toml'
+        run('cargo','build','--locked','--release','--target','aarch64-unknown-none','--manifest-path',manifest,*(['--features','ensured-wcn-census'] if wcn else []),env=env)
+        checker=out/(program+'.elf');run(sys.executable,'rv64/module.py',out/'cargo/aarch64-unknown-none/release'/program,checker)
+        modules.extend([f'adsp-mdt={mdt}',f'adsp-loads={loads}',f'{program}={checker}'])
+        if wcn:
+            from shell_image import BT_FIRMWARE
+            for name,(rel,size,digest) in BT_FIRMWARE.items():
+                path=wcn/Path(rel).name
+                if path.stat().st_size!=size or hashlib.sha256(path.read_bytes()).hexdigest()!=digest:p.error('incorrect BT firmware: '+name)
+                modules.append(f'{name}={path}')
     if a.enchilada_wake_peer:
         # Rebuild the decoder from the current tree; never ship fixture utterances or a shell.
         import tarfile

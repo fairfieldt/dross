@@ -1311,6 +1311,8 @@ pub(super) fn adsp_speaker_hold(process: &Arc<Process>) -> Result<(), Error> {
 /// with every power transaction. No RPMh traffic; the only writes are
 /// qcom_bt_uart's fixed pin, SE6 RCG and engine 6 words. A refused step does
 /// not quarantine: no vote changed.
+#[cfg(feature="enchilada-wcn-census")]
+pub(super) fn wcn_owner(process:&Arc<Process>)->Result<LeaseArc,Error>{require(process,BT)}
 pub(super) fn bt_operation<T>(
     process: &Arc<Process>,
     lease: &LeaseArc,

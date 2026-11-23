@@ -45,6 +45,16 @@ pub(super) fn register(tree:&fdt::Fdt<'_>)->Result<(),Error>{
     if !tree.find_node("/chosen").is_some_and(|c|c.property("dross,enchilada-slim-census").is_some_and(|v|v.value==b"A6003-LPASS-NS1\0") && c.property("dross,native-probe-watchdog").is_some_and(|v|v.value.is_empty()) && c.property("dross,deadline-guard").is_none() && c.property("dross,usb-session-ms").is_none()){return Err(Error::AccessDenied)}
     #[cfg(feature="enchilada-slim-power")]
     if !tree.find_node("/chosen").is_some_and(|c|c.property("dross,enchilada-slim-power").is_some_and(|v|v.value==b"NGD1-QMI-v1\0")) || !tree.find_node("/soc/slim@171c0000").is_some_and(|n|n.compatible().is_some_and(|v|v.all().any(|s|s=="qcom,slim-ngd")) && n.property("cell-index").is_some_and(|p|p.value==1u32.to_be_bytes()) && n.property("reg").is_some_and(|p|p.value.starts_with(&[0x17,0x1c,0,0,0,2,0xc0,0]))){return Err(Error::AccessDenied)}
+    #[cfg(feature="enchilada-wcn-census")]
+    {
+        if cfg!(feature="enchilada-slim-power") {return Err(Error::NotSupported)}
+        let n=tree.find_node("/soc/slim@17240000").ok_or(Error::NotSupported)?;
+        let w=tree.find_node("/soc/slim@17240000/wcn3990").ok_or(Error::NotSupported)?;
+        if !tree.find_node("/chosen").is_some_and(|n|n.property("dross,enchilada-wcn-census").is_some_and(|p|p.value==b"WCN-HCI-NGD3-1\0")) ||
+          !n.compatible().is_some_and(|v|v.all().any(|c|c=="qcom,slim-ngd")) || !n.property("reg").is_some_and(|p|p.value==[0x17,0x24,0,0,0,2,0xc0,0,0x17,0x20,0x40,0,0,2,0,0]) ||
+          !n.property("cell-index").is_some_and(|p|p.value==3u32.to_be_bytes()) || !w.compatible().is_some_and(|v|v.all().any(|c|c=="qcom,btfmslim_slave")) ||
+          !w.property("elemental-addr").is_some_and(|p|p.value==[0,1,0x20,2,0x17,2]) || !w.property("qcom,btfm-slim-ifd-elemental-addr").is_some_and(|p|p.value==[0,0,0x20,2,0x17,2]) {return Err(Error::NotSupported)}
+    }
     let mapping=crate::paging::adsp::admit(tree)?;
     let irqs=qcom_adsp_irqs::admit(tree)?;
     let mut registry=PLATFORM.lock();
@@ -54,6 +64,8 @@ pub(super) fn register(tree:&fdt::Fdt<'_>)->Result<(),Error>{
 /// Early fixed descriptor reservation; no mapping or writes. Blocks future raw
 /// Physical aliases before a userspace Start owner can exist.
 pub(crate) fn kernel_mmio_owned(base:u64,bytes:u64)->bool{
+    #[cfg(feature="enchilada-wcn-census")]
+    if bytes!=0 && base<0x17242000 && base.saturating_add(bytes)>0x17240000{return true}
     #[cfg(feature="enchilada-indicator-check")]
     if bytes!=0 && base<0x9d400000+1080*2280*4 && base.saturating_add(bytes)>0x9d400000{return true}
     #[cfg(feature="enchilada-hold-reset")]
@@ -240,6 +252,7 @@ impl RunningSession{
     /// Every failure quarantines the session; the ADSP stays as it is.
     pub(crate) fn core_state(&self,process:&Arc<Process>,#[cfg(feature="enchilada-wake-peer")] peer:Arc<crate::ipc::ChannelEnd>)->Result<u32,Error>{
         if !Arc::ptr_eq(process,&self.process){return Err(Error::AccessDenied)}
+        #[cfg(feature="enchilada-wcn-census")]let bt=super::qcom_power::wcn_owner(process)?;
         let mut inner=self.transaction()?;
         if inner.phase!=Phase::Published{return Err(Error::Busy)}
         #[cfg(feature="enchilada-wake-peer")]
@@ -310,7 +323,29 @@ impl RunningSession{
                 #[cfg(feature="enchilada-slim-census")]
                 if let Some(state)=probe.observed().state {
                     if let Some((node,port))=probe.nameservice().2 {
-                        #[cfg(not(feature="enchilada-slim-power"))] {
+                        #[cfg(feature="enchilada-wcn-census")]{
+                            use qcom_audio::lpass_ns::Vote;
+                            let verify=||{custody.verify_mapping_window()?;irqs.watchdog_quiet()?;super::qcom_power::bt_operation(process,&bt,|_|Ok(()))};
+                            verify()?;
+                            match probe.wcn_vote(now/1000).map_err(audio_error)?{
+                                Vote::Idle|Vote::Selected=>probe.advance_wcn_vote(now/1000).map_err(audio_error)?,
+                                Vote::Active=>{
+                                    // Exactly the fixed, tree-admitted V2 controller and odd bank.
+                                    // First step only reads the three public NGD control words. No
+                                    // digital port, HCI data, SCO, pairing, AFE, or codec operations.
+                                    let control=crate::mem::map_mmio(0x17240000,4096);
+                                    let bank=crate::mem::map_mmio(0x17241000,4096);
+                                    verify()?;let version=dross_abi::io::read32(control)>>16;
+                                    if version!=0x201{return Err(Error::NotSupported)}
+                                    verify()?;let cfg=dross_abi::io::read32(bank);verify()?;let status=dross_abi::io::read32(bank+4);
+                                    crate::println!("qcom-wcn: instance 1 active version={version:#x} cfg={cfg:#x} status={status:#x}; no audio");
+                                    probe.advance_wcn_vote(crate::time::now_ns()/1000).map_err(audio_error)?;
+                                }
+                                Vote::Released=>{crate::println!("qcom-wcn: PASS private instance 1 SELECT/ACTIVE/INACTIVE; built-in untouched");return Ok((state,window,probe))}
+                                _=>{}
+                            }
+                        }
+                        #[cfg(not(any(feature="enchilada-slim-power",feature="enchilada-wcn-census")))] {
                             crate::println!("qcom-slim-census: PASS service=0x301 version=1 instance=0 node={node} port={port} APR state={state:#x}; no QMI power");return Ok((state,window,probe))
                         }
                         #[cfg(feature="enchilada-slim-power")] {
