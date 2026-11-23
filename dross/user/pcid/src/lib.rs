@@ -17,3 +17,6 @@ pub mod enumeration;
 pub mod function;
 pub mod port;
 pub mod power;
+
+#[cfg(target_os = "none")]
+pub mod restart;
