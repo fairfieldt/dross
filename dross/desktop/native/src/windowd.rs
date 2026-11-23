@@ -443,6 +443,10 @@ pub const LAUNCHER_HOT_KEY: &[u8] = b"HOTK";
 pub const LAUNCHER_CONNECT: &[u8] = b"CONN";
 /// The same, for a client whose windows open centered.
 pub const LAUNCHER_CONNECT_CENTERED: &[u8] = b"CENT";
+/// The same, for the system's own windows: centered, above everything and modal to it all (the power dialog).
+pub const LAUNCHER_CONNECT_SYSTEM: &[u8] = b"SYSC";
+/// What a launcher hears when the power key asks for the power dialog (a press on a computer, a hold on a phone).
+pub const LAUNCHER_POWER_KEY: &[u8] = b"PWRK";
 pub const LAUNCHER_CONNECT_APP: &[u8] = b"APPC";
 pub const LAUNCHER_ACTIVATE: &[u8] = b"ACTV";
 /// What a launcher sends for Home to show: a line for each program it offers, `COMMAND<tab>NAME`.
@@ -1240,6 +1244,11 @@ fn run_common(
             });
         }
     }
+    // What the power key does: `%power-key=lock` for a phone, whose short press locks the screen and whose hold asks
+    // for the power dialog; otherwise a press asks for it.
+    if b.value("power-key") == Some("lock") {
+        server.set_power_key(oscar_desktop::server::PowerKey::Lock);
+    }
     // A launcher, if the session has one: it hears the hot key and hands over new connections.
     let launcher = b.handle("launcher");
     if let Some(channel) = launcher {
@@ -1324,6 +1333,7 @@ fn run_common(
                 }
             }
         }
+        server.tick(sys::clock());
         if let Some(input) = repeat.due(sys::clock()) {
             seat.push(input, |input| queue(&mut connections, server.input(input)));
             report_activity(activity, &mut activity_sent);
@@ -1336,6 +1346,9 @@ fn run_common(
             if server.take_launcher_request() {
                 // A launcher that's behind misses a press rather than holding up the desktop.
                 let _ = sys::channel_write(channel, LAUNCHER_HOT_KEY, &[]);
+            }
+            if server.take_power_request() {
+                let _ = sys::channel_write(channel, LAUNCHER_POWER_KEY, &[]);
             }
             if let Some(command) = server.take_home_open() {
                 let mut request = LAUNCHER_OPEN.to_vec();
@@ -1384,13 +1397,15 @@ fn run_common(
                         }
                     }
                     Ok((n, 1))
-                        if matches!(&bytes[..n], LAUNCHER_CONNECT | LAUNCHER_CONNECT_CENTERED) =>
+                        if matches!(&bytes[..n], LAUNCHER_CONNECT | LAUNCHER_CONNECT_CENTERED | LAUNCHER_CONNECT_SYSTEM) =>
                     {
                         let id = next_connection;
-                        if connect(&mut connections, &mut next_connection, notify, handles[0])
-                            && &bytes[..n] == LAUNCHER_CONNECT_CENTERED
-                        {
-                            server.set_centered(id);
+                        if connect(&mut connections, &mut next_connection, notify, handles[0]) {
+                            match &bytes[..n] {
+                                LAUNCHER_CONNECT_CENTERED => server.set_centered(id),
+                                LAUNCHER_CONNECT_SYSTEM => server.set_system(id),
+                                _ => {}
+                            }
                         }
                     }
                     Ok((_, count)) => {
@@ -1800,7 +1815,7 @@ fn run_common(
         queue(&mut connections, done);
         // A deadline also retries backpressure: channel bindings signal readable,
         // not writable. Rendering adapters must bound any GPU waits.
-        let wake = sys::after_ms(16).min(repeat.deadline().unwrap_or(u64::MAX));
+        let wake = sys::after_ms(16).min(repeat.deadline().unwrap_or(u64::MAX)).min(server.power_deadline().unwrap_or(u64::MAX));
         match sys::notify_wait(notify, wake) {
             Ok(_) => {}
             Err(e) if idle(e) => {}
