@@ -257,8 +257,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                         Kind::AdspInventory => 18,
                         Kind::AdspPrepare => 20,
                         Kind::AdspStart => 21,
-                        Kind::PmicRead => 22,
-                        Kind::PmicControl => 23,
+                        Kind::QcomKeyWait => 27, // 22 and 23 were PMIC resources.
                         Kind::Gsi => 24,
                         Kind::SecureFirmware => 25,
                         Kind::QcomIpc => 26,

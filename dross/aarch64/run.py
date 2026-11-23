@@ -34,7 +34,8 @@ cmd = ['qemu-system-aarch64', '-machine', 'virt,gic-version=3', '-accel', a.acce
 if a.overflow_test:
     cmd += ['-append', f'dross.overflow-test={a.overflow_test}']
 a.log.parent.mkdir(parents=True, exist_ok=True)
-required = [b'growth beyond 64 MiB and empty-segment reclaim passed',
+required = [b'retired PMIC calls and scoped KeyWait refused',
+            b'growth beyond 64 MiB and empty-segment reclaim passed',
             b'page-table allocation rollback and retry passed',
             b'all 4 partial ELF preparation failures reclaim account and retry',
             b'all 4 partial thread failures reclaim account and scheduler count',

@@ -72,6 +72,13 @@ pub const UNLOCK_OFFSET: u8 = 0xd0;
 pub trait Regs {
     fn read32(&mut self, address: u64) -> u32;
     fn write32(&mut self, address: u64, value: u32);
+    /// Record the status register of a transaction before issuing its command. A recovering
+    /// owner can wait for that transaction before touching the bus again.
+    fn begin(&mut self, _status: u64) -> Result<(), Error> {
+        Ok(())
+    }
+    /// A terminal status was observed. A timeout deliberately leaves it pending.
+    fn complete(&mut self) {}
     /// Wait about one microsecond between status polls.
     fn pause(&mut self);
     /// Make the 4 KiB channel page at `page` (physical) readable, if this implementation maps on demand.
@@ -240,6 +247,7 @@ impl<R: Regs> Arbiter<R> {
         for _ in 0..TIMEOUT_POLLS {
             status = self.regs.read32(status_address);
             if status & STATUS_DONE != 0 {
+                self.regs.complete();
                 return if status & STATUS_DENIED != 0 {
                     Err(Error::Denied(status))
                 } else if status & STATUS_FAILURE != 0 {
@@ -263,6 +271,7 @@ impl<R: Regs> Arbiter<R> {
         }
         let apid = self.apid_for(ppid(slave, address)).ok_or(Error::NoPeripheral)? as u64;
         let channel = self.layout.obsrvr + OBS_EE_STRIDE * self.ee as u64 + OBS_APID_STRIDE * apid;
+        self.regs.begin(channel + REG_STATUS)?;
         self.regs.write32(channel + REG_CMD, command(OP_EXT_READL, address, bytes));
         self.wait_done(channel + REG_STATUS)?;
         let low = self.regs.read32(channel + REG_RDATA0).to_le_bytes();
@@ -292,6 +301,7 @@ impl<R: Regs> Arbiter<R> {
         let channel = self.layout.chnls + CHNL_APID_STRIDE * apid as u64;
         let mut words = [0u8; 8];
         words[..bytes].copy_from_slice(data);
+        self.regs.begin(channel + REG_STATUS)?;
         self.regs.write32(channel + REG_WDATA0, u32::from_le_bytes(words[..4].try_into().unwrap()));
         if bytes > 4 {
             self.regs.write32(channel + REG_WDATA1, u32::from_le_bytes(words[4..].try_into().unwrap()));

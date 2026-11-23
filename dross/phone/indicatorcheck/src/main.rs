@@ -7,7 +7,7 @@
 #![no_main]
 use core::fmt::Write;
 use dross_rt::{Error, Handle, abi::pmic, bootstrap::Bootstrap, sys};
-use qcom_spmi::controls;
+use qcom_pmic::Control;
 dross_rt::main!(run);
 
 fn line(args: core::fmt::Arguments<'_>) {
@@ -38,19 +38,15 @@ fn sleep_ms(n: Handle, ms: u64) {
 }
 /// A PMI8998 (slave 3) register by its 16-bit address; the read call takes the flat `slave << 16 | address`.
 fn rd(h: Handle, address: u64, n: u64) -> Option<u64> {
-    sys::pmic(h, pmic::READ, 3 << 16 | address, n).ok()
+    Control(h).call(pmic::READ, 3 << 16 | address, n).ok()
 }
 
-fn vibra(boot: &Bootstrap, control: Handle, n: Handle) -> bool {
-    let Some(hap) = boot.handle("resource/qcom-pmic-haptics-read") else {
-        out!("vibra: no haptics read grant");
-        return false;
-    };
+fn vibra(control: Handle, n: Handle) -> bool {
     let mut ok = true;
     // (sample byte, milliseconds): amplitude 10 of 31 for the first two, stock 20 of 31 for the last.
     for (sample, ms) in [(0x14u64, 50u64), (0x14, 100), (0x28, 100)] {
         let t = boot_ms();
-        match controls::vibra_pulse(&mut qcom_pmic::Control(control), sample as u8, ms as u32, |ms| sleep_ms(n, ms as u64)) {
+        match Control(control).pulse(sample as u8, ms as u32) {
             Ok((started, r)) => {
                 let (status, enable, play) = (r.status, r.enable, r.play);
                 let clean = status & 0x0a == 0 && enable == 0 && play == 0;
@@ -65,8 +61,8 @@ fn vibra(boot: &Bootstrap, control: Handle, n: Handle) -> bool {
         }
         sleep_ms(n, 600);
     }
-    let status = rd(hap, 0xc00a, 3);
-    let enable = rd(hap, 0xc046, 1);
+    let status = rd(control, 0xc00a, 3);
+    let enable = rd(control, 0xc046, 1);
     out!("vibra: after status/period {:x?} enable {:?}", status, enable);
     ok && enable == Some(0) && status.map(|s| s & 0x0a) == Some(0)
 }
@@ -87,13 +83,13 @@ fn run(handle: Handle) -> i32 {
         sys::log_written();
         return 0;
     };
-    let Some(control) = boot.handle("resource/qcom-vibra-control") else {
-        out!("indicator: no resource/qcom-vibra-control");
+    let Some(control) = boot.handle("spmi-vibra") else {
+        out!("indicator: no spmi-vibra");
         sys::log_written();
         return 0;
     };
     out!("indicator: {mode} start t={started}");
-    let ok = vibra(&boot, control, n);
+    let ok = vibra(control, n);
     let _ = Error::BadHandle;
     out!("indicator: DONE {} {mode} t={}", if ok { "PASS" } else { "FAIL" }, boot_ms());
     sys::log_written();

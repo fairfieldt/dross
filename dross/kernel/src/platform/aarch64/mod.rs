@@ -470,9 +470,7 @@ pub mod power {
     pub fn set_restart_reason(reason: u64) -> Result<(), dross_abi::Error> {
         match reason {
             dross_abi::restart::NORMAL => Ok(()),
-            dross_abi::restart::BOOTLOADER if super::qcom_pmic::control_admitted() => {
-                super::qcom_pmic::restart_reason(qcom_spmi::controls::REASON_BOOTLOADER)
-            }
+            dross_abi::restart::BOOTLOADER => super::qcom_pmic::restart_reason(),
             _ => Err(dross_abi::Error::NotSupported),
         }
     }
