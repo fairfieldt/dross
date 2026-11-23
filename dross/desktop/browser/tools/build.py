@@ -212,7 +212,9 @@ def main():
         if record['returncode'] == 0:
             image = Path(env['CARGO_TARGET_DIR'])/triple/'release'/args.bin
             elf = module('m2_elf', SDK/'elf.py')
-            record['native_elf'] = elf.stage_stripped(image, OUT/'native-artifacts'/out.name/('servo-m2.elf' if args.bin == 'oscar-browser-native' else 'servo-window.elf'), arch)
+            # Staged in this build's own --out (new each time): a fixed path under target/ fails the second build in
+            # a persistent tree, as every builder's is (tools/platform.py).
+            record['native_elf'] = elf.stage_stripped(image, out/('servo-m2.elf' if args.bin == 'oscar-browser-native' else 'servo-window.elf'), arch)
             if args.bin == 'oscar-browser-window':
                 # The latest browser, where the image builders and tools/ship.py take it from.
                 latest = OUT/arch/args.bin
