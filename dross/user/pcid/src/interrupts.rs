@@ -24,6 +24,21 @@ pub trait MsixTable {
     fn write(&self, entry: u16, word: usize, value: u32);
 }
 
+fn mask_entry(table: &impl MsixTable, entry: u16) -> Result<(), Error> {
+    let control = table.read(entry, VECTOR_CONTROL);
+    if control == u32::MAX {
+        return Err(Error::Busy);
+    }
+    if control & VECTOR_MASK == 0 {
+        table.write(entry, VECTOR_CONTROL, control | VECTOR_MASK);
+        let masked = table.read(entry, VECTOR_CONTROL);
+        if masked == u32::MAX || masked & VECTOR_MASK == 0 {
+            return Err(Error::Busy);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Msi,
@@ -232,22 +247,15 @@ impl<H> Lease<H> {
         let unowned = (0..=(control & MSIX_TABLE_SIZE) as u16).filter(|&other| {
             other != index && !self.msix.get(&other).is_some_and(|entry| entry.active)
         });
-        for other in unowned.chain(core::iter::once(index)) {
-            let mask = table.read(other, VECTOR_CONTROL);
-            if mask == u32::MAX {
-                return Err(Error::Busy);
-            }
-            if mask & VECTOR_MASK == 0 {
-                table.write(other, VECTOR_CONTROL, mask | VECTOR_MASK);
-                let masked = table.read(other, VECTOR_CONTROL);
-                if masked == u32::MAX || masked & VECTOR_MASK == 0 {
-                    return Err(Error::Busy);
-                }
-            }
+        for other in unowned {
+            mask_entry(table, other)?;
         }
+        // From the first attempt to change the target, keep its previous route
+        // in custody and require a verified mask before another call can retire it.
         if let Some(entry) = self.msix.get_mut(&index) {
             entry.active = false;
         }
+        mask_entry(table, index)?;
         let words = [address as u32, (address >> 32) as u32, data];
         for (word, value) in words.into_iter().enumerate() {
             table.write(index, word, value);
@@ -716,6 +724,23 @@ mod tests {
             lease.routes().map(|r| r.1).collect::<Vec<_>>(),
             ["old0", "live1"]
         );
+    }
+
+    #[test]
+    fn msix_unknown_target_mask_retains_its_handle_and_requires_confirmation_on_retry() {
+        let device = msix_device();
+        let mut lease = Lease::new();
+        msix(&mut lease, &device, 0, "old0").unwrap();
+        device.entries.borrow_mut()[0][VECTOR_CONTROL] = u32::MAX;
+        assert_eq!(msix(&mut lease, &device, 0, "unused"), Err(Error::Busy));
+        assert_eq!(lease.routes().next().unwrap().1, "old0");
+
+        device.entries.borrow_mut()[0][VECTOR_CONTROL] = 0;
+        device.trace.borrow_mut().clear();
+        msix(&mut lease, &device, 1, "live1").unwrap();
+        assert_eq!(entry_masks(&device), [1, 0, 1]);
+        device.before(Op::TableRead(0, VECTOR_CONTROL, 1), Op::Drop("old0"));
+        device.before(Op::Drop("old0"), Op::Write(MSIX + 2, MSIX_ENABLE | 2));
     }
 
     #[test]
