@@ -17,6 +17,29 @@ pub mod rights {
     pub const INFO: u32 = 8;
     pub const ALL: u32 = 15;
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Ipv4Option {
+    Broadcast = 0,
+    MulticastLoop = 1,
+    MulticastTtl = 2,
+}
+impl Ipv4Option {
+    pub fn from_wire(code: u32) -> Result<Self, ProtocolError> {
+        match code {
+            0 => Ok(Self::Broadcast),
+            1 => Ok(Self::MulticastLoop),
+            2 => Ok(Self::MulticastTtl),
+            _ => Err(ProtocolError::Unsupported),
+        }
+    }
+    pub fn accepts(self, value: u32) -> bool {
+        match self {
+            Self::Broadcast | Self::MulticastLoop => value <= 1,
+            Self::MulticastTtl => (1..=255).contains(&value),
+        }
+    }
+}
 pub const MAX_INLINE: usize = MAX_NETWORK_BYTES;
 pub const RECEIVE_HEADER_BYTES: usize = 72;
 pub const TRUNCATED: u32 = 1;
@@ -37,6 +60,9 @@ pub enum Operation<'a> {
         maximum: u32,
     },
     Info,
+    TakeError,
+    HopLimit(Option<core::num::NonZeroU8>),
+    Ipv4Option(Ipv4Option, Option<u32>),
     Observe {
         mask: u32,
         key: u64,
@@ -113,6 +139,40 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
             } else {
                 Operation::Receive { maximum }
             }
+        }
+        (PROTOCOL_DATAGRAM_SOCKET, DATAGRAM_SOCKET_GET_OPTION | DATAGRAM_SOCKET_SET_OPTION) => {
+            let set = h.ordinal == DATAGRAM_SOCKET_SET_OPTION;
+            if b.len() != if set { 16 } else { 12 } || handles != 0 {
+                return Err(ProtocolError::Malformed);
+            }
+            let option = Ipv4Option::from_wire(get32(b, 8))?;
+            let value = set.then(|| get32(b, 12));
+            if value.is_some_and(|v| !option.accepts(v)) {
+                return Err(ProtocolError::Malformed);
+            }
+            Operation::Ipv4Option(option, value)
+        }
+        (PROTOCOL_DATAGRAM_SOCKET, DATAGRAM_SOCKET_GET_TTL) => {
+            if b.len() != 8 || handles != 0 {
+                return Err(ProtocolError::Malformed);
+            }
+            Operation::HopLimit(None)
+        }
+        (PROTOCOL_DATAGRAM_SOCKET, DATAGRAM_SOCKET_SET_TTL) => {
+            if b.len() != 12 || handles != 0 {
+                return Err(ProtocolError::Malformed);
+            }
+            let value = u8::try_from(get32(b, 8))
+                .ok()
+                .and_then(core::num::NonZeroU8::new)
+                .ok_or(ProtocolError::Malformed)?;
+            Operation::HopLimit(Some(value))
+        }
+        (PROTOCOL_DATAGRAM_SOCKET, DATAGRAM_SOCKET_TAKE_ERROR) => {
+            if b.len() != 8 || handles != 0 {
+                return Err(ProtocolError::Malformed);
+            }
+            Operation::TakeError
         }
         (PROTOCOL_DATAGRAM_SOCKET, 4..=7) => {
             let translated = network::decode_request_as(bytes, handles, PROTOCOL_DATAGRAM_SOCKET)?;
@@ -292,6 +352,67 @@ impl Network {
     }
 }
 impl DatagramSocket {
+    pub fn ipv4_option(
+        &mut self,
+        option: Ipv4Option,
+        value: Option<u32>,
+        deadline: Deadline,
+    ) -> Result<u32, NetworkError> {
+        let code = (option as u32).to_le_bytes();
+        let reply = match value {
+            Some(v) if option.accepts(v) => self.rpc.call(
+                DATAGRAM_SOCKET_SET_OPTION,
+                &[&code, &v.to_le_bytes()],
+                None,
+                deadline,
+            )?,
+            Some(_) => return Err(ProtocolError::Malformed.into()),
+            None => self
+                .rpc
+                .call(DATAGRAM_SOCKET_GET_OPTION, &[&code], None, deadline)?,
+        };
+        if reply.bytes().len() != 40 || reply.handle_count() != 0 {
+            return self.rpc.invalid(ProtocolError::Malformed);
+        }
+        let actual = get32(reply.bytes(), 36);
+        if !option.accepts(actual) || value.is_some_and(|v| actual != v) {
+            return self.rpc.invalid(ProtocolError::Malformed);
+        }
+        Ok(actual)
+    }
+
+    pub fn hop_limit(
+        &mut self,
+        set: Option<core::num::NonZeroU8>,
+        deadline: Deadline,
+    ) -> Result<core::num::NonZeroU8, NetworkError> {
+        let reply = match set {
+            Some(value) => self.rpc.call(
+                DATAGRAM_SOCKET_SET_TTL,
+                &[&u32::from(value.get()).to_le_bytes()],
+                None,
+                deadline,
+            )?,
+            None => self
+                .rpc
+                .call(DATAGRAM_SOCKET_GET_TTL, &[], None, deadline)?,
+        };
+        if reply.bytes().len() != 40 || reply.handle_count() != 0 {
+            return self.rpc.invalid(ProtocolError::Malformed);
+        }
+        match u8::try_from(get32(reply.bytes(), 36))
+            .ok()
+            .and_then(core::num::NonZeroU8::new)
+        {
+            Some(value) if set.is_none_or(|requested| value == requested) => Ok(value),
+            _ => self.rpc.invalid(ProtocolError::Malformed),
+        }
+    }
+
+    pub fn take_error(&mut self, deadline: Deadline) -> Result<Option<NetworkError>, NetworkError> {
+        self.rpc.take_error(DATAGRAM_SOCKET_TAKE_ERROR, deadline)
+    }
+
     pub fn new(endpoint: OwnedHandle) -> Result<Self, NetworkError> {
         Ok(Self {
             rpc: Rpc::new(endpoint, PROTOCOL_DATAGRAM_SOCKET)?,

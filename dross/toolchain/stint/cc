@@ -1,0 +1,10 @@
+#!/bin/sh
+# ring uses the ELF C ABI. The SDK links the resulting objects to native std.
+set -eu
+for arg in "$@"; do
+    shift
+    case "$arg" in --target=*) ;; *) set -- "$@" "$arg" ;; esac
+done
+arch=${CARGO_CFG_TARGET_ARCH:?}
+if [ "$arch" = x86_64 ]; then set -- "$@" -mno-red-zone; fi
+exec zig cc -target "$arch-linux-musl" -ffreestanding -fno-stack-protector "$@"

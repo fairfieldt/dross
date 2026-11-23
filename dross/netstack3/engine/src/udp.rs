@@ -29,6 +29,7 @@ fn send_error(e: SendToError) -> Error {
     match e {
         SendToError::NotWriteable => Error::BrokenPipe,
         SendToError::LocalAddress(e) => local_error(e),
+        SendToError::Send(IpSockSendError::BroadcastNotAllowed) => Error::PermissionDenied,
         SendToError::Send(IpSockSendError::Mtu) => Error::MessageTooLarge,
         SendToError::CreateSock(_) | SendToError::Send(_) => Error::NoRoute,
         _ => Error::Invalid,
@@ -81,6 +82,76 @@ impl Engine {
         });
         Ok(id)
     }
+    fn ipv4_datagram(
+        &self,
+        id: SocketId,
+    ) -> Result<UdpSocketId<Ipv4, WeakDeviceId<Bindings>, Bindings>, Error> {
+        match &self.datagrams[self.datagram_index(id)?].core {
+            CoreUdp::V4(socket) => Ok(socket.clone()),
+            CoreUdp::V6(_) => Err(Error::Unsupported),
+        }
+    }
+    pub fn udp_broadcast(&mut self, id: SocketId, set: Option<bool>) -> Result<bool, Error> {
+        let socket = self.ipv4_datagram(id)?;
+        let mut api = self.api().udp::<Ipv4>();
+        if let Some(value) = set {
+            api.set_broadcast(&socket, value);
+        }
+        Ok(api.get_broadcast(&socket))
+    }
+    pub fn udp_multicast_loop(&mut self, id: SocketId, set: Option<bool>) -> Result<bool, Error> {
+        let socket = self.ipv4_datagram(id)?;
+        let mut api = self.api().udp::<Ipv4>();
+        if let Some(value) = set {
+            api.set_multicast_loop(&socket, value, IpVersion::V4)
+                .map_err(|_| Error::Invalid)?;
+        }
+        api.get_multicast_loop(&socket, IpVersion::V4)
+            .map_err(|_| Error::Invalid)
+    }
+    pub fn udp_multicast_ttl(
+        &mut self,
+        id: SocketId,
+        set: Option<NonZeroU8>,
+    ) -> Result<NonZeroU8, Error> {
+        let socket = self.ipv4_datagram(id)?;
+        let mut api = self.api().udp::<Ipv4>();
+        if set.is_some() {
+            api.set_multicast_hop_limit(&socket, set, IpVersion::V4)
+                .map_err(|_| Error::Invalid)?;
+        }
+        api.get_multicast_hop_limit(&socket, IpVersion::V4)
+            .map_err(|_| Error::Invalid)
+    }
+
+    pub fn udp_hop_limit(
+        &mut self,
+        id: SocketId,
+        set: Option<NonZeroU8>,
+    ) -> Result<NonZeroU8, Error> {
+        let index = self.datagram_index(id)?;
+        match self.datagrams[index].core.clone() {
+            CoreUdp::V4(socket) => {
+                let mut api = self.api().udp::<Ipv4>();
+                if set.is_some() {
+                    api.set_unicast_hop_limit(&socket, set, IpVersion::V4)
+                        .map_err(|_| Error::Invalid)?;
+                }
+                api.get_unicast_hop_limit(&socket, IpVersion::V4)
+                    .map_err(|_| Error::Invalid)
+            }
+            CoreUdp::V6(socket) => {
+                let mut api = self.api().udp::<Ipv6>();
+                if set.is_some() {
+                    api.set_unicast_hop_limit(&socket, set, IpVersion::V6)
+                        .map_err(|_| Error::Invalid)?;
+                }
+                api.get_unicast_hop_limit(&socket, IpVersion::V6)
+                    .map_err(|_| Error::Invalid)
+            }
+        }
+    }
+
     pub fn udp_bind(&mut self, id: SocketId, local: IpEndpoint) -> Result<(), Error> {
         let i = self.datagram_index(id)?;
         match (self.datagrams[i].core.clone(), local) {

@@ -12,7 +12,7 @@ unsafe extern "C" {
     pub fn dross_host_sleep(ns: u64);
     pub fn dross_host_thread_self() -> u64;
     pub fn dross_host_cpu_count() -> u32;
-    pub fn dross_host_thread_start(entry: extern "C" fn(usize), arg: usize, stack: usize) -> u32;
+    pub fn dross_host_thread_try_start(entry: extern "C" fn(usize), arg: usize, stack: usize) -> i64;
     pub fn dross_host_thread_join(handle: u32);
     pub fn dross_host_thread_close(handle: u32);
     pub fn dross_host_park(word: *const u32, expected: u32, deadline: u64) -> bool;

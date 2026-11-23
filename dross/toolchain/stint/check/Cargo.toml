@@ -1,0 +1,12 @@
+[package]
+name = "stint-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+dross-host = { path = "../../host" }
+dross-rt = { path = "../../../user/rt", default-features = false }
+serde_json = "1"

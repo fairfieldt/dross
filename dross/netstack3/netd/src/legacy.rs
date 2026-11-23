@@ -22,6 +22,7 @@ pub fn errno(error: NetError) -> i64 {
         NetError::NotConnected => 107,
         NetError::BrokenPipe => 32,
         NetError::BadSocket => 9,
+        NetError::PermissionDenied => 13,
         NetError::MessageTooLarge => 90,
         NetError::Unsupported => 95,
     }

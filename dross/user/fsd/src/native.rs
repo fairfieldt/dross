@@ -19,7 +19,9 @@ use dross_rt::{
 };
 mod cleanup;
 mod coordination;
+mod stream;
 use coordination::Coordination;
+use stream::FileConnection;
 
 const MAX_OBJECTS: usize = 1000;
 const S_IFDIR: u32 = 0o040000;
@@ -52,7 +54,8 @@ impl Drop for Directory {
 
 pub struct Objects {
     directories: Vec<Directory>,
-    files: Vec<(Client, bool, u64, u64)>,
+    files: Vec<(Client, FileConnection, u64, u64)>,
+    listeners: Vec<(u64, Handle, Channel)>,
     notify: Handle,
     /// The broker's control channels for each service, with what its clients reach and whether they may write.
     providers: Vec<(OwnedHandle, String, bool)>,
@@ -419,6 +422,7 @@ impl Objects {
         Ok(Self {
             directories,
             files: Vec::new(),
+            listeners: Vec::new(),
             notify,
             providers: Vec::new(),
             read_message: alloc::vec![0; schema::MAX_MESSAGE_BYTES],
@@ -541,7 +545,7 @@ impl Objects {
                     bit: 1,
                     flags: if write { 2 } else { 0 },
                 },
-                write,
+                FileConnection::File { writable: write },
                 watch,
                 close_key,
             ));
@@ -682,8 +686,31 @@ impl Objects {
                 list.extend_from_slice(path.as_bytes());
                 done(mount_op(&list, readonly, mapped)?)
             }
-            directory_ops::INFO => {
-                let (path, mode) = self.directories[at].resolve(request)?;
+            schema::FILES_READ_LINK => {
+                let (path, mode) = self.directories[at].resolve_leaf(request, true)?;
+                if mode.ok_or(code::NOT_FOUND)? & S_IFMT != S_IFLNK {
+                    return Err(code::INVALID);
+                }
+                let mut target = alloc::vec![0; 4097];
+                let mut size = 0;
+                super::check(unsafe {
+                    lwext4::oscar_readlink(
+                        path.as_ptr(),
+                        target.as_mut_ptr().cast(),
+                        target.len(),
+                        &mut size,
+                    )
+                })
+                .map_err(wire_code)?;
+                if size >= target.len() {
+                    return Err(code::LIMIT);
+                }
+                target.truncate(size);
+                done(target)
+            }
+            directory_ops::INFO | schema::FILES_LINK_INFO => {
+                let (path, mode) = self.directories[at]
+                    .resolve_leaf(request, ordinal == schema::FILES_LINK_INFO)?;
                 mode.ok_or(code::NOT_FOUND)?;
                 let mut info = 15u32.to_le_bytes().to_vec();
                 info.extend_from_slice(path.as_bytes());
@@ -702,20 +729,67 @@ impl Objects {
                 create.extend_from_slice(path.as_bytes());
                 done(mount_op(&create, readonly, mapped)?)
             }
-            directory_ops::REMOVE => {
+            schema::FILES_SET_TIMES => {
+                let dir = &self.directories[at];
+                dir.require_writable()?;
+                let flags = u32_at(request, 0)?;
+                if flags & !7 != 0 {
+                    return Err(code::INVALID);
+                }
+                let times = request.get(4..20).ok_or(code::INVALID)?;
+                let (path, mode) = dir.resolve_leaf(&request[20..], flags & 4 != 0)?;
+                mode.ok_or(code::NOT_FOUND)?;
+                let mut update = 13u32.to_le_bytes().to_vec();
+                update.extend_from_slice(&(flags & 3).to_le_bytes());
+                update.extend_from_slice(times);
+                update.extend_from_slice(path.as_bytes());
+                done(mount_op(&update, readonly, mapped)?)
+            }
+            schema::FILES_SYMLINK => {
+                let dir = &self.directories[at];
+                dir.require_writable()?;
+                let name_end = 4 + u32_at(request, 0)? as usize;
+                let name = request.get(4..name_end).ok_or(code::INVALID)?;
+                let target = request.get(name_end..).ok_or(code::INVALID)?;
+                if name.is_empty()
+                    || target.is_empty()
+                    || target.len() > 4096
+                    || target.contains(&0)
+                {
+                    return Err(code::INVALID);
+                }
+                let (path, mode) = dir.resolve_leaf(name, true)?;
+                if mode.is_some() {
+                    return Err(code::EXISTS);
+                }
+                // Only the new directory entry is resolved. The target is stored literally.
+                let mut create = 8u32.to_le_bytes().to_vec();
+                create.extend_from_slice(&(path.as_bytes().len() as u32).to_le_bytes());
+                create.extend_from_slice(path.as_bytes());
+                create.extend_from_slice(target);
+                done(mount_op(&create, readonly, mapped)?)
+            }
+            directory_ops::REMOVE | schema::FILES_UNLINK_FILE | schema::FILES_REMOVE_DIRECTORY => {
                 let dir = &self.directories[at];
                 dir.require_writable()?;
                 if request.is_empty() {
                     return Err(code::INVALID);
                 }
-                let (path, mode) = dir.resolve(request)?;
+                let (path, mode) = dir.resolve_leaf(request, ordinal != directory_ops::REMOVE)?;
                 let mode = mode.ok_or(code::NOT_FOUND)?;
+                let is_dir = mode & S_IFMT == S_IFDIR;
+                if ordinal == schema::FILES_UNLINK_FILE && is_dir {
+                    return Err(code::IS_DIRECTORY);
+                }
+                if ordinal == schema::FILES_REMOVE_DIRECTORY && !is_dir {
+                    return Err(code::NOT_DIRECTORY);
+                }
                 let mut remove = 6u32.to_le_bytes().to_vec();
                 remove.extend_from_slice(&u32::from(mode & S_IFMT == S_IFDIR).to_le_bytes());
                 remove.extend_from_slice(path.as_bytes());
                 done(mount_op(&remove, readonly, mapped)?)
             }
-            directory_ops::RENAME => {
+            directory_ops::RENAME | schema::FILES_HARD_LINK => {
                 let dir = &self.directories[at];
                 dir.require_writable()?;
                 let length = u32_at(request, 0)? as usize;
@@ -726,7 +800,20 @@ impl Objects {
                 }
                 let (from, mode) = dir.resolve(from)?;
                 let mode = mode.ok_or(code::NOT_FOUND)?;
-                let (to, _) = dir.resolve(to)?;
+                let (to, dest_mode) = dir.resolve(to)?;
+                if ordinal == schema::FILES_HARD_LINK {
+                    if mode & S_IFMT != S_IFREG {
+                        return Err(code::DENIED);
+                    }
+                    if dest_mode.is_some() {
+                        return Err(code::EXISTS);
+                    }
+                    let mut link = 16u32.to_le_bytes().to_vec();
+                    link.extend_from_slice(&(from.as_bytes().len() as u32).to_le_bytes());
+                    link.extend_from_slice(from.as_bytes());
+                    link.extend_from_slice(to.as_bytes());
+                    return done(mount_op(&link, readonly, mapped)?);
+                }
                 let mut rename = 7u32.to_le_bytes().to_vec();
                 rename.extend_from_slice(&u32::from(mode & S_IFMT == S_IFDIR).to_le_bytes());
                 rename.extend_from_slice(&(from.as_bytes().len() as u32).to_le_bytes());
@@ -915,9 +1002,52 @@ impl Objects {
             self.close_error = error;
         }
     }
+    /// The inode gives the rendezvous its name even after a rename. The
+    /// registering file connection pins it and owns its entire lifetime.
+    fn local_connection(
+        &mut self,
+        fd: i32,
+        owner: Handle,
+        ordinal: u32,
+    ) -> Result<(Vec<u8>, Option<Handle>), i32> {
+        let inode = super::file_info(fd).map_err(wire_code)?.inode;
+        let at = self.listeners.iter().position(|(i, _, _)| *i == inode);
+        if ordinal == schema::FILE_LISTEN_LOCAL {
+            if at.is_some() {
+                return Err(code::EXISTS);
+            }
+            self.listeners.try_reserve(1).map_err(|_| code::LIMIT)?;
+            let (send, receive) = Channel::pair().map_err(|_| code::LIMIT)?;
+            self.listeners.push((inode, owner, send));
+            return Ok((Vec::new(), Some(receive.into_raw())));
+        }
+        let at = at.ok_or(code::NOT_FOUND)?;
+        let (client, server) = Channel::pair().map_err(|_| code::LIMIT)?;
+        let mut message = owned::Message::new();
+        message
+            .try_push_handle(server.into_untyped())
+            .map_err(|_| code::LIMIT)?;
+        self.listeners[at].2.try_send(message).map_err(|e| match e.error {
+            Error::ShouldWait => code::BUSY,
+            Error::PeerClosed => code::NOT_FOUND,
+            _ => code::FAILED,
+        })?;
+        Ok((Vec::new(), Some(client.into_raw())))
+    }
+
     fn drop_file(&mut self, at: usize, mapped: &mut [Mapped]) {
         let (client, _, watch, _) = self.files.swap_remove(at);
+        self.listeners.retain(|(_, owner, _)| *owner != client.ch);
         let _ = self.closures.forget(watch);
+        // Stream clones have their own channel but pin this same open owner.
+        if self
+            .files
+            .iter()
+            .any(|(other, _, _, _)| other.fd == client.fd)
+        {
+            let _ = sys::close(client.ch);
+            return;
+        }
         self.coordination.close(client.fd);
         let error = close_client(client, mapped);
         if self.close_error == 0 {
@@ -990,7 +1120,11 @@ impl Objects {
                             .directory_request(at, ordinal, request, deadline, readonly, mapped);
                         if !matches!(
                             ordinal,
-                            directory_ops::LIST | directory_ops::INFO | directory_ops::SYNC
+                            directory_ops::LIST
+                                | directory_ops::INFO
+                                | directory_ops::SYNC
+                                | schema::FILES_LINK_INFO
+                                | schema::FILES_READ_LINK
                         ) {
                             changed();
                         }
@@ -1021,7 +1155,7 @@ impl Objects {
         }
         let mut i = 0;
         while i < self.files.len() {
-            let (channel, fd, writable) = (self.files[i].0.ch, self.files[i].0.fd, self.files[i].1);
+            let (channel, fd) = (self.files[i].0.ch, self.files[i].0.fd);
             let mut handles = [Handle(0); 1];
             match sys::channel_read(channel, buffer, &mut handles, 0) {
                 Ok((length, attached)) => {
@@ -1033,12 +1167,49 @@ impl Objects {
                     let parsed = parse(&buffer[..length], attached, schema::PROTOCOL_FILE);
                     let answered = parsed.is_some_and(|(ordinal, id, request)| {
                         self.reap_closed(mapped);
-                        if !self
+                        let Some((_, connection, _, _)) = self
                             .files
                             .iter()
-                            .any(|(client, _, _, _)| client.ch == channel)
-                        {
+                            .find(|(client, _, _, _)| client.ch == channel)
+                        else {
                             return false;
+                        };
+                        let writable = match connection.clone() {
+                            FileConnection::File { writable }
+                                if ordinal != schema::FILE_OPEN_STREAM =>
+                            {
+                                writable
+                            }
+                            connection => {
+                                let deadline = Deadline::at_monotonic_ns(
+                                    u64_at(&buffer[schema::MAX_HEADER_BYTES..length], 0)
+                                        .unwrap_or(0),
+                                );
+                                let result = if deadline.has_elapsed() {
+                                    Err(code::TIMED_OUT)
+                                } else {
+                                    self.stream_request(connection, fd, ordinal, request, mapped)
+                                };
+                                if ordinal == schema::FILE_WRITE_STREAM && result.is_ok() {
+                                    changed();
+                                }
+                                return reply(channel, schema::PROTOCOL_FILE, ordinal, id, result);
+                            }
+                        };
+                        if matches!(ordinal, schema::FILE_LISTEN_LOCAL | schema::FILE_CONNECT_LOCAL) {
+                            let deadline = Deadline::at_monotonic_ns(
+                                u64_at(&buffer[schema::MAX_HEADER_BYTES..length], 0).unwrap_or(0),
+                            );
+                            let result = if !writable {
+                                Err(code::DENIED)
+                            } else if !request.is_empty() {
+                                Err(code::INVALID)
+                            } else if deadline.has_elapsed() {
+                                Err(code::TIMED_OUT)
+                            } else {
+                                self.local_connection(fd, channel, ordinal)
+                            };
+                            return reply(channel, schema::PROTOCOL_FILE, ordinal, id, result);
                         }
                         if ordinal == file_ops::READ {
                             if !self.coordination.readable(fd) {
@@ -1059,7 +1230,9 @@ impl Objects {
                                 &mut self.read_message,
                             );
                         }
-                        let mut result = if ordinal >= file_ops::SET_LOCKS {
+                        let mut result = if (file_ops::SET_LOCKS..=file_ops::RELEASE_SHARED)
+                            .contains(&ordinal)
+                        {
                             let deadline = Deadline::at_monotonic_ns(
                                 u64_at(&buffer[schema::MAX_HEADER_BYTES..length], 0).unwrap_or(0),
                             );
@@ -1075,7 +1248,14 @@ impl Objects {
                         if ordinal == file_ops::SYNC && self.close_error != 0 {
                             result = Err(wire_code(self.close_error));
                         }
-                        if matches!(ordinal, file_ops::WRITE | file_ops::TRUNCATE) {
+                        if matches!(
+                            ordinal,
+                            file_ops::WRITE
+                                | file_ops::APPEND
+                                | file_ops::TRUNCATE
+                                | file_ops::SET_PERMISSIONS
+                                | schema::FILE_SET_TIMES
+                        ) {
                             changed();
                         }
                         reply(channel, schema::PROTOCOL_FILE, ordinal, id, result)
@@ -1134,6 +1314,22 @@ fn file_request(
 ) -> Result<Vec<u8>, i32> {
     let require_writable = || if writable { Ok(()) } else { Err(code::DENIED) };
     match ordinal {
+        schema::FILE_SET_TIMES => {
+            require_writable()?;
+            if request.len() != 20 || u32_at(request, 0)? & !3 != 0 {
+                return Err(code::INVALID);
+            }
+            let mut set = 6u32.to_le_bytes().to_vec();
+            set.extend_from_slice(request);
+            file_op(&set, fd, mapped)
+        }
+        file_ops::APPEND => {
+            require_writable()?;
+            let mut write = 2u32.to_le_bytes().to_vec();
+            write.extend_from_slice(&u64::MAX.to_le_bytes());
+            write.extend_from_slice(request);
+            file_op(&write, fd, mapped)
+        }
         file_ops::WRITE => {
             require_writable()?;
             let mut write = 2u32.to_le_bytes().to_vec();

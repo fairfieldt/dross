@@ -10,6 +10,8 @@ use dross_rt::{
     bootstrap::Bootstrap,
     launch,
     owned::{Channel, Memory, Message, OwnedHandle},
+    protocol::filesystem::{File, open_flags},
+    sync::Mutex,
     sys,
 };
 
@@ -24,7 +26,9 @@ struct Startup {
     env: Vec<(Vec<u8>, Vec<u8>)>,
 }
 static STARTUP: Lock<Option<Startup>> = Lock::new(None);
-// 0: inherited legacy log/console (stdin EOF), 1: null, otherwise owned Pipe.
+// Pipe IDs are aligned heap pointers. These small values describe non-pipe modes.
+const FILE_STREAM: usize = 2;
+static FILES: [Mutex<Option<File>>; 3] = [const { Mutex::new(None) }; 3];
 static STDIO: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
 fn field<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], Error> {
@@ -65,7 +69,7 @@ fn decode(bytes: &[u8]) -> Result<(Startup, [u8; 3]), Error> {
         .ok_or(Error::InvalidArgs)?
         .try_into()
         .unwrap();
-    if a == 0 || a + e * 2 > 16384 || modes.iter().any(|&m| m > 2) || bytes.get(19) != Some(&0) {
+    if a == 0 || a + e * 2 > 16384 || modes.iter().any(|&m| m > 3) || bytes.get(19) != Some(&0) {
         return Err(Error::InvalidArgs);
     }
     let mut tail = &bytes[20..];
@@ -142,6 +146,13 @@ pub(crate) fn initialize(boot: &mut Bootstrap) -> Result<bool, Error> {
                 let channel = unsafe { Channel::from_raw(raw) };
                 super::pipes::adopt(channel, index == 0)
             }
+            3 => {
+                let raw = take(boot, &format!("stdio/{index}")).ok_or(Error::InvalidArgs)?;
+                let endpoint = unsafe { OwnedHandle::from_raw(raw) };
+                *FILES[index].lock() =
+                    Some(File::new(endpoint).map_err(super::files::service_error)?);
+                FILE_STREAM
+            }
             _ => return Err(Error::InvalidArgs),
         };
         STDIO[index].store(value, Ordering::Release);
@@ -200,6 +211,26 @@ unsafe extern "C" fn dross_host_stdio(fd: usize, bytes: *mut u8, length: usize) 
                 length as isize
             }
         }
+        FILE_STREAM => {
+            let mut file = FILES[fd].lock();
+            let file = file.as_mut().unwrap();
+            let result = if fd == 0 {
+                file.read_stream(length, super::files::deadline())
+                    .map(|data| {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(data.as_ptr(), bytes, data.len());
+                        }
+                        data.len()
+                    })
+            } else {
+                file.write_stream(
+                    unsafe { slice::from_raw_parts(bytes, length) },
+                    super::files::deadline(),
+                )
+            };
+            // Keep filesystem statuses distinct from pipe/kernel errors on this ABI.
+            result.map_or_else(|e| -256 - super::files::error(e) as isize, |n| n as isize)
+        }
         id if fd == 0 => unsafe { super::pipes::dross_host_pipe_read(id, bytes, length) },
         id => unsafe { super::pipes::dross_host_pipe_write(id, bytes, length) },
     }
@@ -213,6 +244,31 @@ unsafe extern "C" fn dross_host_spawn(
     out: *mut u32,
     pid: *mut u32,
 ) -> i32 {
+    unsafe { dross_host_spawn_network(0, 0, 0, bytes, length, io, out, pid) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_spawn_network(
+    connect: u32,
+    resolver: u32,
+    services: u32,
+    bytes: *const u8,
+    length: usize,
+    io: *const usize,
+    out: *mut u32,
+    pid: *mut u32,
+) -> i32 {
+    // Take ownership before validating any other field so failure closes all grants.
+    let grants = [
+        ("network-tcp", connect),
+        ("resolver", resolver),
+        ("network-services", services),
+    ]
+    .map(|(name, handle)| {
+        (
+            name,
+            (handle != 0).then(|| unsafe { OwnedHandle::from_raw(Handle(handle)) }),
+        )
+    });
     let result = (|| {
         if length > LIMIT - 4 {
             return Err(Error::InvalidArgs);
@@ -234,6 +290,11 @@ unsafe extern "C" fn dross_host_spawn(
         let mut console = None;
         for index in 0..3 {
             let (kind, id) = (io[index * 2], io[index * 2 + 1]);
+            let access = if index == 0 {
+                open_flags::READ
+            } else {
+                open_flags::WRITE
+            };
             let (mode, endpoint) = match kind {
                 0 => (1, None), // null
                 1 | 3 => {
@@ -255,16 +316,35 @@ unsafe extern "C" fn dross_host_spawn(
                             (0, None)
                         }
                         1 => (1, None),
-                        p => (2, Some(unsafe { super::pipes::duplicate(p, index == 0) }?)),
+                        FILE_STREAM => {
+                            let endpoint = FILES[source]
+                                .lock()
+                                .as_mut()
+                                .unwrap()
+                                .clone_stream(access, super::files::deadline())
+                                .map_err(super::files::service_error)?;
+                            (3, Some(endpoint))
+                        }
+                        p => (
+                            2,
+                            Some(unsafe { super::pipes::duplicate(p, index == 0) }?.into_untyped()),
+                        ),
                     }
                 }
-                2 => (2, Some(unsafe { super::pipes::duplicate(id, index == 0) }?)),
+                2 => (
+                    2,
+                    Some(unsafe { super::pipes::duplicate(id, index == 0) }?.into_untyped()),
+                ),
+                4 => (
+                    3,
+                    Some(unsafe { super::files::delegate_stdio(id, access) }?),
+                ),
                 _ => return Err(Error::InvalidArgs),
             };
             encoded[16 + index] = mode;
             if let Some(endpoint) = endpoint {
                 message.try_extend_bytes(format!("@stdio/{index}\n").as_bytes())?;
-                channels.push(endpoint.into_untyped());
+                channels.push(endpoint);
             }
         }
         let total = (encoded.len() + 4 + 4095) & !4095;
@@ -284,18 +364,23 @@ unsafe extern "C" fn dross_host_spawn(
             message.try_extend_bytes(b"@console\n")?;
             message.try_push_handle(console).map_err(|e| e.error)?;
         }
+        for (name, grant) in grants {
+            if let Some(grant) = grant {
+                message.try_extend_bytes(format!("@{name}\n").as_bytes())?;
+                message.try_push_handle(grant).map_err(|e| e.error)?;
+            }
+        }
         // Wall-clock anchor uses the same boot epoch as the parent.
         let epoch = super::BOOT_EPOCH.load(Ordering::Acquire);
         message.try_extend_bytes(format!("boot-epoch {epoch}\n").as_bytes())?;
-        let name = exe.rsplit('/').next().filter(|s| !s.is_empty()).ok_or(Error::InvalidArgs)?;
+        let name = exe
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::InvalidArgs)?;
         let name = &name[..name.floor_char_boundary(64.min(name.len()))];
-        let process = launch::spawn(
-            image.as_handle(),
-            name,
-            message,
-            Default::default(),
-        )
-        .map_err(|e| e.error)?;
+        let process = launch::spawn(image.as_handle(), name, message, Default::default())
+            .map_err(|e| e.error)?;
         let info = match sys::process_info(process.as_handle().as_raw()) {
             Ok(info) => info,
             Err(error) => {

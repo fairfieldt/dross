@@ -21,6 +21,7 @@ impl Drop for OnDrop {
 }
 thread_local! { static DTOR: OnDrop = const { OnDrop }; }
 fn files() {
+    assert_eq!(std::fs::metadata("").unwrap_err().kind(), std::io::ErrorKind::NotFound);
     use std::{
         fs,
         io::{Read, Seek, SeekFrom, Write},
@@ -34,15 +35,62 @@ fn files() {
     );
     assert!(!fs::exists("seeded/from/child").unwrap());
     fs::create_dir("made").unwrap();
+    {
+        let mut a = fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open("made/log")
+            .unwrap();
+        let mut b = fs::OpenOptions::new()
+            .append(true)
+            .open("made/log")
+            .unwrap();
+        a.write_all(b"one").unwrap();
+        b.write_all(b"two").unwrap();
+        a.rewind().unwrap();
+        a.write_all(b"three").unwrap();
+        assert_eq!(a.stream_position().unwrap(), 11);
+        assert_eq!(b.stream_position().unwrap(), 6);
+        assert_eq!(fs::read("made/log").unwrap(), b"onetwothree");
+    }
+    fs::remove_file("made/log").unwrap();
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .open("made/first")
         .unwrap();
+    {
+        let independent = fs::File::open("made/first").unwrap();
+        file.lock().unwrap();
+        assert!(matches!(
+            independent.try_lock_shared(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        file.try_clone().unwrap().unlock().unwrap();
+        independent.lock_shared().unwrap();
+        file.try_lock_shared().unwrap();
+        assert!(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        drop(independent);
+        file.try_lock().unwrap();
+        file.unlock().unwrap();
+    }
     let data: Vec<u8> = (0..200_000).map(|n| (n ^ (n >> 8)) as u8).collect();
     file.write_all(&data).unwrap();
     file.sync_all().unwrap();
+    let accessed = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_123);
+    let modified = accessed + Duration::from_secs(42);
+    file.set_times(
+        fs::FileTimes::new()
+            .set_accessed(accessed)
+            .set_modified(modified),
+    )
+    .unwrap();
+    assert_eq!(file.metadata().unwrap().accessed().unwrap(), accessed);
+    assert_eq!(
+        fs::metadata("made/first").unwrap().modified().unwrap(),
+        modified
+    );
     assert_eq!(file.metadata().unwrap().len(), data.len() as u64);
     file.seek(SeekFrom::Start(60000)).unwrap();
     let mut copy = file.try_clone().unwrap();
@@ -59,7 +107,16 @@ fn files() {
     assert_eq!(fs::copy("made/first", "made/second").unwrap(), 100);
     assert!(fs::copy("made/first", "made/first").is_err());
     assert_eq!(fs::read("made/first").unwrap(), &data[..100]);
-    fs::rename("made/second", "made/third").unwrap();
+    fs::hard_link("made/second", "made/third").unwrap();
+    assert_eq!(
+        fs::hard_link("made/second", "made/third")
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert!(fs::copy("made/second", "made/third").is_err());
+    fs::remove_file("made/second").unwrap();
+    assert_eq!(fs::read("made/third").unwrap(), &data[..100]);
     let names: Vec<_> = fs::read_dir("made")
         .unwrap()
         .map(|e| e.unwrap().file_name())
@@ -80,11 +137,73 @@ fn files() {
         fs::read("escape").unwrap_err().kind(),
         std::io::ErrorKind::PermissionDenied
     );
+    assert_eq!(
+        fs::read_link("escape").unwrap(),
+        std::path::Path::new("/secret")
+    );
+    assert!(fs::symlink_metadata("escape").unwrap().is_symlink());
+    assert_eq!(
+        fs::read_link("made/first").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert!(fs::symlink_metadata("escape/child").is_err());
+    {
+        use std::io::ErrorKind;
+        use std::os::dross::fs::symlink;
+        symlink("../escape", "made/link").unwrap();
+        let times = fs::FileTimes::new().set_modified(modified);
+        fs::set_times("made", times).unwrap();
+        assert_eq!(fs::metadata("made").unwrap().modified().unwrap(), modified);
+        fs::set_times_nofollow("made/link", times).unwrap();
+        assert_eq!(fs::symlink_metadata("made/link").unwrap().modified().unwrap(), modified);
+        assert_eq!(fs::set_times("made/link", times).unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            fs::read_link("made/link").unwrap(),
+            std::path::Path::new("../escape")
+        );
+        assert_eq!(
+            fs::read("made/link").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            symlink("missing", "made/link").unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            symlink("missing", "../new").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            symlink("missing", "escape/new").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            fs::remove_dir("made/link").unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            fs::remove_dir("made/first").unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            fs::remove_file("made").unwrap_err().kind(),
+            ErrorKind::IsADirectory
+        );
+        assert_eq!(
+            fs::remove_file("escape/new").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        fs::remove_file("made/link").unwrap();
+        assert!(fs::symlink_metadata("made/link").is_err());
+        assert!(fs::symlink_metadata("escape").unwrap().is_symlink());
+    }
     fs::remove_file("made/third").unwrap();
     drop(copy);
     drop(file);
     fs::remove_file("made/first").unwrap();
-    fs::remove_dir("made").unwrap();
+    fs::create_dir_all("made/nested/leaf").unwrap();
+    fs::remove_dir_all("made").unwrap();
+    assert!(!fs::exists("made").unwrap());
     println!(
         "std-smoke: filesystem read, write, seek, shared cursor, truncate, copy, rename, list, confinement passed"
     );
@@ -102,6 +221,18 @@ fn udp() {
         return;
     }
     let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert!(a.try_clone().unwrap().take_error().unwrap().is_none());
+    let clone = a.try_clone().unwrap();
+    assert!(!a.broadcast().unwrap());
+    a.set_broadcast(true).unwrap();
+    assert!(clone.broadcast().unwrap());
+    a.set_multicast_loop_v4(false).unwrap();
+    assert!(!clone.multicast_loop_v4().unwrap());
+    a.set_multicast_ttl_v4(7).unwrap();
+    assert_eq!(clone.multicast_ttl_v4().unwrap(), 7);
+    a.set_ttl(42).unwrap();
+    assert_eq!(a.try_clone().unwrap().ttl().unwrap(), 42);
+    assert_eq!(a.set_ttl(256).unwrap_err().kind(), ErrorKind::InvalidInput);
     let b = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let a_addr = a.local_addr().unwrap();
     let b_addr = b.local_addr().unwrap();
@@ -126,7 +257,7 @@ fn udp() {
             .kind(),
         ErrorKind::InvalidInput
     );
-    assert_eq!(a.set_ttl(4).unwrap_err().kind(), ErrorKind::Unsupported);
+    assert_eq!(a.set_ttl(0).unwrap_err().kind(), ErrorKind::InvalidInput);
     let clone = a.try_clone().unwrap();
     clone.set_nonblocking(true).unwrap();
     let mut bytes = [0; 32];
@@ -204,11 +335,29 @@ fn udp() {
 }
 fn main() {
     process::child();
+    unsafe extern "C" { fn dross_std_errno_location() -> *mut i32; }
+    unsafe { *dross_std_errno_location() = 2; }
+    thread::spawn(|| {
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(0));
+        unsafe { *dross_std_errno_location() = 4; }
+        assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::Interrupted);
+    }).join().unwrap();
+    assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::NotFound);
     assert!(std::process::id() > 0);
     if dross_host::has_console() {
         use std::io::Write;
         std::io::stdout().write_all(b"BIN\xff\0END").unwrap();
     }
+    let tick = Duration::from_nanos(1);
+    let before_epoch = std::time::UNIX_EPOCH - tick;
+    assert_eq!(before_epoch + tick, std::time::UNIX_EPOCH);
+    assert_eq!(before_epoch.duration_since(std::time::UNIX_EPOCH).unwrap_err().duration(), tick);
+    thread::Builder::new().stack_size(128 * 1024 + 1)
+        .spawn(|| ()).unwrap().join().unwrap();
+    assert_eq!(
+        thread::Builder::new().stack_size(17 << 20).spawn(|| ()).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
     pipes::check();
     udp();
     if dross_host::has_wall_clock() {

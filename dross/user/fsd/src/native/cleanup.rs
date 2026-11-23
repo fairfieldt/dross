@@ -98,6 +98,9 @@ pub(super) fn remove_tree(
             return Ok(());
         };
         match child(level)? {
+            Some((path, _)) if directory.hidden(path.to_str().map_err(|_| code::INVALID)?) => {
+                return Err(code::DENIED);
+            }
             Some((path, mode)) if mode & S_IFMT == S_IFDIR => {
                 if stack.len() == MAX_DEPTH {
                     return Err(code::LIMIT);

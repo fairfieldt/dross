@@ -224,6 +224,7 @@ pub enum Error {
     BrokenPipe,
     BadSocket,
     MessageTooLarge,
+    PermissionDenied,
     Unsupported,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

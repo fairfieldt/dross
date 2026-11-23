@@ -1,0 +1,27 @@
+[package]
+name = "oscar-system-web"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1.54.1", features = ["rt", "net"] }
+
+[patch.crates-io]
+mio = { path = "target/native-sources/mio-1.2.4" }
+socket2 = { path = "target/native-sources/socket2-0.6.5" }
+tokio = { path = "target/native-sources/tokio-1.54.1" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }
+
+[target.'cfg(target_os = "dross")'.dependencies]
+dross-host = { path = "../host" }
+dross-rt = { path = "../../user/rt", default-features = false }
+
+[profile.release]
+panic = "abort"

@@ -141,6 +141,54 @@ carries a relative path and returns no success payload; root deletion, traversal
 through a link, expired deadlines and resource limits fail explicitly. Limits
 and actual lifecycle semantics are documented in [fsd](../user/fsd/README.md).
 
+FILES ordinal 10, `HARD_LINK`, uses the RENAME path-pair encoding and returns
+an empty payload. Both names must resolve within the writable directory. The
+source must be a regular file and the destination must be absent. Ordinals
+11 and 12, `READ_LINK` and `LINK_INFO`, take a relative path. The final
+component may be a symlink. READ_LINK returns its stored target bytes, up to
+4096 bytes. LINK_INFO returns the ordinary INFO layout for the link itself.
+Intermediate symlinks are rejected on all three operations.
+
+FILES ordinal 13, `SYMLINK`, takes a u32 destination-name length, the
+destination name, and the literal target bytes. The name must be absent under
+the writable directory. Ordinals 14 and 15, `UNLINK_FILE` and `REMOVE_DIRECTORY`,
+take a relative path. The service checks its type and removes the leaf in one
+request. UNLINK_FILE accepts symlinks. REMOVE_DIRECTORY requires an empty
+directory. Both reject intermediate symlinks and deletion of the delegated root.
+
+FILES ordinal 16, `SET_TIMES`, takes a u32 mask, two u64 Unix nanosecond
+timestamps, and a relative path. Bits 0 and 1 select access and modification
+time. Bit 2 allows setting the final symlink inode's timestamps. The service
+requires write access and rejects intermediate symlinks.
+
+FILE ordinal 11, `APPEND`, takes up to 60 KiB of file data. The service selects
+EOF and writes in one operation, returning the resulting offset followed by the
+number of bytes written (two little-endian u64s). Ordinal 12, `SET_TIMES`,
+takes a little-endian u32 field mask (access time bit 0, modification time bit
+1) and both u64 timestamps in nanoseconds since the Unix epoch. Unselected
+fields retain their values. Both operations require a writable file endpoint.
+
+File stream operations use the FILE protocol. `OPEN_STREAM` (13) on a file
+takes an access mask (READ=1, WRITE=2), an append boolean (both u32) and an
+initial offset (u64), all little endian. Its reply carries a new stream endpoint
+on the same pinned file and lock owner. `CLONE_STREAM` (14) takes a nonzero u32
+subset of the stream's access and returns a separate endpoint sharing its cursor.
+Stream endpoints accept only clone, read, write and seek. `READ_STREAM` (15)
+takes a u32 byte count and returns bytes. `WRITE_STREAM` (16) takes bytes and
+returns a u64 count. Each transfers at most MAX_TRANSFER bytes and advances
+the shared cursor by completed I/O. Append chooses EOF in the write operation.
+`SEEK_STREAM` (17) takes a u32 origin (0=start, 1=current, 2=end) and a
+64-bit displacement (unsigned for start, signed otherwise), and returns the new
+u64 offset. Each stream is a separate RPC reader. The final endpoint on the
+open owner releases its inode and locks.
+
+FILE ordinals 18 and 19, `LISTEN_LOCAL` and `CONNECT_LOCAL`, take no body
+and require a writable file connection. Each returns one channel. The first
+registers a listener on the pinned inode until that file connection closes.
+A second listener receives EXISTS. CONNECT_LOCAL creates a duplex pair and
+delivers the server end in an empty message on the listener. A full listener
+queue returns BUSY. No payload bytes or endpoint addresses are stored on disk.
+
 ## Native networking
 
 NETWORK, TCP_STREAM, TCP_LISTENER and NETWORK_OBSERVER use major version 1.

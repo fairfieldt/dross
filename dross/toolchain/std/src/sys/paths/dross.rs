@@ -25,6 +25,9 @@ pub fn getcwd() -> io::Result<PathBuf> {
     Ok(CWD.lock().unwrap().clone())
 }
 pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     if path.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(io::ErrorKind::InvalidInput.into());
     }

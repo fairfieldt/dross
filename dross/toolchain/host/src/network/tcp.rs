@@ -375,6 +375,16 @@ unsafe extern "C" fn dross_host_tcp_shutdown(id: usize, mode: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_tcp_listener_take_error(id: usize, out: *mut i32) -> i32 {
+    match unsafe { listener(id) }.lock().take_error(super::deadline()) {
+        Ok(pending) => {
+            unsafe { *out = pending.map(super::error).unwrap_or(0) };
+            0
+        }
+        Err(failure) => super::error(failure),
+    }
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn dross_host_tcp_take_error(id: usize, out: *mut i32) -> i32 {
     match unsafe { stream(id) }
         .rpc

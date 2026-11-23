@@ -295,15 +295,16 @@ fn udp(family: Family, linklocal: bool) {
         lab.e[0].send_to(a, &over, Some(remote)),
         Err(Error::MessageTooLarge)
     );
-    for n in 0..40 {
-        assert_eq!(lab.e[0].send_to(a, &[n], Some(remote)), Ok(1));
+    let capacity = oscar_netstack3_native::datagrams::MAX_DATAGRAMS;
+    for n in 0..capacity + 24 {
+        assert_eq!(lab.e[0].send_to(a, &[n as u8], Some(remote)), Ok(1));
         lab.steps(2);
     }
-    assert_eq!(lab.e[1].udp_queue_usage(b), Ok((16, 16, 24)));
-    for n in 0..16 {
+    assert_eq!(lab.e[1].udp_queue_usage(b), Ok((capacity, capacity, 24)));
+    for n in 0..capacity {
         let m = lab.receive(1, b, &mut all, false);
         assert_eq!(m.copied, 1);
-        assert_eq!(all[0], n);
+        assert_eq!(all[0], n as u8);
     }
     assert_eq!(
         lab.e[1].recv_from(b, &mut all, false),
@@ -500,8 +501,44 @@ fn gateway6() {
         "dual-stack-test: IPv6 off-link route resolves configured gateway with NDP PASS"
     );
 }
+fn udp_group_output() {
+    let mut e = Engine::new(config(1), 0).unwrap();
+    let socket = e.create_udp(Family::Ipv4).unwrap();
+    let broadcast = v4(255, 2048);
+    assert!(!e.udp_broadcast(socket, None).unwrap());
+    assert_eq!(e.send_to(socket, b"broadcast", Some(broadcast)), Err(Error::PermissionDenied));
+    e.udp_broadcast(socket, Some(true)).unwrap();
+    assert_eq!(e.send_to(socket, b"broadcast", Some(broadcast)), Ok(9));
+    e.udp_multicast_ttl(socket, core::num::NonZeroU8::new(7)).unwrap();
+    e.udp_multicast_loop(socket, Some(false)).unwrap();
+    let group = IpEndpoint::V4(Endpoint { address: [239, 1, 2, 3], port: 2048 });
+    assert_eq!(e.send_to(socket, b"multicast", Some(group)), Ok(9));
+    let mut broadcast_sent = false;
+    let mut multicast_sent = false;
+    for n in 0..100 {
+        assert!(!e.pump(n * MS).failed);
+        while let Some(frame) = e.take_ethernet() {
+            if frame.len() >= 51 && frame[12..14] == [8, 0] && frame[23] == 17 {
+                if frame[42..51] == *b"broadcast" {
+                    assert_eq!(frame[..6], [255; 6]);
+                    broadcast_sent = true;
+                } else if frame[42..51] == *b"multicast" {
+                    assert_eq!(frame[..6], [1, 0, 94, 1, 2, 3]);
+                    assert_eq!(frame[22], 7);
+                    multicast_sent = true;
+                }
+            }
+        }
+        if broadcast_sent && multicast_sent { break; }
+    }
+    assert!(broadcast_sent && multicast_sent);
+    e.close(socket).unwrap();
+    dross_rt::println!("dual-stack-test: UDP IPv4 broadcast and multicast Ethernet headers PASS");
+}
+
 fn main(_: Handle) -> i32 {
     dross_rt::println!("dual-stack-test: native dual-stack UDP/TCP simulated Ethernet");
+    udp_group_output();
     policy();
     dad_conflict_and_link();
     gateway6();

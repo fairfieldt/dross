@@ -62,7 +62,7 @@ enum Phase {
 struct Job {
     id: JobId,
     /// Where it was sent. A job keeps its server when the service's changes.
-    server: IpEndpoint,
+    server: Option<IpEndpoint>,
     question: Question,
     deadline: u64,
     socket: Option<SocketId>,
@@ -79,6 +79,7 @@ pub struct Resolver {
     server: Option<IpEndpoint>,
     /// Servers for names in particular domains, by who set them: a name at or below one of the suffixes goes there.
     domains: Vec<(u32, IpEndpoint, Vec<alloc::string::String>)>,
+    hosts: Vec<(Name, [u8; 4])>,
     jobs: Vec<Job>,
     next: u64,
 }
@@ -96,6 +97,7 @@ impl Resolver {
         Ok(Self {
             server: None,
             domains: Vec::new(),
+            hosts: Vec::new(),
             jobs,
             next: 1,
         })
@@ -142,6 +144,16 @@ impl Resolver {
         self.domains.push((key, server, list));
         Ok(())
     }
+    /// Add an exact, boot-configured IPv4 name. AAAA queries for that name return NoData.
+    pub fn add_host(&mut self, name: &str, address: [u8; 4]) -> Result<(), Error> {
+        let name = Name::from_ascii(name).map_err(|_| Error::Invalid)?;
+        if name == Name::ROOT || self.hosts.iter().any(|(entry, _)| *entry == name) {
+            return Err(Error::Invalid);
+        }
+        self.hosts.try_reserve(1).map_err(|_| Error::NoResources)?;
+        self.hosts.push((name, address));
+        Ok(())
+    }
     /// The server for a name: its domain's, or the default.
     pub fn server_for(&self, name: &str) -> Option<IpEndpoint> {
         let name = name.trim_end_matches('.');
@@ -179,8 +191,32 @@ impl Resolver {
         if self.jobs.len() == MAX_JOBS {
             return Err(Error::NoResources);
         }
+        let parsed = Name::from_ascii(name).map_err(|_| Error::Invalid)?;
+        let id = JobId(self.next);
+        let next = self.next.checked_add(1).ok_or(Error::NoResources)?;
+        if let Some((_, addr)) = self.hosts.iter().find(|(host, _)| *host == parsed) {
+            let result = match kind {
+                QueryType::A => {
+                    let mut addresses = Vec::new();
+                    addresses.try_reserve(1).map_err(|_| Error::NoResources)?;
+                    addresses.push(wire::Address::V4(*addr));
+                    Ok(Resolved {
+                        answer: Answer { canonical_name: parsed, ttl: u32::MAX, addresses, aliases: 0 },
+                        expires_at: u64::MAX,
+                    })
+                }
+                QueryType::Aaaa => Err(Error::NoData),
+            };
+            self.jobs.push(Job {
+                id, server: None, question: Question { id: 0, name: parsed, kind }, deadline,
+                socket: None, phase: Phase::Terminal, request: Vec::new(), buffer: Vec::new(),
+                history: Vec::new(), aliases: 0, expires_at: u64::MAX, result: Some(result),
+            });
+            self.next = next;
+            return Ok(id);
+        }
         let server = self.server_for(name).ok_or(Error::Unreachable)?;
-        let name = Name::from_ascii(name).map_err(|_| Error::Invalid)?;
+        let name = parsed;
         let question = Question {
             id: engine.random_u16().map_err(net_error)?,
             name,
@@ -197,8 +233,6 @@ impl Resolver {
             .try_reserve_exact(wire::MAX_ALIASES + 1)
             .map_err(|_| Error::NoResources)?;
         history.push(name);
-        let id = JobId(self.next);
-        let next = self.next.checked_add(1).ok_or(Error::NoResources)?;
         let socket = engine.create_udp(server.family()).map_err(net_error)?;
         if let Err(e) = engine.udp_bind(socket, wildcard(server.family())) {
             let _ = engine.abort(socket);
@@ -207,7 +241,7 @@ impl Resolver {
         self.next = next;
         self.jobs.push(Job {
             id,
-            server,
+            server: Some(server),
             question,
             deadline: deadline.min(now.saturating_add(MAX_LIFETIME_NS)),
             socket: Some(socket),
@@ -388,7 +422,6 @@ impl Job {
         }
     }
     fn pump(&mut self, now: u64, engine: &mut Engine) -> bool {
-        let server = self.server;
         if self.result.is_some() {
             return false;
         }
@@ -396,6 +429,7 @@ impl Job {
             self.finish(Err(Error::TimedOut), engine);
             return false;
         }
+        let Some(server) = self.server else { return false };
         let result = self.progress(server, now, engine);
         match result {
             Ok(more) => more,

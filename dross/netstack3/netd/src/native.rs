@@ -34,6 +34,7 @@ pub fn status(e: NetError) -> i32 {
         NetError::NoResources => STATUS_LIMIT,
         NetError::NotConnected => STATUS_NOT_CONNECTED,
         NetError::BrokenPipe => STATUS_CLOSED,
+        NetError::PermissionDenied => STATUS_DENIED,
         NetError::MessageTooLarge => STATUS_MESSAGE_TOO_LARGE,
         NetError::Unsupported => STATUS_UNSUPPORTED,
     }
@@ -135,8 +136,14 @@ fn known(protocol: u32, op: u32) -> bool {
     match protocol {
         PROTOCOL_NETWORK => op <= 4,
         PROTOCOL_TCP_STREAM => (1..=13).contains(&op),
-        PROTOCOL_TCP_LISTENER => [1, 4, 5, 6, 7].contains(&op),
-        PROTOCOL_DATAGRAM_SOCKET => (1..=7).contains(&op),
+        PROTOCOL_TCP_LISTENER => [1, 4, 5, 6, 7, TCP_LISTENER_TAKE_ERROR].contains(&op),
+        PROTOCOL_DATAGRAM_SOCKET => {
+            (1..=7).contains(&op)
+                || matches!(
+                    op,
+                    DATAGRAM_SOCKET_TAKE_ERROR | DATAGRAM_SOCKET_GET_TTL | DATAGRAM_SOCKET_SET_TTL | DATAGRAM_SOCKET_GET_OPTION | DATAGRAM_SOCKET_SET_OPTION
+                )
+        }
         _ => false,
     }
 }
@@ -468,15 +475,15 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, mut m: Message) {
         let listener = matches!(c.role, Role::Listener { .. });
         let need = if matches!(c.role, Role::Datagram { .. }) {
             match h.ordinal {
-                1 => 1,
+                1 | DATAGRAM_SOCKET_SET_TTL | DATAGRAM_SOCKET_SET_OPTION => 1,
                 2 | 3 => 2,
-                4 => 8,
+                4 | DATAGRAM_SOCKET_TAKE_ERROR | DATAGRAM_SOCKET_GET_TTL | DATAGRAM_SOCKET_GET_OPTION => 8,
                 _ => 4,
             }
         } else if listener {
             match h.ordinal {
                 1 => 1,
-                4 => 4,
+                4 | TCP_LISTENER_TAKE_ERROR => 4,
                 _ => 2,
             }
         } else {
@@ -496,7 +503,12 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, mut m: Message) {
         if rights & need == 0 {
             return Err(STATUS_DENIED);
         }
-        if matches!(c.role, Role::Datagram { .. }) && matches!(h.ordinal, 1 | 2 | 3) {
+        if matches!(c.role, Role::Datagram { .. })
+            && matches!(
+                h.ordinal,
+                1 | 2 | 3 | DATAGRAM_SOCKET_GET_TTL | DATAGRAM_SOCKET_SET_TTL | DATAGRAM_SOCKET_GET_OPTION | DATAGRAM_SOCKET_SET_OPTION
+            )
+        {
             return datagram(d, c, &m, h);
         }
         match h.ordinal {
@@ -679,6 +691,25 @@ fn datagram(d: &mut Daemon, c: &mut Connection, m: &Message, h: Header) -> Resul
     use dross_rt::protocol::datagram as udp;
     let request = udp::decode_request(m.bytes(), m.handle_count()).map_err(|_| STATUS_MALFORMED)?;
     match request.operation {
+        udp::Operation::Ipv4Option(option, set) => {
+            let mut out = reply(h, 8, 0).map_err(|_| STATUS_LIMIT)?;
+            let value = match option {
+                udp::Ipv4Option::Broadcast => d.engine.udp_broadcast(c.socket, set.map(|v| v != 0)).map(u32::from),
+                udp::Ipv4Option::MulticastLoop => d.engine.udp_multicast_loop(c.socket, set.map(|v| v != 0)).map(u32::from),
+                udp::Ipv4Option::MulticastTtl => {
+                    let limit = set.map(|v| u8::try_from(v).ok().and_then(core::num::NonZeroU8::new).ok_or(STATUS_MALFORMED)).transpose()?;
+                    d.engine.udp_multicast_ttl(c.socket, limit).map(|v| u32::from(v.get()))
+                }
+            }.map_err(status)?;
+            out.bytes_mut()[36..40].copy_from_slice(&value.to_le_bytes());
+            Ok(out)
+        }
+        udp::Operation::HopLimit(set) => {
+            let mut out = reply(h, 8, 0).map_err(|_| STATUS_LIMIT)?;
+            let value = d.engine.udp_hop_limit(c.socket, set).map_err(status)?;
+            out.bytes_mut()[36..40].copy_from_slice(&u32::from(value.get()).to_le_bytes());
+            Ok(out)
+        }
         udp::Operation::SendTo { destination, bytes } => {
             let mut out = reply(h, 8, 0).map_err(|_| STATUS_LIMIT)?;
             let count = d

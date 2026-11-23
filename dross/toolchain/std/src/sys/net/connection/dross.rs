@@ -28,6 +28,9 @@ unsafe extern "C" {
         key: u64,
         out: *mut u64,
     ) -> i32;
+    fn dross_host_udp_option(id: usize, option: u32, set: bool, value: *mut u32) -> i32;
+    fn dross_host_udp_ttl(id: usize, set: bool, value: *mut u32) -> i32;
+    fn dross_host_udp_take_error(id: usize, out: *mut i32) -> i32;
     fn dross_host_udp_error(id: usize, out: *mut i32) -> i32;
     fn dross_host_udp_send(
         id: usize,
@@ -292,23 +295,28 @@ impl UdpSocket {
             Ok(())
         })
     }
-    pub fn set_broadcast(&self, _: bool) -> io::Result<()> {
-        unsupported()
+    fn ipv4_option(&self, option: u32, requested: Option<u32>) -> io::Result<u32> {
+        let mut value = requested.unwrap_or(0);
+        result(unsafe { dross_host_udp_option(self.0.id, option, requested.is_some(), &mut value) })?;
+        Ok(value)
+    }
+    pub fn set_broadcast(&self, value: bool) -> io::Result<()> {
+        self.ipv4_option(0, Some(u32::from(value))).map(|_| ())
     }
     pub fn broadcast(&self) -> io::Result<bool> {
-        unsupported()
+        self.ipv4_option(0, None).map(|value| value != 0)
     }
-    pub fn set_multicast_loop_v4(&self, _: bool) -> io::Result<()> {
-        unsupported()
+    pub fn set_multicast_loop_v4(&self, value: bool) -> io::Result<()> {
+        self.ipv4_option(1, Some(u32::from(value))).map(|_| ())
     }
     pub fn multicast_loop_v4(&self) -> io::Result<bool> {
-        unsupported()
+        self.ipv4_option(1, None).map(|value| value != 0)
     }
-    pub fn set_multicast_ttl_v4(&self, _: u32) -> io::Result<()> {
-        unsupported()
+    pub fn set_multicast_ttl_v4(&self, value: u32) -> io::Result<()> {
+        self.ipv4_option(2, Some(value)).map(|_| ())
     }
     pub fn multicast_ttl_v4(&self) -> io::Result<u32> {
-        unsupported()
+        self.ipv4_option(2, None)
     }
     pub fn set_multicast_loop_v6(&self, _: bool) -> io::Result<()> {
         unsupported()
@@ -328,14 +336,18 @@ impl UdpSocket {
     pub fn leave_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
         unsupported()
     }
-    pub fn set_ttl(&self, _: u32) -> io::Result<()> {
-        unsupported()
+    pub fn set_ttl(&self, mut ttl: u32) -> io::Result<()> {
+        result(unsafe { dross_host_udp_ttl(self.0.id, true, &mut ttl) })
     }
     pub fn ttl(&self) -> io::Result<u32> {
-        unsupported()
+        let mut ttl = 0;
+        result(unsafe { dross_host_udp_ttl(self.0.id, false, &mut ttl) })?;
+        Ok(ttl)
     }
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
-        unsupported()
+        let mut status = 0;
+        result(unsafe { dross_host_udp_take_error(self.0.id, &mut status) })?;
+        Ok((status != 0).then(|| error(status)))
     }
 }
 impl fmt::Debug for UdpSocket {
