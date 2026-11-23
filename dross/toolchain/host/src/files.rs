@@ -426,6 +426,7 @@ unsafe extern "C" fn dross_host_path_op(
             3 => root.rename(path, to, deadline()),
             4 => root.remove_tree(path, deadline()),
             6 => root.hard_link(path, to, deadline()),
+            9 | 10 => root.unlink(path, op == 10, deadline()),
             7 => root
                 .link_info(path, deadline())
                 .map(|value| unsafe { info(out, value, true) }),
@@ -464,7 +465,6 @@ unsafe extern "C" fn dross_host_readdir(
     emit: extern "C" fn(*mut (), *const u8, usize, u32, u64),
 ) -> i32 {
     let result = (|| {
-            9 | 10 => root.unlink(path, op == 10, deadline()),
         let path = unsafe { text(path, len) }?;
         let mut directory = root(|root| root.open_directory(path, false, deadline()))?;
         let end = deadline();
