@@ -703,6 +703,15 @@ pub fn spawn_linux_served(endpoint: Handle, image: Handle, argv: &[&str], envp: 
     syscall(n::SPAWN_LINUX_SERVED, [endpoint.0 as u64, &args as *const _ as u64, account.map_or(0, |h| h.0 as u64), 0, 0, 0]).map(|h| Handle(h as u32))
 }
 
+/// Use a delegated launch endpoint. Older image graphs omit the grant and
+/// keep the legacy default. A failure on an explicit endpoint is terminal.
+pub fn spawn_linux_on(endpoint: Option<Handle>, image: Handle, argv: &[&str], envp: &[&str], bootstrap: Option<Handle>) -> Result<Handle> {
+    match endpoint {
+        Some(endpoint) => spawn_linux_served(endpoint, image, argv, envp, bootstrap, None),
+        None => spawn_linux(image, argv, envp, bootstrap),
+    }
+}
+
 /// Construct an address space; executable loading belongs to its supervisor.
 pub fn process_create(account: Option<Handle>, endpoint: Option<Handle>, name: &str, bootstrap: Option<Handle>) -> Result<Handle> {
     process_create_with_mode(account, endpoint, name, bootstrap, 0)

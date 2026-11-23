@@ -32,10 +32,12 @@ CASES = {
          'unix authority: peer death contained and launch survives admin close', 'all checks passed'],
     ),
     'mixed': (
-        'mount test-mount /authority-a\nnetservice test-net\n'
-        'native unix-authority-test %mode=providers @test-mount=files @test-net=net\n'
+        'unix-instance-only\nmount test-mount /authority-a\nnetservice test-net\n'
+        'native unix-authority-test %mode=providers @test-mount=files @test-net=net '
+        '@module/unix-authority-probe=probe\n'
         'check /probe 0 m\nreboot\n',
-        ['/probe m exited with Ok(0)', 'all checks passed', '/authority-a unmounted'],
+        ['unix authority: mixed graph without a default instance', '/probe m exited with Ok(0)',
+         'all checks passed', '/authority-a unmounted'],
     ),
     'root': (
         'channel test-ready\nnetservice test-net\n'

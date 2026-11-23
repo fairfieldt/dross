@@ -17,6 +17,10 @@ fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).unwrap();
     match b.value("mode") {
         Some("providers") => {
+            if let Some(probe) = b.handle("probe") {
+                assert_eq!(sys::spawn_linux(probe, &["authority-probe"], &[], None), Err(Error::NotFound));
+                println!("unix authority: mixed graph without a default instance");
+            }
             mount_service(b.handle("files").unwrap());
             network_service(b.handle("net").unwrap(), 1);
             if let Some(ready) = b.handle("ready") {
