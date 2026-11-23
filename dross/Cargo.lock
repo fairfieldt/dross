@@ -866,6 +866,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "qcom-gauged"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "qcom-geni",
+]
+
+[[package]]
 name = "qcom-geni"
 version = "0.1.0"
 dependencies = [
