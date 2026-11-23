@@ -328,6 +328,76 @@ mod tests {
         assert!(!c.accept(&ap.encode(), ap, Some(7), 0).unwrap());
     }
     #[test]
+    fn both_selects_and_acknowledgements_cross_the_same_open_glink() {
+        let mut c = Channel::new().unwrap();
+        let ctl = |command, channel, value| Header { command, channel, value }.encode();
+        let receive = |c: &mut Channel, frame: Vec<u8>| {
+            let h = Header::parse(&frame).unwrap();
+            c.accept(&frame, h, Some(9), 25).unwrap()
+        };
+        receive(&mut c, ctl(1, 1, 1));
+        let mut open = ctl(2, 7, 7);
+        open.extend_from_slice(b"IPCRTR\0");
+        open.resize(16, 0);
+        receive(&mut c, open);
+        receive(&mut c, ctl(4, 2, 0));
+        let mut intents = ctl(5, 7, 8);
+        for id in 20u32..28 {
+            intents.extend_from_slice(&1024u32.to_le_bytes());
+            intents.extend_from_slice(&id.to_le_bytes());
+        }
+        receive(&mut c, intents);
+        let data = |payload: &[u8]| {
+            let mut b = ctl(9, 7, 1);
+            b.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(payload);
+            b.resize(b.len().next_multiple_of(8), 0);
+            b
+        };
+        receive(&mut c, data(&qrtr::hello(4, HOST).unwrap()));
+        receive(&mut c, data(&ctrl(4, 4, HOST, [SERVICE, 1, 4, 32])));
+        c.advance(0, 20).unwrap();
+        c.advance(1, 20).unwrap();
+        let mut emitted = [false; 2];
+        while let Some(b) = c.front() {
+            let h = Header::parse(b).unwrap();
+            if h.command == 9 {
+                let len = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
+                let q = Packet::parse(&b[16..16 + len]).unwrap();
+                if q.kind == 1 {
+                    let i = (q.source.port - 0x1000) as usize;
+                    assert!(i < 2);
+                    let m = wcn3990::qmi::Message::parse(q.body).unwrap();
+                    assert_eq!((m.id, m.transaction), (0x20, Client::tid(i, 1)));
+                    assert_eq!(&m.body[3..7], &(i as u32).to_le_bytes());
+                    emitted[i] = true;
+                }
+            }
+            c.published();
+        }
+        assert_eq!(emitted, [true, true]);
+        for i in [1usize, 0] {
+            let mut m = wcn3990::qmi::Builder::new(wcn3990::qmi::Kind::Response, Client::tid(i, 1), 0x20);
+            m.field(2, &[0; 4]).unwrap();
+            let body = m.finish();
+            let q = Packet {
+                kind: 1,
+                source: Address { node: 4, port: 32 },
+                destination: Client::address(i),
+                confirm_rx: true,
+                body: &body,
+            }
+            .encode()
+            .unwrap();
+            receive(&mut c, data(&q));
+            assert_eq!(c.vote(i), Ok(Vote::Selected));
+            if i == 1 {
+                assert_eq!(c.vote(0), Ok(Vote::Selecting));
+            }
+        }
+    }
+    #[test]
     fn votes_require_own_peer_id_tid_and_result_at_each_phase() {
         use Vote::*;
         let peer = Address { node: 5, port: 11 };
