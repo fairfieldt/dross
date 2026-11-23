@@ -160,6 +160,22 @@ impl<'a, T: Endpoint> Session<'a, T> {
         }
         Err(Error::Timeout)
     }
+    fn map_page(&mut self)->Result<u32>{
+            let mut map = [0; 20];
+            put16(&mut map, 0, 3);
+            put16(&mut map, 2, 1);
+            put32(&mut map, 8, IOVA);
+            put32(&mut map, 12, crate::tone::ADDRESS_UPPER);
+            put32(&mut map, 16, PAGE_BYTES as u32);
+            self.command::<7>(MAP, (0, 0), &map, MAP_REPLY)
+    }
+    /// Commission the real writer aperture without opening any stream, COPP,
+    /// port or READ. Never re-use the session after a partial MAP/UNMAP.
+    pub fn qualify_page(&mut self)->Result<()>{
+        if self.phase!=Phase::Fresh{return Err(Error::Busy)}self.phase=Phase::Busy;
+        let r=(||{self.io.wipe()?;self.map=self.map_page()?;self.command::<7>(UNMAP,(0,0),&self.map.to_le_bytes(),BASIC_RESULT)?;self.io.wipe()})();
+        if r.is_err(){self.poison()}else{self.phase=Phase::Closed}r
+    }
     pub fn open(&mut self) -> Result<()> {
         if self.phase != Phase::Fresh {
             return Err(Error::Busy);
@@ -167,13 +183,7 @@ impl<'a, T: Endpoint> Session<'a, T> {
         self.phase = Phase::Busy;
         let res = (|| {
             self.io.wipe()?;
-            let mut map = [0; 20];
-            put16(&mut map, 0, 3);
-            put16(&mut map, 2, 1);
-            put32(&mut map, 8, IOVA);
-            put32(&mut map, 12, crate::tone::ADDRESS_UPPER);
-            put32(&mut map, 16, PAGE_BYTES as u32);
-            self.map = self.command::<7>(MAP, (0, 0), &map, MAP_REPLY)?;
+            self.map = self.map_page()?;
             self.command::<7>(asm::OPEN_READ, (PORT, PORT), &asm::open(), BASIC_RESULT)?;
             let port = self.input.port();
             let mut copp = [0; 28];

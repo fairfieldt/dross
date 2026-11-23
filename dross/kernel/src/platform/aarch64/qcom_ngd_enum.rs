@@ -307,8 +307,9 @@ fn offcheck<F: Fn() -> Result<(), Error>>(port: &Port<F>, pgd: u8, ifd: u8) -> R
         #[cfg(feature = "enchilada-silent-channel")]
         {
             quiet_channel(port, pgd)?;
+            crate::println!("qcom-slim-channel: post-remove cfg={:#x} status={:#x} irq={:#x} next_tid={}",port.read(0)?,port.read(4)?,port.read(0x14)?,b.tid);
             ngd::check(&mut b, pgd, crate::time::now_ns() / 1000 + 80_000)
-                .map_err(|_| Error::AccessDenied)?;
+                .map_err(|e| {crate::println!("qcom-slim-channel: post-remove off-check refused {e:?}");Error::AccessDenied})?;
         }
     }
     Ok(())

@@ -45,7 +45,10 @@ def main():
     p.add_argument('--enchilada-indicator-check', action='store_true', help='kernel-owned framebuffer banner readback/retention across a silent cutoff, not a live mic')
     p.add_argument('--enchilada-afe-configcheck', action='store_true', help='send only fixed AFE bottom-TX config to real LPASS, no port start or capture')
     p.add_argument('--enchilada-silent-channel', action='store_true', help='qualify a silent 48k channel schedule and full removal; no ADC or capture port start')
+    p.add_argument('--enchilada-page-check',action='store_true',help='same held USB/ADSP owner: fixed zero NC page, DSP MAP/UNMAP only; no input stream')
     a = p.parse_args()
+    if a.enchilada_page_check and not a.enchilada_silent_channel:
+        p.error('page qualification requires fixed silent profile')
     if a.enchilada_silent_channel and not a.enchilada_afe_configcheck:
         p.error('channel qualification requires silent bottom config profile')
     if a.enchilada_afe_configcheck and not a.enchilada_indicator_check:
@@ -75,7 +78,11 @@ def main():
                 '4cc75600cdf8c543c8d1eae0ced02f8a262164dba72834650cdd31ca9b941109')
         if tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (a.stock_dtb, a.mainline_dtb)) != pins:
             p.error('reset snapshot requires the pinned A6003 stock and mainline board descriptors')
-        features = ['--features', 'enchilada-silent-channel' if a.enchilada_silent_channel else 'enchilada-afe-configcheck' if a.enchilada_afe_configcheck else 'enchilada-indicator-check' if a.enchilada_indicator_check else 'enchilada-codec-cutoffcheck' if a.enchilada_codec_cutoffcheck else 'enchilada-codec-clockcheck' if a.enchilada_codec_clockcheck else 'enchilada-codec-offcheck' if a.enchilada_codec_offcheck else 'enchilada-codec-census' if a.enchilada_codec_census else 'enchilada-ngd-enumerate' if a.enchilada_ngd_enumerate else 'enchilada-slim-power' if a.enchilada_slim_power else 'enchilada-slim-census' if census else 'enchilada-hold-reset' if a.enchilada_hold_reset else 'enchilada-reset-snapshot']
+        stages = ('page_check','silent_channel','afe_configcheck','indicator_check','codec_cutoffcheck',
+                  'codec_clockcheck','codec_offcheck','codec_census','ngd_enumerate','slim_power',
+                  'slim_census','hold_reset','reset_snapshot')
+        stage = next(name for name in stages if getattr(a, 'enchilada_' + name))
+        features = ['--features', 'enchilada-' + stage.replace('_', '-')]
     if a.usb_session_ms is not None and (not a.probe_watchdog or not 0 < a.usb_session_ms <= 600_000):
         p.error('--usb-session-ms needs --probe-watchdog and 1..600000 ms')
     if a.normal_use and (a.probe_watchdog or a.usb_session_ms is not None):
@@ -103,6 +110,13 @@ def main():
         config = (b'channel censusopen\nchannel censusdone\n' + config
                   .replace(b'check-timeout 13500\nnative-check dwc3d 0 ', b'native dwc3d @censusopen=console-ready @censusdone=done ')
                   .replace(b'sleep 500\n', b'require censusopen 5000 7265616479\n' + start + b'wait censusdone 13000\nsleep 500\n'))
+    if a.enchilada_page_check:
+        # Same process as the UFS lease: do not relax SMMU namespace custody.
+        # Hold the domain for dwc3d; wait for its host-DTR receipt before PAS.
+        lines=config.splitlines(keepends=True)
+        ufs=next(x for x in lines if x.startswith(b'native phone-console-domain '))
+        combined=start.rstrip()+b' @censusopen=console-open '+ufs.split(b' ',2)[2]
+        config=b''.join(combined if x==ufs else x for x in lines if not x.startswith(b'require censusopen ') and x!=start)
     modules = []
     names = {'init', 'init.conf', 'entropy.seed', 'boot-epoch'}
     for value in a.module:

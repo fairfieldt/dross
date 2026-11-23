@@ -319,6 +319,8 @@ impl RunningSession{
                                     // No bus traffic, config writes or codec/IFD accesses. Only on our
                                     // exact controller, after its session's ACTIVE ack and fresh custody.
                                     custody.verify()?;irqs.watchdog_quiet()?;
+                                    #[cfg(feature="enchilada-page-check")]
+                                    capture_page::qualify(&mut probe,&mut window,end,||{custody.verify_mapping_window()?;irqs.watchdog_quiet()})?;
                                     let base=crate::mem::map_mmio(0x171c0000,4096);
                                     let bank=crate::mem::map_mmio(0x171c1000,4096);
                                     let version=dross_abi::io::read32(base)>>16;
@@ -462,3 +464,6 @@ fn capture_basic(probe:&mut qcom_audio::adsp_apr::Probe,window:&mut impl qcom_au
  match(h.opcode,b.len()){(0x100be,4)=>continue,(BASIC_RESULT,8)=>return Ok(u32::from_le_bytes(b[4..8].try_into().unwrap())),_=>return Err(Error::InvalidArgs)}
  }core::hint::spin_loop()}Err(Error::TimedOut)
 }
+
+#[cfg(feature="enchilada-page-check")]
+#[path="qcom_capture_page.rs"]mod capture_page;

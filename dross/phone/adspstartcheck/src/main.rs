@@ -50,6 +50,14 @@ fn run(handle: Handle) -> i32 {
     let start = required(&boot, "resource/qcom-adsp-start");
     let metadata = required(&boot, "mdt");
     let loads = required(&boot, "loads");
+    let shared=if let Some(ready)=boot.handle("console-open") {
+        let p=required(&boot,"resource/qcom-ufs-power");let d=required(&boot,"resource/qcom-ufs-dma");
+        let g=boot.value_u64("qcom-ufs-dma-group").unwrap_or_else(||park("Apps group",Error::BadHandle));
+        let lease=sys::platform_power_acquire(p).unwrap_or_else(|e|park("Apps power",e));
+        let space=dross_rt::pci::DmaSpace::platform(d,g,4096).unwrap_or_else(|e|park("Apps bank",e));
+        let mut msg=[0;5];if sys::channel_read(ready,&mut msg,&mut [],sys::after_ms(7000))!=Ok((5,0)) || &msg!=b"ready"{park("USB console-ready",Error::TimedOut)}
+        Some((lease,space))
+    }else{None};
     let lease = sys::platform_power_acquire(power).unwrap_or_else(|e| park("power", e));
     let initialized =
         sys::adsp_prepare(authority, lease, metadata).unwrap_or_else(|e| park("init image", e));
@@ -66,5 +74,6 @@ fn run(handle: Handle) -> i32 {
     log(format_args!(
         "phone-adsp-startcheck: PASS ADSP ready, APR GET_STATE state={state:#x}; left running for the reboot"
     ));
+    if shared.is_some(){loop{dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(500))}}
     0
 }
