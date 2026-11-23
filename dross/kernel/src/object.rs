@@ -72,7 +72,9 @@ impl Entry {
     pub fn new(object: Object) -> Entry {
         let r = match &object {
             #[cfg(target_arch="aarch64")]
-            Object::AdspInitialized(_)|Object::AdspRunning(_)=>rights::READ|rights::DUPLICATE,
+            Object::AdspInitialized(_)=>rights::READ|rights::DUPLICATE,
+            #[cfg(target_arch="aarch64")]
+            Object::AdspRunning(_)=>rights::READ|rights::WRITE|rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]
             // TRANSFER: a driver hands its lease to its next run (DRIVER-RESTART.md section 2).
             Object::PowerLease(_) => rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER,
