@@ -109,6 +109,7 @@ class QuakeCheckConf(unittest.TestCase):
         self.assertIn('@gpu-quake-session=client @gpu-quake-launcher=client', gpud)
         self.assertEqual(conf[at(desktop.QUAKE_CHECK_SCRIPT)], f'check busybox 0 sh /{desktop.QUAKE_CHECK_SCRIPT}')
         # Quake's files come from RAM: the check reads no data volume.
+        self.assertIn('%pci=none', conf[at('native ram-assets')].split())
         self.assertEqual(conf[at('native ram-assets') + 1], 'require fsready 60000 7265616479')
         self.assertFalse([line for line in conf if line.startswith(('mount data', 'native fsd'))])
 

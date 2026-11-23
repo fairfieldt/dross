@@ -68,6 +68,24 @@ static DISK_FINISH: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8:
 static PLATFORM_DRAIN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 
+/// Keep one entry per launch line so its index still matches the execution pass.
+fn config_pci_clients(
+    mut platform: Builder,
+    lines: &[&alloc::vec::Vec<&str>],
+    ends: &mut alloc::vec::Vec<Option<Handle>>,
+) -> Builder {
+    for (index, line) in lines.iter().enumerate() {
+        if line.contains(&"%pci=none") {
+            ends.push(None);
+        } else {
+            let (client, driver) = sys::channel_create().expect("PCI client channel");
+            platform = platform.handle(&alloc::format!("client/conf{index}"), client);
+            ends.push(Some(driver));
+        }
+    }
+    platform
+}
+
 fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("bootstrap");
     platform::expand(&mut b).expect("platform bootstrap collection");
@@ -331,11 +349,7 @@ fn main(boot: Handle) -> i32 {
             pb = pb.value(name, value);
         }
     }
-    for (i, _) in lines.iter().enumerate() {
-        let (mine, theirs) = sys::channel_create().unwrap();
-        pb = pb.handle(&alloc::format!("client/conf{i}"), mine);
-        conf_ends.push(Some(theirs));
-    }
+    pb = config_pci_clients(pb, &lines, &mut conf_ends);
     bootstrap::spawn(pcid, "pcid", pb, u64::MAX).expect("spawn pcid");
     } else if let (Some(pcid), Some(ecam)) = (b.handle("module/pcid"), b.value_u64("ecam")) {
     let buses = b.value("ecam-buses").unwrap_or("0 0");
@@ -362,11 +376,7 @@ fn main(boot: Handle) -> i32 {
         pb = pb.handle(&alloc::format!("client/{d}"), mine);
         driver_ends.push(theirs);
     }
-    for (i, _) in lines.iter().enumerate() {
-        let (mine, theirs) = sys::channel_create().unwrap();
-        pb = pb.handle(&alloc::format!("client/conf{i}"), mine);
-        conf_ends.push(Some(theirs));
-    }
+    pb = config_pci_clients(pb, &lines, &mut conf_ends);
     bootstrap::spawn(pcid, "pcid", pb, u64::MAX).expect("spawn pcid");
     } else {
         conf_ends.resize(lines.len(), None);
@@ -1140,6 +1150,7 @@ fn copy_acpi_table(b: &Bootstrap, physical: u64, length: u64) -> Option<(Handle,
 fn take_ends(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> Args {
     let mut args = Args::default();
     for a in words {
+        if *a == "%pci=none" { continue; }
         if let Some((k, v)) = a.strip_prefix('%').and_then(|kv| kv.split_once('=')) {
             let v = match v.strip_prefix('$') {
                 Some(name) => match b.value(name) {

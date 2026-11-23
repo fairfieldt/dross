@@ -374,7 +374,7 @@ def quake_timedemo_lines(geometry, values, gpu, bus, control, before=()):
     gpud connections `GPU-session` and `GPU-launcher`, and the time Quake has to quit by itself. `control` is
     ram-assets' private stop channel."""
     return [
-        f'native ram-assets @module/quake-files=image @module/fsd=fsd @fsadmin=admin @fsready=ready @{control}=control '
+        f'native ram-assets %pci=none @module/quake-files=image @module/fsd=fsd @fsadmin=admin @fsready=ready @{control}=control '
             '%boot-epoch=$boot-epoch',
         'require fsready 60000 7265616479',
         'sleep 3000',
