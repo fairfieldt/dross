@@ -44,10 +44,12 @@ IMAGE_FILES = {'DROSS.EFI', 'data.img', 'kernel.Image', 'desktop.bundle'}
 
 READY = ['launcher: started oscar-term']
 LISTS = re.compile(r'launcher: lists ([^\r\n]*)[\r\n]')
-FAILURES = ['panic', 'kernel fault', 'user fault', 'init: FAILED', 'checks FAILED', 'boot failure', 'no fonts',
-            'power request failed', 'storage drain incomplete']
-# The launcher's own errors starting a program it lists (desktop/launcher/src/bin/oscar-launcher.rs).
-LAUNCHER_ERRORS = re.compile(r'launcher: [^\r\n]*(could not|Err\(|Error|unknown graphics provider|has no renderer)[^\r\n]*')
+FAILURES = ['panicked', 'panic on cpu', 'KERNEL PANIC', 'kernel fault', 'user fault', 'init: FAILED', 'checks FAILED',
+            'boot failure', 'no fonts', 'power request failed', 'storage drain incomplete']
+# What the launcher reports about a program or service going wrong (aarch64/apple/platform_session.py's rule, less
+# the browser rendering on the CPU: these machines give programs no GPU).
+LAUNCHER_ERRORS = re.compile(r"launcher: [^\r\n]*(could not|couldn't|didn't|failed|[Ee]rror|Err\(|Denied|NotFound|"
+                             r"TimedOut|Closed|lost its GPU)[^\r\n]*")
 END_REQUESTED = re.compile(r'powerd: \w+ requested|power: Unix instance requested')
 END_DONE = 'power: disks finished in '
 
@@ -106,6 +108,26 @@ def qmp_type(path, text):
         time.sleep(0.35)
 
 
+def problems(text):
+    """What in a serial log fails a session: a panic, a program without its fonts, a launcher error."""
+    found = [f'failed: {marker}' for marker in FAILURES if marker in text]
+    found += [f'failed: {m.group(0).strip()}' for m in LAUNCHER_ERRORS.finditer(text)]
+    return found
+
+
+def readiness(text, source, catalog_apps=None):
+    """(ready, problems) for a serial log: ready once the build's commit, the launcher's list (exactly the catalog's
+    apps, when given) and the terminal's start are there and nothing failed."""
+    found = problems(text)
+    missing = [m for m in [f'DROSS_SOURCE_SHA={source}', 'launcher: lists ', *READY] if m not in text]
+    lists = LISTS.findall(text)
+    if catalog_apps is not None and lists and lists[-1].split() != catalog_apps:
+        found.append(f'failed: the launcher listed {lists[-1]}; the catalog has {" ".join(catalog_apps)}')
+    if 'launcher: lists ' not in missing and not lists:
+        missing.append('launcher: lists (a whole line)')
+    return not found and not missing, found + ['missing: '+m for m in missing]
+
+
 def serve(run):
     """The keeper: boots RUN/image, waits for readiness, holds the session and ends it normally."""
     run = Path(run).resolve()
@@ -153,11 +175,6 @@ def serve(run):
             path = Path(found[-1])/'serial.log' if found else None
         return path.read_text(errors='replace') if path and path.exists() else ''
 
-    def problems(text):
-        found = [f'the log has {marker!r}' for marker in FAILURES if marker in text]
-        found += [f'launcher error: {m.group(0).strip()}' for m in LAUNCHER_ERRORS.finditer(text)]
-        return found
-
     password_set = False
     ready_by = time.monotonic()+kind['ready_seconds']
     deadline = time.monotonic()+config['seconds']
@@ -172,27 +189,18 @@ def serve(run):
                 pass
         text = serial()
         if state['phase'] == 'booting':
-            lists = LISTS.findall(text)
-            found = problems(text)
-            if found:
-                update(error='; '.join(found))
-                reason = 'failed before ready'
-                break
-            if lists and all(marker in text for marker in READY):
-                listed = lists[-1].split()
-                if config.get('catalog_apps') is not None and listed != config['catalog_apps']:
-                    update(error=f'the launcher listed {" ".join(listed)}; the catalog has '
-                                 f'{" ".join(config["catalog_apps"])}')
-                    reason = 'failed before ready'
-                    break
+            done, found = readiness(text, config['source'], config.get('catalog_apps'))
+            if done:
                 # A moment for the terminal's own start-up lines (its fonts) to reach the log.
                 time.sleep(5)
                 text = serial()
-                found = problems(text)
-                if found:
-                    update(error='; '.join(found))
-                    reason = 'failed before ready'
-                    break
+                done, found = readiness(text, config['source'], config.get('catalog_apps'))
+            failed = [f for f in found if not f.startswith('missing: ')]
+            if failed:
+                update(error='; '.join(failed))
+                reason = 'failed before ready'
+                break
+            if done:
                 try:
                     qmp(qmp_socket, 'screendump', filename=str(run/'ready.ppm'))
                 except OSError:
@@ -204,8 +212,7 @@ def serve(run):
                                         'launcher_lines': lines[:40], 'vnc_port': vnc_port, 'ssh_port': ssh_port})
                 continue
             if time.monotonic() > ready_by:
-                missing = [m for m in ['launcher: lists ', *READY] if m not in text]
-                update(error=f'not ready after {kind["ready_seconds"]} s: missing {missing}')
+                update(error=f'not ready after {kind["ready_seconds"]} s: ' + '; '.join(found))
                 reason = 'not ready in time'
                 break
             if (run/'STOP').exists():
