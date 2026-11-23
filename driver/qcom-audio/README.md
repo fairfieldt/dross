@@ -182,44 +182,38 @@ Console lines after the APR stage, last on screen:
 feature: without it there is no SLIMbus capture port and no `start_capture` in `afe.rs` at all, so a
 default build cannot start one.
 
-The route is the plan's §4 source-specific half: the AFE port `SLIMBUS_7_TX` (`0x400F`), configured
-mono s16 at the codec's back-end rate (8 kHz CVSD, 16 kHz mSBC) and started before the read stream
-opens, stopped before it closes. The read stream is the ASM `HandsFree` session, fixed at **16 kHz
-for both codecs** (`capture_stream::Source::HandsFree`), so the DSP does the conversion and this
-route never resamples. `src/afe.rs` carries the `afe_param_id_slimbus_cfg` payload, the device start
-and stop, and a configure-then-start that waits for each answer (bounded by the command's deadline
-*and* by a poll count, so a transport whose clock never moves still times out instead of hanging).
+The route is the plan's §4 source-specific half. It programs the Bluetooth chip's side first
+(`src/btfm.rs`), then the AFE port `SLIMBUS_7_TX` (`0x400F`), then opens the read stream; it closes
+them in reverse. The stream is the ASM `HandsFree` session, fixed at **16 kHz for both codecs**
+(`capture_stream::Source::HandsFree`), so the DSP converts and this route never resamples.
 
-Evidence, pinned: Linux v6.12 commit `adc218676eef25575469234709c2d87185ca223a`,
-`sound/soc/qcom/qdsp6/q6afe.c` lines 28-30 (`AFE_PORT_CMD_DEVICE_START`/`STOP`,
-`AFE_PORT_CMD_SET_PARAM_V2`), 42 (`AFE_PARAM_ID_SLIMBUS_CONFIG`), 81 (API version), 89-115
-(`AFE_PORT_ID_SLIMBUS_MULTI_CHAN_n_TX`: channel 0 = `0x4001`, two per channel), 420-466 (the
-configuration struct); OnePlus R11 techpack commit `2c2c0f109ba2a45d60f95155bea1c3ab9524188c`,
-`include/dsp/q6afe-v2.h` (`IDX_SLIMBUS_7_TX`) and `dsp/q6afe.c:3743,4300-4312` (the port takes
-`AFE_PARAM_ID_SLIMBUS_CONFIG`), which is the stock AFE the mixer path's `SLIM_7_TX` names.
+Verified values, with their sources (nothing here is a guess):
 
-Two values are **the caller's, not this code's**: the SLIMbus hardware block (`slimbus_dev_id`) and
-the per-port shared-channel mapping. They are not guessed here — `SlimbusConfig::hands_free` takes
-them, `encode` refuses a mapping that is not a shared channel id (128-255, or 0 for unmapped), and
-the route refuses to open at all without them (`HandsFree::new(.., None)`). They are still to be
-read from the kernel that carries the Bluetooth slave driver (`btfmslim_slave` is not in the techpack
-commit above), so nothing here publishes a hardware-facing configuration that has not been verified.
+| Value | What it is | Source |
+|---|---|---|
+| `CHRK_SB_PGD_PORT_TX_SCO` = 0, "SCO_Tx" | the chip's SCO TX port | OnePlus `android_kernel_oneplus_sdm845` commit `1f584f0fefc7a67853f95b00880847a0d4302d1c`, `drivers/bluetooth/btfm_slim_wcn3990.c:31-32`, `.h:78` |
+| `0x100 = 0x01`, `0x1F0 = 0x03`, `0x050 = 0x03` | its enable sequence (multichannel, over/underrun recovery, enable + WM L1) | same file, `:158-215`; `0x050 = 0x00` disables |
+| `AFE_SLIMBUS_DEVICE_2` = `0x1` | the SLIMbus block the Bluetooth ports are on | R11 techpack commit `2c2c0f109ba2a45d60f95155bea1c3ab9524188c`, `include/dsp/apr_audio-v2.h:2458-2461`; `asoc/msm-dai-q6-v2.c:1723-1733` maps `SLIMBUS_7_TX` to it |
+| no shared channels | the port's channel is the AFE port's own (7); `shared_ch_mapping` stays zero | `asoc/msm-dai-q6-v2.c:2053-2088` fills it only from the `SLIM_n_TX Channels` control; the stock mixer sets one only for `SLIM_0_TX` (`mixer_paths_tavil.xml:187`), and `audio-record bt-sco` sets nothing but `MultiMedia1 Mixer SLIM_7_TX` (`:1510-1512`) |
+| back end 8 kHz (CVSD), 16 kHz (mSBC) | the port's rate | `asoc/sdm845.c:416` (`slim_tx_cfg[SLIM_TX_7]` = 8 kHz, s16, mono); the wideband path sets `BT SampleRate KHZ_16` |
+| `0x400F`, `SET_PARAM_V2`, `DEVICE_START/STOP`, `0x00010212`, API version 1 | the AFE port, commands, parameter and version | Linux v6.12 `adc218676eef25575469234709c2d87185ca223a`, `q6afe.c:28-30,42,81,89-115,420-466` |
 
 The stream and the mixer are the shared capture work's: `hfp_route::Stream` (open at a rate with one
 20 ms period's size, read a period, close and confirm) and `hfp_route::Mixer` (`MultiMedia1 Mixer
 SLIM_7_TX` connect and disconnect), so one owner holds the ASM read session, the mapped periods and
-the lease for both sources. The cutoff reaches the capture through the HFP window
+the lease for both sources. The chip's bus is `btfm::Port` (one one-byte register write), which the
+SLIMbus driver provides. The cutoff reaches the capture through the HFP window
 (`hfp::headset::Config::cutoff`): without it the window refuses and releases the eSCO link, and this
 route is never asked to open.
 
-A failed step unwinds what may be open — port stop, stream close, mixer unmap, every error kept —
-and the route is then `Idle` (retryable) only if the unwind was confirmed; otherwise it is
-`Uncertain`, refuses to reopen, and waits for the caller's `recover()` once the DSP is quiesced. A
-short, odd or over-long read is a fault, not a truncation: nothing is handed out and the route
-becomes `Uncertain`. The period scratch is zeroed on every way out — a read, a fault, a close, and
-the drop — and no sample is ever logged.
+A failed step unwinds what may be open — AFE stop, stream close, chip disable, mixer unmap, every
+error kept — and the route is then `Idle` (retryable) only if the unwind was confirmed; otherwise it
+is `Uncertain`, refuses to reopen, and waits for the caller's `recover()` once the DSP and the chip
+are known quiet. A short, odd or over-long read is a fault, not a truncation. The period scratch is
+zeroed on every way out — a read, a fault, a close, and the drop — and no sample is ever logged.
 
-Checks: `cargo test --offline -p qcom-audio --features headset-capture` (117 tests; the SLIMbus
-payload byte by byte, the configure/start/poll/stop life on the wire, a refused start, a frozen
-clock, and the route's open, 16 kHz reads, refusals, unwinding, uncertain teardown, failed reads and
-erased scratch).
+Checks: `cargo test --offline -p qcom-audio --features headset-capture` (123 tests; the chip's
+register sequence against the stock oracle and its failures, the SLIMbus payload byte by byte with
+the verified device and empty mapping, the configure/start/poll/stop life on the wire, a refused
+start, a frozen clock, and the route's open, 16 kHz reads, refusals, unwinding, uncertain teardown,
+failed reads and erased scratch).

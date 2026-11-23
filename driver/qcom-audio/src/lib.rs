@@ -54,3 +54,7 @@ pub mod capture_stream;
 /// The headset's source-specific capture: `SLIMBUS_7_TX` and the handoff from HFP.
 #[cfg(feature = "headset-capture")]
 pub mod hfp_route;
+
+/// The Bluetooth chip's side of that route: the WCN3990's SCO TX port, programmed over SLIMbus.
+#[cfg(feature = "headset-capture")]
+pub mod btfm;

@@ -33,6 +33,7 @@ use crate::{
     afe::{self, Port, SlimbusConfig},
     apr::Transport,
 };
+use crate::btfm;
 use hfp::headset::Backend;
 use hfp::route::Capture as Plan;
 
@@ -75,12 +76,12 @@ pub enum Route {
 /// The SLIMbus device and the shared-channel mapping are the caller's, from the board's evidence
 /// ([`SlimbusConfig`]); without them the route refuses to open rather than send a configuration
 /// nobody has verified.
-pub struct HandsFree<T: Transport, P, S: Stream, M: Mixer> {
+pub struct HandsFree<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port> {
     port: Port<T, P>,
     stream: S,
     mixer: M,
-    /// The caller's verified SLIMbus block and channel mapping; the rate comes from each plan.
-    slimbus: Option<SlimbusConfig>,
+    /// The chip's SCO TX port, programmed before the AFE port starts and disabled after it stops.
+    chip: C,
     route: Route,
     plan: Option<Plan>,
     /// One period of the stream's bytes and the samples decoded from it. Erased on every way out:
@@ -89,15 +90,15 @@ pub struct HandsFree<T: Transport, P, S: Stream, M: Mixer> {
     samples: Vec<i16>,
 }
 
-impl<T: Transport, P, S: Stream, M: Mixer> HandsFree<T, P, S, M> {
-    /// A route over the caller's port, stream and mixer, and the caller's verified SLIMbus
-    /// configuration. Nothing is opened or sent here.
-    pub fn new(port: Port<T, P>, stream: S, mixer: M, slimbus: Option<SlimbusConfig>) -> Self {
+impl<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port> HandsFree<T, P, S, M, C> {
+    /// A route over the caller's AFE port, read stream, mixer and the chip's SLIMbus port. Nothing
+    /// is opened or sent here.
+    pub fn new(port: Port<T, P>, stream: S, mixer: M, chip: C) -> Self {
         Self {
             port,
             stream,
             mixer,
-            slimbus,
+            chip,
             route: Route::Idle,
             plan: None,
             bytes: Vec::new(),
@@ -152,19 +153,22 @@ impl<T: Transport, P, S: Stream, M: Mixer> HandsFree<T, P, S, M> {
         if self.route != Route::Idle {
             return false;
         }
-        // No verified SLIMbus block or channel mapping: nothing is sent.
-        let Some(template) = self.slimbus else { return false };
         if plan.validate().is_err() {
             return false;
         }
-        let config = SlimbusConfig { rate: plan.backend.rate, ..template };
+        // The stock route's own values: `AFE_SLIMBUS_DEVICE_2`, no shared channels, the codec's
+        // back-end rate.
+        let config = SlimbusConfig::hands_free(plan.backend.rate);
         enum Step {
             Mixer,
+            Chip,
             Port,
             Stream,
         }
         let failed = if self.mixer.connect().is_err() {
             Some(Step::Mixer)
+        } else if btfm::enable(&mut self.chip).is_err() {
+            Some(Step::Chip)
         } else if self.port.configure_slimbus_and_start(config).is_err() {
             Some(Step::Port)
         } else if self.stream.open(plan.stream.rate, period_bytes(plan.stream.rate)).is_err() {
@@ -181,6 +185,11 @@ impl<T: Transport, P, S: Stream, M: Mixer> HandsFree<T, P, S, M> {
             }
             if matches!(step, Step::Stream) {
                 clean &= self.stream.close();
+            }
+            // The chip's port is disabled after the AFE port stops, before the mixer is unmapped:
+            // the reverse of the order it was opened in.
+            if matches!(step, Step::Chip | Step::Port | Step::Stream) {
+                clean &= btfm::disable(&mut self.chip).is_ok();
             }
             // The mixer is unmapped even when its connect failed: a half-mapped route is exactly
             // the state that must not be left behind.
@@ -236,10 +245,11 @@ impl<T: Transport, P, S: Stream, M: Mixer> HandsFree<T, P, S, M> {
         }
         let port = self.port.stop_and_wait().is_ok();
         let stream = self.stream.close();
+        let chip = btfm::disable(&mut self.chip).is_ok();
         let mixer = self.mixer.disconnect();
         self.erase();
         self.plan = None;
-        let clean = port && stream && mixer;
+        let clean = port && stream && chip && mixer;
         self.route = if clean { Route::Idle } else { Route::Uncertain };
         clean
     }
@@ -251,7 +261,7 @@ impl<T: Transport, P, S: Stream, M: Mixer> HandsFree<T, P, S, M> {
     }
 }
 
-impl<T: Transport, P, S: Stream, M: Mixer> Backend for HandsFree<T, P, S, M> {
+impl<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port> Backend for HandsFree<T, P, S, M, C> {
     fn open(&mut self, plan: Plan) -> bool {
         self.open_plan(plan)
     }
@@ -265,7 +275,7 @@ impl<T: Transport, P, S: Stream, M: Mixer> Backend for HandsFree<T, P, S, M> {
     }
 }
 
-impl<T: Transport, P, S: Stream, M: Mixer> Drop for HandsFree<T, P, S, M> {
+impl<T: Transport, P, S: Stream, M: Mixer, C: btfm::Port> Drop for HandsFree<T, P, S, M, C> {
     /// No I/O here: the port, stream and mixer are the caller's to stop, and a drop cannot confirm
     /// anything. What a drop can do is leave no samples behind.
     fn drop(&mut self) {
@@ -405,23 +415,29 @@ mod tests {
         }
     }
 
-    /// The caller's verified SLIMbus block and channel mapping. These are test values: the real
-    /// ones come from the board's evidence, which is why the route takes them as an argument.
-    fn slimbus(rate: u32) -> SlimbusConfig {
-        SlimbusConfig::hands_free(rate, 2, [0; 8])
+    /// The chip's SLIMbus port, recording what the route wrote to it.
+    #[derive(Default)]
+    struct FakeChip {
+        written: Vec<(u16, u8)>,
+        fail_enable: bool,
+        fail_disable: bool,
+    }
+    impl btfm::Port for FakeChip {
+        fn write(&mut self, register: u16, value: u8) -> Result<()> {
+            if (self.fail_enable && value != 0) || (self.fail_disable && value == 0) {
+                return Err(Error::Timeout);
+            }
+            self.written.push((register, value));
+            Ok(())
+        }
     }
 
     fn open_route(
         w: Rc<Wire>,
         stream: FakeStream,
         mixer: FakeMixer,
-    ) -> HandsFree<Link, (), FakeStream, FakeMixer> {
-        HandsFree::new(
-            Port::new(endpoint(w), afe::SLIMBUS_7_TX).unwrap(),
-            stream,
-            mixer,
-            Some(slimbus(16_000)),
-        )
+    ) -> HandsFree<Link, (), FakeStream, FakeMixer, FakeChip> {
+        HandsFree::new(Port::new(endpoint(w), afe::SLIMBUS_7_TX).unwrap(), stream, mixer, FakeChip::default())
     }
 
     fn period(rate: u32) -> Vec<u8> {
@@ -490,14 +506,17 @@ mod tests {
 
         // No verified SLIMbus block or channel mapping: the route refuses to send one.
         let w = Rc::new(Wire::default());
-        let mut unverified = HandsFree::new(
-            Port::new(endpoint(w.clone()), afe::SLIMBUS_7_TX).unwrap(),
-            FakeStream::new(),
-            FakeMixer::default(),
-            None,
-        );
-        assert!(!unverified.open_plan(route::plan(Codec::Msbc)));
-        assert!(w.sent.borrow().is_empty(), "an unverified configuration is never published");
+        // The stock configuration is what is sent: device 2 and no shared channels, at the codec's
+        // own back-end rate.
+        let w = Rc::new(Wire::default());
+        let mut verified = open_route(w.clone(), FakeStream::new(), FakeMixer::default());
+        port_answers(&w);
+        assert!(verified.open_plan(route::plan(Codec::Msbc)));
+        let sent = w.sent.borrow();
+        assert_eq!(&sent[0][20..24], &[0x0F, 0x40, 36, 0], "SLIMBUS_7_TX");
+        assert_eq!(&sent[0][20 + 32..20 + 34], &1u16.to_le_bytes(), "AFE_SLIMBUS_DEVICE_2");
+        assert_eq!(&sent[0][20 + 40..20 + 48], &[0u8; 8], "no shared channels");
+        assert_eq!(&sent[0][20 + 48..20 + 52], &16_000u32.to_le_bytes());
     }
 
     #[test]
@@ -556,6 +575,58 @@ mod tests {
             let (bytes, samples) = route.scratch();
             assert!(bytes.iter().all(|b| *b == 0) && samples.iter().all(|s| *s == 0), "the scratch is erased");
         }
+    }
+
+    /// The oracle for the handoff: the chip's port is enabled before the AFE port is configured and
+    /// started, and disabled after the AFE port stops and before the mixer is unmapped.
+    #[test]
+    fn the_chip_port_is_programmed_around_the_afe_port() {
+        let w = Rc::new(Wire::default());
+        let mut stream = FakeStream::new();
+        stream.periods.push_back(period(16_000));
+        let mut route = open_route(w.clone(), stream, FakeMixer::default());
+        port_answers(&w);
+        assert!(route.open_plan(route::plan(Codec::Msbc)));
+        // The three stock writes, in order, and the AFE port's two commands.
+        assert_eq!(
+            route.chip.written,
+            [(0x0100, 0x01), (0x01f0, 0x03), (0x0050, 0x03)],
+            "the chip's SCO TX port, as btfm_slim_wcn3990.c programs it"
+        );
+        assert_eq!(w.sent.borrow().len(), 2, "the AFE configuration and the start");
+        // Ending it disables the chip's port too, last in the write order and reported.
+        answer(&w, 3, afe::DEVICE_STOP);
+        assert!(route.close_plan());
+        assert_eq!(route.chip.written.last(), Some(&(0x0050, 0x00)), "the port disabled");
+        assert_eq!(route.route(), Route::Idle);
+    }
+
+    #[test]
+    fn a_chip_port_that_cannot_be_enabled_sends_no_afe_command() {
+        let w = Rc::new(Wire::default());
+        let mut route = open_route(w.clone(), FakeStream::new(), FakeMixer::default());
+        route.chip.fail_enable = true;
+        assert!(!route.open_plan(route::plan(Codec::Msbc)));
+        assert!(w.sent.borrow().is_empty(), "the AFE port is never configured");
+        // The chip is asked to disable what it may have half-enabled; that succeeded, so the route
+        // is retryable rather than stuck.
+        assert_eq!(route.chip.written, [(0x0050, 0x00)], "the disable is the only write");
+        assert_eq!(route.route(), Route::Idle);
+    }
+
+    #[test]
+    fn a_chip_port_that_cannot_be_disabled_leaves_the_route_uncertain() {
+        let w = Rc::new(Wire::default());
+        let mut stream = FakeStream::new();
+        stream.periods.push_back(period(16_000));
+        let mut route = open_route(w.clone(), stream, FakeMixer::default());
+        port_answers(&w);
+        assert!(route.open_plan(route::plan(Codec::Msbc)));
+        route.chip.fail_disable = true;
+        answer(&w, 3, afe::DEVICE_STOP);
+        assert!(!route.close_plan(), "a chip port still enabled is not a quiet end");
+        assert_eq!(route.route(), Route::Uncertain);
+        assert!(!route.open_plan(route::plan(Codec::Msbc)), "nothing reopens");
     }
 
     #[test]

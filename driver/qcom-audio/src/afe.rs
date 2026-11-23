@@ -29,6 +29,14 @@ const SLIMBUS_CONFIG: u32 = 0x0001_0212;
 /// `AFE_API_VERSION_SLIMBUS_CONFIG` (`q6afe.c:81`).
 #[cfg(feature = "headset-capture")]
 const SLIMBUS_API_VERSION: u32 = 1;
+/// `AFE_SLIMBUS_DEVICE_2` = `0x1` (OnePlus R11 techpack commit
+/// `2c2c0f109ba2a45d60f95155bea1c3ab9524188c`, `include/dsp/apr_audio-v2.h:2458-2461`), which is
+/// the block the stock DAI gives the Bluetooth ports: `asoc/msm-dai-q6-v2.c:1723-1733` maps
+/// `SLIMBUS_7_RX/TX` and `SLIMBUS_8_RX/TX` to `AFE_SLIMBUS_DEVICE_2` and every other SLIMbus port to
+/// `AFE_SLIMBUS_DEVICE_1`. The Bluetooth chip is a slave of the second controller
+/// (`slim@17240000`), which is why its ports are on device 2.
+#[cfg(feature = "headset-capture")]
+pub const AFE_SLIMBUS_DEVICE_2: u16 = 1;
 /// How many polls a command's answer may take before it is a timeout even with a clock that does
 /// not move. A transport that never advances its clock must not hang the caller.
 #[cfg(feature = "headset-capture")]
@@ -89,12 +97,12 @@ impl I2sConfig {
 /// A SLIMbus port's configuration: `afe_param_id_slimbus_cfg` (Linux v6.12
 /// `adc218676eef25575469234709c2d87185ca223a`, `q6afe.c:420-466`), mono s16 at a hands-free rate.
 ///
-/// `device` and `shared` are **the caller's**, from the board's own evidence: which SLIMbus hardware
-/// block the port is on, and the shared channel ids this port's channels are mapped to. Neither is
-/// guessed here. The R11 techpack commit pinned above carries the port and its parameter id but not
-/// the Bluetooth slave driver (`btfmslim_slave`), so those two values are still to be read from the
-/// kernel that carries it; until they are, the route refuses to open rather than publish a
-/// configuration nobody has verified.
+/// The device and the channel mapping are the stock tree's, not a caller's: `SLIMBUS_7_TX` is on
+/// `AFE_SLIMBUS_DEVICE_2` (the second SLIMbus controller, `asoc/msm-dai-q6-v2.c:1723-1733`), and the
+/// port has **no shared channels** — the DAI fills `shared_ch_mapping` only from the
+/// `SLIM_n_TX Channels` mixer control, and the stock mixer sets one only for `SLIM_0_TX`
+/// (`mixer_paths_tavil.xml:187`); the `audio-record bt-sco` path sets nothing but
+/// `MultiMedia1 Mixer SLIM_7_TX` (`:1510-1512`).
 #[cfg(feature = "headset-capture")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlimbusConfig {
@@ -111,10 +119,10 @@ pub struct SlimbusConfig {
 }
 #[cfg(feature = "headset-capture")]
 impl SlimbusConfig {
-    /// A hands-free capture port for `rate`, on the caller's SLIMbus block, with the caller's
-    /// channel mapping.
-    pub fn hands_free(rate: u32, device: u16, shared: [u8; 8]) -> Self {
-        Self { rate, bits: 16, channels: 1, device, data_format: 0, shared }
+    /// The hands-free capture port for `rate`: mono s16 on `AFE_SLIMBUS_DEVICE_2`, nothing
+    /// converted, no shared channels — the stock route for `SLIMBUS_7_TX`.
+    pub fn hands_free(rate: u32) -> Self {
+        Self { rate, bits: 16, channels: 1, device: AFE_SLIMBUS_DEVICE_2, data_format: 0, shared: [0; 8] }
     }
     /// The set-param payload: the v2 envelope, the parameter header, then the configuration.
     pub fn encode(&self, port: u16) -> Result<[u8; 52]> {
