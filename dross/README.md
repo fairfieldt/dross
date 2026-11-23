@@ -266,8 +266,8 @@ from boot) and sends each line as a UDP datagram to the netconsole port, and `dr
 another machine prints them. `init.conf` starts it before anything else: `start ethd netlog 0000:0c:00.0 --ip
 ADDR --to RECEIVER --to-mac MAC` (macOS drops broadcasts from 0.0.0.0, so give real addresses). On hardware a
 panic, a fatal kernel fault or init.conf's `reboot` resets the machine after 1 s (the FADT reset register), a
-Linux program's `reboot(2)` or `kill(1, SIGTERM)` (BusyBox `reboot`, e.g. over SSH) after 300 ms, each unmounting the disks first, and dross clears the chipset's
-"stay off after power loss" bit, so a machine on a switched outlet can always be power-cycled.
+Linux program's `reboot(2)` or `kill(1, SIGTERM)` (BusyBox `reboot`, e.g. over SSH) after 300 ms, each unmounting the disks first, and pcid clears the C600 LPC bridge's
+"stay off after power loss" bit during PCI startup so the Mac Pro comes back when AC returns.
 
 What init runs comes from `init.conf`: `start PROG ARGS` (a Linux program) and `native PROG ARGS` (a dross
 program) run before the self-test, up to the first `wait`; `channel NAME` makes a channel whose ends go to
