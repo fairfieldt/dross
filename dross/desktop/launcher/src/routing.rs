@@ -41,46 +41,166 @@ pub fn reap_children<T: Copy + Eq>(
     });
 }
 
+/// Selected by init's desktop graph. A shipped launcher may still see the
+/// older bootstrap format on a running image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Architecture {
-    X86_64,
-    Aarch64,
-    Riscv64,
-    Other,
+pub enum Provider {
+    Software,
+    NativeVulkan,
+    GpudVulkan,
+    GpudGles,
+    Legacy,
 }
-pub const ARCHITECTURE: Architecture = if cfg!(target_arch = "x86_64") {
-    Architecture::X86_64
-} else if cfg!(target_arch = "aarch64") {
-    Architecture::Aarch64
-} else if cfg!(target_arch = "riscv64") {
-    Architecture::Riscv64
-} else {
-    Architecture::Other
-};
+
+impl Provider {
+    pub fn select(profile: Option<&str>, driver: Option<&str>) -> Option<Self> {
+        Some(match profile {
+            Some("software") => Self::Software,
+            Some("native-vulkan") => Self::NativeVulkan,
+            Some("gpud-vulkan") => Self::GpudVulkan,
+            Some("gpud-gles") => Self::GpudGles,
+            // Previous M2 desktop graphs already identify their module.
+            None if driver == Some("vulkan-honeykrisp") => Self::NativeVulkan,
+            None => Self::Legacy,
+            Some(_) => return None,
+        })
+    }
+
+    pub fn for_app(self, native: bool, gpu: bool) -> Graphics {
+        if native && !gpu {
+            return Graphics::SOFTWARE;
+        }
+        match self {
+            Self::Software => Graphics::SOFTWARE,
+            Self::NativeVulkan if !native => Graphics::SOFTWARE,
+            Self::NativeVulkan => Graphics {
+                connections: Connections::Single,
+                driver: Driver::Required,
+                checked_close: true,
+                backend: Some("vulkan"),
+                native_module_only: true,
+                linux_loader: false,
+            },
+            Self::GpudVulkan => Graphics {
+                connections: Connections::OneOrMore,
+                driver: if native {
+                    Driver::Required
+                } else {
+                    Driver::None
+                },
+                checked_close: native || gpu,
+                backend: Some("vulkan"),
+                linux_loader: !native && gpu,
+                ..Graphics::SOFTWARE
+            },
+            Self::GpudGles => Graphics {
+                connections: Connections::Single,
+                checked_close: native || gpu,
+                backend: Some("gles"),
+                linux_loader: !native && gpu,
+                ..Graphics::SOFTWARE
+            },
+            Self::Legacy => Graphics {
+                connections: Connections::Legacy,
+                driver: Driver::Optional,
+                checked_close: native,
+                ..Graphics::SOFTWARE
+            },
+        }
+    }
+
+    /// The browser uses a single Vulkan renderer or its own software renderer.
+    /// Its supervisor owns the checked stop and starts a new client after loss.
+    pub fn for_browser(self, software: bool) -> Graphics {
+        if matches!(self, Self::Software | Self::GpudGles) || (self == Self::Legacy && software) {
+            return Graphics::SOFTWARE;
+        }
+        Graphics {
+            connections: Connections::Single,
+            ..self.for_app(true, true)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Connections {
+    None,
+    Single,
+    OneOrMore,
+    /// Older configurations had no connection count contract for ordinary apps.
+    Legacy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driver {
+    None,
+    Optional,
+    Required,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrantCount {
+    pub name: &'static str,
+    pub expected: &'static str,
+    pub found: usize,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Graphics {
-    pub fresh_connection: bool,
-    pub native_agx: bool,
+    pub connections: Connections,
+    pub driver: Driver,
     pub checked_close: bool,
+    pub backend: Option<&'static str>,
+    pub linux_loader: bool,
+    native_module_only: bool,
 }
+
 impl Graphics {
-    /// Native applications request their renderer explicitly with gpu.
-    pub fn for_app(architecture: Architecture, native: bool, gpu: bool) -> Self {
-        Self {
-            fresh_connection: !native || gpu,
-            native_agx: architecture == Architecture::Aarch64 && native && gpu,
-            checked_close: native && gpu,
+    const SOFTWARE: Self = Self {
+        connections: Connections::None,
+        driver: Driver::None,
+        checked_close: false,
+        backend: None,
+        linux_loader: false,
+        native_module_only: false,
+    };
+
+    pub fn validate(self, gpu: usize, drivers: usize) -> Result<(), GrantCount> {
+        let expected = match self.connections {
+            Connections::Single if gpu != 1 => Some("exactly one"),
+            Connections::OneOrMore if gpu == 0 => Some("at least one"),
+            _ => None,
+        };
+        if let Some(expected) = expected {
+            return Err(GrantCount {
+                name: "gpu",
+                expected,
+                found: gpu,
+            });
         }
+        let expected = match self.driver {
+            Driver::Required if drivers != 1 => Some("exactly one"),
+            Driver::Optional if drivers > 1 => Some("at most one"),
+            _ => None,
+        };
+        if let Some(expected) = expected {
+            return Err(GrantCount {
+                name: "vulkan-driver",
+                expected,
+                found: drivers,
+            });
+        }
+        Ok(())
     }
-    /// The static native AGX path has no Linux loader, PCI selector or GLES
-    /// environment. Other existing routes keep their supplied values.
+
     pub fn inherits(self, key: &str) -> bool {
-        !self.native_agx
+        if key == "gpu-backend" && self.backend.is_some() {
+            return false;
+        }
+        !self.native_module_only
             || !matches!(
                 key,
-                "gpu-backend"
-                    | "gpu-bus"
+                "gpu-bus"
                     | "gpu-software"
                     | "LD_LIBRARY_PATH"
                     | "LD_PRELOAD"

@@ -3,8 +3,9 @@
 //! window server. Bootstrap: `windowd`, the private channel; `module/NAME`, images of the programs that
 //! can be started; `fonts-pack` or `file/NAME`, the fonts it draws with; values `iwad` for Doom, `server` for the chat,
 //! `webb3` for the webb3 client, `start`, a command to start
-//! at once, `touch`, 1 where fingers are the only pointer, and `locale`. `gpu`: gpud channels, from each of which a Linux program it starts gets a connection of
-//! its own. Native GPU entries explicitly request `gpu` in their catalog reach.
+//! at once, `touch`, 1 where fingers are the only pointer, and `locale`. `graphics-provider` selects the
+//! renderer contract for the `gpu` connections and the `vulkan-driver` module. Native entries request
+//! a renderer with `gpu` reach. Each renderer gets a connection of its own.
 //! The window server hears the list of programs as `APPS`, for the touch shell's Home, and says `OPEN` with a command tapped there.
 //! Optional `control`: `stop` terminates/waits the owned programs, replies i64 zero only after verified reap, then exits.
 //! Run as an init `service` (with `%shipped`), a stop on `service/stop` does the same, and the shipped build starts in its
@@ -33,6 +34,7 @@ use dross_rt::{
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{self, Client, ENDPOINT_RIGHTS},
+        gpu,
         schema::{PROTOCOL_BLUETOOTH_CONTROL, PROTOCOL_CAMERA, PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
     },
     sys,
@@ -44,7 +46,7 @@ use oscar_desktop_native::windowd::{
 };
 use oscar_intl::Intl;
 use oscar_launcher::{Decision, HEIGHT, Launcher, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, Permission, Program, Reach, WIDTH, app_line, m};
-use oscar_launcher::routing::{ARCHITECTURE, CheckedExits, Graphics, reap_children};
+use oscar_launcher::routing::{CheckedExits, Connections, Driver, Graphics, Provider, reap_children};
 use oscar_text::TextSystem;
 use oscar_text_native::{map_font, packed_fonts};
 use oscar_ui::{BackendError, Event, Ui, UiOptions};
@@ -760,16 +762,77 @@ impl Desktop<'_> {
     /// next program started, otherwise its own granted one. None if it has neither.
     fn vulkan_driver(&mut self) -> Result<Option<OwnedHandle>, Error> {
         let b = self.b;
-        if let Some(name) = b.value(dross_rt::protocol::gpu::VULKAN_DRIVER)
+        if let Some(name) = b.value(gpu::VULKAN_DRIVER)
             .filter(|n| n.starts_with("vulkan-") && !n.contains('/'))
             && let Some(memory) = self.shipped(name)
         {
-            let driver = sys::dup(memory, dross_rt::protocol::gpu::DRIVER_RIGHTS);
+            let driver = sys::dup(memory, gpu::DRIVER_RIGHTS);
             let _ = sys::close(memory);
             println!("launcher: the shipped {name}");
             return Ok(Some(unsafe { OwnedHandle::from_raw(driver?) }));
         }
-        Ok(dross_rt::protocol::gpu::driver(b)?.map(|h| unsafe { OwnedHandle::from_raw(h) }))
+        Ok(gpu::driver(b)?.map(|h| unsafe { OwnedHandle::from_raw(h) }))
+    }
+
+    fn graphics_provider(&self, program: &str) -> Result<Provider, Error> {
+        let profile = self.b.value("graphics-provider");
+        Provider::select(profile, self.b.value(gpu::VULKAN_DRIVER)).ok_or_else(|| {
+            println!("launcher: {program}: unknown graphics provider {profile:?}");
+            Error::InvalidArgs
+        })
+    }
+
+    fn graphics_driver(&mut self, program: &str, graphics: Graphics) -> Result<Option<OwnedHandle>, Error> {
+        let count = |grant: &str| self.b.handles.iter().filter(|(name, _)| name == grant).count();
+        if let Err(issue) = graphics.validate(count("gpu"), count(gpu::VULKAN_DRIVER)) {
+            println!("launcher: {program}: graphics requires {} {} grant(s), found {}",
+                issue.expected, issue.name, issue.found);
+            return Err(if issue.found == 0 { Error::NoResources } else { Error::InvalidArgs });
+        }
+        if graphics.driver == Driver::None {
+            return Ok(None);
+        }
+        self.vulkan_driver().map_err(|error| {
+            println!("launcher: {program}: could not delegate {}: {error:?}", gpu::VULKAN_DRIVER);
+            error
+        })
+    }
+
+    /// Keep each fresh renderer and delegated factory owned until bootstrap MOVE.
+    fn renderers(&self, program: &str, graphics: Graphics, mut boot: Builder, owners: &mut Vec<OwnedHandle>) -> Result<Builder, Error> {
+        if graphics.connections == Connections::None {
+            return Ok(boot);
+        }
+        let mut factories = self.b.handles.iter().filter(|(name, _)| name == "gpu").map(|(_, h)| *h);
+        let count = factories.clone().count();
+        owners.try_reserve(count + 1).map_err(|_| Error::NoMemory)?;
+        if count == 1 {
+            // The module uses the single factory to reconnect after service restart. The
+            // multi-GPU bootstrap has always carried renderers in grant order.
+            let factory = factories.clone().next().unwrap();
+            match sys::dup(factory, rights::ALL) {
+                Ok(copy) => {
+                    // SAFETY: dup returned a new slot owned by this launcher.
+                    owners.push(unsafe { OwnedHandle::from_raw(copy) });
+                    boot = boot.handle(gpu::FACTORY, copy);
+                }
+                Err(_) if graphics.connections == Connections::Legacy => {}
+                Err(error) => {
+                    println!("launcher: {program}: could not delegate the gpu factory: {error:?}");
+                    return Err(error);
+                }
+            }
+        }
+        for (index, factory) in factories.by_ref().enumerate() {
+            let raw = gpu::connect(factory).map_err(|error| {
+                println!("launcher: {program}: gpu grant {} could not open a renderer: {error:?}", index + 1);
+                error
+            })?;
+            // SAFETY: CONNECT returned one new owned slot. Keep its kernel type unchecked here.
+            owners.push(unsafe { OwnedHandle::from_raw(raw) });
+            boot = boot.handle("gpu", raw);
+        }
+        Ok(boot)
     }
 
     /// Whether the image has program `name`, given alone or in its pack.
@@ -909,14 +972,15 @@ impl Desktop<'_> {
         let mut present = self.present(&programs);
         let supervisor = present.pop().unwrap_or(false);
         let terminal = present.pop().unwrap_or(false);
+        let provider = Provider::select(b.value("graphics-provider"), b.value(gpu::VULKAN_DRIVER));
         self.available = ENTRIES
             .iter()
             .zip(present)
             .filter(|(_, here)| *here)
             .map(|(e, _)| e)
-            // The browser renders through a gpu grant, or on the CPU where that is configured.
-            .filter(|e| e.command != "browser" || supervisor
-                && (b.handle("gpu").is_some() || b.value("gpu-software") == Some("1")))
+            // Older bootstraps listed the browser only with a renderer or an explicit software setting.
+            .filter(|e| e.command != "browser" || supervisor && (provider != Some(Provider::Legacy)
+                || b.handle("gpu").is_some() || b.value("gpu-software") == Some("1")))
             .filter(|e| e.command != "python" || terminal)
             .map(|e| App::from_entry(e, &intl))
             .collect();
@@ -994,7 +1058,6 @@ impl Desktop<'_> {
              !entry.services.is_empty() || entry.helper.is_some()) {
             return Err(Error::AccessDenied);
         }
-        let graphics = Graphics::for_app(ARCHITECTURE, entry.environment == Environment::Native, entry.gpu);
         let mut request = LAUNCHER_ACTIVATE.to_vec();
         request.extend_from_slice(entry.program.as_bytes());
         sys::channel_write(self.windowd, &request, &[])?;
@@ -1018,23 +1081,33 @@ impl Desktop<'_> {
             }
             break;
         }
+        let provider = self.graphics_provider(&entry.program)?;
         if entry.program == "oscar-browser-window" {
-            return self.start_browser(entry.picker);
+            return self.start_browser(entry.picker, provider);
         }
-        if graphics.native_agx && self.b.handles.iter().filter(|(name, _)| name == "gpu").count() != 1 {
-            return Err(Error::NoResources);
+        let native = entry.environment == Environment::Native;
+        let graphics = provider.for_app(native, entry.gpu);
+        if entry.gpu && graphics.connections == Connections::None {
+            println!("launcher: {}: the graphics provider has no renderer for this program", entry.program);
+            return Err(Error::NotSupported);
+        }
+        let driver = self.graphics_driver(&entry.program, graphics)?;
+        let mut owners = Vec::new();
+        let mut boot = self.renderers(&entry.program, graphics, Builder::default(), &mut owners)?;
+        if let Some(driver) = driver {
+            boot = boot.handle(gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+            owners.push(driver);
         }
         let (ours, theirs) = sys::channel_create()?;
+        // SAFETY: channel_create returned two owned slots. Sending moves only the server's end.
+        owners.push(unsafe { OwnedHandle::from_raw(ours) });
+        let server: OwnedHandle = unsafe { OwnedHandle::from_raw(theirs) };
         let mut request = LAUNCHER_CONNECT_APP.to_vec();
         request.extend_from_slice(entry.program.as_bytes());
-        if let Err(error) = sys::channel_write(self.windowd, &request, &[theirs]) {
-            let _ = sys::close(ours);
-            let _ = sys::close(theirs);
-            return Err(error);
-        }
+        sys::channel_write(self.windowd, &request, &[theirs])?;
+        let _ = server.into_raw();
         let (width, height) = self.fit(entry.size);
-        let mut boot = Builder::default()
-            .handle("window", ours)
+        boot = boot.handle("window", ours)
             .value("program", &entry.program)
             .value("width", &format!("{width}"))
             .value("height", &format!("{height}"));
@@ -1076,6 +1149,8 @@ impl Desktop<'_> {
             "VK_DRIVER_FILES",
             "EGL_PLATFORM",
             "DRI_PRIME",
+            "LIBGL_ALWAYS_SOFTWARE",
+            "GALLIUM_DRIVER",
             // What Settings' About page shows: the image's build time and commit, and the machine's model and chip
             // where the platform reports them.
             "image-time",
@@ -1087,24 +1162,11 @@ impl Desktop<'_> {
                 boot = boot.value(name, value);
             }
         }
-        if graphics.native_agx {
-            boot = boot.value("gpu-backend", "vulkan");
+        if let Some(backend) = graphics.backend {
+            boot = boot.value("gpu-backend", backend);
         }
         for (_, value) in self.b.values.iter().filter(|(key, _)| key == "arg") {
             boot = boot.value("arg", value);
-        }
-        // The native Quake supervisor mints a separate connection for its hosted renderer.
-        if graphics.fresh_connection && !graphics.native_agx {
-            boot = dross_rt::protocol::gpu::renderers(self.b, boot)?;
-            // The factory too, as with apple-agxd below: the program's driver connects again when gpud restarts.
-            if let [(_, gpu)] = self.b.handles.iter().filter(|(name, _)| name == "gpu").collect::<Vec<_>>()[..]
-                && let Ok(copy) = sys::dup(*gpu, rights::ALL)
-            {
-                boot = boot.handle(dross_rt::protocol::gpu::FACTORY, copy);
-            }
-            if let Some(driver) = self.vulkan_driver()? {
-                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.into_raw());
-            }
         }
         if entry.picker {
             boot = self.picker_channel(boot)?;
@@ -1147,7 +1209,7 @@ impl Desktop<'_> {
         let image = shipped
             .or_else(|| self.module(program))
             .ok_or(Error::InvalidArgs)?;
-        let started = self.run(entry, boot, image, program, graphics);
+        let started = self.run(entry, boot, owners, image, graphics);
         if let Some(memory) = shipped {
             let _ = sys::close(memory);
         }
@@ -1230,7 +1292,7 @@ impl Desktop<'_> {
         self.resources.as_mut()?.memory(name).map(|(memory, _)| unsafe { OwnedHandle::from_raw(memory) })
     }
 
-    fn start_browser(&mut self, picker: bool) -> Result<(), Error> {
+    fn start_browser(&mut self, picker: bool, provider: Provider) -> Result<(), Error> {
         let b = self.b;
         let fixture = match b.value("browser-page") {
             None => false, Some("fixture") => true, _ => return Err(Error::InvalidArgs),
@@ -1242,8 +1304,8 @@ impl Desktop<'_> {
         if url.is_some_and(|url| fixture || !browser_url(url)) {
             return Err(Error::InvalidArgs);
         }
-        // CPU rendering only where the desktop configures it; a missing renderer is never a fallback.
-        let software = b.value("gpu-software") == Some("1");
+        let graphics = provider.for_browser(b.value("gpu-software") == Some("1"));
+        let driver = self.graphics_driver("oscar-browser-window", graphics)?;
         // A shipped browser and supervisor take the place of the built-in ones, as for the other programs. A platform
         // that keeps the browser on its disk (the catalog's `disk`) has only the shipped ones.
         let shipped_supervisor: Option<OwnedHandle> =
@@ -1316,13 +1378,10 @@ impl Desktop<'_> {
         owners.push(unsafe { OwnedHandle::from_raw(child) });boot = boot.handle("child", child);
         // The GPU when the service gives a renderer; otherwise the CPU, so the browser still opens when the GPU is
         // down or lost (the page renders more slowly, nothing else changes).
-        let renderer = if software {
+        let renderer = if graphics.connections == Connections::None {
             None
         } else {
-            if b.handles.iter().filter(|(name,_)| name == "gpu").count() != 1 {
-                return Err(Error::NoResources);
-            }
-            match dross_rt::protocol::gpu::connect(b.handle("gpu").unwrap()).and_then(|raw| {
+            match gpu::connect(b.handle("gpu").unwrap()).and_then(|raw| {
                 // The common CONNECT returns a renderer Channel, never a factory.
                 let original = unsafe { OwnedHandle::from_raw(raw) };
                 sys::channel_progress(raw)?;
@@ -1340,8 +1399,8 @@ impl Desktop<'_> {
                 boot = boot.handle("gpu", grant.as_handle().as_raw());
                 owners.push(grant);
                 // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
-                if let Some(driver) = self.vulkan_driver()? {
-                    boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+                if let Some(driver) = driver {
+                    boot = boot.handle(gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
                     owners.push(driver);
                 }
             }
@@ -1411,10 +1470,11 @@ impl Desktop<'_> {
         &mut self,
         entry: &App,
         boot: Builder,
+        mut owners: Vec<OwnedHandle>,
         image: Handle,
-        program: &str,
         graphics: Graphics,
     ) -> Result<(), Error> {
+        let program = entry.program.as_str();
         // The window goes to the terminal, and the program gets the other end of the terminal's stream.
         if entry.command == "python" {
             let shipped = self.shipped("oscar-terminal");
@@ -1430,8 +1490,7 @@ impl Desktop<'_> {
             {
                 boot = boot.handle(RESOURCES.0, view.into_raw());
             }
-            let window = boot.send()?;
-            let started = sys::spawn(terminal, "oscar-terminal", Some(window), u64::MAX);
+            let started = spawn::native(terminal, "oscar-terminal", boot, owners);
             if let Some(memory) = shipped {
                 let _ = sys::close(memory);
             }
@@ -1444,65 +1503,39 @@ impl Desktop<'_> {
             return Ok(());
         }
         let mut boot = self.connect(entry, boot)?;
-        // Resolve the image, files and services before minting the renderer.
-        // Retain received capability custody until successful bootstrap MOVE;
-        // no protocol annotation is treated as a kernel Channel type check.
-        let mut renderer = Vec::new();
-        if graphics.native_agx {
-            renderer.try_reserve_exact(4).map_err(|_| Error::NoMemory)?;
-            let factory = self.b.handle("gpu").ok_or(Error::NoResources)?;
-            let raw = dross_rt::protocol::gpu::connect(factory)?;
-            // SAFETY: CONNECT returns one new owned slot. Keep it untyped until
-            // the renderer's native client verifies actual Channel type/rights.
-            let owner: OwnedHandle = unsafe { OwnedHandle::from_raw(raw) };
-            boot = boot.handle("gpu", owner.as_handle().as_raw());
-            renderer.push(owner);
-            // The factory too, as windowd gets it from the session: the program's driver module holds it and connects
-            // again when apple-agxd restarts (native-agx hold_factory, Files::revive), so the program sees a lost device
-            // it can make again rather than a GPU gone for good (ARCHITECTURE.md §2.5, GPU).
-            if let Ok(copy) = sys::dup(factory, rights::ALL) {
-                // SAFETY: a new slot this process owns until the bootstrap moves it.
-                let copy = unsafe { OwnedHandle::from_raw(copy) };
-                boot = boot.handle(dross_rt::protocol::gpu::FACTORY, copy.as_handle().as_raw());
-                renderer.push(copy);
-            }
-            // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
-            if let Some(driver) = self.vulkan_driver()? {
-                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
-                renderer.push(driver);
-            }
-        }
-        // Its folder in the user's files, as its `files`. The AGX route keeps custody until the bootstrap moves it;
-        // the others give it to the bootstrap now (a start that fails before sending it leaves it open).
         if let Some(directory) = entry.folder.as_deref().and_then(|name| self.user_folder(name)) {
             boot = boot.handle("files", directory.as_handle().as_raw());
-            if graphics.native_agx {
-                renderer.push(directory);
-            } else {
-                let _ = directory.into_raw();
-            }
+            owners.push(directory);
         }
         if entry.environment == Environment::Native {
-            let started = if graphics.native_agx {
-                spawn::native(image, program, boot, renderer)
-            } else {
-                bootstrap::spawn(image, program, boot, u64::MAX)
-            };
-            let process = started?;
+            let process = spawn::native(image, program, boot, owners)?;
             if graphics.checked_close {
-                // A native renderer must receive ordinary CloseRequested and
-                // prove a normal exit before the compositor may be stopped.
+                // CloseRequested and a normal exit are required before stopping the compositor.
                 self.graphics_owned.push(process);
             }
             self.running.push(process);
             return Ok(());
         }
         let boot = boot.send()?;
+        for owner in owners {
+            let _ = owner.into_raw();
+        }
         let iwad = self.b.value("iwad").unwrap_or("/freedoom1.wad");
         let doom = ["oscar-doom", "-iwad", iwad, "-warp", "1", "1", "-nosound"];
         let plain = [program];
         let argv: &[&str] = if entry.command == "doom" { &doom } else { &plain };
-        let environment = ["HOME=/root"];
+        // A Linux GPU app reads the bootstrap itself. The preload uses the handles the SDK publishes.
+        let mut loader = Vec::new();
+        if graphics.linux_loader {
+            for key in ["LD_LIBRARY_PATH", "LD_PRELOAD", "VK_DRIVER_FILES", "EGL_PLATFORM", "DRI_PRIME"] {
+                if let Some(value) = self.b.value(key) {
+                    loader.push(format!("{key}={value}"));
+                }
+            }
+            loader.push(String::from("DROSS_BOOTSTRAP=1"));
+        }
+        let environment: Vec<_> = core::iter::once("HOME=/root")
+            .chain(loader.iter().map(String::as_str)).collect();
         let process = match sys::spawn_linux(image, argv, &environment, Some(boot)) {
             Ok(p) => p,
             Err(e) => {
@@ -1510,6 +1543,9 @@ impl Desktop<'_> {
                 return Err(e);
             }
         };
+        if graphics.checked_close {
+            self.graphics_owned.push(process);
+        }
         self.running.push(process);
         Ok(())
     }

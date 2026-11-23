@@ -62,7 +62,9 @@ class GpuCompositor(unittest.TestCase):
             self.assertIn(' @+agx=gpu', found)
             self.assertIn(grant, found)
         self.assertEqual(text.count(grant), 3)
-        self.assertIn(' %vulkan-driver=vulkan-honeykrisp', line(text, 'service oscar-launcher '))
+        launcher = line(text, 'service oscar-launcher ')
+        self.assertIn(' %graphics-provider=native-vulkan', launcher)
+        self.assertIn(' %vulkan-driver=vulkan-honeykrisp', launcher)
 
     def test_every_image_runs_the_gpu_and_no_software_gl(self):
         # No option turns the GPU off: the AGX owner, its driver module and the compositor on it are in every image.

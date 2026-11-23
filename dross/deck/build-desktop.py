@@ -137,7 +137,8 @@ def grant_vulkan_driver(conf):
                and gpu.search(line) else line
                for line in conf]
     # The launcher looks for a shipped bin/VERSION/vulkan-radv before using this one.
-    return [line + ' %vulkan-driver=vulkan-radv' if line.startswith('native oscar-launcher ') and 'vulkan-driver' in line
+    return [line + ' %graphics-provider=gpud-vulkan %vulkan-driver=vulkan-radv'
+            if line.startswith('native oscar-launcher ') and 'vulkan-driver' in line
             else line for line in granted]
 
 
