@@ -38,7 +38,10 @@ def main():
     p.add_argument('--enchilada-slim-power', action='store_true', help='with the fixed SLIM census: select NGD1 and vote active, read version/config/status, vote inactive; no codec access')
     p.add_argument('--enchilada-ngd-enumerate', action='store_true', help='after NGD1 power: negotiate register mode and ask the manager for exactly the two board codec addresses; no codec transfers')
     p.add_argument('--enchilada-hold-reset', action='store_true', help='fixed A6003 diagnostic: actively hold GPIO64 in reset; no high level or codec access')
+    p.add_argument('--enchilada-codec-census', action='store_true', help='fixed S4A supply vote and bounded reset release for the two codec address queries; no microphone or codec register access')
     a = p.parse_args()
+    if a.enchilada_codec_census and not a.enchilada_ngd_enumerate:
+        p.error('codec census requires the NGD1 census')
     if a.enchilada_ngd_enumerate and not a.enchilada_slim_power:
         p.error('enumeration requires the fixed NGD1 power path')
     features = []
@@ -54,7 +57,7 @@ def main():
                 '4cc75600cdf8c543c8d1eae0ced02f8a262164dba72834650cdd31ca9b941109')
         if tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (a.stock_dtb, a.mainline_dtb)) != pins:
             p.error('reset snapshot requires the pinned A6003 stock and mainline board descriptors')
-        features = ['--features', 'enchilada-ngd-enumerate' if a.enchilada_ngd_enumerate else 'enchilada-slim-power' if a.enchilada_slim_power else 'enchilada-slim-census' if census else 'enchilada-hold-reset' if a.enchilada_hold_reset else 'enchilada-reset-snapshot']
+        features = ['--features', 'enchilada-codec-census' if a.enchilada_codec_census else 'enchilada-ngd-enumerate' if a.enchilada_ngd_enumerate else 'enchilada-slim-power' if a.enchilada_slim_power else 'enchilada-slim-census' if census else 'enchilada-hold-reset' if a.enchilada_hold_reset else 'enchilada-reset-snapshot']
     if a.usb_session_ms is not None and (not a.probe_watchdog or not 0 < a.usb_session_ms <= 600_000):
         p.error('--usb-session-ms needs --probe-watchdog and 1..600000 ms')
     if a.normal_use and (a.probe_watchdog or a.usb_session_ms is not None):
@@ -108,7 +111,9 @@ def main():
         chosen.set('dross,enchilada-slim-power', b'NGD1-QMI-v1\0')
     if census:
         chosen.set('dross,enchilada-slim-census', b'A6003-LPASS-NS1\0')
-    if a.enchilada_hold_reset:
+    if a.enchilada_codec_census:
+        chosen.set('dross,enchilada-codec-census', b'A6003-WCD-ENUM1\0')
+    if a.enchilada_hold_reset or a.enchilada_codec_census:
         chosen.set('dross,enchilada-hold-reset', b'A6003-GPIO64-HOLD1\0')
     if a.enchilada_reset_snapshot:
         chosen.set('dross,enchilada-reset-snapshot', b'A6003-GPIO64-v1\0')

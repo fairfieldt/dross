@@ -121,12 +121,19 @@ pub(super) fn census(
     if port.read(4)? & 2 == 0 {
         return Err(Error::NotFound);
     }
+    // Default census never touches GPIO. The powered variant admits the fixed
+    // rail, clamps reset before any power operation, and restores the low
+    // latch on every return path, even if this transport loses its owner.
+    #[cfg(feature = "enchilada-codec-census")]
+    let clamp = CodecReset::release(&port)?;
     let pgd = port.peer(1, [0, 1, 0x50, 2, 0x17, 2])?;
     let ifd = port.peer(2, [0, 0, 0x50, 2, 0x17, 2])?;
     crate::println!("qcom-ngd: address-query PGD={pgd:?} IFD={ifd:?}");
     if pgd.is_some() && pgd == ifd {
         return Err(Error::InvalidArgs);
     }
+    #[cfg(feature = "enchilada-codec-census")]
+    clamp.assert_low()?;
     port.write(0, 0)?;
     port.write(0x10, en)?;
     port.write(8, rx)?;
@@ -134,4 +141,58 @@ pub(super) fn census(
         return Err(Error::Busy);
     }
     Ok(())
+}
+
+#[cfg(feature = "enchilada-codec-census")]
+struct CodecReset(u64);
+#[cfg(feature = "enchilada-codec-census")]
+impl CodecReset {
+    fn release<F: Fn() -> Result<(), Error>>(port: &Port<F>) -> Result<Self, Error> {
+        port.check()?;
+        let pin = Self(crate::mem::map_mmio(0x03940000, 4096));
+        let held = || io::read32(pin.0) == 0x201 && io::read32(pin.0 + 4) & 3 == 0;
+        if !held() {
+            return Err(Error::AccessDenied);
+        }
+        let wait = |ns| {
+            let until = crate::time::now_ns()
+                .checked_add(ns)
+                .ok_or(Error::TimedOut)?;
+            loop {
+                port.check()?;
+                if crate::time::now_ns() >= until {
+                    break;
+                }
+                core::hint::spin_loop()
+            }
+            Ok(())
+        };
+        wait(20_000_000)?;
+        if !held() {
+            return Err(Error::AccessDenied);
+        }
+        io::write32(pin.0 + 4, 2);
+        io::device_fence();
+        wait(20_000_000)?;
+        if io::read32(pin.0) != 0x201 || io::read32(pin.0 + 4) & 3 != 3 {
+            return Err(Error::AccessDenied);
+        }
+        Ok(pin)
+    }
+    fn assert_low(&self) -> Result<(), Error> {
+        io::write32(self.0 + 4, 0);
+        io::device_fence();
+        let ctl = io::read32(self.0);
+        let v = io::read32(self.0 + 4);
+        let held = qcom_audio::enchilada_off::reset_observed_low(ctl, v);
+        crate::println!("qcom-codec-census: held reset after queries={held}");
+        if held { Ok(()) } else { Err(Error::Busy) }
+    }
+}
+#[cfg(feature = "enchilada-codec-census")]
+impl Drop for CodecReset {
+    fn drop(&mut self) {
+        io::write32(self.0 + 4, 0);
+        io::device_fence();
+    }
 }

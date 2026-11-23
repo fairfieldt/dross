@@ -16,6 +16,9 @@ fn cells(node:&fdt::node::FdtNode<'_,'_>,name:&str,values:&[u32])->bool {
 /// Pure exact board/provider metadata. No register, reservation or mailbox data
 /// is accessed here; notably the ADSP17300000 region is never mapped.
 pub(super) fn register(tree:&fdt::Fdt<'_>)->Result<(),Error> {
+    #[cfg(feature="enchilada-codec-census")]
+    {let r=tree.find_node("/regulator-pm8998-s4").ok_or(Error::NotSupported)?;
+     if !property(&r,"compatible",b"qcom,stub-regulator\0")||!property(&r,"regulator-name",b"pm8998_s4\0")||!cells(&r,"regulator-min-microvolt",&[1_800_000])||!cells(&r,"regulator-max-microvolt",&[1_800_000])||!tree.find_node("/chosen").is_some_and(|c|property(&c,"dross,enchilada-codec-census",b"A6003-WCD-ENUM1\0")){return Err(Error::NotSupported)} }
     let node=tree.find_node("/soc/qcom,lpass@17300000").ok_or(Error::NotSupported)?;
     let cx=tree.find_node("/soc/rpmh-regulator-cxlvl").ok_or(Error::NotSupported)?;
     let regulator=tree.find_node("/soc/rpmh-regulator-cxlvl/regulator-s9-level").ok_or(Error::NotSupported)?;
@@ -40,6 +43,14 @@ pub(super) fn register(tree:&fdt::Fdt<'_>)->Result<(),Error> {
         return Err(Error::NotSupported);
     }
     qcom_aop::register(tree,Load::AdspLoadOn)
+}
+/// An additive APSS vote for the board-fixed 1.8 V rail. No mode/priority
+/// changes or off-votes. Never invent an address if firmware omits the rail.
+#[cfg(feature="enchilada-codec-census")]
+pub(super) fn codec_supply(db:&Database<'_>)->common::Result<[common::rpmh::Command;2]>{
+    let addr=db.find("smpa4")?.require(common::cmd_db::VRM)?.address;
+    if addr&15!=0{return Err(common::Error::MalformedDb)}
+    Ok([common::rpmh::Command{address:addr,data:1800},common::rpmh::Command{address:addr+4,data:1}])
 }
 fn verify_guard(guard:&dyn OperationGuard)->Result<(),Error> {
     guard.verify_deadline(crate::time::now_ns(),guard.deadline())
@@ -83,6 +94,9 @@ pub(super) fn acquire<R:Registers>(io:&mut R,rsc:&mut Rsc,db:&Database<'_>,guard
         verify_guard(guard)?;
         let bandwidth_ack=rsc.completed();
         if bandwidth_ack!=expected || rail_ack!=initial+1 {return Err(Error::Busy);}
+        #[cfg(feature="enchilada-codec-census")]
+        {let rail=codec_supply(db).map_err(common_error)?;for command in rail{rsc.send(&mut checked,&[command]).map_err(|e|checked.guard_error().unwrap_or_else(||common_error(e)))?;}
+            if rsc.completed()!=expected+2{return Err(Error::Busy)}crate::println!("qcom-codec-census: S4A 1800mV enable acknowledged (fixed board rail)");}
         qcom_aop::verify_guarded(&aop,guard)?;
         crate::println!("qcom-adsp-power: ADSP generation{} CX/XO and sixBCM votes acknowledged",aop.generation());
         Ok(AdspHeld{aop,rail_ack,bandwidth_ack})
