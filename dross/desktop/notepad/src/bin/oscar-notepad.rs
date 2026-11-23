@@ -64,7 +64,7 @@ fn main(bootstrap: Handle) -> i32 {
     };
     let mut app = Notepad::build(&mut ui);
     let _ = ui.set_resizable(oscar_notepad::MIN_WIDTH, oscar_notepad::MIN_HEIGHT);
-    if let Some(path) = b.value("args") {
+    if let Some(path) = b.value("open-path").or_else(|| b.value("args")) {
         match read(&mut files, path, &messages) {
             Ok(content) => app.opened(&mut ui, path, &content),
             Err(failure) => app.open_failed(&mut ui, path, &failure),

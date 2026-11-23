@@ -448,6 +448,9 @@ pub const LAUNCHER_CONNECT: &[u8] = b"CONN";
 pub const LAUNCHER_CONNECT_CENTERED: &[u8] = b"CENT";
 pub const LAUNCHER_CONNECT_APP: &[u8] = b"APPC";
 pub const LAUNCHER_ACTIVATE: &[u8] = b"ACTV";
+/// Desktop folder listing and a click on a filename (empty opens the whole folder).
+pub const LAUNCHER_DESKTOP_FILES: &[u8] = b"DENT";
+pub const LAUNCHER_DESKTOP_OPEN: &[u8] = b"DFIL";
 /// What a launcher sends for Home to show: a line for each program it offers, `COMMAND<tab>NAME`.
 pub const LAUNCHER_APPS: &[u8] = b"APPS";
 /// What it hears, with a command from that list, when the program is tapped on Home.
@@ -1345,6 +1348,11 @@ fn run_common(
                 // A launcher that's behind misses a press rather than holding up the desktop.
                 let _ = sys::channel_write(channel, LAUNCHER_HOT_KEY, &[]);
             }
+            if let Some(name) = server.take_desktop_file() {
+                let mut request = LAUNCHER_DESKTOP_OPEN.to_vec();
+                request.extend_from_slice(name.as_bytes());
+                let _ = sys::channel_write(channel, &request, &[]);
+            }
             if let Some(command) = server.take_home_open() {
                 let mut request = LAUNCHER_OPEN.to_vec();
                 request.extend_from_slice(command.as_bytes());
@@ -1369,6 +1377,9 @@ fn run_common(
                             queue(&mut connections, out);
                         }
                         let _ = sys::channel_write(channel, &[b'C', b'L', b'O', b'S', u8::from(found)], &[]);
+                    }
+                    Ok((n, 0)) if n >= 4 && bytes[..4] == *LAUNCHER_DESKTOP_FILES => {
+                        server.set_desktop_files(core::str::from_utf8(&bytes[4..n]).unwrap_or(""));
                     }
                     Ok((n, 0)) if n >= 4 && bytes[..4] == *LAUNCHER_APPS => {
                         server.set_home_apps(home_apps(core::str::from_utf8(&bytes[4..n]).unwrap_or("")));

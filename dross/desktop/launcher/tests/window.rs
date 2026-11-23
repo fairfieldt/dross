@@ -372,3 +372,21 @@ fn search_dispatches_the_visible_app_and_power_rows_with_hidden_catalog_entries(
         assert_eq!(actions[row], expected);
     }
 }
+
+#[test]
+fn recent_and_setting_results_only_show_for_a_query() {
+    let programs = [
+        Program { command: "files".into(), name: "Files".into() },
+        Program { command: "Work/tasks.txt".into(), name: "tasks.txt".into() },
+        Program { command: "display Brightness Background".into(), name: "Display · Settings".into() },
+        Program { command: "screenshot".into(), name: "Screenshot".into() },
+    ];
+    let (mut ui, mut launcher) = open_programs(&programs);
+    launcher.search_options(&mut ui, 1..3, 1);
+    assert_eq!(shown(&mut ui), "Files Screenshot");
+    typed(&mut ui, "brightness");
+    settle(&mut ui, &mut launcher);
+    assert_eq!(shown(&mut ui), "Display · Settings");
+    press(&mut ui,Key::Enter);
+    assert_eq!(settle(&mut ui,&mut launcher),Outcome::Launch(2));
+}

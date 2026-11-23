@@ -1639,6 +1639,7 @@ dependencies = [
  "oscar-intl",
  "oscar-msgc",
  "oscar-resources",
+ "oscar-settings",
  "oscar-settingsd",
  "oscar-text",
  "oscar-text-native",

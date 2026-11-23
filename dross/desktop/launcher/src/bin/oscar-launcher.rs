@@ -24,6 +24,8 @@ extern crate alloc;
 mod capture;
 #[path = "../../../native/src/session_spawn_native.rs"]
 mod spawn;
+#[path = "../desktop_files.rs"]
+mod desktop_files;
 use alloc::{format, string::String, vec::Vec};
 use dross_abi::rights;
 use dross_rt::{
@@ -43,7 +45,7 @@ use dross_rt::{
 };
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
-    LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APP, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+    LAUNCHER_DESKTOP_FILES, LAUNCHER_DESKTOP_OPEN, LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APP, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
     LAUNCHER_ADJUSTS, LAUNCHER_SURFACES,
 };
 use oscar_intl::Intl;
@@ -323,6 +325,8 @@ const START_AGAIN: i64 = 75;
 /// A program that can be started, from either list.
 #[derive(Clone)]
 struct App {
+    document: Option<String>,
+    settings_page: Option<String>,
     command: String,
     program: String,
     name: String,
@@ -341,6 +345,8 @@ struct App {
 impl App {
     fn from_entry(entry: &Entry, intl: &Intl) -> Self {
         Self {
+            document: None,
+            settings_page: None,
             command: String::from(entry.command),
             program: String::from(entry.module.trim_start_matches("module/")),
             name: intl.format(&(entry.name)()),
@@ -359,6 +365,8 @@ impl App {
         // One program has a helper so far, and it's named after it.
         let helper = line.reach.contains(&Reach::Linux).then_some("six-run");
         Self {
+            document: None,
+            settings_page: None,
             command: line.command,
             program: line.program,
             name: line.name,
@@ -386,6 +394,12 @@ impl App {
 const TERMINAL: &str = "module/oscar-terminal";
 
 struct Desktop<'a> {
+    desktop_directory: Option<Directory>,
+    desktop_listing: Vec<u8>,
+    desktop_opens: Vec<String>,
+    documents: Vec<OwnedHandle>,
+    recent_files: Vec<String>,
+    read_recent_files: bool,
     pending_hot_key: bool,
     pending_screenshot: bool,
     /// Commands tapped on Home, not yet started.
@@ -1061,28 +1075,30 @@ impl Desktop<'_> {
              !entry.services.is_empty() || entry.helper.is_some()) {
             return Err(Error::AccessDenied);
         }
-        let mut request = LAUNCHER_ACTIVATE.to_vec();
-        request.extend_from_slice(entry.program.as_bytes());
-        sys::channel_write(self.windowd, &request, &[])?;
-        let until = sys::after_ms(2000);
-        let mut reply = [0; 256];
-        loop {
-            let (n, nh) = sys::channel_read(self.windowd, &mut reply, &mut [], until)?;
-            if nh != 0 {
-                return Err(Error::InvalidArgs);
+        if entry.document.is_none() && entry.settings_page.is_none() {
+            let mut request = LAUNCHER_ACTIVATE.to_vec();
+            request.extend_from_slice(entry.program.as_bytes());
+            sys::channel_write(self.windowd, &request, &[])?;
+            let until = sys::after_ms(2000);
+            let mut reply = [0; 512];
+            loop {
+                let (n, nh) = sys::channel_read(self.windowd, &mut reply, &mut [], until)?;
+                if nh != 0 {
+                    return Err(Error::InvalidArgs);
+                }
+                if self.heard(&reply[..n]) {
+                    continue;
+                }
+                if n != 5 || reply[..4] != *LAUNCHER_ACTIVATE {
+                    return Err(Error::InvalidArgs);
+                }
+                if reply[4] != 0 {
+                    println!("launcher: activated {}", entry.program);
+                    // Its window came forward, but a page to open in it can't be given to a browser that is running.
+                    return if self.open_argument.is_some() { Err(Error::Busy) } else { Ok(()) };
+                }
+                break;
             }
-            if self.heard(&reply[..n]) {
-                continue;
-            }
-            if n != 5 || reply[..4] != *LAUNCHER_ACTIVATE {
-                return Err(Error::InvalidArgs);
-            }
-            if reply[4] != 0 {
-                println!("launcher: activated {}", entry.program);
-                // Its window came forward, but a page to open in it can't be given to a browser that is running.
-                return if self.open_argument.is_some() { Err(Error::Busy) } else { Ok(()) };
-            }
-            break;
         }
         let provider = self.graphics_provider(&entry.program)?;
         if entry.program == "oscar-browser-window" {
@@ -1180,6 +1196,24 @@ impl Desktop<'_> {
         }
         for (_, value) in self.b.values.iter().filter(|(key, _)| key == "arg") {
             boot = boot.value("arg", value);
+        }
+        if let Some(path) = entry.document.as_deref() {
+            if entry.program == "oscar-media" {
+                let file = self.open_picked(path, oscar_file_chooser::OPEN).ok_or(Error::NotFound)?;
+                boot = boot.handle("document", file.as_handle().as_raw()).value("document-name", oscar_file_chooser::leaf(path));
+                owners.push(file);
+            } else {
+                boot = boot.value("open-path", path);
+            }
+        }
+        if let Some(page) = &entry.settings_page { boot = boot.value("settings-page", page); }
+        if native && entry.program == "oscar-files" && entry.services.contains(&FILES) {
+            let (ours, theirs) = dross_rt::owned::Channel::pair()?;
+            sys::channel_bind(ours.as_handle().as_raw(), self.notify, 1 << PICKER_BIT)?;
+            self.documents.push(ours.into_untyped());
+            let theirs = theirs.into_untyped();
+            boot = boot.handle("open-document", theirs.as_handle().as_raw());
+            owners.push(theirs);
         }
         if entry.picker {
             boot = self.picker_channel(boot)?;
@@ -1677,7 +1711,7 @@ impl Desktop<'_> {
         let mut windows = false;
         if sys::channel_write(self.windowd, &asked, &[]).is_ok() {
             let until = sys::after_ms(2000);
-            let mut reply = [0; 256];
+            let mut reply = [0; 512];
             while let Ok((n, 0)) = sys::channel_read(self.windowd, &mut reply, &mut [], until) {
                 if self.heard(&reply[..n]) {
                     continue;
@@ -1886,6 +1920,7 @@ impl Desktop<'_> {
         };
         match picked {
             Some((path, file)) => {
+                self.remember_file(&path);
                 println!("launcher: {} was given the file it asked for", picking.program);
                 Self::picker_reply(picking.channel, picking.id, OK, oscar_file_chooser::leaf(&path), Some(file.into_raw()));
             }
@@ -2056,7 +2091,8 @@ impl Desktop<'_> {
         let (ours, theirs) = sys::channel_create().map_err(|_| BackendError::Disconnected)?;
         sys::channel_write(self.windowd, LAUNCHER_CONNECT_CENTERED, &[theirs])
             .map_err(|_| BackendError::Disconnected)?;
-        let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
+        let owned_tags = self.tags.clone();
+        let tags: Vec<&str> = owned_tags.iter().map(String::as_str).collect();
         let intl = Intl::new(&tags);
         let title = intl.format(&m::title());
         let (width, height) = self.fit((WIDTH, HEIGHT));
@@ -2071,8 +2107,13 @@ impl Desktop<'_> {
         };
         let mut ui = Ui::open(backend, options)?;
         let power = self.b.handle("power-menu");
-        let actions = menu_actions(self.available.iter().filter(|app| !app.test).cloned(), power.is_some());
+        let mut actions = menu_actions(self.available.iter().filter(|app| !app.test).cloned(), power.is_some());
         let intl = Intl::new(&tags);
+        let normal = self.available.iter().filter(|app| !app.test).count();
+        let power_indices = power.map(|_| [normal, normal + 1]);
+        let extras = actions.len();
+        actions.extend(self.search_entries(&intl).into_iter().map(MenuAction::App));
+        let query_only = extras..actions.len();
         let mut programs: Vec<_> = actions.iter().map(|action| match action {
             MenuAction::App(app) => Program { command: app.command.clone(), name: app.name.clone() },
             MenuAction::Restart => Program { command: "restart".into(), name: intl.format(&m::restart()) },
@@ -2080,12 +2121,14 @@ impl Desktop<'_> {
         }).collect();
         let screenshot = programs.len();
         programs.push(Program { command: "screenshot".into(), name: intl.format(&m::take_screenshot()) });
-        let power_indices = power.map(|_| [actions.len() - 2, actions.len() - 1]);
         let mut launcher = Launcher::build_menu(&mut ui, &programs, power_indices);
+        let pin_limit = if self.b.value("touch") == Some("1") { 0 } else { normal };
+        launcher.search_options(&mut ui, query_only, pin_limit);
         if self.b.value("touch") == Some("1") {
             launcher.finger_sized(&mut ui);
         }
         loop {
+            self.serve_documents();
             if self.stop_requested() {
                 return Ok(None);
             }
@@ -2093,6 +2136,12 @@ impl Desktop<'_> {
                 Event::Timeout => {}
                 Event::Ready(_) => {}
                 event => match launcher.handle(&mut ui, event) {
+                    Outcome::Pin(index) => {
+                        if let Some(MenuAction::App(app)) = actions.get(index) {
+                            if self.pin(app).is_ok() { return Ok(None); }
+                            let _ = Alert::new(m::add_desktop(), m::cannot_pin()).open(&mut ui)?;
+                        }
+                    }
                     Outcome::Stay => {}
                     Outcome::Dismiss => return Ok(None),
                     Outcome::Launch(index) if index == screenshot => {
@@ -2103,7 +2152,12 @@ impl Desktop<'_> {
                     }
                     Outcome::Launch(index) => {
                         let (choice, question, request) = match &actions[index] {
-                            MenuAction::App(app) => return Ok(Some(app.clone())),
+                            MenuAction::App(app) => {
+                                let Some(path) = &app.document else { return Ok(Some(app.clone())); };
+                                if self.open_document(path).is_ok() { return Ok(None); }
+                                let _ = Alert::new(m::title(), m::cannot_open()).open(&mut ui)?;
+                                continue;
+                            }
                             MenuAction::Restart => (m::restart(), m::restart_question(), b"rest"),
                             MenuAction::ShutDown => (m::shut_down(), m::shut_down_question(), b"poff"),
                         };
@@ -2142,6 +2196,10 @@ impl Desktop<'_> {
             self.window_surfaces = Some(u32::from_le_bytes(count));
         } else if message == LAUNCHER_ADJUSTS {
             self.window_adjusts = true;
+        } else if let Some(name) = message.strip_prefix(LAUNCHER_DESKTOP_OPEN)
+            && let Ok(name) = core::str::from_utf8(name)
+        {
+            if self.desktop_opens.len() < 4 { self.desktop_opens.push(String::from(name)); }
         } else if let Some(command) = message.strip_prefix(LAUNCHER_OPEN)
             && let Ok(command) = core::str::from_utf8(command)
         {
@@ -2162,7 +2220,7 @@ impl Desktop<'_> {
         }
     }
     fn hot_key_pressed(&mut self) -> bool {
-        let mut bytes = [0u8; 256];
+        let mut bytes = [0u8; 512];
         while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
             self.heard(&bytes[..n]);
         }
@@ -2172,6 +2230,7 @@ impl Desktop<'_> {
 
     /// Tells the window server what Home can show: this list, which is also what the window searches.
     fn publish(&mut self) {
+        self.publish_desktop();
         let mut message = LAUNCHER_APPS.to_vec();
         for app in self.available.iter().filter(|app| !app.test) {
             message.extend_from_slice(format!("{}\t{}\n", app.command, app.name).as_bytes());
@@ -2183,6 +2242,11 @@ impl Desktop<'_> {
 
     /// Starts, or brings forward, what was tapped on Home.
     fn open_tapped(&mut self) {
+        for name in core::mem::take(&mut self.desktop_opens) {
+            if let Err(error) = self.open_desktop(&name) {
+                println!("launcher: desktop item could not open: {error:?}");
+            }
+        }
         for command in core::mem::take(&mut self.pending_open) {
             let entry = self.available.iter().find(|entry| entry.command == command).cloned();
             if let Some(entry) = entry
@@ -2313,6 +2377,12 @@ fn main(bootstrap: Handle) -> i32 {
         .map(|(name, handle)| (name.clone(), *handle))
         .collect();
     let mut desktop = Desktop {
+        desktop_directory: None,
+        desktop_listing: Vec::new(),
+        desktop_opens: Vec::new(),
+        documents: Vec::new(),
+        recent_files: Vec::new(),
+        read_recent_files: false,
         pending_hot_key: false,
         pending_screenshot: false,
         pending_open: Vec::new(),
@@ -2377,6 +2447,7 @@ fn main(bootstrap: Handle) -> i32 {
         desktop.reap();
         desktop.shell_grants(notify);
         desktop.serve_pickers();
+        desktop.serve_documents();
         // The disk may have come up since, or a program been shipped to it: Home shows it within a few seconds,
         // with no search opened first.
         if sys::clock() >= next_look {

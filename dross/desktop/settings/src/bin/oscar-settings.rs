@@ -257,6 +257,9 @@ fn main(bootstrap: Handle) -> i32 {
     if let Some(wifi) = wifi.as_mut() {
         app.refresh_wifi(&mut ui, wifi, sys::clock());
     }
+    if let Some(page) = oscar_settings::PAGES.into_iter().find(|p| Some(p.key()) == b.value("settings-page")) {
+        app.open(&mut ui, page);
+    }
     println!("settings: window open");
 
     // A power change asked for: what it asked, and until when the button stays held.

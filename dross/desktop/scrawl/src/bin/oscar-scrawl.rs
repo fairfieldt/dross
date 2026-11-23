@@ -216,7 +216,7 @@ fn main(bootstrap: Handle) -> i32 {
     if let Some(own) = read_text(&mut files, WORDS_FILE) {
         app.set_own_words(&mut ui, &own);
     }
-    match b.value("args") {
+    match b.value("open-path").or_else(|| b.value("args")) {
         Some(path) => match read(&mut files, path, &messages) {
             Ok(content) => {
                 let autosave = read_text(&mut files, &autosave_path(Some(path)));

@@ -1,5 +1,5 @@
 title = {{Open}}
-search = {{Program name}}
+search = {{Search apps, settings and recent files}}
 terminal = {{Terminal}}
 notepad = {{Notepad}}
 recorder = {{Recorder}}
@@ -38,3 +38,7 @@ allow-once = {{Allow Once}}
 allow-always = {{Always Allow}}
 dont-allow = {{Don't Allow}}
 take-screenshot = {{Save Screenshot to Pictures}}
+
+add-desktop = {{Add to Desktop}}
+cannot-pin = {{Couldn’t create the shortcut. Check the Desktop folder.}}
+cannot-open = {{Couldn’t open this file.}}

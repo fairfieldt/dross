@@ -4,6 +4,8 @@
 mod phone_lock;
 #[path = "server_input.rs"]
 mod text_input;
+#[path = "desktop_files.rs"]
+mod desktop_files;
 #[path = "server_desktop.rs"]
 mod desktop;
 #[path = "server_home.rs"]
@@ -1810,7 +1812,10 @@ impl Server {
                     self.add_damage(pointer_area((x, y), self.cursor));
                 }
                 self.pointer = (x, y);
-                if self.desktop_pointer(x, y, down, &mut out) { self.update_cursor(); return out; }
+                if self.desktop_file_pointer(x, y, down, &mut out) || self.desktop_pointer(x, y, down, &mut out) {
+                    self.update_cursor();
+                    return out;
+                }
                 let mut pressed = down && !self.down;
                 if pressed {
                     self.finish_switch(false, &mut out);
@@ -2095,6 +2100,7 @@ impl Server {
     ) {
         if seat.lock.showing() { phone_lock::paint(&seat.lock,desktop,c); return; }
         c.desktop(Theme::DESKTOP);
+        if !seat.mobile { desktop.files.paint(c); }
         Self::paint_windows(windows, focus, pointer, cursor, seat, desktop, c);
     }
 

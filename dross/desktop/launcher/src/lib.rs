@@ -258,6 +258,7 @@ pub enum Outcome {
     Dismiss,
     /// Start this program, by its position in the list given to `build`.
     Launch(usize),
+    Pin(usize),
 }
 
 /// The programs matching what's typed, in the user's language, best first: names starting with it, then containing
@@ -287,6 +288,8 @@ struct Row {
 /// The matching programs, one highlighted.
 pub struct Results {
     rows: Vec<Row>,
+    pin_limit:usize,
+    pin:Option<usize>,
     names: Vec<String>,
     highlighted: usize,
     row_height: u32,
@@ -299,6 +302,8 @@ impl Results {
     fn new() -> Self {
         Self {
             rows: Vec::new(),
+            pin_limit:0,
+            pin:None,
             names: Vec::new(),
             highlighted: 0,
             row_height: 20,
@@ -361,6 +366,17 @@ impl Widget for Results {
     }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         match *event {
+            InputEvent::SecondaryPress { x,y } => {
+                let index=(y.max(0) as u32/self.row_height.max(1)) as usize;
+                if let Some(row)=self.rows.get(index).filter(|r|r.index<self.pin_limit){
+                    self.pin=Some(row.index);
+                    self.highlighted=index;
+                    cx.repaint();
+                    use oscar_ui::widgets::{MenuEntry,MenuItem,open_context_menu};
+                    open_context_menu(cx,alloc::vec![MenuEntry::Item(MenuItem::new(m::add_desktop(),1))],x,y,false);
+                }
+                Handled::Yes
+            }
             InputEvent::PointerMove { y, .. } => {
                 let at = (y.max(0) as u32 / self.row_height.max(1)) as usize;
                 if at < self.rows.len() && at != self.highlighted {
@@ -411,6 +427,7 @@ pub struct Launcher {
     results: Id<Results>,
     names: Vec<String>,
     commands: Vec<String>,
+    query_only: core::ops::Range<usize>,
     power: Option<(Id<oscar_ui::widgets::Row>, [(Id<oscar_ui::widgets::Button>, usize); 2])>,
 }
 impl Launcher {
@@ -449,12 +466,18 @@ impl Launcher {
             results,
             names,
             commands,
+            query_only: 0..0,
             power,
         };
         launcher.refresh(ui);
         launcher
     }
 
+    pub fn search_options<B: Backend>(&mut self, ui: &mut Ui<B>, query_only: core::ops::Range<usize>, pin_limit: usize) {
+        self.query_only = query_only;
+        ui.update(self.results, |r, _| r.pin_limit = pin_limit);
+        self.refresh(ui);
+    }
     fn refresh<B: Backend>(&self, ui: &mut Ui<B>) {
         let query = ui.get(self.field).map(|f| f.text()).unwrap_or_default();
         let pairs: Vec<(String, &str)> = self
@@ -469,6 +492,7 @@ impl Launcher {
             ui.set_visible(*row, browsing);
             if browsing { matching.retain(|index| !buttons.iter().any(|(_, i)| i == index)); }
         }
+        if query.trim().is_empty() { matching.retain(|index| !self.query_only.contains(index)); }
         let names = &self.names;
         ui.update(self.results, |results, cx| {
             results.show(cx, names, &matching)
@@ -495,6 +519,7 @@ impl Launcher {
     /// Responds to one event from `Ui::wait`.
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) -> Outcome {
         match event {
+            Event::Command(1) => ui.update(self.results, |r, _| r.pin.take()).flatten().map_or(Outcome::Stay, Outcome::Pin),
             Event::Changed(id) if id == self.field => {
                 self.refresh(ui);
                 Outcome::Stay

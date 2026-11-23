@@ -146,7 +146,7 @@ impl Page {
 }
 
 /// What a key's control is called on its page, for `Couldn't change {name}.`
-fn label_of(key: &str) -> Option<Msg> {
+pub fn label_of(key: &str) -> Option<Msg> {
     Some(match key {
         "volume" => oscar_panels::m::volume_level(),
         "mute" => oscar_panels::m::volume_mute(),

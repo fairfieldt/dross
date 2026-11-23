@@ -29,6 +29,7 @@ impl AppIcon {
 }
 #[derive(Default)]
 pub(super) struct Desktop {
+    pub files: desktop_files::Icons,
     pub switcher: Vec<u32>,
     pub selected: usize,
     pub modifier: u8,
