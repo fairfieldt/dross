@@ -423,8 +423,9 @@ def main():
     record.write_text(json.dumps(result, indent=1) + '\n')
     print(json.dumps({'image': str(image), 'bytes': image.stat().st_size, 'sha256': sha(image),
                       'record': str(record), 'clean': result['worktree_clean']}, indent=1))
-    print(f'once the phone is up, put what it keeps on its disk (the browser, Python, the Linux root) there: python3 dross/desktop/tools/ship.py '
-          f"--host 'fe80::64:72ff:fe6f:7373%enN' --key {inputs['authorized-key'].with_suffix('')} --missing")
+    if not a.hardware_check:
+        print(f'once the phone is up, put what it keeps on its disk (the browser, Python, the Linux root) there: python3 dross/desktop/tools/ship.py '
+              f"--host 'fe80::64:72ff:fe6f:7373%enN' --key {inputs['authorized-key'].with_suffix('')} --missing")
     print('no phone commands were run')
 
 
