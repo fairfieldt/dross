@@ -118,6 +118,7 @@ impl Channel {
     pub fn remote(&self) -> Option<u16> {
         self.ep.remote_id()
     }
+
     fn pump(&mut self) -> Result<()> {
         while let Some(b) = self.pending.front() {
             match self.ep.send(b) {
@@ -400,6 +401,10 @@ pub struct Mux {
     frames: VecDeque<Vec<u8>>,
     pending: VecDeque<Vec<u8>>,
     requested: bool,
+    /// The peer node the control-port discovery negotiated, and the service peer it named. Both
+    /// clients send to that one peer: it is bound here, from the verified add, and nowhere else.
+    node: Option<u32>,
+    server: Option<Address>,
     clients: [Client; 2],
 }
 
@@ -457,17 +462,84 @@ impl Mux {
             frames: VecDeque::new(),
             pending: VecDeque::new(),
             requested: false,
+            node: None,
+            server: None,
             clients: [Client::new(0), Client::new(1)],
         })
+    }
+
+    /// The service peer the discovery named, once it has.
+    pub fn server(&self) -> Option<Address> {
+        self.server
     }
 
     pub fn client(&self, instance: u8) -> Option<&Client> {
         self.clients.get(instance as usize)
     }
 
-    /// The client's server, once the control-port discovery named it.
-    pub fn set_server(&mut self, instance: u8, server: Address) -> Result<()> {
-        self.clients.get_mut(instance as usize).ok_or(Error::Invalid)?.server = Some(server);
+    /// Binds the service peer the verified add named: both clients send to it, and only from here.
+    fn bind(&mut self, server: Address) {
+        self.server = Some(server);
+        for client in &mut self.clients {
+            client.server = Some(server);
+        }
+    }
+
+    /// The control-port half: the peer's hello, the service lookup, and the add that names the
+    /// service peer. Every field is checked; an announcement that does not match is refused and
+    /// binds nothing.
+    fn discover(&mut self, bytes: &[u8]) -> Result<()> {
+        let p = Packet::parse(bytes).map_err(|_| Error::Malformed)?;
+        if p.source.port != CONTROL_PORT
+            || p.destination.port != CONTROL_PORT
+            || ![HOST, BROADCAST_NODE].contains(&p.destination.node)
+        {
+            return Ok(());
+        }
+        let b = p.body;
+        if b.len() != 20 || u32::from_le_bytes(b[..4].try_into().unwrap()) != p.kind {
+            return Ok(());
+        }
+        match p.kind {
+            2 => {
+                if p.source.node == HOST
+                    || p.source.node == BROADCAST_NODE
+                    || self.node.is_some_and(|n| n != p.source.node)
+                {
+                    return Err(Error::Malformed);
+                }
+                if self.node.is_none() {
+                    self.node = Some(p.source.node);
+                    self.packet(qrtr::hello(HOST, p.source.node).map_err(|_| Error::Malformed)?)?;
+                    let mut lookup = [0u8; 20];
+                    lookup[0] = 10;
+                    lookup[4..8].copy_from_slice(&SERVICE.to_le_bytes());
+                    self.packet(
+                        Packet {
+                            kind: 10,
+                            source: Address { node: HOST, port: CONTROL_PORT },
+                            destination: p.source,
+                            confirm_rx: false,
+                            body: &lookup,
+                        }
+                        .encode()
+                        .map_err(|_| Error::Malformed)?,
+                    )?;
+                }
+            }
+            4 | 5 if self.node == Some(p.source.node) => {
+                let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+                if w(4) == SERVICE && w(8) == 1 && w(12) == p.source.node {
+                    let peer = Address { node: w(12), port: w(16) };
+                    if peer.port == 0 || peer.port >= CONTROL_PORT || p.kind == 5 || self.server.is_some_and(|s| s != peer) {
+                        return Err(Error::Poisoned);
+                    }
+                    self.bind(peer);
+                }
+            }
+            3 if self.node == Some(p.source.node) => return Err(Error::Poisoned),
+            _ => (),
+        }
         Ok(())
     }
 
@@ -479,6 +551,11 @@ impl Mux {
         self.frames.pop_front();
     }
 
+    /// The frames waiting for the link: the discovery's hello and lookup before it is up.
+    pub fn queued(&self) -> impl Iterator<Item = &[u8]> {
+        self.pending.iter().map(Vec::as_slice)
+    }
+
     pub fn remote(&self) -> Option<u16> {
         self.ep.remote_id()
     }
@@ -488,6 +565,14 @@ impl Mux {
             return Err(Error::Busy);
         }
         self.frames.push_back(b);
+        Ok(())
+    }
+
+    fn packet(&mut self, b: Vec<u8>) -> Result<()> {
+        if self.pending.len() >= 8 {
+            return Err(Error::Busy);
+        }
+        self.pending.push_back(b);
         Ok(())
     }
 
@@ -574,8 +659,15 @@ impl Mux {
     /// Routes one received packet. Returns the instance whose client accepted it, or `None` when no
     /// client did (a foreign port, the other client's reply, an expired or mismatched answer): such a
     /// packet changes nothing.
-    pub fn route(&mut self, bytes: &[u8]) -> Result<Option<u8>> {
+    pub fn route(&mut self, bytes: &[u8], now_us: u64) -> Result<Option<u8>> {
         let p = Packet::parse(bytes).map_err(|_| Error::Malformed)?;
+        // The control port is the discovery: the peer's hello, the lookup, the add.
+        if p.destination.port == CONTROL_PORT || p.source.port == CONTROL_PORT {
+            self.discover(bytes)?;
+            // The hello and the lookup stay queued when the link is not up yet.
+            let _ = self.pump();
+            return Ok(None);
+        }
         if p.kind != 1 {
             return Ok(None);
         }
@@ -590,9 +682,14 @@ impl Mux {
             return Err(Error::Malformed);
         }
         let Some((tid, id, next)) = client.outstanding else {
-            // Nothing is outstanding: an expired or repeated reply.
+            // Nothing is outstanding: a repeated reply.
             return Ok(None);
         };
+        // The request's absolute deadline, enforced here: a reply that arrives at or after it is
+        // too late, whatever the caller's own clock says.
+        if now_us >= client.expires {
+            return Ok(None);
+        }
         let m = wcn3990::qmi::Message::parse(p.body).map_err(|_| Error::Malformed)?;
         if m.kind != wcn3990::qmi::Kind::Response || m.transaction != tid || m.id != id {
             return Ok(None);
