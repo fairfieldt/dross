@@ -219,15 +219,17 @@ fn borrow_client(boot: &Bootstrap) {
     let memory = sys::mem_create(4096, 0).unwrap();
     let read_only = sys::dup(memory, rights::READ | rights::MAP).unwrap();
     sys::close(memory).unwrap();
-    let result = sys::supervisor_borrow(99, read_only);
     if boot.value("expected") == Some("closed") {
-        assert_eq!(result, Err(Error::PeerClosed));
+        assert_eq!(
+            sys::supervisor_borrow(99, read_only),
+            Err(Error::PeerClosed)
+        );
         assert_eq!(
             sys::supervisor_borrow(99, read_only),
             Err(Error::PeerClosed)
         );
     } else {
-        assert_eq!(result, Ok(42));
+        assert_eq!(sys::import_unix_fd(read_only), Err(Error::NotSupported));
     }
     assert_eq!(sys::mem_size(read_only), Ok(4096));
     sys::close(read_only).unwrap();
@@ -247,16 +249,16 @@ fn borrow_client_start(image: Handle, expected: &str) -> (Handle, Handle) {
     (process, service)
 }
 
-fn read_borrow(service: Handle) -> Handle {
+fn read_borrow(service: Handle, operation: u64) -> Handle {
     let mut bytes = [0; wire::REQUEST_BYTES];
     let mut handles = [Handle(0); 5];
     assert_eq!(
         sys::personality_next_flags(service, None, &mut bytes, &mut handles),
-        Ok((wire::REQUEST_BYTES, 5, wire::NEXT_BORROWED))
+        Ok((wire::REQUEST_BYTES, 2, wire::NEXT_BORROWED))
     );
     let request = wire::Request::decode(&bytes).unwrap();
     assert_eq!(request.number, wire::BORROW);
-    assert_eq!(request.args, [99, 0, 0, 0, 0, 0]);
+    assert_eq!(request.args, [operation, 0, 0, 0, 0, 0]);
     let mut info = [0u64; 6];
     sys::raw(
         dross_rt::abi::sys::OBJECT_INFO,
@@ -264,20 +266,18 @@ fn read_borrow(service: Handle) -> Handle {
     )
     .unwrap();
     assert_eq!(info[1], u64::from(rights::READ | rights::MAP));
-    for handle in &handles[1..] {
-        sys::close(*handle).unwrap();
-    }
+    sys::close(handles[1]).unwrap();
     handles[0]
 }
 
 fn borrow_peer_lifetime(image: Handle) {
     let (old, old_service) = borrow_client_start(image, "closed");
-    let waiting = read_borrow(old_service);
+    let waiting = read_borrow(old_service, 99);
     let (new, new_service) = borrow_client_start(image, "reply");
-    let reply = read_borrow(new_service);
+    let reply = read_borrow(new_service, wire::IMPORT_FD);
     sys::close(old_service).unwrap();
     sys::close(waiting).unwrap();
-    sys::channel_write(reply, &42i64.to_le_bytes(), &[]).unwrap();
+    sys::channel_write(reply, &(Error::BadSyscall as i64).to_le_bytes(), &[]).unwrap();
     for process in [old, new] {
         assert_eq!(sys::process_wait(process, sys::after_ms(5_000)), Ok(0));
         sys::close(process).unwrap();
