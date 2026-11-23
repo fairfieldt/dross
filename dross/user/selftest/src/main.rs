@@ -24,6 +24,7 @@ mod soak;
 mod channel_cycles;
 mod launch_tests;
 mod sdk_tests;
+mod file_tests;
 mod network_tests;
 mod network_extension_tests;
 mod service_tests;
@@ -37,6 +38,17 @@ fn main(boot: Handle) -> i32 {
         "exit42" => 42,
         "bench" => bench::run(&b, false),
         "clock" => bench::run(&b, true),
+        "native-protocols" => {
+            let mut t = Tally { passed: 0, failed: 0 };
+            network_tests::run(&mut t);
+            network_extension_tests::run(&mut t);
+            file_tests::adverse(&mut t);
+            if b.handle("files").is_some() {
+                file_tests::real(&mut t, &b);
+            }
+            println!("selftest native protocols: {} passed, {} failed", t.passed, t.failed);
+            i32::from(t.failed != 0)
+        },
         "sdk-exhaustion" => sdk_tests::exhaustion(),
         "budget-probe" => account_tests::probe(&b),
         "budget-hold" => account_tests::hold(&b),
@@ -259,6 +271,7 @@ fn run_all(b: &Bootstrap) -> i32 {
     sdk_tests::run(&mut t, b);
     network_tests::run(&mut t);
     network_extension_tests::run(&mut t);
+    file_tests::adverse(&mut t);
     service_tests::run(&mut t, b);
 
     if let Some(account) = b.handle("account/test") {

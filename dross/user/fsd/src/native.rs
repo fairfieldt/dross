@@ -7,7 +7,7 @@ use alloc::{ffi::CString, format, string::String, vec::Vec};
 use dross_rt::protocol::{
     filesystem::{MAX_TRANSFER, code, directory_ops, file_ops, open_flags},
     frame::{Frame, Header},
-    network::reply_message,
+    rpc::reply_message,
     schema,
 };
 use dross_rt::{
