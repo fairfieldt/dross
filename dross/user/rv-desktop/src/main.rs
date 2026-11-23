@@ -269,7 +269,14 @@ impl Display {
                     line.push(char::from_digit(digit, 16).unwrap());
                 }
             }
+            // A fast console can exhaust the process log allowance mid-frame
+            // (results/kernel-boundaries-20261122/six-before-log-pacing). Pace only the diagnostic dump.
+            let interval = dross_rt::deadline::Duration::from_nanos(
+                ((line.len() as u64 + 5) * 1_000_000_000).div_ceil(48 * 1024),
+            );
+            let next = dross_rt::deadline::Deadline::from_now(interval);
             println!("row {line}");
+            dross_rt::thread::sleep_until(next);
         }
     }
     fn print_shot(&self) {

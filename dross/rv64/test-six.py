@@ -139,6 +139,8 @@ class Machine:
                 break
             time.sleep(1)
         rows = rows[:height]
+        if len(rows) != height or any(len(row) != 3 * width for row in rows):
+            raise SystemExit(f'incomplete {name} frame; see {self.place}/uart.log')
         png(self.place / f'{name}.png', width, rows)
         return rows
 
