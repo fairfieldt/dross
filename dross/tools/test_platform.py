@@ -123,6 +123,14 @@ class Commands(unittest.TestCase):
             self.assertEqual((out/'a/b.bin').read_bytes(), data)
             self.assertTrue((root/'store/sha256'/digest).exists())
 
+    def test_checkout_keeps_build_records(self):
+        with mock.patch.object(platform, 'run') as ran:
+            platform.checkout('hallow', '0'*40)
+        clean = ran.call_args_list[-1].args[0]
+        self.assertEqual(clean[:2], ['git', 'clean'])
+        self.assertIn('results/', clean)
+        self.assertIn('target/', clean)
+
     def test_cached_makes_once(self):
         with tempfile.TemporaryDirectory() as root, \
                 mock.patch.object(platform, 'BUILDER', {'root': root}):

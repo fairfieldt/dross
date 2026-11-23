@@ -124,10 +124,11 @@ def build(name, rev):
 # ---- build: on the builder ---------------------------------------------------------------------------------
 
 def checkout(name, sha):
-    """Moves the target's persistent tree to the commit; target/ stays, so builds are incremental."""
+    """Moves the target's persistent tree to the commit; target/ stays, so builds are incremental, and so does
+    results/, where build steps keep their records (desktop/gpu/build-m2.py's Mesa records): logs are kept."""
     tree = DROSS.parent
     run(['git', 'checkout', '-q', '--detach', '--force', sha], cwd=tree)
-    run(['git', 'clean', '-q', '-ffdx', '-e', 'target/', '-e', '**/target/'], cwd=tree)
+    run(['git', 'clean', '-q', '-ffdx', '-e', 'target/', '-e', '**/target/', '-e', 'results/'], cwd=tree)
 
 
 # The builder table of the build running here (build_here sets it).
