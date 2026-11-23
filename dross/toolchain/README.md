@@ -100,9 +100,8 @@ file protocols currently support UTF-8 names only. `program` supplies argv[0]
 (default `app`); each `arg` value supplies another argument. Remaining bootstrap
 entries are available once through `dross_host::take_bootstrap()`.
 
-Directory operations and file clients use bounded RPC deadlines. Transport loss
-is an error, not EOF. A failed write can have an uncertain outcome; applications
-must not assume that an error proves no bytes were written. Clones share one
+Native file calls wait for a reply or channel closure. Transport loss returns an
+error. A failed write can have an uncertain outcome. Clones share one
 serialized open description. The file service supports atomic append, recursive
 removal and hard links to regular files within its delegated directory. It can
 read and set access and modification timestamps. Independent opens support shared
