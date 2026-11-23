@@ -22,6 +22,13 @@ pub fn register_net(admin: Handle, service: Handle) -> Result<(), Error> {
     change_namespace(admin, wire::NET_REGISTER, service, &[])
 }
 
+/// Ask this instance to deliver SIGTERM. The process capability stays with its owner.
+pub fn terminate(admin: Handle, process: Handle) -> Result<(), Error> {
+    // SAFETY: duplication yields a new, uniquely owned slot.
+    let target = unsafe { OwnedHandle::from_raw(sys::dup(process, rights::READ | rights::TRANSFER)?) };
+    request(admin, wire::TERMINATE, &[], target)
+}
+
 /// The provider handle stays with its owner on every outcome. A deadline or
 /// lost reply after the send leaves the operation's outcome uncertain.
 fn change_namespace(admin: Handle, number: u64, service: Handle, body: &[u8]) -> Result<(), Error> {
@@ -50,7 +57,8 @@ fn request(admin: Handle, number: u64, body: &[u8], attachment: OwnedHandle) -> 
     let _ = receiver.into_raw();
     let _ = attachment.into_raw();
     let mut status = [0; 8];
-    if sys::channel_read(reply.as_handle().as_raw(), &mut status, &mut [], sys::after_ms(30_000))? != (8, 0) {
+    let timeout_ms = if number == wire::TERMINATE { 2_000 } else { 30_000 };
+    if sys::channel_read(reply.as_handle().as_raw(), &mut status, &mut [], sys::after_ms(timeout_ms))? != (8, 0) {
         return Err(Error::InvalidArgs);
     }
     match i64::from_le_bytes(status) {

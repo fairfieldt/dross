@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot an Arm VM without unixd, install service builds, and check fallback."""
+"""Check native service update and rollback, or hosted service SIGTERM, on Arm."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -98,13 +98,44 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--accel')
     parser.add_argument('--work', type=Path, help='new directory for the test disk and serial log')
+    parser.add_argument('mode', nargs='?', default='native', choices=['native', 'hosted'])
     args = parser.parse_args()
+    run = native if args.mode == 'native' else hosted
     if args.work:
         args.work.mkdir(parents=True)
-        native(args.work.resolve(), args.accel)
+        run(args.work.resolve(), args.accel)
     else:
         with tempfile.TemporaryDirectory(prefix='dross-service-images-') as directory:
-            native(Path(directory), args.accel)
+            run(Path(directory), args.accel)
+
+
+def hosted(work, accel):
+    program = work / 'term-probe'
+    subprocess.run(['zig', 'cc', '-target', 'aarch64-linux-musl', '-static', '-O2',
+                    str(ROOT / 'unix/probe/service-term.c'), '-o', str(program)], check=True)
+    conf = ('channel ctl\ninitctl ctl\n'
+            'service term-probe %unix=1 %stop-ms=1500\n'
+            'sleep 1000\n'
+            'native-check initctl-fixture 0 %role=restart %target=term-probe @ctl=initctl\n'
+            'sleep 1000\nreboot\n')
+    guest = Guest(work, conf, accel=accel, rootfs=False,
+                  modules=[('term-probe', program), ('initctl-fixture', NATIVE / 'initctl-fixture')])
+    try:
+        guest.finish(45)
+    finally:
+        guest.close()
+    output = bytes(guest.output)
+    expected = [b'hosted service: ready', b'hosted service: received SIGTERM',
+                b'service term-probe: exited with 0', b'service term-probe: start 2', b'hosted service: ready']
+    at = 0
+    for message in expected:
+        position = output.find(message, at)
+        if position < 0:
+            raise RuntimeError(f'no {message!r} after byte {at}; see {guest.log}')
+        at = position + len(message)
+    if b'SIGTERM could not be sent' in output or b'module/rootfs.tar' in output:
+        raise RuntimeError(f'hosted stop did not use the bare Unix instance; see {guest.log}')
+    print('ok hosted service SIGTERM: handler ran and init restarted it without a root archive')
 
 
 if __name__ == '__main__':

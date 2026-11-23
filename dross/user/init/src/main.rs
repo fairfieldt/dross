@@ -896,7 +896,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
     let image_time = args.values.iter().find(|(key, _)| key == "image-time").and_then(|(_, v)| v.parse::<u64>().ok());
     let unix = args.values.iter().position(|(key, value)| key == "unix" && value == "1").map(|at| {
         args.values.remove(at);
-        service::Unix { argv: core::mem::take(&mut args.argv), personality: b.handle("personality") }
+        service::Unix { argv: core::mem::take(&mut args.argv), personality: b.handle("personality"), admin: unix_admin_endpoint() }
     });
     // A native program's arguments, as a `native` line passes them (`gpud serve 0000:06:00.0`).
     if unix.is_none() && args.argv.len() > 1 {

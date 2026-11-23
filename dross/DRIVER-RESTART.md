@@ -237,6 +237,8 @@ Every image's init serves a control channel on a thread of its own (user/init/sr
   start, `%stop-ms`, then terminated) and stays stopped until `initctl start` or `initctl restart`. Any other
   program is terminated and not started again; this is the way to end a native process, which a shell's `kill`
   can't reach. A name two programs share is refused; use the number.
+- A hosted service receives SIGTERM through the Unix instance that started it. Init keeps the same forced-stop
+  deadline for a service that does not exit.
 - `initctl restart NAME|NUMBER` / `initctl start NAME|NUMBER`: services only. A service halted for the session's
   end is refused.
 - `initctl reset [--power-off]`: restarts (or powers off) without waiting for the session's end or any drain. The
