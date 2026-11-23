@@ -25,3 +25,19 @@ Replay now uses `audiod::wake_guard::Owner`. A file-only adapter exercises the s
 ## Fixed browser command
 
 From the bundle directory, `./wake-replay --check-browser < utterance.pcm` tests the complete command without launching anything (0: recognized, 3: rejected, other nonzero: error). `--open-browser` uses the same check, then opens the launcher's synchronous `/dev/open/browser` endpoint, only after the replay session has stopped. Missing launcher or failed launch is an error, not a successful action. The full phrase is matched as one acoustic segment, with or without an intervening silence phone. This avoids joining two independent hits across words like “do not”. The runner checks negations, reversed order and partial phrases. These synthetic tests say nothing about the phone or headset microphone; neither is opened.
+
+## Command-to-window test without a phone
+
+`verify-window-vm.py --image PHONE.img --fixtures PHONE_BUNDLE --browser ARM64_BROWSER --out NEW_DIR --rate 16000`
+uses a synthetic command in a fresh AArch64 Oscar VM. Repeat with another fresh directory and `--rate 48000`.
+The kernel, Unix personality, launcher, catalog, fonts and resource service come from the phone image. Virtio
+replaces the physical devices. The VM has a read-only synthetic disk, no audio backend, no host forwarding and
+no external network. It first rejects a negation, then opens `/dev/open/browser`, and checks the launcher's
+request, the recognizer's acknowledgement, the Browser process's own nonzero frame count, and clean shutdown.
+Build the fixture bundle with `build.py phone` and `fixtures.py` first. The test uses FFmpeg on a fixture file
+only for the 48 kHz case. Neither case tests microphone hardware, the physical display or radio pairing.
+
+The recognizer takes 16 kHz S16LE by default. `--check-browser --pcm-48k` and `--open-browser --pcm-48k`
+exercise the built-in input's format: low-pass filter before 3:1 decimation, maintaining phase across 20 ms
+or shorter blocks. The HFP ASM format is already 16 kHz and passes through unchanged. A stream owner must
+bind the format to the authorized source; the converter never opens an input or retries on the other route.

@@ -2,6 +2,7 @@
 use audiod::{
     wake::{Event, Role},
     wake_guard::{Owner, Platform},
+    wake_pcm::{Converter, Route},
 };
 use std::{
     fs::File,
@@ -57,22 +58,27 @@ fn recognize(
     label: &str,
     input: impl Read,
     browser: bool,
+    route: Route,
     p: &mut Owner<FilePort>,
     clock: Instant,
 ) -> Result<bool, String> {
     let now = || clock.elapsed().as_nanos() as u64;
     let mut b = vec![];
+    let ratio = if route == Route::BuiltIn48k { 3 } else { 1 };
     input
-        .take(256001)
+        .take((256000 * ratio + 1) as u64)
         .read_to_end(&mut b)
         .map_err(|e| e.to_string())?;
-    if !(3200..=256000).contains(&b.len()) || b.len() % 2 != 0 {
-        return Err("invalid 16kHz s16le fixture length".into());
+    if !(3200 * ratio..=256000 * ratio).contains(&b.len()) || b.len() % 2 != 0 {
+        return Err(format!("invalid {}kHz s16le fixture length", ratio * 16));
     }
-    let samples: Vec<_> = b
-        .chunks_exact(2)
-        .map(|s| i16::from_le_bytes([s[0], s[1]]))
-        .collect();
+    let mut converter = Converter::new(route);
+    let mut samples = Vec::with_capacity(b.len() / (2 * ratio));
+    for block in b.chunks(640 * ratio) {
+        converter
+            .feed(route, block, |s| samples.push(s))
+            .map_err(|e| format!("{e:?}"))?;
+    }
     let start = now();
     let generation = p
         .arm(Role::Control, start + 2_000_000_000)
@@ -113,15 +119,23 @@ fn main() -> io::Result<()> {
     });
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !args.is_empty() {
-        if args.len() != 1 || !(args[0] == "--check-browser" || args[0] == "--open-browser") {
+        // Files have no device identity. Select their declared wire format explicitly;
+        // do not guess the rate or retry recognition on the other source.
+        let route = match args.get(1) {
+            None => Route::Headset16k,
+            Some(rate) if rate == "--pcm-48k" => Route::BuiltIn48k,
+            _ => return Err(io::Error::other("unsupported PCM format")),
+        };
+        if args.len() > 2 || !(args[0] == "--check-browser" || args[0] == "--open-browser") {
             return Err(io::Error::other(
-                "expected --check-browser or --open-browser and a bounded PCM utterance on stdin",
+                "expected --check-browser or --open-browser [--pcm-48k] and bounded PCM on stdin",
             ));
         }
         let matched = recognize(
             "browser-command",
             io::stdin().lock(),
             true,
+            route,
             &mut policy,
             clock,
         )
@@ -155,7 +169,9 @@ fn main() -> io::Result<()> {
         if !f.metadata()?.is_file() {
             return Err(io::Error::other("not a fixture"));
         }
-        if recognize(label, f, false, &mut policy, clock).map_err(io::Error::other)? {
+        if recognize(label, f, false, Route::Headset16k, &mut policy, clock)
+            .map_err(io::Error::other)?
+        {
             if positive {
                 hits += 1;
             } else {
