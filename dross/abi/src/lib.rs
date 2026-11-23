@@ -214,7 +214,12 @@ pub mod sys {
     pub const THREAD_INFO: u64 = 87;
     pub const PROCESS_PARK: u64 = 88;
     pub const PROCESS_WAKE: u64 = 89;
+    /// Legacy log presentation. Same System READ authority and cursor as LOG_READ_RECORD.
     pub const LOG_READ: u64 = 90;
+    /// (System READ, &mut cursor, output, capacity, 0, 0) -> bytes of a log_record::Record.
+    /// Cursor 0 starts at the oldest retained record. Reuse only a returned cursor from this boot.
+    /// ShouldWait means no record yet. OutOfRange means the buffer is too short. Both leave the cursor unchanged.
+    pub const LOG_READ_RECORD: u64 = 165;
     pub const SYSTEM_INFO: u64 = 91;
     /// (thread, selector, value): 0 TLS, 1 clear-tid, 3 set CPU mask (WRITE), 4 get CPU mask (READ).
     /// A mask is intersected with online CPUs and must remain nonempty. Changes migrate a running thread at its next scheduling boundary.
@@ -449,6 +454,8 @@ pub mod restart {
     /// Stop in the bootloader (on a phone, its fastboot screen), as Linux's `reboot bootloader`.
     pub const BOOTLOADER: u64 = 1;
 }
+
+pub mod log_record;
 
 /// `LOG` flags.
 pub mod log {

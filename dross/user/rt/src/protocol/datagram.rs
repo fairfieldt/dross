@@ -3,7 +3,7 @@
 use super::{
     ProtocolError,
     frame::{Frame, Header, get32},
-    network::{self, Address, Endpoint, Info, Network, NetworkError, Observation, Rpc},
+    network::{self, Address, Endpoint, Info, Network, NetworkError, Observation, NetworkRpc},
     schema::*,
 };
 use crate::{
@@ -323,7 +323,7 @@ impl Datagram {
 }
 #[derive(Debug)]
 pub struct DatagramSocket {
-    rpc: Rpc,
+    rpc: NetworkRpc,
 }
 impl Network {
     pub fn open_datagram(
@@ -415,7 +415,7 @@ impl DatagramSocket {
 
     pub fn new(endpoint: OwnedHandle) -> Result<Self, NetworkError> {
         Ok(Self {
-            rpc: Rpc::new(endpoint, PROTOCOL_DATAGRAM_SOCKET)?,
+            rpc: NetworkRpc::new(endpoint, PROTOCOL_DATAGRAM_SOCKET)?,
         })
     }
     pub fn is_retired(&self) -> bool {

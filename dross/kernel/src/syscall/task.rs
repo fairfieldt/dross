@@ -24,7 +24,12 @@ pub(super) fn dispatch(
     n: u64,
     a: [u64; 6],
 ) -> Option<R> {
-    if !(77..=92).contains(&n) && !(95..=101).contains(&n) && !(105..=107).contains(&n) && !(156..=158).contains(&n) {
+    if !(77..=92).contains(&n)
+        && !(95..=101).contains(&n)
+        && !(105..=107).contains(&n)
+        && !(156..=158).contains(&n)
+        && n != sys::LOG_READ_RECORD
+    {
         return None;
     }
     Some(run(p, incoming, n, a))
@@ -578,7 +583,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 crate::park::ParkError::NoMemory => Error::NoMemory,
             })
         }
-        sys::LOG_READ | sys::SYSTEM_INFO => {
+        sys::LOG_READ | sys::LOG_READ_RECORD | sys::SYSTEM_INFO => {
             let system = get_obj!(
                 p.handles.lock(),
                 u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
@@ -599,10 +604,9 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 );
             }
             let mut cursor = words(p, a[1], 1)?[0];
-            let bytes = crate::log::read_record(&mut cursor).ok_or(Error::ShouldWait)?;
-            if bytes.len() as u64 > a[3] {
-                return Err(Error::OutOfRange);
-            }
+            use crate::log_ring::Format;
+            let format = if n == sys::LOG_READ_RECORD { Format::Native } else { Format::Kmsg };
+            let bytes = crate::log_ring::read_record(&mut cursor, format, a[3] as usize)?;
             copy_out(p, a[2], &bytes)?;
             output(p, a[1], &[cursor])?;
             Ok(bytes.len() as u64)

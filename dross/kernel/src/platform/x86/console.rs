@@ -102,7 +102,6 @@ fn piece(s: &mut Serial, us: u64, text: &str, start: bool, end: bool) {
     }
 }
 
-pub use crate::log_ring::read_record;
 
 pub fn print(args: fmt::Arguments) {
     #[cfg(feature = "pm-probe")]

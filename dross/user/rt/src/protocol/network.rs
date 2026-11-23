@@ -12,15 +12,16 @@
 use super::{
     ProtocolError,
     frame::{Frame, Header, get16, get32, get64},
+    rpc::{Rpc, RpcError, request_message},
     schema::*,
 };
 use crate::{
     Error,
     deadline::Deadline,
     events::Events,
-    owned::{self, BorrowedHandle, Channel, EventQueue, Message, OwnedHandle, Untyped},
+    owned::{self, BorrowedHandle, Channel, Message, OwnedHandle, Untyped},
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+pub use super::rpc::reply_message;
 
 pub const CONNECT: u32 = 1;
 pub const LISTEN: u32 = 2;
@@ -157,80 +158,6 @@ fn valid_rights(rights: u32, mask: u32) -> Result<(), ProtocolError> {
 fn status_valid(status: i32) -> bool {
     status <= 0
 }
-fn append(message: &mut Message, bytes: &[u8]) -> Result<(), ProtocolError> {
-    message.try_extend_bytes(bytes).map_err(|e| {
-        if e == Error::NoMemory {
-            ProtocolError::Allocation
-        } else {
-            ProtocolError::Limit
-        }
-    })
-}
-fn frame_message(
-    protocol: u32,
-    kind: u16,
-    ordinal: u32,
-    id: u64,
-    parts: &[&[u8]],
-    handles: usize,
-) -> Result<Message, ProtocolError> {
-    let size = parts
-        .iter()
-        .try_fold(0usize, |n, b| n.checked_add(b.len()))
-        .ok_or(ProtocolError::Limit)?;
-    let header = Header::new(protocol, 1, kind, ordinal, id, size, handles)?;
-    let mut bytes = [0; 32];
-    header.encode(&mut bytes)?;
-    let mut message = Message::try_from_bytes(&bytes).map_err(|_| ProtocolError::Allocation)?;
-    for part in parts {
-        append(&mut message, part)?;
-    }
-    Ok(message)
-}
-/// Build a status reply. Error replies have no trailing bytes or attachments.
-pub fn reply_message(
-    protocol: u32,
-    ordinal: u32,
-    id: u64,
-    status: i32,
-    payload: &[u8],
-    handles: usize,
-) -> Result<Message, ProtocolError> {
-    if !status_valid(status) || (status != 0 && (!payload.is_empty() || handles != 0)) {
-        return Err(ProtocolError::Malformed);
-    }
-    frame_message(
-        protocol,
-        KIND_REPLY,
-        ordinal,
-        id,
-        &[&status.to_le_bytes(), payload],
-        handles,
-    )
-}
-fn request_message(
-    protocol: u32,
-    ordinal: u32,
-    id: u64,
-    deadline: Deadline,
-    parts: &[&[u8]],
-    handles: usize,
-) -> Result<Message, ProtocolError> {
-    let size = parts
-        .iter()
-        .try_fold(8usize, |n, b| n.checked_add(b.len()))
-        .ok_or(ProtocolError::Limit)?;
-    let header = Header::new(protocol, 1, KIND_REQUEST, ordinal, id, size, handles)?;
-    let mut bytes = [0; 32];
-    header.encode(&mut bytes)?;
-    let mut message = Message::try_from_bytes(&bytes).map_err(|_| ProtocolError::Allocation)?;
-    append(&mut message, &deadline.as_monotonic_ns().to_le_bytes())?;
-    for part in parts {
-        append(&mut message, part)?;
-    }
-    Ok(message)
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum Operation<'a> {
     Describe,
@@ -768,20 +695,24 @@ pub(crate) fn admitted_error(error: NetworkError) -> NetworkError {
         other => other,
     }
 }
-static NEXT_COOKIE: AtomicU64 = AtomicU64::new(1);
-#[derive(Debug)]
-pub(crate) struct Rpc {
-    endpoint: Option<OwnedHandle>,
-    protocol: u32,
-    next: u64,
-    cookie: u64,
-    /// A request sent and not yet answered, from `begin`: its ordinal and id.
-    outstanding: Option<(u32, u64)>,
+impl From<RpcError> for NetworkError {
+    fn from(error: RpcError) -> Self {
+        match error {
+            RpcError::NotSent(error) => Self::NotSent(error),
+            RpcError::OutcomeUnknown(error) => Self::OutcomeUnknown(error),
+            RpcError::InvalidReply(error) => Self::InvalidReply(error),
+            RpcError::Protocol(error) => Self::Protocol(error),
+            RpcError::Status(status) => status_error(status),
+            RpcError::Retired => Self::Retired,
+        }
+    }
 }
-// SAFETY: an Rpc is the only owner of its endpoint, and the kernel serializes channel operations. Its `&mut self`
-// calls keep one reader; moving it to another thread doesn't add one.
-unsafe impl Send for Rpc {}
-impl Rpc {
+
+/// Netd's TCP, datagram and resolver clients share its status and watch protocol.
+#[derive(Debug)]
+pub(crate) struct NetworkRpc(Rpc);
+
+impl NetworkRpc {
     pub(crate) fn take_error(
         &mut self,
         ordinal: u32,
@@ -798,100 +729,8 @@ impl Rpc {
         Ok((status != 0).then(|| status_error(status)))
     }
 
-    pub(crate) fn as_handle(&self) -> Option<BorrowedHandle<'_, Untyped>> {
-        self.endpoint
-            .as_ref()
-            .map(|endpoint| endpoint.as_handle().as_untyped())
-    }
     pub(crate) fn new(endpoint: OwnedHandle, protocol: u32) -> Result<Self, NetworkError> {
-        let cookie = NEXT_COOKIE
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .map_err(|_| NetworkError::Protocol(ProtocolError::Limit))?;
-        Ok(Self {
-            endpoint: Some(endpoint),
-            protocol,
-            next: 1,
-            cookie,
-            outstanding: None,
-        })
-    }
-    pub(crate) fn retired(&self) -> bool {
-        self.endpoint.is_none()
-    }
-    pub(crate) fn retire(&mut self) {
-        self.endpoint.take();
-    }
-    pub(crate) fn invalid<T>(&mut self, error: ProtocolError) -> Result<T, NetworkError> {
-        self.retire();
-        Err(NetworkError::InvalidReply(error))
-    }
-    /// The next request's message and its id.
-    fn request(
-        &mut self,
-        ordinal: u32,
-        parts: &[&[u8]],
-        attachment: Option<OwnedHandle>,
-        deadline: Deadline,
-    ) -> Result<(Message, u64), NetworkError> {
-        if self.endpoint.is_none() {
-            return Err(NetworkError::Retired);
-        }
-        // Its reply is next on the channel.
-        if self.outstanding.is_some() {
-            return Err(NetworkError::NotSent(Error::Busy));
-        }
-        if self.next == u64::MAX {
-            self.retire();
-            return Err(NetworkError::Retired);
-        }
-        let id = self.next;
-        self.next += 1;
-        if deadline.has_elapsed() {
-            return Err(NetworkError::NotSent(Error::TimedOut));
-        }
-        let mut message = request_message(
-            self.protocol,
-            ordinal,
-            id,
-            deadline,
-            parts,
-            usize::from(attachment.is_some()),
-        )?;
-        if let Some(cap) = attachment {
-            message
-                .try_push_handle(cap)
-                .map_err(|_| NetworkError::Protocol(ProtocolError::Allocation))?;
-        }
-        Ok((message, id))
-    }
-    /// Sends a request whose reply `events` reports as `key`, for `finish` to take.
-    pub(crate) fn begin(
-        &mut self,
-        events: &mut Events,
-        ordinal: u32,
-        parts: &[&[u8]],
-        deadline: Deadline,
-        key: u64,
-    ) -> Result<(), NetworkError> {
-        let (message, id) = self.request(ordinal, parts, None, deadline)?;
-        let endpoint = self.endpoint.as_ref().unwrap().as_handle();
-        events
-            .call_async(endpoint, message, key)
-            .map_err(|failure| match failure.error {
-                Error::ShouldWait => NetworkError::WouldBlock,
-                error => NetworkError::NotSent(error),
-            })?;
-        self.outstanding = Some((ordinal, id));
-        Ok(())
-    }
-    pub(crate) fn finish(&mut self, deadline: Deadline) -> Result<Message, NetworkError> {
-        let Some((ordinal, id)) = self.outstanding.take() else {
-            return Err(NetworkError::NotSent(Error::InvalidArgs));
-        };
-        if self.endpoint.is_none() {
-            return Err(NetworkError::Retired);
-        }
-        self.reply(ordinal, id, deadline)
+        Ok(Self(Rpc::new(endpoint, protocol)?))
     }
     pub(crate) fn call(
         &mut self,
@@ -900,80 +739,17 @@ impl Rpc {
         attachment: Option<OwnedHandle>,
         deadline: Deadline,
     ) -> Result<Message, NetworkError> {
-        let (mut message, id) = self.request(ordinal, parts, attachment, deadline)?;
-        let endpoint = self.endpoint.as_ref().unwrap();
-        let mut queue = None;
-        loop {
-            if deadline.has_elapsed() {
-                return Err(NetworkError::NotSent(Error::TimedOut));
-            }
-            match owned::try_send(endpoint.as_handle(), message) {
-                Ok(()) => break,
-                Err(failure) => {
-                    message = failure.message;
-                    if failure.error != Error::ShouldWait {
-                        return Err(NetworkError::NotSent(failure.error));
-                    }
-                    if queue.is_none() {
-                        queue = Some(EventQueue::create(1).map_err(NetworkError::NotSent)?);
-                    }
-                    let registration = queue
-                        .as_ref()
-                        .unwrap()
-                        .subscribe(
-                            endpoint.as_handle(),
-                            dross_abi::event::WRITABLE | dross_abi::event::PEER_CLOSED,
-                            0,
-                        )
-                        .map_err(NetworkError::NotSent)?;
-                    queue
-                        .as_ref()
-                        .unwrap()
-                        .wait_until(deadline)
-                        .map_err(NetworkError::NotSent)?;
-                    drop(registration);
-                }
-            }
-        }
-        self.reply(ordinal, id, deadline)
+        Ok(self.0.call(ordinal, parts, attachment, deadline)?)
     }
-    fn reply(
-        &mut self,
-        ordinal: u32,
-        id: u64,
-        deadline: Deadline,
-    ) -> Result<Message, NetworkError> {
-        let endpoint = self.endpoint.as_ref().unwrap();
-        let reply = match owned::receive(endpoint.as_handle(), deadline) {
-            Ok(m) => m,
-            Err(error) => {
-                self.retire();
-                return Err(NetworkError::OutcomeUnknown(error));
-            }
-        };
-        let frame = match Frame::parse(reply.bytes(), reply.handle_count()) {
-            Ok(f) => f,
-            Err(e) => return self.invalid(e.into()),
-        };
-        if !frame.header.supported(self.protocol, 1)
-            || frame.header.kind != KIND_REPLY
-            || frame.header.ordinal != ordinal
-            || frame.header.request_id != id
-            || frame.body.len() < 4
-        {
-            return self.invalid(ProtocolError::Malformed);
-        }
-        let status = get32(frame.body, 0) as i32;
-        if !status_valid(status) {
-            return self.invalid(ProtocolError::Malformed);
-        }
-        if status != 0 {
-            if frame.body.len() != 4 || reply.handle_count() != 0 {
-                return self.invalid(ProtocolError::Malformed);
-            }
-            return Err(status_error(status));
-        }
-        Ok(reply)
+    pub(crate) fn invalid<T>(&mut self, error: ProtocolError) -> Result<T, NetworkError> {
+        self.0.retire();
+        Err(NetworkError::InvalidReply(error))
+    }
+    pub(crate) fn retired(&self) -> bool {
+        self.0.retired()
+    }
+    pub(crate) fn as_handle(&self) -> Option<BorrowedHandle<'_, Untyped>> {
+        self.0.as_handle()
     }
     pub(crate) fn simple(&mut self, ordinal: u32, deadline: Deadline) -> Result<(), NetworkError> {
         let m = self.call(ordinal, &[], None, deadline)?;
@@ -987,7 +763,7 @@ impl Rpc {
         if m.handle_count() != 0 {
             return self.invalid(ProtocolError::Malformed);
         }
-        match decode_info(self.protocol, &m.bytes()[32..]) {
+        match decode_info(self.0.protocol(), &m.bytes()[32..]) {
             Ok(info) => Ok(info),
             Err(error) => self.invalid(error),
         }
@@ -998,7 +774,7 @@ impl Rpc {
         key: u64,
         deadline: Deadline,
     ) -> Result<Observation, NetworkError> {
-        if mask == 0 || mask & !signal_mask(self.protocol)? != 0 {
+        if mask == 0 || mask & !signal_mask(self.0.protocol())? != 0 {
             return Err(ProtocolError::Malformed.into());
         }
         let (receiver, server) = Channel::pair().map_err(NetworkError::NotSent)?;
@@ -1022,8 +798,8 @@ impl Rpc {
             receiver: Some(receiver),
             subscription: get64(m.bytes(), 40),
             key,
-            source: self.cookie,
-            protocol: self.protocol,
+            source: self.0.cookie(),
+            protocol: self.0.protocol(),
             last_revision: 0,
             dequeued: false,
         })
@@ -1033,7 +809,7 @@ impl Rpc {
         watch: &mut Observation,
         deadline: Deadline,
     ) -> Result<(), NetworkError> {
-        if watch.source != self.cookie || !watch.dequeued || watch.receiver.is_none() {
+        if watch.source != self.0.cookie() || !watch.dequeued || watch.receiver.is_none() {
             return Err(NetworkError::NotSent(Error::InvalidArgs));
         }
         let mut body = [0; 16];
@@ -1051,7 +827,7 @@ impl Rpc {
         watch: &mut Observation,
         deadline: Deadline,
     ) -> Result<(), NetworkError> {
-        if watch.source != self.cookie || watch.receiver.is_none() {
+        if watch.source != self.0.cookie() || watch.receiver.is_none() {
             return Err(NetworkError::NotSent(Error::InvalidArgs));
         }
         let m = self.call(7, &[&watch.subscription.to_le_bytes()], None, deadline)?;
@@ -1145,20 +921,20 @@ pub struct NetworkInfo {
 /// previously used connection in a new client, which would reuse request IDs.
 #[derive(Debug)]
 pub struct Network {
-    pub(crate) rpc: Rpc,
+    pub(crate) rpc: NetworkRpc,
 }
 #[derive(Debug)]
 pub struct TcpStream {
-    rpc: Rpc,
+    rpc: NetworkRpc,
     /// The `maximum` of the read `read_async` started.
     reading: usize,
 }
 #[derive(Debug)]
 pub struct TcpListener {
-    rpc: Rpc,
+    rpc: NetworkRpc,
 }
 fn received_endpoint(
-    rpc: &mut Rpc,
+    rpc: &mut NetworkRpc,
     mut message: Message,
     allowed: u32,
 ) -> Result<OwnedHandle, NetworkError> {
@@ -1173,7 +949,7 @@ fn received_endpoint(
 impl Network {
     pub fn new(endpoint: OwnedHandle) -> Result<Self, NetworkError> {
         Ok(Self {
-            rpc: Rpc::new(endpoint, PROTOCOL_NETWORK)?,
+            rpc: NetworkRpc::new(endpoint, PROTOCOL_NETWORK)?,
         })
     }
     pub fn is_retired(&self) -> bool {
@@ -1228,7 +1004,7 @@ impl Network {
         let reply = self.rpc.call(NETWORK_CONNECT, &[&tail], None, deadline)?;
         let cap = received_endpoint(&mut self.rpc, reply, rights)?;
         Ok(TcpStream {
-            rpc: Rpc::new(cap, PROTOCOL_TCP_STREAM)?,
+            rpc: NetworkRpc::new(cap, PROTOCOL_TCP_STREAM)?,
             reading: 0,
         })
     }
@@ -1270,7 +1046,7 @@ impl Network {
         let reply = self.rpc.call(NETWORK_LISTEN, &[&tail], None, deadline)?;
         let cap = received_endpoint(&mut self.rpc, reply, rights)?;
         Ok(TcpListener {
-            rpc: Rpc::new(cap, PROTOCOL_TCP_LISTENER)?,
+            rpc: NetworkRpc::new(cap, PROTOCOL_TCP_LISTENER)?,
         })
     }
 }
@@ -1344,7 +1120,7 @@ impl TcpStream {
     /// channels. Server checks the protocol and logical rights on every call.
     pub fn new(endpoint: OwnedHandle) -> Result<Self, NetworkError> {
         Ok(Self {
-            rpc: Rpc::new(endpoint, PROTOCOL_TCP_STREAM)?,
+            rpc: NetworkRpc::new(endpoint, PROTOCOL_TCP_STREAM)?,
             reading: 0,
         })
     }
@@ -1392,10 +1168,7 @@ impl TcpStream {
     }
     /// Its channel, for `Events::watch`: with the OBSERVE right, it shows `event::SOCKET_*` for as long as they hold.
     pub fn as_handle(&self) -> Option<BorrowedHandle<'_, Untyped>> {
-        self.rpc
-            .endpoint
-            .as_ref()
-            .map(|e| e.as_handle().as_untyped())
+        self.rpc.as_handle()
     }
     /// A `read` that doesn't wait for its reply: `events` reports `key` when it is there, and `finish_read` returns what
     /// it read. Until then, no other call can be made on this stream, and it shouldn't be closed.
@@ -1412,12 +1185,17 @@ impl TcpStream {
         let mut tail = [0; 8];
         tail[..4].copy_from_slice(&(maximum as u32).to_le_bytes());
         self.rpc
-            .begin(events, TCP_STREAM_READ, &[&tail], deadline, key)?;
+            .0
+            .begin(events, TCP_STREAM_READ, &[&tail], deadline, key)
+            .map_err(|error| match error {
+                RpcError::NotSent(Error::ShouldWait) => NetworkError::WouldBlock,
+                error => error.into(),
+            })?;
         self.reading = maximum;
         Ok(())
     }
     pub fn finish_read(&mut self, deadline: Deadline) -> Result<ReadResult, NetworkError> {
-        let m = self.rpc.finish(deadline)?;
+        let m = self.rpc.0.finish(deadline)?;
         match decode_read_reply(&m.bytes()[32..], m.handle_count(), self.reading) {
             Ok(ReadReply::Data(_)) => Ok(ReadResult::Data(ReadData { message: m })),
             Ok(ReadReply::Eof) => Ok(ReadResult::Eof),
@@ -1564,7 +1342,7 @@ impl TcpStream {
     }
     pub fn abort(&mut self, deadline: Deadline) -> Result<(), NetworkError> {
         self.rpc.simple(TCP_STREAM_ABORT, deadline)?;
-        self.rpc.retire();
+        self.rpc.0.retire();
         Ok(())
     }
     pub fn observe(
@@ -1597,14 +1375,11 @@ impl TcpListener {
 
     /// Its channel, for `Events::watch`: with the OBSERVE right, it shows `event::SOCKET_READABLE` while one can be accepted.
     pub fn as_handle(&self) -> Option<BorrowedHandle<'_, Untyped>> {
-        self.rpc
-            .endpoint
-            .as_ref()
-            .map(|e| e.as_handle().as_untyped())
+        self.rpc.as_handle()
     }
     pub fn new(endpoint: OwnedHandle) -> Result<Self, NetworkError> {
         Ok(Self {
-            rpc: Rpc::new(endpoint, PROTOCOL_TCP_LISTENER)?,
+            rpc: NetworkRpc::new(endpoint, PROTOCOL_TCP_LISTENER)?,
         })
     }
     pub fn is_retired(&self) -> bool {

@@ -55,7 +55,7 @@ service dwc3d @resource/qcom-usb-power=resource/qcom-usb-power @resource/qcom-us
   %qcom-usb-phy-seq=$qcom-usb-phy-seq @resource/system=resource/system %ufs-domain=ufsd ...
 ```
 
-It reads the kernel log with `LOG_READ` from the oldest record kept, so it carries every program's lines, including ones logged
+It reads the kernel log with `LOG_READ_RECORD` from the oldest record kept, so it carries every program's lines, including ones logged
 before it started, as dmesg-style text. Another image can carry its log the same way by adding this line, provided nothing else in it holds the USB lease and ufsd installs the Apps/UFS domain. At `usb-until-ms` on the
 boot clock (at most 13000, before the probe watchdog's bark) it gives the host 300 ms to read what is queued, leaves the bus and
 exits. Lines on the screen start `usb:`; the last is `usb: PASS console ...` or `usb: FAIL ...` with what the host did.
@@ -92,7 +92,7 @@ opens; one forum report says a Mac shows "Not connected" without them (`results/
 | `@resource/qcom-usb-phy` | QUSB2 PHY page, `0x088e2000` |
 | `@resource/qcom-usb-dma`, `qcom-usb-dma-group` | The controller's private Apps SMMU bank |
 | `qcom-usb-phy-seq` | The handed tree's PHY init sequence, `VALUE@OFFSET,...` |
-| `@resource/system` | Console: `LOG_READ` |
+| `@resource/system` | Console: `LOG_READ_RECORD` |
 | `@ethernet` | Network: OETH v1 service channel |
 
 It polls every 1 ms, as `rv-net` does; the core's interrupt is INTID 165.
