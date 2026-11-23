@@ -1,0 +1,31 @@
+# Every target's build, install and run, for `cargo xtask build|install|run|stop|status TARGET` (tools/platform.py).
+# README.md, "Build, install and run", is the user's view of this file.
+
+# Builds run on the builder, from a git mirror there: `cargo xtask build` pushes the commit, builds it in that
+# target's persistent tree (incremental, like any checkout) and keeps the image under builds/. Run from the builder
+# itself, it builds the same way. Inputs that can't be built from this tree are pinned by SHA-256 and kept in the
+# input store (tools/pinned.py), so they never depend on an upstream mirror still serving an old version.
+[builder]
+host = "voyage.tdf.sh"
+root = "/storage/dross-build"            # dross.git, trees/TARGET, builds/TARGET, cache/
+input_store = "/storage/dross-inputs"    # tools/pinned.py's DROSS_INPUT_STORE
+setup = "$HOME/claude-work/dross-tools/env.sh"   # the builder's pinned Rust and Zig on PATH
+path = ["$HOME/claude-work/dross-tools/gbin"]
+jobs = 8
+
+# Files no step can build, by hash. Each lands at the path named here, under its input's directory in cache/.
+[inputs.quake]
+files = { "id1/pak0.pak" = "35a9c55e5e5a284a159ad2a62e0e8def23d829561fe2f54eb402dbc0a9a946af" }
+
+# One table per target. image: `cargo xtask image` platform; browser: the browser's architecture; quake: pass
+# --quake-data; six_tools: fetch the pinned RV64 tools (rv64/fetch_tools.py) and pass them; args: the rest of the
+# image command; env: the build's environment; install and run: how the image reaches the machine and starts.
+[targets.five]
+description = "HiFive Unmatched (Five): Radeon Cedar desktop, booted into RAM over the network"
+image = "five"
+browser = "riscv64"
+quake = true
+six_tools = true
+env = { DROSS_LINUX_ARCH = "riscv64", CC_riscv64gc_unknown_none_elf = "/usr/bin/clang", AR_riscv64gc_unknown_none_elf = "/usr/bin/llvm-ar" }
+install = "none"        # boots from RAM each time: nothing to write to the board
+run = "five-desktop"    # stability/five_desktop.py: gpuq lease, boot, READY, held until stop

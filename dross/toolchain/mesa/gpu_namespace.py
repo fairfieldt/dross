@@ -5,6 +5,7 @@ the C struct stat tag must keep their normal names. The shared native-gpu map
 is applied after compilation, before an object can enter a static archive.
 """
 import os
+import shutil
 from pathlib import Path
 import re
 import subprocess
@@ -36,9 +37,11 @@ def objcopy_tool(selected=None):
     if selected is None:
         sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
         choices = list(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
-        if len(choices) != 1:
-            raise ValueError('install the pinned Rust llvm-tools component or specify --dross-gpu-objcopy')
-        selected = choices[0]
+        if len(choices) > 1:
+            raise ValueError('more than one llvm-objcopy in the Rust sysroot; specify --dross-gpu-objcopy')
+        selected = choices[0] if choices else shutil.which('llvm-objcopy')
+        if selected is None:
+            raise ValueError('install the pinned Rust llvm-tools component, or llvm-objcopy, or specify --dross-gpu-objcopy')
     tool = Path(selected)
     if not tool.is_absolute() or not tool.is_file() or not os.access(tool, os.X_OK):
         raise ValueError('GPU objcopy must be an existing absolute executable path')

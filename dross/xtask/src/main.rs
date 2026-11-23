@@ -11,7 +11,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
+const USAGE: &str = "usage: cargo xtask build|install|run|stop|status TARGET   (platforms.toml; the everyday commands)
+       cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
 
   qemu     x86 QEMU: target/esp as DIR/esp. --init-conf FILE (default the kernel's own)
   native-gpu  Isolated native gpud hardware/CPU control image
@@ -46,6 +47,18 @@ differs from it (desktop/APPS.md).";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // build, install, run, stop and status: any target, from this checkout (tools/platform.py, platforms.toml).
+    if matches!(args.first().map(String::as_str), Some("build" | "install" | "run" | "stop" | "status")) {
+        let status = Command::new("python3").arg(root().join("tools/platform.py")).args(&args).status();
+        return match status {
+            Ok(s) if s.success() => ExitCode::SUCCESS,
+            Ok(_) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("xtask: python3: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

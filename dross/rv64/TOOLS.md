@@ -2,7 +2,7 @@
 
 `build-desktop.py --six-tools AUDITED_DIRECTORY` composes the desktop with pinned
 RV64 musl [Rust 1.99.1](https://static.rust-lang.org/dist/channel-rust-1.99.1.toml) (`cargo`, `rustc`, `rustdoc`, target standard libraries and
-`rust-analyzer`) and [Git 2.54.0](https://pkgs.alpinelinux.org/package/v3.24/main/riscv64/git). The default editor-only desktop remains a smaller
+`rust-analyzer`) and [Git 2.54.1](https://pkgs.alpinelinux.org/package/v3.24/main/riscv64/git). The default editor-only desktop remains a smaller
 profile without these tools.
 
 ## Storage and startup

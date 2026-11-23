@@ -252,7 +252,9 @@ def main():
         runtime = args.runtime_archive.resolve()
         record['runtime_archive'] = str(runtime)
         record['runtime_archive_sha256'] = sha(runtime)
-        objcopy = objcopy_tool('/opt/homebrew/opt/llvm@20/bin/llvm-objcopy')
+        # Homebrew's LLVM 20 on the Mac; elsewhere the pinned Rust llvm-tools or the host's llvm-objcopy.
+        homebrew = Path('/opt/homebrew/opt/llvm@20/bin/llvm-objcopy')
+        objcopy = objcopy_tool(homebrew if homebrew.is_file() else None)
         mapping = SDK / 'native-gpu/symbols.map'
         read_map(mapping)
         compiler = HERE / 'compiler.py'

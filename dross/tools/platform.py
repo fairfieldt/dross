@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Build, install and run any target from this checkout: `cargo xtask build|install|run|stop|status TARGET`.
+
+  build TARGET [--source REV]   builds REV (default HEAD) on the builder with every input it needs; prints the image
+  install TARGET                puts the last build on the machine, where the machine keeps an installed image
+  run TARGET [--seconds N]      boots the last build under the machine's gpuq lease and waits until it is ready;
+                                it stays up until `stop` or N seconds (default 12 hours)
+  stop TARGET                   normal shutdown of what `run` started
+  status [TARGET]               the last build and whether the target is running
+
+platforms.toml lists the targets and what each needs. Builds and sessions are recorded in
+~/.local/state/dross/platforms/TARGET/ on the machine that ran the command."""
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+
+DROSS = Path(__file__).resolve().parents[1]
+REPO = DROSS.parent
+CONFIG = tomllib.loads((DROSS/'platforms.toml').read_text())
+STATE = Path(os.environ.get('DROSS_PLATFORM_STATE') or Path.home()/'.local/state/dross/platforms')
+TARGETS = CONFIG['targets']
+
+
+def stamp():
+    return datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+
+
+def say(text):
+    print(f'{text}', flush=True)
+
+
+def run(command, **kwargs):
+    return subprocess.run([str(c) for c in command], check=True, **kwargs)
+
+
+def save(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name+'.partial')
+    partial.write_text(json.dumps(value, indent=2)+'\n')
+    partial.replace(path)
+
+
+def target_config(name):
+    if name not in TARGETS:
+        raise SystemExit(f'unknown target {name}; targets: {", ".join(TARGETS)}')
+    return TARGETS[name]
+
+
+# ---- build: on this machine --------------------------------------------------------------------------------
+
+def builder_shell(command):
+    """A shell line on the builder with its toolchain set up and nothing of this machine's build environment."""
+    b = CONFIG['builder']
+    path = ':'.join(b.get('path', []))
+    return ('set -e; umask 022; . "%s"; export PATH="%s:$PATH"; unset CARGO_TARGET_DIR RUSTUP_TOOLCHAIN LD_PRELOAD '
+            'LD_LIBRARY_PATH; exec nice -n 19 ionice -c3 %s') % (b['setup'], path, command)
+
+
+def build(name, rev):
+    target_config(name)
+    sha = subprocess.check_output(['git', 'rev-parse', '--verify', rev+'^{commit}'], cwd=REPO, text=True).strip()
+    dirty = subprocess.run(['git', 'diff', '--quiet', 'HEAD'], cwd=REPO).returncode != 0
+    if dirty and rev == 'HEAD':
+        say(f'note: uncommitted changes are not built; building commit {sha[:12]}')
+    b = CONFIG['builder']
+    host, root = b['host'], b['root']
+    say(f'{name}: sending {sha[:12]} to {host}')
+    run(['ssh', host, f'test -d {root}/dross.git || git init -q --bare {root}/dross.git'])
+    run(['git', 'push', '-q', '--force', f'ssh://{host}{root}/dross.git', f'{sha}:refs/builds/{sha}'], cwd=REPO)
+    # The builder runs this file from the commit being built, so a build is that commit's own procedure.
+    bootstrap = (f'cd {shlex.quote(root)} && mkdir -p trees && '
+                 f'if [ ! -e trees/{name}/.git ]; then git --git-dir=dross.git worktree add -q --detach trees/{name} {sha}; fi && '
+                 f'python3 trees/{name}/dross/tools/platform.py _checkout {name} {sha} && '
+                 f'python3 trees/{name}/dross/tools/platform.py _build {name} {sha}')
+    say(f'{name}: building on {host} (log: {host}:{root}/builds/{name}/…/build.log)')
+    child = subprocess.Popen(['ssh', host, builder_shell('bash -c '+shlex.quote(bootstrap))], stdout=subprocess.PIPE,
+                             stdin=subprocess.DEVNULL, text=True)
+    record_line = None
+    for line in child.stdout:
+        if line.startswith('BUILD '):
+            record_line = line.strip()
+        else:
+            say(line.rstrip())
+    if child.wait() or record_line is None:
+        raise SystemExit(f'{name}: build failed on {host}')
+    directory = record_line.split(' ', 1)[1]
+    image = json.loads(subprocess.check_output(['ssh', host, f'cat {shlex.quote(directory)}/image.json']))
+    record = {'target': name, 'source': sha, 'directory': f'{host}:{directory}', 'image': image,
+              'built_utc': stamp()}
+    save(STATE/name/'build.json', record)
+    say(f'{name}: built {sha[:12]} at {host}:{directory}')
+    return record
+
+
+# ---- build: on the builder ---------------------------------------------------------------------------------
+
+def checkout(name, sha):
+    """Moves the target's persistent tree to the commit; target/ stays, so builds are incremental."""
+    tree = DROSS.parent
+    run(['git', 'checkout', '-q', '--detach', '--force', sha], cwd=tree)
+    run(['git', 'clean', '-q', '-ffdx', '-e', 'target/', '-e', '**/target/'], cwd=tree)
+
+
+def cached(kind, key, make):
+    """A directory under cache/KIND/KEY, made once by make(directory)."""
+    root = Path(CONFIG['builder']['root'])/'cache'/kind
+    done = root/key
+    if done.is_dir():
+        return done
+    work = root/f'{key}.{os.getpid()}.partial'
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    make(work)
+    work.replace(done)
+    return done
+
+
+def tree_key(sha, *paths):
+    """The git tree IDs of the paths at sha: a key that changes exactly when their sources do."""
+    ids = [subprocess.check_output(['git', 'rev-parse', f'{sha}:dross/{p}'], cwd=REPO, text=True).strip()
+           for p in paths]
+    import hashlib
+    return hashlib.sha256(' '.join(ids).encode()).hexdigest()[:20]
+
+
+def step(log, command, env=None):
+    line = ' '.join(shlex.quote(str(c)) for c in command)
+    print(f'  $ {line}', flush=True)
+    with log.open('a') as out:
+        out.write(f'\n$ {line}\n')
+        out.flush()
+        result = subprocess.run([str(c) for c in command], cwd=DROSS, env=env, stdout=out, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL)
+    if result.returncode:
+        raise SystemExit(f'failed ({result.returncode}): {line}\n  log: {log}')
+
+
+def browser(arch, sha, log, env):
+    """The Servo browser for arch, built from this tree: C runtime, Mesa, its Zink GL provider, then Servo."""
+    key = tree_key(sha, 'desktop/browser', 'toolchain')
+
+    def make(out):
+        runtime = DROSS/f'toolchain/target/build/{arch}-unknown-dross/release/libdross_c_runtime.a'
+        step(log, ['python3', 'toolchain/build.py', '--arch', arch, 'toolchain/c-runtime/Cargo.toml'], env)
+        mesa = REPO/f'target/{arch}/mesa-integration'
+        step(log, ['python3', 'toolchain/mesa/build-asahi.py', '--arch', arch, '--build-root', mesa,
+                   '--runtime-archive', runtime, '--out', out/'mesa', '--jobs', CONFIG['builder']['jobs']], env)
+        zink = REPO/'target/native-zink'
+        step(log, ['python3', 'toolchain/mesa/zink/build.py', '--arch', arch, '--mesa-root', mesa,
+                   '--mesa-record', out/'mesa/build.json', '--build-root', zink, '--out', out/'zink',
+                   '--jobs', CONFIG['builder']['jobs']], env)
+        provider = dict(env, DROSS_HONEYKRISP_ROOT=str(zink), DROSS_HONEYKRISP_RECORD=str(out/'zink/build.json'))
+        step(log, ['python3', 'desktop/browser/tools/build.py', '--arch', arch, '--bin', 'oscar-browser-window',
+                   '--out', out/'browser'], provider)
+        shutil.copy2(DROSS/f'desktop/browser/target/{arch}/oscar-browser-window', out/'oscar-browser-window')
+
+    return cached(f'browser-{arch}', key, make)/'oscar-browser-window'
+
+
+def declared_input(kind):
+    """An input no step builds, assembled from the input store by the hashes platforms.toml pins."""
+    sys.path.insert(0, str(DROSS/'tools'))
+    import pinned
+    files = CONFIG['inputs'][kind]['files']
+    import hashlib
+    key = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:20]
+
+    def make(out):
+        for path, sha256 in files.items():
+            if not pinned.stored(sha256).exists():
+                raise SystemExit(f'input {kind}: {path} (SHA-256 {sha256}) is not in the input store '
+                                 f'{pinned.store()}; add it with python3 tools/pinned.py add FILE')
+            pinned.fetch(None, sha256, out/path)
+
+    return cached(kind, key, make)
+
+
+def six_tools(sha, log, env):
+    key = tree_key(sha, 'rv64/tools-riscv64.lock', 'rv64/fetch_tools.py')
+    downloads = Path(CONFIG['builder']['root'])/'cache/six-tools-downloads'
+
+    def make(out):
+        step(log, ['python3', 'rv64/fetch_tools.py', '--out', out/'tools', '--cache', downloads], env)
+
+    return cached('six-tools', key, make)/'tools'
+
+
+def build_here(name, sha):
+    t = target_config(name)
+    b = CONFIG['builder']
+    out = Path(b['root'])/'builds'/name/f'{sha[:12]}-{stamp()}'
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lock = (out.parent/'.lock').open('w')
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    jobs = str(b['jobs'])
+    env = {k: v for k, v in os.environ.items() if k not in ('CARGO_TARGET_DIR', 'RUSTUP_TOOLCHAIN')}
+    env.update(CARGO_BUILD_JOBS=jobs, CMAKE_BUILD_PARALLEL_LEVEL=jobs, GOMAXPROCS=jobs, MAKEFLAGS='-j'+jobs,
+               DROSS_SOURCE_SHA=sha, DROSS_BUILD_SHA=sha, DROSS_INPUT_STORE=b['input_store'], **t.get('env', {}))
+    log = out.parent/f'{out.name}.inputs.log'
+    command = ['cargo', 'xtask', 'image', t['image'], '--source', sha, '--out', out]
+    if t.get('browser'):
+        command += ['--browser', browser(t['browser'], sha, log, env)]
+    if t.get('quake'):
+        command += ['--quake-data', declared_input('quake')/'id1']
+    rest = list(t.get('args', []))
+    if t.get('six_tools'):
+        rest += ['--six-tools', six_tools(sha, log, env)]
+    if rest:
+        command += ['--', *rest]
+    step(log, command, env)
+    latest = out.parent/'latest'
+    latest.unlink(missing_ok=True)
+    latest.symlink_to(out.name)
+    print(f'BUILD {out}', flush=True)
+
+
+# ---- install and run ---------------------------------------------------------------------------------------
+
+def last_build(name):
+    path = STATE/name/'build.json'
+    if not path.exists():
+        raise SystemExit(f'{name}: nothing built yet; run: cargo xtask build {name}')
+    return json.loads(path.read_text())
+
+
+def install(name):
+    t = target_config(name)
+    built = last_build(name)
+    if t['install'] == 'none':
+        say(f'{name}: boots its image into RAM each time; nothing to install. Start it with: cargo xtask run {name}')
+        return
+    raise SystemExit(f'{name}: install method {t["install"]!r} is not implemented')
+
+
+def session_dir(name):
+    return STATE/name/'sessions'
+
+
+def active_session(name):
+    path = STATE/name/'session.json'
+    if not path.exists():
+        return None
+    session = json.loads(path.read_text())
+    out = Path(session['out'])
+    result = out/'run/result.json'
+    if result.exists() and json.loads(result.read_text()).get('phase') == 'finished':
+        return None
+    launch = out/'launch.json'
+    if launch.exists():
+        pid = json.loads(launch.read_text())['pid']
+        alive = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+        if not alive or alive.startswith('Z'):
+            return None
+    return session
+
+
+def run_target(name, seconds):
+    t = target_config(name)
+    built = last_build(name)
+    if active_session(name):
+        raise SystemExit(f'{name} is already running; cargo xtask status {name}, or cargo xtask stop {name}')
+    if t['run'] != 'five-desktop':
+        raise SystemExit(f'{name}: run method {t["run"]!r} is not implemented')
+    out = session_dir(name)/stamp()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    directory = built['directory']
+    command = [sys.executable, DROSS/'stability/five_desktop.py', 'start', '--source', built['source'],
+               '--kernel', directory+'/kernel.Image', '--bundle', directory+'/desktop.bundle',
+               '--seconds', str(seconds), '--out', out]
+    run(command, cwd=DROSS/'stability')
+    save(STATE/name/'session.json', {'out': str(out), 'source': built['source'], 'started_utc': stamp(),
+                                      'seconds': seconds})
+    say(f'{name}: waiting for the gpuq lease and the desktop ({out})')
+    ready, result, last = out/'run/READY.json', out/'run/result.json', 0
+    while not ready.exists():
+        if result.exists():
+            state = json.loads(result.read_text())
+            if state.get('phase') == 'finished':
+                raise SystemExit(f'{name}: did not reach the desktop: {state.get("error") or state.get("status")}; '
+                                 f'see {out}')
+        if not active_session(name):
+            raise SystemExit(f'{name}: the run ended before the desktop was ready; see {out}/supervisor.log')
+        if time.monotonic()-last > 60:
+            phase = json.loads(result.read_text()).get('phase') if result.exists() else 'waiting for the lease'
+            say(f'{name}: {phase}')
+            last = time.monotonic()
+        time.sleep(3)
+    say(f'{name}: ready, running {built["source"][:12]}. It stays up for {seconds} s or until: cargo xtask stop {name}')
+
+
+def stop(name):
+    target_config(name)
+    session = active_session(name)
+    if not session:
+        say(f'{name}: not running')
+        return
+    out = Path(session['out'])
+    run([sys.executable, DROSS/'stability/five_desktop.py', 'stop', '--out', out], cwd=DROSS/'stability')
+    result = out/'run/result.json'
+    deadline = time.monotonic()+900
+    while active_session(name):
+        if time.monotonic() > deadline:
+            raise SystemExit(f'{name}: shutdown not confirmed after 15 minutes; see {out}')
+        time.sleep(3)
+    state = json.loads(result.read_text()) if result.exists() else {}
+    say(f'{name}: stopped ({state.get("status")}; safe to release: {state.get("safe_to_release")})')
+
+
+def status(names):
+    for name in names:
+        path = STATE/name/'build.json'
+        built = json.loads(path.read_text()) if path.exists() else None
+        session = active_session(name)
+        running = 'not running'
+        if session:
+            ready = (Path(session['out'])/'run/READY.json').exists()
+            running = ('running ' if ready else 'starting ')+session['source'][:12]
+        say(f'{name}: {"built "+built["source"][:12]+" at "+built["directory"] if built else "not built"}; {running}')
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog='cargo xtask', description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest='command', required=True)
+    p = commands.add_parser('build'); p.add_argument('target'); p.add_argument('--source', default='HEAD')
+    commands.add_parser('install').add_argument('target')
+    p = commands.add_parser('run'); p.add_argument('target'); p.add_argument('--seconds', type=int, default=43200)
+    commands.add_parser('stop').add_argument('target')
+    commands.add_parser('status').add_argument('target', nargs='?')
+    for hidden in ('_checkout', '_build'):
+        p = commands.add_parser(hidden); p.add_argument('target'); p.add_argument('sha')
+    args = parser.parse_args(argv)
+    if args.command == 'build': build(args.target, args.source)
+    elif args.command == 'install': install(args.target)
+    elif args.command == 'run': run_target(args.target, args.seconds)
+    elif args.command == 'stop': stop(args.target)
+    elif args.command == 'status': status([args.target] if args.target else list(TARGETS))
+    elif args.command == '_checkout': checkout(args.target, args.sha)
+    elif args.command == '_build': build_here(args.target, args.sha)
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except subprocess.CalledProcessError as error:
+        sys.exit(f'failed: {shlex.join(map(str, error.cmd))}')
