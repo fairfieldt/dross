@@ -131,7 +131,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 Process,
                 rights::READ | rights::WRITE | rights::EXECUTE | rights::MAP | rights::SIGNAL
             )?;
-            let endpoint = target.supervisor.lock().clone().ok_or(Error::NotFound)?;
+            let endpoint = target.supervisor_endpoint().ok_or(Error::NotFound)?;
             insert(incoming, Object::Channel(endpoint))
         }
         sys::CHARGE_RELEASE => {

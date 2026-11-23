@@ -3,42 +3,43 @@ use crate::{
     interrupts::Frame,
     ipc::{ChannelEnd, Message, ReadError},
     object::{Entry, Object},
+    process::{Process, SupervisorKind},
     sched::{self, WaitError},
     trap::UserFrame,
 };
 use alloc::{sync::Arc, vec::Vec};
 use dross_abi::personality as wire;
 
-pub fn syscall(frame: &mut Frame) -> u64 {
-    frame.save_original_syscall();
+/// Dispatch an untagged call if the process is enrolled.
+pub fn syscall(frame: &mut Frame) -> Option<u64> {
     let p = sched::current_process();
-    let endpoint = p.supervisor.lock().clone();
-    let Some(endpoint) = endpoint else {
-        return (-38i64) as u64;
-    };
+    let supervisor = p.supervisor.lock().clone()?;
+    frame.save_original_syscall();
     let number = frame.original_syscall_number();
-    if let Some(result) = clock(&p, frame, number) {
-        return result;
+    if matches!(supervisor.kind, SupervisorKind::Linux) {
+        if let Some(result) = linux_clock(&p, frame, number) {
+            return Some(result);
+        }
     }
-    match forward(&p, &endpoint, frame, number, None) {
+    Some(match forward(&p, &supervisor.endpoint, frame, number, None) {
         Ok(result) => result,
         // Never execute the syscall a second time after a transport failure.
         Err(()) => (-5i64) as u64,
-    }
+    })
 }
 /// Linux's clock_gettime of the clocks that are only the time (REALTIME, MONOTONIC and their RAW, COARSE and BOOTTIME
 /// forms), answered here as the server would: the kernel's clock, and for REALTIME the boot epoch it gave the server
 /// (`boot-epoch`). A Go program without a vDSO asks for the time on every scheduling decision and packet: 530k calls
 /// in 5 s of a tailnet receive, each a trip to unixd and back. None sends the call on, as do the CPU-time clocks.
-fn clock(p: &crate::process::Process, frame: &Frame, number: u64) -> Option<u64> {
+fn linux_clock(p: &Process, frame: &Frame, number: u64) -> Option<u64> {
     #[cfg(target_arch = "x86_64")]
     const CLOCK_GETTIME: u64 = 228;
     #[cfg(not(target_arch = "x86_64"))]
     const CLOCK_GETTIME: u64 = 113;
-    let [clock, at, ..] = frame.syscall_args();
     if number != CLOCK_GETTIME {
         return None;
     }
+    let [clock, at, ..] = frame.syscall_args();
     let ns = match clock {
         1 | 4 | 6 | 7 => crate::time::now_ns(),
         0 | 5 => crate::time::now_ns().saturating_add(crate::time::boot_epoch().saturating_mul(1_000_000_000)),
@@ -392,7 +393,7 @@ pub fn user_return(frame: &mut Frame) {
         return;
     }
     let p = sched::current_process();
-    let endpoint = p.supervisor.lock().clone();
+    let endpoint = p.supervisor_endpoint();
     let Some(endpoint) = endpoint else {
         return;
     };
@@ -527,7 +528,7 @@ pub fn register(
 /// Architectural exceptions are reported as generic stopped-context events.
 pub fn fault(frame: &mut Frame, address: u64) -> bool {
     let p = sched::current_process();
-    let endpoint = p.supervisor.lock().clone();
+    let endpoint = p.supervisor_endpoint();
     let Some(endpoint) = endpoint else {
         return false;
     };

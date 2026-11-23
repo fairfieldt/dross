@@ -95,12 +95,7 @@ impl Process {
             .map(|p| p.endpoint())
             .or_else(|| ENDPOINT.lock().as_ref().and_then(Weak::upgrade))
             .ok_or(Error::BadHandle)?;
-        let handle = sys::process_create(
-            Some(account.handle()),
-            Some(endpoint.cap().handle()?),
-            name,
-            None,
-        )?;
+        let handle = sys::process_create_linux(account.handle(), endpoint.cap().handle()?, name)?;
         Self::adopt(handle, account, endpoint, name)
     }
     pub fn pid(&self) -> u32 {

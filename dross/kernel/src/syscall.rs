@@ -745,7 +745,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
     }
     if n == sys::HANDLE_FD {
-        let endpoint = p.supervisor.lock().clone();
+        let endpoint = p.supervisor_endpoint();
         if let Some(endpoint) = endpoint {
             let t = p.handles.lock();
             let entry = t
@@ -1406,6 +1406,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             insert(&mut incoming, Object::Thread(thread))
         }
         sys::PROCESS_CREATE => {
+            use process::{Supervisor, SupervisorKind};
+            let kind = match a[5] {
+                0 => SupervisorKind::Generic,
+                dross_abi::task::SUPERVISOR_LINUX if a[1] != 0 => SupervisorKind::Linux,
+                _ => return Err(Error::InvalidArgs),
+            };
             let name = copy_in(&p, a[2], a[3].min(64))?;
             let name = core::str::from_utf8(&name).map_err(|_| Error::InvalidArgs)?;
             let (account, endpoint) = {
@@ -1433,10 +1439,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 (account, endpoint)
             };
             let child = Process::new_in(name, account)?;
-            if endpoint.is_some() {
+            if let Some(endpoint) = endpoint {
                 *child.service_budget.lock() = Some(p.account.clone());
+                drop(child.set_supervisor(Some(Supervisor { endpoint, kind })));
             }
-            drop(child.set_supervisor(endpoint));
             if a[4] != 0 {
                 let mut t = p.handles.lock();
                 let boot = t

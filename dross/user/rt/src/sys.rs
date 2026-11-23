@@ -649,7 +649,23 @@ pub fn spawn_linux_served(endpoint: Handle, image: Handle, argv: &[&str], envp: 
 
 /// Construct an address space; executable loading belongs to its supervisor.
 pub fn process_create(account: Option<Handle>, endpoint: Option<Handle>, name: &str, bootstrap: Option<Handle>) -> Result<Handle> {
-    syscall(n::PROCESS_CREATE, [account.map_or(0,|h|h.0 as u64), endpoint.map_or(0,|h|h.0 as u64), name.as_ptr() as u64, name.len() as u64, bootstrap.map_or(0,|h|h.0 as u64), 0]).map(|h|Handle(h as u32))
+    process_create_with_mode(account, endpoint, name, bootstrap, 0)
+}
+
+/// Construct an explicitly Linux-enrolled address space for a Linux supervisor.
+pub fn process_create_linux(account: Handle, endpoint: Handle, name: &str) -> Result<Handle> {
+    process_create_with_mode(Some(account), Some(endpoint), name, None, dross_abi::task::SUPERVISOR_LINUX)
+}
+
+fn process_create_with_mode(account: Option<Handle>, endpoint: Option<Handle>, name: &str, bootstrap: Option<Handle>, mode: u64) -> Result<Handle> {
+    syscall(n::PROCESS_CREATE, [
+        account.map_or(0, |h| h.0 as u64),
+        endpoint.map_or(0, |h| h.0 as u64),
+        name.as_ptr() as u64,
+        name.len() as u64,
+        bootstrap.map_or(0, |h| h.0 as u64),
+        mode,
+    ]).map(|h| Handle(h as u32))
 }
 pub fn process_map(process: Handle, memory: Handle, mapping: dross_abi::task::Map) -> Result<u64> {
     syscall(n::PROCESS_MAP, [process.0 as u64, memory.0 as u64, &mapping as *const _ as u64, 0, 0, 0])

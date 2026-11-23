@@ -373,6 +373,8 @@ fn interpreter(path: &str, rootfs: Option<&Memory>, account: Handle) -> Result<A
     Err(Error::NotFound)
 }
 
+/// Prepare an ELF and initial stack under a generic supervisor. Unixd's Linux
+/// launch and fork enroll through `compat::process::Process::new_linux_in`.
 /// `execfn` is the path the program was started by (AT_EXECFN).
 pub fn load(
     image: &Memory,

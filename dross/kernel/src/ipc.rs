@@ -836,8 +836,8 @@ fn collect_once(traced: &mut bool) -> usize {
                 _ => {}
             }
         }
-        if let Some(end) = supervisor.as_ref() {
-            if let Some(id) = find(end) {
+        if let Some(link) = supervisor.as_ref() {
+            if let Some(id) = find(&link.endpoint) {
                 nodes[id / 2].incoming[id % 2] += 1;
             }
         }
@@ -943,7 +943,7 @@ fn collect_once(traced: &mut bool) -> usize {
                     _ => {}
                 }
             }
-            if let Some(next) = supervisor.as_ref().and_then(|end| find(end)) {
+            if let Some(next) = supervisor.as_ref().and_then(|link| find(&link.endpoint)) {
                 if !nodes[next / 2].marked[next % 2] {
                     nodes[next / 2].marked[next % 2] = true;
                     work.push(next);
@@ -1029,8 +1029,8 @@ fn collect_once(traced: &mut bool) -> usize {
             if handles.entries().next().is_some() || supervisor.is_some() {
                 count += 1;
                 let supervisor = supervisor.take();
-                if let Some(end) = &supervisor {
-                    end.release();
+                if let Some(link) = &supervisor {
+                    link.endpoint.release();
                 }
                 released.push((handles.clear(), supervisor));
             }
