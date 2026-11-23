@@ -15,10 +15,15 @@ mod routing;
 
 use dross_abi::rights;
 use dross_rt::bootstrap::{self, Bootstrap, Builder};
-use dross_rt::{println, sys, Handle};
+use dross_rt::{println, sys, unix_admin, Handle};
 
 dross_rt::main!(main);
 // Private controls are held by init, never delegated to applications.
+static UNIX_ADMIN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub(crate) fn unix_admin_endpoint() -> Option<Handle> {
+    let handle = UNIX_ADMIN.load(core::sync::atomic::Ordering::Acquire);
+    (handle != 0).then_some(Handle(handle))
+}
 static NATIVE_GRAPHICS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// init's end of unixd's native-shutdown channel (0: none), so a `sleep` can answer a reboot.
 static SHUTDOWN_LISTENER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -121,11 +126,13 @@ fn main(boot: Handle) -> i32 {
     if b.handle("module/unixd").is_some() {
         let image = b.handle("module/unixd").expect("personality: missing unixd");
         let (client, server) = sys::channel_create().expect("personality channel");
+        let (admin, unixd_admin) = sys::channel_create().expect("Unix administration channel");
         terminal_observed::before_special("unixd");
         let system_grant = sys::dup(system, rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE).expect("system");
         terminal_observed::note_special_grant("unixd", "service", server);
+        terminal_observed::note_special_grant("unixd", "admin", unixd_admin);
         terminal_observed::note_special_grant("unixd", "resource/system", system_grant);
-        let mut seed = Builder::default().handle("service", server).handle("resource/system", system_grant).value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
+        let mut seed = Builder::default().handle("service", server).handle("admin", unixd_admin).handle("resource/system", system_grant).value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
         if let Some((_, client)) = shutdown {
             terminal_observed::note_special_grant("unixd", "native-shutdown", client);
             seed = seed.handle("native-shutdown", client);
@@ -149,7 +156,8 @@ fn main(boot: Handle) -> i32 {
         }
         let process = bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start unixd");
         terminal_observed::record("unixd", process);
-        sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64,client.0 as u64,0,0,0,0]).expect("register unixd");
+        unix_admin::register_compatibility(system, client, admin).expect("register unixd");
+        UNIX_ADMIN.store(admin.0, core::sync::atomic::Ordering::Release);
         b.handles.push(("personality".into(), client));
         if let Some((ours, _)) = initctl {
             control::start(ours, sys::dup(system, rights::ALL).expect("initctl system"));
@@ -200,10 +208,16 @@ fn main(boot: Handle) -> i32 {
     // `mount NAME PATH`: a channel whose one end serves a filesystem at PATH (Unix service); the other
     // end goes to the filesystem server as `@NAME=service`.
     for w in all.iter().filter(|w| w[0] == "mount" && w.len() == 3) {
-        let (kernel_end, server_end) = sys::channel_create().unwrap();
-        match sys::unix_mount(system, kernel_end, w[2]) {
+        let (unix_end, server_end) = sys::channel_create().unwrap();
+        let result = unix_admin_endpoint().ok_or(dross_rt::Error::NotFound)
+            .and_then(|admin| unix_admin::mount(admin, unix_end, w[2]));
+        let _ = sys::close(unix_end);
+        match result {
             Ok(()) => channels.push((w[1], alloc::vec![server_end])),
-            Err(e) => println!("init.conf: mount {} {}: {e:?}", w[1], w[2]),
+            Err(e) => {
+                let _ = sys::close(server_end);
+                println!("init.conf: mount {} {}: {e:?}", w[1], w[2]);
+            }
         }
     }
     // `root NAME READY [MS]`: a filesystem server for the root, as `@NAME=service`. When it reports on channel READY,
@@ -217,10 +231,16 @@ fn main(boot: Handle) -> i32 {
     // `netservice NAME`: a channel whose one end becomes the Unix network service (Unix service); the other
     // end goes to the network stack as `@NAME=service`.
     for w in all.iter().filter(|w| w[0] == "netservice" && w.len() == 2) {
-        let (kernel_end, stack_end) = sys::channel_create().unwrap();
-        match sys::unix_net_register(system, kernel_end) {
+        let (unix_end, stack_end) = sys::channel_create().unwrap();
+        let result = unix_admin_endpoint().ok_or(dross_rt::Error::NotFound)
+            .and_then(|admin| unix_admin::register_net(admin, unix_end));
+        let _ = sys::close(unix_end);
+        match result {
             Ok(()) => channels.push((w[1], alloc::vec![stack_end])),
-            Err(e) => println!("init.conf: netservice {}: {e:?} (is unixd running?)", w[1]),
+            Err(e) => {
+                let _ = sys::close(stack_end);
+                println!("init.conf: netservice {}: {e:?}", w[1]);
+            }
         }
     }
 
@@ -428,7 +448,8 @@ fn main(boot: Handle) -> i32 {
                 let mut buf = [0u8; 64];
                 let kernel_end = roots.iter().find(|(n, _)| *n == words[1]).map(|(_, h)| *h);
                 match (sys::channel_read(end, &mut buf, &mut [], sys::after_ms(ms)), kernel_end) {
-                    (Ok(_), Some(h)) => match sys::unix_mount(system, h, "/") {
+                    (Ok(_), Some(h)) => match unix_admin_endpoint().ok_or(dross_rt::Error::NotFound)
+                        .and_then(|admin| unix_admin::mount(admin, h, "/")) {
                         Ok(()) => println!("root is on disk"),
                         Err(e) => { println!("root: {e:?}"); ok = false; }
                     },

@@ -671,14 +671,24 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             Channel,
             rights::READ | rights::WRITE
         )?;
+        let admin = if a[2] == 0 {
+            None
+        } else {
+            Some(get_obj!(
+                t,
+                u32::try_from(a[2]).map_err(|_| Error::BadHandle)?,
+                Channel,
+                rights::WRITE
+            )?)
+        };
         drop(t);
-        return crate::supervisor::register(endpoint, resource).map(|_| 0);
+        return crate::supervisor::register(endpoint, admin, resource).map(|_| 0);
     }
     if matches!(
         n,
         sys::UNIX_MOUNT | sys::UNIX_NET_REGISTER | sys::UNIX_IMAGE
     ) {
-        if let Some(endpoint) = crate::supervisor::service() {
+        if let Some(control) = crate::supervisor::control() {
             // Before the table's lock: a copy can wait for a pager.
             let path = match n {
                 sys::UNIX_IMAGE => copy_in(&p, a[1], a[2])?,
@@ -716,8 +726,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 }
             };
             drop(t);
-            let mut reply = crate::supervisor::adapter(
-                &endpoint,
+            let mut reply = control.call(
                 number,
                 [path.len() as u64, 0, 0, 0, 0, 0],
                 &path,

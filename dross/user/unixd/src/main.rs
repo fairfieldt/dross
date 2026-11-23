@@ -30,7 +30,12 @@ fn main(boot: Handle) -> i32 {
     if dross_unixd::qemu::initctl_available() {
         let _ = dross_unixd::linux::unix::vfs::device_node("/dev/initctl", 0);
     }
-    match dross_unixd::run(service, environment) {
+    let result = if let Some(admin) = b.handle("admin") {
+        dross_unixd::run_with_admin(service, admin, environment)
+    } else {
+        dross_unixd::run(service, environment)
+    };
+    match result {
         Ok(()) | Err(dross_rt::Error::PeerClosed) => 0,
         Err(_) => 1,
     }

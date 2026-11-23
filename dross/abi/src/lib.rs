@@ -217,6 +217,9 @@ pub mod sys {
     /// (thread, selector, value): 0 TLS, 1 clear-tid, 3 set CPU mask (WRITE), 4 get CPU mask (READ).
     /// A mask is intersected with online CPUs and must remain nonempty. Changes migrate a running thread at its next scheduling boundary.
     pub const THREAD_SETTINGS: u64 = 92;
+    /// (system WRITE, launch channel, optional admin channel). Admin receives
+    /// the remaining legacy control adapters without a machine proof. Zero
+    /// selects the old single endpoint and System-proof wire format.
     pub const PERSONALITY_REGISTER: u64 = 93;
 
     /// (source process READ|WRITE|MAP, destination WRITE|MAP, mode 0 private/1 shared): clone mappings.
