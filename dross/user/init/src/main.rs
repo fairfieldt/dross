@@ -9,6 +9,7 @@ mod graphics;
 mod vfct;
 mod platform;
 mod service;
+mod storage;
 mod terminal;
 mod terminal_retained;
 mod terminal_observed;
@@ -253,6 +254,20 @@ fn main(boot: Handle) -> i32 {
                 let _ = sys::close(stack_end);
                 println!("init.conf: netservice {}: {e:?}", w[1]);
             }
+        }
+    }
+
+    // `fs-shutdown NAME`: init keeps the control end; give the other to a
+    // filesystem with `@NAME=shutdown`.
+    for w in all.iter().filter(|w| w[0] == "fs-shutdown" && w.len() == 2) {
+        let name = w[1];
+        let route = alloc::format!("@{name}=shutdown");
+        let wired = lines.iter().filter(|line| line.contains(&route.as_str())).count() == 1
+            && !channels.iter().any(|(key, _)| *key == name);
+        if let Some(peer) = storage::expect(name, wired) {
+            channels.push((name, alloc::vec![peer]));
+        } else {
+            println!("init.conf: expected filesystem shutdown channel {name} unavailable");
         }
     }
 
@@ -553,7 +568,7 @@ fn main(boot: Handle) -> i32 {
             // `sleep` and `wait`, and what they start has no PCI, as pcid has its connections by then.
             "include" if words.len() == 2 => ok &= include(&mut b, &mut channels, words[1]),
             "channel" | "netservice" | "mount" | "physical" | "ioport" | "gsi" | "root" | "broker" | "files-directory"
-            | "initctl" => {}
+            | "initctl" | "fs-shutdown" => {}
             "start" | "native" | "service" => li += 1,
             "check" | "native-check" => {
                 let end = ends[li].take();
@@ -624,11 +639,14 @@ fn finish_disks(why: &str) -> bool {
     // A service that exits now (logd, as its disk goes) stays stopped rather than restarting into the unmount.
     service::halt_all();
     let started = sys::clock();
-    let result = sys::system_prepare_exit_until(
-        Handle(SYSTEM.load(Ordering::Relaxed)),
-        EXPECT_UNIX.load(Ordering::Relaxed),
-        started.saturating_add(dross_abi::personality::UNMOUNT_NS),
-    );
+    let deadline = started.saturating_add(dross_abi::storage_shutdown::DRAIN_NS);
+    let expect_unix = EXPECT_UNIX.load(Ordering::Relaxed);
+    let native_drained = storage::finish(deadline, expect_unix);
+    let result = if expect_unix {
+        sys::system_prepare_exit_until(Handle(SYSTEM.load(Ordering::Relaxed)), true, deadline)
+    } else {
+        Ok(())
+    };
     if let Err(error) = result {
         println!("power: Unix filesystem drain incomplete ({error:?})");
     }
@@ -636,7 +654,7 @@ fn finish_disks(why: &str) -> bool {
     if missing {
         println!("power: expected Unix mount was not registered");
     }
-    let finished = result.is_ok() && !missing && service::stop_for_end();
+    let finished = native_drained && result.is_ok() && !missing && service::stop_for_end();
     if finished {
         println!("power: disks finished in {} ms", (sys::clock() - started) / 1_000_000);
     } else {

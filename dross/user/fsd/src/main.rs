@@ -8,7 +8,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use dross_abi::vm;
+use dross_abi::{storage_shutdown, vm};
 use dross_rt::bootstrap::Bootstrap;
 use dross_rt::service::Service;
 use dross_rt::{Handle, println, sys};
@@ -2171,6 +2171,21 @@ fn reset_block(block: Handle, run: &Service) -> Result<u32, &'static str> {
     }
 }
 
+/// The private endpoint is given by init. The transferred reply capability
+/// binds the report to this attempt even if init has stopped waiting.
+fn shutdown_request(control: Handle) -> Option<Handle> {
+    let mut request = [0; storage_shutdown::REQUEST_BYTES];
+    let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+    let (n, count) = sys::channel_read(control, &mut request, &mut handles, 0).ok()?;
+    if count == 1 && storage_shutdown::deadline(&request[..n]).is_some_and(|deadline| sys::clock() < deadline) {
+        return Some(handles[0]);
+    }
+    for &handle in &handles[..count] {
+        let _ = sys::close(handle);
+    }
+    None
+}
+
 /// Serves the disk until the machine's end (UNMOUNT) or init's stop. Err: this run can't serve it.
 fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &mut bool) -> Result<i32, ()> {
     // A run after the first: the one before it may have died with work half done.
@@ -2202,6 +2217,11 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
     let (Some(block), service, files) = (block, b.handle("service"), b.handle("files")) else {
         return Err(());
     };
+    let shutdown = b.handle("shutdown");
+    if service.is_some() && shutdown.is_some() {
+        println!("fsd: choose one shutdown route for this filesystem");
+        return Err(());
+    }
     if service.is_none() && files.is_none() && b.handle("services").is_none() {
         return Err(());
     }
@@ -2384,6 +2404,9 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
     if service.is_some_and(|service| sys::channel_bind(service, ready, 1).is_err()) {
         return Err(());
     }
+    if shutdown.is_some_and(|control| sys::channel_bind(control, ready, 1).is_err()) {
+        return Err(());
+    }
     // A flush's reply wakes the loop, which lands the commit waiting for it and answers the syncs it covers.
     if sys::channel_bind(block, ready, 1).is_err() {
         return Err(());
@@ -2408,7 +2431,8 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
     if let Some(ready) = b.handle("ready") {
         let _ = sys::channel_write(ready, b"ready", &[]);
     }
-    let mut unmounting = false;
+    let mut legacy_unmount = false;
+    let mut native_reply = None;
     // The count unixd maps: the run before's page goes on counting. A new page in a later run starts above any count a
     // run before it could have reached, so unixd never sees a number it has seen before.
     let native_changes = match kept.as_mut().and_then(|k| k.page.take()) {
@@ -2467,6 +2491,12 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
         let mut progress = false;
         // First, so that a signal taken here was sent before anything below looks: one sent later stays for the wait.
         let signalled = core::mem::take(&mut pending) | sys::notify_wait(ready, 0).unwrap_or(0);
+        if stopping.is_none()
+            && let Some(reply) = shutdown.and_then(shutdown_request)
+        {
+            native_reply = Some(reply);
+            break;
+        }
         // init's stop: no more requests are read, those read are finished, and the files go to the next run.
         if stopping.is_none() && signalled & 1 != 0 && run.stop_requested() {
             println!("fsd: stopping for init: finishing what was asked");
@@ -2652,7 +2682,7 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
                     .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
                 // The machine is going down: finish, and answer when the disk is clean.
                 if op == Some(19) && n == 4 && nh == 0 {
-                    unmounting = true;
+                    legacy_unmount = true;
                     break;
                 }
                 if op == Some(9) && !readonly {
@@ -2942,9 +2972,14 @@ fn serve(b: &Bootstrap, run: &Service, mut kept: Option<restart::Kept>, told: &m
     if drain_error != 0 || unmounted != 0 || settled != 0 {
         println!("fsd: shutdown incomplete (writeback {drain_error}, unmount {unmounted}, flush {settled})");
     }
-    let result = [drain_error, unmounted, settled].into_iter().find(|&status| status != 0).unwrap_or(0);
-    if let (true, Some(service)) = (unmounting, service) {
+    let report = storage_shutdown::Report { writeback: drain_error, unmount: unmounted, flush: settled };
+    let result = report.status();
+    if let (true, Some(service)) = (legacy_unmount, service) {
         let _ = sys::channel_write(service, &result.to_le_bytes(), &[]);
+    }
+    if let Some(reply) = native_reply {
+        let _ = sys::channel_write(reply, &report.encode(), &[]);
+        let _ = sys::close(reply);
     }
     Ok(i32::from(result != 0))
 }
