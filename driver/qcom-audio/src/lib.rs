@@ -76,3 +76,16 @@ pub mod bus;
 
 #[cfg(feature="lpass-ns")]
 pub mod lpass_ns;
+/// The WCN3990 TX channel's wire backend: the manager messages, the IFD register write, and the
+/// stock order.
+#[cfg(feature = "headset-capture")]
+pub mod slimbus;
+
+/// The bounded register-mode transport to the NGD: header word, payload at byte 3, words to
+/// `NGD_TX_MSG`, answer from `NGD_RX_MSG`.
+#[cfg(feature = "headset-capture")]
+pub mod ngd;
+
+/// The SCO TX channel over that transport: every step a message, nothing a seam.
+#[cfg(feature = "headset-capture")]
+pub mod channel;

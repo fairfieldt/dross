@@ -57,6 +57,34 @@
       "commit": "2c2c0f109ba2a45d60f95155bea1c3ab9524188c",
       "sha256": "full file, not vendored: the excerpt is lines 1716-1736, each prefixed with its line number",
       "used_for": "SLIMBUS_7_RX/TX use AFE_SLIMBUS_DEVICE_2, every other SLIMbus port AFE_SLIMBUS_DEVICE_1"
+    },
+    {
+      "path": "slimbus.h",
+      "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845@1f584f0fefc7a67853f95b00880847a0d4302d1c/include/linux/slimbus/slimbus.h",
+      "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+      "sha256": "09691743727747982624854ecdd68042246d6ea8faa538405d10ea6d42a2e4e1",
+      "used_for": "the spec's message codes and message types (CONNECT_SOURCE, DISCONNECT_PORT, CHANGE_VALUE, MT_CORE, MT_DEST_REFERRED_USER)"
+    },
+    {
+      "path": "slim-msm.h",
+      "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845@1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/slimbus/slim-msm.h",
+      "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+      "sha256": "6951f05611241c27eaa92193e3434902105d532c437039ad44109244e9377836",
+      "used_for": "the ADSP manager's user message codes (CONNECT_SRC, DISCONNECT_PORT, CHAN_CTRL, DEFINE_CHAN, RECONFIG_NOW) and the manager's logical address"
+    },
+    {
+      "path": "slimbus-element.c",
+      "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845@1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/slimbus/slimbus.c",
+      "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+      "sha256": "full file, not vendored: the excerpts are lines 1070-1110, 1443-1470 and 2077-2100, each prefixed with its line number",
+      "used_for": "the element-control word of a register write, and the connect/define entry points"
+    },
+    {
+      "path": "slim-msm-ngd.c",
+      "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845@1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/slimbus/slim-msm-ngd.c",
+      "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+      "sha256": "full file, 60484 bytes at fetch; the oracle reads it whole",
+      "used_for": "SLIM_LA_MGR 0xFF, the connect/disconnect payload order, the DEF_ACT_CHAN/CHAN_CTRL + RECONFIG_NOW pairs, the acknowledgement parse (class 6, GENERIC_ACK, tid byte 3, status byte 4), and the NGD register map"
     }
   ]
 }
