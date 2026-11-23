@@ -268,6 +268,25 @@ impl Pool {
             }
             let path = core::str::from_utf8(body).map_err(|_| Error::InvalidArgs)?;
             match request.number {
+                wire::TERMINATE if !legacy => {
+                    if !body.is_empty() || request.args[1] != 0 || envelope.handles.len() != 1 {
+                        return Err(Error::InvalidArgs);
+                    }
+                    let attached = sys::process_info(envelope.handles[0].handle())?;
+                    if attached.pid == 0 || attached.threads == 0 {
+                        return Err(Error::NotFound);
+                    }
+                    // The kernel identifies the attached process. The registry
+                    // contains only processes managed by this instance.
+                    let process = crate::process::find(attached.pid as u32)
+                        .filter(|process| process.linux.is_some())
+                        .ok_or(Error::NotFound)?;
+                    if sys::process_info(process.handle())?.started_ns != attached.started_ns {
+                        return Err(Error::NotFound);
+                    }
+                    linux::unix::signals::send(&process, 15);
+                    Ok(None)
+                }
                 wire::UNMOUNT => {
                     if !envelope.handles.is_empty() || request.args[2..].iter().any(|&arg| arg != 0) {
                         return Err(Error::InvalidArgs);

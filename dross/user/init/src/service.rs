@@ -24,7 +24,7 @@
 //!
 //! With `%unix=1` (not passed on) the program is a Unix one, started like a `start` line: its arguments are its
 //! argv, and the line's handles and values its bootstrap. Everything above holds, except that a Unix program
-//! cannot read `service/stop` or hand anything on: a stop sends it SIGTERM (BusyBox's `kill`, through unixd) and ends
+//! cannot read `service/stop` or hand anything on: a stop sends it SIGTERM through its Unix instance and ends
 //! it if it has not gone once `%stop-ms` has passed.
 //!
 //! A root shell's `initctl stop NAME` stops a service the same way and keeps it stopped until `initctl start` or
@@ -328,7 +328,6 @@ pub struct Service {
     /// The program in the boot image, if there is one.
     pub built_in: Option<Handle>,
     pub shipped: Option<String>,
-    pub system: Option<Handle>,
     pub handles: Vec<(String, Handle)>,
     pub capsules: Vec<Capsule>,
     /// pcid's connection, given to every run as `pci`.
@@ -354,6 +353,7 @@ unsafe impl Send for Service {}
 pub struct Unix {
     pub argv: Vec<String>,
     pub personality: Option<Handle>,
+    pub admin: Option<Handle>,
 }
 impl Unix {
     fn spawn(&self, image: Handle, boot: Handle) -> sys::Result<Handle> {
@@ -366,26 +366,11 @@ impl Unix {
             None => sys::spawn_linux(image, argv, &crate::LINUX_ENV, boot),
         }
     }
-    /// Asks the run `process` to stop as a Unix program is asked: SIGTERM, which unixd delivers when the root's BusyBox
-    /// `kill` sends it (the Unix process's pid is its dross one). False if it couldn't be sent.
-    fn terminate(&self, system: Option<Handle>, process: Handle) -> bool {
-        let Ok(pid) = sys::process_info(process).map(|info| info.pid) else { return false };
-        let Some(image) = system.and_then(|system| sys::unix_image(system, "/bin/busybox").ok()) else { return false };
-        let pid = alloc::format!("{pid}");
-        let sent = self.run(image, &["kill", "-TERM", &pid], None).map(|kill| {
-            let code = sys::process_wait(kill, sys::after_ms(KILL_MS));
-            if code.is_err() {
-                let _ = sys::process_terminate(kill, -9);
-            }
-            let _ = sys::close(kill);
-            code == Ok(0)
-        });
-        let _ = sys::close(image);
-        sent.unwrap_or(false)
+    /// Ask this Unix instance to deliver SIGTERM to the current run.
+    fn terminate(&self, process: Handle) -> bool {
+        self.admin.is_some_and(|admin| dross_rt::unix_admin::terminate(admin, process).is_ok())
     }
 }
-/// How long BusyBox's `kill` has to send a Unix service its SIGTERM.
-const KILL_MS: u64 = 2_000;
 
 /// This machine's ELF e_machine.
 #[cfg(target_arch = "aarch64")]
@@ -404,12 +389,13 @@ impl Service {
         use sha2::Digest;
         let path = self.shipped.as_deref()?;
         let mut source = if self.unix.is_some() {
-            crate::files::Source::Legacy(self.system, path)
+            crate::files::Source::Unix(path)
         } else {
-            crate::files::Source::open(self.system, path)?
+            crate::files::Source::open(path)?
         };
         let image = source.image()?;
-        let size = image.len().filter(|&size| size != 0)?;
+        let size = image.len();
+        if size == 0 { return None; }
         let (sum, valid) = image.with_bytes(size, |bytes| {
             let sum: [u8; 32] = sha2::Sha256::digest(bytes).into();
             let valid = bytes.len() >= 20 && bytes[..6] == *b"\x7fELF\x02\x01"
@@ -523,7 +509,7 @@ impl Service {
         let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
         // A Unix program reads no `service/stop`: it gets SIGTERM, as Unix asks a service to stop.
         if let Some(unix) = &self.unix
-            && !unix.terminate(self.system, process)
+            && !unix.terminate(process)
         {
             println!("service {}: SIGTERM could not be sent", self.name);
         }

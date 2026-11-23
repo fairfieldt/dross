@@ -219,6 +219,9 @@ pub fn decode_unmount_reply(bytes: &[u8], attachments: usize) -> Result<(), Unmo
     }
 }
 
+/// Send SIGTERM to the attached process through its Unix instance's admin channel.
+pub const TERMINATE: u64 = u64::MAX - 9;
+
 /// PERSONALITY_NEXT's result: the message came from the kernel's forwarding path,
 /// so its pid, tid and context are the kernel's own. Nothing else can set this.
 pub const NEXT_FORWARDED: u64 = 1 << 63;

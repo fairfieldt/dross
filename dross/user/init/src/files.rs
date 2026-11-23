@@ -1,6 +1,6 @@
 //! Init's disk paths are relative to directories delegated by the boot graph.
 use alloc::{string::String, vec::Vec};
-use dross_abi::vm;
+use dross_abi::{rights, vm};
 use dross_rt::{
     Handle,
     deadline::Deadline,
@@ -57,12 +57,12 @@ pub fn add(view: Handle, service: &str, prefixes: &[&str]) -> bool {
 
 /// One launch attempt uses the same directory connection for executable and build record.
 pub enum Source<'a> {
-    Native(Directory, &'a str),
-    Legacy(Option<Handle>, &'a str),
+    Native(Directory, &'a str, Deadline),
+    Unix(&'a str),
 }
 
 impl<'a> Source<'a> {
-    pub fn open(system: Option<Handle>, path: &'a str) -> Option<Self> {
+    pub fn open(path: &'a str) -> Option<Self> {
         let mut routes = ROUTES.lock();
         let route = routes
             .iter_mut()
@@ -79,28 +79,30 @@ impl<'a> Source<'a> {
             })
             .max_by_key(|(length, _)| *length);
         let Some((length, route)) = route else {
-            return Some(Self::Legacy(system, path));
+            return Some(Self::Unix(path));
         };
         // A missing provider is normal during boot and its own restart. Make one
         // bounded connect attempt. Do not turn absence into a Unix lookup.
+        // Allow the broker to report failure within its 30 s handoff deadline.
+        let deadline = Deadline::at_monotonic_ns(sys::after_ms(35_000));
         let connection = route
             .view
             .connect(
                 &route.service,
                 PROTOCOL_FILES,
                 directory::ENDPOINT_RIGHTS,
-                Deadline::at_monotonic_ns(sys::after_ms(2_000)),
+                deadline,
             )
             .ok()?;
         Directory::new(connection.endpoint)
             .ok()
-            .map(|dir| Self::Native(dir, &path[length + 1..]))
+            .map(|dir| Self::Native(dir, &path[length + 1..], deadline))
     }
 
     pub fn image(&mut self) -> Option<Image> {
         match self {
-            Self::Native(dir, path) => {
-                let deadline = Deadline::at_monotonic_ns(sys::after_ms(35_000));
+            Self::Native(dir, path, deadline) => {
+                let deadline = *deadline;
                 let mut file = dir.open(path, open_flags::READ, deadline).ok()?;
                 let info = file.info(deadline).ok()?;
                 let len = usize::try_from(info.size).ok()?;
@@ -116,12 +118,17 @@ impl<'a> Source<'a> {
                     return None;
                 }
                 map.unmap().ok()?;
+                let reader = memory
+                    .try_duplicate(
+                        rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
+                    )
+                    .ok()?;
                 Some(Image {
-                    memory,
-                    length: Some(info.size),
+                    memory: reader,
+                    length: info.size,
                 })
             }
-            Self::Legacy(system, path) => Image::legacy((*system)?, path),
+            Self::Unix(path) => Image::unix(path),
         }
     }
 
@@ -131,16 +138,16 @@ impl<'a> Source<'a> {
             Some((String::from(sha), time.parse().ok()?))
         }
         match self {
-            Self::Native(dir, path) => {
+            Self::Native(dir, path, _) => {
                 let deadline = Deadline::at_monotonic_ns(sys::after_ms(2_000));
                 let mut file = dir
                     .open(&alloc::format!("{path}.source"), open_flags::READ, deadline)
                     .ok()?;
                 parse(&file.read(0, 256, deadline).ok()?)
             }
-            Self::Legacy(system, path) => {
-                let record = Image::legacy((*system)?, &alloc::format!("{path}.source"))?;
-                record.with_bytes(record.length?.min(256), parse)?
+            Self::Unix(path) => {
+                let record = Image::unix(&alloc::format!("{path}.source"))?;
+                record.with_bytes(record.len().min(256), parse)?
             }
         }
     }
@@ -148,22 +155,22 @@ impl<'a> Source<'a> {
 
 pub struct Image {
     pub memory: Memory,
-    length: Option<u64>,
+    length: u64,
 }
 
 impl Image {
-    fn legacy(system: Handle, path: &str) -> Option<Self> {
-        let (memory, length) = sys::unix_image_len(system, path).ok()?;
-        // SAFETY: UNIX_IMAGE returns an owned Memory handle after checking its type.
+    fn unix(path: &str) -> Option<Self> {
+        let (memory, length) =
+            dross_rt::unix_admin::image(crate::unix_admin_endpoint()?, path).ok()?;
+        // SAFETY: the admin client checked that the returned handle is Memory.
         Some(Self {
             memory: unsafe { Memory::from_raw(memory) },
             length,
         })
     }
 
-    pub fn len(&self) -> Option<u64> {
-        let pages = self.memory.size().ok()?;
-        Some(self.length.unwrap_or(pages).min(pages))
+    pub fn len(&self) -> u64 {
+        self.length
     }
 
     pub fn with_bytes<T>(&self, length: u64, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
@@ -171,7 +178,7 @@ impl Image {
         let map = self.memory.map(0, pages, vm::READ).ok()?;
         let len = usize::try_from(length.min(pages)).ok()?;
         // SAFETY: the mapping remains live, within bounds. This is private
-        // memory for native reads and the Unix loader's image for legacy reads.
+        // memory for native reads and the Unix instance's image for other paths.
         Some(f(unsafe { core::slice::from_raw_parts(map.as_ptr(), len) }))
     }
 }

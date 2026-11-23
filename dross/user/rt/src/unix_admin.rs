@@ -44,6 +44,13 @@ pub fn unmount(admin: Handle, deadline: u64) -> Result<(), wire::UnmountError> {
     wire::decode_unmount_reply(&bytes[..n], h)
 }
 
+/// Ask this instance to deliver SIGTERM. The process capability stays with its owner.
+pub fn terminate(admin: Handle, process: Handle) -> Result<(), Error> {
+    // SAFETY: duplication yields a new, uniquely owned slot.
+    let target = unsafe { OwnedHandle::from_raw(sys::dup(process, rights::READ | rights::TRANSFER)?) };
+    request(admin, wire::TERMINATE, &[], target)
+}
+
 /// The provider handle stays with its owner on every outcome. A deadline or
 /// lost reply after the send leaves the operation's outcome uncertain.
 fn change_namespace(admin: Handle, number: u64, service: Handle, body: &[u8]) -> Result<(), Error> {
@@ -91,11 +98,12 @@ fn exchange(
 ) -> Result<(), Error> {
     let reply = send(admin, number, body, arg, Some(attachment))?;
     let mut bytes = [0; 8];
+    let timeout_ms = if number == wire::TERMINATE { 2_000 } else { 30_000 };
     if sys::channel_read(
         reply.as_handle().as_raw(),
         &mut bytes,
         &mut [],
-        sys::after_ms(30_000),
+        sys::after_ms(timeout_ms),
     )? != (8, 0)
     {
         return Err(Error::InvalidArgs);

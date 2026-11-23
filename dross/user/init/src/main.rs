@@ -170,7 +170,7 @@ fn main(boot: Handle) -> i32 {
         unix_power::start(power_listener, system);
         b.handles.push(("personality".into(), client));
         if let Some((ours, _)) = initctl {
-            control::start(ours, sys::dup(system, rights::ALL).expect("initctl system"));
+            control::start(ours, system);
         }
     }
     // Named channel ends wire independently started services and clients.
@@ -935,7 +935,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
     let image_time = args.values.iter().find(|(key, _)| key == "image-time").and_then(|(_, v)| v.parse::<u64>().ok());
     let unix = args.values.iter().position(|(key, value)| key == "unix" && value == "1").map(|at| {
         args.values.remove(at);
-        service::Unix { argv: core::mem::take(&mut args.argv), personality: b.handle("personality") }
+        service::Unix { argv: core::mem::take(&mut args.argv), personality: b.handle("personality"), admin: unix_admin_endpoint() }
     });
     // A native program's arguments, as a `native` line passes them (`gpud serve 0000:06:00.0`).
     if unix.is_none() && args.argv.len() > 1 {
@@ -949,7 +949,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
     } else if unix.is_some() {
         from_file(&name)
     } else {
-        native_file(b, &name).map(|image| image.memory.into_raw())
+        native_file(&name).map(|image| image.memory.into_raw())
     };
     let program: alloc::string::String = name.rsplit('/').next().unwrap_or(&name).into();
     // `%service=NAME` (not passed on) names the service, where one program runs on several lines; it defaults to
@@ -958,7 +958,6 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
         .unwrap_or_else(|| program.clone());
     // Every service can be replaced by shipping a build: ship.py --restart PROGRAM writes this path.
     let shipped = shipped.or_else(|| Some(alloc::format!("{}/{program}", service::SHIPPED_DIR)));
-    let system = legacy_files_system(b).and_then(|system| sys::dup(system, rights::ALL).ok());
     args.values.push(("boot-epoch".into(), b.value("boot-epoch").unwrap_or("0").into()));
     // Hardware capsules are read once here and given to each start afresh (service.rs).
     let capsule_names: alloc::vec::Vec<&str> = words[1..].iter()
@@ -978,7 +977,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
             }
         }
     }
-    let id = service::start(service::Service { name, program, built_in, shipped, system, handles, capsules, pci, stop_ms, failed: None,
+    let id = service::start(service::Service { name, program, built_in, shipped, handles, capsules, pci, stop_ms, failed: None,
         values: core::mem::take(&mut args.values), cpu, unix, image_time, retired: None, end_stop });
     id.map(control::record_service).is_some()
 }
@@ -1004,7 +1003,7 @@ fn sleep(words: &[&str]) {
     dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(ms));
 }
 
-/// A hosted executable from the selected Unix instance's filesystem.
+/// A file in the Unix namespace, for a hosted executable.
 fn from_file(path: &str) -> Option<Handle> {
     match unix_admin_endpoint().ok_or(dross_rt::Error::NotFound).and_then(|admin| unix_admin::image(admin, path)) {
         Ok((memory, _)) => Some(memory),
@@ -1015,8 +1014,8 @@ fn from_file(path: &str) -> Option<Handle> {
     }
 }
 
-fn native_file(b: &Bootstrap, path: &str) -> Option<files::Image> {
-    files::Source::open(legacy_files_system(b), path)
+fn native_file(path: &str) -> Option<files::Image> {
+    files::Source::open(path)
         .and_then(|mut source| source.image())
         .or_else(|| {
             println!("init.conf: no file {path}");
@@ -1024,17 +1023,12 @@ fn native_file(b: &Bootstrap, path: &str) -> Option<files::Image> {
         })
 }
 
-fn legacy_files_system(b: &Bootstrap) -> Option<Handle> {
-    b.handle("personality")?;
-    b.handle("resource/system")
-}
-
 /// Runs the lines of a file on the root. False if it's missing or any of them failed, and the rest still run.
 fn include(b: &mut Bootstrap, channels: &mut Channels, path: &str) -> bool {
-    let Some(image) = native_file(b, path) else {
+    let Some(image) = native_file(path) else {
         return false;
     };
-    let Some(text) = image.len().and_then(|len| image.with_bytes(len, module_text)) else {
+    let Some(text) = image.with_bytes(image.len(), module_text) else {
         return false;
     };
     // They name channels for as long as there's a machine.
@@ -1186,7 +1180,7 @@ fn take_ends(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> Args
             // endpoint; init keeps its reference across the client's lifetime.
             let (chan,retain)=chan.strip_prefix('+').map_or((chan,false),|n|(n,true));
             let end = if chan.starts_with('/') {
-                native_file(b, chan).map(|image| image.memory.into_raw())
+                native_file(chan).map(|image| image.memory.into_raw())
             } else {
                 let end = channels.iter_mut().find(|(n, _)| *n == chan).and_then(|(_, ends)| {
                     if retain { ends.last().and_then(|h| sys::dup(*h, rights::ALL).ok()) } else { ends.pop() }
@@ -1368,7 +1362,7 @@ fn image(b: &Bootstrap, program: &str) -> Option<Handle> {
 fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     if !terminal::before_launch(args,pci) {return None;}
     let program = &args.argv[0];
-    let file = if program.starts_with('/') { Some(native_file(b, program)?) } else { None };
+    let file = if program.starts_with('/') { Some(native_file(program)?) } else { None };
     let img = match &file {
         Some(image) => image.memory.as_handle().as_raw(),
         None => image(b, program)?,
