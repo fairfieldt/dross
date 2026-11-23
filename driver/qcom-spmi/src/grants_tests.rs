@@ -40,3 +40,22 @@ fn the_buttons_grants_cover_only_tlmm() {
         }
     }
 }
+
+#[test]
+fn the_typed_request_selects_one_boot_owner() {
+    let valid: &[u8] = &[0, 0, 0, 1, 0, 0, 0, 1];
+    assert_eq!(boot_ownership(core::iter::empty()), BootOwnership::LegacyReset);
+    assert_eq!(boot_ownership(core::iter::once(valid)), BootOwnership::Spmid);
+    assert_eq!(boot_ownership([valid, valid].into_iter()), BootOwnership::Blocked);
+    for malformed in [
+        &[][..],
+        &valid[..7],
+        &[0, 0, 0, 2, 0, 0, 0, 1],
+        &[0, 0, 0, 1, 0, 0, 0, 0],
+        &[0, 0, 0, 1, 0, 0, 0, 2],
+        &[0, 0, 0, 1, 0, 0, 0, 1, 0],
+    ] {
+        assert_eq!(boot_ownership(core::iter::once(malformed)), BootOwnership::Blocked);
+        assert_eq!(boot_ownership([valid, malformed].into_iter()), BootOwnership::Blocked);
+    }
+}

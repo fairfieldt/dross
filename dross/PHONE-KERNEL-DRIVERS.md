@@ -13,7 +13,9 @@ and writes no partition.
   buttons endpoint reads PON and GPIO5/6. The qualification-only IRQ endpoint controls those key peripherals.
   Powerd reads gauge, revision and charger state. The inventory checker is read-only.
 - `SYSTEM_RESET(BOOTLOADER)` calls spmid on a private boot endpoint. Ownerless diagnostic bundles retain a
-  bounded PON-only kernel fallback with no SPMI MMIO grant. Numbers 145 and 146 are retired. The finite key
+  bounded PON-only kernel fallback with no SPMI MMIO grant. The phone image builder emits the versioned
+  `/chosen/dross,spmi-owner` property from one complete spmid grant route. The kernel checks the SDM845
+  inventory and withholds both paths if the request is malformed. Numbers 145 and 146 are retired. The finite key
   probe keeps its watchdog step under a dedicated grant.
 - The owner journals incomplete hardware commands and actuator changes across runs. A successor takes the
   exclusive IRQ binding and verifies completion and cleanup before resuming. It reports retained state if

@@ -19,8 +19,10 @@ for MODE in inventory vibra unattended keys slider irq-quiet irq-keys irq-slider
     python3 phone/buttonscheck/build_image.py --stock "$STOCK" --mainline "$MAINLINE" \
       --mode "$MODE" --out "$EVIDENCE/$BOARD-$MODE" --record "$EVIDENCE/$BOARD-$MODE.json"
 done
-cargo xtask image phone --out "$EVIDENCE/$BOARD-shell" -- --stock "$STOCK" \
-  --mainline "$MAINLINE" --board-dir "$INPUTS/$BOARD-board"
+python3 unix/build.py --arch aarch64
+python3 phone/shell_image.py --stock "$STOCK" --mainline "$MAINLINE" \
+  --board-dir "$INPUTS/$BOARD-board" --out "$EVIDENCE/$BOARD-shell" \
+  --record "$EVIDENCE/$BOARD-shell.json"
 ```
 
 Use `python3 phone/run.py -s "$SERIAL" boot "$EVIDENCE/$BOARD-$MODE/dross-$BOARD.img"` for each RAM
@@ -78,6 +80,10 @@ python3 phone/build_enchilada.py --stock-dtb "$STOCK" --mainline-dtb "$MAINLINE"
 python3 phone/build_enchilada.py --stock-dtb "$STOCK" --mainline-dtb "$MAINLINE" \
   --probe-watchdog --config "$RESET/ownerless.conf" --out "$EVIDENCE/$BOARD-reset-ownerless"
 ```
+
+The image builder adds the typed owner request to the DTB only for the wired service. The image's module
+list alone does not select ownership. To test the dormant module case, repeat the ownerless build with
+`--module "spmid=$RESET/spmid.elf"` and a fresh output directory, then require the ownerless observations.
 
 RAM-boot `dross-$BOARD.img` from each output directory. Observe init's `bootloader` verdict, then ABL
 fastboot without a key press. Verify with `python3 phone/run.py -s "$SERIAL" fastboot getvar current-slot`.

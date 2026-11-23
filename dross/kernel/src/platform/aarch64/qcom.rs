@@ -373,9 +373,8 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             panic!("validated SMEM firmware view unavailable");
         }
     }
-    // The boot bundle's module index selects either user ownership or the ownerless reset path.
-    let spmid = text.lines().any(|line| line == "@module/spmid");
-    if let Ok(reset) = super::qcom_pmic::register(fdt, spmid) {
+    // SPMI custody follows the typed boot request after stock inventory validation.
+    if let Ok(reset) = super::qcom_pmic::register(fdt) {
         use qcom_spmi::grants::{self, Kind as G};
         let pinctrl = fdt.find_node("/soc/pinctrl@03400000").is_some_and(|n| compatible(&n,&["qcom,sdm845-pinctrl-v2"]));
         let bits = |r: u8| {

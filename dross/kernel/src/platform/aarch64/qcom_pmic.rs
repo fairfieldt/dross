@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! SDM845 SPMI admission and the privileged reset bridge. The paired boot bundle chooses the
-//! owner once. A bundle without spmid can use the narrowly scoped PON reset sequence.
+//! SDM845 SPMI admission and the privileged reset bridge. The typed phone boot request
+//! chooses custody once. Ownerless diagnostic images retain the PON-only reset sequence.
 use alloc::{sync::Arc, vec, vec::Vec};
 use dross_abi::{Error, io, pmic, rights};
 use qcom_spmi::{
     Arbiter, Regs, SDM845, controls,
-    grants::{BLOCKS, SPMI_INTID},
+    grants::{self, BLOCKS, BootOwnership, SPMI_INTID},
 };
 use spin::{Mutex, Once};
 
@@ -17,6 +17,7 @@ use crate::{
 enum Reset {
     Owner(Arc<ChannelEnd>),
     Legacy(Mutex<Legacy>),
+    Blocked,
 }
 static RESET: Once<Reset> = Once::new();
 
@@ -30,11 +31,16 @@ fn cells(n: &fdt::node::FdtNode<'_, '_>, name: &str, values: &[u32]) -> bool {
     })
 }
 
-pub(super) fn register(tree: &fdt::Fdt<'_>, owner: bool) -> Result<Option<Entry>, Error> {
-    if !tree.find_node("/chosen").is_some_and(|c| {
-        c.property("dross,native-probe-watchdog").is_some()
-            || c.property("dross,deadline-guard").is_some()
-    }) {
+pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<Option<Entry>, Error> {
+    let chosen = tree.find_node("/chosen").ok_or(Error::NotSupported)?;
+    let probe = chosen.property("dross,native-probe-watchdog").is_some();
+    let normal = chosen.property("dross,deadline-guard").is_some();
+    let requests = chosen
+        .properties()
+        .filter(|p| p.name == grants::OWNER_PROPERTY)
+        .map(|p| p.value);
+    let ownership = grants::boot_ownership(requests);
+    if !probe && !normal && ownership == BootOwnership::LegacyReset {
         return Err(Error::NotSupported);
     }
     let node = tree
@@ -50,6 +56,9 @@ pub(super) fn register(tree: &fdt::Fdt<'_>, owner: bool) -> Result<Option<Entry>
         || !node
             .property("reg-names")
             .is_some_and(|p| p.value == b"core\0chnls\0obsrvr\0intr\0cnfg\0")
+        || node
+            .property("status")
+            .is_some_and(|p| !matches!(p.as_str(), Some("ok" | "okay")))
         || !cells(&node, "reg", &reg)
         || !cells(&node, "qcom,ee", &[0])
         || !cells(&node, "qcom,channel", &[0])
@@ -58,17 +67,30 @@ pub(super) fn register(tree: &fdt::Fdt<'_>, owner: bool) -> Result<Option<Entry>
         return Err(Error::NotSupported);
     }
     assert!(RESET.get().is_none(), "duplicate SPMI registration");
-    if owner {
-        let (kernel, driver) = ChannelEnd::pair();
-        kernel.hold();
-        RESET.call_once(|| Reset::Owner(kernel));
-        Ok(Some(Entry::with_rights(
-            Object::Channel(driver),
-            rights::READ | rights::WAIT | rights::DUPLICATE | rights::TRANSFER,
-        )))
+    let ownership = if probe != normal {
+        ownership
     } else {
-        RESET.call_once(|| Reset::Legacy(Mutex::new(Legacy::Cold)));
-        Ok(None)
+        BootOwnership::Blocked
+    };
+    match ownership {
+        BootOwnership::Spmid => {
+            let (kernel, driver) = ChannelEnd::pair();
+            kernel.hold();
+            RESET.call_once(|| Reset::Owner(kernel));
+            Ok(Some(Entry::with_rights(
+                Object::Channel(driver),
+                rights::READ | rights::WAIT | rights::DUPLICATE | rights::TRANSFER,
+            )))
+        }
+        BootOwnership::LegacyReset => {
+            RESET.call_once(|| Reset::Legacy(Mutex::new(Legacy::Cold)));
+            Ok(None)
+        }
+        BootOwnership::Blocked => {
+            RESET.call_once(|| Reset::Blocked);
+            crate::println!("qcom-spmi: invalid boot ownership request; arbiter retained");
+            Ok(None)
+        }
     }
 }
 
@@ -120,6 +142,7 @@ pub(crate) fn restart_reason() -> Result<(), Error> {
             Ok(())
         }
         Reset::Legacy(state) => legacy_reason(&mut state.lock()),
+        Reset::Blocked => Err(Error::AccessDenied),
     }
 }
 

@@ -10,6 +10,7 @@ import abl_sim
 import enchilada_dtb
 import fdt
 import mkboot
+import spmi
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -54,14 +55,23 @@ def main():
         modules.append(f'{name}={path}')
     if not config or len(modules) > 44:
         p.error('configuration must be nonempty; at most 44 additional modules are supported')
+    try:
+        request = spmi.boot_request(config.decode(), names)
+    except ValueError as error:
+        p.error(str(error))
+    if request is not None and not (a.probe_watchdog or a.normal_use):
+        p.error('spmid requires --probe-watchdog or --normal-use')
     out = a.out.resolve()
-    out.mkdir(parents=True, exist_ok=True)
     mainline = fdt.parse(a.mainline_dtb.read_bytes())
     board = enchilada_dtb.board(mainline)
     tree = enchilada_dtb.adapt(fdt.parse(a.stock_dtb.read_bytes()), mainline)
     chosen = tree.find('/chosen')
-    if (a.probe_watchdog or a.normal_use) and chosen is None:
+    if chosen is None:
         p.error('adapted board tree has no /chosen node')
+    # Only the complete resolved driver route can introduce this handoff.
+    chosen.props.pop(spmi.PROPERTY, None)
+    if request is not None:
+        chosen.set(spmi.PROPERTY, request)
     if a.probe_watchdog:
         chosen.set('dross,native-probe-watchdog', b'')
     if a.usb_session_ms is not None:
@@ -69,6 +79,7 @@ def main():
     if a.normal_use:
         # The kernel refuses a tree that asks for both (qcom_watchdog_runtime::admit).
         chosen.set('dross,deadline-guard', b'')
+    out.mkdir(parents=True, exist_ok=True)
     (out / f'dross-{board}.dtb').write_bytes(tree.pack())
 
     def run(*args, env=None):

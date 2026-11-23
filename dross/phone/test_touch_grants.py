@@ -119,6 +119,7 @@ class Pmic(unittest.TestCase):
         roles = {'phone-buttonsd': 'spmi-keys', 'phone-vibrad': 'spmi-vibra', 'powerd': 'spmi-battery'}
         for label, text in configurations():
             owner = line(text, 'service spmid ')
+            self.assertEqual(shell_image.spmi.boot_request(text, {'spmid'}), shell_image.spmi.OWNER_REQUEST)
             for grant in shell_image.spmi.OWNER_GRANTS:
                 self.assertIn(f'@{grant}={grant}', owner, label)
                 self.assertEqual(sum(f'@{grant}=' in row for row in text.splitlines()), 1, label)
