@@ -21,6 +21,30 @@ class BoardUartTest(unittest.TestCase):
                 five_run.board_uart(devices)
 
 
+class AttendedStartTest(unittest.TestCase):
+    def test_arm_requires_stock_and_waits_for_fresh_spl(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            backend = five_run.Backend.__new__(five_run.Backend)
+            backend.out, backend.port = root, 'uart-b'
+            console = SimpleNamespace(fd=42, carry=b'')
+            (root/'baseline.json').write_text('{}')
+            with self.assertRaisesRegex(RuntimeError, 'idle stock'):
+                backend.attended_start(console)
+            self.assertFalse((root/'cold-uart-armed.json').exists())
+            (root/'baseline.json').write_text(json.dumps(GOOD))
+            with (unittest.mock.patch.object(five_run.termios, 'tcflush') as flush,
+                  unittest.mock.patch.dict(five_run.os.environ, GPUQ_TICKET='42'),
+                  unittest.mock.patch.object(five_run.select, 'select', return_value=([42], [], [])),
+                  unittest.mock.patch.object(five_run.os, 'read', side_effect=[
+                      b'U-Boot 2021.01\n=> ', b'U-Boot S', b'PL 2021.01'])):
+                backend.attended_start(console)
+            flush.assert_called_once_with(42, five_run.termios.TCIFLUSH)
+            self.assertEqual(console.carry, b'U-Boot SPL 2021.01')
+            self.assertEqual(json.loads((root/'cold-uart-armed.json').read_text())['ticket'], '42')
+
+
 class Fake:
     def __init__(self, fail=None, uart='rv-desktop: build '+'a'*40+'\n'): self.calls = []; self.fail = fail; self.uart = uart
     def baseline(self):
