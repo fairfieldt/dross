@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -63,9 +64,6 @@ def network(endpoints, overrides):
         mappings[name] = str(ipaddress.IPv4Address(destination))
 
     options = ['restrict=on', 'ipv6=off', 'host=10.0.2.254']
-    nc = shutil.which('nc')
-    if not nc or not re.fullmatch(r'[/A-Za-z0-9_.-]+', nc):
-        raise ValueError('A netcat executable is required for outbound TCP connections')
     names = {}
     for host, port in endpoints:
         if endpoint(f'http://{host}:{port}') != (host, port):
@@ -86,7 +84,8 @@ def network(endpoints, overrides):
             address, destination = names[host], host
         # QEMU starts a new byte-stream relay for each accepted guest connection.
         destination = mappings.get(host, destination)
-        options.append(f'guestfwd=tcp:{address}:{port}-cmd:{nc} {destination} {port}')
+        command = shlex.join([sys.executable, str(HERE / 'relay.py'), destination, str(port)])
+        options.append(f'guestfwd=tcp:{address}:{port}-cmd:{command.replace(",", ",,")}')
     config = (HERE / 'init.conf').read_text().replace('%gateway=10.0.2.2', '%gateway=10.0.2.254')
     records = ','.join(f'{host}={address}' for host, address in names.items())
     # A direct resolver grant requires a names table even for an IP-only configuration.

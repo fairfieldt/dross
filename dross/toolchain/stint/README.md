@@ -2,7 +2,7 @@
 
 The x86_64 VM runs its own webb3 worker, Stint supervisor and noninteractive shell. The worker opens an outbound connection to the webb3 server. Give each guest a unique machine name and its own persistent state directory.
 
-Use a Stint checkout containing the native Oscar port (branch `port/oscar-native`). The Dross SDK builds the guest binaries from source. The runner needs QEMU, OVMF, e2fsprogs and netcat.
+Use a Stint checkout containing the native Oscar port (branch `port/oscar-native`). The Dross SDK builds the guest binaries from source. The runner needs QEMU, OVMF and e2fsprogs.
 
 Create `machine.json` with your webb3 server origin and the name to display in the machine picker.
 
