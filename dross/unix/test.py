@@ -43,10 +43,12 @@ def run(command, data=None, expected=0):
 with open(out/'qemu-stderr.log','wb') as err:
  qemu=subprocess.Popen(args,stdout=err,stderr=err)
  try:
-  deadline=time.monotonic()+30
+  # Init runs DHCP renewal/expiry, IPv6 address checks and the Unix probe before starting dropbear.
+  deadline=time.monotonic()+180
   while True:
    if qemu.poll() is not None:raise AssertionError(('QEMU exited during startup',(out/'qemu-stderr.log').read_text()))
    log=(out/'qemu.log').read_text(errors='replace') if (out/'qemu.log').exists() else ''
+   if 'init: panic:' in log:raise RuntimeError('Unix init panicked; inspect target/qemu.log')
    if 'Not backgrounding' in log:break
    if time.monotonic()>deadline:raise TimeoutError('SSH startup; inspect target/qemu.log')
    time.sleep(.1)

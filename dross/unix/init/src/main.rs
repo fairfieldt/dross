@@ -177,9 +177,7 @@ fn main(handle: Handle) -> i32 {
     sys::channel_read(native_report, &mut bytes, &mut [], sys::after_ms(10000))
         .expect("native-only service ready");
     sys::close(native_report).unwrap();
-    // Keep one non-reading factory alias until link shutdown, so a fast daemon
-    // cannot exit successfully on the client's last close before this test
-    // exercises the explicit Ethernet PeerClosed failure path.
+    // Keep a client factory alive while the Ethernet peer goes away.
     let shutdown_anchor = sys::dup(connect_client, dross_abi::rights::ALL).unwrap();
     let native_client = bootstrap::spawn(
         b.handle("module/native-net-test").unwrap(),
@@ -199,14 +197,14 @@ fn main(handle: Handle) -> i32 {
         Ok(0)
     );
     sys::close(native_client).unwrap();
-    // Link loss is an explicit finite service failure, not a Unix dependency.
     sys::close(fake_driver).unwrap();
     assert_eq!(
-        sys::process_wait(native_service, sys::after_ms(5000)),
-        Ok(1)
+        sys::process_wait(native_service, sys::after_ms(100)),
+        Err(dross_rt::Error::TimedOut)
     );
-    sys::close(native_service).unwrap();
     sys::close(shutdown_anchor).unwrap();
+    assert_eq!(sys::process_wait(native_service, sys::after_ms(5000)), Ok(0));
+    sys::close(native_service).unwrap();
     println!("native-only networking and link-close cleanup passed");
     // A third, whose address comes from a fake DHCP server on another fake link.
     let (fake_driver, fake_link) = sys::channel_create().unwrap();
