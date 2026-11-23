@@ -20,14 +20,14 @@ class Guest:
     """A QEMU running a bundle, with its serial log kept and searched."""
 
     def __init__(self, work, conf, disk=None, arguments=(), memory='2G', cpus=4, accel=None, modules=(), monitor='none',
-                 rootfs=True, disk2=None):
+                 rootfs=True, disk2=None, unixd=True):
         self.work = work
         (work / 'init.conf').write_text(conf)
         bundle = work / 'modules'
-        # Native programs alone need no Unix root filesystem.
-        unix = [('rootfs.tar', UNIX / 'esp/modules/rootfs.tar')] if rootfs else []
-        modules = [('init', NATIVE / 'init'), ('unixd', NATIVE / 'unixd'), ('virtiod', NATIVE / 'virtiod'),
-                   ('fsd', NATIVE / 'fsd'), *unix, ('init.conf', work / 'init.conf'), *modules]
+        personality = [('unixd', NATIVE / 'unixd')] if unixd else []
+        archive = [('rootfs.tar', UNIX / 'esp/modules/rootfs.tar')] if unixd and rootfs else []
+        modules = [('init', NATIVE / 'init'), *personality, ('virtiod', NATIVE / 'virtiod'),
+                   ('fsd', NATIVE / 'fsd'), *archive, ('init.conf', work / 'init.conf'), *modules]
         # Every program it packs, built now (aarch64/guest_programs.py): never a missing or stale one.
         build([KERNEL, *[path for _, path in modules]])
         pack(bundle, modules)
