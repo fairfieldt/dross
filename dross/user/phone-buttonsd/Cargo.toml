@@ -8,6 +8,7 @@ license = "GPL-2.0-only"
 
 [dependencies]
 dross-rt = { path = "../rt" }
+qcom-pmic = { path = "../qcom-pmic" }
 qcom-buttons = { path = "../qcom-buttons" }
 qcom-tlmm = { path = "../../../driver/qcom-tlmm" }
 

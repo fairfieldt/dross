@@ -1,14 +1,60 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! A `PmicControl` grant as [`qcom_spmi::controls::Bus`]: the kernel keeps the SPMI arbiter and answers each request
-//! inside the grant's profile (`PMIC_CONTROL`), and the process holding the grant runs `qcom_spmi::controls`'
-//! sequences (key interrupts, the vibration motor) over it.
+//! A private spmid endpoint as a PMIC client. Each request gets its own reply channel so a timed-out
+//! operation cannot deliver an old reply to a later request or a restarted client.
 #![no_std]
-use dross_rt::{Error, Handle, abi::pmic::control as c, sys};
-use qcom_spmi::{Error as Spmi, controls::Bus};
+use dross_rt::{Error, Handle, abi::pmic, sys};
+use qcom_spmi::{
+    Error as Spmi,
+    controls::{Bus, VibraReport},
+};
 
+pub mod policy;
+
+#[derive(Clone, Copy)]
 pub struct Control(pub Handle);
 
-/// The kernel's refusal as the arbiter error the sequences report.
+impl Control {
+    pub fn call_until(self, op: u64, a: u64, b: u64, deadline: u64) -> Result<u64, Error> {
+        if sys::clock() >= deadline {
+            return Err(Error::TimedOut);
+        }
+        let (rx, tx) = sys::channel_create()?;
+        let request = pmic::Request { op, a, b, deadline };
+        let sent = sys::channel_write(self.0, &request.encode(), &[tx]);
+        if sent.is_err() {
+            let _ = sys::close(tx);
+        }
+        let reply = sent.and_then(|()| {
+            let mut bytes = [0; pmic::REPLY_BYTES];
+            let (n, _) = sys::channel_read(rx, &mut bytes, &mut [], deadline)?;
+            pmic::decode_reply(&bytes[..n])
+        });
+        let _ = sys::close(rx);
+        reply
+    }
+
+    pub fn call(self, op: u64, a: u64, b: u64) -> Result<u64, Error> {
+        self.call_until(op, a, b, sys::after_ms(500))
+    }
+
+    pub fn pulse(self, sample: u8, ms: u32) -> Result<(VibraReport, VibraReport), Error> {
+        let value = self.call(pmic::VIBRA_PULSE, sample.into(), ms.into())?;
+        Ok((report(value), report(value >> 24)))
+    }
+
+    pub fn motor_off(self) -> Result<(), Error> {
+        self.call(pmic::VIBRA_OFF, 0, 0).map(|_| ())
+    }
+}
+
+fn report(value: u64) -> VibraReport {
+    VibraReport {
+        status: value as u8,
+        enable: (value >> 8) as u8,
+        play: (value >> 16) as u8,
+    }
+}
+
 fn spmi(e: Error) -> Spmi {
     match e {
         Error::AccessDenied => Spmi::Forbidden,
@@ -19,40 +65,51 @@ fn spmi(e: Error) -> Spmi {
     }
 }
 
-fn place(slave: u8, address: u16, len: usize) -> u64 {
-    (slave as u64) << 16 | address as u64 | (len as u64) << 32
-}
-
 impl Bus for Control {
     fn read(&mut self, slave: u8, address: u16, out: &mut [u8]) -> Result<(), Spmi> {
-        let v = sys::pmic_control(self.0, c::READ, place(slave, address, out.len()), 0).map_err(spmi)?;
-        out.copy_from_slice(&v.to_le_bytes()[..out.len()]);
-        Ok(())
-    }
-    fn write(&mut self, slave: u8, address: u16, data: &[u8]) -> Result<(), Spmi> {
-        let mut bytes = [0u8; 8];
-        bytes.get_mut(..data.len()).ok_or(Spmi::Invalid)?.copy_from_slice(data);
-        sys::pmic_control(self.0, c::WRITE, place(slave, address, data.len()), u64::from_le_bytes(bytes)).map_err(spmi)?;
-        Ok(())
-    }
-    fn irq_enable(&mut self, ppid: u16, on: bool) -> Result<(), Spmi> {
-        sys::pmic_control(self.0, c::IRQ_ENABLE, ppid as u64, on as u64).map_err(spmi)?;
-        Ok(())
-    }
-    fn irq_status(&mut self, ppid: u16) -> Result<u8, Spmi> {
-        sys::pmic_control(self.0, c::IRQ_STATUS, ppid as u64, 0).map(|v| v as u8).map_err(spmi)
-    }
-    fn irq_clear(&mut self, ppid: u16, bits: u8) -> Result<(), Spmi> {
-        sys::pmic_control(self.0, c::IRQ_CLEAR, ppid as u64, bits as u64).map_err(spmi)?;
-        Ok(())
-    }
-    /// The kernel counts against the grant's own peripherals, which are the armed ones' superset: an own channel that
-    /// isn't armed has its accumulation off and can't have raised the line.
-    fn foreign_pending(&mut self, _own: &[u16]) -> (u32, u16) {
-        match sys::pmic_control(self.0, c::IRQ_FOREIGN, 0, 0) {
-            Ok(v) => (v as u32, (v >> 32) as u16),
-            // Unknown: counted as a stray, so the caller leaves the line masked.
-            Err(_) => (1, u16::MAX),
+        if !(1..=qcom_spmi::MAX_BYTES).contains(&out.len()) || slave >= 16 {
+            return Err(Spmi::Invalid);
         }
+        let flat = qcom_spmi::inventory::flat(slave, address);
+        let result = self
+            .call(pmic::READ, flat, out.len() as u64)
+            .map_err(spmi)?;
+        out.copy_from_slice(&result.to_le_bytes()[..out.len()]);
+        Ok(())
+    }
+
+    fn write(&mut self, slave: u8, address: u16, data: &[u8]) -> Result<(), Spmi> {
+        if !(1..=qcom_spmi::MAX_BYTES).contains(&data.len()) || slave >= 16 {
+            return Err(Spmi::Invalid);
+        }
+        let mut bytes = [0; 8];
+        bytes[..data.len()].copy_from_slice(data);
+        let place = qcom_spmi::inventory::flat(slave, address) | (data.len() as u64) << 32;
+        self.call(pmic::WRITE, place, u64::from_le_bytes(bytes))
+            .map(|_| ())
+            .map_err(spmi)
+    }
+
+    fn irq_enable(&mut self, ppid: u16, on: bool) -> Result<(), Spmi> {
+        self.call(pmic::IRQ_ENABLE, ppid.into(), on.into())
+            .map(|_| ())
+            .map_err(spmi)
+    }
+
+    fn irq_status(&mut self, ppid: u16) -> Result<u8, Spmi> {
+        self.call(pmic::IRQ_STATUS, ppid.into(), 0)
+            .map(|v| v as u8)
+            .map_err(spmi)
+    }
+
+    fn irq_clear(&mut self, ppid: u16, bits: u8) -> Result<(), Spmi> {
+        self.call(pmic::IRQ_CLEAR, ppid.into(), bits.into())
+            .map(|_| ())
+            .map_err(spmi)
+    }
+
+    fn foreign_pending(&mut self, _own: &[u16]) -> (u32, u16) {
+        self.call(pmic::IRQ_FOREIGN, 0, 0)
+            .map_or((1, u16::MAX), |v| (v as u32, (v >> 32) as u16))
     }
 }

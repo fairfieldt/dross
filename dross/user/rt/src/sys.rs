@@ -489,11 +489,10 @@ pub fn mem_seal_firmware(authority: Handle, source: Handle, length: u64) -> Resu
 pub fn adsp_inventory(authority: Handle) -> Result<Handle> {
     syscall(n::ADSP_INVENTORY, [authority.0 as u64,0,0,0,0,0]).map(|h| Handle(h as u32))
 }
-/// One read-only SPMI PMIC operation (`dross_abi::pmic`) on a `PmicRead` resource.
-pub fn pmic(authority: Handle, op: u64, a: u64, b: u64) -> Result<u64> {
-    syscall(n::PMIC, [authority.0 as u64, op, a, b, 0, 0])
+/// One bounded step of the finite Qualcomm key qualification guard.
+pub fn qcom_key_wait(authority: Handle) -> Result<()> {
+    syscall(n::QCOM_KEY_WAIT, [authority.0 as u64, 0, 0, 0, 0, 0]).map(|_| ())
 }
-/// One named PMIC or pin control operation (`dross_abi::pmic::control`) on a `PmicControl` resource.
 /// One `SECURE_FIRMWARE` operation (`dross_abi::secure_firmware`) on a SecureFirmware resource (OPEN) or a session.
 /// Operations that hand out a handle return it as the value.
 pub fn secure_firmware(handle: Handle, op: u64, a: u64, b: u64, c: u64, d: u64) -> Result<u64> {
@@ -502,9 +501,6 @@ pub fn secure_firmware(handle: Handle, op: u64, a: u64, b: u64, c: u64, d: u64) 
 /// One `QCOM_IPC` operation (`dross_abi::secure_firmware::ipc`) on a QcomIpc resource.
 pub fn qcom_ipc(authority: Handle, op: u64, a: u64) -> Result<u64> {
     syscall(n::QCOM_IPC, [authority.0 as u64, op, a, 0, 0, 0])
-}
-pub fn pmic_control(authority: Handle, op: u64, a: u64, b: u64) -> Result<u64> {
-    syscall(n::PMIC_CONTROL, [authority.0 as u64, op, a, b, 0, 0])
 }
 /// Fixed cold PAS1 InitImage/MemSetup under the actual profile6 owner.
 /// Exact immutable OEM MDT only; initialized state grants no DSP mapping/start.

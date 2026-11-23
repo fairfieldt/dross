@@ -11,7 +11,8 @@ use dross_rt::{
 use std::os::dross::process::CommandExt;
 use std::{
     cell::RefCell,
-    io,
+    io::{self, BufRead, BufReader, Read, Write},
+    net::TcpStream,
     process::{Child, Command},
 };
 
@@ -27,8 +28,12 @@ fn file_error(e: FileError) -> io::Error {
 }
 // Only the machine event loop consumes this RPC connection. Child I/O threads never receive it.
 thread_local! {
+    static PROVIDER_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
     static SERVICES: RefCell<Option<Client>> = {
-        let raw = dross_host::take_bootstrap().and_then(|b| b.handle("services"));
+        let raw = dross_host::take_bootstrap().and_then(|b| {
+            PROVIDER_KEY.with_borrow_mut(|key| *key = b.value("provider-key").map(str::to_owned));
+            b.handle("services")
+        });
         RefCell::new(raw.map(|h| Client::new(unsafe { OwnedHandle::from_raw(h) })))
     };
 }
@@ -112,4 +117,31 @@ pub fn spawn_stint(cmd: &mut Command) -> io::Result<Child> {
             Some(view.into_raw().0),
         )
     }
+}
+
+/// Request a fresh grant using the worker's private bootstrap authority.
+pub fn provider_request(mut request: serde_json::Value) -> io::Result<Option<serde_json::Value>> {
+    SERVICES.with(|_| {});
+    let Some(key) = PROVIDER_KEY.with_borrow(Clone::clone) else {
+        return Ok(None);
+    };
+    request["key"] = key.into();
+    let timeout = std::time::Duration::from_secs(8);
+    let mut socket = TcpStream::connect_timeout(&"10.0.2.253:8042".parse().unwrap(), timeout)?;
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
+    let mut bytes = serde_json::to_vec(&request)?;
+    bytes.push(b'\n');
+    socket.write_all(&bytes)?;
+    let mut line = Vec::new();
+    BufReader::new(socket)
+        .take(1024 * 1024)
+        .read_until(b'\n', &mut line)?;
+    let mut reply: serde_json::Value = serde_json::from_slice(&line)?;
+    if reply["ok"].is_null() {
+        return Err(io::Error::other(
+            "Host provider could not supply this model or its credentials",
+        ));
+    }
+    Ok(Some(reply["ok"].take()))
 }

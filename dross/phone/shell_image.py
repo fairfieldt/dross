@@ -55,6 +55,7 @@ REPO = ROOT.parent
 sys.path.insert(0, str(ROOT / 'phone'))
 import enchilada_dtb  # noqa: E402
 import fdt  # noqa: E402
+import spmi  # noqa: E402
 
 # Panel pixels, as aarch64/phone.py has them for the same phones (the 6's notch, the 6T's teardrop); the
 # cutouts are estimates until they are measured. The board comes from the mainline tree's compatible.
@@ -78,15 +79,13 @@ CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-keyboard',
 RESOURCES = 'resources.pack'
 DESKTOP = [*CORE, *[name for name in CARGO_APPS if name not in CORE]]
 # As phone/buttonscheck/grants.json gives them to buttonsd's self test.
-KEYS = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read', 'hardware/qcom-tlmm-gpio24',
+KEYS = ['hardware/qcom-tlmm-gpio24',
         'hardware/qcom-tlmm-gpio52', 'hardware/qcom-tlmm-gpio124', 'hardware/qcom-tlmm-gpio126', 'resource/qcom-tlmm-irq']
 # The touchscreen's (kernel qcom_touch_power.rs): power profile 4, I2C12's registers and interrupt, and its five pins.
 TOUCH = ['@resource/qcom-touch-power=resource/qcom-touch-power', '@resource/qcom-touch-se=resource/qcom-touch-se',
          '%se-base=$qcom-touch-se-base', '%se-size=$qcom-touch-se-size',
          '@resource/qcom-touch-irq=resource/qcom-touch-irq', '%irq=$qcom-touch-irq-source',
          *[f'@hardware/qcom-tlmm-gpio{pin}=hardware/qcom-tlmm-gpio{pin}' for pin in (49, 50, 88, 99, 125)]]
-# driver/pmi8998-battery GRANTS: read-only.
-BATTERY = ['resource/qcom-pmic-revid-read', 'resource/qcom-pmic-charger-read', 'resource/qcom-pmic-fg-read']
 # dwc3d's grants (user/dwc3d/README.md). ufsd installs the Apps/UFS domain when it starts and the USB bank goes beside
 # it: dwc3d asks for the bank until it is there. dwc3d has no UFS grant.
 USB = ['%ufs-domain=ufsd', '@resource/qcom-usb-power=resource/qcom-usb-power',
@@ -138,7 +137,7 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
     values = {'ufs': ' '.join(UFS), 'modem_files': ' '.join(MODEM_FILES), 'modem': ' '.join(MODEM),
               'disk_fresh': ' %disk-fresh=1' if fresh_disk else '', 'usb': ' '.join(USB) + ' ' + usb, 'usb_line': usb_line,
               'session_ms': session_ms, 'touch': ' '.join(TOUCH), 'keys': ' '.join(f'@{name}={name}' for name in KEYS),
-              'battery': ' '.join(f'@{name}={name}' for name in BATTERY), 'end': end,
+              'spmi_owner': spmi.owner_line('spmi-keys', 'spmi-vibra', 'spmi-battery'), 'end': end,
               'cutout': f'{cutout[0]}x{cutout[1]}', 'keyboard_width': width // SCALE, 'keyboard_height': height // SCALE,
               'max_width': width // SCALE - 12, 'max_height': height // SCALE - 28,
               'bt_patch_bytes': BT_FIRMWARE['crbtfw21'][1], 'bt_nvm_bytes': BT_FIRMWARE['crnv21'][1],
@@ -298,6 +297,8 @@ def main():
         for name in CARGO_APPS:
             run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', 'desktop/Cargo.toml',
                  '--target-dir', str(desktop), *RECIPES[name][0]], **BUILD_ENV)
+        run([*cargo, '--manifest-path', 'user/qcom-pmic/Cargo.toml', '--features', 'native', '--bin', 'spmid',
+             '--target-dir', str(out / 'cargo-spmid')])
         run([*cargo, '--manifest-path', 'user/phone-buttonsd/Cargo.toml', '--target-dir', str(out / 'cargo-buttonsd')])
         run([*cargo, '--manifest-path', 'user/phone-vibrad/Cargo.toml', '--features', 'native', '--bin', 'phone-vibrad',
              '--target-dir', str(out / 'cargo-vibrad')])
@@ -305,6 +306,7 @@ def main():
             run([*cargo, '--manifest-path', 'user/phone-btd/Cargo.toml', '--bin', 'phone-btd',
                  '--target-dir', str(out / 'cargo-btd')])
         modules = [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
+                   module(out / 'cargo-spmid/aarch64-unknown-none/release/spmid', 'spmid'),
                    module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),
                    module(out / 'cargo-vibrad/aarch64-unknown-none/release/phone-vibrad', 'phone-vibrad'),
                    module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
@@ -334,7 +336,7 @@ def main():
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
              'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'ufsd.elf', 'boot-slots.elf', 'phone-modemd.elf', 'modemd.elf',
-             'qcom-wland.elf', 'bdwlan.bundle', 'phone-buttonsd.elf', 'phone-vibrad.elf',
+             'qcom-wland.elf', 'bdwlan.bundle', 'spmid.elf', 'phone-buttonsd.elf', 'phone-vibrad.elf',
              'tcp6-relay.elf', 'fsd.elf', 'powerd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
              *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else [])]
     result = {
@@ -350,8 +352,8 @@ def main():
         'commands': commands, 'toolchain': subprocess.check_output(['rustc', '-vV'], text=True),
         'scope': 'CPU oscar-windowd on the firmware framebuffer, %mobile=1 at scale 3 with the notch as %cutout; '
                  'qcom-touchd as a service with touch power profile 4, I2C12, its interrupt and the five touch pins, '
-                 'writing to the seat; phone-buttonsd with the PMIC read grants and the slider pin pages, through '
-                 'oscar-touch-seat to the seat; phone-vibrad with the vibration grant, serving vibration/control; '
+                 'writing to the seat; phone-buttonsd with the read-only keys endpoint and slider pin pages, through '
+                 'oscar-touch-seat to the seat; phone-vibrad with the bounded vibration endpoint, serving vibration/control; '
                  'powerd with the three read-only PMIC battery grants; the status tray reading the battery from powerd; '
                  'ufsd, the one owner of UFS, with the UFS lease, registers and Apps/UFS domain, as an init service; '
                  'dwc3d as the USB console and network with USB power profile 7, '

@@ -59,10 +59,8 @@ pub enum Kind {
     /// Fixed PAS1 shutdown only. No generic PAS, DSP/SMEM or START authority.
     AdspPrepare,
     AdspStart,
-    /// A flat range (`slave << 16 | address`) of SPMI PMIC registers readable through `PMIC`.
-    PmicRead,
-    /// A named PMIC control profile (base = profile number, size 1); see `dross_abi::pmic::control`.
-    PmicControl,
+    /// Fixed finite KeyWait qualification operation on admitted SDM845 probes.
+    QcomKeyWait,
     /// A remote processor's SecureFirmware (base = `dross_abi::secure_firmware::MSS`, size 1): opens its session; or
     /// WLAN's (base `WLAN`), whose two operations run on the modem's session.
     SecureFirmware,
@@ -89,7 +87,7 @@ impl Resource {
 
     pub fn sub(&self, base: u64, size: u64) -> Result<Resource, Error> {
         if matches!(self.kind,Kind::AudioCutoff|Kind::SioAdmacDeny|Kind::PcieColdDeny
-            |Kind::AdspPrepare|Kind::AdspStart|Kind::PmicControl
+            |Kind::AdspPrepare|Kind::AdspStart|Kind::QcomKeyWait
             |Kind::SecureFirmware|Kind::QcomIpc|Kind::BtUart) { return Err(Error::AccessDenied); }
         if size == 0 || !self.covers(base, size) {
             return Err(Error::OutOfRange);
