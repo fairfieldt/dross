@@ -22,6 +22,28 @@ Marks: **verified** = I read it in the named source. **reported** = someone says
 
 ## Status
 
+**Native charging on main's architecture (2026-11-23, branch `phone/charge-main-2`).** The installed
+phone/6t-cellular image kept the charge owner and the TI gauge in the kernel. On main they are user space:
+
+| Piece | Where |
+|---|---|
+| Gauge power and grants | kernel `qcom_gauge_power.rs`: power profile 9 (QUP wrapper 1 clocks and SE10's branch, no rail), `resource/qcom-gauge-se` mapped only under the lease, `hardware/qcom-tlmm-gpio55/56`; admitted only on the stock fajita tree with `oem,use_external_fg` |
+| TI gauge | `user/qcom-gauged`: pads, standard-mode I2C, BQ27411 identify, four read-only ops (sample, status, capacity, thermometry) on channel `pack-gauge`; never another address, never a gauge write |
+| PMIC writes | spmid's battery client: FCC 0x1061 at most 3 (75 mA), WD_CFG 0x1651 0/1, 0x1653 0x0f/0x83, the 0x1643 pet (write-only); each read back except the pet; CHGR and MISC channels mapped writable |
+| Owner | powerd `fajita_charge.rs`, driver/fajita-charger's managed `Hold` over those two services; an earlier run's window is unwound first (`unwind.rs`) |
+| Image | `[features.charging]` in platforms/phone.toml, fajita only; `cargo xtask image phone ...` |
+
+Two fixes over the installed image, both from this phone's logs (results/charge-2300/): a protection end rests and
+re-checks the baseline instead of closing until a cable reconnect (the installed image closed after one sample), and
+a native window accepts a load-burst discharge sample (the PMIC's instantaneous current read -104 mA against the TI
+average's +26 mA whenever a load burst took more than the 500 mA port gives, which ended every window). The policy
+is still low-pack recovery: windows open only at or below 30 % and under 3800 mV.
+
+Proven on the 6T: probe RAM boot ram-3 (gauge 3666 mV vs PMIC 3662 mV; windows storing 125 -> 129 mAh), RAM boot
+ram-5 (a full 290 s window, TI/PMIC +45/+45 mA, 133 -> 137 mAh), then installed to slot b only with `SLOT=b
+phone/install.sh` (flash gate before each write; slot a keeps the phone/6t-cellular image as the fallback).
+
+
 2026-11-12, branch `phone/battery`. Round 1 is read-only PMIC state over SPMI, on both phones, ahead of the
 I2C gauge (stage 2), and covers stage 1's charger decode and stage 3's reads.
 
