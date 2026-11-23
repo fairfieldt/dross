@@ -152,13 +152,21 @@ cargo xtask stop TARGET      # normal shutdown
 cargo xtask status           # what each target last built and whether it is running
 ```
 
-No other arguments are needed. `build` pushes the commit to the builder named in platforms.toml and builds it
-there in that target's persistent tree. It builds the browser and its GL provider from this tree, keyed by their
+No other arguments are needed. `build` pushes the commit to the target's builder in platforms.toml (voyage; hallow
+builds on pinkerton, whose Homebrew LLVM cohort the M2 GPU's Mesa needs) and builds it there in that target's
+persistent tree. It builds the browser and its GL provider from this tree, keyed by their
 sources so an unchanged browser is reused. It takes every pinned download from the input store first
 ([tools/pinned.py](tools/pinned.py)), so an upstream mirror dropping an old version can't break a build. A file no
 step can build, such as Quake's `pak0.pak`, is pinned by SHA-256 in platforms.toml and kept in that store. `run`
 uses the last build and holds the machine's gpuq lease until `stop`. Builds and sessions are recorded under
 `~/.local/state/dross/platforms/TARGET/`.
+
+Hallow (the M2 MacBook Air) is driven from pinkerton over its development cable. `run hallow` boots the last build
+into RAM through the m1n1 gate and holds it until `stop`, which ends the session and starts the installed image.
+`install hallow` checks the build in RAM, installs it on DROSSBOOT from there and starts it; it stays up with no
+lease held. Hallow's installed stage 1 is still gate v3, which stays at m1n1 whenever pinkerton is attached, so with
+the cable in the installed image starts only through these commands (aarch64/apple/platform_session.py). Both set up
+the controller tools (aarch64/apple/host-setup.py) in the checkout's target/ themselves.
 
 If one of these commands can't do something a target needs, fix the command (tools/platform.py, platforms.toml).
 Don't work around it with a script.

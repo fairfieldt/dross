@@ -197,16 +197,36 @@ def boot_installed(lease, out, key):
 
 
 class Follow:
-    """The kernel log streamed into a file (kmsg-follow.py), restarted if its connection drops."""
+    """The kernel log streamed into a file, each record once and in order (as kmsg-follow.py does, with this
+    session's key and no known_hosts: every hallow image serves the same test host key), restarted if its
+    connection drops. The loop on the machine ends with the connection."""
+    RECORD = re.compile(rb'^(\d+),(\d+),(\d+),[^;]*;')
 
     def __init__(self, key, host, path):
-        self.key, self.host, self.path, self.child = key, host, path, None
+        self.key, self.host, self.path, self.child, self.last = key, host, path, None, -1
+        import threading
+        self.threading = threading
 
     def poll(self):
         if self.child is None or self.child.poll() is not None:
-            self.child = subprocess.Popen([sys.executable, str(HERE / 'kmsg-follow.py'), '--host', self.host,
-                                           '--key', str(self.key), '--interval', '2', str(self.path)],
-                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            argv = ssh_argv(self.key, self.host, 8)
+            argv[1:1] = ['-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3']
+            self.child = subprocess.Popen(argv + ['while /usr/bin/kmsg; do sleep 2; done'], stdout=subprocess.PIPE,
+                                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            self.threading.Thread(target=self.copy, args=(self.child,), daemon=True).start()
+
+    def copy(self, child):
+        with self.path.open('ab') as out:
+            for line in child.stdout:
+                m = self.RECORD.match(line)
+                if not m:
+                    continue
+                seq = int(m.group(2))
+                # The numbering restarts only at boot; a much lower number is a new boot.
+                if seq > self.last or self.last - seq > 100000:
+                    out.write(line)
+                    out.flush()
+                    self.last = seq
 
     def close(self):
         if self.child is not None and self.child.poll() is None:
