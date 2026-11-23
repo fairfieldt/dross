@@ -111,6 +111,11 @@ def main():
     parser.add_argument('--screenshot', type=Path)
     parser.add_argument('--keep-disk', action='store_true')
     parser.add_argument('--fsck', action='store_true', help='e2fsck -fn the data disk after the run: it must be clean')
+    parser.add_argument('--hold', action='store_true', help='a session (tools/vm_session.py): run until QEMU ends, '
+                        'with no --timeout, --until or --step')
+    parser.add_argument('--vnc', metavar='ADDRESS:DISPLAY', help="also show the screen over VNC there, with a password "
+                        "QMP's set_password gives")
+    parser.add_argument('--qmp', type=Path, metavar='SOCKET', help="QEMU's QMP on this Unix socket (default a private one)")
     a = parser.parse_args()
     image = a.image.resolve()
     a.log.parent.mkdir(parents=True, exist_ok=True)
@@ -119,13 +124,16 @@ def main():
     if not a.keep_disk:
         shutil.copyfile(disk, scratch / 'data.img')
         disk = scratch / 'data.img'
-    monitor = scratch / 'qmp.sock'
+    if a.hold and a.step:
+        parser.error('--hold runs a session: no --step')
+    monitor = a.qmp.resolve() if a.qmp else scratch / 'qmp.sock'
     cmd = ['qemu-system-riscv64', '-machine', 'virt', '-cpu', 'rv64', '-smp', str(a.cpus), '-m', a.memory,
            '-kernel', str(image / 'kernel.Image'), '-initrd', str(image / 'desktop.bundle'),
            '-device', 'bochs-display', '-display', 'none', '-serial', 'stdio', '-monitor', 'none',
            '-qmp', f'unix:{monitor},server=on,wait=off', '-no-reboot', '-nic', 'none',
            '-drive', f'file={disk},if=none,format=raw,id=data', '-device', 'nvme,serial=five-vm,drive=data',
-           '-device', 'qemu-xhci', '-device', 'usb-kbd', '-device', 'usb-mouse']
+           '-device', 'qemu-xhci', '-device', 'usb-kbd', '-device', 'usb-mouse',
+           *(['-vnc', f'{a.vnc},password=on'] if a.vnc else [])]
     required = REQUIRED + a.require
     steps = list(enumerate(a.step))
     passed, waiting = [], None
@@ -134,7 +142,7 @@ def main():
             a.log.open('wb') as log:
         selector = selectors.DefaultSelector()
         selector.register(child.stdout, selectors.EVENT_READ)
-        deadline, settled = time.monotonic() + a.timeout, None
+        deadline, settled = time.monotonic() + (float('inf') if a.hold else a.timeout), None
         output, pending = bytearray(), bytearray()
         try:
             while True:
@@ -169,7 +177,7 @@ def main():
                 while b'\n' in pending:
                     line, _, pending = pending.partition(b'\n')
                     print(line.decode(errors='replace').rstrip('\r'), flush=True)
-                if settled is None and a.until.encode() in output and all(r.encode() in output for r in required):
+                if not a.hold and settled is None and a.until.encode() in output and all(r.encode() in output for r in required):
                     settled = time.monotonic() + a.settle
             if a.screenshot and child.poll() is None:
                 a.screenshot.parent.mkdir(parents=True, exist_ok=True)

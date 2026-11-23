@@ -310,7 +310,8 @@ def install(name):
     t = target_config(name)
     built = last_build(name)
     if t['install'] == 'none':
-        say(f'{name}: boots its image into RAM each time; nothing to install. Start it with: cargo xtask run {name}')
+        what = 'the VM boots the build itself' if t['run'] == 'vm' else 'boots its image into RAM each time'
+        say(f'{name}: {what}; nothing to install. Start it with: cargo xtask run {name}')
         return
     if t['install'] == 'hallow-drossboot':
         if active_session(name):
@@ -342,6 +343,8 @@ def active_session(name):
     if not path.exists():
         return None
     session = json.loads(path.read_text())
+    if session.get('run') == 'vm':
+        return session if vm().alive(session) else None
     out = Path(session['out'])
     _, result = session_files(session)
     if result.exists() and json.loads(result.read_text()).get('phase') == 'finished':
@@ -355,11 +358,34 @@ def active_session(name):
     return session
 
 
+def vm():
+    """tools/vm_session.py: the sessions of targets whose run is "vm"."""
+    sys.path.insert(0, str(DROSS/'tools'))
+    import vm_session
+    return vm_session
+
+
+def run_vm(name, t, built, seconds):
+    out = session_dir(name)/stamp()
+    out.mkdir(parents=True)
+    session = vm().start(name, t, built, seconds, out, CONFIG, DROSS, say)
+    save(STATE/name/'session.json', session)
+    say(f'{name}: booting on {session["host"]}; waiting for the launcher and its apps')
+    ready = vm().wait_ready(name, session, out, say)
+    session['ssh_key'] = vm().fetch_key(session, out)
+    save(STATE/name/'session.json', session)
+    say(f'{name}: ready in {ready["boot_seconds"]} s, running {built["source"][:12]}; the launcher listed the catalog\'s '
+        f'apps and started the terminal. It stays up for {seconds} s or until: cargo xtask stop {name}')
+    say(vm().where(name, session))
+
+
 def run_target(name, seconds):
     t = target_config(name)
     built = last_build(name)
     if active_session(name):
         raise SystemExit(f'{name} is already running; cargo xtask status {name}, or cargo xtask stop {name}')
+    if t['run'] == 'vm':
+        return run_vm(name, t, built, seconds)
     if t['run'] not in SESSION_FILES:
         raise SystemExit(f'{name}: run method {t["run"]!r} is not implemented')
     out = session_dir(name)/stamp()
@@ -408,6 +434,11 @@ def stop(name):
         say(f'{name}: not running')
         return
     out = Path(session['out'])
+    if session.get('run') == 'vm':
+        state = vm().stop(name, session, say)
+        say(f'{name}: stopped ({state.get("status")}; clean end through powerd: {state.get("clean_end")}; '
+            f'{state.get("end_request") or state.get("stop_reason")})')
+        return
     if session.get('run', 'five-desktop') == 'five-desktop':
         run([sys.executable, DROSS/'stability/five_desktop.py', 'stop', '--out', out], cwd=DROSS/'stability')
     else:
@@ -428,7 +459,12 @@ def status(names):
         built = json.loads(path.read_text()) if path.exists() else None
         session = active_session(name)
         running = 'not running'
-        if session:
+        if session and session.get('run') == 'vm':
+            up = vm().ready(session)
+            running = ('running ' if up else 'starting ')+session['source'][:12]+f' on {session["host"]}'
+            if up:
+                running += '\n'+vm().where(name, session)
+        elif session:
             ready, _ = session_files(session)
             running = ('running ' if ready.exists() else 'starting ')+session['source'][:12]
         say(f'{name}: {"built "+built["source"][:12]+" at "+built["directory"] if built else "not built"}; {running}')

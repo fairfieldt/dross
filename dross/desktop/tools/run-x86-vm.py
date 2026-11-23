@@ -18,8 +18,6 @@ import sys
 import tempfile
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import app_catalog
 
 READY = 'launcher: lists '
 FAILURES = ('panic', 'KERNEL PANIC', 'init: FAILED')
@@ -42,6 +40,9 @@ def main():
     parser.add_argument('--ssh', type=int, metavar='PORT', help="forward this host port, on 127.0.0.1 only, to the guest's SSH")
     parser.add_argument('--smp', type=int, default=4)
     parser.add_argument('--memory', default='4G')
+    parser.add_argument('--vnc', metavar='ADDRESS:DISPLAY', help="also show the screen over VNC there, with a password "
+                        "QMP's set_password gives (tools/vm_session.py)")
+    parser.add_argument('--qmp', type=Path, metavar='SOCKET', help="QEMU's QMP on this Unix socket")
     args = parser.parse_args()
     if not os.access('/dev/kvm', os.W_OK):
         sys.exit('Run on an x86_64 Linux host with KVM (/dev/kvm); this VM never runs under TCG.')
@@ -72,7 +73,9 @@ def main():
                '-audiodev', 'none,id=audio', '-device', 'intel-hda,id=hda', '-device', 'hda-output,bus=hda.0,audiodev=audio',
                '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
                '-serial', f'file:{serial}', '-monitor', f'unix:{sockets.name}/monitor.sock,server=on,wait=off',
-               '-display', 'none' if headless else 'gtk', '-no-reboot']
+               '-display', 'none' if headless else 'gtk', '-no-reboot',
+               *(['-vnc', f'{args.vnc},password=on'] if args.vnc else []),
+               *(['-qmp', f'unix:{args.qmp},server=on,wait=off'] if args.qmp else [])]
     (run / 'run.json').write_text(json.dumps({'source_sha': manifest['source_sha'], 'command': command}, indent=2) + '\n')
     print('SOURCE_SHA=' + manifest['source_sha'], flush=True)
     print('RUN_DIRECTORY=' + str(run), flush=True)
@@ -90,6 +93,8 @@ def main():
             if READY in text:
                 # The list's line is complete once a newline follows it.
                 if re.search(r'launcher: lists [^\r\n]*[\r\n]', text):
+                    sys.path.insert(0, str(Path(__file__).resolve().parent))
+                    import app_catalog
                     problems = app_catalog.check_log('x86-vm', text)
                     break
     finally:
