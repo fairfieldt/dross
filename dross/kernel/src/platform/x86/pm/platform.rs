@@ -14,7 +14,7 @@ use core::{
 };
 use dross_abi::{
     Error,
-    pm::{self as abi, Request},
+    pm::x86::{self as abi, Request},
 };
 use spin::Mutex;
 use x86_64::instructions::port::Port;
@@ -527,12 +527,6 @@ impl Platform {
     }
     fn preflight(&mut self, request: &Request) -> Result<(), Error> {
         request.validate(time::now_ns())?;
-        // Monotonic time excludes S3. An old timestamp can look future after
-        // wake even though its RTC alarm already fired; never enter twice on
-        // that recovery token. Abort and a fresh arm are required after entry.
-        if request.earliest_fire_ns <= CONSUMED_RECOVERY.load(Ordering::Acquire) {
-            return Err(Error::Busy);
-        }
         for i in 0..2 {
             if self.control[i] == 0 {
                 if (if i == 0 {
@@ -684,13 +678,13 @@ unsafe extern "C" fn enter(arg: u64) -> u64 {
             Port::<u16>::new(args.control[1]).write(args.request.pm1b_sleep_value as u16);
         }
     }
-    // A real firmware wake restores the checkpoint instead of returning here.
-    // A controller that ignored SLP_EN gets a bounded chance to enter S3.
+    // Firmware wake returns through the checkpoint. Give the controller a
+    // bounded interval after SLP_EN, then retain isolation if wake is unproved.
     let deadline = time::now_ns() + 100_000_000;
     while time::now_ns() < deadline {
         core::hint::spin_loop();
     }
-    0
+    fail_stop("SLP_EN without a firmware wake", Error::TimedOut)
 }
 /// Private diagnostic selector. Its successful callback performs only the
 /// final cache flush; the normal SLP_EN stores are not compiled in this path.
@@ -703,7 +697,7 @@ fn mark(_code: u8) {
     #[cfg(feature = "pm-probe")]
     pm::probe_mark(_code);
 }
-fn fail_stop(stage: &str, error: Error) -> ! {
+pub(super) fn fail_stop(stage: &str, error: Error) -> ! {
     mark(0x7d);
     crate::log::emergency(format_args!(
         "pm: {stage} failed {error:?}; retaining parked CPUs, device gates and DMA backing"
@@ -740,17 +734,35 @@ fn system_suspend_with(
     let _busy = Busy;
     let mut slot = PLATFORM.lock();
     let p = slot.as_mut().ok_or(Error::NotFound)?;
-    p.preflight(&request)?;
+    request.validate_shape()?;
+    // Monotonic time excludes S3. An alarm may look future after already
+    // firing. A consumed token or busy entry lock never proves clean refusal.
+    if request.earliest_fire_ns <= CONSUMED_RECOVERY.load(Ordering::Acquire) {
+        return Err(Error::Busy);
+    }
+    let refuse = |error| {
+        if request.flags & abi::REPORT_PRE_ENTRY_REFUSAL != 0 {
+            crate::println!("pm: clean pre-entry refusal {error:?}");
+            Ok(abi::PRE_ENTRY_REFUSED)
+        } else {
+            Err(error)
+        }
+    };
+    if let Err(error) = p.preflight(&request) {
+        return refuse(error);
+    }
     if request.operation == abi::PREFLIGHT {
         return Ok(abi::KERNEL_READY);
     }
     mark(0x10);
-    pm::park_aps(time::now_ns() + 2_000_000_000)?;
+    if let Err(error) = pm::park_aps(time::now_ns() + 2_000_000_000) {
+        return if error == Error::Busy { Err(error) } else { refuse(error) };
+    }
     if let Err(error) = p.preflight(&request).and_then(|()| p.save_hpet()) {
         if let Err(abort) = pm::abort_park() {
             fail_stop("AP preflight rollback", abort);
         }
-        return Err(error);
+        return refuse(error);
     }
     let vector = match pm::prepare_wake_vector() {
         Ok(v) => v,
@@ -758,7 +770,7 @@ fn system_suspend_with(
             if let Err(abort) = pm::abort_park() {
                 fail_stop("wake preparation rollback", abort);
             }
-            return Err(error);
+            return refuse(error);
         }
     };
     crate::println!(

@@ -9,7 +9,7 @@ LAST, COUNT = 0xfe, 0xf8
 STAGES = ['WindowPause', 'TouchPause', 'GpuSuspend', 'Usb0Suspend', 'Usb1Suspend', 'PciFreeze',
           'AcpiPrepare', 'AcpiArm', 'KernelPreflight', 'KernelEnter', 'PciRestore', 'PciThaw',
           'GpuResume', 'Usb0Resume', 'Usb1Resume', 'AcpiAbort', 'AcpiWake', 'TouchResume',
-          'WindowResume']
+          'WindowResume', 'WifiPause', 'WifiResume', 'PciCancelRestore']
 KERNEL = {0x10: 'parking CPUs', 0x20: 'IOMMU stopping', 0x30: 'checkpoint', 0x40: 'final flush',
           0x41: 'SLP_EN written', 0x43: 'ready, no sleep', 0x60: 'firmware wake vector',
           0x61: 'long mode', 0x6f: 'checkpoint restored', 0x71: 'IOMMU PCI', 0x73: 'LPC and eSPI',
