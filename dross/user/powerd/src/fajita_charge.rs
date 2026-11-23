@@ -13,8 +13,12 @@
 //! (THERMOMETRY: TEMPS clear, internal and used within 0.3 K) and a fresh SAMPLE. A single failed
 //! gauge read or check skips one step (the Hold's own freshness bound still applies); two in a row
 //! end the window in the ordinary way. A window that ends ordinarily (time, input limit, no
-//! inflow, a stale or bad sample) rests and may open again; a classified fault (protection,
-//! identity, owner, uncertain stop) closes the owner until the cable is unplugged and plugged in.
+//! inflow, a stale or bad sample) rests and may open again. A protection end (one current sample
+//! out of range, a charger protection field) also rests, and the next window again needs the whole
+//! clean baseline; the third in a row without a full window between closes the owner. Any other
+//! classified fault (identity, owner, uncertain stop) closes it at once. Closed lasts until the
+//! cable is unplugged and plugged in. The installed phone/6t-cellular image locked itself out on a
+//! single such sample (window 3, results/charge-2300).
 //! A window an earlier run left (powerd restarted mid-window) is unwound first (`Unwind`).
 #[cfg(feature = "native")]
 extern crate alloc;
@@ -35,6 +39,8 @@ pub trait Env {
     fn log(&mut self, line: fmt::Arguments);
 }
 
+// qcom_gauged's ops (dross/user/qcom-gauged/src/lib.rs); the wire is the same `pmic::Request` with
+// a reply channel that qcom_pmic::Control speaks, so powerd needs no dependency on the I2C crates.
 const SAMPLE: u64 = 1;
 const STATUS: u64 = 2;
 const CAPACITY: u64 = 3;
@@ -48,6 +54,8 @@ const WINDOW_MS: u64 = 290_000;
 /// Clean baseline the owner wants before opening a window, and the rest after one.
 const SETTLE_MS: u64 = 21_000;
 const REST_MS: u64 = 31_000;
+/// Protection-ended windows in a row that close the owner until a cable reconnect.
+const MAX_PROTECTION_STOPS: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
@@ -99,6 +107,10 @@ pub struct Owner<A: Access, E: Env> {
     misses: u8,
     /// The Hold's restore was refused (a pack outside its recovery bounds); unwind instead.
     fallback: bool,
+    /// Windows ended by a protection check since the last full window. One out-of-range current
+    /// sample (the PMIC gauge has read +136 mA for an instant after a zero request) rests and
+    /// re-checks the whole baseline; the third in a row closes the owner.
+    protection_stops: u8,
 }
 
 fn pack(v: u64) -> External {
@@ -126,6 +138,7 @@ impl<A: Access, E: Env> Owner<A, E> {
             saw_unplug: false,
             misses: 0,
             fallback: false,
+            protection_stops: 0,
         }
     }
     pub fn phase(&self) -> Phase {
@@ -195,6 +208,18 @@ impl<A: Access, E: Env> Owner<A, E> {
             | Refusal::Temperature => Stop::Ordinary(reason),
             _ => Stop::Fault(reason),
         })
+    }
+
+    /// Whether a window end closes the owner. Protection ends rest and re-check until the third.
+    fn closes(&mut self, stop: Stop) -> bool {
+        match stop {
+            Stop::Fault(Refusal::Protection) => {
+                self.protection_stops = self.protection_stops.saturating_add(1);
+                self.protection_stops >= MAX_PROTECTION_STOPS
+            }
+            Stop::Fault(_) => true,
+            Stop::Miss | Stop::Ordinary(_) => false,
+        }
     }
 
     fn stop(&mut self, now: u64, lock: bool) {
@@ -397,7 +422,8 @@ impl<A: Access, E: Env> Owner<A, E> {
             Err(Stop::Miss) => self.good = None,
             Err(e) => {
                 self.env.log(format_args!("powerd: native charge start refused {e:?}"));
-                self.stop(now, matches!(e, Stop::Fault(_)));
+                let lock = self.closes(e);
+                self.stop(now, lock);
             }
         }
     }
@@ -405,6 +431,7 @@ impl<A: Access, E: Env> Owner<A, E> {
     fn active(&mut self, start: u64, now: u64, p: External, ma: i32, s: &Summary) {
         let c = s.charger;
         if now - self.started >= WINDOW_MS {
+            self.protection_stops = 0;
             self.stop(now, false);
             return;
         }
@@ -416,11 +443,14 @@ impl<A: Access, E: Env> Owner<A, E> {
             Err(Refusal::InputLimit) => Op::Backoff,
             Err(e) => {
                 self.env.log(format_args!("powerd: charge admission ended: {e:?}"));
-                let fault = !matches!(
-                    e,
-                    Refusal::Source | Refusal::Pack | Refusal::Voltage | Refusal::Temperature | Refusal::Stale
-                );
-                self.stop(now, fault);
+                let stop = match e {
+                    Refusal::Source | Refusal::Pack | Refusal::Voltage | Refusal::Temperature | Refusal::Stale => {
+                        Stop::Ordinary(e)
+                    }
+                    _ => Stop::Fault(e),
+                };
+                let lock = self.closes(stop);
+                self.stop(now, lock);
                 return;
             }
         };
@@ -447,7 +477,8 @@ impl<A: Access, E: Env> Owner<A, E> {
             }
             Err(e) => {
                 self.env.log(format_args!("powerd: native charge guard ended the window: {e:?}"));
-                self.stop(now, matches!(e, Stop::Fault(_)));
+                let lock = self.closes(e);
+                self.stop(now, lock);
             }
         }
     }
@@ -487,11 +518,11 @@ impl Access for Battery {
 
 /// The running system: qcom-gauged's channel, the monotonic clock and the kernel log.
 #[cfg(feature = "native")]
-pub struct System(pub qcom_gauged::Client);
+pub struct System(pub qcom_pmic::Control);
 #[cfg(feature = "native")]
 impl Env for System {
     fn gauge(&mut self, op: u64) -> Result<u64, Error> {
-        self.0.call_until(op, dross_rt::sys::after_ms(500))
+        self.0.call_until(op, 0, 0, dross_rt::sys::after_ms(500))
     }
     fn now_ms(&self) -> u64 {
         dross_rt::sys::clock() / 1_000_000
@@ -505,7 +536,7 @@ impl Env for System {
 #[cfg(feature = "native")]
 pub fn from_boot(b: &dross_rt::bootstrap::Bootstrap) -> Option<Owner<Battery, System>> {
     let battery = Battery(qcom_pmic::Control(b.handle("spmi-battery")?));
-    let gauge = System(qcom_gauged::Client(b.handle("pack-gauge")?));
+    let gauge = System(qcom_pmic::Control(b.handle("pack-gauge")?));
     Some(Owner::new(battery, gauge))
 }
 

@@ -122,6 +122,8 @@ struct Sim {
     on: Rc<Cell<bool>>,
     stored: u16,
     fail: u32,
+    /// Samples left that read an impossible +130 mA.
+    spike: u32,
     log: Vec<String>,
 }
 impl Env for Sim {
@@ -132,7 +134,11 @@ impl Env for Sim {
         }
         Ok(match op {
             SAMPLE => {
-                let ma: i16 = if self.on.get() { 45 } else { 2 };
+                let mut ma: i16 = if self.on.get() { 45 } else { 2 };
+                if self.spike > 0 {
+                    self.spike -= 1;
+                    ma = 130;
+                }
                 3624 | (300u64 << 16) | (u64::from(ma as u16) << 32) | (3u64 << 48)
             }
             STATUS => 0x2090 | (8 << 16),
@@ -151,7 +157,7 @@ impl Env for Sim {
 
 fn owner() -> Owner<Pmic, Sim> {
     let clock = Rc::new(Cell::new(1_000));
-    let sim = Sim { clock: clock.clone(), on: Rc::new(Cell::new(false)), stored: 100, fail: 0, log: Vec::new() };
+    let sim = Sim { clock: clock.clone(), on: Rc::new(Cell::new(false)), stored: 100, fail: 0, spike: 0, log: Vec::new() };
     Owner::new(Pmic::new(clock), sim)
 }
 /// Run the owner for `ms`, polling as powerd's loop does.
@@ -223,26 +229,47 @@ fn an_earlier_runs_window_is_unwound_before_anything_else() {
 }
 
 #[test]
-fn a_fault_closes_the_owner_until_the_cable_is_reconnected() {
+fn a_protection_end_rests_and_rechecks_and_never_reopens_on_a_standing_fault() {
     let mut o = owner();
     run(&mut o, 30_000);
     assert_eq!(o.phase(), Phase::Active);
-    // A charger error bit (protection): a classified fault.
+    // A charger error bit: the window ends, and the baseline refuses while it stands.
     o.pmic.map.insert(0x100d, 0xff);
-    run(&mut o, 10_000);
-    assert!(matches!(o.phase(), Phase::Closed | Phase::Stopping), "{:?} {:#?}", o.phase(), o.env.log);
-    assert_eq!(logged(&o, "admission ended: Protection"), 1, "{:#?}", o.env.log);
-    assert_eq!(o.pmic.get(0x1061), 0);
-    o.pmic.map.insert(0x100d, 0xf0);
     run(&mut o, 120_000);
-    assert_eq!(o.phase(), Phase::Closed, "{:#?}", o.env.log);
+    assert_eq!(logged(&o, "admission ended: Protection"), 1, "{:#?}", o.env.log);
+    assert_eq!(o.phase(), Phase::Idle);
+    assert_eq!(o.pmic.get(0x1061), 0);
     assert_eq!(logged(&o, "native charge started"), 1);
+    // Cleared: a new window after the clean baseline, no cable reconnect needed.
+    o.pmic.map.insert(0x100d, 0xf0);
+    run(&mut o, 60_000);
+    assert_eq!(logged(&o, "native charge started"), 2, "{:#?}", o.env.log);
+}
+
+#[test]
+fn a_single_out_of_range_current_rests_but_three_in_a_row_close_until_a_reconnect() {
+    let mut o = owner();
+    for window in 1..=3 {
+        run(&mut o, 60_000);
+        assert_eq!(o.phase(), Phase::Active, "window {window}: {:#?}", o.env.log);
+        // One impossible TI sample, above the 95 mA bound with 50 mA requested.
+        o.env.spike = 2; // the poll's sample and the step's own
+        run(&mut o, 1_000);
+        assert_eq!(o.phase(), Phase::Stopping, "window {window}: {:#?}", o.env.log);
+        run(&mut o, 10_000);
+        let want = if window < 3 { Phase::Idle } else { Phase::Closed };
+        assert_eq!(o.phase(), want, "window {window}: {:#?}", o.env.log);
+    }
+    assert_eq!(o.pmic.get(0x1061), 0);
+    assert_eq!((o.pmic.get(0x1651), o.pmic.get(0x1653)), (0, 0x0f), "watchdog restored even when closing");
+    run(&mut o, 120_000);
+    assert_eq!(logged(&o, "native charge started"), 3);
     o.pmic.plug(false);
     run(&mut o, 5_000);
     o.pmic.plug(true);
     run(&mut o, 60_000);
     assert_eq!(logged(&o, "reopened after a cable reconnect"), 1, "{:#?}", o.env.log);
-    assert_eq!(logged(&o, "native charge started"), 2);
+    assert_eq!(logged(&o, "native charge started"), 4);
 }
 
 #[test]

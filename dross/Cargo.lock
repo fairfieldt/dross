@@ -811,7 +811,6 @@ dependencies = [
  "dross-rt",
  "fajita-charger",
  "pmi8998-battery",
- "qcom-gauged",
  "qcom-pmic",
 ]
 
