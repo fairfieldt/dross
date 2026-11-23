@@ -67,10 +67,9 @@ pub fn check() {
     unsafe {
         env::set_var("REMOVE_ME", "inherited");
     }
-    let raw = unsafe {
-        std::ffi::OsString::from_encoded_bytes_unchecked(b"space newline\n@files\n\xff".to_vec())
-    };
-    let binary = unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(b"\xff\xfe".to_vec()) };
+    use std::os::dross::ffi::OsStringExt;
+    let raw = std::ffi::OsString::from_vec(b"space newline\n@files\n\xff".to_vec());
+    let binary = std::ffi::OsString::from_vec(b"\xff\xfe".to_vec());
     STAGE.store(1, Ordering::Relaxed);
     let mut child = Command::new("/bin/std-child")
         .arg("--native-child")

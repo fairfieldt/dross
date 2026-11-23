@@ -105,7 +105,8 @@ Directory operations and file clients use bounded RPC deadlines. Transport loss
 is an error, not EOF. A failed write can have an uncertain outcome; applications
 must not assume that an error proves no bytes were written. Clones share one
 serialized open description. The native file service supports atomic append and recursive removal.
-File locking, hard/symbolic link operations and timestamp mutation remain unavailable; operations return Unsupported or the service's confinement error.
+Access and modification timestamps can be read and set.
+File locking and hard/symbolic link operations remain unavailable; operations return Unsupported or the service's confinement error.
 Directory removal's type check and removal are separate operations in the current
 filesystem protocol; do not depend on POSIX behavior during concurrent type
 replacement.
