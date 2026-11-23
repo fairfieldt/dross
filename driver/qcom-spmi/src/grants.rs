@@ -34,6 +34,25 @@ pub const BLOCKS: [(u64, u64); 5] = [
     (0x0c40_a000, 0x2_6000),
 ];
 
+pub const OWNER_PROPERTY: &str = "dross,spmi-owner";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootOwnership {
+    LegacyReset,
+    Spmid,
+    Blocked,
+}
+
+/// Version 1, inventory 1: the SDM845 EE 0 arbiter and its fixed GIC interrupt.
+/// A missing record is the compatibility route used by ownerless diagnostics.
+pub fn boot_ownership<'a>(mut profiles: impl Iterator<Item = &'a [u8]>) -> BootOwnership {
+    match (profiles.next(), profiles.next()) {
+        (None, None) => BootOwnership::LegacyReset,
+        (Some([0, 0, 0, 1, 0, 0, 0, 1]), None) => BootOwnership::Spmid,
+        _ => BootOwnership::Blocked,
+    }
+}
+
 pub const SPMI_INTID: u64 = 513;
 pub const OWNER: [Row; 6] = [
     Row { name: "resource/qcom-spmi-core", kind: Kind::Mmio { base: BLOCKS[0].0, len: 0x2000 }, rights: RO },

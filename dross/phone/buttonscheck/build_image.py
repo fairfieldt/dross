@@ -93,7 +93,7 @@ for f in [root / 'dross/Cargo.lock', root / 'driver/Cargo.lock', root / f'dross/
     if f.is_file():
         metadata.add(f.resolve())
 metadata.update(root / n for n in ['dross/phone/build_enchilada.py', 'dross/phone/enchilada_dtb.py', 'dross/phone/fdt.py',
-                                   'dross/phone/mkboot.py', 'dross/phone/abl_sim.py', 'dross/aarch64/image.py',
+                                   'dross/phone/mkboot.py', 'dross/phone/spmi.py', 'dross/phone/abl_sim.py', 'dross/aarch64/image.py',
                                    'dross/rv64/module.py', 'dross/rv64/pack.py'])
 metadata.add(Path(__file__).resolve())
 metadata.add(Path(__file__).resolve().parent / 'grants.json')
