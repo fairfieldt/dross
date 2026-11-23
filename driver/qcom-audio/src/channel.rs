@@ -208,7 +208,6 @@ impl<B: Bank> Channel<B> {
 mod tests {
     use super::*;
     use alloc::vec::Vec;
-    use core::cell::RefCell;
     use std::rc::Rc;
 
     /// The route's NGD: the second controller of the pair, version 2.
@@ -232,23 +231,18 @@ mod tests {
         no_tx: bool,
         /// How many messages have been answered.
         answered: u32,
-        /// The interrupts already handed out.
-        interrupt: Rc<RefCell<Option<u32>>>,
+        /// The interrupt status, raised by a message and cleared by the transport.
+        status: u32,
     }
     impl FakeBank {
         fn new() -> Self {
-            FakeBank { interrupt: Rc::new(RefCell::new(None)), ..FakeBank::default() }
+            FakeBank::default()
         }
     }
     impl Bank for FakeBank {
         fn read32(&mut self, offset: u32) -> u32 {
             if offset == BASE + ngd::reg::INT_STAT {
-                // The transport looks at the interrupt register once per message: a value write is
-                // told the message was sent, a manager message that an answer is there.
-                if let Some(status) = self.interrupt.borrow_mut().take() {
-                    return status;
-                }
-                return 0;
+                return self.status;
             }
             if offset == BASE + ngd::reg::RX_MSG {
                 // The answer as the NGD receives it: header 0xc5 (length 5, source-referred user),
@@ -262,6 +256,10 @@ mod tests {
             0
         }
         fn write32(&mut self, offset: u32, value: u32) {
+            if offset == BASE + ngd::reg::INT_CLR {
+                self.status &= !value;
+                return;
+            }
             let base = BASE + ngd::reg::TX_MSG;
             if offset < base || offset >= base + 64 {
                 return;
@@ -281,12 +279,13 @@ mod tests {
                     // A core value change completes on the message being sent: no answer at all.
                     self.pending = None;
                     if !self.no_tx {
-                        *self.interrupt.borrow_mut() = Some(ngd::INT_TX_MSG_SENT);
+                        self.status |= ngd::INT_TX_MSG_SENT;
                     }
                 } else {
                     self.pending = Some(tid_of(&self.current));
                     self.answered += 1;
-                    *self.interrupt.borrow_mut() = Some(ngd::INT_RX_MSG_RCVD);
+                    // A manager message is sent and then answered: both interrupts.
+                    self.status |= ngd::INT_TX_MSG_SENT | ngd::INT_RX_MSG_RCVD;
                 }
                 self.current.clear();
             }

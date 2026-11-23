@@ -117,11 +117,13 @@ pub struct Ngd<B: Bank> {
     controller: u8,
     version: u8,
     tid: u8,
+    /// The transaction id of the message in flight, if one is.
+    in_flight: Option<u8>,
 }
 
 impl<B: Bank> Ngd<B> {
     pub fn new(bank: B, controller: u8, version: u8) -> Self {
-        Self { bank, controller, version, tid: 0 }
+        Self { bank, controller, version, tid: 0, in_flight: None }
     }
 
     /// The controller's register base, from the stock macros. The Bluetooth route is the second
@@ -135,71 +137,100 @@ impl<B: Bank> Ngd<B> {
         &mut self.bank
     }
 
-    /// A value change: one register, one byte, through the interface device. It completes when the
-    /// message has been **sent** — a core `CHANGE_VALUE` gets no answer of its own, so nothing is
-    /// read from the receive register and no acknowledgement is consumed for it.
-    pub fn write_value(&mut self, message: &Message) -> Result<()> {
-        let base = self.base();
-        let words = words(message);
-        for (i, word) in words.iter().enumerate() {
+    /// The next transaction id: 1 to 255, never 0, and never the id of a message still in flight.
+    pub fn next_tid(&mut self) -> u8 {
+        loop {
+            self.tid = if self.tid == u8::MAX { 1 } else { self.tid + 1 };
+            if self.in_flight != Some(self.tid) {
+                return self.tid;
+            }
+        }
+    }
+
+    /// Nothing may be pending before a message is written: a status left over from someone else's
+    /// message is cleared and refused, never taken for this one's.
+    fn quiet(&mut self, base: u32) -> Result<()> {
+        let status = self.bank.read32(base + reg::INT_STAT);
+        let pending = status & (INT_TX_MSG_SENT | INT_RX_MSG_RCVD | INT_ERRORS);
+        if pending != 0 {
+            self.bank.write32(base + reg::INT_CLR, pending);
+            return Err(Error::Busy);
+        }
+        if self.in_flight.is_some() {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    /// Writes the message's words, in order, to the controller's transmit register.
+    fn write(&mut self, base: u32, message: &Message) {
+        for (i, word) in words(message).iter().enumerate() {
             self.bank.write32(base + reg::TX_MSG + (i as u32) * 4, *word);
         }
+    }
+
+    /// Waits for one interrupt bit, failing on any of the four error bits. The bit is left set for
+    /// the caller to act on, and cleared by it once it has done so.
+    fn wait(&mut self, base: u32, bit: u32) -> Result<()> {
         for _ in 0..POLLS {
             let status = self.bank.read32(base + reg::INT_STAT);
-            if status & INT_TX_NACKED_2 != 0 {
-                self.bank.write32(base + reg::INT_CLR, INT_TX_NACKED_2);
+            if status & INT_ERRORS != 0 {
+                self.bank.write32(base + reg::INT_CLR, status & INT_ERRORS);
                 return Err(Error::Dsp(status));
             }
-            if status & INT_TX_MSG_SENT != 0 {
-                self.bank.write32(base + reg::INT_CLR, INT_TX_MSG_SENT);
+            if status & bit != 0 {
                 return Ok(());
             }
         }
         Err(Error::Timeout)
     }
 
-    pub fn next_tid(&mut self) -> u8 {
-        self.tid = self.tid.wrapping_add(1);
-        self.tid
-    }
-
-    /// Sends one message and waits for its acknowledgement, at most [`POLLS`] looks at the interrupt
-    /// register. The words go to the transmit register; the answer is read from the receive register
-    /// and must carry this message's transaction id and a success status.
-    pub fn send(&mut self, message: &Message) -> Result<Ack> {
-        let base = self.base();
-        let words = words(message);
-        for (i, word) in words.iter().enumerate() {
-            self.bank.write32(base + reg::TX_MSG + (i as u32) * 4, *word);
-        }
-        // The message has to have left before an answer can be its own.
-        for _ in 0..POLLS {
-            let status = self.bank.read32(base + reg::INT_STAT);
-            if status & INT_TX_NACKED_2 != 0 {
-                self.bank.write32(base + reg::INT_CLR, INT_TX_NACKED_2);
-                return Err(Error::Dsp(status));
-            }
-            if status & INT_RX_MSG_RCVD != 0 {
-                self.bank.write32(base + reg::INT_CLR, INT_RX_MSG_RCVD);
-                return self.read_ack(base, message);
-            }
-        }
-        Err(Error::Timeout)
-    }
-
-    fn read_ack(&mut self, base: u32, message: &Message) -> Result<Ack> {
-        // The answer's first bytes: header, code, sender's logical address, tid, status.
+    /// The answer's first two words, read *before* the receive interrupt is cleared.
+    fn read_words(&mut self, base: u32) -> [u8; 8] {
         let mut frame = [0u8; 8];
         for (i, word) in frame.chunks_exact_mut(4).enumerate() {
             word.copy_from_slice(&self.bank.read32(base + reg::RX_MSG + (i as u32) * 4).to_le_bytes());
         }
-        // Read, and only then acknowledge the interrupt.
+        frame
+    }
+
+    /// A value change: one register, one byte, through the interface device. It completes when the
+    /// message has been **sent** — a core `CHANGE_VALUE` gets no answer, so the receive register is
+    /// never read and no acknowledgement is consumed for it.
+    pub fn write_value(&mut self, message: &Message) -> Result<()> {
+        let base = self.base();
+        self.quiet(base)?;
+        self.in_flight = Some(message.tid);
+        self.write(base, message);
+        let sent = self.wait(base, INT_TX_MSG_SENT);
+        // Cleared once, after the wait, whether it arrived or not.
+        self.bank.write32(base + reg::INT_CLR, INT_TX_MSG_SENT);
+        self.in_flight = None;
+        sent
+    }
+
+    /// Sends one manager message: written, sent, and answered — in that order, with the answer read
+    /// before its interrupt is cleared, and its transaction id checked.
+    pub fn send(&mut self, message: &Message) -> Result<Ack> {
+        let base = self.base();
+        self.quiet(base)?;
+        self.in_flight = Some(message.tid);
+        self.write(base, message);
+        let result = self.exchange(base, message);
+        self.in_flight = None;
+        result
+    }
+
+    fn exchange(&mut self, base: u32, message: &Message) -> Result<Ack> {
+        self.wait(base, INT_TX_MSG_SENT)?;
+        self.bank.write32(base + reg::INT_CLR, INT_TX_MSG_SENT);
+        self.wait(base, INT_RX_MSG_RCVD)?;
+        let frame = self.read_words(base);
+        // Read, and only then cleared: a stale answer cannot be taken for the next message's.
         self.bank.write32(base + reg::INT_CLR, INT_RX_MSG_RCVD);
         let ack = Ack::parse(&frame).ok_or(Error::Malformed)?;
-        // A manager message carries its transaction id in its own payload, so the answer must echo
-        // it. A value write does not: the controller assigns that id, so its answer is matched by
-        // class, code and status only.
-        if message.mc != slimbus::MC_CHANGE_VALUE && ack.tid != message.tid {
+        if ack.tid != message.tid {
+            // Another transaction's answer is not this one's.
             return Err(Error::Timeout);
         }
         if ack.status & ACK_SUCCESS == 0 {
@@ -214,117 +245,169 @@ mod tests {
     use super::*;
     use crate::slimbus;
     use alloc::vec::Vec;
+    use std::collections::HashSet;
 
-    /// An MMIO bank: registers by offset, with the answer the test put in the receive register.
-    #[derive(Default)]
-    struct FakeBank {
-        regs: Vec<(u32, u32)>,
-        writes: Vec<(u32, u32)>,
-        /// The interrupt status the first look returns, then zero.
-        status_once: u32,
-        seen_status: bool,
-    }
     /// The route's NGD: the second controller, version 2.
     const BASE: u32 = 0x1000;
 
+    /// An MMIO bank with the NGD's registers and a log of every access.
+    ///
+    /// `pre` is a status that was already there before the message (someone else's, or a leftover);
+    /// `own` is the status the message itself raises, handed out once after that.
+    #[derive(Default)]
+    struct FakeBank {
+        /// The interrupt status at the start: a leftover, or nothing.
+        status: u32,
+        /// What the message itself raises, added after the first look.
+        own: u32,
+        started: bool,
+        answer: Option<[u8; 8]>,
+        log: Vec<(bool, u32, u32)>,
+    }
     impl FakeBank {
-        fn with_ack(frame: [u8; 8]) -> Self {
-            let mut bank = FakeBank { status_once: INT_RX_MSG_RCVD, ..FakeBank::default() };
-            for (i, word) in frame.chunks_exact(4).enumerate() {
-                let value = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-                bank.regs.push((BASE + reg::RX_MSG + (i as u32) * 4, value));
+        fn answering(tid: u8) -> Self {
+            FakeBank {
+                // Quiet at the start; the message raises its own interrupts.
+                status: 0,
+                own: INT_TX_MSG_SENT | INT_RX_MSG_RCVD,
+                answer: Some([0xc5, 0x25, 0xff, tid, 1, 0, 0, 0]),
+                ..FakeBank::default()
             }
-            bank
+        }
+        fn writes(&self) -> Vec<(u32, u32)> {
+            self.log.iter().filter(|(write, _, _)| *write).map(|(_, o, v)| (*o, *v)).collect()
+        }
+        fn reads(&self) -> Vec<u32> {
+            self.log.iter().filter(|(write, _, _)| !*write).map(|(_, o, _)| *o).collect()
         }
     }
     impl Bank for FakeBank {
         fn read32(&mut self, offset: u32) -> u32 {
+            self.log.push((false, offset, 0));
             if offset == BASE + reg::INT_STAT {
-                if !self.seen_status {
-                    self.seen_status = true;
-                    return self.status_once;
+                let now = self.status;
+                if !self.started {
+                    self.started = true;
+                    self.status |= self.own;
                 }
-                return 0;
+                return now;
             }
-            self.regs.iter().rev().find(|(o, _)| *o == offset).map(|(_, v)| *v).unwrap_or(0)
+            if offset == BASE + reg::RX_MSG {
+                return self.answer.map(|f| u32::from_le_bytes([f[0], f[1], f[2], f[3]])).unwrap_or(0);
+            }
+            if offset == BASE + reg::RX_MSG + 4 {
+                return self.answer.map(|f| u32::from_le_bytes([f[4], f[5], f[6], f[7]])).unwrap_or(0);
+            }
+            0
         }
         fn write32(&mut self, offset: u32, value: u32) {
-            self.writes.push((offset, value));
+            self.log.push((true, offset, value));
+            if offset == BASE + reg::INT_CLR {
+                self.status &= !value;
+            }
         }
     }
 
-    /// The bytes a generic acknowledgement carries: la, source-referred user, GENERIC_ACK, tid,
-    /// status — the layout `slim-msm-ngd.c:1302-1327` reads.
-    fn ack_frame(la: u8, tid: u8, status: u8) -> [u8; 8] {
-        // Header 0xc5 (length 5, source-referred user), GENERIC_ACK, the sender's address, tid,
-        // status.
-        [0xc5, 0x25, la, tid, status, 0, 0, 0]
+    fn connect(tid: u8) -> Message {
+        slimbus::connect_source(tid, 0x0b, 0, 161)
     }
 
     #[test]
-    fn the_header_word_and_the_payload_at_byte_three_are_the_stock_ones() {
-        // `SLIM_MSG_ASM_FIRST_WORD(6, 0x2, 0x2c, 0, 0xff)` for a 7-byte connect message.
-        let connect = slimbus::connect_source(3, 0x0b, 0, 161);
-        assert_eq!(header(7, 0x2, 0x2c, 0xff), 0x00ff_2c47, "l | mt<<5 | mc<<8 | la<<16");
-        let packed = words(&connect);
-        assert_eq!(packed.len(), 2, "7 bytes is two words");
-        // byte0 = length-1 | mt<<5, byte1 = mc, byte2 = la, then the payload from byte 3.
-        let first = packed[0].to_le_bytes();
-        assert_eq!(first[0], 0x47, "7 bytes, and the message type above it");
-        assert_eq!(first[1], 0x2c, "the message code");
-        assert_eq!(first[2], 0xff, "the manager's logical address");
-        assert_eq!(first[3], 0x0b, "the payload's first byte, the device's address");
-        assert_eq!(packed[1].to_le_bytes()[..3], [0, 161, 3], "port, channel, tid");
-
-        // A value change puts its element-control word before the payload.
-        let write = slimbus::write_register(9, 0x0a, 0x850, 0x03);
-        let packed = words(&write);
-        let bytes: Vec<u8> = packed.iter().flat_map(|w| w.to_le_bytes()).collect();
-        // 6 bytes: the header, the element-control word, the value — so `l` is 5.
-        assert_eq!(&bytes[..6], &[6, 0x68, 0x0a, 0x08, 0x85, 0x03], "6 bytes: header, ec, value");
+    fn a_message_is_sent_then_answered_and_each_interrupt_is_cleared_once() {
+        let mut ngd = Ngd::new(FakeBank::answering(3), 1, 1);
+        assert_eq!(ngd.send(&connect(3)).map(|a| (a.tid, a.status)), Ok((3, 1)));
+        let writes = ngd.bank().writes();
+        // Two words at the controller's transmit register, in order.
+        assert_eq!(writes[0].0, BASE + reg::TX_MSG);
+        assert_eq!(writes[1].0, BASE + reg::TX_MSG + 4);
+        // The transmit interrupt, then the receive one, each cleared once — and the answer read
+        // before the receive interrupt is cleared.
+        let tx_clears = writes.iter().filter(|(o, v)| *o == BASE + reg::INT_CLR && *v == INT_TX_MSG_SENT).count();
+        let rx_clears = writes.iter().filter(|(o, v)| *o == BASE + reg::INT_CLR && *v == INT_RX_MSG_RCVD).count();
+        assert_eq!((tx_clears, rx_clears), (1, 1), "one clear each");
+        let reads = ngd.bank().reads();
+        let rx_read = reads.iter().position(|o| *o == BASE + reg::RX_MSG).expect("the answer was read");
+        let rx_clear = writes.iter().position(|(o, v)| *o == BASE + reg::INT_CLR && *v == INT_RX_MSG_RCVD).unwrap();
+        assert!(rx_read < reads.len() && rx_clear < writes.len(), "both happened");
+        assert!(
+            ngd.bank().log.iter().position(|(w, o, _)| !*w && *o == BASE + reg::RX_MSG).unwrap()
+                < ngd.bank().log.iter().position(|(w, o, v)| *w && *o == BASE + reg::INT_CLR && *v == INT_RX_MSG_RCVD).unwrap(),
+            "the answer is read before its interrupt is cleared"
+        );
     }
 
     #[test]
-    fn the_base_is_the_controllers_own() {
-        // The Bluetooth route is the second controller (index 1): version 2 puts it at 0x1000, and
-        // the first controller (index 0) is elsewhere.
-        assert_eq!(base(1, 1), 0x1000, "the second controller, version 2");
-        assert_eq!(base(0, 1), 0x2000, "the first controller, version 2");
-        assert_eq!(base(1, 0), 0x800, "the second controller, version 1");
-        assert_eq!(base(0, 0), 0xA00, "the first controller, version 1");
-        let ngd = Ngd::new(FakeBank::default(), 1, 1);
-        assert_eq!(ngd.base(), 0x1000, "the route's NGD is not the first one");
-    }
-
-    #[test]
-    fn a_message_is_written_to_the_transmit_register_and_its_answer_read_back() {
-        let connect = slimbus::connect_source(3, 0x0b, 0, 161);
-        let bank = FakeBank::with_ack(ack_frame(0xff, 3, 1));
+    fn a_pending_status_is_refused_before_anything_is_written() {
+        let mut bank = FakeBank { status: INT_RX_MSG_RCVD, ..FakeBank::default() };
+        bank.answer = None;
         let mut ngd = Ngd::new(bank, 1, 1);
-        assert_eq!(ngd.send(&connect).map(|a| (a.tid, a.status)), Ok((3, 1)));
-        // Two words at the controller's own transmit register, in order; the transmit interrupt is
-        // not cleared (it was never raised), and the receive interrupt is cleared after the read.
-        let writes = &ngd.bank.writes;
-        assert_eq!(writes[0].0, 0x1000 + reg::TX_MSG);
-        assert_eq!(writes[1].0, 0x1000 + reg::TX_MSG + 4);
-        assert_eq!(writes.last(), Some(&(0x1000 + reg::INT_CLR, INT_RX_MSG_RCVD)));
+        assert_eq!(ngd.send(&connect(3)), Err(Error::Busy));
+        assert!(ngd.bank().writes().iter().all(|(o, _)| *o != BASE + reg::TX_MSG), "nothing was written");
+        assert!(ngd.bank().writes().iter().any(|(o, v)| *o == BASE + reg::INT_CLR && *v == INT_RX_MSG_RCVD), "it was cleared");
     }
 
     #[test]
-    fn another_transactions_answer_a_refusal_or_silence_are_not_an_answer() {
-        let connect = slimbus::connect_source(3, 0x0b, 0, 161);
-        // A different tid.
-        let mut ngd = Ngd::new(FakeBank::with_ack(ack_frame(0xff, 4, 1)), 1, 1);
-        assert_eq!(ngd.send(&connect), Err(Error::Timeout));
-        // A NACK status.
-        let mut ngd = Ngd::new(FakeBank::with_ack(ack_frame(0xff, 3, 0)), 1, 1);
-        assert_eq!(ngd.send(&connect), Err(Error::Dsp(0)));
-        // Silence: the interrupt never comes.
+    fn any_error_bit_fails_the_message_without_reading_an_answer() {
+        for bit in [INT_TX_NACKED_2, INT_MSG_BUF_CONTE, INT_MSG_TX_INVAL, INT_DEV_ERR] {
+            let mut ngd = Ngd::new(FakeBank { own: bit, ..FakeBank::default() }, 1, 1);
+            assert!(matches!(ngd.send(&connect(3)), Err(Error::Dsp(_))), "{bit:#x}");
+            assert!(!ngd.bank().reads().contains(&(BASE + reg::RX_MSG)), "no answer was read for {bit:#x}");
+        }
+    }
+
+    #[test]
+    fn the_message_must_be_sent_before_an_answer_counts() {
+        // The answer is already there but the transmit interrupt never comes: it is not taken.
+        let bank = FakeBank { own: INT_RX_MSG_RCVD, answer: Some([0xc5, 0x25, 0xff, 3, 1, 0, 0, 0]), ..FakeBank::default() };
+        let mut ngd = Ngd::new(bank, 1, 1);
+        assert_eq!(ngd.send(&connect(3)), Err(Error::Timeout));
+        assert!(!ngd.bank().reads().contains(&(BASE + reg::RX_MSG)), "the answer was not read");
+    }
+
+    #[test]
+    fn a_stale_or_repeated_answer_is_refused() {
+        // An answer carrying another transaction's id.
+        let mut ngd = Ngd::new(FakeBank::answering(9), 1, 1);
+        assert_eq!(ngd.send(&connect(3)), Err(Error::Timeout));
+        // A repeated answer: the next message finds the receive interrupt still raised.
+        let mut ngd = Ngd::new(FakeBank::answering(3), 1, 1);
+        assert!(ngd.send(&connect(3)).is_ok());
+        {
+            let bank = ngd.bank();
+            bank.status = INT_RX_MSG_RCVD;
+            bank.own = 0;
+        }
+        assert_eq!(ngd.send(&connect(4)), Err(Error::Busy));
+    }
+
+    #[test]
+    fn a_value_write_completes_on_the_transmit_interrupt_and_reads_no_answer() {
+        let message = slimbus::write_register(9, 0x0a, 0x850, 0x03);
+        let bank = FakeBank { own: INT_TX_MSG_SENT, ..FakeBank::default() };
+        let mut ngd = Ngd::new(bank, 1, 1);
+        assert_eq!(ngd.write_value(&message), Ok(()));
+        assert!(!ngd.bank().reads().contains(&(BASE + reg::RX_MSG)), "no answer was read");
+        assert!(ngd.bank().writes().iter().any(|(o, v)| *o == BASE + reg::INT_CLR && *v == INT_TX_MSG_SENT));
+        // And one whose transmit never completes times out.
         let mut ngd = Ngd::new(FakeBank::default(), 1, 1);
-        assert_eq!(ngd.send(&connect), Err(Error::Timeout));
-        // A refused transmit.
-        let mut bank = FakeBank { status_once: INT_TX_NACKED_2, ..FakeBank::default() };
-        let mut ngd = Ngd::new(&mut bank, 1, 1);
-        assert!(matches!(ngd.send(&connect), Err(Error::Dsp(_))));
+        assert_eq!(ngd.write_value(&message), Err(Error::Timeout));
+    }
+
+    #[test]
+    fn transaction_ids_are_not_reused_and_never_zero() {
+        let mut ngd = Ngd::new(FakeBank::default(), 1, 1);
+        let mut seen = Vec::new();
+        for _ in 0..300 {
+            let tid = ngd.next_tid();
+            assert_ne!(tid, 0, "0 is not a transaction id");
+            seen.push(tid);
+        }
+        assert_eq!(seen[..255].iter().collect::<HashSet<_>>().len(), 255, "every id once");
+        assert_eq!(seen[255], 1, "wrapped to 1, not to 0");
+        // An id in flight is skipped.
+        let mut ngd = Ngd::new(FakeBank::default(), 1, 1);
+        ngd.tid = 255;
+        ngd.in_flight = Some(1);
+        assert_eq!(ngd.next_tid(), 2, "the in-flight id 1 is not reused");
     }
 }

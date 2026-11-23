@@ -428,14 +428,15 @@ mod tests {
         frames: Vec<Vec<u8>>,
         current: Vec<u8>,
         pending: Option<u8>,
-        interrupt: Option<u32>,
+        /// The interrupt status, raised by a message and cleared by the transport.
+        status: u32,
         refuse: bool,
     }
     impl ngd::Bank for FakeBank {
         fn read32(&mut self, offset: u32) -> u32 {
             let base = ngd::base(1, 1);
             if offset == base + ngd::reg::INT_STAT {
-                return self.interrupt.take().unwrap_or(0);
+                return self.status;
             }
             if offset == base + ngd::reg::RX_MSG {
                 // The real answer: header 0xc5, GENERIC_ACK, the manager's address, the tid.
@@ -447,6 +448,10 @@ mod tests {
             0
         }
         fn write32(&mut self, offset: u32, value: u32) {
+            if offset == ngd::base(1, 1) + ngd::reg::INT_CLR {
+                self.status &= !value;
+                return;
+            }
             let base = ngd::base(1, 1) + ngd::reg::TX_MSG;
             if offset < base || offset >= base + 64 {
                 return;
@@ -462,10 +467,11 @@ mod tests {
                 if self.current[1] == slimbus::MC_CHANGE_VALUE {
                     // A value write completes on the message being sent, with no answer.
                     self.pending = None;
-                    self.interrupt = Some(ngd::INT_TX_MSG_SENT);
+                    self.status |= ngd::INT_TX_MSG_SENT;
                 } else {
                     self.pending = Some(frame_tid(&self.current));
-                    self.interrupt = Some(ngd::INT_RX_MSG_RCVD);
+                    // A manager message is sent and then answered.
+                    self.status |= ngd::INT_TX_MSG_SENT | ngd::INT_RX_MSG_RCVD;
                 }
                 self.current.clear();
             }
@@ -489,7 +495,16 @@ mod tests {
         stream: FakeStream,
         mixer: FakeMixer,
     ) -> HandsFree<Link, (), FakeStream, FakeMixer, FakeBank> {
-        let props = slimbus::ChannelProps::hands_free(16_000).expect("16 kHz");
+        open_route_at(w, stream, mixer, 16_000)
+    }
+
+    fn open_route_at(
+        w: Rc<Wire>,
+        stream: FakeStream,
+        mixer: FakeMixer,
+        rate: u32,
+    ) -> HandsFree<Link, (), FakeStream, FakeMixer, FakeBank> {
+        let props = slimbus::ChannelProps::hands_free(rate).expect("a hands-free rate");
         HandsFree::new(
             Port::new(endpoint(w), afe::SLIMBUS_7_TX).unwrap(),
             stream,
@@ -533,6 +548,26 @@ mod tests {
         assert_eq!(route.port_state(), afe::State::Stopped);
         assert_eq!(route.route(), Route::Idle);
         assert_eq!(route.plan(), None);
+    }
+
+    /// The route at 8 kHz: the narrowband back end, the same 16 kHz stream, and the schedule the
+    /// rate gives (root exponent 1, prescaler 0x91).
+    #[test]
+    fn the_route_runs_at_eight_kilohertz_too() {
+        let w = Rc::new(Wire::default());
+        let mut stream = FakeStream::new();
+        stream.periods.push_back(period(16_000));
+        let mut route = open_route_at(w.clone(), stream, FakeMixer::default(), 8_000);
+        port_answers(&w);
+        assert!(route.open_plan(route::plan(Codec::Cvsd)));
+        // The activation's frame carries the 8 kHz schedule.
+        let frames = route.channel.bank().frames.clone();
+        let activation = frames.iter().find(|f| f[1] == 0x21).expect("the define-and-activate");
+        assert_eq!((activation[5], activation[6]), ((1 << 4) | 1, 0x91), "root exponent 1, prescaler 0x91");
+        let mut out = [0i16; 320];
+        assert_eq!(route.read_samples(&mut out), 320);
+        answer(&w, 3, afe::DEVICE_STOP);
+        assert!(route.close_plan());
     }
 
     #[test]
