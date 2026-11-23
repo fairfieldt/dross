@@ -1763,7 +1763,7 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
 }
 
 /// An fd for a dross memory object (memory or device memory such as a BAR): mappable, like a memfd.
-pub fn memory_fd(p: &Process, m: Arc<Memory>, rights: u32) -> R {
+pub(crate) fn memory_file(m: Arc<Memory>, rights: u32) -> Arc<File> {
     let size = m.size();
     let flags = if rights & dross_abi::rights::WRITE == 0 {
         0
@@ -1774,12 +1774,17 @@ pub fn memory_fd(p: &Process, m: Arc<Memory>, rights: u32) -> R {
     };
     let f = File::with_memory_rights(Kind::Memfd(Mutex::new(Some(m))), flags, Some(rights));
     f.size.store(size, Ordering::Relaxed);
-    linux(p).files.insert(f, true)
+    f
 }
 
 /// An fd for a dross notification: readable while bits are pending; reading takes them (8 bytes: 1).
-pub fn notification_fd(p: &Process, n: Arc<Notification>) -> R {
-    linux(p).files.insert(File::new(Kind::Notify(n), 0), true)
+pub(crate) fn notification_file(n: Arc<Notification>) -> Arc<File> {
+    File::new(Kind::Notify(n), 0)
+}
+
+/// Commit the descriptor only if its number was delivered to its borrower.
+pub(crate) fn publish_import(p: &Process, file: Arc<File>, publish: impl FnOnce(i64) -> Result<(), Errno>) -> Result<(), Errno> {
+    linux(p).files.insert_group(&[file], true, |slots| publish(slots[0] as i64))
 }
 
 #[cfg(test)]

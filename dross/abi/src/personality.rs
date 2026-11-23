@@ -222,6 +222,17 @@ pub fn decode_unmount_reply(bytes: &[u8], attachments: usize) -> Result<(), Unmo
 /// Send SIGTERM to the attached process through its Unix instance's admin channel.
 pub const TERMINATE: u64 = u64::MAX - 9;
 
+/// An authenticated capability request. Args[0] is the supervisor's
+/// operation. Attachments are the reply, borrowed capability, caller process,
+/// caller thread and account. The reply is one little-endian i64 status/value.
+pub const BORROW: u64 = u64::MAX - 10;
+
+/// Unix's SUPERVISOR_BORROW operation for converting the attachment to an fd.
+pub const IMPORT_FD: u64 = 1;
+
+/// PERSONALITY_NEXT's authenticated capability-request bit.
+pub const NEXT_BORROWED: u64 = 1 << 62;
+
 /// PERSONALITY_NEXT's result: the message came from the kernel's forwarding path,
 /// so its pid, tid and context are the kernel's own. Nothing else can set this.
 pub const NEXT_FORWARDED: u64 = 1 << 63;

@@ -165,7 +165,12 @@ fn main(boot: Handle) -> i32 {
         let process = bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start unixd");
         terminal_observed::record("unixd", process);
         publish_acpi(&b, admin);
-        unix_admin::register_compatibility(system, client, admin).expect("register unixd");
+        // Keep the default for older graphs and standalone qualification modules.
+        if !all.iter().any(|words| words.as_slice() == ["unix-instance-only"])
+            || b.handle("module/selftest").is_some()
+        {
+            unix_admin::register_compatibility(system, client, admin).expect("register unixd");
+        }
         UNIX_ADMIN.store(admin.0, core::sync::atomic::Ordering::Release);
         unix_power::start(power_listener, system);
         b.handles.push(("personality".into(), client));
@@ -567,6 +572,7 @@ fn main(boot: Handle) -> i32 {
             // `include PATH`: more lines from a file on the root, run here. They can be `channel`, `start`, `native`,
             // `sleep` and `wait`, and what they start has no PCI, as pcid has its connections by then.
             "include" if words.len() == 2 => ok &= include(&mut b, &mut channels, words[1]),
+            "unix-instance-only" if words.len() == 1 => {},
             "channel" | "netservice" | "mount" | "physical" | "ioport" | "gsi" | "root" | "broker" | "files-directory"
             | "initctl" | "fs-shutdown" => {}
             "start" | "native" | "service" => li += 1,

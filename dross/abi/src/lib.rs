@@ -304,6 +304,9 @@ pub mod sys {
     /// (handle) from a Linux process: an fd for the object. A notification's polls readable while bits are pending;
     /// a memory object's can be mapped with `mmap` (a BAR handed to a client, for example).
     /// With the Unix feature, a read/write channel becomes a duplex byte-stream fd.
+    /// (operation, handle, 0, 0, 0, 0): borrow a Memory, Notification or
+    /// Channel to the calling process's enrolled supervisor, with held rights.
+    pub const SUPERVISOR_BORROW: u64 = 168;
     pub const HANDLE_FD: u64 = 32;
     /// Opt-in Unix IP service registration: (system resource, channel). Supervisor only.
     pub const UNIX_NET_REGISTER: u64 = 33;

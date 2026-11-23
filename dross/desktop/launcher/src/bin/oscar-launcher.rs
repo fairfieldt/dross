@@ -1193,14 +1193,20 @@ impl Desktop<'_> {
         if let Some(helper) = entry.helper {
             let shipped_helper = self.shipped(helper);
             let image = shipped_helper.or_else(|| self.module(helper));
-            if let Some(image) = image {
-                boot = boot.handle(
-                    "helper",
-                    sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?,
-                );
-            }
+            let grant = image.map(|image| sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER));
             if let Some(memory) = shipped_helper {
                 let _ = sys::close(memory);
+            }
+            if let Some(grant) = grant {
+                let grant = grant?;
+                // SAFETY: each dup gives this launch one owned slot until the bootstrap moves it.
+                owners.push(unsafe { OwnedHandle::from_raw(grant) });
+                boot = boot.handle("helper", grant);
+                if let Some(endpoint) = self.b.handle("unix-launch") {
+                    let grant = sys::dup(endpoint, rights::READ | rights::WRITE | rights::TRANSFER)?;
+                    owners.push(unsafe { OwnedHandle::from_raw(grant) });
+                    boot = boot.handle("unix-launch", grant);
+                }
             }
         }
         let program = entry.program.as_str();
@@ -1536,7 +1542,7 @@ impl Desktop<'_> {
         }
         let environment: Vec<_> = core::iter::once("HOME=/root")
             .chain(loader.iter().map(String::as_str)).collect();
-        let process = match sys::spawn_linux(image, argv, &environment, Some(boot)) {
+        let process = match sys::spawn_linux_on(self.b.handle("unix-launch"), image, argv, &environment, Some(boot)) {
             Ok(p) => p,
             Err(e) => {
                 let _ = sys::close(boot);

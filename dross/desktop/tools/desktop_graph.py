@@ -502,7 +502,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
     state = next((group['tailscale-state'] for group in reversed(selected) if 'tailscale-state' in group), TAILSCALE_STATE)
     tailscale = tailscale and (bool(writable) or state != TAILSCALE_STATE)
     key_kind, key_path = ssh_hostkey(name)
-    conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel init-programs', 'channel fsready', 'channel netready',
+    conf = ['unix-instance-only', 'channel launch', 'channel fsadmin', 'channel services', 'channel init-programs', 'channel fsready', 'channel netready',
             'channel netadmin', *(['channel tray', 'channel trayview'] if tray else []), 'channel settings', 'channel settingsadmin',
             'channel settingsview', 'channel resourcesadmin', *lines(selected, 'channels', values),
             'mount root /disk', 'netservice netservice',
@@ -567,7 +567,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
         # other end of `settings`; a shipped build replaces it on the running machine.
         joined(f'service oscar-settingsd %shipped=/oscar/bin/{version}/oscar-settingsd', image_time,
                '@settings=window @settingsadmin=admin @settingsview=services', words(selected, 'settingsd', values)),
-        joined('native oscar-session @module/oscar-windowd=module/oscar-windowd @seat=input @launch=launcher',
+        joined('native oscar-session @module/oscar-windowd=module/oscar-windowd @personality=unix-launch @seat=input @launch=launcher',
                '@tray=tray' if tray else '', '@settings=settings %app=none',
                # The firmware's framebuffer; a platform without one (`display = "scanout"`) gives the session a
                # display driver's scanout channel in its `session` words instead.
@@ -578,7 +578,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, resources=RESOURCES_GRANT,
         overriding(joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,
                # A shell's `open NAME`, and a Linux program that opens /dev/microphone, ask the session here; init
                # gives unixd the other end.
-               '@launch=windowd @services=services @unix-grants=shell-grants', apps, fonts,
+               '@launch=windowd @services=services @unix-grants=shell-grants @personality=unix-launch', apps, fonts,
                shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
                # No proxy: apps name hosts, tailnet ones among them, through netd's resolver, and reach them over tailscale0.
                f'%start={start}' if start else '', f'%source-path=/disk{files}', f'%image-commit={source_sha[:12]}',

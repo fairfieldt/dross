@@ -237,7 +237,7 @@ impl PciDevice for DrossDevice {
         };
         let bar = self.bar(n)?;
         let (_, _, mem) = self.mapped_bar(n)?;
-        let fd = sys::handle_fd(mem).map_err(os("fd for a BAR"))?;
+        let fd = sys::import_unix_fd(mem).map_err(os("fd for a BAR"))?;
         // SAFETY: a fresh descriptor from the kernel.
         Ok((unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }, bar.phys & 0xfff, bar.size))
     }
@@ -282,7 +282,7 @@ impl IrqWait for Notification {
         if fd >= 0 {
             return Some(fd);
         }
-        let fd = sys::handle_fd(self.n).ok()?;
+        let fd = sys::import_unix_fd(self.n).ok()?;
         self.fd.store(fd, Ordering::Relaxed);
         Some(fd)
     }

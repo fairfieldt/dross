@@ -1,7 +1,7 @@
 //! Syscall transport. Unix policy belongs to the server; native calls bypass it.
 use crate::{
     interrupts::Frame,
-    ipc::{ChannelEnd, Message, ReadError},
+    ipc::{ChannelEnd, Message, MessageOrigin, ReadError},
     object::{Entry, Object},
     process::{Process, SupervisorKind},
     sched::{self, WaitError},
@@ -453,35 +453,72 @@ pub fn adapter(
     number: u64,
     args: [u64; 6],
     body: &[u8],
-    mut handles: Vec<Entry>,
+    handles: Vec<Entry>,
 ) -> Result<Message, dross_abi::Error> {
-    use dross_abi::Error;
-    let (mine, theirs) = ChannelEnd::try_pair()?;
-    let caller = sched::current_process();
     let (pid, tid) = if number == wire::HANDLE_FD {
-        (caller.pid() as u64, sched::current().tid as u64)
+        (sched::current_process().pid() as u64, sched::current().tid as u64)
     } else {
         (0, 0)
     };
+    let request = wire::Request { number, pid, tid, args };
+    adapter_request(endpoint, request, body, handles, MessageOrigin::Ordinary)
+}
+
+pub fn borrow(
+    caller: &Arc<Process>,
+    operation: u64,
+    entry: Entry,
+) -> Result<u64, dross_abi::Error> {
+    use dross_abi::Error;
+    let endpoint = caller.supervisor_endpoint().ok_or(Error::WrongType)?;
+    // These objects can be lent to the enrolled supervisor even when the
+    // caller's handle lacks TRANSFER. The source slot and its rights stay intact.
+    if !matches!(entry.object, Object::Memory(_) | Object::Notification(_) | Object::Channel(_)) {
+        return Err(Error::WrongType);
+    }
+    let thread = sched::current();
     let request = wire::Request {
-        number,
-        pid,
-        tid,
-        args,
+        number: wire::BORROW,
+        pid: caller.pid() as u64,
+        tid: thread.tid as u64,
+        args: [operation, 0, 0, 0, 0, 0],
     };
+    let handles = alloc::vec![
+        entry,
+        Entry::new(Object::Process(caller.clone())),
+        Entry::new(Object::Thread(thread)),
+        Entry::with_rights(Object::Account(caller.account.clone()), rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE),
+    ];
+    let reply = adapter_request(&endpoint, request, &[], handles, MessageOrigin::Borrowed)?;
+    if reply.bytes.len() != 8 || !reply.handles.is_empty() {
+        return Err(Error::InvalidArgs);
+    }
+    let status = adapter_status(&reply)?;
+    u64::try_from(status).map_err(|_| Error::from_status(status).unwrap_or(Error::InvalidArgs))
+}
+
+fn adapter_request(
+    endpoint: &ChannelEnd,
+    request: wire::Request,
+    body: &[u8],
+    mut handles: Vec<Entry>,
+    origin: MessageOrigin,
+) -> Result<Message, dross_abi::Error> {
+    use dross_abi::Error;
+    let (mine, theirs) = ChannelEnd::try_pair()?;
     let mut bytes = request.encode().to_vec();
     bytes.extend_from_slice(body);
     if bytes.len() > dross_abi::MSG_BYTES {
         return Err(Error::InvalidArgs);
     }
     handles.insert(0, Entry::new(Object::Channel(theirs)));
-    endpoint
-        .write(Message::new(bytes, handles))
-        .map_err(|(e, _)| e)?;
+    let mut message = Message::new(bytes, handles);
+    message.origin = origin;
+    endpoint.write(message).map_err(|(e, _)| e)?;
     let deadline = crate::time::ticks_at_ns(crate::time::now_ns().saturating_add(30_000_000_000));
     // The status, and for IMAGE the file's length after it.
-    let deadline = if number == wire::UNMOUNT {
-        crate::time::ticks_at_ns(args[1].saturating_add(wire::UNMOUNT_REPLY_GRACE_NS))
+    let deadline = if request.number == wire::UNMOUNT {
+        crate::time::ticks_at_ns(request.args[1].saturating_add(wire::UNMOUNT_REPLY_GRACE_NS))
     } else {
         deadline
     };

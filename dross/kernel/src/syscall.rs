@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use dross_abi::{Error, MSG_BYTES, MSG_HANDLES, dma, rights, sys, vm};
 
 use crate::iommu::Domain;
-use crate::ipc::{ChannelEnd, Message, Notification, ReadError};
+use crate::ipc::{ChannelEnd, MessageOrigin, Message, Notification, ReadError};
 use crate::irq::Interrupt;
 use crate::memory::Memory;
 use crate::object::{Entry, Object, get_obj};
@@ -514,15 +514,19 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
         service.unread(m, true);
         return Err(error);
     }
-    if m.forwarded {
+    if m.origin == MessageOrigin::Forwarded {
         if let Some(Object::Channel(reply)) = m.handles.first().map(|e| &e.object) {
             reply.accept();
         }
     }
-    let forwarded = if m.forwarded { wire::NEXT_FORWARDED } else { 0 };
+    let origin = match m.origin {
+        MessageOrigin::Ordinary => 0,
+        MessageOrigin::Forwarded => wire::NEXT_FORWARDED,
+        MessageOrigin::Borrowed => wire::NEXT_BORROWED,
+    };
     let mut incoming = incoming;
     incoming.publish(m.handles)?;
-    Ok(nb as u64 | (nh as u64) << 32 | forwarded)
+    Ok(nb as u64 | (nh as u64) << 32 | origin)
 }
 
 /// Close completion waits for a fixed actuator's low/closed transition. The
@@ -2323,6 +2327,14 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 drop(left);
             }
             incoming.one(child?)
+        }
+        sys::SUPERVISOR_BORROW => {
+            if a[2..] != [0; 4] {
+                return Err(Error::InvalidArgs);
+            }
+            let handle = u32::try_from(a[1]).map_err(|_| Error::BadHandle)?;
+            let entry = p.handles.lock().get(handle)?.clone();
+            crate::supervisor::borrow(&p, a[0], entry)
         }
         sys::HANDLE_FD => Err(Error::WrongType),
         sys::SYSTEM_SUSPEND => {

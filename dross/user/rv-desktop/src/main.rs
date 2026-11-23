@@ -552,7 +552,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         let admin = services.as_mut().and_then(|services| services.files.take());
         files = start_files(resources.platform, display.pci.clone(), admin);
     }
-    let launcher = launcher.map(|(_, windowd, image)| start_launcher(resources.platform, image, windowd, display.driver.as_ref().map(|d| d.gpu), network.as_mut()));
+    let launcher = launcher.map(|(_, windowd, image)| start_launcher(resources.platform, image, windowd, display.driver.as_ref().map(|d| d.gpu), network.as_mut(), unix.as_ref()));
     let launched = launcher.is_some();
     let mut seat_lines = resources.platform.handle("module/seat-test").map(|_| SeatLines(String::new()));
     // Runs on the board too, where it ends the boot in place of the serial loop.
@@ -1169,7 +1169,7 @@ impl LauncherProcess {
     }
 }
 /// `gpu`: a connection to gpud, when it runs, from which the launcher gets its own.
-fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu: Option<Handle>, network: Option<&mut Network>) -> LauncherProcess {
+fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu: Option<Handle>, network: Option<&mut Network>, unix: Option<&Unix>) -> LauncherProcess {
     // Chat's server is indite's, as in desktop-indite.conf. If it's down, chat says so instead of waiting for it.
     let (control, child_control) = sys::channel_create().unwrap();
     let mut seed = Builder::default()
@@ -1181,6 +1181,10 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
         .value("epoch", b.value("boot-epoch").unwrap_or("0"))
         // As init gives every program: the launcher passes it to what it starts (the browser needs it).
         .value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
+    if let Some(unix) = unix {
+        let rights = rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE;
+        seed = seed.handle("unix-launch", sys::dup(unix.personality, rights).expect("Unix launch grant"));
+    }
     if b.handle("module/six-tools").is_some() { seed = seed.value("source-path", "/disk/home"); }
     if let Some(network) = network {
         if let Some(services) = network.services.take() {
@@ -1281,8 +1285,10 @@ fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>, m
         seed = seed.handle("rootfs", sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).unwrap());
     }
     let process = bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start Unix server");
-    // Hosted apps launched by the older desktop launcher still use the default.
-    unix_admin::register_compatibility(system, personality, admin).expect("register Unix server");
+    // Archived desktop bundles may contain a launcher predating the explicit grant.
+    if b.handle("module/oscar-launcher").is_some() {
+        unix_admin::register_compatibility(system, personality, admin).expect("register Unix server");
+    }
     let mut unix = Unix { process, personality, admin, mount_at: None };
     if let Some(files) = files {
         if let Err(error) = unix_admin::mount(admin, files.control, mount_at) {

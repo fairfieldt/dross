@@ -76,6 +76,13 @@ impl Notification {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MessageOrigin {
+    Ordinary,
+    Forwarded,
+    Borrowed,
+}
+
 pub struct Message {
     pub bytes: Vec<u8>,
     pub handles: Vec<Entry>,
@@ -83,7 +90,7 @@ pub struct Message {
     byte_offset: usize,
     _charge: Option<crate::account::Charge>,
     /// Written by the forwarding path; user messages can't set this.
-    pub forwarded: bool,
+    pub origin: MessageOrigin,
 }
 impl Message {
     pub fn new(bytes: Vec<u8>, handles: Vec<Entry>) -> Self {
@@ -92,7 +99,7 @@ impl Message {
             handles,
             byte_offset: 0,
             _charge: None,
-            forwarded: false,
+            origin: MessageOrigin::Ordinary,
         }
     }
 
@@ -114,7 +121,7 @@ impl Message {
         account: Arc<crate::account::Account>,
     ) -> Result<Self, Error> {
         let mut message = Self::funded(bytes, alloc::vec![Entry::new(Object::Channel(reply))], account)?;
-        message.forwarded = true;
+        message.origin = MessageOrigin::Forwarded;
         Ok(message)
     }
 
@@ -304,7 +311,7 @@ impl ChannelEnd {
         if let Err(error) = m.fund(crate::account::current()) {
             return Err((error, m));
         }
-        let moved = !m.forwarded && m.handles.iter().any(traced);
+        let moved = m.origin != MessageOrigin::Forwarded && m.handles.iter().any(traced);
         let graph = self.pair.caller.is_none().then(|| GRAPH.lock());
         let mut m = Some(m);
         let bound = self.pair.sides[self.peer()].update_one(|s| {

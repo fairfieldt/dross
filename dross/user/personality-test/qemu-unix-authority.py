@@ -27,15 +27,18 @@ CASES = {
     ),
     'instances': (
         'native-check unix-authority-test 0 %mode=instances @module/authority-unixd=server '
-        '@module/unix-authority-probe=probe @resource/system=system\nreboot\n',
+        '@module/unix-authority-probe=probe @module/unix-authority-test=actor @resource/system=system\nreboot\n',
         ['unix authority: independent mounts, networks and denied reset',
-         'unix authority: peer death contained and launch survives admin close', 'all checks passed'],
+         'unix authority: peer death contained and launch survives admin close',
+         'unix authority: borrowed rights, provenance and stale peer checked', 'all checks passed'],
     ),
     'mixed': (
-        'mount test-mount /authority-a\nnetservice test-net\n'
-        'native unix-authority-test %mode=providers @test-mount=files @test-net=net\n'
-        'check /probe 0 m\nreboot\n',
-        ['/probe m exited with Ok(0)', 'all checks passed', '/authority-a unmounted'],
+        'unix-instance-only\nmount test-mount /authority-a\nnetservice test-net\n'
+        'native unix-authority-test %mode=providers @test-mount=files @test-net=net '
+        '@module/unix-authority-probe=probe\n'
+        'check /probe 0 m\ncheck /probe 0 import\nreboot\n',
+        ['unix authority: mixed graph without a default instance', '/probe m exited with Ok(0)',
+         'all checks passed', '/authority-a unmounted', '/probe import exited with Ok(0)'],
     ),
     'root': (
         'channel test-ready\nnetservice test-net\n'
