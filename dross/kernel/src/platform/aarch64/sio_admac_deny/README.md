@@ -34,6 +34,13 @@ The exact legacy067c topology is checked through the adopted RO inventory plus
 strict global phandle/optional-alias validation; this does not admit a newer
 PMGR dependency graph or give any PMGR write right.
 
+A direct J413 boot also returned SID2 TCR 0x006. In the pinned T8110
+register map, this and 0x106 select DART/DAPF bypass with REMAP_EN clear.
+Only bit 8 of the inactive remap selector differs. Admission accepts those two
+exact starting values, verifies an unchanged second scan, and requires TCR zero
+after the write. The original raw selector remains in the receipt.
+See `results/kernel-boundary-hardware-20261123/hallow/sid2-deny-direct-wifi2/`.
+
 ## Fixed action and guards
 
 CLAIM checks CPU0, exact READ/WRITE resource scope and retained Process/resource/

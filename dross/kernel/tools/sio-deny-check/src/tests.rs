@@ -161,6 +161,26 @@ fn finish(c: &Controller<Bus>, p: &Arc<Process>, h: u32, e: u64) {
     panic!("did not complete")
 }
 #[test]
+fn hallow_inherited_sid2_bypass_selectors_deny_and_read_back_identically() {
+    for before in [0x006, 0x106] {
+        let (controller, process, handle, bus) = setup();
+        bus.state.lock().raw[24] = before;
+        let epoch = controller.request(&process, handle, abi::CLAIM, 0).unwrap();
+        finish(controller, &process, handle, epoch);
+        let result = controller.query(&process, handle, epoch).unwrap();
+        assert_eq!(result.phase, Phase::DenyRetained as u64);
+        assert_eq!(result.before[24], before);
+        assert_eq!(result.observed[24], 0);
+    }
+    for invalid in [0, 0x86, 0x186, 0x206, 0x107, 0x104, 0x04] {
+        let mut before = original();
+        before[24] = invalid;
+        assert!(crate::sio::core::fixture_validate(&before, false).is_err());
+        assert!(apple_pmgr::deny_admission::first(&before, false).is_some());
+    }
+}
+
+#[test]
 fn actual_controller_claim_advance_query_and_resource_bounds() {
     let (c, p, h, b) = setup();
     let e = c.request(&p, h, abi::CLAIM, 0).unwrap();
