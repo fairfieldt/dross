@@ -33,6 +33,12 @@ unsafe fn table(phys: u64) -> Option<Sdt<'static>> {
 }
 
 impl Acpi {
+    pub fn boot_tables(&self) -> impl Iterator<Item = Sdt<'static>> {
+        [Some(self.madt), self.hpet, self.mcfg, self.dmar, self.ivrs, self.fadt, self.dsdt, self.vfct]
+            .into_iter()
+            .flatten()
+    }
+
     pub fn find(info: &BootInfo) -> Acpi {
         assert!(info.rsdp != 0, "the firmware gave no ACPI 2.0 RSDP");
         // SAFETY: the RSDP is firmware memory in the direct map.

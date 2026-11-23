@@ -418,22 +418,12 @@ pub struct Control {
     legacy_system: Option<Arc<crate::resource::Resource>>,
 }
 static SERVICE: spin::Mutex<Option<Registration>> = spin::Mutex::new(None);
-static TABLES: spin::Mutex<Vec<(alloc::string::String, Arc<crate::memory::Memory>, u64)>> =
-    spin::Mutex::new(Vec::new());
-pub fn remember_table(signature: &str, bytes: &[u8]) {
-    if let Ok(memory) = crate::memory::Memory::anonymous(
-        (bytes.len() as u64).next_multiple_of(4096).max(4096),
-        false,
-        false,
-    ) {
-        if memory.write(0, bytes).is_ok() {
-            TABLES.lock().push((
-                alloc::format!("/sys/firmware/acpi/tables/{signature}"),
-                Arc::new(memory),
-                bytes.len() as u64,
-            ));
-        }
-    }
+type LegacyTable = ([u8; 4], &'static [u8]);
+static LEGACY_TABLES: spin::Mutex<Vec<LegacyTable>> = spin::Mutex::new(Vec::new());
+
+#[cfg(target_arch = "x86_64")]
+pub fn remember_legacy_table(signature: [u8; 4], bytes: &'static [u8]) {
+    LEGACY_TABLES.lock().push((signature, bytes));
 }
 pub fn service() -> Option<Arc<ChannelEnd>> {
     SERVICE.lock().as_ref().filter(|s| s.ready).map(|s| s.launch.clone())
@@ -565,7 +555,7 @@ pub fn register(
         // usable default or holding a lock over IPC.
         *service = Some(Registration { launch, control: control.clone(), ready: false });
     }
-    let result = publish_tables(&control);
+    let result = if control.legacy_system.is_some() { publish_legacy_tables(&control) } else { Ok(()) };
     let mut service = SERVICE.lock();
     let registered = service.as_mut().unwrap();
     let result = result.and_then(|()| {
@@ -583,15 +573,20 @@ pub fn register(
     result
 }
 
-fn publish_tables(control: &Control) -> Result<(), dross_abi::Error> {
-    let tables = TABLES.lock().clone();
-    for (path, memory, length) in tables {
+fn publish_legacy_tables(control: &Control) -> Result<(), dross_abi::Error> {
+    let tables = LEGACY_TABLES.lock().clone();
+    for (signature, bytes) in tables {
+        let signature = core::str::from_utf8(&signature).unwrap_or("?");
+        let path = alloc::format!("/sys/firmware/acpi/tables/{signature}");
+        let length = bytes.len() as u64;
+        let memory = crate::memory::Memory::anonymous(length.next_multiple_of(4096).max(4096), false, false)?;
+        memory.write(0, bytes)?;
         let reply = control.call(
             wire::PUBLISH,
             [path.len() as u64, length, 0, 0, 0, 0],
             path.as_bytes(),
             alloc::vec![Entry::with_rights(
-                Object::Memory(memory),
+                Object::Memory(Arc::new(memory)),
                 rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
             )],
         )?;
