@@ -48,6 +48,7 @@ fn main(boot: Handle) -> i32 {
             .unwrap();
             assert_eq!(sys::process_wait(process, sys::after_ms(10_000)), Ok(0));
             sys::close(process).unwrap();
+            first_import_probes(endpoint, image);
             println!("unix authority: native client launched through delegated endpoint");
         }
         Some("native-only") => {
@@ -211,6 +212,28 @@ fn instances(b: &Bootstrap) {
     assert_eq!(sys::process_wait(b.process, sys::after_ms(5_000)), Ok(0));
     sys::close(b.process).unwrap();
     println!("unix authority: peer death contained and launch survives admin close");
+}
+
+fn first_import_probes(endpoint: Handle, image: Handle) {
+    let memory = sys::mem_create(4096, 0).unwrap();
+    let mut children = alloc::vec::Vec::new();
+    for _ in 0..12 {
+        let grant = sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER).unwrap();
+        let process = sys::spawn_linux_on(
+            Some(endpoint),
+            image,
+            &["authority-probe", "first-import"],
+            &[],
+            Some(grant),
+        )
+        .unwrap();
+        children.push(process);
+    }
+    for process in children {
+        assert_eq!(sys::process_wait(process, sys::after_ms(5_000)), Ok(0));
+        sys::close(process).unwrap();
+    }
+    sys::close(memory).unwrap();
 }
 
 fn launch_ownership_and_account(endpoint: Handle, image: Handle, system: Handle) {

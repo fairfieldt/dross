@@ -419,6 +419,13 @@ impl Pool {
                 // enrollment. A borrow cannot enroll an unfamiliar process.
                 sched::known(request.tid as u32)
                     .filter(|thread| thread.process.as_ref().is_some_and(|p| u64::from(p.pid()) == request.pid))
+                    .or_else(|| {
+                        // spawn_with_actions holds the thread list across the
+                        // kernel start and insertion into that list. The new
+                        // thread can reach us before the ready index is filled.
+                        crate::process::find(request.pid as u32)?
+                            .thread_with_tid(request.tid as u32)
+                    })
                     .ok_or(Error::NotFound)?
             } else {
                 let process = self.adopt_identities(

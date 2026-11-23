@@ -93,6 +93,13 @@ static int contains(const char *bytes, long length, const char *text) {
 void entry(U *stack) {
     CHECK(stack[0] == 2);
     char **argv = (char **)(stack + 1);
+    if (argv[1][0] == 'f') {
+        U fd;
+        CHECK(native(SUPERVISOR_BORROW, IMPORT_FD, 1, &fd) == 0);
+        CHECK((call(FCNTL, fd, 3, 0, 0, 0, 0) & 3) == 0);
+        CHECK(call(CLOSE, fd, 0, 0, 0, 0, 0) == 0);
+        quit(0);
+    }
     if (argv[1][0] == 'h') {
         char message;
         // Handle 1 is the bootstrap this launch installed.
