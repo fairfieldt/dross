@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 """Build the polled keys and slider boot image (unattended or attended) and record every linked source; no phone commands.
 
-The image arms the finite probe watchdog, publishes the PON and GPIO5/6 PMIC read grants and four TLMM pin pages
-as read-only mappings, and runs phone-buttonscheck once (modes irq-* also arm the key interrupts; inventory runs
-phone-pmiccheck, the read-only PMIC and pin inventory; vibra runs phone-indicatorcheck with the motor control profile). unattended: one 3 s wait with no press. keys: a person presses
-volume down, volume up and power (each under 2 s, up to 15 s per prompt). slider: the person moves the slider top,
-middle, bottom (15 s per prompt). Waits step the kernel's KeyWait guard, which may pet the watchdog for 60 s from
-arming. The console is held, then the phone reboots to Android. No PMIC or pin write exists. Inputs are the board
-DTBs read from results/; outputs go to --out under target/. The record is the linked-source proof: it passes only
-if every file the build read was known before the build and unchanged after it.
+The finite watchdog and original deadlines bound the checks. spmid owns the PMIC arbiter; each checker gets its
+private endpoint and keeps its existing TLMM pages and KeyWait authority where applicable. The linked-source
+record passes only if every file the build read was known before the build and unchanged after it.
 """
 import argparse
 import hashlib
@@ -17,12 +12,18 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import enchilada_dtb
+import fdt
+import spmi
+
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--stock', type=Path, required=True, help='stock appended DTB')
-p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada DTB')
+p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada or fajita DTB')
 p.add_argument('--out', type=Path, required=True)
 p.add_argument('--record', type=Path, required=True)
 SPEC = json.loads((Path(__file__).resolve().parent / 'grants.json').read_text())
@@ -104,10 +105,13 @@ grants = SPEC['grants'][a.mode]
 args = [f'%mode={a.mode}'] + [f'%{k}={v}' for k, v in SPEC.get('values', {}).get(a.mode, {}).items()] + [f'@{g}={g}' for g in grants]
 # The checker always exits 0 after its verdict line. init holds the console, then reboots to Android; the
 # probe watchdog (bark 15 s, bite 18 s) resets the phone if anything stalls before that.
-CONFIG = (f'check-timeout {SPEC["timeout_ms"].get(a.mode, 12000)}\nnative-check phone-{PROGRAM} 0 ' + ' '.join(args) + f'\nsleep {a.hold_ms}\nreboot\n')
+clients = [g for g in grants if g.startswith('spmi-')]
+owner_config = ''.join(f'channel {name}\n' for name in clients) + spmi.owner_line(*clients) + '\n'
+CONFIG = owner_config + (f'check-timeout {SPEC["timeout_ms"].get(a.mode, 12000)}\nnative-check phone-{PROGRAM} 0 ' + ' '.join(args) + f'\nsleep {a.hold_ms}\nreboot\n')
 if a.config_only:
     print(CONFIG, end='')
     raise SystemExit(0)
+board = enchilada_dtb.board(fdt.parse(inputs['mainline'].read_bytes()))
 out.mkdir(parents=True)
 (out / 'input.conf').write_text(CONFIG)
 shutil.copyfile(inputs['stock'], out / 'stock-input.dtb')
@@ -119,18 +123,24 @@ with (out / 'build.log').open('w') as log:
     def run(cmd, cwd, **extra):
         commands.append({'cwd': str(cwd.relative_to(root)), 'command': cmd})
         subprocess.run(cmd, cwd=cwd, env=dict(env, **extra), stdout=log, stderr=subprocess.STDOUT, check=True)
+    run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', 'user/qcom-pmic/Cargo.toml',
+         '--features', 'native', '--bin', 'spmid', '--target', 'aarch64-unknown-none',
+         '--target-dir', str(out / 'cargo-spmid')], root / 'dross')
+    run(['python3', 'rv64/module.py', str(out / 'cargo-spmid/aarch64-unknown-none/release/spmid'),
+         str(out / 'spmid.elf')], root / 'dross')
     run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', f'phone/{PROGRAM}/Cargo.toml',
          '--target', 'aarch64-unknown-none', '--target-dir', str(out / 'cargo-checker')], root / 'dross')
     run(['python3', 'rv64/module.py', str(out / f'cargo-checker/aarch64-unknown-none/release/phone-{PROGRAM}'),
          str(out / f'phone-{PROGRAM}.elf')], root / 'dross')
     run(['python3', 'phone/build_enchilada.py', '--stock-dtb', str(out / 'stock-input.dtb'),
          '--mainline-dtb', str(out / 'mainline-input.dtb'), '--out', str(out), '--config', str(out / 'input.conf'),
-         '--module', f'phone-{PROGRAM}=' + str(out / f'phone-{PROGRAM}.elf'), '--probe-watchdog'],
+         '--module', f'phone-{PROGRAM}=' + str(out / f'phone-{PROGRAM}.elf'),
+         '--module', f'spmid={out / "spmid.elf"}', '--probe-watchdog'],
         root / 'dross', CARGO_TARGET_DIR=str(out / 'cargo'))
 shutil.copyfile(out / 'cargo/aarch64-unknown-none-softfloat/release/dross', out / 'kernel.elf')
 graphs, unknown, changed = {}, [], []
 for label, base in [('kernel', out / 'cargo/aarch64-unknown-none-softfloat'), ('init', out / 'cargo/aarch64-unknown-none'),
-                    ('build', out / 'cargo/release'), ('checker', out / 'cargo-checker/aarch64-unknown-none')]:
+                    ('build', out / 'cargo/release'), ('spmid', out / 'cargo-spmid/aarch64-unknown-none'), ('checker', out / 'cargo-checker/aarch64-unknown-none')]:
     rows = []
     for f in sorted(deps(base)):
         if not source(f):
@@ -148,8 +158,8 @@ for f in metadata:
 for k, f in inputs.items():
     if describe(f) != input_before[k]:
         changed.append(describe(f))
-names = ['kernel.elf', 'dross.Image', 'init.elf', 'dross-enchilada.dtb', f'phone-{PROGRAM}.elf', 'input.conf',
-         'init.conf', 'native.bundle', 'dross-enchilada.img', 'build.log']
+names = ['kernel.elf', 'dross.Image', 'init.elf', 'spmid.elf', f'dross-{board}.dtb', f'phone-{PROGRAM}.elf', 'input.conf',
+         'init.conf', 'native.bundle', f'dross-{board}.img', 'build.log']
 artifacts = {n: describe(out / n) for n in names}
 git = lambda *c: subprocess.check_output(['git', *c], cwd=root, text=True).strip()
 x = {
@@ -160,15 +170,13 @@ x = {
     'graphs': graphs, 'metadata': [before[f] for f in sorted(metadata)], 'inputs': input_before,
     'artifacts': artifacts, 'unknown_source_inputs': unknown, 'changed_source_inputs': changed,
     'config': (out / 'input.conf').read_text(),
-    'mode': a.mode, 'program': PROGRAM,
-    'scope': 'Polled power key (PON 0x0810), PM8998 GPIO5/6 level reads and four TLMM pin pages read-only; KeyWait '
-             'guard steps; PON reset configuration read before and after. No PMIC write channel mapped, no TLMM '
-             'write, no interrupt. Reboots to Android.',
+    'board': board, 'mode': a.mode, 'program': PROGRAM,
+    'scope': f'{a.mode} via spmid and the original finite watchdog. Ends with normal reboot.',
 }
 record.parent.mkdir(parents=True, exist_ok=True)
 record.write_text(json.dumps(x, indent=1) + '\n')
 print(json.dumps({'record': str(record), 'pass': x['pass_all_linked_inputs_unchanged'],
                   'graphs': {k: len(v) for k, v in graphs.items()}, 'unknown': len(unknown), 'changed': len(changed),
-                  'image': artifacts['dross-enchilada.img']}, indent=1))
+                  'image': artifacts[f'dross-{board}.img']}, indent=1))
 if unknown or changed:
     raise SystemExit('Linked source proof refused; do not boot this image')

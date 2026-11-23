@@ -480,11 +480,6 @@ fn only_the_key_profile_reaches_the_key_interrupt_channels() {
 }
 
 #[test]
-fn profiles_by_grant_number() {
-    assert_eq!(profile(1), Some(Profile::Irq));
-    assert_eq!(profile(2), Some(Profile::Vibra));
-    for n in [0u64, 3, 255] {
-        assert_eq!(profile(n), None);
-    }
+fn only_keys_have_interrupt_channels() {
     assert!(irq_ppids(Profile::Vibra).is_empty() && irq_ppids(Profile::Reboot).is_empty());
 }

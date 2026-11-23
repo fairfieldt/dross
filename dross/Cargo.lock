@@ -802,6 +802,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "pmi8998-battery",
+ "qcom-pmic",
 ]
 
 [[package]]
@@ -898,6 +899,14 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+]
+
+[[package]]
+name = "qcom-pmic"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "qcom-spmi",
 ]
 
 [[package]]

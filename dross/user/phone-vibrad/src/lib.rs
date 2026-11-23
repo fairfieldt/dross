@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! `vibration/control`: what a client asks the phone's vibration service for, and the service's rules, free of
-//! hardware so they are host-tested. The service (`src/main.rs`) holds the vibration grant (`PmicControl` profile 2)
+//! hardware so they are host-tested. The service (`src/main.rs`) holds the vibration endpoint
 //! and runs `qcom_spmi::controls::vibra_pulse` for each admitted request.
 //!
 //! Wire, 8 bytes each way, little endian. Request: `VIB1`, milliseconds (u16, 1..=200), strength (1..=20, of the

@@ -149,13 +149,10 @@ pub mod sys {
     /// NotSupported without a session, and in normal images, which have none. No operand: nothing a caller says can
     /// count as progress.
     pub const USB_SESSION_STEP: u64 = 147;
-    /// (exact PmicRead resource READ, operation, a, b, 0, 0) -> value; operations in `pmic`.
-    /// Read-only SPMI PMIC access through the kernel-held arbiter, only inside the resource's flat
-    /// address range and the kernel's fixed read table.
-    pub const PMIC: u64 = 145;
-    /// (exact PmicControl resource WRITE, operation, a, b, 0, 0) -> value; operations in `pmic::control`.
-    /// Named PMIC and pin control (key interrupts, vibration); no register address or value operand.
-    pub const PMIC_CONTROL: u64 = 146;
+    // 145 and 146 (PMIC, PMIC_CONTROL) are retired.
+    /// (QcomKeyWait resource WRITE, all other operands zero) -> 0.
+    /// One bounded KeyWait watchdog step in the finite Qualcomm qualification image.
+    pub const QCOM_KEY_WAIT: u64 = 167;
     /// (SecureFirmware resource or session, operation, a, b, c, d) -> value; operations in `secure_firmware`.
     /// A remote processor's TrustZone assignments, clocks and reset, for the service that boots and serves it.
     pub const SECURE_FIRMWARE: u64 = 162;
