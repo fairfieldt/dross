@@ -51,7 +51,7 @@ pub const USR_CHAN_CTRL: u8 = 0x23;
 /// `SLIM_USR_MC_RECONFIG_NOW` (`reference/slim-msm.h:34`): each of the two above is followed by it.
 pub const USR_RECONFIG_NOW: u8 = 0x24;
 /// `MSM_SAT_SUCCSS` (`reference/slim-msm-ngd.c`): the success bit in an acknowledgement's byte 4.
-pub const ACK_SUCCESS: u8 = 0x1;
+pub const ACK_SUCCESS: u8 = 0x20; // R11 slim-msm.h MSM_SAT_SUCCSS; results/wake-word-2235/channel-120
 /// `SLIM_USR_MC_CONNECT_SRC` (`reference/slim-msm.h:36`).
 pub const USR_CONNECT_SRC: u8 = 0x2c;
 /// `SLIM_USR_MC_DISCONNECT_PORT` (`reference/slim-msm.h:38`).
@@ -297,7 +297,7 @@ impl Ack {
         }
         let length = (frame[0] & 0x1f) as usize;
         let class = frame[0] >> 5;
-        if length != 5 || class != MT_SRC_REFERRED_USER || frame[1] != USR_GENERIC_ACK {
+        if length != 5 || class != MT_SRC_REFERRED_USER || frame[1] != USR_GENERIC_ACK || frame[2] != LA_MANAGER {
             return None;
         }
         Some(Self { la: frame[2], tid: frame[3], status: frame[4] })

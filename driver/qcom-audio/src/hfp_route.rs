@@ -443,7 +443,7 @@ mod tests {
                 return 0xc5 | (0x25 << 8) | (0xff << 16) | ((self.pending.unwrap_or(0) as u32) << 24);
             }
             if offset == base + ngd::reg::RX_MSG + 4 {
-                return if self.refuse { 0 } else { 1 };
+                return if self.refuse { 0 } else { 0x20 };
             }
             0
         }

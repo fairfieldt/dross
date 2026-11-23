@@ -44,7 +44,10 @@ def main():
     p.add_argument('--enchilada-codec-cutoffcheck', action='store_true', help='silent GIC deadline test with the WCD inputs verified off')
     p.add_argument('--enchilada-indicator-check', action='store_true', help='kernel-owned framebuffer banner readback/retention across a silent cutoff, not a live mic')
     p.add_argument('--enchilada-afe-configcheck', action='store_true', help='send only fixed AFE bottom-TX config to real LPASS, no port start or capture')
+    p.add_argument('--enchilada-silent-channel', action='store_true', help='qualify a silent 48k channel schedule and full removal; no ADC or capture port start')
     a = p.parse_args()
+    if a.enchilada_silent_channel and not a.enchilada_afe_configcheck:
+        p.error('channel qualification requires silent bottom config profile')
     if a.enchilada_afe_configcheck and not a.enchilada_indicator_check:
         p.error('AFE qualification requires guarded silent image')
     if a.enchilada_indicator_check and not a.enchilada_codec_cutoffcheck:
@@ -72,7 +75,7 @@ def main():
                 '4cc75600cdf8c543c8d1eae0ced02f8a262164dba72834650cdd31ca9b941109')
         if tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (a.stock_dtb, a.mainline_dtb)) != pins:
             p.error('reset snapshot requires the pinned A6003 stock and mainline board descriptors')
-        features = ['--features', 'enchilada-afe-configcheck' if a.enchilada_afe_configcheck else 'enchilada-indicator-check' if a.enchilada_indicator_check else 'enchilada-codec-cutoffcheck' if a.enchilada_codec_cutoffcheck else 'enchilada-codec-clockcheck' if a.enchilada_codec_clockcheck else 'enchilada-codec-offcheck' if a.enchilada_codec_offcheck else 'enchilada-codec-census' if a.enchilada_codec_census else 'enchilada-ngd-enumerate' if a.enchilada_ngd_enumerate else 'enchilada-slim-power' if a.enchilada_slim_power else 'enchilada-slim-census' if census else 'enchilada-hold-reset' if a.enchilada_hold_reset else 'enchilada-reset-snapshot']
+        features = ['--features', 'enchilada-silent-channel' if a.enchilada_silent_channel else 'enchilada-afe-configcheck' if a.enchilada_afe_configcheck else 'enchilada-indicator-check' if a.enchilada_indicator_check else 'enchilada-codec-cutoffcheck' if a.enchilada_codec_cutoffcheck else 'enchilada-codec-clockcheck' if a.enchilada_codec_clockcheck else 'enchilada-codec-offcheck' if a.enchilada_codec_offcheck else 'enchilada-codec-census' if a.enchilada_codec_census else 'enchilada-ngd-enumerate' if a.enchilada_ngd_enumerate else 'enchilada-slim-power' if a.enchilada_slim_power else 'enchilada-slim-census' if census else 'enchilada-hold-reset' if a.enchilada_hold_reset else 'enchilada-reset-snapshot']
     if a.usb_session_ms is not None and (not a.probe_watchdog or not 0 < a.usb_session_ms <= 600_000):
         p.error('--usb-session-ms needs --probe-watchdog and 1..600000 ms')
     if a.normal_use and (a.probe_watchdog or a.usb_session_ms is not None):

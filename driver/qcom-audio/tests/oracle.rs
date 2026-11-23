@@ -330,14 +330,15 @@ fn an_acknowledgement_is_the_source_referred_generic_ack() {
     assert!(ngd.contains("if (!(buf[4] & MSM_SAT_SUCCSS))"), "the status is byte 4");
     // The frame the NGD receives: header 0xc5 (length 5, source-referred user), GENERIC_ACK, the
     // manager's address, the tid, the status.
-    let frame = [0xc5, 0x25, 0xff, 0x07, 0x1, 0, 0, 0];
+    assert!(reference("slim-msm.h").lines().any(|s|s.split_whitespace().collect::<Vec<_>>()==["#define","MSM_SAT_SUCCSS","0x20"]));
+    let frame = [0xc5, 0x25, 0xff, 0x07, 0x20, 0, 0, 0];
     let ack = qcom_audio::slimbus::Ack::parse(&frame).expect("a generic ack");
-    assert_eq!((ack.la, ack.tid, ack.status), (0xff, 0x07, 0x01));
+    assert_eq!((ack.la, ack.tid, ack.status), (0xff, 0x07, 0x20));
     let message = qcom_audio::slimbus::connect_source(7, 0x0b, 0, 161);
     assert!(ack.answers(&message), "the same tid, a success status");
     // A NACK, or another class, is not this answer.
     let mut nack = frame;
-    nack[4] = 0;
+    nack[4] = 1; // bit zero alone is not success
     assert!(!qcom_audio::slimbus::Ack::parse(&nack).unwrap().answers(&message));
     let mut other_class = frame;
     other_class[0] = 0x25; // the destination-referred-user class, not the source's

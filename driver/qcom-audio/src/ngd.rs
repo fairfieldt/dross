@@ -270,7 +270,7 @@ mod tests {
                 // Quiet at the start; the message raises its own interrupts.
                 status: 0,
                 own: INT_TX_MSG_SENT | INT_RX_MSG_RCVD,
-                answer: Some([0xc5, 0x25, 0xff, tid, 1, 0, 0, 0]),
+                answer: Some([0xc5, 0x25, 0xff, tid, 0x20, 0, 0, 0]),
                 ..FakeBank::default()
             }
         }
@@ -315,7 +315,7 @@ mod tests {
     #[test]
     fn a_message_is_sent_then_answered_and_each_interrupt_is_cleared_once() {
         let mut ngd = Ngd::new(FakeBank::answering(3), 1, 1);
-        assert_eq!(ngd.send(&connect(3)).map(|a| (a.tid, a.status)), Ok((3, 1)));
+        assert_eq!(ngd.send(&connect(3)).map(|a| (a.tid, a.status)), Ok((3, 0x20)));
         let writes = ngd.bank().writes();
         // Two words at the controller's transmit register, in order.
         assert_eq!(writes[0].0, BASE + reg::TX_MSG);
@@ -358,7 +358,7 @@ mod tests {
     #[test]
     fn the_message_must_be_sent_before_an_answer_counts() {
         // The answer is already there but the transmit interrupt never comes: it is not taken.
-        let bank = FakeBank { own: INT_RX_MSG_RCVD, answer: Some([0xc5, 0x25, 0xff, 3, 1, 0, 0, 0]), ..FakeBank::default() };
+        let bank = FakeBank { own: INT_RX_MSG_RCVD, answer: Some([0xc5, 0x25, 0xff, 3, 0x20, 0, 0, 0]), ..FakeBank::default() };
         let mut ngd = Ngd::new(bank, 1, 1);
         assert_eq!(ngd.send(&connect(3)), Err(Error::Timeout));
         assert!(!ngd.bank().reads().contains(&(BASE + reg::RX_MSG)), "the answer was not read");

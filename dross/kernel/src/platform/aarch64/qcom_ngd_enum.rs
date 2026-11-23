@@ -304,6 +304,12 @@ fn offcheck<F: Fn() -> Result<(), Error>>(port: &Port<F>, pgd: u8, ifd: u8) -> R
         ngd::check(&mut b, pgd, crate::time::now_ns() / 1000 + 80_000)
             .map_err(|_| Error::AccessDenied)?;
         crate::println!("qcom-wcd: PASS clock bring-up; all 20 capture enables remain off");
+        #[cfg(feature = "enchilada-silent-channel")]
+        {
+            quiet_channel(port, pgd)?;
+            ngd::check(&mut b, pgd, crate::time::now_ns() / 1000 + 80_000)
+                .map_err(|_| Error::AccessDenied)?;
+        }
     }
     Ok(())
 }
@@ -388,5 +394,37 @@ fn quiet_clock<F: Fn() -> Result<(), Error>>(
         }
     }
     crate::println!("qcom-wcd: {steps} fixed MFD/SYSCLK field writes verified");
+    Ok(())
+}
+
+/// 48k mono TX0: linux v6.12 stream.c (presence-rate table[3], ISO=0),
+/// qcom-ngd-ctrl.c root=24576000/8, superfreq=4000, 48k/4k=3*2^2.
+/// No interface port/ADC/decimator is enabled and no AFE or ASM is started.
+#[cfg(feature = "enchilada-silent-channel")]
+fn quiet_channel<F: Fn() -> Result<(), Error>>(port: &Port<F>, pgd: u8) -> Result<(), Error> {
+    let xfer = |frame: &[u8], tid: u8| -> Result<(), Error> {
+        port.send(frame)?;
+        let (r, n) = port.receive()?;
+        if n != 5 || r[..4] != [0xc5, 0x25, 0xff, tid] || r[4] & 0x20 == 0 {
+            crate::println!(
+                "qcom-slim-channel: refused MC={:#x} n={n} header={:02x?} status={:#x}",
+                frame[1],
+                &r[..4],
+                r[4]
+            );
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
+    };
+    // Reserve a distinct high TID range for the manager, away from register reads.
+    xfer(&[0x47, 0x2c, 0xff, pgd, 0, 128, 240], 240)?;
+    xfer(&[0x49, 0x21, 0xff, pgd, 0x24, 0x20, 0x83, 241, 128], 241)?;
+    xfer(&[0x45, 0x24, 0xff, 242, pgd], 242)?;
+    xfer(&[0x46, 0x23, 0xff, 0x80 | (pgd & 31), 243, 128], 243)?;
+    xfer(&[0x45, 0x24, 0xff, 244, pgd], 244)?;
+    xfer(&[0x46, 0x2e, 0xff, pgd, 0, 245], 245)?;
+    crate::println!(
+        "qcom-slim-channel: PASS WCD TX0 ch128 48k/16 connect/define/commit/remove/commit/disconnect, all six ACKs; no input"
+    );
     Ok(())
 }
