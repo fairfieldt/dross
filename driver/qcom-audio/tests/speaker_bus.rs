@@ -359,3 +359,62 @@ fn after_a_nack_the_engine_recovers_and_the_disable_goes_through_the_fence() {
     assert!(m.refused.is_empty(), "fence refused {:x?}", m.refused);
     assert_eq!((m.amp[&0x3a], m.amp[&0xff]), (0, 0));
 }
+
+#[test]
+fn owner_sequences_both_codec_models_through_the_fenced_geni_bus() {
+    use qcom_audio::codec::{Codec, Cutoff};
+
+    #[derive(Default)]
+    struct Reset {
+        asserted: bool,
+        expired: bool,
+        settle_us: u64,
+    }
+    impl Cutoff for Reset {
+        fn armed(&self) -> qcom_audio::Result<()> {
+            if self.asserted || self.expired { Err(qcom_audio::Error::Timeout) } else { Ok(()) }
+        }
+        fn reset(&mut self) -> qcom_audio::Result<()> {
+            self.asserted = true;
+            Ok(())
+        }
+        fn settle(&mut self, wait_us: u64) -> qcom_audio::Result<()> {
+            self.settle_us += wait_us;
+            self.armed()
+        }
+    }
+
+    for amp in [Amp::Max98927, Amp::Tfa9894] {
+        for expire in [false, true] {
+            let model = Rc::new(RefCell::new(Model::se4(1, 0xf)));
+            model.borrow_mut().tfa = tfa_por();
+            let io = || match amp {
+                Amp::Max98927 => fenced(&model),
+                Amp::Tfa9894 => fenced_tfa(&model),
+            };
+            i2c::select_fifo_mode(&mut io()).unwrap();
+            let (_, mut state) = i2c::Controller::attach_powered(io(), 19_200_000).unwrap().into_parts();
+            let mut codec = Codec::new(amp);
+            let mut reset = Reset::default();
+            let expected = if amp == Amp::Max98927 { 0x43 } else { 0x1a94 };
+            assert_eq!(codec.prepare(&mut state.with_io(io()), &mut reset), Ok(expected));
+            let before = model.borrow().writes.len();
+            reset.expired = expire;
+            let enabled = codec.enable(&mut state.with_io(io()), &mut reset);
+            if expire {
+                assert_eq!(enabled, Err(qcom_audio::Error::Timeout));
+                assert_eq!(model.borrow().writes.len(), before);
+                assert!(reset.asserted);
+            } else {
+                assert_eq!(enabled, Ok(()));
+                assert_eq!(reset.settle_us, if amp == Amp::Max98927 { 10_000 } else { 0 });
+                // Simulate a dead I2C controller during shutdown. Physical
+                // reset must still take effect through the separate cutoff.
+                model.borrow_mut().nack_next = true;
+                assert!(codec.stop(&mut state.with_io(io()), &mut reset).is_err());
+                assert!(reset.asserted);
+            }
+            assert!(model.borrow().refused.is_empty());
+        }
+    }
+}

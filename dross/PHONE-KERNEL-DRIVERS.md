@@ -90,7 +90,7 @@ Wi-Fi memory assignment and rails.
 ## 5.5 Audio (after 5.3)
 
 - **Muted G3 qualification:** [qcom-audiod](user/qcom-audiod/README.md) runs the APR and PCM path in the owner
-  process with an independent GPIO69 reset hold. The private FIFO/PCM calls preserve PAS, memory, IRQ and SMMU
+  process behind the shared audio broker, with an independent GPIO69 reset hold. The private FIFO/PCM calls preserve PAS, memory, IRQ and SMMU
   custody. `ADSP_SPEAKER_PROBE` (155) is reserved. `ADSP_CORE_STATE` and `ADSP_SPEAKER_TONE` still serve the
   historical diagnostic images.
 - **Kernel keeps:** PAS 1 (`0x42000201` init-image, `0x42000202` mem-setup, `0x42000205` auth-reset, shutdown) through
