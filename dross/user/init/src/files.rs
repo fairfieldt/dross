@@ -9,7 +9,6 @@ use dross_rt::{
         directory::{self, Client},
         filesystem::{Directory, open_flags},
         schema::PROTOCOL_FILES,
-        valid_name,
     },
     sync::Mutex,
     sys,
@@ -30,8 +29,7 @@ static ROUTES: Mutex<Vec<Route>> = Mutex::new(Vec::new());
 pub fn add(view: Handle, service: &str, prefixes: &[&str]) -> bool {
     // SAFETY: main gives this route the sole ownership of the boot graph's view.
     let view = Client::new(unsafe { OwnedHandle::from_raw(view) });
-    if !valid_name(service)
-        || prefixes.is_empty()
+    if prefixes.is_empty()
         || prefixes.iter().enumerate().any(|(i, p)| {
             prefixes[..i].contains(p)
                 || !p.starts_with('/')
@@ -105,21 +103,16 @@ impl<'a> Source<'a> {
                 let deadline = Deadline::at_monotonic_ns(sys::after_ms(35_000));
                 let mut file = dir.open(path, open_flags::READ, deadline).ok()?;
                 let info = file.info(deadline).ok()?;
-                if info.size == 0 {
-                    return None;
-                }
-                let memory = Memory::create(info.size, 0).ok()?;
-                let map = memory
-                    .map(0, memory.size().ok()?, vm::READ | vm::WRITE)
-                    .ok()?;
                 let len = usize::try_from(info.size).ok()?;
+                let backing = info.size.max(1).checked_next_multiple_of(4096)?;
+                let memory = Memory::create(backing, 0).ok()?;
+                let map = memory.map(0, backing, vm::READ | vm::WRITE).ok()?;
                 // SAFETY: init owns this mapping and the private, newly allocated memory.
                 let out = unsafe { core::slice::from_raw_parts_mut(map.as_mut_ptr()?, len) };
                 file.read_exact_at(0, out, deadline).ok()?;
                 // A concurrent truncation or extension must not supply a partial image.
-                if file.info(deadline).ok()? != info
-                    || !file.read(info.size, 1, deadline).ok()?.is_empty()
-                {
+                let observed = file.info(deadline).ok()?;
+                if observed.size != info.size || observed.modified != info.modified {
                     return None;
                 }
                 map.unmap().ok()?;
