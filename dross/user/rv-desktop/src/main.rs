@@ -14,7 +14,7 @@ use dross_abi::{personality, rights, vm};
 use dross_rt::{
     Error, Handle,
     bootstrap::{self, Builder},
-    println, sys,
+    println, sys, unix_admin,
 };
 use oscar_desktop::{
     keyboard::ascii_key,
@@ -411,7 +411,9 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             return 1;
         }
     };
-    if rust_tools && let Err(error) = prepare_rust_sources(resources.system) {
+    if rust_tools && let Err(error) = unix.as_ref().ok_or(Error::NotFound)
+        .and_then(|unix| prepare_rust_sources(resources.system, unix))
+    {
         println!("rv-desktop: pinned Rust source setup failed {error:?}");
         if let Some(unix) = unix { unix.stop(); }
         if let Some(services) = services { services.stop(); }
@@ -478,7 +480,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         }
         setup
     };
-    let server = start_gl_compositor(&display, resources.platform, resources.system, account, || setup(true)).inspect(|_| {
+    let server = start_gl_compositor(&display, resources.platform, unix.as_ref(), account, || setup(true)).inspect(|_| {
         // The compositor holds its own duplicates; a client must see it go.
         for handle in [seat, lifetime, probe_server, app_server, gl_window_server] {
             sys::close(handle).unwrap();
@@ -516,7 +518,8 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     let mut bridge = None;
     let mut network = None;
     let client = if resources.platform.handle("module/oscar-terminal").is_some() {
-        network = start_network(resources.platform, resources.system, services.as_mut());
+        let unix = unix.as_ref().expect("Unix instance for terminal");
+        network = start_network(resources.platform, unix.admin, services.as_mut());
         if headless {
             // Later checks need the link: it has no DHCP to wait for.
             if let Some(net) = network.as_mut() {
@@ -526,7 +529,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                 net.report = Handle(0);
             }
         }
-        let (client, shell) = start_terminal(resources.platform, account, setup, width, height);
+        let (client, shell) = start_terminal(resources.platform, unix.personality, account, setup, width, height);
         bridge = Some(shell);
         client
     } else {
@@ -634,7 +637,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         println!("rv-desktop: native terminal ready; serial input enabled, Ctrl-D stops");
         let sound = display.audio.as_ref().and_then(|audio| audio.connect().ok());
         let mut sounding = false;
-        run_gl_check(&display, resources.platform, gl_window);
+        run_gl_check(&display, resources.platform, unix.as_ref(), gl_window);
         // DROSS_RV_USB_SOAK=CYCLES at build time: USB devices come and go under the running desktop, which then stops.
         let cycles = option_env!("DROSS_RV_USB_SOAK").and_then(|cycles| cycles.parse().ok());
         let mut soak_finished = false;
@@ -837,11 +840,12 @@ fn clients_stopped(system: Handle, allowed: &[u64]) -> bool {
 }
 /// The compositor on the GPU, when the bundle carries it and gpud is up. Anything
 /// short of its first flip leaves the CPU compositor to take over the same channels.
-fn start_gl_compositor(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, system: Handle, account: Handle, setup: impl FnOnce() -> Builder) -> Option<Handle> {
+fn start_gl_compositor(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, unix: Option<&Unix>, account: Handle, setup: impl FnOnce() -> Builder) -> Option<Handle> {
     // No GPU driver means QEMU: Mesa's software rasterizer, checked pixel by pixel.
     if display.physical && display.driver.is_none() {
         return None;
     }
+    let launch = unix?.personality;
     let image = boot.handle("module/oscar-windowd-gl")?;
     let gpu = match &display.driver {
         Some(driver) => match dross_rt::protocol::gpu::connect(driver.gpu) {
@@ -873,7 +877,7 @@ fn start_gl_compositor(display: &Display, boot: &dross_rt::bootstrap::Bootstrap,
         ),
     };
     let handover = setup.send().expect("GL compositor bootstrap");
-    let process = sys::spawn_linux_in(account, image, &["oscar-windowd-gl"], environment, Some(handover)).expect("spawn GL compositor");
+    let process = sys::spawn_linux_served(launch, image, &["oscar-windowd-gl"], environment, Some(handover), Some(account)).expect("spawn GL compositor");
     let mut message = [0u8; 8];
     let started = sys::channel_read(ready, &mut message, &mut [], sys::after_ms(30_000));
     sys::close(ready).unwrap();
@@ -889,8 +893,8 @@ fn start_gl_compositor(display: &Display, boot: &dross_rt::bootstrap::Bootstrap,
 }
 /// The OpenGL acceptance program, when the bundle carries one: a Linux program
 /// on unmodified Mesa r600 through gpud. Its own output reports the pixels.
-fn run_gl_check(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, window: Handle) {
-    let (Some(driver), Some(image)) = (&display.driver, boot.handle("module/oscar-glcheck")) else { return };
+fn run_gl_check(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, unix: Option<&Unix>, window: Handle) {
+    let (Some(driver), Some(image), Some(unix)) = (&display.driver, boot.handle("module/oscar-glcheck"), unix) else { return };
     let environment = [
         "LD_PRELOAD=/usr/lib/libgpud_drm.so",
         "LD_LIBRARY_PATH=/usr/lib",
@@ -899,7 +903,7 @@ fn run_gl_check(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, window
     ];
     let gpu = dross_rt::protocol::gpu::connect(driver.gpu).expect("gpud connection");
     let handover = Builder::default().handle("window", window).handle("gpu", gpu).send().expect("window handover");
-    let process = sys::spawn_linux(image, &["oscar-glcheck"], &environment, Some(handover)).expect("spawn oscar-glcheck");
+    let process = sys::spawn_linux_served(unix.personality, image, &["oscar-glcheck"], &environment, Some(handover), None).expect("spawn oscar-glcheck");
     // Shaded, shaded and cleared cells of the checked pattern, on the display
     // itself rather than only in the program's own readback.
     let colors = [0xf01040u32, 0x10f040, 0x0a141e];
@@ -1110,7 +1114,7 @@ fn files_check(input: Handle, files: &Files) {
     }
 }
 
-fn start_terminal(b: &bootstrap::Bootstrap, account: Handle, setup: Builder, width: u32, height: u32) -> (Handle, Handle) {
+fn start_terminal(b: &bootstrap::Bootstrap, personality: Handle, account: Handle, setup: Builder, width: u32, height: u32) -> (Handle, Handle) {
     let (front, stream) = sys::channel_create().unwrap();
     // The terminal's grid: desktop/trash/src/lib.rs's screen, in NotoSansMono's 8 by 18 pixel cells (87x24 at 800x500).
     let message = Builder::default()
@@ -1119,11 +1123,13 @@ fn start_terminal(b: &bootstrap::Bootstrap, account: Handle, setup: Builder, wid
         .value("rows", &format!("{}", (height - 64) / 18))
         .send()
         .unwrap();
-    let bridge = sys::spawn_linux(
+    let bridge = sys::spawn_linux_served(
+        personality,
         b.handle("module/unix-terminal-bridge").expect("PTY bridge"),
         &["unix-terminal-bridge"],
         &["PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm"],
         Some(message),
+        None,
     )
     .expect("spawn PTY bridge");
     let client = bootstrap::spawn_in(
@@ -1240,16 +1246,15 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
 struct Unix {
     process: Handle,
     personality: Handle,
-    system: Handle,
+    admin: Handle,
     mount_at: Option<&'static str>,
 }
 impl Unix {
     fn stop(self) {
         if let Some(path) = self.mount_at {
             let (reply, sent) = sys::channel_create().expect("unmount reply");
-            let proof = sys::dup(self.system, rights::WRITE | rights::TRANSFER).unwrap();
             let request = personality::Request { number: personality::UNMOUNT, pid: 0, tid: 0, args: [0; 6] };
-            sys::channel_write(self.personality, &request.encode(), &[sent, proof]).expect("unmount request");
+            sys::channel_write(self.admin, &request.encode(), &[sent]).expect("unmount request");
             let mut status = [0u8; 8];
             let got = sys::channel_read(reply, &mut status, &mut [], sys::after_ms(30_000));
             sys::close(reply).unwrap();
@@ -1261,34 +1266,37 @@ impl Unix {
         assert_eq!(sys::process_wait(self.process, sys::after_ms(5_000)), Ok(0));
         sys::close(self.process).unwrap();
         sys::close(self.personality).unwrap();
+        sys::close(self.admin).unwrap();
         println!("rv-desktop: Unix server stopped");
     }
 }
 fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>, mount_at: &'static str) -> Result<Option<Unix>, Error> {
     let Some(image) = b.handle("module/unixd") else { return Ok(None); };
     let (personality, service) = sys::channel_create().unwrap();
-    let served = rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE;
+    let (admin, control) = sys::channel_create().unwrap();
+    let diagnostics = sys::dup(system, rights::READ | rights::TRANSFER).unwrap();
     let mut seed = Builder::default()
         .handle("service", service)
-        .handle("resource/system", sys::dup(system, served).unwrap())
+        .handle("admin", control)
+        .handle("diagnostics", diagnostics)
         .value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
     if let Some(rootfs) = b.handle("module/rootfs.tar") {
         seed = seed.handle("rootfs", sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).unwrap());
     }
     let process = bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start Unix server");
-    sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64, personality.0 as u64, 0, 0, 0, 0])
-        .expect("register Unix server");
-    let mut unix = Unix { process, personality, system, mount_at: None };
+    // Hosted apps launched by the older desktop launcher still use the default.
+    unix_admin::register_compatibility(system, personality, admin).expect("register Unix server");
+    let mut unix = Unix { process, personality, admin, mount_at: None };
     if let Some(files) = files {
-        if let Err(error) = sys::unix_mount(system, files.control, mount_at) {
+        if let Err(error) = unix_admin::mount(admin, files.control, mount_at) {
             unix.stop();
             return Err(error);
         }
         unix.mount_at = Some(mount_at);
         // Fail before GPU/GL, instead of silently reaching an archive root.
         for path in if mount_at == "/" { &["/bin/busybox", "/lib/ld-musl-riscv64.so.1", "/usr/bin/python3", "/usr/bin/dyntest"][..] } else { &[][..] } {
-            match sys::unix_image(system, path) {
-                Ok(image) => sys::close(image).unwrap(),
+            match unix_admin::image(admin, path) {
+                Ok((image, _)) => sys::close(image).unwrap(),
                 Err(error) => {
                     println!("rv-desktop: required NVMe program {path}: {error:?}");
                     unix.stop();
@@ -1302,9 +1310,9 @@ fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>, m
     Ok(Some(unix))
 }
 
-fn prepare_rust_sources(system: Handle) -> Result<(), Error> {
-    let image = sys::unix_image(system, "/usr/bin/python3")?;
-    let started = sys::spawn_linux(image, &["python3", "/usr/libexec/dross-rust-src.py"], &["PATH=/usr/bin:/bin"], None);
+fn prepare_rust_sources(system: Handle, unix: &Unix) -> Result<(), Error> {
+    let (image, _) = unix_admin::image(unix.admin, "/usr/bin/python3")?;
+    let started = sys::spawn_linux_served(unix.personality, image, &["python3", "/usr/libexec/dross-rust-src.py"], &["PATH=/usr/bin:/bin"], None, None);
     sys::close(image)?;
     let process = started?;
     let status = sys::process_wait(process, sys::after_ms(180_000));
@@ -1353,10 +1361,11 @@ fn start_services(b: &bootstrap::Bootstrap) -> Option<Services> {
 }
 /// Netstack3 for the Unix server and for native programs, with `unix-netd` in the bundle: on the board's Ethernet through
 /// rv-net, leased by DHCP; without GEM, as on QEMU, on a link that goes nowhere, so that loopback works.
-fn start_network(b: &bootstrap::Bootstrap, system: Handle, broker: Option<&mut Services>) -> Option<Network> {
+fn start_network(b: &bootstrap::Bootstrap, unix_admin: Handle, broker: Option<&mut Services>) -> Option<Network> {
     let netd_image = b.handle("module/unix-netd")?;
     let (daemon, netd) = sys::channel_create().unwrap();
-    sys::unix_net_register(system, daemon).expect("register network service");
+    unix_admin::register_net(unix_admin, daemon).expect("register network service");
+    sys::close(daemon).unwrap();
     let (link, ethernet) = sys::channel_create().unwrap();
     let (report, ready) = sys::channel_create().unwrap();
     let mut setup = Builder::default().handle("ethernet", ethernet).handle("service", netd).handle("ready", ready);

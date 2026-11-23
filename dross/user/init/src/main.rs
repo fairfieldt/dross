@@ -420,7 +420,9 @@ fn main(boot: Handle) -> i32 {
     tests.sort();
     for (m, img) in tests {
         let t0 = sys::clock();
-        let code = sys::spawn_linux(img, &[m.as_str(), "--test-threads=4"], &["RUST_BACKTRACE=0"], None).and_then(|p| sys::process_wait(p, sys::after_ms(60_000)));
+        let code = b.handle("personality").ok_or(dross_rt::Error::NotFound)
+            .and_then(|endpoint| sys::spawn_linux_served(endpoint, img, &[m.as_str(), "--test-threads=4"], &["RUST_BACKTRACE=0"], None, None))
+            .and_then(|p| sys::process_wait(p, sys::after_ms(60_000)));
         println!("{m} exited with {code:?} after {} ms", (sys::clock() - t0) / 1_000_000);
         ok &= code == Ok(0);
     }
@@ -946,7 +948,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
     let built_in = if !name.starts_with('/') {
         b.handle(&alloc::format!("module/{name}"))
     } else if unix.is_some() {
-        from_file(b, &name)
+        from_file(&name)
     } else {
         native_file(b, &name).map(|image| image.memory.into_raw())
     };
@@ -1003,12 +1005,12 @@ fn sleep(words: &[&str]) {
     dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(ms));
 }
 
-/// A file in the Unix namespace, for a hosted executable.
-fn from_file(b: &Bootstrap, path: &str) -> Option<Handle> {
-    match b.handle("resource/system").map(|system| sys::unix_image(system, path)) {
-        Some(Ok(memory)) => Some(memory),
-        got => {
-            println!("init.conf: no file {path}: {:?}", got.map(|g| g.err()));
+/// A hosted executable from the selected Unix instance's filesystem.
+fn from_file(path: &str) -> Option<Handle> {
+    match unix_admin_endpoint().ok_or(dross_rt::Error::NotFound).and_then(|admin| unix_admin::image(admin, path)) {
+        Ok((memory, _)) => Some(memory),
+        Err(error) => {
+            println!("init.conf: no file {path}: {error:?}");
             None
         }
     }
@@ -1305,6 +1307,10 @@ fn module_text(bytes: &[u8]) -> alloc::string::String {
 fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     if !terminal::before_launch(args,pci) {return None;}
     let argv: alloc::vec::Vec<&str> = args.argv.iter().map(|s| s.as_str()).collect();
+    let endpoint = b.handle("personality").or_else(|| {
+        println!("{}: no Unix launch endpoint", argv.join(" "));
+        None
+    })?;
     let img = image(b, argv[0])?;
     let managed = args.values.iter().find(|(name, _)| name == "graphics-owner");
     if managed.is_some_and(|(_, name)| name != "trashcan"
@@ -1325,9 +1331,7 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
             return None;
         }
     };
-    let process = if let Some(endpoint) = b.handle("personality") {
-        sys::spawn_linux_served(endpoint, img, &argv, &LINUX_ENV, Some(boot), None)
-    } else { sys::spawn_linux(img, &argv, &LINUX_ENV, Some(boot)) };
+    let process = sys::spawn_linux_served(endpoint, img, &argv, &LINUX_ENV, Some(boot), None);
     match process {
         Ok(p) => {
             terminal_observed::record(&args.argv[0], p);
@@ -1352,7 +1356,7 @@ pub const LINUX_ENV: [&str; 5] = ["DROSS_BOOTSTRAP=1", "RUST_BACKTRACE=0", "PATH
 /// A path is a file on the root; anything else a boot module.
 fn image(b: &Bootstrap, program: &str) -> Option<Handle> {
     if program.starts_with('/') {
-        return from_file(b, program);
+        return from_file(program);
     }
     let image = b.handle(&alloc::format!("module/{program}"));
     if image.is_none() {
