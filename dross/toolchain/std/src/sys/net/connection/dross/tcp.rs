@@ -352,11 +352,16 @@ impl TcpListener {
     pub fn ttl(&self) -> io::Result<u32> {
         unsupported()
     }
-    pub fn set_only_v6(&self, _: bool) -> io::Result<()> {
-        unsupported()
+    pub fn set_only_v6(&self, value: bool) -> io::Result<()> {
+        if self.only_v6()? == value { Ok(()) } else { unsupported() }
     }
     pub fn only_v6(&self) -> io::Result<bool> {
-        unsupported()
+        // The native engine disables dual stack when creating every IPv6 TCP socket.
+        if self.socket_addr()?.is_ipv6() {
+            Ok(true)
+        } else {
+            Err(io::ErrorKind::InvalidInput.into())
+        }
     }
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
         unsupported()
