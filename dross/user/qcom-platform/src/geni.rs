@@ -13,6 +13,8 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
     Touch12,
+    /// Gauge SE10: R11 DTBO 21 and Linux v6.12 gcc-sdm845.c:620,2337.
+    Gauge10,
     Speaker4,
     /// Bluetooth UART: QUP wrapper 0 serial engine 6 (Linux v6.12
     /// gcc-sdm845.c:556-563 RCG 0x17754; :2265-2281 branch, halt 0x17750,
@@ -23,25 +25,28 @@ impl Engine {
     pub fn controller(self) -> u32 {
         match self {
             Self::Touch12 => 0xa90000,
+            Self::Gauge10 => 0xa88000,
             Self::Speaker4 => 0x890000,
             Self::Uart6 => 0x898000,
         }
     }
     pub fn wrapper(self) -> u32 {
         match self {
-            Self::Touch12 => 0xac0000,
+            Self::Touch12 | Self::Gauge10 => 0xac0000,
             Self::Speaker4 | Self::Uart6 => 0x8c0000,
         }
     }
     pub fn root(self) -> u32 {
         match self {
             Self::Touch12 => 0x184d8,
+            Self::Gauge10 => 0x18278,
             Self::Speaker4 => 0x174f4,
             Self::Uart6 => 0x17754,
         }
     }
     pub fn branches(self) -> [u32; 3] {
         match self {
+            Self::Gauge10 => [0x1800c, 0x18010, 0x18274],
             Self::Touch12 => [0x1800c, 0x18010, 0x184d4],
             Self::Speaker4 => [0x17004, 0x17008, 0x174f0],
             Self::Uart6 => [0x17004, 0x17008, 0x17750],
@@ -49,6 +54,7 @@ impl Engine {
     }
     pub fn votes(self) -> u32 {
         match self {
+            Self::Gauge10 => (1 << 20) | (1 << 21) | (1 << 24),
             Self::Touch12 => (1 << 20) | (1 << 21) | (1 << 26),
             Self::Speaker4 => (1 << 6) | (1 << 7) | (1 << 14),
             Self::Uart6 => (1 << 6) | (1 << 7) | (1 << 16),
@@ -384,6 +390,25 @@ mod controller_tests {
         let mut b = crate::tests::Bus::new();
         b.registers.insert((0, 0x5200c), 0xa5000100);
         b
+    }
+    #[test]
+    fn gauge10_preserves_touch_and_never_touches_a_root_or_analog_rail() {
+        let bytes = crate::tests::database();
+        let db = Database::parse(&bytes).unwrap();
+        let mut p = ControllerPower::prepare(&db, Engine::Gauge10).unwrap();
+        let mut b = bus();
+        let touch = Engine::Touch12.votes();
+        b.registers.insert((0, 0x5200c), touch);
+        let mut r = Rsc::claim(&b, crate::tests::layout()).unwrap();
+        let mut ledger = Ledger::new();
+        p.register_boot_policy(&db, &mut ledger).unwrap();
+        r.install_ledger(ledger).unwrap();
+        let obs = p.hold(&mut b, &mut r).unwrap();
+        assert_eq!(obs.engine, Engine::Gauge10);
+        assert_eq!(obs.engine.root(), 0x18278);
+        assert_eq!(obs.engine.branches(), [0x1800c, 0x18010, 0x18274]);
+        let gcc: std::vec::Vec<_> = b.writes.iter().filter(|(k, _, _)| *k == Block::Gcc).map(|&(_, at, v)| (at, v)).collect();
+        assert_eq!(gcc, [(0x52000, 1), (0x5200c, touch | (1 << 24))]);
     }
     #[test]
     fn uart6_votes_only_gpll0_and_its_three_branch_bits() {

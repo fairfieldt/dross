@@ -38,6 +38,7 @@ mod qcom_mss_staging;
 pub(crate) mod qcom_secure_firmware;
 pub(crate) mod qcom_wlan;
 mod qcom_gpu_power;
+mod qcom_gauge_power;
 mod qcom_touch_power;
 pub(crate) mod qcom_tlmm_irq;
 mod qcom_watchdog;

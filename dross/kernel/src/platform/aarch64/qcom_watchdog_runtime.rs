@@ -671,6 +671,7 @@ fn power_provider(profile: u64) -> Result<Box<dyn super::qcom_power::OperationGu
         super::qcom_power::ADSP,
         super::qcom_power::USB,
         super::qcom_power::BT,
+        super::qcom_power::GAUGE,
     ].contains(&profile) {
         return Err(Error::InvalidArgs);
     }
