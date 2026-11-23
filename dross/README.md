@@ -168,8 +168,38 @@ lease held. Hallow's installed stage 1 is still gate v3, which stays at m1n1 whe
 the cable in the installed image starts only through these commands (aarch64/apple/platform_session.py). Both set up
 the controller tools (aarch64/apple/host-setup.py) in the checkout's target/ themselves.
 
+The virtual machines are targets too: `x86-vm` (q35 under KVM on voyage), `aarch64` (QEMU virt under HVF on pinkerton,
+built there in hallow's tree) and `five-vm` (Five's desktop graph on QEMU virt riscv64, TCG on voyage, never on the
+Mac). `install` does nothing for them: the build is the image. `run` copies the build to the VM's host and boots it
+headless there ([tools/vm_session.py](tools/vm_session.py)), and returns once the launcher has listed exactly the
+catalog's apps and started the terminal, with nothing panicked or without its fonts. It prints how to reach the VM: an
+SSH line (x86-vm and aarch64; five-vm has no network card) and a VNC address with its password, both on the host's
+127.0.0.1 (through an `ssh -L` tunnel for voyage). The VM stays up until `stop`, which ends it as a shell's `reboot`
+would, through powerd (over SSH, or typed into five-vm's terminal); QEMU exits at the reset. Each run boots a fresh
+copy of the build, data disk included, so files saved in a VM go with its session. The host keeps each session's
+records (serial log, READY.json and the screen at readiness, result.json) under its builder root's `runs/`.
+
 If one of these commands can't do something a target needs, fix the command (tools/platform.py, platforms.toml).
 Don't work around it with a script.
+
+### The nightly build check
+
+Every target must build every time. [tools/nightly_builds.py](tools/nightly_builds.py) checks that each night: a
+launchd job on pinkerton (the controller for every builder) moves its own checkout to `forgejo/main`'s head and runs
+`cargo xtask build TARGET` for each target in platforms.toml, one at a time (voyage builds at nice 19 and idle I/O).
+
+```bash
+python3 tools/nightly_builds.py install [--branch main] [--at 01:30]   # the launchd job and its checkout
+python3 tools/nightly_builds.py run [--branch B] [--target T]           # a check now, of this checkout
+python3 tools/nightly_builds.py status                                  # each target's last result
+python3 tools/nightly_builds.py uninstall
+```
+
+Results are in `~/.local/state/dross/nightly/`: `results.jsonl` (target, pass or fail, commit, minutes, log, build
+directory) and `runs/STAMP/` (each target's log, `summary.md`). When a target that passed on its last check fails, the
+check says so in `NOTIFY.md`, as a macOS notification on pinkerton, and as a webb3 message. Its builds keep their own
+platform state, so `cargo xtask run` still boots your last build; of its own builds, the last two per target keep
+their images and older ones only their logs.
 
 ## Building images
 
@@ -186,7 +216,8 @@ cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
 | `indite` | Mac Pro desktop, `DIR/DROSS.EFI`: the whole runtime with the pinned Mesa ([FULL-IMAGES.md](desktop/tools/FULL-IMAGES.md)); `--check` for the GPU checks on both D700s; `--check --bench --quake-data DIR` for the benchmark ([RUN-MANIFEST.md](stability/RUN-MANIFEST.md), Mac Pro benchmark) | `-- ` the arguments of `desktop/tools/build-mac-desktop.py` |
 | `deck` | Steam Deck desktop, `DIR/DROSS.EFI`, with the same pinned Mesa; `--check --quake-data DIR` for the GPU checks and Quake's timedemo (deck/README.md) | `-- ` the arguments of `deck/build-desktop.py` |
 | `five` | HiFive Unmatched desktop, the one desktop graph (`rv64/build-graph.py --platform five`): `DIR/kernel.Image`, `DIR/desktop.bundle`; builds Mesa r600 once per tree | `--quake-data DIR`; `-- ` the arguments of `rv64/build-graph.py` |
-| `aarch64` | AArch64 QEMU virt or OnePlus 6T desktop | `-- ` the arguments of `aarch64/build-desktop.py` |
+| `aarch64` | AArch64 QEMU virt or OnePlus 6T desktop; builds its software Mesa once per tree (`MESA` names another) | `-- ` the arguments of `aarch64/build-desktop.py` |
+| `five-vm` | Five's desktop graph on QEMU virt riscv64 (`rv64/build-graph.py --platform five-vm`): `DIR/kernel.Image`, `DIR/desktop.bundle`, `DIR/data.img`, for `rv64/run-graph.py` on an x86_64 host | `--quake-data DIR` |
 | `x86-vm` | x86 QEMU desktop (`desktop/oscar/platforms/x86-vm.toml`: q35, Intel IOMMU, e1000, NVMe, xHCI, HDA), `DIR/DROSS.EFI` and `DIR/data.img`; run with `desktop/tools/run-x86-vm.py DIR` on an x86_64 host with KVM (`--check SECONDS` waits for the session) | |
 | `hallow` | M2 MacBook Air desktop, `DIR/kernel.Image` and `DIR/desktop.bundle`: always the whole machine and the whole catalog (the GPU, Wi-Fi and Bluetooth, speaker audio, the microphones, the camera, the display service, the browser), with no option to leave a part out; builds Mesa once per tree, fetches the trackpad firmware and the pinned speakersafetyd source once, and builds the speaker safety model (`toolchain/speaker-safety/build-native.py`) | `--quake-data DIR`; `--browser ELF` (default `desktop/browser/target/aarch64/oscar-browser-window`, where `desktop/browser/tools/build.py --arch aarch64` leaves it; every desktop takes it the same way); a missing one stops the build. `--gpu-check` runs `oscar-vkcheck` on the GPU at boot; `--quake-timedemo` makes Quake run `timedemo demo1` when it starts; `-- ` the arguments of `aarch64/apple/desktop.py` (`--hostname NAME` if not hallow, its storage options, `--dcp-settings SETTINGS`, and checks such as `--mic-check [MS]`, `--wifi-check`, `--camera-check`) |
 

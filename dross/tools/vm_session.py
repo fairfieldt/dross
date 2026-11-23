@@ -111,7 +111,8 @@ def qmp_type(path, text):
 def problems(text):
     """What in a serial log fails a session: a panic, a program without its fonts, a launcher error."""
     found = [f'failed: {marker}' for marker in FAILURES if marker in text]
-    found += [f'failed: {m.group(0).strip()}' for m in LAUNCHER_ERRORS.finditer(text)]
+    found += [f'failed: {m.group(0).strip()}' for m in LAUNCHER_ERRORS.finditer(text)
+              if 'rendering on the CPU' not in m.group(0)]
     return found
 
 
@@ -219,14 +220,13 @@ def serve(run):
                 reason = 'stop before ready'
                 break
         else:
+            # Once the desktop is up it is the user's: what goes wrong is recorded, and the session goes on.
             found = problems(text)
+            if found != state.get('problems', []):
+                update(problems=found)
             if END_REQUESTED.search(text):
                 # A user's Restart or Shut Down, or a shell's reboot in the VM: it ends as asked.
                 reason = 'ended from inside'
-                break
-            if found:
-                update(error='; '.join(found))
-                reason = 'failed while running'
                 break
             if (run/'STOP').exists():
                 reason = 'stop'

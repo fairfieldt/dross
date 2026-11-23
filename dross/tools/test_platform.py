@@ -203,6 +203,101 @@ class HallowSession(unittest.TestCase):
         self.assertIn('failed: panicked', problems)
 
 
+import vm_session  # noqa: E402
+import nightly_builds  # noqa: E402
+
+# From x86-vm's first `cargo xtask run` (86f30ab42, voyage, 2026-11-23).
+VM_LOG = '''[    3.072574] oscar-launcher: launcher: lists terminal notepad scrawl recorder six oscar-chat lichess webb3 rag python controls gps settings camera doom browser
+[    3.075104] oscar-launcher: launcher: 16 programs
+[    3.075687] unixd: busybox: DROSS_SOURCE_SHA=86f30ab4247ff1f85cefad17300af3274fc5f500
+[    3.179348] oscar-launcher: launcher: started oscar-term
+'''
+VM_SHA = '86f30ab4247ff1f85cefad17300af3274fc5f500'
+
+
+class VirtualMachines(unittest.TestCase):
+    def test_every_vm_target_names_a_kind_and_host(self):
+        for name, target in platform.TARGETS.items():
+            if target['run'] != 'vm':
+                continue
+            with self.subTest(name):
+                self.assertIn(target['vm']['kind'], vm_session.KINDS)
+                self.assertEqual(target['install'], 'none')
+                runner = HERE.parent/vm_session.KINDS[target['vm']['kind']]['runner']
+                self.assertTrue(runner.exists(), runner)
+
+    def test_x86_and_riscv_never_run_on_the_mac(self):
+        # KVM for x86-vm, TCG for five-vm: on an x86_64 host, never under TCG on pinkerton.
+        for name in ('x86-vm', 'five-vm'):
+            self.assertNotEqual(platform.TARGETS[name]['vm']['host'], 'pinkerton', name)
+        self.assertEqual(platform.TARGETS['aarch64']['vm']['host'], 'pinkerton')
+
+    def test_a_real_vm_log_is_ready(self):
+        apps = VM_LOG.split('launcher: lists ')[1].split('\n')[0].split()
+        self.assertEqual(vm_session.readiness(VM_LOG, VM_SHA, apps), (True, []))
+
+    def test_other_apps_than_the_catalog_are_not_ready(self):
+        ready, problems = vm_session.readiness(VM_LOG, VM_SHA, ['terminal', 'notepad'])
+        self.assertFalse(ready)
+        self.assertTrue(problems[0].startswith('failed: the launcher listed terminal notepad scrawl'))
+
+    def test_missing_fonts_or_a_panic_fail_the_vm(self):
+        for line in ['oscar-scrawl: no fonts: start this program with the resources reach',
+                     "oscar-term: panicked at 'x'", 'oscar-launcher: launcher: quake: could not delegate x: Denied']:
+            with self.subTest(line):
+                ready, problems = vm_session.readiness(VM_LOG+line+'\n', VM_SHA)
+                self.assertFalse(ready)
+                self.assertTrue(problems and problems[0].startswith('failed: '))
+
+    def test_the_cpu_browser_is_not_an_error_in_a_vm(self):
+        line = 'oscar-launcher: launcher: browser has no GPU (NotFound); rendering on the CPU'
+        self.assertEqual(vm_session.problems(line), [])
+
+    def test_another_build_is_not_ready(self):
+        ready, problems = vm_session.readiness(VM_LOG, '0'*40)
+        self.assertEqual((ready, problems), (False, ['missing: DROSS_SOURCE_SHA='+'0'*40]))
+
+
+class Nightly(unittest.TestCase):
+    def check(self, outcomes, before=()):
+        """Runs nightly_builds.run with each target's build faked to `outcomes[target]`."""
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home)
+            for record in before:
+                with (home/'results.jsonl').open('a') as out:
+                    out.write(json.dumps(record)+'\n')
+            def build_one(name, log, state):
+                log.write_text('log')
+                ok = outcomes[name]
+                return ('pass' if ok else 'fail'), 1, ('h:/b/builds/x' if ok else None), (0 if ok else 1), None
+            sent = []
+            with mock.patch.object(nightly_builds, 'HOME', home), \
+                    mock.patch.object(nightly_builds, 'build_one', build_one), \
+                    mock.patch.object(nightly_builds, 'prune', lambda name, results: []), \
+                    mock.patch.object(nightly_builds, 'notify', lambda *a: sent.append(a) or {}), \
+                    mock.patch('builtins.print'):
+                code = nightly_builds.run('main', list(outcomes))
+            return code, sent, json.loads((home/'latest/summary.json').read_text()), nightly_builds.records
+
+    def test_a_target_that_stops_building_is_reported(self):
+        before = [{'target': 'five', 'branch': 'main', 'status': 'pass'}, {'target': 'x86-vm', 'branch': 'main',
+                                                                           'status': 'fail'}]
+        code, sent, summary, _ = self.check({'five': False, 'x86-vm': False}, before)
+        self.assertEqual(code, 1)
+        self.assertEqual(summary['stopped_building'], ['five'])
+        self.assertEqual([r['target'] for r in sent[0][2]], ['five'])
+
+    def test_a_first_failure_or_a_pass_says_nothing(self):
+        code, sent, summary, _ = self.check({'five': False, 'x86-vm': True})
+        self.assertEqual((code, sent, summary['stopped_building']), (1, [], []))
+
+    def test_each_result_has_commit_duration_and_log(self):
+        _, _, summary, _ = self.check({'five': True})
+        record = summary['results'][0]
+        for key in ('status', 'commit', 'seconds', 'log', 'directory', 'branch'):
+            self.assertIn(key, record)
+
+
 class Pinned(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
