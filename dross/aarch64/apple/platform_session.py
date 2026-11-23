@@ -359,11 +359,16 @@ def hallow_gate_up():
     return hallow_gate.proxy_up()
 
 
-def copy_build(directory, out):
-    """The build's files, here: DIRECTORY is HOST:PATH (platform.py's record) or a path on this machine."""
-    out.mkdir(parents=True, exist_ok=True)
+def build_files(directory, out=None):
+    """The build's files on this machine. DIRECTORY is HOST:PATH (platform.py's record): used where it is when it is
+    here and no out is given, else copied to out (prepare_update.py takes its desktop only from under target/)."""
     host, _, path = directory.rpartition(':')
-    for name in ('kernel.Image', 'desktop.bundle', 'manifest.json', 'ssh-client'):
+    names = ('kernel.Image', 'desktop.bundle', 'manifest.json', 'ssh-client')
+    if out is None and all(Path(path, name).exists() for name in names):
+        return Path(path)
+    out = out or Path(REPO / 'target/hallow-build' / Path(path).name)
+    out.mkdir(parents=True, exist_ok=True)
+    for name in names:
         if Path(path, name).exists():
             shutil.copy2(Path(path, name), out / name)
         else:
@@ -377,8 +382,9 @@ def start(args):
     if 'target' in out.parts:
         raise SystemExit('the session directory must be outside target/')
     out.mkdir(parents=True)
-    build = copy_build(args.build, out / 'build')
+    build = build_files(args.build)
     shutil.copy2(build / 'ssh-client', out / 'ssh-client')
+    (out / 'ssh-client').chmod(0o600)
     save(out / 'prepared.json', {'build': str(build), 'source': args.source, 'seconds': args.seconds})
     command = [sys.executable, str(Path(__file__).resolve()), '_supervise', '--out', str(out)]
     if sys.platform == 'darwin':
@@ -394,7 +400,7 @@ def install(args):
     from ship_boot import ship_boot
     out = args.out.resolve()
     out.mkdir(parents=True)
-    build = copy_build(args.build, REPO / 'target/hallow-install' / out.name)
+    build = build_files(args.build, REPO / 'target/hallow-install' / out.name)
     key = build / 'ssh-client'
     manifest = json.loads((TOOLS / 'host-tools.json').read_text())
     package = out / 'package'
