@@ -144,6 +144,52 @@ class Commands(unittest.TestCase):
             self.assertFalse((Path(root)/'cache/kind/key').exists())
 
 
+spec = importlib.util.spec_from_file_location('hallow_session', HERE.parent/'aarch64/apple/platform_session.py')
+hallow = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hallow)
+
+# From hallow's installed desktop (main 4f2c36719) booted through the gate, 2026-11-23.
+HALLOW_LOG = '''6,182,438642,-;fsd: ext4 ready
+6,245,513710,-;apple-agxd: agx hardware: calibrated max=1398000kHz shader-soft-faults=true
+6,408,733387,-;init: service oscar-launcher: the shipped /oscar/bin/3/oscar-launcher (from 51fa120b3d2c927a9518b56981233cb050a479a0, shipped before this image was built) is retired; running the image's
+6,411,736162,-;oscar-launcher: launcher: 21 programs in programs-pack
+6,424,748795,-;oscar-launcher: launcher: lists terminal notepad scrawl recorder six oscar-chat lichess webb3 rag python controls gps settings camera doom quake browser
+6,437,804659,-;oscar-windowd-gpu: windowd: first frame on the display at 804 ms
+6,439,816455,-;oscar-launcher: launcher: started oscar-term
+6,725,2787530,-;unixd: busybox: DROSS_SOURCE_SHA=4f2c3671993368f94f1571b3e7f1a3249606af4a
+'''
+
+
+class HallowSession(unittest.TestCase):
+    SHA = '4f2c3671993368f94f1571b3e7f1a3249606af4a'
+
+    def test_a_real_desktop_log_is_ready(self):
+        self.assertEqual(hallow.readiness(HALLOW_LOG, self.SHA), (True, []))
+
+    def test_another_commit_is_not_ready(self):
+        ready, problems = hallow.readiness(HALLOW_LOG, '0'*40)
+        self.assertFalse(ready)
+        self.assertEqual(problems, ['missing: DROSS_SOURCE_SHA='+'0'*40])
+
+    def test_no_launcher_app_is_not_ready(self):
+        text = HALLOW_LOG.replace('launcher: started oscar-term', 'launcher: waiting')
+        self.assertEqual(hallow.readiness(text, self.SHA), (False, ['missing: launcher: started oscar-term']))
+
+    def test_launcher_errors_fail_the_desktop(self):
+        for line in ['oscar-launcher: launcher: browser has no GPU (NotFound); rendering on the CPU',
+                     'oscar-launcher: launcher: quake: could not delegate vulkan-honeykrisp: AccessDenied',
+                     'oscar-launcher: launcher: power: Err(Closed)']:
+            with self.subTest(line):
+                ready, problems = hallow.readiness(HALLOW_LOG+'6,900,1,-;'+line+'\n', self.SHA)
+                self.assertFalse(ready)
+                self.assertEqual(problems, ['failed: '+line])
+
+    def test_a_panic_fails_the_desktop(self):
+        ready, problems = hallow.readiness(HALLOW_LOG+"6,901,1,-;oscar-term: panicked at 'x'\n", self.SHA)
+        self.assertFalse(ready)
+        self.assertIn('failed: panicked', problems)
+
+
 class Pinned(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()

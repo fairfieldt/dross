@@ -274,11 +274,46 @@ def last_build(name):
     return json.loads(path.read_text())
 
 
+# How each run method's session reports: its directory's READY and result files, relative to the session directory.
+SESSION_FILES = {'five-desktop': ('run/READY.json', 'run/result.json'), 'hallow-ram': ('READY.json', 'result.json')}
+HALLOW = DROSS/'aarch64/apple'
+
+
+def hallow_tools(chainloading=False):
+    """Hallow's controller tools in this checkout's target/: the pinned m1n1 (built here), its proxy client's venv and
+    J413's device tree (aarch64/apple/host-setup.py), in apple-m2; with chainloading, the m1n1 that loads DROSSBOOT's
+    boot image as stage 1 does, in apple-m2-chain. Made again whenever their sources change."""
+    import hashlib
+    sources = sorted([HALLOW/'host-setup.py', HALLOW/'j413-input.dtsi', *HALLOW.glob('m1n1_*.py')])
+    key = hashlib.sha256(b''.join(path.name.encode()+b'\0'+path.read_bytes() for path in sources)).hexdigest()
+    tools = REPO/('target/apple-m2-chain' if chainloading else 'target/apple-m2')
+    mark = tools/'platform-tools.key'
+    if (tools/'host-tools.json').exists() and mark.exists() and mark.read_text().strip() == key:
+        return tools
+    say(f'hallow: setting up the controller tools in {tools} (aarch64/apple/host-setup.py)')
+    run([sys.executable, HALLOW/'host-setup.py', '--out', tools, *(['--chainloading'] if chainloading else [])],
+        cwd=HALLOW)
+    mark.write_text(key+'\n')
+    return tools
+
+
 def install(name):
     t = target_config(name)
     built = last_build(name)
     if t['install'] == 'none':
         say(f'{name}: boots its image into RAM each time; nothing to install. Start it with: cargo xtask run {name}')
+        return
+    if t['install'] == 'hallow-drossboot':
+        if active_session(name):
+            raise SystemExit(f'{name} is running a session; cargo xtask stop {name} first')
+        python = hallow_tools()/'venv/bin/python'
+        hallow_tools(chainloading=True)
+        out = STATE/name/'installs'/stamp()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        say(f'{name}: installing {built["source"][:12]} on DROSSBOOT ({out})')
+        run([python, HALLOW/'platform_session.py', 'install', '--build', built['directory'],
+             '--source', built['source'], '--out', out], cwd=HALLOW)
+        save(STATE/name/'installed.json', {'source': built['source'], 'out': str(out), 'installed_utc': stamp()})
         return
     raise SystemExit(f'{name}: install method {t["install"]!r} is not implemented')
 
@@ -287,13 +322,19 @@ def session_dir(name):
     return STATE/name/'sessions'
 
 
+def session_files(session):
+    out = Path(session['out'])
+    ready, result = SESSION_FILES[session.get('run', 'five-desktop')]
+    return out/ready, out/result
+
+
 def active_session(name):
     path = STATE/name/'session.json'
     if not path.exists():
         return None
     session = json.loads(path.read_text())
     out = Path(session['out'])
-    result = out/'run/result.json'
+    _, result = session_files(session)
     if result.exists() and json.loads(result.read_text()).get('phase') == 'finished':
         return None
     launch = out/'launch.json'
@@ -310,25 +351,31 @@ def run_target(name, seconds):
     built = last_build(name)
     if active_session(name):
         raise SystemExit(f'{name} is already running; cargo xtask status {name}, or cargo xtask stop {name}')
-    if t['run'] != 'five-desktop':
+    if t['run'] not in SESSION_FILES:
         raise SystemExit(f'{name}: run method {t["run"]!r} is not implemented')
     out = session_dir(name)/stamp()
     out.parent.mkdir(parents=True, exist_ok=True)
     directory = built['directory']
-    command = [sys.executable, DROSS/'stability/five_desktop.py', 'start', '--source', built['source'],
-               '--kernel', directory+'/kernel.Image', '--bundle', directory+'/desktop.bundle',
-               '--seconds', str(seconds), '--out', out]
-    if t.get('ssh_key'):
-        host, path = directory.split(':', 1)
-        key = out.parent/f'{out.name}.ssh-client'
-        key.write_bytes(subprocess.check_output(['ssh', host, f'cat {shlex.quote(path)}/ssh-client']))
-        key.chmod(0o600)
-        command += ['--ssh-key', key]
-    run(command, cwd=DROSS/'stability')
-    save(STATE/name/'session.json', {'out': str(out), 'source': built['source'], 'started_utc': stamp(),
-                                      'seconds': seconds})
+    if t['run'] == 'five-desktop':
+        command = [sys.executable, DROSS/'stability/five_desktop.py', 'start', '--source', built['source'],
+                   '--kernel', directory+'/kernel.Image', '--bundle', directory+'/desktop.bundle',
+                   '--seconds', str(seconds), '--out', out]
+        if t.get('ssh_key'):
+            host, path = directory.split(':', 1)
+            key = out.parent/f'{out.name}.ssh-client'
+            key.write_bytes(subprocess.check_output(['ssh', host, f'cat {shlex.quote(path)}/ssh-client']))
+            key.chmod(0o600)
+            command += ['--ssh-key', key]
+        run(command, cwd=DROSS/'stability')
+    else:
+        python = hallow_tools()/'venv/bin/python'   # the m1n1 proxy client's, with pyserial
+        hallow_tools(chainloading=True)
+        run([python, HALLOW/'platform_session.py', 'start', '--build', directory, '--source', built['source'],
+             '--seconds', seconds, '--out', out], cwd=HALLOW)
+    session = {'out': str(out), 'source': built['source'], 'started_utc': stamp(), 'seconds': seconds, 'run': t['run']}
+    save(STATE/name/'session.json', session)
     say(f'{name}: waiting for the gpuq lease and the desktop ({out})')
-    ready, result, last = out/'run/READY.json', out/'run/result.json', 0
+    (ready, result), last = session_files(session), 0
     while not ready.exists():
         if result.exists():
             state = json.loads(result.read_text())
@@ -352,15 +399,18 @@ def stop(name):
         say(f'{name}: not running')
         return
     out = Path(session['out'])
-    run([sys.executable, DROSS/'stability/five_desktop.py', 'stop', '--out', out], cwd=DROSS/'stability')
-    result = out/'run/result.json'
+    if session.get('run', 'five-desktop') == 'five-desktop':
+        run([sys.executable, DROSS/'stability/five_desktop.py', 'stop', '--out', out], cwd=DROSS/'stability')
+    else:
+        run([sys.executable, HALLOW/'platform_session.py', 'stop', '--out', out], cwd=HALLOW)
+    _, result = session_files(session)
     deadline = time.monotonic()+900
     while active_session(name):
         if time.monotonic() > deadline:
             raise SystemExit(f'{name}: shutdown not confirmed after 15 minutes; see {out}')
         time.sleep(3)
     state = json.loads(result.read_text()) if result.exists() else {}
-    say(f'{name}: stopped ({state.get("status")}; safe to release: {state.get("safe_to_release")})')
+    say(f'{name}: stopped ({state.get("status")}; safe to release: {state.get("safe_to_release", state.get("status") == "pass")})')
 
 
 def status(names):
@@ -370,8 +420,8 @@ def status(names):
         session = active_session(name)
         running = 'not running'
         if session:
-            ready = (Path(session['out'])/'run/READY.json').exists()
-            running = ('running ' if ready else 'starting ')+session['source'][:12]
+            ready, _ = session_files(session)
+            running = ('running ' if ready.exists() else 'starting ')+session['source'][:12]
         say(f'{name}: {"built "+built["source"][:12]+" at "+built["directory"] if built else "not built"}; {running}')
 
 
