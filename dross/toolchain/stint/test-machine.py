@@ -37,6 +37,8 @@ class Model(BaseHTTPRequestHandler):
         try:
             if self.path != "/v1/chat/completions":
                 raise ValueError("unexpected model endpoint")
+            if self.headers.get("Authorization") != "Bearer " + self.server.credential:
+                raise ValueError("model did not receive its current provider credential")
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             messages = body["messages"]
             if body["model"] != "test" or not body["stream"]:
@@ -117,12 +119,18 @@ def exercise(args, root, model, port):
     (workspace / "seed.txt").write_text(model.seed + "\n")
     machine = root / "machine.json"
     machine.write_text(json.dumps({"name": name, "server": f"https://controller.test:{port}", "ca_file": "ca.pem"}))
-    models = root / "models.json"
-    models.write_text(json.dumps({"default": "local/test", "models": {"local/test": {
-        "id": "test", "api": "chat", "baseUrl": f"http://model.test:{model.server_port}/v1",
-        "properties": {"window": 32768}}}}))
+    home = root / "stint"
+    providers = home / "providers"
+    providers.mkdir(parents=True)
+    key_file = root / "model-key"
+    key_file.write_text(model.credential)
+    (providers / "local.json").write_text(json.dumps({
+        "group": "Fixture", "order": 10, "api": "chat", "baseUrl": f"http://model.test:{model.server_port}/v1",
+        "key": {"file": str(key_file)}, "properties": {"window": 32768},
+        "models": {"test": {"name": "Fixture model", "efforts": ["low", "high"], "defaultEffort": "low"}}}))
+    (home / "config.json").write_text(json.dumps({"default": "local/test"}))
     vm = [sys.executable, HERE / "run-machine.py", "--state", root / "state", "--machine", machine,
-          "--models", models, "--ca", ca, "--workspace", workspace, "--stint-source", args.stint_source,
+          "--stint-home", home, "--ca", ca, "--workspace", workspace, "--stint-source", args.stint_source,
           "--map-host", "controller.test=127.0.0.1", "--map-host", "model.test=127.0.0.1",
           "--log", root / "console.log"]
 
@@ -169,6 +177,11 @@ def exercise(args, root, model, port):
             r["state"] == "pending" and not r["replaces"]), None))
         api("/api/machines/requests/" + quote(request["code"], safe=""), {"add": True})
         machine_id = wait("native Stint visible", connected)["id"]
+        catalog = connected()["models"]["stint"]
+        listed = catalog["models"][0]
+        if (catalog["defaultModel"], listed["group"], listed["efforts"], listed["defaultEffort"]) != (
+                "local/test", "Fixture", ["low", "high"], "low"):
+            raise RuntimeError("incorrect model picker metadata")
         start = api("/api/sessions", {"machineId": machine_id, "harness": "stint", "model": "local/test",
                     "cwd": "/workspace", "prompt": "Copy the seed file and read the copy.",
                     "clientMessageId": ident()})
@@ -194,6 +207,8 @@ def exercise(args, root, model, port):
         guest = None
         wait("Oscar powered off", lambda: not any(m["id"] == machine_id and m["connected"]
                                                    for m in api("/api/machines")["machines"]))
+        model.credential = ident()
+        key_file.write_text(model.credential)
         reboot = [sys.executable, HERE / "run-machine.py", "--state", root / "state",
                   "--no-build", "--log", root / "reboot.log"]
         guest = guest_context.enter_context(process(reboot, root / "guest.log"))
@@ -222,6 +237,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="machine-check-", dir=target) as tmp:
         with ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
             model.seed, model.events, model.error = ident(), [], None
+            model.credential = ident()
             thread = threading.Thread(target=model.serve_forever, daemon=True)
             thread.start()
             try:
