@@ -38,7 +38,7 @@ import time
 HERE = Path(__file__).resolve().parent
 DROSS = HERE.parents[1]
 REPO = DROSS.parent
-TOOLS = REPO / 'target/apple-m2'
+TOOLS = DROSS / 'target/apple-m2'   # where run.py, probe.py and standalone.py look (dross/target)
 sys.path.insert(0, str(HERE))
 
 PRIMARY = '/dev/cu.usbmodemRP40JV9R5W1'
@@ -161,7 +161,7 @@ def ram_boot(build, lease, out):
                        timeout=900, cwd=HERE)
 
 
-CHAIN_TOOLS = REPO / 'target/apple-m2-chain'
+CHAIN_TOOLS = DROSS / 'target/apple-m2-chain'
 
 
 def boot_installed(lease, out, key):
@@ -374,7 +374,7 @@ def build_files(directory, out=None):
     names = ('kernel.Image', 'desktop.bundle', 'manifest.json', 'ssh-client')
     if out is None and all(Path(path, name).exists() for name in names):
         return Path(path)
-    out = out or Path(REPO / 'target/hallow-build' / Path(path).name)
+    out = out or Path(DROSS / 'target/hallow-build' / Path(path).name)
     out.mkdir(parents=True, exist_ok=True)
     for name in names:
         if Path(path, name).exists():
@@ -408,7 +408,7 @@ def install(args):
     from ship_boot import ship_boot
     out = args.out.resolve()
     out.mkdir(parents=True)
-    build = build_files(args.build, REPO / 'target/hallow-install' / out.name)
+    build = build_files(args.build, DROSS / 'target/hallow-install' / out.name)
     key = build / 'ssh-client'
     manifest = json.loads((TOOLS / 'host-tools.json').read_text())
     package = out / 'package'

@@ -286,7 +286,7 @@ def hallow_tools(chainloading=False):
     import hashlib
     sources = sorted([HALLOW/'host-setup.py', HALLOW/'j413-input.dtsi', *HALLOW.glob('m1n1_*.py')])
     key = hashlib.sha256(b''.join(path.name.encode()+b'\0'+path.read_bytes() for path in sources)).hexdigest()
-    tools = REPO/('target/apple-m2-chain' if chainloading else 'target/apple-m2')
+    tools = DROSS/('target/apple-m2-chain' if chainloading else 'target/apple-m2')
     mark = tools/'platform-tools.key'
     if (tools/'host-tools.json').exists() and mark.exists() and mark.read_text().strip() == key:
         return tools

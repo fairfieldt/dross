@@ -163,6 +163,11 @@ HALLOW_LOG = '''6,182,438642,-;fsd: ext4 ready
 class HallowSession(unittest.TestCase):
     SHA = '4f2c3671993368f94f1571b3e7f1a3249606af4a'
 
+    def test_controller_tools_are_where_the_hallow_tools_look(self):
+        # standalone.py (prepare_update.py's packager), run.py and probe.py take their tools only from dross/target.
+        for tools in (hallow.TOOLS, hallow.CHAIN_TOOLS):
+            self.assertTrue(tools.is_relative_to(HERE.parent/'target'), tools)
+
     def test_a_real_desktop_log_is_ready(self):
         self.assertEqual(hallow.readiness(HALLOW_LOG, self.SHA), (True, []))
 
