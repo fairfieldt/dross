@@ -1,4 +1,8 @@
 //! A bounded reader for the display driver that owns the first visible frame.
+//! Five and its VM receive an attenuated System handle for the log syscalls.
+//! The rest of its read scope is SYSTEM_INFO, SYSTEM_MEMORY_INFO,
+//! SYSTEM_CPU_TIME, TASK_NEXT, and SYSTEM_THREADS (which logs blocked threads).
+//! System control operations require write authority.
 
 use alloc::vec::Vec;
 use bootinfo::splash::{FRAME_NS, Log};

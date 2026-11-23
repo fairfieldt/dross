@@ -245,7 +245,7 @@ def main():
     directory = out / 'modules'
     directory.mkdir(exist_ok=True)
     for name, payload in entries.items():
-        if name in ['init.conf', 'entropy.seed', 'boot-epoch', 'virtiod', boot_profiles.MEMBER]:
+        if name in ['init.conf', 'entropy.seed', 'boot-epoch', 'virtiod', boot_profiles.MEMBER, desktop_graph.BOOT_DISPLAY]:
             continue
         if payload[:4] == b'\x7fELF':
             if payload[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', payload, 18)[0] != 183:
@@ -481,6 +481,7 @@ def main():
     profiles = out / boot_profiles.MEMBER
     profiles.write_bytes(boot_profiles.from_graph(rendered.splitlines()))
     modules[boot_profiles.MEMBER] = profiles
+    modules[desktop_graph.BOOT_DISPLAY] = desktop_graph.write_boot_display('hallow', out)
     pack(out / 'desktop.bundle', sorted(modules.items()), include_entropy=False)
     shutil.copyfile(image, out / 'kernel.Image')
     provenance = {

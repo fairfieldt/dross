@@ -638,6 +638,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='run-', dir=target) as directory, tempfile.TemporaryDirectory(prefix='dross-phone-') as sockets:
         work = Path(directory)
         conf = configuration(width, height,scale,args.check,cutout,browser_input.launcher_words())
+        import desktop_graph
+        boot_display = desktop_graph.write_boot_display('phone-vm', work)
         (work / 'init.conf').write_text(conf)
         (out / 'init.conf').write_text(conf)
         bundle = work / 'modules'
@@ -652,7 +654,8 @@ def main():
                       *[(name, DESKTOP / name) for name in [*SESSION, *[a for a in CARGO_APPS if not (args.check and a == SHIPPED)]]],
                       *([('oscar-inputcheck',DESKTOP/'oscar-inputcheck')] if args.check else []),
                       *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS], ('resources.pack', resources_pack(work)),
-                      *[(name, path) for name, (path, _) in GRANTS.items()], ('init.conf', work / 'init.conf')],
+                      *[(name, path) for name, (path, _) in GRANTS.items()], ('init.conf', work / 'init.conf'),
+                      (desktop_graph.BOOT_DISPLAY, boot_display)],
              # The phones boot their bundle deflated (phone/build_enchilada.py), so their emulation does too.
              compress=args.device != 'deck')
         qmp_path = Path(sockets) / 'qmp'

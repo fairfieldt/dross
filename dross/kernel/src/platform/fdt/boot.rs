@@ -108,6 +108,10 @@ extern "C" fn boot_cpu<H: Hooks>(state: u64) -> ! {
         crate::heap::audit_test();
         crate::mem::audit_test();
         crate::paging::audit_test();
+        #[cfg(all(target_arch = "aarch64", not(feature = "enchilada-indicator-check")))]
+        if boot.fdt.find_compatible(&["simple-framebuffer"]).is_none() {
+            crate::address_space::audit_ram_scanout();
+        }
         crate::account::audit_test();
         crate::process::audit_prepare();
         crate::memory::audit_test();
@@ -470,7 +474,7 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
     let mut handles = Vec::new();
     for &(name, offset, size) in modules
         .iter()
-        .filter(|m| !matches!(m.0, "init" | "entropy.seed" | "boot-epoch" | boot_bundle::boot_profiles::MODULE))
+        .filter(|m| !matches!(m.0, "init" | "entropy.seed" | "boot-epoch" | boot_bundle::boot_profiles::MODULE | bootinfo::splash::MODULE))
     {
         text.push_str(&alloc::format!("@module/{name}\n"));
         handles.push(Entry::new(Object::Memory(Arc::new(Memory::module(
@@ -486,8 +490,8 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
     let profiles = modules.iter()
         .find(|m| m.0 == boot_bundle::boot_profiles::MODULE)
         .map(|&(_, offset, size)| &bytes[offset..offset + size]);
-    let rotation = modules.iter().find(|m| m.0 == "init.conf")
-        .and_then(|&(_, offset, size)| bootinfo::splash::desktop_rotation(&bytes[offset..offset + size]));
+    let rotation = modules.iter().find(|m| m.0 == bootinfo::splash::MODULE)
+        .and_then(|&(_, offset, size)| bootinfo::splash::Rotation::decode(&bytes[offset..offset + size]));
     #[cfg(target_arch = "aarch64")]
     if let Some(rotation) = rotation {
         crate::log::start_splash(rotation);

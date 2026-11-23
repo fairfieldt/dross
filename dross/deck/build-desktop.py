@@ -850,6 +850,7 @@ def stage(args, mesa, target):
     files.update(boot_modules(args))
     if is_desktop(args):
         # The launcher's programs as one pack (desktop_graph.launcher_packs), in place of a module each.
+        files[desktop_graph.BOOT_DISPLAY] = desktop_graph.boot_display(args.profile)
         files = desktop_graph.launcher_packs(args.profile, files)
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     check_init_conf(files['init.conf'])
@@ -968,6 +969,7 @@ def stage_mac(args, mesa, target):
     files.update(boot_modules(args))
     if is_desktop(args):
         # The launcher's programs as one pack (desktop_graph.launcher_packs), in place of a module each.
+        files[desktop_graph.BOOT_DISPLAY] = desktop_graph.boot_display(args.profile)
         files = desktop_graph.launcher_packs(args.profile, files)
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     check_init_conf(files['init.conf'])

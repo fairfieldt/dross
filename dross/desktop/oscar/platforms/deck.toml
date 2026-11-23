@@ -1,6 +1,7 @@
 # Steam Deck LCD: what this platform adds to the one desktop graph (desktop/tools/desktop_graph.py). Only devices and
 # their services; the desktop itself is the graph's. deck/build-desktop.py fills {NAME}.
 arch = "x86_64"
+display-rotation = 90
 # deck/build-desktop.py's --host-key is Dropbear's own.
 ssh-hostkey = "dropbear:/etc/dropbear/hostkey"
 
@@ -33,7 +34,7 @@ drivers = [
     "native deck-input @touch-i2c=i2c @touch-gpio=gpio @seat=seat",
 ]
 # The source this image reports, which the hardware runner reads (stability/deck_run.py).
-session = "%offset=0 %rotation=90"
+session = "%offset=0"
 services = ["native deck-watchdog @watchdog=resource/physical", "check busybox 0 cat /etc/dross-build.json"]
 # The wired address, router and DNS servers come from DHCP, asked for under the machine's name.
 netd = "%dhcp=1 %hostname={hostname}"

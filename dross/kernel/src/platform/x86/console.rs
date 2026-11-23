@@ -135,14 +135,10 @@ pub fn end_splash() {
     });
 }
 
-pub fn splash_frame(now: u64) {
+pub fn splash_frame(now: u64) -> Option<crate::fbcon::SplashFrame> {
     x86_64::instructions::interrupts::without_interrupts(|| {
-        if let Some(mut serial) = SERIAL.try_lock()
-            && let Some(fb) = &mut serial.fb
-        {
-            fb.splash_frame(now);
-        }
-    });
+        SERIAL.try_lock()?.fb.as_mut()?.splash_frame(now)
+    })
 }
 
 /// For panics and fatal exceptions: does not wait for a lock another CPU may hold forever.

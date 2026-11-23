@@ -21,6 +21,7 @@ const WORD: [&[u8; 43]; 7] = [
     b".######..#.........#####...######...######.",
 ];
 const COLS: usize = 48;
+const MAX_LOG_WIDTH: usize = COLS * 12;
 const VISIBLE: usize = 4;
 const QUEUED: usize = 24;
 pub const FRAME_NS: u64 = 16_666_667;
@@ -41,21 +42,18 @@ pub enum Rotation {
     Clockwise,
 }
 
-/// The ordinary Oscar graph owns the splash. Keep the diagnostic console on
-/// images whose init configuration has no desktop session.
-pub fn desktop_rotation(config: &[u8]) -> Option<Rotation> {
-    let config = core::str::from_utf8(config).ok()?;
-    config.lines().find_map(|line| {
-        let mut words = line.split_ascii_whitespace();
-        if words.next() != Some("native") || words.next() != Some("oscar-session") {
-            return None;
+/// A kernel-only display property from the resolved desktop image profile.
+/// Older images and unknown encodings leave the ordinary diagnostic console.
+pub const MODULE: &str = "boot-display";
+
+impl Rotation {
+    pub fn decode(property: &[u8]) -> Option<Self> {
+        match property {
+            [1, 0] => Some(Self::Normal),
+            [1, 1] => Some(Self::Clockwise),
+            _ => None,
         }
-        Some(if words.any(|word| word == "%rotation=90") {
-            Rotation::Clockwise
-        } else {
-            Rotation::Normal
-        })
-    })
+    }
 }
 
 /// Geometry is checked once so all rendering stays within the visible surface
@@ -87,12 +85,16 @@ impl Layout {
         self.format.pixel(r, g, b)
     }
 
-    // A logical horizontal run is strided on a rotated panel.
-    fn run(self, x: usize, y: usize, width: usize, color: u32, write: &mut impl FnMut(usize, u32)) {
-        let (mut i, step) = match self.rotation {
+    fn row_start(self, x: usize, y: usize) -> (usize, usize) {
+        match self.rotation {
             Rotation::Normal => (y * self.stride + x, 1),
             Rotation::Clockwise => (x * self.stride + (self.height - 1 - y), self.stride),
-        };
+        }
+    }
+
+    // A logical horizontal run is strided on a rotated panel.
+    fn run(self, x: usize, y: usize, width: usize, color: u32, write: &mut impl FnMut(usize, u32)) {
+        let (mut i, step) = self.row_start(x, y);
         for _ in 0..width {
             write(i, color);
             i = i.wrapping_add(step);
@@ -119,8 +121,11 @@ impl Layout {
     }
 
     fn draw_signature(self, mut write: impl FnMut(usize, u32)) {
-        let unit = (self.width / 240).clamp(1, 16);
-        let arch_unit = (self.height / 450).clamp(1, 4);
+        // Fit both lines even if an EDID mode is unusually wide or the
+        // rotation puts the panel's short dimension across the type.
+        let unit = (self.width / 240).clamp(1, 16).min(self.height / 24);
+        let arch_cols = (ISA.len() * 7).saturating_sub(2);
+        let arch_unit = (self.height / 450).clamp(1, 4).min(self.width / arch_cols.max(1));
         let gap = 3 * unit;
         let word_x = (self.width - WORD[0].len() * unit) / 2;
         let top = self.height * 47 / 100 - (WORD.len() * unit + gap + 8 * arch_unit) / 2;
@@ -134,7 +139,7 @@ impl Layout {
                 }
             }
         }
-        let arch_x = (self.width - (ISA.len() * 7).saturating_sub(2) * arch_unit) / 2;
+        let arch_x = (self.width - arch_cols * arch_unit) / 2;
         let arch_y = top + WORD.len() * unit + gap;
         let arch_color = self.color(ARCH);
         for (col, &b) in ISA.iter().enumerate() {
@@ -154,6 +159,17 @@ impl Layout {
     /// Draw only the clipped console viewport. The first two rows fade in
     /// downwards; the last two use the full muted foreground.
     pub fn draw_log(self, log: &Log, mut write: impl FnMut(usize, u32)) {
+        self.log_rows(log, |offset, step, row| {
+            for (i, &pixel) in row.iter().enumerate() {
+                write(offset + i * step, pixel);
+            }
+            true
+        });
+    }
+
+    /// Emit one bounded row at a time. A caller losing its display ownership
+    /// can stop before writing the next row.
+    pub fn log_rows(self, log: &Log, mut write: impl FnMut(usize, usize, &[u32]) -> bool) {
         let unit = (self.width.min(self.height) / 500).clamp(1, 2);
         let column = 6 * unit;
         let row = 10 * unit;
@@ -162,29 +178,31 @@ impl Layout {
         let cols = (self.width * 9 / 10 / column).min(COLS);
         let background = self.background();
         let skip = (log.offset * row as u64 / ROW_NS) as usize;
+        let mut pixels = [0; MAX_LOG_WIDTH];
+        let pixels = &mut pixels[..cols * column];
         for dy in 0..VISIBLE * row {
             let source_y = dy + skip;
             let strength = (dy * 256 / (2 * row)).min(256);
             let color = self.color(core::array::from_fn(|i| {
                 (BACKGROUND[i] as usize + (CONSOLE[i] - BACKGROUND[i]) as usize * strength / 256) as u8
             }));
+            pixels.fill(background);
             let line = log.line(source_y / row);
             let glyph_y = (source_y % row) / unit;
-            for col in 0..cols {
-                let bits = if glyph_y < 8 {
-                    line.map_or(0, |bytes| font::row(bytes[col], glyph_y))
-                } else {
-                    0
-                };
-                let left = x + col * column;
-                if bits == 0 {
-                    self.run(left, y + dy, column, background, &mut write);
-                } else {
-                    for bit in 0..6 {
-                        let color = if bits & (16 >> bit) != 0 { color } else { background };
-                        self.run(left + bit * unit, y + dy, unit, color, &mut write);
+            if glyph_y < 8 && let Some(line) = line {
+                for (col, &byte) in line[..cols].iter().enumerate() {
+                    let bits = font::row(byte, glyph_y);
+                    for bit in 0..5 {
+                        if bits & (16 >> bit) != 0 {
+                            let start = col * column + bit * unit;
+                            pixels[start..start + unit].fill(color);
+                        }
                     }
                 }
+            }
+            let (offset, step) = self.row_start(x, y + dy);
+            if !write(offset, step, pixels) {
+                break;
             }
         }
     }
@@ -192,6 +210,7 @@ impl Layout {
 
 /// Completed diagnostic lines and a time-based scroll position. If the log
 /// outruns the display, coalesce the last queued line, never a visible line.
+#[derive(Clone)]
 pub struct Log {
     lines: [[u8; COLS]; QUEUED],
     current: [u8; COLS],
@@ -274,10 +293,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desktop_config_selects_only_a_real_session() {
-        assert_eq!(desktop_rotation(b"# native oscar-session %rotation=90\nnative oscar-session-check"), None);
-        assert_eq!(desktop_rotation(b"native oscar-session @display=display"), Some(Rotation::Normal));
-        assert_eq!(desktop_rotation(b"  native oscar-session %rotation=90"), Some(Rotation::Clockwise));
+    fn only_the_typed_display_property_enables_the_splash() {
+        assert_eq!(Rotation::decode(&[1, 0]), Some(Rotation::Normal));
+        assert_eq!(Rotation::decode(&[1, 1]), Some(Rotation::Clockwise));
+        for invalid in [&[][..], &[1], &[1, 2], &[2, 0], &[1, 0, 0], b"native oscar-session %rotation=90"] {
+            assert_eq!(Rotation::decode(invalid), None);
+        }
     }
 
     #[test]
@@ -315,6 +336,10 @@ mod tests {
             (2560, 1600, PixelFormat::Bgr10, Rotation::Normal),
             (1024, 768, PixelFormat::Bgr, Rotation::Normal),
             (800, 1280, PixelFormat::Bgr, Rotation::Clockwise),
+            (8192, 120, PixelFormat::Bgr, Rotation::Normal),
+            (8192, 120, PixelFormat::Bgr, Rotation::Clockwise),
+            (160, 8192, PixelFormat::Bgr, Rotation::Normal),
+            (160, 8192, PixelFormat::Bgr, Rotation::Clockwise),
         ];
         let mut log = Log::new();
         log.push(b"display: ready");

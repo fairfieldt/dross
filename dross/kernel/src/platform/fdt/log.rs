@@ -112,15 +112,20 @@ pub fn start_splash(rotation: bootinfo::splash::Rotation) {
 }
 
 pub fn end_splash() {
-    if let Some(screen) = SCREEN.lock().as_mut() { screen.end_splash(); }
+    let mut screen = SCREEN.lock();
+    if let Some(console) = screen.as_mut() {
+        console.end_splash();
+        // The virtio surface belongs to its display owner after the first
+        // mapping. The kernel diagnostic console remains on firmware displays.
+        #[cfg(target_arch = "aarch64")]
+        if console.is_ram_backed() {
+            *screen = None;
+        }
+    }
 }
 
-pub fn splash_frame(now: u64) {
-    if let Some(mut screen) = SCREEN.try_lock()
-        && let Some(screen) = screen.as_mut()
-    {
-        screen.splash_frame(now);
-    }
+pub fn splash_frame(now: u64) -> Option<crate::fbcon::SplashFrame> {
+    SCREEN.try_lock()?.as_mut()?.splash_frame(now)
 }
 
 // Finite silent qualification only. Never count a banner request, text sent

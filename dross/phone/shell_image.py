@@ -383,6 +383,9 @@ def main():
                    *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
                    f'{RESOURCES}={out / RESOURCES}',
                    *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
+        if not a.hardware_check:
+            display = desktop_graph.write_boot_display('phone', out)
+            modules.append(f'{display.name}={display}')
         run([sys.executable, 'phone/build_enchilada.py', '--stock-dtb', str(inputs['stock']),
              '--mainline-dtb', str(inputs['mainline']), '--out', str(out), '--config', str(out / 'input.conf'),
              *[x for m in modules for x in ('--module', m)],

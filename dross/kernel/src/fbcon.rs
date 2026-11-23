@@ -13,6 +13,9 @@ static CLAIMS: AtomicUsize = AtomicUsize::new(0);
 // CLAIMS, so it never takes this lock while holding the serial console lock.
 static OWNERSHIP: spin::Mutex<()> = spin::Mutex::new(());
 static SPLASH_DUE: AtomicU64 = AtomicU64::new(u64::MAX);
+// A prepared frame holds this only for a single row of stores. A display
+// handoff takes it once to invalidate any outstanding frame snapshot.
+static SPLASH_WRITER: spin::Mutex<Option<usize>> = spin::Mutex::new(None);
 
 // 120 physical rows below the 3:1-scaled application canvas stay in kernel custody.
 // The writable prefix rounds *up* to a whole page; the banner starts well after it.
@@ -58,19 +61,53 @@ pub fn claimed() -> bool {
 }
 
 /// Paint on an idle CPU, never from a log producer or a timer interrupt.
-/// A single shared deadline picks the CPU and stops waking it once caught up.
+/// CPU 0 alone arms the deadline, and stops waking once the log catches up.
 pub fn splash_idle() -> Option<u64> {
+    if crate::cpu::index() != 0 {
+        return None;
+    }
     let due = SPLASH_DUE.load(Ordering::Acquire);
     if due == u64::MAX {
         return None;
     }
     let now = crate::time::now_ns();
     if now >= due && SPLASH_DUE.compare_exchange(due, now + splash::FRAME_NS, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-        crate::log::splash_frame(now);
+        if let Some(frame) = crate::log::splash_frame(now) {
+            frame.paint();
+        }
     }
     match SPLASH_DUE.load(Ordering::Acquire) {
         u64::MAX => None,
         due => Some(due),
+    }
+}
+
+pub struct SplashFrame {
+    base: usize,
+    layout: Layout,
+    log: Log,
+    #[cfg(target_arch = "aarch64")]
+    _ram_backing: Option<alloc::sync::Arc<crate::memory::Memory>>,
+}
+
+impl SplashFrame {
+    fn paint(self) {
+        self.layout.log_rows(&self.log, |offset, step, row| {
+            {
+                let writer = SPLASH_WRITER.lock();
+                if *writer != Some(self.base) || claimed() {
+                    return false;
+                }
+                let base = self.base as *mut u32;
+                // The active layout bounds these stores. The writer lock
+                // holds this row ahead of any display claim or reset.
+                for (i, &pixel) in row.iter().enumerate() {
+                    unsafe { base.add(offset + i * step).write_volatile(pixel) };
+                }
+            }
+            crate::sched::preemption_window();
+            true
+        });
     }
 }
 use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
@@ -138,6 +175,10 @@ impl Console {
         }
         // A phone's pixels are small too, however few of them there are across it.
         let size = if fb.width >= 2560 || fb.height >= 2000 { RasterHeight::Size32 } else { RasterHeight::Size16 };
+        let char_w = get_raster_width(FontWeight::Regular, size);
+        if width < char_w || height < size.val() {
+            return None;
+        }
         let mut c = Console {
             base: address as *mut u32,
             #[cfg(feature="enchilada-wake-peer")] board_panel:panel(fb),
@@ -146,7 +187,7 @@ impl Console {
             stride: fb.stride as usize,
             format: fb.format,
             size,
-            char_w: get_raster_width(FontWeight::Regular, size),
+            char_w,
             char_h: size.val(),
             col: 0,
             row: 0,
@@ -168,6 +209,11 @@ impl Console {
         Some(console)
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub fn is_ram_backed(&self) -> bool {
+        self._ram_backing.is_some()
+    }
+
     pub fn start_splash(&mut self, rotation: Rotation) -> bool {
         if cfg!(feature = "enchilada-indicator-check") {
             return false;
@@ -180,24 +226,32 @@ impl Console {
         // The console lock (or boot-time construction) gives this writer exclusive access.
         layout.draw(|i, color| unsafe { self.base.add(i).write_volatile(color) });
         self.splash = Some((layout, Log::new()));
+        *SPLASH_WRITER.lock() = Some(self.base as usize);
         true
     }
 
     pub fn end_splash(&mut self) -> bool {
+        if self.splash.take().is_none() {
+            return false;
+        }
+        *SPLASH_WRITER.lock() = None;
         SPLASH_DUE.store(u64::MAX, Ordering::Release);
-        self.splash.take().is_some()
+        true
     }
 
-    pub fn splash_frame(&mut self, now: u64) {
-        let Some((layout, log)) = self.splash.as_mut() else { return };
-        if !claimed() && log.advance(now) {
-            let base = self.base;
-            // The log lock serializes this with the first program's display claim.
-            layout.draw_log(log, |i, color| unsafe { base.add(i).write_volatile(color) });
-        }
+    pub fn splash_frame(&mut self, now: u64) -> Option<SplashFrame> {
+        let (layout, log) = self.splash.as_mut()?;
+        let repaint = !claimed() && log.advance(now);
         if !log.pending() {
             SPLASH_DUE.store(u64::MAX, Ordering::Release);
         }
+        repaint.then(|| SplashFrame {
+            base: self.base as usize,
+            layout: *layout,
+            log: log.clone(),
+            #[cfg(target_arch = "aarch64")]
+            _ram_backing: self._ram_backing.clone(),
+        })
     }
 
     fn rows(&self) -> usize {
@@ -299,8 +353,12 @@ impl Console {
     pub fn put(&mut self, c: char) {
         if let Some((_, log)) = self.splash.as_mut() {
             let byte = u8::try_from(c).unwrap_or(b'?');
-            if log.put(byte) {
-                let _ = SPLASH_DUE.compare_exchange(u64::MAX, crate::time::now_ns(), Ordering::AcqRel, Ordering::Relaxed);
+            if log.put(byte)
+                && SPLASH_DUE.compare_exchange(u64::MAX, crate::time::now_ns(), Ordering::AcqRel, Ordering::Relaxed).is_ok()
+                && crate::smp::online() > 1
+                && crate::cpu::index() != 0
+            {
+                crate::platform::ipi::reschedule(0);
             }
             return;
         }

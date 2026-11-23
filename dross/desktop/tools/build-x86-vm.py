@@ -125,6 +125,7 @@ def main():
     files.update({name: Path(binary).read_bytes() for name, binary in sorted(apps.items())})
     files.update({name: Path(source).read_bytes() for name, source in sorted(shipped.grant_files.items())})
     files.update({'rootfs.tar': rootfs.read_bytes(), 'init.conf': conf.encode(), 'apps.conf': app_catalog.apps_conf(PLATFORM)})
+    files[desktop_graph.BOOT_DISPLAY] = desktop_graph.boot_display(PLATFORM)
     # The launcher's programs as one pack (desktop_graph.launcher_packs), in place of a module each.
     files = desktop_graph.launcher_packs(PLATFORM, files)
     package(files, WORK / 'cargo', out)

@@ -1054,12 +1054,12 @@ impl AddressSpace {
         // The finite A6003 indicator-check bundle has no display client. Deny
         // even a later display mapping instead of racing a compositor repaint.
         #[cfg(feature="enchilada-wake-peer")]
-        if mem.as_ref().is_some_and(|m|m.is_display() && !m.is_wake_canvas()){return Err(Error::AccessDenied)}
+        if mem.as_ref().is_some_and(|m|m.claims_display() && !m.is_wake_canvas()){return Err(Error::AccessDenied)}
         #[cfg(all(feature="enchilada-indicator-check",not(feature="enchilada-wake-peer")))]
-        if mem.as_ref().is_some_and(|m|m.is_display()){return Err(Error::AccessDenied)}
+        if mem.as_ref().is_some_and(|m|m.claims_display()){return Err(Error::AccessDenied)}
         let _display = mem
             .as_ref()
-            .filter(|m| m.is_display())
+            .filter(|m| m.claims_display())
             .map(|_| crate::fbcon::Claim::new());
         let mapping = Mapping {
             len,
@@ -2600,7 +2600,53 @@ fn audit_injection() {
 fn memory_leaf(physical: u64, flags: u64, memory: &Memory) -> u64 {
     #[cfg(target_arch = "aarch64")]
     if memory.is_normal_noncached() { return crate::paging::user_noncached_leaf(physical,flags); }
-    user_leaf(physical,flags,memory.uncached(),memory.is_display())
+    user_leaf(physical,flags,memory.uncached(),memory.is_device_display())
+}
+
+/// The VM fixture uses RAM for scanout, whereas the real phone and M2 expose
+/// a device-backed surface. Cache attributes and ownership are independent.
+#[cfg(all(target_arch = "aarch64", feature = "audit-test"))]
+pub fn audit_ram_scanout() {
+    let account = crate::account::Account::new(64 * PAGE);
+    let mut memory = Memory::anonymous_in(2 * PAGE, true, false, account.clone()).unwrap();
+    let physical = memory.page_phys(0);
+    memory.mark_scanout_ram();
+    let ram = Arc::new(memory);
+    let window = Memory::window(ram.clone(), PAGE, PAGE).unwrap();
+    let device = Arc::new(Memory::display(0x1000_0000, 2 * PAGE));
+    let device_window = Memory::window(device.clone(), PAGE, PAGE).unwrap();
+    let flags = vm::READ | vm::WRITE;
+    for (memory, address) in [(&ram, physical), (&window, physical + PAGE)] {
+        assert!(memory.claims_display() && memory.is_ram() && !memory.is_device_display());
+        assert_eq!(memory_leaf(address, flags, memory), user_leaf(address, flags, false, false));
+        assert!(matches!(Memory::composed(alloc::vec![memory.clone()], None), Err(Error::WrongType)));
+        assert_eq!(memory.write_ram(0, &[1]), Err(Error::AccessDenied));
+        assert!(!memory.is_private_output(memory.size()));
+    }
+    for memory in [&device, &device_window] {
+        let address = memory.page_phys(0);
+        assert!(memory.claims_display() && !memory.is_ram() && memory.is_device_display());
+        assert_eq!(memory_leaf(address, flags, memory), user_leaf(address, flags, false, true));
+        assert!(matches!(Memory::composed(alloc::vec![memory.clone()], None), Err(Error::WrongType)));
+    }
+    assert_ne!(user_leaf(physical, flags, false, false), user_leaf(physical, flags, false, true));
+
+    let space = AddressSpace::new_in(account.clone()).unwrap();
+    let at = 0x10_0000;
+    assert!(!crate::fbcon::claimed());
+    space.map(ram, 0, 2 * PAGE, at, flags).unwrap();
+    assert!(crate::fbcon::claimed());
+    space.unmap_range(at, PAGE).unwrap();
+    assert!(crate::fbcon::claimed());
+    space.unmap(at + PAGE, PAGE).unwrap();
+    assert!(!crate::fbcon::claimed());
+    let alias = space.map(window, 0, PAGE, at, flags).unwrap();
+    assert!(crate::fbcon::claimed());
+    space.unmap(alias, PAGE).unwrap();
+    assert!(!crate::fbcon::claimed());
+    drop(space);
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("paging: RAM scanout cache attributes, composition and claim retirement passed");
 }
 
 /// Empties a process root's user entries, leaving the kernel's (KERNEL_ROOT_ENTRY) in place.
