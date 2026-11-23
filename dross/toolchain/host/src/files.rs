@@ -37,6 +37,8 @@ fn error(error: FileError) -> i32 {
         FileError::NotEmpty => 6,
         FileError::NoSpace => 7,
         FileError::Invalid => 8,
+        FileError::Busy => 13,
+        FileError::TimedOut => 14,
         FileError::Limit | FileError::TooLarge => 9,
         _ => 10,
     }
@@ -341,6 +343,20 @@ unsafe extern "C" fn dross_host_file_op(id: usize, op: u32, arg: u64, out: *mut 
         5 => {
             let times = unsafe { slice::from_raw_parts(out, 2) };
             file.file.with(|f| f.set_times(arg as u32, times[0], times[1], deadline()))
+        }
+        6 => {
+            if (arg == 1 && !file.readable) || (arg == 2 && !file.writable) {
+                return 3;
+            }
+            // Picked paths reopen one service endpoint, so they cannot own independent locks.
+            let Source::Own(owner) = &mut file.file else { return 11; };
+            let range = fs::LockRange {
+                offset: 0,
+                length: u64::MAX,
+                mode: if arg == 2 { fs::LockMode::Exclusive } else { fs::LockMode::Shared },
+            };
+            let ranges = if arg == 0 { &[][..] } else { core::slice::from_ref(&range) };
+            owner.set_locks(fs::lock_domain::FILE, ranges, deadline())
         }
         _ => return 8,
     };

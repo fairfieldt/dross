@@ -315,20 +315,41 @@ impl File {
         if flags == 0 { return Ok(()); }
         result(unsafe { dross_host_file_op(self.0.0, 5, flags, args.as_mut_ptr()) })
     }
+    fn acquire(&self, mode: u64) -> io::Result<()> {
+        let mut delay = crate::time::Duration::from_millis(1);
+        loop {
+            match self.op(6, mode) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    crate::thread::sleep(delay);
+                    delay = (delay * 2).min(crate::time::Duration::from_millis(32));
+                }
+                result => return result.map(|_| ()),
+            }
+        }
+    }
     pub fn lock(&self) -> io::Result<()> {
-        unsupported()
+        self.acquire(2)
     }
     pub fn lock_shared(&self) -> io::Result<()> {
-        unsupported()
+        self.acquire(1)
     }
     pub fn unlock(&self) -> io::Result<()> {
-        unsupported()
+        self.op(6, 0).map(|_| ())
+    }
+    fn try_acquire(&self, mode: u64) -> Result<(), TryLockError> {
+        self.op(6, mode).map(|_| ()).map_err(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                TryLockError::WouldBlock
+            } else {
+                TryLockError::Error(e)
+            }
+        })
     }
     pub fn try_lock(&self) -> Result<(), TryLockError> {
-        Err(TryLockError::Error(crate::sys::pal::unsupported_err()))
+        self.try_acquire(2)
     }
     pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
-        self.try_lock()
+        self.try_acquire(1)
     }
 }
 #[derive(Debug)]

@@ -52,6 +52,18 @@ fn files() {
         .create_new(true)
         .open("made/first")
         .unwrap();
+    {
+        let independent = fs::File::open("made/first").unwrap();
+        file.lock().unwrap();
+        assert!(matches!(independent.try_lock_shared(), Err(fs::TryLockError::WouldBlock)));
+        file.try_clone().unwrap().unlock().unwrap();
+        independent.lock_shared().unwrap();
+        file.try_lock_shared().unwrap();
+        assert!(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        drop(independent);
+        file.try_lock().unwrap();
+        file.unlock().unwrap();
+    }
     let data: Vec<u8> = (0..200_000).map(|n| (n ^ (n >> 8)) as u8).collect();
     file.write_all(&data).unwrap();
     file.sync_all().unwrap();
