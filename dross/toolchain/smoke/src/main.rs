@@ -21,6 +21,7 @@ impl Drop for OnDrop {
 }
 thread_local! { static DTOR: OnDrop = const { OnDrop }; }
 fn files() {
+    assert_eq!(std::fs::metadata("").unwrap_err().kind(), std::io::ErrorKind::NotFound);
     use std::{
         fs,
         io::{Read, Seek, SeekFrom, Write},

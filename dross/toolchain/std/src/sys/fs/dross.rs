@@ -89,8 +89,9 @@ fn native_path(path: &Path) -> io::Result<String> {
     }
     Ok(path)
 }
-fn path_op(op: u32, path: &Path, to: &Path) -> io::Result<[u64; 5]> {
-    let (path, to) = (native_path(path)?, native_path(to)?);
+fn path_op(op: u32, path: &Path, to: Option<&Path>) -> io::Result<[u64; 5]> {
+    let path = native_path(path)?;
+    let to = to.map(native_path).transpose()?.unwrap_or_default();
     let mut out = [0; 5];
     result(unsafe {
         dross_host_path_op(
@@ -372,7 +373,7 @@ impl DirBuilder {
         Self
     }
     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
-        path_op(1, p, Path::new("")).map(|_| ())
+        path_op(1, p, None).map(|_| ())
     }
 }
 #[derive(Debug)]
@@ -434,25 +435,25 @@ pub fn readdir(path: &Path) -> io::Result<ReadDir> {
     Ok(ReadDir(listing.entries.into_iter()))
 }
 pub fn stat(path: &Path) -> io::Result<FileAttr> {
-    Ok(FileAttr(path_op(5, path, Path::new(""))?))
+    Ok(FileAttr(path_op(5, path, None)?))
 }
 pub fn lstat(path: &Path) -> io::Result<FileAttr> {
-    Ok(FileAttr(path_op(7, path, Path::new(""))?))
+    Ok(FileAttr(path_op(7, path, None)?))
 }
 pub fn unlink(path: &Path) -> io::Result<()> {
     if stat(path)?.file_type().is_dir() {
         return Err(io::ErrorKind::IsADirectory.into());
     }
-    path_op(2, path, Path::new("")).map(|_| ())
+    path_op(2, path, None).map(|_| ())
 }
 pub fn rmdir(path: &Path) -> io::Result<()> {
     if !stat(path)?.file_type().is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
-    path_op(2, path, Path::new("")).map(|_| ())
+    path_op(2, path, None).map(|_| ())
 }
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
-    path_op(3, from, to).map(|_| ())
+    path_op(3, from, Some(to)).map(|_| ())
 }
 pub fn exists(path: &Path) -> io::Result<bool> {
     match stat(path) {
@@ -492,7 +493,7 @@ pub fn symlink(_: &Path, _: &Path) -> io::Result<()> {
     unsupported()
 }
 pub fn link(from: &Path, to: &Path) -> io::Result<()> {
-    path_op(6, from, to).map(|_| ())
+    path_op(6, from, Some(to)).map(|_| ())
 }
 pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     stat(path)?;
@@ -536,5 +537,5 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
     Ok(copied)
 }
 pub fn remove_dir_all(path: &Path) -> io::Result<()> {
-    path_op(4, path, Path::new("")).map(|_| ())
+    path_op(4, path, None).map(|_| ())
 }
