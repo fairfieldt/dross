@@ -64,6 +64,11 @@ pub mod object {
         pub object: Object,
         pub rights: u32,
     }
+    impl Entry {
+        pub fn bind_owner(&mut self) {
+            self.rights &= !(dross_abi::rights::TRANSFER | dross_abi::rights::DUPLICATE);
+        }
+    }
     pub struct Handles(Vec<Option<Entry>>);
     impl Handles {
         pub fn new(e: Entry) -> Self {
