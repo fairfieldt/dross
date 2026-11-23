@@ -22,7 +22,11 @@ def load(name,path):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for n in ['work','inputs','evidence']:p.add_argument('--'+n,type=Path,required=True)
+    p.add_argument('--usb-observer', action='store_true',
+                   help='fixed RAM-only graph for a tethered m1n1 observer')
     p.add_argument('--source-commit',required=True);a=p.parse_args()
+    purpose = q.USB_OBSERVER_PURPOSE if a.usb_observer else q.PURPOSE
+    config, config_sha = q.graph(purpose)
     work=a.work.resolve();inputs=a.inputs.resolve();ev=a.evidence.resolve()
     assert work.is_relative_to(REPO/'target')and not work.exists()
     assert inputs.is_relative_to(REPO/'target')and inputs.is_dir()
@@ -38,7 +42,7 @@ def main():
         assert hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()==blob.decode()
         sources[os.fsdecode(name)]=q.digest(data)
     for name,wanted in [('rootfs.tar',q.ROOTFS_SHA),('tpmtfw-j413.bin',q.FIRMWARE_SHA)]:assert q.sha(inputs/name)==wanted
-    record=dict(source_commit=head,source_projection_verified=True,sources=sources,source_hashes=q.source_hashes(head),hardware_actions=0,commands=[],toolchain={n:subprocess.check_output([n,'--version'],text=True).strip()for n in ['rustc','cargo']})
+    record=dict(source_commit=head,source_projection_verified=True,sources=sources,source_hashes=q.source_hashes(head,purpose),hardware_actions=0,commands=[],toolchain={n:subprocess.check_output([n,'--version'],text=True).strip()for n in ['rustc','cargo']})
     def save():(ev/'build.json').write_text(json.dumps(record,indent=2)+'\n')
     def run(name,command,cwd=REPO/'dross',env=None):
         actual=dict(os.environ)
@@ -74,10 +78,10 @@ def main():
             deps[str(f)]=h
         depinfo[name]=deps
     record.update(actors=actors,depinfo=depinfo)
-    parts.update({'rootfs.tar':(inputs/'rootfs.tar').read_bytes(),'tpmtfw-j413.bin':(inputs/'tpmtfw-j413.bin').read_bytes(),'init.conf':(REPO/q.CONFIG).read_bytes(),'boot-epoch':str(int(time.time())).encode()})
+    parts.update({'rootfs.tar':(inputs/'rootfs.tar').read_bytes(),'tpmtfw-j413.bin':(inputs/'tpmtfw-j413.bin').read_bytes(),'init.conf':(REPO/config).read_bytes(),'boot-epoch':str(int(time.time())).encode()})
     parts[q.boot_profiles.MEMBER] = q.profiles(parts['init.conf'])
     packet=work/'packet';packet.mkdir();(packet/'desktop.bundle').write_bytes(encode(parts.items()));(packet/'init.conf').write_bytes(parts['init.conf'])
-    q.modules((packet/'desktop.bundle').read_bytes());record['kernels']={}
+    q.modules((packet/'desktop.bundle').read_bytes(),purpose);record['kernels']={}
     for cohort,features in [('normal-control',[]),('urgent-window',['apple-urgent-low-qualification'])]:
         target=work/(cohort+'-cargo');meta=work/(cohort+'-meta');prefix=packet/cohort;prefix.mkdir()
         args=['cargo','build','--offline','--locked','--release','--manifest-path',REPO/'dross/Cargo.toml','-p','dross','--target','aarch64-unknown-none-softfloat']+(['--features',','.join(features)]if features else[])
@@ -98,7 +102,7 @@ def main():
         fingerprints=list((target/'aarch64-unknown-none-softfloat/release/.fingerprint').glob('dross-*/bin-dross.json'));assert len(fingerprints)==1
         fingerprint=json.loads(fingerprints[0].read_text());assert json.loads(fingerprint['features'])==features
         image=(prefix/'kernel.Image').read_bytes();assert(q.MARKER in image)==bool(features)and q.NORMAL in image and q.RESTART not in image and image.count(parts['init'])==1
-        receipt=dict(purpose=q.PURPOSE,cohort=cohort,features=features,cpu_fixture=False,runtime_seconds=0,external_watchdog_seconds=60,native_high=False,source_commit=head,source_projection_verified=True,source_hashes=record['source_hashes'],kernel_fingerprint=fingerprint,elf_sha256=q.sha(elf),image_sha256=q.sha(prefix/'kernel.Image'),bundle_sha256=q.sha(packet/'desktop.bundle'),configuration_sha256=q.CONFIG_SHA,embedded_init_sha256=q.digest(parts['init']),modules={n:q.digest(b)for n,b in parts.items()})
+        receipt=dict(purpose=purpose,cohort=cohort,features=features,cpu_fixture=False,runtime_seconds=0,external_watchdog_seconds=60,native_high=False,source_commit=head,source_projection_verified=True,source_hashes=record['source_hashes'],kernel_fingerprint=fingerprint,elf_sha256=q.sha(elf),image_sha256=q.sha(prefix/'kernel.Image'),bundle_sha256=q.sha(packet/'desktop.bundle'),configuration_sha256=config_sha,embedded_init_sha256=q.digest(parts['init']),modules={n:q.digest(b)for n,b in parts.items()})
         os.link(packet/'desktop.bundle',prefix/'desktop.bundle');os.link(packet/'init.conf',prefix/'init.conf')
         (prefix/'qualification.json').write_text(json.dumps(receipt,indent=2)+'\n');record['kernels'][cohort]=receipt;save()
         run(cohort+'-metadata',args+['--target-dir',meta],env={**env,'RUSTC_BOOTSTRAP':'1','RUSTFLAGS':flags+' -Z emit-stack-sizes'})
