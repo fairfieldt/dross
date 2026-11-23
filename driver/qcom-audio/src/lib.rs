@@ -67,3 +67,8 @@ pub mod bus;
 /// stock order.
 #[cfg(feature = "headset-capture")]
 pub mod slimbus;
+
+/// The bounded register-mode transport to the NGD: header word, payload at byte 3, words to
+/// `NGD_TX_MSG`, answer from `NGD_RX_MSG`.
+#[cfg(feature = "headset-capture")]
+pub mod ngd;

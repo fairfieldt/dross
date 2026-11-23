@@ -364,3 +364,59 @@ fn the_define_and_the_channel_control_are_the_allocbw_pairs() {
     assert_eq!((control.mc, control.payload.as_slice()), (0x23, &[161, 1][..]));
     assert_eq!(commit.mc, 0x24);
 }
+
+#[test]
+fn the_header_word_the_base_and_the_word_writes_are_the_stock_ones() {
+    // `SLIM_MSG_ASM_FIRST_WORD(l, mt, mc, dt, ad) = l | mt<<5 | mc<<8 | dt<<15 | ad<<16`.
+    let header = reference("slim-msm.h");
+    assert!(header.contains("((l) | ((mt) << 5) | ((mc) << 8) | ((dt) << 15) | ((ad) << 16))"));
+    assert_eq!(qcom_audio::ngd::header(6, 0x2, 0x2c, 0xff), 0x00ff_2c46);
+    // The NGD decrements `rl` before packing, and puts the payload at byte 3.
+    let ngd = reference("slim-msm-ngd.c");
+    let pack = block_after(&ngd, "static int ngd_xfer_msg");
+    assert!(pack.contains("txn->rl--;"), "the length is decremented before the header");
+    assert!(pack.contains("*pbuf = SLIM_MSG_ASM_FIRST_WORD(txn->rl, txn->mt, txn->mc, 0,"), "logical addressing");
+    assert!(pack.contains("puc = ((u8 *)pbuf) + 3;"), "the payload starts at byte 3");
+    assert!(pack.contains("memcpy(puc, txn->wbuf, txn->len);"), "then the payload");
+    // The base: `NGD_BASE_V1(r) = (r % 2) ? 0x800 : 0xA00`, `V2 = 0x1000 : 0x2000`.
+    assert!(ngd.contains("(((r) % 2) ? 0x800 : 0xA00)"), "version 1");
+    assert!(ngd.contains("(((r) % 2) ? 0x1000 : 0x2000)"), "version 2");
+    assert_eq!(qcom_audio::ngd::base(1, 1), 0x1000, "the second controller, version 2");
+    assert_eq!(qcom_audio::ngd::base(0, 1), 0x2000, "the first controller, version 2");
+    assert_eq!(qcom_audio::ngd::base(1, 0), 0x800);
+    assert_eq!(qcom_audio::ngd::base(0, 0), 0xA00);
+    // The registers, from the same enum.
+    assert!(ngd.contains("NGD_TX_MSG	= 0x30"), "the transmit register");
+    assert!(ngd.contains("NGD_RX_MSG	= 0x70"), "the receive register");
+    assert_eq!((qcom_audio::ngd::reg::TX_MSG, qcom_audio::ngd::reg::RX_MSG), (0x30, 0x70));
+    // The words: `for (i = 0; i < (len + 3) >> 2; i++) writel_relaxed(buf[i], base + tx_reg + i*4)`.
+    let msm = reference("slim-msm.c");
+    assert!(msm.contains("for (i = 0; i < (len + 3) >> 2; i++) {"), "ceil(len/4) words");
+    assert!(msm.contains("writel_relaxed(buf[i], dev->base + tx_reg + (i * 4));"), "one per word");
+}
+
+#[test]
+fn the_full_frames_are_the_stock_ones_at_both_rates() {
+    // The connect at 8 kHz and at 16 kHz is the same frame: the rate lives in the define's
+    // properties, not in the connect message.
+    for rate in [8_000u32, 16_000] {
+        let props = qcom_audio::slimbus::ChannelProps::hands_free(rate).expect("a hands-free rate");
+        assert_eq!(props.ratem as u32, rate / 4_000);
+        let connect = qcom_audio::slimbus::connect_source(3, 0x0b, 0, 161);
+        let packed = qcom_audio::ngd::words(&connect);
+        let bytes: Vec<u8> = packed.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(&bytes[..7], &[0x46, 0x2c, 0xff, 0x0b, 0, 161, 3], "rate {rate}");
+        let [define, commit] = qcom_audio::slimbus::define_activate(4, 161);
+        assert_eq!(define.mc, 0x21);
+        assert_eq!(commit.mc, 0x24);
+        let packed = qcom_audio::ngd::words(&define);
+        // 4 bytes: header (l = 3), then the channel; the type is above the length in byte 0.
+        assert_eq!(packed[0].to_le_bytes()[..4], [3 | (0x2 << 5), 0x21, 0xff, 161], "the define frame");
+        // The register writes are the same at both rates; only the port's rate byte differs, and
+        // that is in the AFE configuration, not here.
+        let write = qcom_audio::slimbus::write_register(9, 0x0a, 0x850, 0x03);
+        let packed = qcom_audio::ngd::words(&write);
+        let bytes: Vec<u8> = packed.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(&bytes[..6], &[5, 0x68, 0x0a, 0x08, 0x85, 0x03], "rate {rate}");
+    }
+}
