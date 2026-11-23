@@ -35,6 +35,21 @@ fn main(boot: Handle) -> i32 {
         }
         Some("instances") => instances(&b),
         Some("borrow-client") => borrow_client(&b),
+        Some("launcher-check") => {
+            let endpoint = b.handle("unix-launch").unwrap();
+            let image = b.handle("probe").unwrap();
+            let process = sys::spawn_linux_on(
+                Some(endpoint),
+                image,
+                &["authority-probe", "import"],
+                &[],
+                None,
+            )
+            .unwrap();
+            assert_eq!(sys::process_wait(process, sys::after_ms(10_000)), Ok(0));
+            sys::close(process).unwrap();
+            println!("unix authority: native client launched through delegated endpoint");
+        }
         Some("native-only") => {
             assert!(b.handle("server").is_none() && b.handle("system").is_none());
             let (a, b) = sys::channel_create().unwrap();
@@ -145,6 +160,7 @@ fn instances(b: &Bootstrap) {
         sys::spawn_linux_served(a.admin, probe, &["authority-probe", "a"], &[], None, None),
         Err(Error::InvalidArgs)
     );
+    launch_ownership_and_account(a.launch, probe, system);
     a.check(probe, "a");
     b.check(probe, "b");
     a.check(probe, "denied");
@@ -195,6 +211,57 @@ fn instances(b: &Bootstrap) {
     assert_eq!(sys::process_wait(b.process, sys::after_ms(5_000)), Ok(0));
     sys::close(b.process).unwrap();
     println!("unix authority: peer death contained and launch survives admin close");
+}
+
+fn launch_ownership_and_account(endpoint: Handle, image: Handle, system: Handle) {
+    let limited_image = sys::dup(image, rights::READ).unwrap();
+    let (peer, boot) = sys::channel_create().unwrap();
+    assert_eq!(
+        sys::spawn_linux_on(
+            Some(endpoint),
+            limited_image,
+            &["authority-probe", "hold"],
+            &[],
+            Some(boot)
+        ),
+        Err(Error::AccessDenied)
+    );
+    assert!(sys::mem_size(limited_image).is_ok());
+    sys::close(limited_image).unwrap();
+    sys::channel_write(boot, b"preserved", &[]).unwrap();
+    let mut bytes = [0; 9];
+    assert_eq!(
+        sys::channel_read(peer, &mut bytes, &mut [], sys::after_ms(5_000)),
+        Ok((9, 0))
+    );
+    assert_eq!(&bytes, b"preserved");
+
+    const LIMIT: u64 = 16 << 20;
+    let account = sys::account_create(system, LIMIT).unwrap();
+    let process = sys::spawn_linux_served(
+        endpoint,
+        image,
+        &["authority-probe", "hold"],
+        &[],
+        Some(boot),
+        Some(account),
+    )
+    .unwrap();
+    let mut ready = [0];
+    assert_eq!(
+        sys::channel_read(peer, &mut ready, &mut [], sys::after_ms(5_000)),
+        Ok((1, 0))
+    );
+    assert_eq!(&ready, b"r");
+    assert_eq!(sys::account_processes(account), Ok(1));
+    let [used, _, limit] = sys::account_info(account).unwrap();
+    assert!(used != 0 && used <= LIMIT && limit == LIMIT);
+    sys::channel_write(peer, b"q", &[]).unwrap();
+    assert_eq!(sys::process_wait(process, sys::after_ms(5_000)), Ok(0));
+    for handle in [process, account, peer] {
+        sys::close(handle).unwrap();
+    }
+    println!("unix authority: explicit launch image rights, bootstrap and account checked");
 }
 
 fn reject_ordinary_borrow(endpoint: Handle) {
