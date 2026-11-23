@@ -39,3 +39,14 @@ python3 dross/toolchain/stint/run-machine.py \
 On first launch, open the approval URL from the guest console and approve the machine in webb3. Select the machine, choose Stint and start a task in `/workspace`. Changes to the guest workspace, session transcripts and the machine credential live on the state disk. Keep that disk private and reuse it across boots. The workspace is an initial copy. Edits inside the guest persist on its disk.
 
 This worker supports starting and resuming Stint tasks, sending input, interrupting, selecting models, listing workspace directories and mirroring transcripts. Shell jobs run with the guest's [native shell](../trash-sh/README.md). The image provides Stint and the shell built-ins. Tasks that need additional executables require native Oscar builds of those tools. The worker does not advertise Git worktree management or other harnesses.
+
+## Verification
+
+Run the worker acceptance test with the `webb3-server` binary built from the webb3 checkout:
+
+```sh
+python3 dross/toolchain/stint/test-machine.py \
+  --server-binary /path/to/webb3-server --stint-source /path/to/stint-checkout
+```
+
+The test creates an isolated webb3 database, device owner, certificate authority, scripted model and workspace. It requests machine enrollment through the guest, approves it through webb3, sends a task and checks the shell result in the server's projected transcript. It then restarts the server and checks a follow-up on the same session.
