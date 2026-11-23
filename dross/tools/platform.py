@@ -55,6 +55,11 @@ def target_config(name):
     return TARGETS[name]
 
 
+# Runs a shell command holding an exclusive lock on a file (argv: LOCK COMMAND), on any builder (macOS has no flock(1)).
+TREE_LOCK = ('import fcntl, os, sys; lock = open(sys.argv[1], "a"); fcntl.flock(lock, fcntl.LOCK_EX); '
+             'os.set_inheritable(lock.fileno(), True); os.execvp("bash", ["bash", "-c", sys.argv[2]])')
+
+
 # ---- build: on this machine --------------------------------------------------------------------------------
 
 def builder(name):
@@ -96,11 +101,14 @@ def build(name, rev):
     run(on_builder(b, f'mkdir -p {root} && (test -d {root}/dross.git || git init -q --bare {root}/dross.git)'))
     mirror = f'{root}/dross.git' if local(host) else f'ssh://{host}{root}/dross.git'
     run(['git', 'push', '-q', '--force', mirror, f'{sha}:refs/builds/{sha}'], cwd=REPO)
-    # The builder runs this file from the commit being built, so a build is that commit's own procedure.
+    # The builder runs this file from the commit being built, so a build is that commit's own procedure. One build at
+    # a time in a tree, from its checkout to its image (targets sharing a tree with `tree` wait for each other).
+    tree = target_config(name).get('tree', name)
+    inner = (f'if [ ! -e trees/{tree}/.git ]; then git --git-dir=dross.git worktree add -q --detach trees/{tree} {sha}; fi && '
+             f'python3 trees/{tree}/dross/tools/platform.py _checkout {name} {sha} && '
+             f'python3 trees/{tree}/dross/tools/platform.py _build {name} {sha}')
     bootstrap = (f'cd {shlex.quote(root)} && mkdir -p trees && '
-                 f'if [ ! -e trees/{name}/.git ]; then git --git-dir=dross.git worktree add -q --detach trees/{name} {sha}; fi && '
-                 f'python3 trees/{name}/dross/tools/platform.py _checkout {name} {sha} && '
-                 f'python3 trees/{name}/dross/tools/platform.py _build {name} {sha}')
+                 f'exec python3 -c {shlex.quote(TREE_LOCK)} trees/.{tree}.lock {shlex.quote(inner)}')
     say(f'{name}: building on {host} (log: {host}:{root}/builds/{name}/…/build.log)')
     child = subprocess.Popen(on_builder(b, builder_shell(b, 'bash -c '+shlex.quote(bootstrap))), stdout=subprocess.PIPE,
                              stdin=subprocess.DEVNULL, text=True)

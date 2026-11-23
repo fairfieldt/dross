@@ -20,7 +20,7 @@ platform = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(platform)
 
 INSTALL = {'none', 'hallow-drossboot'}
-RUN = {'five-desktop', 'hallow-ram'}
+RUN = {'five-desktop', 'hallow-ram', 'vm'}
 
 
 class Config(unittest.TestCase):

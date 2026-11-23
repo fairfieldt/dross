@@ -22,7 +22,10 @@ const USAGE: &str = "usage: cargo xtask build|install|run|stop|status TARGET   (
            full named SD: -- --sd-data --boot-return-policy FILE (plus desktop inputs)
   five     HiFive Unmatched desktop, the one desktop graph: kernel.Image and desktop.bundle from
            rv64/build-graph.py --platform five. --quake-data DIR (pak0.pak); ARGS go to rv64/build-graph.py
-  aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS
+  five-vm  Five's desktop graph on QEMU virt (rv64/build-graph.py --platform five-vm): kernel.Image, desktop.bundle and
+           data.img, for rv64/run-graph.py (TCG on an x86_64 host, never the Mac). --quake-data DIR
+  aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS; builds its Mesa once per tree
+           (MESA names another)
   phone    OnePlus 6 or 6T touch shell, DIR/image/dross-BOARD.img: phone/shell_image.py with ARGS (--stock DTB
            --mainline DTB --board-dir DIR; --probe MS for a test image, --bluetooth IMAGE)
   x86-vm   x86 QEMU desktop (q35, Intel IOMMU, e1000, NVMe, xHCI, HDA): DIR/DROSS.EFI and DIR/data.img, from
@@ -267,7 +270,8 @@ fn run(args: &[String]) -> Result<()> {
         "indite" => indite(&mut b)?,
         "native-gpu" => native_gpu(&mut b)?,
         "deck" => deck(&mut b)?,
-        "five" => five(&mut b)?,
+        "five" => five(&mut b, "five")?,
+        "five-vm" => five(&mut b, "five-vm")?,
         "aarch64" => aarch64(&mut b)?,
         "x86-vm" => x86_vm(&mut b)?,
         "hallow" => hallow(&mut b)?,
@@ -281,7 +285,8 @@ fn run(args: &[String]) -> Result<()> {
     // Every desktop carries the one app catalog's apps (desktop/oscar/catalog.toml), no more and no fewer, except
     // where the catalog records why.
     if desktop_image(&b.o) {
-        let platform = b.o.platform.clone();
+        // five-vm is Five's graph on QEMU virt and carries Five's catalog (rv64/build-graph.py).
+        let platform = if b.o.platform == "five-vm" { "five".to_string() } else { b.o.platform.clone() };
         b.run("python3", &["desktop/tools/app_catalog.py", "check", &platform, &out], &[])?;
     }
     let mut files = BTreeMap::new();
@@ -301,7 +306,7 @@ fn desktop_image(o: &Options) -> bool {
     let checks = ["--check", "--bench", "--s3-cycles"];
     match o.platform.as_str() {
         "indite" | "deck" => !o.rest.iter().any(|a| checks.contains(&a.as_str())),
-        "five" | "aarch64" | "hallow" | "phone" | "x86-vm" => true,
+        "five" | "five-vm" | "aarch64" | "hallow" | "phone" | "x86-vm" => true,
         _ => false,
     }
 }
@@ -367,7 +372,8 @@ fn x86_pi_data(b: &Build, directory: &str) -> Result<()> {
     Ok(())
 }
 
-fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
+/// Five's desktop graph, for the board (`five`) or its QEMU virt twin (`five-vm`, which also gets its data disk).
+fn five(b: &mut Build, platform: &str) -> Result<(Value, Vec<PathBuf>)> {
     // Five's desktop is the one desktop graph (rv64/build-graph.py --platform five), as every platform's.
     if b.o.test {
         return Err("--test is gone: Five has one desktop, the graph's; check it with stability/five_run.py options".into());
@@ -378,7 +384,7 @@ fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
         let dest = mesa.display().to_string();
         b.run("sh", &["desktop/gpu/build-mesa-rv64.sh", &dest], &[("DROSS_LINUX_ARCH", "riscv64")])?;
     }
-    let quake = b.o.quake_data.clone().ok_or("five needs --quake-data DIR (the folder holding pak0.pak)")?;
+    let quake = b.o.quake_data.clone().ok_or(format!("{platform} needs --quake-data DIR (the folder holding pak0.pak)"))?;
     b.run("python3", &["unix/build.py", "--arch", "riscv64"], &[])?;
     b.run("python3", &["linux/python/fetch-alpine.py", "--arch", "riscv64"], &[])?;
     let graph = b.o.out.join("graph");
@@ -386,14 +392,15 @@ fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
         (mesa.display().to_string(), quake.display().to_string(), b.o.source.clone(), graph.display().to_string());
     let env = [("MESA", mesa.as_str()), ("QUAKE_DATA", quake.as_str()), ("DROSS_SOURCE_SHA", source.as_str()),
                ("DROSS_BUILD_SHA", source.as_str())];
-    let mut args = vec!["rv64/build-graph.py".to_string(), "--platform".into(), "five".into(), "--out".into(),
+    let mut args = vec!["rv64/build-graph.py".to_string(), "--platform".into(), platform.into(), "--out".into(),
                         graph_dir, "--source-sha".into(), source.clone(), "--unix-ready".into()];
     args.extend(browser_args(b, "riscv64")?);
     args.extend(b.o.rest.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     b.run("python3", &args, &env)?;
     let mut artifacts = Vec::new();
-    for name in ["kernel.Image", "desktop.bundle"] {
+    let disk: &[&str] = if platform == "five-vm" { &["data.img"] } else { &[] };
+    for name in ["kernel.Image", "desktop.bundle"].iter().chain(disk) {
         let dest = b.o.out.join(name);
         fs::copy(graph.join(name), &dest).map_err(|e| format!("{name}: {e}"))?;
         artifacts.push(dest);
@@ -401,7 +408,7 @@ fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     for name in ["init.conf", "manifest.json"] {
         fs::copy(graph.join(name), b.o.out.join(name)).map_err(|e| format!("{name}: {e}"))?;
     }
-    Ok((json!("five-boot"), artifacts))
+    Ok((json!(if platform == "five-vm" { "five-vm" } else { "five-boot" }), artifacts))
 }
 
 /// Every image carries the browser (desktop/tools/browser_input.py): --browser ELF, by default where
@@ -434,7 +441,20 @@ fn aarch64(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     args.extend(b.o.rest.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let source = b.o.source.clone();
-    b.run("python3", &args, &[("DROSS_SOURCE_SHA", &source), ("DROSS_BUILD_SHA", &source)])?;
+    // Its software Mesa (softpipe), built once per tree from pinned sources, as hallow's base desktop takes it;
+    // MESA names another install.
+    let mesa = match std::env::var("MESA") {
+        Ok(m) if !m.is_empty() => m,
+        _ => {
+            let mesa = b.root.join("target/mesa-aarch64");
+            if !mesa.join("usr/lib/libgallium-25.1.9.so").exists() {
+                let dest = mesa.display().to_string();
+                b.run("sh", &["desktop/gpu/build-mesa-rv64.sh", &dest], &[("DROSS_LINUX_ARCH", "aarch64")])?;
+            }
+            mesa.display().to_string()
+        }
+    };
+    b.run("python3", &args, &[("DROSS_SOURCE_SHA", &source), ("DROSS_BUILD_SHA", &source), ("MESA", &mesa)])?;
     let image = b.o.out.join("image");
     Ok((json!("phone-boot"), ["kernel.Image", "desktop.bundle", "data.img", "manifest.json"].iter().map(|n| image.join(n)).collect()))
 }
