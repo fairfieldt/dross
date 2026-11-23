@@ -38,7 +38,7 @@ pub struct Caps {
 
 impl Caps {
     pub fn select(self, index: u64, indexed: bool) -> Result<Mode, Error> {
-        if self.msix.is_some() && (indexed || index != 0 || self.msi.is_none()) {
+        if self.msix.is_some() && (indexed || self.msi.is_none()) {
             let index = u16::try_from(index).map_err(|_| Error::OutOfRange)?;
             return Ok(Mode::Msix(index));
         }
@@ -46,7 +46,11 @@ impl Caps {
             return Err(Error::NotFound);
         }
         if index != 0 {
-            return Err(Error::OutOfRange);
+            return Err(if self.msix.is_some() {
+                Error::NotSupported
+            } else {
+                Error::OutOfRange
+            });
         }
         Ok(Mode::Msi)
     }
@@ -223,12 +227,12 @@ impl<H> Lease<H> {
             return Err(Error::Busy);
         }
 
-        // Adopt the table under Function Mask. Earlier lease entries and
-        // incomplete setups have no active route and must stay masked.
-        for other in 0..=(control & MSIX_TABLE_SIZE) as u16 {
-            if other != index && self.msix.get(&other).is_some_and(|entry| entry.active) {
-                continue;
-            }
+        // Adopt the table under Function Mask. Check unowned entries before
+        // masking the selected entry so a failure leaves its existing state.
+        let unowned = (0..=(control & MSIX_TABLE_SIZE) as u16).filter(|&other| {
+            other != index && !self.msix.get(&other).is_some_and(|entry| entry.active)
+        });
+        for other in unowned.chain(core::iter::once(index)) {
             let mask = table.read(other, VECTOR_CONTROL);
             if mask == u32::MAX {
                 return Err(Error::Busy);
@@ -516,13 +520,28 @@ mod tests {
         assert_eq!(BOTH.select(0, false), Ok(Mode::Msi));
         assert_eq!(BOTH.select(0, true), Ok(Mode::Msix(0)));
         assert_eq!(BOTH.select(1, true), Ok(Mode::Msix(1)));
-        assert_eq!(BOTH.select(2, false), Ok(Mode::Msix(2)));
+        let msix_only = Caps {
+            msi: None,
+            msix: Some(MSIX),
+        };
+        assert_eq!(msix_only.select(2, false), Ok(Mode::Msix(2)));
         assert_eq!(msi_only.select(0, true), Ok(Mode::Msi));
         assert_eq!(msi_only.select(1, true), Err(Error::OutOfRange));
         assert_eq!(
             BOTH.msix_control(&Device::active(), 1),
             Err(Error::OutOfRange)
         );
+    }
+
+    #[test]
+    fn legacy_nonzero_index_on_dual_capability_does_not_switch_an_active_msi_route() {
+        let device = Device::active();
+        let lease = device.lease();
+        assert_eq!(BOTH.select(0, false), Ok(Mode::Msi));
+        assert_eq!(BOTH.select(1, false), Err(Error::NotSupported));
+        assert!(device.trace.borrow().is_empty());
+        assert_eq!(lease.routes().next().unwrap().1, "old");
+        assert_ne!(Config::read(&device, MSI + 2, 2) & MSI_ENABLE, 0);
     }
 
     #[test]
@@ -672,6 +691,31 @@ mod tests {
         assert_eq!(lease.routes().next().unwrap().1, "old0");
         assert_ne!(Config::read(&device, MSIX + 2, 2) & MSIX_MASK, 0);
         assert!(!device.trace.borrow().contains(&Op::Drop("old0")));
+    }
+
+    #[test]
+    fn msix_adoption_failure_preserves_the_target_and_a_later_retry_keeps_it_active() {
+        let device = msix_device();
+        let mut lease = Lease::new();
+        msix(&mut lease, &device, 0, "old0").unwrap();
+        device.entries.borrow_mut()[2][VECTOR_CONTROL] = u32::MAX;
+        device.trace.borrow_mut().clear();
+        assert_eq!(msix(&mut lease, &device, 0, "unused"), Err(Error::Busy));
+        assert_eq!(entry_masks(&device)[0], 0);
+        assert!(
+            !device
+                .trace
+                .borrow()
+                .contains(&Op::TableWrite(0, VECTOR_CONTROL, 1))
+        );
+
+        device.entries.borrow_mut()[2][VECTOR_CONTROL] = 1;
+        msix(&mut lease, &device, 1, "live1").unwrap();
+        assert_eq!(entry_masks(&device), [0, 0, 1]);
+        assert_eq!(
+            lease.routes().map(|r| r.1).collect::<Vec<_>>(),
+            ["old0", "live1"]
+        );
     }
 
     #[test]
