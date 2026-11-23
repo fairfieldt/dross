@@ -71,12 +71,16 @@ fn a_session_from_start_to_fix_shows_counts_and_never_a_position() {
     gps.show(&mut ui, Some(s));
     assert_eq!(
         words(&mut ui),
-        ["Stop", "Satellites in view", "9", "Satellites heard", "5", "Best signal", "31 dB-Hz", "Fix", "Yes"]
+        ["Stop", "First fix in 40 s", "Satellites in view", "9", "Satellites heard", "5", "Best signal", "31 dB-Hz", "Fix", "Yes"]
     );
+    // Later status polls retain the measured acquisition time.
+    let later = status(&mut service, Wire::Status, 60 * SECOND);
+    gps.show(&mut ui, Some(later));
+    assert!(words(&mut ui).contains(&"First fix in 40 s".into()));
     // Nothing on the window is a coordinate: the protocol has none to give, and no text here has a degree or a decimal.
     assert!(words(&mut ui).iter().all(|w| !w.contains('.') && !w.contains('°')));
     assert_eq!(press(&mut ui, &mut gps), Some(Request::Stop));
-    let s = status(&mut service, Wire::Stop, 42 * SECOND);
+    let s = status(&mut service, Wire::Stop, 61 * SECOND);
     gps.show(&mut ui, Some(s));
     assert!(!gps.running());
     assert_eq!(words(&mut ui), ["Start", "Satellites in view", "Satellites heard", "Best signal", "Fix"]);

@@ -13,3 +13,5 @@ starting = {{Starting the receiver}}
 searching = {{Searching}}
 failed = {{The receiver did not start.}}
 unavailable = {{No GPS receiver.}}
+first-fix-s = {{First fix in {$n :number} s}}
+first-fix-ms = {{First fix in {$n :number} ms}}

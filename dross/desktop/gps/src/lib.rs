@@ -89,7 +89,12 @@ impl Gps {
             State::Starting => note.set_message(m::starting()),
             State::Searching => note.set_message(m::searching()),
             State::Failed => note.set_message(m::failed()),
-            State::Off | State::Fix => note.set_plain(""),
+            State::Fix => match status.first_fix_ms {
+                Some(ms) if ms < 1000 => note.set_message(m::first_fix_ms(i64::from(ms))),
+                Some(ms) => note.set_message(m::first_fix_s((i64::from(ms) + 500) / 1000)),
+                None => note.set_plain(""),
+            },
+            State::Off => note.set_plain(""),
         });
         // A session that has ended, or failed, keeps its last counts on the screen until the next Start.
         let counts = status.state != State::Off && status.state != State::Starting;
