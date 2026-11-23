@@ -226,7 +226,7 @@ extern "C" fn kernel_main(info: u64) -> ! {
         time::ms_since(info.tsc_at_entry)
     );
     for t in acpi.boot_tables() {
-        supervisor::remember_legacy_table(t.header.signature, t.bytes);
+        supervisor::unix::remember_legacy_table(t.header.signature, t.bytes);
     }
     start_init(info, &acpi);
     sched::idle()

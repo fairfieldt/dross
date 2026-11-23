@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use dross_abi::{Error, MSG_BYTES, MSG_HANDLES, dma, rights, sys, vm};
 
 use crate::iommu::Domain;
-use crate::ipc::{ChannelEnd, MessageOrigin, Message, Notification, ReadError};
+use crate::ipc::{ChannelEnd, Message, MessageOrigin, Notification, ReadError};
 use crate::irq::Interrupt;
 use crate::memory::Memory;
 use crate::object::{Entry, Object, get_obj};
@@ -16,6 +16,7 @@ use crate::sched::{self, WaitError};
 use crate::{mem, println, time};
 
 mod task;
+mod unix;
 #[cfg(target_arch = "aarch64")]
 mod secure_firmware;
 
@@ -646,155 +647,6 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
     if let Some(result) = task::dispatch(&p, &mut incoming, n, a) {
         return result;
     }
-    if matches!(n, sys::PERSONALITY_REGISTER | sys::SYSTEM_RESET) {
-        let t = p.handles.lock();
-        let resource = get_obj!(
-            t,
-            u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
-            Resource,
-            rights::WRITE
-        )?;
-        resource.check(Kind::System, 0, 1)?;
-        if n == sys::SYSTEM_RESET {
-            drop(t);
-            // a[1]: the reason (`dross_abi::restart`). One this machine can't carry restarts nothing.
-            crate::power::set_restart_reason(a[1])?;
-            #[cfg(feature = "apple-restart-qualification")]
-            crate::power::reset();
-            #[cfg(not(feature = "apple-restart-qualification"))]
-            {
-                crate::log_ring::finish();
-                crate::power::reset();
-            }
-        }
-        let endpoint = get_obj!(
-            t,
-            u32::try_from(a[1]).map_err(|_| Error::BadHandle)?,
-            Channel,
-            rights::READ | rights::WRITE
-        )?;
-        let admin = if a[2] == 0 {
-            None
-        } else {
-            Some(get_obj!(
-                t,
-                u32::try_from(a[2]).map_err(|_| Error::BadHandle)?,
-                Channel,
-                rights::WRITE
-            )?)
-        };
-        drop(t);
-        return crate::supervisor::register(endpoint, admin, resource).map(|_| 0);
-    }
-    if matches!(
-        n,
-        sys::UNIX_MOUNT | sys::UNIX_NET_REGISTER | sys::UNIX_IMAGE
-    ) {
-        if let Some(control) = crate::supervisor::control() {
-            // Before the table's lock: a copy can wait for a pager.
-            let path = match n {
-                sys::UNIX_IMAGE => copy_in(&p, a[1], a[2])?,
-                sys::UNIX_MOUNT => copy_in(&p, a[2], a[3])?,
-                _ => Vec::new(),
-            };
-            let t = p.handles.lock();
-            let resource = get_obj!(
-                t,
-                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
-                Resource,
-                rights::WRITE
-            )?;
-            resource.check(Kind::System, 0, 1)?;
-            let mut handles = Vec::new();
-            let number = if n == sys::UNIX_IMAGE {
-                dross_abi::personality::IMAGE
-            } else {
-                let entry = t
-                    .get(u32::try_from(a[1]).map_err(|_| Error::BadHandle)?)?
-                    .clone();
-                if entry.rights & (rights::READ | rights::WRITE | rights::TRANSFER)
-                    != (rights::READ | rights::WRITE | rights::TRANSFER)
-                {
-                    return Err(Error::AccessDenied);
-                }
-                if !matches!(entry.object, Object::Channel(_)) {
-                    return Err(Error::WrongType);
-                }
-                handles.push(entry);
-                if n == sys::UNIX_MOUNT {
-                    dross_abi::personality::MOUNT
-                } else {
-                    dross_abi::personality::NET_REGISTER
-                }
-            };
-            drop(t);
-            let mut reply = control.call(
-                number,
-                [path.len() as u64, 0, 0, 0, 0, 0],
-                &path,
-                handles,
-            )?;
-            let status = crate::supervisor::adapter_status(&reply)?;
-            if status != 0 {
-                return Err(Error::from_status(status).unwrap_or(Error::NoResources));
-            }
-            return if n == sys::UNIX_IMAGE {
-                let entry = reply.handles.pop().ok_or(Error::InvalidArgs)?;
-                if !matches!(entry.object, Object::Memory(_)) {
-                    return Err(Error::WrongType);
-                }
-                // a[3], if set: where the file's exact length goes (the memory is whole pages); u64::MAX when the
-                // Unix server does not say.
-                if a[3] != 0 {
-                    let length = reply.bytes.get(8..16).map_or(u64::MAX, |b| u64::from_le_bytes(b.try_into().unwrap()));
-                    copy_out(&p, a[3], &length.to_le_bytes())?;
-                }
-                incoming.one(entry)
-            } else {
-                Ok(0)
-            };
-        }
-    }
-    if n == sys::HANDLE_FD {
-        let endpoint = p.supervisor_endpoint();
-        if let Some(endpoint) = endpoint {
-            let t = p.handles.lock();
-            let entry = t
-                .get(u32::try_from(a[0]).map_err(|_| Error::BadHandle)?)?
-                .clone();
-            let held = entry.rights;
-            drop(t);
-            // The object is delegated through this typed adapter; the receiver
-            // gets exactly the held rights, never a widened copy.
-            let reply = crate::supervisor::adapter(
-                &endpoint,
-                dross_abi::personality::HANDLE_FD,
-                [
-                    held as u64,
-                    p.pid() as u64,
-                    sched::current().tid as u64,
-                    0,
-                    0,
-                    0,
-                ],
-                &[],
-                alloc::vec![
-                    entry,
-                    Entry::new(Object::Process(p.clone())),
-                    Entry::new(Object::Thread(sched::current())),
-                    // The adapter funds the caller's work from it and keeps a copy (unixd duplicates it); never ends a job with it.
-                    Entry::with_rights(Object::Account(p.account.clone()), rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE)
-                ],
-            )?;
-            let status = crate::supervisor::adapter_status(&reply)?;
-            return if status < 0 {
-                Err(Error::NoResources)
-            } else {
-                Ok(status as u64)
-            };
-        }
-    }
-
     match n {
         sys::IRQ_BIND => {
             let t=p.handles.lock();
@@ -2236,97 +2088,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             d.unmap(a[1], a[2]).map(|_| 0)
         }
         sys::SPAWN_LINUX | sys::SPAWN_LINUX_IN | sys::SPAWN_LINUX_SERVED => {
-            let (endpoint, a, served_account) = if n == sys::SPAWN_LINUX_SERVED {
-                let t = p.handles.lock();
-                let endpoint = get_obj!(
-                    t,
-                    u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
-                    Channel,
-                    rights::READ | rights::WRITE | rights::TRANSFER
-                )?;
-                let account = if a[2] == 0 {
-                    None
-                } else {
-                    Some(get_obj!(
-                        t,
-                        u32::try_from(a[2]).map_err(|_| Error::BadHandle)?,
-                        Account,
-                        rights::WRITE | rights::TRANSFER
-                    )?)
-                };
-                drop(t);
-                let bytes = copy_in(&p, a[1], 48)?;
-                let mut args = [0; 6];
-                for (arg, bytes) in args.iter_mut().zip(bytes.chunks_exact(8)) {
-                    *arg = u64::from_le_bytes(bytes.try_into().unwrap());
-                }
-                (Some(endpoint), args, account)
-            } else {
-                (crate::supervisor::service(), a, None)
-            };
-            let (a, selected) = if n == sys::SPAWN_LINUX_IN {
-                let account = get_obj!(
-                    p.handles.lock(),
-                    u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
-                    Account,
-                    rights::WRITE
-                )?;
-                let bytes = copy_in(&p, a[1], 48)?;
-                let mut args = [0u64; 6];
-                for (arg, bytes) in args.iter_mut().zip(bytes.chunks_exact(8)) {
-                    *arg = u64::from_le_bytes(bytes.try_into().unwrap());
-                }
-                (args, Some(account))
-            } else {
-                (a, served_account)
-            };
-            let argv = copy_in(&p, a[1], a[2].min(64 << 10))?;
-            let envp = copy_in(&p, a[3], a[4].min(64 << 10))?;
-            let (image, boot) = {
-                let mut t = p.handles.lock();
-                let image = get_obj!(
-                    t,
-                    a[0] as u32,
-                    Memory,
-                    if n == sys::SPAWN_LINUX_SERVED {
-                        rights::READ | rights::MAP | rights::TRANSFER
-                    } else {
-                        rights::READ
-                    }
-                )?;
-                let boot = if a[5] != 0 {
-                    Some(t.reserve_transfer(a[5] as u32)?)
-                } else {
-                    None
-                };
-                (image, boot)
-            };
-            let child = if let Some(endpoint) = endpoint {
-                crate::supervisor::spawn_remote(
-                    image,
-                    &argv,
-                    &envp,
-                    boot.as_ref().map(|(entry, _)| entry.clone()),
-                    selected,
-                    endpoint,
-                )
-            } else {
-                Err(Error::NotFound)
-            };
-            if let Some((boot, token)) = boot {
-                let restore = if child.is_err() {
-                    Some(boot)
-                } else {
-                    drop(boot);
-                    None
-                };
-                let left = p
-                    .handles
-                    .lock()
-                    .finish_transfer(a[5] as u32, token, restore);
-                drop(left);
-            }
-            incoming.one(child?)
+            incoming.one(unix::spawn(&p, n, a)?)
         }
         sys::SUPERVISOR_BORROW => {
             if a[2..] != [0; 4] {
@@ -2336,7 +2098,23 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let entry = p.handles.lock().get(handle)?.clone();
             crate::supervisor::borrow(&p, a[0], entry)
         }
-        sys::HANDLE_FD => Err(Error::WrongType),
+        sys::HANDLE_FD => unix::handle_fd(&p, a),
+        sys::PERSONALITY_REGISTER => unix::register(&p, a),
+        sys::UNIX_MOUNT | sys::UNIX_NET_REGISTER => unix::admin(&p, n, a).map(|_| 0),
+        sys::UNIX_IMAGE => incoming.one(unix::image(&p, a)?),
+        sys::SYSTEM_RESET => {
+            let system = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::WRITE)?;
+            system.check(Kind::System, 0, 1)?;
+            // a[1]: the reason (`dross_abi::restart`). One this machine can't carry restarts nothing.
+            crate::power::set_restart_reason(a[1])?;
+            #[cfg(feature = "apple-restart-qualification")]
+            crate::power::reset();
+            #[cfg(not(feature = "apple-restart-qualification"))]
+            {
+                crate::log_ring::finish();
+                crate::power::reset();
+            }
+        }
         sys::SYSTEM_SUSPEND => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::System, 0, 1)?;
@@ -2365,7 +2143,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     if a[4] > 1 {
                         return Err(Error::InvalidArgs);
                     }
-                    let result = crate::supervisor::unmount(a[4] != 0, a[3]);
+                    let result = crate::supervisor::unix::unmount(a[4] != 0, a[3]);
                     crate::log_ring::finish();
                     return match result {
                         Ok(()) => Ok(0),
@@ -2382,7 +2160,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 if a[3] > 1 || a[4] != 0 || a[5] != 0 {
                     return Err(Error::InvalidArgs);
                 }
-                let drain = if a[3] == 0 { crate::supervisor::unmount(false, 0) } else { Ok(()) };
+                let drain = if a[3] == 0 { crate::supervisor::unix::unmount(false, 0) } else { Ok(()) };
                 if let Err(error) = drain {
                     println!("system: {} storage drain incomplete ({error:?}); forcing exit", p.name);
                 }
