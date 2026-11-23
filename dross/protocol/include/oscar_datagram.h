@@ -40,6 +40,7 @@ static inline int oscar_datagram_request_decode(const uint8_t*p,size_t n,size_t 
  if(h->protocol==OSCAR_PROTOCOL_NETWORK&&h->ordinal==OSCAR_NETWORK_OPEN_DATAGRAM){if(size!=40||handles)return -1;if(oscar_get32(b+36))return 1;if(oscar_network_endpoint_decode(b+8,24,&out->endpoint))return -1;out->rights=oscar_get32(b+32);return(out->rights&~15u)?-1:0;}
  if(h->protocol!=OSCAR_PROTOCOL_DATAGRAM_SOCKET)return 1;
  switch(h->ordinal){
+ case OSCAR_DATAGRAM_SOCKET_TAKE_ERROR:return size==8&&!handles?0:-1;
  case OSCAR_DATAGRAM_SOCKET_SEND_TO:if(size<40||handles||oscar_get32(b+36)||oscar_network_endpoint_decode(b+8,24,&out->endpoint)||!out->endpoint.port)return -1;out->data_bytes=oscar_get32(b+32);if(out->data_bytes>OSCAR_MAX_NETWORK_BYTES||size!=40+out->data_bytes)return -1;out->data=b+40;return 0;
  case OSCAR_DATAGRAM_SOCKET_RECEIVE:case OSCAR_DATAGRAM_SOCKET_PEEK:if(size!=16||handles||oscar_get32(b+12))return -1;out->maximum=oscar_get32(b+8);return out->maximum<=OSCAR_MAX_NETWORK_BYTES?0:-1;
  case 4:case 5:case 6:case 7:return oscar_network_observer_request_decode(p,n,handles,OSCAR_PROTOCOL_DATAGRAM_SOCKET,out);

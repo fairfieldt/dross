@@ -361,7 +361,12 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
             Operation::ShutdownReceive
         }
         (PROTOCOL_TCP_STREAM, TCP_STREAM_ABORT) if b.is_empty() => Operation::Abort,
-        (PROTOCOL_TCP_STREAM, TCP_STREAM_TAKE_ERROR) if b.is_empty() => Operation::TakeError,
+        (PROTOCOL_TCP_STREAM, TCP_STREAM_TAKE_ERROR)
+        | (PROTOCOL_TCP_LISTENER, TCP_LISTENER_TAKE_ERROR)
+            if b.is_empty() =>
+        {
+            Operation::TakeError
+        }
         (PROTOCOL_TCP_STREAM, TCP_STREAM_GET_OPTION) if b.len() == 8 && get32(b, 4) == 0 => {
             if get32(b, 0) > tcp_option::IPV4_TYPE_OF_SERVICE {
                 return Err(ProtocolError::Unsupported);
@@ -411,7 +416,9 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
         }
         (PROTOCOL_NETWORK, 0..=2)
         | (PROTOCOL_TCP_STREAM, 1..=13)
-        | (PROTOCOL_TCP_LISTENER, 1 | 4..=7) => return Err(ProtocolError::Malformed),
+        | (PROTOCOL_TCP_LISTENER, 1 | 4..=7 | TCP_LISTENER_TAKE_ERROR) => {
+            return Err(ProtocolError::Malformed);
+        }
         _ => return Err(ProtocolError::Unsupported),
     };
     if handles != expected_handles {
@@ -775,6 +782,22 @@ pub(crate) struct Rpc {
 // calls keep one reader; moving it to another thread doesn't add one.
 unsafe impl Send for Rpc {}
 impl Rpc {
+    pub(crate) fn take_error(
+        &mut self,
+        ordinal: u32,
+        deadline: Deadline,
+    ) -> Result<Option<NetworkError>, NetworkError> {
+        let m = self.call(ordinal, &[], None, deadline)?;
+        if m.bytes().len() != 40 || m.handle_count() != 0 {
+            return self.invalid(ProtocolError::Malformed);
+        }
+        let status = get32(m.bytes(), 36) as i32;
+        if !status_valid(status) {
+            return self.invalid(ProtocolError::Malformed);
+        }
+        Ok((status != 0).then(|| status_error(status)))
+    }
+
     pub(crate) fn as_handle(&self) -> Option<BorrowedHandle<'_, Untyped>> {
         self.endpoint
             .as_ref()
@@ -1493,15 +1516,7 @@ impl TcpStream {
     /// Consume the pending asynchronous socket error atomically. INFO still
     /// describes current readiness; a transport failure is returned separately.
     pub fn take_error(&mut self, deadline: Deadline) -> Result<Option<NetworkError>, NetworkError> {
-        let m = self.rpc.call(TCP_STREAM_TAKE_ERROR, &[], None, deadline)?;
-        if m.bytes().len() != 40 || m.handle_count() != 0 {
-            return self.rpc.invalid(ProtocolError::Malformed);
-        }
-        let status = get32(m.bytes(), 36) as i32;
-        if !status_valid(status) {
-            return self.rpc.invalid(ProtocolError::Malformed);
-        }
-        Ok((status != 0).then(|| status_error(status)))
+        self.rpc.take_error(TCP_STREAM_TAKE_ERROR, deadline)
     }
     pub fn tcp_option(&mut self, option: u32, deadline: Deadline) -> Result<u32, NetworkError> {
         if option > tcp_option::IPV4_TYPE_OF_SERVICE {
@@ -1576,6 +1591,10 @@ impl TcpStream {
     }
 }
 impl TcpListener {
+    pub fn take_error(&mut self, deadline: Deadline) -> Result<Option<NetworkError>, NetworkError> {
+        self.rpc.take_error(TCP_LISTENER_TAKE_ERROR, deadline)
+    }
+
     /// Its channel, for `Events::watch`: with the OBSERVE right, it shows `event::SOCKET_READABLE` while one can be accepted.
     pub fn as_handle(&self) -> Option<BorrowedHandle<'_, Untyped>> {
         self.rpc
@@ -1712,8 +1731,22 @@ mod tests {
     use super::*;
     #[test]
     fn links_round_trip_and_refuse_what_no_service_sends() {
-        let wired = LinkInfo { wired: true, up: true, default_route: true, preferred: true, address: Some([10, 0, 0, 7]), prefix: 24 };
-        let second = LinkInfo { wired: false, up: false, default_route: false, preferred: false, address: None, prefix: 0 };
+        let wired = LinkInfo {
+            wired: true,
+            up: true,
+            default_route: true,
+            preferred: true,
+            address: Some([10, 0, 0, 7]),
+            prefix: 24,
+        };
+        let second = LinkInfo {
+            wired: false,
+            up: false,
+            default_route: false,
+            preferred: false,
+            address: None,
+            prefix: 0,
+        };
         for link in [wired, second] {
             assert_eq!(LinkInfo::decode(&link.encode()), Ok(link));
         }

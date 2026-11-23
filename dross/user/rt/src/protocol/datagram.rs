@@ -37,6 +37,7 @@ pub enum Operation<'a> {
         maximum: u32,
     },
     Info,
+    TakeError,
     Observe {
         mask: u32,
         key: u64,
@@ -113,6 +114,12 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
             } else {
                 Operation::Receive { maximum }
             }
+        }
+        (PROTOCOL_DATAGRAM_SOCKET, DATAGRAM_SOCKET_TAKE_ERROR) => {
+            if b.len() != 8 || handles != 0 {
+                return Err(ProtocolError::Malformed);
+            }
+            Operation::TakeError
         }
         (PROTOCOL_DATAGRAM_SOCKET, 4..=7) => {
             let translated = network::decode_request_as(bytes, handles, PROTOCOL_DATAGRAM_SOCKET)?;
@@ -292,6 +299,10 @@ impl Network {
     }
 }
 impl DatagramSocket {
+    pub fn take_error(&mut self, deadline: Deadline) -> Result<Option<NetworkError>, NetworkError> {
+        self.rpc.take_error(DATAGRAM_SOCKET_TAKE_ERROR, deadline)
+    }
+
     pub fn new(endpoint: OwnedHandle) -> Result<Self, NetworkError> {
         Ok(Self {
             rpc: Rpc::new(endpoint, PROTOCOL_DATAGRAM_SOCKET)?,

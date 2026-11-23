@@ -141,6 +141,16 @@ unsafe extern "C" fn dross_host_udp_subscribe(
     }
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_udp_take_error(id: usize, out: *mut i32) -> i32 {
+    match unsafe { socket(id) }.rpc.lock().take_error(deadline()) {
+        Ok(pending) => {
+            unsafe { *out = pending.map(error).unwrap_or(0) };
+            0
+        }
+        Err(failure) => error(failure),
+    }
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn dross_host_udp_error(id: usize, out: *mut i32) -> i32 {
     match unsafe { socket(id) }.rpc.lock().info(deadline()) {
         Ok(info) => {

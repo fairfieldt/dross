@@ -135,8 +135,8 @@ fn known(protocol: u32, op: u32) -> bool {
     match protocol {
         PROTOCOL_NETWORK => op <= 4,
         PROTOCOL_TCP_STREAM => (1..=13).contains(&op),
-        PROTOCOL_TCP_LISTENER => [1, 4, 5, 6, 7].contains(&op),
-        PROTOCOL_DATAGRAM_SOCKET => (1..=7).contains(&op),
+        PROTOCOL_TCP_LISTENER => [1, 4, 5, 6, 7, TCP_LISTENER_TAKE_ERROR].contains(&op),
+        PROTOCOL_DATAGRAM_SOCKET => (1..=7).contains(&op) || op == DATAGRAM_SOCKET_TAKE_ERROR,
         _ => false,
     }
 }
@@ -470,13 +470,13 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, mut m: Message) {
             match h.ordinal {
                 1 => 1,
                 2 | 3 => 2,
-                4 => 8,
+                4 | DATAGRAM_SOCKET_TAKE_ERROR => 8,
                 _ => 4,
             }
         } else if listener {
             match h.ordinal {
                 1 => 1,
-                4 => 4,
+                4 | TCP_LISTENER_TAKE_ERROR => 4,
                 _ => 2,
             }
         } else {

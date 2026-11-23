@@ -112,10 +112,10 @@ host_imports! {
     dross_host_realloc dross_host_sleep dross_host_spawn dross_host_startup dross_host_stdio
     dross_host_tcp_accept dross_host_tcp_addr dross_host_tcp_close dross_host_tcp_connect dross_host_tcp_error
     dross_host_tcp_listen dross_host_tcp_listener_close dross_host_tcp_option dross_host_tcp_receive
-    dross_host_tcp_send dross_host_tcp_shutdown dross_host_tcp_subscribe dross_host_tcp_take_error
+    dross_host_tcp_send dross_host_tcp_shutdown dross_host_tcp_subscribe dross_host_tcp_listener_take_error dross_host_tcp_take_error
     dross_host_thread_close dross_host_thread_join dross_host_thread_self dross_host_thread_start
     dross_host_tls_cleanup dross_host_tls_create dross_host_tls_destroy dross_host_tls_get dross_host_tls_set
-    dross_host_udp_addr dross_host_udp_close dross_host_udp_error dross_host_udp_open dross_host_udp_receive
+    dross_host_udp_addr dross_host_udp_close dross_host_udp_error dross_host_udp_take_error dross_host_udp_open dross_host_udp_receive
     dross_host_udp_send dross_host_udp_subscribe dross_host_unpark dross_host_walltime dross_host_write
     dross_host_yield
 }

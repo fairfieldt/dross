@@ -32,7 +32,7 @@ Supported options can be staged before TCP admission and are applied to the
 actual stream before application I/O. Durations must be whole seconds in
 1..=32767; retries are 1..=127. Reuse, buffer, linger, IP-header and interface
 controls return explicit Unsupported errors, as does raw-socket creation.
-UDP take_error is unsupported until the service can clear its error atomically.
+TCP listeners, TCP streams and UDP sockets support atomic take_error through the native service.
 Multicast, ancillary Unix descriptor and raw sockaddr storage APIs are absent
 on Dross.
 

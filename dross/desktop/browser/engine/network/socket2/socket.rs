@@ -491,11 +491,12 @@ impl Socket {
             _ => unsupported(),
         }
     }
-    /// Atomically consume a TCP socket error. UDP lacks an atomic service operation.
+    /// Atomically consume a pending transport error.
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
         match self.ready()? {
             Ready::Tcp(stream) => stream.take_error(),
-            _ => unsupported(),
+            Ready::Udp(socket) => socket.take_error(),
+            Ready::Listener(listener) => listener.take_error(),
         }
     }
     /// Shut down TCP directions through the native service.

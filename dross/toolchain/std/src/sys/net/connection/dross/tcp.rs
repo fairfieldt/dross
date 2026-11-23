@@ -41,6 +41,7 @@ unsafe extern "C" {
     fn dross_host_tcp_addr(id: usize, listening: bool, peer: bool, out: *mut u8) -> i32;
     fn dross_host_tcp_shutdown(id: usize, mode: u32) -> i32;
     fn dross_host_tcp_error(id: usize, listening: bool, out: *mut i32) -> i32;
+    fn dross_host_tcp_listener_take_error(id: usize, out: *mut i32) -> i32;
     fn dross_host_tcp_take_error(id: usize, out: *mut i32) -> i32;
     fn dross_host_tcp_option(id: usize, option: u32, set: bool, value: *mut u32) -> i32;
     fn dross_host_tcp_subscribe(
@@ -364,7 +365,9 @@ impl TcpListener {
         }
     }
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
-        unsupported()
+        let mut status = 0;
+        result(unsafe { dross_host_tcp_listener_take_error(self.0.id, &mut status) })?;
+        Ok((status != 0).then(|| error(status)))
     }
 }
 impl fmt::Debug for TcpListener {

@@ -28,6 +28,7 @@ unsafe extern "C" {
         key: u64,
         out: *mut u64,
     ) -> i32;
+    fn dross_host_udp_take_error(id: usize, out: *mut i32) -> i32;
     fn dross_host_udp_error(id: usize, out: *mut i32) -> i32;
     fn dross_host_udp_send(
         id: usize,
@@ -335,7 +336,9 @@ impl UdpSocket {
         unsupported()
     }
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
-        unsupported()
+        let mut status = 0;
+        result(unsafe { dross_host_udp_take_error(self.0.id, &mut status) })?;
+        Ok((status != 0).then(|| error(status)))
     }
 }
 impl fmt::Debug for UdpSocket {

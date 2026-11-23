@@ -41,6 +41,7 @@ with tempfile.TemporaryDirectory(prefix='oscar-network-codec-') as tmp:
     requests=[(0x4b57544e,0,deadline,0),(0x4b57544e,1,deadline+v4+struct.pack('<II',127,0),0),(0x4b57544e,1,deadline+v6+struct.pack('<II',1,0),0),(0x4b57544e,2,deadline+v4+struct.pack('<IIII',7,127,4,0),0),(0x4c504354,1,deadline+struct.pack('<II',1,0),0),(0x53504354,1,deadline+struct.pack('<II',16384,0),0),(0x53504354,2,deadline+struct.pack('<II',3,0)+b'abc',0)]
     for proto in (0x53504354,0x4c504354):
         requests.extend([(proto,4,deadline,0),(proto,5,deadline+struct.pack('<IIQ',1 if proto==0x53504354 else 8,0,6),1),(proto,6,deadline+struct.pack('<QQ',2,3),0),(proto,7,deadline+struct.pack('<Q',2),0)])
+    requests.append((0x4c504354,11,deadline,0))
     for op in (3,8,9,11):requests.append((0x53504354,op,deadline,0))
     requests += [(0x53504354,10,deadline+struct.pack('<II',16384,0),0),
                  (0x4b57544e,1,deadline+v4+struct.pack('<II',255,0),0)]
