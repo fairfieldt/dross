@@ -21,6 +21,9 @@ pub(crate) struct Channel {
     pub packets: u32,
     phase: Vote,
     expires: u64,
+    /// The NGD instance this channel selects: 0 for the built-in controller, 1 for the WCN
+    /// (`qcom-ngd-ctrl.c:474`: `req.instance = ngd id >> 1`).
+    instance: u8,
 }
 const CLIENT: Address = Address { node: HOST, port: 0x1000 };
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +50,26 @@ impl Channel {
             packets: 0,
             phase: Vote::Idle,
             expires: 0,
+            instance: 0,
         })
+    }
+
+    /// The same channel, voting for another NGD instance: Linux `qcom-ngd-ctrl.c:474` sends
+    /// `req.instance = ngd id >> 1`, so the built-in controller (id 0) selects 0 and the WCN
+    /// (cell-index 3) selects 1. One channel votes for one instance; the instance is not a free
+    /// parameter after construction.
+    pub fn for_instance(instance: u8) -> Result<Self> {
+        if instance > 3 {
+            return Err(Error::Invalid);
+        }
+        let mut channel = Self::new()?;
+        channel.instance = instance;
+        Ok(channel)
+    }
+
+    /// The instance this channel votes for.
+    pub fn instance(&self) -> u8 {
+        self.instance
     }
     fn push(&mut self, b: Vec<u8>) -> Result<()> {
         if self.frames.len() >= 64 || b.len() > 1040 {
@@ -102,7 +124,8 @@ impl Channel {
     pub fn advance(&mut self, now: u64) -> Result<()> {
         use Vote::*;
         let (phase, tid, id, value) = match self.phase {
-            Idle => (Selecting, 1, 0x20, 0u32),
+            // The SELECT request's instance field: 0 for the built-in controller, 1 for the WCN.
+            Idle => (Selecting, 1, 0x20, u32::from(self.instance)),
             Selected => (Enabling, 2, 0x21, 2),
             Active => (Disabling, 3, 0x21, 1),
             _ => return Err(Error::Busy),
