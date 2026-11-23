@@ -575,6 +575,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         type_text(input, "uname -m > /dev/console\r");
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
         if launched {
+            let personality = unix.as_ref().expect("Unix instance for terminals").personality;
             // More terminals, each stepped from the last: desktop/core/src/server.rs. Each way of ending closes only
             // that one: the Quit button in the panel of desktop/trash/src/lib.rs, the window's close box, and failing.
             let mut more = [(0, Handle(0), Handle(0)); 2];
@@ -585,7 +586,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                     .handle("file/NotoSansMono-Regular.ttf", font(MONO))
                     .value("width", &format!("{width}"))
                     .value("height", &format!("{height}"));
-                let (terminal, shell) = start_terminal(resources.platform, account, setup, width, height);
+                let (terminal, shell) = start_terminal(resources.platform, personality, account, setup, width, height);
                 more[i] = (26 * (i as i32 + 1), terminal, shell);
                 dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
             }

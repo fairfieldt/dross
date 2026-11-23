@@ -1,9 +1,10 @@
 # Unix socket service, version 1
 
 This is the private interface between the native `unixd` service and netd.
-The supervisor registers one end of a native channel with `UNIX_NET_REGISTER`
-using its System resource. Netd receives the other end as `@service`; it receives
-no System or PCI capability. A new registration replaces only a closed service.
+Init registers a native channel using `unix_admin::register_net` on the Unix
+instance's private administration endpoint. It delegates the other end to netd
+as `@service`. A new registration replaces only a closed service. Older boot
+supervisors can still register their default Unix service with `UNIX_NET_REGISTER`.
 
 To create a socket, unixd sends eight bytes and transfers one new channel
 endpoint: `ONET\x01\0\0\0` for TCP, `ONET\x02\0\0\0` for UDP, `ONET\x03\0\0\0` for

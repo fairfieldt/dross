@@ -124,7 +124,7 @@ pub fn image(admin: Handle, path: &str) -> Result<(Handle, u64), Error> {
         sys::after_ms(30_000),
     )?;
     // SAFETY: a successful receive publishes new, uniquely owned slots.
-    let memory = (count == 1).then(|| unsafe { OwnedHandle::from_raw(attachments[0]) });
+    let memory: Option<OwnedHandle> = (count == 1).then(|| unsafe { OwnedHandle::from_raw(attachments[0]) });
     if length < 8 {
         return Err(Error::InvalidArgs);
     }
