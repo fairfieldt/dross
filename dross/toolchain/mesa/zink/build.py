@@ -81,7 +81,7 @@ def prepare_frontend(root, out):
             shutil.rmtree(directory)
         directory.mkdir(parents=True)
         for target, path in imports['frontend_files'].items():
-            data = subprocess.check_output(['git', 'show', imports['servo_commit'] + ':' + path], cwd=REPO)
+            data = (HERE / 'frontend' / target).read_bytes()
             if hashlib.sha256(data).hexdigest() != imports['inputs'][path]['sha256']:
                 raise ValueError('changed committed frontend input: ' + path)
             destination = directory / target
