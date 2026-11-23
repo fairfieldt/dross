@@ -18,7 +18,8 @@ pub mod op {
     pub const MAP_BAR: u32 = 6;
     pub const DOMAIN: u32 = 7;
     /// a: bits, b: CPU (`u64::MAX`: any), c: vector index; one notification handle.
-    /// Index 0 prefers plain MSI, falling back to MSI-X.
+    /// Index 0 prefers plain MSI, falling back to MSI-X. On a function with
+    /// both capabilities, use MSI_VECTOR for nonzero indexes.
     pub const MSI: u32 = 8;
     pub const DISABLE_IRQS: u32 = 9;
     /// Same-owner release after a transferred Process handle proves successful exit.
@@ -341,6 +342,8 @@ impl Device {
     }
 
     /// MSI-X vector `index` (MSI if the function has no MSI-X: then only index 0).
+    /// Requires a broker that supports MSI_VECTOR. Older brokers reject this
+    /// request. Drivers using plain MSI can use enable_msi on either broker.
     pub fn enable_vector(&self, notification: Handle, bits: u64, index: u32) -> sys::Result<IrqEvent> {
         self.request_irq(op::MSI_VECTOR, notification, bits, index)
     }
