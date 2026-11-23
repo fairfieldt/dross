@@ -7,7 +7,7 @@
 //!
 //! Wired lines (GSIs, `IRQ_BIND`) go through the I/O APICs (ioapic.rs) to a vector on the chosen CPU. A
 //! level-triggered line is masked when it fires and unmasked by `IRQ_ACK`, after the driver has served its device;
-//! an edge-triggered one stays unmasked. The last handle masks the line and frees its vector.
+//! an edge-triggered one stays unmasked. The last handle masks the line and retires its vector on the target CPU.
 
 use alloc::sync::Arc;
 use dross_abi::Error;
@@ -28,9 +28,16 @@ use dross_abi::irq::{ACTIVE_LOW as FLAG_ACTIVE_LOW, GIVEN as FLAG_GIVEN, LEVEL a
 pub const FIRST_VECTOR: u8 = 0x40;
 pub const LAST_VECTOR: u8 = 0xdf;
 
-/// A vector's owner: its notification and bits, and the GSI to mask when it fires (a level-triggered line).
-type Slot = Option<(Arc<Notification>, u64, Option<u32>)>;
-static TABLES: [Mutex<[Slot; 256]>; MAX_CPUS] = [const { Mutex::new([const { None }; 256]) }; MAX_CPUS];
+enum Slot {
+    Free,
+    /// Notification, bits, and the GSI to mask when a level-triggered line fires.
+    Active(Arc<Notification>, u64, Option<u32>),
+    /// The source is masked, but may still own its route or remapping entry.
+    Reserved,
+    /// Only a delivery already pending on the target local APIC can arrive.
+    Retiring(Option<u32>),
+}
+static TABLES: [Mutex<[Slot; 256]>; MAX_CPUS] = [const { Mutex::new([const { Slot::Free }; 256]) }; MAX_CPUS];
 
 pub struct Interrupt {
     cpu: u32,
@@ -56,8 +63,8 @@ impl Interrupt {
         }
         let v = {
             let mut t = TABLES[cpu_index as usize].lock();
-            let v = (FIRST_VECTOR..=LAST_VECTOR).find(|&v| t[v as usize].is_none()).ok_or(Error::NoResources)?;
-            t[v as usize] = Some((notification, bits, None));
+            let v = (FIRST_VECTOR..=LAST_VECTOR).find(|&v| matches!(t[v as usize], Slot::Free)).ok_or(Error::NoResources)?;
+            t[v as usize] = Slot::Active(notification, bits, None);
             v
         };
         let mut irq = Interrupt {
@@ -82,7 +89,8 @@ impl Interrupt {
 }
 
 impl Interrupt {
-    /// GSI `gsi` on CPU `cpu_index`, signalling `bits` on `notification`. `flags`: FLAG_*. Busy if the line is bound.
+    /// GSI `gsi` on CPU `cpu_index`, signalling `bits` on `notification`. `flags`: FLAG_*.
+    /// Busy while the line is bound or the previous CPU is draining its vector.
     pub fn bind(gsi: u32, cpu_index: u32, notification: Arc<Notification>, bits: u64, flags: u64) -> Result<Interrupt, Error> {
         if flags & !(FLAG_GIVEN | FLAG_LEVEL | FLAG_ACTIVE_LOW) != 0 {
             return Err(Error::InvalidArgs);
@@ -103,11 +111,11 @@ impl Interrupt {
         }
         let v = {
             let mut t = TABLES[cpu_index as usize].lock();
-            let Some(v) = (FIRST_VECTOR..=LAST_VECTOR).find(|&v| t[v as usize].is_none()) else {
+            let Some(v) = (FIRST_VECTOR..=LAST_VECTOR).find(|&v| matches!(t[v as usize], Slot::Free)) else {
                 BOUND.lock().retain(|&g| g != gsi);
                 return Err(Error::NoResources);
             };
-            t[v as usize] = Some((notification, bits, trigger.level.then_some(gsi)));
+            t[v as usize] = Slot::Active(notification, bits, trigger.level.then_some(gsi));
             v
         };
         // From here, dropping `irq` frees the vector, the remapping entry and the line.
@@ -137,33 +145,90 @@ static BOUND: Mutex<alloc::vec::Vec<u32>> = Mutex::new(alloc::vec::Vec::new());
 
 impl Drop for Interrupt {
     fn drop(&mut self) {
-        // The line is masked before its vector or remapping entry can go to anyone else.
-        if let Some((gsi, _)) = self.wired {
-            crate::ioapic::release(gsi);
+        x86_64::instructions::interrupts::without_interrupts(|| self.release());
+    }
+}
+
+impl Interrupt {
+    fn release(&self) {
+        let table = &TABLES[self.cpu as usize];
+        let gsi = self.wired.map(|(gsi, _)| gsi);
+        let (old, stopped) = {
+            let mut slots = table.lock();
+            // Dispatch takes this lock through the level mask and EOI. It
+            // cannot act on the pin after a different binding takes ownership.
+            let stopped = gsi.is_none_or(crate::ioapic::release);
+            (core::mem::replace(&mut slots[self.vector as usize], Slot::Reserved), stopped)
+        };
+        drop(old);
+        if !stopped {
+            let gsi = gsi.unwrap();
+            crate::println!("irq: GSI {gsi} masked, delivery did not drain, route retained");
+            return;
         }
-        // The device must lose the vector before another owner can get it.
         if let Some((bdf, index)) = self.remap {
             crate::iommu::unmap_msi(bdf, index);
         }
-        TABLES[self.cpu as usize].lock()[self.vector as usize] = None;
-        if let Some((gsi, _)) = self.wired {
-            BOUND.lock().retain(|&g| g != gsi);
+        // Even with the source stopped or its mapping gone, a message can
+        // already be queued on the target APIC. Keep its vector unavailable.
+        table.lock()[self.vector as usize] = Slot::Retiring(gsi);
+        let target = cpu::get(self.cpu as usize).unwrap();
+        crate::apic::send_ipi(target.hw_id, u64::from(crate::interrupts::IRQ_DRAIN));
+    }
+}
+
+/// Restoring a local APIC can lose the drain IPI that was pending at park.
+/// Reissue it on this CPU. Reserved routes still require hardware proof.
+pub fn resume_retirements() {
+    let here = cpu::this();
+    if TABLES[here.index as usize].lock().iter().any(|slot| matches!(slot, Slot::Retiring(_))) {
+        crate::apic::send_ipi(here.hw_id, u64::from(crate::interrupts::IRQ_DRAIN));
+    }
+}
+
+/// The low-priority IPI runs on the vector's CPU after pending device vectors.
+/// An earlier drain may already have entered when a new retirement is queued;
+/// inspect IRR under the lock and let those pending vectors run before reuse.
+pub fn drain_retirements() {
+    let here = cpu::this();
+    let mut slots = TABLES[here.index as usize].lock();
+    let mut again = false;
+    for vector in FIRST_VECTOR..=LAST_VECTOR {
+        let slot = &mut slots[vector as usize];
+        if let Slot::Retiring(gsi) = *slot {
+            if crate::apic::pending(vector) {
+                again = true;
+            } else {
+                *slot = Slot::Free;
+                // The old CPU has also finished its local EOI. A late EOI
+                // must not reach the pin after a successor has routed it.
+                if let Some(gsi) = gsi {
+                    BOUND.lock().retain(|&g| g != gsi);
+                }
+            }
         }
+    }
+    drop(slots);
+    if again {
+        crate::apic::send_ipi(here.hw_id, u64::from(crate::interrupts::IRQ_DRAIN));
     }
 }
 
 /// A device vector fired on this CPU. Returns false if nothing owns it.
 pub fn dispatch(vector: u8) -> bool {
-    let slot = TABLES[cpu::this().index as usize].lock()[vector as usize].clone();
-    match slot {
-        Some((n, bits, level)) => {
-            // A level-triggered line stays masked until IRQ_ACK, so it can't fire again while asserted.
-            if let Some(gsi) = level {
-                crate::ioapic::fired_level(gsi);
+    let (notification, bits) = {
+        let slots = TABLES[cpu::this().index as usize].lock();
+        match &slots[vector as usize] {
+            Slot::Active(notification, bits, level) => {
+                if let Some(gsi) = level {
+                    crate::ioapic::fired_level(*gsi);
+                }
+                (notification.clone(), *bits)
             }
-            n.signal(bits);
-            true
+            Slot::Reserved | Slot::Retiring(_) => return true,
+            Slot::Free => return false,
         }
-        None => false,
-    }
+    };
+    notification.signal(bits);
+    true
 }

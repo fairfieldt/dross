@@ -623,6 +623,7 @@ unsafe fn restore_arch(c: &Context) {
         c.percpu,
         "PM allocated a different PerCpu"
     );
+    crate::irq::resume_retirements();
 }
 
 /// Restart APs one at a time from retained checkpoints. Keep them stopped at

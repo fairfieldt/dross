@@ -1166,6 +1166,7 @@ dependencies = [
  "audiod",
  "dross-abi",
  "dross-rt",
+ "gpud-platform",
  "oscar-location-control",
  "powerd",
 ]

@@ -60,13 +60,30 @@ const WINDOW_PAGES:usize=512;
 struct Channel;
 impl Channel{fn release(&self){}}
 struct Paged{frames:Vec<AtomicU64>,pager:Arc<Channel>}
-enum Kind{Pages(Vec<u64>),Sealed(Vec<u64>),Contiguous(u64),DmaNoncached(u64),FirmwareNoncached(u64),Paged(Paged),Slice(Arc<Memory>,u64),SharedPages(()),Module(u64),Borrowed(u64),Device(u64),Display(u64),View(Vec<Arc<Memory>>)}
+enum Kind{Pages(Vec<u64>),Sealed(Vec<u64>),Contiguous(u64),ScanoutRam(u64),DmaNoncached(u64),FirmwareNoncached(u64),Paged(Paged),Slice(Arc<Memory>,u64),SharedPages(()),Module(u64),Borrowed(u64),Device(u64),Display(u64),View(Vec<Arc<Memory>>)}
 // The Normal-NC pool is never created by this model; reaching its release fails loudly.
 mod dma_noncached{pub fn release(_:u64,_:u64){unreachable!("Normal-NC memory in the retirement model")}}
 struct Memory{paged:bool,depth:u8,_metadata:Option<Charge>,retirement:Option<retirement::Reserve>,_lease:Option<Arc<Channel>>,size:u64,kind:Kind,writable:bool,_charge:Option<Charge>}
 mod heap{pub fn drain_classes(){}}
 mod ipc{pub fn collect_cycles()->usize{0}}
 @ACTUAL_MEMORY_FRAGMENTS@
+
+#[test]
+fn scanout_ram_keeps_its_frame_and_charge_until_the_last_reference_drops() {
+    let account = Account::new(PAGE);
+    let mut memory = Memory::allocate_in(PAGE, true, false, account.clone(), false).unwrap();
+    memory.mark_scanout_ram();
+    let Kind::ScanoutRam(frame) = memory.kind else { panic!("expected scanout RAM") };
+    let owner = Arc::new(memory);
+    let alias = owner.clone();
+
+    drop(owner);
+    assert!(mem::live(frame));
+    assert_eq!(account.stats()[0], PAGE);
+    drop(alias);
+    assert!(!mem::live(frame));
+    assert_eq!(account.stats()[0], 0);
+}
 
 #[test]
 fn partial_native_allocation_failure_retains_full_reservation_and_exact_backing(){
@@ -148,8 +165,8 @@ def main():
             elif memory[i]=='}':level-=1
             i+=1
         return memory[start:i]
-    parts={name:fragment(marker)for name,marker in [('allocate','fn allocate(pages:'),('reclaim_memory','fn reclaim_memory()'),('ensure_free','fn ensure_free(bytes:'),('allocate_in','    fn allocate_in('),('drop','impl Drop for Memory {')]}
-    body='\n'.join(parts[k]for k in ['allocate','reclaim_memory','ensure_free'])+'\nimpl Memory {\n'+parts['allocate_in']+'\n}\n'+parts['drop']
+    parts={name:fragment(marker)for name,marker in [('allocate','fn allocate(pages:'),('reclaim_memory','fn reclaim_memory()'),('ensure_free','fn ensure_free(bytes:'),('allocate_in','    fn allocate_in('),('mark_scanout_ram','    pub fn mark_scanout_ram('),('drop','impl Drop for Memory {')]}
+    body='\n'.join(parts[k]for k in ['allocate','reclaim_memory','ensure_free'])+'\nimpl Memory {\n'+parts['allocate_in']+'\n'+parts['mark_scanout_ram']+'\n}\n'+parts['drop']
     (out/'src/lib.rs').write_text(LIB.replace('@MODULES@',modules).replace('@ACTUAL_MEMORY_FRAGMENTS@',body))
     import hashlib,json
     (out/'source-fragments.json').write_text(json.dumps({'source':str(root/'kernel/src/memory.rs'),'source_sha256':hashlib.sha256(memory.encode()).hexdigest(),'fragments':{k:hashlib.sha256(v.encode()).hexdigest()for k,v in parts.items()},'scope':'Exact allocation/helper/Drop bodies; host ownership and frame-allocator/IPC/heap stubs supply linkage only, not native timing or complete kernel semantics.'},indent=2)+'\n')
