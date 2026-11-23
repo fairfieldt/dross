@@ -626,7 +626,8 @@ fn serve_present(device: Arc<Device>, channel: Handle, staging_gpu: u64, staging
 /// surface on the DMA ring and answers when the copy is done, RELEASE ends the lease.
 #[allow(clippy::too_many_arguments)]
 fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_gpu: u64, staging_bytes: u64, scanout_gpu: u64,
-                 width: u32, height: u32, pitch: u32, mut splash: Option<BootSplash>, ending: Arc<EndScreen>) {
+                 width: u32, height: u32, pitch: u32, mut splash: Option<BootSplash>, ending: Arc<EndScreen>,
+                 desktop_shown: Arc<AtomicBool>) {
     use oscar_scanout::{self as scanout, Info, Session, Step};
     let mut session = Session::default();
     let mut bytes = [0u8; 8];
@@ -684,6 +685,7 @@ fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_
                 if let Some(splash) = splash.take() {
                     return_to_primary = splash.front != 0;
                 }
+                desktop_shown.store(true, Ordering::Release);
                 let pages = (staging_bytes >> 12) as u32;
                 let mut status = 0;
                 let mut last = None;
@@ -984,6 +986,9 @@ pub fn run() -> Result<()> {
     };
     // The session's end screen hides the pointer: serve_session_end writes to `hide_cursor`.
     let (hide_cursor, cursor_hidden) = sys::channel_create().map_err(|e| anyhow!("cursor end channel: {e:?}"))?;
+    // No pointer over the boot screen: positions wait until the desktop's first frame is up (serve_scanout).
+    let desktop_shown = Arc::new(AtomicBool::new(grant.splash_base.is_none()));
+    let pointer_waits = desktop_shown.clone();
     // Without a cursor channel the window server draws the pointer itself.
     if let Some(cursor_channel) = boot.handle("cursor") { std::thread::spawn(move || {
         let mut bytes = [0; oscar_desktop_native::present::CURSOR_MESSAGE];
@@ -992,7 +997,13 @@ pub fn run() -> Result<()> {
         sys::channel_bind(cursor_channel, wake, 1).expect("cursor wake");
         sys::channel_bind(cursor_hidden, wake, 2).expect("cursor end wake");
         loop {
-            let deadline = if latest.is_some() { 0 } else { dross_rt::FOREVER };
+            let shown = pointer_waits.load(Ordering::Acquire);
+            // While the boot screen is up, look again every 100 ms for the desktop rather than draw the pointer.
+            let deadline = match (latest.is_some(), shown) {
+                (true, true) => 0,
+                (true, false) => sys::clock() + 100_000_000,
+                (false, _) => dross_rt::FOREVER,
+            };
             let bits = sys::notify_wait(wake, deadline).unwrap_or(0);
             if bits & 2 != 0 {
                 cursor.stop();
@@ -1006,6 +1017,9 @@ pub fn run() -> Result<()> {
                 }
                 Ok(_) => {}
                 Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {
+                    if !pointer_waits.load(Ordering::Acquire) {
+                        continue;
+                    }
                     if let Some((shape, x, y)) = latest.take() {
                         if shape < oscar_desktop::server::CURSOR_SHAPES && x >= 0 && y >= 0 {
                             cursor.set(shape, x, y);
@@ -1114,7 +1128,8 @@ pub fn run() -> Result<()> {
             Some(BootSplash { layout, log, base, front: 0, since: grant.link_up_ns })
         });
         let ending = ending.clone();
-        std::thread::spawn(move || serve_scanout(device, scanout, staging, staging_gpu, staging_bytes, scanout_gpu, width, height, pitch, splash, ending));
+        let desktop_shown = desktop_shown.clone();
+        std::thread::spawn(move || serve_scanout(device, scanout, staging, staging_gpu, staging_bytes, scanout_gpu, width, height, pitch, splash, ending, desktop_shown));
     }
     // powerd's `session-end`: from the moment a restart or power-off starts, the screen says so, in the boot screen's
     // style, on the surface the desktop isn't drawing into, until the machine resets.
