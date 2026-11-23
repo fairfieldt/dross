@@ -39,6 +39,9 @@ if not a.config_only and (out.exists() or record.exists()):
 if not 1000 <= a.hold_ms <= 8000:
     raise SystemExit('--hold-ms must keep the whole boot well inside the 15 s bark')
 PROGRAM = MODES[a.mode]
+BINARY = f'phone-{PROGRAM}'
+# The production button service also runs the finite self-test.
+PROGRAM_DIR = f'user/{BINARY}' if PROGRAM == 'buttonsd' else f'phone/{PROGRAM}'
 sha = lambda f: hashlib.sha256(f.read_bytes()).hexdigest()
 
 
@@ -87,7 +90,7 @@ for f in possible:
         if (parent / 'Cargo.toml').is_file():
             metadata.add((parent / 'Cargo.toml').resolve())
             break
-for f in [root / 'dross/Cargo.lock', root / 'driver/Cargo.lock', root / f'dross/phone/{PROGRAM}/Cargo.lock',
+for f in [root / 'dross/Cargo.lock', root / 'driver/Cargo.lock', root / f'dross/{PROGRAM_DIR}/Cargo.lock',
           root / 'driver/qcom-spmi/Cargo.lock', root / 'dross/.cargo/config.toml', root / '.cargo/config.toml',
           Path.home() / '.cargo/config.toml']:
     if f.is_file():
@@ -107,7 +110,7 @@ args = [f'%mode={a.mode}'] + [f'%{k}={v}' for k, v in SPEC.get('values', {}).get
 # probe watchdog (bark 15 s, bite 18 s) resets the phone if anything stalls before that.
 clients = [g for g in grants if g.startswith('spmi-')]
 owner_config = ''.join(f'channel {name}\n' for name in clients) + spmi.owner_line(*clients) + '\n'
-CONFIG = owner_config + (f'check-timeout {SPEC["timeout_ms"].get(a.mode, 12000)}\nnative-check phone-{PROGRAM} 0 ' + ' '.join(args) + f'\nsleep {a.hold_ms}\nreboot\n')
+CONFIG = owner_config + (f'check-timeout {SPEC["timeout_ms"].get(a.mode, 12000)}\nnative-check {BINARY} 0 ' + ' '.join(args) + f'\nsleep {a.hold_ms}\nreboot\n')
 if a.config_only:
     print(CONFIG, end='')
     raise SystemExit(0)
@@ -128,13 +131,13 @@ with (out / 'build.log').open('w') as log:
          '--target-dir', str(out / 'cargo-spmid')], root / 'dross')
     run(['python3', 'rv64/module.py', str(out / 'cargo-spmid/aarch64-unknown-none/release/spmid'),
          str(out / 'spmid.elf')], root / 'dross')
-    run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', f'phone/{PROGRAM}/Cargo.toml',
+    run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', f'{PROGRAM_DIR}/Cargo.toml', '--bin', BINARY,
          '--target', 'aarch64-unknown-none', '--target-dir', str(out / 'cargo-checker')], root / 'dross')
-    run(['python3', 'rv64/module.py', str(out / f'cargo-checker/aarch64-unknown-none/release/phone-{PROGRAM}'),
-         str(out / f'phone-{PROGRAM}.elf')], root / 'dross')
+    run(['python3', 'rv64/module.py', str(out / f'cargo-checker/aarch64-unknown-none/release/{BINARY}'),
+         str(out / f'{BINARY}.elf')], root / 'dross')
     run(['python3', 'phone/build_enchilada.py', '--stock-dtb', str(out / 'stock-input.dtb'),
          '--mainline-dtb', str(out / 'mainline-input.dtb'), '--out', str(out), '--config', str(out / 'input.conf'),
-         '--module', f'phone-{PROGRAM}=' + str(out / f'phone-{PROGRAM}.elf'),
+         '--module', f'{BINARY}=' + str(out / f'{BINARY}.elf'),
          '--module', f'spmid={out / "spmid.elf"}', '--probe-watchdog'],
         root / 'dross', CARGO_TARGET_DIR=str(out / 'cargo'))
 shutil.copyfile(out / 'cargo/aarch64-unknown-none-softfloat/release/dross', out / 'kernel.elf')
@@ -158,7 +161,7 @@ for f in metadata:
 for k, f in inputs.items():
     if describe(f) != input_before[k]:
         changed.append(describe(f))
-names = ['kernel.elf', 'dross.Image', 'init.elf', 'spmid.elf', f'dross-{board}.dtb', f'phone-{PROGRAM}.elf', 'input.conf',
+names = ['kernel.elf', 'dross.Image', 'init.elf', 'spmid.elf', f'dross-{board}.dtb', f'{BINARY}.elf', 'input.conf',
          'init.conf', 'native.bundle', f'dross-{board}.img', 'build.log']
 artifacts = {n: describe(out / n) for n in names}
 git = lambda *c: subprocess.check_output(['git', *c], cwd=root, text=True).strip()
