@@ -1,4 +1,5 @@
 """Build and boot native Oscar network services on an emulated e1000."""
+import ipaddress
 import os
 from pathlib import Path
 import runpy
@@ -44,13 +45,14 @@ def stage(directory, init_conf, modules, *, keep_usbd=False, keep_serviced=False
 
 
 @contextmanager
-def boot(image, log, host_port=None, guest_port=None, *, devices=(), user_options=()):
+def boot(image, log, host_port=None, guest_port=None, *, devices=(), user_options=(), host_address='127.0.0.1'):
     """Yield the live QEMU process; a private ESP and OVMF variables live until it exits."""
     network = ','.join(('user', 'id=wired', *user_options))
     if host_port is not None or guest_port is not None:
         if not all(isinstance(p, int) and 1 <= p <= 65535 for p in [host_port, guest_port]):
             raise ValueError('Expected a host and guest TCP port in 1..65535')
-        network += f',hostfwd=tcp:127.0.0.1:{host_port}-{GUEST_IP}:{guest_port}'
+        address = ipaddress.IPv4Address(host_address)
+        network += f',hostfwd=tcp:{address}:{host_port}-{GUEST_IP}:{guest_port}'
     firmware = runpy.run_path(str(DROSS / 'netstack3/two-link-vm.py'))['firmware']
     code, variables = firmware()
     image = Path(image).resolve()

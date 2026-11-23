@@ -149,7 +149,7 @@ def create_disk(disk, args, ca_name):
             os.close(parent)
 
 
-def stage(config, no_build):
+def stage(config, no_build, system_web):
     # The boot image has executable modules and routing names. Credentials live on the data disk.
     variant = hashlib.sha256(config.encode()).hexdigest()[:20]
     stage_dir = OUT / variant
@@ -166,10 +166,14 @@ def stage(config, no_build):
         target = SDK / 'target/vm/cargo'
         subprocess.run(['cargo', 'build', '--locked', '--release', '--target', network_vm.TARGET,
                         '--target-dir', target, '-p', 'fsd'], cwd=DROSS, check=True)
-        built = network_vm.stage(stage_dir, conf, {
+        modules = {
             'oscar-webb3-machine': BUILD / 'oscar-webb3-machine',
             'fsd': target / network_vm.TARGET / 'release/fsd',
-        }, keep_usbd=True, keep_serviced=True)
+        }
+        if system_web:
+            subprocess.run([sys.executable, SDK / 'system-web/build.py'], check=True)
+            modules['oscar-system-web'] = BUILD / 'oscar-system-web'
+        built = network_vm.stage(stage_dir, conf, modules, keep_usbd=True, keep_serviced=True)
         partial = stage_dir / 'machine.efi.tmp'
         shutil.copyfile(built, partial)
         partial.replace(image)
@@ -189,7 +193,11 @@ def main():
     parser.add_argument('--log', type=Path, help='New guest console log (default: timestamped file in STATE)')
     parser.add_argument('--stint-source', type=Path, help='Native-enabled Stint checkout')
     parser.add_argument('--no-build', action='store_true', help='Reuse a previously staged EFI and native programs')
+    parser.add_argument('--web-address', type=ipaddress.IPv4Address, help='Serve the guest system page on this host address')
+    parser.add_argument('--web-port', type=int, default=8080, help='Host port for the system page')
     args = parser.parse_args()
+    if not 1 <= args.web_port <= 65535:
+        parser.error('--web-port must be in 1..65535')
     os.umask(0o077)
     state = args.state.resolve()
     if args.workspace and (state.is_relative_to(args.workspace.resolve()) or args.workspace.resolve().is_relative_to(state)):
@@ -224,6 +232,10 @@ def main():
             if args.machine and routes(json.loads(args.machine.read_text()), json.loads(args.models.read_text())) != [tuple(pair) for pair in endpoints]:
                 parser.error('Supplied endpoints differ from this disk; use its original configuration')
         options, config = network(endpoints, args.map_host)
+        if args.web_address:
+            config = config.replace('channel ethernet', 'channel listener\nchannel ethernet')
+            config = config.replace('@connect=native/connect', '@listener=native/listen @connect=native/connect')
+            config = config.replace('native oscar-webb3-machine', 'native oscar-system-web @listener=network-tcp\nnative oscar-webb3-machine')
         OUT.mkdir(parents=True, exist_ok=True)
         with (OUT / '.build-lock').open('a') as build_lock:
             # Builds for distinct machines also use a shared staged Stint source.
@@ -234,7 +246,7 @@ def main():
                 subprocess.run([sys.executable, SDK / 'build-stint.py', args.stint_source.resolve()], check=True)
                 subprocess.run([sys.executable, SDK / 'build.py', SDK / 'trash-sh/Cargo.toml'], check=True)
                 subprocess.run([sys.executable, HERE / 'machine/build.py'], check=True)
-            image = stage(config, args.no_build)
+            image = stage(config, args.no_build, bool(args.web_address))
             if first:
                 # Writing the nonsecret routing sidecar first allows a safe retry after interruption.
                 settings.write_text(json.dumps({'endpoints': endpoints, 'host_overrides': args.map_host}) + '\n')
@@ -248,7 +260,8 @@ def main():
             raise SystemExit(128 + signum)
         signal.signal(signal.SIGTERM, terminate)
         try:
-            with network_vm.boot(image, log, devices=devices, user_options=options) as guest:
+            forward = dict(host_address=args.web_address, host_port=args.web_port, guest_port=8080) if args.web_address else {}
+            with network_vm.boot(image, log, devices=devices, user_options=options, **forward) as guest:
                 return guest.wait()
         except KeyboardInterrupt:
             return 130

@@ -52,3 +52,5 @@ python3 dross/toolchain/stint/test-machine.py \
 ```
 
 The test creates an isolated webb3 database, device owner, certificate authority, scripted model and workspace. It requests machine enrollment through the guest, approves it through webb3, sends a task and checks the shell result in the server's projected transcript. It then restarts the server, sends a follow-up, powers off the guest and boots from the same disk. A third turn checks that the guest can resume the session and read the file written on the first turn.
+
+To serve the system information app from the same guest, pass `--web-address` with the VM host's LAN IPv4 address. The default host port is 8080. For example, `--web-address 192.168.1.20 --web-port 8080` serves the page at `http://192.168.1.20:8080/`. Only the Axum listener receives incoming connections.
