@@ -19,7 +19,7 @@ spec = importlib.util.spec_from_file_location('platform_tool', HERE/'platform.py
 platform = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(platform)
 
-INSTALL = {'none', 'hallow-drossboot'}
+INSTALL = {'none', 'hallow-drossboot', 'disk-tools'}
 RUN = {'five-desktop', 'hallow-ram'}
 
 
@@ -83,10 +83,12 @@ class Commands(unittest.TestCase):
                     call()
                 self.assertIn('cargo xtask build five', str(raised.exception))
 
-    def test_ram_targets_install_nothing(self):
+    def test_disk_tools_install_needs_the_machine_running(self):
         with tempfile.TemporaryDirectory() as state, mock.patch.object(platform, 'STATE', Path(state)):
             platform.save(Path(state)/'five/build.json', {'source': '0'*40, 'directory': 'h:/d'})
-            platform.install('five')
+            with self.assertRaises(SystemExit) as raised:
+                platform.install('five')
+            self.assertIn('cargo xtask run five', str(raised.exception))
 
     def test_expand_puts_the_input_directory_in(self):
         with mock.patch.object(platform, 'declared_input', lambda kind: Path('/cache')/kind):

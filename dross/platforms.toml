@@ -66,7 +66,9 @@ quake = true
 # The image authorizes this client key for root (unix/stage.py); `stop` uses it to reboot as a shell would.
 ssh_key = "unix/target/riscv64/test-client"
 env = { DROSS_LINUX_ARCH = "riscv64", CC_riscv64gc_unknown_none_elf = "/usr/bin/clang", AR_riscv64gc_unknown_none_elf = "/usr/bin/llvm-ar" }
-install = "none"        # boots from RAM each time: nothing to write to the board
+# The image boots from RAM; Six's developer tools (Rust, C, Git, rust-analyzer) live on the data disk, /disk/tools.
+disk_tools = "riscv64"
+install = "disk-tools"  # puts them on the running board's disk (cargo xtask run five first)
 run = "five-desktop"    # stability/five_desktop.py: gpuq lease, boot, READY, held until stop
 
 [targets.hallow]

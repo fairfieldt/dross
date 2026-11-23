@@ -232,6 +232,19 @@ def expand(text):
     return re.sub(r'\{inputs\.([A-Za-z0-9_-]+)\}', lambda m: str(declared_input(m.group(1))), text)
 
 
+def disk_tools(arch, sha, log, env):
+    """Six's pinned developer tools for arch (rv64/fetch_tools.py), packed for the data disk's /disk/tools."""
+    if arch != 'riscv64':
+        raise SystemExit(f'disk tools for {arch}: only riscv64 is packed for the data disk (rv64/fetch_tools.py)')
+    key = tree_key(sha, 'rv64/tools-riscv64.lock', 'rv64/fetch_tools.py')
+    downloads = Path(BUILDER['root'])/'cache/six-tools-downloads'
+
+    def make(out):
+        step(log, ['python3', 'rv64/fetch_tools.py', '--out', out, '--cache', downloads], env)
+
+    return cached('disk-tools-riscv64', key, make)
+
+
 def build_here(name, sha):
     global BUILDER
     t = target_config(name)
@@ -260,6 +273,11 @@ def build_here(name, sha):
         key = out/'ssh-client'
         shutil.copyfile(DROSS/t['ssh_key'], key)
         key.chmod(0o600)
+    if t.get('disk_tools'):
+        tools = disk_tools(t['disk_tools'], sha, log, env)
+        manifest = json.loads((tools/'manifest.json').read_text())
+        save(out/'disk-tools.json', {'archive': str(tools/'tools.tar'), 'sha256': manifest['archive']['sha256'],
+                                     'bytes': manifest['archive']['bytes'], 'files': len(manifest['files'])})
     latest = out.parent/'latest'
     latest.unlink(missing_ok=True)
     latest.symlink_to(out.name)
@@ -304,6 +322,9 @@ def install(name):
     if t['install'] == 'none':
         say(f'{name}: boots its image into RAM each time; nothing to install. Start it with: cargo xtask run {name}')
         return
+    if t['install'] == 'disk-tools':
+        install_disk_tools(name, built)
+        return
     if t['install'] == 'hallow-drossboot':
         if active_session(name):
             raise SystemExit(f'{name} is running a session; cargo xtask stop {name} first')
@@ -317,6 +338,50 @@ def install(name):
         save(STATE/name/'installed.json', {'source': built['source'], 'out': str(out), 'installed_utc': stamp()})
         return
     raise SystemExit(f'{name}: install method {t["install"]!r} is not implemented')
+
+
+def session_ssh(name):
+    """An ssh command line for the running session's machine, as root with the image's own client key."""
+    import re
+    session = active_session(name)
+    if not session:
+        raise SystemExit(f'{name} is not running; start it with: cargo xtask run {name}')
+    out = Path(session['out'])
+    found = re.findall(r'netd: DHCP bound (\d+\.\d+\.\d+\.\d+)/', (out/'run/uart.log').read_text(errors='replace'))
+    key = out/'ssh-client'
+    if not found or not key.exists():
+        raise SystemExit(f'{name}: no address or key for the running session in {out}')
+    return ['ssh', '-i', str(key), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=no',
+            '-o', f'UserKnownHostsFile={out}/known_hosts', f'root@{found[-1]}']
+
+
+def install_disk_tools(name, built):
+    """Six's developer tools onto the running machine's data disk, /disk/tools: what Five's image keeps on its disk
+    rather than in RAM. Unpacked beside the old ones and swapped in whole; nothing is sent if the same tools are there."""
+    machine = session_ssh(name)
+    host, directory = built['directory'].split(':', 1)
+    tools = json.loads(subprocess.check_output(['ssh', host, f'cat {shlex.quote(directory)}/disk-tools.json']))
+    mark = '/disk/tools/.dross-tools-sha256'
+    there = subprocess.run(machine + [f'cat {mark} 2>/dev/null'], capture_output=True, text=True).stdout.strip()
+    if there == tools['sha256']:
+        say(f'{name}: /disk/tools already holds these tools ({tools["sha256"][:12]})')
+        return
+    say(f'{name}: sending {tools["bytes"] >> 20} MiB of tools ({tools["files"]} files) to /disk/tools')
+    unpack = ('set -e; rm -rf /disk/.tools-new; mkdir /disk/.tools-new; tar -xf - -C /disk/.tools-new; '
+              'test -x /disk/.tools-new/tools/wrappers/cargo; n=$(find /disk/.tools-new/tools | wc -l); echo "files $n"; '
+              f'[ "$n" -ge {tools["files"]} ] || {{ rm -rf /disk/.tools-new; echo "short: $n" >&2; exit 3; }}; '
+              f'echo {tools["sha256"]} > /disk/.tools-new/tools/.dross-tools-sha256; '
+              'rm -rf /disk/.tools-old; if [ -e /disk/tools ]; then mv /disk/tools /disk/.tools-old; fi; '
+              'mv /disk/.tools-new/tools /disk/tools; rm -rf /disk/.tools-new /disk/.tools-old; sync')
+    sender = subprocess.Popen(['ssh', host, f'cat {shlex.quote(tools["archive"])}'], stdout=subprocess.PIPE)
+    result = subprocess.run(machine + [unpack], stdin=sender.stdout, capture_output=True, text=True)
+    sender.stdout.close()
+    if sender.wait() or result.returncode:
+        raise SystemExit(f'{name}: installing the tools failed, the old ones (if any) left in place: '
+                         f'{result.stderr.strip() or result.stdout.strip()}')
+    count = int(result.stdout.split()[-1])
+    say(f'{name}: /disk/tools holds the tools ({count} paths); their commands are in /usr/local/bin from the next image')
+    save(STATE/name/'installed.json', {'tools_sha256': tools['sha256'], 'installed_utc': stamp()})
 
 
 def session_dir(name):
