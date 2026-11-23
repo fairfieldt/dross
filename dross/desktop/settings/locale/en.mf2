@@ -88,3 +88,6 @@ pairing_failed = {{Pairing failed}}
 connect = {{Connect}}
 disconnect = {{Disconnect}}
 forget = {{Forget}}
+
+storage-used = {{Storage used}}
+storage-free = {{Storage free}}

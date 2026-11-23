@@ -336,6 +336,15 @@ impl Directory {
         )
     }
 
+    /// Total and free bytes on this directory's volume.
+    pub fn space(&mut self, deadline: Deadline) -> Result<(u64, u64), FileError> {
+        let (bytes, _) = self.call(super::schema::FILES_SPACE, &[], deadline)?;
+        if bytes.len() != 16 { return Err(FileError::Failed); }
+        let total = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let free = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        (free <= total).then_some((total, free)).ok_or(FileError::Failed)
+    }
+
     pub fn read_link(&mut self, path: &str, deadline: Deadline) -> Result<Vec<u8>, FileError> {
         self.call(super::schema::FILES_READ_LINK, &[path.as_bytes()], deadline)
             .map(|(target, _)| target)

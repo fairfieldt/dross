@@ -342,16 +342,17 @@ fn about_shows_what_is_known_and_copies_it() {
         chip: oscar_settings::pages::about::chip(33042),
         processors: Some(8),
         memory: Some(16 << 30),
+        storage: Some((4_000_000_000, 600_000_000)),
     };
     let (mut ui, mut settings) = opened(720, 480, Given { machine, ..Given::default() });
     assert_eq!(
         words(&mut ui),
-        ["About", "Version", "9173a864d, 2026-11-14", "Model", "MacBook Air (M2, 2022)", "Chip", "Apple M2", "Processors", "8", "Memory", "16 GB", "Copy"]
+        ["About", "Version", "9173a864d, 2026-11-14", "Model", "MacBook Air (M2, 2022)", "Chip", "Apple M2", "Processors", "8", "Memory", "16 GB", "Storage used", "3 GB", "Storage free", "600 MB", "Copy"]
     );
     press(&mut ui, &mut settings, "Copy");
     assert_eq!(
         ui.clipboard(),
-        "Version: 9173a864d, 2026-11-14\nModel: MacBook Air (M2, 2022)\nChip: Apple M2\nProcessors: 8\nMemory: 16 GB\n"
+        "Version: 9173a864d, 2026-11-14\nModel: MacBook Air (M2, 2022)\nChip: Apple M2\nProcessors: 8\nMemory: 16 GB\nStorage used: 3 GB\nStorage free: 600 MB\n"
     );
     // Only what's known.
     let (mut ui, _) = opened(720, 480, Given { machine: Machine { processors: Some(4), ..Machine::default() }, ..Given::default() });

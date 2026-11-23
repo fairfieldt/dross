@@ -17,6 +17,8 @@ pub struct Machine {
     pub processors: Option<u32>,
     /// In bytes.
     pub memory: Option<u64>,
+    /// Volume capacity and free space, in bytes, at launch.
+    pub storage: Option<(u64, u64)>,
 }
 
 /// The image's commit and the day it was built, from `image-commit` and `image-time` (unix seconds).
@@ -95,12 +97,19 @@ impl About {
             let gb = (bytes + (1 << 29)) >> 30;
             intl.format(&m::memory_gb(gb.max(1) as i64))
         });
+        let storage = machine.storage.filter(|(total, free)| free <= total);
+        let size = |bytes: u64| {
+            let (divisor, unit) = if bytes >= 1_000_000_000 { (1_000_000_000, "GB") } else { (1_000_000, "MB") };
+            format!("{} {unit}", intl.number((bytes / divisor) as i64))
+        };
         let lines: Vec<(Msg, String)> = [
             (m::version(), machine.version.clone()),
             (m::model(), machine.model.clone()),
             (m::chip(), machine.chip.clone()),
             (m::processors(), machine.processors.map(|n| intl.number(n as i64))),
             (m::memory(), memory),
+            (m::storage_used(), storage.map(|(total, free)| size(total - free))),
+            (m::storage_free(), storage.map(|(_, free)| size(free))),
         ]
         .into_iter()
         .filter_map(|(label, value)| Some((label, value?)))

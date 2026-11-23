@@ -204,6 +204,7 @@ pub const FILES_SYMLINK: u32 = 13;
 pub const FILES_UNLINK_FILE: u32 = 14;
 pub const FILES_REMOVE_DIRECTORY: u32 = 15;
 pub const FILES_SET_TIMES: u32 = 16;
+pub const FILES_SPACE: u32 = 18;
 pub const PROTOCOL_SETTINGS: u32 = 0x54544553;
 pub const MAJOR_SETTINGS: u16 = 1;
 pub const PROTOCOL_RESOURCES: u32 = 0x43525352;

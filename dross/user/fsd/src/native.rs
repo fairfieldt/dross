@@ -678,6 +678,17 @@ impl Objects {
         match ordinal {
             directory_ops::OPEN_FILE => self.open_file(at, request, readonly, mapped),
             directory_ops::OPEN_DIRECTORY => self.open_directory(at, request),
+            schema::FILES_SPACE if request.is_empty() => {
+                self.directories[at].validate_root()?;
+                let mut stats = [0u64; 5];
+                // SAFETY: the adapter fills five u64s for the mounted volume.
+                super::check(unsafe { lwext4::oscar_statfs(stats.as_mut_ptr()) }).map_err(wire_code)?;
+                let total = stats[0].checked_mul(stats[4]).ok_or(code::FAILED)?;
+                let free = stats[1].checked_mul(stats[4]).filter(|n| *n <= total).ok_or(code::FAILED)?;
+                let mut reply = total.to_le_bytes().to_vec();
+                reply.extend_from_slice(&free.to_le_bytes());
+                done(reply)
+            }
             directory_ops::LIST => {
                 let dir = &self.directories[at];
                 let (path, _) = dir.resolve(b"")?;
@@ -1120,7 +1131,8 @@ impl Objects {
                             .directory_request(at, ordinal, request, deadline, readonly, mapped);
                         if !matches!(
                             ordinal,
-                            directory_ops::LIST
+                            schema::FILES_SPACE
+                                | directory_ops::LIST
                                 | directory_ops::INFO
                                 | directory_ops::SYNC
                                 | schema::FILES_LINK_INFO

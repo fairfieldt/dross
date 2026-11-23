@@ -1117,6 +1117,16 @@ impl Desktop<'_> {
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
         }
+        if entry.program == "oscar-settings" {
+            // Only the volume totals cross into Settings, without granting access to the user's files.
+            let until = Deadline::from_now(Duration::from_secs(1));
+            if let Some((total, free)) = self.services.as_mut()
+                .and_then(|broker| broker.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until).ok())
+                .and_then(|connection| Directory::new(connection.endpoint).ok())
+                .and_then(|mut directory| directory.space(until).ok()) {
+                boot = boot.value("storage-total", &format!("{total}")).value("storage-free", &format!("{free}"));
+            }
+        }
         if let Some(count) = self.window_surfaces {
             boot = boot.value("window-surfaces", &format!("{count}"));
         }

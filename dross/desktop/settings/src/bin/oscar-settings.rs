@@ -189,6 +189,7 @@ fn machine(b: &Bootstrap) -> Machine {
         chip: b.value_u64("chip").and_then(about::chip),
         processors: Some(sys::cpu_count()).filter(|n| *n > 0),
         memory: Some(sys::memory_total()).filter(|n| *n > 0),
+        storage: b.value_u64("storage-total").zip(b.value_u64("storage-free")),
     }
 }
 
