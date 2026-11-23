@@ -80,11 +80,18 @@ fn run(boot:Handle)->Result<(),Error>{
   assert_eq!(call(b.handle("factory").ok_or(Error::BadHandle)?,abi::PROGRESS,1,0,0),Err(Error::AccessDenied));
   println!("COLD FULL SVC: foreign process denied PASS");return Ok(())
  }
+ if b.value("child")==Some("exit"){
+  let factory=b.handle("factory").ok_or(Error::BadHandle)?;
+  let deadline=sys::clock()+abi::MAX_RUN_NS;
+  assert!(call(factory,abi::BEGIN,0,deadline,0)?<deadline);
+  assert_eq!(info(factory,4),Ok(abi::PHASE_DENY_ONLY));
+  sys::thread_exit();
+ }
  let descriptor=b.handle("fixture").ok_or(Error::BadHandle)?;
- let mut text=[0;256];let mut handles=[Handle(0);8];
+ let mut text=[0;256];let mut handles=[Handle(0);9];
  let(n,count)=sys::channel_read(descriptor,&mut text,&mut handles,sys::after_ms(1000))?;
- assert_eq!(count,8);assert!(text[..n].starts_with(b"DROSS_COLD_PROGRESS_CPU_FIXTURE_V1\n"));
- let[factory,alias,foreign,writeonly,floor_case,live_case,operation_failure,clock_failure]=handles;
+ assert_eq!(count,9);assert!(text[..n].starts_with(b"DROSS_COLD_PROGRESS_CPU_FIXTURE_V1\n"));
+ let[factory,alias,foreign,writeonly,floor_case,live_case,operation_failure,clock_failure,exit_case]=handles;
  assert_eq!(call(factory,abi::PROGRESS,0,0,0),Ok(0));
  assert_eq!(call(factory,abi::TOPOLOGY,1,0,0),Err(Error::AccessDenied));
  assert_eq!(call(factory,abi::PROGRESS,0,0,0),Ok(0));
@@ -107,6 +114,7 @@ fn run(boot:Handle)->Result<(),Error>{
  let before=call(factory,abi::PROGRESS,1,0,0)?;
  for bad in [alias,foreign,writeonly]{assert_eq!(call(bad,abi::PROGRESS,1,0,0),Err(Error::AccessDenied));}
  assert_eq!(call(factory,abi::PROGRESS,0,0,0),Err(Error::AccessDenied));
+ sys::close(alias)?;
  assert_eq!(call(factory,abi::PROGRESS,1,0,0),Ok(before));
  println!("COLD FULL SVC: exact slot/resource/READ/epoch denied, unchanged revision PASS");
  let image=b.handle("image").ok_or(Error::BadHandle)?;
@@ -170,6 +178,10 @@ fn run(boot:Handle)->Result<(),Error>{
  println!("COLD FULL SVC: held kernel ring returned Busy PASS");
  assert!(SAME.load(Ordering::Acquire)>=4);
  STOP.store(true,Ordering::Release);observer.join()?;
+ sys::close(live_case)?;
+ let child=bootstrap::spawn(image,"cold-progress-exit",Builder::default().value("child","exit").handle("factory",exit_case),u64::MAX)?;
+ assert_eq!(sys::process_wait(child,sys::after_ms(2000)),Ok(0));
+ sys::close(child)?;
  assert_eq!(call(factory,0x102,1,0,0),Ok(1));
  println!("COLD FULL SVC: actual observer finished; coherent cached snapshots, TLS preserved PASS");
  println!("apple-pcie-progress-cpu: PASS");Ok(())

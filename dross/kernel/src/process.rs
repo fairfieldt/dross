@@ -104,8 +104,8 @@ impl Process {
     /// process/handle/runqueue locks. The flag never clears for this exact Arc.
     pub(crate) fn begin_dying(&self)->bool{
         let idle={let _threads=self.threads.lock();self.dying.store(true,Ordering::Release);self.live.load(Ordering::Acquire)==0};
-        self.owner_event(crate::platform::owner::ProcessEvent::Dying);
-        if idle{crate::platform::process_gone(self);}
+        crate::platform::owner::process_event(self, crate::platform::owner::ProcessEvent::Dying);
+        if idle{crate::platform::owner::threads_gone(self);}
         idle
     }
     pub fn live_threads(&self) -> u32 {
@@ -218,16 +218,10 @@ impl Process {
             last
         };
         if last {
-            self.owner_event(crate::platform::owner::ProcessEvent::LastThreadExited);
-            crate::platform::process_gone(self);
+            crate::platform::owner::process_event(self, crate::platform::owner::ProcessEvent::LastThreadExited);
+            crate::platform::owner::threads_gone(self);
             self.release_references();
         }
-    }
-
-    fn owner_event(&self, event: crate::platform::owner::ProcessEvent) {
-        crate::platform::owner::process_event(self, event);
-        crate::platform::sio_admac_deny_process_dying(self);
-        crate::platform::pcie_dma_process_dying(self);
     }
 
     /// Drops what the process holds that can lead back to it, its handles and its supervisor channel, once no thread

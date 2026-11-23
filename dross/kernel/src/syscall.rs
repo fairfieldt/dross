@@ -530,11 +530,6 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
 pub(crate) fn close_handle(p:&Arc<Process>,h:u32)->R{
     let e={let mut table=p.handles.lock();table.remove(h)?};
     let cutoff=crate::platform::owner::handle_closed(p,h,&e);
-    crate::platform::sio_admac_deny_handle_closed(p,h,&e);
-    crate::platform::pmgr_handle_closed(p,h,&e);
-    crate::platform::pcie_cold_deny_handle_closed(p,h,&e);
-    #[cfg(target_arch="aarch64")]
-    if let Object::Domain(d)=&e.object { d.close_for(p); }
     // Optional sparse-table allocation/copy cannot precede the fixed low hook.
     p.handles.lock().compact();
     crate::ipc::closing(&e);let collected=crate::ipc::collected(&e);drop(e);crate::ipc::closed(collected);
@@ -1226,16 +1221,15 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::InvalidArgs);
             }
             r.check(Kind::Physical, phys, size)?;
-            if crate::pm::configuration_mmio_owned(phys, size) || crate::iommu::kernel_mmio_owned(phys, size) || crate::platform::platform_power_mmio_owned(phys,size) {
+            if crate::platform::owner::physical_reserved(phys, size) {
                 return Err(Error::AccessDenied);
             }
             if mem::overlaps_ram(phys, size) {
                 return Err(Error::AccessDenied);
             }
-            #[cfg(target_arch="aarch64")]
-            crate::board::qcom_power::authorize_mmio(&p,phys,size,access & rights::WRITE != 0)?;
-            #[cfg(target_arch="aarch64")]
-            if let Some(entry)=crate::board::pmgr_owner::map(&p,a[0] as u32,phys,size)? {
+            if let Some(entry) = crate::platform::owner::derive_physical(
+                &p, a[0] as u32, phys, size, access & rights::WRITE != 0,
+            )? {
                 return incoming.one(entry);
             }
             let memory = if mem::firmware_ram(phys, size)? {
@@ -1510,8 +1504,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::AccessDenied);
             }
             drop(t);
-            #[cfg(target_arch="aarch64")]
-            crate::board::pmgr_owner::permit_mapping(&child,&memory,r)?;
+            crate::platform::owner::authorize_mapping(&child, &memory, r)?;
             let _construction = child.construction()?;
             child
                 .aspace
@@ -1569,8 +1562,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             {
                 return Err(Error::AccessDenied);
             }
-            #[cfg(target_arch="aarch64")]
-            crate::board::pmgr_owner::permit_mapping(&p,&m,r)?;
+            crate::platform::owner::authorize_mapping(&p, &m, r)?;
             p.aspace
                 .map_restricted(m, a[1], a[2], a[3], flags, max_flags, r)
         }
@@ -2190,19 +2182,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(target_arch = "aarch64")]
             if r.kind == Kind::SocDma {
                 r.check(Kind::SocDma, a[1], 1)?;
-                match crate::iommu::platform_power_profile(a[1])? {
-                    Some(crate::iommu::PlatformPowerProfile::Ufs)=>crate::board::qcom_power::require_ufs_owner(&p)?,
-                    Some(crate::iommu::PlatformPowerProfile::Gpu)=>crate::board::qcom_power::require_gpu_owner(&p)?,
-                    Some(crate::iommu::PlatformPowerProfile::Usb)=>crate::board::qcom_power::require_usb_owner(&p)?,
-                    Some(crate::iommu::PlatformPowerProfile::Wlan)=>crate::board::qcom_wlan::wlan_ready()?,
-                    None=>{},
-                }
-                let domain=Domain::platform_for(&p,a[1])?;
-                let restricted=domain.retained_pcie();
-                let object=Object::Domain(domain);
-                // TRANSFER lets a driver hand the view to its next run (owner.rs `adopt`); one handle, never duplicated.
-                return if restricted {incoming.one(Entry::with_rights(object,rights::READ|rights::WRITE|rights::MAP|rights::TRANSFER))}
-                    else {insert(&mut incoming,object)};
+                return incoming.one(crate::platform::owner::platform_domain(&p, a[1])?);
             }
             r.check(Kind::Iommu, 0, 1)?;
             if !crate::iommu::present() {
@@ -2225,11 +2205,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::DMA_MAP => {
             let t = p.handles.lock();
             let d = get_obj!(t, a[0] as u32, Domain, rights::MAP)?;
-            // The Apps/UFS domain outlives its holder: only the process holding it now maps into it.
-            #[cfg(target_arch = "aarch64")]
-            if !d.held_by(&p) {
-                return Err(Error::AccessDenied);
-            }
+            crate::platform::owner::authorize_dma_mapping(&p, &d)?;
             let e = t.get(a[1] as u32)?;
             let Object::Memory(m) = &e.object else {
                 return Err(Error::WrongType);
@@ -2248,29 +2224,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             let m = m.clone();
             drop(t);
-            // A device can't wait for a page: everything it may touch comes first. It writes frames themselves, so
-            // they must be the memory's own, not shared copy-on-write.
-            #[cfg(target_arch="aarch64")]
-            if d.retained_pcie() {
-                // This path accepts only already-owned contiguous backing;
-                // it must not fault a pager or create COW/private pages first.
-                return d.map_for(&p,m,a[2],a[3],a[4],a[5]).map(|_|0);
-            }
-            m.fault_in(a[2], a[3])?;
-            if a[5] & dma::WRITE != 0 {
-                m.ensure_private(a[2], a[3])?;
-            }
-            #[cfg(target_arch="aarch64")]
-            return d.map_for(&p,m,a[2],a[3],a[4],a[5]).map(|_|0);
-            #[cfg(not(target_arch="aarch64"))]
-            d.map(m, a[2], a[3], a[4], a[5]).map(|_| 0)
+            crate::platform::owner::map_dma(&p, &d, m, a[2], a[3], a[4], a[5]).map(|_| 0)
         }
         sys::DMA_UNMAP => {
             let d = get_obj!(p.handles.lock(), a[0] as u32, Domain, rights::MAP)?;
-            #[cfg(target_arch = "aarch64")]
-            if !d.held_by(&p) {
-                return Err(Error::AccessDenied);
-            }
+            crate::platform::owner::authorize_dma_mapping(&p, &d)?;
             d.unmap(a[1], a[2]).map(|_| 0)
         }
         sys::SPAWN_LINUX | sys::SPAWN_LINUX_IN | sys::SPAWN_LINUX_SERVED => {

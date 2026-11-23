@@ -99,9 +99,9 @@ impl Ledger {
             return Err(Error::AccessDenied);
         }
         let mut slot = self.owner.lock();
-        // A dead claim's mappings went with its address space; sessions bound
-        // to its Writer see it not live and fail closed. Each claim leaks one
-        // small Writer, which those sessions may still reference.
+        // Existing sessions keep their Writer identity and see it as no longer
+        // live after close or death. Each claim keeps one small Writer for
+        // those sessions; this ledger does not revoke installed PTEs.
         if slot.is_some_and(|w| w.live()) {
             return Err(Error::Busy);
         }
@@ -115,7 +115,7 @@ impl Ledger {
             _memory: memory.clone(),
             closed: AtomicBool::new(false),
         }));
-        e.rights &= !(rights::TRANSFER | rights::DUPLICATE);
+        e.bind_owner();
         *slot = Some(writer);
         Ok(Some(Entry::with_rights(
             Object::Memory(memory),
@@ -187,8 +187,9 @@ impl Ledger {
 pub(crate) fn map(p: &Arc<Process>, h: u32, phys: u64, size: u64) -> Result<Option<Entry>, Error> {
     LEDGER.map(p, h, phys, size)
 }
-pub(crate) fn closed(p: &Process, h: u32, e: &Entry) {
-    LEDGER.closed(p, h, e)
+pub(crate) fn closed(p: &Process, h: u32, e: &Entry) -> Result<(), Error> {
+    LEDGER.closed(p, h, e);
+    Ok(())
 }
 
 pub(crate) fn permit_mapping(

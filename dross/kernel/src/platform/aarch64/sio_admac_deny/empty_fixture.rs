@@ -428,35 +428,34 @@ impl super::fresh::ReadIo for Bus {
     }
 }
 fn enrollment_cases() {
-    use crate::board::pmgr_owner::Ledger;
+    use crate::{board::pmgr_owner::LEDGER, platform::owner};
     use bootinfo::apple_pmgr::{BASE, PAGE_BYTES};
     use dross_abi::sio_admac_guard as g;
     let c = Case::new();
-    let ledger = Ledger::fixture();
+    let ledger = &LEDGER;
     let issued = ledger.issue().unwrap();
     assert!(ledger.issue().is_none());
     let pmgr =
         c.p.handles
             .lock()
             .insert(Entry::with_rights(
-                Object::Resource(issued),
+                Object::Resource(issued.clone()),
                 rights::READ | rights::WRITE | rights::TRANSFER,
             ))
             .unwrap();
-    let entry = ledger.map(&c.p, pmgr, BASE, PAGE_BYTES).unwrap().unwrap();
+    let entry = owner::derive_physical(&c.p, pmgr, BASE, PAGE_BYTES, true).unwrap().unwrap();
+    assert_eq!(entry.check_transfer(), Err(dross_abi::Error::AccessDenied));
     assert_eq!(entry.rights, rights::READ | rights::WRITE | rights::MAP);
     let Object::Memory(memory) = &entry.object else {
         panic!("PMGR Memory")
     };
-    ledger.permit_mapping(&c.p, memory, entry.rights).unwrap();
+    owner::authorize_mapping(&c.p, memory, entry.rights).unwrap();
     let outsider = Process::new_in("pmgr-outsider", Account::new(1 << 20)).unwrap();
     assert_eq!(
-        ledger.permit_mapping(&outsider, memory, entry.rights),
+        owner::authorize_mapping(&outsider, memory, entry.rights),
         Err(dross_abi::Error::AccessDenied)
     );
-    ledger
-        .permit_mapping(&outsider, memory, rights::READ | rights::MAP)
-        .unwrap();
+    owner::authorize_mapping(&outsider, memory, rights::READ | rights::MAP).unwrap();
     let ro = outsider
         .handles
         .lock()
@@ -525,7 +524,9 @@ fn enrollment_cases() {
             .lock()
             .insert(Entry::new(Object::Channel(c.route.clone())))
             .unwrap();
-    let root = Registry::fixture_new();
+    // This case runs only in the opted-in QEMU audit, so the production
+    // registry can exercise the actual Channel close callback.
+    let root = &super::empty::ROOT;
     let mut r = g::Request {
         op: g::ENROLL,
         deny: c.h,
@@ -557,11 +558,40 @@ fn enrollment_cases() {
     let mut wrong = r;
     wrong.pmgr = fake;
     assert!(c.c.fixture_guard(root, ledger, &c.p, wrong).is_err());
-    let e = c.p.handles.lock().remove(pmgr).unwrap();
-    ledger.closed(&c.p, pmgr, &e);
-    assert!(!ledger.authenticate(&c.p, pmgr).is_ok());
+    let writer = ledger.authenticate(&c.p, pmgr).unwrap();
+    let held = c.c.empty_held(&c.p, c.h, c.epoch).unwrap();
+    let session = root.session(&held, writer, &c.route).unwrap();
+    let alias = c.p.handles.lock().insert(Entry::new(Object::Channel(c.route.clone()))).unwrap();
+    crate::syscall::close_handle(&c.p, alias).unwrap();
+    assert_eq!(session.live(), Ok(()));
+    crate::syscall::close_handle(&c.p, route).unwrap();
+    assert_eq!(session.live(), Err(Fault::Closed));
+    assert_eq!(root.fixture_state().3, physical);
+    crate::println!("sio-enroll: owner event closed the exact guard route and retained custody");
+    let wrong_slot = c.p.handles.lock().insert(Entry::with_rights(
+        Object::Resource(issued.clone()), rights::READ,
+    )).unwrap();
+    crate::syscall::close_handle(&c.p, wrong_slot).unwrap();
+    assert!(ledger.authenticate(&c.p, pmgr).unwrap().live());
+    assert_eq!(c.p.handles.lock().get(pmgr).unwrap().check_transfer(),
+        Err(dross_abi::Error::AccessDenied));
+    crate::syscall::close_handle(&c.p, pmgr).unwrap();
+    assert_eq!(crate::syscall::close_handle(&c.p, pmgr), Err(dross_abi::Error::BadHandle));
+    assert!(ledger.authenticate(&c.p, pmgr).is_err());
+    assert_eq!(owner::authorize_mapping(&c.p, memory, entry.rights),
+        Err(dross_abi::Error::AccessDenied));
     assert!(c.c.fixture_guard(root, ledger, &c.p, r).is_err());
     assert_eq!(root.fixture_state().3, physical);
+    let successor = outsider.handles.lock().insert(Entry::with_rights(
+        Object::Resource(issued), rights::READ | rights::WRITE,
+    )).unwrap();
+    owner::derive_physical(&outsider, successor, BASE, PAGE_BYTES, true).unwrap().unwrap();
+    assert!(ledger.authenticate(&outsider, successor).unwrap().live());
+    outsider.begin_dying();
+    assert!(ledger.authenticate(&outsider, successor).is_err());
+    assert_eq!(owner::authorize_mapping(&outsider, memory, entry.rights),
+        Err(dross_abi::Error::AccessDenied));
+    crate::println!("pmgr-owner: boundary derivation, destination rights, exact close, and dying writer passed");
     crate::println!(
         "sio-enroll: real PMGR provenance/nondelegable writer, native context, two fresh944-load frames, watermarks and no publication passed"
     );

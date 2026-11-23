@@ -60,11 +60,12 @@ pub(crate) fn assert_qemu(tree:&fdt::Fdt<'_>){
 }
 pub(crate) fn resources(tree:&fdt::Fdt<'_>,text:&mut String,handles:&mut Vec<Entry>){
  assert_qemu(tree);assert!(!ENABLED.swap(true,Ordering::AcqRel));
- let cases=CASES.call_once(||alloc::vec![Case::new(Mode::Reset,true),Case::new(Mode::Floor,false),Case::new(Mode::Live,false),Case::new(Mode::OperationFailure,false),Case::new(Mode::ClockFailure,false)]);
+ let cases=CASES.call_once(||alloc::vec![Case::new(Mode::Reset,true),Case::new(Mode::Floor,false),Case::new(Mode::Live,false),Case::new(Mode::OperationFailure,false),Case::new(Mode::ClockFailure,false),Case::new(Mode::Reset,false)]);
  let(producer,consumer)=crate::ipc::ChannelEnd::pair();
- producer.write(crate::ipc::Message::new(b"DROSS_COLD_PROGRESS_CPU_FIXTURE_V1\n@factory\n@alias\n@foreign\n@write-only\n@floor-case\n@live-case\n@operation-failure\n@clock-failure\n".to_vec(),alloc::vec![
+ producer.write(crate::ipc::Message::new(b"DROSS_COLD_PROGRESS_CPU_FIXTURE_V1\n@factory\n@alias\n@foreign\n@write-only\n@floor-case\n@live-case\n@operation-failure\n@clock-failure\n@exit-case\n".to_vec(),alloc::vec![
   grant(cases[0].resource.clone(),rights::READ|rights::WRITE|rights::TRANSFER),grant(cases[0].resource.clone(),rights::READ|rights::TRANSFER),grant(resource(),rights::READ|rights::TRANSFER),grant(resource(),rights::WRITE|rights::TRANSFER),
   grant(cases[1].resource.clone(),rights::READ|rights::WRITE|rights::TRANSFER),grant(cases[2].resource.clone(),rights::READ|rights::WRITE|rights::TRANSFER),grant(cases[3].resource.clone(),rights::READ|rights::WRITE|rights::TRANSFER),grant(cases[4].resource.clone(),rights::READ|rights::WRITE|rights::TRANSFER),
+  grant(cases[5].resource.clone(),rights::READ|rights::WRITE|rights::TRANSFER),
  ])).unwrap_or_else(|_|panic!("cold CPU fixture descriptor"));
  text.push_str("@hardware/cold-progress-cpu\n");handles.push(Entry::with_rights(Object::Channel(consumer),rights::READ|rights::WAIT|rights::TRANSFER));
  crate::println!("DROSS_COLD_PROGRESS_CPU_FIXTURE_V1: QEMU RAM only");
@@ -83,6 +84,13 @@ fn selected(p:&Arc<Process>,h:u32)->Result<&'static Case,Error>{
 }
 pub(crate) fn boundary(p:&Arc<Process>,h:u32,op:u64,epoch:u64,index:u64,stage:u8,outcome:u16){if let Ok(case)=selected(p,h){case.control.progress_boundary(p,h,op,epoch,index,stage,outcome)}}
 pub(crate) fn closed(p:&Process,h:u32,e:&Entry){if let Some(cases)=CASES.get(){for case in cases{case.control.handle_closed(p,h,e)}}}
+pub(super) fn process_dying(p: &Process) {
+ if let Some(cases) = CASES.get() {
+  for case in cases {
+   case.group.process_dying(p);
+  }
+ }
+}
 fn expected(live:bool)->Vec<(Core,Write,u32)>{
  let mut out=alloc::vec![(Core::Cr4,Write::PreReset,0x23),(Core::Cr4,Write::AssertReset,1),(Core::Cr4,Write::InReset,0x23),(Core::Cr4,Write::ReleaseReset,0),(Core::Cr4,Write::FinalIoctl,0x21)];
  for core in [Core::D11_0,Core::D11_1,Core::D11_2]{if live{out.extend([(core,Write::PreReset,0xf),(core,Write::AssertReset,1)]);}out.push((core,Write::InReset,7));}out
@@ -97,6 +105,9 @@ fn report(){
   let case=&cases[index];assert_eq!(case.native.passive_word(0),Ok(0));assert_eq!(case.native.passive_word(3),Ok(stores as u64));assert_eq!(case.native.passive_word(6),Ok(Error::TimedOut as i64 as u64));
   let data=case.device.lock();assert_eq!(data.writes.as_slice(),&expected(false)[..stores]);assert_eq!(data.wrappers[0],if index==3{(0x23,1)}else{(0x23,0)});assert_eq!(&data.wrappers[1..],&[(7,1);3]);assert_eq!(data.clock_faults,usize::from(index==4));
  }
+ assert!(cases[2].native.closed(), "exact close did not seal the cold owner");
+ assert!(cases[5].native.closed(), "final thread exit did not seal the cold owner");
+ crate::println!("COLD FULL SVC: exact close and final thread exit sealed cold custody PASS");
  assert!(cases[1].group.report(|trace|trace.first.is_some_and(|refusal|refusal.rule==super::trace::Rule::Clock)));
  crate::println!("COLD FULL SVC: exact CR4 assert/release despite final entry; all three D11 reset/live branches PASS");
  crate::println!("COLD FULL SVC: partial operation/clock failures retain typed attempts, no later actions or rollback PASS");

@@ -71,7 +71,9 @@ pub fn bdf_kernel_owned(bdf:u16)->bool{geometry().is_some_and(|g|g.owns_bdf(bdf)
 pub fn owns_irq(source:u32)->bool{geometry().is_some_and(|g|g.owns_irq(source))}
 /// The fault scope of an MSI vector (msi-ranges): a link fault or a lost owner masks the vector for good.
 pub(crate) fn msi_scope(source:u32)->Option<&'static Scope>{geometry().is_some_and(|g|g.is_msi(source)).then_some(&IRQ_SCOPE)}
-pub fn process_dying(p:&Process){
+pub(super) fn process_dying(p:&Process){
+    #[cfg(feature="cold-progress-fixture")]
+    super::progress_fixture::process_dying(p);
     if let Some(g)=GROUP.get(){g.process_dying(p)}
     // A dependent that died before acking: once no thread of it can still touch the BARs, finish the release.
     let gone={let d=DEPENDENT.lock();d.as_ref().is_some_and(|d|core::ptr::eq(d.process.as_ptr(),p))&&p.live_threads()==0};

@@ -31,6 +31,7 @@ REQUIRED = [
     b'COLD FULL SVC: TOPOLOGY callbacks=4 PASSIVE1 callbacks=4 no callback replay PASS',
     b'COLD FULL SVC: exact slot/resource/READ/epoch denied, unchanged revision PASS',
     b'COLD FULL SVC: foreign process denied PASS',
+    b'COLD FULL SVC: exact close and final thread exit sealed cold custody PASS',
     b'COLD FULL SVC: held handle table returned Busy PASS',
     b'COLD FULL SVC: held kernel ring returned Busy PASS',
     b'COLD FULL SVC: native kmsg pair readback=',

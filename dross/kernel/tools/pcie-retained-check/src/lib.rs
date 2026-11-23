@@ -73,4 +73,18 @@ include!(concat!(env!("OUT_DIR"),"/baseline.rs"));
 }
 #[cfg(test)]pub fn allocation_count(f:impl FnOnce())->usize{allocation_probe::count(f)}
 
-#[cfg(test)]pub mod platform{pub(crate) use crate::tests::cold_bridge_tests::control_tests::{pcie_cold_deny_request,pcie_cold_deny_progress,pcie_cold_deny_handle_closed};pub fn audio_cutoff_handle_closed(_:&alloc::sync::Arc<crate::Process>,_:u32,_:&crate::object::Entry)->Result<(),dross_abi::Error>{Ok(())}pub fn sio_admac_deny_handle_closed(_:&alloc::sync::Arc<crate::Process>,_:u32,_:&crate::object::Entry){}pub fn pmgr_handle_closed(_:&crate::Process,_:u32,_:&crate::object::Entry){}}
+#[cfg(test)]
+pub mod platform {
+    pub(crate) use crate::tests::cold_bridge_tests::control_tests::{
+        pcie_cold_deny_progress, pcie_cold_deny_request,
+    };
+    pub mod owner {
+        use crate::{object::Entry, process::Process};
+        use dross_abi::Error;
+
+        pub fn handle_closed(p: &Process, slot: u32, entry: &Entry) -> Result<(), Error> {
+            crate::tests::cold_bridge_tests::control_tests::pcie_cold_deny_handle_closed(p, slot, entry);
+            Ok(())
+        }
+    }
+}
