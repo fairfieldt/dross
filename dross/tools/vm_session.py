@@ -39,8 +39,8 @@ KINDS = {
     'five-vm': {'runner': 'rv64/run-graph.py', 'catalog': 'five', 'end': 'type', 'ready_seconds': 1800,
                 'files': ['kernel.Image', 'desktop.bundle', 'data.img', 'manifest.json'], 'nice': 10},
 }
-# The image copies a finished session removes; everything else in RUN is a record and stays.
-IMAGE_FILES = {'DROSS.EFI', 'data.img', 'kernel.Image', 'desktop.bundle'}
+# What a finished session keeps of RUN/image (its copy of the build and the runner's files): the records.
+KEEP_SUFFIXES = {'.log', '.json', '.conf'}
 
 READY = ['launcher: started oscar-term']
 LISTS = re.compile(r'launcher: lists ([^\r\n]*)[\r\n]')
@@ -252,8 +252,9 @@ def serve(run):
             child.wait()
     text = serial()
     clean = bool(END_REQUESTED.search(text)) and END_DONE in text
-    for path in image.iterdir() if image.exists() else []:
-        if path.name in IMAGE_FILES:
+    # The copies of the build (and a runner's own, such as x86's ESP) go; logs and records stay.
+    for path in sorted(image.rglob('*')) if image.exists() else []:
+        if path.is_file() and path.suffix not in KEEP_SUFFIXES:
             path.unlink()
     status = 'pass' if clean and not state.get('error') and state['phase'] != 'booting' else 'fail'
     update(phase='finished', status=status, clean_end=clean, runner_exit=child.returncode, finished_unix=time.time())
@@ -416,8 +417,9 @@ def where(name, record):
         if local:
             lines.append(f'  screen: open vnc://127.0.0.1:{port}   (password {vm["vnc_password"]})')
         else:
-            lines.append(f'  screen: ssh -N -L {port}:127.0.0.1:{port} {host} &   then open vnc://127.0.0.1:{port}'
-                         f'   (password {vm["vnc_password"]})')
+            # This end's port 1xxxx: macOS's own Screen Sharing may hold 5900 here.
+            lines.append(f'  screen: ssh -N -L {port+10000}:127.0.0.1:{port} {host} &   then open '
+                         f'vnc://127.0.0.1:{port+10000}   (password {vm["vnc_password"]})')
     lines.append(f'  logs: {host}:{remote} (serial.log under image/run-*/ or in it, runner.log, result.json)')
     return '\n'.join(lines)
 
