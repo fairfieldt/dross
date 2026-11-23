@@ -1920,10 +1920,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
         sys::ADSP_CORE_STATE=>{
-            if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(feature="enchilada-wake-peer")]if a[1]==0||a[2..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs)}
+            #[cfg(not(feature="enchilada-wake-peer"))]if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
                 let running=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,AdspRunning,rights::READ)?;
-                running.core_state(&p).map(u64::from)
+                #[cfg(feature="enchilada-wake-peer")]let peer=get_obj!(p.handles.lock(),u32::try_from(a[1]).map_err(|_|Error::BadHandle)?,Channel,rights::READ|rights::WRITE)?;
+                running.core_state(&p,#[cfg(feature="enchilada-wake-peer")]peer).map(u64::from)
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },

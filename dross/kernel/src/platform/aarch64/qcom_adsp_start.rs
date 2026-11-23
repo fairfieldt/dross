@@ -238,10 +238,12 @@ impl RunningSession{
     /// One read-only AVCS GET_STATE after a published start: attach the LPASS
     /// GLINK edge, negotiate, open apr_audio_svc and return the raw state.
     /// Every failure quarantines the session; the ADSP stays as it is.
-    pub(crate) fn core_state(&self,process:&Arc<Process>)->Result<u32,Error>{
+    pub(crate) fn core_state(&self,process:&Arc<Process>,#[cfg(feature="enchilada-wake-peer")] peer:Arc<crate::ipc::ChannelEnd>)->Result<u32,Error>{
         if !Arc::ptr_eq(process,&self.process){return Err(Error::AccessDenied)}
         let mut inner=self.transaction()?;
         if inner.phase!=Phase::Published{return Err(Error::Busy)}
+        #[cfg(feature="enchilada-wake-peer")]
+        let mut peer=wake_peer::Peer::new(peer)?; // loaded decoder must acknowledge before any source is released
         inner.phase=Phase::Apr;
         let started=crate::time::now_ns();
         let mut failure=Failure{cause:"setup",detail:None,stage:None};
@@ -327,7 +329,7 @@ impl RunningSession{
                                     let cfg=dross_abi::io::read32(bank);let status=dross_abi::io::read32(bank+4);
                                     crate::println!("qcom-slim-power: active node={node} port={port} version={version:#x} cfg={cfg:#x} status={status:#x}");
                                     #[cfg(feature="enchilada-ngd-enumerate")]
-                                    {if version!=0x201{return Err(Error::NotSupported)}let guard=||{custody.verify_mapping_window()?;irqs.watchdog_quiet()};ngd_enum::census(bank,end,&guard,#[cfg(feature="enchilada-bottom-meter")] |lease|capture_page::level(&mut probe,&mut window,end,lease,&guard))?;}
+                                    {if version!=0x201{return Err(Error::NotSupported)}let guard=||{custody.verify_mapping_window()?;irqs.watchdog_quiet()};ngd_enum::census(bank,end,&guard,#[cfg(feature="enchilada-bottom-meter")] |lease|capture_page::level(&mut probe,&mut window,end,lease,&guard,#[cfg(feature="enchilada-wake-peer")] &mut peer))?;}
                                     #[cfg(all(feature="enchilada-afe-configcheck",not(feature="enchilada-bottom-meter")))]
                                     {let guard=||{custody.verify_mapping_window()?;irqs.watchdog_quiet()};
                                      let token=0x21001;let pkt=qcom_audio::capture_stream::bottom_afe_config(token).map_err(audio_error)?;
@@ -335,7 +337,7 @@ impl RunningSession{
                                      crate::println!("qcom-wcd: AFE SLIMBUS_0_TX config status={status}, mono 48k/16 ch128, not started");if status!=0{return Err(Error::NotSupported)}}
                                     probe.advance_slim_vote(crate::time::now_ns()/1000).map_err(audio_error)?;
                                 }
-                                Vote::Released=>{crate::println!("qcom-slim-power: PASS SELECT/ACTIVE/INACTIVE acknowledged");return Ok((state,window,probe))}
+                                Vote::Released=>{#[cfg(feature="enchilada-wake-peer")]peer.verified_off()?;crate::println!("qcom-slim-power: PASS SELECT/ACTIVE/INACTIVE acknowledged");return Ok((state,window,probe))}
                                 _=>{}
                             }
                         }
@@ -467,3 +469,6 @@ fn capture_basic(probe:&mut qcom_audio::adsp_apr::Probe,window:&mut impl qcom_au
 
 #[cfg(feature="enchilada-page-check")]
 #[path="qcom_capture_page.rs"]mod capture_page;
+
+#[cfg(feature="enchilada-wake-peer")]
+#[path="qcom_wake_peer.rs"]mod wake_peer;

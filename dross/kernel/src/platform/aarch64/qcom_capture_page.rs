@@ -12,6 +12,8 @@ struct Hardware<'a, S, F> {
     page: Arc<Memory>,
     guard: F,
     next: u32,
+    #[cfg(feature = "enchilada-wake-peer")]
+    peer: Option<&'a mut super::wake_peer::Peer>,
     #[cfg(feature = "enchilada-bottom-meter")]
     bank: &'a crate::iommu::SmmuDomain,
     #[cfg(feature = "enchilada-bottom-meter")]
@@ -105,7 +107,20 @@ impl<S: Shared, F: Fn() -> Result<(), Error>> cs::Endpoint for Hardware<'_, S, F
             }
             let mut period = [0; 1920];
             let rd = self.page.read(range.start as u64, &mut period);
+            // No audio in IPC queues: the decoder sees only the current CPU shadow page.
+            // Erase the working block on *all* paths, even if the decoder dies or the deadline fires.
+            #[cfg(feature = "enchilada-wake-peer")]
+            let fed = if rd.is_ok() {
+                self.peer
+                    .as_deref_mut()
+                    .ok_or(E::Invalid)
+                    .and_then(|p| p.period(&period).map_err(|_| E::Poisoned))
+            } else {
+                Err(E::Readback)
+            };
             let level = qcom_audio::meter::block(&mut period)?;
+            #[cfg(feature = "enchilada-wake-peer")]
+            fed?;
             rd.map_err(|_| E::Readback)?;
             self.live()?;
             self.measured.0 = self.measured.0.checked_add(1).ok_or(E::Invalid)?;
@@ -150,6 +165,8 @@ pub(super) fn qualify<S: Shared>(
         page,
         guard,
         next: 0x22000,
+        #[cfg(feature = "enchilada-wake-peer")]
+        peer: None,
         #[cfg(feature = "enchilada-bottom-meter")]
         bank: &bank,
         #[cfg(feature = "enchilada-bottom-meter")]
@@ -202,6 +219,7 @@ pub(super) fn level<S: Shared>(
     end: u64,
     lease: &crate::board::qcom_codec_deadline::Lease,
     guard: impl Fn() -> Result<(), Error>,
+    #[cfg(feature = "enchilada-wake-peer")] peer: &mut super::wake_peer::Peer,
 ) -> Result<(), Error> {
     let check = || {
         lease.check()?;
@@ -240,16 +258,27 @@ pub(super) fn level<S: Shared>(
         page,
         guard: &check,
         next: 0x24000,
+        #[cfg(feature = "enchilada-wake-peer")]
+        peer: Some(peer),
         bank: &bank,
         live_pin: Some(lease),
         measured: (0, -96, -96),
     };
-    let until = (end / 1000).min(io.now_us() + 900_000);
+    let until = (end / 1000).min(
+        io.now_us()
+            + if cfg!(feature = "enchilada-wake-peer") {
+                1_450_000
+            } else {
+                900_000
+            },
+    );
     let mut graph = cs::Session::new(&mut io, cs::Input::Bottom, until).map_err(audio_error)?;
     graph
         .open()
         .and_then(|()| {
-            for _ in 0..12 {
+            #[cfg(feature="enchilada-wake-peer")] let periods=super::wake_peer::PERIODS;
+            #[cfg(not(feature="enchilada-wake-peer"))] let periods=12;
+            for _ in 0..periods {
                 graph.period()?
             }
             graph.close()

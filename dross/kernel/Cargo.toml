@@ -54,6 +54,8 @@ enchilada-silent-channel = ["enchilada-afe-configcheck"]
 enchilada-page-check = ["enchilada-silent-channel"]
 enchilada-graph-check = ["enchilada-page-check"]
 enchilada-bottom-meter = ["enchilada-graph-check"]
+# One-shot private decoder peer; never creates a public PCM endpoint.
+enchilada-wake-peer = ["enchilada-bottom-meter"]
 # CPU qualification only; inherits Apple-board refusal and RAM cutoff.
 memory-retirement-fixture = ["audio-cutoff-fixture"]
 pm-probe = []

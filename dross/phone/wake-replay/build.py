@@ -60,6 +60,8 @@ def build(phone):
         env['CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER'] = 'rust-lld'
     run('cargo', 'build', '--locked', '--release', *(['--target', TRIPLE] if phone else []), cwd=HERE, env=env)
     shutil.copy2((cargo / TRIPLE if phone else cargo) / 'release/wake-replay', bundle / 'wake-replay')
+    if phone:
+        shutil.copy2(cargo / TRIPLE / 'release/oscar-wake-peer', bundle / 'oscar-wake-peer')
     shutil.copytree(src / 'model/en-us/en-us', bundle / 'en-us', dirs_exist_ok=True)
     shutil.copy2(src / 'LICENSE', bundle / 'LICENSE.pocketsphinx')
     (bundle / 'oscar.dict').write_text('hey HH EY\noscar AO S K ER\nopen OW P AH N\nbrowser B R AW Z ER\npause SIL\n')

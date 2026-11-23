@@ -48,7 +48,9 @@ def main():
     p.add_argument('--enchilada-page-check',action='store_true',help='same held USB/ADSP owner: fixed zero NC page, DSP MAP/UNMAP only; no input stream')
     p.add_argument('--enchilada-graph-check',action='store_true',help='silent ASM/ADM graph start/close while GPIO64 is clamped and no AFE is started; no READ operation')
     p.add_argument('--enchilada-bottom-meter',action='store_true', help='real A6003 bottom mic only, 12 x 20ms PCM reduced and erased, exclusive capture indicator and independent hardware reset, no recording or input endpoint')
+    p.add_argument('--enchilada-wake-peer', action='store_true', help='finite private 48 kHz decoder handoff with no public PCM endpoint')
     a = p.parse_args()
+    if a.enchilada_wake_peer and not a.enchilada_bottom_meter:p.error('wake peer requires the guarded meter path')
     if a.enchilada_bottom_meter and not a.enchilada_graph_check:p.error('bottom-meter requires all qualified capture prerequisites')
     if a.enchilada_graph_check and not a.enchilada_page_check:p.error('graph check requires the validated private page and shared domain process')
     if a.enchilada_page_check and not a.enchilada_silent_channel:
@@ -82,7 +84,7 @@ def main():
                 '4cc75600cdf8c543c8d1eae0ced02f8a262164dba72834650cdd31ca9b941109')
         if tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (a.stock_dtb, a.mainline_dtb)) != pins:
             p.error('reset snapshot requires the pinned A6003 stock and mainline board descriptors')
-        stages = ('bottom_meter','graph_check','page_check','silent_channel','afe_configcheck','indicator_check','codec_cutoffcheck',
+        stages = ('wake_peer','bottom_meter','graph_check','page_check','silent_channel','afe_configcheck','indicator_check','codec_cutoffcheck',
                   'codec_clockcheck','codec_offcheck','codec_census','ngd_enumerate','slim_power',
                   'slim_census','hold_reset','reset_snapshot')
         stage = next(name for name in stages if getattr(a, 'enchilada_' + name))
@@ -121,6 +123,8 @@ def main():
         ufs=next(x for x in lines if x.startswith(b'native phone-console-domain '))
         combined=start.rstrip()+b' @censusopen=console-open '+ufs.split(b' ',2)[2]
         config=b''.join(combined if x==ufs else x for x in lines if not x.startswith(b'require censusopen ') and x!=start)
+    if a.enchilada_wake_peer:
+        config = b'channel wakepeer\nstart oscar-wake-peer @wakepeer=bottom-source\n' + config.replace(b'native phone-adsp-startcheck ',b'native phone-adsp-startcheck @wakepeer=wake-decoder ')
     modules = []
     names = {'init', 'init.conf', 'entropy.seed', 'boot-epoch'}
     for value in a.module:
@@ -190,6 +194,19 @@ def main():
         checker = out / 'phone-adsp-startcheck.elf'
         run(sys.executable, 'rv64/module.py', out / 'cargo/aarch64-unknown-none/release/phone-adsp-startcheck', checker)
         modules.extend([f'adsp-mdt={mdt}', f'adsp-loads={loads}', f'phone-adsp-startcheck={checker}'])
+    if a.enchilada_wake_peer:
+        # Rebuild the decoder from the current tree; never ship fixture utterances or a shell.
+        import tarfile
+        run(sys.executable,'phone/wake-replay/build.py','phone')
+        model=ROOT.parent/'target/wake-replay/phone/bundle'
+        run('cargo','build','--locked','--release','--target','aarch64-unknown-none','-p','dross-unixd',env=env)
+        run(sys.executable,'rv64/module.py',out/'cargo/aarch64-unknown-none/release/unixd',out/'unixd.elf')
+        with tarfile.open(out/'rootfs.tar','w',format=tarfile.USTAR_FORMAT) as tar:
+            for path in ['voice-model','voice-model/en-us']:
+                info=tarfile.TarInfo(path); info.type=tarfile.DIRTYPE; info.mode=0o555;tar.addfile(info)
+            for name in ('LICENSE.pocketsphinx','oscar.dict','browser.kws',*('en-us/'+n for n in ('README','feat.params','mdef','means','noisedict','sendump','transition_matrices','variances'))):
+                tar.add(model/name,arcname='voice-model/'+name,recursive=False)
+        modules.extend([f'unixd={out/"unixd.elf"}',f'rootfs.tar={out/"rootfs.tar"}',f'oscar-wake-peer={model/"oscar-wake-peer"}'])
     env['DROSS_A64_INIT'] = str(out / 'init.elf')
     run('cargo', 'build', '--locked', '--release', '--target',
         'aarch64-unknown-none-softfloat', '-p', 'dross', *features, env=env)
