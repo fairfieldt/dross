@@ -54,3 +54,9 @@ python3 dross/toolchain/stint/test-machine.py \
 The test creates an isolated webb3 database, device owner, certificate authority, scripted model and workspace. It requests machine enrollment through the guest, approves it through webb3, sends a task and checks the shell result in the server's projected transcript. It then restarts the server, sends a follow-up, powers off the guest and boots from the same disk. A third turn checks that the guest can resume the session and read the file written on the first turn.
 
 To serve the system information app from the same guest, pass `--web-address` with the VM host's LAN IPv4 address. The default host port is 8080. For example, `--web-address 192.168.1.20 --web-port 8080` serves the page at `http://192.168.1.20:8080/`. Only the Axum listener receives incoming connections.
+
+To use the host's webb3 Stint picker, pass `--stint-home "$HOME/.stint"`. This setting persists with the VM state and can be enabled on an existing disk. The worker advertises the configured provider groups, model names, effort choices and default. It updates the list on connection and every 30 minutes. Rebuild the boot image when adding a provider with a new network endpoint.
+
+This option authorizes the guest worker to request grants for models configured in that directory. The host resolves the selected provider's credential on demand. The catalog contains no credentials, and the private QEMU grant channel has no host listening port. Keep the staged boot image and state directory private.
+
+When moving existing sessions from a static catalog, pass the original `--models` file alongside `--stint-home` once. Saved model IDs can then resolve to their provider-qualified entries when exactly one model matches the original upstream ID, API and URL.
