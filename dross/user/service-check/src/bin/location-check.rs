@@ -22,13 +22,23 @@ fn main(boot: Handle) -> i32 {
     let until = sys::after_ms(seconds * 1000);
     let (mut answered, mut failed) = (0u32, 0u32);
     let mut started = false;
+    let mut next_sample = 0;
+    let mut last_state = None;
     while sys::clock() < until {
         match client.status(Deadline::from_now(Duration::from_secs(3))) {
-            Ok(_) => {
+            Ok(status) => {
                 answered += 1;
                 if !started {
+                    if let Ok(description) = client.describe(Deadline::from_now(Duration::from_secs(3))) {
+                        println!("location-check: backend {:?}, readiness {:?}", description.backend, description.readiness);
+                    }
                     started = client.start(Deadline::from_now(Duration::from_secs(3))).is_ok();
                     println!("location-check: first status, receiver started {started}");
+                } else if last_state != Some(status.state) || sys::clock() >= next_sample {
+                    println!("location-check: {:?}, elapsed {} ms, vehicles in view {}, heard {}, best {} dB-Hz, first fix ms {:?}",
+                        status.state, status.since_start_ms, status.in_view, status.heard, status.best_cn0, status.first_fix_ms);
+                    last_state = Some(status.state);
+                    next_sample = sys::after_ms(5000);
                 }
             }
             Err(error) => {
@@ -39,6 +49,14 @@ fn main(boot: Handle) -> i32 {
         dross_rt::thread::sleep(Duration::from_millis(100));
     }
     println!("location-check: {answered} answered, {failed} failed");
-    let _ = client.stop(Deadline::from_now(Duration::from_secs(3)));
-    0
+    match client.stop(Deadline::from_now(Duration::from_secs(3))) {
+        Ok(status) => {
+            println!("location-check: Stop confirmed, state {:?}", status.state);
+            if started && status.state == oscar_location_control::State::Off { 0 } else { 1 }
+        }
+        Err(error) => {
+            println!("location-check: Stop failed: {error:?}");
+            1
+        }
+    }
 }
