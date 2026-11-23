@@ -1,5 +1,6 @@
 //! The boot display shared by firmware framebuffers and scanout drivers.
-//! Coordinates are logical display pixels; the caller owns the scanout memory.
+//! Coordinates are display pixels; the caller owns the active scanout memory.
+//! The bitmap glyphs are drawn on its pixel grid without a raster image or resampling.
 
 use crate::PixelFormat;
 
@@ -117,7 +118,7 @@ impl Layout {
         self.draw_signature(write);
     }
 
-    pub fn draw_signature(self, mut write: impl FnMut(usize, u32)) {
+    fn draw_signature(self, mut write: impl FnMut(usize, u32)) {
         let unit = (self.width / 240).clamp(1, 16);
         let arch_unit = (self.height / 450).clamp(1, 4);
         let gap = 3 * unit;
@@ -303,6 +304,31 @@ mod tests {
             assert!(observed[x * pitch + height..(x + 1) * pitch].iter().all(|&p| p == u32::MAX));
         }
         assert!(Layout::new(400, 240, 400, 100_000, PixelFormat::Rgb, Rotation::Normal).is_none());
+    }
+
+    #[test]
+    fn desktop_and_phone_modes_draw_only_native_scanout_pixels() {
+        let modes = [
+            (1080, 2280, PixelFormat::Bgr, Rotation::Normal),
+            (1080, 2340, PixelFormat::Bgr, Rotation::Normal),
+            (1600, 1200, PixelFormat::Rgb, Rotation::Normal),
+            (2560, 1600, PixelFormat::Bgr10, Rotation::Normal),
+            (1024, 768, PixelFormat::Bgr, Rotation::Normal),
+            (800, 1280, PixelFormat::Bgr, Rotation::Clockwise),
+        ];
+        let mut log = Log::new();
+        log.push(b"display: ready");
+        for (width, height, format, rotation) in modes {
+            let pitch = (width as usize).next_multiple_of(64);
+            let layout = Layout::new(width, height, pitch, (pitch * height * 4) as u64, format, rotation).unwrap();
+            let mut background_pixels = 0;
+            layout.draw(|i, pixel| {
+                assert!(i / pitch < height && i % pitch < width);
+                background_pixels += usize::from(pixel == layout.background());
+            });
+            assert_eq!(background_pixels, width * height);
+            layout.draw_log(&log, |i, _| assert!(i / pitch < height && i % pitch < width));
+        }
     }
 
     #[test]
