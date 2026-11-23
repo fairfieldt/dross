@@ -482,6 +482,9 @@ fn valid_guards(v: &[u32]) -> bool {
 }
 pub const PARAMS: [u32; 4] = [0xbed01022, 0x31221003, 0x24200101, 0x00040010];
 fn validate(v: &[u32; WORDS], after: bool) -> Result<(), Fault> {
+    // Hallow's two inherited bypass words differ only in the inactive remap selector.
+    // Both clear T8110 REMAP_EN (bit 7), and both must read back exactly zero after deny.
+    let sid2_tcr_ok = if after { v[TCR + SID] == 0 } else { matches!(v[TCR + SID], 0x006 | 0x106) };
     if !valid_guards(&v[..10])
         || v[10..14] != PARAMS
         || v[TLB] & (1 << 31) != 0
@@ -489,7 +492,7 @@ fn validate(v: &[u32; WORDS], after: bool) -> Result<(), Fault> {
         || v[16] != 0
         || (v[19] | v[20]) & 1 != 0
         || v[ENABLE] != if after { 4 } else { 0 }
-        || v[TCR + SID] != if after { 0 } else { 0x106 }
+        || !sid2_tcr_ok
         || v[TTBR + SID] != 0
         || v[TTBR..].iter().any(|raw| raw & 1 != 0)
     {

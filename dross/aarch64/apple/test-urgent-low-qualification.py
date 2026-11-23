@@ -71,6 +71,14 @@ def main():
         control=copy.deepcopy(value);control.update(cohort='normal-control',features=[],kernel_fingerprint={'features':'[]'})
         good('exact paired normal control',lambda:check(control));good('generic normal unchanged',lambda:q.admit(image,None))
         reset(True);bad('private under control manifest',lambda:check(control))
+        usb_config=(q.REPO/q.USB_OBSERVER_CONFIG).read_bytes()
+        usb_parts={**parts,'init.conf':usb_config}
+        usb_bundle=packing.encode(usb_parts.items())
+        good('fixed USB observer graph',lambda:q.modules(usb_bundle,q.USB_OBSERVER_PURPOSE))
+        bad('USB graph under wired receipt',lambda:q.modules(usb_bundle))
+        bad('wired graph under USB receipt',lambda:q.modules(packing.encode(parts.items()),q.USB_OBSERVER_PURPOSE))
+        bad('extra USB boot actor grant',lambda:q.modules(packing.encode(
+            {**usb_parts,'init.conf':usb_config+b'native fsd @disk=block\n'}.items()),q.USB_OBSERVER_PURPOSE))
         raw.write_bytes(raw.read_bytes()+b'changed');bad('ELF mismatch',check);reset()
         image.write_bytes(image.read_bytes()+b'changed');v=copy.deepcopy(value);v['image_sha256']=q.sha(image);bad('independent flatten mismatch',lambda:check(v));reset()
         # Real CLI processes must reject before serial discovery, tools reads,

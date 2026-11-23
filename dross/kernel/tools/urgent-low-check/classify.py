@@ -12,9 +12,18 @@ def classify(audit_dir, elf, serial):
     assert identity==audit['normal_elf_sha256']
     assert audit['pt_load_comparison']['all_PT_LOAD_equal'] and audit['static_extraction_completed']
     assert audit['full_function_union_no_fp_simd_sve_or_state'] and audit['urgent_helper_union_no_indirect_or_unresolved_calls']
-    assert audit['stack']['normal_low_peak_extra_below_interrupted_sp']<=audit['stack']['scope_guard_bytes']==784
-    assert len(audit['guarded_scope_cfg'])==7
-    read=[s for s in audit['guarded_scope_cfg']if s['function']=='<dross::memory::Memory>::read'];assert len(read)==1
+    guard = audit['stack']['scope_guard_bytes']
+    assert guard in (784, 816) and audit['stack']['normal_low_peak_extra_below_interrupted_sp'] <= guard
+    scopes = audit['guarded_scope_cfg']
+    read = [s for s in scopes if s['function'] == '<dross::memory::Memory>::read']
+    if len(scopes) == 8:
+        # Some code generators split backed and zero-filled pages into their own
+        # guarded loops. The private trial reads committed data through memcpy.
+        assert sorted(s['calls_under_open_f'] for s in read) == [['memcpy'], ['memset']]
+        read = [s for s in read if s['calls_under_open_f'] == ['memcpy']]
+    else:
+        assert len(scopes) == 7
+    assert len(read) == 1
     allowed={int(pc,16)for pc in read[0]['visited_pcs']}
     leaf=audit['zero_stack_leaf_bodies']['memcpy'];assert not leaf['calls']and not leaf['sp_changes']
     start=int(leaf['address'],16)
