@@ -109,7 +109,10 @@ read and set access and modification timestamps. Independent opens support share
 and exclusive locks. A picked file shares its provider endpoint and cannot
 acquire an independent lock. Applications can create symbolic links and inspect
 their metadata and stored targets. fsd performs the type check and removal in
-one operation for both file and directory removal.
+one operation for both file and directory removal. Path timestamp setters support
+files and directories. `set_times_nofollow` also updates symlink inodes.
+`Metadata::created` returns Unsupported because fsd does not record birth time
+when it creates an inode.
 
 This is not yet a complete compiler-hosting std port. Dynamic loading, procedural macro hosting and compiler/linker integration remain work. No successful native
 rustc/Cargo build is claimed. The console window fixture is not the Six acceptance

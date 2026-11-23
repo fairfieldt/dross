@@ -207,6 +207,7 @@ ORDINAL FILES LINK_INFO 12
 ORDINAL FILES SYMLINK 13
 ORDINAL FILES UNLINK_FILE 14
 ORDINAL FILES REMOVE_DIRECTORY 15
+ORDINAL FILES SET_TIMES 16
 # The desktop's settings (desktop/settingsd/PROTOCOL.md): its own framing, so no ordinals here.
 PROTOCOL SETTINGS 0x54544553 1
 # The read-only resource service (desktop/resources): `RSRC`.

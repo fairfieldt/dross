@@ -727,6 +727,22 @@ impl Objects {
                 create.extend_from_slice(path.as_bytes());
                 done(mount_op(&create, readonly, mapped)?)
             }
+            schema::FILES_SET_TIMES => {
+                let dir = &self.directories[at];
+                dir.require_writable()?;
+                let flags = u32_at(request, 0)?;
+                if flags & !7 != 0 {
+                    return Err(code::INVALID);
+                }
+                let times = request.get(4..20).ok_or(code::INVALID)?;
+                let (path, mode) = dir.resolve_leaf(&request[20..], flags & 4 != 0)?;
+                mode.ok_or(code::NOT_FOUND)?;
+                let mut update = 13u32.to_le_bytes().to_vec();
+                update.extend_from_slice(&(flags & 3).to_le_bytes());
+                update.extend_from_slice(times);
+                update.extend_from_slice(path.as_bytes());
+                done(mount_op(&update, readonly, mapped)?)
+            }
             schema::FILES_SYMLINK => {
                 let dir = &self.directories[at];
                 dir.require_writable()?;

@@ -117,6 +117,20 @@ pub struct FileTimes {
     modified: Option<SystemTime>,
 }
 impl FileTimes {
+    fn arguments(self) -> io::Result<[u64; 3]> {
+        let mut args = [0; 3];
+        for (index, time) in [self.accessed, self.modified].into_iter().enumerate() {
+            if let Some(time) = time {
+                args[index] = time
+                    .sub_time(&UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| d.as_nanos().try_into().ok())
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                args[2] |= 1 << index;
+            }
+        }
+        Ok(args)
+    }
     pub fn set_accessed(&mut self, value: SystemTime) {
         self.accessed = Some(value);
     }
@@ -316,18 +330,8 @@ impl File {
         self.op(3, perm.0 as u64).map(|_| ())
     }
     pub fn set_times(&self, times: FileTimes) -> io::Result<()> {
-        let mut args = [0; 2];
-        let mut flags = 0;
-        for (index, time) in [times.accessed, times.modified].into_iter().enumerate() {
-            if let Some(time) = time {
-                args[index] = time
-                    .sub_time(&UNIX_EPOCH)
-                    .ok()
-                    .and_then(|d| d.as_nanos().try_into().ok())
-                    .ok_or(io::ErrorKind::InvalidInput)?;
-                flags |= 1 << index;
-            }
-        }
+        let mut args = times.arguments()?;
+        let flags = args[2];
         if flags == 0 {
             return Ok(());
         }
@@ -469,12 +473,17 @@ pub fn set_perm_nofollow(path: &Path, perm: FilePermissions) -> io::Result<()> {
     set_perm(path, perm)
 }
 pub fn set_times(path: &Path, times: FileTimes) -> io::Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true);
-    File::open(path, &opts)?.set_times(times)
+    set_path_times(11, path, times)
 }
 pub fn set_times_nofollow(path: &Path, times: FileTimes) -> io::Result<()> {
-    set_times(path, times)
+    set_path_times(12, path, times)
+}
+fn set_path_times(op: u32, path: &Path, times: FileTimes) -> io::Result<()> {
+    let path = native_path(path)?;
+    let mut args = times.arguments()?;
+    result(unsafe {
+        dross_host_path_op(op, path.as_ptr(), path.len(), b"".as_ptr(), 0, args.as_mut_ptr())
+    })
 }
 pub fn readlink(path: &Path) -> io::Result<PathBuf> {
     let path = native_path(path)?;

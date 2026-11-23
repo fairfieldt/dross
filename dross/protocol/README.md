@@ -156,6 +156,11 @@ take a relative path. The service checks its type and removes the leaf in one
 request. UNLINK_FILE accepts symlinks. REMOVE_DIRECTORY requires an empty
 directory. Both reject intermediate symlinks and deletion of the delegated root.
 
+FILES ordinal 16, `SET_TIMES`, takes a u32 mask, two u64 Unix nanosecond
+timestamps, and a relative path. Bits 0 and 1 select access and modification
+time. Bit 2 allows setting the final symlink inode's timestamps. The service
+requires write access and rejects intermediate symlinks.
+
 FILE ordinal 11, `APPEND`, takes up to 60 KiB of file data. The service selects
 EOF and writes in one operation, returning the resulting offset followed by the
 number of bytes written (two little-endian u64s). Ordinal 12, `SET_TIMES`,

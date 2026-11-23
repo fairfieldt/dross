@@ -151,6 +151,12 @@ fn files() {
         use std::io::ErrorKind;
         use std::os::dross::fs::symlink;
         symlink("../escape", "made/link").unwrap();
+        let times = fs::FileTimes::new().set_modified(modified);
+        fs::set_times("made", times).unwrap();
+        assert_eq!(fs::metadata("made").unwrap().modified().unwrap(), modified);
+        fs::set_times_nofollow("made/link", times).unwrap();
+        assert_eq!(fs::symlink_metadata("made/link").unwrap().modified().unwrap(), modified);
+        assert_eq!(fs::set_times("made/link", times).unwrap_err().kind(), ErrorKind::PermissionDenied);
         assert_eq!(
             fs::read_link("made/link").unwrap(),
             std::path::Path::new("../escape")

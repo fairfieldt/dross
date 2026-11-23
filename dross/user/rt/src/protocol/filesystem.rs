@@ -393,6 +393,27 @@ impl Directory {
         .map(|_| ())
     }
 
+    pub fn set_times(
+        &mut self,
+        path: &str,
+        flags: u32,
+        accessed: u64,
+        modified: u64,
+        deadline: Deadline,
+    ) -> Result<(), FileError> {
+        self.call(
+            super::schema::FILES_SET_TIMES,
+            &[
+                &flags.to_le_bytes(),
+                &accessed.to_le_bytes(),
+                &modified.to_le_bytes(),
+                path.as_bytes(),
+            ],
+            deadline,
+        )
+        .map(|_| ())
+    }
+
     pub fn remove_tree(&mut self, path: &str, deadline: Deadline) -> Result<(), FileError> {
         self.call(directory_ops::REMOVE_TREE, &[path.as_bytes()], deadline)
             .map(|_| ())

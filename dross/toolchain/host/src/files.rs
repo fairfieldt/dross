@@ -452,6 +452,19 @@ unsafe extern "C" fn dross_host_path_op(
 ) -> i32 {
     let result = (|| {
         let path = unsafe { text(path, len)? };
+        if matches!(op, 11 | 12) {
+            let args = unsafe { slice::from_raw_parts(out, 3) };
+            let flags = args[2] as u32;
+            if let Some(found) = picked(path) {
+                let (file, writable) = found?;
+                if !writable {
+                    return Err(3);
+                }
+                return file.lock().set_times(flags, args[0], args[1], deadline()).map_err(error);
+            }
+            let flags = flags | if op == 12 { 4 } else { 0 };
+            return root(|dir| dir.set_times(path, flags, args[0], args[1], deadline()));
+        }
         if op == 8 {
             if picked(path).is_some() {
                 return Err(3);
