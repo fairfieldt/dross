@@ -250,9 +250,19 @@ lock used to register a block and wake it. The original unconditional path
 remains available for waits that must complete cleanup.
 
 Remaining work includes the native compiler/linker ports, Cargo, proc-macro and
-dynamic-library hosting, and broader filesystem semantics. File-backed Stdio is
-explicitly unsupported until file descriptions have a shared cross-process
-cursor. Symlinks and parent-directory components retain the filesystem backend's
+dynamic-library hosting, and broader filesystem semantics. File-backed Stdio currently returns `Unsupported`. The host keeps the seek
+offset and append mode in a process-local `files::Description`. Its native
+file endpoint has one RPC reply queue, shared even by duplicated handles.
+Concurrent parent and child callers could consume one another's replies.
+
+Supporting `Stdio::from(File)` requires an independently addressable RPC
+connection for each client of the same open description. The filesystem service
+must serialize sequential reads, writes, append and seek against a common
+cursor, preserve access rights and lock ownership, and keep the pinned inode
+alive until the last client closes. Positioned I/O must continue to leave the
+cursor untouched. The native startup protocol then needs a file stream mode
+that delegates this connection across spawn and subsequent inheritance.
+Picked files require the same guarantees within their existing grant. Symlinks and parent-directory components retain the filesystem backend's
 current restrictions. Network capabilities are not implicitly passed to
 children. The first compiler acceptance will use the offline source cache.
 
