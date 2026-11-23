@@ -145,28 +145,3 @@ impl core::fmt::Display for Names<'_> {
         Ok(())
     }
 }
-
-/// On a Mac Pro 6,1 (Intel C600 LPC bridge at 00:1f.0), power on when AC power returns: clears AFTERG3_EN in
-/// GEN_PMCON_3, so a test machine on a switched outlet comes back when the switch does.
-pub fn power_on_after_power_loss(acpi: &Acpi) {
-    let Some(r) = acpi.mcfg.as_ref().and_then(|t| mcfg::ranges(t).ok()).and_then(|mut r| r.next()) else {
-        return;
-    };
-    let Some(phys) = r.function(0, 0x1f, 0) else {
-        return;
-    };
-    let cfg = crate::mem::map_mmio(phys, 4096);
-    // SAFETY: the LPC bridge's config space, just mapped.
-    unsafe {
-        let id = (cfg as *const u32).read_volatile();
-        if id != 0x1d41_8086 {
-            return;
-        }
-        let reg = (cfg + 0xa4) as *mut u8;
-        let v = reg.read_volatile();
-        if v & 1 != 0 {
-            reg.write_volatile(v & !1);
-        }
-        println!("chipset: power on after power loss (GEN_PMCON_3 {:#x} -> {:#x})", v, reg.read_volatile());
-    }
-}

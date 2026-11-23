@@ -27,6 +27,41 @@ pub mod op {
     /// `RELEASED` plus the number released; Busy if any stays quarantined.
     pub const RELEASE_ALL: u32 = 11;
     pub const RELEASED: u64 = 0x5245_4c41 << 32;
+    /// Like RELEASE_ALL, with the exit proof followed by a private reply channel.
+    /// Reply on that channel only so unread driver traffic cannot authorize a restart.
+    pub const RELEASE_FOR_RESTART: u32 = 12;
+    pub const QUARANTINED: u64 = 0x5155_4152 << 32;
+}
+
+/// A pcid receipt for all functions owned by one connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseAll {
+    Released(u32),
+    Quarantined(u32),
+}
+
+impl ReleaseAll {
+    pub fn value(self) -> u64 {
+        match self {
+            Self::Released(count) => op::RELEASED | u64::from(count),
+            Self::Quarantined(count) => op::QUARANTINED | u64::from(count),
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> sys::Result<Self> {
+        let bytes: &[u8; 16] = bytes.try_into().map_err(|_| Error::InvalidArgs)?;
+        let status = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let value = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        if status != 0 {
+            return Err(Error::from_status(status).unwrap_or(Error::InvalidArgs));
+        }
+        let count = value as u32;
+        match value & !u64::from(u32::MAX) {
+            op::RELEASED => Ok(Self::Released(count)),
+            op::QUARANTINED if count != 0 => Ok(Self::Quarantined(count)),
+            _ => Err(Error::InvalidArgs),
+        }
+    }
 }
 
 pub const REQUEST_LEN: usize = 32;

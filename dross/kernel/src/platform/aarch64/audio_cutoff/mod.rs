@@ -187,7 +187,7 @@ pub(crate) fn request(
     #[cfg(feature = "audio-cutoff-fixture")]
     if matches!(
         s,
-        abi::FIXTURE_SCOPE | abi::FIXTURE_OWNER_SCOPE | abi::FIXTURE_CLOSE_SCOPE
+        abi::FIXTURE_SCOPE | abi::FIXTURE_OWNER_SCOPE | abi::FIXTURE_CLOSE_SCOPE | abi::FIXTURE_EXIT_SCOPE
     ) {
         return fixture::request(p, h, op, epoch, feedback);
     }
@@ -210,16 +210,13 @@ pub(crate) fn query(p: &Arc<Process>, h: u32, epoch: u64) -> Result<abi::Snapsho
     #[cfg(feature = "audio-cutoff-fixture")]
     if matches!(
         s,
-        abi::FIXTURE_SCOPE | abi::FIXTURE_OWNER_SCOPE | abi::FIXTURE_CLOSE_SCOPE
+        abi::FIXTURE_SCOPE | abi::FIXTURE_OWNER_SCOPE | abi::FIXTURE_CLOSE_SCOPE | abi::FIXTURE_EXIT_SCOPE
     ) {
         return fixture::query(p, h, epoch);
     }
     controller(s)?.query(p, h, epoch)
 }
 pub(crate) fn handle_closed(p: &Process, h: u32, e: &Entry) -> Result<(), Error> {
-    if !matches!(&e.object,Object::Resource(r)if r.kind==Kind::AudioCutoff) {
-        return Ok(());
-    }
     for c in controllers() {
         c.handle_closed(p, h, e)?
     }
@@ -227,12 +224,19 @@ pub(crate) fn handle_closed(p: &Process, h: u32, e: &Entry) -> Result<(), Error>
     fixture::handle_closed(p, h, e)?;
     Ok(())
 }
-pub(crate) fn process_dying(p: &Process) {
-    for c in controllers() {
-        c.process_dying(p)
+pub(crate) fn process_event(p: &Process, event: crate::platform::owner::ProcessEvent) {
+    use crate::platform::owner::ProcessEvent;
+    // A kill must cut off immediately. A voluntary last-thread exit reaches
+    // the same transition before releasing the handle table.
+    match event {
+        ProcessEvent::Dying | ProcessEvent::LastThreadExited => {
+            for c in controllers() {
+                c.process_dying(p);
+            }
+            #[cfg(feature = "audio-cutoff-fixture")]
+            fixture::process_dying(p);
+        }
     }
-    #[cfg(feature = "audio-cutoff-fixture")]
-    fixture::process_dying(p);
 }
 /// Called immediately after generic_timer::fired, before timer/event/IPI work.
 /// Its static lifetime and callback do not depend on any userspace Timer handle.

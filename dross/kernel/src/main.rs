@@ -216,7 +216,6 @@ extern "C" fn kernel_main(info: u64) -> ! {
     pm::qemu_test::platform_test(info, &acpi);
     #[cfg(feature = "audit-test")]
     iommu::audit_test(&acpi);
-    firmware::power_on_after_power_loss(&acpi);
 
     println!(
         "boot ok: {} cpus, {} MiB free, tsc {}.{:03} MHz, {:.1} ms since loader",

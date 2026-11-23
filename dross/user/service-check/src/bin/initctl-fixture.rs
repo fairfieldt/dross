@@ -14,6 +14,27 @@ fn main(boot: Handle) -> i32 {
     let program = b.value("program").unwrap_or("?");
     match b.value("role") {
         Some("smc") => smc(&b),
+        Some("controller") => {
+            let service = dross_rt::service::Service::from(&b);
+            sys::channel_write(b.handle("ready").unwrap(), b"ready", &[]).unwrap();
+            while !service.stop_requested() {
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(20));
+            }
+            let status = b.value_u64("exit").unwrap_or(0) as i32;
+            println!("shutdown fixture: controller received stop, exiting {status}");
+            status
+        }
+        Some("arm-flush-failure") => {
+            sys::channel_write(b.handle("arm").unwrap(), b"fail", &[]).unwrap();
+            0
+        }
+        Some("prepare") => {
+            use dross_abi::{Error, personality::UnmountError};
+            let system = b.handle("system").unwrap();
+            let result = sys::system_prepare_exit_until(system, true, sys::after_ms(1500));
+            println!("shutdown fixture: first prepare returned {result:?}");
+            i32::from(result != Err(UnmountError::Transport(Error::TimedOut)))
+        }
         Some("restart") => restart(&b),
         Some("attachment") => attachment(&b),
         _ => {

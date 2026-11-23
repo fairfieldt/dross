@@ -50,8 +50,12 @@ pub fn handle_syscall(f: &mut Frame) {
         me.syscall_pc.store(pc, Ordering::Relaxed);
         me.syscall_sp.store(sp, Ordering::Relaxed);
     }
-    if number & dross_abi::NATIVE == 0 && crate::sched::current_process().supervisor.lock().is_some() {
-        let value = crate::supervisor::syscall(f);
+    let forwarded = if number & dross_abi::NATIVE == 0 {
+        crate::supervisor::syscall(f)
+    } else {
+        None
+    };
+    if let Some(value) = forwarded {
         f.set_return_value(value);
     } else {
         let (status, value) = match crate::syscall::dispatch(number & !dross_abi::NATIVE, f.syscall_args()) {

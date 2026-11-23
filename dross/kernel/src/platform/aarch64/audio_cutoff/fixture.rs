@@ -20,6 +20,7 @@ static ENABLED: ::core::sync::atomic::AtomicBool = ::core::sync::atomic::AtomicB
 static LOW: spin::Once<Controller<Ram>> = spin::Once::new();
 static OWNER: spin::Once<Controller<Ram>> = spin::Once::new();
 static CLOSE_OWNER: spin::Once<Controller<Ram>> = spin::Once::new();
+static EXIT_OWNER: spin::Once<Controller<Ram>> = spin::Once::new();
 static PROGRESS: spin::Once<Arc<crate::memory::Memory>> = spin::Once::new();
 static PROGRESS_VA: AtomicU64 = AtomicU64::new(0);
 static RACE_RESOURCE: AtomicU64 = AtomicU64::new(0);
@@ -133,6 +134,7 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     });
     OWNER.call_once(|| owner_at(abi::FIXTURE_OWNER_SCOPE));
     CLOSE_OWNER.call_once(|| owner_at(abi::FIXTURE_CLOSE_SCOPE));
+    EXIT_OWNER.call_once(|| owner_at(abi::FIXTURE_EXIT_SCOPE));
     let progress = PROGRESS
         .call_once(|| Arc::new(crate::memory::Memory::anonymous(4096, false, false).unwrap()));
     PROGRESS_VA.store(crate::mem::virt(progress.page_phys(0)), Ordering::Release);
@@ -144,8 +146,8 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     let (producer, consumer) = crate::ipc::ChannelEnd::pair();
     producer
         .write(crate::ipc::Message::new(
-            b"profile qemu-cutoff-ram-v1\n@cutoff-low\n@cutoff-owner\n@cutoff-close-owner\n@fixture-progress\n".to_vec(),
-            alloc::vec![grant(abi::FIXTURE_SCOPE),grant(abi::FIXTURE_OWNER_SCOPE),grant(abi::FIXTURE_CLOSE_SCOPE),Entry::with_rights(Object::Memory(progress.clone()),rights::READ|rights::MAP|rights::TRANSFER)],
+            b"profile qemu-cutoff-ram-v1\n@cutoff-low\n@cutoff-owner\n@cutoff-close-owner\n@cutoff-exit-owner\n@fixture-progress\n".to_vec(),
+            alloc::vec![grant(abi::FIXTURE_SCOPE),grant(abi::FIXTURE_OWNER_SCOPE),grant(abi::FIXTURE_CLOSE_SCOPE),grant(abi::FIXTURE_EXIT_SCOPE),Entry::with_rights(Object::Memory(progress.clone()),rights::READ|rights::MAP|rights::TRANSFER)],
         ))
         .unwrap_or_else(|_| panic!("cutoff fixture descriptor"));
     text.push_str("@hardware/audio-cutoff-fixture\n");
@@ -180,12 +182,23 @@ pub(super) fn request(
         abi::FIXTURE_SCOPE if op == abi::FIXTURE_REPORT_HIGH_CLOSE && e == 0 && f.is_none() => {
             report_high_close()
         }
+        abi::FIXTURE_SCOPE if op == abi::FIXTURE_REPORT_EXIT && e == 0 && f.is_none() => {
+            let s = EXIT_OWNER.get().unwrap().fixture_snapshot();
+            assert_eq!(s.phase, 4);
+            assert_eq!(s.armed_deadline_ns, 0);
+            assert_eq!(s.high_writes, 1);
+            assert!(s.low_writes >= 2);
+            assert_eq!(s.reserved[0], 2); // OwnerLost, rather than timer expiry.
+            assert!(s.low_completed_ns < s.last_deadline_ns);
+            Ok(1)
+        }
         abi::FIXTURE_CLOSE_SCOPE if op == abi::FIXTURE_ARM_HIGH_CLOSE && f.is_none() => {
             arm_high_close(p, h, e)
         }
         abi::FIXTURE_SCOPE => LOW.get().unwrap().request(p, h, op, e, f),
         abi::FIXTURE_OWNER_SCOPE => OWNER.get().unwrap().request(p, h, op, e, f),
         abi::FIXTURE_CLOSE_SCOPE => CLOSE_OWNER.get().unwrap().request(p, h, op, e, f),
+        abi::FIXTURE_EXIT_SCOPE => EXIT_OWNER.get().unwrap().request(p, h, op, e, f),
         _ => Err(Error::AccessDenied),
     }
 }
@@ -194,6 +207,7 @@ pub(super) fn query(p: &Arc<Process>, h: u32, e: u64) -> Result<abi::Snapshot, E
         abi::FIXTURE_SCOPE => LOW.get().unwrap().query(p, h, e),
         abi::FIXTURE_OWNER_SCOPE => OWNER.get().unwrap().query(p, h, e),
         abi::FIXTURE_CLOSE_SCOPE => CLOSE_OWNER.get().unwrap().query(p, h, e),
+        abi::FIXTURE_EXIT_SCOPE => EXIT_OWNER.get().unwrap().query(p, h, e),
         _ => Err(Error::AccessDenied),
     }
 }
@@ -205,6 +219,9 @@ pub(super) fn handle_closed(p: &Process, h: u32, e: &Entry) -> Result<(), Error>
         c.handle_closed(p, h, e)?
     }
     if let Some(c) = CLOSE_OWNER.get() {
+        c.handle_closed(p, h, e)?;
+    }
+    if let Some(c) = EXIT_OWNER.get() {
         c.handle_closed(p, h, e)?;
     }
     if let Some(cs) = CASES.get() {
@@ -224,6 +241,9 @@ pub(super) fn process_dying(p: &Process) {
     if let Some(c) = CLOSE_OWNER.get() {
         c.process_dying(p);
     }
+    if let Some(c) = EXIT_OWNER.get() {
+        c.process_dying(p);
+    }
     if let Some(cs) = CASES.get() {
         for c in cs {
             c.process_dying(p)
@@ -238,6 +258,9 @@ pub(super) fn timer_irq(n: u64) {
         c.timer(n)
     }
     if let Some(c) = CLOSE_OWNER.get() {
+        c.timer(n);
+    }
+    if let Some(c) = EXIT_OWNER.get() {
         c.timer(n);
     }
     if let Some(cs) = CASES.get() {
@@ -383,8 +406,15 @@ fn run() -> Result<u64, Error> {
             c.request(&other, copied, abi::BEGIN_MUTED_INIT, e, None),
             Err(Error::AccessDenied)
         );
+        c.request(&p, h, abi::BEGIN_MUTED_INIT, e, None)?;
+        let armed = c.fixture_snapshot();
+        crate::syscall::close_handle(&other, copied)?;
+        assert_eq!(c.fixture_snapshot().armed_deadline_ns, armed.armed_deadline_ns);
+        assert_eq!(c.fixture_snapshot().low_writes, armed.low_writes);
         crate::syscall::close_handle(&p, h)?;
+        assert_eq!(crate::syscall::close_handle(&p, h), Err(Error::BadHandle));
         assert_eq!(c.fixture_snapshot().phase, 4);
+        assert_eq!(c.fixture_snapshot().low_writes, armed.low_writes + 1);
         passed |= 1 << 6;
     }
     // Exact slot/object checks ignore an unrelated resource's close callback.

@@ -147,8 +147,41 @@ pub const HANDLE_FD: u64 = u64::MAX - 6;
 
 pub const PUBLISH: u64 = u64::MAX - 7;
 
-/// The machine is about to reset: every disk finishes. The reply comes when they have, or within 20 s.
+/// Drain the mounts by the absolute monotonic deadline in args[1]. An eight-byte
+/// status reply is used for the legacy request (deadline zero). Otherwise the
+/// reply is status followed by the signed fsd error, zero for other failures.
 pub const UNMOUNT: u64 = u64::MAX - 8;
+pub use crate::storage_shutdown::DRAIN_NS as UNMOUNT_NS;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnmountError {
+    Transport(crate::Error),
+    Filesystem(i64),
+}
+
+impl UnmountError {
+    pub const fn status(self) -> crate::Error {
+        match self {
+            Self::Transport(error) => error,
+            Self::Filesystem(_) => crate::Error::Io,
+        }
+    }
+
+    pub const fn filesystem_status(self) -> i64 {
+        match self {
+            Self::Transport(_) => 0,
+            Self::Filesystem(status) => status,
+        }
+    }
+
+    pub fn from_status(error: crate::Error, filesystem_status: i64) -> Self {
+        if error == crate::Error::Io && filesystem_status < 0 {
+            Self::Filesystem(filesystem_status)
+        } else {
+            Self::Transport(error)
+        }
+    }
+}
 
 /// Send SIGTERM to the attached process through its Unix instance's admin channel.
 pub const TERMINATE: u64 = u64::MAX - 9;

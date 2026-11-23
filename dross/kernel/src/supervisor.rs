@@ -3,42 +3,43 @@ use crate::{
     interrupts::Frame,
     ipc::{ChannelEnd, Message, ReadError},
     object::{Entry, Object},
+    process::{Process, SupervisorKind},
     sched::{self, WaitError},
     trap::UserFrame,
 };
 use alloc::{sync::Arc, vec::Vec};
 use dross_abi::{personality as wire, rights};
 
-pub fn syscall(frame: &mut Frame) -> u64 {
-    frame.save_original_syscall();
+/// Dispatch an untagged call if the process is enrolled.
+pub fn syscall(frame: &mut Frame) -> Option<u64> {
     let p = sched::current_process();
-    let endpoint = p.supervisor.lock().clone();
-    let Some(endpoint) = endpoint else {
-        return (-38i64) as u64;
-    };
+    let supervisor = p.supervisor.lock().clone()?;
+    frame.save_original_syscall();
     let number = frame.original_syscall_number();
-    if let Some(result) = clock(&p, frame, number) {
-        return result;
+    if matches!(supervisor.kind, SupervisorKind::Linux) {
+        if let Some(result) = linux_clock(&p, frame, number) {
+            return Some(result);
+        }
     }
-    match forward(&p, &endpoint, frame, number, None) {
+    Some(match forward(&p, &supervisor.endpoint, frame, number, None) {
         Ok(result) => result,
         // Never execute the syscall a second time after a transport failure.
         Err(()) => (-5i64) as u64,
-    }
+    })
 }
 /// Linux's clock_gettime of the clocks that are only the time (REALTIME, MONOTONIC and their RAW, COARSE and BOOTTIME
 /// forms), answered here as the server would: the kernel's clock, and for REALTIME the boot epoch it gave the server
 /// (`boot-epoch`). A Go program without a vDSO asks for the time on every scheduling decision and packet: 530k calls
 /// in 5 s of a tailnet receive, each a trip to unixd and back. None sends the call on, as do the CPU-time clocks.
-fn clock(p: &crate::process::Process, frame: &Frame, number: u64) -> Option<u64> {
+fn linux_clock(p: &Process, frame: &Frame, number: u64) -> Option<u64> {
     #[cfg(target_arch = "x86_64")]
     const CLOCK_GETTIME: u64 = 228;
     #[cfg(not(target_arch = "x86_64"))]
     const CLOCK_GETTIME: u64 = 113;
-    let [clock, at, ..] = frame.syscall_args();
     if number != CLOCK_GETTIME {
         return None;
     }
+    let [clock, at, ..] = frame.syscall_args();
     let ns = match clock {
         1 | 4 | 6 | 7 => crate::time::now_ns(),
         0 | 5 => crate::time::now_ns().saturating_add(crate::time::boot_epoch().saturating_mul(1_000_000_000)),
@@ -392,7 +393,7 @@ pub fn user_return(frame: &mut Frame) {
         return;
     }
     let p = sched::current_process();
-    let endpoint = p.supervisor.lock().clone();
+    let endpoint = p.supervisor_endpoint();
     let Some(endpoint) = endpoint else {
         return;
     };
@@ -479,7 +480,16 @@ pub fn adapter(
         .map_err(|(e, _)| e)?;
     let deadline = crate::time::ticks_at_ns(crate::time::now_ns().saturating_add(30_000_000_000));
     // The status, and for IMAGE the file's length after it.
-    mine.read(16, 1, deadline).map_err(|_| Error::PeerClosed)
+    let deadline = if number == wire::UNMOUNT {
+        crate::time::ticks_at_ns(args[1].saturating_add(100_000_000))
+    } else {
+        deadline
+    };
+    mine.read(16, 1, deadline).map_err(|error| match error {
+        ReadError::Wait(WaitError::TimedOut) => Error::TimedOut,
+        ReadError::TooSmall(..) => Error::BufferTooSmall,
+        _ => Error::PeerClosed,
+    })
 }
 /// The status that starts every reply; some replies carry more after it (UNIX_IMAGE: the file's length).
 pub fn adapter_status(reply: &Message) -> Result<i64, dross_abi::Error> {
@@ -491,11 +501,38 @@ pub fn adapter_status(reply: &Message) -> Result<i64, dross_abi::Error> {
             .ok_or(dross_abi::Error::InvalidArgs)?,
     ))
 }
-/// Before the machine resets: the Unix server's disks finish, so nothing needs replaying at the next boot. An adapter
-/// call is bounded, so a server or a disk that doesn't answer leaves what a power cut leaves.
-pub fn unmount() {
-    if let Some(control) = control() {
-        let _ = control.call(wire::UNMOUNT, [0; 6], &[], Vec::new());
+/// Ask the registered Unix instance for proof of drain. An image with no Unix
+/// participant may have no endpoint at all.
+pub fn unmount(required: bool, deadline: u64) -> Result<(), wire::UnmountError> {
+    use dross_abi::Error;
+    use wire::UnmountError::Transport;
+    let Some(control) = control() else {
+        return if required { Err(Transport(Error::NotFound)) } else { Ok(()) };
+    };
+    let now = crate::time::now_ns();
+    let deadline = if deadline == 0 {
+        now.saturating_add(wire::UNMOUNT_NS)
+    } else {
+        deadline.min(now.saturating_add(wire::UNMOUNT_NS))
+    };
+    if deadline <= now {
+        return Err(Transport(Error::TimedOut));
+    }
+    let reply = control.call(wire::UNMOUNT, [0, deadline, 0, 0, 0, 0], &[], Vec::new())
+        .map_err(Transport)?;
+    // An old unixd's unconditional eight-byte success cannot prove a drain.
+    if reply.bytes.len() != 16 || !reply.handles.is_empty() {
+        return Err(Transport(Error::InvalidArgs));
+    }
+    let status = adapter_status(&reply).map_err(Transport)?;
+    let filesystem_status = i64::from_le_bytes(reply.bytes[8..].try_into().unwrap());
+    match (status, filesystem_status) {
+        (0, 0) => Ok(()),
+        (status, filesystem_status) if status == Error::Io as i64 && filesystem_status < 0 => {
+            Err(wire::UnmountError::Filesystem(filesystem_status))
+        }
+        (status, 0) => Err(Transport(Error::from_status(status).unwrap_or(Error::InvalidArgs))),
+        _ => Err(Transport(Error::InvalidArgs)),
     }
 }
 pub fn register(
@@ -563,7 +600,7 @@ fn publish_legacy_tables(control: &Control) -> Result<(), dross_abi::Error> {
 /// Architectural exceptions are reported as generic stopped-context events.
 pub fn fault(frame: &mut Frame, address: u64) -> bool {
     let p = sched::current_process();
-    let endpoint = p.supervisor.lock().clone();
+    let endpoint = p.supervisor_endpoint();
     let Some(endpoint) = endpoint else {
         return false;
     };

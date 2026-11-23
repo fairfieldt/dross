@@ -20,6 +20,10 @@ pub const SYNC_ICACHE: u64 = 4;
 /// Address, length and flags must be zero. No other process is delegated.
 pub const SYNC_EXECUTION: u64 = 5;
 
+/// Sixth argument to PROCESS_CREATE. Zero uses the generic supervisor protocol.
+/// Linux enrollment requires a supervisor endpoint and enables Linux clock acceleration.
+pub const SUPERVISOR_LINUX: u64 = 1;
+
 /// Native ELF constructor request. All handle fields must fit u32; zero is
 /// allowed only for bootstrap/account. Unknown versions, sizes and reserved
 /// fields are rejected before ownership changes. Endpoint stays kernel-only

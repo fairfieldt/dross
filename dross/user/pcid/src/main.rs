@@ -374,10 +374,9 @@ impl Pcid {
                     if sent.len() != 1 { return Err(Error::InvalidArgs); }
                     // Any exit status: a run that crashed is the usual reason to release.
                     sys::process_wait(sent[0], sys::clock())?;
-                    let owned = self.functions.iter().filter(|f| f.owner == Some(client)).count() as u64;
-                    self.release(client);
-                    if self.functions.iter().any(|f| f.owner == Some(client)) { return Err(Error::Busy); }
-                    Ok((op::RELEASED | owned, Vec::new()))
+                    let (released, retained) = self.release(client);
+                    if retained != 0 { return Err(Error::Busy); }
+                    Ok((op::RELEASED | u64::from(released), Vec::new()))
                 })();
                 for &handle in sent { let _ = sys::close(handle); }
                 result
@@ -434,17 +433,24 @@ impl Pcid {
         println!("{} released", pci::bdf_string(bdf));
         Ok(())
     }
-    /// The client is gone: quiesce its functions.
-    fn release(&mut self, client: usize) {
+    /// Quiesce this connection's functions. A failed readback preserves ownership and DMA backing.
+    fn release(&mut self, client: usize) -> (u32, u32) {
         if !self.power.running() {
-            if self.functions.iter().any(|f|f.owner==Some(client)) {self.power.disconnected();}
-            return;
+            let retained = self.functions.iter().filter(|f| f.owner == Some(client)).count() as u32;
+            if retained != 0 { self.power.disconnected(); }
+            return (0, retained);
         }
+        let (mut released, mut retained) = (0, 0);
         for i in 0..self.functions.len() {
-            if self.functions[i].owner == Some(client) {
-                if self.release_function(i).is_err() { println!("{} remains quarantined", pci::bdf_string(self.functions[i].info.bdf)); }
+            if self.functions[i].owner != Some(client) { continue; }
+            if self.release_function(i).is_ok() {
+                released += 1;
+            } else {
+                retained += 1;
+                println!("{} remains quarantined", pci::bdf_string(self.functions[i].info.bdf));
             }
         }
+        (released, retained)
     }
 
     fn map_msix_table(&mut self,i:usize)->Result<(),Error> {
@@ -589,6 +595,24 @@ fn main(boot: Handle) -> i32 {
         power:pcid::power::Session::default(),
         acp_parent:pcid::acp_parent::Observer::default(),
     };
+    // Apply the LPC platform default before serving any PCI clients.
+    if first == 0 {
+        use pcid::chipset::{C600_LPC, GEN_PMCON_3, restore_on_ac_return};
+        if let Some((before, after)) = restore_on_ac_return(
+            p.r32(C600_LPC, 0),
+            || {
+                // SAFETY: the bridge ID was read from this mapped ECAM page.
+                unsafe { (p.cfg(C600_LPC, GEN_PMCON_3).unwrap() as *const u8).read_volatile() }
+            },
+            |value| p.write(C600_LPC, GEN_PMCON_3, 1, u32::from(value)),
+        ) {
+            if after & 1 == 0 {
+                println!("chipset: power on after power loss (GEN_PMCON_3 {before:#x} -> {after:#x})");
+            } else {
+                println!("chipset: power-on after AC loss readback failed (GEN_PMCON_3 {before:#x} -> {after:#x})");
+            }
+        }
+    }
     let t0 = sys::clock();
     p.enumerate(last);
     if b.handle("power").is_some() {
@@ -653,13 +677,29 @@ fn main(boot: Handle) -> i32 {
             loop {
                 match sys::channel_read(c, &mut buf, &mut hs, 0) {
                     Ok((nb, nh)) => {
+                        let request = Request::decode(&buf[..nb]);
+                        if request.is_some_and(|r| r.op == op::RELEASE_FOR_RESTART) {
+                            pcid::restart::reply(&hs[..nh], || {
+                                if !p.power.running() { return Err(Error::Busy); }
+                                let (released, retained) = p.release(i);
+                                Ok(if retained == 0 {
+                                    pci::ReleaseAll::Released(released)
+                                } else {
+                                    pci::ReleaseAll::Quarantined(retained)
+                                })
+                            });
+                            continue;
+                        }
                         let acp_frame = pcid::acp_parent::is_request(&buf[..nb]);
                         let reply = if let Some(bytes) = p.acp_parent_request(i, &buf[..nb], &hs[..nh]) {
                             (bytes, Vec::new())
                         } else {
-                            match Request::decode(&buf[..nb]) {
+                            match request {
                                 Some(r) => p.handle(i, r, &hs[..nh]),
-                                None => (pci::reply(Err(Error::InvalidArgs), &[]), Vec::new()),
+                                None => {
+                                    for &h in &hs[..nh] { let _ = sys::close(h); }
+                                    (pci::reply(Err(Error::InvalidArgs), &[]), Vec::new())
+                                }
                             }
                         };
                         if sys::channel_write(c, &reply.0, &reply.1).is_err() && acp_frame {

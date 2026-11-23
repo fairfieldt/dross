@@ -80,6 +80,18 @@ remains available if the supervisor fails.
 
 ## Cost of a forwarded call
 
+Unixd sets `task::SUPERVISOR_LINUX` in `PROCESS_CREATE` for Linux launch and
+fork. The kernel can then answer `clock_gettime` for the six time-only clocks
+when it can write the result, and forwards CPU-time clocks and destinations that
+need server handling. With the zero mode, every untagged call to a supervised
+process reaches its supervisor, including the Linux `clock_gettime` number.
+The tagged native ABI, untagged calls from unsupervised native processes and
+native fault delivery continue through their respective paths.
+
+A new unixd can boot on a kernel that ignored the sixth argument. An older
+unixd on a new kernel uses generic enrollment and answers clocks via forwarding.
+Ship the updated kernel and unixd together to retain accelerated clocks.
+
 A forwarded call costs a kernel entry, a switch to a worker, the work, and a switch back. Measured on the LCD Steam Deck
 with `results/deck-20261105-power/ub.c`, p50, where each sample also includes the benchmark's own clock reads:
 

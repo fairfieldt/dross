@@ -529,7 +529,7 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
 /// handle is already gone even if hardware failed; never restore uncertainty.
 pub(crate) fn close_handle(p:&Arc<Process>,h:u32)->R{
     let e={let mut table=p.handles.lock();table.remove(h)?};
-    let cutoff=crate::platform::audio_cutoff_handle_closed(p,h,&e);
+    let cutoff=crate::platform::owner::handle_closed(p,h,&e);
     crate::platform::sio_admac_deny_handle_closed(p,h,&e);
     crate::platform::pmgr_handle_closed(p,h,&e);
     crate::platform::pcie_cold_deny_handle_closed(p,h,&e);
@@ -580,7 +580,10 @@ fn audio_cutoff(p:&Arc<Process>,a:[u64;6])->R{
     }else{
         if a[3]!=0||a[4]!=0{return Err(Error::InvalidArgs)}None
     };
-    if !matches!(a[1],op::CLAIM|op::BEGIN_MUTED_INIT|op::RENEW|op::REVOKE|op::LOW_CHECK|op::FIXTURE_RUN|op::FIXTURE_ARM_HIGH_CLOSE|op::FIXTURE_REPORT_HIGH_CLOSE){return Err(Error::InvalidArgs)}
+    let supported = matches!(a[1], op::CLAIM | op::BEGIN_MUTED_INIT | op::RENEW | op::REVOKE | op::LOW_CHECK
+        | op::FIXTURE_RUN | op::FIXTURE_ARM_HIGH_CLOSE | op::FIXTURE_REPORT_HIGH_CLOSE);
+    let fixture_exit = cfg!(feature = "audio-cutoff-fixture") && a[1] == op::FIXTURE_REPORT_EXIT;
+    if !supported && !fixture_exit { return Err(Error::InvalidArgs); }
     crate::platform::audio_cutoff_request(p,h,a[1],a[2],feedback)
 }
 // Two calls given one number would otherwise only be a warning, and one of them would quietly stop working.
@@ -754,7 +757,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
     }
     if n == sys::HANDLE_FD {
-        let endpoint = p.supervisor.lock().clone();
+        let endpoint = p.supervisor_endpoint();
         if let Some(endpoint) = endpoint {
             let t = p.handles.lock();
             let entry = t
@@ -1415,6 +1418,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             insert(&mut incoming, Object::Thread(thread))
         }
         sys::PROCESS_CREATE => {
+            use process::{Supervisor, SupervisorKind};
+            let kind = match a[5] {
+                0 => SupervisorKind::Generic,
+                dross_abi::task::SUPERVISOR_LINUX if a[1] != 0 => SupervisorKind::Linux,
+                _ => return Err(Error::InvalidArgs),
+            };
             let name = copy_in(&p, a[2], a[3].min(64))?;
             let name = core::str::from_utf8(&name).map_err(|_| Error::InvalidArgs)?;
             let (account, endpoint) = {
@@ -1442,18 +1451,16 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 (account, endpoint)
             };
             let child = Process::new_in(name, account)?;
-            if endpoint.is_some() {
+            if let Some(endpoint) = endpoint {
                 *child.service_budget.lock() = Some(p.account.clone());
+                drop(child.set_supervisor(Some(Supervisor { endpoint, kind })));
             }
-            drop(child.set_supervisor(endpoint));
             if a[4] != 0 {
                 let mut t = p.handles.lock();
                 let boot = t
                     .get(u32::try_from(a[4]).map_err(|_| Error::BadHandle)?)?
                     .clone();
-                if boot.rights & rights::TRANSFER == 0 {
-                    return Err(Error::AccessDenied);
-                }
+                boot.check_transfer()?;
                 child.handles.lock().insert(boot)?;
                 t.remove(a[4] as u32)?;
             }
@@ -1664,10 +1671,6 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     Some(get_obj!(t, endpoint_handle as u32, Channel, rights::READ | rights::WRITE)?)
                 };
                 let boot = if boot_handle != 0 {
-                    let e = t.get(boot_handle as u32)?;
-                    if e.rights & rights::TRANSFER == 0 {
-                        return Err(Error::AccessDenied);
-                    }
                     Some(t.reserve_transfer(boot_handle as u32)?)
                 } else {
                     None
@@ -1768,8 +1771,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let mut t = p.handles.lock();
             let handles = {
                 for (i, &h) in hs.iter().enumerate() {
-                    let e = t.get(h)?;
-                    if e.rights & rights::TRANSFER == 0 || hs[..i].contains(&h) {
+                    t.get(h)?.check_transfer()?;
+                    if hs[..i].contains(&h) {
                         return Err(Error::AccessDenied);
                     }
                 }
@@ -2292,9 +2295,6 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     }
                 )?;
                 let boot = if a[5] != 0 {
-                    if t.get(a[5] as u32)?.rights & rights::TRANSFER == 0 {
-                        return Err(Error::AccessDenied);
-                    }
                     Some(t.reserve_transfer(a[5] as u32)?)
                 } else {
                     None
@@ -2354,22 +2354,38 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(feature = "apple-restart-qualification"))]
             {
-                crate::log_ring::finish();
-                // Prepare only: the disks finish, and the caller asks a platform service to restart or power off.
                 if a[2] == 1 {
-                    println!("system: {} finished the disks before a platform power action", p.name);
-                    crate::supervisor::unmount();
+                    if a[4] > 1 {
+                        return Err(Error::InvalidArgs);
+                    }
+                    let result = crate::supervisor::unmount(a[4] != 0, a[3]);
                     crate::log_ring::finish();
-                    return Ok(0);
+                    return match result {
+                        Ok(()) => Ok(0),
+                        Err(error) => {
+                            if a[5] != 0 {
+                                copy_out(&p, a[5], &error.filesystem_status().to_le_bytes())?;
+                            }
+                            Err(error.status())
+                        }
+                    };
                 }
+                // Terminal callers can skip the adapter after a prepare attempt
+                // or when the session's emergency deadline has expired.
+                if a[3] > 1 || a[4] != 0 || a[5] != 0 {
+                    return Err(Error::InvalidArgs);
+                }
+                let drain = if a[3] == 0 { crate::supervisor::unmount(false, 0) } else { Ok(()) };
+                if let Err(error) = drain {
+                    println!("system: {} storage drain incomplete ({error:?}); forcing exit", p.name);
+                }
+                crate::log_ring::finish();
                 if a[2] == 2 {
                     println!("system: power off requested by {}", p.name);
-                    crate::supervisor::unmount();
                     crate::power::soft_off();
                 }
                 println!("system: exit requested by {} with code {}", p.name, a[1]);
-                crate::supervisor::unmount();
-                crate::power::off(a[1] == 0)
+                crate::power::off(a[1] == 0 && drain.is_ok())
             }
         }
         _ => Err(Error::BadSyscall),

@@ -568,6 +568,18 @@ pub fn system_prepare_exit(system: Handle) -> Result<()> {
     syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 1, 0, 0, 0]).map(|_| ())
 }
 
+/// Wait for the legacy Unix filesystem drain, with the expected participant and deadline supplied by init.
+pub fn system_prepare_exit_until(
+    system: Handle,
+    expect_unix: bool,
+    deadline: u64,
+) -> core::result::Result<(), dross_abi::personality::UnmountError> {
+    let mut filesystem_status = 0i64;
+    syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 1, deadline, expect_unix.into(), &mut filesystem_status as *mut i64 as u64])
+        .map(|_| ())
+        .map_err(|error| dross_abi::personality::UnmountError::from_status(error, filesystem_status))
+}
+
 /// Restarts the machine; `reason` (`dross_abi::restart`) says what the firmware does next. Returns only if the
 /// kernel refused, as for a reason this machine can't carry.
 pub fn system_reset(system: Handle, reason: u64) -> Result<()> {
@@ -579,6 +591,12 @@ pub fn system_exit(system: Handle, code: u64) -> ! {
     exit(code as i64)
 }
 
+/// End the run immediately after a drain attempt, or at the emergency deadline.
+pub fn system_exit_now(system: Handle, code: u64) -> ! {
+    let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, code, 0, 1, 0, 0]);
+    exit(code as i64)
+}
+
 /// Powers the machine off, once the disks are finished: ACPI S5 on a PC; where the platform has no power-off of its
 /// own (or under the restart qualification build), the same end as `system_exit` with code 0.
 pub fn system_power_off(system: Handle) -> ! {
@@ -586,6 +604,10 @@ pub fn system_power_off(system: Handle) -> ! {
     system_exit(system, 0)
 }
 
+pub fn system_power_off_now(system: Handle) -> ! {
+    let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 2, 1, 0, 0]);
+    system_exit_now(system, 0)
+}
 /// Deadline `ms` milliseconds from now.
 pub fn after_ms(ms: u64) -> u64 {
     clock().saturating_add(ms.saturating_mul(1_000_000))
@@ -649,7 +671,23 @@ pub fn spawn_linux_served(endpoint: Handle, image: Handle, argv: &[&str], envp: 
 
 /// Construct an address space; executable loading belongs to its supervisor.
 pub fn process_create(account: Option<Handle>, endpoint: Option<Handle>, name: &str, bootstrap: Option<Handle>) -> Result<Handle> {
-    syscall(n::PROCESS_CREATE, [account.map_or(0,|h|h.0 as u64), endpoint.map_or(0,|h|h.0 as u64), name.as_ptr() as u64, name.len() as u64, bootstrap.map_or(0,|h|h.0 as u64), 0]).map(|h|Handle(h as u32))
+    process_create_with_mode(account, endpoint, name, bootstrap, 0)
+}
+
+/// Construct an explicitly Linux-enrolled address space for a Linux supervisor.
+pub fn process_create_linux(account: Handle, endpoint: Handle, name: &str) -> Result<Handle> {
+    process_create_with_mode(Some(account), Some(endpoint), name, None, dross_abi::task::SUPERVISOR_LINUX)
+}
+
+fn process_create_with_mode(account: Option<Handle>, endpoint: Option<Handle>, name: &str, bootstrap: Option<Handle>, mode: u64) -> Result<Handle> {
+    syscall(n::PROCESS_CREATE, [
+        account.map_or(0, |h| h.0 as u64),
+        endpoint.map_or(0, |h| h.0 as u64),
+        name.as_ptr() as u64,
+        name.len() as u64,
+        bootstrap.map_or(0, |h| h.0 as u64),
+        mode,
+    ]).map(|h| Handle(h as u32))
 }
 pub fn process_map(process: Handle, memory: Handle, mapping: dross_abi::task::Map) -> Result<u64> {
     syscall(n::PROCESS_MAP, [process.0 as u64, memory.0 as u64, &mapping as *const _ as u64, 0, 0, 0])

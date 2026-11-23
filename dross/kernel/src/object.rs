@@ -53,6 +53,22 @@ impl Entry {
         Self { object, rights, life }
     }
 
+    /// Check before moving an entry under the source table lock. A failed
+    /// transfer keeps the entry, and moving an unclaimed grant is not a close.
+    pub fn check_transfer(&self) -> Result<(), Error> {
+        if self.rights & rights::TRANSFER == 0 {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
+    }
+
+    /// Bind a grant to this exact process and slot; a claimed owner cannot move
+    /// or be duplicated. The caller records the binding under the table lock.
+    #[cfg(target_arch = "aarch64")]
+    pub fn bind_owner(&mut self) {
+        self.rights &= !(rights::TRANSFER | rights::DUPLICATE);
+    }
+
     pub fn new(object: Object) -> Entry {
         let r = match &object {
             #[cfg(target_arch="aarch64")]
@@ -182,7 +198,8 @@ impl HandleTable {
     /// Keep a moved handle's number unavailable while a fallible spawn runs.
     pub fn reserve_transfer(&mut self, h: u32) -> Result<(Entry, u64), Error> {
         let slot = self.slots.get_mut(h as usize).ok_or(Error::BadHandle)?;
-        if !matches!(slot, Slot::Occupied(_)) { return Err(Error::BadHandle); }
+        let Slot::Occupied(entry) = slot else { return Err(Error::BadHandle); };
+        entry.check_transfer()?;
         self.next_transfer = self.next_transfer.checked_add(1).ok_or(Error::NoResources)?;
         let token = self.next_transfer;
         match core::mem::replace(slot, Slot::Reserved(token)) { Slot::Occupied(e) => Ok((e, token)), _ => unreachable!() }

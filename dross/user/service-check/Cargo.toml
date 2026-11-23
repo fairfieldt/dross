@@ -38,6 +38,11 @@ path = "src/bin/files-check.rs"
 test = false
 bench = false
 [[bin]]
+name = "native-provider-check"
+path = "src/bin/native-provider-check.rs"
+test = false
+bench = false
+[[bin]]
 name = "seat-relay"
 path = "src/bin/seat-relay.rs"
 test = false
@@ -62,4 +67,9 @@ audiod = {path="../audiod", features=["client"]}
 [[bin]]
 name = "irq-check"
 path = "src/bin/irq-check.rs"
+test = false
+
+[[bin]]
+name = "pci-restart-fixture"
+path = "src/bin/pci-restart-fixture.rs"
 test = false

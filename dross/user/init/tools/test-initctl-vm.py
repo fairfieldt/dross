@@ -77,18 +77,18 @@ CASES = {
     # powerd asks the model SMC, which acknowledges and does nothing: the kernel resets 2 s later.
     'acknowledged': ('say resetting\ninitctl reset; say reset exit=$?', [
         'initctl: reset requested by pid', 'initctl: forced restart; not waiting for the session\'s end',
-        'initctl: disks finished', 'initctl-fixture: model SMC acknowledged a restart',
+        'power: disks finished', 'initctl-fixture: model SMC acknowledged a restart',
         'powerd: forced Restart status=CommandAcknowledged', 'initctl: powerd Restart: Ok(CommandAcknowledged)',
         'initctl: still running 2 s after powerd accepted the restart', 'initctl: kernel restart',
         'aarch64: shutdown (success)']),
     # powerd stopped first (init keeps its channel open): no answer within 1.9 s, then the kernel.
     'no-powerd': ('initctl stop powerd; say stop powerd exit=$?\nsay resetting\ninitctl reset; say reset exit=$?', [
         'service powerd: stopping for initctl', 'initctl: Stop powerd: done', 'initctl: reset requested by pid',
-        'initctl: disks finished', 'initctl: powerd Restart: Err(TimedOut)', 'initctl: kernel restart',
+        'power: disks finished', 'initctl: powerd Restart: Err(TimedOut)', 'initctl: kernel restart',
         'aarch64: shutdown (success)']),
     # Power off: powerd's forced power-off, then the kernel's exit (QEMU powers off).
     'power-off': ('say resetting\ninitctl reset --power-off; say reset exit=$?', [
-        'initctl: power-off requested by pid', 'initctl: forced power-off', 'initctl: disks finished',
+        'initctl: power-off requested by pid', 'initctl: forced power-off', 'power: disks finished',
         'initctl-fixture: model SMC acknowledged a power-off', 'powerd: forced PowerOff status=CommandAcknowledged',
         'initctl: powerd PowerOff: Ok(CommandAcknowledged)', 'initctl: still running 2 s after powerd accepted the power-off',
         'initctl: kernel power-off', 'system: exit requested by init with code 0', 'aarch64: shutdown (success)']),

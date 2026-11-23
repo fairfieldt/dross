@@ -67,12 +67,11 @@ fn probe(usb: &mut UsbHost, system: Handle) -> Result<(),()> {
     if let Ok(mut child) = launched {
         let channel = child.block();
         let mut serving = usb.storage_bind(channel).is_ok();
-        let mut shared = false;
         if !serving { success = false; child.abort_io(); }
         let end = sys::after_ms(90_000);
         while success {
             usb.poll();
-            if let Err(e) = usb.storage_serve(channel,&mut shared,Some((START,BLOCKS))) {
+            if let Err(e) = usb.storage_serve(channel, Some((START, BLOCKS))) {
                 println!("rv-usb-fs: block service {e:?}"); success=false; break;
             }
             match child.poll() {
@@ -89,7 +88,7 @@ fn probe(usb: &mut UsbHost, system: Handle) -> Result<(),()> {
         loop {
             usb.poll();
             if serving {
-                match usb.storage_serve(channel,&mut shared,Some((START,BLOCKS))) {
+                match usb.storage_serve(channel, Some((START, BLOCKS))) {
                     Ok(()) => {},
                     Err(Error::PeerClosed) => serving=false,
                     Err(e) => { println!("rv-usb-fs: stopping block service {e:?}"); child.abort_io(); serving=false; success=false; },

@@ -244,6 +244,8 @@ impl Pool {
         let reply = envelope.handles.remove(0);
         // An image's file length, sent after the status.
         let mut length = None;
+        let extended_unmount = envelope.request.number == wire::UNMOUNT && envelope.request.args[1] != 0;
+        let mut filesystem_status = 0i64;
         let result = (|| -> Result<Option<Handle>, Error> {
             let request = envelope.request;
             if legacy {
@@ -286,7 +288,15 @@ impl Pool {
                     Ok(None)
                 }
                 wire::UNMOUNT => {
-                    linux::unix::vfs::unmount_all();
+                    if !envelope.handles.is_empty() || request.args[2..].iter().any(|&arg| arg != 0) {
+                        return Err(Error::InvalidArgs);
+                    }
+                    let limit = sys::clock().saturating_add(wire::UNMOUNT_NS);
+                    let deadline = if extended_unmount { request.args[1].min(limit) } else { limit };
+                    if let Err(error) = linux::unix::vfs::unmount_all(deadline) {
+                        filesystem_status = error.filesystem_status();
+                        return Err(error.status());
+                    }
                     Ok(None)
                 }
                 wire::NET_REGISTER | wire::MOUNT => {
@@ -354,6 +364,14 @@ impl Pool {
                 _ => Err(Error::InvalidArgs),
             }
         })();
+        if extended_unmount {
+            let status = result.as_ref().err().map_or(0, |&error| error as i64);
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&status.to_le_bytes());
+            bytes[8..].copy_from_slice(&filesystem_status.to_le_bytes());
+            sys::channel_write(reply.handle(), &bytes, &[])?;
+            return result.map(|_| ());
+        }
         match result {
             Ok(Some(handle)) => {
                 let owned = Owned::new(handle);
