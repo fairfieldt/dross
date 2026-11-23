@@ -173,7 +173,7 @@ fn main(boot: Handle) -> i32 {
         unix_power::start(power_listener, system);
         b.handles.push(("personality".into(), client));
         if let Some((ours, _)) = initctl {
-            control::start(ours, sys::dup(system, rights::ALL).expect("initctl system"));
+            control::start(ours, system);
         }
     }
     // Named channel ends wire independently started services and clients.

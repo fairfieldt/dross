@@ -81,6 +81,8 @@ fn restart(b: &Bootstrap) -> i32 {
 fn attachment(b: &Bootstrap) -> i32 {
     let input = b.handle("input").expect("disk file attachment");
     let size = sys::mem_size(input).expect("disk file memory");
+    assert_eq!(sys::vm_map(input, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE),
+        Err(dross_rt::Error::AccessDenied), "disk file attachment is read-only");
     let at = sys::vm_map(input, 0, size, 0, dross_abi::vm::READ).expect("disk file mapping");
     let marker = b"native file attachment\n\0";
     assert!(size >= marker.len() as u64);

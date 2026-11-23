@@ -1,6 +1,6 @@
 //! Init's disk paths are relative to directories delegated by the boot graph.
 use alloc::{string::String, vec::Vec};
-use dross_abi::vm;
+use dross_abi::{rights, vm};
 use dross_rt::{
     Handle,
     deadline::Deadline,
@@ -57,7 +57,7 @@ pub fn add(view: Handle, service: &str, prefixes: &[&str]) -> bool {
 
 /// One launch attempt uses the same directory connection for executable and build record.
 pub enum Source<'a> {
-    Native(Directory, &'a str),
+    Native(Directory, &'a str, Deadline),
     Legacy(Option<Handle>, &'a str),
 }
 
@@ -83,24 +83,26 @@ impl<'a> Source<'a> {
         };
         // A missing provider is normal during boot and its own restart. Make one
         // bounded connect attempt. Do not turn absence into a Unix lookup.
+        // Allow the broker to report failure within its 30 s handoff deadline.
+        let deadline = Deadline::at_monotonic_ns(sys::after_ms(35_000));
         let connection = route
             .view
             .connect(
                 &route.service,
                 PROTOCOL_FILES,
                 directory::ENDPOINT_RIGHTS,
-                Deadline::at_monotonic_ns(sys::after_ms(2_000)),
+                deadline,
             )
             .ok()?;
         Directory::new(connection.endpoint)
             .ok()
-            .map(|dir| Self::Native(dir, &path[length + 1..]))
+            .map(|dir| Self::Native(dir, &path[length + 1..], deadline))
     }
 
     pub fn image(&mut self) -> Option<Image> {
         match self {
-            Self::Native(dir, path) => {
-                let deadline = Deadline::at_monotonic_ns(sys::after_ms(35_000));
+            Self::Native(dir, path, deadline) => {
+                let deadline = *deadline;
                 let mut file = dir.open(path, open_flags::READ, deadline).ok()?;
                 let info = file.info(deadline).ok()?;
                 let len = usize::try_from(info.size).ok()?;
@@ -116,8 +118,13 @@ impl<'a> Source<'a> {
                     return None;
                 }
                 map.unmap().ok()?;
+                let reader = memory
+                    .try_duplicate(
+                        rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
+                    )
+                    .ok()?;
                 Some(Image {
-                    memory,
+                    memory: reader,
                     length: Some(info.size),
                 })
             }
@@ -131,7 +138,7 @@ impl<'a> Source<'a> {
             Some((String::from(sha), time.parse().ok()?))
         }
         match self {
-            Self::Native(dir, path) => {
+            Self::Native(dir, path, _) => {
                 let deadline = Deadline::at_monotonic_ns(sys::after_ms(2_000));
                 let mut file = dir
                     .open(&alloc::format!("{path}.source"), open_flags::READ, deadline)

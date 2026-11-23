@@ -54,15 +54,18 @@ pub fn set_power(channel: Handle) {
     POWER.store(channel.0, Ordering::Relaxed);
 }
 
-/// Serves unixd's connections for as long as there is a machine, on a thread of its own.
+/// Serves an operator's connections while its endpoint is open.
 pub fn start(listen: Handle, system: Handle) {
     match dross_rt::thread::spawn(u64::MAX, move || serve(listen, system)) {
         Ok(thread) => { let _ = sys::close(thread); }
-        Err(error) => println!("initctl: no control thread: {error:?}"),
+        Err(error) => {
+            let _ = sys::close(listen);
+            println!("initctl: no control thread: {error:?}");
+        }
     }
 }
 
-fn serve(listen: Handle, system: Handle) -> ! {
+fn serve(listen: Handle, system: Handle) {
     loop {
         let mut bytes = [0u8; 16];
         let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
@@ -73,8 +76,8 @@ fn serve(listen: Handle, system: Handle) -> ! {
             }
             Ok((_, n)) => for &handle in &handles[..n] { let _ = sys::close(handle); },
             Err(dross_rt::Error::PeerClosed) => {
-                println!("initctl: unixd closed the control channel");
-                loop { let _ = sys::notify_wait(sys::notify_create().expect("initctl park"), dross_rt::FOREVER); }
+                let _ = sys::close(listen);
+                return;
             }
             Err(_) => {}
         }
