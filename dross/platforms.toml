@@ -55,6 +55,63 @@ files = { "id1/pak0.pak" = "35a9c55e5e5a284a159ad2a62e0e8def23d829561fe2f54eb402
 "test-stranger" = "86daa19522417a12000c689a8cd73e844ad548931166a9ff05e0a87b07ae8588"
 "test-stranger.pub" = "e360b2a3ae49f44e5ac9031f432f9079459cf4cb4f2a78476ff581d133f5b4e7"
 
+# The Mac Pro's Tahiti firmware (deck/build-desktop.py mac_firmware), Debian's firmware-amd-graphics as voyage had it
+# in /usr/lib/firmware; radeon/TAHITI_mc.bin is Debian's link to PITCAIRN_mc.bin, pinned by its contents.
+[inputs.indite-firmware.files]
+"amdgpu/tahiti_ce.bin" = "04027c3a7c875aaf581ca438ae5ff93ec90002e0e057dc107e7b47048331ee3c"
+"amdgpu/tahiti_mc.bin" = "d33b357cce7af8eabea0fa22197131e7a337fd4201a8cff96ad288cd882af533"
+"amdgpu/tahiti_me.bin" = "87617358bb876187786c422c3456fef1d072e6532382ecace0847259045131cb"
+"amdgpu/tahiti_pfp.bin" = "aabdb871219fe135cb125c4e38adababdd27a02519324f5534abc00f46b24b5b"
+"amdgpu/tahiti_rlc.bin" = "46da3468097bb48a24ba47d0cc883695752d8e4f1d333c8a8bdb6e339894bac3"
+"amdgpu/tahiti_smc.bin" = "6fa1ebd7df9eabfe5764e3f4f1791bfb87a0c9ba970698680bf276b71e5cfa51"
+"radeon/TAHITI_ce.bin" = "ff33893f2264ba1bfc070695f9460a533a76f05c34384010718d83f6f564b1d6"
+"radeon/TAHITI_mc.bin" = "cda77c1cbc61ff40dda4675d131aca53b46954b04073e1be57364fe346629539"
+"radeon/TAHITI_mc2.bin" = "1922565d824fccb4624ca9f351cdd88ba1e0337b5c00f68340383d13568ae27f"
+"radeon/TAHITI_me.bin" = "935832c3f400058cef156a0e00746849d34c054000e66aa5dd672310a9f1c47e"
+"radeon/TAHITI_pfp.bin" = "5aff5ef8efda66332358ddb45c6b3b0d87fe9f06afc48f0ecbc24d00363b4ff5"
+"radeon/TAHITI_rlc.bin" = "1816d3a799a873b598bbdf774b0eeee7e29610384efbf7cacdc0fae724ad6acd"
+"radeon/TAHITI_smc.bin" = "d2b41651d0939b3f119cece25649891a549a755b10d5ecda2a015c812960e539"
+
+# The Steam Deck's Van Gogh firmware (deck/build-desktop.py FW_NAMES) with the manifests of where it was captured.
+[inputs.deck-firmware.files]
+"vangogh_asd.bin" = "3dc9ddf8d19366aa65f33dcdfbff1bf7b84b8e5582f214fae0d8544a847b9136"
+"vangogh_ce.bin" = "fed58435d45f401fac6047fc08c7a80711009fc91de9ae75b262455dd7c691bd"
+"vangogh_dmcub.bin" = "a9fd60b41b5924f8826a7d604c667716ef38c9af156ef42ad2651807b4fb2654"
+"vangogh_me.bin" = "923e05a4d86dbeafa9129072301bd230d6c03769ec1ce55e25b11d4bc42ce19e"
+"vangogh_mec.bin" = "cadf8d6182ae14fc0fc8605673a4e707973fa938713e131e739ed1af97515d44"
+"vangogh_mec2.bin" = "cadf8d6182ae14fc0fc8605673a4e707973fa938713e131e739ed1af97515d44"
+"vangogh_pfp.bin" = "0e82f77cf4c39746195d1484b3ba51122277f4223c56872397271b76ed4ca9f3"
+"vangogh_rlc.bin" = "a3512355132203d8aca122e246b3fa8dcf5aa13c064011e8ffedf5674656b58b"
+"vangogh_sdma.bin" = "7e81b24cb357e3373bf0d7b94bff53c8b0225fd87d07d6940d98241d9ec572fd"
+"vangogh_toc.bin" = "2ca90c91f7e1756d5c1bd5443007768c692fbe14a228eb5a87e47953c62f5d75"
+"graphics-manifest.json" = "e0a560af719842de13c2790d6851d0f5af399d78574d4a1b3cce15ba9d5a6c2f"
+"psp-manifest.json" = "749abd61c242b542b5b5b6017af1559ce48ccbd725fa23d4a173b54ad0257be7"
+
+# The x86 desktops' SSH identity. The image serves `hostkey` (private: the store keeps it 0600, and only the builder,
+# which must put it in the image, ever gets it) and authorizes `authorized_keys`: the controller's client key
+# (~/.config/dross/deck-ssh/client.pub, which stability/mac_run.py, mac_installed.py and deck_run.py log in with) and
+# the machine's own root key (~/.config/dross/MACHINE/root.pub). Private client keys never leave the controller.
+[inputs.indite-keys.files]
+"hostkey" = "993f5a0b5fa2b9897d3a5e09db6a988115a443bc38bbc976e4f401651673912e"
+"authorized_keys" = "491f3285d46546ed47dabf1e36de047bf93fd5e4b58ec534685041d737e753b6"
+
+[inputs.deck-keys.files]
+"hostkey" = "993f5a0b5fa2b9897d3a5e09db6a988115a443bc38bbc976e4f401651673912e"
+"authorized_keys" = "7e16e74cb57bebf474983f5bae6d3c970867aa4b3f6a7ec07841c24d86c9fa48"
+
+# pi and Webb3 for x86 (linux/pi/prepare.py), which builds from the webb3 repository rather than this tree: the
+# immutable runtime the desktops' data trees carry, by the hash its manifest records.
+[inputs.pi-runtime-x86.files]
+"runtime.tar" = "0bf63b0984108e266311ef532903589a74dd4520e30abdb2e6ac21428578ac6e"
+
+# The Deck's boot target (stability/boot_return_policy.py freeze, from SteamOS's EFI variables on 2026-11-09): the
+# boot.return module the image carries, which arms its return to SteamOS (entry 0000) once started from entry D032, and
+# boot-target.json, what stability/deck_boot_target.py selects and checks it by. The controller takes boot-target.json
+# from its own input store (`controller_inputs`).
+[inputs.deck-boot-target.files]
+"boot.return" = "9fe464d7e48be41ee6777438e2812c7d2111ab530b3ac7db4f4078106c06dad8"
+"boot-target.json" = "679246e4add7dc05b114a174923d97689cd9a6fabf6589d435e7c5957583d3a0"
+
 # One table per target. builder: the [builders] table that builds it (default voyage); image: `cargo xtask image`
 # platform; browser: the browser's architecture; quake: pass --quake-data; ssh_key: the build's client key the image authorizes, kept beside the image; args: the rest of the
 # image command; env: the build's environment; install and run: how the image reaches the machine and starts.
@@ -84,3 +141,34 @@ args = ["--firmware", "{inputs.hallow-firmware}/tpmtfw-j413.bin", "--wifi-firmwa
 env = { DROSS_LINUX_ARCH = "aarch64", DROSS_TEST_KEYS = "{inputs.hallow-keys}" }
 install = "hallow-drossboot"   # aarch64/apple/platform_session.py install: boot.bin onto DROSSBOOT, then boots it
 run = "hallow-ram"             # aarch64/apple/platform_session.py: gpuq lease, RAM boot through the gate, READY, held until stop
+
+# The Mac Pro 6,1 (indite): the desktop on both D700s, installed beside Debian. `install` puts DROSS.EFI under
+# /var/lib/dross/indite/releases/ with a GRUB loader (stability/indite_install.py); `run` selects it for one boot and
+# holds it until `stop`, which returns the machine to Debian (stability/mac_installed.py through run_prepared.py).
+# Its address comes from DHCP. --trashcan-in-place starts the model server already on its USB data disk.
+[targets.indite]
+description = "Mac Pro 6,1 (indite): the desktop on both D700s, installed beside Debian and booted once per run from GRUB"
+image = "indite"
+browser = "x86_64"
+args = ["--firmware", "{inputs.indite-firmware}", "--host-key", "{inputs.indite-keys}/hostkey",
+        "--authorized-key", "{inputs.indite-keys}/authorized_keys", "--data", "--six", "--trashcan-in-place",
+        "--quake-data", "{inputs.quake}", "--pi-runtime", "{inputs.pi-runtime-x86}/runtime.tar",
+        "--pi-runtime-sha256", "0bf63b0984108e266311ef532903589a74dd4520e30abdb2e6ac21428578ac6e"]
+install = "indite-grub"   # stability/indite_install.py: DROSS.EFI and its loader, inside the controller's lease
+run = "indite-installed"  # run_prepared.py's indite-installed profile: lease, one boot of the installed image, READY, held until stop
+
+# The Steam Deck LCD (deck): the desktop from its microSD card, with its data on the card's second partition. `install`
+# replaces the card's EFI image from SteamOS (stability/deck_install.py); `run` selects it for one boot through the
+# armed boot.return and holds it until `stop`, which returns to SteamOS (stability/deck_boot_target.py).
+[targets.deck]
+description = "Steam Deck LCD (deck): the desktop from its microSD card, selected once per run from SteamOS"
+image = "deck"
+browser = "x86_64"
+args = ["--firmware", "{inputs.deck-firmware}", "--host-key", "{inputs.deck-keys}/hostkey",
+        "--authorized-key", "{inputs.deck-keys}/authorized_keys", "--sd-data", "--six",
+        "--boot-return-policy", "{inputs.deck-boot-target}/boot.return",
+        "--quake-data", "{inputs.quake}", "--pi-runtime", "{inputs.pi-runtime-x86}/runtime.tar",
+        "--pi-runtime-sha256", "0bf63b0984108e266311ef532903589a74dd4520e30abdb2e6ac21428578ac6e"]
+controller_inputs = ["deck-boot-target"]
+install = "deck-sd"       # stability/deck_install.py: the card's EFI image, from SteamOS, inside the controller's lease
+run = "deck-sd"           # stability/deck_boot_target.py: lease, one boot of the card, READY, held until stop
