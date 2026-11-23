@@ -53,3 +53,6 @@ pub mod capture_stream;
 
 #[cfg(feature = "capture-wire")]
 pub mod enchilada_ngd;
+
+#[cfg(feature = "capture-wire")]
+pub mod capture_session;
