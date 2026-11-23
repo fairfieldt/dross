@@ -92,6 +92,8 @@ pub struct Observed {
 }
 
 pub struct Probe {
+    #[cfg(feature="lpass-ns")]
+    ns: Option<crate::lpass_ns::Channel>,
     edge: Edge,
     link: Link,
     query: Option<Query>,
@@ -107,6 +109,7 @@ impl Probe {
             return Err(Error::Poisoned);
         }
         Ok(Self {
+            #[cfg(feature="lpass-ns")] ns: None,
             edge,
             link: Link::new(EPOCH, now_us, deadline_us)?,
             query: None,
@@ -116,6 +119,13 @@ impl Probe {
             observed: Observed::default(),
         })
     }
+    #[cfg(feature="lpass-ns")]
+    pub fn discover_slimbus(&mut self) -> Result<()> {
+        if self.observed.rx_frames != 0 || self.ns.is_some() {return Err(Error::Busy)}
+        self.ns=Some(crate::lpass_ns::Channel::new()?);Ok(())
+    }
+    #[cfg(feature="lpass-ns")]
+    pub fn nameservice(&self)->(Option<u16>,u32,Option<(u32,u32)>){self.ns.as_ref().map(|s|(s.remote(),s.packets,s.server.map(|a|(a.node,a.port)))).unwrap_or_default()}
     pub fn edge(&self) -> &Edge {
         &self.edge
     }
@@ -281,6 +291,10 @@ impl Probe {
     }
     fn flush(&mut self, io: &mut impl Shared, now: u64) -> Result<()> {
         for _ in 0..FRAMES_PER_STEP {
+            #[cfg(feature="lpass-ns")]
+            if let Some(ns)=self.ns.as_mut() && let Some(frame)=ns.front(){
+                match self.edge.write(io,frame){Ok(())=>{ns.published();self.notified=false;self.observed.tx_frames+=1;continue},Err(Error::Busy)=>{if !self.notified {match self.edge.read_notification(io){Ok(())=>self.notified=true,Err(Error::Busy)=>{},Err(e)=>return Err(e)}}break},Err(e)=>return Err(e)}
+            }
             let Some((sequence, frame)) = self.link.front() else { break };
             match self.edge.write(io, frame) {
                 Ok(()) => {
@@ -331,7 +345,10 @@ impl Probe {
             }
             let frame = { let r = self.edge.peek(io, 0, size); self.io(r)? };
             self.observe(&frame, header, now);
-            self.link.receive(&frame, EPOCH, now)?;
+            #[cfg(feature="lpass-ns")]
+            let routed = if let Some(ns)=self.ns.as_mut(){ns.accept(&frame,header,self.link.endpoint().remote_id())?}else{false};
+            #[cfg(not(feature="lpass-ns"))] let routed=false;
+            if !routed {self.link.receive(&frame, EPOCH, now)?;}
             { let r = self.edge.consume(io, size); self.io(r)? };
             if header.command == 13 {
                 // The remote waits for space in its FIFO: tell it we read.

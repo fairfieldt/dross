@@ -41,6 +41,8 @@ static PLATFORM:Mutex<Option<Platform>>=Mutex::new(None);
 static ADMITTED:AtomicBool=AtomicBool::new(false);
 static RETAINED:Mutex<Option<Arc<RunningSession>>>=Mutex::new(None);
 pub(super) fn register(tree:&fdt::Fdt<'_>)->Result<(),Error>{
+    #[cfg(feature="enchilada-slim-census")]
+    if !tree.find_node("/chosen").is_some_and(|c|c.property("dross,enchilada-slim-census").is_some_and(|v|v.value==b"A6003-LPASS-NS1\0") && c.property("dross,native-probe-watchdog").is_some_and(|v|v.value.is_empty()) && c.property("dross,deadline-guard").is_none() && c.property("dross,usb-session-ms").is_none()){return Err(Error::AccessDenied)}
     let mapping=crate::paging::adsp::admit(tree)?;
     let irqs=qcom_adsp_irqs::admit(tree)?;
     let mut registry=PLATFORM.lock();
@@ -211,6 +213,8 @@ fn audio_error(e:qcom_audio::Error)->Error{
 /// Diagnostic lines before the final FAIL line.
 fn report(probe:&Probe,irqs:&qcom_adsp_irqs::Owned){
     let o=probe.observed();
+    #[cfg(feature="enchilada-slim-census")]
+    crate::println!("qcom-slim-census: IPCRTR channel / packet count / SLIM service {:?}",probe.nameservice());
     let glink=irqs.pending_snapshot().map(|p|p[2] as u8).unwrap_or(9);
     crate::println!("qcom-adsp-apr: rx480={:x?} frames rx/tx={}/{} cmds={:#06x} last={:x?} version={:x?} apr remote-open/ack={}/{} intents={} ignored={} foreign={} irq={} channels {}",
         probe.edge().rx(),o.rx_frames,o.tx_frames,o.commands,o.last_header,o.remote_version,o.apr_remote_open as u8,probe.open_acked() as u8,probe.free_remote_intents(),probe.ignored_intents(),probe.foreign_commands(),glink,Channels(o));
@@ -248,6 +252,8 @@ impl RunningSession{
             channel.activate(&mut window).map_err(|e|{failure.detail=Some(e);audio_error(e)})?;
             crate::println!("qcom-adsp-apr: GLINK items 478/479 {} at {:#x}/{:#x}; lifecycle left {} ms",if window.existing{"found"}else{"allocated"},window.descriptor.offset,window.tx.offset,ms(deadline.saturating_sub(crate::time::now_ns())));
             let mut probe=Probe::new(channel,crate::time::now_ns()/1000,end/1000).map_err(audio_error)?;
+            #[cfg(feature="enchilada-slim-census")]
+            probe.discover_slimbus().map_err(audio_error)?;
             let (mut polls,mut next_lookup,mut next_health,mut stage)=(0u32,0u64,0u64,Stage::RxFifo);
             loop{
                 let now=crate::time::now_ns();
@@ -288,6 +294,14 @@ impl RunningSession{
                         Err(e)=>return Err(e),
                     }
                 }
+                #[cfg(feature="enchilada-slim-census")]
+                if let Some(state)=probe.observed().state {
+                    if let Some((node,port))=probe.nameservice().2 {
+                        crate::println!("qcom-slim-census: PASS service=0x301 version=1 instance=0 node={node} port={port} APR state={state:#x}; no QMI power");return Ok((state,window,probe))
+                    }
+                    if probe.poll(&mut window,now/1000).map_err(audio_error)?.is_some(){return Err(Error::AccessDenied)}
+                    pace_for(now,APR_POLL_NS);continue
+                }
                 let step=probe.step(&mut window,now/1000);
                 let after=ms(crate::time::now_ns().saturating_sub(started));
                 let next=probe.stage();failure.stage=Some(next);
@@ -301,7 +315,8 @@ impl RunningSession{
                     Ok(Some(state))=>{
                         if let Some(r)=probe.observed().reply{crate::println!("qcom-adsp-apr: reply {} bytes: {}",r.len,Hex(r.bytes()))}
                         crate::println!("qcom-adsp-apr: PASS AVCS state={state:#x} after {after} ms; ignored intents {}, foreign commands {}",probe.ignored_intents(),probe.foreign_commands());
-                        return Ok((state,window,probe))
+                        #[cfg(not(feature="enchilada-slim-census"))]
+                        return Ok((state,window,probe));
                     }
                     Ok(None)=>{}
                     Err(e)=>{failure.cause="GLINK/APR";failure.detail=Some(e);report(&probe,irqs);return Err(audio_error(e))}

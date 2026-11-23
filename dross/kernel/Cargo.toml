@@ -39,6 +39,8 @@ audio-cutoff-fixture = []
 apple-urgent-low-qualification = []
 # OnePlus 6 finite, kernel-private GPIO64 CTL/IO snapshot; no codec access.
 enchilada-reset-snapshot = []
+# OnePlus 6 LPASS nameservice census only; no NGD/QMI power or codec operation.
+enchilada-slim-census = ["qcom-audio/lpass-ns"]
 # CPU qualification only; inherits Apple-board refusal and RAM cutoff.
 memory-retirement-fixture = ["audio-cutoff-fixture"]
 pm-probe = []

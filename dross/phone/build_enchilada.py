@@ -34,16 +34,20 @@ def main():
                    help='with --probe-watchdog: allow a USB session this long (/chosen dross,usb-session-ms); '
                         'the kernel refuses more than 600000')
     p.add_argument('--enchilada-reset-snapshot', action='store_true', help='build only: bounded read-only GPIO64 diagnostic, requires the OnePlus 6 microphone plan permission before boot')
+    p.add_argument('--enchilada-slim-census', type=Path, metavar='A6003_ADSP_INPUTS', help='fixed A6003 nameservice census only; pinned OEM ADSP files')
     a = p.parse_args()
     features = []
-    if a.enchilada_reset_snapshot:
+    census = a.enchilada_slim_census.resolve() if a.enchilada_slim_census else None
+    if census and a.enchilada_reset_snapshot:
+        p.error('select exactly one diagnostic')
+    if a.enchilada_reset_snapshot or census:
         if not a.probe_watchdog or a.normal_use or a.usb_session_ms is not None or a.module or a.config:
             p.error('reset snapshot requires only --probe-watchdog and the fixed minimal init')
         pins = ('2c01abd059d0a53d87f2438345a554c6b3cb7daf1a4d471a92274f5bea48805b',
                 '4cc75600cdf8c543c8d1eae0ced02f8a262164dba72834650cdd31ca9b941109')
         if tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (a.stock_dtb, a.mainline_dtb)) != pins:
             p.error('reset snapshot requires the pinned A6003 stock and mainline board descriptors')
-        features = ['--features', 'enchilada-reset-snapshot']
+        features = ['--features', 'enchilada-slim-census' if census else 'enchilada-reset-snapshot']
     if a.usb_session_ms is not None and (not a.probe_watchdog or not 0 < a.usb_session_ms <= 600_000):
         p.error('--usb-session-ms needs --probe-watchdog and 1..600000 ms')
     if a.normal_use and (a.probe_watchdog or a.usb_session_ms is not None):
@@ -51,7 +55,7 @@ def main():
                 'it alive')
     # Resolve/read caller inputs before changing cwd or replacing output files.
     config = a.config.read_bytes() if a.config else b'sleep 15000\nreboot\n'
-    if a.enchilada_reset_snapshot:
+    if a.enchilada_reset_snapshot or census:
         # No general module/config input in snapshot mode. The USB UART sends
         # only boot logs; no disk device, radio, shell, network or camera.
         config = (b'native phone-console-domain @resource/qcom-ufs-power=resource/qcom-ufs-power '
@@ -62,6 +66,15 @@ def main():
                   b'@resource/qcom-usb-qscratch=resource/qcom-usb-qscratch @resource/qcom-usb-phy=resource/qcom-usb-phy '
                   b'%qcom-usb-phy-seq=$qcom-usb-phy-seq @resource/system=resource/system '
                   b'%usb-serial=$qcom-serial %usb-until-ms=12000\nsleep 500\nreboot\n')
+    if census:
+        start = (b'native phone-adsp-startcheck @resource/qcom-adsp-power=resource/qcom-adsp-power '
+                  b'@resource/qcom-adsp-prepare=resource/qcom-adsp-prepare @resource/qcom-adsp-start=resource/qcom-adsp-start '
+                  b'@module/adsp-mdt=mdt @module/adsp-loads=loads\n')
+        # ADSP preparation retains its watchdog ticket. Finish USB power/SMMU
+        # startup first, without weakening exclusivity or petting the watchdog.
+        config = (b'channel censusopen\nchannel censusdone\n' + config
+                  .replace(b'check-timeout 13500\nnative-check dwc3d 0 ', b'native dwc3d @censusopen=console-ready @censusdone=done ')
+                  .replace(b'sleep 500\n', b'require censusopen 5000 7265616479\n' + start + b'wait censusdone 13000\nsleep 500\n'))
     modules = []
     names = {'init', 'init.conf', 'entropy.seed', 'boot-epoch'}
     for value in a.module:
@@ -84,6 +97,8 @@ def main():
     chosen = tree.find('/chosen')
     if (a.probe_watchdog or a.normal_use) and chosen is None:
         p.error('adapted board tree has no /chosen node')
+    if census:
+        chosen.set('dross,enchilada-slim-census', b'A6003-LPASS-NS1\0')
     if a.enchilada_reset_snapshot:
         chosen.set('dross,enchilada-reset-snapshot', b'A6003-GPIO64-v1\0')
     if a.probe_watchdog:
@@ -104,12 +119,25 @@ def main():
         'aarch64-unknown-none', '-p', 'init', env=env)
     run(sys.executable, 'rv64/module.py',
         out / 'cargo/aarch64-unknown-none/release/init', out / 'init.elf')
-    if a.enchilada_reset_snapshot:
+    if a.enchilada_reset_snapshot or census:
         for name, args in [('dwc3d', ['-p', 'dwc3d', '--features', 'native']),
                            ('phone-console-domain', ['--manifest-path', 'phone/console-domain/Cargo.toml'])]:
             run('cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', *args, env=env)
             run(sys.executable, 'rv64/module.py', out / 'cargo/aarch64-unknown-none/release' / name, out / (name + '.elf'))
             modules.append(f'{name}={out / (name + ".elf")}')
+    if census:
+        mdt = census / 'adsp.mdt'
+        if hashlib.sha256(mdt.read_bytes()).hexdigest() != 'cbb454a45ba52683b6b6e6d05276a244e561069c9d6044ea4ccc8c8c1106db0b':
+            p.error('not the A6003 OEM metadata')
+        run('cargo', 'run', '--manifest-path', '../driver/Cargo.toml', '--locked', '--release', '-p', 'qcom-audio', '--example', 'adsp_load', '--', census, out, env=env)
+        (out / 'rust-staged.bin').unlink()
+        loads = out / 'adsp-loads.bin'
+        if hashlib.sha256(loads.read_bytes()).hexdigest() != '7bdac3117d3731425c817fe983371e06934218b16e6e73da475af196caf0cb1c':
+            p.error('not the A6003 LOAD segments')
+        run('cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '--manifest-path', 'phone/adspstartcheck/Cargo.toml', env=env)
+        checker = out / 'phone-adsp-startcheck.elf'
+        run(sys.executable, 'rv64/module.py', out / 'cargo/aarch64-unknown-none/release/phone-adsp-startcheck', checker)
+        modules.extend([f'adsp-mdt={mdt}', f'adsp-loads={loads}', f'phone-adsp-startcheck={checker}'])
     env['DROSS_A64_INIT'] = str(out / 'init.elf')
     run('cargo', 'build', '--locked', '--release', '--target',
         'aarch64-unknown-none-softfloat', '-p', 'dross', *features, env=env)

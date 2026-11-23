@@ -417,6 +417,11 @@ pub fn run(boot: &Bootstrap, this: &Run) -> Result<Option<Restart>, Error> {
                 }
                 if !opened && driver.console_open() {
                     opened = true;
+                    // Optional startup dependency. Observation is stronger than power-on or
+                    // enumeration: the host asserted DTR on this actual ACM interface.
+                    if let Some(ready)=boot.handle("console-ready") {
+                        sys::channel_write(ready,b"ready",&[]).map_err(|_|Error::ChannelClosed)?;
+                    }
                     println!("usb: host opened the console t={}ms", milliseconds() - started);
                 }
                 if network.is_some() && linked != driver.link().up {

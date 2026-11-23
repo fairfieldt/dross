@@ -73,3 +73,6 @@ pub mod btfm;
 /// The SLIMbus manager's side: the one owner of the SCO TX channel.
 #[cfg(feature = "headset-capture")]
 pub mod bus;
+
+#[cfg(feature="lpass-ns")]
+mod lpass_ns;
