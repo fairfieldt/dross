@@ -42,13 +42,13 @@ class Model(BaseHTTPRequestHandler):
             if body["model"] != "test" or not body["stream"]:
                 raise ValueError("unexpected model or streaming setting")
             user = max(i for i, msg in enumerate(messages) if msg["role"] == "user")
-            follow = "reopen" in json.dumps(messages[user]["content"]).lower()
-            turn = "second" if follow else "first"
+            prompt = json.dumps(messages[user]["content"]).lower()
+            turn = "third" if "reboot" in prompt else "second" if "reopen" in prompt else "first"
             replies = [m for m in messages[user + 1:] if m["role"] == "tool"]
             if not replies:
                 if not any(t["function"]["name"] == "shell" for t in body["tools"]):
                     raise ValueError("Stint did not advertise the shell tool")
-                command = "cat proof.txt" if follow else "cat seed.txt > proof.txt && cat proof.txt"
+                command = "cat seed.txt > proof.txt && cat proof.txt" if turn == "first" else "cat proof.txt"
                 call = {"index": 0, "id": "call_" + turn, "type": "function",
                         "function": {"name": "shell", "arguments": json.dumps({"command": command})}}
                 delta, reason = {"tool_calls": [call]}, "tool_calls"
@@ -162,7 +162,8 @@ def exercise(args, root, model, port):
             return result if result["state"] == "applied" else None
 
         wait("isolated Webb3 ready", lambda: "machines" in api("/api/machines"))
-        guest = stack.enter_context(process(vm, root / "guest.log"))
+        guest_context = stack.enter_context(contextlib.ExitStack())
+        guest = guest_context.enter_context(process(vm, root / "guest.log"))
         request = wait("guest requested enrollment", lambda: next((r for r in
             api("/api/machines/requests")["requests"] if r["name"] == name and
             r["state"] == "pending" and not r["replaces"]), None))
@@ -189,7 +190,23 @@ def exercise(args, root, model, port):
                      "clientMessageId": ident()})
         wait("follow-up delivered", lambda: applied(follow))
         wait("second shell result projected", lambda: projected("second"))
-        if model.events != [(t, r) for t in ("first", "second") for r in ("tool_calls", "stop")]:
+        guest_context.close()
+        guest = None
+        wait("Oscar powered off", lambda: not any(m["id"] == machine_id and m["connected"]
+                                                   for m in api("/api/machines")["machines"]))
+        reboot = [sys.executable, HERE / "run-machine.py", "--state", root / "state",
+                  "--no-build", "--log", root / "reboot.log"]
+        guest = guest_context.enter_context(process(reboot, root / "guest.log"))
+        if wait("enrolled Oscar returned after reboot", connected)["id"] != machine_id:
+            raise RuntimeError("guest reboot changed the enrolled identity")
+        if not projected("first") or not projected("second"):
+            raise RuntimeError("history missing after reboot")
+        resume = api(path + "/commands", {"kind": "send", "payload": {"delivery": "auto",
+                     "content": [{"type": "text", "text": "Read the file again after reboot."}]},
+                     "clientMessageId": ident()})
+        wait("stored Stint session resumed", lambda: applied(resume))
+        wait("rebooted guest read persisted file", lambda: projected("third"))
+        if model.events != [(t, r) for t in ("first", "second", "third") for r in ("tool_calls", "stop")]:
             raise RuntimeError("unexpected model request sequence")
 
 
@@ -215,12 +232,12 @@ def main():
             except Exception:
                 # The temporary state contains a device database and private keys. Only
                 # retain the diagnostic lines, with enrollment URLs and tokens removed.
-                for log in (Path(tmp) / "guest.log", Path(tmp) / "console.log", Path(tmp) / "server.log"):
+                for log in (Path(tmp) / "guest.log", Path(tmp) / "console.log", Path(tmp) / "reboot.log", Path(tmp) / "server.log"):
                     if log.exists():
                         lines = log.read_text(errors="replace").splitlines()
                         print(f"Last lines of {log.name}", file=sys.stderr)
                         for line in lines[-25:]:
-                            if re.search(r"(?i)authorization|bearer|session=|cookie|token|approve|enroll|requests/|/add/", line):
+                            if re.search(r"(?i)authorization|bearer|session=|cookie|token|approve|enroll|code=|requests/|/add/", line):
                                 continue
                             print(re.sub(r"\b[0-9a-fA-F]{64}\b", "[redacted]", line), file=sys.stderr)
                 raise
