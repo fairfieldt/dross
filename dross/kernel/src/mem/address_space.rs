@@ -1051,6 +1051,10 @@ impl AddressSpace {
             addr
         };
         let end = Self::check_range(addr, len)?;
+        // The finite A6003 indicator-check bundle has no display client. Deny
+        // even a later display mapping instead of racing a compositor repaint.
+        #[cfg(feature="enchilada-indicator-check")]
+        if mem.as_ref().is_some_and(|m|m.is_display()){return Err(Error::AccessDenied)}
         let _display = mem
             .as_ref()
             .filter(|m| m.is_display())

@@ -126,7 +126,23 @@ impl Console {
         (self.width / self.char_w).clamp(1, MAX_COLS)
     }
 
+    #[cfg(feature="enchilada-indicator-check")]
+    pub fn mic_banner(&self, show:bool, verify:bool)->bool{
+        if self.width!=1080 || self.height!=2280 || self.stride!=1080 || self.format!=PixelFormat::Bgr || claimed(){return false}
+        const TEXT:&[u8]=b"MICROPHONE GUARD TEST";
+        let start=(1080-TEXT.len()*self.char_w)/2;
+        for y in 64..128 {for x in 0..1080 {
+            let glyph=if x>=start && y>=80 && y<80+self.char_h {
+                TEXT.get((x-start)/self.char_w).and_then(|&b|get_raster(b as char,FontWeight::Regular,self.size)).map_or(0,|r|r.rows().nth(y-80).and_then(|row|row.get((x-start)%self.char_w)).copied().unwrap_or(0))
+            }else{0};
+            let color=if !show{0}else if glyph>64{0xffffff}else{0xa03000};
+            let addr=unsafe{self.base.add(y*self.stride+x)};
+            if !verify{unsafe{addr.write_volatile(color)}}else if unsafe{addr.read_volatile()}!=color{return false}
+        }}core::sync::atomic::fence(Ordering::SeqCst);true
+    }
     fn pixel(&self, x: usize, y: usize, level: u8) {
+        #[cfg(feature="enchilada-indicator-check")]
+        if (64..128).contains(&y)&&crate::log::banner_on(){return}
         let l = level as u32;
         // A light grey on black.
         let (r, g, b) = (l * 0xd0 / 255, l * 0xd0 / 255, l * 0xd0 / 255);

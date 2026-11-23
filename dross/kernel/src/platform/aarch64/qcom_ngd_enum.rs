@@ -125,7 +125,18 @@ pub(super) fn census(
     // rail, clamps reset before any power operation, and restores the low
     // latch on every return path, even if this transport loses its owner.
     #[cfg(feature = "enchilada-codec-census")]
-    let clamp = CodecReset::release(&port)?;
+    let clamp = {
+        #[cfg(feature = "enchilada-indicator-check")]
+        {
+            if !crate::log::mic_banner(true) {
+                return Err(Error::NotSupported);
+            }
+            crate::println!(
+                "qcom-cutoff: exclusive A6003 banner written/verified before reset release"
+            );
+        }
+        CodecReset::release(&port)?
+    };
     let pgd = port.peer(1, [0, 1, 0x50, 2, 0x17, 2])?;
     let ifd = port.peer(2, [0, 0, 0x50, 2, 0x17, 2])?;
     crate::println!("qcom-ngd: address-query PGD={pgd:?} IFD={ifd:?}");
@@ -139,8 +150,22 @@ pub(super) fn census(
         ifd.ok_or(Error::NotFound)?,
     );
     #[cfg(feature = "enchilada-codec-census")]
-    {#[cfg(feature="enchilada-codec-cutoffcheck")] if off.is_ok(){crate::board::qcom_codec_deadline::test(clamp.0)?;}
-    clamp.assert_low()?;}
+    {
+        #[cfg(feature = "enchilada-codec-cutoffcheck")]
+        if off.is_ok() {
+            crate::board::qcom_codec_deadline::test(clamp.0)?;
+        }
+        clamp.assert_low()?;
+        #[cfg(feature = "enchilada-indicator-check")]
+        {
+            if !crate::log::mic_banner(false) {
+                return Err(Error::Busy);
+            }
+            crate::println!(
+                "qcom-cutoff: banner remained intact until reset readback and was then removed"
+            );
+        }
+    }
     #[cfg(feature = "enchilada-codec-offcheck")]
     off?;
     port.write(0, 0)?;
