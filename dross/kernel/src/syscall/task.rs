@@ -267,6 +267,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                         Kind::Gsi => 24,
                         Kind::SecureFirmware => 25,
                         Kind::QcomIpc => 26,
+                        Kind::BtUart => 29,
                     },
                 ),
                 _ => (0, 0, 0),

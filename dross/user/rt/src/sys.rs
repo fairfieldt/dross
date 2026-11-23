@@ -537,6 +537,9 @@ pub fn adsp_speaker_tone(running:Handle)->Result<u64>{
 pub fn uart_attach(lease: Handle) -> Result<u64> {
     syscall(n::UART_ATTACH, [lease.0 as u64, 0, 0, 0, 0, 0])
 }
+pub fn bt_uart_control(resource: Handle, lease: Handle, operation: u64) -> Result<u64> {
+    syscall(n::BT_UART_CONTROL, [resource.0 as u64, lease.0 as u64, operation, 0, 0, 0])
+}
 /// One fixed line state (0-3); returns the divider.
 pub fn uart_line(lease: Handle, state: u64) -> Result<u64> {
     syscall(n::UART_LINE, [lease.0 as u64, state, 0, 0, 0, 0])

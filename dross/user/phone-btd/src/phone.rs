@@ -1,8 +1,9 @@
-//! The phone's side of both Bluetooth programs, btcheck and btd: the kernel-owned UART of engine 6
-//! as qca-bt's [`Port`] (UART_LINE, UART_SEND, UART_RECV, with notes for a failure report), the
-//! firmware modules and the kernel's entropy. Each program uses part of it.
+//! Shared phone transport and diagnostics for btd and btcheck.
 #![allow(dead_code)]
+#[path = "uart.rs"]
+mod uart;
 use alloc::{format, string::String};
+use qcom_geni::uart::LineState;
 use dross_rt::{Error, Handle, abi::vm, bootstrap::Bootstrap, println, sys};
 use qca_bt::{
     port::{Line, Port},
@@ -10,9 +11,9 @@ use qca_bt::{
 };
 
 /// UART_ATTACH result bits, as kernel qcom_bt_uart.rs defines them.
-pub const HANDOFF_OK: u64 = 1 << 9;
-pub const PASS: u64 = 1 << 10;
-pub const ATTACHED_PORT: u64 = 1 << 11;
+const HANDOFF_OK: u64 = 1 << 9;
+const PASS: u64 = 1 << 10;
+const ATTACHED_PORT: u64 = 1 << 11;
 /// Bytes kept for a failure report.
 const CAPTURE: usize = 128;
 /// UART_SEND state word: bit 32 transmitter idle, 33 TX FIFO empty, 34 RX
@@ -91,11 +92,16 @@ impl Capture {
     }
 }
 
-/// The kernel-owned UART as qca-bt sees it. Records when the power-on byte
+enum Transport {
+    User(uart::Engine),
+    Legacy(Handle),
+}
+
+/// The phone UART as qca-bt sees it. Records when the power-on byte
 /// left, the bytes received, the baud switch's times and counters, and the
 /// last refused call.
 pub struct Uart {
-    pub lease: Handle,
+    transport: Transport,
     line: Option<Line>,
     pub pulse_ms: Option<u64>,
     rx_bytes: u64,
@@ -111,15 +117,30 @@ pub struct Uart {
     /// The first send after the change (the patch) and the counters then.
     patch_ns: Option<u64>,
     pub patch_counters: Option<u64>,
-    /// The last call the kernel refused and its error.
+    /// The last refused operation and its error.
     refused: Option<(&'static str, Error)>,
 }
 const LINE_CALLS: [&str; 4] =
-    ["UART_LINE 2400 no flow", "UART_LINE 115200 no flow", "UART_LINE 115200 flow", "UART_LINE 3200000 flow"];
+    ["line 2400 no flow", "line 115200 no flow", "line 115200 flow", "line 3200000 flow"];
 impl Uart {
-    pub fn new(lease: Handle) -> Self {
-        Self {
-            lease,
+    pub fn attach(lease: Handle, device: Option<Handle>) -> Result<Self, Error> {
+        let transport = match device {
+            Some(resource) => Transport::User(uart::Engine::attach(resource, lease)?),
+            None => match sys::uart_attach(lease) {
+                Ok(word) if word & ATTACHED_PORT != 0 => Transport::Legacy(lease),
+                Ok(word) => {
+                    println!(
+                        "legacy UART attach refused: word {word:x} (inventory {}, engine {})",
+                        if word & PASS != 0 { "ok" } else { "failed" },
+                        if word & HANDOFF_OK != 0 { "idle" } else { "refused" }
+                    );
+                    return Err(Error::Busy);
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        Ok(Self {
+            transport,
             line: None,
             pulse_ms: None,
             rx_bytes: 0,
@@ -131,12 +152,48 @@ impl Uart {
             patch_ns: None,
             patch_counters: None,
             refused: None,
+        })
+    }
+
+    pub fn counters(&self) -> Result<u64, Error> {
+        match &self.transport {
+            Transport::User(port) => Ok(port.counters()),
+            Transport::Legacy(lease) => sys::uart_counters(*lease),
         }
     }
+
+    pub fn wait_rx(&mut self, deadline: u64) -> bool {
+        let Transport::User(port) = &mut self.transport else { return false };
+        port.wait_rx(deadline);
+        true
+    }
+
+    pub fn print_irq_wakes(&self) {
+        if let Transport::User(port) = &self.transport {
+            let (wakes, bytes) = port.irq_counts();
+            println!("bt-uart: SE6 receive IRQ wakes {wakes}, drained {bytes} bytes after wakes");
+        }
+    }
+
+    pub fn finish(&mut self) -> Result<(), Error> {
+        if let Transport::User(port) = &mut self.transport {
+            port.finish()?;
+        }
+        Ok(())
+    }
+
     /// The notes cleared for another start-up on the same port (btd powers on again).
     pub fn fresh(&mut self) {
-        let line = self.line;
-        *self = Self { line, ..Self::new(self.lease) };
+        self.pulse_ms = None;
+        self.rx_bytes = 0;
+        self.capture = Capture::new();
+        self.baud_sent_ns = None;
+        self.baud_counters = None;
+        self.baud_left_ns = None;
+        self.switch = None;
+        self.patch_ns = None;
+        self.patch_counters = None;
+        self.refused = None;
     }
     /// The baud switch in one line, for a run that got through it.
     pub fn print_baud_short(&self, stale: usize, skipped: u64) {
@@ -163,7 +220,7 @@ impl Uart {
                 }
             }
         }
-        let now = sys::uart_counters(self.lease).ok();
+        let now = self.counters().ok();
         match self.state() {
             Ok(w) => println!(
                 "{at}: cts {} rx {}, pins cts/rts/tx/rx {}{}{}{}, tx {}, {} bytes in, {}",
@@ -217,8 +274,11 @@ impl Uart {
         r
     }
     fn state(&mut self) -> Result<u64, Error> {
-        let r = sys::uart_send(self.lease, &[]);
-        self.check("UART_SEND state", r)
+        let r = match &self.transport {
+            Transport::User(port) => port.state(),
+            Transport::Legacy(lease) => sys::uart_send(*lease, &[]),
+        };
+        self.check("transmit state", r)
     }
     /// One line naming the last refused call, if any.
     pub fn print_refusal(&self) {
@@ -235,15 +295,18 @@ impl Port for Uart {
             && self.line == Some(Line::Init115200NoFlow)
             && bytes.starts_with(&baud_frame(QCA_BAUDRATE_3200000)[..3]);
         if baud {
-            self.baud_counters = sys::uart_counters(self.lease).ok();
+            self.baud_counters = self.counters().ok();
         }
         let patch = self.switch.is_some() && self.patch_ns.is_none();
         if patch {
-            self.patch_counters = sys::uart_counters(self.lease).ok();
+            self.patch_counters = self.counters().ok();
         }
         let sent_ns = sys::clock();
-        let r = sys::uart_send(self.lease, bytes);
-        let taken = (self.check("UART_SEND", r)? & 0xffff_ffff) as usize;
+        let r = match &mut self.transport {
+            Transport::User(port) => port.send(bytes),
+            Transport::Legacy(lease) => sys::uart_send(*lease, bytes).map(|word| word as u32 as usize),
+        };
+        let taken = self.check("transmit", r)?;
         if pulse && taken == 1 {
             self.pulse_ms = Some(now_ms());
         }
@@ -256,32 +319,42 @@ impl Port for Uart {
         Ok(taken)
     }
     fn recv(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-        let r = sys::uart_recv(self.lease, buf);
-        let n = self.check("UART_RECV", r)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let r = match &mut self.transport {
+            Transport::User(port) => port.receive(buf),
+            Transport::Legacy(lease) => sys::uart_recv(*lease, buf),
+        };
+        let n = self.check("receive", r)?;
         self.rx_bytes += n as u64;
         self.capture.push(&buf[..n]);
         Ok(n)
     }
     fn set_line(&mut self, line: Line) -> Result<(), Error> {
-        let state = match line {
-            Line::Boot2400NoFlow => 0,
-            Line::Init115200NoFlow => 1,
-            Line::Init115200Flow => 2,
-            Line::Run3200000Flow => 3,
+        let (state, legacy) = match line {
+            Line::Boot2400NoFlow => (LineState::Boot2400NoFlow, 0),
+            Line::Init115200NoFlow => (LineState::Init115200NoFlow, 1),
+            Line::Init115200Flow => (LineState::Init115200Flow, 2),
+            Line::Run3200000Flow => (LineState::Run3200000Flow, 3),
+        };
+        let program = |transport: &mut Transport| match transport {
+            Transport::User(port) => port.set_line(state),
+            Transport::Legacy(lease) => sys::uart_line(*lease, legacy).map(|_| ()),
         };
         let switching = line == Line::Run3200000Flow && self.switch.is_none() && self.baud_sent_ns.is_some();
         let asked_ns = sys::clock();
-        // The kernel refuses a line change while a byte is still leaving;
+        // A line change is refused while a byte is still leaving;
         // give the transmitter up to 5 ms, then ask once more.
-        let mut r = sys::uart_line(self.lease, state);
+        let mut r = program(&mut self.transport);
         if let Err(Error::Busy) = r {
             let until = now_ms() + 5;
             while self.state()? >> 32 & 1 != 1 && now_ms() < until {
                 sys::yield_now();
             }
-            r = sys::uart_line(self.lease, state);
+            r = program(&mut self.transport);
         }
-        self.check(LINE_CALLS[state as usize], r)?;
+        self.check(LINE_CALLS[legacy as usize], r)?;
         if switching {
             self.switch = Some((asked_ns, sys::clock()));
         }
@@ -295,10 +368,12 @@ impl Port for Uart {
         }
         Ok(empty)
     }
-    /// UART_SEND with flush 1: the kernel ends an unfinished transmit.
     fn flush_tx(&mut self) -> Result<(), Error> {
-        let r = sys::uart_flush(self.lease);
-        self.check("UART_SEND flush", r).map(|_| ())
+        let r = match &mut self.transport {
+            Transport::User(port) => port.flush(),
+            Transport::Legacy(lease) => sys::uart_flush(*lease).map(|_| ()),
+        };
+        self.check("transmit flush", r)
     }
     fn now_ms(&mut self) -> u64 {
         now_ms()

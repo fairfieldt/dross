@@ -59,6 +59,15 @@ impl Geometry {
 pub fn overlap(a: u32, am: u32, b: u32, bm: u32) -> bool {
     (a ^ b) & !(am | bm) == 0
 }
+/// sCR0.USFCFG makes unmatched streams fault. Require the stock 15-bit
+/// SMR format and conservatively refuse even a matching FAULT entry.
+pub(super) fn unmatched_streams_fault(control: u32, mut rows: impl Iterator<Item = u32>, sids: [u32; 2]) -> bool {
+    control & ((1 << 31) | (1 << 30) | (1 << 10) | (1 << 3) | 1) == 1 << 10
+        && !rows.any(|smr| {
+            smr & (1 << 31) != 0
+                && (smr & 0x8000 != 0 || sids.into_iter().any(|sid| overlap(smr & 0x7fff, smr >> 16 & 0x7fff, sid, 0)))
+        })
+}
 pub fn context_irq(adreno: bool, bank: usize) -> Option<u32> {
     if adreno {
         return (bank < 2).then_some(396 + bank as u32);
@@ -99,6 +108,19 @@ pub fn leaf_permissions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unbound_qup_streams_require_faulting_and_no_exact_or_masked_match() {
+        let qup = [0x003, 0x016];
+        let stock = [0x8008_0880, 0x800f_0100, 0x8000_0740, 0, 0x8001_0040, 0x16];
+        assert!(unmatched_streams_fault(0x002b_0406, stock.into_iter(), qup));
+        assert!(unmatched_streams_fault(0x002a_0406, stock.into_iter(), qup));
+        for unsafe_control in [0x002b_0006, 0x002b_0407, 0x002b_040e, 0x402b_0406, 0x802b_0406] {
+            assert!(!unmatched_streams_fault(unsafe_control, stock.into_iter(), qup));
+        }
+        for conflicting_smr in [0x8000_0003, 0x8000_0016, 0x8007_0000, 0x8006_0010, 0x8000_9000] {
+            assert!(!unmatched_streams_fault(0x002b_0406, stock.into_iter().chain([conflicting_smr]), qup));
+        }
+    }
     fn ids() -> (u32, u32, u32) {
         (
             (1 << 30) | (1 << 27) | (15 << 9) | 128,

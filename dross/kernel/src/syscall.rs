@@ -803,14 +803,20 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let notification=get_obj!(t,a[2] as u32,Notification,rights::SIGNAL)?;
             drop(t);
             if !crate::irq::WIRED { return Err(Error::NotSupported); }
-            resource.check(crate::irq::WIRED_KIND,a[1],1)?;
+            #[cfg(target_arch="aarch64")]
+            let bluetooth=crate::board::qcom_bt_user_uart::authorize_irq(&p,&resource,a[1])?;
+            #[cfg(not(target_arch="aarch64"))]
+            let bluetooth=false;
+            if !bluetooth { resource.check(crate::irq::WIRED_KIND,a[1],1)?; }
             let (source,cpu)=(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?);
             // x86: a[5] says how the line signals (irq.rs FLAG_*); elsewhere it must be zero.
             #[cfg(target_arch="x86_64")]
             let irq=Interrupt::bind(source,cpu,notification,a[3],a[5])?;
             #[cfg(not(target_arch="x86_64"))]
             let irq={ if a[5]!=0 { return Err(Error::InvalidArgs); } Interrupt::bind(source,cpu,notification,a[3])? };
-            insert(&mut incoming,Object::Interrupt(Arc::new(irq)))
+            let object=Object::Interrupt(Arc::new(irq));
+            if bluetooth { incoming.one(Entry::with_rights(object,rights::WRITE)) }
+            else { insert(&mut incoming,object) }
         }
         sys::IRQ_ACK => {
             let irq=get_obj!(p.handles.lock(),a[0] as u32,Interrupt,rights::WRITE)?;
@@ -2018,6 +2024,19 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 };
                 let mut pending=crate::board::qcom_adsp_prepare::prepare(&p,&authority,power,metadata)?;
                 incoming.one_guarded(Entry::new(Object::AdspInitialized(pending.session())),||pending.complete_after_install())
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::BT_UART_CONTROL=>{
+            if a[3..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let (resource,lease)={
+                    let table=p.handles.lock();
+                    let resource=get_obj!(table,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::WRITE)?;
+                    let lease=get_obj!(table,u32::try_from(a[1]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                    (resource,lease)
+                };
+                crate::board::qcom_bt_user_uart::control(&p,&resource,&lease.present(&p)?,a[2])
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },

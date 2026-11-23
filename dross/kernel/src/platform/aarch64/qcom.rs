@@ -337,7 +337,10 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 Err(error)=>crate::println!("qcom-usb: metadata/policy refused {error:?}"),
             }
             match super::qcom_power::register_optional_bt(fdt) {
-                Ok(())=>power_authority(&mut description,&mut grants,"qcom-bt-power",super::qcom_power::BT),
+                Ok(())=>{
+                    power_authority(&mut description,&mut grants,"qcom-bt-power",super::qcom_power::BT);
+                    super::qcom_bt_user_uart::publish(fdt,&mut description,&mut grants);
+                },
                 Err(error)=>crate::println!("qcom-bt-uart: optional metadata/policy refused {error:?}"),
             }
         }

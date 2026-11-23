@@ -214,7 +214,7 @@ pub fn check_handoff(state: &Inventory) -> Result<()> {
     Ok(())
 }
 
-/// The fixed line states the kernel offers; never a raw divider.
+/// The fixed line states used by the Bluetooth HCI transport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineState {
     Boot2400NoFlow,
@@ -470,6 +470,9 @@ impl<R: Registers> Port<R> {
     pub fn tx_state(&self) -> Result<TxState> {
         tx_state(&self.io)
     }
+    pub fn line_inputs(&self) -> Result<u32> {
+        self.io.read32(reg::IOS)
+    }
     /// Polls until the main command is inactive and the TX FIFO empty, with at
     /// most `polls` pauses. The baud switch needs this before set_line.
     pub fn wait_tx_idle(&mut self, polls: u32) -> Result<TxState> {
@@ -498,6 +501,33 @@ impl<R: Registers> Port<R> {
     /// at least one byte is there. Returns the count (0 when none came).
     pub fn receive(&mut self, out: &mut [u8], polls: u32) -> Result<usize> {
         self.engine().receive(out, polls)
+    }
+    /// Route the secondary sequencer only. Main FIFO/TX status remains
+    /// available to the bounded transmit polling path.
+    pub fn route_rx_interrupt(&mut self) -> Result<()> {
+        self.io.write32(reg::SE_IRQ_ENABLE, 1 << 3)
+    }
+    /// Stop both commands and leave the sequencers, FIFOs and IRQs idle for
+    /// the next owner. A failed stop cannot be used as a handoff receipt.
+    pub fn quiesce(&mut self, polls: u32) -> Result<()> {
+        let mut engine = self.engine();
+        engine.io.write32(reg::SE_IRQ_ENABLE, 0)?;
+        engine.io.write32(reg::MANUAL_RFR, RFR_MANUAL_NOT_READY)?;
+        let tx = engine.flush_tx(polls);
+        let rx = engine.stop_rx(polls, false);
+        engine.io.write32(reg::IRQ_ENABLE, 0)?;
+        engine.io.write32(reg::S_IRQ_ENABLE, 0)?;
+        engine.io.write32(reg::IRQ_CLEAR, u32::MAX)?;
+        engine.io.write32(reg::S_IRQ_CLEAR, u32::MAX)?;
+        tx?;
+        rx?;
+        engine.discard_rx()?;
+        let found = inventory(engine.io)?;
+        check_handoff(&found)?;
+        if found.secondary_active() || found.rx_status & RX_WORDS != 0 {
+            return Err(Error::Busy);
+        }
+        Ok(())
     }
     fn engine(&mut self) -> Engine<'_, R> {
         Engine { io: &mut self.io, state: &mut self.state }

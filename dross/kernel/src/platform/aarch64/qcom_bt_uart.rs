@@ -59,9 +59,9 @@ use qcom_platform::{
 };
 use spin::Mutex;
 
-const SE: u64 = 0x898000;
+pub(super) const SE: u64 = 0x898000;
 const SE_BYTES: u64 = 0x4000;
-const WRAPPER: u64 = 0x8c0000;
+pub(super) const WRAPPER: u64 = 0x8c0000;
 const WRAPPER_BYTES: u64 = 0x6000;
 /// GCC page with the wrapper 0 branches, the SE6 RCG and its DFS banks; only
 /// the RCG's CMD/CFG/M/N/D are ever written (Se6Rcg).
@@ -73,20 +73,20 @@ pub(super) const PINS: [(u32, u64); 4] = [(45, 0x352d000), (46, 0x352e000), (47,
 struct Admitted(());
 static ADMITTED: Mutex<Option<Admitted>> = Mutex::new(None);
 
-fn cells(n: &fdt::node::FdtNode<'_, '_>, name: &str, v: &[u32]) -> bool {
+pub(super) fn cells(n: &fdt::node::FdtNode<'_, '_>, name: &str, v: &[u32]) -> bool {
     n.property(name)
         .is_some_and(|p| p.value.len() == v.len() * 4 && p.value.chunks_exact(4).zip(v).all(|(a, b)| a == b.to_be_bytes()))
 }
 fn bytes(n: &fdt::node::FdtNode<'_, '_>, name: &str, v: &[u8]) -> bool {
     n.property(name).is_some_and(|p| p.value == v)
 }
-fn compatible(n: &fdt::node::FdtNode<'_, '_>, name: &str) -> bool {
+pub(super) fn compatible(n: &fdt::node::FdtNode<'_, '_>, name: &str) -> bool {
     n.compatible().is_some_and(|c| c.all().any(|s| s == name))
 }
-fn enabled(n: &fdt::node::FdtNode<'_, '_>) -> bool {
+pub(super) fn enabled(n: &fdt::node::FdtNode<'_, '_>) -> bool {
     matches!(n.property("status").and_then(|p| p.as_str()), None | Some("ok" | "okay"))
 }
-fn phandle(tree: &fdt::Fdt<'_>, n: &fdt::node::FdtNode<'_, '_>) -> Option<u32> {
+pub(super) fn phandle(tree: &fdt::Fdt<'_>, n: &fdt::node::FdtNode<'_, '_>) -> Option<u32> {
     let id = n.property("phandle").and_then(|p| p.as_usize()).filter(|v| *v != 0 && *v <= u32::MAX as usize)? as u32;
     (tree.all_nodes().filter(|n| cells(n, "phandle", &[id])).count() == 1).then_some(id)
 }
@@ -192,7 +192,7 @@ pub(super) fn kernel_mmio_owned(base: u64, bytes: u64) -> bool {
         .any(|(p, n)| base < p + n && end > p)
 }
 
-fn common_error(e: common::Error) -> Error {
+pub(super) fn common_error(e: common::Error) -> Error {
     match e {
         common::Error::Timeout(..) | common::Error::ControllerTimeout(..) => Error::TimedOut,
         common::Error::Busy | common::Error::Poisoned => Error::Busy,
@@ -271,7 +271,7 @@ pub(crate) const ATTACHED_PORT: u64 = 1 << 11;
 static ATTACHED: AtomicBool = AtomicBool::new(false);
 
 /// Engine 6 window for uart::inventory: the listed reads only, never a write.
-struct EngineReads(u64);
+pub(super) struct EngineReads(pub(super) u64);
 impl qcom_geni::Registers for EngineReads {
     fn read32(&self, o: u32) -> qcom_geni::Result<u32> {
         if !ENGINE_READS.contains(&o) {
@@ -460,7 +460,7 @@ fn route_pins() -> Result<[(u32, u32); 4], Error> {
 
 /// The SE6 RCG's CMD, CFG, M, N and D (GCC 0x17754-0x17764), nothing else,
 /// for qcom_platform::bt::program_rate and Rcg::read.
-struct Se6Rcg;
+pub(super) struct Se6Rcg;
 impl Se6Rcg {
     fn at(b: Block, o: u32) -> common::Result<u64> {
         let root = Engine::Uart6.root();
@@ -591,6 +591,7 @@ pub(crate) fn attach(
     if ADMITTED.lock().is_none() {
         return Err(Error::NotSupported);
     }
+    super::qcom_power::bt_operation(process, lease, |_| super::qcom_bt_user_uart::claim_legacy())?;
     if ATTACHED.swap(true, Ordering::AcqRel) {
         return super::qcom_power::bt_operation(process, lease, |_| match PORT.lock().as_ref() {
             Some(port) if !port.broken => {
