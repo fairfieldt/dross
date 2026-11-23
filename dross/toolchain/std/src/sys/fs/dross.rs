@@ -470,8 +470,8 @@ pub fn readlink(_: &Path) -> io::Result<PathBuf> {
 pub fn symlink(_: &Path, _: &Path) -> io::Result<()> {
     unsupported()
 }
-pub fn link(_: &Path, _: &Path) -> io::Result<()> {
-    unsupported()
+pub fn link(from: &Path, to: &Path) -> io::Result<()> {
+    path_op(6, from, to).map(|_| ())
 }
 pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     stat(path)?;

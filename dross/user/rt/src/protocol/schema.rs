@@ -186,6 +186,7 @@ pub const FILE_RELEASE_SHARED: u32 = 10;
 pub const FILE_APPEND: u32 = 11;
 pub const FILE_SET_TIMES: u32 = 12;
 pub const FILES_REMOVE_TREE: u32 = 9;
+pub const FILES_HARD_LINK: u32 = 10;
 pub const PROTOCOL_SETTINGS: u32 = 0x54544553;
 pub const MAJOR_SETTINGS: u16 = 1;
 pub const PROTOCOL_RESOURCES: u32 = 0x43525352;

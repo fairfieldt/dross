@@ -715,7 +715,7 @@ impl Objects {
                 remove.extend_from_slice(path.as_bytes());
                 done(mount_op(&remove, readonly, mapped)?)
             }
-            directory_ops::RENAME => {
+            directory_ops::RENAME | schema::FILES_HARD_LINK => {
                 let dir = &self.directories[at];
                 dir.require_writable()?;
                 let length = u32_at(request, 0)? as usize;
@@ -726,7 +726,16 @@ impl Objects {
                 }
                 let (from, mode) = dir.resolve(from)?;
                 let mode = mode.ok_or(code::NOT_FOUND)?;
-                let (to, _) = dir.resolve(to)?;
+                let (to, dest_mode) = dir.resolve(to)?;
+                if ordinal == schema::FILES_HARD_LINK {
+                    if mode & S_IFMT != S_IFREG { return Err(code::DENIED); }
+                    if dest_mode.is_some() { return Err(code::EXISTS); }
+                    let mut link = 16u32.to_le_bytes().to_vec();
+                    link.extend_from_slice(&(from.as_bytes().len() as u32).to_le_bytes());
+                    link.extend_from_slice(from.as_bytes());
+                    link.extend_from_slice(to.as_bytes());
+                    return done(mount_op(&link, readonly, mapped)?);
+                }
                 let mut rename = 7u32.to_le_bytes().to_vec();
                 rename.extend_from_slice(&u32::from(mode & S_IFMT == S_IFDIR).to_le_bytes());
                 rename.extend_from_slice(&(from.as_bytes().len() as u32).to_le_bytes());

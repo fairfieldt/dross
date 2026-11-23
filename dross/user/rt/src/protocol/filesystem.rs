@@ -357,9 +357,17 @@ impl Directory {
 
     /// Moves within this directory, replacing what `to` names.
     pub fn rename(&mut self, from: &str, to: &str, deadline: Deadline) -> Result<(), FileError> {
+        self.two_paths(directory_ops::RENAME, from, to, deadline)
+    }
+
+    pub fn hard_link(&mut self, from: &str, to: &str, deadline: Deadline) -> Result<(), FileError> {
+        self.two_paths(super::schema::FILES_HARD_LINK, from, to, deadline)
+    }
+
+    fn two_paths(&mut self, ordinal: u32, from: &str, to: &str, deadline: Deadline) -> Result<(), FileError> {
         let length = (from.len() as u32).to_le_bytes();
         self.call(
-            directory_ops::RENAME,
+            ordinal,
             &[&length, from.as_bytes(), to.as_bytes()],
             deadline,
         )

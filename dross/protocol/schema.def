@@ -192,6 +192,7 @@ ORDINAL FILE APPEND 11
 ORDINAL FILE SET_TIMES 12
 # Remove a directory and everything below it in one request.
 ORDINAL FILES REMOVE_TREE 9
+ORDINAL FILES HARD_LINK 10
 # The desktop's settings (desktop/settingsd/PROTOCOL.md): its own framing, so no ordinals here.
 PROTOCOL SETTINGS 0x54544553 1
 # The read-only resource service (desktop/resources): `RSRC`.

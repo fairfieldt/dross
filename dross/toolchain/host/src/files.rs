@@ -392,6 +392,7 @@ unsafe extern "C" fn dross_host_path_op(
             2 => root.remove(path, deadline()),
             3 => root.rename(path, to, deadline()),
             4 => root.remove_tree(path, deadline()),
+            6 => root.hard_link(path, to, deadline()),
             _ => Err(FileError::Invalid),
         })
     })();

@@ -88,7 +88,11 @@ fn files() {
     assert_eq!(fs::copy("made/first", "made/second").unwrap(), 100);
     assert!(fs::copy("made/first", "made/first").is_err());
     assert_eq!(fs::read("made/first").unwrap(), &data[..100]);
-    fs::rename("made/second", "made/third").unwrap();
+    fs::hard_link("made/second", "made/third").unwrap();
+    assert_eq!(fs::hard_link("made/second", "made/third").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(fs::copy("made/second", "made/third").is_err());
+    fs::remove_file("made/second").unwrap();
+    assert_eq!(fs::read("made/third").unwrap(), &data[..100]);
     let names: Vec<_> = fs::read_dir("made")
         .unwrap()
         .map(|e| e.unwrap().file_name())
