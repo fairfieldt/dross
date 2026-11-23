@@ -199,7 +199,7 @@ fn main(bootstrap: Handle) -> i32 {
     let Ok(backend) = WindowBackend::open(window, width, height, &intl.format(&m::title())) else {
         return 1;
     };
-    let _ = backend.enable_pinch_zoom();
+    let _ = backend.set_pinch_zoom(true);
     let waker = backend.waker();
     let Ok(mut ui) = Ui::open(
         backend,

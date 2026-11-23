@@ -163,7 +163,7 @@ impl Widget for Map {
                 self.drag = None;
                 cx.release_pointer();
             }
-            InputEvent::Wheel { delta } => self.zoom(delta.signum() as i8, None),
+            InputEvent::Wheel { delta } => self.zoom(delta.signum() as i8, cx.wheel_position()),
             InputEvent::Key { key, .. } => match key {
                 Key::Left => self.pan(-96, 0),
                 Key::Right => self.pan(96, 0),

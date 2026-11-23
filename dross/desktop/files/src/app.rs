@@ -34,6 +34,9 @@ impl ReadAt for File {
 }
 struct Player {
     image: Id<Image>,
+    photo: Id<crate::photo::Photo>,
+    zoom_in: Id<Button>,
+    zoom_out: Id<Button>,
     play: Id<Button>,
     media: Option<(File, Media)>,
     audio: Option<Playback<Channels>>,
@@ -42,7 +45,15 @@ struct Player {
     video_due: u64,
 }
 impl Player {
+    fn clear_photo(&self, ui: &mut Window) {
+        let _ = ui.backend().set_pinch_zoom(false);
+        ui.update(self.photo, |photo, _| photo.clear());
+        ui.set_visible(self.photo, false);
+        ui.set_visible(self.zoom_in, false);
+        ui.set_visible(self.zoom_out, false);
+    }
     fn load(&mut self, ui: &mut Window, mut file: File) -> Result<(), Msg> {
+        self.clear_photo(ui);
         self.media = None;
         self.next = u64::MAX;
         ui.update(self.image, |i, _| i.set_picture(None));
@@ -70,7 +81,15 @@ impl Player {
             let bytes = file
                 .read_to_end(oscar_image::MAX_FILE, soon())
                 .map_err(|_| m::open_failed())?;
-            self.picture(ui, &bytes)?;
+            let picture = oscar_image::decode(&bytes, 1920, 1080).ok_or_else(m::unsupported)?;
+            let loaded = ui.update(self.photo, |photo, _| photo.load(picture));
+            if !matches!(loaded, Some(Some(()))) {
+                return Err(m::open_failed());
+            }
+            ui.set_visible(self.photo, true);
+            ui.set_visible(self.zoom_in, true);
+            ui.set_visible(self.zoom_out, true);
+            let _ = ui.backend().set_pinch_zoom(true);
         }
         Ok(())
     }
@@ -218,6 +237,13 @@ pub fn run(handle: Handle, files_app: bool) -> i32 {
         Button::new(if files_app { m::back() } else { m::open() }),
     );
     let play = ui.add(bar, Button::new(m::play()));
+    let zoom_out = ui.add(bar, Button::new(m::zoom_out()));
+    let zoom_in = ui.add(bar, Button::new(m::zoom_in()));
+    let photo = ui.add(viewer, crate::photo::Photo::default());
+    ui.set_flex(photo, 1);
+    ui.set_visible(photo, false);
+    ui.set_visible(zoom_out, false);
+    ui.set_visible(zoom_in, false);
     let status = ui.add(viewer, Label::plain(""));
     let image = ui.add(viewer, Image::new(m::picture()));
     ui.set_flex(image, 1);
@@ -225,6 +251,9 @@ pub fn run(handle: Handle, files_app: bool) -> i32 {
     ui.set_visible(play, false);
     let mut player = Player {
         image,
+        photo,
+        zoom_in,
+        zoom_out,
         play,
         media: None,
         audio: playback::from_bootstrap(&b),
@@ -250,6 +279,7 @@ pub fn run(handle: Handle, files_app: bool) -> i32 {
             .ok()
             .map(|f| (String::from(b.value("document-name").unwrap_or("")), f));
     }
+    let mut viewing = !files_app;
     loop {
         let Ok(event) = ui.wait(if initial.is_some() { 0 } else { player.next }) else {
             break;
@@ -257,12 +287,23 @@ pub fn run(handle: Handle, files_app: bool) -> i32 {
         if matches!(event, Event::CloseRequested) {
             break;
         }
+        let back = matches!(
+            event,
+            Event::UnhandledKey {
+                key: oscar_ui::Key::Back | oscar_ui::Key::Escape,
+                ..
+            }
+        );
+        let back_to_files =
+            files_app && viewing && (back || matches!(event, Event::Activated(id) if id == open));
         let mut selected = initial.take();
-        if let Some(browser) = &mut browser {
+        if !viewing && let Some(browser) = &mut browser {
             selected = selected.or_else(|| browser.event(&mut ui, &event));
         }
         match event {
-            Event::Activated(id) if id == open && files_app => {
+            _ if back_to_files => {
+                viewing = false;
+                player.clear_photo(&mut ui);
                 player.pause(&mut ui);
                 player.media = None;
                 ui.update(image, |i, _| i.set_picture(None));
@@ -301,6 +342,11 @@ pub fn run(handle: Handle, files_app: bool) -> i32 {
                     }
                 }
             }
+            Event::Activated(id) if id == zoom_in || id == zoom_out => {
+                ui.update(photo, |p, _| {
+                    p.magnify(if id == zoom_in { 1 } else { -1 }, None)
+                });
+            }
             Event::Activated(id) if id == play => {
                 if player.next == u64::MAX {
                     player.next = sys::clock();
@@ -313,6 +359,7 @@ pub fn run(handle: Handle, files_app: bool) -> i32 {
             _ => (),
         }
         if let Some((name, file)) = selected {
+            viewing = true;
             if let Some(browser) = &browser {
                 ui.set_visible(browser.page, false);
             }

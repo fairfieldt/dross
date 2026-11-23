@@ -977,6 +977,9 @@ impl Server {
             if features & protocol::UNDERSTANDS_PINCH_ZOOM != 0 && !self.pinch_clients.contains(&client) {
                 self.pinch_clients.push(client);
             }
+            if features & protocol::UNDERSTANDS_PINCH_ZOOM == 0 {
+                self.pinch_clients.retain(|id| *id != client);
+            }
             if features & protocol::UNDERSTANDS_ADJUSTED != 0 && !self.adjustable.contains(&client) {
                 self.adjustable.push(client);
             }

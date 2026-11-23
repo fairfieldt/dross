@@ -256,6 +256,20 @@ impl Browser {
         self.controls(ui);
     }
     pub fn event(&mut self, ui: &mut Window, event: &Event) -> Option<(String, File)> {
+        if matches!(
+            event,
+            Event::UnhandledKey {
+                key: oscar_ui::Key::Back | oscar_ui::Key::Escape,
+                ..
+            }
+        ) {
+            if self.edit.is_some() {
+                self.editing(ui, None);
+            } else if self.in_trash || !self.folder.is_empty() {
+                return self.event(ui, &Event::Activated(self.up.into()));
+            }
+            return None;
+        }
         let result = match *event {
             Event::Activated(id) if id == self.up => {
                 if self.in_trash {

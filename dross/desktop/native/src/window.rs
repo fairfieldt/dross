@@ -256,9 +256,10 @@ impl Window {
             busy: [false; MAX_SURFACES as usize],
         })
     }
-    pub fn enable_pinch_zoom(&self) -> Result<(),Error> {
-        let packet=Packet::new(0,0,Message::Understands{features:oscar_desktop::protocol::UNDERSTANDS_PINCH_ZOOM});
-        sys::channel_write(self.channel,&packet.encode().map_err(|_|Error::InvalidArgs)?,&[])
+    pub fn set_pinch_zoom(&self, enabled: bool) -> Result<(), Error> {
+        let features = if enabled { oscar_desktop::protocol::UNDERSTANDS_PINCH_ZOOM } else { 0 };
+        let packet = Packet::new(0, 0, Message::Understands { features });
+        sys::channel_write(self.channel, &packet.encode().map_err(|_| Error::InvalidArgs)?, &[])
     }
 
     pub fn send_message(&self, message: Message) -> Result<(), Error> {

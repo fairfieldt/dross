@@ -31,3 +31,5 @@ add_shortcut = {{Add to Desktop}}
 set_background = {{Set as Background}}
 background_saved = {{Desktop background changed.}}
 shortcut_saved = {{Shortcut added to Desktop.}}
+zoom_in = {{Zoom In}}
+zoom_out = {{Zoom Out}}
