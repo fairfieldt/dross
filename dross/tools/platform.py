@@ -158,7 +158,11 @@ def browser(arch, sha, log, env):
         step(log, ['python3', 'toolchain/mesa/zink/build.py', '--arch', arch, '--mesa-root', mesa,
                    '--mesa-record', out/'mesa/build.json', '--build-root', zink, '--out', out/'zink',
                    '--jobs', CONFIG['builder']['jobs']], env)
-        provider = dict(env, DROSS_HONEYKRISP_ROOT=str(zink), DROSS_HONEYKRISP_RECORD=str(out/'zink/build.json'))
+        # The browser takes its provider only from inside the tree it builds in.
+        record = REPO/f'target/browser-provider/{arch}/zink-build.json'
+        record.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(out/'zink/build.json', record)
+        provider = dict(env, DROSS_HONEYKRISP_ROOT=str(zink), DROSS_HONEYKRISP_RECORD=str(record))
         step(log, ['python3', 'desktop/browser/tools/build.py', '--arch', arch, '--bin', 'oscar-browser-window',
                    '--out', out/'browser'], provider)
         shutil.copy2(DROSS/f'desktop/browser/target/{arch}/oscar-browser-window', out/'oscar-browser-window')
