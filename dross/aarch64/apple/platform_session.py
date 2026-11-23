@@ -294,7 +294,7 @@ def supervise(out):
             update(phase='finished', status='stopped', stop_reason='stopped before the lease')
             return
         deadline = time.monotonic() + prepared['seconds']
-        update(phase='booting')
+        update(phase='booting', booted=True)
         ram_boot(build, lease, out / 'boot')
         host, uptime = reach(key, time.monotonic() + REACH_SECONDS)
         if host is None:
@@ -312,9 +312,10 @@ def supervise(out):
             if time.monotonic() >= deadline:
                 update(stop_reason='lifetime')
                 break
+            # After READY the session is the user's: a later app failure is recorded, not a reason to end it.
             failed = failures(log_text(out / 'kmsg.log'))
-            if failed:
-                raise RuntimeError('desktop: ' + '; '.join(failed))
+            if failed != state.get('failures_after_ready', []):
+                update(failures_after_ready=failed)
             if time.monotonic() - last >= HEARTBEAT_SECONDS:
                 last = time.monotonic()
                 if lease.yield_requested():
@@ -344,6 +345,13 @@ def supervise(out):
                 update(phase='starting the installed image', installed_host=boot_installed(lease, out, key))
             except BaseException as end_error:
                 update(end_error=repr(end_error))
+        elif state.get('booted') and granted:
+            # Booted but never reached: its reach reset returns it to the gate after 180 s. Hold the lease until then.
+            import hallow_gate
+            ends = time.monotonic() + 300
+            while time.monotonic() < ends and not hallow_gate.proxy_up():
+                time.sleep(2)
+            update(gate_after_failed_boot=hallow_gate.proxy_up())
         update(phase='finished', status='fail')
     finally:
         if follow:
