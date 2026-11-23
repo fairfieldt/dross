@@ -46,8 +46,10 @@ struct Root([u64; 512]);
 static mut BOOT_ROOT: Root = Root([0; 512]);
 static mut BOOT_MIDDLE: Root = Root([0; 512]);
 #[repr(C, align(4096))]
-struct LowTables([[u64; 512]; 8]);
-static mut BOOT_LOW: LowTables = LowTables([[0; 512]; 8]);
+// Only the text/rodata and rodata/data boundaries need 4 KiB permissions.
+// Uniform 2 MiB chunks use middle-level leaves, including a large embedded init.
+struct LowTables([[u64; 512]; 2]);
+static mut BOOT_LOW: LowTables = LowTables([[0; 512]; 2]);
 static UART: AtomicU64 = AtomicU64::new(0);
 static UART_KIND: AtomicU64 = AtomicU64::new(0);
 // Set from firmware before the first UART write, independently of time/per-CPU init.
@@ -234,27 +236,45 @@ extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
         }
         let low = &mut *core::ptr::addr_of_mut!(BOOT_LOW);
         let end = core::ptr::addr_of!(__kernel_end) as u64;
+        let text_end = core::ptr::addr_of!(__text_end) as u64;
+        let rodata_end = core::ptr::addr_of!(__rodata_end) as u64;
         assert!(
-            end <= 0x8120_0000,
+            end <= 0xc000_0000,
             "kernel exceeds bootstrap page-table capacity"
         );
-        for (block, pt) in low.0.iter_mut().enumerate() {
-            let base = 0x8020_0000 + block as u64 * 0x20_0000;
+        let mut boundaries = low.0.iter_mut();
+        for block in 1..512 {
+            let base = 0x8000_0000 + block as u64 * 0x20_0000;
             if base >= end {
                 break;
             }
+            let chunk_end = base + 0x20_0000;
+            let uniform = if chunk_end <= text_end {
+                Some(0xcb)
+            } else if base >= text_end && chunk_end <= rodata_end {
+                Some(0xc3)
+            } else if base >= rodata_end {
+                Some(0xc7)
+            } else {
+                None
+            };
+            if let Some(permissions) = uniform {
+                middle.0[block] = (base >> 12) << 10 | permissions;
+                continue;
+            }
+            let pt = boundaries.next().expect("two kernel permission boundaries");
             for (page, e) in pt.iter_mut().enumerate() {
                 let pa = base + page as u64 * 4096;
-                let permissions = if pa < (core::ptr::addr_of!(__text_end) as u64) {
+                let permissions = if pa < text_end {
                     0xcb
-                } else if pa < (core::ptr::addr_of!(__rodata_end) as u64) {
+                } else if pa < rodata_end {
                     0xc3
                 } else {
                     0xc7
                 };
                 *e = (pa >> 12) << 10 | permissions;
             }
-            middle.0[block + 1] = ((pt.as_ptr() as u64) >> 12) << 10 | 1;
+            middle.0[block] = ((pt.as_ptr() as u64) >> 12) << 10 | 1;
         }
         t.0[2] = ((core::ptr::addr_of!(BOOT_MIDDLE) as u64) >> 12) << 10 | 1;
         crate::arch::load_page_root(root);

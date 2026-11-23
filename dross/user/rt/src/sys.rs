@@ -114,6 +114,12 @@ pub fn cpu_count() -> u32 {
     syscall(n::CPU_COUNT, [0; 6]).unwrap_or(1) as u32
 }
 
+/// Optional user instructions safe on every admitted CPU, including after
+/// migration. An unsupported architecture query returns NotSupported.
+pub fn cpu_features(architecture: u64) -> Result<u64> {
+    syscall(n::CPU_FEATURES, [architecture, 0, 0, 0, 0, 0])
+}
+
 /// All the RAM there is, in bytes.
 pub fn memory_total() -> u64 {
     syscall(n::MEMORY_TOTAL, [0; 6]).unwrap_or(0)

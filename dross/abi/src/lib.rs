@@ -291,6 +291,9 @@ pub mod sys {
     pub const DMA_MAP: u64 = 25;
     pub const DMA_UNMAP: u64 = 26;
     pub const CPU_COUNT: u64 = 27;
+    /// (cpu_features architecture,0,0,0,0,0): instruction features common to all
+    /// admitted CPUs. Does not grant device access or expose physical IDs.
+    pub const CPU_FEATURES: u64 = 169;
     /// All the RAM there is, in bytes.
     pub const MEMORY_TOTAL: u64 = 111;
     pub const MEM_SIZE: u64 = 28;
@@ -398,6 +401,16 @@ pub mod sys {
 
 /// Set in the syscall-number register for a native dross call from a Linux process (whose plain numbers are Linux's).
 pub const NATIVE: u64 = 0x4000_0000;
+
+/// Instruction sets whose optional user instructions the kernel can report.
+pub mod cpu_features {
+    pub const AARCH64: u64 = 1;
+    pub mod aarch64 {
+        pub const NEON: u64 = 1 << 0;
+        pub const LSE: u64 = 1 << 1;
+        pub const RDM: u64 = 1 << 2;
+    }
+}
 
 /// SDM845 Bluetooth's fixed SE6 operations. The maps return addresses in the caller only.
 pub mod bt_uart {

@@ -1038,6 +1038,18 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::CLOCK => Ok(time::now_ns()),
         sys::CPU_COUNT => Ok(crate::smp::online() as u64),
+        sys::CPU_FEATURES => {
+            if a[1..].iter().any(|&value| value != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            if a[0] != dross_abi::cpu_features::AARCH64 {
+                return Err(Error::NotSupported);
+            }
+            #[cfg(target_arch = "aarch64")]
+            { Ok(crate::cpu::instruction_features()) }
+            #[cfg(not(target_arch = "aarch64"))]
+            { Err(Error::NotSupported) }
+        }
         sys::MEMORY_TOTAL => Ok(crate::mem::total_bytes()),
         sys::HANDLE_CLOSE => close_handle(&p,a[0] as u32),
         sys::HANDLE_DUP => {
