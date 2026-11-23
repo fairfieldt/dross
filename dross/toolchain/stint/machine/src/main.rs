@@ -4,6 +4,7 @@ extern crate dross_host;
 
 mod config;
 mod tasks;
+mod transport;
 
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned,
@@ -13,10 +14,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     fmt,
     io::{self, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     process::Command,
+    rc::Rc,
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -117,7 +120,7 @@ fn tls(settings: &Settings) -> io::Result<Arc<ClientConfig>> {
     ))
 }
 
-fn open(settings: &Settings, token: Option<&str>) -> io::Result<(Socket, TcpStream)> {
+fn open(settings: &Settings, token: Option<&str>) -> io::Result<(Socket, Rc<Cell<u64>>)> {
     let endpoint = settings.endpoint()?;
     let encrypted = endpoint.scheme_str() == Some("wss");
     let host = endpoint.host().unwrap().trim_matches(['[', ']']);
@@ -139,7 +142,7 @@ fn open(settings: &Settings, token: Option<&str>) -> io::Result<(Socket, TcpStre
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
     tcp.set_write_timeout(Some(Duration::from_secs(15)))?;
-    let timer = tcp.try_clone()?;
+    let (tcp, timer) = transport::Transport::new(tcp)?;
     let stream: Box<dyn Duplex> = if encrypted {
         let name = ServerName::try_from(host.to_owned()).map_err(other)?;
         Box::new(StreamOwned::new(
@@ -245,7 +248,7 @@ fn connected(
     }
     tasks.incoming(&welcome)?;
     println!("Connected Oscar to Webb3 as {}", settings.name);
-    timer.set_read_timeout(Some(Duration::from_millis(100)))?;
+    timer.set(100);
     let mut last_frame = Instant::now();
     loop {
         for frame in tasks.outgoing()? {
