@@ -19,8 +19,8 @@ spec = importlib.util.spec_from_file_location('platform_tool', HERE/'platform.py
 platform = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(platform)
 
-INSTALL = {'none', 'hallow-drossboot'}
-RUN = {'five-desktop', 'hallow-ram'}
+INSTALL = {'none', 'hallow-drossboot', 'indite-grub', 'deck-sd'}
+RUN = {'five-desktop', 'hallow-ram', 'indite-installed', 'deck-sd'}
 
 
 class Config(unittest.TestCase):
@@ -68,6 +68,34 @@ class Config(unittest.TestCase):
         self.assertFalse(any(a.startswith('/usr/') or a.startswith('/System') for a in args))
         for gone in ('--agx', '--wifi', '--mic', '--camera', '--audio', '--no-bluetooth', '--dcp'):
             self.assertNotIn(gone, args)
+
+    def test_every_run_method_reports_ready(self):
+        self.assertEqual(set(platform.SESSION_FILES), RUN)
+
+    def test_x86_targets_take_every_input_from_the_store(self):
+        # The firmware, keys, Quake, the pi runtime and the Deck's boot target are pinned inputs: no builder paths.
+        for name, keys in (('indite', 'indite-keys'), ('deck', 'deck-keys')):
+            with self.subTest(name):
+                target = platform.TARGETS[name]
+                self.assertEqual(target.get('builder', 'voyage'), 'voyage')
+                self.assertEqual(target['browser'], 'x86_64')
+                args = target['args']
+                self.assertFalse([a for a in args if a.startswith('/') or '~' in a])
+                value = lambda option: args[args.index(option)+1]
+                self.assertEqual(value('--firmware'), f'{{inputs.{name}-firmware}}')
+                self.assertEqual(value('--host-key'), f'{{inputs.{keys}}}/hostkey')
+                self.assertEqual(value('--authorized-key'), f'{{inputs.{keys}}}/authorized_keys')
+                self.assertEqual(value('--quake-data'), '{inputs.quake}')
+                runtime = platform.CONFIG['inputs']['pi-runtime-x86']['files']['runtime.tar']
+                self.assertEqual(value('--pi-runtime-sha256'), runtime)
+                self.assertIn('--six', args)
+                self.assertIn('--data' if name == 'indite' else '--sd-data', args)
+                for gone in ('--address', '--gateway', '--check'):
+                    self.assertNotIn(gone, args)
+        deck = platform.TARGETS['deck']
+        self.assertEqual(deck['args'][deck['args'].index('--boot-return-policy')+1], '{inputs.deck-boot-target}/boot.return')
+        self.assertEqual(deck['controller_inputs'], ['deck-boot-target'])
+        self.assertIn('--trashcan-in-place', platform.TARGETS['indite']['args'])
 
     def test_unknown_target_names_the_targets(self):
         with self.assertRaises(SystemExit) as raised:
@@ -150,6 +178,166 @@ class Commands(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 platform.cached('kind', 'key', fail)
             self.assertFalse((Path(root)/'cache/kind/key').exists())
+
+
+SHA = '1'*40
+EFI = {'DROSS.EFI': {'bytes': 1 << 26, 'sha256': '2'*64}}
+
+
+class InstalledTargets(unittest.TestCase):
+    """indite and the Deck: installs inside a lease of the controller's own, runs of the installed image."""
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.state = Path(self.dir.name)
+        self.patch = mock.patch.object(platform, 'STATE', self.state)
+        self.patch.start()
+        for name in ('indite', 'deck'):
+            platform.save(self.state/name/'build.json', {'source': SHA, 'directory': 'voyage.tdf.sh:/b/x', 'image': {
+                'artifacts': EFI}})
+
+    def tearDown(self):
+        self.patch.stop()
+        self.dir.cleanup()
+
+    def install(self, name, result):
+        calls = []
+        def gpuq(machine, *args, timeout=30):
+            calls.append(args)
+            out = '{"ticket": {"id": 77}}' if 'request' in args else ''
+            return subprocess.CompletedProcess(args, 0, out, '')
+        def worker(argv, **kwargs):
+            calls.append(tuple(argv[:5]))
+            out = Path(argv[-1])
+            if result is not None:
+                platform.save(out/'result.json', result)
+            return subprocess.CompletedProcess(argv, 0)
+        with mock.patch.object(platform, 'gpuq', side_effect=gpuq), \
+                mock.patch.object(platform.subprocess, 'run', side_effect=worker), \
+                mock.patch.dict(sys.modules, run_prepared=mock.Mock()):
+            platform.install(name)
+        return calls
+
+    def test_install_runs_inside_its_own_lease_and_records_the_install(self):
+        done = {'status': 'pass', 'safe_to_release': True, 'installed': {'source': SHA, 'image_sha256': '2'*64,
+                                                                        'receipt': '/r.json'}}
+        calls = self.install('indite', done)
+        self.assertEqual(calls[0][:2], ('--json', 'request'))
+        self.assertEqual(calls[1][:4], ('gpuq', '--on', 'indite', 'run'))
+        self.assertEqual(calls[1][4], '77')
+        self.assertEqual(calls[2][:2], ('release', 77))
+        self.assertEqual(json.loads((self.state/'indite/installed.json').read_text())['receipt'], '/r.json')
+        # The same image again installs nothing and takes no lease.
+        self.assertEqual(self.install('indite', None), [])
+
+    def test_failed_install_releases_only_a_safe_machine(self):
+        with self.assertRaises(SystemExit) as raised:
+            calls = self.install('deck', {'status': 'fail', 'safe_to_release': True, 'error': 'boom'})
+        self.assertIn('left as it was', str(raised.exception))
+        self.assertFalse((self.state/'deck/installed.json').exists())
+        with self.assertRaises(SystemExit) as raised:
+            self.install('deck', {'status': 'fail', 'safe_to_release': False})
+        self.assertIn('ticket 77 is held', str(raised.exception))
+
+    def test_run_needs_this_build_installed(self):
+        for name in ('indite', 'deck'):
+            with self.subTest(name), mock.patch.object(platform.subprocess, 'Popen') as popen:
+                with self.assertRaises(SystemExit) as raised:
+                    platform.run_target(name, 60)
+                self.assertIn(f'cargo xtask install {name}', str(raised.exception))
+                popen.assert_not_called()
+
+    def test_run_starts_the_installed_session_detached_without_gpuq_run(self):
+        platform.save(self.state/'indite/installed.json', {'source': SHA, 'receipt': '/r.json'})
+        platform.save(self.state/'deck/installed.json', {'source': SHA, 'config': '/c.json'})
+        for name, tool in (('indite', 'mac_installed.py'), ('deck', 'deck_boot_target.py')):
+            with self.subTest(name), mock.patch.object(platform.subprocess, 'Popen') as popen, \
+                    mock.patch.object(platform, 'active_session', side_effect=[None, {'out': 'x'}]):
+                popen.return_value.pid = 4242
+                def ready(seconds):
+                    session = json.loads((self.state/name/'session.json').read_text())
+                    ready_file, _ = platform.session_files(session)
+                    ready_file.parent.mkdir(parents=True, exist_ok=True)
+                    ready_file.write_text('{}')
+                with mock.patch.object(platform.time, 'sleep', side_effect=ready):
+                    platform.run_target(name, 600)
+                argv = popen.call_args.args[0]
+                self.assertNotIn('gpuq', argv)
+                self.assertTrue(any(a.endswith(tool) for a in argv))
+                self.assertEqual(json.loads((self.state/name/'session.json').read_text())['pid'], 4242)
+                if name == 'indite':
+                    self.assertEqual(argv[argv.index('--receipt')+1], '/r.json')
+                else:
+                    self.assertEqual(argv[argv.index('dross')-1], '/c.json')
+                    self.assertEqual(argv[argv.index('--hold-seconds')+1], '600')
+
+    def test_run_refuses_a_lifetime_past_the_installed_limit(self):
+        platform.save(self.state/'indite/installed.json', {'source': SHA, 'receipt': '/r.json'})
+        with mock.patch.object(platform.subprocess, 'Popen') as popen, self.assertRaises(SystemExit):
+            platform.run_target('indite', 72001)
+        popen.assert_not_called()
+
+    def test_stop_asks_the_session_to_return_the_machine(self):
+        for name, run in (('indite', 'indite-installed'), ('deck', 'deck-sd')):
+            with self.subTest(name):
+                out = self.state/name/'sessions/s'
+                platform.save(self.state/name/'session.json', {'out': str(out), 'source': SHA, 'run': run,
+                                                               'pid': os.getpid()})
+                states = iter([{'out': str(out), 'run': run}, {'out': str(out), 'run': run}, None, None])
+                with mock.patch.object(platform, 'active_session', side_effect=lambda n: next(states)), \
+                        mock.patch.object(platform.time, 'sleep'):
+                    platform.stop(name)
+                self.assertTrue((out/'STOP').exists())
+
+    def test_deck_install_worker_takes_the_lock_and_the_boot_target(self):
+        out = self.state/'deck/installs/w'
+        out.mkdir(parents=True)
+        config = {'format': 'dross-boot-target-v1', 'token': '3'*32}
+        installer = mock.Mock()
+        installer.install.return_value = {**config, 'installed_efi_sha256': '2'*64, 'native_source_commit': SHA}
+        with mock.patch.dict(os.environ, GPUQ_TICKET='77'), mock.patch.dict(sys.modules, deck_install=installer), \
+                mock.patch.object(platform, 'controller_input', return_value=config) as boot_target, \
+                mock.patch.object(platform.fcntl, 'flock') as flock:
+            platform.install_worker('deck', out)
+        boot_target.assert_called_once_with('deck', 'deck-boot-target', 'boot-target.json')
+        flock.assert_called_once()
+        self.assertEqual(installer.install.call_args.args[1], 'voyage.tdf.sh:/b/x/DROSS.EFI')
+        result = json.loads((out/'result.json').read_text())
+        self.assertEqual(result['status'], 'pass')
+        self.assertEqual(json.loads(Path(result['installed']['config']).read_text())['native_source_commit'], SHA)
+
+    def test_uncertain_install_keeps_the_lease(self):
+        out = self.state/'indite/installs/w'
+        out.mkdir(parents=True)
+        RemoteUncertain = type('RemoteUncertain', (Exception,), {})
+        installer = mock.Mock()
+        installer.install.side_effect = RemoteUncertain('SSH dropped')
+        held = []
+        with mock.patch.dict(os.environ, GPUQ_TICKET='77'), mock.patch.dict(sys.modules, indite_install=installer), \
+                mock.patch('ownership.hold_unsafe', side_effect=lambda out, ticket: held.append(ticket)), \
+                self.assertRaises(RemoteUncertain):
+            platform.install_worker('indite', out)
+        self.assertEqual(held, [77])
+        self.assertFalse(json.loads((out/'result.json').read_text())['safe_to_release'])
+        self.assertEqual(installer.install.call_args.kwargs['loader_root'], '/storage/dross-build/loaders')
+
+    def test_controller_input_comes_from_the_builder_store_by_hash(self):
+        data = b'{"format": "dross-boot-target-v1"}'
+        digest = hashlib.sha256(data).hexdigest()
+        builder_store = self.state/'builder-store'
+        (builder_store/'sha256').mkdir(parents=True)
+        (builder_store/'sha256'/digest).write_bytes(data)
+        real = subprocess.run
+        fake_scp = lambda argv, **kw: real(['cp', str(argv[-2]).split(':', 1)[-1], str(argv[-1])], check=True)
+        inputs = {'deck-boot-target': {'files': {'boot-target.json': digest}}}
+        with mock.patch.dict(platform.CONFIG['inputs'], inputs), \
+                mock.patch.dict(platform.CONFIG['builders']['voyage'], input_store=str(builder_store)), \
+                mock.patch.dict(os.environ, {'DROSS_INPUT_STORE': str(self.state/'store')}), \
+                mock.patch.object(platform.subprocess, 'run', side_effect=fake_scp):
+            self.assertEqual(platform.controller_input('deck', 'deck-boot-target', 'boot-target.json'),
+                             {'format': 'dross-boot-target-v1'})
+            self.assertTrue((self.state/'store/sha256'/digest).exists())
+            with self.assertRaises(SystemExit):
+                platform.controller_input('indite', 'deck-boot-target', 'boot-target.json')
 
 
 spec = importlib.util.spec_from_file_location('hallow_session', HERE.parent/'aarch64/apple/platform_session.py')
