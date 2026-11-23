@@ -253,9 +253,13 @@ fn reply_that_changes_widget_revokes_the_session_and_cancel_reaches_capture() {
         contacts,
         cancel: false,
     });
+    // On an editor, a stationary first finger briefly waits for a possible three-finger chord.
+    let pressed = s.poll_edit_gesture(200_000_001);
+    assert!(pressed.iter().any(|d| d.client == 1
+        && matches!(d.packet.message, Message::Input(Input::Pointer { down: true, .. }))));
     let out = s.input(Input::TouchFrame {
         device: 1,
-        time: 2,
+        time: 200_000_002,
         count: 0,
         contacts,
         cancel: true,
@@ -270,13 +274,14 @@ fn reply_that_changes_widget_revokes_the_session_and_cancel_reaches_capture() {
         )));
     // A restarted touch driver (qcom-touchd) starts with that cancel; its first contact, even with a slot id the
     // last run used, comes down anew (the app's pointer goes down again) rather than moving a contact the seat held.
-    let out = s.input(Input::TouchFrame {
+    let mut out = s.input(Input::TouchFrame {
         device: 1,
-        time: 3,
+        time: 200_000_003,
         count: 1,
         contacts,
         cancel: false,
     });
+    out.extend(s.poll_edit_gesture(400_000_003));
     assert!(out.iter().any(|d| d.client == 1
         && matches!(
             d.packet.message,

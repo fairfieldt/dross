@@ -406,6 +406,31 @@ mod tests {
         )));
     }
     #[test]
+    fn cancel_before_the_first_press_releases_the_slot_without_delivering_a_tap() {
+        let mut s = phone();
+        editor(&mut s, 1, false);
+        assert!(s.input(frame(1, &WIDE[..1])).is_empty());
+        let cancel = Input::TouchFrame {
+            device: 8,
+            time: 2,
+            count: 0,
+            contacts: Default::default(),
+            cancel: true,
+        };
+        assert!(s.input(cancel).is_empty());
+        assert!(s.poll_edit_gesture(2 * JOIN_NS).is_empty());
+        assert!(s.input(frame(3 * JOIN_NS, &WIDE[..1])).is_empty());
+        let tap = s.input(frame(3 * JOIN_NS + 1, &[]));
+        assert!(tap.iter().any(|d| matches!(
+            d.packet.message,
+            Message::Input(Input::Pointer { down: true, .. })
+        )));
+        assert!(tap.iter().any(|d| matches!(
+            d.packet.message,
+            Message::Input(Input::Pointer { down: false, .. })
+        )));
+    }
+    #[test]
     fn the_keyboard_and_lock_keep_their_own_fingers() {
         let mut s = phone();
         s.request(
