@@ -1071,10 +1071,10 @@ type, `0x0a`/`0x0b` read; default MTU 23.
 ## SE6 user owner qualification
 
 The phone image's Bluetooth feature gives btd `resource/qcom-bt-uart` and
-`resource/qcom-bt-power`. The same transport is available to a standalone
-btcheck image given these grants. The older image configuration selects the
-legacy transport by omitting the UART grant. The first attach selects one path
-for the boot. Calls 137–140 remain assigned to the legacy path until both
+`resource/qcom-bt-power`. A btcheck image can use the same transport with
+these grants after ufsd installs the Apps/UFS domain. The older image
+configuration selects the legacy transport by omitting the UART grant. The
+first attach selects one path for the boot. Calls 137–140 remain assigned to the legacy path until both
 physical profiles pass. When the handlers and clients are removed, reserve
 those numbers permanently.
 
@@ -1119,15 +1119,16 @@ for fajita. ABL applies the installed overlay on the physical boot.
 
 Build from the clean branch to be qualified. On pinkerton, `INPUTS` is
 `/Users/fairfieldt/dev/dross/results/one-graph-phone-restart/voyage-ogpr-branch/inputs`.
-`RECORD` is a new results directory. Save the build SHA, `phone.json`,
-`image.json` and the console from each boot. Run these commands for each
-board and its USB serial.
+`BUILD_ROOT` is an absolute path to a task-owned build directory outside
+`target/`. `RECORD` is a new results directory. Save the build SHA,
+`phone.json`, `image.json` and the console from each boot. Run these
+commands for each board and its USB serial.
 
 ```sh
 git rev-parse HEAD
 (
     cd dross
-    cargo xtask image phone --out "target/g1-$BOARD" -- \
+    cargo xtask image phone --out "$BUILD_ROOT/$BOARD" -- \
         --stock "$INPUTS/$BOARD-stock.dtb" \
         --mainline "$INPUTS/$BOARD-mainline.dtb" \
         --board-dir "$INPUTS/$BOARD-board" --bluetooth "$INPUTS/bt"
@@ -1136,7 +1137,7 @@ git rev-parse HEAD
 python3 dross/phone/usb_console.py --serial "$SERIAL" --read 900 --rejoin 30 \
     --out "$RECORD/$BOARD-console.log"
 python3 dross/phone/run.py --serial "$SERIAL" boot \
-    "dross/target/g1-$BOARD/image/dross-$BOARD.img"
+    "$BUILD_ROOT/$BOARD/image/dross-$BOARD.img"
 ```
 
 1. Open Settings → Bluetooth. With a known BLE advertiser nearby, turn it
@@ -1152,7 +1153,7 @@ python3 dross/phone/run.py --serial "$SERIAL" boot \
 
    ```sh
    python3 dross/desktop/tools/ship.py --host "$PHONE_HOST" --key "$PHONE_KEY" \
-       --restart btd --file "dross/target/g1-$BOARD/image/btd.elf"
+       --restart btd --file "$BUILD_ROOT/$BOARD/image/btd.elf"
    ```
 
 3. With Bluetooth on again, run `/usr/bin/initctl kill btd` over SSH. A
