@@ -441,16 +441,10 @@ pub fn lstat(path: &Path) -> io::Result<FileAttr> {
     Ok(FileAttr(path_op(7, path, None)?))
 }
 pub fn unlink(path: &Path) -> io::Result<()> {
-    if stat(path)?.file_type().is_dir() {
-        return Err(io::ErrorKind::IsADirectory.into());
-    }
-    path_op(2, path, None).map(|_| ())
+    path_op(9, path, None).map(|_| ())
 }
 pub fn rmdir(path: &Path) -> io::Result<()> {
-    if !stat(path)?.file_type().is_dir() {
-        return Err(io::ErrorKind::NotADirectory.into());
-    }
-    path_op(2, path, None).map(|_| ())
+    path_op(10, path, None).map(|_| ())
 }
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     path_op(3, from, Some(to)).map(|_| ())
@@ -489,8 +483,13 @@ pub fn readlink(path: &Path) -> io::Result<PathBuf> {
         OsString::from_encoded_bytes_unchecked(bytes)
     }))
 }
-pub fn symlink(_: &Path, _: &Path) -> io::Result<()> {
-    unsupported()
+pub fn symlink(target: &Path, name: &Path) -> io::Result<()> {
+    let name = native_path(name)?;
+    let target = target.as_os_str().as_encoded_bytes();
+    let mut out = [0; 5];
+    result(unsafe {
+        dross_host_path_op(8, name.as_ptr(), name.len(), target.as_ptr(), target.len(), out.as_mut_ptr())
+    })
 }
 pub fn link(from: &Path, to: &Path) -> io::Result<()> {
     path_op(6, from, Some(to)).map(|_| ())

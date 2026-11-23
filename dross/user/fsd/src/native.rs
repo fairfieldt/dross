@@ -725,16 +725,43 @@ impl Objects {
                 create.extend_from_slice(path.as_bytes());
                 done(mount_op(&create, readonly, mapped)?)
             }
-            directory_ops::REMOVE => {
+            schema::FILES_SYMLINK => {
+                let dir = &self.directories[at];
+                dir.require_writable()?;
+                let name_end = 4 + u32_at(request, 0)? as usize;
+                let name = request.get(4..name_end).ok_or(code::INVALID)?;
+                let target = request.get(name_end..).ok_or(code::INVALID)?;
+                if name.is_empty() || target.is_empty() || target.len() > 4096 || target.contains(&0) {
+                    return Err(code::INVALID);
+                }
+                let (path, mode) = dir.resolve_leaf(name, true)?;
+                if mode.is_some() {
+                    return Err(code::EXISTS);
+                }
+                // Only the new directory entry is resolved. The target is stored literally.
+                let mut create = 8u32.to_le_bytes().to_vec();
+                create.extend_from_slice(&(path.as_bytes().len() as u32).to_le_bytes());
+                create.extend_from_slice(path.as_bytes());
+                create.extend_from_slice(target);
+                done(mount_op(&create, readonly, mapped)?)
+            }
+            directory_ops::REMOVE | schema::FILES_UNLINK_FILE | schema::FILES_REMOVE_DIRECTORY => {
                 let dir = &self.directories[at];
                 dir.require_writable()?;
                 if request.is_empty() {
                     return Err(code::INVALID);
                 }
-                let (path, mode) = dir.resolve(request)?;
+                let (path, mode) = dir.resolve_leaf(request, ordinal != directory_ops::REMOVE)?;
                 let mode = mode.ok_or(code::NOT_FOUND)?;
                 let mut remove = 6u32.to_le_bytes().to_vec();
                 remove.extend_from_slice(&u32::from(mode & S_IFMT == S_IFDIR).to_le_bytes());
+                let is_dir = mode & S_IFMT == S_IFDIR;
+                if ordinal == schema::FILES_UNLINK_FILE && is_dir {
+                    return Err(code::IS_DIRECTORY);
+                }
+                if ordinal == schema::FILES_REMOVE_DIRECTORY && !is_dir {
+                    return Err(code::NOT_DIRECTORY);
+                }
                 remove.extend_from_slice(path.as_bytes());
                 done(mount_op(&remove, readonly, mapped)?)
             }

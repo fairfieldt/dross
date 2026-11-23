@@ -204,6 +204,9 @@ PROTOCOL RESOURCES 0x43525352 1
 # The system file picker (desktop/file-chooser): an app's `picker` channel to the launcher, `PICK`. Its own framing.
 PROTOCOL PICKER 0x4b434950 1
 # Playback: audiod's version-2 `factory`, `stream` and `control` endpoints (user/audiod/src/stream.rs).
+ORDINAL FILES SYMLINK 13
+ORDINAL FILES UNLINK_FILE 14
+ORDINAL FILES REMOVE_DIRECTORY 15
 # Its own 32-byte framing, not the Oscar header; major is the wire's version field. Version 1's PLAY is not registered.
 PROTOCOL AUDIO 0x4455414f 2
 ORDINAL AUDIO CLOSE 2

@@ -149,6 +149,13 @@ component may be a symlink. READ_LINK returns its stored target bytes, up to
 4096 bytes. LINK_INFO returns the ordinary INFO layout for the link itself.
 Intermediate symlinks are rejected on all three operations.
 
+FILES ordinal 13, `SYMLINK`, takes a u32 destination-name length, the
+destination name, and the literal target bytes. The name must be absent under
+the writable directory. Ordinals 14 and 15, `UNLINK_FILE` and `REMOVE_DIRECTORY`,
+take a relative path. The service checks its type and removes the leaf in one
+request. UNLINK_FILE accepts symlinks. REMOVE_DIRECTORY requires an empty
+directory. Both reject intermediate symlinks and deletion of the delegated root.
+
 FILE ordinal 11, `APPEND`, takes up to 60 KiB of file data. The service selects
 EOF and writes in one operation, returning the resulting offset followed by the
 number of bytes written (two little-endian u64s). Ordinal 12, `SET_TIMES`,

@@ -364,6 +364,16 @@ impl Directory {
             .map(|_| ())
     }
 
+    pub fn unlink(&mut self, path: &str, directory: bool, deadline: Deadline) -> Result<(), FileError> {
+        let ordinal = if directory { super::schema::FILES_REMOVE_DIRECTORY } else { super::schema::FILES_UNLINK_FILE };
+        self.call(ordinal, &[path.as_bytes()], deadline).map(|_| ())
+    }
+
+    pub fn symlink(&mut self, name: &str, target: &[u8], deadline: Deadline) -> Result<(), FileError> {
+        let name_len = (name.len() as u32).to_le_bytes();
+        self.call(super::schema::FILES_SYMLINK, &[&name_len, name.as_bytes(), target], deadline).map(|_| ())
+    }
+
     pub fn remove_tree(&mut self, path: &str, deadline: Deadline) -> Result<(), FileError> {
         self.call(directory_ops::REMOVE_TREE, &[path.as_bytes()], deadline)
             .map(|_| ())

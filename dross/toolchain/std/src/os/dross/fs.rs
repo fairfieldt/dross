@@ -1,7 +1,14 @@
-//! Positional reads through an explicitly delegated native filesystem object.
+//! Operations on the delegated native filesystem.
+use crate::path::Path;
 use crate::fs::File;
 use crate::io;
 use crate::sys::AsInner;
+
+/// Create a symbolic link containing the supplied target path.
+#[stable(feature = "dross_os", since = "1.99.1")]
+pub fn symlink<P: AsRef<Path>, Q: AsRef<Path>>(target: P, link: Q) -> io::Result<()> {
+    crate::sys::fs::symlink(target.as_ref(), link.as_ref())
+}
 
 /// Read an opened native file without modifying its shared stream cursor.
 #[stable(feature = "dross_os", since = "1.99.1")]

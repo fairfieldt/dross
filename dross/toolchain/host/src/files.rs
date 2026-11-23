@@ -395,7 +395,13 @@ unsafe extern "C" fn dross_host_path_op(
     out: *mut u64,
 ) -> i32 {
     let result = (|| {
-        let (path, to) = unsafe { (text(path, len)?, text(to, to_len)?) };
+        let path = unsafe { text(path, len)? };
+        if op == 8 {
+            if picked(path).is_some() { return Err(3); }
+            let target = unsafe { slice::from_raw_parts(to, to_len) };
+            return root(|dir| dir.symlink(path, target, deadline()));
+        }
+        let to = unsafe { text(to, to_len)? };
         // A picked file can be looked at, not made, moved or removed; nor can anything else be under `picked/`.
         if let Some(found) = picked(path) {
             let (file, _) = found?;
@@ -458,6 +464,7 @@ unsafe extern "C" fn dross_host_readdir(
     emit: extern "C" fn(*mut (), *const u8, usize, u32, u64),
 ) -> i32 {
     let result = (|| {
+            9 | 10 => root.unlink(path, op == 10, deadline()),
         let path = unsafe { text(path, len) }?;
         let mut directory = root(|root| root.open_directory(path, false, deadline()))?;
         let end = deadline();
