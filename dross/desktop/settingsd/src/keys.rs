@@ -50,6 +50,8 @@ pub const DISPLAY_OFF: &[u32] = &[60, 120, 300, 600, 900, 1800, 0];
 
 pub const KEYS: &[Key] = &[
     Key { name: "timezone", kind: Kind::Zone, owner: Owner::Window, default: oscar_desktop::timezone::DEFAULT },
+    Key { name: "text-size", kind: Kind::Range(13, 21), owner: Owner::Window, default: "13" },
+    Key { name: "strong-focus", kind: Kind::Flag, owner: Owner::Window, default: "0" },
     Key { name: "clock", kind: Kind::Choice(&["24", "12"]), owner: Owner::Window, default: "24" },
     Key { name: "layout", kind: Kind::Layouts, owner: Owner::Window, default: "us" },
     Key { name: "key-repeat-delay", kind: Kind::Range(200, 1000), owner: Owner::Window, default: "500" },

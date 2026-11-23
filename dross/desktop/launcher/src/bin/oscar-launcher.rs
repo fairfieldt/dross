@@ -1143,6 +1143,9 @@ impl Desktop<'_> {
                 boot = boot.value("storage-total", &format!("{total}")).value("storage-free", &format!("{free}"));
             }
         }
+        let appearance = oscar_ui_native::appearance();
+        boot = boot.value("text-size", &format!("{}", appearance.text_size))
+            .value("strong-focus", if appearance.strong_focus { "1" } else { "0" });
         if let Some(count) = self.window_surfaces {
             boot = boot.value("window-surfaces", &format!("{count}"));
         }
@@ -2186,7 +2189,9 @@ impl Desktop<'_> {
 
     /// Takes in what the window server says unasked: the hot key, or a program tapped on Home.
     fn heard(&mut self, message: &[u8]) -> bool {
-        if message == b"SSKY" {
+        if let Some(style) = oscar_desktop::settings::Appearance::from_message(message) {
+            oscar_ui_native::set_appearance(style);
+        } else if message == b"SSKY" {
             self.pending_screenshot = true;
         } else if message == LAUNCHER_HOT_KEY {
             self.pending_hot_key = true;
@@ -2214,10 +2219,17 @@ impl Desktop<'_> {
     }
 
     fn save_screenshot(&mut self, hidden: u32) {
-        match self.screenshot(hidden) {
-            Ok(name) => println!("launcher: saved Pictures/{name}"),
-            Err(error) => println!("launcher: screenshot could not be saved: {error:?}"),
-        }
+        let result = match self.screenshot(hidden) {
+            Ok(name) => m::screenshot_saved(name.as_str()),
+            Err(error) => {
+                println!("launcher: screenshot could not be saved: {error:?}");
+                m::screenshot_failed()
+            }
+        };
+        let tags: Vec<_> = self.tags.iter().map(String::as_str).collect();
+        let mut note = b"NOTE".to_vec();
+        note.extend_from_slice(Intl::new(&tags).format(&result).as_bytes());
+        let _ = sys::channel_write(self.windowd, &note, &[]);
     }
     fn hot_key_pressed(&mut self) -> bool {
         let mut bytes = [0u8; 512];

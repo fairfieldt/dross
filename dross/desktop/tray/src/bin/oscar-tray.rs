@@ -590,6 +590,11 @@ impl Tray {
                 Ok((8, 0)) if matches!(&bytes[..4], b"OPEN" | b"PRES") => {
                     self.pressed(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), &bytes[..4] == b"OPEN");
                 }
+                Ok((n, 0)) => {
+                    if let Some(style) = oscar_desktop::settings::Appearance::from_message(&bytes[..n]) {
+                        oscar_ui_native::set_appearance(style);
+                    }
+                }
                 Ok(_) => {}
                 Err(Error::ShouldWait | Error::TimedOut) => return true,
                 Err(_) => return false,

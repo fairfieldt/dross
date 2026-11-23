@@ -74,7 +74,7 @@ fn values_are_saved_then_boot_then_default() {
 fn only_keys_whose_owner_is_here_are_described() {
     let s = service("", &[], &[Owner::Window]);
     let names: Vec<String> = s.describe().into_iter().map(|d| d.name).collect();
-    assert_eq!(names, ["timezone", "clock", "layout", "key-repeat-delay", "key-repeat-rate", "pointer-speed", "natural-scroll"]);
+    assert_eq!(names, ["timezone", "text-size", "strong-focus", "clock", "layout", "key-repeat-delay", "key-repeat-rate", "pointer-speed", "natural-scroll"]);
     let mut s = service("volume 30\n", &[], &[Owner::Window]);
     assert_eq!(change(&mut s, op::GET, "volume").0, status::UNKNOWN);
     assert_eq!(change(&mut s, op::SET, "volume 40").0, status::UNKNOWN);
@@ -151,7 +151,7 @@ fn every_value_is_given_again_after_a_restart_or_an_owners_return() {
     let mut s = service("clock 12\npointer-speed 8\nvolume 30\n", &[], &[Owner::Window, Owner::Audio]);
     assert!(s.apply_all(Owner::Window, true));
     let given: Vec<&str> = s.owners.given.iter().map(|(n, _)| *n).collect();
-    assert_eq!(given, ["timezone", "clock", "layout", "key-repeat-delay", "key-repeat-rate", "pointer-speed", "natural-scroll"]);
+    assert_eq!(given, ["timezone", "text-size", "strong-focus", "clock", "layout", "key-repeat-delay", "key-repeat-rate", "pointer-speed", "natural-scroll"]);
     assert!(s.owners.given.contains(&("clock", "12".into())) && s.owners.given.contains(&("pointer-speed", "8".into())));
     s.owners.given.clear();
     assert!(s.apply_all(Owner::Audio, false));

@@ -20,6 +20,7 @@ use oscar_ui::{
 };
 use pages::{
     about::About, all_settings::AllSettings, bluetooth::Bluetooth, date_time::DateTime, display::Display,
+    accessibility::Accessibility,
     keyboard::Keyboard, permissions::Permissions, pointer::Pointer, sound::Sound, wifi::WifiPage, Frame,
 };
 pub use pages::{about::Machine, bluetooth::Search};
@@ -74,11 +75,12 @@ pub enum Page {
     Keyboard,
     Pointer,
     DateTime,
+    Accessibility,
     Permissions,
     About,
     All,
 }
-pub const PAGES: [Page; 10] = [
+pub const PAGES: [Page; 11] = [
     Page::Wifi,
     Page::Bluetooth,
     Page::Sound,
@@ -86,6 +88,7 @@ pub const PAGES: [Page; 10] = [
     Page::Keyboard,
     Page::Pointer,
     Page::DateTime,
+    Page::Accessibility,
     Page::Permissions,
     Page::About,
     Page::All,
@@ -101,6 +104,7 @@ impl Page {
             Page::Keyboard => "keyboard",
             Page::Pointer => "pointer",
             Page::DateTime => "date-time",
+            Page::Accessibility => "accessibility",
             Page::Permissions => "permissions",
             Page::About => "about",
             Page::All => "all",
@@ -115,6 +119,7 @@ impl Page {
             Page::Keyboard => m::page_keyboard(),
             Page::Pointer => m::page_pointer(),
             Page::DateTime => m::page_date_time(),
+            Page::Accessibility => m::page_accessibility(),
             Page::Permissions => m::page_permissions(),
             Page::About => m::page_about(),
             Page::All => m::page_all(),
@@ -127,6 +132,7 @@ impl Page {
             "brightness" | "display-off-battery" | "display-off-charger" => Page::Display,
             "layout" | "key-repeat-delay" | "key-repeat-rate" => Page::Keyboard,
             "pointer-speed" | "natural-scroll" => Page::Pointer,
+            "text-size" | "strong-focus" => Page::Accessibility,
             "timezone" | "clock" => Page::DateTime,
             "wifi" => Page::Wifi,
             _ => Page::All,
@@ -139,6 +145,7 @@ impl Page {
             Page::Display => &["brightness", "display-off-battery", "display-off-charger"],
             Page::Keyboard => &["layout", "key-repeat-delay", "key-repeat-rate"],
             Page::Pointer => &["pointer-speed", "natural-scroll"],
+            Page::Accessibility => &["text-size", "strong-focus"],
             Page::DateTime => &["timezone", "clock"],
             _ => &[],
         }
@@ -157,6 +164,8 @@ pub fn label_of(key: &str) -> Option<Msg> {
         "key-repeat-rate" => m::repeat_speed(),
         "pointer-speed" => m::pointer_speed(),
         "natural-scroll" => m::natural_scrolling(),
+        "text-size" => m::text_size(),
+        "strong-focus" => m::strong_focus(),
         "timezone" => m::time_zone(),
         "clock" => m::clock_24(),
         "wifi" => oscar_panels::m::wifi_switch(),
@@ -200,6 +209,7 @@ pub struct Settings {
     keyboard: Keyboard,
     pointer: Pointer,
     date_time: DateTime,
+    accessibility: Accessibility,
     permissions: Permissions,
     about: About,
     all: AllSettings,
@@ -260,6 +270,8 @@ impl Settings {
         let pointer = Pointer::build(ui, stack);
         built(Page::DateTime);
         let date_time = DateTime::build(ui, stack);
+        built(Page::Accessibility);
+        let accessibility = Accessibility::build(ui, stack);
         built(Page::Permissions);
         let permissions = Permissions::build(ui, stack);
         built(Page::About);
@@ -288,6 +300,7 @@ impl Settings {
             keyboard,
             pointer,
             date_time,
+            accessibility,
             permissions,
             about,
             all,
@@ -319,7 +332,7 @@ impl Settings {
         match page {
             Page::Wifi => self.wifi.is_some(),
             Page::Bluetooth => self.bluetooth.is_some(),
-            Page::Sound | Page::Display => self.settings && has(page),
+            Page::Sound | Page::Display | Page::Accessibility => self.settings && has(page),
             // Until settingsd has answered, the window server's pages are assumed: it is always there.
             Page::Keyboard | Page::Pointer | Page::DateTime => self.settings && (!self.answered || has(page)),
             Page::Permissions | Page::All => self.settings,
@@ -367,7 +380,7 @@ impl Settings {
         // Narrow, a form's labels go above their controls.
         let columns = if narrow { 1 } else { 2 };
         let [brightness, times] = self.display.forms();
-        for form in [brightness, times, self.keyboard.form, self.pointer.form, self.about.form] {
+        for form in [brightness, times, self.keyboard.form, self.pointer.form, self.accessibility.form, self.about.form] {
             ui.update(form, |grid, cx| grid.set_columns(cx, columns));
         }
         ui.set_visible(self.nav, !narrow || !self.open);
@@ -424,6 +437,7 @@ impl Settings {
             Page::Keyboard => self.keyboard.targets(),
             Page::Pointer => self.pointer.targets(),
             Page::DateTime => self.date_time.targets(),
+            Page::Accessibility => self.accessibility.targets(),
             Page::About => self.about.targets(),
             _ => Vec::new(),
         }
@@ -438,6 +452,7 @@ impl Settings {
             Page::Keyboard => &self.keyboard.frame,
             Page::Pointer => &self.pointer.frame,
             Page::DateTime => &self.date_time.frame,
+            Page::Accessibility => &self.accessibility.frame,
             Page::Permissions => &self.permissions.frame,
             Page::About => &self.about.frame,
             Page::All => &self.all.frame,
@@ -451,11 +466,12 @@ impl Settings {
             self.sound.show(ui, known);
             self.display.show(ui, known);
             self.keyboard.show(ui, known);
+            self.accessibility.show(ui, known);
             self.pointer.show(ui, known);
             self.date_time.show(ui, known);
             self.all.show(ui, known);
         }
-        for page in [Page::Sound, Page::Display, Page::Keyboard, Page::Pointer, Page::DateTime, Page::Permissions, Page::All] {
+        for page in [Page::Sound, Page::Display, Page::Keyboard, Page::Pointer, Page::DateTime, Page::Accessibility, Page::Permissions, Page::All] {
             let Some(frame) = self.frame(page) else { continue };
             let (body, answering) = (frame.body, self.answering);
             let line = if !answering {
@@ -635,6 +651,7 @@ impl Settings {
             (Page::Keyboard, self.keyboard.handle(ui, event)),
             (Page::Pointer, self.pointer.handle(ui, event)),
             (Page::DateTime, self.date_time.handle(ui, event)),
+            (Page::Accessibility, self.accessibility.handle(ui, event)),
             (Page::Permissions, self.permissions.handle(ui, event)),
             (Page::All, self.all.handle(ui, event)),
         ]

@@ -6,6 +6,19 @@ use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_native::window::{Event as WindowEvent, Window};
 use oscar_ui::{Backend, BackendError, BackendEvent, Cursor, Rect, Relation, TextState};
 
+use core::sync::atomic::{AtomicU16, Ordering};
+use oscar_desktop::settings::Appearance;
+
+// Bootstrap sets both together before an app opens windows; the two shell services update on change.
+static APPEARANCE: AtomicU16 = AtomicU16::new(13);
+pub fn set_appearance(style: Appearance) {
+    APPEARANCE.store(u16::from(style.text_size) | (u16::from(style.strong_focus) << 8), Ordering::Relaxed);
+}
+pub fn appearance() -> Appearance {
+    let value = APPEARANCE.load(Ordering::Relaxed);
+    Appearance { text_size: value as u8, strong_focus: value >> 8 != 0 }
+}
+
 const WINDOW_BIT: u64 = 1;
 const WAKE_BIT: u64 = 2;
 const FIRST_SOURCE: u32 = 2;
@@ -93,6 +106,7 @@ impl Backend for WindowBackend {
             .send_message(oscar_desktop::protocol::Message::PanelVisible(visible))
             .map_err(disconnected)
     }
+    fn appearance(&self) -> Appearance { appearance() }
     fn dimensions(&self) -> Option<(u32, u32)> {
         Some(self.window.dimensions())
     }
@@ -269,6 +283,9 @@ impl Backend for WindowBackend {
 /// The user's language preferences from the bootstrap: `locale`, BCP 47 tags separated by commas.
 /// English when there are none. Passed explicitly, as the native API has no environment.
 pub fn preferences(bootstrap: &Bootstrap) -> Vec<String> {
+    if let Some(size @ 13..=21) = bootstrap.value_u64("text-size") {
+        set_appearance(Appearance { text_size: size as u8, strong_focus: bootstrap.value("strong-focus") == Some("1") });
+    }
     match bootstrap.value("locale") {
         Some(list) => list
             .split(',')

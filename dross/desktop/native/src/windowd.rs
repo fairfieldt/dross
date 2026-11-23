@@ -532,7 +532,7 @@ fn tray_request(bytes: &[u8], handles: usize) -> Option<TrayRequest> {
 const LAUNCHER_BIT: u64 = 62;
 
 /// A setting from settingsd, as the server, key repeat and the pointer take it.
-fn apply(setting: Setting, server: &mut Server, repeat: &mut KeyRepeat, pointer: &mut SeatPointer) {
+fn apply(setting: Setting, server: &mut Server, repeat: &mut KeyRepeat, pointer: &mut SeatPointer, appearance: &mut settings::Appearance) {
     match setting {
         // Checked already: the name is one this build knows.
         Setting::TimeZone(name) => {
@@ -543,6 +543,8 @@ fn apply(setting: Setting, server: &mut Server, repeat: &mut KeyRepeat, pointer:
         Setting::RepeatDelayMs(ms) => repeat.set_delay_ms(ms),
         Setting::RepeatRate(rate) => repeat.set_rate(rate),
         Setting::PointerSpeed(speed) => pointer.set_speed(speed),
+        Setting::TextSize(size) => appearance.text_size = size,
+        Setting::StrongFocus(on) => appearance.strong_focus = on,
         Setting::NaturalScroll(on) => pointer.set_natural_scroll(on),
     }
 }
@@ -1271,6 +1273,9 @@ fn run_common(
     let tray = b.handle("tray").filter(|channel| sys::channel_bind(*channel, notify, 1 << LAUNCHER_BIT).is_ok());
     server.set_clock_pressable(tray.is_some());
     let mut tray_gone = false;
+    let mut appearance = settings::Appearance::default();
+    let mut launcher_appearance = None;
+    let mut tray_appearance = None;
     let mut capture = capture::Capture::default();
     // settingsd's channel. Init holds it open across settingsd's runs; without it the defaults stay.
     let mut settings = b.handle("settings").filter(|channel| sys::channel_bind(*channel, notify, 1 << LAUNCHER_BIT).is_ok());
@@ -1467,7 +1472,10 @@ fn run_common(
                 let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
                 match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
                     Ok((n, count)) => match tray_request(&bytes[..n], count) {
-                        Some(TrayRequest::Clear) => server.clear_tray(),
+                        Some(TrayRequest::Clear) => {
+                            tray_appearance = None;
+                            server.clear_tray();
+                        }
                         Some(TrayRequest::Icon(id, icon)) => {
                             let _ = server.set_tray_icon(id, icon);
                         }
@@ -1784,8 +1792,8 @@ fn run_common(
                     }
                     let setting = if count == 0 { settings::parse(&bytes[..n]) } else { Err(Refused::Malformed) };
                     match (setting, &seat_thread) {
-                        (Ok(setting), Some(thread)) => apply(setting, &mut server, &mut repeat, &mut thread.pointer.lock()),
-                        (Ok(setting), None) => apply(setting, &mut server, &mut repeat, &mut pointer),
+                        (Ok(setting), Some(thread)) => apply(setting, &mut server, &mut repeat, &mut thread.pointer.lock(), &mut appearance),
+                        (Ok(setting), None) => apply(setting, &mut server, &mut repeat, &mut pointer, &mut appearance),
                         // A newer settingsd may know keys this doesn't. None of these values is private.
                         (Err(refused), _) if !setting_refused => {
                             setting_refused = true;
@@ -1796,6 +1804,12 @@ fn run_common(
                 }
                 Err(e) if idle(e) => break,
                 Err(_) => settings = None,
+            }
+        }
+        for (channel, sent) in [(launcher, &mut launcher_appearance), (tray, &mut tray_appearance)] {
+            if let Some(channel) = channel && *sent != Some(appearance)
+                && sys::channel_write(channel, &appearance.message(), &[]).is_ok() {
+                *sent = Some(appearance);
             }
         }
         capture.poll(&server);

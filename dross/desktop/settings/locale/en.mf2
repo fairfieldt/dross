@@ -91,3 +91,7 @@ forget = {{Forget}}
 
 storage-used = {{Storage used}}
 storage-free = {{Storage free}}
+page-accessibility = {{Accessibility}}
+text-size = {{Text size}}
+strong-focus = {{High-contrast keyboard focus}}
+reopen-apps = {{Reopen apps to apply these settings.}}

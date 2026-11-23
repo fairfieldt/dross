@@ -120,6 +120,19 @@ impl PaintCx<'_> {
         }
         let ink = self.theme.ink;
         let (right, bottom) = (rect.x + rect.w as i32 - 1, rect.y + rect.h as i32 - 1);
+        if self.theme.strong_focus {
+            // A light inner edge keeps the dark ring visible over selections and dark surfaces.
+            for (offset, color) in [(0, ink), (1, self.theme.paper)] {
+                let (w, h) = (rect.w.saturating_sub(offset * 2), rect.h.saturating_sub(offset * 2));
+                if w == 0 || h == 0 { break; }
+                let (x, y) = (rect.x + offset as i32, rect.y + offset as i32);
+                self.fill(Rect::new(x, y, w, 1), color);
+                self.fill(Rect::new(x, y + h as i32 - 1, w, 1), color);
+                self.fill(Rect::new(x, y, 1, h), color);
+                self.fill(Rect::new(x + w as i32 - 1, y, 1, h), color);
+            }
+            return;
+        }
         for x in (rect.x..=right).step_by(2) {
             self.fill(Rect::new(x, rect.y, 1, 1), ink);
             self.fill(Rect::new(x, bottom, 1, 1), ink);

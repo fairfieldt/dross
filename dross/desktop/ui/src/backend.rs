@@ -54,6 +54,9 @@ pub trait Backend {
     fn show_input_panel(&mut self, _visible: bool) -> Result<(), BackendError> {
         Ok(())
     }
+    fn appearance(&self) -> oscar_desktop::settings::Appearance {
+        oscar_desktop::settings::Appearance::default()
+    }
     fn dimensions(&self) -> Option<(u32, u32)> {
         None
     }

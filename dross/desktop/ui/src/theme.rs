@@ -17,6 +17,7 @@ pub struct Theme {
     pub caret: u32,
     /// Default body text size in logical pixels.
     pub text_size: u32,
+    pub strong_focus: bool,
     /// Space between controls.
     pub gap: u32,
     pub scrollbar: u32,
@@ -49,6 +50,7 @@ impl Default for Theme {
             caret: Desktop::INK,
             title: Desktop::TITLE,
             text_size: 13,
+            strong_focus: false,
             gap: 8,
             scrollbar: 18,
             terminal: Desktop::TERMINAL,

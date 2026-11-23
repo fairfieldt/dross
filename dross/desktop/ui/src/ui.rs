@@ -286,7 +286,8 @@ impl<B: Backend> Ui<B> {
             Canvas::new(options.width, options.height).map_err(|_| BackendError::Protocol)?;
         let language = String::from(options.intl.language());
         let mut tree = Tree::for_a_window();
-        let theme = Theme::default();
+        let appearance = backend.appearance();
+        let theme = Theme { text_size: u32::from(appearance.text_size), strong_focus: appearance.strong_focus, ..Theme::default() };
         // The root's background is what damaged areas are repainted over.
         let (root, _) = tree.insert(Box::new(Column::new().background(theme.face)), None);
         let (width, height) = (options.width / scale, options.height / scale);
@@ -295,6 +296,7 @@ impl<B: Backend> Ui<B> {
             backend,
             tree,
             shared: Shared {
+                wheel_at: None,
                 text: options.text,
                 intl: options.intl,
                 theme,
@@ -2052,13 +2054,15 @@ impl<B: Backend> Ui<B> {
             return;
         }
         let mut at = hit(&self.tree, self.root, x, y);
+        self.shared.wheel_at=Some((x,y));
         while let Some(index) = at {
             let event = InputEvent::Wheel { delta };
             if dispatch(&mut self.tree, &mut self.shared, index, &event) == Handled::Yes {
-                return;
+                break;
             }
             at = self.tree.nodes[index as usize].parent;
         }
+        self.shared.wheel_at=None;
         // What's under the pointer may have scrolled.
         self.track_cursor();
     }

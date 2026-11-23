@@ -181,7 +181,7 @@ fn a_page_is_listed_only_for_what_this_machine_has() {
     let (mut ui, mut settings, _) = everything(720, 480);
     assert_eq!(
         rows(&mut ui),
-        ["Sound", "Display", "Keyboard", "Pointer", "Date & Time", "Permissions", "About", "Advanced", "All Settings"]
+        ["Sound", "Display", "Keyboard", "Pointer", "Date & Time", "Accessibility", "Permissions", "About", "Advanced", "All Settings"]
     );
     assert_eq!(words(&mut ui)[0], "Sound", "the first page shows");
 
@@ -189,7 +189,7 @@ fn a_page_is_listed_only_for_what_this_machine_has() {
     let mut service = settingsd("", &["volume", "mute", "brightness", "display-off-battery", "display-off-charger"]);
     let described = describe(&mut service);
     settings.show_settings(&mut ui, Some(&described));
-    assert_eq!(rows(&mut ui), ["Keyboard", "Pointer", "Date & Time", "Permissions", "About", "Advanced", "All Settings"]);
+    assert_eq!(rows(&mut ui), ["Keyboard", "Pointer", "Date & Time", "Accessibility", "Permissions", "About", "Advanced", "All Settings"]);
     assert_eq!(words(&mut ui)[0], "Keyboard", "a page that went shows the first that's left");
 
     let (mut ui, _) = opened(720, 480, Given { wifi: Some(0), bluetooth: true, ..with_settings() });
@@ -479,11 +479,11 @@ fn search_finds_pages_and_settings_and_the_app_itself() {
     assert!(find(&mut ui, Role::Slider, "Brightness").focused);
 
     search(&mut ui, &mut settings, "KEY");
-    assert_eq!(rows(&mut ui), ["Keyboard"]);
+    assert_eq!(rows(&mut ui), ["Keyboard", "High-contrast keyboard focus"]);
     search(&mut ui, &mut settings, "repeat");
     assert_eq!(rows(&mut ui), ["Delay before repeat", "Repeat speed"]);
     search(&mut ui, &mut settings, "system pref");
-    assert_eq!(rows(&mut ui).len(), 9, "every page");
+    assert_eq!(rows(&mut ui).len(), 10, "every page");
     search(&mut ui, &mut settings, "Preferences");
     assert!(rows(&mut ui).contains(&"Sound".to_string()));
     search(&mut ui, &mut settings, "zzz");
@@ -491,7 +491,7 @@ fn search_finds_pages_and_settings_and_the_app_itself() {
     // Escape clears it.
     ui.input(Input::press(Key::Escape, Mods::default()));
     drain(&mut ui, &mut settings);
-    assert_eq!(rows(&mut ui).len(), 9);
+    assert_eq!(rows(&mut ui).len(), 10);
 }
 
 #[test]

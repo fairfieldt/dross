@@ -17,6 +17,29 @@ pub enum Setting<'a> {
     RepeatRate(u32),
     PointerSpeed(u8),
     NaturalScroll(bool),
+    TextSize(u8),
+    StrongFocus(bool),
+}
+
+/// Appearance of newly opened toolkit windows. Shared with the launcher and tray on their private channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Appearance {
+    pub text_size: u8,
+    pub strong_focus: bool,
+}
+impl Default for Appearance {
+    fn default() -> Self { Self { text_size: 13, strong_focus: false } }
+}
+impl Appearance {
+    pub fn message(self) -> [u8; 6] {
+        [b'U', b'I', b'S', b'T', self.text_size, u8::from(self.strong_focus)]
+    }
+    pub fn from_message(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            [b'U', b'I', b'S', b'T', size @ 13..=21, focus @ 0..=1] => Some(Self { text_size: *size, strong_focus: *focus == 1 }),
+            _ => None,
+        }
+    }
 }
 
 /// Why a message changes nothing.
@@ -51,6 +74,8 @@ pub fn parse(bytes: &[u8]) -> Result<Setting<'_>, Refused<'_>> {
         "key-repeat-delay" => number(200..=1000).map(Setting::RepeatDelayMs),
         "key-repeat-rate" => number(2..=40).map(Setting::RepeatRate),
         "pointer-speed" => number(1..=10).map(|n| Setting::PointerSpeed(n as u8)),
+        "text-size" => number(13..=21).map(|n| Setting::TextSize(n as u8)),
+        "strong-focus" => flag("0", "1").map(Setting::StrongFocus),
         "natural-scroll" => flag("0", "1").map(Setting::NaturalScroll),
         _ => return Err(Refused::Unknown(key)),
     };
@@ -73,6 +98,8 @@ mod tests {
             ("clock 12", Setting::TwelveHour(true)),
             ("clock 24", Setting::TwelveHour(false)),
             ("layout us", Setting::Layouts("us")),
+            ("text-size 21", Setting::TextSize(21)),
+            ("strong-focus 1", Setting::StrongFocus(true)),
             ("key-repeat-delay 200", Setting::RepeatDelayMs(200)),
             ("key-repeat-delay 1000", Setting::RepeatDelayMs(1000)),
             ("key-repeat-rate 2", Setting::RepeatRate(2)),
@@ -102,6 +129,9 @@ mod tests {
             "timezone ",
             "clock 13",
             "clock  24",
+            "text-size 12",
+            "text-size 22",
+            "strong-focus 2",
             "key-repeat-delay 199",
             "key-repeat-delay 1001",
             "key-repeat-delay +500",
