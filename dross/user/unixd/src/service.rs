@@ -302,7 +302,8 @@ impl Pool {
                 wire::NET_REGISTER | wire::MOUNT => {
                     if envelope.handles.len() != 1
                         || (!legacy && (request.args[1] != 0
-                            || (request.number == wire::NET_REGISTER && !body.is_empty())))
+                            || (request.number == wire::NET_REGISTER && !body.is_empty())
+                            || (request.number == wire::MOUNT && (!path.starts_with('/') || path.as_bytes().contains(&0)))))
                     {
                         return Err(Error::InvalidArgs);
                     }

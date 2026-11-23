@@ -328,7 +328,6 @@ pub struct Service {
     /// The program in the boot image, if there is one.
     pub built_in: Option<Handle>,
     pub shipped: Option<String>,
-    pub system: Option<Handle>,
     pub handles: Vec<(String, Handle)>,
     pub capsules: Vec<Capsule>,
     /// pcid's connection, given to every run as `pci`.
@@ -390,12 +389,13 @@ impl Service {
         use sha2::Digest;
         let path = self.shipped.as_deref()?;
         let mut source = if self.unix.is_some() {
-            crate::files::Source::Legacy(self.system, path)
+            crate::files::Source::Unix(path)
         } else {
-            crate::files::Source::open(self.system, path)?
+            crate::files::Source::open(path)?
         };
         let image = source.image()?;
-        let size = image.len().filter(|&size| size != 0)?;
+        let size = image.len();
+        if size == 0 { return None; }
         let (sum, valid) = image.with_bytes(size, |bytes| {
             let sum: [u8; 32] = sha2::Sha256::digest(bytes).into();
             let valid = bytes.len() >= 20 && bytes[..6] == *b"\x7fELF\x02\x01"

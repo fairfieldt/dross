@@ -58,11 +58,11 @@ pub fn add(view: Handle, service: &str, prefixes: &[&str]) -> bool {
 /// One launch attempt uses the same directory connection for executable and build record.
 pub enum Source<'a> {
     Native(Directory, &'a str, Deadline),
-    Legacy(Option<Handle>, &'a str),
+    Unix(&'a str),
 }
 
 impl<'a> Source<'a> {
-    pub fn open(system: Option<Handle>, path: &'a str) -> Option<Self> {
+    pub fn open(path: &'a str) -> Option<Self> {
         let mut routes = ROUTES.lock();
         let route = routes
             .iter_mut()
@@ -79,7 +79,7 @@ impl<'a> Source<'a> {
             })
             .max_by_key(|(length, _)| *length);
         let Some((length, route)) = route else {
-            return Some(Self::Legacy(system, path));
+            return Some(Self::Unix(path));
         };
         // A missing provider is normal during boot and its own restart. Make one
         // bounded connect attempt. Do not turn absence into a Unix lookup.
@@ -125,10 +125,10 @@ impl<'a> Source<'a> {
                     .ok()?;
                 Some(Image {
                     memory: reader,
-                    length: Some(info.size),
+                    length: info.size,
                 })
             }
-            Self::Legacy(system, path) => Image::legacy((*system)?, path),
+            Self::Unix(path) => Image::unix(path),
         }
     }
 
@@ -145,9 +145,9 @@ impl<'a> Source<'a> {
                     .ok()?;
                 parse(&file.read(0, 256, deadline).ok()?)
             }
-            Self::Legacy(system, path) => {
-                let record = Image::legacy((*system)?, &alloc::format!("{path}.source"))?;
-                record.with_bytes(record.length?.min(256), parse)?
+            Self::Unix(path) => {
+                let record = Image::unix(&alloc::format!("{path}.source"))?;
+                record.with_bytes(record.len().min(256), parse)?
             }
         }
     }
@@ -155,22 +155,22 @@ impl<'a> Source<'a> {
 
 pub struct Image {
     pub memory: Memory,
-    length: Option<u64>,
+    length: u64,
 }
 
 impl Image {
-    fn legacy(system: Handle, path: &str) -> Option<Self> {
-        let (memory, length) = sys::unix_image_len(system, path).ok()?;
-        // SAFETY: UNIX_IMAGE returns an owned Memory handle after checking its type.
+    fn unix(path: &str) -> Option<Self> {
+        let (memory, length) =
+            dross_rt::unix_admin::image(crate::unix_admin_endpoint()?, path).ok()?;
+        // SAFETY: the admin client checked that the returned handle is Memory.
         Some(Self {
             memory: unsafe { Memory::from_raw(memory) },
             length,
         })
     }
 
-    pub fn len(&self) -> Option<u64> {
-        let pages = self.memory.size().ok()?;
-        Some(self.length.unwrap_or(pages).min(pages))
+    pub fn len(&self) -> u64 {
+        self.length
     }
 
     pub fn with_bytes<T>(&self, length: u64, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
@@ -178,7 +178,7 @@ impl Image {
         let map = self.memory.map(0, pages, vm::READ).ok()?;
         let len = usize::try_from(length.min(pages)).ok()?;
         // SAFETY: the mapping remains live, within bounds. This is private
-        // memory for native reads and the Unix loader's image for legacy reads.
+        // memory for native reads and the Unix instance's image for other paths.
         Some(f(unsafe { core::slice::from_raw_parts(map.as_ptr(), len) }))
     }
 }
