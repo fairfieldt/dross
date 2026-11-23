@@ -605,7 +605,7 @@ impl Settings {
                 self.go_back(ui);
                 return None;
             }
-            Event::UnhandledKey { key: Key::Escape, .. } => {
+            Event::UnhandledKey { key: Key::Escape | Key::Back, .. } => {
                 if self.narrow() && self.open {
                     self.go_back(ui);
                 } else if !self.query.is_empty() {

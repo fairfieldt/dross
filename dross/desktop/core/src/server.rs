@@ -1,5 +1,7 @@
 //! Single-owner compositor and window manager. A connection ID is assigned by the
 //! transport, never accepted from a client packet. Surfaces belong to that ID.
+#[path = "phone_lock.rs"]
+mod phone_lock;
 #[path = "server_input.rs"]
 mod text_input;
 #[path = "server_desktop.rs"]
@@ -880,7 +882,8 @@ impl Server {
         Ok(())
     }
     fn set_focus(&mut self, id: Option<u32>, out: &mut Vec<Delivery>) {
-        if self.focus == id {
+        // Keep the focused app for wake. A closing app can still hand its place to the next one.
+        if self.focus == id || (self.phone_locked() && self.windows.iter().any(|w| Some(w.id) == self.focus)) {
             return;
         }
         self.dismiss_popup(out);
@@ -916,6 +919,7 @@ impl Server {
             self.text_seat.home = true;
         }
         self.text_focus_changed(out);
+        if self.phone_locked() { return; }
         if let Some(w) = self.windows.iter().find(|w| Some(w.id) == id) {
             out.push(Self::delivery(w, 0, Message::Focus(true)));
             if self.keyboard != (0, [0; 6]) {
@@ -1293,7 +1297,7 @@ impl Server {
         Ok(())
     }
     fn owns_focus(&self, client: Client, window: u32) -> bool {
-        self.focus == Some(window)
+        !self.phone_locked() && self.focus == Some(window)
             && self.windows.iter().any(|w| w.id == window && w.owner == client)
     }
     /// Replaces what's copied, for the focused window's client only. Must be UTF-8.
@@ -1670,7 +1674,7 @@ impl Server {
     /// Only the trusted seat backend calls this, never an application connection.
     pub fn input(&mut self, input: Input) -> Vec<Delivery> {
         let mut out = Vec::new();
-        if self.touch_frame(input, &mut out) {
+        if self.phone_lock_input(input, &mut out) || self.touch_frame(input, &mut out) {
             return out;
         }
         if matches!(input, Input::Pointer { .. }) && self.text_seat.pointer_hidden != self.text_seat.in_touch {
@@ -2081,6 +2085,7 @@ impl Server {
         desktop: &desktop::Desktop,
         c: &mut impl Painter,
     ) {
+        if seat.lock.showing() { phone_lock::paint(&seat.lock,desktop,c); return; }
         c.desktop(Theme::DESKTOP);
         Self::paint_windows(windows, focus, pointer, cursor, seat, desktop, c);
     }

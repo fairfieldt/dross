@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Exercise the phone's lock, touch keyboard and navigation in a native AArch64 VM.
+Uses the real window server, keyboard and private settings store, with an ephemeral data disk.
+No browser ELF or Linux userspace needed for this input-only guest.
+"""
+import argparse
+import json
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import phone
+
+
+def build():
+    root = phone.ROOT
+    subprocess.run([root / 'aarch64/build.sh'], cwd=root, check=True)
+    cargo = ['cargo', 'build', '--release', '--target', 'aarch64-unknown-none']
+    subprocess.run([*cargo, '-p', 'init', '-p', 'virtiod', '-p', 'ramdiskd', '-p', 'fsd', '-p', 'dross-serviced',
+                    '--features', 'virtiod/native,ramdiskd/native', '--bins'], cwd=root, check=True)
+    subprocess.run([*cargo, '-p', 'oscar-desktop-native', '-p', 'oscar-ui-native', '-p', 'oscar-keyboard', '-p', 'oscar-settingsd',
+                    '--features', 'oscar-desktop-native/native,oscar-ui-native/native,oscar-keyboard/native,oscar-settingsd/native',
+                    '--bin', 'oscar-session', '--bin', 'oscar-windowd', '--bin', 'oscar-inputcheck', '--bin', 'oscar-keyboard',
+                    '--bin', 'oscar-settingsd'], cwd=root / 'desktop', check=True)
+    subprocess.run(['cargo', 'build', '--release', '-p', 'oscar-keyboard', '--example', 'layout'], cwd=root / 'desktop', check=True)
+
+
+def configuration(w, h, scale, lock):
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in phone.FONTS)
+    return f"""channel seat
+channel fsadmin
+channel disk
+channel fsready
+channel settings
+channel settingsadmin
+channel settingsview
+channel keyboard
+channel inputcheck
+broker @fsadmin=admin/files @settingsadmin=admin/settings @settingsview=view/settingsd %rules/settingsd=settings:files,files:files
+native ramdiskd @disk=disk %megabytes=512
+native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
+service fsd @disk=block @fsadmin=services @fsready=ready %files-root=/home %settings-root=/settings %format=1 %uuid={phone.DISK_UUID} %writable=1
+require fsready 60000 7265616479
+service oscar-settingsd @settings=window @settingsadmin=admin @settingsview=services
+native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @settings=settings @keyboard=client/keyboard @inputcheck=client/inputcheck %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %scale={scale} %mobile=1 %phone-lock={int(lock)} %boot-epoch=1795460000
+native oscar-keyboard @keyboard=window %width={w} %screen-height={h}
+native oscar-inputcheck @inputcheck=window {fonts}
+sleep 86400000
+"""
+
+
+def check(qmp, child, out, dims, scale, layout, lock):
+    width,height=dims
+    w,h=width//scale,height//scale
+    def tap(x,y): qmp.tap(round(x*scale),round(y*scale),width,height)
+    def screen(name): return qmp.screen(out,name,dims)
+    def finger(x,y,x2,y2):
+        qmp.touch(0,'begin',int(x*scale),int(y*scale),width,height)
+        qmp.touch(0,'begin',int(x2*scale),int(y2*scale),width,height)
+        qmp.touch(0,'end',int(x2*scale),int(y2*scale),width,height)
+    phone.wait_for(child,out/'qemu.log','inputcheck: ready',30)
+    if lock:
+        # Only a ready, confirmed-empty private store exposes enrollment.
+        end = time.monotonic()+16
+        while True:
+            pixels=screen('lock')
+            px=(round((h-106)*scale)*width+round((w/2-60)*scale))*3
+            if pixels[px:px+3] == bytes.fromhex('aaaaaa'): break
+            if time.monotonic()>end: raise RuntimeError('no enrollment button on the Lock Screen')
+            time.sleep(.2)
+        tap(w/2,h-106)
+        screen('set-passcode')
+        for _ in range(2):
+            for key in '583194': qmp.key(key)
+        end = time.monotonic()+16
+        while True:
+            pixels=screen('enrolled')
+            px=(round((h-54)*scale)*width+round((w/2-60)*scale))*3
+            if pixels[px:px+3] == bytes.fromhex('aaaaaa'): break
+            if time.monotonic()>end: raise RuntimeError('no unlock button after enrollment')
+            time.sleep(.2)
+        finger(w/2,h-8,w/2,h-95)
+        for key in '583194': qmp.key(key)
+        time.sleep(1.5)
+    top=h-layout['strip']-layout['height']
+    def key(name):
+        cap=next(c for c in layout['keys'] if c['name']==name)
+        x,y,cw,ch=cap['rect']
+        return x+cw/2,top+y+ch/2
+    # The inputcheck window may publish its initial state before the keyboard connects. Focus by tap.
+    tap(40,102 if not (w>h and w<1000) else 66)
+    time.sleep(.3)
+    screen('keyboard')
+    for c in 'hello': tap(*key(c))
+    phone.wait_for(child,out/'qemu.log','inputcheck: case 0 passed',8)
+    tap(*key('Hide'))
+    time.sleep(.2)
+    hidden=screen('hidden')
+    tap(w-28,h-24)
+    time.sleep(.2)
+    if screen('reopened')==hidden: raise RuntimeError('keyboard did not reopen')
+    finger(w/2,h-6,w/2,h-90)
+    time.sleep(.3)
+    screen('home')
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--no-build',action='store_true')
+    p.add_argument('--device',choices=phone.DEVICES,default='6t')
+    p.add_argument('--orientation',choices=['portrait','landscape'],default='portrait')
+    p.add_argument('--out',required=True,type=Path)
+    args=p.parse_args()
+    if not args.no_build: build()
+    out=args.out.resolve()
+    out.mkdir(parents=True,exist_ok=False)
+    device=phone.DEVICES[args.device]
+    width,height=device['size'] if args.orientation=='portrait' else device['size'][::-1]
+    scale=device['scale']
+    lock=args.device!='deck'
+    (out/'init.conf').write_text(configuration(width//scale,height//scale,scale,lock))
+    layout=json.loads(subprocess.check_output([phone.ROOT/'desktop/target/release/examples/layout',str(width//scale),str(height//scale)],text=True))
+    with tempfile.TemporaryDirectory(prefix='touch-',dir=phone.ROOT/'target') as tmp, tempfile.TemporaryDirectory(prefix='touch-qmp-') as sock:
+        bundle=Path(tmp)/'modules'
+        phone.pack(bundle,[(name,phone.NATIVE/name) for name in ['init','virtiod','ramdiskd','fsd','serviced']]
+            +[(name,phone.DESKTOP/name) for name in ['oscar-session','oscar-windowd','oscar-inputcheck','oscar-keyboard','oscar-settingsd']]
+            +[(name,phone.ROOT/'desktop/fonts'/name) for name in phone.FONTS]+[('init.conf',out/'init.conf')])
+        qmp_path=Path(sock)/'qmp'
+        command=['qemu-system-aarch64','-machine','virt,gic-version=3','-accel','hvf','-cpu','host','-smp','4','-m','3G',
+                 '-global','virtio-mmio.force-legacy=false','-kernel',str(phone.ROOT/'target/dross-aarch64.Image'),'-initrd',str(bundle),
+                 '-append',f'dross.display={width}x{height}','-device',f'virtio-gpu-device,xres={width},yres={height}',
+                 '-device','virtio-keyboard-device','-device','virtio-tablet-device','-device','virtio-multitouch-device','-display','none',
+                 '-serial',f'file:{out}/qemu.log','-monitor','none','-qmp',f'unix:{qmp_path},server=on,wait=off','-nic','none','-no-reboot']
+        with (out/'qemu-stderr.log').open('wb') as err, subprocess.Popen(command,stderr=err,stdout=err) as child:
+            qmp=None
+            try:
+                phone.wait_for(child,out/'qemu.log','windowd: first frame',60)
+                qmp=phone.Qmp(qmp_path)
+                check(qmp,child,out,(width,height),scale,layout,lock)
+            finally:
+                if qmp: qmp.close()
+                child.terminate()
+                try: child.wait(timeout=5)
+                except subprocess.TimeoutExpired: child.kill()
+    print('PASS', args.device, args.orientation)
+
+if __name__=='__main__': main()

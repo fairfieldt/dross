@@ -1,6 +1,7 @@
 //! The compositor brokers one revocable text session. The input service never owns application focus.
 use super::*;
-use crate::input::TextState;
+use crate::input::{Purpose, TextState};
+use crate::keyboard_geometry::KeyboardClass;
 use crate::protocol::{TouchPhase, TouchPoint};
 pub const PANEL_WINDOW: u32 = u32::MAX;
 pub const NAV: u32 = 48;
@@ -12,12 +13,18 @@ pub(super) struct TextSeat {
     pub client: Option<Client>,
     pub panel: Option<Panel>,
     pub visible: bool,
+    pub active_height: u32,
+    pub lock: super::phone_lock::Lock,
     pub mobile: bool,
     pub home: bool,
     pub session: u64,
     pub states: Vec<(u32, TextState)>,
     pub captured: bool,
     pub nav_down: Option<(i32, i32)>,
+    pub nav_lifted_at: Option<u64>,
+    pub touch_time: u64,
+    // At the leading screen edge, defer the first press until its direction is known.
+    pub edge_down: Option<(i32, i32)> ,
     pub last_sequence: u32,
     pub frames: Vec<(u32, Vec<TouchPoint>)>,
     pub contacts: Vec<(u32, u32)>,
@@ -42,24 +49,17 @@ impl Server {
         self.text_seat.pointer_hidden = mobile;
     }
     pub fn keyboard_height(&self) -> u32 {
-        if self.screen.height() < 500 {
-            170
-        } else if self.screen.width() < 600 {
-            260
-        } else {
-            320
-        }
+        self.keyboard_class().height(Purpose::Terminal)
+    }
+    fn keyboard_class(&self) -> KeyboardClass {
+        KeyboardClass::for_screen(self.screen.width(), self.screen.height())
+    }
+    fn bottom_strip(&self) -> u32 {
+        if self.text_seat.mobile { self.keyboard_class().strip(self.text_seat.visible) } else { desktop::TASKBAR_H }
     }
     pub fn work_size(&self) -> (u32, u32) {
-        let nav = if self.text_seat.mobile { NAV } else { desktop::TASKBAR_H };
-        let panel = if self.text_seat.visible {
-            self.text_seat
-                .panel
-                .as_ref()
-                .map_or(0, |p| p.canvas.height())
-        } else {
-            0
-        };
+        let nav = self.bottom_strip();
+        let panel = if self.text_seat.visible { self.text_seat.active_height } else { 0 };
         (
             self.screen.width() - BORDER * 2,
             self.screen
@@ -69,19 +69,16 @@ impl Server {
         )
     }
     fn panel_rect(&self) -> Rect {
-        let h = self
-            .text_seat
-            .panel
-            .as_ref()
-            .map_or(0, |p| p.canvas.height());
+        let h = self.text_seat.active_height;
         Rect::new(
             0,
-            (self.screen.height() - h - if self.text_seat.mobile { NAV } else { desktop::TASKBAR_H }) as i32,
+            self.screen.height().saturating_sub(h + self.bottom_strip()) as i32,
             self.screen.width(),
             h,
         )
     }
     fn text_context(&self) -> Option<TextState> {
+        if self.text_seat.lock.showing() { return None; }
         self.text_seat
             .states
             .iter()
@@ -107,6 +104,9 @@ impl Server {
     pub(super) fn resize_input_area(&mut self, out: &mut Vec<Delivery>) {
         if !self.text_seat.mobile && self.text_seat.panel.is_none() {
             return;
+        }
+        if let Some((_, state)) = self.text_seat.states.iter().find(|(id, _)| Some(*id) == self.focus) {
+            self.text_seat.active_height = self.keyboard_class().height(state.options.purpose);
         }
         if self.text_seat.mobile {
             let size = self.work_size();
@@ -169,10 +169,12 @@ impl Server {
                 Ok(true)
             }
             Message::EditorState(state) => {
-                if !self.owns_focus(client, p.window) {
+                // A window can publish its first editor while the Lock Screen covers it. Keep that state
+                // for its return; text_context still revokes access to it for the input service.
+                if self.focus != Some(p.window) || !self.windows.iter().any(|w| w.id == p.window && w.owner == client) {
                     return Ok(true);
                 }
-                let previous = self.text_context().map(|s| s.widget);
+                let previous = self.text_context().map(|s| (s.widget, s.options.purpose));
                 self.text_seat.states.retain(|(id, _)| *id != p.window);
                 if let Some(s) = state {
                     if !s.valid() {
@@ -180,7 +182,7 @@ impl Server {
                     }
                     self.text_seat.states.push((p.window, s.clone()))
                 }
-                if previous != state.as_ref().map(|s| s.widget) {
+                if previous != state.as_ref().map(|s| (s.widget, s.options.purpose)) {
                     self.text_focus_changed(out);
                 } else {
                     self.send_context(out)
@@ -196,12 +198,12 @@ impl Server {
                 {
                     return Err(Fault::Malformed);
                 }
-                let previous = self.text_context().map(|s| s.widget);
+                let previous = self.text_context().map(|s| (s.widget, s.options.purpose));
                 self.text_seat.states.retain(|(id, _)| *id != p.window);
                 if let Some(s) = &reply.state {
                     self.text_seat.states.push((p.window, s.clone()))
                 }
-                if previous != reply.state.as_ref().map(|s| s.widget) {
+                if previous != reply.state.as_ref().map(|s| (s.widget, s.options.purpose)) {
                     self.text_focus_changed(out)
                 } else if let Some(d) = self.panel_delivery(Message::TextReply(reply.clone())) {
                     out.push(d)
@@ -340,6 +342,7 @@ impl Server {
         self.text_seat.home = true;
         // Home opens where a person expects it: the first page of programs.
         self.text_seat.shell.page = 0;
+        self.text_seat.shell.running_offset = 0;
         self.set_focus(None, out);
         self.add_damage(self.screen.bounds());
     }
@@ -386,12 +389,26 @@ impl Server {
             return true;
         }
         if self.text_seat.mobile
-            && (y >= self.screen.height() as i32 - NAV as i32 || self.text_seat.nav_down.is_some())
+            && (self.text_seat.nav_down.is_some() || (!self.down && self.text_seat.home_down.is_none() && !self.text_seat.captured && y >= self.screen.height() as i32 - self.bottom_strip() as i32))
         {
             if down {
-                self.text_seat.nav_down.get_or_insert((x, y));
+                let &mut (_, sy) = self.text_seat.nav_down.get_or_insert((x, y));
+                if sy - y > 24 && self.text_seat.in_touch {
+                    self.text_seat.nav_lifted_at.get_or_insert(self.text_seat.touch_time);
+                } else { self.text_seat.nav_lifted_at = None; }
             } else if let Some((sx, sy)) = self.text_seat.nav_down.take() {
-                if sy - y > 24 || sx < (self.screen.width() / 4) as i32 {
+                let lifted = self.text_seat.nav_lifted_at.take();
+                let dx = x - sx;
+                let dy = sy - y;
+                if dx.abs() > 44 && dx.abs() > dy.abs() {
+                    self.cycle_apps(dx < 0, 0, out);
+                    self.finish_switch(true, out);
+                } else if dy > 24 {
+                    self.show_home(out);
+                    self.text_seat.shell.running = lifted.is_some_and(|start| self.text_seat.touch_time.saturating_sub(start) >= 350_000_000);
+                } else if self.text_seat.visible && self.keyboard_class() != KeyboardClass::Large {
+                    if sx >= (self.screen.width() * 2 / 3) as i32 { self.panel_visibility(false, out); }
+                } else if sx < (self.screen.width() / 4) as i32 {
                     self.show_home(out)
                 } else if sx < (self.screen.width() * 3 / 4) as i32 {
                     self.launcher_wanted = true;
@@ -506,7 +523,7 @@ impl Server {
             x,
             y,
             phase,
-            ..
+            time
         } = input
         else {
             return None;
@@ -532,15 +549,46 @@ impl Server {
             self.resize = None;
             self.down = false;
             self.text_seat.nav_down = None;
+            self.text_seat.nav_lifted_at = None;
+            self.text_seat.edge_down = None;
             self.text_seat.home_down = None;
             return Some(out);
         }
+        self.text_seat.touch_time = time;
+        if phase == TouchPhase::Down && self.text_seat.mobile && !self.text_seat.home
+            && (0..14).contains(&x) && y >= self.status_height() as i32
+            && y < self.screen.height() as i32 - self.bottom_strip() as i32
+            && self.focus.is_some()
+        {
+            self.text_seat.edge_down = Some((x,y));
+            return Some(Vec::new());
+        }
+        let mut out = Vec::new();
         self.text_seat.in_touch = true;
-        let out = self.input(Input::Pointer {
+        if let Some((sx,sy)) = self.text_seat.edge_down {
+            let (dx,dy) = (x-sx, (y-sy).abs());
+            if dx >= 52 && dx > dy * 2 {
+                if phase == TouchPhase::Up {
+                    self.text_seat.edge_down = None;
+                    self.text_seat.primary = None;
+                    out.extend(self.input(Input::press(Key::Back, Mods(0))));
+                    out.extend(self.input(Input::Key { usage: 0, logical: Key::Back, state: KeyState::Release, mods: Mods(0) }));
+                }
+                self.text_seat.in_touch = false;
+                return Some(out);
+            }
+            if phase != TouchPhase::Up && dy < 16 && dx >= -8 {
+                self.text_seat.in_touch = false;
+                return Some(out);
+            }
+            self.text_seat.edge_down = None;
+            out.extend(self.input(Input::Pointer { x:sx, y:sy, down:true }));
+        }
+        out.extend(self.input(Input::Pointer {
             x,
             y,
             down: !matches!(phase, TouchPhase::Up),
-        });
+        }));
         self.text_seat.in_touch = false;
         if phase == TouchPhase::Up {
             self.text_seat.primary = None;
@@ -550,16 +598,26 @@ impl Server {
 }
 pub(super) fn paint_shell(seat: &TextSeat, windows: &[Window], tray: &[(u32, alloc::sync::Arc<crate::canvas::Canvas>)], minute: Option<u64>, c: &mut impl Painter) {
     let bounds = c.bounds();
+    let strip = if seat.mobile { KeyboardClass::for_screen(bounds.w, bounds.h).strip(seat.visible) } else { desktop::TASKBAR_H };
+    if seat.mobile && seat.home { super::home::paint_home(seat, windows, c); }
+    if seat.visible && let Some(panel) = &seat.panel {
+        // The shared surface also fits a terminal's utility row. The strip covers spare rows.
+        c.blit(&panel.canvas, 0, bounds.h.saturating_sub(strip + seat.active_height) as i32);
+    }
     if seat.mobile {
-        if seat.home {
-            super::home::paint_home(seat, windows, c);
-        }
-        let nav = Rect::new(0, bounds.h as i32 - NAV as i32, bounds.w, NAV);
+        let nav = Rect::new(0, bounds.h as i32 - strip as i32, bounds.w, strip);
         crate::theme::bevel(c, nav, Theme::PANEL, false);
         // A raised button over each part of the strip that takes a tap, clear of the panel's corners.
         let quarter = bounds.w as i32 / 4;
         let side = crate::status::SIDE as i32;
-        for (name, left, right) in [
+        if strip == 24 {
+            c.fill(Rect::new((bounds.w as i32 - 48) / 2, nav.y + 10, 48, 4), Theme::INK);
+            for i in 0..6 {
+                let cx = (bounds.w * 5 / 6) as i32;
+                c.fill(Rect::new(cx-6+i, nav.y+8+i, 2, 2), Theme::INK);
+                c.fill(Rect::new(cx+5-i, nav.y+8+i, 2, 2), Theme::INK);
+            }
+        } else { for (name, left, right) in [
             ("Home", side, quarter - 4),
             ("Search", quarter + 4, bounds.w as i32 - quarter - 4),
             ("Keys", bounds.w as i32 - quarter + 4, bounds.w as i32 - side),
@@ -569,15 +627,7 @@ pub(super) fn paint_shell(seat: &TextSeat, windows: &[Window], tray: &[(u32, all
             let width = name.len() as i32 * crate::canvas::char_w();
             c.text(button.x + (button.w as i32 - width) / 2, button.y + (button.h as i32 - crate::canvas::CHAR_H) / 2, name, Theme::INK, button);
         }
-    }
-    if seat.visible
-        && let Some(p) = &seat.panel
-    {
-        c.blit(
-            &p.canvas,
-            0,
-            bounds.h as i32 - p.canvas.height() as i32 - if seat.mobile { NAV as i32 } else { desktop::TASKBAR_H as i32 },
-        );
+        }
     }
     if super::home::bar_shown(seat, bounds.h) {
         super::home::paint_status(seat, tray, minute, c);

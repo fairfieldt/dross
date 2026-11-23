@@ -45,12 +45,14 @@ pub enum Target {
     App(usize),
     /// A running program, most recent first.
     Running(usize),
+    CloseRunning(usize),
 }
 
 #[derive(Default)]
 pub(super) struct Shell {
     pub apps: Vec<HomeApp>,
     pub running: bool,
+    pub running_offset: usize,
     pub page: usize,
     /// A program Home asked for, which the launcher hasn't heard of yet.
     pub open: Option<String>,
@@ -132,6 +134,13 @@ impl HomeLayout {
     pub fn row(&self, row: usize) -> Rect {
         Rect::new(self.grid.x, self.grid.y + row as i32 * (TOUCH + GAP) as i32, self.grid.w, TOUCH)
     }
+    fn close_button(&self, row: usize) -> Rect {
+        let r = self.row(row);
+        Rect::new(r.x + r.w as i32 - TOUCH as i32, r.y, TOUCH, TOUCH)
+    }
+    fn visible_rows(&self) -> usize {
+        ((self.grid.h + GAP) / (TOUCH + GAP)).max(1) as usize
+    }
     pub fn hit(&self, x: i32, y: i32, running: bool, page: usize, apps: usize, windows: usize) -> Option<Target> {
         if self.search.contains(x, y) {
             return Some(Target::Search);
@@ -142,7 +151,7 @@ impl HomeLayout {
         if running {
             return (0..windows)
                 .find(|row| self.row(*row).contains(x, y) && self.row(*row).y + TOUCH as i32 <= self.grid.y + self.grid.h as i32)
-                .map(Target::Running);
+                .map(|row| if self.close_button(row).contains(x,y) { Target::CloseRunning(row) } else { Target::Running(row) });
         }
         if let Some(button) = self.pager.and_then(|pager| pager.iter().position(|button| button.contains(x, y))) {
             return Some(Target::Page(button == 1));
@@ -370,6 +379,9 @@ fn sprite(command: &str) -> &'static Sprite {
         _ => &WINDOW,
     }
 }
+pub(super) fn paint_command(c: &mut impl Painter, command:&str, x:i32, y:i32, scale:u32) {
+    paint_sprite(c,sprite(command),x,y,scale);
+}
 fn paint_sprite(c: &mut impl Painter, sprite: &Sprite, x: i32, y: i32, scale: u32) {
     for (row, line) in sprite.iter().enumerate() {
         let bytes = line.as_bytes();
@@ -448,7 +460,8 @@ impl Server {
         let before = self.desktop.minute;
         self.set_wall_time(source.wall_time());
         if before != self.desktop.minute {
-            self.damage_status();
+            if self.text_seat.lock.showing() { self.add_damage(self.screen.bounds()); }
+            else { self.damage_status(); }
         }
     }
     /// The panel's cutout. Apps are laid out again below a bar that clears it.
@@ -528,7 +541,21 @@ impl Server {
         };
         let pressed = self.text_seat.shell.pressed.take();
         self.add_damage(self.screen.bounds());
-        if y - sy > 32 {
+        let (dx, dy) = (x - sx, y - sy);
+        if !self.text_seat.shell.running && dx.abs() > 44 && dx.abs() > dy.abs() {
+            let last = self.home_layout().pages(self.text_seat.shell.apps.len()).saturating_sub(1);
+            let page = &mut self.text_seat.shell.page;
+            *page = if dx < 0 { (*page + 1).min(last) } else { page.saturating_sub(1) };
+            return;
+        }
+        if self.text_seat.shell.running && dy.abs() > 32 && dy.abs() > dx.abs() && sy >= self.home_layout().grid.y {
+            let last = roots(&self.windows).count().saturating_sub(self.home_layout().visible_rows());
+            let step = (dy.unsigned_abs() / (TOUCH + GAP)).max(1) as usize;
+            let offset = self.text_seat.shell.running_offset.min(last);
+            self.text_seat.shell.running_offset = if dy < 0 { (offset + step).min(last) } else { offset.saturating_sub(step) };
+            return;
+        }
+        if dy > 32 && dy > dx.abs() {
             self.launcher_wanted = true;
             return;
         }
@@ -544,20 +571,26 @@ impl Server {
                 *page = if next { (*page + 1).min(pages - 1) } else { page.saturating_sub(1) };
             }
             Target::App(index) => self.text_seat.shell.open = self.text_seat.shell.apps.get(index).map(|app| app.command.clone()),
-            Target::Running(row) => {
-                let id = roots(&self.windows).nth(row).map(|w| w.id);
+            Target::Running(row) | Target::CloseRunning(row) => {
+                let last = roots(&self.windows).count().saturating_sub(self.home_layout().visible_rows());
+                let id = roots(&self.windows).nth(row + self.text_seat.shell.running_offset.min(last)).map(|w| w.id);
                 if let Some(id) = id {
                     let id = self.input_window(id);
                     self.raise(id);
                     self.text_seat.home = false;
                     self.set_focus(Some(id), out);
+                    if matches!(pressed, Some(Target::CloseRunning(_)))
+                        && let Some(w) = self.windows.iter().find(|w| w.id == id) {
+                        // Let the app save or ask before closing, just like its title-bar control.
+                        out.push(Self::delivery(w,0,Message::CloseRequested));
+                    }
                 }
             }
         }
     }
 }
 
-fn button(c: &mut impl Painter, r: Rect, face: u32, pressed: bool, text: &str) {
+pub(super) fn button(c: &mut impl Painter, r: Rect, face: u32, pressed: bool, text: &str) {
     bevel(c, r, face, pressed);
     let width = text.chars().count() as i32 * crate::canvas::char_w();
     let nudge = i32::from(pressed);
@@ -578,13 +611,17 @@ pub(super) fn paint_home(seat: &TextSeat, windows: &[Window], c: &mut impl Paint
         button(c, layout.tabs[tab], face, pressed(Target::Tab(running)), name);
     }
     if shell.running {
-        for (row, w) in roots(windows).enumerate() {
+        let last = roots(windows).count().saturating_sub(layout.visible_rows());
+        for (row, w) in roots(windows).skip(shell.running_offset.min(last)).enumerate() {
             let rect = layout.row(row);
             if rect.y + rect.h as i32 > bounds.h as i32 - NAV as i32 {
                 break;
             }
             bevel(c, rect, Theme::FACE, pressed(Target::Running(row)));
-            c.text(rect.x + 12, rect.y + (TOUCH as i32 - crate::canvas::CHAR_H) / 2, &w.title, Theme::INK, rect);
+            let close = layout.close_button(row);
+            c.text(rect.x + 12, rect.y + (TOUCH as i32 - crate::canvas::CHAR_H) / 2, &w.title, Theme::INK,
+                Rect::new(rect.x,rect.y,rect.w.saturating_sub(TOUCH+4),rect.h));
+            button(c,close,Theme::FACE,pressed(Target::CloseRunning(row)),"x");
         }
         return;
     }

@@ -99,7 +99,7 @@ def configuration(width, height, scale, check=False, cutout=None, browser=''):
               'max_width': width // scale - 12, 'max_height': height // scale - 28, 'fonts': fonts}
     return desktop_graph.init_conf('phone-vm', catalog='phone', source_sha='0' * 40, fonts=fonts,
                                    resources='@module/resources.pack=pack',
-                                   features={'touch', 'browser', *(['check'] if check else [])}, values=values, start='',
+                                   features={'touch', 'browser', *(['phone-lock'] if min(width, height) // scale < 600 else []), *(['check'] if check else [])}, values=values, start='',
                                    launcher_extra=browser,
                                    tailscale=False, without=[SHIPPED] if check else ())
 
@@ -324,7 +324,7 @@ def check(qmp, out, dimensions, child, scale, cutout, panel, shipping):
         x,y,w,h=rect
         return round((x+w/2)*scale),round((y+h/2)*scale)
     layout=json.loads(subprocess.check_output([str(ROOT/'desktop/target/release/examples/layout'),str(lw),str(lh)],text=True))
-    top=lh-48-layout['height']
+    top=lh-layout['strip']-layout['height']
     def center(name):
         key=next(k for k in layout['keys'] if k['name']==name)
         x,y,w,h=key['rect']
@@ -339,6 +339,18 @@ def check(qmp, out, dimensions, child, scale, cutout, panel, shipping):
     def marker(i):wait_for(child,out/'qemu.log',f'inputcheck: case {i} passed',15)
     wait_for(child,out/'qemu.log','inputcheck: ready',30)
     time.sleep(.5)
+    if min(lw,lh) < 600:
+        qmp.screen(out,'lock',dimensions)
+        # The new disk has no passcode. Wait for the real credential store before opening the session.
+        end=time.monotonic()+20
+        while True:
+            pixels=qmp.screen(out,'before-unlock',dimensions)
+            px=(round((lh-54)*scale)*width+round((lw/2-60)*scale))*3
+            if pixels[px:px+3] == bytes.fromhex('aaaaaa'): break
+            if time.monotonic()>end: raise RuntimeError('Lock Screen did not load the credential store')
+            time.sleep(.2)
+        qmp.tap(width//2, height-54*scale,width,height)
+        time.sleep(.5)
     qmp.screen(out,'keyboard',dimensions)
     word('hello');marker(0)
     qmp.key('ctrl-a');tap_key('Bksp');tap_key('e',.5);marker(1)
@@ -366,8 +378,12 @@ def check(qmp, out, dimensions, child, scale, cutout, panel, shipping):
     qmp.tap(width-20*scale,height-24*scale,width,height);time.sleep(.4)
     shown=qmp.screen(out,'reopened',dimensions)
     if hidden==shown:raise RuntimeError('keyboard did not reopen')
+    def go_home():
+        qmp.touch(0,'begin',width//2,height-8*scale,width,height)
+        qmp.touch(0,'begin',width//2,height-70*scale,width,height)
+        qmp.touch(0,'end',width//2,height-70*scale,width,height)
     # Home and pull-down search use shell-owned space. Existing app documents stay alive.
-    qmp.tap(20*scale,height-24*scale,width,height);time.sleep(.3)
+    go_home();time.sleep(.3)
     qmp.screen(out,'home',dimensions,panel)
     # The running programs are a tab away, and a row returns to one without starting it again.
     qmp.tap(*middle(home['tabs'][1]),width,height);time.sleep(.3)
@@ -391,7 +407,7 @@ def check(qmp, out, dimensions, child, scale, cutout, panel, shipping):
     word('phone')
     time.sleep(.3)
     qmp.screen(out,'typed',dimensions)
-    qmp.tap(20*scale,height-24*scale,width,height);time.sleep(.2)
+    go_home();time.sleep(.2)
     qmp.tap(width//2,height-24*scale,width,height);time.sleep(.5)
     word('notepad');tap_key('Enter')
     wait_for(child,out/'qemu.log','launcher: activated oscar-notepad',15)
@@ -400,7 +416,7 @@ def check(qmp, out, dimensions, child, scale, cutout, panel, shipping):
     wait_for(child,out/'qemu.log','inputcheck: case 3 passed',5)
     def open_from_home(program):
         # Home, then the page the program's icon is on, then the icon.
-        qmp.tap(20*scale,height-24*scale,width,height);time.sleep(.3)
+        go_home();time.sleep(.3)
         page,slot=divmod(APPS.index(program),home['per_page'])
         for _ in range(page):
             qmp.tap(*middle(home['forward']),width,height);time.sleep(.2)
@@ -426,7 +442,7 @@ def check(qmp, out, dimensions, child, scale, cutout, panel, shipping):
     if not arrived or arrived[1]!=hashlib.sha256(ship.built(SHIPPED,None,DESKTOP)).hexdigest():
         raise RuntimeError('the shipped program on the disk is not the one sent')
     time.sleep(5)
-    qmp.tap(20*scale,height-24*scale,width,height);time.sleep(.3)
+    go_home();time.sleep(.3)
     qmp.screen(out,'home-shipped',dimensions,panel)
     # A tap on an icon starts its program; a second tap brings the same one forward.
     for said in ['started','activated']:

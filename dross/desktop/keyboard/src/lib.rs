@@ -1,10 +1,12 @@
 //! System keyboard layout, touch state and rendering. No window focus or document ownership.
 #![no_std]
 extern crate alloc;
+mod phone;
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+use oscar_desktop::keyboard_geometry::KeyboardClass;
 use oscar_desktop::{
     canvas::{Canvas, Rect, char_w},
     input::{EditCommand, EnterAction, InputOptions, Purpose},
@@ -26,6 +28,7 @@ pub enum Action {
 pub struct KeyCap {
     pub label: String,
     pub rect: Rect,
+    pub cell: Rect,
     pub action: Action,
 }
 #[derive(Clone, Debug)]
@@ -54,13 +57,7 @@ pub enum Output {
     Hide,
 }
 pub fn panel_height(width: u32, height: u32) -> u32 {
-    if height < 500 {
-        170
-    } else if width < 600 {
-        260
-    } else {
-        320
-    }
+    KeyboardClass::for_screen(width, height).height(Purpose::Text)
 }
 impl Keyboard {
     pub fn new(width: u32, screen_height: u32) -> Self {
@@ -83,6 +80,7 @@ impl Keyboard {
         self.cancel();
         self.symbols = false;
         self.options = options;
+        self.height = self.class().height(options.purpose);
         self.layout()
     }
     pub fn cancel(&mut self) {
@@ -90,6 +88,9 @@ impl Keyboard {
         self.mods = Mods::default();
         self.caps = false;
         self.last_shift = 0;
+    }
+    pub fn class(&self) -> KeyboardClass {
+        KeyboardClass::for_screen(self.width, self.screen_height)
     }
     fn row(&mut self, y: u32, h: u32, x: u32, width: u32, items: &[(String, Action, u32)]) {
         let total: u32 = items.iter().map(|i| i.2).sum();
@@ -101,6 +102,7 @@ impl Keyboard {
             self.keys.push(KeyCap {
                 label: label.clone(),
                 action: *action,
+                cell: Rect::new(left as i32, y as i32, right - left, h),
                 rect: Rect::new(left as i32 + 2, y as i32 + 2, right - left - 4, h - 4),
             });
         }
@@ -108,7 +110,13 @@ impl Keyboard {
     pub fn layout(&mut self) {
         self.keys.clear();
         let utility = matches!(self.options.purpose, Purpose::Terminal | Purpose::Code);
-        let start = if utility { self.height / 6 } else { 0 };
+        let start = if !utility {
+            0
+        } else if self.class() == KeyboardClass::Large {
+            self.height / 6
+        } else {
+            34
+        };
         if utility {
             let specs = [
                 ("Esc", Action::Navigation(Key::Escape)),
@@ -167,7 +175,9 @@ impl Keyboard {
                 })
                 .collect::<Vec<_>>()
         };
-        if !split {
+        if self.class() != KeyboardClass::Large {
+            self.phone_layout(start, labels, extra, enter);
+        } else if !split {
             self.row(start, row_h, 0, self.width, &chars(labels[0]));
             self.row(
                 start + row_h,
@@ -251,9 +261,7 @@ impl Keyboard {
     }
     fn hit(&self, x: i32, y: i32) -> Option<usize> {
         // Gutters belong to their closest key, while the split gap never generates a letter.
-        self.keys.iter().position(|k| {
-            Rect::new(k.rect.x - 2, k.rect.y - 2, k.rect.w + 4, k.rect.h + 4).contains(x, y)
-        })
+        self.keys.iter().position(|k| k.cell.contains(x, y))
     }
     pub fn down(&mut self, id: u64, x: i32, y: i32, now: u64) -> Vec<Output> {
         if self.contacts.len() >= 16 || self.contacts.iter().any(|c| c.id == id) {
@@ -437,6 +445,10 @@ impl Keyboard {
                 Action::Modifier(m) => self.mods.has(m) || (m == Mods::SHIFT && self.caps),
                 _ => false,
             };
+            if self.class() != KeyboardClass::Large {
+                self.paint_phone_key(canvas, key, held, latched);
+                continue;
+            }
             bevel(
                 canvas,
                 key.rect,

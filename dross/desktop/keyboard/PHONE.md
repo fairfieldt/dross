@@ -4,7 +4,7 @@ A redesign of the on-screen keyboard for the OnePlus 6 and 6T, where it takes to
 are the wrong shape for thumbs. Part 1 is the design. Part 2 is how to build and check it. The Deck's keyboard is not
 changed by any of this.
 
-Status: design only; nothing here is built. Source read for it: `desktop/keyboard/src/lib.rs`,
+The phone classes, keyboard layout, typing strip and labels described below are implemented. The committed Deck snapshot covers the large class. Reproduce the phone input and lock flow with `aarch64/test-phone-input.py` on an AArch64 Mac. The following measurements and plan record the design baseline. Source read for it: `desktop/keyboard/src/lib.rs`,
 `desktop/core/src/server_input.rs`, [TOUCH.md](../TOUCH.md), `aarch64/phone.py`, at main `c848f67c`.
 
 ## Part 1. Design

@@ -118,15 +118,19 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
 }
-fn year_of(days: i64) -> i64 {
+pub fn civil(days: i64) -> (i64,u32,u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let of_era = z.rem_euclid(146_097);
     let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
     let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     // March starts this year; January and February belong to the next.
-    year_of_era + era * 400 + i64::from(of_year >= 306)
+    let mp = (5 * of_year + 2) / 153;
+    let day = (of_year - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (year_of_era + era * 400 + i64::from(of_year >= 306), month as u32, day)
 }
+fn year_of(days: i64) -> i64 { civil(days).0 }
 fn leap(year: i64) -> bool {
     year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }

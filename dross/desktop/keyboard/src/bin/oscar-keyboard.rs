@@ -22,14 +22,15 @@ fn main(boot: Handle) -> i32 {
     let channel = b.handle("window").expect("input connection");
     let notify = sys::notify_create().expect("keyboard notification");
     sys::channel_bind(channel, notify, 1).expect("bind keyboard");
-    let mut window = match Window::open(channel, width, keyboard.height, "") {
+    let surface_height = keyboard.class().height(oscar_desktop::input::Purpose::Terminal);
+    let mut window = match Window::open(channel, width, surface_height, "") {
         Ok(window) => window,
         Err(error) => {
             dross_rt::println!("keyboard: no input surface ({error:?}); the window server has gone");
             return 1;
         }
     };
-    let mut canvas = Canvas::new(width, keyboard.height).expect("keyboard canvas");
+    let mut canvas = Canvas::new(width, surface_height).expect("keyboard canvas");
     let (mut session, mut state) = (0u64, None::<TextState>);
     let mut sequence = 0u32;
     let mut pending = None::<(u32, u64, u64, EditCommand)>;

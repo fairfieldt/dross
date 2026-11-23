@@ -40,13 +40,14 @@ fn app(s: &mut Server, client: u32) -> u32 {
 fn setup() -> (Server, u32, u64) {
     let mut s = Server::new(360, 780).unwrap();
     s.set_input_service(99, true);
+    let surface_height = s.keyboard_height();
     send(
         &mut s,
         99,
         0,
         Message::CreateShared {
             width: 360,
-            height: 260,
+            height: surface_height,
             title: "".into(),
         },
     );
@@ -152,7 +153,7 @@ fn service_keeps_focus_and_ordinary_clients_cannot_inject() {
     let focus = s.focused();
     let output = s.input(Input::Pointer {
         x: 20,
-        y: 530,
+        y: 600,
         down: true,
     });
     assert!(output.iter().any(|d| d.client == 99));
@@ -210,7 +211,7 @@ fn changing_field_revokes_held_input_and_duplicates() {
 #[test]
 fn hidden_panel_restores_work_area_and_app_identity_ignores_title() {
     let (mut s, w, _) = setup();
-    assert_eq!(s.work_size(), (354, 413));
+    assert_eq!(s.work_size(), (354, 513));
     send(&mut s, 99, u32::MAX, Message::PanelVisible(false));
     assert_eq!(s.work_size(), (354, 673));
     s.name_app(1, "editor");
@@ -219,7 +220,7 @@ fn hidden_panel_restores_work_area_and_app_identity_ignores_title() {
     assert_eq!(s.focused(), Some(w));
     assert_eq!(s.work_size(), (354, 673));
     send(&mut s, 1, w, Message::PanelVisible(true));
-    assert_eq!(s.work_size(), (354, 413));
+    assert_eq!(s.work_size(), (354, 513));
     assert!(s.activate_app("other").is_none());
 }
 #[test]

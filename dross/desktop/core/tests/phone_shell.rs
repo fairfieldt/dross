@@ -455,7 +455,7 @@ fn a_phone_on_its_side_gives_the_bar_to_the_app_while_the_keyboard_is_up() {
     let state = TextState { widget: 7, revision: 1, options: InputOptions::default(), context: String::new(), anchor: 0, focus: 0, caret: Rect::new(4, 4, 1, 16), complete: true };
     s.request(1, Packet::new(1, w, Message::EditorState(Some(state))));
     assert_eq!(s.status_height(), 0);
-    assert_eq!(s.work_size().1, tall.1 + BAR_H - s.keyboard_height());
+    assert_eq!(s.work_size().1, tall.1 + BAR_H + 24 - 140);
     assert_eq!(s.window_rect(w).unwrap().1, 0);
     let mut expected = Canvas::new(780, 360).unwrap();
     s.paint_reference(&mut expected);

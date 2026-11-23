@@ -135,7 +135,7 @@ impl Scene {
         self.apply(effects);
         let pixels = self.frame();
         self.server.present_shared(APP, self.window, 2, |out| out.copy_from_slice(&pixels)).unwrap();
-        let mut panel = Canvas::new(self.keyboard.width, self.keyboard.height).unwrap();
+        let mut panel = Canvas::new(self.keyboard.width, self.server.keyboard_height()).unwrap();
         self.keyboard.paint(&mut panel);
         self.server.present_shared(KEYBOARD, u32::MAX, 3, |out| out.copy_from_slice(panel.pixels())).unwrap();
         let (width, height) = self.server.dimensions();

@@ -43,6 +43,9 @@ session = "@inputcheck=client/inputcheck"
 after-session = ["native oscar-inputcheck @inputcheck=window {fonts}", "start /bin/busybox sh /etc/ship-later.sh",
                  "check /usr/bin/initctl 0 restart modemd"]
 
+[features.phone-lock]
+session = "%phone-lock=1"
+
 [features.browser]
 # No GPU for programs here: the Servo browser renders on the CPU.
 launcher = "%gpu-software=1"
