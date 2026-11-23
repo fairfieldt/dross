@@ -1,6 +1,7 @@
 //! Explicit events for platform owners. The backend validates the exact
 //! binding and performs its fixed transition.
-use crate::{object::Entry, process::Process};
+use alloc::sync::Arc;
+use crate::{memory::Memory, object::Entry, process::Process};
 use dross_abi::Error;
 
 #[derive(Clone, Copy)]
@@ -12,27 +13,32 @@ pub(crate) enum ProcessEvent {
 #[cfg(target_arch = "aarch64")]
 mod arm {
     use super::*;
-    use crate::{board::{audio_cutoff, sio_admac_deny}, object::Object, resource::Kind};
+    use crate::{board::{audio_cutoff, pmgr_owner, sio_admac_deny}, object::Object, resource::Kind};
 
     type Close = fn(&Process, u32, &Entry) -> Result<(), Error>;
 
     struct Owner {
         watches: fn(&Object) -> bool,
         close: Close,
-        process: fn(&Process, ProcessEvent),
+        process: Option<fn(&Process, ProcessEvent)>,
     }
 
     const OWNERS: &[Owner] = &[
         Owner {
             watches: |o| matches!(o, Object::Resource(r) if r.kind == Kind::AudioCutoff),
             close: audio_cutoff::handle_closed,
-            process: audio_cutoff::process_event,
+            process: Some(audio_cutoff::process_event),
         },
         Owner {
             watches: |o| matches!(o, Object::Channel(_))
                 || matches!(o, Object::Resource(r) if r.kind == Kind::SioAdmacDeny),
             close: sio_admac_deny::handle_closed,
-            process: sio_admac_deny::process_event,
+            process: Some(sio_admac_deny::process_event),
+        },
+        Owner {
+            watches: |o| matches!(o, Object::Resource(r) if r.kind == Kind::Physical),
+            close: pmgr_owner::closed,
+            process: None,
         },
     ];
 
@@ -49,7 +55,9 @@ mod arm {
 
     pub(super) fn process_event(p: &Process, event: ProcessEvent) {
         for owner in OWNERS {
-            (owner.process)(p, event);
+            if let Some(process) = owner.process {
+                process(p, event);
+            }
         }
     }
 }
@@ -69,4 +77,26 @@ pub(crate) fn process_event(p: &Process, event: ProcessEvent) {
     arm::process_event(p, event);
     #[cfg(not(target_arch = "aarch64"))]
     let _ = (p, event);
+}
+
+/// A platform owner can supply a restricted Memory entry after the usual
+/// physical resource, extent and reservation checks have succeeded.
+pub(crate) fn derive_physical(
+    p: &Arc<Process>, slot: u32, physical: u64, bytes: u64,
+) -> Result<Option<Entry>, Error> {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::pmgr_owner::map(p, slot, physical, bytes);
+    #[cfg(not(target_arch = "aarch64"))]
+    { let _ = (p, slot, physical, bytes); Ok(None) }
+}
+
+/// Check the destination process and the rights ceiling before installing or
+/// replacing a mapping. Protection changes remain bounded by that ceiling.
+pub(crate) fn authorize_mapping(
+    target: &Arc<Process>, memory: &Memory, held: u32,
+) -> Result<(), Error> {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::pmgr_owner::permit_mapping(target, memory, held);
+    #[cfg(not(target_arch = "aarch64"))]
+    { let _ = (target, memory, held); Ok(()) }
 }

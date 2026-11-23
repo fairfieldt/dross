@@ -200,11 +200,6 @@ pub(crate) fn pcie_cold_deny_handle_closed(p:&crate::process::Process,h:u32,e:&c
     #[cfg(not(target_arch="aarch64"))] let _=(p,h,e);
 }
 
-pub(crate) fn pmgr_handle_closed(p:&crate::process::Process,h:u32,e:&crate::object::Entry){
-    #[cfg(target_arch="aarch64")] crate::board::pmgr_owner::closed(p,h,e);
-    #[cfg(not(target_arch="aarch64"))] let _=(p,h,e);
-}
-
 pub(crate) fn sio_guard(p:&alloc::sync::Arc<crate::process::Process>,r:dross_abi::sio_admac_guard::Request)->Result<dross_abi::sio_admac_guard::Reply,dross_abi::Error>{
     #[cfg(target_arch="aarch64")] return crate::board::sio_admac_deny::guard(p,r);
     #[cfg(not(target_arch="aarch64"))] {let _=(p,r);Err(dross_abi::Error::NotSupported)}

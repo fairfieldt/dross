@@ -530,7 +530,6 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
 pub(crate) fn close_handle(p:&Arc<Process>,h:u32)->R{
     let e={let mut table=p.handles.lock();table.remove(h)?};
     let cutoff=crate::platform::owner::handle_closed(p,h,&e);
-    crate::platform::pmgr_handle_closed(p,h,&e);
     crate::platform::pcie_cold_deny_handle_closed(p,h,&e);
     #[cfg(target_arch="aarch64")]
     if let Object::Domain(d)=&e.object { d.close_for(p); }
@@ -1227,8 +1226,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(target_arch="aarch64")]
             crate::board::qcom_power::authorize_mmio(&p,phys,size,access & rights::WRITE != 0)?;
-            #[cfg(target_arch="aarch64")]
-            if let Some(entry)=crate::board::pmgr_owner::map(&p,a[0] as u32,phys,size)? {
+            if let Some(entry) = crate::platform::owner::derive_physical(&p, a[0] as u32, phys, size)? {
                 return incoming.one(entry);
             }
             let memory = if mem::firmware_ram(phys, size)? {
@@ -1503,8 +1501,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::AccessDenied);
             }
             drop(t);
-            #[cfg(target_arch="aarch64")]
-            crate::board::pmgr_owner::permit_mapping(&child,&memory,r)?;
+            crate::platform::owner::authorize_mapping(&child, &memory, r)?;
             let _construction = child.construction()?;
             child
                 .aspace
@@ -1562,8 +1559,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             {
                 return Err(Error::AccessDenied);
             }
-            #[cfg(target_arch="aarch64")]
-            crate::board::pmgr_owner::permit_mapping(&p,&m,r)?;
+            crate::platform::owner::authorize_mapping(&p, &m, r)?;
             p.aspace
                 .map_restricted(m, a[1], a[2], a[3], flags, max_flags, r)
         }
