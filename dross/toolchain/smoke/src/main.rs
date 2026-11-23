@@ -216,6 +216,14 @@ fn udp() {
     }
     let a = UdpSocket::bind("127.0.0.1:0").unwrap();
     assert!(a.try_clone().unwrap().take_error().unwrap().is_none());
+    let clone = a.try_clone().unwrap();
+    assert!(!a.broadcast().unwrap());
+    a.set_broadcast(true).unwrap();
+    assert!(clone.broadcast().unwrap());
+    a.set_multicast_loop_v4(false).unwrap();
+    assert!(!clone.multicast_loop_v4().unwrap());
+    a.set_multicast_ttl_v4(7).unwrap();
+    assert_eq!(clone.multicast_ttl_v4().unwrap(), 7);
     a.set_ttl(42).unwrap();
     assert_eq!(a.try_clone().unwrap().ttl().unwrap(), 42);
     assert_eq!(a.set_ttl(256).unwrap_err().kind(), ErrorKind::InvalidInput);

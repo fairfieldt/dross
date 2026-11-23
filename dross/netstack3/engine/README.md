@@ -30,7 +30,7 @@ usable now. `set_ipv4` changes or removes the IPv4 address at any time, which is
 a DHCP client applies a lease; `without_address` starts with loopback only.
 Sockets using an address that has gone fail with no route. IPv6 requires a configured MTU of at least 1,280 bytes. Interface 1 is
 the external link and interface 2 is loopback. Link-local endpoints require scope 1;
-non-link-local endpoints require scope 0. IPv4-mapped IPv6 and multicast socket
+non-link-local endpoints require scope 0. IPv4-mapped IPv6 and IPv6 multicast socket
 endpoints are unsupported in this interface. ICMPv6 and NDP still pass through
 the ingress validator and core.
 

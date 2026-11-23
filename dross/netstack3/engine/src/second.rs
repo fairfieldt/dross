@@ -241,6 +241,10 @@ impl Engine {
             None,
             metric,
         ));
+        if link != 0 || !self.raw_ip() {
+            // Send application multicast directly on the selected Ethernet link.
+            routes.push(route(Subnet::new(Ipv4Addr::new([224, 0, 0, 0]), 4).unwrap(), device.clone(), None, metric));
+        }
         if default {
             if let Some(gateway) = l.config.gateway.and_then(|g| SpecifiedAddr::new(Ipv4Addr::new(g))) {
                 routes.push(route(Subnet::new(Ipv4Addr::new([0; 4]), 0).unwrap(), device, Some(gateway), metric));

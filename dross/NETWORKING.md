@@ -177,8 +177,8 @@ readiness and latched errors without consuming buffered data.
 ## IPv6 configuration
 
 IPv4 and IPv6 use the same connection and datagram object contracts. Each socket
-has one address family; IPv4-mapped IPv6 addresses and application multicast
-sockets are unsupported. Loopback includes `::1` and the configured local global
+has one address family; IPv4-mapped IPv6 addresses and IPv6 application multicast
+endpoints are unsupported. Loopback includes `::1` and the configured local global
 address. Ethernet learns neighbors through NDP and checks new addresses with
 Duplicate Address Detection. Ethernet IPv6 requires an MTU of at least 1,280.
 
@@ -208,13 +208,24 @@ A send accepts the whole packet or returns an error. Success means local
 acceptance and makes no delivery promise. A zero-byte successful send transmits
 an empty packet. Payloads larger than the supported path MTU return
 MessageTooLarge. IP fragmentation and jumbo frames are not enabled. The receive
-queue holds at most 16 packets and 32 KiB; excess incoming packets are dropped.
+queue holds at most 256 packets and 256 KiB; excess incoming packets are dropped.
 UDP, TCP, listener reservations and closing connections share the 1024-socket
 admission budget.
 
 UDP sockets expose the unicast IPv4 TTL or IPv6 hop limit. GET_TTL requires
 INFO and SET_TTL requires SEND. Values range from 1 to 255 and apply to all
-clones of the socket.
+clones of the socket. GET_OPTION (INFO) and SET_OPTION (SEND) control IPv4
+broadcast (0), multicast loopback (1) and multicast TTL (2). Boolean values
+are 0 or 1. Netstack3 represents a multicast TTL as 1 through 255. It cannot
+represent a zero TTL for local-only delivery. Multicast sends use the routing
+table for the socket's source address. Ethernet multicast routes select the
+link directly, with the same metrics as the other on-link routes.
+
+Application multicast group joins and leaves remain unsupported. The
+Ethernet transport carries frames and link state but has no operation to
+program or acknowledge a device's multicast receive filter. IPv6 application
+multicast also needs scope-to-interface selection in the engine's endpoint
+conversion; it currently rejects IPv6 multicast destinations.
 
 Datagrams use the same one-shot observers and absolute deadlines as TCP.
 `receive_wait` waits for readable/error state; `receive` and `send_to` are

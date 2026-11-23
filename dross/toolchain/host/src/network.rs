@@ -141,6 +141,32 @@ unsafe extern "C" fn dross_host_udp_subscribe(
     }
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_udp_option(
+    id: usize,
+    option: u32,
+    set: bool,
+    value: *mut u32,
+) -> i32 {
+    let Ok(option) = datagram::Ipv4Option::from_wire(option) else {
+        return 4;
+    };
+    let requested = set.then(|| unsafe { *value });
+    if requested.is_some_and(|v| !option.accepts(v)) {
+        return 14;
+    }
+    match unsafe { socket(id) }
+        .rpc
+        .lock()
+        .ipv4_option(option, requested, deadline())
+    {
+        Ok(actual) => {
+            unsafe { *value = actual };
+            0
+        }
+        Err(failure) => error(failure),
+    }
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn dross_host_udp_ttl(id: usize, set: bool, value: *mut u32) -> i32 {
     let requested = if set {
         let Some(limit) = u8::try_from(unsafe { *value })
