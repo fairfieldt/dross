@@ -168,7 +168,7 @@ def main():
     if args.check:
         # Before the session's end lines: a test image's check, never a normal one's.
         lines = conf.splitlines()
-        at = next(i for i, line in enumerate(lines) if line.startswith('sleep '))
+        at = next(i for i, line in enumerate(lines) if line.startswith('require sessiondone '))
         lines.insert(at, 'start /bin/busybox sh /etc/batch-check.sh')
         conf = '\n'.join(lines) + '\n'
         extra.append((args.check.resolve(), 'etc/batch-check.sh'))
