@@ -4,27 +4,19 @@ extern crate alloc;
 use dross_rt::{
     Handle,
     bootstrap::{self, Bootstrap, Builder},
-    println, sys,
+    println, sys, unix_admin,
 };
 dross_rt::main!(main);
 fn main(handle: Handle) -> i32 {
     let b = Bootstrap::read(handle).expect("unix bootstrap");
     // Start the native Unix environment before registering its backing services.
     let system = b.handle("resource/system").expect("system resource");
-    let (personality, service) = sys::channel_create().expect("Unix service channel");
+    let (personality, service) = sys::channel_create().expect("Unix launch channel");
+    let (admin, control) = sys::channel_create().expect("Unix administration channel");
     let seed = Builder::default()
         .handle("service", service)
-        .handle(
-            "resource/system",
-            sys::dup(
-                system,
-                dross_abi::rights::READ
-                    | dross_abi::rights::WRITE
-                    | dross_abi::rights::TRANSFER
-                    | dross_abi::rights::DUPLICATE,
-            )
-            .unwrap(),
-        )
+        .handle("admin", control)
+        .handle("diagnostics", sys::dup(system, dross_abi::rights::READ | dross_abi::rights::TRANSFER).unwrap())
         .handle(
             "rootfs",
             sys::dup(
@@ -41,11 +33,6 @@ fn main(handle: Handle) -> i32 {
         u64::MAX,
     )
     .expect("start Unix server");
-    sys::raw(
-        dross_abi::sys::PERSONALITY_REGISTER,
-        [system.0 as u64, personality.0 as u64, 0, 0, 0, 0],
-    )
-    .expect("register Unix server");
     let pci_client = if b.handle("module/pcid").is_some() && b.value_u64("ecam").is_some() {
     let (pci_server, pci_client) = sys::channel_create().unwrap();
     let physical = b.handle("resource/physical").unwrap();
@@ -72,7 +59,8 @@ fn main(handle: Handle) -> i32 {
     let (service, daemon) = sys::channel_create().unwrap();
     let (report, ready) = sys::channel_create().unwrap();
     // The supervisor authorizes registration; netd never receives the system resource.
-    sys::unix_net_register(system, service).expect("register network service");
+    unix_admin::register_net(admin, service).expect("register network service");
+    sys::close(service).unwrap();
     let (driver, ethernet) = sys::channel_create().unwrap();
     let (connect_factory, connect_client) = sys::channel_create().unwrap();
     let (netd_admin, netd_admin_broker) = dross_rt::owned::Channel::pair().unwrap();
@@ -263,11 +251,13 @@ fn main(handle: Handle) -> i32 {
         .value("rows", "24")
         .send()
         .unwrap();
-    let local = sys::spawn_linux(
+    let local = sys::spawn_linux_served(
+        personality,
         b.handle("module/unix-terminal-bridge").unwrap(),
         &["unix-terminal-bridge"],
         &["PATH=/bin:/usr/bin", "HOME=/root", "TERM=xterm"],
         Some(message),
+        None,
     )
     .unwrap();
     sys::channel_write(front, b"printf 'LOCAL_%s\\n' BRIDGE_OK\r", &[]).unwrap();
@@ -288,7 +278,8 @@ fn main(handle: Handle) -> i32 {
     println!("local PTY bridge passed");
     let image = b.handle("module/unix-probe").expect("probe image");
     let probe_args: &[&str] = if loopback_link.is_some() { &["/bin/unix-probe", "--local"] } else { &["/bin/unix-probe"] };
-    let p = sys::spawn_linux(
+    let p = sys::spawn_linux_served(
+        personality,
         image,
         probe_args,
         &[
@@ -296,6 +287,7 @@ fn main(handle: Handle) -> i32 {
             "HOME=/root",
             "TERM=xterm",
         ],
+        None,
         None,
     )
     .expect("spawn probe");

@@ -364,7 +364,9 @@ fn main(boot: Handle) -> i32 {
     tests.sort();
     for (m, img) in tests {
         let t0 = sys::clock();
-        let code = sys::spawn_linux(img, &[m.as_str(), "--test-threads=4"], &["RUST_BACKTRACE=0"], None).and_then(|p| sys::process_wait(p, sys::after_ms(60_000)));
+        let code = b.handle("personality").ok_or(dross_rt::Error::NotFound)
+            .and_then(|endpoint| sys::spawn_linux_served(endpoint, img, &[m.as_str(), "--test-threads=4"], &["RUST_BACKTRACE=0"], None, None))
+            .and_then(|p| sys::process_wait(p, sys::after_ms(60_000)));
         println!("{m} exited with {code:?} after {} ms", (sys::clock() - t0) / 1_000_000);
         ok &= code == Ok(0);
     }
@@ -869,7 +871,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
         }
         args.values.push(("args".into(), args.argv[1..].join(" ")));
     }
-    let built_in = if name.starts_with('/') { from_file(b, &name) } else { b.handle(&alloc::format!("module/{name}")) };
+    let built_in = if name.starts_with('/') { from_file(&name) } else { b.handle(&alloc::format!("module/{name}")) };
     let program: alloc::string::String = name.rsplit('/').next().unwrap_or(&name).into();
     // `%service=NAME` (not passed on) names the service, where one program runs on several lines; it defaults to
     // the program's. The shipped build is the program's, so one ship.py --restart PROGRAM replaces every line's.
@@ -924,11 +926,11 @@ fn sleep(words: &[&str]) {
 }
 
 /// A file on the root as memory, for a program's image or for a program to read. Unix kernels only.
-fn from_file(b: &Bootstrap, path: &str) -> Option<Handle> {
-    match b.handle("resource/system").map(|system| sys::unix_image(system, path)) {
-        Some(Ok(memory)) => Some(memory),
-        got => {
-            println!("init.conf: no file {path}: {:?}", got.map(|g| g.err()));
+fn from_file(path: &str) -> Option<Handle> {
+    match unix_admin_endpoint().ok_or(dross_rt::Error::NotFound).and_then(|admin| unix_admin::image(admin, path)) {
+        Ok((memory, _)) => Some(memory),
+        Err(error) => {
+            println!("init.conf: no file {path}: {error:?}");
             None
         }
     }
@@ -936,7 +938,7 @@ fn from_file(b: &Bootstrap, path: &str) -> Option<Handle> {
 
 /// Runs the lines of a file on the root. False if it's missing or any of them failed, and the rest still run.
 fn include(b: &mut Bootstrap, channels: &mut Channels, path: &str) -> bool {
-    let Some(memory) = from_file(b, path) else {
+    let Some(memory) = from_file(path) else {
         return false;
     };
     // They name channels for as long as there's a machine.
@@ -1088,7 +1090,7 @@ fn take_ends(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> Args
             // endpoint; init keeps its reference across the client's lifetime.
             let (chan,retain)=chan.strip_prefix('+').map_or((chan,false),|n|(n,true));
             let end = if chan.starts_with('/') {
-                from_file(b, chan)
+                from_file(chan)
             } else {
                 let end = channels.iter_mut().find(|(n, _)| *n == chan).and_then(|(_, ends)| {
                     if retain { ends.last().and_then(|h| sys::dup(*h, rights::ALL).ok()) } else { ends.pop() }
@@ -1204,6 +1206,10 @@ fn read_module(h: Handle) -> alloc::string::String {
 fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     if !terminal::before_launch(args,pci) {return None;}
     let argv: alloc::vec::Vec<&str> = args.argv.iter().map(|s| s.as_str()).collect();
+    let endpoint = b.handle("personality").or_else(|| {
+        println!("{}: no Unix launch endpoint", argv.join(" "));
+        None
+    })?;
     let img = image(b, argv[0])?;
     let managed = args.values.iter().find(|(name, _)| name == "graphics-owner");
     if managed.is_some_and(|(_, name)| name != "trashcan"
@@ -1224,9 +1230,7 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
             return None;
         }
     };
-    let process = if let Some(endpoint) = b.handle("personality") {
-        sys::spawn_linux_served(endpoint, img, &argv, &LINUX_ENV, Some(boot), None)
-    } else { sys::spawn_linux(img, &argv, &LINUX_ENV, Some(boot)) };
+    let process = sys::spawn_linux_served(endpoint, img, &argv, &LINUX_ENV, Some(boot), None);
     match process {
         Ok(p) => {
             terminal_observed::record(&args.argv[0], p);
@@ -1251,7 +1255,7 @@ pub const LINUX_ENV: [&str; 5] = ["DROSS_BOOTSTRAP=1", "RUST_BACKTRACE=0", "PATH
 /// A path is a file on the root; anything else a boot module.
 fn image(b: &Bootstrap, program: &str) -> Option<Handle> {
     if program.starts_with('/') {
-        return from_file(b, program);
+        return from_file(program);
     }
     let image = b.handle(&alloc::format!("module/{program}"));
     if image.is_none() {
