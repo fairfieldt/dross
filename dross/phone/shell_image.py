@@ -211,6 +211,33 @@ def client_key(board):
     return key.with_suffix('.pub')
 
 
+def shell_modules(a, user, desktop, out, built, checks, module):
+    """The optional bundle inventory, before the four loader and init members."""
+    return [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
+               module(out / 'cargo-spmid/aarch64-unknown-none/release/spmid', 'spmid'),
+               module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),
+               module(out / 'cargo-vibrad/aarch64-unknown-none/release/phone-vibrad', 'phone-vibrad'),
+               module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
+               module(user / 'aarch64-unknown-none/release/serviced', 'serviced'),
+               module(user / 'aarch64-unknown-none/release/tcp6-relay', 'tcp6-relay'),
+               module(user / 'aarch64-unknown-none/release/fsd', 'fsd'),
+               module(user / 'aarch64-unknown-none/release/powerd', 'powerd'),
+               module(built['unixd'], 'unixd'), module(built['unix-netd'], 'unix-netd'),
+               f'rootfs.tar={out / "rootfs.tar"}',
+               *([module(out / 'cargo-btd/aarch64-unknown-none/release/phone-btd', 'btd'),
+                  *[f'{name}={out / name}' for name in BT_FIRMWARE]] if a.bluetooth else []),
+               module(user / 'aarch64-unknown-none/release/ufsd', 'ufsd'),
+               *([module(user / 'aarch64-unknown-none/release/boot-slots', 'boot-slots')] if not a.hardware_check else []),
+               module(user / 'aarch64-unknown-none/release/phone-modemd', 'phone-modemd'),
+               module(user / 'aarch64-unknown-none/release/modemd', 'modemd'),
+               module(user / 'aarch64-unknown-none/release/qcom-wland', 'qcom-wland'), *checks,
+               f'bdwlan={out / "bdwlan.bundle"}',
+               *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
+               *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
+               f'{RESOURCES}={out / RESOURCES}',
+               *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--stock', type=Path, required=True, help='stock appended DTB')
@@ -360,32 +387,12 @@ def main():
         if a.bluetooth:
             run([*cargo, '--manifest-path', 'user/phone-btd/Cargo.toml', '--bin', 'phone-btd',
                  '--target-dir', str(out / 'cargo-btd')])
-        modules = [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
-                   module(out / 'cargo-spmid/aarch64-unknown-none/release/spmid', 'spmid'),
-                   module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),
-                   module(out / 'cargo-vibrad/aarch64-unknown-none/release/phone-vibrad', 'phone-vibrad'),
-                   module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
-                   module(user / 'aarch64-unknown-none/release/serviced', 'serviced'),
-                   module(user / 'aarch64-unknown-none/release/tcp6-relay', 'tcp6-relay'),
-                   module(user / 'aarch64-unknown-none/release/fsd', 'fsd'),
-                   module(user / 'aarch64-unknown-none/release/powerd', 'powerd'),
-                   module(built['unixd'], 'unixd'), module(built['unix-netd'], 'unix-netd'),
-                   f'rootfs.tar={out / "rootfs.tar"}',
-                   *([module(out / 'cargo-btd/aarch64-unknown-none/release/phone-btd', 'btd'),
-                      *[f'{name}={out / name}' for name in BT_FIRMWARE]] if a.bluetooth else []),
-                   module(user / 'aarch64-unknown-none/release/ufsd', 'ufsd'),
-                   *([module(user / 'aarch64-unknown-none/release/boot-slots', 'boot-slots')] if not a.hardware_check else []),
-                   module(user / 'aarch64-unknown-none/release/phone-modemd', 'phone-modemd'),
-                   module(user / 'aarch64-unknown-none/release/modemd', 'modemd'),
-                   module(user / 'aarch64-unknown-none/release/qcom-wland', 'qcom-wland'), *checks,
-                   f'bdwlan={out / "bdwlan.bundle"}',
-                   *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
-                   *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
-                   f'{RESOURCES}={out / RESOURCES}',
-                   *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
+        modules = shell_modules(a, user, desktop, out, built, checks, module)
+        boot_display = ([] if a.hardware_check else
+                        ['--boot-display', str(desktop_graph.write_boot_display('phone', out))])
         run([sys.executable, 'phone/build_enchilada.py', '--stock-dtb', str(inputs['stock']),
              '--mainline-dtb', str(inputs['mainline']), '--out', str(out), '--config', str(out / 'input.conf'),
-             *[x for m in modules for x in ('--module', m)],
+             *[x for m in modules for x in ('--module', m)], *boot_display,
              *(['--normal-use'] if a.probe is None else ['--probe-watchdog', '--usb-session-ms', str(a.probe)])],
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'

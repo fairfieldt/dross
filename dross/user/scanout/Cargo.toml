@@ -6,4 +6,5 @@ license = "GPL-2.0-or-later"
 description = "The window server's exclusive scanout channel (SCANOUT): codec and one-owner session"
 
 [dependencies]
+bootinfo = { path = "../../bootinfo" }
 dross-rt = { path = "../rt", default-features = false }

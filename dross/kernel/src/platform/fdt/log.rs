@@ -57,24 +57,45 @@ fn piece(screen: Option<&mut Console>, text: &str, end: bool) {
 /// For panics and fatal faults: doesn't wait for a lock another CPU may hold forever.
 pub fn emergency(a: fmt::Arguments) {
     let first = !EMERGENCY.swap(true, Ordering::Relaxed);
-    match SCREEN.try_lock() {
-        Some(mut screen) => {
-            // A program's pixels aren't in the console's copy of the text, so it wouldn't erase them.
-            if first && crate::fbcon::claimed() {
-                if let Some(screen) = screen.as_mut() { screen.clear(); }
-            }
-            // What programs said before this, unless another CPU is in the middle of it.
-            crate::log_ring::before_kernel_line(&mut |_, text, _, end| piece(screen.as_mut(), text, end));
-            let _ = writeln!(Serial { screen: screen.as_mut() }, "{}", a);
-        }
-        None => {
-            let _ = writeln!(Serial { screen: None }, "{}", a);
-        }
+    crate::fbcon::abort_splash();
+    if let Some(mut screen) = SCREEN.try_lock()
+        && screen.as_mut().is_none_or(|screen| screen.emergency_output(true, first))
+    {
+        // What programs said before this, unless another CPU is in the middle of it.
+        crate::log_ring::before_kernel_line(&mut |_, text, _, end| piece(screen.as_mut(), text, end));
+        let _ = writeln!(Serial { screen: screen.as_mut() }, "{}", a);
+    } else {
+        let _ = writeln!(Serial { screen: None }, "{}", a);
     }
+}
+
+/// Before secondary CPUs or userspace start, simulate either lock being
+/// held by a stopped writer. The QEMU audit captures the two serial markers.
+#[cfg(all(target_arch = "aarch64", feature = "audit-test"))]
+pub fn audit_emergency_fallback(fb: &bootinfo::Framebuffer) {
+    crate::fbcon::audit_with_splash_writer_held(|| {
+        emergency(format_args!("paging: emergency serial fallback with splash writer held"));
+        retained_emergency(format_args!("paging: retained serial fallback with splash writer held"));
+    });
+    {
+        let _screen = SCREEN.lock();
+        emergency(format_args!("paging: emergency serial fallback with console held"));
+        retained_emergency(format_args!("paging: retained serial fallback with console held"));
+    }
+    // SAFETY: the audit supplies a live, directly mapped RAM framebuffer.
+    let corner = (crate::mem::virt(fb.base) as *const u32).wrapping_add(
+        (fb.height as usize - 1) * fb.stride as usize + fb.width as usize - 1);
+    let before = unsafe { corner.read_volatile() };
+    assert_ne!(before, 0);
+    retained_emergency(format_args!("paging: retained console without clearing the screen"));
+    assert_eq!(unsafe { corner.read_volatile() }, before);
+    EMERGENCY.store(false, Ordering::Relaxed);
+    crate::fbcon::audit_reset_abort();
+    start_splash(bootinfo::splash::Rotation::Normal);
 }
 /// Qualification-only: bounded text, no queued-log drain or waiting for a lock.
 /// A fault while reporting reaches the early recursive-fault retained halt.
-#[cfg(feature = "apple-restart-qualification")]
+#[cfg(any(feature = "apple-restart-qualification", all(target_arch = "aarch64", feature = "audit-test")))]
 pub fn retained_emergency(a: fmt::Arguments) {
     struct Text { bytes: [u8; 256], used: usize }
     impl Write for Text {
@@ -86,12 +107,14 @@ pub fn retained_emergency(a: fmt::Arguments) {
         }
     }
     EMERGENCY.store(true, Ordering::Relaxed);
+    crate::fbcon::abort_splash();
     let mut text = Text { bytes: [0; 256], used: 0 };
     let _ = text.write_fmt(a);
     let text = core::str::from_utf8(&text.bytes[..text.used]).unwrap_or("qualification retained");
-    if let Some(mut screen) = SCREEN.try_lock() {
-        let _ = writeln!(Serial { screen: screen.as_mut() }, "{text}");
-    }
+    let mut guard = SCREEN.try_lock();
+    let screen = guard.as_mut().and_then(|guard| guard.as_mut()).and_then(|screen|
+        screen.emergency_output(false, false).then_some(screen));
+    let _ = writeln!(Serial { screen }, "{text}");
 }
 #[allow(dead_code)]
 pub fn init_framebuffer(console: Console) {
@@ -99,6 +122,32 @@ pub fn init_framebuffer(console: Console) {
 }
 pub fn resume_framebuffer() {
     if let Some(screen) = SCREEN.lock().as_mut() { screen.clear(); }
+}
+
+pub fn pause_framebuffer() {
+    drop(SCREEN.lock());
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn start_splash(rotation: bootinfo::splash::Rotation) {
+    if let Some(screen) = SCREEN.lock().as_mut() { screen.start_splash(rotation); }
+}
+
+pub fn end_splash() {
+    let mut screen = SCREEN.lock();
+    if let Some(console) = screen.as_mut() {
+        console.end_splash();
+        // The virtio surface belongs to its display owner after the first
+        // mapping. The kernel diagnostic console remains on firmware displays.
+        #[cfg(target_arch = "aarch64")]
+        if console.is_ram_backed() {
+            *screen = None;
+        }
+    }
+}
+
+pub fn splash_frame(now: u64) -> Option<crate::fbcon::SplashFrame> {
+    SCREEN.try_lock()?.as_mut()?.splash_frame(now)
 }
 
 // Finite silent qualification only. Never count a banner request, text sent

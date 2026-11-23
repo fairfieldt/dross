@@ -29,6 +29,11 @@ with tempfile.TemporaryDirectory(prefix='oscar-codec-') as tmp:
     def boot(records,handles):return frame(0x3254424f,2,3,1,0,0,handles,struct.pack('<HH',len(records),0)+b''.join(records))
     cap=lambda name,i:record(1,name,struct.pack('<IHH',0x5249444f,i,0))
     v=boot([cap(b'directory',0),record(2,b'arg',b'hello')],1);check(v,1,'bootstrap',True);count+=1
+    # Phone broker seed: configured entries plus the event channel and handoff deadline.
+    broker = [record(2, f'entry{i}'.encode(), b'') for i in range(32)]
+    broker += [cap(b'events', 0), record(2, b'handoff-ms', struct.pack('<I', 30000))]
+    check(boot(broker, 1), 1, 'bootstrap', True); count += 1
+    check(boot(broker + [record(2, b'extra', b'')], 1), 1, 'bootstrap', False); count += 1
     cases=[boot([cap(b'directory',0),cap(b'other',0)],1),boot([cap(b'directory',0),record(2,b'directory',b'')],1),boot([cap(b'directory',1)],1),boot([],1),boot([record(2,b'bad\0',b'')],0),boot([record(2,b'\xc2\x85',b'')],0),boot([record(2,b'\xc0\x80',b'')],0),boot([record(2,b'\xed\xa0\x80',b'')],0),boot([record(2,b'\xf4\x90\x80\x80',b'')],0),boot([record(3,b'name',b'')],0),boot([record(2,b'name',b'x'*1025)],0)]
     for b in cases:check(b,struct.unpack_from('<H',b,24)[0],'bootstrap',False);count+=1
     for name in ['café','日本語','😀','\u00a0']:

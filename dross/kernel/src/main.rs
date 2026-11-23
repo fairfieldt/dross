@@ -155,10 +155,17 @@ use crate::resource::{Kind, Resource};
 #[cfg(target_arch = "x86_64")]
 pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     assert_eq!(info.magic, bootinfo::MAGIC, "bad BootInfo");
-    if info.modules().iter().any(|m| m.name() == "boot.trace") {
+    let tracing = info.modules().iter().any(|m| m.name() == "boot.trace");
+    if tracing {
         unsafe { info.framebuffer.trace_marker(bootinfo::DIRECT_MAP, 4); }
     }
-    log::init(&info.framebuffer);
+    let rotation = info.modules().iter()
+        .find(|m| m.name() == bootinfo::splash::MODULE && m.size == 2).and_then(|m| {
+            // SAFETY: the loader's module allocations are retained and already mapped.
+            let property = unsafe { core::slice::from_raw_parts(mem::virt(m.phys) as *const u8, m.size as usize) };
+            bootinfo::splash::Rotation::decode(property)
+        });
+    log::init(&info.framebuffer, rotation);
     println!("dross {}", env!("CARGO_PKG_VERSION"));
     let features = cpu::Features::detect();
     println!("cpu: {} (family {:#x} model {:#x}), {}", features.brand(), features.family, features.model, features);
@@ -260,7 +267,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         handles.push(Entry::new(o));
     };
     // As on device-tree boots: the seed is the kernel's alone, and the epoch is in the text below.
-    let given = || info.modules().iter().filter(|m| !matches!(m.name(), "init" | "entropy.seed" | "boot-epoch"));
+    let given = || info.modules().iter().filter(|m| !matches!(m.name(), "init" | "entropy.seed" | "boot-epoch" | bootinfo::splash::MODULE));
     for m in given() {
         add(&alloc::format!("module/{}", m.name()), Object::Memory(Arc::new(Memory::module(m.phys, m.size))), &mut text);
     }

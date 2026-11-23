@@ -167,6 +167,7 @@ def main():
         if notices.exists():
             archive.add(notices, arcname='usr/share/licenses/mesa/licenses')
     modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'), ('apps.conf', apps_conf)]
+    modules.append((desktop_graph.BOOT_DISPLAY, desktop_graph.write_boot_display('aarch64', out)))
     modules += sorted(shipped.grant_files.items())
     # The launcher's programs as one pack (desktop_graph.launcher_packs), in place of a module each.
     packed = desktop_graph.launcher_packs(args.platform, dict(modules), inputs)

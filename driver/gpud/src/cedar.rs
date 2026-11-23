@@ -626,12 +626,21 @@ fn serve_present(device: Arc<Device>, channel: Handle, staging_gpu: u64, staging
 /// surface on the DMA ring and answers when the copy is done, RELEASE ends the lease.
 #[allow(clippy::too_many_arguments)]
 fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_gpu: u64, staging_bytes: u64, scanout_gpu: u64,
-                 width: u32, height: u32, pitch: u32) {
+                 width: u32, height: u32, pitch: u32, mut splash: Option<BootSplash>) {
     use oscar_scanout::{self as scanout, Info, Session, Step};
     let mut session = Session::default();
     let mut bytes = [0u8; 8];
+    let mut return_to_primary = false;
     loop {
-        let Ok((n, nh)) = sys::channel_read(channel, &mut bytes, &mut [], dross_rt::FOREVER) else { return };
+        if let Some(splash) = &mut splash {
+            splash.draw(&device);
+        }
+        let deadline = splash.as_ref().map_or(dross_rt::FOREVER, |splash| splash.log.deadline());
+        let (n, nh) = match sys::channel_read(channel, &mut bytes, &mut [], deadline) {
+            Ok(request) => request,
+            Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => continue,
+            Err(_) => return,
+        };
         let Some(request) = (nh == 0).then(|| scanout::decode(&bytes[..n])).flatten() else {
             if sys::channel_write(channel, &scanout::status_reply(scanout::EINVAL), &[]).is_err() { return }
             continue;
@@ -649,6 +658,11 @@ fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_
                 Err(_) => sys::channel_write(channel, &scanout::status_reply(scanout::EIO), &[]),
             },
             Step::Present => {
+                // The desktop copies into the primary surface. If the splash
+                // left the other surface on screen, flip only after the copy.
+                if let Some(splash) = splash.take() {
+                    return_to_primary = splash.front != 0;
+                }
                 let pages = (staging_bytes >> 12) as u32;
                 let mut status = 0;
                 let mut last = None;
@@ -673,6 +687,10 @@ fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_
                     let gfx = device.completed(GFX);
                     if let Err(errno) = device.wait_out([gfx, seq]) { status = -errno; }
                 }
+                if status == 0 && return_to_primary {
+                    status = flip(&device, scanout_gpu);
+                    return_to_primary = status != 0;
+                }
                 let result = session.presented(status == 0);
                 sys::channel_write(channel, &scanout::present_reply(result.err().unwrap_or(0), session.frame()), &[])
             }
@@ -680,6 +698,31 @@ fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_
             Step::Released => sys::channel_write(channel, &scanout::status_reply(0), &[]),
         };
         if sent.is_err() { return }
+    }
+}
+
+struct BootSplash {
+    layout: bootinfo::splash::Layout,
+    log: oscar_scanout::boot::BootLog,
+    base: u64,
+    front: usize,
+}
+
+impl BootSplash {
+    fn draw(&mut self, device: &Device) {
+        let Some(log) = self.log.update(sys::clock()) else { return };
+        let mut engine = device.engine.lock().unwrap();
+        if engine.flip_pending() {
+            return;
+        }
+        let back = self.front ^ 1;
+        let address = (self.base + back as u64 * device.scanout_bytes) as *mut u32;
+        // Cedar bring-up initialized both surfaces inside the VRAM aperture.
+        // Only this thread writes or flips these buffers until first PRESENT.
+        self.layout.draw_log(log, |i, color| unsafe { address.add(i).write_volatile(color) });
+        dross_rt::io::device_fence();
+        engine.flip_start(device.vram_gpu + device.scanout_offsets[back]);
+        self.front = back;
     }
 }
 
@@ -816,6 +859,7 @@ pub fn run() -> Result<()> {
             staging_bytes: value("staging-bytes")?, width: value("width")? as u32, height: value("height")? as u32,
             pitch: (value("width")? as u32 + 63) & !63, sclk_khz: value("sclk-khz")? as u32,
             scanout_token: value("scanout-token")?,
+            splash_base: None,
             audio: None,
         }
     };
@@ -985,7 +1029,13 @@ pub fn run() -> Result<()> {
     if let Some(scanout) = boot.handle("scanout") {
         let device = device.clone();
         let pitch = grant.pitch;
-        std::thread::spawn(move || serve_scanout(device, scanout, staging, staging_gpu, staging_bytes, scanout_gpu, width, height, pitch));
+        let splash = grant.splash_base.and_then(|base| {
+            use bootinfo::{PixelFormat, splash::{Layout, Rotation}};
+            let layout = Layout::new(width as usize, height as usize, pitch as usize, scanout_bytes, PixelFormat::Bgr, Rotation::Normal)?;
+            let log = oscar_scanout::boot::BootLog::new(oscar_scanout::boot::BootLog::source(&boot)?);
+            Some(BootSplash { layout, log, base, front: 0 })
+        });
+        std::thread::spawn(move || serve_scanout(device, scanout, staging, staging_gpu, staging_bytes, scanout_gpu, width, height, pitch, splash));
     }
     // HDMI audio's display side for audiod (audiod::afmt): the encoder's audio packets for the attached sink.
     if let Some(channel) = boot.handle("hdmi") {

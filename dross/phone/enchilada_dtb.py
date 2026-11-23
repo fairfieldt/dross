@@ -18,6 +18,17 @@ FRAMEBUFFER, WIDTH, STRIDE = 0x9d400000, 1080, 4320
 # fajita: the 6T XBL's DisplayDxe panel, "samsung S6E3FC2X01 cmd mode dsi panel(1080x2340 24bpp)"
 # (results/oneplus-6t/firmware/abl-findings.md), not yet seen on a panel.
 HEIGHTS = {'enchilada': 2280, 'fajita': 2340}
+BOOT_DISPLAY = 'dross,boot-display'
+
+
+def set_boot_display(chosen, value):
+    """Carry the desktop profile in the DTB, outside the phone's module budget."""
+    if value is None:
+        chosen.props.pop(BOOT_DISPLAY, None)
+    elif value in (bytes((1, 0)), bytes((1, 1))):
+        chosen.set(BOOT_DISPLAY, value)
+    else:
+        raise ValueError('invalid boot display property')
 
 
 def board(mainline):

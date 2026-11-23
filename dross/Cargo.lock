@@ -737,6 +737,7 @@ dependencies = [
 name = "oscar-scanout"
 version = "0.1.0"
 dependencies = [
+ "bootinfo",
  "dross-rt",
 ]
 
@@ -1362,6 +1363,7 @@ dependencies = [
 name = "vm-display"
 version = "0.1.0"
 dependencies = [
+ "bootinfo",
  "dross-abi",
  "dross-rt",
  "oscar-scanout",

@@ -5,6 +5,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+use bootinfo::{PixelFormat, splash::{Layout, Rotation}};
 use oscar_scanout::{self as scanout, Info, Session, Step};
 use dross_abi::rights;
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, pci::Pci, println, sys};
@@ -49,6 +50,14 @@ fn main(boot: Handle) -> i32 {
     for (register, value) in [(XRES, width as u16), (YRES, height as u16), (BPP, 32), (VIRT_WIDTH, width as u16), (VIRT_HEIGHT, height as u16)] {
         write(register, value);
     }
+    let mut splash = scanout::boot::BootLog::source(&b).and_then(|source| {
+        let layout = Layout::new(width as usize, height as usize, width as usize, bytes, PixelFormat::Bgr, Rotation::Normal)?;
+        let base = framebuffer.as_ptr().cast::<u32>();
+        // The BAR is mapped and this process owns the disabled output.
+        layout.draw(|i, color| unsafe { base.add(i).write_volatile(color) });
+        dross_rt::io::device_fence();
+        Some((layout, scanout::boot::BootLog::new(source)))
+    });
     write(ENABLE, ENABLED | LINEAR);
     println!("vm-display: {width}x{height} on {:04x}, run {}", device.bdf(), service.start());
     let channel = b.handle("scanout").expect("scanout channel");
@@ -69,7 +78,8 @@ fn main(boot: Handle) -> i32 {
     let info = |frame| Info { width, height, pitch: width, frame, bytes };
     let mut request = [0u8; 8];
     loop {
-        let bits = sys::notify_wait(notify, dross_rt::FOREVER).unwrap_or(0);
+        let deadline = splash.as_ref().map_or(dross_rt::FOREVER, |(_, log)| log.deadline());
+        let bits = sys::notify_wait(notify, deadline).unwrap_or(0);
         if bits & 2 != 0 && service.stop_requested() {
             let mut state = [session.held() as u8, 0, 0, 0, 0];
             state[1..].copy_from_slice(&session.frame().to_le_bytes());
@@ -93,6 +103,9 @@ fn main(boot: Handle) -> i32 {
                 Step::Acquire => {
                     match sys::dup(framebuffer.mem, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER) {
                         Ok(surface) => {
+                            // ACQUIRE transfers direct access to the visible
+                            // BAR, so stop writing before sending the reply.
+                            splash = None;
                             session.acquired();
                             sys::channel_write(channel, &scanout::acquire_reply(&info(session.frame())), &[surface])
                         }
@@ -107,6 +120,14 @@ fn main(boot: Handle) -> i32 {
                 Step::Release => sys::channel_write(channel, &scanout::status_reply(session.released(true)), &[]),
                 Step::Released => sys::channel_write(channel, &scanout::status_reply(0), &[]),
             };
+        }
+        if let Some((layout, log)) = &mut splash
+            && let Some(log) = log.update(sys::clock())
+        {
+            let base = framebuffer.as_ptr().cast::<u32>();
+            // No client holds a scanout lease while the splash is active.
+            layout.draw_log(log, |i, color| unsafe { base.add(i).write_volatile(color) });
+            dross_rt::io::device_fence();
         }
     }
 }

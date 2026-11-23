@@ -13,7 +13,7 @@ display = "scanout"
 # r600 reaches it through libgpud_drm.so. It has no Vulkan driver.
 [gpu]
 profile = "gpud-gles"
-driver = ["service gpud cedar @scanout=scanout @cursor=cursor @hdmiaudio=hdmi @resource/dma-physical=resource/dma-physical %stop-ms=5000 {serve}"]
+driver = ["service gpud cedar @scanout=scanout @boot-log=boot-log @cursor=cursor @hdmiaudio=hdmi @resource/dma-physical=resource/dma-physical %stop-ms=5000 {serve}"]
 channel = "channel gpu-{client}"
 serve = "@gpu-{client}=client"
 client = "@gpu-{client}=gpu"

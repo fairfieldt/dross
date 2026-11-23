@@ -1236,6 +1236,7 @@ pub fn idle() -> ! {
         // Programs' log lines, a slice at a time so that a woken thread runs between them.
         crate::log_ring::flush_due_partials();
         crate::log_ring::drain(1);
+        let splash = crate::fbcon::splash_idle();
         let collection = crate::ipc::collection_due();
         let partial = crate::log_ring::partial_due();
         if collection.is_some_and(|due| crate::time::now_ns() >= due)
@@ -1257,7 +1258,7 @@ pub fn idle() -> ! {
             continue;
         }
         // Wake when the collection may run, and when a program's unfinished log line is due.
-        for due in [collection, partial].into_iter().flatten() {
+        for due in [collection, partial, splash].into_iter().flatten() {
             crate::platform::timer::arm_by(crate::time::ticks_at_ns(due));
         }
         // A cluster performance state may drop after its CPUs stay halted for a while: wake to do it.

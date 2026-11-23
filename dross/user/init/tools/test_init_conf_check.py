@@ -44,8 +44,9 @@ class Capacities(unittest.TestCase):
         lim = checker.limits()
         many = ','.join(f's{i}:power' for i in range(lim['MAX_VIEW_NAMES'] + 1))
         self.assertIn('names', ' '.join(checker.check(f'broker @a=view/a %rules/a={many}\n')))
-        views = ' '.join(f'@v{i}=admin/v{i}' for i in range(lim['MAX_BOOTSTRAP_ENTRIES']))
-        self.assertIn('entries', ' '.join(checker.check(f'broker {views}\n')))
+        views = ' '.join(f'@v{i}=admin/v{i}' for i in range(lim['MAX_BOOTSTRAP_ENTRIES'] - 2))
+        self.assertEqual(checker.check(f'broker {views}\n'), [])
+        self.assertIn('entries', ' '.join(checker.check(f'broker {views} @extra=admin/extra\n')))
 
     def test_handles_per_process(self):
         lim = checker.limits()

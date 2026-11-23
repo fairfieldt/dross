@@ -51,6 +51,13 @@ pub(crate) fn add(us: u64, args: fmt::Arguments) {
     ring.record(us, args);
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn try_add_emergency(us: u64, args: fmt::Arguments) {
+    if let Some(mut ring) = RING.try_lock() {
+        ring.record(us, args);
+    }
+}
+
 /// Read one record starting at an opaque retention cursor (0 for the oldest kept).
 pub(crate) fn read_record(
     cursor: &mut u64,
