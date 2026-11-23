@@ -2188,6 +2188,10 @@ impl Server {
         for w in windows.iter().filter(|w| w.system) {
             Self::paint_window(windows, w, focus, seat, c);
         }
+        // A locked screen shows no pointer, unless the system is asking something over it.
+        if desktop.lock.is_some() && !windows.iter().any(|w| w.system) {
+            return;
+        }
         // The pointer is drawn by the compositor, never by clients. Runs keep a renderer's draws few.
         let Some(cursor) = cursor else { return };
         let (hot_x, hot_y, rows, mirrored) = cursor.shape();

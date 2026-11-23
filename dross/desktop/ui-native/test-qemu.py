@@ -329,10 +329,12 @@ def apps():
     check_past_edge('small-notepad', 'small-menu', 'small-after', (NOTEPAD[0] + 60, NOTEPAD[1] + 160, NOTEPAD[0] + 120, NOTEPAD[1] + 200))
 
 
-def power():
+def power(lock=False):
     """The power key's dialog (oscar_launcher::PowerDialog in a system window), with powerd: the key opens it, a second
-    press keeps it, arrows move, Escape cancels and nothing ends; the key again and Enter shuts down through powerd."""
-    destination = desktop / 'target/ui-power'
+    press keeps it, arrows move, Escape cancels and nothing ends; the key again and Enter shuts down through powerd.
+    `lock`: the session as a phone's (`%power-key=lock`): a short press locks the screen black, a key shows how to
+    unlock and Enter unlocks; holding the key opens the dialog, and Enter shuts down."""
+    destination = desktop / ('target/ui-power-lock' if lock else 'target/ui-power')
     destination.mkdir(parents=True, exist_ok=True)
     run('cargo', 'build', '-p', 'powerd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     run('cargo', 'build', '-p', 'usbd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
@@ -346,13 +348,24 @@ def power():
     rootfs = destination / 'empty.tar'
     with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
         pass
-    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-power-init.conf', '--rootfs', rootfs,
+    conf = (here / 'qemu-power-init.conf').read_text()
+    if lock:
+        conf = conf.replace(' %app=none ', ' %app=none %power-key=lock ')
+    (destination / 'init.conf').write_text(conf)
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', destination / 'init.conf', '--rootfs', rootfs,
         '--features', '', '--native-only', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
-    keys = ['pause', 'shot-desktop', 'power', 'pause', 'pause', 'shot-dialog', 'power', 'pause', 'shot-second-press',
-            'right', 'pause', 'shot-restart-focused', 'esc', 'pause', 'pause', 'pause', 'pause', 'pause', 'shot-cancelled',
-            'power', 'pause', 'pause', 'shot-dialog-again', 'ret']
+    if lock:
+        # HMP's sendkey holds a key for its last argument's milliseconds.
+        keys = ['pause', 'shot-desktop', 'power', 'pause', 'shot-locked', 'a', 'pause', 'shot-lock-face', 'ret', 'pause',
+                'shot-unlocked', 'power 1500', 'pause', 'pause', 'shot-held', 'ret']
+        names = ['desktop', 'locked', 'lock-face', 'unlocked', 'held']
+    else:
+        keys = ['pause', 'shot-desktop', 'power', 'pause', 'pause', 'shot-dialog', 'power', 'pause', 'shot-second-press',
+                'right', 'pause', 'shot-restart-focused', 'esc', 'pause', 'pause', 'pause', 'pause', 'pause', 'shot-cancelled',
+                'power', 'pause', 'pause', 'shot-dialog-again', 'ret']
+        names = ['desktop', 'dialog', 'second-press', 'restart-focused', 'cancelled', 'dialog-again']
     log, status = boot_and_type(destination, None, keys, ready='input ready')
-    for name in ['desktop', 'dialog', 'second-press', 'restart-focused', 'cancelled', 'dialog-again']:
+    for name in names:
         if (destination / f'{name}.ppm').exists():
             to_png(destination / f'{name}.ppm', destination / f'{name}.png')
     text = log.read_text(errors='replace')
@@ -362,6 +375,8 @@ def power():
     print('status', status)
     wanted = ['launcher: power dialog shown', 'launcher: power dialog kept open', 'launcher: power dialog: Cancel', 'powerd: the power dialog is cancelled',
               'launcher: power dialog: ShutDown', 'powerd: PowerOff requested']
+    if lock:
+        wanted = ['launcher: power dialog shown', 'launcher: power dialog: ShutDown', 'powerd: PowerOff requested']
     at, missing = 0, []
     for marker in wanted:
         found = text.find(marker, at)
@@ -369,8 +384,17 @@ def power():
             missing.append(marker)
         else:
             at = found
-    if text.count('launcher: power dialog shown') != 2:
+    if not lock and text.count('launcher: power dialog shown') != 2:
         missing.append('the dialog shown twice: once, kept for the second press, then again after Cancel')
+    if lock:
+        def lit(name):
+            data = (destination / f'{name}.ppm').read_bytes()
+            pixels = data.split(b'\n', 3)[3]
+            return sum(1 for i in range(0, len(pixels), 3) if pixels[i:i + 3] != b'\0\0\0')
+        counts = {name: lit(name) for name in names}
+        print('lit pixels', counts)
+        if counts['locked'] or not counts['lock-face'] or counts['unlocked'] < counts['desktop'] // 2 or text.count('launcher: power dialog shown') != 1:
+            missing.append(f'black when locked, its words after a key, the desktop after Enter, and one dialog on the hold: {counts}')
     if missing or 'panic' in text:
         raise SystemExit(f'power dialog failed: QEMU status {status}, missing {missing}; see {log} and {destination}')
     print('power: ok')
@@ -2388,6 +2412,8 @@ def main():
         return play()
     if '--apps' in sys.argv:
         return apps()
+    if '--power-lock' in sys.argv:
+        return power(lock=True)
     if '--power' in sys.argv:
         return power()
     if '--scrawl' in sys.argv:
