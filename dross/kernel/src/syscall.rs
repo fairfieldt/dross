@@ -530,7 +530,6 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
 pub(crate) fn close_handle(p:&Arc<Process>,h:u32)->R{
     let e={let mut table=p.handles.lock();table.remove(h)?};
     let cutoff=crate::platform::owner::handle_closed(p,h,&e);
-    crate::platform::sio_admac_deny_handle_closed(p,h,&e);
     crate::platform::pmgr_handle_closed(p,h,&e);
     crate::platform::pcie_cold_deny_handle_closed(p,h,&e);
     #[cfg(target_arch="aarch64")]

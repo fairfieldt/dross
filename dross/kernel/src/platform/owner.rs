@@ -1,5 +1,5 @@
-//! Explicit events for platform owners. Resource kind selects the backend;
-//! the backend validates the exact binding and performs its fixed transition.
+//! Explicit events for platform owners. The backend validates the exact
+//! binding and performs its fixed transition.
 use crate::{object::Entry, process::Process};
 use dross_abi::Error;
 
@@ -12,27 +12,39 @@ pub(crate) enum ProcessEvent {
 #[cfg(target_arch = "aarch64")]
 mod arm {
     use super::*;
-    use crate::{board::audio_cutoff, object::Object, resource::Kind};
+    use crate::{board::{audio_cutoff, sio_admac_deny}, object::Object, resource::Kind};
+
+    type Close = fn(&Process, u32, &Entry) -> Result<(), Error>;
 
     struct Owner {
-        resource: Kind,
-        close: fn(&Process, u32, &Entry) -> Result<(), Error>,
+        watches: fn(&Object) -> bool,
+        close: Close,
         process: fn(&Process, ProcessEvent),
     }
 
-    const OWNERS: &[Owner] = &[Owner {
-        resource: Kind::AudioCutoff,
-        close: audio_cutoff::handle_closed,
-        process: audio_cutoff::process_event,
-    }];
+    const OWNERS: &[Owner] = &[
+        Owner {
+            watches: |o| matches!(o, Object::Resource(r) if r.kind == Kind::AudioCutoff),
+            close: audio_cutoff::handle_closed,
+            process: audio_cutoff::process_event,
+        },
+        Owner {
+            watches: |o| matches!(o, Object::Channel(_))
+                || matches!(o, Object::Resource(r) if r.kind == Kind::SioAdmacDeny),
+            close: sio_admac_deny::handle_closed,
+            process: sio_admac_deny::process_event,
+        },
+    ];
 
     pub(super) fn handle_closed(p: &Process, id: u32, entry: &Entry) -> Result<(), Error> {
-        if let Object::Resource(resource) = &entry.object
-            && let Some(owner) = OWNERS.iter().find(|owner| owner.resource == resource.kind)
-        {
-            return (owner.close)(p, id, entry);
+        let mut result = Ok(());
+        for owner in OWNERS {
+            if (owner.watches)(&entry.object) {
+                // A failed cutoff does not skip the remaining teardown.
+                result = result.and((owner.close)(p, id, entry));
+            }
         }
-        Ok(())
+        result
     }
 
     pub(super) fn process_event(p: &Process, event: ProcessEvent) {

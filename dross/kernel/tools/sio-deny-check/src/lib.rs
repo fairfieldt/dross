@@ -192,10 +192,23 @@ pub mod platform {
     fn owner() -> Option<&'static crate::sio::control::Controller<crate::tests::Bus>> {
         *crate::fixture::ACTIVE.lock()
     }
-    pub fn audio_cutoff_handle_closed(_: &Process, _: u32, _: &Entry) -> Result<(), Error> {
-        Ok(())
+    pub mod owner {
+        use super::{Entry, Error, Process};
+        pub enum ProcessEvent { Dying, LastThreadExited }
+
+        pub fn handle_closed(p: &Process, h: u32, e: &Entry) -> Result<(), Error> {
+            if let Some(c) = super::owner() {
+                c.handle_closed(p, h, e);
+            }
+            Ok(())
+        }
+
+        pub fn process_event(p: &Process, _: ProcessEvent) {
+            if let Some(c) = super::owner() {
+                c.process_dying(p);
+            }
+        }
     }
-    pub fn audio_cutoff_process_dying(_: &Process) {}
     pub fn pcie_dma_process_dying(_: &Process) {}
     // A kept SMMU domain's holder leaving (platform/aarch64/iommu.rs): nothing here holds one.
     pub(crate) fn process_gone(_: &Process) {}
@@ -218,16 +231,7 @@ pub mod platform {
     ) -> Result<dross_abi::sio_admac_deny::Snapshot, Error> {
         owner().unwrap().query(p, h, e)
     }
-    pub fn sio_admac_deny_handle_closed(p: &Process, h: u32, e: &Entry) {
-        if let Some(c) = owner() {
-            c.handle_closed(p, h, e)
-        }
-    }
-    pub fn sio_admac_deny_process_dying(p: &Process) {
-        if let Some(c) = owner() {
-            c.process_dying(p)
-        }
-    }
+
 }
 mod syscall {
     use crate::{object::Object, process::Process};

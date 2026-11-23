@@ -32,6 +32,7 @@ fn main() {
         "pub fn is_dying(",
         "pub(crate) fn begin_dying(",
         "pub fn thread_exited(",
+        "fn owner_event(",
     ]
     .map(|n| function(&text, n))
     .join("\n");

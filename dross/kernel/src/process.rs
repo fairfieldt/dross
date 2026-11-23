@@ -226,7 +226,6 @@ impl Process {
 
     fn owner_event(&self, event: crate::platform::owner::ProcessEvent) {
         crate::platform::owner::process_event(self, event);
-        crate::platform::sio_admac_deny_process_dying(self);
         crate::platform::pcie_dma_process_dying(self);
     }
 
