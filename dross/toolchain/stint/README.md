@@ -2,7 +2,7 @@
 
 The x86_64 VM runs its own webb3 worker, Stint supervisor and noninteractive shell. The worker opens an outbound connection to the webb3 server. Give each guest a unique machine name and its own persistent state directory.
 
-Use a Stint checkout containing the native Oscar port (branch `port/oscar-native`). The Dross SDK builds the guest binaries from source. The VM also needs QEMU, OVMF and e2fsprogs.
+Use a Stint checkout containing the native Oscar port (branch `port/oscar-native`). The Dross SDK builds the guest binaries from source. The runner needs QEMU, OVMF, e2fsprogs and netcat.
 
 Create `machine.json` with your webb3 server origin and the name to display in the machine picker.
 
@@ -10,7 +10,7 @@ Create `machine.json` with your webb3 server origin and the name to display in t
 {"server":"https://webb3.example.com","name":"oscar-vm"}
 ```
 
-Create `models.json` with the models this guest may use. Replace the endpoint and model ID with values accepted by your inference server. Addresses must be reachable from the guest. QEMU user networking exposes the host loopback interface to the guest at `10.0.2.2`.
+Create `models.json` with the models this guest may use. Replace the endpoint and model ID with values accepted by your inference server. Use DNS names for remote endpoints. For a service listening on the VM host's loopback interface, use `10.0.2.2` with the service's port. The runner grants outbound TCP connections to the configured webb3 and model endpoints.
 
 ```json
 {
@@ -36,7 +36,9 @@ python3 dross/toolchain/stint/run-machine.py \
   --workspace /path/to/project
 ```
 
-On first launch, open the approval URL from the guest console and approve the machine in webb3. Select the machine, choose Stint and start a task in `/workspace`. Changes to the guest workspace, session transcripts and the machine credential live on the state disk. Keep that disk private and reuse it across boots. The workspace is an initial copy. Edits inside the guest persist on its disk.
+For a private webb3 certificate authority, add `"ca_file":"ca.pem"` to `machine.json` and pass `--ca /path/to/ca.pem`.
+
+The runner prints the guest console log path. On first launch, open the approval URL from that log and approve the machine in webb3. Select the machine, choose Stint and start a task in `/workspace`. Changes to the guest workspace, session transcripts and the machine credential live on the state disk. Keep that disk private and reuse it across boots. After stopping the guest, restart it with the same `--state` directory and `--no-build` to reuse the staged image.
 
 This worker supports starting and resuming Stint tasks, sending input, interrupting, selecting models, listing workspace directories and mirroring transcripts. Shell jobs run with the guest's [native shell](../trash-sh/README.md). The image provides Stint and the shell built-ins. Tasks that need additional executables require native Oscar builds of those tools. The worker does not advertise Git worktree management or other harnesses.
 
