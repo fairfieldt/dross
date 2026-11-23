@@ -438,7 +438,8 @@ mod tests {
                 return self.interrupt.take().unwrap_or(0);
             }
             if offset == base + ngd::reg::RX_MSG {
-                return 0xff | (0x6 << 8) | (0x25 << 16) | ((self.pending.unwrap_or(0) as u32) << 24);
+                // The real answer: header 0xc5, GENERIC_ACK, the manager's address, the tid.
+                return 0xc5 | (0x25 << 8) | (0xff << 16) | ((self.pending.unwrap_or(0) as u32) << 24);
             }
             if offset == base + ngd::reg::RX_MSG + 4 {
                 return if self.refuse { 0 } else { 1 };
@@ -493,7 +494,8 @@ mod tests {
             Port::new(endpoint(w), afe::SLIMBUS_7_TX).unwrap(),
             stream,
             mixer,
-            channel::Channel::new(ngd::Ngd::new(FakeBank::default(), 1, 1), props, 0, 161, 0x0b, 4, 6),
+            channel::Channel::new(ngd::Ngd::new(FakeBank::default(), 1, 1), props, 0, 161, 0x0a, 0x0b)
+                .expect("a channel"),
         )
     }
 

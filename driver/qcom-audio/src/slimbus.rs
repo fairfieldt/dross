@@ -227,6 +227,34 @@ pub fn write_register(tid: u8, ifd_la: u8, offset: u16, value: u8) -> Message {
     }
 }
 
+/// The scheduling the manager derives from the channel's rate (`slimbus.c:1761-1832`,
+/// `slim_nextdefine_ch`): the root exponent and the prescaler rate. They are not constants: 8 kHz
+/// and 16 kHz differ.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Schedule {
+    pub rootexp: u8,
+    pub prrate: u8,
+}
+impl Schedule {
+    /// For a hands-free rate, with a 4 kHz base rate and a whole number of samples a frame:
+    /// `ratem = rate / 4000`, factored as `coeff << exp`; `coeff == 1` gives `pr = 0x10`, `exp`
+    /// added, and the exactness bit set. 8 kHz: root exponent 1, prescaler `0x91`; 16 kHz: 2 and
+    /// `0x92`.
+    pub fn hands_free(rate: u32) -> Result<Self> {
+        let ratem = match rate {
+            8_000 => 2u32,
+            16_000 => 4,
+            _ => return Err(Error::Unsupported),
+        };
+        let exp = ratem.trailing_zeros() as u8;
+        if (1u32 << exp) != ratem || exp > 7 {
+            return Err(Error::Unsupported);
+        }
+        // `rate == 1` after the shift, base 4 kHz: `pr = 0x10 | exp`, exactness bit 0x80.
+        Ok(Self { rootexp: exp, prrate: 0x80 | 0x10 | exp })
+    }
+}
+
 /// The channel properties a define needs, from the negotiated rate (`btfm_slim.c:128-155`):
 /// auto-isochronous, a 4 kHz base rate, LPCM audio, `rate/4000` samples a frame, 16-bit samples.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -259,13 +287,20 @@ pub struct Ack {
     pub status: u8,
 }
 impl Ack {
-    /// Parses an acknowledgement frame: `[la, mt, mc, tid, status, …]`. None if it is not a generic
-    /// acknowledgement in the source-referred-user class.
+    /// Parses an acknowledgement frame as the NGD receives one: the header word's first byte
+    /// carries the length and the source-referred-user class, then the code, the sender's logical
+    /// address, the tid and the status — `[0xc5, 0x25, 0xff, tid, status, …]` for the manager's
+    /// answer, not `[la, 6, 0x25, …]`.
     pub fn parse(frame: &[u8]) -> Option<Self> {
-        if frame.len() < 5 || frame[1] != MT_SRC_REFERRED_USER || frame[2] != USR_GENERIC_ACK {
+        if frame.len() < 5 {
             return None;
         }
-        Some(Self { la: frame[0], tid: frame[3], status: frame[4] })
+        let length = (frame[0] & 0x1f) as usize;
+        let class = frame[0] >> 5;
+        if length != 5 || class != MT_SRC_REFERRED_USER || frame[1] != USR_GENERIC_ACK {
+            return None;
+        }
+        Some(Self { la: frame[2], tid: frame[3], status: frame[4] })
     }
 
     /// Whether this is the answer to `message`: the same transaction id, from the manager, and a

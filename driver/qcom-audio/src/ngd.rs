@@ -44,6 +44,14 @@ pub const INT_RX_MSG_RCVD: u32 = 1 << 30;
 pub const INT_TX_MSG_SENT: u32 = 1 << 31;
 /// `NGD_INT_TX_NACKED_2` (`slim-msm-ngd.c:56`): the message was refused.
 pub const INT_TX_NACKED_2: u32 = 1 << 25;
+/// `NGD_INT_MSG_BUF_CONTE` (`slim-msm-ngd.c:57`): the message buffer continued unexpectedly.
+pub const INT_MSG_BUF_CONTE: u32 = 1 << 26;
+/// `NGD_INT_MSG_TX_INVAL` (`:58`): an invalid transmit message.
+pub const INT_MSG_TX_INVAL: u32 = 1 << 27;
+/// `NGD_INT_DEV_ERR` (`:60`): the device reported an error.
+pub const INT_DEV_ERR: u32 = 1 << 29;
+/// The four error bits a status may carry; any of them is a failure, not a step to work around.
+pub const INT_ERRORS: u32 = INT_TX_NACKED_2 | INT_MSG_BUF_CONTE | INT_MSG_TX_INVAL | INT_DEV_ERR;
 
 /// `NGD_BASE(controller, version)` (`slim-msm-ngd.c:42-44`).
 pub const fn base(controller: u8, version: u8) -> u32 {
@@ -180,11 +188,13 @@ impl<B: Bank> Ngd<B> {
     }
 
     fn read_ack(&mut self, base: u32, message: &Message) -> Result<Ack> {
-        // The answer's first bytes: la, mt, mc, tid, status.
+        // The answer's first bytes: header, code, sender's logical address, tid, status.
         let mut frame = [0u8; 8];
         for (i, word) in frame.chunks_exact_mut(4).enumerate() {
             word.copy_from_slice(&self.bank.read32(base + reg::RX_MSG + (i as u32) * 4).to_le_bytes());
         }
+        // Read, and only then acknowledge the interrupt.
+        self.bank.write32(base + reg::INT_CLR, INT_RX_MSG_RCVD);
         let ack = Ack::parse(&frame).ok_or(Error::Malformed)?;
         // A manager message carries its transaction id in its own payload, so the answer must echo
         // it. A value write does not: the controller assigns that id, so its answer is matched by
@@ -246,7 +256,9 @@ mod tests {
     /// The bytes a generic acknowledgement carries: la, source-referred user, GENERIC_ACK, tid,
     /// status — the layout `slim-msm-ngd.c:1302-1327` reads.
     fn ack_frame(la: u8, tid: u8, status: u8) -> [u8; 8] {
-        [la, 0x6, 0x25, tid, status, 0, 0, 0]
+        // Header 0xc5 (length 5, source-referred user), GENERIC_ACK, the sender's address, tid,
+        // status.
+        [0xc5, 0x25, la, tid, status, 0, 0, 0]
     }
 
     #[test]
@@ -290,12 +302,12 @@ mod tests {
         let bank = FakeBank::with_ack(ack_frame(0xff, 3, 1));
         let mut ngd = Ngd::new(bank, 1, 1);
         assert_eq!(ngd.send(&connect).map(|a| (a.tid, a.status)), Ok((3, 1)));
-        // Two words, at the controller's own transmit register, in order.
+        // Two words at the controller's own transmit register, in order; the transmit interrupt is
+        // not cleared (it was never raised), and the receive interrupt is cleared after the read.
         let writes = &ngd.bank.writes;
-        assert_eq!(writes.len(), 3, "two words and the interrupt clear");
         assert_eq!(writes[0].0, 0x1000 + reg::TX_MSG);
         assert_eq!(writes[1].0, 0x1000 + reg::TX_MSG + 4);
-        assert_eq!(writes[2], (0x1000 + reg::INT_CLR, INT_RX_MSG_RCVD));
+        assert_eq!(writes.last(), Some(&(0x1000 + reg::INT_CLR, INT_RX_MSG_RCVD)));
     }
 
     #[test]

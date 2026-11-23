@@ -48,9 +48,14 @@ pub struct Channel<B: Bank> {
     port: u8,
     /// The bus channel (`msm_wcn_init`'s third TX slot, 161).
     number: u8,
-    /// The device's logical address: the first payload byte of a connect or a disconnect, and the
-    /// low five bits of a define's first byte.
-    device_la: u8,
+    /// The interface device's logical address: the destination of every register write
+    /// (`btfm_slim.c:30-58`).
+    ifd_la: u8,
+    /// The ported generic device's logical address: the source of a connect or a disconnect, and
+    /// the low five bits of a define's first byte (`btfm_slim.c:390-410`). The two devices have
+    /// different elemental addresses in the board's tree, so their logical addresses differ too,
+    /// and this owner refuses to run with one value standing in for both.
+    pgd_la: u8,
     props: ChannelProps,
     /// The framer's root exponent and prescaler, which are the manager's state.
     rootexp: u8,
@@ -60,18 +65,25 @@ pub struct Channel<B: Bank> {
 }
 
 impl<B: Bank> Channel<B> {
-    pub fn new(ngd: Ngd<B>, props: ChannelProps, port: u8, number: u8, device_la: u8, rootexp: u8, prrate: u8) -> Self {
-        Self {
+    pub fn new(ngd: Ngd<B>, props: ChannelProps, port: u8, number: u8, ifd_la: u8, pgd_la: u8) -> Result<Self> {
+        // One address for both devices is a configuration mistake, not a shortcut.
+        if ifd_la == pgd_la || ifd_la == 0 || pgd_la == 0 || pgd_la > 0x1f {
+            return Err(Error::Invalid);
+        }
+        // The schedule is the rate's, not the caller's: 8 kHz and 16 kHz differ.
+        let schedule = slimbus::Schedule::hands_free(props.rate)?;
+        Ok(Self {
             ngd,
             port,
             number,
-            device_la,
+            ifd_la,
+            pgd_la,
             props,
-            rootexp,
-            prrate,
+            rootexp: schedule.rootexp,
+            prrate: schedule.prrate,
             started: Started::default(),
             uncertain: false,
-        }
+        })
     }
 
     pub fn started(&self) -> Started {
@@ -105,18 +117,18 @@ impl<B: Bank> Channel<B> {
         // 2. The chip's port: one-byte writes, each completed on the message being sent.
         self.started.chip = true;
         for write in btfm::SCO_TX_ENABLE {
-            let message = slimbus::write_register(self.ngd.next_tid(), self.device_la, write.offset, write.value);
+            let message = slimbus::write_register(self.ngd.next_tid(), self.ifd_la, write.offset, write.value);
             if let Err(e) = self.ngd.write_value(&message) {
                 return Err(self.unwind(e));
             }
         }
         // 3. The connect, answered by the manager.
         self.started.connected = true;
-        let connect = slimbus::connect_source(self.ngd.next_tid(), self.device_la, self.port, self.number);
+        let connect = slimbus::connect_source(self.ngd.next_tid(), self.pgd_la, self.port, self.number);
         self.send(&connect)?;
         // 4. And the activation, after the chip's port and the connect.
         self.started.activated = true;
-        let define = DefineActivate::hands_free(self.device_la, self.props, self.rootexp, self.prrate);
+        let define = DefineActivate::hands_free(self.pgd_la, self.props, self.rootexp, self.prrate);
         let tid = self.ngd.next_tid();
         for message in slimbus::define_activate(tid, define, self.number) {
             self.send(&message)?;
@@ -131,17 +143,17 @@ impl<B: Bank> Channel<B> {
         // The activation is undone first, then the connect, then the chip's port, then the define.
         if started.activated {
             let tid = self.ngd.next_tid();
-            for message in slimbus::channel_remove(tid, self.device_la, self.number) {
+            for message in slimbus::channel_remove(tid, self.pgd_la, self.number) {
                 clean &= self.send(&message).is_ok();
             }
         }
         if started.connected {
-            let disconnect = slimbus::disconnect_port(self.ngd.next_tid(), self.device_la, self.port);
+            let disconnect = slimbus::disconnect_port(self.ngd.next_tid(), self.pgd_la, self.port);
             clean &= self.send(&disconnect).is_ok();
         }
         if started.chip {
             for write in btfm::disable_writes() {
-                let message = slimbus::write_register(self.ngd.next_tid(), self.device_la, write.offset, write.value);
+                let message = slimbus::write_register(self.ngd.next_tid(), self.ifd_la, write.offset, write.value);
                 clean &= self.ngd.write_value(&message).is_ok();
             }
         }
@@ -171,17 +183,17 @@ impl<B: Bank> Channel<B> {
         let mut clean = true;
         if started.activated {
             let tid = self.ngd.next_tid();
-            for message in slimbus::channel_remove(tid, self.device_la, self.number) {
+            for message in slimbus::channel_remove(tid, self.pgd_la, self.number) {
                 clean &= self.ngd.send(&message).is_ok();
             }
         }
         if started.connected {
-            let disconnect = slimbus::disconnect_port(self.ngd.next_tid(), self.device_la, self.port);
+            let disconnect = slimbus::disconnect_port(self.ngd.next_tid(), self.pgd_la, self.port);
             clean &= self.ngd.send(&disconnect).is_ok();
         }
         if started.chip {
             for write in btfm::disable_writes() {
-                let message = slimbus::write_register(self.ngd.next_tid(), self.device_la, write.offset, write.value);
+                let message = slimbus::write_register(self.ngd.next_tid(), self.ifd_la, write.offset, write.value);
                 clean &= self.ngd.write_value(&message).is_ok();
             }
         }
@@ -239,8 +251,10 @@ mod tests {
                 return 0;
             }
             if offset == BASE + ngd::reg::RX_MSG {
+                // The answer as the NGD receives it: header 0xc5 (length 5, source-referred user),
+                // GENERIC_ACK, the manager's address 0xff, the tid — and the status in byte 4.
                 let tid = self.pending.unwrap_or(0);
-                return 0xff | (0x6 << 8) | (0x25 << 16) | ((tid as u32) << 24);
+                return 0xc5 | (0x25 << 8) | (0xff << 16) | ((tid as u32) << 24);
             }
             if offset == BASE + ngd::reg::RX_MSG + 4 {
                 return if self.refuse { 0 } else { 1 };
@@ -291,17 +305,15 @@ mod tests {
         }
     }
 
+    /// The two devices' logical addresses, as the enumeration gives them: distinct, and neither is
+    /// the manager's.
+    const IFD_LA: u8 = 0x0a;
+    const PGD_LA: u8 = 0x0b;
+
     fn channel() -> Channel<FakeBank> {
         let props = ChannelProps::hands_free(16_000).expect("16 kHz");
-        Channel::new(
-            Ngd::new(FakeBank::new(), CONTROLLER, VERSION),
-            props,
-            0,
-            161,
-            0x0b,
-            4,
-            6,
-        )
+        Channel::new(Ngd::new(FakeBank::new(), CONTROLLER, VERSION), props, 0, 161, IFD_LA, PGD_LA)
+            .expect("a channel")
     }
 
     #[test]
@@ -317,7 +329,7 @@ mod tests {
         for (i, (register, value)) in [(0x0900u16, 0x01u8), (0x09f0, 0x03), (0x0850, 0x03)].into_iter().enumerate() {
             let frame = &frames[i];
             assert_eq!(frame.len(), 6, "one byte of value");
-            assert_eq!((frame[1], frame[2]), (0x68, 0x0b), "CHANGE_VALUE to the device");
+            assert_eq!((frame[1], frame[2]), (0x68, IFD_LA), "CHANGE_VALUE to the interface device");
             let ec = u16::from_le_bytes([frame[3], frame[4]]);
             assert_eq!(ec, slimbus::element_control(register, 1), "the element-control word");
             assert_eq!(frame[5], value);
@@ -325,16 +337,16 @@ mod tests {
         // 2. The connect: [device_la, port, channel, tid].
         let connect = &frames[3];
         assert_eq!((connect[1], connect[2]), (0x2c, 0xff));
-        assert_eq!(&connect[3..7], &[0x0b, 0, 161, connect[6]]);
+        assert_eq!(&connect[3..7], &[PGD_LA, 0, 161, connect[6]], "the ported device's address");
         // 3. The activation, after the chip's port and the connect: 9 bytes, six of payload.
         assert_eq!(frames[4][..3], [9 | (0x2 << 5), 0x21, 0xff], "the header and the manager's address");
-        assert_eq!(frames[4][3], (1 << 5) | 0x0b, "LPCM and the device's address");
+        assert_eq!(frames[4][3], (1 << 5) | PGD_LA, "LPCM and the ported device's address");
         assert_eq!(frames[4][4], 16 >> 2, "16-bit samples");
-        assert_eq!(frames[4][5], (4 << 4) | 1, "the root exponent, auto-isochronous");
-        assert_eq!(frames[4][6], 6, "the prescaler rate");
+        assert_eq!(frames[4][5], (2 << 4) | 1, "the root exponent 2, auto-isochronous");
+        assert_eq!(frames[4][6], 0x92, "the prescaler rate");
         assert_eq!(frames[4][8], 161, "the channel");
         assert_eq!((frames[5][0], frames[5][1], frames[5][2]), (5 | (0x2 << 5), 0x24, 0xff), "the commit");
-        assert_eq!(frames[5][4], 0x0b, "then the device's address");
+        assert_eq!(frames[5][4], PGD_LA, "then the ported device's address");
         assert_eq!(channel.started(), Started { defined: true, chip: true, connected: true, activated: true });
         assert_eq!(channel.bank().answered, 3, "only the manager's messages are answered");
 
@@ -360,10 +372,10 @@ mod tests {
             ChannelProps::hands_free(8_000).expect("8 kHz"),
             0,
             161,
-            0x0b,
-            4,
-            6,
-        );
+            IFD_LA,
+            PGD_LA,
+        )
+        .expect("a channel");
         channel.open().expect("opened");
         let frames = channel.bank().frames.clone();
         // The rate is not in these frames: it is the AFE port's configuration. So 8 kHz and 16 kHz
@@ -390,6 +402,46 @@ mod tests {
         assert_eq!(channel.open(), Err(Error::Busy), "nothing reopens");
         channel.recover();
         assert!(!channel.uncertain());
+    }
+
+    /// The complete frames, written out from the stock sources rather than recomputed with the
+    /// emitter's own helpers.
+    #[test]
+    fn the_frames_are_the_stock_bytes() {
+        let mut channel = channel();
+        channel.open().expect("opened");
+        let frames = channel.bank().frames.clone();
+        // The chip's three writes: header 6 | 0<<5, CHANGE_VALUE, the IFD's address, the
+        // element-control word, the value.
+        assert_eq!(frames[0], [0x06, 0x68, IFD_LA, 0x08, 0x90, 0x01], "0x0900 = 0x01");
+        assert_eq!(frames[1], [0x06, 0x68, IFD_LA, 0x08, 0x9f, 0x03], "0x09f0 = 0x03");
+        assert_eq!(frames[2], [0x06, 0x68, IFD_LA, 0x08, 0x85, 0x03], "0x0850 = 0x03");
+        // The connect: header 7 | 2<<5, CONNECT_SRC, the manager, the PGD's address, port, channel,
+        // tid.
+        assert_eq!(frames[3], [0x47, 0x2c, 0xff, PGD_LA, 0x00, 161, frames[3][6]]);
+        // The activation: header 9 | 2<<5, DEF_ACT_CHAN, the manager, the six payload bytes — LPCM
+        // and the PGD's address, 16-bit samples, root exponent 2 with auto-isochronous, the
+        // prescaler 0x92, the tid, the channel.
+        assert_eq!(frames[4], [0x49, 0x21, 0xff, (1 << 5) | PGD_LA, 4, (2 << 4) | 1, 0x92, frames[4][7], 161]);
+        assert_eq!(frames[5], [0x45, 0x24, 0xff, frames[5][3], PGD_LA]);
+    }
+
+    #[test]
+    fn the_two_devices_must_have_their_own_addresses() {
+        let props = ChannelProps::hands_free(16_000).expect("16 kHz");
+        let one = Channel::new(Ngd::new(FakeBank::new(), CONTROLLER, VERSION), props, 0, 161, 0x0a, 0x0a);
+        assert_eq!(one.err(), Some(Error::Invalid), "one address for both devices");
+        let manager = Channel::new(Ngd::new(FakeBank::new(), CONTROLLER, VERSION), props, 0, 161, 0x0a, 0xff);
+        assert_eq!(manager.err(), Some(Error::Invalid), "the manager's address is not a device's");
+    }
+
+    #[test]
+    fn the_schedule_is_the_rates() {
+        let eight = slimbus::Schedule::hands_free(8_000).expect("8 kHz");
+        assert_eq!((eight.rootexp, eight.prrate), (1, 0x91));
+        let sixteen = slimbus::Schedule::hands_free(16_000).expect("16 kHz");
+        assert_eq!((sixteen.rootexp, sixteen.prrate), (2, 0x92));
+        assert_eq!(slimbus::Schedule::hands_free(48_000), Err(Error::Unsupported));
     }
 
     #[test]
