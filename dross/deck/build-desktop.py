@@ -807,6 +807,9 @@ def stage(args, mesa, target):
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'deck-watchdog', 'deck-input', 'deck-power', 'acpid', 'unixd']}
     if args.s3_cycles:
         files.update({name: (binaries / name).read_bytes() for name in ['powerd', 'deck-park', 'acpi-nvscheck']})
+    # The desktop's powerd: the power button's dialog and the session's end (deck.toml).
+    if is_desktop(args):
+        files['powerd'] = (binaries / 'powerd').read_bytes()
     if args.data:
         files['fsd'] = (binaries / 'fsd').read_bytes()
     if getattr(args, 'sd_data', False):

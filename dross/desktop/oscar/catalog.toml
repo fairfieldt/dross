@@ -33,7 +33,9 @@
 # Capabilities: gpu (a hardware 3D GPU for programs), vulkan (a Vulkan driver for programs: hardware, or lavapipe on
 # the CPU), gl (OpenGL for Linux programs: hardware, or softpipe on the CPU), network, audio, files (a writable disk
 # for the user's files), camera, microphone, location (a GPS receiver's control), linux (the Linux compatibility layer
-# with a root: an app that runs as `linux` needs it, and a Linux helper ships only where it is).
+# with a root: an app that runs as `linux` needs it, and a Linux helper ships only where it is), touch (a touch screen:
+# the on-screen keyboard), phone (a handset: a short press of the power key locks the screen, and holding it asks to
+# shut down; elsewhere a press asks).
 #
 # [platforms.NAME]   one per `cargo xtask image NAME` that has a desktop
 #   provides         the capabilities its image gives programs
@@ -288,7 +290,7 @@ provides = ["gpu", "vulkan", "gl", "network", "files", "linux", "audio", "microp
 [platforms.phone]
 arch = "aarch64"
 builder = "phone/shell_image.py"
-provides = ["location", "files", "touch", "linux"]
+provides = ["location", "files", "touch", "linux", "phone"]
 # Too big for the boot partition with the rest (64 MiB): the image lists them and ship.py --missing, run by the
 # install after the first boot from flash, puts them on the disk. What the image keeps is what reaches the shell, the
 # disk and the USB console, and the small apps. `linux-root`: the Linux root, at /disk/linux, and with it the Linux
