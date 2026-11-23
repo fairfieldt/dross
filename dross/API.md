@@ -31,14 +31,29 @@ old System-proof wire format on the launch channel. Only that registration
 mode retains the writable proof and the kernel's x86 ACPI publishing adapter.
 Boot matching init and unixd binaries when updating a cohort.
 
-The default Linux spawn operations still serve desktop launcher and graphics
-clients, plus account and ABI qualification fixtures. Their image-rights
-contracts differ from `SPAWN_LINUX_SERVED`, which requires READ, MAP and
-TRANSFER. `UNIX_IMAGE` remains available to older root-image consumers and
-qualification fixtures while the native program-directory path rolls out.
-Older boot binaries use `UNIX_MOUNT` and `UNIX_NET_REGISTER`.
-`HANDLE_FD` already follows the calling process's enrollment, and remains
-live in the DRM and driver adapters, Six's runner and the Unix terminal bridge.
+The standard desktop graph starts with `unix-instance-only`. Init delegates
+`unix-launch` to the desktop session and launcher, and the launcher delegates
+it to Six when it supplies the hosted helper image. The explicit spawn ABI
+requires READ, MAP and TRANSFER on the image and accepts a separate account
+grant. A failed launch leaves the image and bootstrap with the caller.
+An older graph can keep default routing for its packaged binaries.
+Current direct users of default launch include the developer graphics
+supervisor, scanout and WGPU acceptance programs, account tests and the
+legacy desktop test supervisor. Those packages need a matching explicit
+launch grant before the default-launch ABI can retire.
+
+`SUPERVISOR_BORROW` lends a Memory, Notification or Channel to the caller's
+enrolled supervisor. The kernel stamps the sender and endpoint selection,
+keeps the source handle, and passes its exact rights. Unixd selects the
+descriptor type and publishes it when it delivers the result. Hosted DRM,
+Six, Ethernet and the PTY adapter use this route. The runtime uses
+`HANDLE_FD` when the kernel has no borrow syscall. Keep the legacy syscall
+while matching older binaries are supported.
+
+`UNIX_IMAGE` remains available to older root-image consumers and the observed
+power qualification fixture. Older boot binaries use `UNIX_MOUNT` and
+`UNIX_NET_REGISTER`. Boot matching kernel, init and unixd builds when
+enabling explicit administration. New kernels also support older boot pairs.
 
 `MEM_CREATE_PAGED` (`sys::mem_create_paged`) makes memory with no frames for its creator to fill
 as it is touched. A fault on it, or a system call needing it, writes `u64 id, u64 cluster` to the given channel and

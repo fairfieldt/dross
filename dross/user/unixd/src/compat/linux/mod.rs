@@ -22,7 +22,7 @@ use crate::process::Process;
 use crate::sched::{self, Thread, WaitCell, WaitError};
 use crate::{cpu, time};
 
-pub use fs::{Files, init_rootfs, memory_fd, notification_fd, publish_table};
+pub use fs::{Files, init_rootfs, publish_table};
 
 pub fn reclaim_socket_cycles() -> usize {
     sock::collect_cycles()

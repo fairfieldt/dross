@@ -262,7 +262,7 @@ mod linux {
         serve_until(address, netlog, &|_, eth| {
             let n = sys::notify_create().map_err(os)?;
             sys::channel_bind(eth, n, 1).map_err(os)?;
-            fd.set(sys::handle_fd(n).map_err(os)?);
+            fd.set(sys::import_unix_fd(n).map_err(os)?);
             Ok(())
         }, &|irq| {
             let n_fd = fd.get();

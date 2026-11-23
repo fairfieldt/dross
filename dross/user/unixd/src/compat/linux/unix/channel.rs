@@ -93,13 +93,10 @@ impl Stream {
         self.end.signals().unregister(me);
     }
 }
-pub fn fd(p: &Process, end: Arc<ChannelEnd>) -> R {
-    linux(p).files.insert(
-        super::super::fs::File::new(
-            super::super::fs::Kind::Channel(Arc::new(Stream::new(end))),
-            2,
-        ),
-        true,
+pub(crate) fn file(end: Arc<ChannelEnd>) -> Arc<super::super::fs::File> {
+    super::super::fs::File::new(
+        super::super::fs::Kind::Channel(Arc::new(Stream::new(end))),
+        2,
     )
 }
 

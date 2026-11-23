@@ -597,6 +597,22 @@ pub fn handle_fd(h: Handle) -> Result<i32> {
     syscall(n::HANDLE_FD, [h.0 as u64, 0, 0, 0, 0, 0]).map(|fd| fd as i32)
 }
 
+/// Borrow a capability to the calling process's supervisor. The original
+/// handle remains owned by the caller, including when the request fails.
+pub fn supervisor_borrow(operation: u64, handle: Handle) -> Result<u64> {
+    syscall(n::SUPERVISOR_BORROW, [operation, handle.0 as u64, 0, 0, 0, 0])
+}
+
+/// Import a native handle into this hosted process's fd table without moving it.
+/// Kernels predating SUPERVISOR_BORROW use the old adapter.
+pub fn import_unix_fd(handle: Handle) -> Result<i32> {
+    let fd = match supervisor_borrow(dross_abi::personality::IMPORT_FD, handle) {
+        Err(Error::BadSyscall) => return handle_fd(handle),
+        result => result?,
+    };
+    i32::try_from(fd).map_err(|_| Error::OutOfRange)
+}
+
 /// Legacy Unix disk prepare. Bound instances use their userspace admin endpoint.
 pub fn system_prepare_exit(system: Handle) -> Result<()> {
     syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 1, 0, 0, 0]).map(|_| ())
@@ -858,9 +874,15 @@ pub fn process_barrier(process: Handle) -> Result<()> {
 /// Finish a forwarded call with `value` if there is one, then wait for the next message. Bytes, handles, and
 /// whether the kernel's forwarding path wrote it.
 pub fn personality_next(service: Handle, finish: Option<(Handle, u64)>, bytes: &mut [u8], handles: &mut [Handle]) -> Result<(usize, usize, bool)> {
+    let (bytes, handles, flags) = personality_next_flags(service, finish, bytes, handles)?;
+    Ok((bytes, handles, flags & dross_abi::personality::NEXT_FORWARDED != 0))
+}
+
+/// PERSONALITY_NEXT with its kernel-stamped origin bits.
+pub fn personality_next_flags(service: Handle, finish: Option<(Handle, u64)>, bytes: &mut [u8], handles: &mut [Handle]) -> Result<(usize, usize, u64)> {
     let (reply, value) = finish.map_or((0, 0), |(reply, value)| (reply.0 as u64, value));
     let result = syscall(n::PERSONALITY_NEXT, [service.0 as u64, reply, value, bytes.as_mut_ptr() as u64, bytes.len() as u64 | (handles.len() as u64) << 32, handles.as_mut_ptr() as u64])?;
-    Ok((result as u32 as usize, ((result >> 32) & 0xffff) as usize, result & dross_abi::personality::NEXT_FORWARDED != 0))
+    Ok((result as u32 as usize, ((result >> 32) & 0xffff) as usize, result & (dross_abi::personality::NEXT_FORWARDED | dross_abi::personality::NEXT_BORROWED)))
 }
 
 

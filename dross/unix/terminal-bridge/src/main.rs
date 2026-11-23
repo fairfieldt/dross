@@ -9,7 +9,7 @@ fn main() {
     let bootstrap = Bootstrap::read(Handle(1)).expect("terminal bootstrap");
     let _ = sys::close(Handle(1));
     let channel = bootstrap.handle("terminal").expect("terminal channel");
-    let fd = sys::handle_fd(channel).expect("channel byte-stream fd");
+    let fd = sys::import_unix_fd(channel).expect("channel byte-stream fd");
     let _ = sys::close(channel);
     let cols = bootstrap.value_u64("columns").unwrap_or(80).clamp(1, 256) as u16;
     let rows = bootstrap.value_u64("rows").unwrap_or(24).clamp(1, 128) as u16;

@@ -6,7 +6,7 @@ extern crate alloc;
 
 use dross_rt::{
     Error, Handle,
-    abi::{MSG_HANDLES, rights},
+    abi::{MSG_HANDLES, personality as wire, rights},
     bootstrap::{self, Bootstrap, Builder},
     println, sys, unix_admin,
 };
@@ -18,7 +18,10 @@ fn main(boot: Handle) -> i32 {
     match b.value("mode") {
         Some("providers") => {
             if let Some(probe) = b.handle("probe") {
-                assert_eq!(sys::spawn_linux(probe, &["authority-probe"], &[], None), Err(Error::NotFound));
+                assert_eq!(
+                    sys::spawn_linux(probe, &["authority-probe"], &[], None),
+                    Err(Error::NotFound)
+                );
                 println!("unix authority: mixed graph without a default instance");
             }
             mount_service(b.handle("files").unwrap());
@@ -31,6 +34,7 @@ fn main(boot: Handle) -> i32 {
             let _ = sys::notify_wait(wait, dross_rt::FOREVER);
         }
         Some("instances") => instances(&b),
+        Some("borrow-client") => borrow_client(&b),
         Some("native-only") => {
             assert!(b.handle("server").is_none() && b.handle("system").is_none());
             let (a, b) = sys::channel_create().unwrap();
@@ -118,6 +122,7 @@ impl Instance {
 fn instances(b: &Bootstrap) {
     let probe = b.handle("probe").unwrap();
     let server = b.handle("server").unwrap();
+    let actor = b.handle("actor").unwrap();
     let system = b.handle("system").unwrap();
     assert_eq!(
         sys::spawn_linux(probe, &["authority-probe"], &[], None),
@@ -143,6 +148,10 @@ fn instances(b: &Bootstrap) {
     a.check(probe, "a");
     b.check(probe, "b");
     a.check(probe, "denied");
+    a.check(probe, "import");
+    b.check(probe, "import");
+    reject_ordinary_borrow(a.launch);
+    borrow_peer_lifetime(actor);
     println!("unix authority: independent mounts, networks and denied reset");
 
     // Keep a root registration unanswered while its Unix server dies. The
@@ -186,6 +195,96 @@ fn instances(b: &Bootstrap) {
     assert_eq!(sys::process_wait(b.process, sys::after_ms(5_000)), Ok(0));
     sys::close(b.process).unwrap();
     println!("unix authority: peer death contained and launch survives admin close");
+}
+
+fn reject_ordinary_borrow(endpoint: Handle) {
+    let (reply, receiver) = sys::channel_create().unwrap();
+    let request = wire::Request {
+        number: wire::BORROW,
+        pid: 0,
+        tid: 0,
+        args: [wire::IMPORT_FD, 0, 0, 0, 0, 0],
+    };
+    sys::channel_write(endpoint, &request.encode(), &[receiver]).unwrap();
+    let mut status = [0; 8];
+    assert_eq!(
+        sys::channel_read(reply, &mut status, &mut [], sys::after_ms(5_000)),
+        Ok((8, 0))
+    );
+    assert_eq!(i64::from_le_bytes(status), Error::AccessDenied as i64);
+    sys::close(reply).unwrap();
+}
+
+fn borrow_client(boot: &Bootstrap) {
+    let memory = sys::mem_create(4096, 0).unwrap();
+    let read_only = sys::dup(memory, rights::READ | rights::MAP).unwrap();
+    sys::close(memory).unwrap();
+    let result = sys::supervisor_borrow(99, read_only);
+    if boot.value("expected") == Some("closed") {
+        assert_eq!(result, Err(Error::PeerClosed));
+        assert_eq!(
+            sys::supervisor_borrow(99, read_only),
+            Err(Error::PeerClosed)
+        );
+    } else {
+        assert_eq!(result, Ok(42));
+    }
+    assert_eq!(sys::mem_size(read_only), Ok(4096));
+    sys::close(read_only).unwrap();
+}
+
+fn borrow_client_start(image: Handle, expected: &str) -> (Handle, Handle) {
+    let (launch, service) = sys::channel_create().unwrap();
+    let boot = Builder::default()
+        .value("mode", "borrow-client")
+        .value("expected", expected)
+        .send()
+        .unwrap();
+    let process =
+        sys::spawn_native_supervised(image, "borrow-client", Some(boot), u64::MAX, None, launch)
+            .unwrap();
+    sys::close(launch).unwrap();
+    (process, service)
+}
+
+fn read_borrow(service: Handle) -> Handle {
+    let mut bytes = [0; wire::REQUEST_BYTES];
+    let mut handles = [Handle(0); 5];
+    assert_eq!(
+        sys::personality_next_flags(service, None, &mut bytes, &mut handles),
+        Ok((wire::REQUEST_BYTES, 5, wire::NEXT_BORROWED))
+    );
+    let request = wire::Request::decode(&bytes).unwrap();
+    assert_eq!(request.number, wire::BORROW);
+    assert_eq!(request.args, [99, 0, 0, 0, 0, 0]);
+    let mut info = [0u64; 6];
+    sys::raw(
+        dross_rt::abi::sys::OBJECT_INFO,
+        [handles[1].0 as u64, info.as_mut_ptr() as u64, 0, 0, 0, 0],
+    )
+    .unwrap();
+    assert_eq!(info[1], u64::from(rights::READ | rights::MAP));
+    for handle in &handles[1..] {
+        sys::close(*handle).unwrap();
+    }
+    handles[0]
+}
+
+fn borrow_peer_lifetime(image: Handle) {
+    let (old, old_service) = borrow_client_start(image, "closed");
+    let waiting = read_borrow(old_service);
+    let (new, new_service) = borrow_client_start(image, "reply");
+    let reply = read_borrow(new_service);
+    sys::close(old_service).unwrap();
+    sys::close(waiting).unwrap();
+    sys::channel_write(reply, &42i64.to_le_bytes(), &[]).unwrap();
+    for process in [old, new] {
+        assert_eq!(sys::process_wait(process, sys::after_ms(5_000)), Ok(0));
+        sys::close(process).unwrap();
+    }
+    sys::close(reply).unwrap();
+    sys::close(new_service).unwrap();
+    println!("unix authority: borrowed rights, provenance and stale peer checked");
 }
 
 fn spawn_provider(serve: impl FnOnce() + Send + 'static) {
