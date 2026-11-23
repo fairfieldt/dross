@@ -228,6 +228,7 @@ impl RunningSession {
             }
             op::PCM => {
                 if state.transmitted
+                    || !playback_fence::allows_pcm(input)
                     || arg
                         .checked_add(input.len())
                         .is_none_or(|n| n > tone::PCM_BYTES)

@@ -34,6 +34,14 @@ pub fn allows(frame: &[u8]) -> bool {
     }
 }
 
+/// The muted fixture uses the existing 6T peak limit on both models.
+pub fn allows_pcm(bytes: &[u8]) -> bool {
+    bytes.len() % 4 == 0
+        && bytes
+            .chunks_exact(2)
+            .all(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs() <= tone::PEAK_TFA9894 as u16)
+}
+
 fn core_query(bytes: &[u8]) -> bool {
     q6core::Query::new(adsp_apr::TOKEN, 0)
         .and_then(|mut query| query.take_request(0))
@@ -56,6 +64,15 @@ mod tests {
         frame.extend_from_slice(packet);
         frame.resize(frame.len().next_multiple_of(8), 0);
         frame
+    }
+
+    #[test]
+    fn pcm_retains_the_safe_peak_ceiling() {
+        let stereo = |a: i16, b: i16| [a.to_le_bytes(), b.to_le_bytes()].concat();
+        assert!(allows_pcm(&stereo(tone::PEAK_TFA9894, -tone::PEAK_TFA9894)));
+        assert!(!allows_pcm(&stereo(0, tone::PEAK_TFA9894 + 1)));
+        assert!(!allows_pcm(&stereo(i16::MIN, 0)));
+        assert!(!allows_pcm(&[0, 0, 0]));
     }
 
     #[test]

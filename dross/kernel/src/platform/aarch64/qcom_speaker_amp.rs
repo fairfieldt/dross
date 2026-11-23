@@ -26,10 +26,9 @@
 //! the same QUAT MI2S RX (stock sdm845.c's tfa98xx dailink on
 //! msm-dai-q6-mi2s.3; DTBO 21 gives dai_mi2s3 the same lines and pins as the
 //! 6). Reset pulse as stock tfa98xx_ext_reset (GPIO69 high 1 ms, then low
-//! 1 ms; RST is active high), the same GENI set-up, then either the identity
-//! read alone (ADSP_SPEAKER_PROBE) or qcom_audio::tfa9894's DSP-bypass
-//! start-up with the amplifier powered down, disabled and its boost off
-//! (the tone); either way through qcom_audio::speaker_bus's TFA fence. Off is
+//! 1 ms; RST is active high), the same GENI set-up, then the identity read
+//! and qcom_audio::tfa9894's DSP-bypass start-up, powered down, disabled and
+//! with boost off. The transactions use qcom_audio::speaker_bus's TFA fence. Off is
 //! the amplifier disabled and powered down over I2C (if written) and GPIO69
 //! high, in reset until the reboot.
 use alloc::sync::Arc;

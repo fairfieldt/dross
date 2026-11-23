@@ -17,7 +17,7 @@ per boot and does not register as a production playback provider.
   FIFO or write PCM. No transferable running handle, physical address,
   DMA selector, arbitrary GLINK channel, or capture APR command is
   accepted. The PCM pages are private Normal-NC, copied and frozen before
-  the first TX, and mapped read-only only to SID 0x1821 at
+  the first TX, bounded to −18 dBFS on both models, and mapped read-only to SID 0x1821 at
   `0x1_10000000` as seen by the ADSP.
 - Only the kernel drives GPIO69, low on MAX98927 and high on TFA9894.
   It verifies reset before forwarding APR/PCM, and verifies it again on
