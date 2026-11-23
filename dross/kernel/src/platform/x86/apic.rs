@@ -80,6 +80,12 @@ pub fn eoi() {
 }
 
 const X2_ISR: u32 = 0x810;
+const X2_IRR: u32 = 0x820;
+
+/// Whether the local APIC has accepted a vector whose handler has yet to run.
+pub fn pending(vector: u8) -> bool {
+    read(X2_IRR + u32::from(vector) / 32) & 1 << (vector % 32) != 0
+}
 
 /// Whether `vector` is in service here: this CPU's local APIC accepted it as an interrupt. CPU exceptions
 /// never set an ISR bit.

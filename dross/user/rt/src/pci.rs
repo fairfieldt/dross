@@ -17,7 +17,8 @@ pub mod op {
     pub const CONFIG_WRITE: u32 = 5;
     pub const MAP_BAR: u32 = 6;
     pub const DOMAIN: u32 = 7;
-    /// a: bits, b: CPU (`u64::MAX`: any), c: MSI-X vector index (ignored for MSI); one notification handle.
+    /// a: bits, b: CPU (`u64::MAX`: any), c: vector index; one notification handle.
+    /// Index 0 prefers plain MSI, falling back to MSI-X.
     pub const MSI: u32 = 8;
     pub const DISABLE_IRQS: u32 = 9;
     /// Same-owner release after a transferred Process handle proves successful exit.
@@ -30,6 +31,8 @@ pub mod op {
     /// Like RELEASE_ALL, with the exit proof followed by a private reply channel.
     /// Reply on that channel only so unread driver traffic cannot authorize a restart.
     pub const RELEASE_FOR_RESTART: u32 = 12;
+    /// Same request fields as MSI. Prefer MSI-X for indexed requests even at index 0.
+    pub const MSI_VECTOR: u32 = 13;
     pub const QUARANTINED: u64 = 0x5155_4152 << 32;
 }
 
@@ -334,17 +337,21 @@ impl Device {
     /// Programs the device's MSI (or MSI-X vector 0) to signal `bits` on `notification` (which stays the
     /// driver's).
     pub fn enable_msi(&self, notification: Handle, bits: u64) -> sys::Result<IrqEvent> {
-        self.enable_vector(notification, bits, 0)
+        self.request_irq(op::MSI, notification, bits, 0)
     }
 
     /// MSI-X vector `index` (MSI if the function has no MSI-X: then only index 0).
     pub fn enable_vector(&self, notification: Handle, bits: u64, index: u32) -> sys::Result<IrqEvent> {
+        self.request_irq(op::MSI_VECTOR, notification, bits, index)
+    }
+
+    fn request_irq(&self, op: u32, notification: Handle, bits: u64, index: u32) -> sys::Result<IrqEvent> {
         let n = sys::dup(notification, dross_abi::rights::ALL)?;
-        let (_, hs) = self.pci.call(Request { op: op::MSI, bdf: self.info.bdf as u32, a: bits, b: u64::MAX, c: index as u64 }, &[n])?;
+        let (_, hs) = self.pci.call(Request { op, bdf: self.info.bdf as u32, a: bits, b: u64::MAX, c: index as u64 }, &[n])?;
         Ok(IrqEvent { notification, bits, irq: *hs.first().ok_or(Error::InvalidArgs)?, wired: false })
     }
 
-    /// Turns MSI and MSI-X off; the vectors are freed.
+    /// Turns MSI and MSI-X off. pcid keeps its routes and returns Busy if it cannot confirm disable.
     pub fn disable_irqs(&self) -> sys::Result<()> {
         self.pci.call(Request { op: op::DISABLE_IRQS, bdf: self.info.bdf as u32, ..Default::default() }, &[]).map(|_| ())
     }
