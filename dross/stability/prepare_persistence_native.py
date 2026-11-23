@@ -20,12 +20,15 @@ def configuration(phase,run):
         if line=='mount root /disk' or line.startswith(('native fsd ','require fsready ')) or line in ('channel fsadmin','channel fsready'):continue
         if line.startswith('broker '):line=line.replace('@fsadmin=admin/files ','').replace('files:files,source:files,','')
         if line=='sleep 604800000':
-            lines+=['check-timeout 240000',f'native-check oscar-persistencecheck 0 @disk=block @module/fsd=fsd @module/oscar-windowd=windowd @module/oscar-persistencecheck=self @module/NotoSans-Regular.ttf=file/NotoSans-Regular.ttf @display=display %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=$display-offset %epoch=$boot-epoch %phase={phase} %run-id={run} %partition=2 %uuid={UUID} %files-root=/home {MOVE}']
+            lines+=['check-timeout 240000',f'native-check oscar-persistencecheck 0 @disk=block @module/fsd=fsd @module/oscar-windowd=windowd @module/oscar-persistencecheck=self @module/NotoSans-Regular.ttf=file/NotoSans-Regular.ttf @display=display %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=$display-offset %epoch=$boot-epoch %phase={phase} %run-id={run} %partition=2 %uuid={UUID} %files-root=/home{LINKS}']
         lines.append(line)
     return '\n'.join(lines)+'\n'
 
-# Hallow's disk gets the shared layout's links first, as its desktop does (desktop/oscar/platforms/hallow.toml).
-MOVE = next(w for w in __import__('tomllib').loads((Path(__file__).resolve().parents[1] / 'desktop/oscar/platforms/hallow.toml').read_text())['base']['fsd'].split() if w.startswith('%link='))
+# This fixture uses the external recovery disk from REF, so copy its layout
+# links to the fsd that the checker starts in place of REF's fsd.
+LINKS = ''.join(' ' + word for line in REF.read_text().splitlines()
+                if line.startswith('native fsd ') for word in line.split()
+                if word.startswith('%link='))
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
@@ -40,10 +43,12 @@ def main():
     audit=json.loads(a.binding.with_name('audit.json').read_text());assert audit['normal_elf_sha256']==bind['normal']['sha256']
     elf=load('persistence_elf',ROOT/'dross/aarch64/apple/native_elf.py')
     pack=load('persistence_pack',ROOT/'dross/rv64/pack.py')
+    profiles=load('boot_profiles',ROOT/'dross/aarch64/apple/boot_profiles.py')
     readback=load('persistence_readback',ROOT/'dross/aarch64/apple/prepare-native-driver-cohorts.py').readback
     selected={name:a.modules/name for name in ACTORS}
     native={name:{'sha256':sha(p),'ELF':elf.inspect(p.read_bytes())} for name,p in selected.items()}
     image=a.image.read_bytes();assert image[56:60]==b'ARM\x64' and image.count((a.modules/'init').read_bytes())==1
+    profiles.require_kernel(image)
     assert b'DROSS_AARCH64_NORMAL_KERNEL_RESET_FALLBACK_V1' in image and b'DROSS_APPLE_RESTART_QUALIFICATION_V1_KERNEL_RESET_INHIBITED' not in image
     source_id=bytes.fromhex(head)+b'AMW1'+bytes(8);assert source_id in (a.modules/'apple-pmgr').read_bytes()
     selected.update({n:a.base/n for n in BASE});selected['NotoSans-Regular.ttf']=ROOT/'dross/desktop/fonts/NotoSans-Regular.ttf'
@@ -55,6 +60,9 @@ def main():
     for phase in ('seed','cold'):
         folder=a.out/phase;folder.mkdir();config=configuration(phase,run);cp=folder/'init.conf';cp.write_text(config)
         selected['init.conf']=cp
+        profile=folder/profiles.MEMBER
+        profile.write_bytes(profiles.qualification(config, (profiles.Profile.SID2_DENY,)))
+        selected[profiles.MEMBER]=profile
         pack.pack(folder/'desktop.bundle',sorted(selected.items()),include_entropy=False)
         members=readback(folder/'desktop.bundle',selected);shutil.copyfile(a.image,folder/'kernel.Image')
         record['boots'][phase]={'configuration':config,'members':members,'files':{n:{'sha256':sha(folder/n),'bytes':(folder/n).stat().st_size} for n in ('kernel.Image','desktop.bundle','init.conf')},'runtime_seconds':0,'external_watchdog_seconds':60,'native_execution':'Root only; unexecuted'}

@@ -392,6 +392,9 @@ directory under the checkout's top-level `target/` holding those three files. Th
 build uses the SSH test keys in `~/.config/dross/apple-m2-20261110/aarch64/` when
 present, so the runners' `known_hosts` matches.
 
+The desktop and qualification builders select J413 audio and AOP grants through
+the typed boot profile member. [Profiles and native qualification](BOOT-PROFILES.md)
+
 ## Bootstrap hallow
 
 Use the official [Asahi installer](https://alx.sh), selecting expert mode and

@@ -1,6 +1,7 @@
 //! Device tree resources delegated to userspace drivers. GIC and CPU controls are never included.
 use crate::{ipc::Message, object::{Entry, Object}, resource::{Kind, Resource}};
 use alloc::{format, string::String, sync::Arc, vec::Vec};
+use boot_bundle::boot_profiles::{J413, Sid2};
 use core::sync::atomic::{AtomicBool, Ordering};
 use dross_abi::io;
 const TRANSPORT_BYTES: u64 = 0x200;
@@ -83,10 +84,31 @@ const GPU_DEVICE: u32 = 16;
 /// The transports as one range of each resource, the DMA grant, and, if there's a GPU to show it, a framebuffer in
 /// RAM: as far as programs can tell, the one firmware leaves on the Mac Pro. QEMU's transports share 4 KiB pages,
 /// so they don't delegate separately. Empty transports stay in the range; a driver finds nothing behind them.
-pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+pub fn resources(fdt: &fdt::Fdt<'_>, profiles: Option<&[u8]>, text: &mut String, handles: &mut Vec<Entry>) {
+    let root = fdt.find_node("/");
+    let compatible = root.and_then(|n| n.compatible());
+    let t8112 = compatible.is_some_and(|c| c.all().any(|s| s == "apple,t8112"));
+    let j413 = t8112
+        && compatible.is_some_and(|c| c.all().any(|s| s == "apple,j413"))
+        && root.and_then(|n| n.property("status"))
+            .is_none_or(|p| matches!(p.as_str(), Some("okay" | "ok")));
+    let profiles = if j413 || profiles.is_some() {
+        match J413::decode(profiles, j413) {
+            Ok(plan) => {
+                crate::println!("DROSS_J413_BOOT_PROFILES_V1: aop={} jack={} sid2={:?}", plan.aop, plan.jack, plan.sid2);
+                plan
+            }
+            Err(reason) => {
+                crate::println!("DROSS_J413_BOOT_PROFILES_V1: rejected: {reason:?}");
+                J413::default()
+            }
+        }
+    } else {
+        J413::default()
+    };
     #[cfg(feature="cold-progress-fixture")]
     super::pcie_dma::progress_fixture::resources(fdt,text,handles);
-    if fdt.find_node("/").is_some_and(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8112"))) {
+    if t8112 {
         // Module bundles and platform grants share one bounded startup message.
         // Keep the platform collection in its own message as owners are added;
         // init expands it without changing any individual grant or its rights.
@@ -96,14 +118,14 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
             .filter(|s| matches!(*s, "boot" | "previous" | "trial")).unwrap_or("none");
         description.push_str(&format!("dross-boot-slot {slot}\n"));
         let mut grants = Vec::new();
-        direct_resources(fdt, &mut description, &mut grants);
+        direct_resources(fdt, profiles, &mut description, &mut grants);
         isp_resources(fdt, &mut description, &mut grants);
         ans_resources(fdt, &mut description, &mut grants);
         crate::println!("aarch64: platform collection holds {} grants", grants.len());
         text.push_str("@hardware/apple-platform\n");
         handles.push(collection(description, grants, "Apple"));
     } else {
-        direct_resources(fdt, text, handles);
+        direct_resources(fdt, profiles, text, handles);
     }
 }
 
@@ -125,7 +147,7 @@ pub(super) fn collection(description: String, mut grants: Vec<Entry>, platform: 
     Entry::with_rights(Object::Channel(consumer), dross_abi::rights::READ | dross_abi::rights::WAIT | dross_abi::rights::TRANSFER)
 }
 
-fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+fn direct_resources(fdt: &fdt::Fdt<'_>, profiles: J413, text: &mut String, handles: &mut Vec<Entry>) {
     super::qcom::resources(fdt, text, handles);
     usb_resources(fdt, text, handles);
     super::typec::resources(fdt, text, handles);
@@ -137,11 +159,17 @@ fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Ent
     super::audio::resources(fdt, text, handles);
     super::audio_transport::resources(fdt, text, handles);
     super::audio_cutoff::resources(fdt,text,handles);
-    // Before the SID2 deny: a boot that asks for playback owns SIO DART stream 2.
-    super::audio_playback::resources(fdt,text,handles);
-    super::audio_jack::resources(fdt,text,handles);
-    super::sio_admac_deny::resources(fdt,text,handles);
-    super::aop::resources(fdt, text, handles);
+    match profiles.sid2 {
+        Sid2::Unrequested => {}
+        Sid2::Playback => super::audio_playback::resources(fdt, text, handles),
+        Sid2::Deny => super::sio_admac_deny::resources(fdt, text, handles),
+    }
+    if profiles.jack {
+        super::audio_jack::resources(fdt, text, handles);
+    }
+    if profiles.aop {
+        super::aop::resources(fdt, text, handles);
+    }
     #[cfg(feature="memory-retirement-fixture")]
     crate::memory::fixture::resources(fdt,text,handles);
     super::pinctrl::resources(fdt, text, handles);
@@ -566,6 +594,6 @@ fn usb_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
 pub fn bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
     let mut text = String::from("platform qemu-virt\n");
     let mut handles = Vec::new();
-    resources(fdt, &mut text, &mut handles);
+    resources(fdt, None, &mut text, &mut handles);
     Message::new(text.into_bytes(), handles)
 }
