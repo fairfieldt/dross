@@ -19,6 +19,7 @@ pub mod op {
     pub const GRANT: u32 = 7;
     pub const APP_ACCESS: u32 = 10;
     pub const REVOKE: u32 = 8;
+    pub const WALLPAPER: u32 = 9;
 }
 
 pub mod status {
@@ -64,7 +65,7 @@ impl Message {
     }
     /// A message from its bytes and how many handles came with them. None for anything malformed.
     pub fn decode(bytes: &[u8], handles: usize) -> Option<Self> {
-        if handles != 0 || bytes.len() < HEADER_BYTES || bytes.len() > HEADER_BYTES + MAX_BODY {
+        if bytes.len() < HEADER_BYTES || bytes.len() > HEADER_BYTES + MAX_BODY {
             return None;
         }
         let magic: [u8; 4] = bytes[..4].try_into().ok()?;
@@ -72,6 +73,8 @@ impl Message {
             return None;
         }
         let word = i32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        let file = magic == *REQUEST && word as u32 == op::WALLPAPER;
+        if handles != usize::from(file) || file && bytes.len() != HEADER_BYTES {return None}
         let id = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
         let body = String::from(core::str::from_utf8(&bytes[HEADER_BYTES..]).ok()?);
         Some(Self { magic, word, id, body })

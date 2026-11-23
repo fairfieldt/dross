@@ -433,6 +433,11 @@ impl Directory {
         self.two_paths(directory_ops::RENAME, from, to, deadline)
     }
 
+    /// Move a directory entry only when the destination is absent.
+    pub fn rename_new(&mut self, from: &str, to: &str, deadline: Deadline) -> Result<(), FileError> {
+        self.two_paths(super::schema::FILES_RENAME_NEW, from, to, deadline)
+    }
+
     pub fn hard_link(&mut self, from: &str, to: &str, deadline: Deadline) -> Result<(), FileError> {
         self.two_paths(super::schema::FILES_HARD_LINK, from, to, deadline)
     }

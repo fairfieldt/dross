@@ -248,6 +248,11 @@ fn main(bootstrap: Handle) -> i32 {
     app.set_catalog(&mut ui, catalog);
 
     // settingsd's changes wake the loop, where the window server lets its channel be watched.
+    let mut picker = oscar_file_chooser::client::Picker::from_bootstrap(&b);
+    let picker_source = picker.as_ref().and_then(|p| ui.backend_mut().watch(p.handle()).ok());
+    if picker_source.is_some() {
+        app.allow_wallpaper_picker(&mut ui);
+    }
     let mut watched = None;
     match settings.as_mut() {
         Some(client) => watched = show_settings(&mut ui, &mut app, client),
@@ -302,6 +307,20 @@ fn main(bootstrap: Handle) -> i32 {
         };
         let now = sys::clock();
         let request = match ui.wait(wait) {
+            Ok(Event::Ready(source)) if Some(source)==picker_source => {
+                if let Some(result)=picker.as_mut().and_then(|p|p.answer(0)) {
+                    match result {
+                        Ok(oscar_file_chooser::client::Picked::File{file,..}) => {
+                            if settings.as_mut().is_some_and(|c|c.wallpaper(file,within(15000)).is_ok()){
+                                app.changed(&mut ui,"background","fit");
+                            }else{app.refused(&mut ui,"background",None);}
+                        }
+                        Ok(oscar_file_chooser::client::Picked::Canceled)=>(),
+                        Err(_)=>app.refused(&mut ui,"background",None),
+                    }
+                }
+                None
+            }
             Ok(Event::Timeout) => None,
             Ok(Event::Ready(source)) if Some(source) == watched => None,
             Ok(event) => {
@@ -318,6 +337,13 @@ fn main(bootstrap: Handle) -> i32 {
         };
         let search_under_way = request.is_none() && app.searching();
         match request {
+            Some(Request::ChooseWallpaper) => {
+                let sent = picker.as_mut().zip(ui.backend().picker_window().ok())
+                    .is_some_and(|(picker, window)| picker.send(None, &["png", "jpg", "jpeg"], window).is_ok());
+                if !sent {
+                    app.refused(&mut ui, "background", None);
+                }
+            }
             Some(Request::Power(on)) => {
                 // Only that the button was used: nothing the controller found.
                 println!("settings: bluetooth {}", if on { "on" } else { "off" });

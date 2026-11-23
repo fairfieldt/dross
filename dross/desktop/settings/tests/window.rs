@@ -186,7 +186,7 @@ fn a_page_is_listed_only_for_what_this_machine_has() {
     assert_eq!(words(&mut ui)[0], "Sound", "the first page shows");
 
     // No audio and no display owner: no Sound, no Display.
-    let mut service = settingsd("", &["volume", "mute", "brightness", "display-off-battery", "display-off-charger"]);
+    let mut service = settingsd("", &["volume", "mute", "background", "brightness", "display-off-battery", "display-off-charger"]);
     let described = describe(&mut service);
     settings.show_settings(&mut ui, Some(&described));
     assert_eq!(rows(&mut ui), ["Keyboard", "Pointer", "Date & Time", "Accessibility", "Permissions", "About", "Advanced", "All Settings"]);
@@ -235,7 +235,7 @@ fn sound_sets_the_volume_and_mute() {
 fn display_has_two_turn_off_times_with_a_battery_and_one_without() {
     let (mut ui, mut settings, mut service) = everything(720, 480);
     choose(&mut ui, &mut settings, "Display");
-    assert_eq!(words(&mut ui), ["Display", "Brightness", "Brightness", "Turn display off", "On battery", "On battery", "On charger", "On charger"]);
+    assert_eq!(words(&mut ui), ["Display", "Brightness", "Brightness", "Desktop background", "Desktop background", "Turn display off", "On battery", "On battery", "On charger", "On charger"]);
     assert_eq!(find(&mut ui, Role::Select, "On battery").value, "2 minutes");
     assert_eq!(find(&mut ui, Role::Select, "On charger").value, "10 minutes");
     let select = find(&mut ui, Role::Select, "On battery");
@@ -250,7 +250,7 @@ fn display_has_two_turn_off_times_with_a_battery_and_one_without() {
     let mut service = settingsd("", &["display-off-battery"]);
     let described = describe(&mut service);
     settings.show_settings(&mut ui, Some(&described));
-    assert_eq!(words(&mut ui), ["Display", "Brightness", "Brightness", "Turn display off after", "On charger"]);
+    assert_eq!(words(&mut ui), ["Display", "Brightness", "Brightness", "Desktop background", "Desktop background", "Turn display off after", "On charger"]);
     let select = find(&mut ui, Role::Select, "On charger");
     let asked = settings.handle(&mut ui, Event::RowChosen(select.id, 0), None, 0);
     assert_eq!(asked, Some(Request::Set("display-off-charger".into(), "60".into())));

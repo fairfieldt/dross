@@ -106,6 +106,8 @@ root and Linux programs, the browser and Python are on its disk (the catalog's `
 | App | deck | indite | five | aarch64 | x86-vm | hallow | phone |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Terminal (`oscar-term`) | linux | linux | linux | linux | linux | linux | linux |
+| Files (`oscar-files`) | native | native | native | native | native | native | native |
+| Media Player (`oscar-media`) | native | native | native | native | native | native | native |
 | Notepad (`oscar-notepad`) | native | native | native | native | native | native | native |
 | Scrawl (`oscar-scrawl`) | native | native | native | native | native | native | native |
 | Recorder (`oscar-recorder`) | native | native | native | native | native | native | native |
@@ -127,6 +129,12 @@ root and Linux programs, the browser and Python are on its disk (the catalog's `
 | Resource service (`oscar-resourced`) | native | native | native | native | native | native | native |
 | File chooser (`oscar-file-chooser`) | native | native | native | native | native | native | native |
 | Settings service (`oscar-settingsd`) | native | native | no | native | native | native | native |
+
+## Working with files and media
+
+Files opens folders, creates and renames items, and moves them between folders. Trash keeps each item’s original location for Restore. Files and folders placed in Desktop appear on the desktop. Select Add to Desktop to create a shortcut to a file or folder. The launcher offers the same action for programs.
+
+Files previews PNG and JPEG photos, 16-bit PCM WAV recordings and Motion JPEG AVI movies with optional PCM sound. Media Player opens these formats from the system file picker. Settings → Apps controls the preferred viewer for each document type. In Settings → Display, choose a picture and select Fit to see the whole image or Fill to cover the desktop.
 
 ## Before the catalog
 

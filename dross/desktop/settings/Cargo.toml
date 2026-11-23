@@ -9,10 +9,11 @@ description = "Settings: a page for each thing the machine lets its user change"
 # The program itself: native on dross, with the services it is given.
 app = [
     "dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native", "oscar-bluetooth-control/native",
-    "oscar-settingsd/client", "oscar-wifi-control/native",
+    "dep:oscar-file-chooser", "oscar-settingsd/client", "oscar-wifi-control/native",
 ]
 
 [dependencies]
+oscar-file-chooser = { path = "../file-chooser", optional = true, features = ["client"] }
 oscar-ui = { path = "../ui" }
 oscar-intl = { path = "../intl" }
 oscar-text = { path = "../text" }

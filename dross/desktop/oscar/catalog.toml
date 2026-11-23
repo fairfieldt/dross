@@ -47,6 +47,22 @@ runs = "linux"
 size = "760x500"
 reach = ["resources"]
 
+[apps.files]
+name = "Files"
+program = "oscar-files"
+runs = "native"
+size = "640x480"
+reach = ["files", "audio", "settings", "resources"]
+uses = { files = "shows that storage is unavailable", audio = "opens files without audio playback" }
+
+[apps.media]
+name = "Media Player"
+program = "oscar-media"
+runs = "native"
+size = "640x480"
+reach = ["picker", "audio", "resources"]
+uses = { files = "cannot open media", audio = "shows pictures and silent videos" }
+
 [apps.notepad]
 name = "Notepad"
 program = "oscar-notepad"
@@ -151,7 +167,7 @@ name = "Settings"
 program = "oscar-settings"
 runs = "native"
 size = "720x480"
-reach = ["bluetooth", "wifi", "settings", "resources"]
+reach = ["bluetooth", "wifi", "settings", "resources", "picker"]
 
 [apps.camera]
 name = "Camera"

@@ -122,7 +122,7 @@ class Catalog(unittest.TestCase):
 
     def test_settings_reaches_wifi_and_settingsd_and_only_desktop_parts_are_unlisted(self):
         catalog = app_catalog.load()
-        self.assertEqual(catalog['apps']['settings']['reach'], ['bluetooth', 'wifi', 'settings', 'resources'])
+        self.assertEqual(catalog['apps']['settings']['reach'], ['bluetooth', 'wifi', 'settings', 'resources', 'picker'])
         self.assertIs(catalog['apps']['settingsd']['listed'], False)
         c = copy.deepcopy(catalog)
         c['apps']['notepad']['listed'] = False

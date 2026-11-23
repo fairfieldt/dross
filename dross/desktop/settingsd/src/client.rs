@@ -40,13 +40,25 @@ impl Client {
     }
 
     fn call(&mut self, op: u32, body: &str, deadline: Deadline) -> Result<(i32, String), Error> {
+        self.call_with_file(op,body,deadline,None)
+    }
+
+    /// Install the selected picture using only its open read capability.
+    pub fn wallpaper(&mut self,file:OwnedHandle,deadline:Deadline)->Result<(),Error> {
+        match self.call_with_file(op::WALLPAPER,"",deadline,Some(file))? {
+            (status::DONE,_)=>Ok(()),(status,_)=>Err(Error::Status(status))
+        }
+    }
+
+    fn call_with_file(&mut self,op:u32,body:&str,deadline:Deadline,file:Option<OwnedHandle>)->Result<(i32,String),Error>{
         let endpoint = self.endpoint.as_ref().ok_or(Error::Unavailable)?;
         let id = self.next;
         self.next += 1;
         let bytes = Message::request(op, id, body).encode();
+        let attachment=file.as_ref().map(|f|f.as_handle().as_raw());
         loop {
-            match sys::channel_write(endpoint.as_handle().as_raw(), &bytes, &[]) {
-                Ok(()) => break,
+            match sys::channel_write(endpoint.as_handle().as_raw(), &bytes, attachment.as_slice()) {
+                Ok(()) => {core::mem::forget(file); break},
                 Err(dross_rt::Error::ShouldWait) if !deadline.has_elapsed() => sys::yield_now(),
                 Err(_) => return self.retire(),
             }

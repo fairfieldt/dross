@@ -12,6 +12,8 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+#[path = "oscar-settingsd/credential.rs"]
+mod credential;
 use alloc::{format, string::String, vec::Vec};
 use audiod::stream::{MESSAGE_BYTES, Request as AudioRequest, VERSION, VOLUME_SET};
 use dross_rt::{
@@ -79,7 +81,38 @@ struct Native {
 }
 
 impl Native {
+    fn wallpaper(&mut self, fill: bool) -> Option<()> {
+        let channel = self.window?;
+        let mut dir = store(&mut self.view)?;
+        let mut file = dir
+            .open("wallpaper", open_flags::READ, soon(STORE_MS))
+            .ok()?;
+        let bytes = file.read_to_end(oscar_image::MAX_FILE, soon(10000)).ok()?;
+        let image = oscar_image::decode(&bytes, 1920, 1200)?;
+        let size = (image.pixels().len() as u64 * 4).next_multiple_of(4096);
+        let memory = owned::Memory::create(size, 0).ok()?;
+        let map = memory
+            .map(0, size, dross_rt::abi::vm::READ | dross_rt::abi::vm::WRITE)
+            .ok()?;
+        // SAFETY: fresh private writable mapping large enough for the decoded pixels.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                image.pixels().as_ptr(),
+                map.as_mut_ptr()?.cast(),
+                image.pixels().len(),
+            );
+        }
+        drop(map);
+        let mut msg = Vec::from(&b"WALL"[..]);
+        msg.extend(image.width().to_le_bytes());
+        msg.extend(image.height().to_le_bytes());
+        msg.push(u8::from(fill));
+        sys::channel_write(channel, &msg, &[memory.as_handle().as_raw()]).ok()?;
+        core::mem::forget(memory);
+        Some(())
+    }
     fn window(&mut self, name: &str, value: &str) -> bool {
+        if name == "background" && matches!(value,"fill"|"fit") {return self.wallpaper(value=="fill").is_some()}
         let Some(window) = self.window else { return false };
         let mut message = Vec::from(*b"SETV");
         message.extend_from_slice(format!("{name} {value}").as_bytes());
@@ -341,6 +374,28 @@ impl Settingsd {
             let _ = sys::channel_bind(client.endpoint.as_handle().as_raw(), self.notify, 1 << (CLIENT_BITS + i as u64));
         }
     }
+    fn install_wallpaper(&mut self, endpoint: OwnedHandle) -> Option<()> {
+        let mut selected = filesystem::File::new(endpoint).ok()?;
+        let bytes = selected
+            .read_to_end(oscar_image::MAX_FILE, soon(10000))
+            .ok()?;
+        // Check that the old, working wallpaper can be replaced before changing the store.
+        oscar_image::decode(&bytes, 1, 1)?;
+        let mut fs = store(&mut self.service.owners.view)?;
+        let mut f = fs
+            .open(
+                "wallpaper.pending",
+                open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE,
+                soon(STORE_MS),
+            )
+            .ok()?;
+        f.write_all(0, &bytes, soon(10000)).ok()?;
+        f.sync(soon(STORE_MS)).ok()?;
+        drop(f);
+        fs.rename("wallpaper.pending", "wallpaper", soon(STORE_MS))
+            .ok()?;
+        fs.sync(soon(STORE_MS)).ok()
+    }
     fn serve(&mut self) {
         let mut bytes = alloc::vec![0u8; wire::HEADER_BYTES + wire::MAX_BODY];
         let mut handles = [Handle(0); 4];
@@ -350,9 +405,8 @@ impl Settingsd {
             loop {
                 match sys::channel_read(raw, &mut bytes, &mut handles, 0) {
                     Ok((n, nh)) => {
-                        for handle in &handles[..nh] {
-                            let _ = sys::close(*handle);
-                        }
+                        // SAFETY: each received handle has just been transferred to this service.
+                        let mut attachments=handles[..nh].iter().map(|&h|unsafe{OwnedHandle::from_raw(h)}).collect::<Vec<_>>();
                         let reply = match Message::decode(&bytes[..n], nh).filter(|m| m.magic == *wire::REQUEST) {
                             Some(request) if request.word as u32 == wire::op::APP_ACCESS && !self.loaded => {
                                 Message::reply(wire::status::FAILED, request.id, "")
@@ -366,6 +420,11 @@ impl Settingsd {
                                     self.service.keeper.permissions = old;
                                     Message::reply(wire::status::FAILED, request.id, "")
                                 } else { changed }
+                            }
+                            Some(request) if request.word as u32==wire::op::WALLPAPER => {
+                                if attachments.pop().and_then(|f|self.install_wallpaper(f)).is_some() {
+                                    self.service.handle(Authority::Change,&Message::request(wire::op::SET,request.id,"background fit"))
+                                }else{Message::reply(wire::status::FAILED,request.id,"")}
                             }
                             Some(request) => {
                                 if request.word as u32 == wire::op::WATCH {
@@ -572,12 +631,15 @@ fn main(bootstrap: Handle) -> i32 {
         if d.loaded { "" } else { ", without a store" },
         if resumed { format!(", run {}", run.start()) } else { String::new() }
     );
+    let credential_channel = b.handle("window").filter(|c| sys::channel_bind(*c,notify,1 << 3).is_ok());
+    let mut credential_gate = credential::Gate::default();
     loop {
         if run.stop_requested() {
             d.save();
             let _ = run.stopped(&[], &[]);
             return 0;
         }
+        if let Some(channel) = credential_channel { credential_gate.poll(channel, &mut d.service.owners.view); }
         d.accept();
         d.serve();
         d.audio();

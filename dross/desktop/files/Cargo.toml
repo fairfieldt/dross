@@ -1,0 +1,40 @@
+[package]
+name = "oscar-files"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "File browser and media viewer for Oscar"
+
+[features]
+# Native file management and playback use the services granted by the launcher.
+app = ["dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native", "dep:oscar-file-chooser", "dep:oscar-settingsd", "dep:audiod", "audiod/client"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+oscar-ui-native = { path = "../ui-native", optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+audiod = { path = "../../user/audiod", default-features = false, optional = true }
+
+oscar-image = { path = "../image" }
+oscar-file-chooser = { path = "../file-chooser", features = ["client"], optional = true }
+
+oscar-settingsd = { path = "../settingsd", features = ["client"], optional = true }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "oscar-files"
+path = "src/bin/oscar-files.rs"
+required-features = ["app"]
+test = false
+bench = false
+[[bin]]
+name = "oscar-media"
+path = "src/bin/oscar-media.rs"
+required-features = ["app"]
+test = false
+bench = false

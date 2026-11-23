@@ -48,6 +48,7 @@ pub const LOOK_MS: u64 = 3000;
 /// What the window asks its program to ask a service.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
+    ChooseWallpaper,
     /// Bluetooth on (true) or off.
     Power(bool),
     /// A search for nearby Bluetooth devices.
@@ -134,7 +135,7 @@ impl Page {
     pub fn of(key: &str) -> Page {
         match key {
             "volume" | "mute" => Page::Sound,
-            "brightness" | "display-off-battery" | "display-off-charger" => Page::Display,
+            "background" | "brightness" | "display-off-battery" | "display-off-charger" => Page::Display,
             "layout" | "key-repeat-delay" | "key-repeat-rate" => Page::Keyboard,
             "pointer-speed" | "natural-scroll" => Page::Pointer,
             "text-size" | "strong-focus" => Page::Accessibility,
@@ -148,7 +149,7 @@ impl Page {
     fn keys(self) -> &'static [&'static str] {
         match self {
             Page::Sound => &["volume", "mute"],
-            Page::Display => &["brightness", "display-off-battery", "display-off-charger"],
+            Page::Display => &["background", "brightness", "display-off-battery", "display-off-charger"],
             Page::Keyboard => &["layout", "key-repeat-delay", "key-repeat-rate"],
             Page::Pointer => &["pointer-speed", "natural-scroll"],
             Page::Accessibility => &["text-size", "strong-focus"],
@@ -529,6 +530,7 @@ impl Settings {
     }
 
     /// Shows a key's new value, from a Watch event. False for a key not described yet: Describe again.
+    pub fn allow_wallpaper_picker<B:Backend>(&mut self, ui:&mut Ui<B>) {self.display.allow_picker(ui);}
     pub fn show_value<B: Backend>(&mut self, ui: &mut Ui<B>, key: &str, value: &str) -> bool {
         let Some(known) = self.known.iter_mut().find(|d| d.name == key) else { return false };
         known.value = String::from(value);

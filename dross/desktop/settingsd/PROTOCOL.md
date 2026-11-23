@@ -5,7 +5,7 @@ with a rule `desktop/settings:settings`: the launcher's view has one, for apps w
 (Settings) and for the launcher's own standing grants; the tray's view has one too. A program started from a shell gets
 it by opening `/dev/settings`, which asks the user (the launcher's `SHELL_REACHES`).
 
-Every message is a 16-byte header and a UTF-8 body of at most 8 KiB, with no handles. All integers are little endian.
+Every message has a 16-byte header and a UTF-8 body of at most 8 KiB. Only the Wallpaper request transfers a handle. All integers are little endian.
 
 | Message | Header |
 | --- | --- |
@@ -26,6 +26,8 @@ a client keeps them for later while it waits for a reply.
 | Grants (6) | empty | the permission lines, `shell REACH allow`, a line each |
 | Grant (7) | a permission line | empty |
 | Revoke (8) | a permission line | empty |
+| Wallpaper (9) | empty, with one readable file endpoint | empty on success |
+| App Access (10) | installed program ID | space-separated disabled inputs |
 
 Kinds: `zone` (an IANA name), `choice W1 W2...`, `layouts L1 L2...` (a comma list of those, each once, at least one),
 `range MIN MAX`, `flag` (`0` or `1`), `seconds MIN MAX` (or `never`).
@@ -55,3 +57,7 @@ The values are kept in fsd's private `settings` store (`%settings-root`): on hal
 data disk, hidden from the user's files. Its files are `settings`, a key and value a line, and `permissions`, a
 permission line each; lines settingsd doesn't know are kept. The tray's `.oscar/settings` and the launcher's
 `.oscar/permissions` in the user's files are imported once; the store then holds the line `imported`.
+
+Settingsd validates the selected JPEG or PNG and keeps a private copy. The session receives the decoded pixels and the chosen fit mode over its private settings channel. Changing the original file leaves the saved background intact.
+
+On phones the compositor uses the private settings channel to query, enroll and verify the six-digit passcode. Settingsd stores a salted Argon2id verifier and failed-attempt count in its private directory. The public settings API provides no credential operation.

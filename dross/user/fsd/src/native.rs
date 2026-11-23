@@ -800,7 +800,7 @@ impl Objects {
                 remove.extend_from_slice(path.as_bytes());
                 done(mount_op(&remove, readonly, mapped)?)
             }
-            directory_ops::RENAME | schema::FILES_HARD_LINK => {
+            directory_ops::RENAME | schema::FILES_RENAME_NEW | schema::FILES_HARD_LINK => {
                 let dir = &self.directories[at];
                 dir.require_writable()?;
                 let length = u32_at(request, 0)? as usize;
@@ -812,6 +812,12 @@ impl Objects {
                 let (from, mode) = dir.resolve(from)?;
                 let mode = mode.ok_or(code::NOT_FOUND)?;
                 let (to, dest_mode) = dir.resolve(to)?;
+                if ordinal == schema::FILES_RENAME_NEW {
+                    if dest_mode.is_some() { return Err(code::EXISTS); }
+                    if to.as_bytes().strip_prefix(from.as_bytes()).is_some_and(|tail| tail.starts_with(b"/")) {
+                        return Err(code::INVALID);
+                    }
+                }
                 if ordinal == schema::FILES_HARD_LINK {
                     if mode & S_IFMT != S_IFREG {
                         return Err(code::DENIED);

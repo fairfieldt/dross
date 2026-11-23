@@ -54,6 +54,7 @@ pub const KEYS: &[Key] = &[
     crate::documents::KEYS[0], crate::documents::KEYS[1], crate::documents::KEYS[2],
     crate::documents::KEYS[3], crate::documents::KEYS[4],
     Key { name: "timezone", kind: Kind::Zone, owner: Owner::Window, default: oscar_desktop::timezone::DEFAULT },
+    Key { name: "background", kind: Kind::Choice(&["default","slate","blue","green","fit","fill"]), owner: Owner::Window, default: "default" },
     Key { name: "text-size", kind: Kind::Range(13, 21), owner: Owner::Window, default: "13" },
     Key { name: "strong-focus", kind: Kind::Flag, owner: Owner::Window, default: "0" },
     Key { name: "clock", kind: Kind::Choice(&["24", "12"]), owner: Owner::Window, default: "24" },
