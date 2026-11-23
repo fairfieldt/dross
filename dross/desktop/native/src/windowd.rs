@@ -1356,6 +1356,11 @@ fn run_common(
             thread.set_shape(server.cursor_state().0);
         }
         if let Some(channel) = launcher {
+            if let Some(layout)=server.home_order_to_save() {
+                let mut message=b"HOSV".to_vec();
+                message.extend_from_slice(layout.as_bytes());
+                if sys::channel_write(channel,&message,&[]).is_ok(){server.home_order_sent();}
+            }
             if server.take_timer_bell() { let _=sys::channel_write(channel,b"TMBL",&[]); }
             if server.take_screenshot_request() { capture.key(&server, channel); }
             if server.take_launcher_request() {
@@ -1375,6 +1380,9 @@ fn run_common(
             for _ in 0..8 {
                 let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
                 match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                    Ok((n,0)) if n>=4 && &bytes[..4]==b"HORD"=>{
+                        if let Ok(text)=core::str::from_utf8(&bytes[4..n]){server.set_home_order(text);}
+                    }
                     Ok((n,0)) if n>4 && &bytes[..4]==b"NOTE" => {
                         if let Ok(text)=core::str::from_utf8(&bytes[4..n]) {server.system_notification(text);}
                     }
@@ -1822,6 +1830,7 @@ fn run_common(
                 Err(_)=>connection.notifications=None,
             }
         }
+        server.home_hold_tick(sys::clock());
         queue(&mut connections,server.tick_activities(sys::clock()));
         server.poll_status(&mut status);
         for _ in 0..16 {

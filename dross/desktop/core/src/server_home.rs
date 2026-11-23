@@ -51,6 +51,7 @@ pub enum Target {
 #[derive(Default)]
 pub(super) struct Shell {
     pub apps: Vec<HomeApp>,
+    pub order:super::home_order::Order,
     pub running: bool,
     pub running_offset: usize,
     pub page: usize,
@@ -445,6 +446,7 @@ impl Server {
     /// What a launcher offers, in its order. Trusted: only the session's launcher says.
     pub fn set_home_apps(&mut self, mut apps: Vec<HomeApp>) {
         apps.truncate(MAX_HOME_APPS);
+        self.text_seat.shell.order.sort(&mut apps);
         if self.text_seat.shell.apps != apps {
             self.text_seat.shell.apps = apps;
             self.text_seat.shell.page = 0;
@@ -519,15 +521,20 @@ impl Server {
     }
     /// Home has the whole screen between the bar and the strip. A pull down opens the launcher.
     pub(super) fn home_pointer(&mut self, x: i32, y: i32, down: bool, out: &mut Vec<Delivery>) {
+        if self.arranging_pointer(x,y,down) { return; }
         if down {
             if self.text_seat.home_down.is_none() {
                 self.text_seat.home_down = Some((x, y));
                 self.text_seat.shell.pressed = self.home_target(x, y);
+                if self.text_seat.in_touch && let Some(Target::App(i))=self.text_seat.shell.pressed {
+                    self.hold_home_app(self.text_seat.shell.apps.get(i).map(|a|a.command.clone()));
+                }
                 self.add_damage(self.screen.bounds());
             } else if let Some((sx, sy)) = self.text_seat.home_down
                 && ((sx - x).abs() > 24 || (sy - y).abs() > 24)
                 && self.text_seat.shell.pressed.take().is_some()
             {
+                self.hold_home_app(None);
                 self.add_damage(self.screen.bounds());
             }
             return;
@@ -535,6 +542,7 @@ impl Server {
         let Some((sx, sy)) = self.text_seat.home_down.take() else {
             return;
         };
+        self.hold_home_app(None);
         let pressed = self.text_seat.shell.pressed.take();
         self.add_damage(self.screen.bounds());
         let (dx, dy) = (x - sx, y - sy);
@@ -571,11 +579,12 @@ impl Server {
                 let last = roots(&self.windows).count().saturating_sub(self.home_layout().visible_rows());
                 let id = roots(&self.windows).nth(row + self.text_seat.shell.running_offset.min(last)).map(|w| w.id);
                 if let Some(id) = id {
+                    let root=id;
                     let id = self.input_window(id);
                     self.raise(id);
                     self.text_seat.home = false;
                     self.set_focus(Some(id), out);
-                    if matches!(pressed, Some(Target::CloseRunning(_)))
+                    if id==root && matches!(pressed, Some(Target::CloseRunning(_)))
                         && let Some(w) = self.windows.iter().find(|w| w.id == id) {
                         // Let the app save or ask before closing, just like its title-bar control.
                         out.push(Self::delivery(w,0,Message::CloseRequested));
@@ -631,6 +640,7 @@ pub(super) fn paint_home(seat: &TextSeat, windows: &[Window], c: &mut impl Paint
         bevel(c, tile, Theme::FACE, down);
         let inset = ((TILE - SPRITE * 3) / 2) as i32 + i32::from(down);
         paint_sprite(c, sprite(&app.command), tile.x + inset, tile.y + inset, 3);
+        shell.order.badge(&app.command,c,tile);
         let cell = layout.cell(slot);
         for (line, text) in label_lines(&app.name, columns).iter().enumerate() {
             let width = text.chars().count() as i32 * crate::canvas::char_w();
@@ -649,6 +659,7 @@ pub(super) fn paint_home(seat: &TextSeat, windows: &[Window], c: &mut impl Paint
         c.text((bounds.w as i32 - width) / 2 + 1, y + 1, &text, Theme::INK, bounds);
         c.text((bounds.w as i32 - width) / 2, y, &text, Theme::LIGHT, bounds);
     }
+    shell.order.paint(&shell.apps,c);
 }
 
 pub(super) fn paint_status(seat: &TextSeat, tray: &[(u32, alloc::sync::Arc<crate::canvas::Canvas>)], minute: Option<u64>, c: &mut impl Painter) {

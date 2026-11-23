@@ -31,6 +31,7 @@ pub(super) struct Lock {
     checking: bool,
     accepted: bool,
     refused: bool,
+    revoke: bool,
     touch: Option<(u32, u32)>,
     start: Option<(i32, i32)>,
     last_input: u64,
@@ -98,6 +99,10 @@ impl Server {
             return;
         }
         lock.credential = credential;
+        if credential.is_none() && lock.screen == Screen::Open {
+            // Block app requests at once. Deliver focus and input revocation on this frame.
+            lock.revoke = true;
+        }
         if lock.showing() || credential.is_none() && lock.screen == Screen::Open {
             lock.change(Screen::Glance);
         }
@@ -132,7 +137,9 @@ impl Server {
             lock.last_input = now;
         }
         lock.now = now;
-        if lock.accepted {
+        if lock.revoke {
+            self.phone_screen(Screen::Glance, &mut out);
+        } else if lock.accepted {
             self.phone_screen(Screen::Open, &mut out);
         } else if matches!(
             lock.screen,
@@ -154,7 +161,9 @@ impl Server {
         if matches!(screen, Screen::Asleep | Screen::Glance) {
             self.desktop.activities.open_after_unlock = None;
         }
-        if !was_locked && self.text_seat.lock.showing() {
+        if (!was_locked || core::mem::take(&mut self.text_seat.lock.revoke))
+            && self.text_seat.lock.showing()
+        {
             self.dismiss_popup(out);
             self.finish_switch(false, out);
             self.down = false;

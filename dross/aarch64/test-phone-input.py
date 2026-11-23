@@ -16,19 +16,21 @@ import phone
 def build():
     root = phone.ROOT
     subprocess.run([root / 'aarch64/build.sh'], cwd=root, check=True)
-    cargo = ['cargo', 'build', '--release', '--target', 'aarch64-unknown-none']
-    subprocess.run([*cargo, '-p', 'init', '-p', 'virtiod', '-p', 'ramdiskd', '-p', 'fsd', '-p', 'dross-serviced',
-                    '--features', 'virtiod/native,ramdiskd/native', '--bins'], cwd=root, check=True)
-    subprocess.run([*cargo, '-p', 'oscar-desktop-native', '-p', 'oscar-ui-native', '-p', 'oscar-keyboard', '-p', 'oscar-settingsd',
-                    '--features', 'oscar-desktop-native/native,oscar-ui-native/native,oscar-keyboard/native,oscar-settingsd/native',
+    cargo = ['cargo', 'build', '--release', '--no-default-features', '--target', 'aarch64-unknown-none']
+    subprocess.run([*cargo, '-p', 'init', '-p', 'virtiod', '-p', 'fsd', '-p', 'dross-serviced',
+                    '--features', 'virtiod/native', '--bins'], cwd=root, check=True)
+    subprocess.run([*cargo, '-p', 'oscar-desktop-native', '-p', 'oscar-ui-native', '-p', 'oscar-keyboard', '-p', 'oscar-settingsd', '-p', 'oscar-launcher', '-p', 'oscar-notepad', '-p', 'oscar-chat',
+                    '--features', 'oscar-desktop-native/native,oscar-ui-native/native,oscar-keyboard/native,oscar-settingsd/native,oscar-launcher/native,oscar-notepad/app,oscar-chat/gui',
                     '--bin', 'oscar-session', '--bin', 'oscar-windowd', '--bin', 'oscar-inputcheck', '--bin', 'oscar-keyboard',
-                    '--bin', 'oscar-settingsd'], cwd=root / 'desktop', check=True)
+                    '--bin', 'oscar-settingsd', '--bin', 'oscar-launcher', '--bin', 'oscar-notepad', '--bin', 'oscar-chat-gui'], cwd=root / 'desktop', check=True)
     subprocess.run(['cargo', 'build', '--release', '-p', 'oscar-keyboard', '--example', 'layout'], cwd=root / 'desktop', check=True)
 
 
 def configuration(w, h, scale, lock):
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in phone.FONTS)
     return f"""channel seat
+channel launch
+channel launchview
 channel fsadmin
 channel disk
 channel fsready
@@ -37,13 +39,13 @@ channel settingsadmin
 channel settingsview
 channel keyboard
 channel inputcheck
-broker @fsadmin=admin/files @settingsadmin=admin/settings @settingsview=view/settingsd %rules/settingsd=settings:files,files:files
-native ramdiskd @disk=disk %megabytes=512
-native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
+broker @launchview=view/launcher %rules/launcher=files:files @fsadmin=admin/files @settingsadmin=admin/settings @settingsview=view/settingsd %rules/settingsd=settings:files,files:files
+native virtiod @disk=disk @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
 service fsd @disk=block @fsadmin=services @fsready=ready %files-root=/home %settings-root=/settings %format=1 %uuid={phone.DISK_UUID} %writable=1
 require fsready 60000 7265616479
 service oscar-settingsd @settings=window @settingsadmin=admin @settingsview=services
-native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @settings=settings @keyboard=client/keyboard @inputcheck=client/inputcheck %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %scale={scale} %mobile=1 %phone-lock={int(lock)} %boot-epoch=1795460000
+native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @settings=settings @keyboard=client/keyboard @inputcheck=client/inputcheck %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %scale={scale} %mobile=1 %phone-lock={int(lock)} %boot-epoch=1795460000
+native oscar-launcher @launch=windowd @launchview=services @module/oscar-notepad=module/oscar-notepad @module/oscar-chat-gui=module/oscar-chat-gui %touch=1 %screen-width={w} %screen-height={h} {fonts}
 native oscar-keyboard @keyboard=window %width={w} %screen-height={h}
 native oscar-inputcheck @inputcheck=window {fonts}
 sleep 86400000
@@ -146,6 +148,48 @@ def check(qmp, child, out, dims, scale, layout, lock):
 
 
 
+def check_home(qmp,child,out,dims,scale,lock,reboot):
+    width,height=dims
+    w,h=width//scale,height//scale
+    def tap(x,y): qmp.tap(round(x*scale),round(y*scale),width,height)
+    def contact(phase,x,y): qmp.touch(0,phase,round(x*scale),round(y*scale),width,height)
+    def screen(name): return qmp.screen(out,name,dims)
+    phone.wait_for(child,out/'qemu.log','launcher: 2 programs',25)
+    if reboot:
+        phone.wait_for(child,out/'qemu.log','inputcheck: ready',25)
+        if lock:
+            time.sleep(1)
+            qmp.key('ret')
+            for digit in '583194': qmp.key(digit)
+            time.sleep(1.5)
+        contact('begin',w/2,h-5); contact('begin',w/2,h-98); contact('end',w/2,h-98)
+    else:
+        frame_w,frame_h=min(w-20,400),min(h-12,342)
+        tap((w+frame_w)//2-24,(h-frame_h)//2+28)   # Close Clock / Notifications
+    time.sleep(.3)
+    cell_w=(w-24)//max(1,(w-24)//108)
+    first_x=12+cell_w//2
+    second_x=first_x+cell_w
+    tile_y=32+8+2*(44+8)+4
+    def favorite(frame):
+        x,y=round((first_x+18)*scale),round((tile_y+6)*scale)
+        i=(y*width+x)*3
+        return frame[i:i+3]==bytes.fromhex('f3c54d')
+    if not reboot:
+        contact('begin',second_x,tile_y+25)
+        time.sleep(.8)
+        contact('end',second_x,tile_y+25)
+        time.sleep(.2)
+        screen('home-options')
+        # Second app has Favorite, Earlier and Done.
+        tap(w/2,(h-3*48)/2+12+22)
+        # After favoriting it has Remove favorite and Done.
+        tap(w/2,(h-2*48)/2+12+48+22)
+        time.sleep(1)
+    if not favorite(screen('home-favorite')):
+        raise RuntimeError('favorite missing after reboot' if reboot else 'favorite was not pinned first')
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--no-build',action='store_true')
@@ -164,26 +208,35 @@ def main():
     layout=json.loads(subprocess.check_output([phone.ROOT/'desktop/target/release/examples/layout',str(width//scale),str(height//scale)],text=True))
     with tempfile.TemporaryDirectory(prefix='touch-',dir=phone.ROOT/'target') as tmp, tempfile.TemporaryDirectory(prefix='touch-qmp-') as sock:
         bundle=Path(tmp)/'modules'
-        phone.pack(bundle,[(name,phone.NATIVE/name) for name in ['init','virtiod','ramdiskd','fsd','serviced']]
-            +[(name,phone.DESKTOP/name) for name in ['oscar-session','oscar-windowd','oscar-inputcheck','oscar-keyboard','oscar-settingsd']]
+        phone.pack(bundle,[(name,phone.NATIVE/name) for name in ['init','virtiod','fsd','serviced']]
+            +[(name,phone.DESKTOP/name) for name in ['oscar-session','oscar-windowd','oscar-inputcheck','oscar-keyboard','oscar-settingsd','oscar-launcher','oscar-notepad','oscar-chat-gui']]
             +[(name,phone.ROOT/'desktop/fonts'/name) for name in phone.FONTS]+[('init.conf',out/'init.conf')])
+        disk=Path(tmp)/'userdata.img'
+        with disk.open('wb') as f: f.truncate(512 << 20)
         qmp_path=Path(sock)/'qmp'
         command=['qemu-system-aarch64','-machine','virt,gic-version=3','-accel','hvf','-cpu','host','-smp','4','-m','3G',
                  '-global','virtio-mmio.force-legacy=false','-kernel',str(phone.ROOT/'target/dross-aarch64.Image'),'-initrd',str(bundle),
                  '-append',f'dross.display={width}x{height}','-device',f'virtio-gpu-device,xres={width},yres={height}',
+                 '-drive',f'if=none,id=userdata,file={disk},format=raw','-device','virtio-blk-device,drive=userdata',
                  '-device','virtio-keyboard-device','-device','virtio-tablet-device','-device','virtio-multitouch-device','-display','none',
                  '-serial',f'file:{out}/qemu.log','-monitor','none','-qmp',f'unix:{qmp_path},server=on,wait=off','-nic','none','-no-reboot']
-        with (out/'qemu-stderr.log').open('wb') as err, subprocess.Popen(command,stderr=err,stdout=err) as child:
-            qmp=None
-            try:
-                phone.wait_for(child,out/'qemu.log','windowd: first frame',60)
-                qmp=phone.Qmp(qmp_path)
-                check(qmp,child,out,(width,height),scale,layout,lock)
-            finally:
-                if qmp: qmp.close()
-                child.terminate()
-                try: child.wait(timeout=5)
-                except subprocess.TimeoutExpired: child.kill()
+        for reboot in [False,True]:
+            run=out/'reboot' if reboot else out
+            run.mkdir(exist_ok=True)
+            command[command.index('-serial')+1]=f'file:{run}/qemu.log'
+            with (run/'qemu-stderr.log').open('wb') as err, subprocess.Popen(command,stderr=err,stdout=err) as child:
+                qmp=None
+                try:
+                    phone.wait_for(child,run/'qemu.log','windowd: first frame',60)
+                    qmp=phone.Qmp(qmp_path)
+                    if not reboot:
+                        check(qmp,child,out,(width,height),scale,layout,lock)
+                    check_home(qmp,child,run,(width,height),scale,lock,reboot)
+                finally:
+                    if qmp: qmp.close()
+                    child.terminate()
+                    try: child.wait(timeout=5)
+                    except subprocess.TimeoutExpired: child.kill()
     print('PASS', args.device, args.orientation)
 
 if __name__=='__main__': main()

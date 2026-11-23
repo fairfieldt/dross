@@ -557,6 +557,7 @@ impl Server {
         let mut ids = [a.id, b.id];
         ids.sort_unstable();
         let blocked = !self.text_seat.mobile
+            || self.desktop.activities.overlay()
             || self.phone_locked()
             || self.text_seat.home
             || self.text_seat.visible

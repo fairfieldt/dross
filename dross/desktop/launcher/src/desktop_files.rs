@@ -46,7 +46,7 @@ impl Desktop<'_> {
         }
         boot
     }
-    fn home_directory(&mut self, until: Deadline) -> Option<Directory> {
+    pub(super) fn home_directory(&mut self, until: Deadline) -> Option<Directory> {
         let connection = self
             .services
             .as_mut()?

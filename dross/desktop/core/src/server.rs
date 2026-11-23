@@ -1,5 +1,8 @@
 //! Single-owner compositor and window manager. A connection ID is assigned by the
 //! transport, never accepted from a client packet. Surfaces belong to that ID.
+#[path = "home_order.rs"]
+mod home_order;
+pub use home_order::HOME_ORDER_BYTES;
 #[path = "activities.rs"]
 mod activities;
 #[path = "phone_lock.rs"]
