@@ -33,7 +33,7 @@ pub trait Bus {
 }
 struct RegisterPort<'a, B> {
     io: &'a mut B,
-    local: u8,
+    codec: u8,
     end: u64,
     last: u64,
 }
@@ -71,9 +71,9 @@ impl<B: Bus> RegisterPort<'_, B> {
                 }
                 let hdr = self.io.load(RX)?.to_le_bytes();
                 // Exactly one payload byte, core REPLY_VALUE, logical address
-                // of *our* NGD and the outstanding TID. No length from the peer
+                // of the *replying PGD* and the outstanding TID. A6003: results/wake-word-2235/off-113. No length from the peer
                 // controls how many receive registers we read.
-                if hdr != [5, 0x64, self.local, id] {
+                if hdr != [5, 0x64, self.codec, id] {
                     return Err(Error::Malformed);
                 }
                 value = Some(self.io.load(RX + 4)? as u8);
@@ -117,12 +117,12 @@ pub enum CheckError {
 /// Only the fixed 20-register off check; no generic codec access. The owner
 /// must retire this bus generation on any transfer fault, even a timeout after
 /// a partial TX. An error never implies a clear codec or a reusable bus.
-pub fn check<B: Bus>(io: &mut B, local: u8, codec: u8, deadline_us: u64) -> core::result::Result<(), CheckError> {
+pub fn check<B: Bus>(io: &mut B, codec: u8, deadline_us: u64) -> core::result::Result<(), CheckError> {
     let last = io.now_us();
-    if local == 0xff || codec == 0xff || codec == local || deadline_us <= last || deadline_us - last > 100_000 {
+    if codec == 0xff || deadline_us <= last || deadline_us - last > 100_000 {
         return Err(CheckError::Admission);
     }
-    enchilada_slim::check(&mut RegisterPort { io, local, end: deadline_us, last }, codec).map_err(CheckError::Codec)
+    enchilada_slim::check(&mut RegisterPort { io, codec, end: deadline_us, last }, codec).map_err(CheckError::Codec)
 }
 #[cfg(test)]
 mod tests {
@@ -159,7 +159,7 @@ mod tests {
                     if self.first[1] == 0x68 {
                         self.pg = v.to_le_bytes()[1];
                     } else {
-                        self.pending = [5, 0x64, 0x21, self.tid];
+                        self.pending = [5, 0x64, 0x19, self.tid];
                         self.val = if v == 0x8008 { self.pg } else { 0 };
                         self.irq |= RECEIVED;
                     }
@@ -191,18 +191,18 @@ mod tests {
     #[test]
     fn walks_the_codec_over_registers() {
         let mut r = Regs::default();
-        assert_eq!(check(&mut r, 0x21, 0x19, 100), Ok(()));
+        assert_eq!(check(&mut r, 0x19, 100), Ok(()));
         assert_eq!((r.ntx, r.tid, r.pg, r.irq), (26, 23, 2, 0));
     }
     #[test]
     fn stale_irq_error_with_ack_timeout_and_bad_reply_abort() {
         for bad in 1..=5 {
             let mut r = Regs { bad, ..Regs::default() };
-            assert!(check(&mut r, 0x21, 0x19, 10).is_err());
+            assert!(check(&mut r, 0x19, 10).is_err());
             assert!(r.ntx <= 2);
         }
         let mut r = Regs { irq: SENT, ..Regs::default() };
-        assert!(check(&mut r, 0x21, 0x19, 100).is_err());
+        assert!(check(&mut r, 0x19, 100).is_err());
         assert_eq!(r.ntx, 0);
     }
 }

@@ -132,8 +132,16 @@ pub(super) fn census(
     if pgd.is_some() && pgd == ifd {
         return Err(Error::InvalidArgs);
     }
+    #[cfg(feature = "enchilada-codec-offcheck")]
+    let off = offcheck(
+        &port,
+        pgd.ok_or(Error::NotFound)?,
+        ifd.ok_or(Error::NotFound)?,
+    );
     #[cfg(feature = "enchilada-codec-census")]
     clamp.assert_low()?;
+    #[cfg(feature = "enchilada-codec-offcheck")]
+    off?;
     port.write(0, 0)?;
     port.write(0x10, en)?;
     port.write(8, rx)?;
@@ -195,4 +203,71 @@ impl Drop for CodecReset {
         io::write32(self.0 + 4, 0);
         io::device_fence();
     }
+}
+
+#[cfg(feature = "enchilada-codec-offcheck")]
+fn offcheck<F: Fn() -> Result<(), Error>>(port: &Port<F>, pgd: u8, ifd: u8) -> Result<(), Error> {
+    // Entry is immediately after a real reset and positively matched PGD and
+    // IFD address replies in this boot. No other RX/TX producer, DMA or IRQ.
+    // The A6003 returns its PGD address in REPLY_VALUE (verified when an
+    // earlier receiver correctly rejected the unexpected header, off-113).
+    if pgd == ifd {
+        return Err(Error::InvalidArgs);
+    }
+    let byte = |lo: u8, tid: u8| -> Result<u8, Error> {
+        let ec = (((0x800 | u16::from(lo)) << 4) | 8).to_le_bytes();
+        port.send(&[6, 0x60, pgd, tid, ec[0], ec[1]])?;
+        let (r, n) = port.receive()?;
+        if n != 5 || r[0] != 5 || r[1] != 0x64 || r[3] != tid || pgd != r[2] {
+            crate::println!(
+                "qcom-wcd: rejected core header n={n} hdr={:02x?}, expected tid={tid}; no payload logged",
+                &r[..4]
+            );
+            return Err(Error::InvalidArgs);
+        }
+
+        Ok(r[4])
+    };
+    if byte(0, 3)? != 0 {
+        return Err(Error::AccessDenied);
+    }
+    let minor = u16::from_le_bytes([byte(0x21, 4)?, byte(0x22, 5)?]);
+    let major = u16::from_le_bytes([byte(0x23, 6)?, byte(0x24, 7)?]);
+    crate::println!("qcom-wcd: chip major={major:#x} minor={minor:#x}");
+    if major == 0 || major == 0xffff {
+        return Err(Error::AccessDenied);
+    }
+    use qcom_audio::{Error as E, Result as R, enchilada_ngd as ngd};
+    struct Io<'a, F> {
+        port: &'a Port<F>,
+        tid: u8,
+    }
+    impl<F: Fn() -> Result<(), Error>> ngd::Bus for Io<'_, F> {
+        fn load(&mut self, o: u32) -> R<u32> {
+            self.port.read(o.into()).map_err(|_| E::Readback)
+        }
+        fn store(&mut self, o: u32, v: u32) -> R<()> {
+            self.port.write(o.into(), v).map_err(|_| E::Readback)
+        }
+        fn now_us(&self) -> u64 {
+            crate::time::now_ns() / 1000
+        }
+        fn poll(&mut self) {
+            core::hint::spin_loop()
+        }
+        fn fresh_tid(&mut self) -> R<u8> {
+            self.tid = self.tid.checked_add(1).ok_or(E::Busy)?;
+            Ok(self.tid)
+        }
+    }
+    let mut b = Io { port, tid: 7 };
+    let res = ngd::check(&mut b, pgd, crate::time::now_ns() / 1000 + 80_000);
+    if let Err(e) = res {
+        crate::println!("qcom-wcd: off-check not clear: {e:?}");
+        return Err(Error::AccessDenied);
+    }
+    crate::println!(
+        "qcom-wcd: PASS all 20 bias/ADC/decimator/DMIC enable fields off; no sample access"
+    );
+    Ok(())
 }
