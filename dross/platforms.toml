@@ -100,12 +100,16 @@ vm = { host = "voyage.tdf.sh", kind = "x86-vm" }   # KVM: never TCG
 
 [targets.aarch64]
 description = "AArch64 QEMU virt desktop (virtio disk, network, input and display) under HVF on pinkerton"
+# Its browser's Mesa needs the LLVM 20.1.8 cohort, as hallow's does: it builds on pinkerton, in hallow's tree (the
+# same AArch64 Unix build, Mesa and browser), one build at a time.
+builder = "pinkerton"
+tree = "hallow"
 image = "aarch64"
 browser = "aarch64"
 ssh_key = "unix/target/aarch64/test-client"
 install = "none"
 run = "vm"
-vm = { host = "pinkerton", kind = "aarch64" }      # HVF on Apple silicon; the image comes from voyage
+vm = { host = "pinkerton", kind = "aarch64" }      # HVF on Apple silicon
 
 [targets.five-vm]
 description = "Five's desktop graph on QEMU virt riscv64 (bochs-display, NVMe, xHCI): TCG on voyage, never on the Mac"

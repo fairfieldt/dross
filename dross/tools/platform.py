@@ -149,6 +149,13 @@ def cached(kind, key, make):
     done = root/key
     if done.is_dir():
         return done
+    # Builds of two targets may want the same input at once (x86-vm's and indite's browser): one makes it, the other
+    # waits for it.
+    root.mkdir(parents=True, exist_ok=True)
+    lock = (root/f'{key}.lock').open('w')
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if done.is_dir():
+        return done
     work = root/f'{key}.{os.getpid()}.partial'
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
