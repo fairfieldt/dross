@@ -20,7 +20,7 @@ def create(root: Path) -> tuple[str, Path]:
         "extendedKeyUsage=serverAuth\n"
         "subjectKeyIdentifier=hash\n"
         "authorityKeyIdentifier=keyid:always\n"
-        "subjectAltName=IP:127.0.0.1,IP:10.0.2.2\n"
+        "subjectAltName=IP:127.0.0.1,IP:10.0.2.2,DNS:controller.test\n"
     )
     openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "3",
             "-subj", "/CN=Oscar fixture CA", "-addext", "basicConstraints=critical,CA:TRUE",

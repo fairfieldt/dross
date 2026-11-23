@@ -259,6 +259,17 @@ impl Lab {
 }
 fn main(_boot: Handle) -> i32 {
     let mut lab = Lab::new();
+    let server = lab.resolver.server().unwrap();
+    lab.resolver.clear_server();
+    lab.resolver.add_host("controller.test", [10, 0, 2, 32]).unwrap();
+    assert_eq!(lab.resolver.add_host("Controller.Test.", [10, 0, 2, 33]), Err(Error::Invalid));
+    let id = lab.start("CONTROLLER.test.", QueryType::A);
+    assert_eq!(lab.resolver.collect(id).unwrap().answer.addresses, [Address::V4([10, 0, 2, 32])]);
+    lab.resolver.remove(id, &mut lab.engine).unwrap();
+    let id = lab.start("controller.test", QueryType::Aaaa);
+    assert_eq!(lab.resolver.state(id), Ok(State::Failed(Error::NoData)));
+    lab.resolver.remove(id, &mut lab.engine).unwrap();
+    lab.resolver.set_server(server).unwrap();
     for (name, kind) in [
         ("a.test", QueryType::A),
         ("v6.test", QueryType::Aaaa),
