@@ -49,39 +49,52 @@ pub(super) const WCN: Descriptor = Descriptor {
     ifd: [0x00, 0x00, 0x20, 0x02, 0x17, 0x02],
 };
 
-/// The SELECT instance a controller id selects (`qcom-ngd-ctrl.c:474`): `id >> 1`. Only the two
-/// controllers this build has are accepted.
-pub(super) fn select_instance(controller: u8) -> Result<u8, Error> {
-    match controller {
-        0 => Ok(0),
+/// The SELECT instance a controller's **cell-index** gives (`qcom-ngd-ctrl.c:474`: `id >> 1`). The
+/// stock tree's built-in controller is `cell-index = <1>` (so 0) and the WCN `/soc/slim@17240000`
+/// is `<3>` (so 1); anything else is a controller this build does not have.
+pub(super) fn select_instance(cell_index: u8) -> Result<u8, Error> {
+    match cell_index {
+        1 => Ok(0),
         3 => Ok(1),
         _ => Err(Error::NotSupported),
     }
 }
 
-/// The power owner's witness that the WCN is up in this epoch. It is made only by that owner, in
-/// the epoch it names, and it is consumed by [`lookup`]: there is no way to obtain one from a
-/// controller id, a boot value or a previous epoch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Witness {
-    epoch: u64,
+/// The WCN's chip power, as the owner that holds it lends it: a lease of the board's `PlatformPower`
+/// profile `BT` (8) that is live for the borrow. Nothing else can make one — there is no
+/// `active(epoch)` constructor, no copy, and no value that outlives the borrow.
+pub(super) trait ChipPower {
+    /// The chip is powered *now*, in this custody, and the lease is still held.
+    fn powered(&self) -> bool;
+    /// The epoch of the power custody that is being lent.
+    fn epoch(&self) -> u64;
 }
 
-impl Witness {
-    /// Called by the power owner when — and only when — its vote for the WCN reaches `Active`.
-    pub(super) fn active(epoch: u64) -> Self {
-        Witness { epoch }
+/// The power owner's witness that the WCN is up: a **borrow** of the live chip-power custody, taken
+/// when — and only when — the owner's QMI vote for the WCN is `Active` in the same epoch.
+pub(super) struct Witness<'a, P: ChipPower> {
+    power: &'a P,
+}
+
+impl<'a, P: ChipPower> Witness<'a, P> {
+    /// Taken by the power owner, from the custody it holds and the vote it has just seen `Active`.
+    /// It refuses a custody that is not powered: a witness cannot be synthesized from an epoch.
+    pub(super) fn of(power: &'a P) -> Result<Self, Error> {
+        if !power.powered() {
+            return Err(Error::AccessDenied);
+        }
+        Ok(Witness { power })
     }
 
     pub(super) fn epoch(&self) -> u64 {
-        self.epoch
+        self.power.epoch()
     }
 }
 
 /// The proof that the WCN's two devices were found in this epoch. Opaque: the addresses are not
 /// reachable from outside the owner, and the proof stops being valid the moment the vote leaves
 /// `Active`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Proof {
     pub(super) pgd: u8,
     pub(super) ifd: u8,
@@ -121,12 +134,15 @@ pub(super) trait Queries {
 /// Looks up the WCN's two devices in the epoch the witness names, on the descriptor's bank only.
 /// Refuses without a witness, refuses another version, and refuses an answer that is missing, equal
 /// to the other device's, or the manager's.
-pub(super) fn lookup<Q: Queries>(
-    witness: Witness,
+pub(super) fn lookup<Q: Queries, P: ChipPower>(
+    witness: Witness<'_, P>,
     descriptor: &Descriptor,
     version: u32,
     port: &mut Q,
 ) -> Result<Proof, Error> {
+    if !witness.power.powered() {
+        return Err(Error::AccessDenied);
+    }
     if version != descriptor.version {
         return Err(Error::NotSupported);
     }
@@ -183,6 +199,20 @@ mod tests {
             self.now
         }
     }
+    /// The chip-power custody a test lends: live, in one epoch.
+    struct Power {
+        on: bool,
+        epoch: u64,
+    }
+    impl ChipPower for Power {
+        fn powered(&self) -> bool {
+            self.on
+        }
+        fn epoch(&self) -> u64 {
+            self.epoch
+        }
+    }
+
     fn up() -> Fake {
         Fake { cfg: 1, status: 2 | 0x42, irq: 0, answers: [Some(0x0a), Some(0x0b)], asked: [None, None], now: 1_000 }
     }
@@ -211,7 +241,8 @@ mod tests {
 
     #[test]
     fn the_proof_names_both_devices_and_dies_with_its_epoch() {
-        let witness = Witness::active(7);
+        let power = Power { on: true, epoch: 7 };
+        let witness = Witness::of(&power).expect("live power");
         let mut port = up();
         let mut proof = lookup(witness, &WCN, WCN.version, &mut port).expect("proved");
         assert_eq!(proof.addresses(), Some((0x0a, 0x0b)));
@@ -226,8 +257,25 @@ mod tests {
     }
 
     #[test]
+    fn a_witness_cannot_be_made_without_live_chip_power() {
+        let off = Power { on: false, epoch: 7 };
+        assert_eq!(Witness::of(&off).err(), Some(Error::AccessDenied), "no power, no witness");
+        let on = Power { on: true, epoch: 7 };
+        assert!(Witness::of(&on).is_ok());
+        // And a custody that stops being powered while a witness is held is refused by the lookup.
+        let mut port = up();
+        let on = Power { on: true, epoch: 7 };
+        let witness = Witness::of(&on).unwrap();
+        let off = Power { on: false, epoch: 7 };
+        let stale = Witness::of(&off);
+        assert!(stale.is_err());
+        assert!(lookup(witness, &WCN, WCN.version, &mut port).is_ok());
+    }
+
+    #[test]
     fn a_controller_that_is_not_up_or_answers_wrongly_is_refused() {
-        let witness = Witness::active(7);
+        let power = Power { on: true, epoch: 7 };
+        let witness = Witness::of(&power).expect("live power");
         // Not enabled.
         let mut port = Fake { cfg: 0, ..up() };
         assert_eq!(lookup(witness, &WCN, WCN.version, &mut port), Err(Error::NotSupported));
@@ -249,6 +297,8 @@ mod tests {
     #[test]
     fn another_version_is_refused() {
         let mut port = up();
-        assert_eq!(lookup(Witness::active(1), &WCN, 0x200, &mut port), Err(Error::NotSupported));
+        let power = Power { on: true, epoch: 1 };
+        let witness = Witness::of(&power).expect("live power");
+        assert_eq!(lookup(witness, &WCN, 0x200, &mut port), Err(Error::NotSupported));
     }
 }

@@ -45,3 +45,14 @@ fn a_selector_above_one_is_refused() {
         assert_eq!(Channel::select_frame(instance, 1), Err(Error::Invalid), "instance {instance}");
     }
 }
+
+#[test]
+fn the_cell_index_gives_the_instance() {
+    // The stock built-in controller is `cell-index = <1>` and the WCN `<3>`; `id >> 1` gives 0 and
+    // 1. A cell-index this build does not have is refused, not mapped to something else.
+    assert_eq!(Channel::select_instance(1), Ok(0), "the built-in controller");
+    assert_eq!(Channel::select_instance(3), Ok(1), "the WCN");
+    for index in [0u8, 2, 4, 0xff] {
+        assert_eq!(Channel::select_instance(index), Err(Error::Unsupported), "cell-index {index}");
+    }
+}

@@ -72,9 +72,20 @@ impl Channel {
         self.instance
     }
 
-    /// The SELECT request for one NGD instance, as the frame goes on the wire
-    /// (`qcom-ngd-ctrl.c:474`: `req.instance = ngd id >> 1`). The built-in controller is 0, the WCN
-    /// (cell-index 3) is 1; nothing above 1 is a controller this build has.
+    /// The SELECT instance for one controller, from its **cell-index** (`qcom-ngd-ctrl.c:474`:
+    /// `req.instance = ngd id >> 1`). The stock tree gives the built-in controller
+    /// `cell-index = <1>` (so 0) and the WCN `/soc/slim@17240000` `cell-index = <3>` (so 1). A
+    /// controller this build does not have is refused; there is no default.
+    pub fn select_instance(cell_index: u8) -> Result<u8> {
+        match cell_index {
+            1 => Ok(0),
+            3 => Ok(1),
+            _ => Err(Error::Unsupported),
+        }
+    }
+
+    /// The SELECT request for one NGD instance, as the frame goes on the wire. The built-in
+    /// controller is 0, the WCN is 1; nothing above 1 is a controller this build has.
     pub fn select_frame(instance: u8, tid: u16) -> Result<Vec<u8>> {
         if instance > 1 {
             return Err(Error::Invalid);
