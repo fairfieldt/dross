@@ -93,6 +93,7 @@ mod phone {
         let map = Map(sys::vm_map(hs[0], 0, 4096, 0, abi::vm::READ).map_err(|_| "shadow mapping")?);
         sys::close(hs[0]).map_err(|_| "mapping handle")?;
         let mut conv = Converter::new(Route::BuiltIn48k);
+        let mut level = audiod::wake_pcm::CommandLevel::default();
         send(&rec(b"RDY!", n))?;
         let end = sys::after_ms(if n == 165 { 6500 } else { 4000 });
         for seq in 1..=n {
@@ -108,6 +109,7 @@ mod phone {
                 used += 1
             })
             .map_err(|_| "sample conversion")?;
+            level.apply(&mut block.1[..used]);
             if used != 320 || unsafe { oscar_period(d.0.as_ptr(), block.1.as_ptr(), used) } != 0 {
                 return Err("period decoder");
             };

@@ -89,6 +89,7 @@ fn recognize(
     let now = || clock.elapsed().as_nanos() as u64;
     let ratio = if route == Route::BuiltIn48k { 3 } else { 1 };
     let mut converter = Converter::new(route);
+    let mut level = audiod::wake_pcm::CommandLevel::default();
     let decoder = Decoder(
         std::ptr::NonNull::new(unsafe { oscar_begin(i32::from(browser)) }).ok_or("decoder init")?,
     );
@@ -127,6 +128,9 @@ fn recognize(
                     used += 1
                 })
                 .map_err(|e| format!("{e:?}"))?;
+            if browser && route == Route::BuiltIn48k {
+                level.apply(&mut period.pcm[..used]);
+            }
             if used > 0
                 && unsafe { oscar_period(decoder.0.as_ptr(), period.pcm.as_ptr(), used) } != 0
             {

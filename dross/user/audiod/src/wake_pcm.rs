@@ -76,11 +76,32 @@ impl Converter {
     }
 }
 
+/// Built-in command front end. The real attended period peaked at -56 dBFS
+/// (results/wake-word-2235/live-voice-130/console-1.log). Lift a quiet block by at
+/// most 30 dB before feature extraction, but never clip or boost a full-level block.
+/// Keep the highest peak for this utterance, so a trailing pause cannot pump up noise.
+/// No audio history and no heap allocation. Never changes mic hardware or the matcher.
+#[derive(Default)]
+pub struct CommandLevel { peak: u32 }
+impl CommandLevel {
+    pub fn apply(&mut self, block:&mut [i16]) {
+        let peak=block.iter().map(|x|u32::from(x.unsigned_abs())).max().unwrap_or(0);
+        self.peak=self.peak.max(peak);
+        let factor=(8192/self.peak.max(1)).clamp(1,32) as i32;
+        for x in block { *x=(i32::from(*x)*factor) as i16; }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec::Vec;
 
+    #[test]
+    fn level_lifts_quiet_never_clips_or_renews_on_tail(){
+        let mut l=CommandLevel::default();let mut a=[0,50,-50];l.apply(&mut a);assert_eq!(a,[0,1600,-1600]);
+        let mut b=[i16::MIN,i16::MAX];l.apply(&mut b);assert_eq!(b,[i16::MIN,i16::MAX]);
+        l.apply(&mut a);assert_eq!(a,[0,1600,-1600]);
+    }
     fn convert(raw: &[u8], size: usize) -> Vec<i16> {
         let mut c = Converter::new(Route::BuiltIn48k);
         let mut v = Vec::new();
