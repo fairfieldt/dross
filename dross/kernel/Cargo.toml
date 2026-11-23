@@ -47,6 +47,7 @@ enchilada-ngd-enumerate = ["enchilada-slim-power"]
 enchilada-codec-census = ["enchilada-ngd-enumerate", "enchilada-hold-reset"]
 enchilada-codec-offcheck = ["enchilada-codec-census", "qcom-audio/capture-wire"]
 enchilada-codec-clockcheck = ["enchilada-codec-offcheck"]
+enchilada-codec-cutoffcheck = ["enchilada-codec-clockcheck"]
 # CPU qualification only; inherits Apple-board refusal and RAM cutoff.
 memory-retirement-fixture = ["audio-cutoff-fixture"]
 pm-probe = []

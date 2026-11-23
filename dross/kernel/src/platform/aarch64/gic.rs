@@ -450,12 +450,16 @@ pub fn dispatch() {
         }
         if id < 16 {
             eoi(id);
+            #[cfg(feature="enchilada-codec-cutoffcheck")]
+            crate::board::qcom_codec_deadline::service();
             crate::barrier::acknowledge();
             crate::board::audio_cutoff::service_pending();
             crate::sched::request_resched();
         } else if id == TIMER.load(Ordering::Relaxed) {
             let entry_ns=crate::time::now_ns();
             crate::generic_timer::fired();
+            #[cfg(feature="enchilada-codec-cutoffcheck")]
+            crate::board::qcom_codec_deadline::service();
             crate::board::audio_cutoff::timer_irq(entry_ns);
             #[cfg(feature="memory-retirement-fixture")]
             crate::memory::fixture::timer_irq(entry_ns);

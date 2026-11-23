@@ -139,7 +139,8 @@ pub(super) fn census(
         ifd.ok_or(Error::NotFound)?,
     );
     #[cfg(feature = "enchilada-codec-census")]
-    clamp.assert_low()?;
+    {#[cfg(feature="enchilada-codec-cutoffcheck")] if off.is_ok(){crate::board::qcom_codec_deadline::test(clamp.0)?;}
+    clamp.assert_low()?;}
     #[cfg(feature = "enchilada-codec-offcheck")]
     off?;
     port.write(0, 0)?;
