@@ -658,6 +658,19 @@ fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_
                 Err(_) => sys::channel_write(channel, &scanout::status_reply(scanout::EIO), &[]),
             },
             Step::Present => {
+                // The boot screen stays up for BOOT_SCREEN_NS after the link came up: a monitor takes seconds to
+                // lock onto a new mode, and until then nothing it shows is the boot screen.
+                if let Some(shown) = &mut splash {
+                    let until = shown.since + BOOT_SCREEN_NS;
+                    let held = until.saturating_sub(sys::clock());
+                    while sys::clock() < until {
+                        shown.draw(&device);
+                        let wake = shown.log.deadline().min(until);
+                        std::thread::sleep(std::time::Duration::from_nanos(wake.saturating_sub(sys::clock())));
+                    }
+                    eprintln!("[cedar] boot screen shown {} ms; the desktop's first frame waited {} ms",
+                              (sys::clock() - shown.since) / 1_000_000, held / 1_000_000);
+                }
                 // The desktop copies into the primary surface. If the splash
                 // left the other surface on screen, flip only after the copy.
                 if let Some(splash) = splash.take() {
@@ -701,11 +714,16 @@ fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_
     }
 }
 
+/// How long the boot screen stays up after Cedar's link comes up, before the desktop's first frame replaces it.
+const BOOT_SCREEN_NS: u64 = 5_000_000_000;
+
 struct BootSplash {
     layout: bootinfo::splash::Layout,
     log: oscar_scanout::boot::BootLog,
     base: u64,
     front: usize,
+    /// When the link came up with the boot screen on it.
+    since: u64,
 }
 
 impl BootSplash {
@@ -860,6 +878,7 @@ pub fn run() -> Result<()> {
             pitch: (value("width")? as u32 + 63) & !63, sclk_khz: value("sclk-khz")? as u32,
             scanout_token: value("scanout-token")?,
             splash_base: None,
+            link_up_ns: 0,
             audio: None,
         }
     };
@@ -1033,7 +1052,7 @@ pub fn run() -> Result<()> {
             use bootinfo::{PixelFormat, splash::{Layout, Rotation}};
             let layout = Layout::new(width as usize, height as usize, pitch as usize, scanout_bytes, PixelFormat::Bgr, Rotation::Normal)?;
             let log = oscar_scanout::boot::BootLog::new(oscar_scanout::boot::BootLog::source(&boot)?);
-            Some(BootSplash { layout, log, base, front: 0 })
+            Some(BootSplash { layout, log, base, front: 0, since: grant.link_up_ns })
         });
         std::thread::spawn(move || serve_scanout(device, scanout, staging, staging_gpu, staging_bytes, scanout_gpu, width, height, pitch, splash));
     }
