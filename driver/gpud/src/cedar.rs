@@ -626,12 +626,15 @@ fn serve_present(device: Arc<Device>, channel: Handle, staging_gpu: u64, staging
 /// surface on the DMA ring and answers when the copy is done, RELEASE ends the lease.
 #[allow(clippy::too_many_arguments)]
 fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_gpu: u64, staging_bytes: u64, scanout_gpu: u64,
-                 width: u32, height: u32, pitch: u32, mut splash: Option<BootSplash>) {
+                 width: u32, height: u32, pitch: u32, mut splash: Option<BootSplash>, ending: Arc<AtomicBool>) {
     use oscar_scanout::{self as scanout, Info, Session, Step};
     let mut session = Session::default();
     let mut bytes = [0u8; 8];
     let mut return_to_primary = false;
     loop {
+        if ending.load(Ordering::Acquire) {
+            splash = None;
+        }
         if let Some(splash) = &mut splash {
             splash.draw(&device);
         }
@@ -657,6 +660,11 @@ fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_
                 }
                 Err(_) => sys::channel_write(channel, &scanout::status_reply(scanout::EIO), &[]),
             },
+            // The session is ending and its screen is up (serve_session_end): the desktop's last frames aren't shown.
+            Step::Present if ending.load(Ordering::Acquire) => {
+                let result = session.presented(true);
+                sys::channel_write(channel, &scanout::present_reply(result.err().unwrap_or(0), session.frame()), &[])
+            }
             Step::Present => {
                 // The boot screen stays up for BOOT_SCREEN_NS after the link came up: a monitor takes seconds to
                 // lock onto a new mode, and until then nothing it shows is the boot screen.
@@ -711,6 +719,29 @@ fn serve_scanout(device: Arc<Device>, channel: Handle, staging: Handle, staging_
             Step::Released => sys::channel_write(channel, &scanout::status_reply(0), &[]),
         };
         if sent.is_err() { return }
+    }
+}
+
+/// The session's end screen (bootinfo::splash::Ending), drawn into the second scanout surface at `surface` (CPU) and
+/// flipped to once: powerd sends `restart` or `off` as the session starts to end.
+#[allow(clippy::too_many_arguments)]
+fn serve_session_end(device: Arc<Device>, channel: Handle, surface: u64, width: u32, height: u32, pitch: u32,
+                     bytes: u64, ending: Arc<AtomicBool>) {
+    use bootinfo::{PixelFormat, splash::{Ending, Layout, Rotation}};
+    let Some(layout) = Layout::new(width as usize, height as usize, pitch as usize, bytes, PixelFormat::Bgr, Rotation::Normal)
+    else { return };
+    let mut message = [0u8; 16];
+    while let Ok((n, _)) = sys::channel_read(channel, &mut message, &mut [], dross_rt::FOREVER) {
+        let Some(end) = Ending::decode(&message[..n]) else { continue };
+        // From here PRESENT stops copying (serve_scanout), so nothing else writes this surface or flips.
+        ending.store(true, Ordering::Release);
+        let base = surface as *mut u32;
+        // SAFETY: `surface` maps the second scanout surface, `bytes` long, which Layout::new checked.
+        layout.draw_ending(end, |i, color| unsafe { base.add(i).write_volatile(color) });
+        dross_rt::io::device_fence();
+        let status = flip(&device, device.vram_gpu + device.scanout_offsets[1]);
+        eprintln!("[cedar] session ending: {end:?} screen shown (flip {status})");
+        return;
     }
 }
 
@@ -1039,6 +1070,8 @@ pub fn run() -> Result<()> {
     let scanout_gpu = vram_gpu + scanout_offset;
     let staging_gpu = gtt_gpu + ((staging_page as u64) << 12);
     let (width, height) = (grant.width, grant.height);
+    // Set once the session's end screen is up: the desktop's frames stop reaching the display.
+    let ending = Arc::new(AtomicBool::new(false));
     if let Some(present) = boot.handle("present") {
         let device = device.clone();
         std::thread::spawn(move || serve_present(device, present, staging_gpu, staging_bytes, scanout_gpu, width, height));
@@ -1054,7 +1087,15 @@ pub fn run() -> Result<()> {
             let log = oscar_scanout::boot::BootLog::new(oscar_scanout::boot::BootLog::source(&boot)?);
             Some(BootSplash { layout, log, base, front: 0, since: grant.link_up_ns })
         });
-        std::thread::spawn(move || serve_scanout(device, scanout, staging, staging_gpu, staging_bytes, scanout_gpu, width, height, pitch, splash));
+        let ending = ending.clone();
+        std::thread::spawn(move || serve_scanout(device, scanout, staging, staging_gpu, staging_bytes, scanout_gpu, width, height, pitch, splash, ending));
+    }
+    // powerd's `session-end`: from the moment a restart or power-off starts, the screen says so, in the boot screen's
+    // style, on the surface the desktop isn't drawing into, until the machine resets.
+    if let Some(channel) = boot.handle("session-end") {
+        let surface = window(device.scanout_offsets[1], scanout_bytes)?;
+        let (device, ending, pitch) = (device.clone(), ending.clone(), grant.pitch);
+        std::thread::spawn(move || serve_session_end(device, channel, surface, width, height, pitch, scanout_bytes, ending));
     }
     // HDMI audio's display side for audiod (audiod::afmt): the encoder's audio packets for the attached sink.
     if let Some(channel) = boot.handle("hdmi") {
@@ -1065,12 +1106,14 @@ pub fn run() -> Result<()> {
     // init's stop request (a `service` line): the engine stops as for the display supervisor's Stop, and the run ends.
     // The next run brings the card up again from what this one left.
     if let Some(stop) = boot.handle("service/stop") {
-        let device = device.clone();
+        let (device, ending) = (device.clone(), ending.clone());
         std::thread::spawn(move || {
             let mut bytes = [0u8; 8];
             if let Ok((4, 0)) = sys::channel_read(stop, &mut bytes, &mut [], dross_rt::FOREVER) {
                 let mut engine = device.engine.lock().unwrap();
-                engine.flip_start(device.vram_gpu + device.scanout_offsets[0]);
+                // A next run starts from the primary surface; at the session's end the end screen stays.
+                let surface = if ending.load(Ordering::Acquire) { 1 } else { 0 };
+                engine.flip_start(device.vram_gpu + device.scanout_offsets[surface]);
                 let stopped = engine.stop();
                 eprintln!("[cedar] stop requested; stopped: {stopped:?}");
                 std::process::exit(if stopped.is_ok() { 0 } else { 1 });

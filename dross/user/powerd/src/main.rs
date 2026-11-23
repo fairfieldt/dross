@@ -168,9 +168,22 @@ fn main(boot: Handle) -> i32 {
     let mut session = b.handle("session");
     // The watchdog, told when the session ends, so a session end that hangs still resets the machine.
     let watchdog = b.handle("watchdog");
-    let ending = move || {
+    // The display owners (`session-end`, `session-end/NAME`), told how the session ends as it starts to, so the screen
+    // says so through the drain (bootinfo::splash::Ending: `restart` or `off`).
+    let session_ends: alloc::vec::Vec<Handle> = b.handles.iter()
+        .filter(|(name, _)| name == "session-end" || name.starts_with("session-end/"))
+        .map(|(_, h)| *h)
+        .collect();
+    let ending = |action: powerd::system::Action| {
         if let Some(channel) = watchdog {
             let _ = sys::channel_write(channel, b"ending", &[]);
+        }
+        let message: &[u8] = match action {
+            powerd::system::Action::Restart => b"restart",
+            powerd::system::Action::PowerOff => b"off",
+        };
+        for &channel in &session_ends {
+            let _ = sys::channel_write(channel, message, &[]);
         }
     };
     // unixd's `here`: traffic from another machine (at most once a minute). The watchdog lets a test session nobody
@@ -351,7 +364,7 @@ fn main(boot: Handle) -> i32 {
                         if let Some(system) = &mut system {
                             system.choose(powerd::system::Action::PowerOff);
                         }
-                        ending();
+                        ending(powerd::system::Action::PowerOff);
                         let _ = sys::channel_write(end, b"done", &[]);
                     }
                 }
@@ -377,7 +390,7 @@ fn main(boot: Handle) -> i32 {
                 if let Some(end) = session.take() {
                     println!("powerd: {action:?} requested");
                     system.choose(action);
-                    ending();
+                    ending(action);
                     let _ = sys::channel_write(end, b"done", &[]);
                 }
                 // The session is ending (now or already): the requester need not end the run itself.
