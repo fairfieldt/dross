@@ -86,8 +86,9 @@ Implemented:
   console receives output when supplied. Diagnostic output can use the native log.
 - TCP listeners and streams, hostname lookup through a delegated resolver, and
   UDP sockets through the native network service. UDP supports shared clones,
-  peeking, unicast TTL/hop limit, pending errors, nonblocking mode and read/write
-  timeouts. Datagram sends respect the service's link MTU and 16 KiB inline limit; there is no fragmentation in this backend. A received packet beyond
+  peeking, unicast TTL/hop limit, pending errors, nonblocking mode and timeouts.
+  IPv4 supports broadcast and outgoing multicast TTL and loopback controls.
+  Datagram sends respect the service's link MTU and 16 KiB inline limit. A received packet beyond
   the inline limit returns InvalidInput when the caller's buffer could otherwise
   hold more, rather than silently reporting a complete read.
 - Native process exit and panic-abort output.
@@ -106,11 +107,9 @@ serialized open description. The file service supports atomic append, recursive
 removal and hard links to regular files within its delegated directory. It can
 read and set access and modification timestamps. Independent opens support shared
 and exclusive locks. A picked file shares its provider endpoint and cannot
-acquire an independent lock. Applications can inspect a symbolic link's metadata
-and target without following it.
-Directory removal's type check and removal are separate operations in the current
-filesystem protocol; do not depend on POSIX behavior during concurrent type
-replacement.
+acquire an independent lock. Applications can create symbolic links and inspect
+their metadata and stored targets. fsd performs the type check and removal in
+one operation for both file and directory removal.
 
 This is not yet a complete compiler-hosting std port. Dynamic loading, procedural macro hosting and compiler/linker integration remain work. No successful native
 rustc/Cargo build is claimed. The console window fixture is not the Six acceptance
