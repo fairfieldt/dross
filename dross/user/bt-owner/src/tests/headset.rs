@@ -96,6 +96,8 @@ fn only_a_discovered_device_may_be_paired() {
     // pairing on and a page to that address.
     assert_eq!(phone.pair(headset_id(), 0), Ok(()));
     assert_eq!(phone.pairing().state, PairingState::InProgress);
+    // No permanent discoverability: the owner never turns page scan or inquiry scan on.
+    assert!(!heard(phone.link().port()).iter().any(|o| *o == op::WRITE_SCAN_ENABLE), "the owner stays undiscoverable");
     // The commands reach the controller as the owner is polled.
     for _ in 0..10 {
         let t = phone.link().port().now_us();

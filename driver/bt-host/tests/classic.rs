@@ -562,10 +562,12 @@ fn a_bonded_link_takes_no_part_in_pairing() {
     assert!(taken.commands.iter().all(|(op, _)| *op != hci::op::WRITE_SIMPLE_PAIRING_MODE));
     feed_event(&mut link, &connection_complete(0, PEER, 0x01), 1_010);
     take(&mut link);
-    // A capability request is not this link's business: it refuses and sends nothing else.
+    // A capability request is not this link's business: it refuses with that event's own negative
+    // reply (0x05, pairing not allowed) and sends nothing else.
     feed_event(&mut link, &event(hci::event_code::IO_CAPABILITY_REQUEST, &PEER.0), 1_020);
     let taken = take(&mut link);
-    assert_eq!(taken.commands[0].0, hci::op::USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY);
+    assert_eq!(taken.commands[0].0, hci::op::IO_CAPABILITY_REQUEST_NEGATIVE_REPLY);
+    assert_eq!(taken.commands[0].1[6], 0x05, "pairing not allowed");
     // And the stored key is what its link-key request is answered with.
     feed_event(&mut link, &event(hci::event_code::LINK_KEY_REQUEST, &PEER.0), 1_030);
     let taken = take(&mut link);
@@ -675,4 +677,30 @@ fn an_es_co_link_is_never_requested_without_an_audio_path() {
     let taken = take(&mut link);
     assert_eq!(taken.commands[0].0, sco::op::SETUP_SYNCHRONOUS_CONNECTION);
     assert_eq!(u16::from_le_bytes([taken.commands[0].1[0], taken.commands[0].1[1]]), HANDLE);
+}
+
+#[test]
+fn a_passkey_request_is_refused_and_the_pairing_fails_closed() {
+    // A peer that wants a passkey typed in is not supported here: the request is refused with its
+    // own negative reply, and the pairing ends rather than being approximated.
+    let mut link = pairing_underway(1_000);
+    feed_event(&mut link, &event(hci::event_code::USER_PASSKEY_REQUEST, &PEER.0), 1_040);
+    let taken = take(&mut link);
+    assert_eq!(taken.commands[0].0, hci::op::USER_PASSKEY_REQUEST_NEGATIVE_REPLY);
+    assert_eq!(&taken.commands[0].1[..6], &PEER.0);
+    assert_eq!(taken.events, [Event::Down(Failure::UnsupportedPairing)]);
+    assert_eq!(link.state(), State::Down);
+}
+
+#[test]
+fn a_capability_request_without_consent_gets_the_capability_refusal() {
+    // The user did not ask to pair with this device: the capability request is refused with
+    // §7.1.30's own reply (0x05, pairing not allowed), not the confirmation one.
+    let mut link = link();
+    connect(&mut link, 1_000);
+    take(&mut link);
+    feed_event(&mut link, &event(hci::event_code::IO_CAPABILITY_REQUEST, &OTHER.0), 1_050);
+    let taken = take(&mut link);
+    assert_eq!(taken.commands[0].0, hci::op::IO_CAPABILITY_REQUEST_NEGATIVE_REPLY);
+    assert_eq!(taken.commands[0].1[6], 0x05);
 }

@@ -44,6 +44,9 @@ pub mod op {
     pub const WRITE_SCAN_ENABLE: u16 = opcode(0x03, 0x001A);
     pub const WRITE_SIMPLE_PAIRING_MODE: u16 = opcode(0x03, 0x0056);
     pub const IO_CAPABILITY_REQUEST_REPLY: u16 = opcode(0x01, 0x002B);
+    pub const IO_CAPABILITY_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x0034);
+    pub const USER_PASSKEY_REQUEST_REPLY: u16 = opcode(0x01, 0x002E);
+    pub const USER_PASSKEY_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x01, 0x002F);
     pub const WRITE_INQUIRY_MODE: u16 = opcode(0x03, 0x0045);
     pub const SET_EVENT_MASK: u16 = opcode(0x03, 0x0001);
     pub const RESET: u16 = opcode(0x03, 0x0003);
@@ -77,6 +80,8 @@ pub mod event_code {
     pub const LINK_KEY_NOTIFICATION: u8 = 0x18;
     pub const IO_CAPABILITY_REQUEST: u8 = 0x31;
     pub const USER_CONFIRMATION_REQUEST: u8 = 0x33;
+    pub const USER_PASSKEY_REQUEST: u8 = 0x34;
+    pub const USER_PASSKEY_NOTIFICATION: u8 = 0x3B;
     pub const SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
     pub const ENCRYPTION_CHANGE: u8 = 0x08;
     pub const ENCRYPTION_KEY_REFRESH_COMPLETE: u8 = 0x30;
@@ -260,6 +265,12 @@ pub enum Command {
     /// §7.1.29: this side's I/O capability, out-of-band data and authentication requirement, in
     /// answer to a peer's I/O capability request.
     IoCapabilityRequestReply { peer: Address, capability: u8, oob_data: u8, authentication: u8 },
+    /// §7.1.30: no I/O capability for this peer: pairing does not go ahead.
+    IoCapabilityRequestNegativeReply { peer: Address, reason: u8 },
+    /// §7.1.23: the passkey a peer's request asked this side to enter.
+    UserPasskeyRequestReply { peer: Address, passkey: u32 },
+    /// §7.1.24: no passkey: a peer that needs one is not supported here.
+    UserPasskeyRequestNegativeReply { peer: Address },
 }
 
 /// I/O capabilities (Assigned Numbers, "I/O Capability"): a device with no display and no keyboard,
@@ -316,6 +327,9 @@ impl Command {
             Command::WriteScanEnable { .. } => op::WRITE_SCAN_ENABLE,
             Command::WriteSimplePairingMode(_) => op::WRITE_SIMPLE_PAIRING_MODE,
             Command::IoCapabilityRequestReply { .. } => op::IO_CAPABILITY_REQUEST_REPLY,
+            Command::IoCapabilityRequestNegativeReply { .. } => op::IO_CAPABILITY_REQUEST_NEGATIVE_REPLY,
+            Command::UserPasskeyRequestReply { .. } => op::USER_PASSKEY_REQUEST_REPLY,
+            Command::UserPasskeyRequestNegativeReply { .. } => op::USER_PASSKEY_REQUEST_NEGATIVE_REPLY,
         }
     }
 
@@ -372,6 +386,9 @@ impl Command {
             Command::IoCapabilityRequestReply { capability, oob_data, authentication, .. } => {
                 capability <= 0x03 && oob_data <= 0x01 && authentication <= 0x05
             }
+            // §7.1.30: 0x05, pairing not allowed.
+            Command::IoCapabilityRequestNegativeReply { reason, .. } => reason == 0x05,
+            Command::UserPasskeyRequestReply { passkey, .. } => passkey <= 999_999,
             _ => true,
         };
         if ok { Ok(()) } else { Err(Error::InvalidParameter) }
@@ -489,6 +506,15 @@ impl Command {
                 p.push(oob_data);
                 p.push(authentication);
             }
+            Command::IoCapabilityRequestNegativeReply { peer, reason } => {
+                p.extend_from_slice(&peer.0);
+                p.push(reason);
+            }
+            Command::UserPasskeyRequestReply { peer, passkey } => {
+                p.extend_from_slice(&peer.0);
+                p.extend_from_slice(&passkey.to_le_bytes());
+            }
+            Command::UserPasskeyRequestNegativeReply { peer } => p.extend_from_slice(&peer.0),
         }
         let mut out = Vec::with_capacity(3 + p.len());
         out.extend_from_slice(&self.opcode().to_le_bytes());
@@ -734,6 +760,10 @@ pub enum Event<'a> {
     IoCapabilityRequest {
         peer: Address,
     },
+    /// §7.7.49: the peer asks for a passkey this side would have to type.
+    UserPasskeyRequest {
+        peer: Address,
+    },
     /// §7.7.48: a numeric comparison to show the user.
     UserConfirmationRequest {
         peer: Address,
@@ -824,6 +854,10 @@ impl<'a> Event<'a> {
             event_code::IO_CAPABILITY_REQUEST => {
                 need(6)?;
                 Event::IoCapabilityRequest { peer: Address([p[0], p[1], p[2], p[3], p[4], p[5]]) }
+            }
+            event_code::USER_PASSKEY_REQUEST => {
+                need(6)?;
+                Event::UserPasskeyRequest { peer: Address([p[0], p[1], p[2], p[3], p[4], p[5]]) }
             }
             event_code::USER_CONFIRMATION_REQUEST => {
                 need(10)?;
