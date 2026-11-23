@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! IPCRTR on the *same* LPASS GLINK edge as APR; one set of FIFO indices,
-//! one VERSION negotiation. This phase only discovers the SLIMbus service.
-//! No QMI power message, register access or audio command is sent here.
+//! one VERSION negotiation. Discovery alone sends no power request. The separate
+//! NGD1 qualification issues only SELECT and ACTIVE/INACTIVE for this peer.
 use crate::{Error, Result};
 use alloc::{collections::VecDeque, vec::Vec};
 use wcn3990::{
@@ -19,6 +19,19 @@ pub(crate) struct Channel {
     node: Option<u32>,
     pub server: Option<Address>,
     pub packets: u32,
+    phase: Vote,
+    expires: u64,
+}
+const CLIENT: Address = Address { node: HOST, port: 0x1000 };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vote {
+    Idle,
+    Selecting,
+    Selected,
+    Enabling,
+    Active,
+    Disabling,
+    Released,
 }
 impl Channel {
     pub fn new() -> Result<Self> {
@@ -32,6 +45,8 @@ impl Channel {
             node: None,
             server: None,
             packets: 0,
+            phase: Vote::Idle,
+            expires: 0,
         })
     }
     fn push(&mut self, b: Vec<u8>) -> Result<()> {
@@ -79,9 +94,66 @@ impl Channel {
         }
         Ok(())
     }
+    pub fn vote(&self) -> Vote {
+        self.phase
+    }
+    /// Exact v6.12 qcom-ngd-ctrl.c select-inst (NGD1 id>>1=0, ADSP master),
+    /// then power active/inactive. No public arbitrary datagram or peer override.
+    pub fn advance(&mut self, now: u64) -> Result<()> {
+        use Vote::*;
+        let (phase, tid, id, value) = match self.phase {
+            Idle => (Selecting, 1, 0x20, 0u32),
+            Selected => (Enabling, 2, 0x21, 2),
+            Active => (Disabling, 3, 0x21, 1),
+            _ => return Err(Error::Busy),
+        };
+        let peer = self.server.ok_or(Error::Busy)?;
+        let mut b = wcn3990::qmi::Builder::new(wcn3990::qmi::Kind::Request, tid, id);
+        b.field(1, &value.to_le_bytes()).map_err(|_| Error::Invalid)?;
+        if id == 0x20 {
+            b.field(0x10, &2u32.to_le_bytes()).map_err(|_| Error::Invalid)?;
+        }
+        self.packet(
+            Packet { kind: 1, source: CLIENT, destination: peer, confirm_rx: false, body: &b.finish() }
+                .encode()
+                .map_err(|_| Error::Malformed)?,
+        )?;
+        self.phase = phase;
+        self.expires = now.checked_add(1_000_000).ok_or(Error::Timeout)?;
+        self.pump()
+    }
+    pub fn time(&self, now: u64) -> Result<()> {
+        if matches!(self.phase, Vote::Selecting | Vote::Enabling | Vote::Disabling) && now >= self.expires {
+            Err(Error::Timeout)
+        } else {
+            Ok(())
+        }
+    }
     fn route(&mut self, bytes: &[u8]) -> Result<()> {
         let p = Packet::parse(bytes).map_err(|_| Error::Malformed)?;
         self.packets = self.packets.checked_add(1).ok_or(Error::Busy)?;
+        if p.kind == 1 && p.destination == CLIENT {
+            if Some(p.source) != self.server {
+                return Err(Error::Malformed);
+            }
+            use Vote::*;
+            let (tid, id, next) = match self.phase {
+                Selecting => (1, 0x20, Selected),
+                Enabling => (2, 0x21, Active),
+                Disabling => (3, 0x21, Released),
+                _ => return Err(Error::Malformed),
+            };
+            let m = wcn3990::qmi::Message::parse(p.body).map_err(|_| Error::Malformed)?;
+            if m.kind != wcn3990::qmi::Kind::Response || m.transaction != tid || m.id != id || m.body.len() != 7 {
+                return Err(Error::Malformed);
+            }
+            m.status().map_err(|_| Error::Readback)?;
+            if p.confirm_rx {
+                self.packet(qrtr::resume(CLIENT, p.source).map_err(|_| Error::Malformed)?)?;
+            }
+            self.phase = next;
+            return Ok(());
+        }
         if p.source.port != CONTROL_PORT
             || p.destination.port != CONTROL_PORT
             || ![HOST, BROADCAST_NODE].contains(&p.destination.node)
@@ -230,5 +302,35 @@ mod tests {
         c.published();
         let ap = Header { command: 4, channel: 1, value: 0 };
         assert!(!c.accept(&ap.encode(), ap, Some(7)).unwrap());
+    }
+    #[test]
+    fn votes_require_own_peer_id_tid_and_result_at_each_phase() {
+        use Vote::*;
+        let peer = Address { node: 5, port: 11 };
+        let mut c = Channel::new().unwrap();
+        c.server = Some(peer);
+        for (phase, id, tid, next) in
+            [(Selecting, 0x20, 1, Selected), (Enabling, 0x21, 2, Active), (Disabling, 0x21, 3, Released)]
+        {
+            c.phase = phase;
+            c.expires = 100;
+            assert_eq!(c.time(100), Err(Error::Timeout));
+            assert_eq!(c.time(99), Ok(()));
+            for (source, t, i, status, ok) in [
+                (Address { node: 5, port: 12 }, tid, id, 0, false),
+                (peer, tid + 1, id, 0, false),
+                (peer, tid, id + 1, 0, false),
+                (peer, tid, id, 1, false),
+                (peer, tid, id, 0, true),
+            ] {
+                let mut b = wcn3990::qmi::Builder::new(wcn3990::qmi::Kind::Response, t, i);
+                b.field(2, &[status, 0, 0, 0]).unwrap();
+                let pkt = Packet { kind: 1, source, destination: CLIENT, confirm_rx: false, body: &b.finish() }
+                    .encode()
+                    .unwrap();
+                assert_eq!(c.route(&pkt).is_ok(), ok);
+                assert_eq!(c.phase, if ok { next } else { phase });
+            }
+        }
     }
 }

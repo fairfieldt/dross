@@ -75,4 +75,4 @@ pub mod btfm;
 pub mod bus;
 
 #[cfg(feature="lpass-ns")]
-mod lpass_ns;
+pub mod lpass_ns;

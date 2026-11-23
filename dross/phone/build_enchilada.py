@@ -35,9 +35,12 @@ def main():
                         'the kernel refuses more than 600000')
     p.add_argument('--enchilada-reset-snapshot', action='store_true', help='build only: bounded read-only GPIO64 diagnostic, requires the OnePlus 6 microphone plan permission before boot')
     p.add_argument('--enchilada-slim-census', type=Path, metavar='A6003_ADSP_INPUTS', help='fixed A6003 nameservice census only; pinned OEM ADSP files')
+    p.add_argument('--enchilada-slim-power', action='store_true', help='with the fixed SLIM census: select NGD1 and vote active, read version/config/status, vote inactive; no codec access')
     a = p.parse_args()
     features = []
     census = a.enchilada_slim_census.resolve() if a.enchilada_slim_census else None
+    if a.enchilada_slim_power and not census:
+        p.error('SLIM power requires the fixed A6003 census')
     if census and a.enchilada_reset_snapshot:
         p.error('select exactly one diagnostic')
     if a.enchilada_reset_snapshot or census:
@@ -47,7 +50,7 @@ def main():
                 '4cc75600cdf8c543c8d1eae0ced02f8a262164dba72834650cdd31ca9b941109')
         if tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (a.stock_dtb, a.mainline_dtb)) != pins:
             p.error('reset snapshot requires the pinned A6003 stock and mainline board descriptors')
-        features = ['--features', 'enchilada-slim-census' if census else 'enchilada-reset-snapshot']
+        features = ['--features', 'enchilada-slim-power' if a.enchilada_slim_power else 'enchilada-slim-census' if census else 'enchilada-reset-snapshot']
     if a.usb_session_ms is not None and (not a.probe_watchdog or not 0 < a.usb_session_ms <= 600_000):
         p.error('--usb-session-ms needs --probe-watchdog and 1..600000 ms')
     if a.normal_use and (a.probe_watchdog or a.usb_session_ms is not None):
@@ -97,6 +100,8 @@ def main():
     chosen = tree.find('/chosen')
     if (a.probe_watchdog or a.normal_use) and chosen is None:
         p.error('adapted board tree has no /chosen node')
+    if a.enchilada_slim_power:
+        chosen.set('dross,enchilada-slim-power', b'NGD1-QMI-v1\0')
     if census:
         chosen.set('dross,enchilada-slim-census', b'A6003-LPASS-NS1\0')
     if a.enchilada_reset_snapshot:

@@ -43,6 +43,8 @@ static RETAINED:Mutex<Option<Arc<RunningSession>>>=Mutex::new(None);
 pub(super) fn register(tree:&fdt::Fdt<'_>)->Result<(),Error>{
     #[cfg(feature="enchilada-slim-census")]
     if !tree.find_node("/chosen").is_some_and(|c|c.property("dross,enchilada-slim-census").is_some_and(|v|v.value==b"A6003-LPASS-NS1\0") && c.property("dross,native-probe-watchdog").is_some_and(|v|v.value.is_empty()) && c.property("dross,deadline-guard").is_none() && c.property("dross,usb-session-ms").is_none()){return Err(Error::AccessDenied)}
+    #[cfg(feature="enchilada-slim-power")]
+    if !tree.find_node("/chosen").is_some_and(|c|c.property("dross,enchilada-slim-power").is_some_and(|v|v.value==b"NGD1-QMI-v1\0")) || !tree.find_node("/soc/slim@171c0000").is_some_and(|n|n.compatible().is_some_and(|v|v.all().any(|s|s=="qcom,slim-ngd")) && n.property("cell-index").is_some_and(|p|p.value==1u32.to_be_bytes()) && n.property("reg").is_some_and(|p|p.value.starts_with(&[0x17,0x1c,0,0,0,2,0xc0,0]))){return Err(Error::AccessDenied)}
     let mapping=crate::paging::adsp::admit(tree)?;
     let irqs=qcom_adsp_irqs::admit(tree)?;
     let mut registry=PLATFORM.lock();
@@ -54,6 +56,8 @@ pub(super) fn register(tree:&fdt::Fdt<'_>)->Result<(),Error>{
 pub(crate) fn kernel_mmio_owned(base:u64,bytes:u64)->bool{
     if !ADMITTED.load(Ordering::Acquire)||bytes==0{return false}
     let end=base.checked_add(bytes).unwrap_or(u64::MAX);
+    #[cfg(feature="enchilada-slim-power")]
+    if base<0x171c2000 && 0x171c0000<end{return true}
     [(0x8c500000u64,0x1a00000u64),(0x86000000,0x200000),(0x17990000,4096),(0x1f43000,4096)].iter().any(|&(p,n)|base<p+n&&p<end)
 }
 pub(crate) fn input_handles(args:[u64;6])->Result<(u32,u32,u32),Error>{super::qcom_adsp_prepare::input_handles(args)}
@@ -297,7 +301,28 @@ impl RunningSession{
                 #[cfg(feature="enchilada-slim-census")]
                 if let Some(state)=probe.observed().state {
                     if let Some((node,port))=probe.nameservice().2 {
-                        crate::println!("qcom-slim-census: PASS service=0x301 version=1 instance=0 node={node} port={port} APR state={state:#x}; no QMI power");return Ok((state,window,probe))
+                        #[cfg(not(feature="enchilada-slim-power"))] {
+                            crate::println!("qcom-slim-census: PASS service=0x301 version=1 instance=0 node={node} port={port} APR state={state:#x}; no QMI power");return Ok((state,window,probe))
+                        }
+                        #[cfg(feature="enchilada-slim-power")] {
+                            use qcom_audio::lpass_ns::Vote;
+                            match probe.slim_vote(now/1000).map_err(audio_error)? {
+                                Vote::Idle|Vote::Selected=>probe.advance_slim_vote(now/1000).map_err(audio_error)?,
+                                Vote::Active=>{
+                                    // No bus traffic, config writes or codec/IFD accesses. Only on our
+                                    // exact controller, after its session's ACTIVE ack and fresh custody.
+                                    custody.verify()?;irqs.watchdog_quiet()?;
+                                    let base=crate::mem::map_mmio(0x171c0000,4096);
+                                    let bank=crate::mem::map_mmio(0x171c1000,4096);
+                                    let version=dross_abi::io::read32(base)>>16;
+                                    let cfg=dross_abi::io::read32(bank);let status=dross_abi::io::read32(bank+4);
+                                    crate::println!("qcom-slim-power: active node={node} port={port} version={version:#x} cfg={cfg:#x} status={status:#x}");
+                                    probe.advance_slim_vote(now/1000).map_err(audio_error)?;
+                                }
+                                Vote::Released=>{crate::println!("qcom-slim-power: PASS SELECT/ACTIVE/INACTIVE acknowledged, no bus messages");return Ok((state,window,probe))}
+                                _=>{}
+                            }
+                        }
                     }
                     if probe.poll(&mut window,now/1000).map_err(audio_error)?.is_some(){return Err(Error::AccessDenied)}
                     pace_for(now,APR_POLL_NS);continue

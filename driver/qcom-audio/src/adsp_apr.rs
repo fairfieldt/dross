@@ -126,6 +126,10 @@ impl Probe {
     }
     #[cfg(feature="lpass-ns")]
     pub fn nameservice(&self)->(Option<u16>,u32,Option<(u32,u32)>){self.ns.as_ref().map(|s|(s.remote(),s.packets,s.server.map(|a|(a.node,a.port)))).unwrap_or_default()}
+    #[cfg(feature="lpass-ns")]
+    pub fn slim_vote(&self,now:u64)->Result<crate::lpass_ns::Vote>{let ns=self.ns.as_ref().ok_or(Error::Invalid)?;ns.time(now)?;Ok(ns.vote())}
+    #[cfg(feature="lpass-ns")]
+    pub fn advance_slim_vote(&mut self,now:u64)->Result<()>{self.ns.as_mut().ok_or(Error::Invalid)?.advance(now)}
     pub fn edge(&self) -> &Edge {
         &self.edge
     }
@@ -346,7 +350,7 @@ impl Probe {
             let frame = { let r = self.edge.peek(io, 0, size); self.io(r)? };
             self.observe(&frame, header, now);
             #[cfg(feature="lpass-ns")]
-            let routed = if let Some(ns)=self.ns.as_mut(){ns.accept(&frame,header,self.link.endpoint().remote_id())?}else{false};
+            let routed = if let Some(ns)=self.ns.as_mut(){ns.time(now)?;ns.accept(&frame,header,self.link.endpoint().remote_id())?}else{false};
             #[cfg(not(feature="lpass-ns"))] let routed=false;
             if !routed {self.link.receive(&frame, EPOCH, now)?;}
             { let r = self.edge.consume(io, size); self.io(r)? };
