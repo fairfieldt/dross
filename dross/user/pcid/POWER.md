@@ -6,16 +6,18 @@ quiesced before Freeze; this interface does not stop device DMA engines.
 
 `PPM1` requests are 16 bytes: magic at 0, opcode at 4, flags at 5, two zero
 reserved bytes, and little-endian epoch at 8. Opcodes are 1 Freeze, 2 Restore,
-3 Thaw, 4 Query. Restore requires flags bit 0: the trusted coordinator attests
-that the kernel restored the original IOMMU domains/page tables, its own PCI
-aperture, CPU/interrupt fabric and clocks. No public PCI opcode performs these
-operations.
+3 Thaw, 4 Query, and 5 CancelRestore. Restore requires flags bit 0. The trusted
+coordinator attests that the kernel restored the original IOMMU domains and
+page tables, its own PCI aperture, CPU and interrupt fabric, and clocks.
+CancelRestore requires flags zero and attests that the attempt was cancelled
+or refused before platform entry, with those kernel owners still running.
+Both operations require the current Frozen epoch and leave BME off until Thaw.
 
 Replies are 32 bytes: magic at 0, state at 4, stage at 5, two reserved bytes,
 signed status at 8, epoch at 16, saved-function count at 24, failing BDF at 28,
 and two reserved bytes. States are 0 Running, 1 Frozen, 2 Restored, 3 Quarantined.
 An epoch must increase on each successful Freeze. Restore/Thaw must name that
-same epoch. Query never changes hardware or state.
+same epoch, as must CancelRestore. Query never changes hardware or state.
 
 Freeze preflights the complete snapshot before writing configuration space.
 It includes leased functions and every validated standard type 1/class 0604
@@ -70,7 +72,8 @@ decoding is restored with BME still off. PCIe control words, LTR and paired
 L1-substate timing use documented register widths and ordering. L1.2 is
 disabled child-before-parent; timing precedes parent-before-child enables;
 ASPM is restored afterward. Original MSI addresses/data/masks and MSI-X table
-entries are restored only under the kernel-ready attestation. No interrupt
+entries are restored only after the coordinator supplies the corresponding
+kernel-ready or clean pre-entry attestation. No interrupt
 allocation or DMA domain is recreated. Thaw separately verifies retained
 resource identities and restores original command/BME bits before reopening
 the public gate. Drivers still hold their own submission gates until their

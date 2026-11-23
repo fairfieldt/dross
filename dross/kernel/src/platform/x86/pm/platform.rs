@@ -704,7 +704,11 @@ pub(super) fn fail_stop(stage: &str, error: Error) -> ! {
     ));
     cpu::halt_forever()
 }
-pub fn system_suspend(request: Request) -> Result<u64, Error> {
+pub fn system_suspend_wire(payload: &[u8]) -> Result<u64, Error> {
+    system_suspend(Request::decode(payload)?)
+}
+
+pub(super) fn system_suspend(request: Request) -> Result<u64, Error> {
     system_suspend_with(request, enter)
 }
 #[cfg(feature = "pm-platform-test")]

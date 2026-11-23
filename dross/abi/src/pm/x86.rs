@@ -24,7 +24,7 @@ pub struct Request {
     pub reserved: [u64; 3],
 }
 impl Request {
-    pub const BYTES: usize = 64;
+    pub const BYTES: usize = super::REQUEST_BYTES;
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != Self::BYTES {
             return Err(Error::InvalidArgs);

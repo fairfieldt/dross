@@ -2323,11 +2323,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::SYSTEM_SUSPEND => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::System, 0, 1)?;
-            if a[2] != dross_abi::pm::Request::BYTES as u64 || a[3..].iter().any(|&v| v != 0) {
+            if a[2] != dross_abi::pm::REQUEST_BYTES as u64 || a[3..].iter().any(|&v| v != 0) {
                 return Err(Error::InvalidArgs);
             }
-            let request = dross_abi::pm::Request::decode(&copy_in(&p, a[1], a[2])?)?;
-            crate::pm::system_suspend(request)
+            crate::pm::system_suspend_wire(&copy_in(&p, a[1], a[2])?)
         }
         sys::SYSTEM_EXIT => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;

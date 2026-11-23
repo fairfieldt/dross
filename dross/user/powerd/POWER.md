@@ -63,7 +63,8 @@ python3 dross/stability/run_manifest.py prepare --target deck --source "$SHA" \
 python3 dross/stability/run_prepared.py --manifest "$RUN/deck.json" --out "$RUN/deck"
 ```
 
-Before the run, record the SteamOS BIOS version and clear the CMOS trace
+Before the run, record the SteamOS BIOS version with `sudo dmidecode -s
+bios-version` and clear the CMOS trace
 with `sudo python3 dross/deck/pm-marks.py --clear` on the Deck. Archive the
 native source report and log, the panel recording, and `sudo python3
 dross/deck/pm-marks.py` after SteamOS returns. Require one firmware
@@ -75,11 +76,18 @@ returns with a fresh authenticated SSH read. Keep the prepared image
 free of writable guest data mounts. A no-sleep receipt or watchdog reboot
 fails the S3 check.
 
-For the Mac Pro 6,1, boot the Indite check artifact via an `indite-boot`
-manifest, using `--seconds 180` and the same prepare/run commands with
-`--target indite --profile indite-boot --artifact "$MAC_ARTIFACT"`. Require
-`chipset: power on after power loss` and `all checks passed` in the manifest
-and keep the full `GEN_PMCON_3` before/after line. On stock Linux, verify
+For the Mac Pro 6,1, use the Indite finite boot manifest and keep the full
+`GEN_PMCON_3` before/after line.
+
+```sh
+printf '%s\n' '{"required":["chipset: power on after power loss","all checks passed"]}' > "$RUN/mac-options.json"
+python3 dross/stability/run_manifest.py prepare --target indite --source "$SHA" \
+  --profile indite-boot --seconds 180 --artifact "$MAC_ARTIFACT" \
+  --options "$RUN/mac-options.json" --out "$RUN/mac.json"
+python3 dross/stability/run_prepared.py --manifest "$RUN/mac.json" --out "$RUN/mac"
+```
+
+On stock Linux, verify
 `lspci -nn -s 00:1f.0` reports `8086:1d41` and record
 `sudo setpci -s 00:1f.0 a4.b` before the check boot. The native after byte
 must equal the native before byte with bit 0 cleared. During a separate
