@@ -51,24 +51,29 @@ class Model(BaseHTTPRequestHandler):
             outward = {t["function"]["name"] for t in body["tools"] if t["function"]["name"].startswith("webb3__")}
             if "stand by for handoff" in prompt:
                 delta, reason = {"content": "recipient standing by"}, "stop"
-            elif any(marker in prompt for marker in ("send the fixture handoff", "fixture ping ", "check mismatched receipt")):
+            elif "send the fixture handoff" in prompt or "fixture ping " in prompt:
                 if outward != {"webb3__send_message", "webb3__acknowledge_task_delivery"}:
                     raise ValueError(f"incorrect guest MCP catalog: {sorted(outward)}")
-                if replies:
-                    if "check mismatched receipt" in prompt:
-                        if "does not belong to your task" not in json.dumps(replies[-1]["content"]).lower():
-                            raise ValueError("sender could acknowledge another session's delivery")
-                        delta, reason = {"content": "mismatched receipt refused"}, "stop"
-                    else:
-                        delta, reason = {"content": "handoff tool returned"}, "stop"
+                sender = "send the fixture handoff" in prompt
+                if sender and len(replies) == 2:
+                    if "does not belong to your task" not in json.dumps(replies[-1]["content"]).lower():
+                        raise ValueError("sender could acknowledge another session's delivery")
+                    delta, reason = {"content": "mismatched receipt refused"}, "stop"
+                elif not sender and replies:
+                    delta, reason = {"content": "handoff tool returned"}, "stop"
                 else:
-                    if "send the fixture handoff" in prompt:
+                    if sender and not replies:
                         name = "webb3__send_message"
                         args = {"task": re.search(r"stint:[a-f0-9-]{36}", prompt)[0],
                                 "message": "Fixture ping " + self.server.seed}
                     else:
                         name = "webb3__acknowledge_task_delivery"
-                        args = {"deliveryId": re.search(r"delivery id: ([a-f0-9-]{36})", prompt)[1]}
+                        if not sender:
+                            self.server.delivery_id = re.search(r"delivery id: ([a-f0-9-]{36})", prompt)[1]
+                            self.server.delivered.set()
+                        if not self.server.delivered.wait(15):
+                            raise ValueError("recipient did not receive the delivery note")
+                        args = {"deliveryId": self.server.delivery_id}
                     delta = {"tool_calls": [{"index": 0, "id": "call_" + name, "type": "function",
                               "function": {"name": name, "arguments": json.dumps(args)}}]}
                     reason = "tool_calls"
@@ -266,10 +271,6 @@ def exercise(args, root, model, port):
             rows = receipts()
             if len(rows) != 1 or rows[0][0] != recipient:
                 raise RuntimeError("duplicate or misattributed delivery receipt")
-            delivery = rows[0][1]
-            api(path + "/commands", {"kind": "send", "payload": {"delivery": "auto", "content": [
-                {"type": "text", "text": "Check mismatched receipt. Delivery ID: " + delivery}]},
-                "clientMessageId": ident()})
             wait("webb3 refused acknowledgment by the sender", lambda: any(
                 i["kind"] == "agentMessage" and "mismatched receipt refused" in json.dumps(i)
                 for i in api(path + "/items?limit=500")["items"]))
@@ -288,6 +289,7 @@ def main():
     target.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="machine-check-", dir=target) as tmp:
         with ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
+            model.delivered = threading.Event()
             model.seed, model.events, model.error = ident(), [], None
             model.credential = ident()
             thread = threading.Thread(target=model.serve_forever, daemon=True)
