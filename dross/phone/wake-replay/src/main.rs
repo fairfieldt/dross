@@ -11,9 +11,33 @@ use std::{
 };
 
 unsafe extern "C" {
-    fn detect_oscar(samples: *const i16, len: usize, browser: i32) -> i32;
+    fn oscar_begin(browser: i32) -> *mut std::ffi::c_void;
+    fn oscar_period(d: *mut std::ffi::c_void, s: *const i16, n: usize) -> i32;
+    fn oscar_end(d: *mut std::ffi::c_void) -> i32;
+    fn oscar_destroy(d: *mut std::ffi::c_void);
+
 }
 
+struct Decoder(std::ptr::NonNull<std::ffi::c_void>);
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe { oscar_destroy(self.0.as_ptr()) }
+    }
+}
+struct Period {
+    bytes: [u8; 1920],
+    pcm: [i16; 320],
+}
+impl Drop for Period {
+    fn drop(&mut self) {
+        for s in &mut self.bytes {
+            unsafe { std::ptr::write_volatile(s, 0) }
+        }
+        for s in &mut self.pcm {
+            unsafe { std::ptr::write_volatile(s, 0) }
+        }
+    }
+}
 // File-only stand-in for the phone platform. The decoder runs synchronously and
 // has no mic to power or independent producer to stop. These booleans are NOT
 // a display driver, hardware readback, or a watchdog for a real recognizer.
@@ -56,35 +80,74 @@ impl Platform for FilePort {
 }
 fn recognize(
     label: &str,
-    input: impl Read,
+    mut input: impl Read,
     browser: bool,
     route: Route,
     p: &mut Owner<FilePort>,
     clock: Instant,
 ) -> Result<bool, String> {
     let now = || clock.elapsed().as_nanos() as u64;
-    let mut b = vec![];
     let ratio = if route == Route::BuiltIn48k { 3 } else { 1 };
-    input
-        .take((256000 * ratio + 1) as u64)
-        .read_to_end(&mut b)
-        .map_err(|e| e.to_string())?;
-    if !(3200 * ratio..=256000 * ratio).contains(&b.len()) || b.len() % 2 != 0 {
-        return Err(format!("invalid {}kHz s16le fixture length", ratio * 16));
-    }
     let mut converter = Converter::new(route);
-    let mut samples = Vec::with_capacity(b.len() / (2 * ratio));
-    for block in b.chunks(640 * ratio) {
-        converter
-            .feed(route, block, |s| samples.push(s))
-            .map_err(|e| format!("{e:?}"))?;
-    }
+    let decoder = Decoder(
+        std::ptr::NonNull::new(unsafe { oscar_begin(i32::from(browser)) }).ok_or("decoder init")?,
+    );
     let start = now();
     let generation = p
         .arm(Role::Control, start + 2_000_000_000)
         .map_err(|e| format!("{e:?}"))?;
-    // SAFETY: the decoder borrows this contiguous slice for this call only.
-    let decision = unsafe { detect_oscar(samples.as_ptr(), samples.len(), i32::from(browser)) };
+    let mut total = 0usize;
+    let decoded = (|| -> Result<i32, String> {
+        loop {
+            let mut period = Period {
+                bytes: [0; 1920],
+                pcm: [0; 320],
+            };
+            let limit = 640 * ratio;
+            let mut n = 0;
+            while n < limit {
+                match input.read(&mut period.bytes[n..limit]) {
+                    Ok(0) => break,
+                    Ok(m) => n += m,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            if n == 0 {
+                break;
+            }
+            if n % 2 != 0 || total * 2 + n > 256000 * ratio {
+                return Err("invalid PCM length".into());
+            }
+            total += n / 2;
+            let mut used = 0;
+            converter
+                .feed(route, &period.bytes[..n], |s| {
+                    period.pcm[used] = s;
+                    used += 1
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            if used > 0
+                && unsafe { oscar_period(decoder.0.as_ptr(), period.pcm.as_ptr(), used) } != 0
+            {
+                return Err("decoder period".into());
+            }
+            if n < limit {
+                break;
+            }
+        }
+        if total < 1600 * ratio {
+            return Err("short utterance".into());
+        }
+        Ok(unsafe { oscar_end(decoder.0.as_ptr()) })
+    })();
+    let decision = match decoded {
+        Ok(n) => n,
+        Err(e) => {
+            p.shutdown().map_err(|e| format!("{e:?}"))?;
+            return Err(e);
+        }
+    };
     let receipt = now();
     if decision == 1 {
         assert!(p.keyword(generation).map_err(|e| format!("{e:?}"))?);
@@ -102,7 +165,7 @@ fn recognize(
     }
     println!(
         "{label}: samples={} event={} generation={generation} elapsed_ms={}",
-        samples.len(),
+        total / ratio,
         u8::from(event.is_some()),
         (receipt - start) / 1_000_000
     );

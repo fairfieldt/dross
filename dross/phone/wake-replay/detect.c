@@ -2,15 +2,16 @@
  * from the replay harness; it has no microphone, capture, or device API. */
 #include <pocketsphinx.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
-/* One finite utterance per call. Only return a yes/no decision, not the text,
- * acoustic scores or samples. Never generate a detection on a decoder error. */
-int detect_oscar(const int16_t *samples, size_t len, int browser) {
-    if (!samples || len < 1600 || len > 16000 * 8) return -1;
+/* One decoder per bounded listening window. It never takes ownership of input
+ * and never exposes text, audio or an application name to a command launcher. */
+struct detector { ps_decoder_t *ps; int browser; size_t count; int ended; };
+void *oscar_begin(int browser) {
     ps_config_t *cfg = ps_config_init(NULL);
     ps_decoder_t *ps = NULL;
-    int result = -1;
+    struct detector *d = NULL;
     if (!cfg || !ps_config_set_str(cfg, "hmm", "en-us") ||
         !ps_config_set_str(cfg, "dict", "oscar.dict") ||
         !(browser ? ps_config_set_str(cfg, "kws", "browser.kws") :
@@ -21,12 +22,24 @@ int detect_oscar(const int16_t *samples, size_t len, int browser) {
         !ps_config_set_str(cfg, "loglevel", "ERROR")) goto done;
     ps = ps_init(cfg);
     if (!ps || ps_start_utt(ps) < 0) goto done;
-    for (size_t i = 0; i < len; i += 320) {
-        size_t n = len - i < 320 ? len - i : 320;
-        if (ps_process_raw(ps, samples + i, n, 0, 0) < 0) goto done;
-    }
-    if (ps_end_utt(ps) < 0) goto done;
-    result = 0;
+    d = calloc(1,sizeof(*d));
+    if (d) { d->ps = ps; d->browser = browser; ps=NULL; }
+done:
+    if (ps) ps_free(ps);
+    if (cfg) ps_config_free(cfg);
+    return d;
+}
+int oscar_period(struct detector *d, const int16_t *s, size_t n) {
+    if (!d || d->ended || !s || !n || n>320 || d->count+n>16000*8) { if(d)d->ended=1; return -1; }
+    if (ps_process_raw(d->ps,s,n,0,0)<0) { d->ended=1; return -1; }
+    d->count+=n; return 0;
+}
+int oscar_end(struct detector *d) {
+    if (!d || d->ended || d->count<1600) return -1;
+    d->ended=1;
+    if (ps_end_utt(d->ps)<0) return -1;
+    int result=0, browser=d->browser;
+    ps_decoder_t *ps=d->ps;
     /* Require one complete acoustic segment. Joining independently detected
      * keywords across a time gap also joins them across “don't” or “do not”.
      * The pause variant permits SIL, not arbitrary intervening phones. */
@@ -41,8 +54,6 @@ int detect_oscar(const int16_t *samples, size_t len, int browser) {
                        strcmp(word, "hey oscar pause open browser") == 0) :
                       strcmp(word, "hey oscar") == 0) result = 1;
     }
-done:
-    if (ps) ps_free(ps);
-    if (cfg) ps_config_free(cfg);
     return result;
 }
+void oscar_destroy(struct detector *d) { if(d) {ps_free(d->ps);free(d);} }
