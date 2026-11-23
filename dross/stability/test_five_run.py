@@ -7,6 +7,20 @@ import five_run
 
 GOOD = {'warm_reset': True, 'board_identity_verified': True, 'stock_uboot_prompt': True}
 
+class BoardUartTest(unittest.TestCase):
+    def test_channel_b_after_hub_move(self):
+        def bridge(location):
+            interfaces = [{'bInterfaceNumber': n, 'IORegistryEntryChildren': [
+                {'IOCalloutDevice': f'/dev/cu.usbserial-{location}{n}'}]} for n in (0, 1)]
+            return {'USB Product Name': 'Dual RS232-HS', 'idVendor': 0x0403, 'idProduct': 0x6010,
+                    'locationID': location, 'IORegistryEntryChildren': interfaces}
+        self.assertEqual(five_run.board_uart([{'IORegistryEntryChildren': [bridge(8320)]}]),
+                         '/dev/cu.usbserial-83201')
+        for devices in ([], [bridge(8320), bridge(21120)]):
+            with self.assertRaises(RuntimeError):
+                five_run.board_uart(devices)
+
+
 class Fake:
     def __init__(self, fail=None, uart='rv-desktop: build '+'a'*40+'\n'): self.calls = []; self.fail = fail; self.uart = uart
     def baseline(self):

@@ -12,6 +12,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import plistlib
 import shlex
 import subprocess
 from pathlib import Path
@@ -74,8 +75,33 @@ class BoundedImageServer(netboot.ImageServer):
         self.log.write(output); self.log.flush()
 
 
+def board_uart(registry):
+    """Match OpenOCD's unique Dual RS232-HS device and take only its channel B."""
+    def children(nodes):
+        for node in nodes:
+            yield node
+            yield from children(node.get('IORegistryEntryChildren', ()))
+
+    devices = {node['locationID']: node for node in children(registry)
+               if node.get('idVendor') == 0x0403 and node.get('idProduct') == 0x6010
+               and node.get('USB Product Name') == 'Dual RS232-HS'
+               and 'bInterfaceNumber' not in node and 'locationID' in node}
+    if len(devices) != 1:
+        raise RuntimeError('expected exactly one Five FT2232H debug bridge')
+    ports = {serial['IOCalloutDevice'] for iface in children(devices.values())
+             if iface.get('bInterfaceNumber') == 1 for serial in children([iface])
+             if serial.get('IOCalloutDevice', '').startswith('/dev/cu.usbserial-')}
+    if len(ports) != 1:
+        raise RuntimeError('expected exactly one Five channel B UART')
+    return ports.pop()
+
+
 class Backend:
-    def __init__(self, out, manifest): self.out = out; self.manifest = manifest
+    def __init__(self, out, manifest):
+        self.out = out
+        self.manifest = manifest
+        registry = subprocess.check_output(['ioreg', '-a', '-r', '-l', '-c', 'IOUSBHostDevice', '-w0'], timeout=10)
+        self.port = board_uart(plistlib.loads(registry))
     def run(self, session=None):
         runner = load_runner()
         runner.netboot.Console = RestoringConsole
@@ -87,7 +113,7 @@ class Backend:
             # A standalone acceptance image carries its programs: no bundle.
             bundle = self.out/'artifacts/desktop.bundle'
             sys.argv = [str(RV64/'run-unmatched.py'), str(self.out/'artifacts/kernel.Image'),
-                        *(['--initrd', str(bundle)] if bundle.exists() else []), '--port', '/dev/cu.usbserial-211201',
+                        *(['--initrd', str(bundle)] if bundle.exists() else []), '--port', self.port,
                         '--log', str(self.out/'uart.log'), '--expect', options.get('expect', build_marker(self.manifest)),
                         '--timeout', str(self.manifest['duration_seconds'])]
             for line in options.get('type', []): sys.argv += ['--type', line]
@@ -120,7 +146,7 @@ class Backend:
     def warm_reset(self, name):
         runner = load_runner()
         with (self.out/(name+'-uart.log')).open('xb') as uart, (self.out/(name+'-jtag.log')).open('xb') as debug:
-            console = RestoringConsole('/dev/cu.usbserial-211201', uart)
+            console = RestoringConsole(self.port, uart)
             try:
                 runner.run_jtag(RV64/'unmatched.cfg', debug, 'init; reset run; shutdown', timeout=20)
                 console.start_of_boot(30); console.until(b'Hit any key to stop autoboot', 30)

@@ -114,7 +114,10 @@ tool environment `hostname` is `pinkerton.local`; the Tailscale CLI reports
 `/dev/cu.usbserial-201201` (channel B, 115200 8N1); OpenOCD uses channel A
 through `rv64/unmatched.cfg`. Coordinate exclusive ownership before opening
 either interface. Rediscover channel B after a host reboot; the example path is
-not stable. Do not run a second serial terminal alongside the runner.
+not stable. The guarded runner identifies the unique FT2232H (0403:6010) and opens its channel B.
+On 2026-11-23 the Realtek hub was moved from the CalDigit dock directly to Pinkerton. The debug UART
+then enumerated as `/dev/cu.usbserial-83201`. The HDMI capture appeared as `USB3 Video` (345f:2131).
+Match device identities when reconnecting the hub. Do not run a second serial terminal alongside the runner.
 
 The board must already have power. JTAG warm reset is tested. The current
 shortcuts are `computer3poweron` and `computer3poweroff`, but this A00 board
