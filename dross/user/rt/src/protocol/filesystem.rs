@@ -337,11 +337,16 @@ impl Directory {
     }
 
     pub fn read_link(&mut self, path: &str, deadline: Deadline) -> Result<Vec<u8>, FileError> {
-        self.call(super::schema::FILES_READ_LINK, &[path.as_bytes()], deadline).map(|(target, _)| target)
+        self.call(super::schema::FILES_READ_LINK, &[path.as_bytes()], deadline)
+            .map(|(target, _)| target)
     }
 
     pub fn link_info(&mut self, path: &str, deadline: Deadline) -> Result<Info, FileError> {
-        Info::decode(&self.call(super::schema::FILES_LINK_INFO, &[path.as_bytes()], deadline)?.0)
+        Info::decode(
+            &self
+                .call(super::schema::FILES_LINK_INFO, &[path.as_bytes()], deadline)?
+                .0,
+        )
     }
 
     pub fn create_directory(&mut self, path: &str, deadline: Deadline) -> Result<(), FileError> {
@@ -360,7 +365,8 @@ impl Directory {
     }
 
     pub fn remove_tree(&mut self, path: &str, deadline: Deadline) -> Result<(), FileError> {
-        self.call(directory_ops::REMOVE_TREE, &[path.as_bytes()], deadline).map(|_| ())
+        self.call(directory_ops::REMOVE_TREE, &[path.as_bytes()], deadline)
+            .map(|_| ())
     }
 
     /// Moves within this directory, replacing what `to` names.
@@ -372,7 +378,13 @@ impl Directory {
         self.two_paths(super::schema::FILES_HARD_LINK, from, to, deadline)
     }
 
-    fn two_paths(&mut self, ordinal: u32, from: &str, to: &str, deadline: Deadline) -> Result<(), FileError> {
+    fn two_paths(
+        &mut self,
+        ordinal: u32,
+        from: &str,
+        to: &str,
+        deadline: Deadline,
+    ) -> Result<(), FileError> {
         let length = (from.len() as u32).to_le_bytes();
         self.call(
             ordinal,
@@ -600,10 +612,14 @@ impl File {
     pub fn append(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(usize, u64), FileError> {
         let piece = &bytes[..bytes.len().min(MAX_TRANSFER)];
         let reply = self.call(file_ops::APPEND, &[piece], deadline)?;
-        if reply.len() != 16 { return Err(FileError::Failed); }
+        if reply.len() != 16 {
+            return Err(FileError::Failed);
+        }
         let end = u64::from_le_bytes(reply[..8].try_into().unwrap());
         let n = u64::from_le_bytes(reply[8..].try_into().unwrap());
-        if n > piece.len() as u64 || end < n { return Err(FileError::Failed); }
+        if n > piece.len() as u64 || end < n {
+            return Err(FileError::Failed);
+        }
         Ok((n as usize, end))
     }
 
@@ -638,8 +654,23 @@ impl File {
         self.call(file_ops::SYNC, &[], deadline).map(|_| ())
     }
 
-    pub fn set_times(&mut self, flags: u32, accessed: u64, modified: u64, deadline: Deadline) -> Result<(), FileError> {
-        self.call(super::schema::FILE_SET_TIMES, &[&flags.to_le_bytes(), &accessed.to_le_bytes(), &modified.to_le_bytes()], deadline).map(|_| ())
+    pub fn set_times(
+        &mut self,
+        flags: u32,
+        accessed: u64,
+        modified: u64,
+        deadline: Deadline,
+    ) -> Result<(), FileError> {
+        self.call(
+            super::schema::FILE_SET_TIMES,
+            &[
+                &flags.to_le_bytes(),
+                &accessed.to_le_bytes(),
+                &modified.to_le_bytes(),
+            ],
+            deadline,
+        )
+        .map(|_| ())
     }
 
     /// Sets the read, write and execute bits for owner, group and others, as `Info::mode`'s low bits. For a new file that takes

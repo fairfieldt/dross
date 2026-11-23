@@ -116,8 +116,12 @@ pub struct FileTimes {
     modified: Option<SystemTime>,
 }
 impl FileTimes {
-    pub fn set_accessed(&mut self, value: SystemTime) { self.accessed = Some(value); }
-    pub fn set_modified(&mut self, value: SystemTime) { self.modified = Some(value); }
+    pub fn set_accessed(&mut self, value: SystemTime) {
+        self.accessed = Some(value);
+    }
+    pub fn set_modified(&mut self, value: SystemTime) {
+        self.modified = Some(value);
+    }
 }
 impl FileAttr {
     pub fn size(&self) -> u64 {
@@ -135,7 +139,9 @@ impl FileAttr {
             .ok_or(io::ErrorKind::InvalidData.into())
     }
     pub fn accessed(&self) -> io::Result<SystemTime> {
-        UNIX_EPOCH.checked_add_duration(&crate::time::Duration::from_nanos(self.0[4])).ok_or(io::ErrorKind::InvalidData.into())
+        UNIX_EPOCH
+            .checked_add_duration(&crate::time::Duration::from_nanos(self.0[4]))
+            .ok_or(io::ErrorKind::InvalidData.into())
     }
     pub fn created(&self) -> io::Result<SystemTime> {
         unsupported()
@@ -309,11 +315,17 @@ impl File {
         let mut flags = 0;
         for (index, time) in [times.accessed, times.modified].into_iter().enumerate() {
             if let Some(time) = time {
-                args[index] = time.sub_time(&UNIX_EPOCH).ok().and_then(|d| d.as_nanos().try_into().ok()).ok_or(io::ErrorKind::InvalidInput)?;
+                args[index] = time
+                    .sub_time(&UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| d.as_nanos().try_into().ok())
+                    .ok_or(io::ErrorKind::InvalidInput)?;
                 flags |= 1 << index;
             }
         }
-        if flags == 0 { return Ok(()); }
+        if flags == 0 {
+            return Ok(());
+        }
         result(unsafe { dross_host_file_op(self.0.0, 5, flags, args.as_mut_ptr()) })
     }
     fn acquire(&self, mode: u64) -> io::Result<()> {
@@ -472,7 +484,9 @@ pub fn readlink(path: &Path) -> io::Result<PathBuf> {
         dross_host_readlink(path.as_ptr(), path.len(), bytes.as_mut_ptr(), bytes.len())
     })?;
     bytes.truncate(size);
-    Ok(PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(bytes) }))
+    Ok(PathBuf::from(unsafe {
+        OsString::from_encoded_bytes_unchecked(bytes)
+    }))
 }
 pub fn symlink(_: &Path, _: &Path) -> io::Result<()> {
     unsupported()

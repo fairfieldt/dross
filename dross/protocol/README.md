@@ -141,6 +141,21 @@ carries a relative path and returns no success payload; root deletion, traversal
 through a link, expired deadlines and resource limits fail explicitly. Limits
 and actual lifecycle semantics are documented in [fsd](../user/fsd/README.md).
 
+FILES ordinal 10, `HARD_LINK`, uses the RENAME path-pair encoding and returns
+an empty payload. Both names must resolve within the writable directory. The
+source must be a regular file and the destination must be absent. Ordinals
+11 and 12, `READ_LINK` and `LINK_INFO`, take a relative path. The final
+component may be a symlink. READ_LINK returns its stored target bytes, up to
+4096 bytes. LINK_INFO returns the ordinary INFO layout for the link itself.
+Intermediate symlinks are rejected on all three operations.
+
+FILE ordinal 11, `APPEND`, takes up to 60 KiB of file data. The service selects
+EOF and writes in one operation, returning the resulting offset followed by the
+number of bytes written (two little-endian u64s). Ordinal 12, `SET_TIMES`,
+takes a little-endian u32 field mask (access time bit 0, modification time bit
+1) and both u64 timestamps in nanoseconds since the Unix epoch. Unselected
+fields retain their values. Both operations require a writable file endpoint.
+
 ## Native networking
 
 NETWORK, TCP_STREAM, TCP_LISTENER and NETWORK_OBSERVER use major version 1.

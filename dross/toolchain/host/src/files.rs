@@ -187,7 +187,11 @@ unsafe fn file<'a>(id: usize) -> &'a Mutex<Description> {
     unsafe { &*(id as *const Mutex<Description>) }
 }
 unsafe fn info(out: *mut u64, value: fs::Info, with_accessed: bool) {
-    if with_accessed { unsafe { *out.add(4) = value.accessed; } }
+    if with_accessed {
+        unsafe {
+            *out.add(4) = value.accessed;
+        }
+    }
     unsafe { slice::from_raw_parts_mut(out, 4) }.copy_from_slice(&[
         value.inode,
         value.size,
@@ -292,11 +296,19 @@ unsafe extern "C" fn dross_host_file_write(id: usize, bytes: *const u8, len: usi
     let offset = file.offset;
     if file.append {
         return match file.file.with(|f| f.append(bytes, deadline())) {
-            Ok((n, end)) => { file.offset = end; n as isize }
+            Ok((n, end)) => {
+                file.offset = end;
+                n as isize
+            }
             Err(e) => -error(e) as isize,
         };
     }
-    if offset.checked_add(len.min(fs::MAX_TRANSFER) as u64).is_none() { return -8; }
+    if offset
+        .checked_add(len.min(fs::MAX_TRANSFER) as u64)
+        .is_none()
+    {
+        return -8;
+    }
     match file.file.write(offset, bytes, deadline()) {
         Ok(n) if n <= len => {
             file.offset += n as u64;
@@ -337,25 +349,36 @@ unsafe extern "C" fn dross_host_file_op(id: usize, op: u32, arg: u64, out: *mut 
             .info(deadline())
             .map(|value| unsafe { info(out, value, op == 4) }),
         1 => file.file.sync(deadline()),
+        2 | 3 | 5 if !file.writable => return 3,
         2 => file.file.truncate(arg, deadline()),
         3 => file.file.set_permissions(arg as u32, deadline()),
-        5 if !file.writable => return 3,
         5 => {
             let times = unsafe { slice::from_raw_parts(out, 2) };
-            file.file.with(|f| f.set_times(arg as u32, times[0], times[1], deadline()))
+            file.file
+                .with(|f| f.set_times(arg as u32, times[0], times[1], deadline()))
         }
         6 => {
             if (arg == 1 && !file.readable) || (arg == 2 && !file.writable) {
                 return 3;
             }
             // Picked paths reopen one service endpoint, so they cannot own independent locks.
-            let Source::Own(owner) = &mut file.file else { return 11; };
+            let Source::Own(owner) = &mut file.file else {
+                return 11;
+            };
             let range = fs::LockRange {
                 offset: 0,
                 length: u64::MAX,
-                mode: if arg == 2 { fs::LockMode::Exclusive } else { fs::LockMode::Shared },
+                mode: if arg == 2 {
+                    fs::LockMode::Exclusive
+                } else {
+                    fs::LockMode::Shared
+                },
             };
-            let ranges = if arg == 0 { &[][..] } else { core::slice::from_ref(&range) };
+            let ranges = if arg == 0 {
+                &[][..]
+            } else {
+                core::slice::from_ref(&range)
+            };
             owner.set_locks(fs::lock_domain::FILE, ranges, deadline())
         }
         _ => return 8,
@@ -377,7 +400,11 @@ unsafe extern "C" fn dross_host_path_op(
         if let Some(found) = picked(path) {
             let (file, _) = found?;
             return match op {
-                0 | 5 | 7 => file.lock().info(deadline()).map(|value| unsafe { info(out, value, op != 0) }).map_err(error),
+                0 | 5 | 7 => file
+                    .lock()
+                    .info(deadline())
+                    .map(|value| unsafe { info(out, value, op != 0) })
+                    .map_err(error),
                 _ => Err(3),
             };
         }
@@ -393,14 +420,21 @@ unsafe extern "C" fn dross_host_path_op(
             3 => root.rename(path, to, deadline()),
             4 => root.remove_tree(path, deadline()),
             6 => root.hard_link(path, to, deadline()),
-            7 => root.link_info(path, deadline()).map(|value| unsafe { info(out, value, true) }),
+            7 => root
+                .link_info(path, deadline())
+                .map(|value| unsafe { info(out, value, true) }),
             _ => Err(FileError::Invalid),
         })
     })();
     result.err().unwrap_or(0)
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn dross_host_readlink(path: *const u8, len: usize, out: *mut u8, capacity: usize) -> isize {
+unsafe extern "C" fn dross_host_readlink(
+    path: *const u8,
+    len: usize,
+    out: *mut u8,
+    capacity: usize,
+) -> isize {
     let result = (|| {
         let path = unsafe { text(path, len) }?;
         if let Some(found) = picked(path) {
@@ -408,7 +442,9 @@ unsafe extern "C" fn dross_host_readlink(path: *const u8, len: usize, out: *mut 
             return Err(8); // A picked endpoint is an opened file.
         }
         let target = root(|root| root.read_link(path, deadline()))?;
-        if target.len() > capacity { return Err(8); }
+        if target.len() > capacity {
+            return Err(8);
+        }
         unsafe { core::ptr::copy_nonoverlapping(target.as_ptr(), out, target.len()) };
         Ok(target.len() as isize)
     })();

@@ -690,14 +690,23 @@ impl Objects {
                 let mut target = alloc::vec![0; 4097];
                 let mut size = 0;
                 super::check(unsafe {
-                    lwext4::oscar_readlink(path.as_ptr(), target.as_mut_ptr().cast(), target.len(), &mut size)
-                }).map_err(wire_code)?;
-                if size >= target.len() { return Err(code::LIMIT); }
+                    lwext4::oscar_readlink(
+                        path.as_ptr(),
+                        target.as_mut_ptr().cast(),
+                        target.len(),
+                        &mut size,
+                    )
+                })
+                .map_err(wire_code)?;
+                if size >= target.len() {
+                    return Err(code::LIMIT);
+                }
                 target.truncate(size);
                 done(target)
             }
             directory_ops::INFO | schema::FILES_LINK_INFO => {
-                let (path, mode) = self.directories[at].resolve_leaf(request, ordinal == schema::FILES_LINK_INFO)?;
+                let (path, mode) = self.directories[at]
+                    .resolve_leaf(request, ordinal == schema::FILES_LINK_INFO)?;
                 mode.ok_or(code::NOT_FOUND)?;
                 let mut info = 15u32.to_le_bytes().to_vec();
                 info.extend_from_slice(path.as_bytes());
@@ -742,8 +751,12 @@ impl Objects {
                 let mode = mode.ok_or(code::NOT_FOUND)?;
                 let (to, dest_mode) = dir.resolve(to)?;
                 if ordinal == schema::FILES_HARD_LINK {
-                    if mode & S_IFMT != S_IFREG { return Err(code::DENIED); }
-                    if dest_mode.is_some() { return Err(code::EXISTS); }
+                    if mode & S_IFMT != S_IFREG {
+                        return Err(code::DENIED);
+                    }
+                    if dest_mode.is_some() {
+                        return Err(code::EXISTS);
+                    }
                     let mut link = 16u32.to_le_bytes().to_vec();
                     link.extend_from_slice(&(from.as_bytes().len() as u32).to_le_bytes());
                     link.extend_from_slice(from.as_bytes());
@@ -1013,8 +1026,11 @@ impl Objects {
                             .directory_request(at, ordinal, request, deadline, readonly, mapped);
                         if !matches!(
                             ordinal,
-                            directory_ops::LIST | directory_ops::INFO | directory_ops::SYNC
-                                | schema::FILES_LINK_INFO | schema::FILES_READ_LINK
+                            directory_ops::LIST
+                                | directory_ops::INFO
+                                | directory_ops::SYNC
+                                | schema::FILES_LINK_INFO
+                                | schema::FILES_READ_LINK
                         ) {
                             changed();
                         }
@@ -1083,7 +1099,9 @@ impl Objects {
                                 &mut self.read_message,
                             );
                         }
-                        let mut result = if (file_ops::SET_LOCKS..=file_ops::RELEASE_SHARED).contains(&ordinal) {
+                        let mut result = if (file_ops::SET_LOCKS..=file_ops::RELEASE_SHARED)
+                            .contains(&ordinal)
+                        {
                             let deadline = Deadline::at_monotonic_ns(
                                 u64_at(&buffer[schema::MAX_HEADER_BYTES..length], 0).unwrap_or(0),
                             );
@@ -1099,8 +1117,14 @@ impl Objects {
                         if ordinal == file_ops::SYNC && self.close_error != 0 {
                             result = Err(wire_code(self.close_error));
                         }
-                        if matches!(ordinal, file_ops::WRITE | file_ops::APPEND | file_ops::TRUNCATE
-                            | file_ops::SET_PERMISSIONS | schema::FILE_SET_TIMES) {
+                        if matches!(
+                            ordinal,
+                            file_ops::WRITE
+                                | file_ops::APPEND
+                                | file_ops::TRUNCATE
+                                | file_ops::SET_PERMISSIONS
+                                | schema::FILE_SET_TIMES
+                        ) {
                             changed();
                         }
                         reply(channel, schema::PROTOCOL_FILE, ordinal, id, result)
@@ -1161,7 +1185,9 @@ fn file_request(
     match ordinal {
         schema::FILE_SET_TIMES => {
             require_writable()?;
-            if request.len() != 20 || u32_at(request, 0)? & !3 != 0 { return Err(code::INVALID); }
+            if request.len() != 20 || u32_at(request, 0)? & !3 != 0 {
+                return Err(code::INVALID);
+            }
             let mut set = 6u32.to_le_bytes().to_vec();
             set.extend_from_slice(request);
             file_op(&set, fd, mapped)

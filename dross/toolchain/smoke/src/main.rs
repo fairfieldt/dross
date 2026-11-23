@@ -35,8 +35,15 @@ fn files() {
     assert!(!fs::exists("seeded/from/child").unwrap());
     fs::create_dir("made").unwrap();
     {
-        let mut a = fs::OpenOptions::new().create_new(true).append(true).open("made/log").unwrap();
-        let mut b = fs::OpenOptions::new().append(true).open("made/log").unwrap();
+        let mut a = fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open("made/log")
+            .unwrap();
+        let mut b = fs::OpenOptions::new()
+            .append(true)
+            .open("made/log")
+            .unwrap();
         a.write_all(b"one").unwrap();
         b.write_all(b"two").unwrap();
         a.rewind().unwrap();
@@ -55,7 +62,10 @@ fn files() {
     {
         let independent = fs::File::open("made/first").unwrap();
         file.lock().unwrap();
-        assert!(matches!(independent.try_lock_shared(), Err(fs::TryLockError::WouldBlock)));
+        assert!(matches!(
+            independent.try_lock_shared(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
         file.try_clone().unwrap().unlock().unwrap();
         independent.lock_shared().unwrap();
         file.try_lock_shared().unwrap();
@@ -69,9 +79,17 @@ fn files() {
     file.sync_all().unwrap();
     let accessed = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_123);
     let modified = accessed + Duration::from_secs(42);
-    file.set_times(fs::FileTimes::new().set_accessed(accessed).set_modified(modified)).unwrap();
+    file.set_times(
+        fs::FileTimes::new()
+            .set_accessed(accessed)
+            .set_modified(modified),
+    )
+    .unwrap();
     assert_eq!(file.metadata().unwrap().accessed().unwrap(), accessed);
-    assert_eq!(fs::metadata("made/first").unwrap().modified().unwrap(), modified);
+    assert_eq!(
+        fs::metadata("made/first").unwrap().modified().unwrap(),
+        modified
+    );
     assert_eq!(file.metadata().unwrap().len(), data.len() as u64);
     file.seek(SeekFrom::Start(60000)).unwrap();
     let mut copy = file.try_clone().unwrap();
@@ -89,7 +107,12 @@ fn files() {
     assert!(fs::copy("made/first", "made/first").is_err());
     assert_eq!(fs::read("made/first").unwrap(), &data[..100]);
     fs::hard_link("made/second", "made/third").unwrap();
-    assert_eq!(fs::hard_link("made/second", "made/third").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        fs::hard_link("made/second", "made/third")
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
     assert!(fs::copy("made/second", "made/third").is_err());
     fs::remove_file("made/second").unwrap();
     assert_eq!(fs::read("made/third").unwrap(), &data[..100]);
@@ -113,9 +136,15 @@ fn files() {
         fs::read("escape").unwrap_err().kind(),
         std::io::ErrorKind::PermissionDenied
     );
-    assert_eq!(fs::read_link("escape").unwrap(), std::path::Path::new("/secret"));
+    assert_eq!(
+        fs::read_link("escape").unwrap(),
+        std::path::Path::new("/secret")
+    );
     assert!(fs::symlink_metadata("escape").unwrap().is_symlink());
-    assert_eq!(fs::read_link("made/first").unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        fs::read_link("made/first").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
     assert!(fs::symlink_metadata("escape/child").is_err());
     fs::remove_file("made/third").unwrap();
     drop(copy);
