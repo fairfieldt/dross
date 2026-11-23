@@ -1,24 +1,62 @@
 # Every target's build, install and run, for `cargo xtask build|install|run|stop|status TARGET` (tools/platform.py).
 # README.md, "Build, install and run", is the user's view of this file.
 
-# Builds run on the builder, from a git mirror there: `cargo xtask build` pushes the commit, builds it in that
-# target's persistent tree (incremental, like any checkout) and keeps the image under builds/. Run from the builder
-# itself, it builds the same way. Inputs that can't be built from this tree are pinned by SHA-256 and kept in the
-# input store (tools/pinned.py), so they never depend on an upstream mirror still serving an old version.
-[builder]
+# Builds run on the target's builder (`builder`, default voyage), from a git mirror there: `cargo xtask build` pushes
+# the commit, builds it in that target's persistent tree (incremental, like any checkout) and keeps the image under
+# builds/. Run on the builder itself, it builds the same way without SSH. Inputs that can't be built from this tree are
+# pinned by SHA-256 and kept in the builder's input store (tools/pinned.py), so they never depend on an upstream mirror
+# still serving an old version; a builder with input_mirror copies a declared input it lacks from that store.
+# setup: a file the builder's shell sources first; path: prepended to PATH; wrap: what runs the build (its priority).
+[builders.voyage]
 host = "voyage.tdf.sh"
 root = "/storage/dross-build"            # dross.git, trees/TARGET, builds/TARGET, cache/
 input_store = "/storage/dross-inputs"    # tools/pinned.py's DROSS_INPUT_STORE
 setup = "$HOME/claude-work/dross-tools/env.sh"   # the builder's pinned Rust and Zig on PATH
 path = ["$HOME/claude-work/dross-tools/gbin"]
+wrap = "nice -n 19 ionice -c3"
 jobs = 8
+
+# Pinkerton, the Apple-silicon Mac that controls hallow: the M2 GPU's Mesa (Asahi's shader compiler) builds with the
+# host LLVM 20.1.8, libclc, SPIRV-LLVM-Translator and SPIRV-Tools from Homebrew (toolchain/mesa/build-asahi.py checks
+# that cohort), so hallow builds here.
+[builders.pinkerton]
+host = "pinkerton"
+root = "/Users/fairfieldt/.local/state/dross/build"
+input_store = "/Users/fairfieldt/.cache/dross/inputs"
+input_mirror = "voyage.tdf.sh:/storage/dross-inputs"
+path = ["/opt/homebrew/bin"]
+wrap = "nice -n 10"
+jobs = 12
 
 # Files no step can build, by hash. Each lands at the path named here, under its input's directory in cache/.
 [inputs.quake]
 files = { "id1/pak0.pak" = "35a9c55e5e5a284a159ad2a62e0e8def23d829561fe2f54eb402dbc0a9a946af" }
 
-# One table per target. image: `cargo xtask image` platform; browser: the browser's architecture; quake: pass
-# --quake-data; ssh_key: the build's client key the image authorizes, kept beside the image; args: the rest of the
+# Hallow's firmware, which no step can build: the J413 trackpad firmware aarch64/apple/firmware.py extracts from
+# Apple's macOS 13.5 restore image (on macOS only), and the BCM4387 Wi-Fi and Bluetooth firmware and the camera daemon
+# holding the IMX558 calibration, from macOS's /usr/share/firmware and /usr/sbin (aarch64/apple/desktop.py).
+[inputs.hallow-firmware.files]
+"tpmtfw-j413.bin" = "f06776c81796d4da6cd80efbbb4f773f545c97a6c9ac58a3ea69938e830f6c5d"
+"wifi/maldives.trx" = "a39a3774d54870aa7961cfdab2f0d3c9b97c0043c91f21d287c873f9102d80d0"
+"wifi/P-hokkaido_M-TPHN_V-u__m-4.7.txt" = "289f1a152e4732429ca5bef14efea1aac46ea10dba883fcc8949ce1ac65f893d"
+"wifi/hokkaido.clmb" = "a7cf9696ae0bf8c3210183c5e71711664ff30e14d6bc6a87bb34f9d37ed5d8d1"
+"wifi/hokkaido.txcb" = "8daf7c194799a42c8e1a5537139df340deb3096507f3f96e4aca726cfa47697f"
+"bluetooth/BCM4387C2_24.1.640.5755_PCIE_macOS_HokkaidoES2_CLPC_OS_USI_20260204.bin" = "0a31c9b2202591429d39a2dedaa68039996cee551d9934b7d464565279377620"
+"bluetooth/BCM4387C2_Final_PCIE_macOS_HokkaidoES2_CLPC_OS_USI_K_R_202120317.ptb" = "979c51e8bbb37657de0e49e964922a9ee3aee83a5e63df6ff88b0714b74c4a98"
+"camera/appleh13camerad" = "ee9532688c75ad4ea64257753e5cd2a4cd236bcbb080f1e57edbad851522d169"
+
+# Hallow's SSH test keys: the host key its images serve and the client key they authorize for root, which every hallow
+# tool on the controller uses (~/.config/dross/apple-m2-20261110/aarch64 there). Images carry them anyway.
+[inputs.hallow-keys.files]
+"test-hostkey" = "fff7eed969ba00dedb5ae2857c989e375f6c281eb055c607ae2132eb042cb801"
+"test-hostkey.pub" = "b980bedfad7cac1ece01402e9f122b5d14dd848fea33f09a14b4e61388333a45"
+"test-client" = "12f86d75e97bacbc5bbab9ccb8b8be75e028c9dff813355b714bd5981990200c"
+"test-client.pub" = "9c1b139d68ef1ae1dff48ace1da6b5a91c0afbdb282434f5d667cdda7b2a2c41"
+"test-stranger" = "86daa19522417a12000c689a8cd73e844ad548931166a9ff05e0a87b07ae8588"
+"test-stranger.pub" = "e360b2a3ae49f44e5ac9031f432f9079459cf4cb4f2a78476ff581d133f5b4e7"
+
+# One table per target. builder: the [builders] table that builds it (default voyage); image: `cargo xtask image`
+# platform; browser: the browser's architecture; quake: pass --quake-data; ssh_key: the build's client key the image authorizes, kept beside the image; args: the rest of the
 # image command; env: the build's environment; install and run: how the image reaches the machine and starts.
 [targets.five]
 description = "HiFive Unmatched (Five): the desktop graph on the Radeon Cedar, booted into RAM over the network"
@@ -30,3 +68,19 @@ ssh_key = "unix/target/riscv64/test-client"
 env = { DROSS_LINUX_ARCH = "riscv64", CC_riscv64gc_unknown_none_elf = "/usr/bin/clang", AR_riscv64gc_unknown_none_elf = "/usr/bin/llvm-ar" }
 install = "none"        # boots from RAM each time: nothing to write to the board
 run = "five-desktop"    # stability/five_desktop.py: gpuq lease, boot, READY, held until stop
+
+[targets.hallow]
+description = "MacBook Air M2 (hallow): the whole machine's desktop, booted into RAM through the m1n1 gate over pinkerton's development cable, or installed on DROSSBOOT"
+builder = "pinkerton"
+image = "hallow"
+browser = "aarch64"
+quake = true
+# The image authorizes this client key for root: hallow's own test key, from inputs.hallow-keys.
+ssh_key = "unix/target/aarch64/test-client"
+# OS updates (boot-update serves DROSSBOOT, so `install` works from the running system) and the tailnet node.
+args = ["--firmware", "{inputs.hallow-firmware}/tpmtfw-j413.bin", "--wifi-firmware", "{inputs.hallow-firmware}/wifi",
+        "--bluetooth-firmware", "{inputs.hallow-firmware}/bluetooth",
+        "--camera-daemon", "{inputs.hallow-firmware}/camera/appleh13camerad", "--boot-update", "--tailscale"]
+env = { DROSS_LINUX_ARCH = "aarch64", DROSS_TEST_KEYS = "{inputs.hallow-keys}" }
+install = "hallow-drossboot"   # aarch64/apple/platform_session.py install: boot.bin onto DROSSBOOT, then boots it
+run = "hallow-ram"             # aarch64/apple/platform_session.py: gpuq lease, RAM boot through the gate, READY, held until stop
