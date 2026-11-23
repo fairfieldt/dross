@@ -1,6 +1,6 @@
 use oscar_launcher::{
     Reach, app_line,
-    routing::{Architecture, Graphics},
+    routing::{Connections, Driver, GrantCount, Provider},
 };
 
 #[test]
@@ -103,15 +103,50 @@ fn gpu_catalog_reach_requests_a_renderer_without_linux_or_owner_authority() {
     for private in ["gpu-owner", "maintenance", "physical", "agx-capsule"] {
         assert!(app_line(&format!("x image native 1x1 {private} X")).is_none());
     }
-    let route = Graphics::for_app(Architecture::Aarch64, line.native, true);
-    assert!(route.fresh_connection);
-    assert!(route.native_agx);
-    assert!(route.checked_close);
 }
 
 #[test]
-fn aarch64_native_gpu_bootstrap_excludes_linux_and_pci_selection() {
-    let route = Graphics::for_app(Architecture::Aarch64, true, true);
+fn m2_uses_the_native_module_without_linux_or_pci_selection() {
+    let route = Provider::select(Some("native-vulkan"), Some("vulkan-honeykrisp"))
+        .unwrap()
+        .for_app(true, true);
+    assert_eq!(route.connections, Connections::Single);
+    assert_eq!(route.driver, Driver::Required);
+    assert_eq!(route.backend, Some("vulkan"));
+    assert!(route.checked_close);
+    assert_eq!(route.validate(1, 1), Ok(()));
+    assert_eq!(
+        route.validate(0, 1),
+        Err(GrantCount {
+            name: "gpu",
+            expected: "exactly one",
+            found: 0
+        })
+    );
+    assert_eq!(
+        route.validate(2, 1),
+        Err(GrantCount {
+            name: "gpu",
+            expected: "exactly one",
+            found: 2
+        })
+    );
+    assert_eq!(
+        route.validate(1, 0),
+        Err(GrantCount {
+            name: "vulkan-driver",
+            expected: "exactly one",
+            found: 0
+        })
+    );
+    assert_eq!(
+        route.validate(1, 2),
+        Err(GrantCount {
+            name: "vulkan-driver",
+            expected: "exactly one",
+            found: 2
+        })
+    );
     for key in [
         "gpu-backend",
         "gpu-bus",
@@ -127,30 +162,90 @@ fn aarch64_native_gpu_bootstrap_excludes_linux_and_pci_selection() {
         assert!(!route.inherits(key), "{key}");
     }
     for key in ["width", "height", "epoch", "demo", "server"] {
-        assert!(route.inherits(key));
+        assert!(route.inherits(key), "{key}");
     }
 }
 
 #[test]
-fn existing_x86_rv_and_cpu_routes_keep_their_bootstrap_values() {
-    for arch in [Architecture::X86_64, Architecture::Riscv64] {
-        let gpu = Graphics::for_app(arch, true, true);
-        assert!(gpu.fresh_connection && !gpu.native_agx && gpu.checked_close);
-        for key in ["gpu-bus", "LD_PRELOAD", "EGL_PLATFORM"] {
-            assert!(gpu.inherits(key));
-        }
-    }
-    for arch in [
-        Architecture::X86_64,
-        Architecture::Aarch64,
-        Architecture::Riscv64,
+fn software_does_not_require_hardware_connections_or_checked_graphics_close() {
+    let provider = Provider::select(Some("software"), None).unwrap();
+    for route in [
+        provider.for_app(true, true),
+        provider.for_app(false, false),
+        provider.for_browser(false),
     ] {
-        let cpu = Graphics::for_app(arch, true, false);
-        assert!(!cpu.fresh_connection && !cpu.native_agx && !cpu.checked_close);
-        let linux = Graphics::for_app(arch, false, false);
-        assert!(linux.fresh_connection && !linux.native_agx && !linux.checked_close);
+        assert_eq!(route.connections, Connections::None);
+        assert_eq!(route.driver, Driver::None);
+        assert!(!route.checked_close);
+        assert_eq!(route.validate(0, 0), Ok(()));
+        assert!(route.inherits("LIBGL_ALWAYS_SOFTWARE"));
     }
 }
+
+#[test]
+fn d700_routes_preserve_the_pci_selector_and_fresh_connections() {
+    let provider = Provider::select(Some("gpud-vulkan"), Some("vulkan-radv")).unwrap();
+    let native = provider.for_app(true, true);
+    assert_eq!(native.connections, Connections::OneOrMore);
+    assert_eq!(native.driver, Driver::Required);
+    assert_eq!(native.backend, Some("vulkan"));
+    assert!(native.checked_close && native.inherits("gpu-bus"));
+    assert!(native.validate(1, 1).is_ok());
+    assert!(native.validate(2, 1).is_ok());
+    assert_eq!(native.validate(0, 1).unwrap_err().name, "gpu");
+    assert_eq!(native.validate(1, 0).unwrap_err().name, "vulkan-driver");
+    let linux = provider.for_app(false, false);
+    assert_eq!(linux.connections, Connections::OneOrMore);
+    assert!(linux.validate(2, 0).is_ok() && linux.inherits("VK_DRIVER_FILES"));
+    assert!(!linux.checked_close && !linux.linux_loader);
+    assert!(provider.for_app(false, true).linux_loader);
+    assert_eq!(provider.for_app(true, false).connections, Connections::None);
+    assert_eq!(
+        provider.for_browser(false).validate(2, 1).unwrap_err().name,
+        "gpu"
+    );
+}
+
+#[test]
+fn cedar_uses_gles_without_a_vulkan_module() {
+    let provider = Provider::select(Some("gpud-gles"), None).unwrap();
+    let route = provider.for_app(false, false);
+    assert_eq!(route.connections, Connections::Single);
+    assert_eq!(route.driver, Driver::None);
+    assert_eq!(route.backend, Some("gles"));
+    assert!(route.inherits("LD_PRELOAD") && route.inherits("EGL_PLATFORM"));
+    assert_eq!(route.validate(1, 0), Ok(()));
+    assert_eq!(route.validate(0, 0).unwrap_err().name, "gpu");
+    assert!(provider.for_app(true, true).checked_close);
+    let draw = provider.for_app(false, true);
+    assert!(draw.checked_close && draw.linux_loader);
+    assert_eq!(provider.for_browser(false).connections, Connections::None);
+}
+
+#[test]
+fn legacy_images_use_bootstrap_evidence_and_keep_optional_grants() {
+    assert_eq!(
+        Provider::select(None, Some("vulkan-honeykrisp")),
+        Some(Provider::NativeVulkan)
+    );
+    assert_eq!(
+        Provider::select(None, Some("vulkan-radv")),
+        Some(Provider::Legacy)
+    );
+    assert_eq!(Provider::select(Some("typo"), None), None);
+    let legacy = Provider::select(None, None).unwrap();
+    assert_eq!(legacy.for_app(true, true).connections, Connections::Legacy);
+    assert!(legacy.for_app(true, true).checked_close);
+    assert_eq!(legacy.for_app(false, false).validate(0, 0), Ok(()));
+    assert_eq!(legacy.for_app(true, false).connections, Connections::None);
+    assert_eq!(legacy.for_browser(false).validate(1, 0), Ok(()));
+    assert_eq!(
+        legacy.for_browser(false).validate(0, 0).unwrap_err().name,
+        "gpu"
+    );
+    assert_eq!(legacy.for_browser(true).connections, Connections::None);
+}
+
 #[test]
 fn an_app_line_may_ask_for_its_own_audio_stream() {
     let line = app_line("doom oscar-doom linux 640x400 files,audio Doom").unwrap();
@@ -162,7 +257,9 @@ fn an_app_line_may_ask_for_the_system_picker() {
     let line = app_line("browser oscar-browser-window native 800x600 gpu,picker Browser").unwrap();
     assert_eq!(line.reach, [Reach::Gpu, Reach::Picker]);
     assert_eq!(oscar_launcher::reach_word("picker"), Some(Reach::Picker));
-    assert!(app_line("browser oscar-browser-window native 800x600 picker,picker Browser").is_none());
+    assert!(
+        app_line("browser oscar-browser-window native 800x600 picker,picker Browser").is_none()
+    );
 }
 #[test]
 fn a_test_program_line_says_test() {
