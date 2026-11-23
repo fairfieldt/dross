@@ -435,7 +435,7 @@ mod tests {
             if self.silent {
                 return Err(Error::Timeout);
             }
-            Ok(slimbus::Ack { la: message.la, mc: message.mc, tid: message.tid })
+            Ok(slimbus::Ack { la: message.la, tid: message.tid, status: slimbus::ACK_SUCCESS })
         }
         fn next_tid(&mut self) -> u8 {
             self.tid = self.tid.wrapping_add(1);

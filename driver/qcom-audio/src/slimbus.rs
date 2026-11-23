@@ -37,8 +37,21 @@ use crate::{Error, Result};
 /// `SLIM_MSG_MT_DEST_REFERRED_USER` (`reference/slimbus.h:41`): the message class the NGD uses for
 /// the manager's user messages.
 pub const MT_DEST_REFERRED_USER: u8 = 0x2;
-/// `SLIM_LA_MGR` (`reference/slim-msm.h`): the manager's logical address, which user messages go to.
-pub const LA_MANAGER: u8 = 0;
+/// `SLIM_LA_MGR` (`reference/slim-msm-ngd.c:38`): the manager's logical address, 0xFF — not 0.
+pub const LA_MANAGER: u8 = 0xff;
+/// `SLIM_MSG_MT_SRC_REFERRED_USER` (`reference/slimbus.h:44`): the class an acknowledgement arrives
+/// in.
+pub const MT_SRC_REFERRED_USER: u8 = 0x6;
+/// `SLIM_USR_MC_GENERIC_ACK` (`reference/slim-msm.h:26`): the manager's acknowledgement code.
+pub const USR_GENERIC_ACK: u8 = 0x25;
+/// `SLIM_USR_MC_DEF_ACT_CHAN` and `SLIM_USR_MC_CHAN_CTRL` (`reference/slim-msm.h:32-33`), the
+/// messages `ngd_allocbw` sends for a define/activate and a channel control.
+pub const USR_DEF_ACT_CHAN: u8 = 0x21;
+pub const USR_CHAN_CTRL: u8 = 0x23;
+/// `SLIM_USR_MC_RECONFIG_NOW` (`reference/slim-msm.h:34`): each of the two above is followed by it.
+pub const USR_RECONFIG_NOW: u8 = 0x24;
+/// `MSM_SAT_SUCCSS` (`reference/slim-msm-ngd.c`): the success bit in an acknowledgement's byte 4.
+pub const ACK_SUCCESS: u8 = 0x1;
 /// `SLIM_USR_MC_CONNECT_SRC` (`reference/slim-msm.h:36`).
 pub const USR_CONNECT_SRC: u8 = 0x2c;
 /// `SLIM_USR_MC_DISCONNECT_PORT` (`reference/slim-msm.h:38`).
@@ -70,15 +83,59 @@ pub fn connect_source(tid: u8, source_la: u8, port: u8, channel: u8) -> Message 
     }
 }
 
-/// A port disconnect, as `slim-msm-ngd.c:589-592`: `[port_num, tid]`.
-pub fn disconnect_port(tid: u8, port: u8) -> Message {
+/// A port disconnect, as `slim-msm-ngd.c:584-595`: the device's logical address, then `[port, tid]`
+/// — the address is prepended to both the connect and the disconnect.
+pub fn disconnect_port(tid: u8, device_la: u8, port: u8) -> Message {
     Message {
         la: LA_MANAGER,
         mt: MT_DEST_REFERRED_USER,
         mc: USR_DISCONNECT_PORT,
         tid,
-        payload: alloc::vec![port, tid],
+        payload: alloc::vec![device_la, port, tid],
     }
+}
+
+/// `SLIM_USR_MC_DEF_ACT_CHAN` followed by `SLIM_USR_MC_RECONFIG_NOW`, the pair `ngd_allocbw` sends
+/// for a define-and-activate (`slim-msm-ngd.c:1022-1165`): the channel's define goes first, then the
+/// reconfiguration is committed. The define's own parameter block is the manager's.
+pub fn define_activate(tid: u8, channel: u8) -> [Message; 2] {
+    [
+        Message {
+            la: LA_MANAGER,
+            mt: MT_DEST_REFERRED_USER,
+            mc: USR_DEF_ACT_CHAN,
+            tid,
+            payload: alloc::vec![channel],
+        },
+        Message {
+            la: LA_MANAGER,
+            mt: MT_DEST_REFERRED_USER,
+            mc: USR_RECONFIG_NOW,
+            tid: tid.wrapping_add(1),
+            payload: alloc::vec![channel],
+        },
+    ]
+}
+
+/// `SLIM_USR_MC_CHAN_CTRL` followed by `SLIM_USR_MC_RECONFIG_NOW`: how a channel is activated or
+/// removed (`slim-msm-ngd.c:1022-1165`).
+pub fn channel_control(tid: u8, channel: u8, control: u8) -> [Message; 2] {
+    [
+        Message {
+            la: LA_MANAGER,
+            mt: MT_DEST_REFERRED_USER,
+            mc: USR_CHAN_CTRL,
+            tid,
+            payload: alloc::vec![channel, control],
+        },
+        Message {
+            la: LA_MANAGER,
+            mt: MT_DEST_REFERRED_USER,
+            mc: USR_RECONFIG_NOW,
+            tid: tid.wrapping_add(1),
+            payload: alloc::vec![channel],
+        },
+    ]
 }
 
 /// The element-control word for a `len`-byte access at `offset` (`slimbus.c:1103`): the slice code,
@@ -131,18 +188,29 @@ impl ChannelProps {
     }
 }
 
-/// An acknowledgement from the manager or the device: it must carry the request's logical address,
-/// message code and transaction id to count.
+/// An acknowledgement, as the NGD parses one (`slim-msm-ngd.c:1302-1327`): the source-referred-user
+/// class, `SLIM_USR_MC_GENERIC_ACK`, the transaction id in byte 3 and the status in byte 4. It does
+/// **not** echo the request's message code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ack {
     pub la: u8,
-    pub mc: u8,
     pub tid: u8,
+    pub status: u8,
 }
 impl Ack {
-    /// Whether this acknowledgement is the answer to `message`.
+    /// Parses an acknowledgement frame: `[la, mt, mc, tid, status, …]`. None if it is not a generic
+    /// acknowledgement in the source-referred-user class.
+    pub fn parse(frame: &[u8]) -> Option<Self> {
+        if frame.len() < 5 || frame[1] != MT_SRC_REFERRED_USER || frame[2] != USR_GENERIC_ACK {
+            return None;
+        }
+        Some(Self { la: frame[0], tid: frame[3], status: frame[4] })
+    }
+
+    /// Whether this is the answer to `message`: the same transaction id, from the manager, and a
+    /// success status.
     pub fn answers(&self, message: &Message) -> bool {
-        self.la == message.la && self.mc == message.mc && self.tid == message.tid
+        self.tid == message.tid && self.status & ACK_SUCCESS != 0
     }
 }
 
@@ -263,7 +331,7 @@ impl<N: Ngd, M: Manager, C: ChipPort> Channel<N, M, C> {
         }
         if started.connected {
             let tid = self.ngd.next_tid();
-            let disconnect = disconnect_port(tid, self.port);
+            let disconnect = disconnect_port(tid, self.ifd_la, self.port);
             clean &= self
                 .ngd
                 .transact(&disconnect, deadline_us)
@@ -301,7 +369,7 @@ impl<N: Ngd, M: Manager, C: ChipPort> Channel<N, M, C> {
         let mut clean = true;
         if started.connected {
             let tid = self.ngd.next_tid();
-            let disconnect = disconnect_port(tid, self.port);
+            let disconnect = disconnect_port(tid, self.ifd_la, self.port);
             clean &= self
                 .ngd
                 .transact(&disconnect, 100_000)
@@ -342,9 +410,9 @@ mod tests {
                 return Err(Error::Timeout);
             }
             if self.wrong {
-                return Ok(Ack { la: message.la, mc: message.mc, tid: message.tid.wrapping_add(1) });
+                return Ok(Ack { la: message.la, tid: message.tid.wrapping_add(1), status: ACK_SUCCESS });
             }
-            Ok(Ack { la: message.la, mc: message.mc, tid: message.tid })
+            Ok(Ack { la: message.la, tid: message.tid, status: ACK_SUCCESS })
         }
         fn next_tid(&mut self) -> u8 {
             self.tid = self.tid.wrapping_add(1);
@@ -418,8 +486,8 @@ mod tests {
         assert_eq!(message.mt, MT_DEST_REFERRED_USER);
         assert_eq!(message.mc, USR_CONNECT_SRC);
         assert_eq!(message.payload, [0, 0, 161, 3], "source la, port, channel, tid");
-        let message = disconnect_port(4, 0);
-        assert_eq!((message.mc, message.payload.as_slice()), (USR_DISCONNECT_PORT, &[0, 4][..]));
+        let message = disconnect_port(4, 0x0b, 0);
+        assert_eq!((message.mc, message.payload.as_slice()), (USR_DISCONNECT_PORT, &[0x0b, 0, 4][..]));
     }
 
     #[test]

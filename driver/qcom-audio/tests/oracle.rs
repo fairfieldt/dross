@@ -251,19 +251,35 @@ fn the_wire_messages_are_the_ngd_and_spec_ones() {
     assert_eq!(qcom_audio::slimbus::MC_CHANGE_VALUE, 0x68);
     assert_eq!(qcom_audio::slimbus::MT_CORE, 0x0);
     assert_eq!(qcom_audio::slimbus::MT_DEST_REFERRED_USER, 0x2);
-    assert_eq!(qcom_audio::slimbus::LA_MANAGER, 0);
+    assert_eq!(define(&spec, "SLIM_MSG_MT_SRC_REFERRED_USER"), 0x6);
+    assert_eq!(define(&vendor, "SLIM_USR_MC_GENERIC_ACK"), 0x25);
+    assert_eq!(define(&vendor, "SLIM_USR_MC_DEF_ACT_CHAN"), 0x21);
+    assert_eq!(define(&vendor, "SLIM_USR_MC_CHAN_CTRL"), 0x23);
+    assert_eq!(define(&vendor, "SLIM_USR_MC_RECONFIG_NOW"), 0x24);
+    assert_eq!(qcom_audio::slimbus::USR_DEF_ACT_CHAN, 0x21);
+    assert_eq!(qcom_audio::slimbus::USR_CHAN_CTRL, 0x23);
+    assert_eq!(qcom_audio::slimbus::USR_RECONFIG_NOW, 0x24);
+    assert_eq!(qcom_audio::slimbus::MT_SRC_REFERRED_USER, 0x6);
+    assert_eq!(qcom_audio::slimbus::USR_GENERIC_ACK, 0x25);
+
+    // The manager's address, from the full pinned NGD source: `#define SLIM_LA_MGR 0xFF`.
+    let ngd_full = reference("slim-msm-ngd.c");
+    assert!(ngd_full.contains("#define SLIM_LA_MGR	0xFF"), "SLIM_LA_MGR is 0xFF");
+    assert_eq!(qcom_audio::slimbus::LA_MANAGER, 0xff, "the manager's logical address");
 
     // The NGD's translation and payload order: `[source_la, port, channel, tid]`, to the manager.
-    let ngd = reference("slim-msm-ngd-xfer.c");
+    let ngd = reference("slim-msm-ngd.c");
     assert!(ngd.contains("txn->mc = SLIM_USR_MC_CONNECT_SRC;"), "the connect is a user message");
     assert!(ngd.contains("txn->mt = SLIM_MSG_MT_DEST_REFERRED_USER;"), "and destination-referred");
-    assert!(ngd.contains("wbuf[i++] = txn->la;"), "the source address first");
+    assert!(ngd.contains("wbuf[i++] = txn->la;"), "the device's address first");
+    assert!(ngd.contains("la = SLIM_LA_MGR;"), "the message's destination is the manager");
     assert!(ngd.contains("wbuf[i++] = txn->wbuf[0];"), "then the port");
     assert!(ngd.contains("wbuf[i++] = txn->wbuf[1];"), "then the channel");
     let connect = qcom_audio::slimbus::connect_source(3, 0x0b, 0, 161);
     assert_eq!(connect.payload, [0x0b, 0, 161, 3], "source la, port, channel, tid");
-    let disconnect = qcom_audio::slimbus::disconnect_port(4, 0);
-    assert_eq!(disconnect.payload, [0, 4], "port, tid");
+    // The disconnect carries the device's address too, then the port and the tid.
+    let disconnect = qcom_audio::slimbus::disconnect_port(4, 0x0b, 0);
+    assert_eq!(disconnect.payload, [0x0b, 0, 4], "device la, port, tid");
 
     // The element write: `ec = slice | (1 << 3) | ((offset & 0xFFF) << 4)`, then the bytes.
     let element = reference("slimbus-element.c");
@@ -303,4 +319,48 @@ fn the_order_is_define_chip_connect_activate_and_the_reverse_on_the_way_out() {
     assert!(define < chip && chip < connect && connect < activate, "define, chip, connect, activate");
     let disable = block_after(&source, "int btfm_slim_disable_ch");
     assert!(disable.find("SLIM_CH_REMOVE").is_some(), "the remove");
+}
+
+#[test]
+fn an_acknowledgement_is_the_source_referred_generic_ack() {
+    let ngd = reference("slim-msm-ngd.c");
+    assert!(ngd.contains("mc == SLIM_USR_MC_GENERIC_ACK"), "the ack's code");
+    assert!(ngd.contains("mt == SLIM_MSG_MT_SRC_REFERRED_USER"), "its class");
+    assert!(ngd.contains("txn = dev->ctrl.txnt[buf[3]];"), "the tid is byte 3");
+    assert!(ngd.contains("if (!(buf[4] & MSM_SAT_SUCCSS))"), "the status is byte 4");
+    // The frame: la, mt, mc, tid, status.
+    let frame = [0xff, 0x6, 0x25, 0x07, 0x1, 0, 0, 0];
+    let ack = qcom_audio::slimbus::Ack::parse(&frame).expect("a generic ack");
+    assert_eq!((ack.la, ack.tid, ack.status), (0xff, 0x07, 0x01));
+    let message = qcom_audio::slimbus::connect_source(7, 0x0b, 0, 161);
+    assert!(ack.answers(&message), "the same tid, a success status");
+    // A NACK, or another class, is not this answer.
+    let mut nack = frame;
+    nack[4] = 0;
+    assert!(!qcom_audio::slimbus::Ack::parse(&nack).unwrap().answers(&message));
+    let mut other_class = frame;
+    other_class[1] = 0x2;
+    assert!(qcom_audio::slimbus::Ack::parse(&other_class).is_none());
+    // A wrong tid is another transaction's.
+    let mut wrong = frame;
+    wrong[3] = 8;
+    assert!(!qcom_audio::slimbus::Ack::parse(&wrong).unwrap().answers(&message));
+}
+
+#[test]
+fn the_define_and_the_channel_control_are_the_allocbw_pairs() {
+    let ngd = reference("slim-msm-ngd.c");
+    let allocbw = block_after(&ngd, "static int ngd_allocbw");
+    assert!(allocbw.contains("txn.mc = SLIM_USR_MC_REQ_BW;"), "bandwidth is requested first");
+    assert!(allocbw.contains("txn.mc = SLIM_USR_MC_RECONFIG_NOW;"), "then committed");
+    assert!(ngd.contains("txn.mc = SLIM_USR_MC_DEF_ACT_CHAN;"), "the define-and-activate message");
+    assert!(ngd.contains("txn.mc = SLIM_USR_MC_CHAN_CTRL;"), "and the channel control");
+    // The pairs the route builds, for 8 kHz and 16 kHz alike.
+    let [define, commit] = qcom_audio::slimbus::define_activate(4, 161);
+    assert_eq!((define.mc, define.payload.as_slice()), (0x21, &[161][..]));
+    assert_eq!((commit.mc, commit.payload.as_slice()), (0x24, &[161][..]));
+    assert_eq!(commit.tid, 5, "the next transaction id");
+    let [control, commit] = qcom_audio::slimbus::channel_control(6, 161, 1);
+    assert_eq!((control.mc, control.payload.as_slice()), (0x23, &[161, 1][..]));
+    assert_eq!(commit.mc, 0x24);
 }

@@ -73,18 +73,18 @@
       "used_for": "the ADSP manager's user message codes (CONNECT_SRC, DISCONNECT_PORT, CHAN_CTRL, DEFINE_CHAN, RECONFIG_NOW) and the manager's logical address"
     },
     {
-      "path": "slim-msm-ngd-xfer.c",
-      "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845@1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/slimbus/slim-msm-ngd.c",
-      "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
-      "sha256": "full file, not vendored: the excerpt is lines 414-600, each prefixed with its line number",
-      "used_for": "the translation of a core connect/disconnect into the manager's user message, its payload order and the TID; and that core reconfiguration messages are not transmitted"
-    },
-    {
       "path": "slimbus-element.c",
       "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845@1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/slimbus/slimbus.c",
       "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
       "sha256": "full file, not vendored: the excerpts are lines 1070-1110, 1443-1470 and 2077-2100, each prefixed with its line number",
       "used_for": "the element-control word of a register write, and the connect/define entry points"
+    },
+    {
+      "path": "slim-msm-ngd.c",
+      "url": "https://cdn.jsdelivr.net/gh/OnePlusOSS/android_kernel_oneplus_sdm845@1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/slimbus/slim-msm-ngd.c",
+      "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+      "sha256": "full file, 60484 bytes at fetch; the oracle reads it whole",
+      "used_for": "SLIM_LA_MGR 0xFF, the connect/disconnect payload order, the DEF_ACT_CHAN/CHAN_CTRL + RECONFIG_NOW pairs, the acknowledgement parse (class 6, GENERIC_ACK, tid byte 3, status byte 4), and the NGD register map"
     }
   ]
 }
