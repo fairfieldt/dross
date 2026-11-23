@@ -407,6 +407,8 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     }
     #[cfg(feature = "enchilada-reset-snapshot")]
     enchilada_reset_snapshot(fdt);
+    #[cfg(feature="enchilada-hold-reset")]
+    hold_codec_reset(fdt);
     // As many messages as the grants need (devices::collection); init reads every one the description names.
     crate::println!("qcom: platform collection holds {} grants",grants.len());
     text.push_str("@hardware/qcom-platform\n");
@@ -438,4 +440,20 @@ fn enchilada_reset_snapshot(tree: &fdt::Fdt<'_>) {
     let io = dross_abi::io::read32(page + 4);
     let low = qcom_audio::enchilada_off::reset_observed_low(ctl, io);
     crate::println!("phone-reset-snapshot: ctl={ctl:08x} io={io:08x} reset_low={low}");
+}
+
+/// Fixed finite image only. Assert reset, never release or pulse it. Nothing
+/// else owns this pin in this image; both the latch and pad must read low.
+#[cfg(feature="enchilada-hold-reset")]
+fn hold_codec_reset(tree:&fdt::Fdt<'_>){
+    use dross_abi::io::{read32,write32};
+    if !super::qcom_watchdog_runtime::snapshot_guard_ready() || !tree.find_node("/chosen").is_some_and(|c|
+        c.property("dross,enchilada-hold-reset").is_some_and(|v|v.value==b"A6003-GPIO64-HOLD1\0") && c.property("dross,native-probe-watchdog").is_some_and(|v|v.value.is_empty()) && c.property("dross,deadline-guard").is_none() && c.property("dross,usb-session-ms").is_none()) || !tree.find_node("/soc/pinctrl@03400000").is_some_and(|n|compatible(&n,&["qcom,sdm845-pinctrl-v2"])&&extent(&n,0,0x03400000,0xc00000)){return}
+    let page=crate::mem::map_mmio(0x03940000,4096);let ctl=read32(page);let before=read32(page+4);
+    // Only adopt the exactly observed input/pulldown with its pad low. Never
+    // clear mux bits to steal a peripheral, or drive against a high pad.
+    if ctl!=1||before!=0{crate::println!("phone-codec-cutoff: refused initial ctl={ctl:x} io={before:x}");return}
+    write32(page+4,0);crate::dma_noncached::barrier();if read32(page+4)!=0||read32(page)!=ctl{return}
+    write32(page,ctl|(1<<9));crate::dma_noncached::barrier();let c=read32(page);let v=read32(page+4);
+    let low=qcom_audio::enchilada_off::reset_observed_low(c,v);crate::println!("phone-codec-cutoff: ctl={c:08x} io={v:08x} reset_held={low}; held until reboot");
 }

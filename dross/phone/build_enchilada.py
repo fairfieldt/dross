@@ -37,6 +37,7 @@ def main():
     p.add_argument('--enchilada-slim-census', type=Path, metavar='A6003_ADSP_INPUTS', help='fixed A6003 nameservice census only; pinned OEM ADSP files')
     p.add_argument('--enchilada-slim-power', action='store_true', help='with the fixed SLIM census: select NGD1 and vote active, read version/config/status, vote inactive; no codec access')
     p.add_argument('--enchilada-ngd-enumerate', action='store_true', help='after NGD1 power: negotiate register mode and ask the manager for exactly the two board codec addresses; no codec transfers')
+    p.add_argument('--enchilada-hold-reset', action='store_true', help='fixed A6003 diagnostic: actively hold GPIO64 in reset; no high level or codec access')
     a = p.parse_args()
     if a.enchilada_ngd_enumerate and not a.enchilada_slim_power:
         p.error('enumeration requires the fixed NGD1 power path')
@@ -44,16 +45,16 @@ def main():
     census = a.enchilada_slim_census.resolve() if a.enchilada_slim_census else None
     if a.enchilada_slim_power and not census:
         p.error('SLIM power requires the fixed A6003 census')
-    if census and a.enchilada_reset_snapshot:
+    if sum(map(bool,(census,a.enchilada_reset_snapshot,a.enchilada_hold_reset)))>1:
         p.error('select exactly one diagnostic')
-    if a.enchilada_reset_snapshot or census:
+    if a.enchilada_reset_snapshot or a.enchilada_hold_reset or census:
         if not a.probe_watchdog or a.normal_use or a.usb_session_ms is not None or a.module or a.config:
             p.error('reset snapshot requires only --probe-watchdog and the fixed minimal init')
         pins = ('2c01abd059d0a53d87f2438345a554c6b3cb7daf1a4d471a92274f5bea48805b',
                 '4cc75600cdf8c543c8d1eae0ced02f8a262164dba72834650cdd31ca9b941109')
         if tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (a.stock_dtb, a.mainline_dtb)) != pins:
             p.error('reset snapshot requires the pinned A6003 stock and mainline board descriptors')
-        features = ['--features', 'enchilada-ngd-enumerate' if a.enchilada_ngd_enumerate else 'enchilada-slim-power' if a.enchilada_slim_power else 'enchilada-slim-census' if census else 'enchilada-reset-snapshot']
+        features = ['--features', 'enchilada-ngd-enumerate' if a.enchilada_ngd_enumerate else 'enchilada-slim-power' if a.enchilada_slim_power else 'enchilada-slim-census' if census else 'enchilada-hold-reset' if a.enchilada_hold_reset else 'enchilada-reset-snapshot']
     if a.usb_session_ms is not None and (not a.probe_watchdog or not 0 < a.usb_session_ms <= 600_000):
         p.error('--usb-session-ms needs --probe-watchdog and 1..600000 ms')
     if a.normal_use and (a.probe_watchdog or a.usb_session_ms is not None):
@@ -61,7 +62,7 @@ def main():
                 'it alive')
     # Resolve/read caller inputs before changing cwd or replacing output files.
     config = a.config.read_bytes() if a.config else b'sleep 15000\nreboot\n'
-    if a.enchilada_reset_snapshot or census:
+    if a.enchilada_reset_snapshot or a.enchilada_hold_reset or census:
         # No general module/config input in snapshot mode. The USB UART sends
         # only boot logs; no disk device, radio, shell, network or camera.
         config = (b'native phone-console-domain @resource/qcom-ufs-power=resource/qcom-ufs-power '
@@ -107,6 +108,8 @@ def main():
         chosen.set('dross,enchilada-slim-power', b'NGD1-QMI-v1\0')
     if census:
         chosen.set('dross,enchilada-slim-census', b'A6003-LPASS-NS1\0')
+    if a.enchilada_hold_reset:
+        chosen.set('dross,enchilada-hold-reset', b'A6003-GPIO64-HOLD1\0')
     if a.enchilada_reset_snapshot:
         chosen.set('dross,enchilada-reset-snapshot', b'A6003-GPIO64-v1\0')
     if a.probe_watchdog:
@@ -127,7 +130,7 @@ def main():
         'aarch64-unknown-none', '-p', 'init', env=env)
     run(sys.executable, 'rv64/module.py',
         out / 'cargo/aarch64-unknown-none/release/init', out / 'init.elf')
-    if a.enchilada_reset_snapshot or census:
+    if a.enchilada_reset_snapshot or a.enchilada_hold_reset or census:
         for name, args in [('dwc3d', ['-p', 'dwc3d', '--features', 'native']),
                            ('phone-console-domain', ['--manifest-path', 'phone/console-domain/Cargo.toml'])]:
             run('cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', *args, env=env)

@@ -54,6 +54,8 @@ pub(super) fn register(tree:&fdt::Fdt<'_>)->Result<(),Error>{
 /// Early fixed descriptor reservation; no mapping or writes. Blocks future raw
 /// Physical aliases before a userspace Start owner can exist.
 pub(crate) fn kernel_mmio_owned(base:u64,bytes:u64)->bool{
+    #[cfg(feature="enchilada-hold-reset")]
+    if bytes!=0 && base<0x03941000 && base.saturating_add(bytes)>0x03940000{return true}
     if !ADMITTED.load(Ordering::Acquire)||bytes==0{return false}
     let end=base.checked_add(bytes).unwrap_or(u64::MAX);
     #[cfg(feature="enchilada-slim-power")]

@@ -574,7 +574,7 @@ fn with_core<T>(f: impl FnOnce(&mut Core<Mmio>) -> Result<T, Error>) -> Result<T
 }
 /// Unlike an admission flag, this proves the finite owner completed its
 /// readback and progress checks and has not faulted. Never pets the device.
-#[cfg(feature = "enchilada-reset-snapshot")]
+#[cfg(any(feature = "enchilada-reset-snapshot", feature = "enchilada-hold-reset"))]
 pub(super) fn snapshot_guard_ready() -> bool {
     with_core(|core| Ok(core.ready && core.state == State::Armed)).unwrap_or(false)
 }
