@@ -62,7 +62,7 @@ commands, graph, hashes and logs in the evidence directory.
 fixture=dross/stability/service-images
 python3 "$fixture/stage.py" indite --source a711de88b \
   --out target/service-images/indite --evidence "$evidence"
-python3 "$fixture/observe.py" listen "$evidence" --seconds 180
+python3 "$fixture/observe.py" listen "$evidence" --seconds "$observation_seconds"
 ```
 
 For Indite the expected peer is `192.168.0.66`. For Enlight it is
@@ -71,7 +71,9 @@ uses `image`, `sha256`, and `image_id` from `build.json` and starts the agreed
 one-shot while the observer is listening. Init reaches its normal `reboot`
 sequence even when a check fails. The observer checks image ID, peer, fresh
 challenge, run counts, distinct PIDs, client values and the rejection log
-records. It writes `physical-receipt.json` before Linux returns. After the
+records. Choose a listener budget that includes the wait for the slot as well
+as the 180-second guest window. The observer writes `physical-receipt.json`
+before Linux returns. After the
 operator observes the normal return and restores the one-shot boot state, add
 its independent evidence to the receipt:
 

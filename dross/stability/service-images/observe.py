@@ -163,7 +163,7 @@ def main():
     udp = modes.add_parser("listen")
     udp.add_argument("evidence", type=Path)
     udp.add_argument("--bind")
-    udp.add_argument("--seconds", required=True, type=int, choices=range(1, 181), metavar="1..180")
+    udp.add_argument("--seconds", required=True, type=int, help="listener budget, including the wait for the slot")
     udp.set_defaults(action=listen)
     linux = modes.add_parser("record-return")
     linux.add_argument("evidence", type=Path)
@@ -172,6 +172,8 @@ def main():
     linux.add_argument("--operator-log", required=True)
     linux.set_defaults(action=record_return)
     args = parser.parse_args()
+    if args.action == listen and args.seconds <= 0:
+        parser.error("--seconds must be positive")
     args.action(args)
 
 
