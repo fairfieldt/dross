@@ -46,7 +46,9 @@ def main():
     p.add_argument('--enchilada-afe-configcheck', action='store_true', help='send only fixed AFE bottom-TX config to real LPASS, no port start or capture')
     p.add_argument('--enchilada-silent-channel', action='store_true', help='qualify a silent 48k channel schedule and full removal; no ADC or capture port start')
     p.add_argument('--enchilada-page-check',action='store_true',help='same held USB/ADSP owner: fixed zero NC page, DSP MAP/UNMAP only; no input stream')
+    p.add_argument('--enchilada-graph-check',action='store_true',help='silent ASM/ADM graph start/close while GPIO64 is clamped and no AFE is started; no READ operation')
     a = p.parse_args()
+    if a.enchilada_graph_check and not a.enchilada_page_check:p.error('graph check requires the validated private page and shared domain process')
     if a.enchilada_page_check and not a.enchilada_silent_channel:
         p.error('page qualification requires fixed silent profile')
     if a.enchilada_silent_channel and not a.enchilada_afe_configcheck:
@@ -78,7 +80,7 @@ def main():
                 '4cc75600cdf8c543c8d1eae0ced02f8a262164dba72834650cdd31ca9b941109')
         if tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (a.stock_dtb, a.mainline_dtb)) != pins:
             p.error('reset snapshot requires the pinned A6003 stock and mainline board descriptors')
-        stages = ('page_check','silent_channel','afe_configcheck','indicator_check','codec_cutoffcheck',
+        stages = ('graph_check','page_check','silent_channel','afe_configcheck','indicator_check','codec_cutoffcheck',
                   'codec_clockcheck','codec_offcheck','codec_census','ngd_enumerate','slim_power',
                   'slim_census','hold_reset','reset_snapshot')
         stage = next(name for name in stages if getattr(a, 'enchilada_' + name))

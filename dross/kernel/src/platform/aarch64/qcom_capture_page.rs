@@ -24,6 +24,17 @@ impl<S: Shared, F: Fn() -> Result<(), Error>> Transport for Hardware<'_, S, F> {
         if now >= until {
             return Err(E::Timeout);
         }
+        #[cfg(feature = "enchilada-graph-check")]
+        {
+            let h = qcom_audio::apr::Header::parse(packet)?;
+            crate::println!(
+                "qcom-capture: APR op={:#x} src={:#x} dst={:#x} tok={:#x}",
+                h.opcode,
+                h.source_port,
+                h.destination_port,
+                h.token
+            );
+        }
         self.probe.send(self.window, packet, now)
     }
     fn receive(&mut self, out: &mut [u8], until: u64) -> R<Option<usize>> {
@@ -106,5 +117,31 @@ pub(super) fn qualify<S: Shared>(
     crate::println!(
         "qcom-capture: PASS SID 0x1821 one NC 4KiB page MAP/wipe/UNMAP, no stream or READ"
     );
+    #[cfg(feature = "enchilada-graph-check")]
+    {
+        drop(session);
+        let until = (end / 1000).min(io.now_us() + 1_000_000);
+        let pin = crate::mem::map_mmio(0x03940000, 4096);
+        let held = || {
+            qcom_audio::enchilada_off::reset_observed_low(
+                dross_abi::io::read32(pin),
+                dross_abi::io::read32(pin + 4),
+            )
+        };
+        if !held() {
+            return Err(Error::AccessDenied);
+        }
+        let mut graph = cs::Session::new(&mut io, cs::Input::Bottom, until).map_err(audio_error)?;
+        graph.open().and_then(|()| graph.close()).map_err(|e| {
+            crate::println!("qcom-capture: silent graph refused {e:?}");
+            audio_error(e)
+        })?;
+        if !held() {
+            return Err(Error::AccessDenied);
+        }
+        crate::println!(
+            "qcom-capture: PASS silent ASM/ADM graph opened/routed/ran/closed, WCD held in reset throughout; no READ"
+        );
+    }
     Ok(())
 }

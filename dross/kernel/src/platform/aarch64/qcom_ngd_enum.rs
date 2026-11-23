@@ -307,9 +307,17 @@ fn offcheck<F: Fn() -> Result<(), Error>>(port: &Port<F>, pgd: u8, ifd: u8) -> R
         #[cfg(feature = "enchilada-silent-channel")]
         {
             quiet_channel(port, pgd)?;
-            crate::println!("qcom-slim-channel: post-remove cfg={:#x} status={:#x} irq={:#x} next_tid={}",port.read(0)?,port.read(4)?,port.read(0x14)?,b.tid);
-            ngd::check(&mut b, pgd, crate::time::now_ns() / 1000 + 80_000)
-                .map_err(|e| {crate::println!("qcom-slim-channel: post-remove off-check refused {e:?}");Error::AccessDenied})?;
+            crate::println!(
+                "qcom-slim-channel: post-remove cfg={:#x} status={:#x} irq={:#x} next_tid={}",
+                port.read(0)?,
+                port.read(4)?,
+                port.read(0x14)?,
+                b.tid
+            );
+            ngd::check(&mut b, pgd, crate::time::now_ns() / 1000 + 80_000).map_err(|e| {
+                crate::println!("qcom-slim-channel: post-remove off-check refused {e:?}");
+                Error::AccessDenied
+            })?;
         }
     }
     Ok(())
@@ -414,6 +422,15 @@ fn quiet_channel<F: Fn() -> Result<(), Error>>(port: &Port<F>, pgd: u8) -> Resul
                 r[4]
             );
             return Err(Error::AccessDenied);
+        }
+        if frame[1] == 0x24 {
+            // RECONFIG_NOW: this is its own completion, not a stale RX/TX interrupt.
+            const DONE: u32 = 1 << 24;
+            let bits = port.wait(DONE)?;
+            if bits != DONE {
+                return Err(Error::Busy);
+            }
+            port.write(0x18, DONE)?;
         }
         Ok(())
     };

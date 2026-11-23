@@ -333,14 +333,14 @@ impl RunningSession{
                                      let token=0x21001;let pkt=qcom_audio::capture_stream::bottom_afe_config(token).map_err(audio_error)?;
                                      let status=capture_basic(&mut probe,&mut window,&pkt,end,&guard)?;
                                      crate::println!("qcom-wcd: AFE SLIMBUS_0_TX config status={status}, mono 48k/16 ch128, not started");if status!=0{return Err(Error::NotSupported)}}
-                                    probe.advance_slim_vote(now/1000).map_err(audio_error)?;
+                                    probe.advance_slim_vote(crate::time::now_ns()/1000).map_err(audio_error)?;
                                 }
                                 Vote::Released=>{crate::println!("qcom-slim-power: PASS SELECT/ACTIVE/INACTIVE acknowledged");return Ok((state,window,probe))}
                                 _=>{}
                             }
                         }
                     }
-                    if probe.poll(&mut window,now/1000).map_err(audio_error)?.is_some(){return Err(Error::AccessDenied)}
+                    if probe.poll(&mut window,crate::time::now_ns()/1000).map_err(audio_error)?.is_some(){return Err(Error::AccessDenied)}
                     pace_for(now,APR_POLL_NS);continue
                 }
                 let step=probe.step(&mut window,now/1000);
