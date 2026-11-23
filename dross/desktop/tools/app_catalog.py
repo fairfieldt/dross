@@ -531,7 +531,11 @@ def ship_programs(arch='x86_64'):
             unbuilt[program] = 'a build input of the image (desktop/APPS.md)'
             continue
         command = step.command
-        if command[:2] == ['cargo', 'build']:
+        if command[:2] == ['cargo', 'build'] and '--manifest-path' not in command:
+            # The system's own workspace (audio-check, in user/service-check): ship.py runs the recipe from dross/,
+            # where cargo finds that workspace; its desktop arguments would name a package the desktop hasn't.
+            table[program] = (step, step.output.parent)
+        elif command[:2] == ['cargo', 'build']:
             arguments = tuple(command[command.index('--release') + 1:])
             arguments = arguments[2:] + arguments[:2]  # ship.py's order: package first, then --target
             table[program] = (arguments, step.output.parent)

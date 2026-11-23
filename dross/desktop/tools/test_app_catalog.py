@@ -420,6 +420,15 @@ class Ship(unittest.TestCase):
         self.assertEqual(app_catalog.check('aarch64', modules), [])
 
 
+    def test_a_system_workspace_test_program_keeps_its_recipe(self):
+        # audio-check is user/service-check's, in dross/'s workspace: ship.py must not build it as a desktop package.
+        for arch in ('x86_64', 'aarch64'):
+            table, _ = app_catalog.ship_programs(arch)
+            build, _ = table['audio-check']
+            self.assertIsInstance(build, app_catalog.Recipe)
+            self.assertNotIn('--manifest-path', build.command)
+            self.assertIn('service-check', build.command)
+
     def test_a_computers_power_key_asks_rather_than_locks(self):
         # Only a handset (`phone`) locks on the power key; elsewhere a press asks the launcher for the power dialog.
         import desktop_graph
