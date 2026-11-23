@@ -77,6 +77,7 @@ def main():
     modules += [('rootfs.tar', rootfs), ('init.conf', conf)]
     label = f'{args.profile}-{args.machine}-{args.smp}'
     required = [b'personality: concurrent calls', b'personality: server death',
+                b'personality: overlapping syscall and native fault reached the generic supervisor',
                 b'personality: memory protocol and expired call capability passed',
                 b'personality: calls served without waking the caller passed',
                 b'personality: sealed execution reads enforce rights and bounds',

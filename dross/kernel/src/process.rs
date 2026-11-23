@@ -19,9 +19,21 @@ static ALL: Mutex<Vec<Weak<Process>>> = Mutex::new(Vec::new());
 const STACK_SIZE: u64 = 1 << 20;
 const STACK_TOP: u64 = dross_abi::layout::STACK_TOP;
 
+#[derive(Clone, Copy)]
+pub enum SupervisorKind {
+    Generic,
+    Linux,
+}
+
+#[derive(Clone)]
+pub struct Supervisor {
+    pub endpoint: Arc<crate::ipc::ChannelEnd>,
+    pub kind: SupervisorKind,
+}
+
 pub struct Process {
     pub name: String,
-    pub supervisor: Mutex<Option<Arc<crate::ipc::ChannelEnd>>>,
+    pub supervisor: Mutex<Option<Supervisor>>,
     pub service_budget: Mutex<Option<Arc<crate::account::Account>>>,
     pub aspace: AddressSpace,
     pub handles: Mutex<HandleTable>,
@@ -228,16 +240,20 @@ impl Process {
         crate::ipc::request_collection();
     }
 
-    /// Replaces the channel its Linux calls go to, returning the old one to drop outside the lock.
-    pub fn set_supervisor(&self, endpoint: Option<Arc<crate::ipc::ChannelEnd>>) -> Option<Arc<crate::ipc::ChannelEnd>> {
-        if let Some(end) = &endpoint {
-            end.hold();
+    /// Replaces the trap enrollment, returning the old one to drop outside the lock.
+    pub fn set_supervisor(&self, supervisor: Option<Supervisor>) -> Option<Supervisor> {
+        if let Some(link) = &supervisor {
+            link.endpoint.hold();
         }
-        let old = core::mem::replace(&mut *self.supervisor.lock(), endpoint);
-        if let Some(end) = &old {
-            end.release();
+        let old = core::mem::replace(&mut *self.supervisor.lock(), supervisor);
+        if let Some(link) = &old {
+            link.endpoint.release();
         }
         old
+    }
+
+    pub fn supervisor_endpoint(&self) -> Option<Arc<crate::ipc::ChannelEnd>> {
+        self.supervisor.lock().as_ref().map(|link| link.endpoint.clone())
     }
 
     /// Every process that has no live thread, for the cycle collector.
@@ -338,8 +354,8 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if let Some(end) = self.supervisor.get_mut() {
-            end.release();
+        if let Some(link) = self.supervisor.get_mut() {
+            link.endpoint.release();
         }
     }
 }
@@ -447,7 +463,7 @@ pub fn spawn_supervised_in(
 ) -> Result<Arc<Process>, Error> {
     let prepared = prepare(name, image, bootstrap, account)?;
     *prepared.0.service_budget.lock() = Some(service_budget);
-    drop(prepared.0.set_supervisor(Some(endpoint)));
+    drop(prepared.0.set_supervisor(Some(Supervisor { endpoint, kind: SupervisorKind::Generic })));
     start_native(prepared, cpu)
 }
 
