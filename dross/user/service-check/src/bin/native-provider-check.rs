@@ -17,12 +17,14 @@ use dross_rt::{
 
 dross_rt::main!(main);
 
+const MARKER: &[u8] = b"file from Oscar\n";
+
 fn check(files: &mut Directory, network: &mut Network, target: Endpoint) -> Result<(), String> {
     let deadline = Deadline::from_now(Duration::from_secs(10));
     let mut file = files.open("marker", open_flags::READ, deadline)
         .map_err(|error| format!("opening marker: {error:?}"))?;
     let bytes = file.read_to_end(256, deadline).map_err(|error| format!("reading marker: {error:?}"))?;
-    if bytes != b"file from Oscar\n" {
+    if bytes != MARKER {
         return Err("unexpected marker contents".into());
     }
     let mut stream = network.connect_tcp(target, stream_rights::ALL, deadline)
@@ -45,6 +47,14 @@ fn run(boot: Handle) -> Result<(), String> {
     let seed = Bootstrap::read(boot).map_err(|error| format!("bootstrap: {error:?}"))?;
     let channel = |name| seed.handle(name).ok_or_else(|| format!("missing {name}"));
     let mut files = Directory::from_bootstrap(&seed, "files").ok_or("missing files view")?;
+    if seed.value("prepare") == Some("1") {
+        let deadline = Deadline::from_now(Duration::from_secs(10));
+        let flags = open_flags::WRITE | open_flags::CREATE | open_flags::EXCLUSIVE;
+        let mut file = files.open("marker", flags, deadline).map_err(|e| format!("creating marker: {e:?}"))?;
+        file.write_all(0, MARKER, deadline).map_err(|e| format!("writing marker: {e:?}"))?;
+        file.sync(deadline).map_err(|e| format!("syncing marker: {e:?}"))?;
+        return files.sync(deadline).map_err(|e| format!("syncing directory: {e:?}"));
+    }
     // SAFETY: the bootstrap transfers this fresh network endpoint to our only client.
     let endpoint = unsafe { OwnedHandle::from_raw(channel("network")?) };
     let mut network = Network::new(endpoint).map_err(|error| format!("network factory: {error:?}"))?;

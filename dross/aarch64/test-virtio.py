@@ -82,16 +82,20 @@ def served(fsd_line):
     return fsd_line.rstrip('\n') + ' @fsready=ready\nrequire fsready 60000 7265616479\n'
 
 
+def disk_state(image):
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    header = subprocess.run([str(sbin / 'dumpe2fs'), '-h', str(image)], capture_output=True, text=True, check=True).stdout
+    fields = dict(line.split(':', 1) for line in header.splitlines() if ':' in line)
+    return fields['Filesystem state'].strip(), 'needs_recovery' in fields['Filesystem features'].split()
+
+
 def clean(image, phase):
     """A boot ended by init.conf's `reboot` must leave its disk finished: marked clean, nothing in the journal to replay.
     (A disk the session end skipped needs replay at the next mount: #272 on hallow.)"""
-    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
-    header = subprocess.run([str(sbin / 'dumpe2fs'), '-h', str(image)], capture_output=True, text=True).stdout
-    state = next((l.split(':', 1)[1].strip() for l in header.splitlines() if l.startswith('Filesystem state:')), '?')
-    features = next((l for l in header.splitlines() if l.startswith('Filesystem features:')), '')
-    if state != 'clean' or 'needs_recovery' in features:
+    state, replay = disk_state(image)
+    if state != 'clean' or replay:
         raise RuntimeError(f'{phase}: the reboot left the disk {state!r}'
-                           f'{" with a journal to replay" if "needs_recovery" in features else ""}')
+                           f'{" with a journal to replay" if replay else ""}')
 
 
 def block(work, accel):
@@ -497,7 +501,6 @@ def provider_boundaries(work, accel, mixed):
     """The same native file and TCP client across an fsd restart, alone or alongside a Unix shell."""
     root = work / 'disk-root'
     (root / 'home').mkdir(parents=True)
-    (root / 'home/marker').write_bytes(b'file from Oscar\n')
     image = work / 'disk.img'
     server = echo_server('127.0.0.1')
     port = server.server_address[1]
@@ -512,7 +515,7 @@ def provider_boundaries(work, accel, mixed):
         net_grant = '@netservice=service' if mixed else ''
         restart = ('check /bin/busybox 0 sh /disk/restart.sh\n' if mixed else
                    'native-check initctl-fixture 0 %role=restart %target=fsd @ctl=initctl\n')
-        conf = ('channel disk\nchannel ethernet\nchannel fsready\nchannel netready\nchannel network\n'
+        providers = ('channel disk\nchannel ethernet\nchannel fsready\nchannel netready\nchannel network\n'
                 'channel fsadmin\nchannel fsview\nchannel before\nchannel resume\nchannel after\n' + routes
                 + 'broker @fsadmin=admin/files @fsview=view/app %rules/app=files:files\n'
                 + VIRTIOD.format(extra='@disk=disk @ethernet=ethernet')
@@ -521,16 +524,27 @@ def provider_boundaries(work, accel, mixed):
                   'require fsready 30000 7265616479\n'
                 + f'native unix-netd @ethernet=ethernet @netready=ready @network=native/connect {net_grant} '
                   '%ip=10.0.2.15 %prefix=24 %gateway=10.0.2.2\n'
-                  'require netready 30000 7265616479\n'
-                + f'native native-provider-check @fsview=files-view @network=network @before=before @resume=resume '
+                  'require netready 30000 7265616479\n')
+        conf = (f'native native-provider-check @fsview=files-view @network=network @before=before @resume=resume '
                   f'@after=after %port={port}\nrequire before 20000 7265616479\n' + restart
                 + 'send resume resume\nrequire after 20000 7265616479\n')
         modules = [('serviced', NATIVE / 'serviced'), ('unix-netd', UNIX / 'native/aarch64-unknown-none/release/unix-netd'),
                    ('native-provider-check', NATIVE / 'native-provider-check')]
         if not mixed:
             modules.append(('initctl-fixture', NATIVE / 'initctl-fixture'))
-        guest = Guest(work, conf + 'reboot\n', disk=image, unixd=mixed, modules=modules, accel=accel,
-                      arguments=['-netdev', 'user,id=net', '-device', 'virtio-net-device,netdev=net'])
+        def boot(actions):
+            return Guest(work, providers + actions, disk=image, unixd=mixed, modules=modules, accel=accel,
+                         arguments=['-netdev', 'user,id=net', '-device', 'virtio-net-device,netdev=net'])
+
+        guest = boot('native-check native-provider-check 0 @fsview=files-view %prepare=1\nsleep 120000\n')
+        try:
+            guest.wait_for(b'native-provider-check exited with Ok(0)', 60)
+        finally:
+            guest.close()
+        shutil.copyfile(guest.log, work / 'power-cut.log')
+        if disk_state(image) == ('clean', False):
+            raise RuntimeError('the power cut did not leave an unfinished mount')
+        guest = boot(conf + 'reboot\n')
         try:
             guest.finish(120)
         finally:
