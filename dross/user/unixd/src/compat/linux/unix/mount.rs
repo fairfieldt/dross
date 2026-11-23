@@ -603,7 +603,7 @@ impl Mount {
     /// it went with a run of fsd that read it and never answered.
     fn answer(&self, deadline: u64, settle_deadline: u64) -> Result<Option<Message>, Errno> {
         loop {
-            if time::now_ns() >= deadline {
+            if deadline != u64::MAX && time::now_ns() >= deadline {
                 return Err(EAGAIN);
             }
             let reply = self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, deadline).map_err(read_error)?;
@@ -629,7 +629,7 @@ impl Mount {
             request.extend_from_slice(&nonce.to_le_bytes());
             self.endpoint.write(Message::new(request, Vec::new())).map_err(write_error)?;
             loop {
-                if time::now_ns() >= deadline {
+                if deadline != u64::MAX && time::now_ns() >= deadline {
                     return Err(EAGAIN);
                 }
                 let reply = self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, deadline).map_err(read_error)?;
