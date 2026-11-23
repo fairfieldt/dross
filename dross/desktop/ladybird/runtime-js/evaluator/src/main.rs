@@ -39,15 +39,6 @@ fn run() {
         libjs_rust::jit::testing::define_jit_testing_object(&vm,realm,&realm.global_object());
         check(&vm,realm,"top-level evaluation","true");
         check(&vm,realm,"function calls","(()=>true)()");
-        for (name,source) in [
-            ("closure diagnostic", "(()=>{const make=x=>y=>x+y;return make(20)(22);})()"),
-            ("class diagnostic", "(()=>{class A{#x=7;value(){return this.#x;}} class B extends A{value(){return super.value()+5;}} return new B().value();})()"),
-            ("generator diagnostic", "(()=>{function* sequence(){yield* [1,2,3];}return [...sequence()].join(',');})()"),
-        ] {
-            let v=evaluate(&vm,realm,source);
-            let text=v.to_utf16_string(&vm).must();
-            println!("{name}: {}",String::from_utf16_lossy(&text.to_utf16()));
-        }
         check(&vm,realm,"closures, classes and generators",r#"(() => {
             const make = x => y => x+y; class A { #x=7; value(){return this.#x;} }
             class B extends A { value(){return super.value()+5;} }

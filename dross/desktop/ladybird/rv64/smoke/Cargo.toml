@@ -1,0 +1,10 @@
+[package]
+name = "ladybird-portable-flap-smoke"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[workspace]
+[dependencies]
+dross-c-runtime = { path = "../../../../toolchain/c-runtime" }
+[profile.release]
+panic = "abort"
