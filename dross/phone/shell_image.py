@@ -162,6 +162,10 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False, source_sha
                 line = ' '.join(word for word in line.split() if not word.startswith('%format='))
             if line.startswith('service '):
                 line = ' '.join(word for word in line.split() if not word.startswith('%shipped='))
+            if line.startswith('service /usr/sbin/dropbear '):
+                key = '/tmp/phone-check-hostkey'
+                lines.append(f'check /usr/sbin/dropbearkey 0 -t ed25519 -f {key}')
+                line = line.removesuffix(' -R') + f' -r {key}'
             if line.startswith('broker '):
                 line = ' '.join(word for word in line.split()
                                 if not word.startswith(('@bootslotview=', '%rules/boot-slots=')))
