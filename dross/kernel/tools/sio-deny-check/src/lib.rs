@@ -202,14 +202,15 @@ pub mod platform {
             Ok(())
         }
 
+        // The modeled Process owns no kept DMA domain or power lease.
+        pub fn threads_gone(_: &Process) {}
+
         pub fn process_event(p: &Process, _: ProcessEvent) {
             if let Some(c) = super::owner() {
                 c.process_dying(p);
             }
         }
     }
-    // A kept SMMU domain's holder leaving (platform/aarch64/iommu.rs): nothing here holds one.
-    pub(crate) fn process_gone(_: &Process) {}
     pub fn sio_admac_deny_home() -> Result<(), Error> {
         crate::sio::control::Controller::<crate::tests::Bus>::home()
     }

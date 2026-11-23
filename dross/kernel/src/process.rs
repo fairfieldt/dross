@@ -105,7 +105,7 @@ impl Process {
     pub(crate) fn begin_dying(&self)->bool{
         let idle={let _threads=self.threads.lock();self.dying.store(true,Ordering::Release);self.live.load(Ordering::Acquire)==0};
         crate::platform::owner::process_event(self, crate::platform::owner::ProcessEvent::Dying);
-        if idle{crate::platform::process_gone(self);}
+        if idle{crate::platform::owner::threads_gone(self);}
         idle
     }
     pub fn live_threads(&self) -> u32 {
@@ -219,7 +219,7 @@ impl Process {
         };
         if last {
             crate::platform::owner::process_event(self, crate::platform::owner::ProcessEvent::LastThreadExited);
-            crate::platform::process_gone(self);
+            crate::platform::owner::threads_gone(self);
             self.release_references();
         }
     }

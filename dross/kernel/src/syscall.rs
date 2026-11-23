@@ -1215,15 +1215,15 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::InvalidArgs);
             }
             r.check(Kind::Physical, phys, size)?;
-            if crate::pm::configuration_mmio_owned(phys, size) || crate::iommu::kernel_mmio_owned(phys, size) || crate::platform::platform_power_mmio_owned(phys,size) {
+            if crate::platform::owner::physical_reserved(phys, size) {
                 return Err(Error::AccessDenied);
             }
             if mem::overlaps_ram(phys, size) {
                 return Err(Error::AccessDenied);
             }
-            #[cfg(target_arch="aarch64")]
-            crate::board::qcom_power::authorize_mmio(&p,phys,size,access & rights::WRITE != 0)?;
-            if let Some(entry) = crate::platform::owner::derive_physical(&p, a[0] as u32, phys, size)? {
+            if let Some(entry) = crate::platform::owner::derive_physical(
+                &p, a[0] as u32, phys, size, access & rights::WRITE != 0,
+            )? {
                 return incoming.one(entry);
             }
             let memory = if mem::firmware_ram(phys, size)? {
@@ -2144,15 +2144,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(target_arch = "aarch64")]
             if r.kind == Kind::SocDma {
                 r.check(Kind::SocDma, a[1], 1)?;
-                match crate::iommu::platform_power_profile(a[1])? {
-                    Some(crate::iommu::PlatformPowerProfile::Ufs)=>crate::board::qcom_power::require_ufs_owner(&p)?,
-                    Some(crate::iommu::PlatformPowerProfile::Gpu)=>crate::board::qcom_power::require_gpu_owner(&p)?,
-                    Some(crate::iommu::PlatformPowerProfile::Usb)=>crate::board::qcom_power::require_usb_owner(&p)?,
-                    Some(crate::iommu::PlatformPowerProfile::Wlan)=>crate::board::qcom_wlan::wlan_ready()?,
-                    None=>{},
-                }
-                let domain = Domain::platform_for(&p, a[1])?;
-                return incoming.one(crate::platform::owner::platform_domain_entry(domain));
+                return incoming.one(crate::platform::owner::platform_domain(&p, a[1])?);
             }
             r.check(Kind::Iommu, 0, 1)?;
             if !crate::iommu::present() {
@@ -2175,11 +2167,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::DMA_MAP => {
             let t = p.handles.lock();
             let d = get_obj!(t, a[0] as u32, Domain, rights::MAP)?;
-            // The Apps/UFS domain outlives its holder: only the process holding it now maps into it.
-            #[cfg(target_arch = "aarch64")]
-            if !d.held_by(&p) {
-                return Err(Error::AccessDenied);
-            }
+            crate::platform::owner::authorize_dma_mapping(&p, &d)?;
             let e = t.get(a[1] as u32)?;
             let Object::Memory(m) = &e.object else {
                 return Err(Error::WrongType);
@@ -2202,10 +2190,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::DMA_UNMAP => {
             let d = get_obj!(p.handles.lock(), a[0] as u32, Domain, rights::MAP)?;
-            #[cfg(target_arch = "aarch64")]
-            if !d.held_by(&p) {
-                return Err(Error::AccessDenied);
-            }
+            crate::platform::owner::authorize_dma_mapping(&p, &d)?;
             d.unmap(a[1], a[2]).map(|_| 0)
         }
         sys::SPAWN_LINUX | sys::SPAWN_LINUX_IN | sys::SPAWN_LINUX_SERVED => {

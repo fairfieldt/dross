@@ -157,14 +157,6 @@ pub(crate) fn audio_cutoff_query(p:&alloc::sync::Arc<crate::process::Process>,h:
     #[cfg(target_arch="aarch64")] return crate::board::audio_cutoff::query(p,h,epoch);
     #[cfg(not(target_arch="aarch64"))] {let _=(p,h,epoch);Err(dross_abi::Error::NotSupported)}
 }
-/// A process with no threads left: platform authority it held is released after a proof (DRIVER-RESTART.md section 3).
-pub(crate) fn process_gone(p:&crate::process::Process){
-    #[cfg(target_arch="aarch64")] crate::iommu::process_gone(p);
-    // Then its power leases, which the next holder of a released domain must show.
-    #[cfg(target_arch="aarch64")] crate::board::qcom_power::process_gone(p);
-    #[cfg(not(target_arch="aarch64"))] let _=p;
-}
-
 pub(crate) fn sio_admac_deny_home()->Result<(),dross_abi::Error>{
     #[cfg(target_arch="aarch64")] return crate::board::sio_admac_deny::home();
     #[cfg(not(target_arch="aarch64"))] Err(dross_abi::Error::NotSupported)
@@ -195,15 +187,4 @@ pub(crate) fn sio_guard(p:&alloc::sync::Arc<crate::process::Process>,r:dross_abi
 }
 pub(crate) fn sio_guard_output_failed(){
     #[cfg(target_arch="aarch64")] crate::board::sio_admac_deny::guard_output_failed();
-}
-/// Reserved shared platform controls cannot be recovered through a broader physical grant.
-pub fn platform_power_mmio_owned(physical:u64,bytes:u64)->bool {
-    #[cfg(target_arch = "aarch64")]
-    return crate::board::qcom_power::kernel_mmio_owned(physical,bytes)
-        || crate::board::finite_watchdog_mmio_owned(physical,bytes)
-        || crate::board::adsp_inventory_mmio_owned(physical,bytes)
-        || crate::board::qcom_pmic::kernel_mmio_owned(physical,bytes)
-        || crate::board::qcom_adsp_start::kernel_mmio_owned(physical,bytes);
-    #[cfg(not(target_arch = "aarch64"))]
-    {let _=(physical,bytes);false}
 }

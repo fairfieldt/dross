@@ -443,7 +443,7 @@ fn enrollment_cases() {
                 rights::READ | rights::WRITE | rights::TRANSFER,
             ))
             .unwrap();
-    let entry = owner::derive_physical(&c.p, pmgr, BASE, PAGE_BYTES).unwrap().unwrap();
+    let entry = owner::derive_physical(&c.p, pmgr, BASE, PAGE_BYTES, true).unwrap().unwrap();
     assert_eq!(entry.check_transfer(), Err(dross_abi::Error::AccessDenied));
     assert_eq!(entry.rights, rights::READ | rights::WRITE | rights::MAP);
     let Object::Memory(memory) = &entry.object else {
@@ -573,7 +573,7 @@ fn enrollment_cases() {
     let successor = outsider.handles.lock().insert(Entry::with_rights(
         Object::Resource(issued), rights::READ | rights::WRITE,
     )).unwrap();
-    owner::derive_physical(&outsider, successor, BASE, PAGE_BYTES).unwrap().unwrap();
+    owner::derive_physical(&outsider, successor, BASE, PAGE_BYTES, true).unwrap().unwrap();
     assert!(ledger.authenticate(&outsider, successor).unwrap().live());
     outsider.begin_dying();
     assert!(ledger.authenticate(&outsider, successor).is_err());
