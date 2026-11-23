@@ -12,7 +12,6 @@ mod threads;
 use dross_rt::sys;
 pub use memory::*;
 use std::{
-    cell::UnsafeCell,
     ffi::{CStr, c_char, c_int},
     time::Duration,
 };
@@ -25,9 +24,18 @@ pub const EBUSY: i32 = 16;
 pub const ETIMEDOUT: i32 = 110;
 pub const EPERM: i32 = 1;
 pub const EDEADLK: i32 = 35;
+#[cfg(not(target_os = "dross"))]
+use std::cell::UnsafeCell;
+#[cfg(not(target_os = "dross"))]
 thread_local! { static ERRNO: UnsafeCell<i32> = const { UnsafeCell::new(0) }; }
 #[unsafe(no_mangle)]
 pub extern "C" fn __errno_location() -> *mut i32 {
+    #[cfg(target_os = "dross")]
+    {
+        unsafe extern "C" { fn dross_std_errno_location() -> *mut i32; }
+        unsafe { dross_std_errno_location() }
+    }
+    #[cfg(not(target_os = "dross"))]
     ERRNO.with(|e| e.get())
 }
 #[unsafe(no_mangle)]

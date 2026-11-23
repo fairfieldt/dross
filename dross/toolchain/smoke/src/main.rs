@@ -204,6 +204,14 @@ fn udp() {
 }
 fn main() {
     process::child();
+    unsafe extern "C" { fn dross_std_errno_location() -> *mut i32; }
+    unsafe { *dross_std_errno_location() = 2; }
+    thread::spawn(|| {
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(0));
+        unsafe { *dross_std_errno_location() = 4; }
+        assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::Interrupted);
+    }).join().unwrap();
+    assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::NotFound);
     assert!(std::process::id() > 0);
     if dross_host::has_console() {
         use std::io::Write;
