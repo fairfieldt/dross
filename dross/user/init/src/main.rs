@@ -165,10 +165,8 @@ fn main(boot: Handle) -> i32 {
         let process = bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start unixd");
         terminal_observed::record("unixd", process);
         publish_acpi(&b, admin);
-        // Keep the default for older graphs and standalone qualification modules.
-        if !all.iter().any(|words| words.as_slice() == ["unix-instance-only"])
-            || b.handle("module/selftest").is_some()
-        {
+        // Older graphs omit the declaration and retain their default route.
+        if !all.iter().any(|words| words.as_slice() == ["unix-instance-only"]) {
             unix_admin::register_compatibility(system, client, admin).expect("register unixd");
         }
         UNIX_ADMIN.store(admin.0, core::sync::atomic::Ordering::Release);
@@ -399,6 +397,10 @@ fn main(boot: Handle) -> i32 {
             .handle("account/test", sys::account_create(system, 8192).unwrap())
             .handle("resource/system", sys::dup(system, rights::ALL).unwrap());
         if let Some(image) = b.handle("module/posixtest") { bb = bb.handle("module/posixtest", sys::dup(image, rights::ALL).unwrap()); }
+        if let Some(launch) = b.handle("personality") {
+            let rights = rights::READ | rights::WRITE | rights::TRANSFER;
+            bb = bb.handle("unix-launch", sys::dup(launch, rights).expect("selftest Unix launch grant"));
+        }
         // API conformance programs get executable images only; the self-test
         // provisions their service endpoints explicitly for each test.
         for module in ["serviced", "c-api-test"] {

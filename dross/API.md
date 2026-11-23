@@ -36,10 +36,13 @@ The standard desktop graph starts with `unix-instance-only`. Init delegates
 it to Six when it supplies the hosted helper image. The explicit spawn ABI
 requires READ, MAP and TRANSFER on the image and accepts a separate account
 grant. A failed launch leaves the image and bootstrap with the caller.
-An older graph can keep default routing for its packaged binaries.
-Current direct users of default launch include the developer graphics
-supervisor, scanout and WGPU acceptance programs, account tests and the
-legacy desktop test supervisor. Those packages need a matching explicit
+Init gives the bundled selftest its explicit launch grant when Unix is
+present. An older graph can keep default routing for its packaged binaries.
+Current direct users include the developer graphics supervisor, scanout and
+WGPU acceptance programs, older selftests and the legacy desktop test supervisor.
+The separate RV desktop bundles declare `unix-instance-only` in
+`launcher-grants`. Older RV desktop bundles with a launcher and without that
+declaration retain their default route. Those packages need a matching explicit
 launch grant before the default-launch ABI can retire.
 
 `SUPERVISOR_BORROW` lends a Memory, Notification or Channel to the caller's

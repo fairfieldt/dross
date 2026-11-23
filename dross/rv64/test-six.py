@@ -52,7 +52,9 @@ def bundle(place, helper, with_disk):
     dns.write_text(cohort.DNS_SERVER + '\n')
     marker = place / 'seat-test'
     marker.write_text('The serial console is a seat.\n')
-    modules = {'init': ROOT / 'target/rv64-modules/rv-desktop.elf', 'unixd': stage / 'unixd', 'unix-netd': stage / 'unix-netd', 'serviced': stage / 'serviced',
+    grants = place / 'launcher-grants'
+    grants.write_text('unix-instance-only\n')
+    modules = {'launcher-grants': grants, 'init': ROOT / 'target/rv64-modules/rv-desktop.elf', 'unixd': stage / 'unixd', 'unix-netd': stage / 'unix-netd', 'serviced': stage / 'serviced',
                'dns-server': dns, 'unix-terminal-bridge': stage / 'unix-terminal-bridge', 'rootfs.tar': stage / 'rootfs.tar',
                'oscar-terminal': NATIVE / 'oscar-terminal', 'oscar-launcher': NATIVE / 'oscar-launcher', 'oscar-six': NATIVE / 'oscar-six', 'seat-test': marker, **fonts}
     if helper:

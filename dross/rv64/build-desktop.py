@@ -119,7 +119,7 @@ def main():
     if args.browser_url:
         browser += f'value browser-url {args.browser_url}\n'.encode()
     grants = OUTPUT / 'launcher-grants'
-    grants.write_bytes(shipped.launcher_conf() + browser)
+    grants.write_bytes(b'unix-instance-only\n' + shipped.launcher_conf() + browser)
     modules['launcher-grants'] = grants
     if os.environ.get('WEBB3_KEY'):
         modules['webb3-key'] = Path(os.environ['WEBB3_KEY'])

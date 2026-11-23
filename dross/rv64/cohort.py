@@ -171,7 +171,9 @@ def desktop():
     dns = ROOT / 'target/rv64-cohort/dns-server'
     dns.parent.mkdir(parents=True, exist_ok=True)
     dns.write_text(DNS_SERVER + '\n')
-    return {'init': ROOT / 'target/rv64-modules/rv-desktop.elf', 'unixd': STAGE / 'unixd', 'unix-netd': STAGE / 'unix-netd',
+    grants = dns.with_name('launcher-grants')
+    grants.write_text('unix-instance-only\n')
+    return {'launcher-grants': grants, 'init': ROOT / 'target/rv64-modules/rv-desktop.elf', 'unixd': STAGE / 'unixd', 'unix-netd': STAGE / 'unix-netd',
             'serviced': STAGE / 'serviced', 'dns-server': dns,
             'rv-net': ROOT / 'target/riscv64gc-unknown-none-elf/release/rv-net',
             'unix-terminal-bridge': STAGE / 'unix-terminal-bridge', 'rootfs.tar': desktop_root(),

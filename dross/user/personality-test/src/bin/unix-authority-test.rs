@@ -35,6 +35,7 @@ fn main(boot: Handle) -> i32 {
         }
         Some("instances") => instances(&b),
         Some("borrow-client") => borrow_client(&b),
+        Some("rv-launcher-check") => rv_launcher_check(&b),
         Some("launcher-check") => {
             let endpoint = b.handle("unix-launch").unwrap();
             let image = b.handle("probe").unwrap();
@@ -66,6 +67,33 @@ fn main(boot: Handle) -> i32 {
         _ => panic!("fixture mode"),
     }
     0
+}
+
+fn rv_launcher_check(boot: &Bootstrap) {
+    let probe = boot.handle("module/oscar-authority-probe").unwrap();
+    let args = ["authority-probe", "import"];
+    let default = sys::spawn_linux(probe, &args, &[], None);
+    if boot.value("expect-default") == Some("yes") {
+        let process = default.unwrap();
+        assert_eq!(sys::process_wait(process, sys::after_ms(10_000)), Ok(0));
+        sys::close(process).unwrap();
+        println!("unix authority: RV legacy bundle retained its default");
+    } else {
+        assert_eq!(default, Err(Error::NotFound));
+        println!("unix authority: RV declared instance-only bundle omitted its default");
+    }
+    let endpoint = boot.handle("unix-launch").unwrap();
+    let process = sys::spawn_linux_on(Some(endpoint), probe, &args, &[], None).unwrap();
+    assert_eq!(sys::process_wait(process, sys::after_ms(10_000)), Ok(0));
+    sys::close(process).unwrap();
+    let control = boot.handle("control").unwrap();
+    let mut stop = [0; 4];
+    assert_eq!(
+        sys::channel_read(control, &mut stop, &mut [], sys::after_ms(15_000)),
+        Ok((4, 0))
+    );
+    assert_eq!(&stop, b"stop");
+    sys::channel_write(control, &0i64.to_le_bytes(), &[]).unwrap();
 }
 
 struct Instance {
