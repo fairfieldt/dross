@@ -63,6 +63,18 @@ fn indexed_routes(dev: &Device, msi: u16, first: Handle, second: Handle) -> Resu
     dev.disable_irqs()
 }
 
+fn drain(wake: Handle) -> Result<(), Error> {
+    let deadline = sys::after_ms(100);
+    loop {
+        match sys::notify_wait(wake, deadline) {
+            Err(Error::TimedOut) => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(_) if sys::clock() >= deadline => return Err(Error::Busy),
+            Ok(_) => {}
+        }
+    }
+}
+
 fn run(boot: Handle) -> Result<(), Error> {
     let b = Bootstrap::read(boot)?;
     let pci = Pci::with_timeout(b.handle("pci").ok_or(Error::BadHandle)?, 2000);
@@ -80,19 +92,26 @@ fn run(boot: Handle) -> Result<(), Error> {
     sys::close(first_irq.irq)?;
     bar.write32(ICS, LSC);
     assert_eq!(sys::notify_wait(first, sys::after_ms(500))?, 1);
+    bar.write32(IMC, LSC);
     bar.read32(ICR);
+    drain(first)?;
 
     let second = sys::notify_create()?;
     let second_irq = dev.enable_msi(second, 2)?;
     sys::close(second_irq.irq)?;
+    bar.write32(IMS, LSC);
     bar.write32(ICS, LSC);
     assert_eq!(sys::notify_wait(second, sys::after_ms(500))?, 2);
-    bar.read32(ICR);
     assert_eq!(sys::notify_wait(first, sys::clock()), Err(Error::TimedOut));
     println!("pci-irq-check: replaced enabled MSI; next link event reached the new route");
 
+    // Drain the previous stimulus before sending a fresh event with MSI off.
+    bar.write32(IMC, LSC);
+    bar.read32(ICR);
     dev.disable_irqs()?;
     assert_eq!(dev.config_read(msi + 2, 2)? & 1, 0);
+    drain(second)?;
+    bar.write32(IMS, LSC);
     bar.write32(ICS, LSC);
     assert_eq!(
         sys::notify_wait(second, sys::after_ms(500)),
