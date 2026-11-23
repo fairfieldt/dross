@@ -49,7 +49,7 @@ def main():
     flags='-C link-arg=-zmax-page-size=4096'
     common=['cargo','build','--offline','--locked','--release','--config','profile.release.debug=0','--target','aarch64-unknown-none','--target-dir',work/'actors-cargo']
     command=common+['--manifest-path',REPO/'dross/Cargo.toml']
-    for package,name in [('init','init'),('dross-unixd','unixd'),('fsd','fsd'),('dross-serviced','serviced'),('apple-watchdog','apple-watchdog'),('apple-usbd','apple-usbd'),('apple-mtp','apple-mtp'),('apple-pmgr','apple-pmgr'),('apple-smc','apple-smc')]:command+=['-p',package,'--bin',name]
+    for package,name in [('init','init'),('dross-unixd','unixd'),('fsd','fsd'),('dross-serviced','serviced'),('apple-watchdog','apple-watchdog'),('apple-usbd','apple-usbd'),('apple-mtp','apple-mtp'),('apple-pmgr','apple-pmgr'),('apple-smc','apple-smc'),('powerd','powerd')]:command+=['-p',package,'--bin',name]
     run('actors',command,env={'RUSTFLAGS':flags})
     for name,manifest,features in [('apple-pinctrl','user/apple-pinctrl/Cargo.toml',['native']),('apple-audio-cutoff-low-check','user/apple-audio/tools/cutoff-low-check/native/Cargo.toml',[]),('apple-sio-admac-deny-probe','user/apple-audio/tools/sio-deny-probe/Cargo.toml',['native'])]:
         command=common+['--manifest-path',REPO/'dross'/manifest,'--bin',name]+(['--features',','.join(features)]if features else[])
@@ -75,6 +75,7 @@ def main():
         depinfo[name]=deps
     record.update(actors=actors,depinfo=depinfo)
     parts.update({'rootfs.tar':(inputs/'rootfs.tar').read_bytes(),'tpmtfw-j413.bin':(inputs/'tpmtfw-j413.bin').read_bytes(),'init.conf':(REPO/q.CONFIG).read_bytes(),'boot-epoch':str(int(time.time())).encode()})
+    parts[q.boot_profiles.MEMBER] = q.profiles(parts['init.conf'])
     packet=work/'packet';packet.mkdir();(packet/'desktop.bundle').write_bytes(encode(parts.items()));(packet/'init.conf').write_bytes(parts['init.conf'])
     q.modules((packet/'desktop.bundle').read_bytes());record['kernels']={}
     for cohort,features in [('normal-control',[]),('urgent-window',['apple-urgent-low-qualification'])]:

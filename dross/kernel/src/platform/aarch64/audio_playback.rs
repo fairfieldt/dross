@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! J413 speaker playback capsule: writable ADMAC, MCA, MCA switch and NCO
 //! windows, the ADMAC IRQ and a translated DMA group on SIO DART stream 2.
-//! Issued only when the boot's init.conf names `@hardware/apple-audio-playback`;
-//! it is then registered before the SID2 deny capsule, which needs the whole
-//! SIO DART and is therefore not issued in the same boot. AP88 stays with the
-//! audio cutoff capsules: this grants no amplifier shutdown control.
+//! Issued for the playback boot profile, which excludes SID2 deny. AP88 stays
+//! with the audio cutoff capsules: this grants no amplifier shutdown control.
 #[path = "audio_transport_inventory.rs"]
 mod inventory;
 // The included inventory resolves `super::pmgr`.
@@ -17,8 +15,6 @@ use crate::{
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use dross_abi::rights;
 
-/// Matched with or without the move marker (`@!`) init.conf uses for sole owners.
-pub const NAME: &[u8] = b"hardware/apple-audio-playback=";
 const WINDOWS: [(&str, u64, u64); 4] = [
     ("admac", 0x238200000, 0x34000),
     ("mca", 0x238400000, 0x18000),
@@ -32,18 +28,15 @@ const SIO_DART: (u64, u32) = (0x235004000, 2);
 const SIO_DART_IRQ: u32 = 769;
 const SIO_ADMA_POWER: u64 = bootinfo::apple_pmgr::BASE + 0x2a8;
 
-fn requested() -> bool {
-    super::boot::INIT_CONFIG
-        .get()
-        .is_some_and(|c| c.windows(NAME.len()).any(|w| w == NAME))
-}
-
 pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
-    if !requested() {
-        return;
-    }
     if let Err(reason) = inventory::inspect(tree, crate::mem::overlaps_ram) {
         crate::println!("audio-playback: unavailable: {reason:?}");
+        return;
+    }
+    if WINDOWS.iter().any(|&(_, base, size)| crate::mem::overlaps_ram(base, size))
+        || crate::mem::overlaps_ram(SIO_DART.0, 0x4000)
+    {
+        crate::println!("audio-playback: registers overlap RAM");
         return;
     }
     let group = match crate::iommu::register_admac(SIO_ADMA_POWER, WINDOWS[0].1, ADMAC_CHANNELS, SIO_DART, SIO_DART_IRQ) {
@@ -86,4 +79,5 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
         Object::Channel(consumer),
         rights::READ | rights::WAIT | rights::TRANSFER | rights::DUPLICATE,
     ));
+    crate::println!("audio-playback: J413 SID2 playback capsule issued");
 }
