@@ -1,0 +1,13 @@
+[package]
+name = "settings-images-check"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+publish = false
+
+[workspace]
+
+[dependencies]
+dross-host = { path = "../../toolchain/host" }
+dross-rt = { path = "../../user/rt", default-features = false }
+oscar-settingsd = { path = "../../desktop/settingsd", features = ["client"] }
