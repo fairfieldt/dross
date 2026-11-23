@@ -2,7 +2,7 @@
 
 Dross can boot, update services, run a native file and TCP client, and shut down cleanly with no Unix server installed. In a mixed image, the same client and a BusyBox shell share the providers. The desktop session, launcher and Six receive an explicit Unix launch endpoint. Unixd runs with read-only machine diagnostics and requests orderly power transitions from init.
 
-The [architecture review](KERNEL-BOUNDARY-REVIEW.md) describes the baseline at `b3de6ef1b`. The [parallel work plan](KERNEL-BOUNDARY-WORK.md) lists assignments A through J and their dependencies. The device runs below are still open.
+The [architecture review](KERNEL-BOUNDARY-REVIEW.md) describes the baseline at `b3de6ef1b`. The [parallel work plan](KERNEL-BOUNDARY-WORK.md) lists assignments A through J and their dependencies. The [hardware qualification record](KERNEL-BOUNDARY-HARDWARE.md) gives the November 23 device results and remaining checks.
 
 ## Storage and native userland
 
@@ -61,7 +61,7 @@ Older packaged controllers and diagnostic programs can still use default launch,
 
 The host ABI check pins calls 164 through 168, including native diagnostic record call 165. It also checks legacy log call 90 and prevents reassignment of retired slots 145, 146 and 155. Legacy kernel and bundle pairs provide rollback for the hardware cohorts. [ABI checks](abi/tests/syscall_numbers.rs)
 
-## Physical runs
+## Physical qualification procedure
 
 Use the combined source revision for the kernel, boot bundle and qualification clients. Record the model, profile, revision and observed finish or retention outcome with each capture.
 
@@ -75,6 +75,6 @@ Use the combined source revision for the kernel, boot bundle and qualification c
 | Steam Deck | Use the opt-in S3 graph and record each participant's prepare, cancel or resume. Run three sleep/wake cycles on the docked LCD Deck and check display, input and Ethernet. On uncertain wake, check the retained device and DMA backing. [Physical power procedure](user/powerd/POWER.md#physical-qualification) |
 | Five / Cedar | Run the native GLES client on the supported Five graph, check its pixel results and frame acknowledgements, then close it and check storage and engine shutdown. Repeat cold boots to cover the intermittent startup stall. |
 
-Storage qualification on Five still needs a mounted NVMe device. Driver retirement also needs physical evidence for J413 SID2 and PCIe, and for OnePlus USB and UFS. In each case record whether a new owner actually reacquired the device or whether the former backing and authority remained retained. [Driver restart procedure](DRIVER-RESTART.md)
+Storage qualification on Five uses a mounted NVMe device. Driver retirement on J413 exercises SID2 and PCIe, and on OnePlus exercises USB and UFS. In each case record whether a new owner actually reacquired the device or whether the former backing and authority remained retained. [Driver restart procedure](DRIVER-RESTART.md)
 
 Use disposable data for physical storage failure cases. The forced power cut above was performed on a newly created VM disk.
