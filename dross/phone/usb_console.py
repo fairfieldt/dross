@@ -10,7 +10,9 @@ Run it before the boot, from anywhere; it needs no administrator rights and chan
 It writes the text to --out, a record (device properties, times, byte count, why it stopped) to
 --out with .json added, and prints the text as it arrives. Only the Dross device's properties are
 recorded. Exit status: 0 if any text arrived, 1 if the port opened but sent nothing, 2 if the
-device never appeared, 3 if it appeared without a serial port.
+device never appeared, 3 if no usable serial port opened. When booting a RAM image, start the reader in fastboot
+before sending the image. The bootloader disconnects; --wait covers enumeration and the later publication of the
+callout device. Use --serial and --rejoin 0 for evidence from exactly one startup.
 
 When the device leaves and comes back within --rejoin seconds (dwc3d restarted on the running phone: a stop, a crash
 or a shipped build), the port is opened again and the text goes on in the same file. A restarted dwc3d goes on from
@@ -22,7 +24,7 @@ A phone in normal use has no end of its own. To restart it from the Mac:
     python3 dross/phone/usb_console.py --restart
 
 This writes the console's restart request (`dross: restart`) to the port and waits for the device to leave the bus.
-The phone shuts down as at the end of any image and comes back in Android. Exit status: 0 once the device has left, 2
+The phone shuts down and starts the OS installed on it. Exit status: 0 once the device has left, 2
 if there was no device, 3 if it had no port, 4 if it was still there 30 s after the request.
 
 To restart it into its fastboot screen instead, ready for `fastboot boot` or `fastboot flash`, with no buttons:
@@ -102,12 +104,16 @@ def open_port(path):
     fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     # open() raises DTR and the phone starts sending at once. tty.setraw's default TCSAFLUSH would discard what has
     # arrived since: console-1 lost its first 1020 bytes that way (results/oneplus-6/port-20261111/usb/console-1.log).
-    tty.setraw(fd, termios.TCSANOW)
     try:
-        # Opening raises DTR already; set it explicitly too, since the device holds its log until it sees DTR.
-        fcntl.ioctl(fd, termios.TIOCMBIS, struct.pack('I', termios.TIOCM_DTR | termios.TIOCM_RTS))
-    except (AttributeError, OSError):
-        pass
+        tty.setraw(fd, termios.TCSANOW)
+        try:
+            # Opening raises DTR already; set it explicitly too, since the device holds its log until it sees DTR.
+            fcntl.ioctl(fd, termios.TIOCMBIS, struct.pack('I', termios.TIOCM_DTR | termios.TIOCM_RTS))
+        except (AttributeError, OSError):
+            pass
+    except BaseException:
+        os.close(fd)
+        raise
     return fd
 
 
@@ -184,33 +190,44 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
         print(f'usb_console: {reason}; {record.get("bytes", 0)} bytes to {out}', file=sys.stderr)
         return status
 
-    found = None
+    # macOS publishes the USB device, IOSerialBSDClient, and usable callout in separate
+    # steps. Re-resolve the matching device/port after each transient open failure.
+    # Never write a restart request on these retries: only the passive reader uses them.
+    def try_port(path):
+        try:
+            return open_port(path)
+        except OSError as e:
+            if e.errno not in (errno.ENOENT, errno.ENXIO, errno.ENODEV, errno.EIO, errno.EBUSY):
+                raise
+            note('port not ready', path=path, errno=e.errno)
+            return None
+
+    fd = None
+    out.write_bytes(b'')
     while now() - began < a.wait:
         devices = listing(lister)
         if devices is None:
             record['ioreg_failures'] = record.get('ioreg_failures', 0) + 1
-            sleep(a.poll)
-            continue
-        found = find(devices, serial=a.serial)
-        if found and found[1]:
-            break
-        if found and 'device' not in record:
-            record['device'] = found[0]
-            note('device', properties=found[0])
+        else:
+            found = find(devices, serial=a.serial)
+            if found:
+                if 'device' not in record and not found[1]:
+                    note('device', properties=found[0])
+                record['device'] = found[0]
+                if found[1]:
+                    path = found[1][0]
+                    note('port', path=path)
+                    try:
+                        fd = try_port(path)
+                    except OSError as e:
+                        return finish(3, f'could not open {path}: {e}')
+                    if fd is not None:
+                        break
         sleep(a.poll)
-    out.write_bytes(b'')
-    if not found:
+    if fd is None:
+        if 'device' in record:
+            return finish(3, 'device seen but no usable serial port before timeout')
         return finish(2, f'no {VENDOR:04x}:{"/".join(f"{p:04x}" for p in PRODUCTS)} device within {a.wait:g} s')
-    record['device'] = found[0]
-    if not found[1]:
-        note('device', properties=found[0])
-        return finish(3, 'the device appeared but macOS gave it no serial port')
-    path = found[1][0]
-    note('port', path=path)
-    try:
-        fd = open_port(path)
-    except OSError as error:
-        return finish(3, f'could not open {path}: {error}')
     note('opened')
     total, reason = 0, f'read for {a.read:g} s'
     opened = now()
@@ -218,7 +235,7 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
     session = {'id': record['device'].get('sessionID')}
 
     def rejoin():
-        """The port of the device once it has left the bus and come back, within --rejoin seconds (and --read); None
+        """The open fd and path once the device has left the bus and come back, within --rejoin seconds (and --read); None
         if it does not. Coming back is a new enumeration: the device was seen gone, or macOS lists it under a new
         sessionID (a restarted dwc3d can be back on the bus between two looks). A port that closed while the device
         stayed is not a return."""
@@ -229,8 +246,11 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
             gone |= devices is not None and found is None
             renewed = found is not None and session['id'] is not None and found[0].get('sessionID') != session['id']
             if (gone or renewed) and found and found[1]:
-                session['id'] = found[0].get('sessionID')
-                return found[1][0]
+                path = found[1][0]
+                new_fd = try_port(path)
+                if new_fd is not None:
+                    session['id'] = found[0].get('sessionID')
+                    return new_fd, path
             sleep(a.poll)
         return None
 
@@ -255,17 +275,17 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
                     os.close(fd)
                 except OSError:
                     pass
-                back = rejoin() if a.rejoin > 0 else None
+                try:
+                    back = rejoin() if a.rejoin > 0 else None
+                except OSError as error:
+                    fd, reason = None, f'could not reopen the console: {error}'
+                    break
                 if back is None:
                     fd = None
                     break
-                try:
-                    fd = open_port(back)
-                except OSError as error:
-                    fd, reason = None, f'could not open {back} again: {error}'
-                    break
+                fd, path = back
                 record['rejoins'] = record.get('rejoins', 0) + 1
-                note('rejoined', path=back)
+                note('rejoined', path=path)
                 reason = f'read for {a.read:g} s'
                 continue
             if total == 0:
