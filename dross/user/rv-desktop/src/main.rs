@@ -1285,8 +1285,11 @@ fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>, m
         seed = seed.handle("rootfs", sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).unwrap());
     }
     let process = bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start Unix server");
-    // Archived desktop bundles may contain a launcher predating the explicit grant.
-    if b.handle("module/oscar-launcher").is_some() {
+    let instance_only = b.handle("module/launcher-grants").is_some_and(|config| {
+        module_text(config).lines().any(|line| line.split_whitespace().eq(["unix-instance-only"]))
+    });
+    // Older bundles omit the declaration and can contain an older launcher.
+    if !instance_only && b.handle("module/oscar-launcher").is_some() {
         unix_admin::register_compatibility(system, personality, admin).expect("register Unix server");
     }
     let mut unix = Unix { process, personality, admin, mount_at: None };

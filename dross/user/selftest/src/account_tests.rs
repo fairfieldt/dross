@@ -79,6 +79,14 @@ fn oom_case(t: &mut Tally, system: Handle, image: Handle, name: &str, want: i64,
         &alloc::format!("(exit {code:?}, logged {logged}{}, {left} bytes left on its account, a new process there exits {again:?})",
             if lost { " (the kernel log lost records meanwhile)" } else { "" }));
 }
+fn spawn_hosted(boot: &Bootstrap, account: Handle, image: Handle, mode: &str) -> sys::Result<Handle> {
+    let argv = ["posixtest", mode];
+    match boot.handle("unix-launch") {
+        Some(endpoint) => sys::spawn_linux_served(endpoint, image, &argv, &[], None, Some(account)),
+        None => sys::spawn_linux_in(account, image, &argv, &[], None),
+    }
+}
+
 /// Out of memory at fault time, for a native program and a Linux one, while a process on another account goes on.
 fn oom(t: &mut Tally, boot: &Bootstrap) {
     let system = boot.handle("resource/system").unwrap();
@@ -95,11 +103,11 @@ fn oom(t: &mut Tally, boot: &Bootstrap) {
     });
     if let Some(posix) = boot.handle("module/posixtest") {
         oom_case(t, system, image, "a Linux process", 137, true, |account| {
-            sys::spawn_linux_in(account, posix, &["posixtest", "--oom-touch"], &[], None).unwrap()
+            spawn_hosted(boot, account, posix, "--oom-touch").unwrap()
         });
         // Its Linux parent sees it killed by SIGKILL, and goes on.
         oom_case(t, system, image, "a Linux child, whose parent sees SIGKILL", 0, false, |account| {
-            sys::spawn_linux_in(account, posix, &["posixtest", "--oom-fork"], &[], None).unwrap()
+            spawn_hosted(boot, account, posix, "--oom-fork").unwrap()
         });
     }
     sys::channel_write(control, &[], &[]).unwrap();
@@ -184,7 +192,7 @@ pub fn run(t: &mut Tally, boot: &Bootstrap) {
 
     if let Some(image) = boot.handle("module/posixtest") {
         let account = sys::account_create(system, APP_LIMIT).unwrap();
-        let child = sys::spawn_linux_in(account, image, &["posixtest", "--budget-probe"], &[], None).unwrap();
+        let child = spawn_hosted(boot, account, image, "--budget-probe").unwrap();
         assert_eq!(sys::process_wait(child, sys::after_ms(10000)), Ok(0)); sys::close(child).unwrap();
         empty_account(account); sys::close(account).unwrap();
         t.check("Linux spawn, fork and exec preserve ancestor budget", true, "");

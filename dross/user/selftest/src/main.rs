@@ -543,7 +543,8 @@ fn run_all(b: &Bootstrap) -> i32 {
     t.check("oversized spawn CPU rejected", bad_cpu && kept_boot, "");
     let bad_image = sys::spawn(image, "bad-elf", Some(boot), u64::MAX) == Err(Error::BadElf);
     let restored = sys::notify_signal(boot, 2).is_ok() && sys::notify_wait(boot, 0) == Ok(2);
-    let bad_linux = sys::spawn_linux(image, &["bad-elf"], &[], Some(boot)) == Err(Error::BadElf);
+    let unix_launch = b.handle("unix-launch");
+    let bad_linux = sys::spawn_linux_on(unix_launch, image, &["bad-elf"], &[], Some(boot)) == Err(Error::BadElf);
     let restored_linux = sys::notify_signal(boot, 4).is_ok() && sys::notify_wait(boot, 0) == Ok(4);
     t.check("failed spawn preserves bootstrap", bad_image && restored && bad_linux && restored_linux, "");
     sys::close(boot).unwrap();
@@ -551,14 +552,14 @@ fn run_all(b: &Bootstrap) -> i32 {
     elf[16..18].copy_from_slice(&3u16.to_le_bytes());
     elf[64..68].copy_from_slice(&6u32.to_le_bytes());
     elf[80..88].copy_from_slice(&u64::MAX.to_le_bytes());
-    let phdr_wrap = sys::spawn_linux(image, &["bad-elf"], &[], None) == Err(Error::BadElf);
+    let phdr_wrap = sys::spawn_linux_on(unix_launch, image, &["bad-elf"], &[], None) == Err(Error::BadElf);
     elf[16..18].copy_from_slice(&2u16.to_le_bytes());
     elf[64..68].copy_from_slice(&1u32.to_le_bytes());
     elf[72..80].copy_from_slice(&8192u64.to_le_bytes());
     elf[80..88].copy_from_slice(&4096u64.to_le_bytes());
     elf[96..104].copy_from_slice(&0u64.to_le_bytes());
     elf[104..112].copy_from_slice(&4096u64.to_le_bytes());
-    let phdr_underflow = sys::spawn_linux(image, &["bad-elf"], &[], None) == Err(Error::BadElf);
+    let phdr_underflow = sys::spawn_linux_on(unix_launch, image, &["bad-elf"], &[], None) == Err(Error::BadElf);
     t.check("malformed Linux ELF headers", phdr_wrap && phdr_underflow, "");
     sys::vm_unmap(addr, 8192).unwrap();
     sys::close(image).unwrap();
