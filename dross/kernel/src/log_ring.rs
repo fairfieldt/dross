@@ -1,46 +1,14 @@
 //! Shared bounded kernel log retention.
 use core::fmt::{self, Write};
 use spin::Mutex;
-/// The last MiB of the log as records in Linux's /dev/kmsg format ("6,SEQ,USEC,-;MESSAGE\n"), for programs that
-/// read /dev/kmsg (ethd's network log sends it to the LAN).
-const RING_BYTES: usize = 1 << 20;
+use dross_abi::{Error, log_record::RETAINED_BYTES};
 
-pub struct Ring {
-    buf: [u8; RING_BYTES],
-    /// Bytes ever written.
-    written: u64,
-    seq: u64,
-}
+mod retained;
+pub(crate) use retained::Format;
+use retained::Ring;
 
-pub(crate) static RING: Mutex<Ring> = Mutex::new(Ring {
-    buf: [0; RING_BYTES],
-    written: 0,
-    seq: 0,
-});
-
-impl Ring {
-    fn put(&mut self, b: u8) {
-        self.buf[(self.written % RING_BYTES as u64) as usize] = b;
-        self.written += 1;
-    }
-
-    pub(crate) fn record(&mut self, us: u64, args: fmt::Arguments) {
-        struct W<'a>(&'a mut Ring);
-        impl Write for W<'_> {
-            fn write_str(&mut self, s: &str) -> fmt::Result {
-                // One record is one line.
-                for b in s.bytes() {
-                    self.0.put(if b == b'\n' { b' ' } else { b });
-                }
-                Ok(())
-            }
-        }
-        let seq = self.seq;
-        self.seq += 1;
-        let _ = write!(W(self), "6,{seq},{us},-;{args}");
-        self.put(b'\n');
-    }
-}
+/// The last MiB of complete native diagnostic records.
+static RING: Mutex<Ring<RETAINED_BYTES>> = Mutex::new(Ring::new());
 
 /// Private cold-owner progress publication after exact capability authentication.
 /// One try-lock and a fixed numeric record: no heap, console drain, device access,
@@ -79,38 +47,17 @@ pub(crate) fn add(us: u64, args: fmt::Arguments) {
         }
     };
     let lost = LOST.swap(0, core::sync::atomic::Ordering::Relaxed);
-    if lost != 0 {
-        ring.record(us, format_args!("({lost} log records lost: the log was held too long)"));
-    }
+    ring.record_loss(us, lost);
     ring.record(us, args);
 }
 
-/// The record at `cursor` (a byte position, 0 for the oldest kept), with the cursor moved past it.
-pub fn read_record(cursor: &mut u64) -> Option<alloc::vec::Vec<u8>> {
-    let r = RING.lock();
-    let oldest = r.written.saturating_sub(RING_BYTES as u64);
-    if *cursor < oldest {
-        // Overwritten: resume at the first whole record still there.
-        let mut at = oldest;
-        while at < r.written && r.buf[(at % RING_BYTES as u64) as usize] != b'\n' {
-            at += 1;
-        }
-        *cursor = at + 1;
-    }
-    // Find the record's end first, so the copy allocates once: writers wait while this holds the ring.
-    let mut end = *cursor;
-    while end < r.written && r.buf[(end % RING_BYTES as u64) as usize] != b'\n' {
-        end += 1;
-    }
-    if end >= r.written {
-        return None;
-    }
-    let mut out = alloc::vec::Vec::with_capacity((end + 1 - *cursor) as usize);
-    for at in *cursor..=end {
-        out.push(r.buf[(at % RING_BYTES as u64) as usize]);
-    }
-    *cursor = end + 1;
-    Some(out)
+/// Read one record starting at an opaque retention cursor (0 for the oldest kept).
+pub(crate) fn read_record(
+    cursor: &mut u64,
+    format: Format,
+    capacity: usize,
+) -> Result<alloc::vec::Vec<u8>, Error> {
+    RING.lock().read(cursor, format, capacity)
 }
 
 /// Lines from programs' `LOG` calls. They go into the ring at once, but to the console later, from `drain`, which runs

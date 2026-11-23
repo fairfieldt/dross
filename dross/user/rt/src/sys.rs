@@ -37,6 +37,40 @@ pub fn log(s: &str) {
     let _ = syscall(n::LOG, [s.as_ptr() as u64, s.len() as u64, 0, 0, 0, 0]);
 }
 
+/// Read one native diagnostic record through a read-only System capability.
+pub fn log_read_record<'a>(
+    system: Handle,
+    cursor: &mut u64,
+    buffer: &'a mut [u8],
+) -> Result<dross_abi::log_record::Record<'a>> {
+    let mut next = *cursor;
+    let bytes = read_log(n::LOG_READ_RECORD, system, &mut next, buffer)?;
+    let record = dross_abi::log_record::Record::decode(bytes).ok_or(Error::InvalidArgs)?;
+    *cursor = next;
+    Ok(record)
+}
+
+/// Legacy presentation for readers supporting kernels built before LOG_READ_RECORD.
+pub fn log_read_kmsg<'a>(
+    system: Handle,
+    cursor: &mut u64,
+    buffer: &'a mut [u8],
+) -> Result<&'a [u8]> {
+    read_log(n::LOG_READ, system, cursor, buffer)
+}
+
+fn read_log<'a>(number: u64, system: Handle, cursor: &mut u64, buffer: &'a mut [u8]) -> Result<&'a [u8]> {
+    let length = syscall(number, [
+        system.0 as u64,
+        cursor as *mut u64 as u64,
+        buffer.as_mut_ptr() as u64,
+        buffer.len() as u64,
+        0,
+        0,
+    ])?;
+    buffer.get(..length as usize).ok_or(Error::OutOfRange)
+}
+
 /// Waits until this program's unfinished stream line (`log_stream`) and the lines logged so far, by anyone, are on
 /// the console.
 pub fn log_written() {

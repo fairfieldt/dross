@@ -25,6 +25,7 @@ mod channel_cycles;
 mod launch_tests;
 mod sdk_tests;
 mod file_tests;
+mod log_tests;
 mod network_tests;
 mod network_extension_tests;
 mod service_tests;
@@ -38,6 +39,7 @@ fn main(boot: Handle) -> i32 {
         "exit42" => 42,
         "bench" => bench::run(&b, false),
         "clock" => bench::run(&b, true),
+        "native-log" => log_tests::run(&b),
         "native-protocols" => {
             let mut t = Tally { passed: 0, failed: 0 };
             network_tests::run(&mut t);
@@ -855,19 +857,13 @@ fn run_all(b: &Bootstrap) -> i32 {
     if t.failed == 0 { 0 } else { 1 }
 }
 
-/// Whether a kernel log record (LOG_READ) ends with exactly `line`.
+/// Whether a native diagnostic record contains exactly `line`.
 fn log_has(system: Handle, line: &str) -> bool {
     let mut cursor = 0u64;
-    let mut record = alloc::vec![0u8; 16 << 10];
-    while let Ok(n) = sys::raw(dross_abi::sys::LOG_READ,
-        [system.0 as u64, &mut cursor as *mut u64 as u64, record.as_mut_ptr() as u64, record.len() as u64, 0, 0])
-    {
-        let text = &record[..n as usize];
-        let text = text.strip_suffix(b"\n").unwrap_or(text);
-        if let Some(at) = text.iter().position(|&b| b == b';') {
-            if &text[at + 1..] == line.as_bytes() {
-                return true;
-            }
+    let mut buffer = alloc::vec![0u8; 16 << 10];
+    while let Ok(record) = sys::log_read_record(system, &mut cursor, &mut buffer) {
+        if record.text == line.as_bytes() {
+            return true;
         }
     }
     false

@@ -1,5 +1,5 @@
 //! The console: text from a source to the host over the ACM data endpoint, once a host program has the port open. On dross the
-//! source is the kernel log (`LOG_READ`), which holds every program's lines, so any image that runs this driver carries its log
+//! source is the kernel log (`LOG_READ_RECORD`), which holds every program's lines, so any image that runs this driver carries its log
 //! to the host as well as to the screen.
 use crate::descriptors::Class;
 use crate::gadget::Driver;
@@ -116,21 +116,27 @@ pub fn kmsg_line(record: &[u8], out: &mut Vec<u8>) {
         let usec: u64 = core::str::from_utf8(usec).ok()?.parse().ok()?;
         Some((usec, &record[semicolon + 1..]))
     })();
-    match parsed {
-        Some((usec, message)) => {
-            use core::fmt::Write;
-            struct Bytes<'a>(&'a mut Vec<u8>);
-            impl Write for Bytes<'_> {
-                fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                    self.0.extend_from_slice(s.as_bytes());
-                    Ok(())
-                }
-            }
-            let _ = write!(Bytes(out), "[{:5}.{:06}] ", usec / 1_000_000, usec % 1_000_000);
-            out.extend_from_slice(message);
+    if let Some((usec, message)) = parsed {
+        diagnostic_line(usec, message, out);
+    } else {
+        out.extend_from_slice(record);
+        if out.last() != Some(&b'\n') {
+            out.push(b'\n');
         }
-        None => out.extend_from_slice(record),
     }
+}
+
+pub fn diagnostic_line(usec: u64, message: &[u8], out: &mut Vec<u8>) {
+    use core::fmt::Write;
+    struct Bytes<'a>(&'a mut Vec<u8>);
+    impl Write for Bytes<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            self.0.extend_from_slice(s.as_bytes());
+            Ok(())
+        }
+    }
+    let _ = write!(Bytes(out), "[{:5}.{:06}] ", usec / 1_000_000, usec % 1_000_000);
+    out.extend_from_slice(message);
     if out.last() != Some(&b'\n') {
         out.push(b'\n');
     }
