@@ -168,6 +168,17 @@ lease held. Hallow's installed stage 1 is still gate v3, which stays at m1n1 whe
 the cable in the installed image starts only through these commands (aarch64/apple/platform_session.py). Both set up
 the controller tools (aarch64/apple/host-setup.py) in the checkout's target/ themselves.
 
+The Mac Pro (`indite`) and the Steam Deck (`deck`) build on voyage and keep an installed image beside their own OS
+(Debian, SteamOS), which installs it. Their firmware, SSH host key and authorized keys, Quake's data, the pi runtime
+and the Deck's boot target are declared inputs in platforms.toml; no build reads a path of voyage's. `install`
+takes a gpuq lease of its own and puts the build there: on indite, DROSS.EFI and a GRUB loader under
+`/var/lib/dross/indite/` (stability/indite_install.py); on the Deck, the EFI image on the microSD card, from SteamOS,
+without creating a boot entry (stability/deck_install.py). `run` boots the installed image once and returns when the
+desktop is ready, which for every target means the log shows a frame, the launcher's list and its first app starting,
+with no failure (stability/desktop_ready.py); indite also waits for trashcan's model to answer. `stop` returns the
+machine to its own OS and releases the lease (stability/mac_installed.py, stability/deck_boot_target.py). A run is
+bounded to 20 hours (`--seconds`).
+
 If one of these commands can't do something a target needs, fix the command (tools/platform.py, platforms.toml).
 Don't work around it with a script.
 
