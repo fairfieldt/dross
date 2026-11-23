@@ -475,11 +475,10 @@ def location_restart(work, accel):
 NETSTACK = ROOT / 'netstack3/target/aarch64-unknown-none/release'
 
 
-def echo_server():
-    """A TCP echo server on this host's tailnet address, which the guest reaches through QEMU's NAT."""
+def echo_server(address=None):
+    """A TCP echo server reachable through QEMU's NAT. Defaults to the host's tailnet address when available."""
     import socketserver
-    address = '127.0.0.1'
-    if shutil.which('tailscale'):
+    if address is None and shutil.which('tailscale'):
         address = subprocess.check_output(['tailscale', 'ip', '-4'], text=True, timeout=10,
                                          env={**os.environ, 'TAILSCALE_BE_CLI': '1'}).strip().splitlines()[0]
 
@@ -489,9 +488,62 @@ def echo_server():
                 self.request.sendall(data)
 
     socketserver.ThreadingTCPServer.daemon_threads = True
-    server = socketserver.ThreadingTCPServer((address, 0), Echo)
+    server = socketserver.ThreadingTCPServer((address or '127.0.0.1', 0), Echo)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
+
+
+def provider_boundaries(work, accel, mixed):
+    """The same native file and TCP client across an fsd restart, alone or alongside a Unix shell."""
+    root = work / 'disk-root'
+    (root / 'home').mkdir(parents=True)
+    (root / 'home/marker').write_bytes(b'file from Oscar\n')
+    image = work / 'disk.img'
+    server = echo_server('127.0.0.1')
+    port = server.server_address[1]
+    try:
+        if mixed:
+            (root / 'restart.sh').write_text('set -e\n'
+                f'nc 10.0.2.2 {port} < /disk/home/marker > /tmp/echo\n'
+                'cmp /disk/home/marker /tmp/echo\n/usr/bin/initctl restart fsd\n')
+        subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(root)], check=True)
+        routes = 'mount root /disk\nnetservice netservice\n' if mixed else 'fs-shutdown fs-end\nchannel ctl\ninitctl ctl\n'
+        fs_grant = '@root=service' if mixed else '@fs-end=shutdown'
+        net_grant = '@netservice=service' if mixed else ''
+        restart = ('check /bin/busybox 0 sh /disk/restart.sh\n' if mixed else
+                   'native-check initctl-fixture 0 %role=restart %target=fsd @ctl=initctl\n')
+        conf = ('channel disk\nchannel ethernet\nchannel fsready\nchannel netready\nchannel network\n'
+                'channel fsadmin\nchannel fsview\nchannel before\nchannel resume\nchannel after\n' + routes
+                + 'broker @fsadmin=admin/files @fsview=view/app %rules/app=files:files\n'
+                + VIRTIOD.format(extra='@disk=disk @ethernet=ethernet')
+                + f'service fsd @disk=block @fsadmin=services @fsready=ready {fs_grant} %stop-ms=20000 '
+                  '%files-root=/home %writable=1\n'
+                  'require fsready 30000 7265616479\n'
+                + f'native unix-netd @ethernet=ethernet @netready=ready @network=native/connect {net_grant} '
+                  '%ip=10.0.2.15 %prefix=24 %gateway=10.0.2.2\n'
+                  'require netready 30000 7265616479\n'
+                + f'native native-provider-check @fsview=files-view @network=network @before=before @resume=resume '
+                  f'@after=after %port={port}\nrequire before 20000 7265616479\n' + restart
+                + 'send resume resume\nrequire after 20000 7265616479\n')
+        modules = [('serviced', NATIVE / 'serviced'), ('unix-netd', UNIX / 'native/aarch64-unknown-none/release/unix-netd'),
+                   ('native-provider-check', NATIVE / 'native-provider-check')]
+        if not mixed:
+            modules.append(('initctl-fixture', NATIVE / 'initctl-fixture'))
+        guest = Guest(work, conf + 'reboot\n', disk=image, unixd=mixed, modules=modules, accel=accel,
+                      arguments=['-netdev', 'user,id=net', '-device', 'virtio-net-device,netdev=net'])
+        try:
+            guest.finish(120)
+        finally:
+            guest.close()
+        if b'service fsd: start 2' not in guest.output:
+            raise RuntimeError(f'fsd did not restart; see {guest.log}')
+        grants = next(line for line in guest.output.splitlines() if b'init: started with' in line)
+        if (b'module/unixd ' in grants) != mixed or (b'module/rootfs.tar ' in grants) != mixed:
+            raise RuntimeError(f'unexpected init grants: {grants!r}')
+        clean(image, 'provider restart')
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def stepper(guest):
@@ -2594,7 +2646,8 @@ def main():
             {'block': block, 'format': formatted, 'disk-check': disk_check, 'lwext4-check': lwext4_check, 'relabel': relabelled, 'network': network, 'network-restart': network_restart, 'location-restart': location_restart, 'desktop': desktop,
              'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
              'late-wired': late_wired, 'offline-adapters': offline_adapters, 'two-links': two_links, 'wifi-only': wifi_only, 'silent-wired': lambda w, a: wifi_only(w, a, silent_first=True), 'wired-no-router': wired_no_router, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'audio-restart': audio_restart, 'shell-mic': shell_mic, 'shell-wifi': shell_wifi, 'shell-open': shell_open, 'session-end': session_end, 'jobs': jobs, 'layout': layout, 'bonds': bonds, 'reconnect': reconnect, 'shipped-age': shipped_age,
-             'seat-restart': seat_restart}[name](work, args.accel)
+             'seat-restart': seat_restart, 'native-providers': lambda w, a: provider_boundaries(w, a, False),
+             'mixed-providers': lambda w, a: provider_boundaries(w, a, True)}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

@@ -38,6 +38,11 @@ path = "src/bin/files-check.rs"
 test = false
 bench = false
 [[bin]]
+name = "native-provider-check"
+path = "src/bin/native-provider-check.rs"
+test = false
+bench = false
+[[bin]]
 name = "seat-relay"
 path = "src/bin/seat-relay.rs"
 test = false
