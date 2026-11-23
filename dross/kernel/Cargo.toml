@@ -42,6 +42,7 @@ enchilada-reset-snapshot = []
 # OnePlus 6 LPASS nameservice census only; no NGD/QMI power or codec operation.
 enchilada-slim-census = ["qcom-audio/lpass-ns"]
 enchilada-slim-power = ["enchilada-slim-census"]
+enchilada-ngd-enumerate = ["enchilada-slim-power"]
 # CPU qualification only; inherits Apple-board refusal and RAM cutoff.
 memory-retirement-fixture = ["audio-cutoff-fixture"]
 pm-probe = []

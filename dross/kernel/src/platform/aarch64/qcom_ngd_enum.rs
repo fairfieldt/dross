@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Fixed A6003 NGD1 discovery after the matched QMI power acknowledgement.
+//! R11 drivers/slimbus/slim-msm-ngd.c NGD_BASE_V2, ngd_slim_setup,
+//! ngd_slim_rx_msgq_thread, ngd_get_laddr; slim-msm.c msm_send_msg_buf.
+//! No codec writes, codec register reads, GPIO, audio channel or BAM use.
+use dross_abi::{Error, io};
+const SENT: u32 = 1 << 31;
+const RX: u32 = 1 << 30;
+const ERRORS: u32 = 0x2e00_0000;
+struct Port<F> {
+    base: u64,
+    guard: F,
+    until: u64,
+}
+impl<F: Fn() -> Result<(), Error>> Port<F> {
+    fn check(&self) -> Result<(), Error> {
+        (self.guard)()?;
+        if crate::time::now_ns() >= self.until {
+            Err(Error::TimedOut)
+        } else {
+            Ok(())
+        }
+    }
+    fn read(&self, reg: u64) -> Result<u32, Error> {
+        self.check()?;
+        Ok(io::read32(self.base + reg))
+    }
+    fn write(&self, reg: u64, v: u32) -> Result<(), Error> {
+        self.check()?;
+        io::write32(self.base + reg, v);
+        crate::dma_noncached::barrier();
+        Ok(())
+    }
+    fn wait(&self, bits: u32) -> Result<u32, Error> {
+        for _ in 0..50_000 {
+            let s = self.read(0x14)?;
+            if s & ERRORS != 0 {
+                return Err(Error::AccessDenied);
+            }
+            if s & bits == bits {
+                return Ok(s);
+            }
+            core::hint::spin_loop()
+        }
+        Err(Error::TimedOut)
+    }
+    fn receive(&self) -> Result<([u8; 32], usize), Error> {
+        self.wait(RX)?;
+        let hdr = self.read(0x70)?.to_le_bytes();
+        let n = usize::from(hdr[0] & 31);
+        if n < 3 {
+            return Err(Error::InvalidArgs);
+        }
+        let mut b = [0; 32];
+        b[..4].copy_from_slice(&hdr);
+        for i in 1..n.div_ceil(4) {
+            b[i * 4..i * 4 + 4].copy_from_slice(&self.read(0x70 + 4 * i as u64)?.to_le_bytes());
+        }
+        self.write(0x18, RX)?;
+        Ok((b, n))
+    }
+    fn send(&self, buf: &[u8]) -> Result<(), Error> {
+        if self.read(0x14)? & (RX | SENT | ERRORS) != 0 {
+            return Err(Error::Busy);
+        }
+        for (i, c) in buf.chunks(4).enumerate() {
+            let mut w = [0; 4];
+            w[..c.len()].copy_from_slice(c);
+            self.write(0x30 + i as u64 * 4, u32::from_le_bytes(w))?;
+        }
+        self.wait(SENT)?;
+        self.write(0x18, SENT)
+    }
+    fn peer(&self, tid: u8, ea: [u8; 6]) -> Result<Option<u8>, Error> {
+        let mut query = [0x4a, 0x0d, 0xff, 0, 0, 0, 0, 0, 0, 0];
+        query[3] = tid;
+        query[4..].copy_from_slice(&ea);
+        self.send(&query)?;
+        let (r, n) = self.receive()?;
+        if n != 11 || r[0] >> 5 != 6 || r[1] != 0x0e || r[3] != tid {
+            return Err(Error::InvalidArgs);
+        }
+        if r[4..10] == [0; 6] {
+            return Ok(None);
+        }
+        if r[4..10] != ea || r[10] == 0xff {
+            return Err(Error::InvalidArgs);
+        }
+        Ok(Some(r[10]))
+    }
+}
+pub(super) fn census(
+    base: u64,
+    end: u64,
+    guard: impl Fn() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let port = Port {
+        base,
+        guard,
+        until: end.min(crate::time::now_ns().saturating_add(1_000_000_000)),
+    };
+    if port.read(0)? != 0 || port.read(4)? != 0x40c || port.read(0x14)? != 0 {
+        return Err(Error::Busy);
+    }
+    let en = port.read(0x10)?;
+    let rx = port.read(8)?;
+    // Only from a disabled/empty boot generation, and only while the core owner
+    // holds the guard. GIC interrupt remains masked. Poll the hardware status.
+    port.write(0x10, 0xfe00_0000)?;
+    port.write(8, rx | 0x10000)?;
+    port.write(0, 1)?;
+    let (cap, n) = port.receive()?;
+    if cap[0] >> 5 != 6 || cap[1] != 0 {
+        return Err(Error::InvalidArgs);
+    }
+    crate::println!(
+        "qcom-ngd: master capability, len={n} status={:#x}",
+        port.read(4)?
+    );
+    port.send(&[0xc7, 1, 0xff, 0xd9, 0xc5, 1, 1])?;
+    if port.read(4)? & 2 == 0 {
+        return Err(Error::NotFound);
+    }
+    let pgd = port.peer(1, [0, 1, 0x50, 2, 0x17, 2])?;
+    let ifd = port.peer(2, [0, 0, 0x50, 2, 0x17, 2])?;
+    crate::println!("qcom-ngd: address-query PGD={pgd:?} IFD={ifd:?}");
+    if pgd.is_some() && pgd == ifd {
+        return Err(Error::InvalidArgs);
+    }
+    port.write(0, 0)?;
+    port.write(0x10, en)?;
+    port.write(8, rx)?;
+    if port.read(0)? != 0 || port.read(0x10)? != en || port.read(8)? != rx {
+        return Err(Error::Busy);
+    }
+    Ok(())
+}

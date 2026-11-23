@@ -67,6 +67,9 @@ pub(crate) fn input_handles(args:[u64;6])->Result<(u32,u32,u32),Error>{super::qc
 #[cfg(not(test))]
 #[path="qcom_adsp_tone.rs"]
 mod tone;
+#[cfg(feature="enchilada-ngd-enumerate")]
+#[path="qcom_ngd_enum.rs"]
+mod ngd_enum;
 struct Inner{
     custody:ManuallyDrop<StartCustody>,firmware:Arc<Firmware>,_input:Arc<Memory>,
     image:Option<crate::paging::adsp::Image>,smem:Option<crate::paging::adsp::Smem>,
@@ -317,9 +320,11 @@ impl RunningSession{
                                     let version=dross_abi::io::read32(base)>>16;
                                     let cfg=dross_abi::io::read32(bank);let status=dross_abi::io::read32(bank+4);
                                     crate::println!("qcom-slim-power: active node={node} port={port} version={version:#x} cfg={cfg:#x} status={status:#x}");
+                                    #[cfg(feature="enchilada-ngd-enumerate")]
+                                    {if version!=0x201{return Err(Error::NotSupported)}ngd_enum::census(bank,end,||{custody.verify_mapping_window()?;irqs.watchdog_quiet()})?;}
                                     probe.advance_slim_vote(now/1000).map_err(audio_error)?;
                                 }
-                                Vote::Released=>{crate::println!("qcom-slim-power: PASS SELECT/ACTIVE/INACTIVE acknowledged, no bus messages");return Ok((state,window,probe))}
+                                Vote::Released=>{crate::println!("qcom-slim-power: PASS SELECT/ACTIVE/INACTIVE acknowledged");return Ok((state,window,probe))}
                                 _=>{}
                             }
                         }
