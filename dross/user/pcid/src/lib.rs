@@ -16,6 +16,7 @@ pub(crate) mod msi_receiver;
 pub mod assign;
 pub mod enumeration;
 pub mod function;
+pub mod interrupts;
 pub mod port;
 pub mod power;
 

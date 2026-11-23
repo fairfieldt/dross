@@ -26,6 +26,7 @@ const EOI: usize = 0x40;
 const MASKED: u64 = 1 << 16;
 const LEVEL: u64 = 1 << 15;
 const ACTIVE_LOW: u64 = 1 << 13;
+const DELIVERY_PENDING: u32 = 1 << 12;
 /// Remappable format (VT-d): the entry names a remapping entry, not a CPU.
 const REMAPPABLE: u64 = 1 << 48;
 
@@ -215,9 +216,24 @@ pub fn fired_level(gsi: u32) {
     });
 }
 
-/// Masks `gsi` and forgets its route.
-pub fn release(gsi: u32) {
-    with_entry(gsi, |a, pin| a.set(pin, MASKED));
+/// Masks the source and waits for an in-flight delivery to leave the I/O APIC
+/// before changing its route. A timeout keeps the masked route reserved.
+pub fn release(gsi: u32) -> bool {
+    with_entry(gsi, |a, pin| {
+        let low = 0x10 + 2 * pin;
+        let value = a.entries[pin as usize] | MASKED;
+        a.entries[pin as usize] = value;
+        a.write(low, value as u32);
+        let deadline = crate::time::now_ns().saturating_add(1_000_000);
+        while a.read(low) & DELIVERY_PENDING != 0 {
+            if crate::time::now_ns() >= deadline {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        a.set(pin, MASKED);
+        true
+    }).unwrap_or(false)
 }
 
 /// After a resume: every entry as it was (the I/O APICs lost them).

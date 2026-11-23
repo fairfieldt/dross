@@ -344,7 +344,7 @@ impl Device {
         Ok(IrqEvent { notification, bits, irq: *hs.first().ok_or(Error::InvalidArgs)?, wired: false })
     }
 
-    /// Turns MSI and MSI-X off; the vectors are freed.
+    /// Turns MSI and MSI-X off. pcid keeps its routes and returns Busy if it cannot confirm disable.
     pub fn disable_irqs(&self) -> sys::Result<()> {
         self.pci.call(Request { op: op::DISABLE_IRQS, bdf: self.info.bdf as u32, ..Default::default() }, &[]).map(|_| ())
     }

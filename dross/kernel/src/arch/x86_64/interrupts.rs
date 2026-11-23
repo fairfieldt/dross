@@ -68,6 +68,8 @@ isr_return:
 );
 
 pub const TIMER: u8 = 0x30;
+// Lower APIC priority class than every device vector.
+pub const IRQ_DRAIN: u8 = 0x31;
 pub const IPI_TEST: u8 = 0xf0;
 pub const RESCHED: u8 = 0xf1;
 pub const SHOOTDOWN: u8 = 0xf2;
@@ -253,6 +255,10 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
             apic::timer_fired();
             apic::eoi();
             sched::timer_interrupt();
+        }
+        IRQ_DRAIN => {
+            crate::irq::drain_wired();
+            apic::eoi();
         }
         RESCHED => {
             apic::eoi();

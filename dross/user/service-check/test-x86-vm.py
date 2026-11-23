@@ -27,7 +27,7 @@ MSI off and read back, the IOMMU domain freed) before the next run takes the dev
       --bin fsd --bin nvmed --bin audiod --bin audio-restart-client --bin acpid
   DROSS_BUILD_SHA=service-check cargo build --release --manifest-path user/sdhcid/Cargo.toml --features native \\
       --target x86_64-unknown-none --bin sdhci-qemu-server
-  cargo build --release --target x86_64-unknown-none -p service-check --bin pci-restart-fixture
+  cargo build --release --target x86_64-unknown-none -p service-check --bin pci-restart-fixture --bin irq-check
 The kernel, init, pcid, usbd and unixd are built by stage-image.py. Logs go to --work.
 """
 import argparse
@@ -483,12 +483,15 @@ def wired(work, iommu):
         machine.monitor([f'sendkey {k}' for k in 'dross'], .2)
         until('irq-check: SCI bound')
         machine.monitor(['system_powerdown'])
+        until('irq-check: SCI turnover armed')
+        machine.monitor(['system_powerdown'])
         machine.finish(60)
     finally:
         machine.close()
     text = machine.text()
-    need(text, ['scan codes by interrupt', 'irq-check: SCI is level', 'irq-check: ok'], machine.log)
-    print(f'ok irq ({iommu}): the keyboard and the SCI by I/O APIC interrupts; level masked until acked', flush=True)
+    need(text, ['scan codes by interrupt', 'irq-check: SCI is level',
+                'asserted SCI transferred from CPU 0 to CPU 1; old pending bit drained once', 'irq-check: ok'], machine.log)
+    print(f'ok irq ({iommu}): keyboard and level SCI; asserted SCI handed from CPU 0 to CPU 1', flush=True)
 
 
 CASES = {'release': release, 'nic': nic, 'irq': wired, 'nvme': lambda w, i: disk(w, i, 'nvme'), 'usb': lambda w, i: disk(w, i, 'usb'),
