@@ -63,8 +63,7 @@ or GPIO69.
 
 ## Deferred phone runs
 
-Use a clean integrated checkout containing the G3 commit. Start one USB
-console per run before rebooting the phone, and use a fresh image directory
+Use a clean integrated checkout containing the G3 commit. Use a fresh image directory
 for each normal and owner-loss run. The stock tree and firmware paths below
 are relative to the primary checkout's `results` directory.
 
@@ -78,22 +77,26 @@ Set `OUT` to a new directory under `target/` and `EVIDENCE` to a new
 directory under primary `results/`. Run each row with and without
 `--owner-loss`. Preserve `build.json`, `build.log` and `input.conf` and
 the independent console, scope and return observations. Rebuild images
-from source as needed.
+from source as needed. Use the model's gpuq lease for the handset commands.
 
 ```sh
 python3 dross/user/qcom-audiod/build-check.py \
   --stock-dtb "$STOCK" --mainline-dtb "$MAINLINE" --firmware "$FIRMWARE" --out "$OUT"
 mkdir -p "$EVIDENCE"
+python3 dross/phone/usb_console.py --serial "$SERIAL" --fastboot
+# After the same serial enters fastboot, capture the trial console.
 python3 dross/phone/usb_console.py --serial "$SERIAL" --wait 120 --read 35 --rejoin 0 \
   --out "$EVIDENCE/console.log" &
-python3 dross/phone/record_boot.py --serial "$SERIAL" --image "$OUT/dross-$BOARD.img" \
-  --out "$EVIDENCE/boot" --frames "$OUT/frames" --whole-frame
-wait
+CONSOLE_PID=$!
+python3 dross/phone/run.py -s "$SERIAL" boot "$OUT/dross-$BOARD.img" > "$EVIDENCE/boot.log" 2>&1
+wait "$CONSOLE_PID"
 ```
 
-Both images RAM-boot. Confirm ADB returns authorized on the same serial
-and retain the boot and console receipts. Check these results on both
-models:
+Both images RAM-boot. The commands above start from installed Dross. Record
+its normal USB console and confirm direct USB SSH on the same serial after the
+probe returns. On a test phone with Android and a dedicated camera, use
+`record_boot.py` for the boot and confirm ADB returns authorized. Check these
+results on both models:
 
 1. **Normal.** See 240,000 broker-supplied PCM frames, the read-only/transfer authority refusals, the admitted
    amplifier and GPIO69 reset readback, the 50 PCM writes, rendered EOS,
@@ -104,7 +107,7 @@ models:
    with the DSP stream still open. Require the next instance to verify
    mute and report retained state (exit 2) without another PAS1 init/reset
    or SMMU attach. Observe the same physical reset level through the death
-   and restart. Observe the normal reboot and subsequent authorized ADB.
+   and restart. Observe the normal reboot and verify return to the installed OS.
 3. **Capture off.** Require no AFE TX 0x1007, ASM capture, TX feedback,
    SLIMbus, WCD/WDSP, mic-bias or capture endpoint. Preserve protocol and
    grant evidence. Where the existing read-only Enchilada off-check is
