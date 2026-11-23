@@ -14,3 +14,5 @@ not_allowed = {{not allowed}}
 busy = {{the microphone is busy}}
 gone = {{the microphone stopped working}}
 failed = {{it failed ({$code})}}
+play = {{Play}}
+cant-play = {{Couldn’t open the recording.}}

@@ -10,7 +10,6 @@ use dross_rt::{
     Handle,
     bootstrap::Bootstrap,
     deadline::{Deadline, Duration},
-    owned::OwnedHandle,
     println,
     protocol::filesystem::{Directory, File, FileError, open_flags},
     sys,
@@ -19,7 +18,7 @@ use oscar_intl::Intl;
 use oscar_recorder::{HEIGHT, MAX_FRAMES, Recorder, Request, WAV_HEADER, WIDTH, Why, file_name, m, mix, wav_header};
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{Ui, UiOptions};
+use oscar_ui::{Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
 fn soon() -> Deadline {
@@ -147,6 +146,12 @@ fn main(bootstrap: Handle) -> i32 {
         return 1;
     };
     let mut app = Recorder::build(&mut ui, microphone.is_some(), files.is_some());
+    let mut opener = b.handle("open-document").and_then(|handle| {
+        let watch = ui.backend_mut().watch(handle).ok()?;
+        Some((handle, watch))
+    });
+    app.playback_available(&mut ui, opener.is_some());
+    let mut playback_deadline = None;
     let mut take: Option<Take> = None;
     loop {
         if app.closed && take.is_none() {
@@ -154,7 +159,7 @@ fn main(bootstrap: Handle) -> i32 {
         }
         // While recording, drain the microphone twenty times a second.
         let deadline = if take.is_some() { sys::after_ms(50) } else { u64::MAX };
-        let event = match ui.wait(deadline) {
+        let event = match ui.wait(deadline.min(playback_deadline.unwrap_or(u64::MAX))) {
             Ok(event) => event,
             Err(e) => {
                 println!("lost the window server: {e:?}");
@@ -164,6 +169,18 @@ fn main(bootstrap: Handle) -> i32 {
                 return 1;
             }
         };
+        if let Some(until) = playback_deadline && let Some((handle, watch)) = opener
+            && (event == Event::Ready(watch) || sys::clock() >= until) {
+            let mut answer = [1];
+            let response = sys::channel_read(handle, &mut answer, &mut [], 0);
+            if response != Ok((1, 0)) {
+                let _ = sys::close(handle);
+                opener = None;
+            }
+            if response != Ok((1, 0)) || answer[0] != 0 { app.playback_failed(&mut ui); }
+            playback_deadline = None;
+            app.playback_available(&mut ui, opener.is_some());
+        }
         app.handle(&mut ui, event);
         let (Some(microphone), Some(files)) = (microphone, files.as_mut()) else { continue };
         let mut requests = app.take_requests();
@@ -178,6 +195,14 @@ fn main(bootstrap: Handle) -> i32 {
         }
         for request in requests {
             match (request, take.take()) {
+                (Request::Play, None) => {
+                    if let Some((handle, _)) = opener && let Some(name) = app.last_recording() {
+                        if sys::channel_write(handle, name.as_bytes(), &[]).is_ok() {
+                            playback_deadline = Some(sys::after_ms(5000));
+                            app.playback_available(&mut ui, false);
+                        } else { app.playback_failed(&mut ui); }
+                    }
+                }
                 (Request::Start, None) => match start(files, microphone) {
                     Ok(new) => {
                         take = Some(new);

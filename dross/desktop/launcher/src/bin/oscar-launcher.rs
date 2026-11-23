@@ -1240,7 +1240,7 @@ impl Desktop<'_> {
             if managed { boot = boot.value("app-permissions", "1"); }
         }
         if let Some(page) = &entry.settings_page { boot = boot.value("settings-page", page); }
-        if native && entry.program == "oscar-files" && entry.services.contains(&FILES) {
+        if native && matches!(entry.program.as_str(), "oscar-files" | "oscar-recorder") && entry.services.contains(&FILES) {
             let (ours, theirs) = dross_rt::owned::Channel::pair()?;
             sys::channel_bind(ours.as_handle().as_raw(), self.notify, 1 << PICKER_BIT)?;
             self.documents.push(ours.into_untyped());

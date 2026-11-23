@@ -7,7 +7,7 @@ extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 use oscar_ui::{
     Backend, Event, Id, Msg, Ui,
-    widgets::{Button, Column, Label, ProgressBar},
+    widgets::{Button, Column, Label, ProgressBar, Row},
 };
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
@@ -25,6 +25,7 @@ pub const METER_STEPS: u64 = 240;
 pub enum Request {
     Start,
     Stop,
+    Play,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +38,9 @@ enum State {
 
 pub struct Recorder {
     button: Id<Button>,
+    play: Id<Button>,
+    can_play: bool,
+    last: Option<String>,
     meter: Id<ProgressBar>,
     status: Id<Label>,
     state: State,
@@ -49,7 +53,10 @@ impl Recorder {
     pub fn build<B: Backend>(ui: &mut Ui<B>, microphone: bool, files: bool) -> Self {
         let root = ui.root();
         let page = ui.add(root, Column::new().padding(12).gap(8));
-        let button = ui.add(page, Button::new(m::record()).default());
+        let buttons = ui.add(page, Row::new().gap(8));
+        let button = ui.add(buttons, Button::new(m::record()).default());
+        let play = ui.add(buttons, Button::new(m::play()));
+        ui.set_visible(play, false);
         let meter = ui.add(page, ProgressBar::new(m::level()));
         let (state, message) = match (microphone, files) {
             (false, _) => (State::Unavailable, m::no_microphone()),
@@ -58,7 +65,7 @@ impl Recorder {
         };
         let status = ui.add(page, Label::new(message));
         ui.set_enabled(button, state == State::Idle);
-        Self { button, meter, status, state, requests: Vec::new(), closed: false }
+        Self { button, play, can_play: false, last: None, meter, status, state, requests: Vec::new(), closed: false }
     }
     pub fn is_recording(&self) -> bool {
         self.state == State::Recording
@@ -73,6 +80,9 @@ impl Recorder {
                 State::Recording => self.requests.push(Request::Stop),
                 State::Unavailable => {}
             },
+            Event::Activated(id) if id == self.play && self.state == State::Idle && self.can_play && self.last.is_some() => {
+                self.requests.push(Request::Play);
+            }
             Event::CloseRequested => {
                 // Closing never leaves the microphone on or a recording unsaved.
                 if self.state == State::Recording {
@@ -85,6 +95,7 @@ impl Recorder {
     }
     fn show<B: Backend>(&mut self, ui: &mut Ui<B>, state: State, message: Msg) {
         self.state = state;
+        ui.set_visible(self.play, state == State::Idle && self.can_play && self.last.is_some());
         let label = if state == State::Recording { m::stop() } else { m::record() };
         ui.update(self.button, |button, _| button.set_message(label));
         ui.update(self.status, |status, _| status.set_message(message));
@@ -108,7 +119,16 @@ impl Recorder {
         ui.update(self.status, |status, _| status.set_message(m::recording(&clock(frames / RATE as u64))));
     }
     pub fn saved<B: Backend>(&mut self, ui: &mut Ui<B>, name: &str) {
+        self.last = Some(String::from(name));
         self.show(ui, State::Idle, m::saved(name));
+    }
+    pub fn last_recording(&self) -> Option<&str> { self.last.as_deref() }
+    pub fn playback_available<B: Backend>(&mut self, ui: &mut Ui<B>, available: bool) {
+        self.can_play = available;
+        ui.set_visible(self.play, self.state == State::Idle && available && self.last.is_some());
+    }
+    pub fn playback_failed<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        ui.update(self.status, |label, _| label.set_message(m::cant_play()));
     }
     pub fn save_failed<B: Backend>(&mut self, ui: &mut Ui<B>, why: &Why) {
         let why = ui.intl().format(&why.message());

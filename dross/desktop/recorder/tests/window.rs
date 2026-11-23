@@ -47,9 +47,13 @@ fn record_then_stop_asks_the_driver_and_reports_the_file() {
     assert_eq!(ui.find(Role::ProgressBar, "Level").unwrap().value, format!("{}/{METER_STEPS}", meter_steps(16384)));
     press(&mut ui, &mut app, "Stop");
     assert_eq!(app.take_requests(), [Request::Stop]);
+    app.playback_available(&mut ui, true);
     app.saved(&mut ui, "Recording 3.wav");
     assert!(!app.is_recording() && says(&mut ui, "Saved Recording 3.wav"));
     assert!(ui.find(Role::Button, "Record").is_some());
+    press(&mut ui, &mut app, "Play");
+    assert_eq!(app.take_requests(), [Request::Play]);
+    assert_eq!(app.last_recording(), Some("Recording 3.wav"));
 }
 
 #[test]
