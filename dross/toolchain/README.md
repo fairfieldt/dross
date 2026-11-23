@@ -82,16 +82,12 @@ Implemented:
 - File create/open/read/write/seek/truncate/sync/permissions; shared cursors on
   clones; directory create/list/remove; file rename/copy/stat.
 - Process-local environment variables and snapshots, plus immutable arguments.
-- Output to an explicitly delegated console, or UTF-8 diagnostic output to the
-  native log. stdout/stderr currently share that sink. A full console queue
-  returns WouldBlock; blocking stream backpressure, stdin and pipes remain work.
-- UDP bind, local/peer addresses, send/receive, peeking, connected-peer filtering,
-  shared clones, nonblocking mode and read/write timeouts through the native
-  Network/DatagramSocket protocols. Blocking receives release the RPC lock while
-  waiting so another thread can send. No network access exists without a
-  delegated `network` capability. Numeric addresses and localhost work; DNS,
-  TCP, multicast, broadcast/TTL options and asynchronous socket errors remain
-  unsupported. Datagram sends respect the service's link MTU and 16 KiB inline
+- Native stdin, stdout, stderr, pipes, and captured child output. A delegated
+  console receives output when supplied. Diagnostic output can use the native log.
+- TCP listeners and streams, hostname lookup through a delegated resolver, and
+  UDP sockets through the native network service. UDP supports shared clones,
+  peeking, nonblocking mode, and read/write timeouts. Datagram sends respect
+  the service's link MTU and 16 KiB inline
   limit; there is no fragmentation in this backend. A received packet beyond
   the inline limit returns InvalidInput when the caller's buffer could otherwise
   hold more, rather than silently reporting a complete read.
@@ -100,7 +96,7 @@ Implemented:
 The runtime consumes `files`, `network` and `console` capabilities from the existing text
 bootstrap. `files` is the entire authority of std::fs: `/name` and `name` refer
 to that same delegated root, never the machine's root. It rejects parent
-components, NULs and symlink traversal. It has no working directory yet. Native
+components, NULs and symlink traversal. Each process resolves relative paths against its own working directory. Native
 file protocols currently support UTF-8 names only. `program` supplies argv[0]
 (default `app`); each `arg` value supplies another argument. Remaining bootstrap
 entries are available once through `dross_host::take_bootstrap()`.
@@ -108,16 +104,13 @@ entries are available once through `dross_host::take_bootstrap()`.
 Directory operations and file clients use bounded RPC deadlines. Transport loss
 is an error, not EOF. A failed write can have an uncertain outcome; applications
 must not assume that an error proves no bytes were written. Clones share one
-serialized open description. Append, file locking, hard/symbolic link operations,
-recursive removal, timestamp mutation and current-directory changes are not
-implemented; operations return Unsupported or the service's confinement error.
+serialized open description. The native file service supports atomic append and recursive removal.
+File locking, hard/symbolic link operations and timestamp mutation remain unavailable; operations return Unsupported or the service's confinement error.
 Directory removal's type check and removal are separate operations in the current
 filesystem protocol; do not depend on POSIX behavior during concurrent type
 replacement.
 
-This is not yet a complete compiler-hosting std port. Subprocesses and captured
-streams, TCP/DNS, dynamic loading/procedural macros,
-and the C/C++ runtime needed by LLVM/linker remain work. No successful native
+This is not yet a complete compiler-hosting std port. Dynamic loading, procedural macro hosting and compiler/linker integration remain work. No successful native
 rustc/Cargo build is claimed. The console window fixture is not the Six acceptance
 target.
 
