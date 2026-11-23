@@ -571,7 +571,9 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     b.run("python3", &args, &[])?;
     let image = b.copy("target/hallow-image/desktop/kernel.Image", "kernel.Image")?;
     let bundle = b.copy("target/hallow-image/desktop/desktop.bundle", "desktop.bundle")?;
-    Ok((json!("hallow-boot"), vec![image, bundle]))
+    // desktop.py's record of both (their hashes, the source commit): the DROSSBOOT packager (prepare_update.py) checks it.
+    let manifest = b.copy("target/hallow-image/desktop/manifest.json", "manifest.json")?;
+    Ok((json!("hallow-boot"), vec![image, bundle, manifest]))
 }
 
 fn native_gpu(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {

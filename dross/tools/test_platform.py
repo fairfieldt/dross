@@ -19,8 +19,8 @@ spec = importlib.util.spec_from_file_location('platform_tool', HERE/'platform.py
 platform = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(platform)
 
-INSTALL = {'none'}
-RUN = {'five-desktop'}
+INSTALL = {'none', 'hallow-drossboot'}
+RUN = {'five-desktop', 'hallow-ram'}
 
 
 class Config(unittest.TestCase):
@@ -44,6 +44,31 @@ class Config(unittest.TestCase):
         for command in ['build', 'install', 'run', 'stop', 'status']:
             self.assertIn(f'"{command}"', source)
 
+    def test_every_target_has_a_builder(self):
+        for name in platform.TARGETS:
+            with self.subTest(name):
+                b = platform.builder(name)
+                for key in ('host', 'root', 'input_store', 'jobs'):
+                    self.assertIn(key, b)
+
+    def test_placeholders_name_declared_inputs(self):
+        for name, target in platform.TARGETS.items():
+            import re
+            text = ' '.join([*target.get('args', []), *target.get('env', {}).values()])
+            for kind in re.findall(r'\{inputs\.([A-Za-z0-9_-]+)\}', text):
+                self.assertIn(kind, platform.CONFIG['inputs'], name)
+
+    def test_hallow_builds_on_the_mac_with_the_whole_machine(self):
+        # The M2 Mesa needs Homebrew's LLVM cohort; every input desktop.py would read from macOS is pinned instead.
+        hallow = platform.TARGETS['hallow']
+        self.assertEqual(hallow.get('builder'), 'pinkerton')
+        args = hallow['args']
+        for option in ('--firmware', '--wifi-firmware', '--bluetooth-firmware', '--camera-daemon', '--boot-update'):
+            self.assertIn(option, args)
+        self.assertFalse(any(a.startswith('/usr/') or a.startswith('/System') for a in args))
+        for gone in ('--agx', '--wifi', '--mic', '--camera', '--audio', '--no-bluetooth', '--dcp'):
+            self.assertNotIn(gone, args)
+
     def test_unknown_target_names_the_targets(self):
         with self.assertRaises(SystemExit) as raised:
             platform.target_config('no-such-target')
@@ -63,9 +88,44 @@ class Commands(unittest.TestCase):
             platform.save(Path(state)/'five/build.json', {'source': '0'*40, 'directory': 'h:/d'})
             platform.install('five')
 
+    def test_expand_puts_the_input_directory_in(self):
+        with mock.patch.object(platform, 'declared_input', lambda kind: Path('/cache')/kind):
+            self.assertEqual(platform.expand('{inputs.hallow-firmware}/wifi'), '/cache/hallow-firmware/wifi')
+            self.assertEqual(platform.expand('--plain'), '--plain')
+
+    def test_unknown_declared_input_is_refused(self):
+        with self.assertRaises(SystemExit) as raised:
+            platform.declared_input('no-such-input')
+        self.assertIn('quake', str(raised.exception))
+
+    def test_local_builder_runs_without_ssh(self):
+        import socket
+        here = socket.gethostname().split('.')[0]
+        self.assertEqual(platform.on_builder({'host': here}, 'true'), ['bash', '-c', 'true'])
+        self.assertEqual(platform.on_builder({'host': 'elsewhere.invalid'}, 'true'), ['ssh', 'elsewhere.invalid', 'true'])
+
+    def test_declared_input_comes_from_the_mirror_store(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            mirror = root/'mirror'
+            (mirror/'sha256').mkdir(parents=True)
+            data = b'firmware'
+            digest = hashlib.sha256(data).hexdigest()
+            (mirror/'sha256'/digest).write_bytes(data)
+            real = subprocess.run
+            fake_scp = lambda argv, **kw: real(['cp', argv[-2].split(':', 1)[1], str(argv[-1])])
+            inputs = {'fw': {'files': {'a/b.bin': digest}}}
+            with mock.patch.object(platform, 'BUILDER', {'root': str(root/'build'), 'input_mirror': f'h:{mirror}'}), \
+                    mock.patch.dict(platform.CONFIG['inputs'], inputs), \
+                    mock.patch.dict(os.environ, {'DROSS_INPUT_STORE': str(root/'store')}), \
+                    mock.patch.object(platform.subprocess, 'run', side_effect=fake_scp):
+                out = platform.declared_input('fw')
+            self.assertEqual((out/'a/b.bin').read_bytes(), data)
+            self.assertTrue((root/'store/sha256'/digest).exists())
+
     def test_cached_makes_once(self):
         with tempfile.TemporaryDirectory() as root, \
-                mock.patch.dict(platform.CONFIG['builder'], {'root': root}):
+                mock.patch.object(platform, 'BUILDER', {'root': root}):
             calls = []
             make = lambda out: (calls.append(out), (out/'x').write_text('1'))
             first = platform.cached('kind', 'key', make)
@@ -76,7 +136,7 @@ class Commands(unittest.TestCase):
 
     def test_cached_keeps_nothing_from_a_failed_make(self):
         with tempfile.TemporaryDirectory() as root, \
-                mock.patch.dict(platform.CONFIG['builder'], {'root': root}):
+                mock.patch.object(platform, 'BUILDER', {'root': root}):
             def fail(out):
                 raise SystemExit('failed')
             with self.assertRaises(SystemExit):

@@ -1,17 +1,32 @@
 # Every target's build, install and run, for `cargo xtask build|install|run|stop|status TARGET` (tools/platform.py).
 # README.md, "Build, install and run", is the user's view of this file.
 
-# Builds run on the builder, from a git mirror there: `cargo xtask build` pushes the commit, builds it in that
-# target's persistent tree (incremental, like any checkout) and keeps the image under builds/. Run from the builder
-# itself, it builds the same way. Inputs that can't be built from this tree are pinned by SHA-256 and kept in the
-# input store (tools/pinned.py), so they never depend on an upstream mirror still serving an old version.
-[builder]
+# Builds run on the target's builder (`builder`, default voyage), from a git mirror there: `cargo xtask build` pushes
+# the commit, builds it in that target's persistent tree (incremental, like any checkout) and keeps the image under
+# builds/. Run on the builder itself, it builds the same way without SSH. Inputs that can't be built from this tree are
+# pinned by SHA-256 and kept in the builder's input store (tools/pinned.py), so they never depend on an upstream mirror
+# still serving an old version; a builder with input_mirror copies a declared input it lacks from that store.
+# setup: a file the builder's shell sources first; path: prepended to PATH; wrap: what runs the build (its priority).
+[builders.voyage]
 host = "voyage.tdf.sh"
 root = "/storage/dross-build"            # dross.git, trees/TARGET, builds/TARGET, cache/
 input_store = "/storage/dross-inputs"    # tools/pinned.py's DROSS_INPUT_STORE
 setup = "$HOME/claude-work/dross-tools/env.sh"   # the builder's pinned Rust and Zig on PATH
 path = ["$HOME/claude-work/dross-tools/gbin"]
+wrap = "nice -n 19 ionice -c3"
 jobs = 8
+
+# Pinkerton, the Apple-silicon Mac that controls hallow: the M2 GPU's Mesa (Asahi's shader compiler) builds with the
+# host LLVM 20.1.8, libclc, SPIRV-LLVM-Translator and SPIRV-Tools from Homebrew (toolchain/mesa/build-asahi.py checks
+# that cohort), so hallow builds here.
+[builders.pinkerton]
+host = "pinkerton"
+root = "/Users/fairfieldt/.local/state/dross/build"
+input_store = "/Users/fairfieldt/.cache/dross/inputs"
+input_mirror = "voyage.tdf.sh:/storage/dross-inputs"
+path = ["/opt/homebrew/bin"]
+wrap = "nice -n 10"
+jobs = 12
 
 # Files no step can build, by hash. Each lands at the path named here, under its input's directory in cache/.
 [inputs.quake]
@@ -40,8 +55,8 @@ files = { "id1/pak0.pak" = "35a9c55e5e5a284a159ad2a62e0e8def23d829561fe2f54eb402
 "test-stranger" = "86daa19522417a12000c689a8cd73e844ad548931166a9ff05e0a87b07ae8588"
 "test-stranger.pub" = "e360b2a3ae49f44e5ac9031f432f9079459cf4cb4f2a78476ff581d133f5b4e7"
 
-# One table per target. image: `cargo xtask image` platform; browser: the browser's architecture; quake: pass
-# --quake-data; ssh_key: the build's client key the image authorizes, kept beside the image; args: the rest of the
+# One table per target. builder: the [builders] table that builds it (default voyage); image: `cargo xtask image`
+# platform; browser: the browser's architecture; quake: pass --quake-data; ssh_key: the build's client key the image authorizes, kept beside the image; args: the rest of the
 # image command; env: the build's environment; install and run: how the image reaches the machine and starts.
 [targets.five]
 description = "HiFive Unmatched (Five): the desktop graph on the Radeon Cedar, booted into RAM over the network"
@@ -56,6 +71,7 @@ run = "five-desktop"    # stability/five_desktop.py: gpuq lease, boot, READY, he
 
 [targets.hallow]
 description = "MacBook Air M2 (hallow): the whole machine's desktop, booted into RAM through the m1n1 gate over pinkerton's development cable, or installed on DROSSBOOT"
+builder = "pinkerton"
 image = "hallow"
 browser = "aarch64"
 quake = true

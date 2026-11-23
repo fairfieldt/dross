@@ -57,12 +57,31 @@ def target_config(name):
 
 # ---- build: on this machine --------------------------------------------------------------------------------
 
-def builder_shell(command):
+def builder(name):
+    """The [builders] table that builds target `name`."""
+    which = target_config(name).get('builder', 'voyage')
+    if which not in CONFIG['builders']:
+        raise SystemExit(f'{name}: builder {which!r} is not in platforms.toml [builders]')
+    return CONFIG['builders'][which]
+
+
+def local(host):
+    """Whether host is this machine, so its builds run here without SSH."""
+    import socket
+    return host in ('', 'localhost') or host.split('.')[0].lower() == socket.gethostname().split('.')[0].lower()
+
+
+def builder_shell(b, command):
     """A shell line on the builder with its toolchain set up and nothing of this machine's build environment."""
-    b = CONFIG['builder']
+    setup = f'. "{b["setup"]}"; ' if b.get('setup') else ''
     path = ':'.join(b.get('path', []))
-    return ('set -e; umask 022; . "%s"; export PATH="%s:$PATH"; unset CARGO_TARGET_DIR RUSTUP_TOOLCHAIN LD_PRELOAD '
-            'LD_LIBRARY_PATH; exec nice -n 19 ionice -c3 %s') % (b['setup'], path, command)
+    return (f'set -e; umask 022; {setup}export PATH="{path}:$PATH"; unset CARGO_TARGET_DIR RUSTUP_TOOLCHAIN LD_PRELOAD '
+            f'LD_LIBRARY_PATH; exec {b.get("wrap", "")} {command}')
+
+
+def on_builder(b, command):
+    """argv running a shell command on builder b: here, or over SSH."""
+    return ['bash', '-c', command] if local(b['host']) else ['ssh', b['host'], command]
 
 
 def build(name, rev):
@@ -71,18 +90,19 @@ def build(name, rev):
     dirty = subprocess.run(['git', 'diff', '--quiet', 'HEAD'], cwd=REPO).returncode != 0
     if dirty and rev == 'HEAD':
         say(f'note: uncommitted changes are not built; building commit {sha[:12]}')
-    b = CONFIG['builder']
+    b = builder(name)
     host, root = b['host'], b['root']
     say(f'{name}: sending {sha[:12]} to {host}')
-    run(['ssh', host, f'test -d {root}/dross.git || git init -q --bare {root}/dross.git'])
-    run(['git', 'push', '-q', '--force', f'ssh://{host}{root}/dross.git', f'{sha}:refs/builds/{sha}'], cwd=REPO)
+    run(on_builder(b, f'mkdir -p {root} && (test -d {root}/dross.git || git init -q --bare {root}/dross.git)'))
+    mirror = f'{root}/dross.git' if local(host) else f'ssh://{host}{root}/dross.git'
+    run(['git', 'push', '-q', '--force', mirror, f'{sha}:refs/builds/{sha}'], cwd=REPO)
     # The builder runs this file from the commit being built, so a build is that commit's own procedure.
     bootstrap = (f'cd {shlex.quote(root)} && mkdir -p trees && '
                  f'if [ ! -e trees/{name}/.git ]; then git --git-dir=dross.git worktree add -q --detach trees/{name} {sha}; fi && '
                  f'python3 trees/{name}/dross/tools/platform.py _checkout {name} {sha} && '
                  f'python3 trees/{name}/dross/tools/platform.py _build {name} {sha}')
     say(f'{name}: building on {host} (log: {host}:{root}/builds/{name}/…/build.log)')
-    child = subprocess.Popen(['ssh', host, builder_shell('bash -c '+shlex.quote(bootstrap))], stdout=subprocess.PIPE,
+    child = subprocess.Popen(on_builder(b, builder_shell(b, 'bash -c '+shlex.quote(bootstrap))), stdout=subprocess.PIPE,
                              stdin=subprocess.DEVNULL, text=True)
     record_line = None
     for line in child.stdout:
@@ -93,7 +113,7 @@ def build(name, rev):
     if child.wait() or record_line is None:
         raise SystemExit(f'{name}: build failed on {host}')
     directory = record_line.split(' ', 1)[1]
-    image = json.loads(subprocess.check_output(['ssh', host, f'cat {shlex.quote(directory)}/image.json']))
+    image = json.loads(subprocess.check_output(on_builder(b, f'cat {shlex.quote(directory)}/image.json')))
     record = {'target': name, 'source': sha, 'directory': f'{host}:{directory}', 'image': image,
               'built_utc': stamp()}
     save(STATE/name/'build.json', record)
@@ -110,9 +130,13 @@ def checkout(name, sha):
     run(['git', 'clean', '-q', '-ffdx', '-e', 'target/', '-e', '**/target/'], cwd=tree)
 
 
+# The builder table of the build running here (build_here sets it).
+BUILDER = None
+
+
 def cached(kind, key, make):
     """A directory under cache/KIND/KEY, made once by make(directory)."""
-    root = Path(CONFIG['builder']['root'])/'cache'/kind
+    root = Path(BUILDER['root'])/'cache'/kind
     done = root/key
     if done.is_dir():
         return done
@@ -153,11 +177,11 @@ def browser(arch, sha, log, env):
         step(log, ['python3', 'toolchain/build.py', '--arch', arch, 'toolchain/c-runtime/Cargo.toml'], env)
         mesa = REPO/f'target/{arch}/mesa-integration'
         step(log, ['python3', 'toolchain/mesa/build-asahi.py', '--arch', arch, '--build-root', mesa,
-                   '--runtime-archive', runtime, '--out', out/'mesa', '--jobs', CONFIG['builder']['jobs']], env)
+                   '--runtime-archive', runtime, '--out', out/'mesa', '--jobs', BUILDER['jobs']], env)
         zink = REPO/'target/native-zink'
         step(log, ['python3', 'toolchain/mesa/zink/build.py', '--arch', arch, '--mesa-root', mesa,
                    '--mesa-record', out/'mesa/build.json', '--build-root', zink, '--out', out/'zink',
-                   '--jobs', CONFIG['builder']['jobs']], env)
+                   '--jobs', BUILDER['jobs']], env)
         # The browser takes its provider only from inside the tree it builds in.
         record = REPO/f'target/browser-provider/{arch}/zink-build.json'
         record.parent.mkdir(parents=True, exist_ok=True)
@@ -182,6 +206,15 @@ def declared_input(kind):
 
     def make(out):
         for path, sha256 in files.items():
+            mirror = BUILDER.get('input_mirror')
+            if not pinned.stored(sha256).exists() and mirror:
+                # The builder's store lacks it: copy it from the store input_mirror names, by hash, and check it.
+                pinned.stored(sha256).parent.mkdir(parents=True, exist_ok=True)
+                partial = pinned.stored(sha256).with_name(f'{sha256}.{os.getpid()}.partial')
+                copied = subprocess.run(['scp', '-q', '-p', f'{mirror}/sha256/{sha256}', partial])
+                if copied.returncode == 0 and pinned.file_sha256(partial) == sha256:
+                    partial.replace(pinned.stored(sha256))
+                partial.unlink(missing_ok=True)
             if not pinned.stored(sha256).exists():
                 raise SystemExit(f'input {kind}: {path} (SHA-256 {sha256}) is not in the input store '
                                  f'{pinned.store()}; add it with python3 tools/pinned.py add FILE')
@@ -199,8 +232,9 @@ def expand(text):
 
 
 def build_here(name, sha):
+    global BUILDER
     t = target_config(name)
-    b = CONFIG['builder']
+    b = BUILDER = builder(name)
     out = Path(b['root'])/'builds'/name/f'{sha[:12]}-{stamp()}'
     out.parent.mkdir(parents=True, exist_ok=True)
     lock = (out.parent/'.lock').open('w')
