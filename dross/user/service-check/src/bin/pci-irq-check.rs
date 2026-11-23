@@ -4,9 +4,11 @@
 
 extern crate alloc;
 
+use core::time::Duration;
 use dross_rt::bootstrap::Bootstrap;
-use dross_rt::pci::{Device, Pci};
+use dross_rt::pci::{Device, Mmio, Pci};
 use dross_rt::{Error, Handle, println, sys};
+use gpud_platform::PciDevice;
 
 dross_rt::main!(main);
 
@@ -75,6 +77,65 @@ fn drain(wake: Handle) -> Result<(), Error> {
     }
 }
 
+// This single-threaded fixture owns few handles. Snapshot its first 128 slots
+// without allocating any, including the notification and IRQ returned per event.
+fn local_handle_slots() -> Result<u128, Error> {
+    let mut live = 0;
+    let mut info = [0u64; 6];
+    for slot in 1..128 {
+        let args = [slot, info.as_mut_ptr() as u64, 0, 0, 0, 0];
+        match sys::raw(dross_abi::sys::OBJECT_INFO, args) {
+            Ok(_) => live |= 1u128 << slot,
+            Err(Error::BadHandle) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(live)
+}
+
+fn adapter_routes(pci: &Pci, dev: &Device, bar: &Mmio, msi: u16) -> Result<(), Error> {
+    let address = dross_rt::pci::bdf_string(dev.bdf()).parse().unwrap();
+    let (adapter, _dma) = gpud_platform::dross::open(pci, address).expect("open through driver adapter");
+    let msix = capability(dev, 0x11)?;
+    let entries = (dev.config_read(msix + 2, 2)? & 0x7ff) + 1;
+    assert!((2..=16).contains(&entries), "unexpected e1000e MSI-X table size");
+    let baseline = local_handle_slots()?;
+
+    let indexed = adapter.enable_msix(2).expect("two driver MSI-X events");
+    assert_eq!(indexed.len(), 2);
+    assert_eq!(dev.config_read(msi + 2, 2)? & 1, 0);
+    assert_eq!(dev.config_read(msix + 2, 2)? >> 14, 2);
+    assert_eq!((local_handle_slots()? & !baseline).count_ones(), 4);
+    adapter.disable_irqs().unwrap();
+    drop(indexed);
+    assert_eq!(local_handle_slots()?, baseline);
+
+    // The first unavailable index follows every real entry. A partial setup
+    // must stop delivery and release its client handles before plain MSI retries.
+    let refused = adapter.enable_msix(entries + 1);
+    assert!(matches!(refused, Err(gpud_platform::Error::Os { errno, .. })
+        if errno == Error::OutOfRange as i32));
+    assert_eq!(dev.config_read(msi + 2, 2)? & 1, 0);
+    assert_eq!(dev.config_read(msix + 2, 2)? & (1 << 15), 0);
+    assert_eq!(local_handle_slots()?, baseline);
+
+    let plain = adapter.enable_msi().expect("driver plain MSI after refused count");
+    assert_eq!(dev.config_read(msi + 2, 2)? & 1, 1);
+    assert_eq!(dev.config_read(msix + 2, 2)? & (1 << 15), 0);
+    assert_eq!((local_handle_slots()? & !baseline).count_ones(), 2);
+    bar.read32(ICR);
+    bar.write32(IMS, LSC);
+    bar.write32(ICS, LSC);
+    assert_eq!(plain.wait(Some(Duration::from_millis(500))).unwrap(), 1);
+    bar.write32(IMC, u32::MAX);
+    bar.read32(ICR);
+    adapter.disable_irqs().unwrap();
+    drop(plain);
+    assert_eq!(local_handle_slots()?, baseline);
+    println!("pci-irq-check: driver adapter retired indexed events and recovered plain MSI after partial setup");
+    Ok(())
+}
+
 fn run(boot: Handle) -> Result<(), Error> {
     let b = Bootstrap::read(boot)?;
     let pci = Pci::with_timeout(b.handle("pci").ok_or(Error::BadHandle)?, 2000);
@@ -121,7 +182,10 @@ fn run(boot: Handle) -> Result<(), Error> {
     bar.write32(IMC, u32::MAX);
     bar.read32(ICR);
     println!("pci-irq-check: direct disable read back off; both notifications quiet");
-    indexed_routes(&dev, msi, first, second)
+    indexed_routes(&dev, msi, first, second)?;
+    sys::close(first)?;
+    sys::close(second)?;
+    adapter_routes(&pci, &dev, &bar, msi)
 }
 
 fn main(boot: Handle) -> i32 {

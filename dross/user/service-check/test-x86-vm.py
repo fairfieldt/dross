@@ -507,8 +507,9 @@ def pci_irq(work, iommu):
         machine.close()
     need(machine.text(), ['replaced enabled MSI; next link event reached the new route',
                           'direct disable read back off; both notifications quiet',
-                          'indexed MSI-X preserved live siblings and kept previous lease entries masked'], machine.log)
-    print(f'ok pci-irq ({iommu}): plain MSI replacement, direct disable, and indexed MSI-X custody', flush=True)
+                          'indexed MSI-X preserved live siblings and kept previous lease entries masked',
+                          'driver adapter retired indexed events and recovered plain MSI after partial setup'], machine.log)
+    print(f'ok pci-irq ({iommu}): MSI replacement, indexed MSI-X custody and driver adapter recovery', flush=True)
 
 
 CASES = {'release': release, 'nic': nic, 'irq': wired, 'pci-irq': pci_irq,
