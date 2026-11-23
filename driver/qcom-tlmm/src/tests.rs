@@ -84,10 +84,11 @@ struct Fake {
     writes: std::vec::Vec<(u64, u32)>,
     /// INTR_CFG bits that never read back as written.
     stuck_clear: u32,
+    stuck_bias: u32,
 }
 impl Fake {
     fn new(ctl: u32, cfg: u32, status: u32) -> Self {
-        Fake { regs: [ctl, 0, cfg, status], writes: std::vec::Vec::new(), stuck_clear: 0 }
+        Fake { regs: [ctl, 0, cfg, status], writes: std::vec::Vec::new(), stuck_clear: 0, stuck_bias: 0 }
     }
 }
 impl PinPage for Fake {
@@ -96,7 +97,7 @@ impl PinPage for Fake {
     }
     fn write(&mut self, register: u64, value: u32) {
         self.writes.push((register, value));
-        let v = if register == INTR_CFG { value & !self.stuck_clear } else { value };
+        let v = match register { INTR_CFG => value & !self.stuck_clear, CTL => value | self.stuck_bias, _ => value };
         self.regs[register as usize / 4] = v;
     }
 }
@@ -158,4 +159,37 @@ fn service_clears_only_a_set_status() {
     p.regs[3] = 1;
     assert!(service(&mut p));
     assert_eq!(p.regs[3], 0);
+}
+
+#[test]
+fn slider_inputs_remove_only_bias_and_preserve_retained_irq() {
+    let mut pins = [Fake::new(0x801, 0xe2, 1), Fake::new(0x403, 0, 0),
+                    Fake::new(0, enabled(both_edge_config(0)), 1)];
+    assert_eq!(prepare_slider_inputs(&mut pins), Ok([0x801, 0x403, 0]));
+    assert_eq!(pins[0].writes, [(CTL, 0x800)]);
+    assert_eq!(pins[1].writes, [(CTL, 0x400)]);
+    assert!(pins[2].writes.is_empty());
+    assert_eq!(prepare_slider_inputs(&mut pins), Ok([0x800, 0x400, 0]));
+    assert_eq!(pins[0].writes.len(), 1);
+    assert_eq!(pins[1].writes.len(), 1);
+}
+
+#[test]
+fn slider_inputs_refuse_before_touching_any_pin() {
+    for (ctl, cfg) in [(1 << 9, 0), (1 << 6, 0), (4, 0), (0, 1 << 8),
+                       (0, 1), (1, enabled(both_edge_config(0)))] {
+        let mut pins = [Fake::new(1, 0xe2, 0), Fake::new(3, 0xe2, 0), Fake::new(ctl, cfg, 0)];
+        assert_eq!(prepare_slider_inputs(&mut pins), Err(PinError::InUse));
+        assert!(pins.iter().all(|pin| pin.writes.is_empty()));
+    }
+}
+
+#[test]
+fn slider_readback_failure_restores_prior_bias_and_leaves_next_pin_alone() {
+    let mut pins = [Fake::new(0x401, 0, 0), Fake::new(3, 0, 0), Fake::new(1, 0, 0)];
+    pins[1].stuck_bias = 1;
+    assert_eq!(prepare_slider_inputs(&mut pins), Err(PinError::Readback));
+    assert_eq!(pins[0].writes, [(CTL, 0x400), (CTL, 0x401)]);
+    assert_eq!(pins[1].writes, [(CTL, 0), (CTL, 3)]);
+    assert!(pins[2].writes.is_empty());
 }

@@ -157,8 +157,7 @@ pub const fn disabled(word: u32) -> u32 {
     word & !1
 }
 
-/// Whether the service may take over a pin whose current registers are `ctl`, `cfg`: it refuses outputs, a pin that
-/// is not a plain GPIO input, direct connect, and an interrupt enabled by someone else.
+/// Refuse outputs, direct connect and enabled interrupts. The pin's owner checks its mux and bias.
 pub fn may_take_over(ctl: u32, cfg: u32) -> Result<(), Refusal> {
     let c = Ctl::decode(ctl);
     let i = IntrCfg::decode(cfg);
@@ -178,12 +177,12 @@ pub trait PinPage {
     fn write(&mut self, register: u64, value: u32);
 }
 
-/// Why a pin's interrupt could not be armed or disarmed.
+/// Why a pin could not be configured, armed or disarmed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PinError {
     /// An output, direct connect, or an interrupt someone else configured: not ours to take.
     InUse,
-    /// The configuration did not read back; the interrupt was left off.
+    /// The requested configuration did not read back.
     Readback,
 }
 
@@ -201,6 +200,40 @@ pub enum Armed {
 /// direct connect.
 pub const fn is_armed_config(cfg: u32) -> bool {
     cfg & (1 << 8) == 0 && cfg == enabled(both_edge_config(cfg))
+}
+
+/// The stock alert slider uses three 2 mA GPIO inputs with bias disabled in active and suspend.
+/// Only change the two bias bits on its three dedicated pages. Refuse a different mux, drive or
+/// direction, direct connect, and a live interrupt unless this owner already configured the pin.
+pub fn prepare_slider_inputs(pins: &mut [impl PinPage; 3]) -> Result<[u32; 3], PinError> {
+    let mut original = [0; 3];
+    for (index, pin) in pins.iter_mut().enumerate() {
+        let ctl = pin.read(CTL);
+        let cfg = pin.read(INTR_CFG);
+        if !Ctl::is_plain_input(ctl & !3) || IntrCfg::decode(cfg).direct_connect
+            || (cfg & 1 != 0 && (ctl & 3 != 0 || !is_armed_config(cfg)))
+        {
+            return Err(PinError::InUse);
+        }
+        original[index] = ctl;
+    }
+    for index in 0..pins.len() {
+        let ctl = original[index];
+        if ctl & 3 == 0 { continue; }
+        pins[index].write(CTL, ctl & !3);
+        if pins[index].read(CTL) != ctl & !3 {
+            for (prior, &saved) in pins[..=index].iter_mut().zip(&original) {
+                if saved & 3 != 0 {
+                    let current = prior.read(CTL);
+                    if current & !3 == saved & !3 && current != saved {
+                        prior.write(CTL, saved);
+                    }
+                }
+            }
+            return Err(PinError::Readback);
+        }
+    }
+    Ok(original)
 }
 
 /// Interrupt off, then the latched status cleared (`msm_gpio_irq_mask` and an ack). Checks the enable bit reads clear.

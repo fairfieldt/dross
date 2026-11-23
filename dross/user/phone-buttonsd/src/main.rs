@@ -264,6 +264,18 @@ fn run(handle: Handle) -> i32 {
             }
         }
     }
+    let mut slider_pins = SLIDER.map(|index| Pin(pages[index]));
+    match qcom_tlmm::prepare_slider_inputs(&mut slider_pins) {
+        Ok(previous) => {
+            for (i, &ctl) in previous.iter().enumerate() {
+                out!("buttonsd: slider GPIO{} CTL {ctl:#x} -> {:#x}", PINS[SLIDER[i]], ctl & !3);
+            }
+        }
+        Err(e) => {
+            out!("buttonsd: slider input configuration refused: {e:?}");
+            return 1;
+        }
+    }
     let mut hw = Hw { pmic: Control(pmic), pages };
     let mut irq = irq_setup(&boot, &pages);
     out!("buttonsd: {} session {session_ms} ms, slider interrupts {}, run {}", if selftest { "selftest" } else { "worker" },
@@ -314,14 +326,12 @@ fn run(handle: Handle) -> i32 {
                 break;
             }
         };
-        let n = worker.poll(raw, hw.pins(), now_ms(now), now.max(1), &mut records);
+        let pins = hw.pins();
+        let n = worker.poll(raw, pins, now_ms(now), now.max(1), &mut records);
         for r in records.into_iter().take(n).flatten() {
-            let unknown = matches!(r.payload, Payload::Slider(SliderState::Unknown));
-            if matches!(r.payload, Payload::Slider(_)) && (selftest || unknown) {
-                // The raw pins behind a slider report, so an unexpected state can be read off the screen. A worker
-                // says them only for a state it can't name.
-                let (p126, p52, p24) = hw.pins();
-                out!("  pins 126={} 52={} 24={}", p126 as u8, p52 as u8, p24 as u8);
+            if let Payload::Slider(state) = r.payload {
+                let (p126, p52, p24) = pins;
+                out!("buttonsd: slider {} pins 126={} 52={} 24={}", slider_name(state), p126 as u8, p52 as u8, p24 as u8);
             }
             if send(sink, observer, &mut rx, &mut seen, r).is_err() {
                 failed = true;
