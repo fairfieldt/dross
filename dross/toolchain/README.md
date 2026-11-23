@@ -78,7 +78,7 @@ Implemented:
   `boot-epoch`; direct SDK supervisors must supply it (or the existing `epoch`
   alias). Missing/zero boot time produces an explicit panic from SystemTime::now.
   This is a boot-anchored clock with whole-second initial precision; wall-clock
-  adjustment is not implemented. File modification timestamps also work.
+  adjustment is not implemented. SystemTime arithmetic supports dates before 1970.
 - File create/open/read/write/seek/truncate/sync/permissions; shared cursors on
   clones; directory create/list/remove; file rename/copy/stat.
 - Process-local environment variables and snapshots, plus immutable arguments.
@@ -86,17 +86,16 @@ Implemented:
   console receives output when supplied. Diagnostic output can use the native log.
 - TCP listeners and streams, hostname lookup through a delegated resolver, and
   UDP sockets through the native network service. UDP supports shared clones,
-  peeking, nonblocking mode, and read/write timeouts. Datagram sends respect
-  the service's link MTU and 16 KiB inline
-  limit; there is no fragmentation in this backend. A received packet beyond
+  peeking, unicast TTL/hop limit, pending errors, nonblocking mode and read/write
+  timeouts. Datagram sends respect the service's link MTU and 16 KiB inline limit; there is no fragmentation in this backend. A received packet beyond
   the inline limit returns InvalidInput when the caller's buffer could otherwise
   hold more, rather than silently reporting a complete read.
 - Native process exit and panic-abort output.
 
 The runtime consumes `files`, `network` and `console` capabilities from the existing text
-bootstrap. `files` is the entire authority of std::fs: `/name` and `name` refer
-to that same delegated root, never the machine's root. It rejects parent
-components, NULs and symlink traversal. Each process resolves relative paths against its own working directory. Native
+bootstrap. Absolute filesystem paths start at the delegated root. Each process
+resolves relative paths against its own working directory. Path resolution
+rejects parent components, NULs and symlink traversal. Native
 file protocols currently support UTF-8 names only. `program` supplies argv[0]
 (default `app`); each `arg` value supplies another argument. Remaining bootstrap
 entries are available once through `dross_host::take_bootstrap()`.
@@ -104,9 +103,12 @@ entries are available once through `dross_host::take_bootstrap()`.
 Directory operations and file clients use bounded RPC deadlines. Transport loss
 is an error, not EOF. A failed write can have an uncertain outcome; applications
 must not assume that an error proves no bytes were written. Clones share one
-serialized open description. The native file service supports atomic append and recursive removal.
-Access and modification timestamps can be read and set.
-File locking and hard/symbolic link operations remain unavailable; operations return Unsupported or the service's confinement error.
+serialized open description. The file service supports atomic append, recursive
+removal and hard links to regular files within its delegated directory. It can
+read and set access and modification timestamps. Independent opens support shared
+and exclusive locks. A picked file shares its provider endpoint and cannot
+acquire an independent lock. Applications can inspect a symbolic link's metadata
+and target without following it.
 Directory removal's type check and removal are separate operations in the current
 filesystem protocol; do not depend on POSIX behavior during concurrent type
 replacement.
