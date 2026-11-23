@@ -1,7 +1,7 @@
 //! The power button's dialog (oscar_launcher::PowerDialog): its default, its keys, touch and pointer, and what each
 //! choice sends powerd.
 use oscar_intl::Intl;
-use oscar_launcher::{POWER_HEIGHT, POWER_WIDTH, PowerChoice, PowerDialog, power_step};
+use oscar_launcher::{POWER_HEIGHT, POWER_TOUCH_HEIGHT, POWER_WIDTH, PowerChoice, PowerDialog, power_step};
 use oscar_text::TextSystem;
 use oscar_ui::{Event, Headless, Input, Key, Mods, Role, Ui, UiOptions};
 use std::{fs, path::Path};
@@ -92,7 +92,7 @@ fn tab_moves_too() {
 #[test]
 fn a_click_or_a_tap_chooses_that_button() {
     for (name, choice) in [("Restart", PowerChoice::Restart), ("Cancel", PowerChoice::Cancel), ("Shut Down", PowerChoice::ShutDown)] {
-        let (mut ui, dialog) = opened(1);
+        let (mut ui, dialog) = opened_at(POWER_WIDTH, POWER_TOUCH_HEIGHT, 1);
         dialog.finger_sized(&mut ui);
         ui.frame().unwrap();
         let button = ui.find(Role::Button, name).unwrap();
@@ -105,11 +105,13 @@ fn a_click_or_a_tap_chooses_that_button() {
 
 #[test]
 fn finger_sized_buttons_are_tall_enough_for_a_finger() {
-    let (mut ui, dialog) = opened(1);
+    let (mut ui, dialog) = opened_at(POWER_WIDTH, POWER_TOUCH_HEIGHT, 1);
     dialog.finger_sized(&mut ui);
     ui.frame().unwrap();
     for name in ["Shut Down", "Restart", "Cancel"] {
-        assert!(ui.find(Role::Button, name).unwrap().rect.h >= oscar_launcher::TOUCH_ROW, "{name}");
+        let button = ui.find(Role::Button, name).unwrap();
+        assert!(button.rect.h >= oscar_launcher::TOUCH_ROW, "{name}");
+        assert!(button.rect.y + button.rect.h as i32 <= POWER_TOUCH_HEIGHT as i32, "{name}: {:?}", button.rect);
     }
 }
 
@@ -131,13 +133,13 @@ fn it_says_what_it_asks_and_fits_its_window() {
 #[test]
 fn a_narrow_phone_window_still_shows_every_button() {
     // The phones' launcher windows are at most about 340 wide (phone.toml's max-width).
-    let (mut ui, dialog) = opened_at(300, POWER_HEIGHT, 1);
+    let (mut ui, dialog) = opened_at(300, POWER_TOUCH_HEIGHT, 1);
     dialog.finger_sized(&mut ui);
     ui.frame().unwrap();
     for name in ["Shut Down", "Restart", "Cancel"] {
         let button = ui.find(Role::Button, name).unwrap();
         assert!(button.shown && button.rect.x >= 0 && button.rect.x + button.rect.w as i32 <= 300, "{name}: {:?}", button.rect);
-        assert!(button.rect.y + button.rect.h as i32 <= POWER_HEIGHT as i32, "{name}: {:?}", button.rect);
+        assert!(button.rect.y + button.rect.h as i32 <= POWER_TOUCH_HEIGHT as i32, "{name}: {:?}", button.rect);
     }
     let question = ui.find(Role::Label, "What do you want the computer to do?").unwrap();
     assert!(question.rect.x + question.rect.w as i32 <= 300, "the question wraps: {:?}", question.rect);

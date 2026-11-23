@@ -247,7 +247,9 @@ pub const fn power_step(at: usize, count: usize, forward: bool) -> usize {
 }
 
 pub const POWER_WIDTH: u32 = 420;
-pub const POWER_HEIGHT: u32 = 196;
+pub const POWER_HEIGHT: u32 = 172;
+/// With buttons a finger can take (`PowerDialog::finger_sized`), and room for the question on two lines.
+pub const POWER_TOUCH_HEIGHT: u32 = 208;
 /// The power symbol's side, in logical pixels.
 const POWER_ICON: u32 = 40;
 

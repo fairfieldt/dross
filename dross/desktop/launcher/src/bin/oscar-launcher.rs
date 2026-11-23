@@ -45,7 +45,7 @@ use oscar_desktop_native::windowd::{
     LAUNCHER_ADJUSTS, LAUNCHER_CONNECT_SYSTEM, LAUNCHER_POWER_KEY, LAUNCHER_SURFACES,
 };
 use oscar_intl::Intl;
-use oscar_launcher::{Decision, HEIGHT, Launcher, MenuAction, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, POWER_HEIGHT, POWER_WIDTH, Permission, PowerDialog, Program, Reach, WIDTH, app_line, m, menu_actions};
+use oscar_launcher::{Decision, HEIGHT, Launcher, MenuAction, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, POWER_HEIGHT, POWER_TOUCH_HEIGHT, POWER_WIDTH, Permission, PowerDialog, Program, Reach, WIDTH, app_line, m, menu_actions};
 use oscar_launcher::routing::{CheckedExits, Connections, Driver, Graphics, Provider, reap_children};
 use oscar_text::TextSystem;
 use oscar_text_native::{map_font, packed_fonts};
@@ -2166,7 +2166,8 @@ impl Desktop<'_> {
             let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
             let intl = Intl::new(&tags);
             let title = intl.format(&m::power_title());
-            let (width, height) = self.fit((POWER_WIDTH, POWER_HEIGHT));
+            let touch = self.b.value("touch") == Some("1");
+            let (width, height) = self.fit((POWER_WIDTH, if touch { POWER_TOUCH_HEIGHT } else { POWER_HEIGHT }));
             let backend = WindowBackend::open_shared(ours, width, height, &title, notify).map_err(|_| BackendError::Disconnected)?;
             Ui::open(backend, UiOptions { width, height, scale: 1, text: self.text(), intl })
         })();
