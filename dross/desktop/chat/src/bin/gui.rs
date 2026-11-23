@@ -69,6 +69,8 @@ fn main(bootstrap: Handle) -> i32 {
     let tags: alloc::vec::Vec<&str> = tags.iter().map(String::as_str).collect();
     let intl = Intl::new(&tags);
     let title = intl.format(&m::title());
+    let reply_ready=intl.format(&m::reply_ready());
+    let notifications=b.handle("notifications");
     let backend = match WindowBackend::open(window, width, height, &title) {
         Ok(backend) => backend,
         Err(e) => {
@@ -151,7 +153,10 @@ fn main(bootstrap: Handle) -> i32 {
                         News::Waiting => app.waiting(&mut ui),
                         News::Start => app.reply_start(&mut ui),
                         News::Text(text) => app.reply_text(&mut ui, &text),
-                        News::Done => app.reply_done(&mut ui),
+                        News::Done => {
+                            app.reply_done(&mut ui);
+                            if let Some(sink)=notifications {let _=sys::channel_write(sink,reply_ready.as_bytes(),&[]);}
+                        }
                         News::Failed(why) => app.reply_failed(&mut ui, &why),
                     }
                 }

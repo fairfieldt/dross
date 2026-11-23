@@ -36,6 +36,7 @@ pub fn code(event: u16) -> Option<Code> {
         55 => Usage(0x55),                         // Keypad *
         99 => Usage(0x46),                         // Print Screen
         110 => Usage(0x49),                        // Insert
+        116 => Usage(0x66),                        // Power
         119 => Usage(0x48),                        // Pause
         127 => Usage(0x65),                        // Menu
         2..=10 => Usage(0x1e + (event - 2) as u8), // 1..9
@@ -162,6 +163,7 @@ mod tests {
         assert_eq!(code(82), Some(Code::Usage(0x62)), "Keypad 0");
         assert_eq!(code(110), Some(Code::Usage(0x49)), "Insert");
         assert_eq!(code(127), Some(Code::Usage(0x65)), "Menu");
+        assert_eq!(code(116), Some(Code::Usage(0x66)), "Power");
         assert_eq!(button(0x113), Some(8), "back");
         assert_eq!(button(0x114), Some(16), "forward");
     }

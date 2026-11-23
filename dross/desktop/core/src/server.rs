@@ -1,5 +1,7 @@
 //! Single-owner compositor and window manager. A connection ID is assigned by the
 //! transport, never accepted from a client packet. Surfaces belong to that ID.
+#[path = "activities.rs"]
+mod activities;
 #[path = "phone_lock.rs"]
 mod phone_lock;
 #[path = "server_input.rs"]
@@ -1691,7 +1693,7 @@ impl Server {
             self.text_seat.pointer_hidden = self.text_seat.in_touch;
             self.add_damage(self.screen.bounds());
         }
-        if self.panel_input(input, &mut out) {
+        if self.activity_input(input, &mut out) || self.panel_input(input, &mut out) {
             return out;
         }
         if let Some(events) = self.touch_pointer(input) {
@@ -2019,7 +2021,7 @@ impl Server {
         depth: u32,
     ) {
         let(screen,rect)=target;
-        if seat.mobile || seat.visible || !desktop.switcher.is_empty() || rect.y + rect.h as i32 > screen.height() as i32 - desktop::TASKBAR_H as i32 {
+        if seat.mobile || seat.visible || desktop.activities.draws() || !desktop.switcher.is_empty() || rect.y + rect.h as i32 > screen.height() as i32 - desktop::TASKBAR_H as i32 {
             let mut clipped = Clipped {
                 canvas: screen,
                 clip: rect,
@@ -2193,6 +2195,7 @@ impl Server {
             Self::paint_window(windows, w, focus, seat, c);
         }
         desktop::paint(windows, focus, seat, desktop, c);
+        desktop.activities.paint(c,desktop.minute,desktop.twelve_hour);
         // The pointer is drawn by the compositor, never by clients. Runs keep a renderer's draws few.
         let Some(cursor) = cursor else { return };
         let (hot_x, hot_y, rows, mirrored) = cursor.shape();

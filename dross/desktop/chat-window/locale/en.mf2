@@ -8,3 +8,4 @@ send = {{Send}}
 message = {{Message}}
 unreachable = {{Can't reach the server}}
 failed = {{Failed: {$why}}}
+reply-ready = {{Reply ready}}

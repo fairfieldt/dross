@@ -108,6 +108,7 @@ enum CloseReason {
 struct Connection {
     id: Client,
     channel: Handle,
+    notifications: Option<(dross_rt::owned::OwnedHandle, alloc::string::String)>,
     pending: VecDeque<Pending>,
     /// Input where only the latest matters, not yet sent, one per window and kind. See `hold_latest`.
     held: Vec<Packet>,
@@ -568,6 +569,7 @@ fn connect(
     connections.push(Connection {
         id,
         channel,
+        notifications: None,
         pending: VecDeque::new(),
         held: Vec::new(),
         sent_mark: 0,
@@ -1240,6 +1242,7 @@ fn run_common(
             connections.push(Connection {
                 id,
                 channel: *h,
+                notifications: None,
                 pending: VecDeque::new(),
                 held: Vec::new(),
                 sent_mark: 0,
@@ -1348,6 +1351,7 @@ fn run_common(
             thread.set_shape(server.cursor_state().0);
         }
         if let Some(channel) = launcher {
+            if server.take_timer_bell() { let _=sys::channel_write(channel,b"TMBL",&[]); }
             if server.take_screenshot_request() { capture.key(&server, channel); }
             if server.take_launcher_request() {
                 // A launcher that's behind misses a press rather than holding up the desktop.
@@ -1366,6 +1370,24 @@ fn run_common(
             for _ in 0..8 {
                 let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
                 match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                    Ok((n,0)) if n>4 && &bytes[..4]==b"NOTE" => {
+                        if let Ok(text)=core::str::from_utf8(&bytes[4..n]) {server.system_notification(text);}
+                    }
+                    Ok((4,0)) if &bytes[..4]==b"CLCK" || &bytes[..4]==b"NTFY" => {
+                        queue(&mut connections,server.show_clock(&bytes[..4]==b"NTFY"));
+                    }
+                    Ok((n,2)) if n>4 && &bytes[..4]==LAUNCHER_CONNECT_APP => {
+                        // SAFETY: both handles were just moved by the trusted launcher.
+                        let sink=unsafe { dross_rt::owned::OwnedHandle::from_raw(handles[1]) };
+                        let id=next_connection;
+                        if connect(&mut connections,&mut next_connection,notify,handles[0])
+                            && let Some((program,command))=core::str::from_utf8(&bytes[4..n]).ok().and_then(|s|s.split_once('\0'))
+                            && sys::channel_bind(handles[1],notify,1<<LAUNCHER_BIT).is_ok()
+                        {
+                            server.name_app(id,program);
+                            connections.last_mut().unwrap().notifications=Some((sink,command.into()));
+                        }
+                    }
                     Ok((8, 1)) if bytes[..4] == *b"SNAP" => {
                         // SAFETY: the private launcher sent a fresh, uniquely owned reply endpoint.
                         let reply = unsafe { dross_rt::owned::OwnedHandle::from_raw(handles[0]) };
@@ -1781,6 +1803,21 @@ fn run_common(
         }
         // Connections come and go now, so finished ones don't stay on the list.
         connections.retain(|c| c.channel.0 != 0);
+        for connection in &mut connections {
+            let Some((sink,command))=&connection.notifications else {continue};
+            let mut extra=[Handle(0);dross_abi::MSG_HANDLES];
+            match sys::channel_read(sink.as_handle().as_raw(),&mut bytes,&mut extra,0) {
+                Ok((n,count))=>{
+                    for h in &extra[..count] {let _=sys::close(*h);}
+                    if count==0 && let Ok(text)=core::str::from_utf8(&bytes[..n]) {
+                        let _=server.post_notification(connection.id,command,text);
+                    }
+                }
+                Err(e) if idle(e)=>{}
+                Err(_)=>connection.notifications=None,
+            }
+        }
+        queue(&mut connections,server.tick_activities(sys::clock()));
         server.poll_status(&mut status);
         for _ in 0..16 {
             let Some(channel) = settings else { break };

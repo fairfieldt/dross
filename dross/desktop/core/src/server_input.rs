@@ -78,7 +78,7 @@ impl Server {
         )
     }
     fn text_context(&self) -> Option<TextState> {
-        if self.text_seat.lock.showing() { return None; }
+        if self.text_seat.lock.showing() || self.desktop.activities.overlay() { return None; }
         self.text_seat
             .states
             .iter()
@@ -385,7 +385,7 @@ impl Server {
         let Input::Pointer { x, y, down } = input else {
             return false;
         };
-        if self.text_seat.nav_down.is_none() && self.text_seat.home_down.is_none() && self.status_pointer(x, y, down) {
+        if self.text_seat.nav_down.is_none() && self.text_seat.home_down.is_none() && self.status_pointer(x, y, down, out) {
             return true;
         }
         if self.text_seat.mobile
@@ -552,6 +552,7 @@ impl Server {
             self.text_seat.nav_lifted_at = None;
             self.text_seat.edge_down = None;
             self.text_seat.home_down = None;
+            self.text_seat.shell.bar_start = None;
             return Some(out);
         }
         self.text_seat.touch_time = time;

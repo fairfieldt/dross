@@ -1123,8 +1123,16 @@ impl Desktop<'_> {
         let server: OwnedHandle = unsafe { OwnedHandle::from_raw(theirs) };
         let mut request = LAUNCHER_CONNECT_APP.to_vec();
         request.extend_from_slice(entry.program.as_bytes());
-        sys::channel_write(self.windowd, &request, &[theirs])?;
+        let (writer,reader)=sys::channel_create()?;
+        // SAFETY: the fresh handles belong here until moved to the program and window server.
+        owners.push(unsafe { OwnedHandle::from_raw(writer) });
+        let notices:OwnedHandle=unsafe { OwnedHandle::from_raw(reader) };
+        request.push(0);
+        request.extend_from_slice(entry.command.as_bytes());
+        sys::channel_write(self.windowd, &request, &[theirs, reader])?;
         let _ = server.into_raw();
+        let _ = notices.into_raw();
+        boot=boot.handle("notifications",writer);
         let (width, height) = self.fit(entry.size);
         boot = boot.handle("window", ours)
             .value("program", &entry.program)
@@ -2124,6 +2132,9 @@ impl Desktop<'_> {
         }).collect();
         let screenshot = programs.len();
         programs.push(Program { command: "screenshot".into(), name: intl.format(&m::take_screenshot()) });
+        let clock=programs.len();
+        programs.push(Program { command: "clock".into(), name: intl.format(&m::clock()) });
+        programs.push(Program { command: "notifications".into(), name: intl.format(&m::notifications()) });
         let mut launcher = Launcher::build_menu(&mut ui, &programs, power_indices);
         let pin_limit = if self.b.value("touch") == Some("1") { 0 } else { normal };
         launcher.search_options(&mut ui, query_only, pin_limit);
@@ -2147,6 +2158,12 @@ impl Desktop<'_> {
                     }
                     Outcome::Stay => {}
                     Outcome::Dismiss => return Ok(None),
+                    Outcome::Launch(index) if index==clock || index==clock+1 => {
+                        drop(ui);
+                        sys::channel_write(self.windowd,if index==clock {b"CLCK"} else {b"NTFY"},&[])
+                            .map_err(|_|BackendError::Disconnected)?;
+                        return Ok(None);
+                    }
                     Outcome::Launch(index) if index == screenshot => {
                         let window = ui.backend().window_id();
                         drop(ui);
@@ -2191,6 +2208,13 @@ impl Desktop<'_> {
     fn heard(&mut self, message: &[u8]) -> bool {
         if let Some(style) = oscar_desktop::settings::Appearance::from_message(message) {
             oscar_ui_native::set_appearance(style);
+        } else if message == b"TMBL" {
+            if let Some(output)=self.services.as_mut().and_then(|broker|view(broker,AUDIO.1,AUDIO.2,Deadline::from_now(Duration::from_millis(120)))) {
+                let channel=output.into_raw();
+                if dross_rt::thread::spawn_with(Default::default(),move || timer_chime(channel)).is_err() {
+                    let _=sys::close(channel);
+                }
+            }
         } else if message == b"SSKY" {
             self.pending_screenshot = true;
         } else if message == LAUNCHER_HOT_KEY {
@@ -2300,6 +2324,26 @@ fn browser_url(url: &str) -> bool {
         && (url.starts_with("http://") || url.starts_with("https://"))
         && url.len() > url.find("//").unwrap() + 2
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// One short two-note alert at 48 kHz, with a soft attack and release, through the ordinary mixer.
+fn timer_chime(output:Handle) {
+    use audiod::playback::{Playback,Wrote};
+    const FRAMES:usize=16_800;
+    let mut pcm=Vec::with_capacity(FRAMES*4);
+    for i in 0..FRAMES {
+        let (t,hz,frames)=if i<7200 {(i,660,7200)}else{(i-7200,880,FRAMES-7200)};
+        let phase=((t*hz)%48_000) as i32;
+        let triangle=(phase-24_000).abs()-12_000;
+        let envelope=t.min(480).min(frames-t);
+        let value=(triangle*(envelope as i32)/1920) as i16;
+        for _ in 0..2 { pcm.extend_from_slice(&value.to_le_bytes()); }
+    }
+    // SAFETY: only this worker owns the delegated playback view.
+    let mut playback=unsafe {Playback::from_view(output)};
+    if let Ok(Wrote::Queued(frames))=playback.write(&pcm) {
+        dross_rt::thread::sleep(Duration::from_millis(u64::from(frames)*1000/48_000+40));
+    }
 }
 
 /// A view of `service` alone, for a program to connect through again when the service has restarted.

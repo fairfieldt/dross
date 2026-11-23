@@ -6,6 +6,7 @@ fn connection(id: Client) -> Connection {
     Connection {
         id,
         channel: Handle(0),
+        notifications: None,
         pending: VecDeque::new(),
         held: Vec::new(),
         sent_mark: 0,

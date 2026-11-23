@@ -44,3 +44,5 @@ screenshot-failed = {{Couldn’t save screenshot}}
 add-desktop = {{Add to Desktop}}
 cannot-pin = {{Couldn’t create the shortcut. Check the Desktop folder.}}
 cannot-open = {{Couldn’t open this file.}}
+clock = {{Clock}}
+notifications = {{Notifications}}

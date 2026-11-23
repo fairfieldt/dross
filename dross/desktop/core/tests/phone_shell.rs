@@ -253,6 +253,8 @@ fn apps_open_below_the_status_bar_and_a_press_on_it_reaches_nothing() {
         let out = s.input(Input::Pointer { x: width as i32 / 2, y: top as i32 + 80, down: true });
         assert!(out.is_empty());
         s.input(Input::Pointer { x: width as i32 / 2, y: top as i32 + 80, down: false });
+        // The swipe has opened notification history. Escape dismisses it before the next app press.
+        s.input(Input::press(Key::Escape, Mods(0)));
         let out = s.input(Input::Pointer { x: width as i32 / 2, y: top as i32 + 80, down: true });
         assert!(out.iter().any(|d| d.client == 1));
     }

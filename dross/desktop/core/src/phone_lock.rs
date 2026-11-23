@@ -151,6 +151,9 @@ impl Server {
     fn phone_screen(&mut self, screen: Screen, out: &mut Vec<Delivery>) {
         let was_locked = self.text_seat.lock.showing();
         self.text_seat.lock.change(screen);
+        if matches!(screen, Screen::Asleep | Screen::Glance) {
+            self.desktop.activities.open_after_unlock = None;
+        }
         if !was_locked && self.text_seat.lock.showing() {
             self.dismiss_popup(out);
             self.finish_switch(false, out);
@@ -166,7 +169,7 @@ impl Server {
             self.text_seat.edge_down = None;
             self.text_seat.nav_lifted_at = None;
             self.text_seat.home_down = None;
-            self.text_seat.shell.bar_down = false;
+            self.text_seat.shell.bar_start = None;
             self.text_seat.primary = None;
             if let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.focus) {
                 out.push(Self::delivery(w, 0, Message::Focus(false)));
@@ -179,6 +182,11 @@ impl Server {
         }
         self.text_focus_changed(out);
         self.add_damage(self.screen.bounds());
+    }
+    pub(super) fn wake_for_timer(&mut self, out: &mut Vec<Delivery>) {
+        if self.text_seat.lock.screen == Screen::Asleep {
+            self.phone_screen(Screen::Glance, out);
+        }
     }
     fn unlock_requested(&mut self, out: &mut Vec<Delivery>) {
         match self.text_seat.lock.credential {
@@ -248,6 +256,22 @@ impl Server {
         let tap = (sx - x).abs() < 16 && (sy - y).abs() < 16;
         match lock.screen {
             Screen::Asleep if tap => self.phone_screen(Screen::Glance, out),
+            Screen::Glance
+                if tap
+                    && self.desktop.activities.locked_text().is_some()
+                    && activity_button(bounds, false).contains(sx, sy) =>
+            {
+                self.desktop.activities.open_after_unlock =
+                    Some(!self.desktop.activities.has_timer());
+                self.unlock_requested(out);
+            }
+            Screen::Glance
+                if tap
+                    && self.desktop.activities.finished
+                    && activity_button(bounds, true).contains(sx, sy) =>
+            {
+                self.dismiss_locked_timer();
+            }
             Screen::Glance
                 if (sy > bounds.h as i32 / 2 && sy - y >= 40 && (sx - x).abs() < sy - y)
                     || (tap && open_button(bounds).contains(sx, sy)) =>
@@ -362,6 +386,10 @@ impl Server {
     }
 }
 
+fn activity_button(b: Rect, dismiss: bool) -> Rect {
+    let y = (b.h as i32 / 2 + 16).min(b.h as i32 - 178);
+    Rect::new(b.w as i32 / 2 + if dismiss { 2 } else { -96 }, y, 94, 44)
+}
 fn open_button(b: Rect) -> Rect {
     Rect::new((b.w as i32 - 144) / 2, b.h as i32 - 78, 144, 48)
 }
@@ -485,6 +513,14 @@ pub(super) fn paint(lock: &Lock, desktop: &desktop::Desktop, c: &mut impl Painte
             (b.h / 4) as i32 - 24,
             Theme::PAPER,
         );
+    }
+    if let Some(summary) = desktop.activities.locked_text() {
+        let open = activity_button(b, false);
+        centered(c, &summary, open.y - 22, Theme::PAPER);
+        super::home::button(c, open, Theme::FACE, false, "Open");
+        if desktop.activities.finished {
+            super::home::button(c, activity_button(b, true), Theme::FACE, false, "Dismiss");
+        }
     }
     if lock.credential == Some(false) {
         super::home::button(c, enroll_button(b), Theme::FACE, false, "Set Passcode");

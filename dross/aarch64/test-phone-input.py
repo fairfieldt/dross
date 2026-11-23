@@ -104,6 +104,47 @@ def check(qmp, child, out, dims, scale, layout, lock):
     time.sleep(.3)
     screen('home')
 
+    # Pull from the status bar, switch to Clock and leave a three-second timer running.
+    finger(w/2,3,w/2,104)
+    time.sleep(.15)
+    frame_w,frame_h=min(w-20,400),min(h-12,342)
+    frame_x,frame_y=(w-frame_w)//2,(h-frame_h)//2
+    history=screen('notifications-empty')
+    def pixel(frame,x,y):
+        i=(round(y*scale)*width+round(x*scale))*3
+        return frame[i:i+3]
+    if pixel(history,frame_x+5,frame_y+68)!=bytes.fromhex('8f999f'):
+        raise RuntimeError('status-bar pull did not open notifications')
+    tap(frame_x+25,frame_y+26)
+    tap(frame_x+30,frame_y+128)           # -1 minute, clamped to one second
+    for _ in range(2): tap(frame_x+frame_w-32,frame_y+176)
+    screen('timer')
+    tap(w/2,frame_y+frame_h-32)
+    tap(frame_x+frame_w-24,frame_y+28)
+    if lock:
+        qmp.key('power')
+        time.sleep(.25)
+        asleep=screen('sleeping-timer')
+        if any(asleep): raise RuntimeError('power did not lock the phone')
+    time.sleep(3.2)
+    if lock:
+        alert=screen('lock-timer-finished')
+        by=min(h//2+16,h-178)+22
+        if pixel(alert,w//2+8,by)!=bytes.fromhex('aaaaaa'):
+            raise RuntimeError('expired timer did not wake lock screen with Dismiss')
+        tap(w//2-55,by)
+        for key in '583194': qmp.key(key)
+        time.sleep(1.5)
+        result=screen('unlocked-clock')
+        if pixel(result,frame_x+5,frame_y+68)!=bytes.fromhex('8f999f'):
+            raise RuntimeError('Open did not return to Clock after authentication')
+    else:
+        finger(w/2,3,w/2,104)
+        time.sleep(.2)
+        result=screen('timer-history')
+        if result==history: raise RuntimeError('expired timer missing from notifications')
+
+
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)

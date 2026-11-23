@@ -62,7 +62,7 @@ pub(super) struct Shell {
     pub tray: u32,
     pub pressed: Option<Target>,
     /// A press that began on the status bar, which nothing hears the rest of.
-    pub bar_down: bool,
+    pub bar_start: Option<(i32,i32)>,
 }
 impl Shell {
     pub fn status(&self, width: u32) -> StatusLayout {
@@ -494,31 +494,27 @@ impl Server {
     }
     /// A press on the status bar goes to no window, to its end. On a tray icon, or on the clock when something listens
     /// for that, it is the tray's (`take_tray_press`), as on the desktop's taskbar.
-    pub(super) fn status_pointer(&mut self, x: i32, y: i32, down: bool) -> bool {
-        if !self.text_seat.mobile {
-            return false;
+    pub(super) fn status_pointer(&mut self, x: i32, y: i32, down: bool, out: &mut Vec<Delivery>) -> bool {
+        if !self.text_seat.mobile { return false; }
+        if self.text_seat.shell.bar_start.is_none() {
+            if !(down && !self.down && self.capture.is_none() && y < self.status_height() as i32) { return false; }
+            self.text_seat.shell.bar_start = Some((x,y));
         }
-        let begins = down && !self.down && self.capture.is_none() && y < self.status_height() as i32;
-        let shell = &self.text_seat.shell;
-        if !(shell.bar_down || begins) {
-            return false;
-        }
-        if begins {
-            let layout = self.status_layout();
-            let near = |r: Rect| Rect::new(r.x - 3, 0, r.w + 6, layout.bar.h).contains(x, y);
-            let pressed = (0..self.desktop.tray.len())
-                .find(|&i| layout.tray_icon(i).is_some_and(near))
-                .map(|i| self.desktop.tray[i].0)
-                .or_else(|| (self.desktop.clock_pressable && near(layout.time)).then_some(super::desktop::CLOCK_PRESS));
-            // A program that's behind misses presses rather than acting on a pile of old ones.
-            if let Some(id) = pressed
-                && self.desktop.tray_pressed.len() < super::desktop::MAX_TRAY_ICONS
-            {
+        if down { return true; }
+        let (sx,sy)=self.text_seat.shell.bar_start.take().unwrap();
+        let (dx,dy)=(x-sx,y-sy);
+        if dy>32 && dy>dx.abs() { out.extend(self.show_clock(true)); }
+        else if dx.abs()<16 && dy.abs()<16 {
+            let layout=self.status_layout();
+            let near=|r:Rect|Rect::new(r.x-3,0,r.w+6,layout.bar.h).contains(sx,sy);
+            let pressed=(0..self.desktop.tray.len()).find(|&i|layout.tray_icon(i).is_some_and(near))
+                .map(|i|self.desktop.tray[i].0)
+                .or_else(||(self.desktop.clock_pressable && near(layout.time)).then_some(super::desktop::CLOCK_PRESS));
+            if let Some(id)=pressed && self.desktop.tray_pressed.len()<super::desktop::MAX_TRAY_ICONS {
                 self.desktop.tray_pressed.push(id);
-                self.desktop.tray_anchor = x;
+                self.desktop.tray_anchor=sx;
             }
         }
-        self.text_seat.shell.bar_down = down;
         true
     }
     /// Home has the whole screen between the bar and the strip. A pull down opens the launcher.
