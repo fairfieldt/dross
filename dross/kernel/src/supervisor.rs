@@ -483,18 +483,17 @@ pub fn borrow(
         tid: thread.tid as u64,
         args: [operation, 0, 0, 0, 0, 0],
     };
-    let handles = alloc::vec![
-        entry,
-        Entry::new(Object::Process(caller.clone())),
-        Entry::new(Object::Thread(thread)),
-        Entry::with_rights(Object::Account(caller.account.clone()), rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE),
-    ];
-    let reply = adapter_request(&endpoint, request, &[], handles, MessageOrigin::Borrowed)?;
+    let reply = adapter_request(&endpoint, request, &[], alloc::vec![entry], MessageOrigin::Borrowed)?;
     if reply.bytes.len() != 8 || !reply.handles.is_empty() {
         return Err(Error::InvalidArgs);
     }
     let status = adapter_status(&reply)?;
-    u64::try_from(status).map_err(|_| Error::from_status(status).unwrap_or(Error::InvalidArgs))
+    u64::try_from(status).map_err(|_| match Error::from_status(status) {
+        // Only kernel dispatch can authorize a retry on an older API.
+        Some(Error::BadSyscall) => Error::NotSupported,
+        Some(error) => error,
+        None => Error::InvalidArgs,
+    })
 }
 
 fn adapter_request(

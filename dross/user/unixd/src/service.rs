@@ -406,20 +406,30 @@ impl Pool {
                     return Err(Error::NotSupported);
                 }
             }
-            if envelope.handles.len() != 4 || envelope.bytes.len() != wire::REQUEST_BYTES {
+            let count = if borrow { 1 } else { 4 };
+            if envelope.handles.len() != count || envelope.bytes.len() != wire::REQUEST_BYTES {
                 return Err(Error::InvalidArgs);
             }
             let owned = envelope.handles.remove(0);
-            // Use the rights of the actual attachment rather than the message's claimed bits.
+            // The capability itself supplies the rights ceiling.
             let held = crate::object::Cap::query(owned.handle())?.rights;
             let object = Object::adopt(owned.take())?;
-            let process = self.adopt_identities(
-                request,
-                envelope.handles.remove(0),
-                envelope.handles.remove(0),
-                envelope.handles.remove(0),
-            )?;
-            let thread = process.thread_with_tid(request.tid as u32).ok_or(Error::NotFound)?;
+            let thread = if borrow {
+                // The kernel stamped both IDs and routed this to the caller's
+                // enrollment. A borrow cannot enroll an unfamiliar process.
+                sched::known(request.tid as u32)
+                    .filter(|thread| thread.process.as_ref().is_some_and(|p| u64::from(p.pid()) == request.pid))
+                    .ok_or(Error::NotFound)?
+            } else {
+                let process = self.adopt_identities(
+                    request,
+                    envelope.handles.remove(0),
+                    envelope.handles.remove(0),
+                    envelope.handles.remove(0),
+                )?;
+                process.thread_with_tid(request.tid as u32).ok_or(Error::NotFound)?
+            };
+            let process = thread.process.clone().ok_or(Error::NotFound)?;
             thread.await_ready();
             let call = Arc::new(linux::call::Call::new(sys::dup(reply.handle(), rights::ALL)?, request));
             let _context = sched::enter_context(thread, call);

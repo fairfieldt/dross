@@ -223,8 +223,8 @@ pub fn decode_unmount_reply(bytes: &[u8], attachments: usize) -> Result<(), Unmo
 pub const TERMINATE: u64 = u64::MAX - 9;
 
 /// An authenticated capability request. Args[0] is the supervisor's
-/// operation. Attachments are the reply, borrowed capability, caller process,
-/// caller thread and account. The reply is one little-endian i64 status/value.
+/// operation. Attachments are the reply and borrowed capability. The kernel
+/// stamps pid and tid. The reply is one little-endian i64 status/value.
 pub const BORROW: u64 = u64::MAX - 10;
 
 /// Unix's SUPERVISOR_BORROW operation for converting the attachment to an fd.
